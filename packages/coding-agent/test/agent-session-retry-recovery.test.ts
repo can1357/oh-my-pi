@@ -766,6 +766,72 @@ describe("AgentSession retry recovery", () => {
 		return { ...created, deliverJob, promptWhileJobHeld };
 	}
 
+	// Failure mode: a job result's retry recovers with no prompt in flight, so nothing but the retry says that the session
+	// is about to rewrite the failed attempt; a branch, a fork or a move then starts in the middle of that write.
+	it("is busy for a snapshot and a move until a recovered retry's records are written", async () => {
+		const { session, sessionManager, deliverJob } = await startJobSession({
+			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["recovered"], responseId: "resp-job" }] },
+		});
+		const rewriting = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const rewriteEntries = sessionManager.rewriteEntries.bind(sessionManager);
+		vi.spyOn(sessionManager, "rewriteEntries").mockImplementation(async () => {
+			rewriting.resolve();
+			await resume.promise;
+			await rewriteEntries();
+		});
+		const guards = async () => ({
+			streaming: session.isStreaming,
+			retrying: session.isRetrying,
+			busyForSnapshot: session.isBusyForSnapshot,
+		});
+		const delivered = deliverJob();
+		try {
+			await rewriting.promise;
+			await nextTick();
+			expect(await guards()).toEqual({ streaming: false, retrying: false, busyForSnapshot: true });
+			await expect(session.awaitProjectMoveSafePoint(AbortSignal.timeout(1_000))).rejects.toThrow(
+				"background work or a session transition is active",
+			);
+		} finally {
+			resume.resolve();
+			await delivered;
+			await session.waitForIdle();
+		}
+		expect(await guards()).toEqual({ streaming: false, retrying: false, busyForSnapshot: false });
+	});
+
+	it("tells extensions which retry each start and end belongs to", async () => {
+		const heard: Array<{ type: string; saga: number | undefined }> = [];
+		const { session, prompt } = await startJobSession(
+			{
+				mock: {
+					responses: [
+						{ throw: RETRIABLE_SERVER_ERROR },
+						{ content: ["recovered"] },
+						{ throw: RETRIABLE_SERVER_ERROR },
+						{ content: ["recovered again"] },
+					],
+				},
+			},
+			pi => {
+				pi.on("auto_retry_start", ({ type, saga }) => void heard.push({ type, saga }));
+				pi.on("auto_retry_end", ({ type, saga }) => void heard.push({ type, saga }));
+			},
+		);
+		const published: typeof heard = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start" || event.type === "auto_retry_end") {
+				published.push({ type: event.type, saga: event.saga });
+			}
+		});
+		await prompt("Fail once");
+		await prompt("Fail once more");
+
+		expect(published.map(event => event.saga)).toEqual([1, 1, 2, 2]);
+		expect(heard).toEqual(published);
+	});
+
 	/** A job session whose extension holds each failed `auto_retry_end` until it is let go. */
 	async function startWithHeldFailedEnd(responses: MockHandler[], retry: Record<string, unknown> = {}) {
 		const failedEndHeard = Promise.withResolvers<void>();

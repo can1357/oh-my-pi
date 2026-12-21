@@ -677,4 +677,29 @@ describe("TurnRecovery retry saga lifecycle", () => {
 			retryPromise: undefined,
 		});
 	});
+
+	// Failure mode: the user picks another model after a reply ended and before it settles. The reply's settle then clears
+	// the pick as if it had answered, and the session shows no pending pick until the picked model replies.
+	it("keeps a model picked after a reply ended pending until the picked model replies", async () => {
+		const { recovery, state } = createRecovery();
+		const serving = () => {
+			const model = recovery.servingModel;
+			return { served: model?.modelIdentity, picked: model?.picked?.modelIdentity };
+		};
+		const ended = reply();
+		recovery.takeRetrySagaAnsweredBy(ended);
+		state.active = mini;
+		recovery.notePickedModel();
+		await recovery.onAssistantSettledSuccessfully(ended);
+		const afterEarlierReply = serving();
+
+		const answer = reply(mini);
+		recovery.takeRetrySagaAnsweredBy(answer);
+		await recovery.onAssistantSettledSuccessfully(answer);
+
+		expect({ afterEarlierReply, afterItsOwnReply: serving() }).toEqual({
+			afterEarlierReply: { served: selector(sonnet), picked: selector(mini) },
+			afterItsOwnReply: { served: selector(mini), picked: undefined },
+		});
+	});
 });

@@ -619,11 +619,13 @@ export class TurnRecovery {
 	/** Who served each reply with output, read when it ended; its settle records this. */
 	readonly #replyReads = new WeakMap<AssistantMessage, ServedReply>();
 	/**
-	 * Identity of the model an explicit pick moved the session to, until a turn
-	 * settles; anchored like {@link #lastServed}. It never moves attribution:
-	 * {@link servingModel} adds it as `picked` while the session still runs it.
+	 * Identity of the model an explicit pick moved the session to, until a reply
+	 * that ended after the pick settles; anchored like {@link #lastServed}, and
+	 * `read` is the newest attribution read when it was picked. It never moves
+	 * attribution: {@link servingModel} adds it as `picked` while the session
+	 * still runs it.
 	 */
-	#picked: { identity: string; sessionId: string } | undefined;
+	#picked: { identity: string; sessionId: string; read: number } | undefined;
 	/** Memoized {@link servingModel} answer carrying {@link #picked}. */
 	#pickedCache:
 		| { base: ServingModel; model: Model; level: ThinkingLevel | undefined; value: ServingModel }
@@ -762,6 +764,7 @@ export class TurnRecovery {
 		this.#picked = model && {
 			identity: formatModelStringWithRouting(model),
 			sessionId: this.#host.sessionManager.getSessionId(),
+			read: this.#servedReads,
 		};
 		this.#pickedCache = undefined;
 	}
@@ -946,9 +949,11 @@ export class TurnRecovery {
 			if (!served) return;
 			if (!this.#lastServed || this.#lastServed.read < served.read) {
 				this.#lastServed = served;
-				// The pick answered, or a later swap served instead: attribution is current again.
-				this.#picked = undefined;
-				this.#pickedCache = undefined;
+				// The pick answered, or a later swap served instead. A reply that ended before the pick answered neither.
+				if (this.#picked && this.#picked.read < served.read) {
+					this.#picked = undefined;
+					this.#pickedCache = undefined;
+				}
 			}
 			// Independent of the retry saga below: a usage-aware fallback is applied
 			// before a request without ever opening a saga, and it still owns every
@@ -4562,7 +4567,10 @@ export class TurnRecovery {
 		}
 	}
 
-	/** Whether auto-retry is currently in progress */
+	/**
+	 * Whether auto-retry is currently in progress. A saga that ended can still write its records;
+	 * {@link retryPromise} covers that too.
+	 */
 	get isRetrying(): boolean {
 		return this.#saga?.wait !== undefined;
 	}

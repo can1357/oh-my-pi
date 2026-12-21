@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the optional `saga` number to the `auto_retry_start` and `auto_retry_end` members of `AgentEvent`, which a collab host sends so a guest can match a retry's end to its start ([#24064](https://github.com/can1357/oh-my-pi/pull/24064) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

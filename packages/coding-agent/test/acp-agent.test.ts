@@ -1363,6 +1363,7 @@ describe("ACP agent", () => {
 		const contextFit = "Fallback skipped for context fit: local/tiny-window.";
 		session.emit({
 			type: "auto_retry_start",
+			saga: 3,
 			attempt: 1,
 			maxAttempts: 2,
 			delayMs: 500,
@@ -1373,16 +1374,20 @@ describe("ACP agent", () => {
 		await advanceBootstrapGuard();
 		session.emit({
 			type: "auto_retry_end",
+			saga: 3,
 			success: false,
 			attempt: 1,
 			finalError: `${errorMessage}\nraw-http-request-save-failed=permission denied\n\n${contextFit}`,
 		});
 
 		expect(harness.extNotifications).toEqual([
-			{ method: "_omp/retry/start", params: { sessionId, attempt: 1, maxAttempts: 2, delayMs: 500, errorMessage } },
+			{
+				method: "_omp/retry/start",
+				params: { sessionId, saga: 3, attempt: 1, maxAttempts: 2, delayMs: 500, errorMessage },
+			},
 			{
 				method: "_omp/retry/end",
-				params: { sessionId, attempt: 1, success: false, finalError: `${errorMessage}\n\n${contextFit}` },
+				params: { sessionId, saga: 3, attempt: 1, success: false, finalError: `${errorMessage}\n\n${contextFit}` },
 			},
 		]);
 	});

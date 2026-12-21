@@ -137,6 +137,8 @@ export type CustomToolSessionEvent =
 	  }
 	| {
 			reason: "auto_retry_start";
+			/** The retry this attempt belongs to; its `auto_retry_end` carries the same number. */
+			saga?: number;
 			attempt: number;
 			maxAttempts: number;
 			delayMs: number;
@@ -145,6 +147,8 @@ export type CustomToolSessionEvent =
 	  }
 	| {
 			reason: "auto_retry_end";
+			/** The retry that ended, as its `auto_retry_start` named it. */
+			saga?: number;
 			success: boolean;
 			attempt: number;
 			finalError?: string;

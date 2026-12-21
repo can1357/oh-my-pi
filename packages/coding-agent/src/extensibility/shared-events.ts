@@ -308,6 +308,11 @@ export interface AutoCompactionEndEvent {
 /** Fired when auto-retry starts */
 export interface AutoRetryStartEvent {
 	type: "auto_retry_start";
+	/**
+	 * The retry this attempt belongs to; its `auto_retry_end` carries the same number. Absent from a collab host that
+	 * predates it.
+	 */
+	saga?: number;
 	attempt: number;
 	maxAttempts: number;
 	delayMs: number;
@@ -326,6 +331,8 @@ export interface RetryErrorUpdate {
 /** Fired when auto-retry ends */
 export interface AutoRetryEndEvent {
 	type: "auto_retry_end";
+	/** The retry that ended, as its `auto_retry_start` named it; a newer retry can have started before this end. */
+	saga?: number;
 	success: boolean;
 	attempt: number;
 	finalError?: string;

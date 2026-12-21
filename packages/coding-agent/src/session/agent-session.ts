@@ -10806,7 +10806,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.isEvalRunning ||
 			this.isCompacting ||
 			this.isBackgroundCompacting ||
-			this.isRetrying
+			// Not `isRetrying`: a retry that ended still annotates its failed attempts.
+			this.#recovery.retryPromise !== undefined
 		);
 	}
 
@@ -16087,7 +16088,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.isEvalRunning ||
 				this.isCompacting ||
 				this.isBackgroundCompacting ||
-				this.isRetrying ||
+				this.#recovery.retryPromise !== undefined ||
 				this.#commandAbortControllers.size ||
 				this.#branchSummaryAbortController ||
 				this.#titleRefreshInFlight ||

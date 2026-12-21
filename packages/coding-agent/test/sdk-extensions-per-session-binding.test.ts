@@ -14,13 +14,14 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createNoOpUIContext } from "../src/extensibility/utils";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
-type BindingProbe = typeof globalThis & { __bindings?: EventBus[] };
+type BindingProbe = typeof globalThis & { __bindings?: EventBus[]; __retries?: unknown[] };
 
 describe("per-session extension and custom-tool binding (#2190)", () => {
 	const kit = new LeanSessionKit("pi-ext-binding-");
 	afterAll(async () => {
 		await kit[Symbol.asyncDispose]();
 		delete (globalThis as BindingProbe).__bindings;
+		delete (globalThis as BindingProbe).__retries;
 	});
 
 	it("loadExtensions creates a distinct Extension and ExtensionAPI per call (fresh eventBus + runtime)", async () => {
@@ -102,6 +103,39 @@ describe("per-session extension and custom-tool binding (#2190)", () => {
 		}
 		expect(parent.log).toEqual(["parent:ping"]);
 		expect(child.log).toEqual(["child:ping"]);
+	});
+
+	it("tells a custom tool which retry each start and end belongs to", async () => {
+		const toolPath = kit.dir.join("hear-retries.ts");
+		await Bun.write(
+			toolPath,
+			`export default api => ({
+				name: "hear_retries",
+				description: "records the retry events it hears",
+				parameters: api.typebox.Type.Object({}),
+				async execute() { return { content: [] }; },
+				onSession({ reason, saga }) {
+					if (reason.startsWith("auto_retry_")) globalThis.__retries.push({ reason, saga });
+				},
+			});`,
+		);
+		const probe = globalThis as BindingProbe;
+		probe.__retries = [];
+		const session = await kit.start({ preloadedCustomToolPaths: [{ path: toolPath }] });
+		const runner = session.extensionRunner!;
+		await runner.emit({
+			type: "auto_retry_start",
+			saga: 2,
+			attempt: 1,
+			maxAttempts: 1,
+			delayMs: 5,
+			errorMessage: "503 service unavailable",
+		});
+		await runner.emit({ type: "auto_retry_end", saga: 1, success: true, attempt: 1 });
+		expect(probe.__retries).toEqual([
+			{ reason: "auto_retry_start", saga: 2 },
+			{ reason: "auto_retry_end", saga: 1 },
+		]);
 	});
 
 	it("createAgentSession does not mutate the caller's preloadedExtensions array", async () => {

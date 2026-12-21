@@ -2197,6 +2197,7 @@ export class AcpAgent implements Agent {
 				method: "_omp/retry/start",
 				params: {
 					sessionId,
+					saga: event.saga,
 					attempt: event.attempt,
 					maxAttempts: event.maxAttempts,
 					delayMs: event.delayMs,
@@ -2208,6 +2209,7 @@ export class AcpAgent implements Agent {
 				method: "_omp/retry/end",
 				params: {
 					sessionId,
+					saga: event.saga,
 					attempt: event.attempt,
 					success: event.success,
 					finalError:

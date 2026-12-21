@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added a `saga` number to the `auto_retry_start` and `auto_retry_end` session and RPC events, so a client can match a retry's end to its start when a newer retry starts first ([#24064](https://github.com/can1357/oh-my-pi/pull/24064) by [@sjawhar](https://github.com/sjawhar))
+- Added a `saga` number to the `auto_retry_start` and `auto_retry_end` events of sessions, RPC, extensions, hooks and custom tools, and to ACP's `_omp/retry/start` and `_omp/retry/end`, so a client can match a retry's end to its start when a newer retry starts first ([#24064](https://github.com/can1357/oh-my-pi/pull/24064) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
