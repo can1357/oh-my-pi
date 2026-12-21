@@ -578,6 +578,9 @@ export class TtsrManager {
 	#canMatchText = false;
 	#canMatchThinking = false;
 	#hasJudgedRules = false;
+	#suspended: ((rule: Rule) => boolean) | undefined;
+	/** Rules whose suspension ended during the open stream; see {@link holdUntilStreamEnd}. */
+	readonly #heldUntilStreamEnd = new Set<string>();
 
 	constructor(settings?: TtsrSettingsSource) {
 		if (typeof settings === "function") {
@@ -593,8 +596,43 @@ export class TtsrManager {
 		return this.#settingsSource();
 	}
 
+	/**
+	 * Holds back rules `suspended` reports while it does: they neither match nor
+	 * count as injected, so each fires again once its suspension ends.
+	 */
+	setSuspension(suspended: ((rule: Rule) => boolean) | undefined): void {
+		this.#suspended = suspended;
+	}
+
+	/**
+	 * Keeps rules whose suspension just ended held back until the next stream boundary: the open
+	 * stream's buffered text was produced while they were suspended and must never match them.
+	 */
+	holdUntilStreamEnd(ruleNames: Iterable<string>): void {
+		for (const name of ruleNames) this.#heldUntilStreamEnd.add(name);
+	}
+
+	/** The held stream ended: rules {@link holdUntilStreamEnd} kept back match new output again. */
+	releaseHeldRules(): void {
+		this.#heldUntilStreamEnd.clear();
+	}
+
+	/** The rules {@link holdUntilStreamEnd} holds now, as a snapshot. */
+	heldRules(): ReadonlySet<string> {
+		return new Set(this.#heldUntilStreamEnd);
+	}
+
+	/**
+	 * The rules among `rules` no suspension or hold has taken since they matched. Repeat state is
+	 * left alone: a concurrent bridged call may have recorded the same rule and still reports it.
+	 */
+	unsuspended(rules: readonly Rule[]): Rule[] {
+		return rules.filter(rule => !this.#suspended?.(rule) && !this.#heldUntilStreamEnd.has(rule.name));
+	}
+
 	/** Check if a rule can be triggered: its own `repeatMode` frontmatter wins over the global setting. */
 	#canTrigger(rule: Rule): boolean {
+		if (this.#suspended?.(rule) || this.#heldUntilStreamEnd.has(rule.name)) return false;
 		const record = this.#injectionRecords.get(rule.name);
 		if (!record) {
 			return true;
@@ -951,7 +989,8 @@ export class TtsrManager {
 				});
 			}
 		}
-		return matches;
+		// A `/ttsr suspend` may land while the matcher awaits: what it suspends now must not fire.
+		return matches.filter(rule => this.#canTrigger(rule));
 	}
 
 	async #astConditionsMatch(patterns: string[], source: string, lang: string): Promise<boolean> {
@@ -996,9 +1035,15 @@ export class TtsrManager {
 	/**
 	 * Judged rules to ask about one completed output: in scope, inside the rule's
 	 * path globs, past the repeat gate, and — when the rule also declares
-	 * `condition`/`astCondition` — passing that cheap prefilter first.
+	 * `condition`/`astCondition` — passing that cheap prefilter first. The rules
+	 * in `held` (by default what {@link holdUntilStreamEnd} holds when it is called)
+	 * stay out for the whole collection, though the stream ends while a prefilter awaits.
 	 */
-	async judgedCandidates(content: string, context: TtsrMatchContext): Promise<JudgedCandidate[]> {
+	async judgedCandidates(
+		content: string,
+		context: TtsrMatchContext,
+		held: ReadonlySet<string> = this.heldRules(),
+	): Promise<JudgedCandidate[]> {
 		if (!this.hasJudgedRules()) {
 			return [];
 		}
@@ -1006,6 +1051,7 @@ export class TtsrManager {
 		for (const entry of this.#rules.values()) {
 			if (
 				!entry.question ||
+				held.has(entry.rule.name) ||
 				!this.#canTrigger(entry.rule) ||
 				!this.#matchesScope(entry, context) ||
 				!this.#matchesGlobalPaths(entry, context) ||
@@ -1166,6 +1212,7 @@ export class TtsrManager {
 	resetBuffer(): void {
 		this.#buffers.clear();
 		this.#lastAstSnapshots.clear();
+		this.releaseHeldRules();
 	}
 
 	/** Clear only one tool stream's transient matcher state. */

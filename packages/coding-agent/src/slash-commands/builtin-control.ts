@@ -5,6 +5,7 @@ import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { clearApprovalGrants } from "../tools/approval-cache";
 import { VibeSessionRegistry } from "../vibe/runtime";
 import { clearSubmittedText } from "./helpers/draft";
+import { handleTtsrCommand } from "./helpers/ttsr";
 import { shutdownHandlerTui } from "./builtin-lifecycle";
 import { commandConsumed, usage } from "./helpers/parse";
 import type { SlashCommandSpec } from "./types";
@@ -167,6 +168,21 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			clearSubmittedText(runtime);
 			await runPauseScreen(runtime.ctx);
 		},
+	},
+	{
+		name: "ttsr",
+		icon: "rule",
+		description: "List stream rules (TTSR) or suspend them for your next prompt or this session",
+		acpInputHint: "[list | once [rule...] | suspend [rule...] | resume]",
+		allowArgs: true,
+		subcommandOptional: true,
+		subcommands: [
+			{ name: "list", description: "List the active stream rules and which are suspended" },
+			{ name: "once", description: "Suspend stream rules for the reply to your next prompt", usage: "[rule...]" },
+			{ name: "suspend", description: "Suspend stream rules for the rest of this session", usage: "[rule...]" },
+			{ name: "resume", description: "End every stream-rule suspension" },
+		],
+		handle: (command, runtime) => handleTtsrCommand(command.args, runtime),
 	},
 	{
 		name: "forget-approvals",

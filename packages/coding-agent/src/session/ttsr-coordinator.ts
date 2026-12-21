@@ -95,6 +95,37 @@ export interface TtsrCoordinatorHost {
 	sessionGeneration(): number;
 }
 
+/** Rules `/ttsr` suspends: every rule, or the named ones. */
+type TtsrSuspension = "all" | ReadonlySet<string>;
+
+/** Whether `selection` named rules and none of them is active, so it suspends nothing. */
+export function pickedNone(selection: TtsrRuleSelection): boolean {
+	return selection.rules !== "all" && selection.rules.size === 0;
+}
+
+function suspends(suspension: TtsrSuspension | undefined, ruleName: string): boolean {
+	return suspension !== undefined && (suspension === "all" || suspension.has(ruleName));
+}
+
+/** Rules either suspension holds back. */
+function unionSuspension(held: TtsrSuspension | undefined, added: TtsrSuspension): TtsrSuspension {
+	if (held === undefined) return added;
+	if (held === "all" || added === "all") return "all";
+	return new Set([...held, ...added]);
+}
+
+/** What `/ttsr once` or `/ttsr suspend` picked: the suspended rules, plus given names matching no active rule. */
+export interface TtsrRuleSelection {
+	rules: "all" | ReadonlySet<string>;
+	unknown: string[];
+}
+
+/** One active stream rule and the suspension holding it now, if any. */
+export interface TtsrRuleState {
+	rule: Rule;
+	suspended: "run" | "next-run" | "session" | undefined;
+}
+
 /** Coordinates TTSR stream matching, interruption, injection, and resume gates. */
 export class TtsrCoordinator {
 	readonly #host: TtsrCoordinatorHost;
@@ -121,10 +152,26 @@ export class TtsrCoordinator {
 	#endedToolCalls = new Set<number>();
 	/** Partial-check pacing of the current response's streaming tool calls, by content index. */
 	#toolStreams = new Map<number, ToolStreamPace>();
+	/** What `/ttsr once` armed for the run that answers the user's next prompt. */
+	#nextRunSuspension: TtsrSuspension | undefined;
+	/** What the open session run suspends until it closes. */
+	#runSuspension: TtsrSuspension | undefined;
+	/** What `/ttsr suspend` suspends until `/ttsr resume` or the transcript is replaced. */
+	#sessionSuspension: TtsrSuspension | undefined;
+	/** An assistant message is streaming: between its `message_start` and `message_end`. */
+	#messageOpen = false;
+	/** Assistant messages started so far; see {@link streamGeneration}. */
+	#streamGeneration = 0;
+	/**
+	 * The holds of the message the latest `message_start` cut off while still open, by its
+	 * {@link streamGeneration}: its `message_end` may settle late and still judges its own output.
+	 */
+	#cutOffHolds: { stream: number; held: ReadonlySet<string> } | undefined;
 
 	constructor(host: TtsrCoordinatorHost, manager: TtsrManager | undefined) {
 		this.#host = host;
 		this.#manager = manager;
+		manager?.setSuspension(rule => this.isSuspended(rule.name));
 		this.#inspector = new TtsrToolInspector(
 			() => host.agent.state.tools,
 			() => host.sessionManager.getCwd(),
@@ -146,6 +193,115 @@ export class TtsrCoordinator {
 		return this.#resumePromise;
 	}
 
+	/**
+	 * A model turn answers the user's prompt, steer, follow-up or bare `.`/`c` resume: its run claims
+	 * what `/ttsr once` armed, on top of what an earlier claim in the same open run already holds.
+	 */
+	onUserPrompt(): void {
+		const armed = this.#nextRunSuspension;
+		if (!armed) return;
+		this.#nextRunSuspension = undefined;
+		this.#runSuspension = unionSuspension(this.#runSuspension, armed);
+		logger.info("TTSR rules suspended for this run", { rules: armed === "all" ? "all" : [...armed].join(", ") });
+	}
+
+	/** The session run closed, was interrupted or was abandoned: its `/ttsr once` suspension lapses. */
+	onRunEnd(): void {
+		this.#lifting(() => {
+			this.#runSuspension = undefined;
+		});
+	}
+
+	/**
+	 * Applies a change that can end suspensions. A rule it frees while an assistant message streams stays
+	 * held back until that message ends: its buffered text was produced while the rule was suspended.
+	 * With no message open, nothing is buffered from the suspension and freed rules apply at once.
+	 */
+	#lifting(change: () => void): void {
+		const manager = this.#manager;
+		const held = this.#messageOpen ? manager?.getRules().filter(rule => this.isSuspended(rule.name)) : undefined;
+		change();
+		const freed = held?.filter(rule => !this.isSuspended(rule.name)).map(rule => rule.name);
+		if (freed && freed.length > 0) manager?.holdUntilStreamEnd(freed);
+	}
+
+	/** The active stream rules with the suspension holding each now; undefined while stream rules are off. */
+	ruleStates(): TtsrRuleState[] | undefined {
+		if (!this.#manager) return undefined;
+		return this.#manager.getRules().map(rule => {
+			let suspended: TtsrRuleState["suspended"];
+			if (suspends(this.#sessionSuspension, rule.name)) suspended = "session";
+			else if (suspends(this.#runSuspension, rule.name)) suspended = "run";
+			else if (suspends(this.#nextRunSuspension, rule.name)) suspended = "next-run";
+			return { rule, suspended };
+		});
+	}
+
+	/**
+	 * Suspends the rules `names` picks (every rule when empty) for the run that answers the user's next
+	 * prompt, replacing an earlier `/ttsr once`. Undefined while stream rules are off.
+	 */
+	suspendNextRun(names: readonly string[]): TtsrRuleSelection | undefined {
+		const selection = this.#select(names);
+		if (!selection || pickedNone(selection)) return selection;
+		this.#nextRunSuspension = selection.rules;
+		return selection;
+	}
+
+	/**
+	 * Suspends the rules `names` picks (every rule when empty) until `/ttsr resume` or the transcript is
+	 * replaced, replacing an earlier session suspension. Undefined while stream rules are off.
+	 */
+	suspendSession(names: readonly string[]): TtsrRuleSelection | undefined {
+		const selection = this.#select(names);
+		if (!selection || pickedNone(selection)) return selection;
+		this.#lifting(() => {
+			this.#sessionSuspension = selection.rules;
+		});
+		logger.info("TTSR rules suspended for this session", {
+			rules: selection.rules === "all" ? "all" : [...selection.rules].join(", "),
+		});
+		return selection;
+	}
+
+	/**
+	 * Ends every suspension, an armed or running `/ttsr once` included. Whether one was in force. The
+	 * session also calls it when it replaces the transcript, so a new one starts with every rule active.
+	 */
+	resumeRules(): boolean {
+		const active =
+			this.#sessionSuspension !== undefined ||
+			this.#runSuspension !== undefined ||
+			this.#nextRunSuspension !== undefined;
+		this.#lifting(() => {
+			this.#sessionSuspension = undefined;
+			this.#runSuspension = undefined;
+		});
+		this.#nextRunSuspension = undefined;
+		return active;
+	}
+
+	/** Whether `/ttsr` suspends the rule named `ruleName` now. */
+	isSuspended(ruleName: string): boolean {
+		return suspends(this.#runSuspension, ruleName) || suspends(this.#sessionSuspension, ruleName);
+	}
+
+	/**
+	 * The rules `names` picks among the active ones: every rule when none is named. A name matching
+	 * no active rule is reported in `unknown`; names that are all unknown pick no rule.
+	 */
+	#select(names: readonly string[]): TtsrRuleSelection | undefined {
+		if (!this.#manager) return undefined;
+		const active = new Set(this.#manager.getRules().map(rule => rule.name));
+		const rules = new Set<string>();
+		const unknown: string[] = [];
+		for (const name of names) {
+			if (active.has(name)) rules.add(name);
+			else unknown.push(name);
+		}
+		return { rules: names.length > 0 ? rules : "all", unknown };
+	}
+
 	/** Resets stream buffers at turn start. */
 	onTurnStart(): void {
 		this.#manager?.resetBuffer();
@@ -159,6 +315,11 @@ export class TtsrCoordinator {
 	 * it, text from the earlier response would combine with the later one.
 	 */
 	onAssistantMessageStart(): void {
+		this.#cutOffHolds = this.#messageOpen
+			? { stream: this.#streamGeneration, held: this.#manager?.heldRules() ?? new Set() }
+			: undefined;
+		this.#messageOpen = true;
+		this.#streamGeneration++;
 		this.#manager?.resetBuffer();
 		this.#endedToolCalls.clear();
 		this.#toolStreams.clear();
@@ -264,9 +425,11 @@ export class TtsrCoordinator {
 		try {
 			const regexMatches = this.#checkStream("", matchContext, toolCall, FINAL_CHECK);
 			matched = this.#matchedExcerpts(regexMatches, matchContext);
-			matches = [...regexMatches, ...(await this.#checkAstStream(matchContext, toolCall))].filter(
+			const merged = [...regexMatches, ...(await this.#checkAstStream(matchContext, toolCall))].filter(
 				(rule, index, all) => all.findIndex(candidate => candidate.name === rule.name) === index,
 			);
+			// A `/ttsr suspend` landing while the AST matcher awaited also takes the regex matches made before it.
+			matches = this.#manager.unsuspended(merged);
 		} finally {
 			if (matchContext.streamKey) this.#manager.clearStream(matchContext.streamKey);
 		}
@@ -294,13 +457,30 @@ export class TtsrCoordinator {
 		return { block: true, reason: this.#formatAbortReason(matches) + "\n" + reminder };
 	}
 
-	/** Settles the previous resume gate, queues any deferred injection, and starts judged-rule checks. */
-	onAssistantMessageEnd(message: AssistantMessage): void {
+	/** The assistant message streaming now, counted by its `message_start`: what {@link onAssistantMessageEnd} fences on. */
+	get streamGeneration(): number {
+		return this.#streamGeneration;
+	}
+
+	/**
+	 * Settles the previous resume gate, queues any deferred injection, and starts judged-rule checks.
+	 * `stream` is the {@link streamGeneration} the message ended in, read when its `message_end`
+	 * arrived: an end settled after the next message started leaves that message open and its holds kept.
+	 */
+	onAssistantMessageEnd(message: AssistantMessage, stream = this.#streamGeneration): void {
 		// Gate on abortPending, not stopReason: unrelated aborts have no TTSR continuation.
 		if (!this.#abortPending) this.resolveResume();
 		this.#settleUnendedStreams(message);
 		this.#queueDeferredInjectionIfNeeded(message);
-		this.#judgeCompletedMessage(message);
+		const current = stream === this.#streamGeneration;
+		const cutOff = this.#cutOffHolds?.stream === stream ? this.#cutOffHolds.held : undefined;
+		if (cutOff) this.#cutOffHolds = undefined;
+		// A late end judges with its own message's holds, not those of the message streaming now.
+		this.#judgeCompletedMessage(message, current ? (this.#manager?.heldRules() ?? new Set()) : (cutOff ?? new Set()));
+		if (!current) return;
+		// The checks above were the held message's last: calls issued after it see resumed rules.
+		this.#messageOpen = false;
+		this.#manager?.releaseHeldRules();
 	}
 
 	/**
@@ -661,13 +841,13 @@ export class TtsrCoordinator {
 	 * Asks the judge about each completed output of `message` in the background.
 	 * Aborted and failed messages are skipped: their output never took effect.
 	 */
-	#judgeCompletedMessage(message: AssistantMessage): void {
+	#judgeCompletedMessage(message: AssistantMessage, held: ReadonlySet<string>): void {
 		if (!this.#manager?.hasJudgedRules() || message.stopReason === "aborted" || message.stopReason === "error") {
 			return;
 		}
 		const generation = this.#host.sessionGeneration();
 		for (const output of this.#inspector.outputs(message)) {
-			const pending: Promise<void> = this.#judgeOutput(output, generation)
+			const pending: Promise<void> = this.#judgeOutput(output, generation, held)
 				.catch(error => {
 					logger.warn("TTSR judged rule check failed", {
 						subject: output.subject,
@@ -680,10 +860,10 @@ export class TtsrCoordinator {
 	}
 
 	/** One judge request per output: every eligible rule's question shares the billed state. */
-	async #judgeOutput(output: TtsrOutput, generation: number): Promise<void> {
+	async #judgeOutput(output: TtsrOutput, generation: number, held: ReadonlySet<string>): Promise<void> {
 		const manager = this.#manager;
 		if (!manager) return;
-		const candidates = await manager.judgedCandidates(output.content, output.context);
+		const candidates = await manager.judgedCandidates(output.content, output.context, held);
 		if (candidates.length === 0) return;
 		const judge = this.#host.ruleJudge();
 		if (!judge) return;
@@ -842,6 +1022,8 @@ export class TtsrCoordinator {
 					this.#host.promptGeneration() !== generation ||
 					targetAssistantIndex === -1
 				) {
+					// The rewind is dropped, but the run may go on (a manual `/compact` continues it): its
+					// once-suspension ends only when the session closes or abandons the run (`onRunEnd`).
 					this.#cancelRetry();
 					return;
 				}
@@ -904,6 +1086,8 @@ export class TtsrCoordinator {
 				this.#host.scheduleAgentContinue({
 					source: "ttsr-interrupt",
 					generation,
+					// A skipped or failed continuation does not close the run: a background job can still
+					// wake it, so its `/ttsr once` lapses only when the session closes or abandons the run.
 					onSkip: () => this.resolveResume(),
 					onError: () => this.resolveResume(),
 				});
