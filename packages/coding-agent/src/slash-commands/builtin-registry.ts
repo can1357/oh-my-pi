@@ -4,6 +4,7 @@ import { COLLAB_GUEST_ALLOWED_COMMANDS } from "../collab/guest";
 import { reportTextView } from "../modes/controllers/command-views";
 import type { InteractiveModeContext } from "../modes/types";
 import type { AgentSession } from "../session/agent-session";
+import { CommandFailedError } from "../session/agent-session-types";
 import { BUILTIN_COLLABORATION_SLASH_COMMANDS } from "./builtin-collaboration";
 import { BUILTIN_COMMIT_SLASH_COMMANDS } from "./builtin-commit";
 import {
@@ -251,7 +252,7 @@ async function dispatchBuiltinSlashCommand(
 		return true;
 	}
 	// A focused view runs the same handler as main; session-scoped handlers act on the viewed session.
-	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
+	if (command.handleTui) return settleResult(await command.handleTui(parsed, runtime), runtime, parsed);
 	if (command.handle) {
 		// No TUI-specific override: adapt the text-mode `handle`, routing output
 		// through `ctx.showStatus` and clearing the editor after the call.
@@ -259,7 +260,7 @@ async function dispatchBuiltinSlashCommand(
 		const session = focused ? ctx.commandSession() : ctx.session;
 		const result = session && (await command.handle(parsed, buildTuiSlashCommandRuntime(ctx, session)));
 		clearSubmittedText(runtime);
-		return promptOrConsumed(result);
+		return settleResult(result, runtime, parsed);
 	}
 	return false;
 }
@@ -285,8 +286,16 @@ function buildTuiSlashCommandRuntime(ctx: InteractiveModeContext, session: Agent
 	};
 }
 
-function promptOrConsumed(result: SlashCommandResult | void): string | true {
-	return result && "prompt" in result ? result.prompt : true;
+/** The prompt to send, or `true` when consumed; a reported failure throws under `throwOnFailure`. */
+function settleResult(
+	result: SlashCommandResult | void,
+	runtime: BuiltinSlashCommandRuntime,
+	parsed: ParsedSlashCommand,
+): string | true {
+	if (!result) return true;
+	if ("prompt" in result) return result.prompt;
+	if (result.failed && runtime.throwOnFailure) throw new CommandFailedError(parsed.text);
+	return true;
 }
 
 /** Look up a unified spec by name or alias. Used by the ACP dispatcher. */

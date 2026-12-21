@@ -123,6 +123,8 @@ export interface TuiSlashCommandRuntime {
 	draftDetached?: boolean;
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */
 	followUp?: ConversationPosition;
+	/** Reject with `CommandFailedError` when the command consumes the input but reports failure. */
+	throwOnFailure?: boolean;
 }
 
 // Handlers are unions of a result-returning and a void-returning function type so a bare
@@ -135,6 +137,10 @@ type SlashCommandHandler<Runtime> =
 export interface SlashCommandSpec extends BuiltinSlashCommand {
 	/** Bare invocation is useful within a draft and neither consumes nor replaces it. */
 	inline?: true;
+	/** Only reads state: a bare invocation in a `=>` list sent mid-turn runs at once instead of at the yield. */
+	readOnly?: true;
+	/** A bare invocation opens a picker and returns before the choice: a held `=>` list step refuses it. */
+	opensPicker?: true;
 	/** Inline choices not supplied by `subcommands[].inline` (e.g. live reasoning levels). */
 	inlineArgumentCompleter?: (runtime: TuiSlashCommandRuntime) => (prefix: string) => AutocompleteItem[] | null;
 	/** ACP-specific override for `description` in `available_commands_update`. */

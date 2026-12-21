@@ -557,6 +557,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "jobs",
 		inline: true,
+		readOnly: true,
 		icon: "jobs",
 		description: "Show async background jobs status",
 		acpDescription: "Show background jobs",
@@ -587,6 +588,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "usage",
 		inline: true,
+		readOnly: true,
 		icon: "gauge",
 		description: "Show provider usage and limits",
 		acpDescription: "Show token usage",
@@ -631,7 +633,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handleTui: async (command, runtime) => {
 			const ctx = runtime.ctx;
-			ctx.composer.setText("");
+			clearSubmittedText(runtime);
 			const parsed = parseStatsDashboardArgs(command.args);
 			if ("error" in parsed) {
 				ctx.showStatus(parsed.error);
@@ -686,6 +688,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "changelog",
 		inline: true,
+		readOnly: true,
 		icon: "news",
 		description: "Show changelog entries",
 		acpDescription: "Show changelog",
@@ -708,6 +711,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "hotkeys",
 		inline: true,
+		readOnly: true,
 		icon: "keyboard",
 		description: "Show all keyboard shortcuts",
 		handleTui: thenClear(ctx => ctx.handleHotkeysCommand()),
@@ -715,6 +719,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "tools",
 		inline: true,
+		readOnly: true,
 		icon: "tools",
 		description: "Show tools currently visible to the agent",
 		acpDescription: "Show available tools",
@@ -741,6 +746,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "context",
 		inline: true,
+		readOnly: true,
 		icon: "context",
 		description: "Browse context usage and detailed content",
 		acpDescription: "Show context usage",
@@ -756,6 +762,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "extensions",
+		opensPicker: true,
 		aliases: ["status"],
 		icon: "extension",
 		description: "Open Extension Control Center dashboard",
@@ -763,6 +770,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "agents",
+		opensPicker: true,
 		icon: "agents",
 		description: "Open the agents hub (per-agent model, prewalk, and advisor)",
 		handleTui: thenClear(ctx => ctx.showAgentsDashboard()),
@@ -785,6 +793,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "hub",
+		opensPicker: true,
 		aliases: ["subagents"],
 		icon: "agents",
 		description: "Open the live Agent Hub (subagents, including finished ones)",
@@ -795,6 +804,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "branch",
+		opensPicker: true,
 		aliases: ["rewind"],
 		icon: "branch",
 		description: "Rewind to a previous message, keeping the old path as a branch",
@@ -821,12 +831,14 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "tree",
+		opensPicker: true,
 		icon: "tree",
 		description: "Navigate session tree (switch branches)",
 		handleTui: clearThen(ctx => ctx.showTreeSelector()),
 	},
 	{
 		name: "login",
+		opensPicker: true,
 		icon: "signIn",
 		description: "Login with OAuth provider",
 		inlineHint: "[provider|redirect URL]",
@@ -856,6 +868,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "logout",
+		opensPicker: true,
 		icon: "signOut",
 		description: "Logout from OAuth provider",
 		inlineHint: "[provider]",
