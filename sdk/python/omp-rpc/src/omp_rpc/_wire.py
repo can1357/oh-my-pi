@@ -1402,6 +1402,13 @@ class TodoAutoClearEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class TodoUpdatedEvent:
+    """The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result."""
+    type: Literal["todo_updated"] = "todo_updated"
+    phases: tuple[TodoPhase, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class IrcMessageEvent:
     type: Literal["irc_message"] = "irc_message"
     message: CustomMessage
@@ -1955,7 +1962,7 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
 
 
-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
@@ -3050,6 +3057,14 @@ def parse_todo_auto_clear_event(value: object, path: str = "TodoAutoClearEvent")
     )
 
 
+def parse_todo_updated_event(value: object, path: str = "TodoUpdatedEvent") -> TodoUpdatedEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["todo_updated"]]', literal(frozenset({"todo_updated"}))), path)
+    return TodoUpdatedEvent(
+        phases=required(payload, "phases", array(parse_todo_phase), path),
+    )
+
+
 def parse_irc_message_event(value: object, path: str = "IrcMessageEvent") -> IrcMessageEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["irc_message"]]', literal(frozenset({"irc_message"}))), path)
@@ -3693,6 +3708,7 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "ttsr_triggered": parse_ttsr_triggered_event,
         "todo_reminder": parse_todo_reminder_event,
         "todo_auto_clear": parse_todo_auto_clear_event,
+        "todo_updated": parse_todo_updated_event,
         "irc_message": parse_irc_message_event,
         "notice": parse_notice_event,
         "thinking_level_changed": parse_thinking_level_changed_event,
@@ -3755,6 +3771,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "ttsr_triggered": parse_rpc_agent_event,
         "todo_reminder": parse_rpc_agent_event,
         "todo_auto_clear": parse_rpc_agent_event,
+        "todo_updated": parse_rpc_agent_event,
         "irc_message": parse_rpc_agent_event,
         "notice": parse_rpc_agent_event,
         "thinking_level_changed": parse_rpc_agent_event,
@@ -4468,6 +4485,10 @@ class WireClient:
         """Subscribe to `todo_auto_clear` frames."""
         return self._listen("todo_auto_clear", listener)
 
+    def on_todo_updated(self, listener: Callable[[TodoUpdatedEvent], None]) -> Callable[[], None]:
+        """Subscribe to `todo_updated`: The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result."""
+        return self._listen("todo_updated", listener)
+
     def on_irc_message(self, listener: Callable[[IrcMessageEvent], None]) -> Callable[[], None]:
         """Subscribe to `irc_message` frames."""
         return self._listen("irc_message", listener)
@@ -4691,6 +4712,7 @@ __all__ = [
     "TodoPhase",
     "TodoReminderEvent",
     "TodoStatus",
+    "TodoUpdatedEvent",
     "TokenUsage",
     "ToolCall",
     "ToolDescriptor",
@@ -4879,6 +4901,7 @@ __all__ = [
     "parse_todo_item",
     "parse_todo_phase",
     "parse_todo_reminder_event",
+    "parse_todo_updated_event",
     "parse_token_usage",
     "parse_tool_call",
     "parse_tool_descriptor",
