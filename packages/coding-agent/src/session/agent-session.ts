@@ -14523,6 +14523,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	commitTodoPhases(phases: TodoPhase[]): void {
 		this.#todo.setPhases(phases);
 		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+		this.#emit({ type: "todo_updated", phases });
 	}
 
 	/** `todo.backend` when this main session mirrors its list to an extension backend. */

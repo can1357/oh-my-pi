@@ -4797,6 +4797,25 @@
 				"type"
 			]
 		},
+		"TodoUpdatedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "todo_updated"
+				},
+				"phases": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/TodoPhase"
+					}
+				}
+			},
+			"required": [
+				"type",
+				"phases"
+			],
+			"description": "The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos` on a local session. A direct `todo` call reports its list in its tool result."
+		},
 		"IrcMessageEvent": {
 			"type": "object",
 			"properties": {
@@ -5005,6 +5024,9 @@
 				},
 				{
 					"$ref": "#/$defs/TodoAutoClearEvent"
+				},
+				{
+					"$ref": "#/$defs/TodoUpdatedEvent"
 				},
 				{
 					"$ref": "#/$defs/IrcMessageEvent"

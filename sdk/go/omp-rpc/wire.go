@@ -4917,6 +4917,32 @@ func (v TodoAutoClearEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"todo_auto_clear"`, nil)
 }
 
+// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos` on a local session. A direct `todo` call reports its list in its tool result.
+type TodoUpdatedEvent struct {
+	Phases []TodoPhase `json:"phases"`
+}
+
+func (v *TodoUpdatedEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "TodoUpdatedEvent", v.decodeFrom)
+}
+
+func (v *TodoUpdatedEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out TodoUpdatedEvent
+	d := fieldDecoder{raw: raw, owner: "TodoUpdatedEvent"}
+	d.constant("type", "todo_updated")
+	d.required("phases", &out.Phases)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v TodoUpdatedEvent) MarshalJSON() ([]byte, error) {
+	type plain TodoUpdatedEvent
+	return encodeObject(plain(v), `"type":"todo_updated"`, nil)
+}
+
 type IrcMessageEvent struct {
 	Message CustomMessage `json:"message"`
 }
@@ -5104,6 +5130,7 @@ func (AdvisorCatchupEndEvent) isRpcAgentEvent()      {}
 func (TtsrTriggeredEvent) isRpcAgentEvent()          {}
 func (TodoReminderEvent) isRpcAgentEvent()           {}
 func (TodoAutoClearEvent) isRpcAgentEvent()          {}
+func (TodoUpdatedEvent) isRpcAgentEvent()            {}
 func (IrcMessageEvent) isRpcAgentEvent()             {}
 func (NoticeEvent) isRpcAgentEvent()                 {}
 func (ThinkingLevelChangedEvent) isRpcAgentEvent()   {}
@@ -5190,6 +5217,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
+	case "todo_updated":
+		value, err = decodeVariant[TodoUpdatedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -7432,6 +7461,7 @@ func (AdvisorCatchupEndEvent) isRpcNotification()       {}
 func (TtsrTriggeredEvent) isRpcNotification()           {}
 func (TodoReminderEvent) isRpcNotification()            {}
 func (TodoAutoClearEvent) isRpcNotification()           {}
+func (TodoUpdatedEvent) isRpcNotification()             {}
 func (IrcMessageEvent) isRpcNotification()              {}
 func (NoticeEvent) isRpcNotification()                  {}
 func (ThinkingLevelChangedEvent) isRpcNotification()    {}
@@ -7557,6 +7587,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
+	case "todo_updated":
+		value, err = decodeVariant[TodoUpdatedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -7646,6 +7678,7 @@ func (AdvisorCatchupEndEvent) isRpcServerFrame()       {}
 func (TtsrTriggeredEvent) isRpcServerFrame()           {}
 func (TodoReminderEvent) isRpcServerFrame()            {}
 func (TodoAutoClearEvent) isRpcServerFrame()           {}
+func (TodoUpdatedEvent) isRpcServerFrame()             {}
 func (IrcMessageEvent) isRpcServerFrame()              {}
 func (NoticeEvent) isRpcServerFrame()                  {}
 func (ThinkingLevelChangedEvent) isRpcServerFrame()    {}
@@ -7781,6 +7814,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
+	case "todo_updated":
+		value, err = decodeVariant[TodoUpdatedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
