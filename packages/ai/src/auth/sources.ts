@@ -119,6 +119,8 @@ interface Lender {
 	 * them whatever their expiry: the predecessor's token lasts only until that listing.
 	 */
 	adopted: Set<string>;
+	/** Whether this lender's first successful listing has adopted its rows; until then a replaced source's answers still count. */
+	reconciled: boolean;
 	timer: Timer | undefined;
 	listing: Promise<void> | undefined;
 }
@@ -164,6 +166,7 @@ export class CredentialSources {
 			abort: new AbortController(),
 			rows: previous?.rows ?? new Map(),
 			adopted: new Set(previous?.rows.keys() ?? []),
+			reconciled: false,
 			timer: undefined,
 			listing: undefined,
 		};
@@ -296,16 +299,21 @@ export class CredentialSources {
 			throw unavailable(provider, "its source no longer lends it");
 		}
 		// A source replaced while this refresh waited speaks for the login only until its successor's
-		// first successful listing lent it another token; an answer that lands later is the predecessor's.
-		// The same token under a later expiry is still the login this refresh attempted, and a forced
-		// caller hands an `expires: 0` copy of it, so the tokens are compared by access alone; a listing
-		// that already lent the token this answer carries leaves nothing to refuse either.
+		// first successful listing; an answer that lands later is the predecessor's whatever token it
+		// carries. Until that listing, and for the same source lent again in the same turn, the answer is
+		// compared by access alone: the same token under a later expiry is still the login this refresh
+		// attempted, a forced caller hands an `expires: 0` copy of it, and a listing that already lent
+		// the token this answer carries leaves nothing to refuse either.
 		const credential = lend(fetched);
 		if (!credential) throw unavailable(provider, "its source returned no usable token");
 		const live = this.#rows.get(id);
+		const successor = live && this.#lenders.get(row.provider);
+		if (successor && successor !== lender && successor.source !== lender.source && successor.reconciled) {
+			throw unavailable(provider, "its source was replaced while this refresh waited");
+		}
 		if (
-			live &&
-			this.#lenders.get(row.provider) !== lender &&
+			successor &&
+			successor !== lender &&
 			live.credential.access !== attempted.access &&
 			live.credential.access !== credential.access
 		) {
@@ -420,7 +428,9 @@ export class CredentialSources {
 				}
 				return;
 			}
-			if (this.#lenders.get(lender.provider) === lender && this.#merge(lender, listed)) this.#emit();
+			if (this.#lenders.get(lender.provider) !== lender) return;
+			lender.reconciled = true;
+			if (this.#merge(lender, listed)) this.#emit();
 		})().finally(() => {
 			lender.listing = undefined;
 		});
