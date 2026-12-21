@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Sped up recall when many memories match a multi-word query ([#23009](https://github.com/can1357/oh-my-pi/pull/23009) by [@itskaism](https://github.com/itskaism)).
+- Improved memory recall speed for multi-word queries that match many memories ([#23009](https://github.com/can1357/oh-my-pi/pull/23009) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.5.1] - 2026-12-11
 

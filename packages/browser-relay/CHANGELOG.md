@@ -4,11 +4,11 @@
 
 ### Changed
 
-- The Chrome relay’s pointer indicator stays highlighted while the mouse button is held, and drag trails fade and reset when agents switch. Key presses and scroll directions are now shown with keycaps and arrows instead of text labels ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
+- The Chrome relay keeps the pointer highlighted while the mouse button is held, fades drag trails and clears them when switching agents, and uses keycaps and arrows to show key presses and scroll directions ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ### Fixed
 
-- Fixed a conflict with download managers such as IDM: the Chrome relay no longer interferes with filename selection unless an agent explicitly names the download ([#23116](https://github.com/can1357/oh-my-pi/issues/23116)).
+- Fixed a conflict with download managers such as IDM. The Chrome relay now leaves filename selection to the download manager unless an agent explicitly specifies a filename ([#23116](https://github.com/can1357/oh-my-pi/issues/23116)).
 
 ## [19.8.0] - 2026-12-17
 
