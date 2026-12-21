@@ -46,8 +46,10 @@ export class TodoHudModel {
 	readonly hidden = signal(false);
 	/** The terminal is shorter than {@link TODO_COMPACT_ROWS}: the status row carries the plan. */
 	readonly compact = signal(false);
-	/** Whether the terminal folds the HUD into the status row (short terminal and not explicitly expanded). */
-	readonly folded: Accessor<boolean> = () => this.compact() && !this.expanded();
+	/** Pointer-driven expansion while the terminal is short (kept separate from keyboard `/todo expand`). */
+	readonly compactExpanded = signal(false);
+	/** Whether the terminal folds the HUD into the status row (short terminal unless unfolded via pointer). */
+	readonly folded: Accessor<boolean> = () => this.compact() && !this.compactExpanded();
 	/** Descriptions of the running subagents: a pending task they match lights up. */
 	readonly descriptions = signal<readonly string[]>([]);
 	/** Toggle expanded/collapsed view (`/todo expand` / `/todo collapse`). */

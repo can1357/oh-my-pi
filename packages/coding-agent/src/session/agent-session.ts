@@ -14160,6 +14160,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.queuedMessageCount > 0 || this.agent.peekLiveSteeredMessages().some(isDisplayableQueuedMessage);
 	}
 
+	/** Stable per-message identities for pointer actions targeting a rendered queue snapshot. */
+	#queuedMessageIds = new WeakMap<AgentMessage, string>();
+	#nextQueuedMessageId = 0;
+
+	#queuedMessageId(message: AgentMessage): string {
+		let id = this.#queuedMessageIds.get(message);
+		if (id === undefined) {
+			id = `local:${++this.#nextQueuedMessageId}`;
+			this.#queuedMessageIds.set(message, id);
+		}
+		return id;
+	}
+
 	/** Chip texts for the queue display. Input the agent already took stays listed, first in its
 	 *  queue, until the transcript records it: steering live steering took for the streaming
 	 *  response (the model switches to it then), and messages on their way into the next request
@@ -14176,6 +14189,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			followUp: followUp.map(queueChipText),
 			liveSteered: sent.length,
 			...(deliveringFollowUp.length > 0 ? { deliveringFollowUp: deliveringFollowUp.length } : {}),
+			ids: {
+				steering: steering.map(message => this.#queuedMessageId(message)),
+				followUp: followUp.map(message => this.#queuedMessageId(message)),
+			},
 			richText: { steering: steering.map(queueChipRichText), followUp: followUp.map(queueChipRichText) },
 		};
 	}
@@ -14201,8 +14218,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			last.steering.length === snapshot.steering.length &&
 			last.followUp.length === snapshot.followUp.length &&
 			last.liveSteered === snapshot.liveSteered &&
+			(last.deliveringFollowUp ?? 0) === (snapshot.deliveringFollowUp ?? 0) &&
 			last.steering.every((text, i) => text === snapshot.steering[i]) &&
 			last.followUp.every((text, i) => text === snapshot.followUp[i]) &&
+			Bun.deepEquals(last.ids, snapshot.ids) &&
 			Bun.deepEquals(last.richText, snapshot.richText);
 		if (unchanged) return;
 		this.#lastEmittedQueueSnapshot = snapshot;
@@ -14256,21 +14275,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Remove the queued user message at visible snapshot index `visibleIndex` in `queue`
-	 * (accounting for leading live-steered/delivering entries); undefined when locked or out of range.
+	 * Remove the unclaimed queued user message identified by `id` in `queue`;
+	 * undefined when already live-steered, delivering, or no longer queued.
 	 */
-	takeQueuedMessageAt(queue: "steering" | "followUp", visibleIndex: number): RestoredQueuedMessage | undefined {
-		if (!Number.isInteger(visibleIndex) || visibleIndex < 0) return undefined;
-		const locked =
-			queue === "steering"
-				? [...this.agent.peekLiveSteeredMessages(), ...this.agent.peekDeliveringMessages("steering")].filter(
-						isUserAuthoredQueuedMessage,
-					).length
-				: this.agent.peekDeliveringMessages("followUp").filter(isUserAuthoredQueuedMessage).length;
-		if (visibleIndex < locked) return undefined;
+	takeQueuedMessageById(queue: "steering" | "followUp", id: string): DequeuedMessage | undefined {
+		if (!id) return undefined;
 		const selected = queue === "steering" ? this.agent.peekSteeringQueue() : this.agent.peekFollowUpQueue();
-		const index = this.#findQueuedUserMessageAt(selected, visibleIndex - locked);
-		return index < 0 ? undefined : this.#takeQueuedUserAt(queue, selected, index);
+		const index = this.#findQueuedUserMessageById(selected, id);
+		if (index < 0) return undefined;
+		return { ...this.#takeQueuedUserAt(queue, selected, index), queue };
 	}
 
 	#takeQueuedUserAt(
@@ -14297,16 +14310,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Move the user follow-up at visible snapshot index `visibleIndex` (skipping leading
-	 * delivering entries) to the end of the steering queue; false when locked or out of range.
+	 * Move the unclaimed user follow-up identified by `id` to the end of the steering queue;
+	 * false when already delivering or no longer queued.
 	 */
-	promoteQueuedMessageAt(visibleIndex: number): boolean {
-		if (!Number.isInteger(visibleIndex) || visibleIndex < 0) return false;
-		const locked = this.agent.peekDeliveringMessages("followUp").filter(isUserAuthoredQueuedMessage).length;
-		if (visibleIndex < locked) return false;
+	promoteQueuedMessageById(id: string): boolean {
+		if (!id) return false;
 		const followUp = this.agent.peekFollowUpQueue();
-		const index = this.#findQueuedUserMessageAt(followUp, visibleIndex - locked);
+		const index = this.#findQueuedUserMessageById(followUp, id);
 		return index < 0 ? false : this.#promoteFollowUpAt(followUp, index);
+	}
+
+	/**
+	 * Immediately interrupt the live turn to deliver the specific pending steering message `id`
+	 * without promoting follow-ups or sending unrelated steering entries.
+	 */
+	async sendQueuedSteeringMessageById(id: string): Promise<boolean> {
+		if (!id || !this.isStreaming) return false;
+		const steering = this.agent.peekSteeringQueue();
+		const index = this.#findQueuedUserMessageById(steering, id);
+		if (index < 0) return false;
+		const group = steering.slice(this.#queuedUserGroupStart(steering, index), index + 1);
+		if (
+			this.steeringMode === "all" &&
+			(steering.length > group.length ||
+				this.agent.peekLiveSteeredMessages().length > 0 ||
+				this.agent.peekDeliveringMessages("steering").length > 0)
+		) {
+			return false;
+		}
+		await this.abort({
+			reason: USER_INTERRUPT_LABEL,
+			detachTools: true,
+			prioritizeSteering: group,
+		});
+		return true;
 	}
 
 	#promoteFollowUpAt(followUp: readonly AgentMessage[], index: number): boolean {
@@ -14326,13 +14363,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return true;
 	}
 
-	/** Locate the `pendingIndex`-th user-authored message inside `queue`; -1 when out of range. */
-	#findQueuedUserMessageAt(queue: readonly AgentMessage[], pendingIndex: number): number {
-		if (pendingIndex < 0) return -1;
-		let seen = 0;
+	/** Locate the user-authored message carrying snapshot identity `id` inside `queue`; -1 when absent. */
+	#findQueuedUserMessageById(queue: readonly AgentMessage[], id: string): number {
 		for (let i = 0; i < queue.length; i++) {
-			if (!isUserAuthoredQueuedMessage(queue[i])) continue;
-			if (seen++ === pendingIndex) return i;
+			const message = queue[i]!;
+			if (isUserAuthoredQueuedMessage(message) && this.#queuedMessageIds.get(message) === id) return i;
 		}
 		return -1;
 	}
@@ -15248,6 +15283,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		detachTools?: boolean;
 		/** Internal `/compact` startup keeps the manual-compaction marker alive while aborting the active turn. */
 		preserveCompaction?: boolean;
+		/** Move these still-queued steering messages to the front once the aborted loop restores claimed input. */
+		prioritizeSteering?: readonly AgentMessage[];
 	}): Promise<void> {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		const userInterrupt = isInterruptReason(options?.reason);
@@ -15326,6 +15363,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The loop has restored any claimed input by now. Promote forced follow-ups
 			// before flushing agent_end so observers see the pending continuation.
 			if (forceQueuedDelivery) this.#promoteForcedFollowUps();
+			if (options?.prioritizeSteering?.length) {
+				const queued = new Set(this.agent.peekSteeringQueue());
+				const prioritized = options.prioritizeSteering.filter(message => queued.has(message));
+				if (prioritized.length > 0) this.agent.prioritizeSteering(prioritized);
+			}
 			// Clear prompt-in-flight state: waitForIdle resolves when the agent loop's finally
 			// block runs, but nested prompt setup/finalizers may still be unwinding. Without this,
 			// a subsequent prompt() can incorrectly observe the session as busy after an abort.

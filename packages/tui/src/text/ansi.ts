@@ -155,6 +155,11 @@ export class SgrState {
 		return this.#bg === undefined ? undefined : `\x1b[${this.#bg}m`;
 	}
 
+	/** Whether underline (SGR 4) is currently active. */
+	get underlined(): boolean {
+		return this.#attributes.has(4);
+	}
+
 	/** One SGR sequence re-establishing the whole state ("" when plain). */
 	open(): string {
 		const params: string[] = [...this.#attributes].sort((a, b) => a - b).map(String);

@@ -1278,8 +1278,12 @@ export class BtwController {
 
 	#mountInline(request: BtwRequest): void {
 		let panelNode: UiNode | undefined;
-		const blocked = (): boolean =>
+		const keyBlocked = (): boolean =>
 			this.ctx.chromeBlocked() && (panelNode === undefined || this.ctx.shell.focused() !== panelNode);
+		// Pointer/action callbacks always obey `chromeBlocked()`; only keyboard shortcuts on a focused
+		// `/btw` panel retain the Escape escape hatch when an unfocused dock prompt occupies its slot.
+		const blocked = (source?: "key" | "action"): boolean =>
+			source === "key" ? keyBlocked() : this.ctx.chromeBlocked();
 		this.ctx.shell.dock.slot("btw").set(() => {
 			const view = BtwPanel({
 				question: btwQuestionText(request),
@@ -1292,28 +1296,28 @@ export class BtwController {
 				onFocus: node => {
 					if (!this.ctx.chromeBlocked()) this.ctx.shell.focus(node);
 				},
-				onCancel: () => {
-					if (!blocked()) this.handleCancel();
+				onCancel: source => {
+					if (!blocked(source)) this.handleCancel();
 				},
-				onClose: () => {
-					if (blocked()) return;
+				onClose: source => {
+					if (blocked(source)) return;
 					if (this.#branchInFlight) {
 						this.#hint("/btw branch is in progress");
 						return;
 					}
 					this.#hideInline();
 				},
-				onCopy: () => {
-					if (!blocked()) void this.handleCopy();
+				onCopy: source => {
+					if (!blocked(source)) void this.handleCopy();
 				},
-				onBranch: () => {
-					if (!blocked()) void this.handleBranch();
+				onBranch: source => {
+					if (!blocked(source)) void this.handleBranch();
 				},
-				onInject: () => {
-					if (!blocked()) this.handleInject();
+				onInject: source => {
+					if (!blocked(source)) this.handleInject();
 				},
-				onFollowUp: () => {
-					if (!blocked()) this.handleFollowUp();
+				onFollowUp: source => {
+					if (!blocked(source)) this.handleFollowUp();
 				},
 			});
 			if (isUiNode(view)) panelNode = view;

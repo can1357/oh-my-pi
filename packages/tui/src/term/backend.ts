@@ -332,7 +332,7 @@ function layerAnchor(node: UiNode): string {
 	return typeof props.anchor === "string" ? props.anchor : "center";
 }
 
-/** Overlay `block` onto `rows` at (`top`, `left`), cutting the rows underneath. */
+/** Overlay `block` onto `rows` at (`top`, `left`), cutting the rows underneath; returns each row's painted width. */
 function composite(
 	rows: string[],
 	block: Block,
@@ -340,13 +340,19 @@ function composite(
 	left: number,
 	width: number,
 	fullscreenSession: boolean,
-): void {
+): number[] {
+	const paintedWidths: number[] = [];
+	const maxWidth = Math.max(0, width - left);
 	for (let i = 0; i < block.rows.length; i++) {
 		const target = top + i;
-		if (target < 0 || target >= rows.length) continue;
+		if (target < 0 || target >= rows.length) {
+			paintedWidths.push(0);
+			continue;
+		}
 		const base = padTo(rows[target] ?? "", width);
 		const cell = block.rows[i]!;
 		const cellWidth = visibleWidth(cell);
+		paintedWidths.push(Math.min(maxWidth, cellWidth));
 		const before = padTo(base, left);
 		const afterStart = left + cellWidth;
 		// The tail keeps the base row's cells right of the overlay.
@@ -361,6 +367,7 @@ function composite(
 		}
 		rows[target] = `${before}\x1b[0m${cell}\x1b[0m${after}`;
 	}
+	return paintedWidths;
 }
 
 function sliceAfter(text: string, column: number): string {
@@ -566,8 +573,13 @@ export class TermBackend {
 	#index: TranscriptIndex | undefined;
 	#pointer: TranscriptPointer | undefined;
 	#pointerFocused = true;
-	/** Nonmodal sheets and toasts cover transcript cells even where they have no widget hit. */
-	readonly #pointerCovers: { top: number; bottom: number; left: number; right: number; firstHit: number }[] = [];
+	/** Nonmodal sheets and toasts cover the cells each row actually paints, even without a widget hit. */
+	readonly #pointerCovers: {
+		readonly top: number;
+		readonly left: number;
+		readonly rowWidths: readonly number[];
+		readonly firstHit: number;
+	}[] = [];
 	/** Indices of the unsettled `main` nodes, ascending (recomputed when `main` or a settle mark changes). */
 	readonly #unsettled: Accessor<readonly number[]>;
 	#unsubscribe: (() => void)[] = [];
@@ -1125,21 +1137,17 @@ export class TermBackend {
 						? Math.max(0, rows.length - block.rows.length)
 						: Math.max(0, Math.floor((rows.length - block.rows.length) / 2));
 			const left = Math.max(0, Math.floor((width - overlayCols) / 2));
-			if (block.rows.length > 0)
-				this.#pointerCovers.push({
-					top,
-					bottom: top + block.rows.length,
-					left,
-					right: left + overlayCols,
-					firstHit: hits.length,
-				});
+			const firstHit = hits.length;
 			const fullscreenSession = !flush && screen === "fullscreen";
 			const restore =
 				fullscreenSession && this.#options.images
 					? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.rasterCell().w)
 					: undefined;
-			composite(rows, block, top, left, width, fullscreenSession);
+			const rowWidths = composite(rows, block, top, left, width, fullscreenSession);
 			restore?.();
+			if (rowWidths.some(rowWidth => rowWidth > 0)) {
+				this.#pointerCovers.push({ top, left, rowWidths, firstHit });
+			}
 			if (block.cursor) cursor = { row: top + block.cursor.row, col: left + block.cursor.col };
 			for (const hit of block.hits ?? []) hits.push({ hit, top, left });
 		};
@@ -1872,10 +1880,12 @@ export class TermBackend {
 		const pointer =
 			this.#window?.wheel && (!this.#hitLayer?.length || this.#searchable()) ? this.#pointer : undefined;
 		if (pointer?.capture(mouse, viewportRow)) return true;
-		const cover = this.#pointerCovers.findLast(
-			rect =>
-				viewportRow >= rect.top && viewportRow < rect.bottom && mouse.col >= rect.left && mouse.col < rect.right,
-		);
+		const cover = this.#pointerCovers.findLast(rect => {
+			const rowIndex = viewportRow - rect.top;
+			if (rowIndex < 0 || rowIndex >= rect.rowWidths.length) return false;
+			const rowWidth = rect.rowWidths[rowIndex]!;
+			return rowWidth > 0 && mouse.col >= rect.left && mouse.col < rect.left + rowWidth;
+		});
 		const firstHit = cover ? cover.firstHit : 0;
 		// Unfocused, only wheel reports reach here and no motion follows, so a hover they set would stick.
 		if (this.#pointerFocused || !this.#window) this.#trackHover(viewportRow, mouse.col, firstHit);

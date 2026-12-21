@@ -279,9 +279,16 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 		for (const slot of slots) {
 			const click = (slot.node.props() as { actions?: { readonly click?: string } }).actions?.click;
 			if (slot.hits && slot.hits.length > 0) {
-				for (const hit of slot.hits) hits.push({ ...hit, col: hit.col + col });
+				for (const hit of slot.hits) {
+					if (hit.row > 0 || hit.row + hit.height <= 0) continue;
+					const hitCol = col + Math.max(0, hit.col);
+					const hitEnd = Math.min(width, col + Math.min(slot.width, hit.col + hit.width));
+					const hitWidth = hitEnd - hitCol;
+					if (hitWidth > 0) hits.push({ ...hit, row: 0, col: hitCol, width: hitWidth, height: 1 });
+				}
 			} else if (click) {
-				hits.push({ row: 0, col, width: slot.width, height: 1, node: slot.node, act: click });
+				const hitWidth = Math.min(slot.width, width - col);
+				if (hitWidth > 0) hits.push({ row: 0, col, width: hitWidth, height: 1, node: slot.node, act: click });
 			}
 			col += slot.width + sepWidth + 2;
 		}

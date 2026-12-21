@@ -13,7 +13,7 @@ import { Hints, type KeyHint } from "./common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { matchesAppInterrupt } from "../../../config/keybindings/matchers";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
-import { interruptKbd } from "../../keys/hints";
+import { interruptKbd, kbdOf } from "../../keys/hints";
 
 export type BtwPanelStatus = "streaming" | "complete" | "branching" | "aborted" | "error";
 
@@ -66,13 +66,13 @@ export interface BtwPanelProps {
 	canBranch?(): boolean;
 	/** Absent: the panel never shows `<inject>` blocks apart. */
 	canInject?(): boolean;
-	onCancel?(): void;
-	onClose?(): void;
+	onCancel?(source?: "key" | "action"): void;
+	onClose?(source?: "key" | "action"): void;
 	onFocus?(node: UiNode): void;
-	onCopy?(): void;
-	onBranch?(): void;
-	onInject?(): void;
-	onFollowUp?(): void;
+	onCopy?(source?: "key" | "action"): void;
+	onBranch?(source?: "key" | "action"): void;
+	onInject?(source?: "key" | "action"): void;
+	onFollowUp?(source?: "key" | "action"): void;
 }
 
 /** What the footer says beside its hints; `note` replaces both (branching). */
@@ -109,7 +109,10 @@ function footerOf(props: BtwPanelProps): Footer {
 		}
 		if (!hasText) return { hints: [close] };
 		const hints: KeyHint[] = [];
-		if (props.canInject?.()) hints.push({ keys: ["alt", "i"], label: "to inject" });
+		if (props.canInject?.()) {
+			const injectKey = getKeybindings().keysFor("app.btw.inject")[0];
+			if (injectKey !== undefined) hints.push({ keys: kbdOf(injectKey), label: "to inject" });
+		}
 		hints.push({ keys: ["c"], label: copied ? "to copy again" : "to copy" });
 		if (props.canBranch?.() ?? true) hints.push({ keys: ["b"], label: "to branch" });
 		if (props.canFollowUp()) hints.push({ keys: ["f"], label: "to follow up" });
@@ -168,36 +171,36 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 				if (key.kind === "release") return false;
 				const status = untrack(state.status);
 				if (matchesAppInterrupt(key)) {
-					if (status === "streaming") props.onCancel?.();
-					else props.onClose?.();
+					if (status === "streaming") props.onCancel?.("key");
+					else props.onClose?.("key");
 					return true;
 				}
 				if (status !== "complete") return false;
 				if (getKeybindings().matches(key, "app.btw.inject")) {
-					props.onInject?.();
+					props.onInject?.("key");
 					return true;
 				}
 				const hook = COMPLETE_KEYS[key.id];
 				if (!hook) return false;
-				props[hook]?.();
+				props[hook]?.("key");
 				return true;
 			}}
 			onAction={act => {
 				const status = untrack(state.status);
 				if (act === "btw.close") {
-					if (status === "streaming") props.onCancel?.();
-					props.onClose?.();
+					if (status === "streaming") props.onCancel?.("action");
+					props.onClose?.("action");
 					return;
 				}
 				if (act === "btw.cancel") {
-					if (status === "streaming") props.onCancel?.();
+					if (status === "streaming") props.onCancel?.("action");
 					return;
 				}
 				if (status !== "complete") return;
-				if (act === "btw.copy") props.onCopy?.();
-				else if (act === "btw.branch") props.onBranch?.();
-				else if (act === "btw.followUp") props.onFollowUp?.();
-				else if (act === "btw.inject") props.onInject?.();
+				if (act === "btw.copy") props.onCopy?.("action");
+				else if (act === "btw.branch") props.onBranch?.("action");
+				else if (act === "btw.followUp") props.onFollowUp?.("action");
+				else if (act === "btw.inject") props.onInject?.("action");
 			}}
 		>
 			<row role="omp.sheet.head" align="center" gap="sm">

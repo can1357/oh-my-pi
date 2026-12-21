@@ -580,7 +580,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 					// A fullscreen session that never wrote history has nothing to redraw on the normal
 					// screen (a reset would clear it at exit): its next frame paints the alternate screen whole.
 					const fullscreen = options.screen?.() === "fullscreen";
-					if (fullscreen) driver.setMouse(mouse, true);
+					if (fullscreen || mouse !== "off") driver.setMouse(mouse, fullscreen);
 					if (!fullscreen || backend.wroteHistory) driver.resetDisplay();
 					backend.start();
 				}

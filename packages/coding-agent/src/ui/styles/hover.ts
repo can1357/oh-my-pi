@@ -1,53 +1,58 @@
-/** Shared hover highlight helpers for terminal chrome painters (resuming background across nested resets). */
+/** Shared hover highlight helpers for terminal chrome painters (resuming style across nested SGR resets). */
+import { sgrPair, sgrParams, SgrState, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 
 const BG_DEFAULT = "\x1b[49m";
-const SGR_RE = /\x1b\[([0-9;]*)m/g;
-const EDGE_BG_DEFAULT_RE = /^(?:\x1b\[49m)+|(?:\x1b\[49m)+$/g;
+const UNDERLINE_ON = "\x1b[4m";
+const UNDERLINE_OFF = "\x1b[24m";
 
-/** Extract the opening SGR for `selectedBg`, or empty when the theme uses the terminal default. */
-function selectedBgOpen(theme: Theme): string {
-	const probe = theme.bg("selectedBg", "\u0000");
-	const at = probe.indexOf("\u0000");
-	if (at <= 0) return "";
-	const open = probe.slice(0, at);
-	return open === BG_DEFAULT ? "" : open;
-}
-
-/** Whether an SGR parameter list leaves the background reset to default at its end. */
-function resetsBackground(params: string): boolean {
-	if (params === "" || params === "0" || params === "49") return true;
-	const parts = params.split(";");
-	let reset = false;
-	for (let i = 0; i < parts.length; i++) {
-		const code = parts[i]!;
-		if (code === "" || code === "0" || code === "49") {
-			reset = true;
-		} else if (code === "48") {
-			reset = false;
-			i += parts[i + 1] === "5" ? 2 : parts[i + 1] === "2" ? 4 : 0;
-		} else if (code === "38" || code === "58") {
-			i += parts[i + 1] === "5" ? 2 : parts[i + 1] === "2" ? 4 : 0;
-		} else {
-			const num = Number(code);
-			if ((num >= 40 && num <= 47) || (num >= 100 && num <= 107)) reset = false;
-		}
-	}
-	return reset;
-}
-
-/** Apply `selectedBg` hover highlighting across `text`, reopening it after nested `\x1b[0m` / `\x1b[49m` resets. */
+/**
+ * Apply `selectedBg` hover highlighting (or underline fallback when `selectedBg` is terminal default)
+ * across `text`, reopening it after nested `\x1b[0m` / `\x1b[49m` / `\x1b[24m` resets.
+ */
 export function hoverHighlight(theme: Theme, text: string): string {
 	if (!text) return text;
-	const open = selectedBgOpen(theme);
-	if (!open) return `\x1b[4m${text}\x1b[24m`;
-	const stripped = text.replace(EDGE_BG_DEFAULT_RE, "");
-	const body = stripped.replace(SGR_RE, (match, params: string, offset: number) => {
-		if (!resetsBackground(params)) return match;
-		if (params === "49") return open;
-		return offset + match.length === stripped.length ? match : `${match}${open}`;
-	});
-	return `${open}${body}${BG_DEFAULT}`;
+	const [selectedOpen] = sgrPair(sample => theme.bg("selectedBg", sample));
+	const useBg = selectedOpen !== "" && selectedOpen !== BG_DEFAULT;
+	const open = useBg ? selectedOpen : UNDERLINE_ON;
+	const openParams = sgrParams(open);
+	const close = useBg ? BG_DEFAULT : UNDERLINE_OFF;
+	const state = new SgrState();
+	let hoverActive = false;
+	let out = "";
+
+	if (useBg) {
+		out += open;
+		if (openParams !== undefined) state.apply(openParams);
+		hoverActive = true;
+	}
+
+	for (const token of tokens(text)) {
+		if (!token.escape) {
+			if (!hoverActive && (useBg ? state.background === undefined : !state.underlined)) {
+				out += open;
+				if (openParams !== undefined) state.apply(openParams);
+				hoverActive = true;
+			}
+			out += token.text;
+			continue;
+		}
+		const params = sgrParams(token.text);
+		if (params === undefined) {
+			out += token.text;
+			continue;
+		}
+		if (hoverActive && params === (useBg ? "49" : "24")) continue;
+		state.apply(params);
+		out += token.text;
+		if (hoverActive && (useBg ? state.background !== open : !state.underlined)) {
+			hoverActive = false;
+		}
+	}
+	// Always end bg-mode hover with BG_DEFAULT so callers on filled bars (e.g. `omp.status.top`)
+	// can rewrite `\x1b[49m` back to the bar's background even after an inner `\x1b[0m`.
+	if (useBg || hoverActive) out += close;
+	return out;
 }
 
 /** Hover style for destructive/cancel controls (`[stop]`, `[×]`, `(Esc to cancel)`). */

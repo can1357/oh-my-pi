@@ -4,7 +4,7 @@ import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { richTextToSpans } from "../../../atoms";
 import { keyLabel } from "../../keys/hints";
-import { QUEUE_LABEL, type QueuedMessageGroup } from "../../dock/queue";
+import { QUEUE_LABEL, type QueuedItemActions, type QueuedMessageGroup } from "../../dock/queue";
 import { hoverAccentHighlight, hoverDangerHighlight, hoverHighlight } from "../hover";
 import { chipInk, termOf } from "../messages/fill";
 import { uriLink } from "../tools/file-common";
@@ -12,9 +12,11 @@ import { uriLink } from "../tools/file-common";
 const SEND_LABEL = "[send]";
 
 function paintQueue(node: UiNode, cx: PaintContext): Block {
-	const { groups, key } = termOf<{
+	const { groups, key, itemIds, itemActions } = termOf<{
 		groups: readonly QueuedMessageGroup[];
 		key: string;
+		itemIds?: Readonly<Record<QueuedMessageGroup["kind"], readonly string[]>>;
+		itemActions?: Readonly<Record<QueuedMessageGroup["kind"], readonly QueuedItemActions[] | undefined>>;
 	}>(node);
 	if (!groups || groups.length === 0) return EMPTY_BLOCK;
 	const theme = cx.theme;
@@ -40,15 +42,16 @@ function paintQueue(node: UiNode, cx: PaintContext): Block {
 			}
 			const rowIndex = rows.length;
 			const locked = index < lockedCount;
-			const actions = group.itemActions?.[index];
-			const canEdit = !locked && (actions?.edit ?? true);
-			const canSend = !locked && (actions?.send ?? true);
-			const canDelete = !locked && (actions?.delete ?? true);
+			const itemId = itemIds?.[group.kind]?.[index] ?? "";
+			const actions = itemActions?.[group.kind]?.[index];
+			const canEdit = !locked && itemId !== "" && (actions?.edit ?? true);
+			const canSend = !locked && itemId !== "" && (actions?.send ?? true);
+			const canDelete = !locked && itemId !== "" && (actions?.delete ?? true);
 			if (!pointer || (!canEdit && !canSend && !canDelete)) {
 				rows.push(` ${truncate(text, room)}`);
 				return;
 			}
-			const target = `${group.kind}:${index}`;
+			const target = `${group.kind}:${itemId}`;
 			const editAct = `queue.edit=${target}`;
 			const sendAct = `queue.send=${target}`;
 			const deleteAct = `queue.delete=${target}`;

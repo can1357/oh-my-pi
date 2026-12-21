@@ -262,7 +262,8 @@ export function todoCompactLine(theme: Theme, view: TodoWindow): string {
 function paintTodoHud(node: UiNode, cx: PaintContext): Block {
 	const model = termOf<{ todo: TodoHudModel }>(node).todo;
 	const view = model?.window();
-	if (!model || !view || model.folded()) return EMPTY_BLOCK;
+	const folded = model ? model.folded() || (!cx.pointer && model.compact()) : true;
+	if (!model || !view || folded) return EMPTY_BLOCK;
 	const { rows, hits } = buildTodoHud(
 		cx.theme,
 		view,

@@ -210,3 +210,69 @@ it("skips redundant renders for no-op pointer moves in fullscreen blank areas an
 		surface.dispose();
 	}
 });
+
+it("shields only the cells each non-modal overlay row actually paints so visible dock controls to its right remain clickable", async () => {
+	const dockClicks: string[] = [];
+	const memory = memoryTerminal({ columns: 40, rows: 8, driver: { resizeScrollback: "preserve" } });
+	const driver = createTerminalDriver(memory.options);
+	let lastFrame: FramePlan | undefined;
+	const origPresent = driver.present.bind(driver);
+	driver.present = frame => {
+		lastFrame = frame;
+		return origPresent(frame);
+	};
+	const surface = createSurface(() => ({
+		main: <rows lines={["line 1", "line 2", "line 3", "line 4"]} />,
+		dock: (
+			<row>
+				<button text="LeftBtn" actions={{ click: "left" }} onAction={act => dockClicks.push(act)} />
+				<text text="      " />
+				<button text="RightBtn" actions={{ click: "right" }} onAction={act => dockClicks.push(act)} />
+			</row>
+		),
+		layer: () => <rows lines={["hi"]} term={{ anchor: "bottom" }} />,
+	}));
+	const backend = new TermBackend({
+		surface,
+		driver,
+		theme: () => loadThemeSync("dark"),
+		screen: () => "fullscreen",
+	});
+	await driver.start();
+	try {
+		backend.start();
+		backend.renderNow();
+		const rows = (lastFrame?.fullscreen ?? []).map(stripEscapes);
+		const rowIdx = rows.findIndex(line => line.includes("RightBtn"));
+		expect(rowIdx).toBeGreaterThan(-1);
+		expect(rows[rowIdx]!.startsWith("hi")).toBe(true);
+		const rightCol = rows[rowIdx]!.indexOf("RightBtn");
+		expect(rightCol).toBeGreaterThan(2);
+
+		// Clicking inside the painted overlay prefix ("hi", cols 0..1) is shielded.
+		memory.feed(`\x1b[<0;1;${rowIdx + 1}M\x1b[<0;1;${rowIdx + 1}m`);
+		expect(dockClicks).toEqual([]);
+
+		// Clicking the still-visible RightBtn to the right of the short overlay row still triggers its dock action.
+		memory.feed(`\x1b[<0;${rightCol + 1};${rowIdx + 1}M\x1b[<0;${rightCol + 1};${rowIdx + 1}m`);
+		expect(dockClicks).toEqual(["right"]);
+	} finally {
+		backend.stop();
+		await driver.stop();
+		surface.dispose();
+	}
+});
+
+it("restores mouse reporting after an inline suspend/resume when mouse tracking is active", async () => {
+	const selected: string[] = [];
+	await using s = await memoryHost(() => ({
+		dock: <canvas role="test.history-hits" paint={() => []} onSelect={item => selected.push(item)} />,
+	}));
+	s.host.setMouse("any");
+	await Bun.sleep(30);
+	const beforeSuspend = s.term.output.length;
+	await s.host.suspend(async () => {});
+	await Bun.sleep(30);
+	const afterResume = s.term.output.slice(beforeSuspend).join("");
+	expect(afterResume).toContain("\x1b[?1003h\x1b[?1006h");
+});

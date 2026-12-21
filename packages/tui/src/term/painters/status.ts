@@ -104,6 +104,25 @@ export interface StatusFit {
 	readonly rightWidth: number;
 }
 
+/** Keep only the portion of `hits` that lies on row 0 within `[0, maxWidth)`. */
+function clipStatusRowHits(hits: readonly Hit[] | undefined, maxWidth: number): readonly Hit[] | undefined {
+	if (!hits || hits.length === 0 || maxWidth <= 0) return undefined;
+	const clipped: Hit[] = [];
+	for (const hit of hits) {
+		if (hit.row > 0 || hit.row + hit.height <= 0) continue;
+		const col = Math.max(0, hit.col);
+		const end = Math.min(maxWidth, hit.col + hit.width);
+		const width = end - col;
+		if (width <= 0) continue;
+		clipped.push(
+			hit.row === 0 && hit.height === 1 && col === hit.col && width === hit.width
+				? hit
+				: { ...hit, row: 0, col, width, height: 1 },
+		);
+	}
+	return clipped.length > 0 ? clipped : undefined;
+}
+
 /**
  * Fit `segs` into `cx.width` cells (see the module docs): a group is its
  * segments, a separator with a space either side between them, a space at
@@ -125,6 +144,7 @@ export function fitStatus(cx: PaintContext, segs: readonly UiNode[], options: St
 		const text = block.rows[0] ?? "";
 		if (!text) continue;
 		const list = side === "left" ? left : right;
+		const segWidth = visibleWidth(text);
 		list.push({
 			node,
 			side,
@@ -132,8 +152,8 @@ export function fitStatus(cx: PaintContext, segs: readonly UiNode[], options: St
 			index: list.length,
 			min: extentCells(props.min?.w, width),
 			text,
-			width: visibleWidth(text),
-			hits: block.hits,
+			width: segWidth,
+			hits: clipStatusRowHits(block.hits, segWidth),
 		});
 	}
 	const leftWidth = () => (left.length > 0 ? groupWidth(left, sepWidth) + extra.left : 0);
@@ -164,7 +184,7 @@ export function fitStatus(cx: PaintContext, segs: readonly UiNode[], options: St
 			else {
 				elastic.text = text;
 				elastic.width = cut;
-				elastic.hits = block.hits;
+				elastic.hits = clipStatusRowHits(block.hits, cut);
 			}
 			continue;
 		}
@@ -196,9 +216,16 @@ export function statusRow(cx: PaintContext, segs: readonly UiNode[], options: St
 		for (const slot of slots) {
 			const click = (slot.node.props() as { actions?: { readonly click?: string } }).actions?.click;
 			if (slot.hits && slot.hits.length > 0) {
-				for (const hit of slot.hits) hits.push({ ...hit, col: hit.col + col });
+				for (const hit of slot.hits) {
+					if (hit.row > 0 || hit.row + hit.height <= 0) continue;
+					const hitCol = col + Math.max(0, hit.col);
+					const hitEnd = Math.min(width, col + Math.min(slot.width, hit.col + hit.width));
+					const hitWidth = hitEnd - hitCol;
+					if (hitWidth > 0) hits.push({ ...hit, row: 0, col: hitCol, width: hitWidth, height: 1 });
+				}
 			} else if (click) {
-				hits.push({ row: 0, col, width: slot.width, height: 1, node: slot.node, act: click });
+				const hitWidth = Math.min(slot.width, width - col);
+				if (hitWidth > 0) hits.push({ row: 0, col, width: hitWidth, height: 1, node: slot.node, act: click });
 			}
 			parts.push(slot.text);
 			col += slot.width + sepWidth + 2;

@@ -2001,22 +2001,32 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (!this.chromeBlocked()) this.#togglePinnedHudExpanded();
 		};
 		this.hud.todo.onToggle = () => {
-			if (!this.chromeBlocked()) this.toggleTodoExpansion();
+			if (this.chromeBlocked()) return;
+			if (this.hud.todo.compact()) {
+				const unfold = !this.hud.todo.compactExpanded();
+				this.hud.todo.compactExpanded.set(unfold);
+				this.setTodoExpanded(unfold);
+				return;
+			}
+			this.toggleTodoExpansion();
 		};
 		this.hud.todo.onClose = () => {
-			if (!this.chromeBlocked()) this.dismissTodoHud();
+			if (!this.chromeBlocked()) {
+				this.hud.todo.compactExpanded.set(false);
+				this.dismissTodoHud();
+			}
 		};
 		this.hud.queue.onEdit = () => {
 			if (!this.chromeBlocked()) this.handleDequeue();
 		};
-		this.hud.queue.onEditItem = (kind, index) => {
-			if (!this.chromeBlocked()) this.handleEditQueuedMessage(kind, index);
+		this.hud.queue.onEditItem = (kind, id) => {
+			if (!this.chromeBlocked()) this.handleEditQueuedMessage(kind, id);
 		};
-		this.hud.queue.onSendItem = (kind, index) => {
-			if (!this.chromeBlocked()) void this.handleSendQueuedMessage(kind, index);
+		this.hud.queue.onSendItem = (kind, id) => {
+			if (!this.chromeBlocked()) void this.handleSendQueuedMessage(kind, id);
 		};
-		this.hud.queue.onDeleteItem = (kind, index) => {
-			if (!this.chromeBlocked()) this.handleDeleteQueuedMessage(kind, index);
+		this.hud.queue.onDeleteItem = (kind, id) => {
+			if (!this.chromeBlocked()) this.handleDeleteQueuedMessage(kind, id);
 		};
 
 		this.#display.toolActivity.set(cfgDisplayToolActivity.get(settings));
@@ -8200,16 +8210,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#inputController.handleDequeue();
 	}
 
-	handleEditQueuedMessage(kind: "steering" | "follow-up", index: number): void {
-		this.#inputController.handleEditQueuedMessage(kind, index);
+	handleEditQueuedMessage(kind: "steering" | "follow-up", id: string): void {
+		this.#inputController.handleEditQueuedMessage(kind, id);
 	}
 
-	handleSendQueuedMessage(kind: "steering" | "follow-up", index: number): Promise<void> {
-		return this.#inputController.handleSendQueuedMessage(kind, index);
+	handleSendQueuedMessage(kind: "steering" | "follow-up", id: string): Promise<void> {
+		return this.#inputController.handleSendQueuedMessage(kind, id);
 	}
 
-	handleDeleteQueuedMessage(kind: "steering" | "follow-up", index: number): void {
-		this.#inputController.handleDeleteQueuedMessage(kind, index);
+	handleDeleteQueuedMessage(kind: "steering" | "follow-up", id: string): void {
+		this.#inputController.handleDeleteQueuedMessage(kind, id);
 	}
 
 	restoreCompactionQueueToEditor(status?: string): void {
@@ -8437,6 +8447,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	setTodoExpanded(expanded: boolean): void {
 		this.todoExpanded = expanded;
+		if (!expanded) this.hud.todo.compactExpanded.set(false);
 		if (expanded) {
 			const owner = this.#todoPhasesOwner ?? this.viewSession;
 			this.#cancelTodoAutoClearTimer();

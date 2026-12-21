@@ -58,7 +58,8 @@ function paintActivity(node: UiNode, cx: PaintContext): Block {
 	if (!model) return EMPTY_BLOCK;
 	const status = node.children().find(child => roleOf(child) === "omp.hud.status");
 	const todo = model.todo;
-	const view = todo?.folded() ? todo.window() : undefined;
+	const todoFolded = todo !== undefined && (todo.folded() || (!cx.pointer && todo.compact()));
+	const view = todoFolded ? todo.window() : undefined;
 	if (view) {
 		const pointer = cx.pointer;
 		const rawRight = todoCompactLine(cx.theme, view);

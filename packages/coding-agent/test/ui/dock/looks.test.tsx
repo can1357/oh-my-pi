@@ -459,9 +459,17 @@ describe("status row", () => {
 		const spec = {
 			label: "",
 			startedAt: NOW,
-			variant: { kind: "retry", attempt: 1, max: 3, delayMs: 4000, reason: "Account usage limit reached", resetAt: NOW + 60_000 },
+			variant: {
+				kind: "retry",
+				attempt: 1,
+				max: 3,
+				delayMs: 4000,
+				reason: "Account usage limit reached",
+				resetAt: NOW + 60_000,
+			},
 		} as const;
-		const at = (ms: number) => `Retrying · attempt 1 of 3 · Account usage limit reached; resets in ${formatDuration(ms)}`;
+		const at = (ms: number) =>
+			`Retrying · attempt 1 of 3 · Account usage limit reached; resets in ${formatDuration(ms)}`;
 		expect(workingLabel(spec, NOW)).toBe(at(60_000));
 		expect(workingLabel(spec, NOW + 30_000)).toBe(at(30_000));
 		expect(workingLabel(spec, NOW + 90_000)).toBe(at(0));
