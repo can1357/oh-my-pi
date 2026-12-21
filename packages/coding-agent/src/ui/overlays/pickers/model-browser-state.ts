@@ -271,6 +271,8 @@ export interface ModelBrowserOptions {
 	 * matches over them (the hub's catalog-wide scope counts) recounts in {@link ModelBrowserState.onPriceChange}.
 	 */
 	readonly watchedItems?: () => readonly ModelBrowserItem[];
+	/** Search text when the field also contains picker-specific syntax. */
+	readonly searchQuery?: (query: string) => string;
 }
 
 /** Keys the browser takes from the query field. */
@@ -300,6 +302,7 @@ export class ModelBrowserState {
 	readonly #focused = signal(true);
 	readonly #contextTokens: number;
 	readonly #emptyText: (() => string | undefined) | undefined;
+	readonly #searchQuery?: (query: string) => string;
 	#affinity: SearchAffinity = { models: new Map(), providers: new Map() };
 	readonly #searchIndex?: ModelSearchIndex;
 	#ranker: { source: readonly BrowserRow[]; affinity: SearchAffinity; ranker: ModelItemRanker } | undefined;
@@ -336,6 +339,7 @@ export class ModelBrowserState {
 		this.#contextTokens = Number.isFinite(tokens) && tokens > 0 ? Math.floor(tokens) : 0;
 		this.#emptyText = options.emptyText;
 		this.#watchedItems = options.watchedItems;
+		this.#searchQuery = options.searchQuery;
 		this.#syncAffinity();
 	}
 
@@ -424,6 +428,12 @@ export class ModelBrowserState {
 
 	get query(): string {
 		return this.#line().text;
+	}
+
+	/** The trimmed query that matches rows, as opposed to the field's own text. */
+	get searchQuery(): string {
+		const query = this.query.trim();
+		return this.#searchQuery?.(query) ?? query;
 	}
 
 	get cursor(): number {
@@ -948,7 +958,7 @@ export class ModelBrowserState {
 		count: number;
 	} {
 		const visible = this.#visible();
-		const query = this.query.trim();
+		const query = this.searchQuery;
 		const split = visible.findIndex(isSeparator);
 		const order: (string | TspPickerGroup)[] = [];
 		let count = 0;
@@ -1060,7 +1070,7 @@ export class ModelBrowserState {
 			batch(() => {
 				// The ranker memoizes `provider/model` haystacks, `free` word included.
 				this.#ranker = undefined;
-				if (this.query.trim()) {
+				if (this.searchQuery) {
 					const row = this.#visible.peek()[this.#selected.peek()];
 					this.#refilter(row && !isSeparator(row) ? row.selector : undefined);
 					this.#clampWindow();
@@ -1110,7 +1120,7 @@ export class ModelBrowserState {
 
 	/** Recompute the visible rows; the selection lands on `preferred` when listed, else the first model. */
 	#refilter(preferred: string | undefined): void {
-		const query = this.query.trim();
+		const query = this.searchQuery;
 		const rows = query ? this.#rank(query) : this.#items.peek();
 		this.#visible.set(rows);
 		let index = -1;
@@ -1128,7 +1138,7 @@ export class ModelBrowserState {
 		const previousIndex = this.#selected.peek();
 		const previousRow = previous[previousIndex];
 		const previousKey = previousRow && !isSeparator(previousRow) ? previousRow.selector : undefined;
-		if (!this.query.trim()) this.#items.set(this.#withSeparator(this.#items.peek()));
+		if (!this.searchQuery) this.#items.set(this.#withSeparator(this.#items.peek()));
 		this.#refilter(resetChangedPrefix ? undefined : previousKey);
 		if (resetChangedPrefix && previousKey && this.#stablePrefix(previous, previousIndex)) {
 			const index = this.#visible.peek().findIndex(row => !isSeparator(row) && row.selector === previousKey);
