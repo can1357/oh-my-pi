@@ -127,6 +127,8 @@ export function buildUsageCredential(credential: AuthCredential): UsageCredentia
 		apiEndpoint: credential.apiEndpoint,
 		kiroProfileArn: credential.kiroProfileArn,
 		region: credential.region,
+		zcodeJwt: credential.zcodeJwt,
+		zaiOauthJwt: credential.zaiOauthJwt,
 	};
 }
 

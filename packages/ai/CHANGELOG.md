@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Z.AI sign-in now retains the control-plane tokens the coding-plan reset API needs, and `AuthStorage.resets` lists, claims (`claimOpportunity`), and spends Z.AI reset offers; usage reports carry them as saved-reset credits with their claim-window expiry, and only ask the control plane for them while `usage.setResetInventory(true)` ([#19166](https://github.com/can1357/oh-my-pi/pull/19166) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.8.7] - 2026-12-21
 
 ### Changed

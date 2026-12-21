@@ -85,7 +85,7 @@ omp usage invalidate              # clear cached usage reports
 
 ## Spend saved rate-limit resets
 
-When your ChatGPT (Codex) or Claude subscription has saved rate-limit reset credits, list or redeem them from either a session or the shell:
+When your ChatGPT (Codex), Claude, or Z.AI (GLM Coding Plan) subscription has saved rate-limit reset credits, list or redeem them from either a session or the shell:
 
 ```sh
 omp usage reset                # list saved resets with each account's <provider>/<id>
@@ -94,11 +94,13 @@ omp usage reset codex/3        # spend one saved reset on account 3
 
 Inside a session, run `/usage reset` to open a picker, or `/usage reset <provider>/active` to spend a reset on the active account.
 
-You can also let omp redeem saved resets automatically when an account is blocked for a long wait, or salvage credits about to expire. Codex (`codexResets.*`) and Claude (`claudeResets.*`) are configured independently, and each window (`autoRedeem5h`, `autoRedeemWeekly`, plus `claudeResets.autoRedeemFable`) defaults to `unset`:
+You can also let omp redeem saved resets automatically when an account is blocked for a long wait, or salvage credits about to expire. Codex (`codexResets.*`), Claude (`claudeResets.*`), and Z.AI (`zaiResets.autoRedeem`, one setting for both windows) are configured independently, and each window (`autoRedeem5h`, `autoRedeemWeekly`, plus `claudeResets.autoRedeemFable`) defaults to `unset`:
 
 - `unset` — asks interactively before spending; never spends in headless runs.
 - `yes` — spends eligible resets automatically without asking.
 - `no` — never spends resets for that window.
+
+Z.AI grants reset opportunities that expire about two hours after they are claimed, so `zaiResets.autoRedeem` also governs claiming them: `yes` claims and spends, `unset` asks before the first claim and the first spend (and does neither without a prompt), and `no` does neither. An account signed in before this feature needs one more `/login zai` so omp can store the tokens the claim API requires.
 
 ## Rotate across multiple accounts
 
@@ -169,6 +171,7 @@ Prompt caching lowers both latency and token cost on long sessions. Two settings
 | `claudeResets.autoRedeem5h` / `autoRedeemWeekly` / `autoRedeemFable` | `unset` | Auto-redeem consent for saved Claude resets (`unset`, `yes`, `no`). |
 | `claudeResets.minBlockedMinutes` | `60` | Minimum wait before auto-redeeming a Claude reset. |
 | `claudeResets.keepCredits` | `0` | Minimum saved Claude resets to keep in reserve (salvage horizon `claudeResets.salvageHorizonHours`, default `12`). |
+| `zaiResets.autoRedeem` | `unset` | Auto-claim and auto-redeem consent for Z.AI coding-plan resets (`unset`, `yes`, `no`); one setting covers both the 5h and weekly windows. |
 | `providers.cacheRetention` | `auto` | Prompt-cache retention policy (`auto`, `short`, `long`, `none`). |
 | `providers.cacheWarming` | `idle` | Background prompt-cache refresh mode (`idle`, `streaming`, `off`). |
 | `task.agentAccountPools` | `{}` | Restrict named subagents to specific OAuth account identity keys. |

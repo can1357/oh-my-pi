@@ -71,6 +71,10 @@ export type OAuthCredentials = {
 	 * `user:file_upload`. Absent on rows minted before scopes were recorded.
 	 */
 	scope?: string;
+	/** ZCode control-plane JWT (`data.token` of the z.ai OAuth exchange); authenticates coding-plan reset calls. */
+	zcodeJwt?: string;
+	/** Z.ai MaaS OAuth JWT (`data.zai.access_token`); `X-Bigmodel-Authorization` for coding-plan reset calls. */
+	zaiOauthJwt?: string;
 };
 
 /** Id of a provider whose auth policy declares a `login` flow, or of a `registerOAuthProvider` custom provider. */

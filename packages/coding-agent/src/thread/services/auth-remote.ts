@@ -36,6 +36,7 @@ import type {
 	RedeemResetCreditOptions,
 	ResetCreditAccountStatus,
 	ResetCreditRedeemOutcome,
+	ResetOpportunityOutcome,
 	ResetsApi,
 	SessionRestrictionLease,
 	SessionsApi,
@@ -411,6 +412,7 @@ export class RemoteUsage
 			authRejection: "callSync",
 			reportingModelIds: "callSync",
 			setRefreshInterval: "notify",
+			setResetInventory: "notify",
 			removeProvider: "notify",
 		},
 		"usage.",
@@ -517,6 +519,13 @@ class RemoteResets implements ResetsApi {
 	redeem(options: RedeemResetCreditOptions): Promise<ResetCreditRedeemOutcome> {
 		const { baseUrlResolver, ...rest } = options;
 		return this.#remote.call("resets.redeem", {
+			...rest,
+			baseUrls: baseUrlTable(this.#availability, baseUrlResolver, options.target.provider),
+		});
+	}
+	claimOpportunity(options: RedeemResetCreditOptions): Promise<ResetOpportunityOutcome> {
+		const { baseUrlResolver, ...rest } = options;
+		return this.#remote.call("resets.claimOpportunity", {
 			...rest,
 			baseUrls: baseUrlTable(this.#availability, baseUrlResolver, options.target.provider),
 		});

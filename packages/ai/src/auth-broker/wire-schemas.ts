@@ -85,6 +85,8 @@ export const oauthCredentialSchema: FluentType<OAuthCredential> = type({
 	"kiroProfileArn?": "string",
 	"dpopKey?": { kty: "'EC'", crv: "'P-256'", x: "string", y: "string", d: "string" },
 	"dpopNonce?": "string",
+	"zcodeJwt?": "string",
+	"zaiOauthJwt?": "string",
 });
 
 /** OAuth credential as it appears in broker snapshots — refresh replaced with sentinel. */
@@ -113,6 +115,8 @@ export const remoteOauthCredentialSchema: FluentType<RemoteOAuthCredential> = ty
 	// Redacted like the Kiro secret: the DPoP key can mint refreshes.
 	"dpopKey?": "undefined",
 	"dpopNonce?": "string",
+	"zcodeJwt?": "string",
+	"zaiOauthJwt?": "string",
 });
 
 export const apiKeyCredentialSchema: FluentType<ApiKeyCredential> = type({

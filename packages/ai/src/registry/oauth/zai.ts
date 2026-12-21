@@ -3,6 +3,7 @@
  *
  * Mirrors ZCode's desktop "Individual Plan" browser sign-in: an
  * authorization-code flow (no PKCE) against chat.z.ai, a JSON token exchange
+ * authorization-code flow (no PKCE) against chat.z.ai, a JSON token exchange
  * that yields a short-lived OAuth access token, and a business login that
  * trades it for the biz token ZCode keeps as its session. The biz token finds
  * or creates OMP's dedicated key and has Z.ai issue a short-lived Project
@@ -10,13 +11,15 @@
  * secret. The project token is placed in {@link OAuthCredentials.access}, where
  * `getOAuthApiKey` returns it verbatim as the request bearer for the `zai`
  * provider, so no dialect change is needed. The biz token is kept in
- * {@link OAuthCredentials.refresh} to issue the next one.
+ * {@link OAuthCredentials.refresh} to issue the next one. The exchange's two
+ * durable JWTs are banked for the coding-plan reset routes.
  */
 
 import { ptree } from "@oh-my-pi/pi-utils";
 import * as AIError from "../../error";
 import type { FetchImpl } from "../../types";
 import type { AfterExchangeHook, RefreshHook } from "../hooks/types";
+import { isRecord } from "../../utils";
 
 const env = (key: string): string | undefined => {
 	const value = process.env[key];
@@ -206,11 +209,33 @@ async function issueProjectToken(bizToken: string, ctx: BizContext): Promise<Pro
 	return { access, expires: requestedAt + expiresIn * 1000 };
 }
 
-/** Replaces the short-lived OAuth token with a project token and keeps the biz token to issue the next one. */
+/**
+ * Replaces the short-lived OAuth token with a project token and keeps the biz
+ * token to issue the next one. Also banks the two JWTs the coding-plan reset
+ * routes require (they reject the project token): `credentials.access` still
+ * holds the MaaS OAuth JWT at hook time and `context.raw.data.token` is the
+ * zcode control-plane JWT. When either is missing the login still completes —
+ * the reset feature just stays unavailable for that credential. Neither JWT
+ * carries an `exp` claim (observed live: zcodeJwt claims {user_id,
+ * token_version, sub, iat}; zaiOauthJwt claims {user_type, user_id, api_key,
+ * user_key, customer_id, username, customer}), so nothing about them needs
+ * refreshing; a 401 from the reset routes surfaces as `reauth_required`
+ * (listZaiResetStatus), telling the user to sign in again rather than retrying
+ * dead tokens.
+ */
 export const zaiProjectTokenHook: AfterExchangeHook = async (credentials, context) => {
 	const ctx: BizContext = { fetch: context.fetch, kind: "token-exchange", signal: context.signal };
+	const zaiOauthJwt = trimmedString(credentials.access);
+	const zcodeJwt = isRecord(context.raw)
+		? trimmedString(isRecord(context.raw.data) ? context.raw.data.token : undefined)
+		: undefined;
 	const bizToken = await businessLogin(credentials.access, ctx);
-	return { ...credentials, ...(await issueProjectToken(bizToken, ctx)), refresh: bizToken };
+	return {
+		...credentials,
+		...(await issueProjectToken(bizToken, ctx)),
+		refresh: bizToken,
+		...(zcodeJwt && zaiOauthJwt ? { zcodeJwt, zaiOauthJwt } : {}),
+	};
 };
 
 /** Issues the next project token from the stored biz token. Z.ai offers no biz-token refresh, so its expiry ends the session. */

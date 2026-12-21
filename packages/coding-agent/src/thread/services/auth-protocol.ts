@@ -63,6 +63,7 @@ import type {
 	RedeemResetCreditOptions,
 	ResetCreditAccountStatus,
 	ResetCreditRedeemOutcome,
+	ResetOpportunityOutcome,
 	ResolvedApiKey,
 	RotateCredentialOptions,
 	ServiceTier,
@@ -147,7 +148,7 @@ export type WireListResetCreditsOptions = Omit<ListResetCreditsOptions, "baseUrl
 	baseUrls?: BaseUrlTable;
 };
 
-/** `resets.redeem` options on the wire. */
+/** `resets.redeem` and `resets.claimOpportunity` options on the wire. */
 export type WireRedeemResetCreditOptions = Omit<RedeemResetCreditOptions, "baseUrlResolver"> & {
 	baseUrls?: BaseUrlTable;
 };
@@ -267,6 +268,7 @@ export type AuthStorageProtocol = {
 	>;
 	"usage.setProvider": RpcMethod<[provider: Provider, usageProvider: UsageProvider, apiKey?: string], void>;
 	"usage.setRefreshInterval": RpcMethod<[intervalMs: number | null], void>;
+	"usage.setResetInventory": RpcMethod<[enabled: boolean], void>;
 	"usage.removeProvider": RpcMethod<[provider: Provider], void>;
 	"usage.replaceConfiguredProviders": RpcMethod<[providers: [Provider, UsageProvider][]], void>;
 
@@ -297,6 +299,7 @@ export type AuthStorageProtocol = {
 
 	"resets.list": RpcMethod<[options?: WireListResetCreditsOptions], ResetCreditAccountStatus[]>;
 	"resets.redeem": RpcMethod<[options: WireRedeemResetCreditOptions], ResetCreditRedeemOutcome>;
+	"resets.claimOpportunity": RpcMethod<[options: WireRedeemResetCreditOptions], ResetOpportunityOutcome>;
 
 	"blocks.list": RpcMethod<[credentialIds: readonly number[]], StoredCredentialBlock[]>;
 	"blocks.upsert": RpcMethod<[block: StoredCredentialBlock], void>;

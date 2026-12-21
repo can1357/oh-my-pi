@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Z.AI (GLM Coding Plan) accounts now auto-claim coding-plan reset opportunities before their ~2-hour claim window closes and spend granted resets before they expire, with the same consent, salvage, and last-chance rules as Codex/Claude; controlled by the new `zaiResets.autoRedeem` setting (Settings → Providers → Services), `/usage reset`, and `omp usage reset`. With `zaiResets.autoRedeem: no` the Z.AI control plane is never contacted ([#19166](https://github.com/can1357/oh-my-pi/pull/19166) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.8.7] - 2026-12-21
 
 ### Breaking Changes
