@@ -84,6 +84,15 @@ function host(fixture: GitLabFixture = {}) {
 	return { options, paths, queries, pages };
 }
 
+/** A temp directory with a neutral Git config so discovery cannot walk into a host checkout's ancestor repo. */
+async function withGitProject(run: (cwd: string) => Promise<void>): Promise<void> {
+	await withTempDir(async cwd => {
+		await fs.mkdir(path.join(cwd, ".git"));
+		await Bun.write(path.join(cwd, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
+		await run(cwd);
+	});
+}
+
 async function gitRemote(cwd: string, remote: string, worktree = false): Promise<string> {
 	const git = path.join(cwd, ".git");
 	await fs.mkdir(git);
@@ -165,7 +174,7 @@ describe("GitLab Duo Workflow discovery", () => {
 	});
 
 	it("uses a runtime group candidate without validating its model roster", async () => {
-		await withTempDir(async cwd => {
+		await withGitProject(async cwd => {
 			const { options, paths } = host({
 				cwd,
 				groups: [{ id: "root", full_path: "team", duo_features_enabled: true }],
@@ -225,7 +234,7 @@ describe("GitLab Duo Workflow discovery", () => {
 	);
 
 	it("skips unusable groups and continues to later pages", async () => {
-		await withTempDir(async cwd => {
+		await withGitProject(async cwd => {
 			const { options, pages, queries } = host({
 				cwd,
 				pages: [
@@ -282,7 +291,7 @@ describe("GitLab Duo Workflow discovery", () => {
 	});
 
 	it("reports how to select a namespace without leaking bearer credentials", async () => {
-		await withTempDir(async cwd => {
+		await withGitProject(async cwd => {
 			const { options } = host({ cwd, groups: [{ id: "missing" }] });
 			const message = await discoverGitLabDuoWorkflowNamespace(options).then(
 				() => {
