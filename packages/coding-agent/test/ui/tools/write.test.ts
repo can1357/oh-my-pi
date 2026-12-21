@@ -19,6 +19,20 @@ const capturePresenter: ToolPresenter<WriteArgs, WriteDetails> = {
 
 toolScreenSuite({ dir: "tools/write", name: "write", presenter: capturePresenter });
 
+test("pending settings writes never display the raw request as the new value", () => {
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const call = new ToolCall({
+		id: "cfg-token",
+		name: "write",
+		presenter: writePresenter,
+		args: { path: "cfg://auth/broker/token", content: '{"value":"private-token","reason":"Connect to the broker."}' },
+	});
+	call.setExecutionStarted();
+	const screen = plainToolRows(call, env).join("\n");
+	expect(screen).toContain("auth.broker.token");
+	expect(screen).not.toContain("private-token");
+});
+
 test("IRC writes paint the preset's direction arrow, receipt badge and error separator", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "nerd" }));
 	const call = new ToolCall({

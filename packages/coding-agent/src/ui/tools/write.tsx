@@ -330,7 +330,7 @@ function procView(target: string, content: string | undefined, result: ToolResul
 	};
 }
 
-function cfgView(url: string, content: string | undefined, result: ToolResult<WriteDetails> | undefined): ToolView {
+function cfgView(url: string, result: ToolResult<WriteDetails> | undefined): ToolView {
 	const details = result?.details?.cfg;
 	const target = splitScheme(url)?.rest ?? "";
 	const save = details?.save ?? target.endsWith("/save");
@@ -368,19 +368,19 @@ function cfgView(url: string, content: string | undefined, result: ToolResult<Wr
 	if (details?.outcome === "unchanged") label.push({ t: " " }, { s: "muted", t: "unchanged" });
 	if (details?.presetEdit !== undefined) label.push({ t: " " }, { s: "warning strong", t: "preset edit" });
 	if (details?.sessionEdit) label.push({ t: " " }, { s: "warning strong", t: "session edit" });
-	const next: TspSpan = {
-		s: "toolOutput",
-		t: cleanText(details?.value ?? content?.trim() ?? "…"),
-	};
-	const change: TspSpan[] = details
-		? [{ s: "dim", t: cleanText(details.previous ?? "") }, { s: "dim", t: " → " }, next]
-		: [{ s: "dim", t: "→ " }, next];
+	// The raw request includes the reason and may contain a credential. Only show formatted values.
+	if (!details) return { label, term };
+	const change: TspSpan[] = [
+		{ s: "dim", t: cleanText(details.previous ?? "") },
+		{ s: "dim", t: " → " },
+		{ s: "toolOutput", t: cleanText(details.value ?? "…") },
+	];
 	return {
 		label,
-		tone: details?.outcome === "declined" ? "warning" : undefined,
+		tone: details.outcome === "declined" ? "warning" : undefined,
 		body: [
 			<text spans={change} wrap="word" />,
-			details?.effective !== undefined ? (
+			details.effective !== undefined ? (
 				<text
 					spans={[
 						{
@@ -409,7 +409,7 @@ function cardView(
 		case "proc":
 			return procView(card.target, content, result);
 		case "cfg":
-			return cfgView(raw, content, result);
+			return cfgView(raw, result);
 	}
 }
 
