@@ -857,7 +857,7 @@ export function getConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SOU
 
 /**
  * Reread the config for `cwd` under `policy` from disk, with the servers `filePath` and the earlier
- * lookups activated. `inUse` also lists the servers of the other policies' configs for `cwd`, which
+ * lookups activated, those for projects outside `cwd` included. `inUse` also lists the servers of the other policies' configs for `cwd`, which
  * stay cached: a client matching none of `inUse` is superseded.
  */
 export function refreshConfig(
@@ -867,12 +867,21 @@ export function refreshConfig(
 ): { config: LspConfig; inUse: ServerConfig[] } {
 	const byPolicy = configCache.get(cwd);
 	const key = policyKey(policy);
-	const activatedBy = byPolicy?.get(key)?.nested?.activatedBy ?? [];
+	const previous = byPolicy?.get(key)?.nested;
 	byPolicy?.delete(key);
 	const config = getConfig(cwd, policy);
-	for (const file of [...activatedBy, filePath]) activateNestedServers(config, file);
-	const configs = configCache.get(cwd)?.values() ?? [];
-	return { config, inUse: Array.from(configs).flatMap(cached => Object.values(cached.servers)) };
+	for (const file of [...(previous?.activatedBy ?? []), filePath]) activateNestedServers(config, file);
+	if (previous && config.nested) {
+		for (const [markerDir, { considered }] of previous.external) {
+			for (const name of considered) projectServers(config.nested, markerDir, name);
+		}
+	}
+	const inUse: ServerConfig[] = [];
+	for (const cached of configCache.get(cwd)?.values() ?? []) {
+		inUse.push(...Object.values(cached.servers));
+		for (const project of cached.nested?.external.values() ?? []) inUse.push(...Object.values(project.servers));
+	}
+	return { config, inUse };
 }
 
 /**

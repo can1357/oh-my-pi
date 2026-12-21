@@ -816,22 +816,26 @@ describe("lsp regressions", () => {
 			fs.mkdirSync(web);
 			fs.writeFileSync(path.join(project, "outer.marker"), "");
 			fs.writeFileSync(path.join(web, "inner.marker"), "");
-			const probe = (name: string, marker: string, settings: Record<string, unknown> = {}) => ({
+			const other = path.join(fixture.path(), "other");
+			fs.mkdirSync(other);
+			fs.writeFileSync(path.join(other, "external.marker"), "");
+			const probe = (name: string, marker: string, initOptions: Record<string, unknown> = {}) => ({
 				command: process.execPath,
 				args: probeConfig.args,
 				fileTypes: [`.${name}`],
 				rootMarkers: [marker],
-				settings,
+				initOptions,
 			});
-			const configure = (settings: Record<string, unknown>) =>
+			const configure = (version: number) =>
 				fs.writeFileSync(
 					path.join(os.homedir(), "lsp.json"),
 					JSON.stringify({
 						servers: {
-							edited: probe("edited", "inner.marker", settings),
+							edited: probe("edited", "inner.marker", { version }),
 							inner: probe("kept", "inner.marker"),
 							// Its marker is above the root, so only a lookup of its file enables it.
 							outer: probe("kept", "outer.marker", { outer: true }),
+							external: probe("external", "external.marker", { external: true }),
 						},
 					}),
 				);
@@ -839,18 +843,26 @@ describe("lsp regressions", () => {
 			const kept = path.join(web, "file.kept");
 			fs.writeFileSync(edited, "probe\n");
 			fs.writeFileSync(kept, "probe\n");
-			configure({ version: 1 });
+			const external = path.join(other, "file.external");
+			fs.writeFileSync(external, "probe\n");
+			configure(1);
 			expect(await runLsp({ action: "capabilities", file: edited }, os.tmpdir())).toContain("edited:");
 			expect(await runLsp({ action: "capabilities", file: kept }, os.tmpdir())).toContain("outer:");
-			expect(lspClient.getActiveClients()).toHaveLength(3);
+			// A session opened at the same root uses a server for a project outside it.
+			expect(await runLsp({ action: "capabilities", file: external }, web)).toContain("external:");
+			expect(lspClient.getActiveClients()).toHaveLength(4);
 
-			configure({ version: 2 });
+			configure(2);
 			expect(await runLsp({ action: "reload", file: edited }, os.tmpdir())).toContain("Reloaded edited");
-			// The old `edited` process is gone and the other two still run.
-			expect(lspClient.getActiveClients()).toHaveLength(3);
+			expect(await runLsp({ action: "request", file: edited, query: "test/state" }, os.tmpdir())).toContain(
+				'"version": 2',
+			);
+			// The old `edited` process is gone and the others still run.
+			expect(lspClient.getActiveClients()).toHaveLength(4);
 			const capabilities = await runLsp({ action: "capabilities", file: kept }, os.tmpdir());
 			expect(capabilities).toContain("outer:");
 			expect(capabilities).not.toContain("failed to start");
+			expect(await runLsp({ action: "capabilities", file: external }, web)).not.toContain("failed to start");
 		});
 
 		it("announces a plain write through a symlinked project to its server from a shared cwd", async () => {
