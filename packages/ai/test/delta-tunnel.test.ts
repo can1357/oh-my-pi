@@ -159,6 +159,8 @@ interface Endpoint {
 	signals: AbortSignal[];
 	/** A reply to a request arriving while this is set stops after its first event until it resolves: keeps a turn in flight. */
 	gate?: Promise<void>;
+	/** Overrides turn admission when set; returning undefined simulates a revoked credential. */
+	admit?: () => { release(): void } | undefined;
 	tunnel: AuthGatewayTunnel;
 	socket?: Bun.ServerWebSocket<AuthGatewayTunnelSocket>;
 }
@@ -213,7 +215,7 @@ function startEndpoint(limits?: Partial<AuthGatewayTunnelLimits>): Endpoint {
 					peer: "test",
 					origin: url.origin,
 					headers: { authorization: req.headers.get("authorization") ?? "none" },
-					admit: () => ({ release: () => {} }),
+					admit: () => (endpoint.admit ? endpoint.admit() : { release: () => {} }),
 				});
 				return bunServer.upgrade(req, { data, headers: { "Sec-WebSocket-Protocol": TUNNEL_SUBPROTOCOL } })
 					? undefined
@@ -476,18 +478,18 @@ function gateZstd(method: "zstdCompress" | "zstdDecompress") {
 	const codecs: Record<typeof method, Codec> = zlib;
 	const original = codecs[method];
 	const pending = Promise.withResolvers<zlib.ZstdOptions>();
-	const gate = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<Error | void>();
 	const spy = spyOn(codecs, method).mockImplementation((input, options, callback) => {
 		original(input, options, (error, result) => {
 			pending.resolve(options);
-			void gate.promise.then(() => callback(error, result));
+			void gate.promise.then(forced => callback(forced instanceof Error ? forced : error, result));
 		});
 	});
 	cleanups.push(() => {
 		spy.mockRestore();
 		gate.resolve();
 	});
-	return { pending: pending.promise, release: gate.resolve };
+	return { pending: pending.promise, release: gate.resolve, spy };
 }
 
 /** A raw tunnel client, for driving a server frame by frame. */
@@ -627,6 +629,53 @@ describe("gateway tunnel server", () => {
 		const frame = writes.mock.calls[0][0];
 		if (!(frame instanceof Uint8Array)) throw new Error("Expected a binary tunnel frame");
 		expect(decodeTunnelFrame(frame)).toMatchObject({ type: "res_err", seq: 3, code: "busy" });
+	});
+
+	it("bounds concurrent gateway decodes across sockets and holds capacity until zstd settles after close", async () => {
+		const endpoint = startEndpoint({ maxConcurrentDecodes: 1 });
+		endpoint.replies.push([]);
+		const first = await rawClient(endpoint.url);
+		const second = await rawClient(endpoint.url);
+		await first.next();
+		await second.next();
+
+		const decode = gateZstd("zstdDecompress");
+		for (const frame of requestFrames(1, '{"turn":1}')) first.send(frame);
+		await decode.pending;
+
+		for (const frame of requestFrames(1, '{"turn":2}')) second.send(frame);
+		expect(await second.next()).toMatchObject({ type: "res_err", seq: 1, code: "busy", started: false });
+		expect(decode.spy).toHaveBeenCalledTimes(1);
+
+		first.socket.close();
+		await first.closed;
+		for (const frame of requestFrames(2, '{"turn":3}')) second.send(frame);
+		expect(await second.next()).toMatchObject({ type: "res_err", seq: 2, code: "busy", started: false });
+		expect(decode.spy).toHaveBeenCalledTimes(1);
+
+		decode.release();
+		const resumed = Promise.withResolvers<void>();
+		setImmediate(resumed.resolve);
+		await resumed.promise;
+		decode.spy.mockRestore();
+
+		for (const frame of requestFrames(3, '{"turn":4}')) second.send(frame);
+		expect(await second.next()).toMatchObject({ type: "res_head", seq: 3 });
+		expect(await second.next()).toMatchObject({ type: "res_end", seq: 3, complete: true });
+		expect(endpoint.bodies).toEqual([ENCODER.encode('{"turn":4}')]);
+	});
+
+	it("rejects revoked callers before starting async zstd decompression", async () => {
+		const endpoint = startEndpoint();
+		const client = await rawClient(endpoint.url);
+		await client.next();
+		endpoint.admit = () => undefined;
+
+		const decode = gateZstd("zstdDecompress");
+		for (const frame of requestFrames(1, '{"turn":1}')) client.send(frame);
+		expect(await client.closed).toBe(4001);
+		expect(decode.spy).toHaveBeenCalledTimes(0);
+		expect(endpoint.bodies).toEqual([]);
 	});
 
 	it("refuses a bad delta, forgets the anchor, and serves the full resend", async () => {
@@ -894,7 +943,7 @@ function refuse(ws: ScriptSocket, seq: number, code: string): void {
 describe("delta tunnel client", () => {
 	const bodyOf = (turn: number) => JSON.stringify({ turn, text: prose(3_000) });
 
-	it("aborts during encode with the caller's reason, not a retryable socket error, and clears the anchor", async () => {
+	it("aborts immediately during gated encode with the caller's reason and zeroes the anchor once zstd settles", async () => {
 		const endpoint = startEndpoint();
 		endpoint.replies.push([]);
 		const url = `${endpoint.url.replace("http", "ws")}/v1/tunnel`;
@@ -914,11 +963,116 @@ describe("delta tunnel client", () => {
 		await encode.pending;
 		const reason = new Error("stop encoding");
 		abort.abort(reason);
-		expect(request.body).toEqual(ENCODER.encode(first));
-		encode.release();
 		await expect(next).rejects.toBe(reason);
+		expect(request.body).toEqual(ENCODER.encode(first));
+		encode.release(new Error("zstd failed late"));
+		const settled = Promise.withResolvers<void>();
+		setImmediate(settled.resolve);
+		await settled.promise;
 		expect(request.body).toEqual(new Uint8Array(first.length));
 		expect(endpoint.bodies).toHaveLength(1);
+	});
+
+	it("does not reopen a socket or send a request when releaseSession runs during gated encode", async () => {
+		const server = startScripted((ws, seq, header) => answer(ws, seq, `base ${header.base}`));
+		const client = tunneled();
+		expect(await (await post(client.fetch, server.url, bodyOf(1))).text()).toBe("base 0");
+		const bytesAfterFirst = client.sessions.wireRequestBytes;
+
+		const encode = gateZstd("zstdCompress");
+		const next = post(client.fetch, server.url, bodyOf(2));
+		await encode.pending;
+		client.sessions.releaseSession("session-1");
+		await expect(next).rejects.toThrow("websocket closed (released)");
+		encode.release();
+		const settled = Promise.withResolvers<void>();
+		setImmediate(settled.resolve);
+		await settled.promise;
+
+		expect(server.upgrades).toBe(1);
+		expect(server.requests).toHaveLength(1);
+		expect(server.httpCalls).toBe(0);
+		expect(client.sessions.wireRequestBytes).toBe(bytesAfterFirst);
+	});
+
+	it("retries peer close without GOAWAY during encode on a fresh socket without counting connect failures or wire bytes", async () => {
+		let currentSocket: ScriptSocket | undefined;
+		const server = startScripted((ws, seq, header) => {
+			currentSocket = ws;
+			answer(ws, seq, `base ${header.base}`);
+		});
+		const sessionsSeen: DeltaTunnelSession[] = [];
+		const originalRequest = DeltaTunnelSession.prototype.request;
+		const requestSpy = spyOn(DeltaTunnelSession.prototype, "request").mockImplementation(function (
+			this: DeltaTunnelSession,
+			request,
+			options,
+		) {
+			sessionsSeen.push(this);
+			return originalRequest.call(this, request, options);
+		});
+		cleanups.push(() => requestSpy.mockRestore());
+
+		const client = tunneled();
+		expect(await (await post(client.fetch, server.url, bodyOf(1))).text()).toBe("base 0");
+		const singleFullWireBytes = client.sessions.wireRequestBytes;
+
+		for (const turn of [2, 3]) {
+			const encode = gateZstd("zstdCompress");
+			const next = post(client.fetch, server.url, bodyOf(turn));
+			await encode.pending;
+			const activeSession = sessionsSeen.at(-1)!;
+			currentSocket!.close(1001, "peer dropped");
+			while (activeSession.connection.isOpen()) {
+				const tick = Promise.withResolvers<void>();
+				setImmediate(tick.resolve);
+				await tick.promise;
+			}
+			const bytesBeforeRelease = client.sessions.wireRequestBytes;
+			const streamCalls = spyOn(activeSession.connection, "streamRequest");
+			encode.spy.mockRestore();
+			encode.release();
+			expect(await (await next).text()).toBe("base 0");
+			expect(streamCalls).toHaveBeenCalledTimes(0);
+			// The closed socket did not charge wire bytes; only the replacement socket's full request counted.
+			expect(client.sessions.wireRequestBytes - bytesBeforeRelease).toBeLessThan(singleFullWireBytes + 64);
+		}
+
+		// Two peer closes during encode must not have made the logical session HTTP-only.
+		expect(await (await post(client.fetch, server.url, bodyOf(4))).text()).toBe("base 1");
+		expect(server.upgrades).toBe(3);
+		expect(server.httpCalls).toBe(0);
+		expect(server.requests.map(request => request.seq)).toEqual([1, 1, 1, 2]);
+
+		// Direct session check: closing during encode throws retryable "socket" without invoking onSend.
+		const direct = new DeltaTunnelSession(`${server.url.replace("http", "ws")}/v1/tunnel`, {}, undefined, 10_000);
+		cleanups.push(() => direct.close());
+		const initial = await direct.request(
+			{ path: "/v1/messages", headers: {}, body: ENCODER.encode(bodyOf(5)) },
+			{ anchors: true },
+		);
+		expect(await new Response(initial.body).text()).toBe("base 0");
+		const encode = gateZstd("zstdCompress");
+		let charged = 0;
+		const failed = direct.request(
+			{ path: "/v1/messages", headers: {}, body: ENCODER.encode(bodyOf(6)) },
+			{
+				anchors: true,
+				onSend: bytes => {
+					charged += bytes;
+				},
+			},
+		);
+		await encode.pending;
+		currentSocket!.close(1001, "peer dropped");
+		while (direct.connection.isOpen()) {
+			const tick = Promise.withResolvers<void>();
+			setImmediate(tick.resolve);
+			await tick.promise;
+		}
+		encode.release();
+		await expect(failed).rejects.toMatchObject({ name: "DeltaTunnelUnsentError", reason: "socket" });
+		expect(charged).toBe(0);
 	});
 
 	it("moves a request to a fresh socket without sending on the one that sent GOAWAY during encode", async () => {
