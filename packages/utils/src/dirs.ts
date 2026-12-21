@@ -891,9 +891,12 @@ export function captureDeveloperPluginStateRoots(): void {
 captureDeveloperPluginStateRoots();
 
 const TEST_PLUGIN_STATE_DIR_PREFIX = "omp-test-plugins-";
-/** The exact name {@link testPluginStatePath} gives a process's directory: `<prefix><pid>-<uuid>`. */
+/**
+ * The exact name {@link testPluginStatePath} gives a process's directory: `<prefix><pid>-<uuid>`,
+ * with the pid as `process.pid` prints it and the version 4 UUID `crypto.randomUUID()` makes.
+ */
 const TEST_PLUGIN_STATE_DIR_NAME = new RegExp(
-	`^${TEST_PLUGIN_STATE_DIR_PREFIX}(\\d+)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`,
+	`^${TEST_PLUGIN_STATE_DIR_PREFIX}([1-9]\\d*)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
 );
 let testPluginStateRoot: string | undefined;
 
@@ -901,8 +904,9 @@ let testPluginStateRoot: string | undefined;
  * Removes the plugin state directories of `bun test` processes that have stopped, which their
  * names (`omp-test-plugins-<pid>-<uuid>`) tell. A `bun test` process emits no `exit`, also after
  * a timeout, so it cannot remove its own directory; the next test process that makes one does.
- * The OS temp dir is shared, so only a real directory of that exact name, owned by this user,
- * goes: another entry with the prefix, a file, a link, or another user's directory stays.
+ * The OS temp dir is shared, so only a real directory of that exact name ({@link
+ * TEST_PLUGIN_STATE_DIR_NAME}) goes, and where the platform has user ids only one this user owns:
+ * another entry with the prefix, a file, a link, or another user's directory stays.
  */
 function removeStoppedTestPluginStateDirs(tmpDir: string): void {
 	let entries: string[];

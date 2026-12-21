@@ -306,7 +306,8 @@ test("resolves the plugin paths", () => {
 	// A `bun test` process emits no `exit`, also after a timeout, so the plugin state directory it
 	// made outlives it; the next test process that makes one removes those of stopped processes.
 	// The OS temp dir is shared, so only a directory of the exact generated name goes: not another
-	// entry with that prefix, not a file, and not a link (whose target must survive).
+	// entry with that prefix, not a name the generator cannot make (a zero-padded pid, a UUID that
+	// is not version 4), not a file, and not a link (whose target must survive).
 	it("removes the plugin state directories of stopped test processes and nothing else", async () => {
 		const home = path.join(scratch, "developer-home");
 		const tmp = path.join(scratch, "tmp");
@@ -317,10 +318,12 @@ test("resolves the plugin paths", () => {
 		const stoppedDir = named(stopped.pid);
 		const liveDir = named(process.pid);
 		const otherDir = path.join(tmp, `omp-test-plugins-${stopped.pid}-backup`);
+		const paddedPidDir = path.join(tmp, `omp-test-plugins-0${stopped.pid}-${crypto.randomUUID()}`);
+		const nilUuidDir = path.join(tmp, `omp-test-plugins-${stopped.pid}-00000000-0000-0000-0000-000000000000`);
 		const namedFile = named(stopped.pid);
 		const namedLink = named(stopped.pid);
 		const linkTarget = path.join(scratch, "link-target");
-		for (const dir of [stoppedDir, liveDir, otherDir, linkTarget]) {
+		for (const dir of [stoppedDir, liveDir, otherDir, paddedPidDir, nilUuidDir, linkTarget]) {
 			fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
 		}
 		fs.writeFileSync(namedFile, "");
@@ -337,10 +340,18 @@ test("resolves the plugin paths", () => {
 `,
 			{ TMPDIR: tmp, TMP: tmp, TEMP: tmp },
 		);
-		expect(
-			[stoppedDir, liveDir, otherDir, namedFile, namedLink, path.join(linkTarget, "plugins")].map(entry =>
-				fs.existsSync(entry),
-			),
-		).toEqual([false, true, true, true, true, true]);
+		const kept = [
+			liveDir,
+			otherDir,
+			paddedPidDir,
+			nilUuidDir,
+			namedFile,
+			namedLink,
+			path.join(linkTarget, "plugins"),
+		];
+		expect({ stopped: fs.existsSync(stoppedDir), lost: kept.filter(entry => !fs.existsSync(entry)) }).toEqual({
+			stopped: false,
+			lost: [],
+		});
 	}, 30_000);
 });
