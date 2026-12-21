@@ -19,6 +19,12 @@ export type BashPatternApproval = "allow" | "deny" | "prompt";
 export interface BashApprovalPatternRule {
 	match: string;
 	approval: BashPatternApproval;
+	/**
+	 * What the rule matches: `text` (default) over the whole normalized command, or `command`
+	 * over the effective command words of each simple command only (AID-2868) so argument
+	 * prose — quoted or not — can never trigger it.
+	 */
+	matchOn?: "text" | "command";
 	/** Leading env assignment names this `allow` rule strips before matching. */
 	env?: string[];
 }
@@ -165,7 +171,7 @@ export const cfgBashPatterns = register({
 		group: "Bash",
 		label: "Bash Approval Patterns",
 		description:
-			"Ordered bash command approval rules. Each item has match and approval fields; only '*' wildcards are supported.",
+			"Ordered bash command approval rules. Each item has match and approval fields; only '*' wildcards are supported. Set matchOn: command to match only the effective command words (sudo reboot, systemctl reboot, sh -c 'reboot') and never argument prose.",
 	},
 });
 

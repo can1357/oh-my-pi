@@ -4,6 +4,11 @@
 
 ### Added
 
+- `bash.patterns` rules accept `matchOn: command` to match only the effective command words of a command line and ignore argument prose ([#23433](https://github.com/can1357/oh-my-pi/pull/23433) by [@abkrim](https://github.com/abkrim)).
+
+### Fixed
+
+- Bash approval no longer prompts when `reboot`, `shutdown` or `diskutil` appear only in command arguments (comment text, `-m` messages, quoted or laced with semicolons); wrapped real commands (`sudo reboot`, `timeout 1h shutdown -h now`, `sh -c 'reboot'`) still prompt ([#23433](https://github.com/can1357/oh-my-pi/pull/23433) by [@abkrim](https://github.com/abkrim)).
 - In Tern, Switch model on an agent card accepts suffixes such as `:high:fast`. Select several running or queued agents to steer, stop, kill, or switch their models together.
 - Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
 - Set `modelRoleStorage: session` to keep `/models` role edits and preset switches local to the current session (resuming it brings them back) without changing config or what new sessions start on ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
