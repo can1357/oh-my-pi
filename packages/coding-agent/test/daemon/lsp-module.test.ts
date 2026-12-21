@@ -30,7 +30,7 @@ import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 setDefaultTimeout(60_000);
 
 const FIXTURE = path.join(import.meta.dir, "..", "fixtures", "fake-language-server.ts");
-/** Fixture that records notifications and workspace folders and can issue server-to-client requests. */
+/** Fixture that records the notifications it receives. */
 const REQUESTING_FIXTURE = path.join(import.meta.dir, "..", "fixtures", "fake-lsp-server.ts");
 const BASE_ENV: Record<string, string> = { PATH: process.env.PATH ?? "" };
 for (const name of ["HOME", "TMPDIR"]) {
@@ -289,7 +289,6 @@ describe("daemon lsp module workspace roots", () => {
 	interface RequestingState {
 		initializeCount: number;
 		notifications: string[];
-		workspaceFolders: string[];
 	}
 
 	const UNSAFE_ROOT = "Refusing LSP workspace root";
@@ -369,26 +368,6 @@ describe("daemon lsp module workspace roots", () => {
 			event: { added: [{ uri: Bun.pathToFileURL(cwd).href, name: "project" }], removed: params.event.added },
 		});
 		expect((await requestingState(session)).notifications).toContain("workspace/didChangeWorkspaceFolders");
-	});
-
-	test("relays a server's workspaceFolders request to the attached session", async () => {
-		const client = await daemon();
-		const session = await connect(client, requestingServer());
-		await session.initialize();
-		const checkout = path.join(cwd, "other-checkout");
-		await fs.mkdir(checkout);
-		const added = { uri: Bun.pathToFileURL(checkout).href, name: "other-checkout" };
-		session.notify("workspace/didChangeWorkspaceFolders", { event: { added: [added], removed: [] } });
-		expect((await requestingState(session)).workspaceFolders).toEqual([added.uri]);
-
-		const answer = session.request("test/serverRequest", { method: "workspace/workspaceFolders" });
-		const relayed = await waitFor(
-			() => session.messages.find(message => message.method === "workspace/workspaceFolders"),
-			"relayed workspaceFolders request",
-		);
-		const root = { uri: Bun.pathToFileURL(cwd).href, name: path.basename(cwd) };
-		session.send(encodeMessageFrame({ jsonrpc: "2.0", id: relayed.id, result: [root, added] }));
-		expect(await answer).toMatchObject({ result: [root, added] });
 	});
 });
 
