@@ -428,6 +428,10 @@ export interface AgentSessionConfig {
 	presentationPinnedToolNames?: ReadonlySet<string>;
 	/** Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`); read at every apply. */
 	bindsMcpToEval?: () => boolean;
+	/** Whether enabled MCP tools present as PATH shims (`mcp.cliShims`); read at every apply. */
+	bindsMcpToCli?: () => boolean;
+	/** MCP tools of the initial slate presented as `mcp.cliShims` shell commands. */
+	cliBoundToolNames?: Iterable<string>;
 	/** Live `mcp.namespaceThreshold`: MCP servers with more tools present as one namespace (0 disables). */
 	mcpNamespaceThreshold?: () => number;
 	/** MCP tools of the initial slate presented as eval namespace methods. */

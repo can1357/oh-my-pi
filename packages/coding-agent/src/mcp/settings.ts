@@ -90,6 +90,19 @@ export const cfgMcpEvalNamespaces = register({
 	},
 });
 
+export const cfgMcpCliShims = register({
+	id: "mcp.cliShims",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "MCP CLI Shims",
+		description:
+			"Expose each MCP server as a shell command on bash's PATH (<server> <tool> --flag val, omp mcp list|describe|call) instead of top-level tools or tool commands",
+	},
+});
+
 export const cfgMcpNamespaceThreshold = register({
 	id: "mcp.namespaceThreshold",
 	type: "number",

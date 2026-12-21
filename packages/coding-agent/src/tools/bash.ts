@@ -1332,6 +1332,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				seedSessionKey: sessionKey,
 				minimize: !nativeShapingOff(this.session),
 				gitGuard: cfgBashGitGuard.get(this.session.settings),
+				shellLayer: this.session.mcpCli?.shellLayer,
 				ovnfs: ovnfsCommand(this.session.settings),
 				timeout: 10_000,
 				signal,
@@ -1854,6 +1855,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						}),
 						signal: runSignal,
 						gitGuard: cfgBashGitGuard.get(this.session.settings),
+						shellLayer: this.session.mcpCli?.shellLayer,
 						ovnfs: ovnfsCommand(this.session.settings),
 						// Bound to the job's own signal: the job outlives the call that started it.
 						filesystem: this.#urlFilesystem(
@@ -2056,6 +2058,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// shell, nor hand it the new session's identity.
 		const sessionId = this.session.getSessionId?.() ?? undefined;
 		const sessionEnv = this.#sessionEnv(toolCallId);
+		await this.session.mcpCli?.sync();
 		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
 		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
 		// so it follows every earlier call, an earlier `ask` or pty included.
@@ -2787,6 +2790,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						notifyAllowance: notify ? new NotifyAllowance(timeoutMs !== undefined) : undefined,
 					}),
 					gitGuard: cfgBashGitGuard.get(this.session.settings),
+					shellLayer: this.session.mcpCli?.shellLayer,
 					ovnfs: ovnfsCommand(this.session.settings),
 					filesystem: this.#urlFilesystem(
 						signal,

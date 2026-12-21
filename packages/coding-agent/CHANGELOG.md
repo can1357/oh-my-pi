@@ -16,6 +16,7 @@
 - RPC clients receive `todo_updated` events when a todo list changes outside the `todo` tool, including in subagents. ACP clients receive the same changes as plan updates ([#23533](https://github.com/can1357/oh-my-pi/pull/23533) by [@pasquale95](https://github.com/pasquale95)).
 - RPC clients can run `/loop` with count or duration limits and `--while` or `--until` conditions. Prompt and compact modes are supported; reset is not. Clients can track loops through `get_state.loop` and `loop_updated`, pause them with `abort`, and end them by switching sessions ([#23610](https://github.com/can1357/oh-my-pi/pull/23610) by [@pasquale95](https://github.com/pasquale95)).
 - RPC clients can submit `/goal <objective>` to create a goal and run its first turn, manage it with `set`, `show`, `pause`, `resume`, `drop`, and `budget`, or start a goal interview with `/guided-goal` ([#23618](https://github.com/can1357/oh-my-pi/pull/23618) by [@pasquale95](https://github.com/pasquale95)).
+- Set `mcp.cliShims` to run MCP servers as shell commands in bash (`<server> <tool> --flag value`, piped to `jq`), with `omp mcp list|describe|call` for every server; their tools leave the tool list.
 
 ### Changed
 
