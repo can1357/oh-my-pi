@@ -13,6 +13,8 @@ import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/sessi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockSessionStream } from "./helpers/Ucodingagen10";
+import { codexResponseEvents, createCodexTestModel, createCodexTestToken } from "../../ai/test/helpers/tai5";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -95,6 +97,81 @@ describe("provider prompt-cache key session affinity", () => {
 			expect(session.agent.sessionId).toBe("provider-lineage");
 			expect(session.agent.promptCacheKey).toBe("cache-affinity");
 		});
+	});
+
+	it("routes Codex in-place forks and reopened branches under Main without sharing its response chain", async () => {
+		const handshakes: Headers[] = [];
+		const requests: {
+			prompt_cache_key?: string;
+			previous_response_id?: string;
+			client_metadata: { session_id: string };
+		}[] = [];
+		await using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, server) {
+				if (server.upgrade(request)) {
+					handshakes.push(request.headers);
+					return;
+				}
+				return new Response("Expected WebSocket", { status: 400 });
+			},
+			websocket: {
+				message(socket, raw) {
+					requests.push(JSON.parse(raw.toString()));
+					for (const event of codexResponseEvents({ text: "OK", responseId: `resp_${requests.length}` }))
+						socket.send(JSON.stringify(event));
+				},
+			},
+		});
+		await using kit = new LeanSessionKit();
+		const cwd = kit.dir.path();
+		const model = createCodexTestModel(server.url.origin, { id: "gpt-6.3-astra" });
+		const token = createCodexTestToken();
+		kit.authStorage.keys.setRuntime(model.provider, token);
+		const find = kit.modelRegistry.find.bind(kit.modelRegistry);
+		vi.spyOn(kit.modelRegistry, "find").mockImplementation((provider, id) =>
+			provider === model.provider && id === model.id ? model : find(provider, id),
+		);
+		const options = { suppressBreadcrumb: true };
+		const manager = SessionManager.create(cwd, cwd);
+		const main = await kit.start({ model, sessionManager: manager, getApiKey: () => token });
+		const root = main.sessionId;
+		await main.prompt("Main");
+		await manager.flush();
+		const source = manager.getSessionFile()!;
+		expect(await main.fork()).toBe(true);
+		const split = await SessionManager.forkFrom(source, cwd, cwd, undefined, options);
+		for (const sessionManager of [manager, split]) {
+			// Terminal splits forward the parent's key explicitly alongside --model and --thinking.
+			const session =
+				sessionManager === manager
+					? main
+					: await kit.start({ model, providerPromptCacheKey: root, sessionManager, getApiKey: () => token });
+			expect(session.model?.baseUrl).toBe(model.baseUrl);
+			expect(session.sessionId).not.toBe(root);
+			await session.prompt("Continue fork");
+			expect(handshakes.at(-1)?.get("session-id")).toBe(root);
+			expect(handshakes.at(-1)?.get("x-client-request-id")).toBe(session.sessionId);
+			expect(requests.at(-1)).toMatchObject({
+				prompt_cache_key: root,
+				client_metadata: { session_id: session.sessionId },
+			});
+			expect(requests.at(-1)?.previous_response_id).toBeUndefined();
+			const previous = `resp_${requests.length}`;
+			await session.prompt("Follow-up");
+			expect(requests.at(-1)?.previous_response_id).toBe(previous);
+			await session.dispose();
+		}
+		expect(handshakes).toHaveLength(3);
+		const file = split.getSessionFile()!;
+		const reopened = await SessionManager.open(file, cwd, undefined, options);
+		const resumed = await kit.start({ model: undefined, sessionManager: reopened, getApiKey: () => token });
+		expect(resumed.model?.baseUrl).toBe(model.baseUrl);
+		await resumed.prompt("Resume fork");
+		expect(handshakes).toHaveLength(4);
+		expect(handshakes.at(-1)?.get("session-id")).toBe(root);
+		expect(handshakes.at(-1)?.get("x-client-request-id")).toBe(reopened.getSessionId());
 	});
 
 	it("initializes a full fork with child request lineage and parent prompt-cache affinity", async () => {

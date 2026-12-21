@@ -776,6 +776,8 @@ export interface StreamOptions {
 	 * `x-grok-conv-id`; when omitted, they fall back to `sessionId`.
 	 */
 	promptCacheKey?: string;
+	/** Cache route of an independent fork. Unlike parentSessionId this never inherits request controls. */
+	cacheAffinitySessionId?: string;
 	/**
 	 * OpenAI GPT-5.6+ prompt-cache policy. Ignored by providers that do not
 	 * support explicit OpenAI cache breakpoints; explicit mode fails locally on

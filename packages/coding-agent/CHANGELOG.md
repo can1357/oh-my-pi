@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Codex forks now reuse the parent's prompt-cache route while keeping their own response history.
 - Fixed thinking titles appearing cut off or unmarked when secret obfuscation is enabled; each title now arrives whole with secrets masked
 - Tern shows the live `Thinking…` row with Hide Thinking Blocks on, without showing reasoning text or leaving a row in history ([#23830](https://github.com/can1357/oh-my-pi/issues/23830)).
 

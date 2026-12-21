@@ -8527,6 +8527,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
+	/** A terminal split explicitly pins the same key an in-place fork inherits from its header.
+	 * An unrelated caller-supplied prompt key must not become a Codex session header. */
+	forkCacheAffinitySessionId(model: Model): string | undefined {
+		if (model.api !== "openai-codex-responses") return undefined;
+		const header = this.sessionManager.getHeader();
+		return header?.parentSession && header.providerPromptCacheKey === this.agent.promptCacheKey
+			? header.providerPromptCacheKey
+			: undefined;
+	}
+
 	/** What the inherited prompt-cache key depends on: the routed model and the configured thinking selection. */
 	#requestShape(): string {
 		const model = this.model;
@@ -17286,6 +17296,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const prepared: SimpleStreamOptions = {
 			...this.observeProviderLatches(options),
 			promptCacheKey: options.promptCacheKey ?? this.getPromptCacheKeyForModel(model),
+			cacheAffinitySessionId: options.cacheAffinitySessionId ?? this.forkCacheAffinitySessionId(model),
 			forceReasoningOff: policy.forceReasoningOff || options.forceReasoningOff,
 			omitDemotedReasoning: policy.omitDemotedReasoning || options.omitDemotedReasoning,
 		};
