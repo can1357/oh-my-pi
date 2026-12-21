@@ -80,6 +80,19 @@ const readonly = await streamSimple(
 	{ messages: [user], tools: [{ name: "read", description: "Read file", parameters: type({ path: "string" }) }] },
 	{ sessionId: "custom-agent", cwd: path.resolve("denied") },
 ).result();
+const attempts: string[] = [];
+const recovered = await streamSimple(
+	model,
+	{ messages: [user, readonly, { ...user, content: "Recover the conversation" }] },
+	{
+		sessionId: "custom-agent",
+		cwd: path.resolve("denied"),
+		onPayload(payload) {
+			attempts.push(JSON.stringify(payload).includes("READ_ONLY") ? "replay" : "resume");
+			return payload;
+		},
+	},
+).result();
 const unexpected = await streamSimple(
 	model,
 	{ messages: [{ ...user, content: "Unexpected native event" }] },
@@ -132,6 +145,8 @@ console.log(
 		plain,
 		noOwner: noOwner.errorMessage,
 		readonly: readonly.content,
+		recovered: recovered.content,
+		attempts,
 		unexpected: unexpected.errorMessage,
 		pinned: pinned.errorMessage,
 		pinnedImage,

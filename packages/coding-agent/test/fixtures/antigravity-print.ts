@@ -81,6 +81,14 @@ if (
 	tool("write_file", "ACTIVE");
 	await Bun.write("written.txt", "NATIVE_WRITE");
 	tool("write_file", "DONE");
+} else if (input === "independent") {
+	response = "Independent conversation completed";
+} else if (input.includes("Recover the conversation")) {
+	if (arg("--conversation")) {
+		emit("result", { result: { status: "ERROR", error: "Conversation not found" } });
+		process.exit(0);
+	}
+	response = input.includes("Inspect this workspace") && input.includes("READ_ONLY") ? "RECOVERED" : "LOST_CONTEXT";
 } else if (input.includes("Unexpected native event")) {
 	tool("run_command", "ACTIVE");
 } else if (input.includes("Inspect this workspace")) {

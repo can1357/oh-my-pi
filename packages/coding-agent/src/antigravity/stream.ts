@@ -7,7 +7,6 @@ import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { cost } from "./catalog";
 import { provider } from "./cli";
-import deniedTemplate from "./denied.md" with { type: "text" };
 import { hasToolStarted } from "./errors";
 import { materializePrompt, type PromptPart } from "./media";
 import type { NativeResult } from "./native";
@@ -35,15 +34,14 @@ function turnParts(message: Message, label: boolean) {
 	if (!tool && (!parts.length || (!label && message.role === "user"))) return parts;
 	const first = parts[0];
 	const text = first?.type === "text" ? first.text : "";
-	const header = tool?.isError
-		? prompt.render(deniedTemplate, { toolName: tool.toolName, text })
-		: prompt.render(transcriptTemplate, {
-				user: message.role === "user",
-				developer: message.role === "developer",
-				toolName: tool?.toolName,
-				toolCallId: tool?.toolCallId,
-				text,
-			});
+	const header = prompt.render(transcriptTemplate, {
+		user: message.role === "user",
+		developer: message.role === "developer",
+		toolName: tool?.toolName,
+		toolCallId: tool?.toolCallId,
+		toolError: tool?.isError,
+		text,
+	});
 	if (first?.type === "text") parts[0] = { type: "text", text: header.trimEnd() };
 	else parts.unshift({ type: "text", text: header.trimEnd() });
 	return parts;

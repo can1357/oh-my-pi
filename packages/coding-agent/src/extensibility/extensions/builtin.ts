@@ -1,11 +1,12 @@
-import type { Model } from "@oh-my-pi/pi-ai";
+import { getCustomApi, type Model } from "@oh-my-pi/pi-ai";
 import { installAntigravityHooks, registerAntigravityProvider } from "../../antigravity";
+import { imageModel } from "../../antigravity/catalog";
 import { provider } from "../../antigravity/cli";
 import { api } from "../../antigravity/stream";
 import type { ModelRegistry } from "../../config/model-registry";
 import { modelSelectorProviderHint, resolveConfiguredModelPatterns } from "../../config/model-resolver";
 import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../../config/model-selector";
-import { cfgDisabledProviders } from "../../config/model-settings";
+import { cfgDisabledProviders, cfgEnabledModels } from "../../config/model-settings";
 import type { Settings } from "../../config/settings";
 import type { EventBus } from "../../utils/event-bus";
 import { loadExtensionFromFactory } from "./loader";
@@ -45,6 +46,7 @@ export async function registerCliProviders(
 /** The registry can be shared by a session, its children and the login picker. */
 export function ensureBuiltinProvider(registry: ModelRegistry, providerId: string): void {
 	if (providerId !== provider || registry.getDiscoveryProviderId(provider)) return;
+	if (registry.hasProvider(provider) && registry.getProviderBaseUrl(provider) !== "local://agy-cli") return;
 	registerAntigravityProvider({
 		registerProvider: (name, config) => registry.registerProvider(name, config, builtinProviderSource),
 	});
@@ -58,8 +60,10 @@ export function registerSessionBuiltinProviders(
 	patterns: string | string[] | undefined,
 	restore: readonly string[],
 	parentFallback: string | undefined,
+	registrations: LoadExtensionsResult["runtime"]["pendingProviderRegistrations"],
 ): void {
-	if (cfgDisabledProviders.get(settings).includes(provider)) return;
+	if (cfgDisabledProviders.get(settings).includes(provider) || registrations.some(entry => entry.name === provider))
+		return;
 	const namesProvider = (selector: string) => modelSelectorProviderHint(selector) === provider;
 	if (
 		selectedProvider === provider ||
@@ -87,6 +91,15 @@ export function pendingBuiltinDefault(registry: ModelRegistry, settings: Setting
 		cfgDisabledProviders.get(settings).includes(provider)
 	)
 		return;
+	const scope = cfgEnabledModels.get(settings);
+	if (
+		scope.length &&
+		scope.every(selector => {
+			const hint = modelSelectorProviderHint(selector);
+			return hint && hint !== provider;
+		})
+	)
+		return;
 	const patterns = resolveConfiguredModelPatterns(settings.getModelRole("default"), settings);
 	for (let i = 0; i < (matchedIndex ?? patterns.length); i++) {
 		if (modelSelectorProviderHint(patterns[i]!) === provider)
@@ -101,7 +114,9 @@ export function bindBuiltinChatModel(registry: ModelRegistry, selected: Model): 
 		selected.api !== "antigravity-acp" ||
 		selected.kind === "image" ||
 		selected.baseUrl !== "local://agy-cli" ||
-		!registry.getDiscoveryProviderId(provider)
+		!registry.getDiscoveryProviderId(provider) ||
+		!registry.find(provider, imageModel) ||
+		getCustomApi(api)?.sourceId !== builtinProviderSource
 	)
 		return selected;
 	const current = registry.find(provider, selected.id);
@@ -112,8 +127,14 @@ export function bindBuiltinChatModel(registry: ModelRegistry, selected: Model): 
 export function createBuiltinHookLoader(result: LoadExtensionsResult, cwd: string, eventBus: EventBus) {
 	let pending: Promise<void> | undefined;
 	let loaded = false;
-	return (providerId: string | undefined, runner?: ExtensionRunner) => {
-		if (providerId !== provider || loaded) return;
+	return (model: Model | undefined, runner?: ExtensionRunner) => {
+		if (
+			loaded ||
+			model?.provider !== provider ||
+			model.api !== api ||
+			getCustomApi(api)?.sourceId !== builtinProviderSource
+		)
+			return;
 		return (pending ??= loadExtensionFromFactory(
 			installAntigravityHooks,
 			cwd,

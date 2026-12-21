@@ -54,11 +54,16 @@ function encodeAssistantMessage(
 ): AssistantMessage {
 	const toolCalls = message.content.filter((block): block is ToolCall => block.type === "toolCall");
 	if (toolCalls.length === 0) return message;
+	const rendered = definition.renderAssistantToolCalls(toolCalls, { tools });
+	if (message.content.some(block => block.type === "image")) {
+		const content = message.content.filter(block => block.type === "text" || block.type === "image");
+		content.push({ type: "text", text: rendered });
+		return { ...message, content };
+	}
 	const prose = message.content
 		.filter((block): block is TextContent => block.type === "text")
 		.map(block => block.text)
 		.join("\n");
-	const rendered = definition.renderAssistantToolCalls(toolCalls, { tools });
 	const text = prose.trim().length > 0 ? `${prose.trimEnd()}\n${rendered}` : rendered;
 	return { ...message, content: [{ type: "text", text }] };
 }

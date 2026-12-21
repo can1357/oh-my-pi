@@ -327,6 +327,20 @@ describe("in-band tool dialects", () => {
 		expect(resultText).toBe("<|im_system|>read<|im_middle|>## Return of functions.read:0\nFILE A<|im_end|>");
 	});
 
+	it("keeps assistant images between their captions when encoding a tool call", () => {
+		const turn = assistant([
+			{ type: "text", text: "before" },
+			{ type: "image", mimeType: "image/png", data: "YQ==" },
+			{ type: "text", text: "after" },
+			{ type: "toolCall", id: "read:0", name: "read", arguments: { path: "a.ts" } },
+		]);
+		const [encoded] = encodeInbandToolHistory([turn], "gemini", TOOLS);
+		expect(encoded.content).toEqual([
+			...turn.content.slice(0, 3),
+			{ type: "text", text: expect.stringContaining('default_api.read(path="a.ts")') },
+		]);
+	});
+
 	it("preserves media from consecutive tool results in wire order", () => {
 		const first = result("functions.read:0", "read", "clip");
 		const second = result("functions.read:1", "read", "preview");

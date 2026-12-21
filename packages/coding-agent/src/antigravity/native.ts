@@ -117,8 +117,16 @@ async function print(turn: PrintRun, args: string[], initialized: () => void): P
 	const timeout = setTimeout(abort, 60 * 60_000);
 	turn.signal?.addEventListener("abort", abort, { once: true });
 	const stderrPromise = Bun.readableStreamToText(child.stderr);
-	let emitted = false;
-	let sessionId = "";
+	let streamed = "";
+	let sessionId: string | undefined;
+	const observeSession = (id: unknown) => {
+		if (typeof id !== "string" || !id.trim()) return;
+		if ((turn.previous && id !== turn.previous) || (sessionId && id !== sessionId))
+			throw new Error("agy returned a different conversation ID during the turn.");
+		if (sessionId) return;
+		sessionId = id;
+		turn.onSession?.(id);
+	};
 	let contextTokens = 0;
 	let thoughtTokens = 0;
 	let result: Record<string, unknown> | undefined;
@@ -127,6 +135,8 @@ async function print(turn: PrintRun, args: string[], initialized: () => void): P
 		await child.stdin.end();
 		const decoder = new TextDecoder();
 		for await (const line of readLines(child.stdout, turn.signal)) {
+			turn.signal?.throwIfAborted();
+			if (result) continue;
 			let event: unknown;
 			try {
 				event = JSON.parse(decoder.decode(line));
@@ -136,14 +146,14 @@ async function print(turn: PrintRun, args: string[], initialized: () => void): P
 			if (!isRecord(event)) continue;
 			if (event.event === "init" && typeof event.conversation_id === "string") {
 				initialized();
-				sessionId = event.conversation_id;
-				turn.onSession?.(sessionId);
+				observeSession(event.conversation_id);
 			} else if (event.event === "step_update" && isRecord(event.step_update)) {
 				const update = event.step_update;
-				if (typeof update.conversation_id === "string") sessionId = update.conversation_id;
+				observeSession(update.conversation_id);
+				turn.signal?.throwIfAborted();
 				if (update.step_type === "agent_response") {
 					if (typeof update.text_delta === "string" && update.text_delta) {
-						emitted = true;
+						streamed += update.text_delta;
 						turn.onText(update.text_delta);
 					}
 					if (update.state === "DONE" && isRecord(update.usage)) {
@@ -169,9 +179,9 @@ async function print(turn: PrintRun, args: string[], initialized: () => void): P
 								: "started",
 					);
 				}
-			} else if (event.event === "result" && isRecord(event.result)) {
+			} else if (event.event === "result") {
+				if (!isRecord(event.result)) throw new Error("agy returned an invalid terminal result.");
 				result = event.result;
-				if (typeof result.conversation_id === "string") sessionId = result.conversation_id;
 				// Failed headless auth can otherwise wait for a browser after the terminal result.
 				if (result.status !== "SUCCESS") abort();
 			}
@@ -192,7 +202,16 @@ async function print(turn: PrintRun, args: string[], initialized: () => void): P
 			);
 			throw new Error((message?.trim() || JSON.stringify(result)).slice(0, 2000));
 		}
-		if (!emitted && typeof result.response === "string" && result.response) turn.onText(result.response);
+		observeSession(result.conversation_id);
+		turn.signal?.throwIfAborted();
+		if (!sessionId) throw new Error("agy returned no conversation ID.");
+		const response = typeof result.response === "string" ? result.response : "";
+		const hasText = /\S/.test(streamed);
+		if (!turn.onImageTool && !hasText && !/\S/.test(response))
+			throw new Error("agy returned an empty chat response.");
+		const remaining = response.startsWith(streamed) ? response.slice(streamed.length) : hasText ? "" : response;
+		if (remaining) turn.onText(remaining);
+		turn.signal?.throwIfAborted();
 		const usage = isRecord(result.usage) ? result.usage : undefined;
 		const input = numberField(usage?.input_tokens);
 		const output = numberField(usage?.output_tokens);

@@ -155,6 +155,85 @@ test.each(["earlier", "later", "restored", "explicit"] as const)(
 	},
 );
 
+test.each(["settings", "explicit thinking", "explicit scope", "disabled", "excluded"] as const)(
+	"cold UI resolves the higher-priority native default against the startup scope: %s",
+	async mode => {
+		await using tree = await sessionTree();
+		const fallback = getTestModel("anthropic");
+		const fallbackId = `${fallback.provider}/${fallback.id}`;
+		const preferred = "antigravity/gemini-4-carbon";
+		const settings = Settings.isolated({
+			modelRoles: { default: `${preferred}:high, ${fallbackId}:low` },
+			enabledModels: mode === "excluded" ? [fallbackId] : [preferred, fallbackId],
+			disabledProviders: mode === "disabled" ? [native.provider] : [],
+		});
+		tree.registry.authStorage.keys.setRuntime(fallback.provider, "test-key");
+		tree.registry.authStorage.keys.setRuntime(native.provider, "test-key");
+		const discover = vi
+			.spyOn(catalog, "fetchDynamicModels")
+			.mockResolvedValue(
+				catalog.parseAgyModelList("gemini-4-carbon-low\tCarbon (Low)\ngemini-4-carbon-high\tCarbon (High)"),
+			);
+		const session = await tree.open({
+			settings,
+			model: fallback,
+			modelFromSettings: true,
+			scopedModels: [{ model: fallback, thinkingLevel: ai.Effort.Low }],
+			scopedModelsFromSettings: mode !== "explicit scope",
+			thinkingLevel: ai.Effort.Low,
+			thinkingLevelFromSettings: mode !== "explicit thinking",
+		});
+		const nativeWins = mode === "settings" || mode === "explicit thinking";
+		expect(`${session.model?.provider}/${session.model?.id}`).toBe(nativeWins ? preferred : fallbackId);
+		if (nativeWins) expect(session.thinkingLevel).toBe(mode === "settings" ? ai.Effort.High : ai.Effort.Low);
+		expect(discover).toHaveBeenCalledTimes(nativeWins ? 1 : 0);
+	},
+);
+
+test("a static Antigravity extension keeps its own transport and request hooks", async () => {
+	await using tree = await sessionTree();
+	const model = {
+		...getTestModel("openai"),
+		provider: native.provider,
+		baseUrl: "https://example.invalid/v1",
+		id: "external-chat",
+	};
+	const session = await tree.open({
+		model,
+		extensions: [
+			pi =>
+				pi.registerProvider(model.provider, {
+					api: model.api,
+					baseUrl: model.baseUrl,
+					apiKey: "test-key",
+					models: catalog.parseAgyModelList(`${model.id}\tTest model`),
+				}),
+		],
+	});
+	ensureBuiltinProvider(tree.registry, model.provider);
+	expect(tree.registry.find(model.provider, model.id)?.api).toBe(model.api);
+	expect(tree.registry.getDiscoveryProviderId(model.provider)).toBeUndefined();
+	expect(requestHooks(session)).toHaveLength(0);
+});
+
+test("a dynamic extension's local chat model is not rebound to an absent built-in transport", async () => {
+	await using tree = await sessionTree();
+	const model = { ...other, provider: native.provider, api: "antigravity-acp", baseUrl: "local://agy-cli" };
+	const session = await tree.open({
+		model,
+		extensions: [
+			pi =>
+				pi.registerProvider(model.provider, {
+					api: model.api,
+					baseUrl: model.baseUrl,
+					fetchDynamicModels: async () => catalog.parseAgyModelList("external-chat\tTest model"),
+				}),
+		],
+	});
+	expect(session.model?.api).toBe(model.api);
+	expect(requestHooks(session)).toHaveLength(0);
+});
+
 test("a preselected Antigravity chat seed cannot dispatch to the legacy transport", async () => {
 	await using tree = await sessionTree();
 	const seed = { ...other, provider: native.provider, baseUrl: "local://agy-cli" };

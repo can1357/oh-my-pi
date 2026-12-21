@@ -172,6 +172,8 @@ test("only the host executes approved writes; simultaneous sessions and images s
 		},
 		noOwner: expect.stringContaining("working directory"),
 		readonly: [expect.objectContaining({ type: "text", text: "READ_ONLY" })],
+		recovered: [expect.objectContaining({ type: "text", text: "RECOVERED" })],
+		attempts: ["resume", "replay"],
 		unexpected: expect.stringContaining("unexpected native tool"),
 		pinned: expect.stringContaining("requested model"),
 		pinnedImage: expect.stringContaining("image driver"),
@@ -227,6 +229,60 @@ test("preserves pending tool outcomes, steering and host controls in order on ev
 	}
 });
 
+test("failed tool results retain their IDs without claiming the tool never ran", async () => {
+	const { content } = await preparePrompt(
+		{
+			messages: [
+				{
+					role: "toolResult",
+					toolName: "write",
+					toolCallId: "partial-1",
+					timestamp: 0,
+					isError: true,
+					content: [{ type: "text", text: "first write completed; second failed" }],
+				},
+			],
+		},
+		true,
+	);
+	expect(content).toMatch(/Tool error.*write.*partial-1.*first write completed/);
+	expect(content).not.toContain("was not run");
+});
+
+test("video replay uses previews for unavailable sources and distinguishes old from pending media", async () => {
+	await using tmp = await TempDir.create("antigravity-preview-");
+	const video = { type: "video" as const, videoId: "v", mimeType: "video/mp4", sourcePath: tmp.join("gone.mp4") };
+	const preview = { type: "image" as const, mimeType: "image/png", data: btoa("contact sheet") };
+	const missing = { role: "user" as const, content: [video], timestamp: 0 };
+	const unsupported = tmp.join("clip.mkv");
+	await Bun.write(unsupported, "not a preview");
+	for (const source of [
+		video,
+		{ ...video, sourcePath: "local://clip" },
+		{ ...video, sourcePath: unsupported, mimeType: "video/x-matroska" },
+	]) {
+		const input = await preparePrompt({ messages: [{ ...missing, content: [{ ...source, preview }] }] }, true);
+		try {
+			const [file] = await fs.readdir(input.attachmentDir!);
+			expect(input.content).toContain("Video preview only");
+			expect(await Bun.file(path.join(input.attachmentDir!, file)).text()).toBe("contact sheet");
+		} finally {
+			await input.dispose();
+		}
+		await expect(fs.stat(input.attachmentDir!)).rejects.toMatchObject({ code: "ENOENT" });
+	}
+	const history = await preparePrompt(
+		{ messages: [missing, createAssistantMessage("seen"), { ...missing, content: "continue" }] },
+		false,
+	);
+	try {
+		expect(history.content).toMatch(/Previous video unavailable.*seen.*continue/s);
+	} finally {
+		await history.dispose();
+	}
+	await expect(preparePrompt({ messages: [missing] }, false)).rejects.toThrow(/local video/);
+});
+
 test("stages historical media only for full replay and keeps current attachments distinct", async () => {
 	await using tmp = await TempDir.create("antigravity-replay-");
 	const video = tmp.join("clip.mp4");
@@ -239,7 +295,13 @@ test("stages historical media only for full replay and keeps current attachments
 				content: [
 					{ type: "image", mimeType: "image/png", data: btoa("before") },
 					{ type: "audio", mimeType: "audio/wav", data: btoa("sound") },
-					{ type: "video", mimeType: "video/mp4", videoId: "video", sourcePath: video },
+					{
+						type: "video",
+						mimeType: "video/mp4",
+						videoId: "video",
+						sourcePath: video,
+						preview: { type: "image", mimeType: "image/png", data: btoa("preview only") },
+					},
 				],
 			},
 			createAssistantMessage("describe the next one"),

@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AudioContent, ImageContent, TextContent, VideoReferenceContent } from "@oh-my-pi/pi-ai";
-import { prompt } from "@oh-my-pi/pi-utils";
+import { isEnoent, isEnotdir, prompt } from "@oh-my-pi/pi-utils";
 import attachmentTemplate from "./attachment.md" with { type: "text" };
 
 export type PromptPart = TextContent | ImageContent | AudioContent | VideoReferenceContent;
@@ -36,20 +36,29 @@ export function stageImage(dir: string, index: number, image: { data: string; mi
 	return stageFile(dir, index, { type: "image", data: image.data, mimeType: image.mimeType });
 }
 
-async function stageFile(dir: string, index: number, part: Exclude<PromptPart, TextContent>) {
+async function stageFile(dir: string, index: number, part: ImageContent | AudioContent) {
 	const mime = part.mimeType.split(";", 1)[0].trim().toLowerCase();
 	const extension = extensions[mime];
 	if (!extension || !mime.startsWith(`${part.type}/`)) throw new Error(`Unsupported attachment type: ${mime}.`);
 	const file = path.join(dir, `${part.type}-${index}.${extension}`);
-	if (part.type === "video") {
-		if (!path.isAbsolute(part.sourcePath)) throw new Error("Attach a local video file or provide a preview.");
+	const bytes = Buffer.from(part.data, "base64");
+	if (!bytes.length) throw new Error("The attachment is empty.");
+	await fs.writeFile(file, bytes, { flag: "wx", mode: 0o600 });
+	return file;
+}
+
+async function stageVideo(dir: string, index: number, part: VideoReferenceContent) {
+	const mime = part.mimeType.split(";", 1)[0].trim().toLowerCase();
+	const extension = extensions[mime];
+	if (!path.isAbsolute(part.sourcePath) || !mime.startsWith("video/") || !extension) return;
+	const file = path.join(dir, `video-${index}.${extension}`);
+	try {
 		await fs.copyFile(part.sourcePath, file, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
-		await fs.chmod(file, 0o600);
-	} else {
-		const bytes = Buffer.from(part.data, "base64");
-		if (!bytes.length) throw new Error("The attachment is empty.");
-		await fs.writeFile(file, bytes, { flag: "wx", mode: 0o600 });
+	} catch (error) {
+		if (isEnoent(error) || isEnotdir(error)) return;
+		throw error;
 	}
+	await fs.chmod(file, 0o600);
 	return file;
 }
 
@@ -68,15 +77,17 @@ export async function materializePrompt(parts: PromptPart[], replayEnd: number) 
 				continue;
 			}
 			dir ??= await fs.mkdtemp(path.join(os.tmpdir(), "agy-attachment-"));
-			const preview = part.type === "video" && !path.isAbsolute(part.sourcePath) ? part.preview : undefined;
-			const target = preview ? await stageImage(dir, index, preview) : await stageFile(dir, index, part);
+			const target = part.type === "video" ? await stageVideo(dir, index, part) : await stageFile(dir, index, part);
+			const preview = !target && part.type === "video" ? part.preview : undefined;
+			if (!target && !preview && index >= replayEnd)
+				throw new Error("Attach an available local video in a supported format or provide a preview.");
 			texts.push(
 				prompt
 					.render(attachmentTemplate, {
 						preview: Boolean(preview),
 						type: part.type,
 						rate: part.type === "audio" && part.format?.sampleRate,
-						path: target,
+						path: preview ? await stageImage(dir, index, preview) : target,
 					})
 					.trimEnd(),
 			);
