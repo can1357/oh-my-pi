@@ -19,7 +19,10 @@
 
 - Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
+- Typing in the `/rewind` filter keeps the selection near where you started instead of jumping to old turns that match half-typed words
 - Advisors now get a memory change only when it enters the session's system prompt; a change the session holds back to keep its prompt cache reaches them when it is applied ([#23992](https://github.com/can1357/oh-my-pi/pull/23992) by [@sjawhar](https://github.com/sjawhar))
+- `/copy` no longer lists hidden context messages, so pressing `Enter` right after resuming a session copies the last reply
+- `/copy` and `/annotate session` now navigate like `/rewind`: `←`/`→` jump between user turns and `f` filters turns by words. Browse a turn's blocks with `Tab` instead of `→`
 
 ### Fixed
 
@@ -33,6 +36,8 @@
 - Session ownership is reported as unknown, not available, if the daemon stalls while registering an offline claim ([#24659](https://github.com/can1357/oh-my-pi/pull/24659) by [@eggpeat](https://github.com/eggpeat)).
 - Rejected edits now retain a single explanation when they overlap an earlier operation in the same call ([#24534](https://github.com/can1357/oh-my-pi/pull/24534) by [@eggpeat](https://github.com/eggpeat)).
 - `read` now returns the requested bioRxiv or medRxiv preprint revision with version-specific article and PDF links. If the revision doesn’t exist, it returns the latest version and explains why ([#24528](https://github.com/can1357/oh-my-pi/pull/24528) by [@gudkovWay](https://github.com/gudkovWay)).
+- A memory summary that startup consolidation writes after the first prompt build no longer changes the prompt of a session whose first request already used it, and leaves no record that brings it back on resume; `/memory view` shows it only once the session's prompt carries it, and a session with no request yet still takes it ([#23992](https://github.com/can1357/oh-my-pi/pull/23992) by [@sjawhar](https://github.com/sjawhar))
+- A memory backend's prompt refresh (such as a Hindsight mental-model reload) that a request catches mid-render is now held for the next allowed rebuild instead of changing the prompt whose reply is being cached ([#23992](https://github.com/can1357/oh-my-pi/pull/23992) by [@sjawhar](https://github.com/sjawhar))
 - Starting `/live` mid-chat no longer fails when truncating an earlier message would split an emoji or icon ([#24515](https://github.com/can1357/oh-my-pi/pull/24515) by [@camjac251](https://github.com/camjac251)).
 - `tab.waitForText` now matches case-insensitively on non-native Tern tabs unless `exact` is set ([#24482](https://github.com/can1357/oh-my-pi/pull/24482) by [@eggpeat](https://github.com/eggpeat)).
 - `help://read` and its topics now work in `omp read` and through `read`, `grep`, and `bash` when a `read` override delegates without supplying its own documentation ([#24436](https://github.com/can1357/oh-my-pi/pull/24436) by [@DragonFSKY](https://github.com/DragonFSKY)).
@@ -43,8 +48,6 @@
 - On Linux and macOS, the browser profiles omp keeps for each project and each `app` browser now hold at most about 100 MB of downloaded pages and 100 MB of compiled scripts; logins and site data are not touched. Windows keeps Chromium's own limits ([#24581](https://github.com/can1357/oh-my-pi/pull/24581) by [@will-bogusz](https://github.com/will-bogusz))
 - Spotlight now keeps the `== a.ts` or `==> a.log <==` line a command printed above each section when shortening `bash` output other than test logs, instead of leaving lines under the previous section's label ([#24432](https://github.com/can1357/oh-my-pi/pull/24432) by [@will-bogusz](https://github.com/will-bogusz))
 - Returning to a long session within minutes of a recap or composer prediction no longer compacts a prompt the provider still has cached ([#24502](https://github.com/can1357/oh-my-pi/pull/24502) by [@will-bogusz](https://github.com/will-bogusz))
-- A memory summary that startup consolidation writes after the first prompt build no longer changes the prompt of a session whose first request already used it, and leaves no record that brings it back on resume; `/memory view` shows it only once the session's prompt carries it, and a session with no request yet still takes it ([#23992](https://github.com/can1357/oh-my-pi/pull/23992) by [@sjawhar](https://github.com/sjawhar))
-- A memory backend's prompt refresh (such as a Hindsight mental-model reload) that a request catches mid-render is now held for the next allowed rebuild instead of changing the prompt whose reply is being cached ([#23992](https://github.com/can1357/oh-my-pi/pull/23992) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.15] - 2026-12-27
 
