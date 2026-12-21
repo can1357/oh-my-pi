@@ -119,8 +119,8 @@ interface Lender {
 	 * them whatever their expiry: the predecessor's token lasts only until that listing.
 	 */
 	adopted: Set<string>;
-	/** Whether this lender's first successful listing has adopted its rows; until then a replaced source's answers still count. */
-	reconciled: boolean;
+	/** Registration order; a refresh asked a lender registered before the provider's last reconciled one gets that one's answer. */
+	readonly seq: number;
 	timer: Timer | undefined;
 	listing: Promise<void> | undefined;
 }
@@ -146,6 +146,9 @@ export class CredentialSources {
 	readonly #rows = new Map<number, LentRow>();
 	readonly #blocks = new Map<number, Map<string, LentBlock>>();
 	readonly #listeners = new Set<() => void>();
+	/** Highest {@link Lender.seq} of each provider whose first successful listing has adopted its rows. */
+	readonly #reconciled = new Map<string, number>();
+	#seq = 0;
 	#closed = false;
 
 	/**
@@ -166,7 +169,7 @@ export class CredentialSources {
 			abort: new AbortController(),
 			rows: previous?.rows ?? new Map(),
 			adopted: new Set(previous?.rows.keys() ?? []),
-			reconciled: false,
+			seq: ++this.#seq,
 			timer: undefined,
 			listing: undefined,
 		};
@@ -279,14 +282,34 @@ export class CredentialSources {
 		signal?: AbortSignal,
 	): Promise<OAuthCredentials> {
 		const row = this.#rows.get(id);
-		const lender = row && this.#lenders.get(row.provider);
+		let lender = row && this.#lenders.get(row.provider);
 		if (!row || !lender || row.provider !== provider) throw unavailable(provider, "it is no longer lent");
-		let fetched: SourcedOAuthCredential | null;
-		try {
-			fetched = await lender.source.fetch(row.key, signal);
-		} catch (error) {
-			if (signal?.aborted) throw error;
-			throw unavailable(provider, `its source failed: ${String(error)}`, error);
+		// Whether a lender registered after `of` has listed successfully, which ends `of`'s say over the provider's logins.
+		const superseded = (of: Lender): boolean => (this.#reconciled.get(row.provider) ?? 0) > of.seq;
+		const ask = async (of: Lender): Promise<SourcedOAuthCredential | null> => {
+			try {
+				return await of.source.fetch(row.key, signal);
+			} catch (error) {
+				if (signal?.aborted) throw error;
+				throw unavailable(provider, `its source failed: ${String(error)}`, error);
+			}
+		};
+		const current = () => {
+			const live = this.#rows.get(id);
+			return { live, successor: live && this.#lenders.get(row.provider) };
+		};
+		let fetched = await ask(lender);
+		// A source replaced while this refresh waited speaks for the login only until a later lender's first
+		// successful listing; after that the provider's current lender answers instead, whatever the replaced
+		// source's answer carried. The same source object lent again in the same turn is not a replacement.
+		let { live, successor } = current();
+		if (successor && successor !== lender && successor.source !== lender.source && superseded(lender)) {
+			fetched = await ask(successor);
+			lender = successor;
+			({ live, successor } = current());
+			if (successor && successor !== lender && successor.source !== lender.source && superseded(lender)) {
+				throw unavailable(provider, "its source was replaced while this refresh waited");
+			}
 		}
 		if (fetched === null) {
 			// A source replaced while this refresh waited no longer speaks for the provider's logins:
@@ -298,20 +321,14 @@ export class CredentialSources {
 			}
 			throw unavailable(provider, "its source no longer lends it");
 		}
-		// A source replaced while this refresh waited speaks for the login only until its successor's
-		// first successful listing; an answer that lands later is the predecessor's whatever token it
-		// carries. Until that listing, and for the same source lent again in the same turn, the answer is
+		// Until a later listing, and for the same source object lent again in the same turn, the answer is
 		// compared by access alone: the same token under a later expiry is still the login this refresh
 		// attempted, a forced caller hands an `expires: 0` copy of it, and a listing that already lent
 		// the token this answer carries leaves nothing to refuse either.
 		const credential = lend(fetched);
 		if (!credential) throw unavailable(provider, "its source returned no usable token");
-		const live = this.#rows.get(id);
-		const successor = live && this.#lenders.get(row.provider);
-		if (successor && successor !== lender && successor.source !== lender.source && successor.reconciled) {
-			throw unavailable(provider, "its source was replaced while this refresh waited");
-		}
 		if (
+			live &&
 			successor &&
 			successor !== lender &&
 			live.credential.access !== attempted.access &&
@@ -429,7 +446,7 @@ export class CredentialSources {
 				return;
 			}
 			if (this.#lenders.get(lender.provider) !== lender) return;
-			lender.reconciled = true;
+			this.#reconciled.set(lender.provider, Math.max(this.#reconciled.get(lender.provider) ?? 0, lender.seq));
 			if (this.#merge(lender, listed)) this.#emit();
 		})().finally(() => {
 			lender.listing = undefined;

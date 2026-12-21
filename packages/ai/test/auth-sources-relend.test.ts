@@ -34,9 +34,14 @@ function saved(credential: SourcedOAuthCredential): OAuthCredential {
 	return { ...credential, type: "oauth", refresh: REMOTE_REFRESH_SENTINEL };
 }
 
+/** The credential `rows` lends under `key`, as a source's `fetch` answers it. */
+function answerFor(rows: SourcedCredential[], key: string): SourcedOAuthCredential | null {
+	return rows.find(entry => entry.key === key)?.credential ?? null;
+}
+
 /** A source that answers every listing with `rows` at once. */
 function immediate(rows: SourcedCredential[]): CredentialSource {
-	return { list: async () => rows, fetch: async () => null };
+	return { list: async () => rows, fetch: async key => answerFor(rows, key) };
 }
 
 /** A source whose first listing waits for `release()`, like a CLI-backed source under load. */
@@ -48,7 +53,7 @@ function held(rows: SourcedCredential[]): { source: CredentialSource; release: (
 				await gate.promise;
 				return rows;
 			},
-			fetch: async () => null,
+			fetch: async key => answerFor(rows, key),
 		},
 		release: () => gate.resolve(),
 	};
@@ -154,7 +159,7 @@ describe("CredentialSources relend", () => {
 		expect(sources.active(PROVIDER).map(lent => lent.credential.access)).toEqual(["token-a-2"]);
 	});
 
-	test("a replaced source's late answer to a refresh removes none of the logins its successor lends", async () => {
+	test("a replaced source's late `null` answer to a refresh removes none of the logins its successor lends", async () => {
 		const answer = Promise.withResolvers<null>();
 		sources.set(PROVIDER, { list: async () => [login("a", "token-a")], fetch: () => answer.promise });
 		await sources.sync();
@@ -167,8 +172,9 @@ describe("CredentialSources relend", () => {
 		sources.set(PROVIDER, immediate([login("a", "token-a")]));
 		await sources.sync();
 
+		// The old source's `null` no longer decides: the successor, which already listed, answers for the login.
 		answer.resolve(null);
-		expect(await refresh).toContain("no longer lends it");
+		expect(await refresh).toContain("holds no newer token");
 		expect(sources.active(PROVIDER).map(lent => lent.credential.access)).toEqual(["token-a"]);
 	});
 
@@ -206,6 +212,36 @@ describe("CredentialSources relend", () => {
 		expect(sources.active(PROVIDER).map(lent => lent.credential.access)).toEqual(["token-a-3"]);
 	});
 
+	test("a replaced source's late `null` answer inside the relend window removes none of the logins its successor took over", async () => {
+		const answer = Promise.withResolvers<null>();
+		let changes = 0;
+		sources.onChange(() => {
+			changes++;
+		});
+		const first = login("a", "token-a");
+		sources.set(PROVIDER, { list: async () => [first], fetch: () => answer.promise });
+		await sources.sync();
+		const [row] = sources.active(PROVIDER);
+		expect(row).toBeDefined();
+		const refresh = sources.refetch(PROVIDER, row!.id, row!.credential).catch((error: Error) => error.message);
+
+		// Session setup replaces the source while the refresh still waits for the old one; the new one has not listed yet.
+		const next = held([first]);
+		sources.remove(PROVIDER);
+		sources.set(PROVIDER, next.source);
+
+		// The old source stopped lending the login, but it no longer speaks for the provider's logins: the
+		// refresh is refused, the pool is not told the login is gone, and the successor's listing decides.
+		answer.resolve(null);
+		expect(await refresh).toContain("no longer lends it");
+		expect(sources.active(PROVIDER).map(lent => lent.id)).toEqual([row?.id]);
+
+		next.release();
+		await sources.sync();
+		expect(sources.active(PROVIDER).map(lent => lent.id)).toEqual([row?.id]);
+		expect(changes).toBe(1);
+	});
+
 	test("a replaced source's late token answer during the relend window does not outlast the successor's first listing", async () => {
 		const answer = Promise.withResolvers<SourcedOAuthCredential | null>();
 		sources.set(PROVIDER, { list: async () => [outliving("a", "token-a", 2 * HOUR)], fetch: () => answer.promise });
@@ -232,17 +268,14 @@ describe("CredentialSources relend", () => {
 		expect(sources.lends(PROVIDER, "old-source-rotated")).toBe(false);
 	});
 
-	test("a replaced source's late token answer after the successor listed is refused and saves nothing", async () => {
+	test("a replaced source's late token answer after the successor listed is replaced by the successor's own answer and saves nothing", async () => {
 		const answer = Promise.withResolvers<SourcedOAuthCredential | null>();
 		sources.set(PROVIDER, { list: async () => [outliving("a", "token-a", 2 * HOUR)], fetch: () => answer.promise });
 		await sources.sync();
 		const [row] = sources.active(PROVIDER);
 		const attempted = row!.credential;
 		const expectedData = serializeCredential(PROVIDER, attempted)!.data;
-		const refresh = sources.refetch(PROVIDER, row!.id, attempted).then(
-			() => "returned",
-			(error: Error) => error.message,
-		);
+		const refresh = sources.refetch(PROVIDER, row!.id, attempted);
 
 		const next = held([outliving("a", "successor-token", HOUR / 2)]);
 		sources.remove(PROVIDER);
@@ -250,42 +283,119 @@ describe("CredentialSources relend", () => {
 		next.release();
 		await sources.sync();
 
+		// The old source's answer is the predecessor's; the refresh gets what the successor lends now.
 		answer.resolve({ access: "old-source-rotated", expires: Date.now() + HOUR, email: "a@example.com" });
-		expect(await refresh).toEqual(expect.stringContaining("replaced while this refresh waited"));
-		expect(
-			sources.updateIfMatches(
-				row!.id,
-				expectedData,
-				saved({ access: "old-source-rotated", expires: Date.now() + HOUR, email: "a@example.com" }),
-			),
-		).toBe(false);
+		const refreshed = await refresh;
+		expect(refreshed.access).toBe("successor-token");
+		// The row is the successor's already; a save against the predecessor's row data changes nothing.
+		expect(sources.updateIfMatches(row!.id, expectedData, saved(refreshed))).toBe(false);
 		expect(sources.active(PROVIDER).map(lent => lent.credential.access)).toEqual(["successor-token"]);
+		expect(sources.lends(PROVIDER, "old-source-rotated")).toBe(false);
 	});
 
-	test("a replaced source's late token answer is refused once a different source listed the same token", async () => {
+	test("a replaced source's late token answer is replaced by the successor's once it listed the same token", async () => {
 		const answer = Promise.withResolvers<SourcedOAuthCredential | null>();
-		sources.set(PROVIDER, { list: async () => [login("a", "token-a")], fetch: () => answer.promise });
+		const first = login("a", "token-a");
+		sources.set(PROVIDER, { list: async () => [first], fetch: () => answer.promise });
 		await sources.sync();
 		const [row] = sources.active(PROVIDER);
 		const attempted = row!.credential;
-		const refresh = sources.refetch(PROVIDER, row!.id, attempted).then(
-			() => "returned",
-			(error: Error) => error.message,
-		);
+		const expectedData = serializeCredential(PROVIDER, attempted)!.data;
+		const refresh = sources.refetch(PROVIDER, row!.id, attempted);
 
 		// Another source takes the provider over and lists the very token the row holds.
-		const next = held([login("a", "token-a")]);
+		const next: CredentialSource = {
+			list: async () => [first],
+			fetch: async () => login("a", "successor-token-2").credential,
+		};
 		sources.remove(PROVIDER);
-		sources.set(PROVIDER, next.source);
-		next.release();
+		sources.set(PROVIDER, next);
 		await sources.sync();
 		expect(sources.active(PROVIDER).map(lent => [lent.id, lent.credential.access])).toEqual([[row?.id, "token-a"]]);
 
 		// The old source's answer names another login; the row is the successor's now.
 		answer.resolve({ access: "old-source-rotated", expires: Date.now() + HOUR, email: "other@example.com" });
-		expect(await refresh).toEqual(expect.stringContaining("replaced while this refresh waited"));
-		expect(sources.active(PROVIDER).map(lent => lent.credential.access)).toEqual(["token-a"]);
+		const refreshed = await refresh;
+		expect(refreshed.access).toBe("successor-token-2");
+		expect(sources.updateIfMatches(row!.id, expectedData, saved(refreshed))).toBe(true);
+		expect(sources.active(PROVIDER).map(lent => lent.credential.access)).toEqual(["successor-token-2"]);
 		expect(sources.lends(PROVIDER, "old-source-rotated")).toBe(false);
+	});
+
+	test("a replaced source's late answer is replaced by `null` from the successor once it listed", async () => {
+		const answer = Promise.withResolvers<SourcedOAuthCredential | null>();
+		sources.set(PROVIDER, { list: async () => [login("a", "token-a")], fetch: () => answer.promise });
+		await sources.sync();
+		const [row] = sources.active(PROVIDER);
+		const refresh = sources.refetch(PROVIDER, row!.id, row!.credential).catch((error: Error) => error.message);
+
+		// The successor listed the login, then stops lending it when asked.
+		const next: CredentialSource = { list: async () => [login("a", "token-a")], fetch: async () => null };
+		sources.remove(PROVIDER);
+		sources.set(PROVIDER, next);
+		await sources.sync();
+
+		answer.resolve({ access: "old-source-rotated", expires: Date.now() + HOUR, email: "a@example.com" });
+		expect(await refresh).toContain("no longer lends it");
+		expect(sources.active(PROVIDER)).toHaveLength(0);
+	});
+
+	test("a replaced source's late token answer is replaced by the current lender's after a second handoff", async () => {
+		const answer = Promise.withResolvers<SourcedOAuthCredential | null>();
+		const first = login("a", "token-a");
+		sources.set(PROVIDER, { list: async () => [first], fetch: () => answer.promise });
+		await sources.sync();
+		const [row] = sources.active(PROVIDER);
+		const attempted = row!.credential;
+		const expectedData = serializeCredential(PROVIDER, attempted)!.data;
+		const refresh = sources.refetch(PROVIDER, row!.id, attempted);
+
+		// A second source lists the same token; a third takes over and has not listed yet.
+		sources.set(PROVIDER, immediate([first]));
+		await sources.sync();
+		const third = held([first]);
+		sources.remove(PROVIDER);
+		sources.set(PROVIDER, {
+			list: third.source.list,
+			fetch: async () => login("a", "current-lender-token").credential,
+		});
+
+		answer.resolve({ access: "stale-rotated", expires: Date.now() + HOUR, email: "other@example.com" });
+		const refreshed = await refresh;
+		expect(refreshed.access).toBe("current-lender-token");
+		expect(sources.updateIfMatches(row!.id, expectedData, saved(refreshed))).toBe(true);
+		expect(sources.active(PROVIDER).map(lent => lent.credential.access)).toEqual(["current-lender-token"]);
+		expect(sources.lends(PROVIDER, "stale-rotated")).toBe(false);
+		third.release();
+		await sources.sync();
+		expect(sources.active(PROVIDER).map(lent => lent.credential.access)).toEqual(["token-a"]);
+	});
+
+	test("a second replacement by another source while the successor's answer is waited for refuses the refresh", async () => {
+		const answer = Promise.withResolvers<SourcedOAuthCredential | null>();
+		const successors = Promise.withResolvers<SourcedOAuthCredential | null>();
+		const first = login("a", "token-a");
+		sources.set(PROVIDER, { list: async () => [first], fetch: () => answer.promise });
+		await sources.sync();
+		const [row] = sources.active(PROVIDER);
+		const attempted = row!.credential;
+		const refresh = sources.refetch(PROVIDER, row!.id, attempted).catch((error: Error) => error.message);
+
+		// A second source takes over and lists the same token; the first one's late answer sends the refresh to it.
+		sources.remove(PROVIDER);
+		sources.set(PROVIDER, { list: async () => [first], fetch: () => successors.promise });
+		await sources.sync();
+		answer.resolve({ access: "old-rotated", expires: Date.now() + HOUR, email: "a@example.com" });
+		await settle();
+
+		// A third source takes over and lists while the second one's answer is still waited for.
+		sources.remove(PROVIDER);
+		sources.set(PROVIDER, immediate([first]));
+		await sources.sync();
+		successors.resolve({ access: "second-rotated", expires: Date.now() + HOUR, email: "a@example.com" });
+		expect(await refresh).toContain("replaced while this refresh waited");
+		expect(sources.active(PROVIDER).map(lent => lent.credential.access)).toEqual(["token-a"]);
+		expect(sources.lends(PROVIDER, "second-rotated")).toBe(false);
 	});
 
 	test("a refresh answered by a source lent again in the same turn still gets its token", async () => {
@@ -335,6 +445,33 @@ describe("CredentialSources relend", () => {
 
 		answer.resolve(rotated.credential);
 		expect((await refresh).access).toBe("token-a-2");
+	});
+
+	test("a refresh answered by a source lent again in the same turn is refused when its new listing lends another token than the answer", async () => {
+		const answer = Promise.withResolvers<SourcedOAuthCredential | null>();
+		const first = outliving("a", "token-a", HOUR);
+		const relisted = outliving("a", "token-a-2", HOUR);
+		let listings = 0;
+		const source: CredentialSource = {
+			list: async () => [listings++ === 0 ? first : relisted],
+			fetch: () => answer.promise,
+		};
+		sources.set(PROVIDER, source);
+		await sources.sync();
+		const [row] = sources.active(PROVIDER);
+		const refresh = sources.refetch(PROVIDER, row!.id, row!.credential).catch((error: Error) => error.message);
+
+		// Session setup lends the same source again; its listing lends a token the waiting answer does not carry.
+		sources.remove(PROVIDER);
+		sources.set(PROVIDER, source);
+		await sources.sync();
+		expect(sources.active(PROVIDER).map(lent => lent.credential.access)).toEqual(["token-a-2"]);
+
+		// The row is the relisting's; an answer naming a third token speaks for neither and is refused.
+		answer.resolve({ access: "token-a-3", expires: Date.now() + HOUR, email: "a@example.com" });
+		expect(await refresh).toContain("replaced while this refresh waited");
+		expect(sources.active(PROVIDER).map(lent => lent.credential.access)).toEqual(["token-a-2"]);
+		expect(sources.lends(PROVIDER, "token-a-3")).toBe(false);
 	});
 
 	test("a source that stops lending a login while it is still the provider's lender removes it", async () => {
