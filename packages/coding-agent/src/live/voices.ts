@@ -1,9 +1,18 @@
-/**
- * Additional voices in Codex's RealtimeVoicesList.v3 that the ChatGPT settings picker can omit.
- * Only use these known realtime IDs as fallbacks, not every name suggested by the settings UI.
- */
-const ADDITIONAL_CODEX_VOICES = [
+import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { LIVE_MODEL } from "./protocol";
+
+/** `live.voice` suggestions: session IDs labelled with the names Codex shows. */
+export const LIVE_VOICE_OPTIONS = [
+	{ value: "fathom", label: "Arbor" },
+	{ value: "vale", label: "Vale" },
+	{ value: "juniper", label: "Juniper" },
 	{ value: "bubbie", label: "Bubbie" },
+	{ value: "breeze", label: "Breeze" },
+	{ value: "orbit", label: "Spruce" },
+	{ value: "maple", label: "Maple" },
+	{ value: "ember", label: "Ember" },
+	{ value: "cove", label: "Cove" },
+	{ value: "glimmer", label: "Sol" },
 	{ value: "aube", label: "Aube" },
 	{ value: "rivage", label: "Rivage" },
 	{ value: "miko", label: "Miko" },
@@ -16,23 +25,9 @@ const ADDITIONAL_CODEX_VOICES = [
 	{ value: "haetsal", label: "Haetsal" },
 	{ value: "viola", label: "Viola" },
 	{ value: "rio", label: "Rio" },
-	{ value: "tinta", label: "Tinta" },
-] as const;
-
-/** `live.voice` suggestions: session IDs labelled with the names Codex shows. */
-export const LIVE_VOICE_OPTIONS = [
-	{ value: "fathom", label: "Arbor" },
-	{ value: "vale", label: "Vale" },
-	{ value: "juniper", label: "Juniper" },
-	{ value: "breeze", label: "Breeze" },
-	{ value: "orbit", label: "Spruce" },
-	{ value: "maple", label: "Maple" },
-	{ value: "ember", label: "Ember" },
-	{ value: "cove", label: "Cove" },
-	{ value: "glimmer", label: "Sol" },
-	...ADDITIONAL_CODEX_VOICES,
 	{ value: "tonada", label: "Tonada" },
 	{ value: "faro", label: "Faro" },
+	{ value: "tinta", label: "Tinta" },
 	{ value: "arrullo", label: "Arrullo" },
 ] as const;
 
@@ -52,12 +47,19 @@ export function matchLiveVoice(requested: string, voices: readonly LiveVoice[]):
 	const match = voices.find(entry => same(entry.voice)) ?? voices.find(entry => same(entry.name));
 	if (match) return match.voice;
 	if (voices.length === 0) throw new Error("Codex returned no live voices.");
-	const additional = ADDITIONAL_CODEX_VOICES.find(entry => same(entry.value) || same(entry.label));
-	if (additional) return additional.value;
+	const fallbackIds = resolveCatalogAxis(
+		{ provider: "openai-codex", api: "openai-codex-responses", id: LIVE_MODEL },
+		"voiceFallbackIds",
+	);
+	if (Array.isArray(fallbackIds)) {
+		for (const id of fallbackIds) {
+			if (typeof id === "string" && same(id)) return id;
+		}
+	}
 	const available = voices.map(entry =>
 		entry.name.localeCompare(entry.voice, undefined, { sensitivity: "base" }) === 0
 			? entry.name
 			: `${entry.name} (${entry.voice})`,
 	);
-	throw new Error(`Live voice "${wanted}" is not available. Available voices: ${available.join(", ")}.`);
+	throw new Error(`Live voice "${wanted}" is not available. Account picker voices: ${available.join(", ")}.`);
 }

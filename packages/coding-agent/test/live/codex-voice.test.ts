@@ -103,11 +103,18 @@ describe("Codex live voice", () => {
 		expect(signals.map(signal => signal.session.audio)).toEqual([{ output: { voice: "account-id" } }]);
 	});
 
+	test("a picker-only suggestion cannot be signaled without an account match", async () => {
+		const { outcome, signals } = await signalCodex({ voice: "tonada" }, [{ voice: "juniper", name: "Juniper" }]);
+
+		expect(outcome?.message).toBe('Live voice "tonada" is not available. Account picker voices: Juniper.');
+		expect(signals).toEqual([]);
+	});
+
 	test("an unknown voice fails before signaling, naming the account's voices", async () => {
 		const { outcome, signals } = await signalCodex({ voice: "marin" });
 
 		expect(outcome?.message).toBe(
-			'Live voice "marin" is not available. Available voices: Arbor (fathom), Juniper, Sol (glimmer).',
+			'Live voice "marin" is not available. Account picker voices: Arbor (fathom), Juniper, Sol (glimmer).',
 		);
 		expect(signals).toEqual([]);
 	});

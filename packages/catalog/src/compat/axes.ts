@@ -435,6 +435,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"cost-patch": { key: "costPatch", set: "catalog", shape: "object" },
 	"cost-fallback": { key: "costFallback", set: "catalog", shape: "object" },
 	"voice-duration-rates": { key: "voiceDurationRates", set: "catalog", shape: "object" },
+	"voice-fallback-ids": { key: "voiceFallbackIds", set: "catalog", shape: "array" },
 	/**
 	 * The host bills cache-hit input tokens at the full input rate (no cache
 	 * discount), so the built row's `cacheRead` tracks its live `input` price.
