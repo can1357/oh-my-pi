@@ -232,21 +232,29 @@ describe("smolscan compaction", () => {
 				fakeReply("First answer."),
 				{ role: "user", content: "Second turn kept live", timestamp: Date.now() },
 			],
+			opts?: { autoContinue?: boolean; keepRecentTokens?: number; isStreaming?: boolean },
 		) {
 			const sessionManager = SessionManager.inMemory();
 			for (const message of seedMessages) sessionManager.appendMessage(message);
 			const agent = new Agent({
-				initialState: { model: SMOL_MODEL, systemPrompt: [], tools: [], messages: seedMessages },
+				initialState: {
+					model: SMOL_MODEL,
+					systemPrompt: [],
+					tools: [],
+					messages: seedMessages,
+					isStreaming: opts?.isStreaming ?? false,
+				},
 			});
 			const notices: string[] = [];
+			const resumes: unknown[] = [];
 			const fields: Record<string, unknown> = {
 				agent,
 				sessionManager,
 				settings: Settings.isolated({
 					modelRoles: { smol: `${SMOL_MODEL.provider}/${SMOL_MODEL.id}` },
 					"compaction.methodOrder": ["smolscan", "soft"],
-					"compaction.keepRecentTokens": 1,
-					"compaction.autoContinue": false,
+					"compaction.keepRecentTokens": opts?.keepRecentTokens ?? 1,
+					"compaction.autoContinue": opts?.autoContinue ?? false,
 					"compaction.asyncEnabled": false,
 				}),
 				modelRegistry: {
@@ -263,6 +271,7 @@ describe("smolscan compaction", () => {
 				messages: () => agent.state.messages,
 				nonMessageTokenSource: () => ({}),
 				emitNotice: (_level: string, message: string) => notices.push(message),
+				scheduleCompactionContinuation: (payload: unknown) => resumes.push(payload),
 				buildDisplaySessionContext: () => sessionManager.buildSessionContext(),
 				replaceMessagesFromSessionContext: (messages: AgentMessage[]) => agent.replaceMessages(messages),
 				obfuscateTextForProvider: (text: string | undefined) => text,
@@ -271,7 +280,7 @@ describe("smolscan compaction", () => {
 			const host = new Proxy(fields, {
 				get: (target, key) => (typeof key !== "string" || key in target ? target[key as string] : () => undefined),
 			}) as unknown as SessionMaintenanceHost;
-			return { maintenance: new SessionMaintenance(host), sessionManager, notices };
+			return { maintenance: new SessionMaintenance(host), sessionManager, notices, resumes };
 		}
 
 		it("falls back to the next configured method when @smol fails during plain /compact", async () => {
@@ -325,6 +334,52 @@ describe("smolscan compaction", () => {
 
 			expect(softSpy).not.toHaveBeenCalled();
 			expect(notices).toEqual([]);
+		});
+
+		it("resumes an interrupted turn when fallback ends in ManualCompactionNoOpError", async () => {
+			const { maintenance, notices, resumes } = createMaintenance(undefined, {
+				autoContinue: true,
+				keepRecentTokens: 100_000,
+				isStreaming: true,
+			});
+			vi.spyOn(ai, "completeSimple").mockResolvedValue({
+				...fakeReply(""),
+				stopReason: "error",
+				errorMessage: "socket closed",
+			});
+
+			await expect(maintenance.compact()).rejects.toBeInstanceOf(compactionModule.ManualCompactionNoOpError);
+
+			expect(notices.some(n => n.includes("smolscan compaction failed (socket closed)"))).toBe(true);
+			expect(resumes).toHaveLength(1);
+		});
+
+		it("throws CompactionCancelledError without committing or resuming when aborted mid-call", async () => {
+			const { maintenance, sessionManager, resumes } = createMaintenance(undefined, {
+				autoContinue: true,
+				isStreaming: true,
+			});
+			const started = Promise.withResolvers<void>();
+			const finished = Promise.withResolvers<AssistantMessage>();
+			vi.spyOn(ai, "completeSimple").mockImplementation((_model, _context, options) => {
+				started.resolve();
+				options?.signal?.addEventListener(
+					"abort",
+					() => finished.resolve({ ...fakeReply(""), stopReason: "aborted" }),
+					{ once: true },
+				);
+				return finished.promise;
+			});
+			const softSpy = vi.spyOn(compactionModule, "compact");
+
+			const pending = maintenance.compact();
+			await started.promise;
+			maintenance.abortCompaction("user-cancel");
+
+			await expect(pending).rejects.toBeInstanceOf(compactionModule.CompactionCancelledError);
+			expect(softSpy).not.toHaveBeenCalled();
+			expect(resumes).toEqual([]);
+			expect(sessionManager.getBranch().find(e => e.type === "compaction")).toBeUndefined();
 		});
 	});
 

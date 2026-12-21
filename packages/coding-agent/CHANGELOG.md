@@ -40,6 +40,7 @@
 ### Fixed
 
 - `omp update` now updates through mise under the tool name your mise config uses (such as the `oh-my-pi` shorthand) instead of overwriting the binary ([#23624](https://github.com/can1357/oh-my-pi/pull/23624) by [@a-glapinski](https://github.com/a-glapinski)).
+- Surfaced `@smol` model call failures during smolscan compaction so plain `/compact` and auto/idle smolscan fall back to the next configured method and `/compact smolscan` reports the error instead of committing deterministic fallback marks ([#23773](https://github.com/can1357/oh-my-pi/pull/23773) by [@SlimeSB](https://github.com/SlimeSB)).
 
 ## [19.8.6] - 2026-12-20
 
