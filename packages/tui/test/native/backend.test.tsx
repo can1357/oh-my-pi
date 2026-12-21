@@ -4,7 +4,6 @@ import {
 	createSurface,
 	For,
 	type JSXNode,
-	type KeyEvent,
 	type Reveal,
 	type ScrollRequest,
 	Show,
@@ -18,10 +17,16 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { CONPTY_CHUNK_BYTES } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { parseTspApc } from "@oh-my-pi/pi-tui/native/apc";
-import { NativeBackend, RESYNC_INTERVAL_MS, STALLED_ACK_MS } from "@oh-my-pi/pi-tui/native/backend";
+import {
+	NativeBackend,
+	type NativeBackendOptions,
+	RESYNC_INTERVAL_MS,
+	STALLED_ACK_MS,
+} from "@oh-my-pi/pi-tui/native/backend";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { BLOB_REPLY_MS, TspConnection } from "@oh-my-pi/pi-tui/native/connection";
+import { setLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import type { TspEvent, TspOp } from "@oh-my-pi/pi-wire";
 import { FakeTern, type FakeTernOptions, ManualClock, type ModelDocument, sha256 } from "./fake-tern";
 
@@ -61,7 +66,7 @@ afterEach(() => {
 async function mount(
 	template: () => SurfaceTemplate,
 	options: FakeTernOptions = {},
-	onKey?: (key: KeyEvent) => boolean,
+	backendOptions: Partial<NativeBackendOptions> = {},
 ): Promise<Harness> {
 	const tern = new FakeTern(options);
 	const clock = new ManualClock();
@@ -69,7 +74,7 @@ async function mount(
 	tern.pump();
 	const connection = (await pending)!;
 	const surface = createSurface(template);
-	const backend = new NativeBackend({ surface, id: "s:t", onKey });
+	const backend = new NativeBackend({ surface, id: "s:t", ...backendOptions });
 	let seen = 0;
 	const h: Harness = {
 		tern,
@@ -359,6 +364,17 @@ describe("native reconciler", () => {
 		expect(h.doc().tree("main/0").p).toEqual({ stream: true, text: "Bye" });
 	});
 
+	it("splices whole emoji when a neighbour shares half of their surrogate pair", async () => {
+		const text = signal("Thank you! 🙂😊");
+		const h = await mount(() => ({ dock: <editor text={text} /> }));
+		// 🙂, 😊 and 💜 share their first half; 🔥 and 🤥 share their second.
+		expect(h.run(() => text.set("Thank you! 😊"))).toEqual([["splice", "dock/0", 11, 2, ""]]);
+		for (const next of ["Thank you! 💜😊", "Thank you! 💜🔥", "Thank you! 💜🤥", "Thank you! 🤥"]) {
+			h.run(() => text.set(next));
+			expect(h.doc().tree("dock/0").p).toMatchObject({ text: next });
+		}
+	});
+
 	it("holds a streaming md's partial table row until its line ends", async () => {
 		const text = signal("| a | b |\n|---|---|\n| 1 | 2 |\n| 3");
 		const h = await mount(() => ({ main: <md stream={true}>{text}</md> }));
@@ -622,6 +638,35 @@ describe("native reconciler", () => {
 		expect(h.doc().settled.has("main/call")).toBe(true);
 	});
 
+	it("settles a finished block again after moving it, so it never blocks eviction", async () => {
+		const row = (key: string) => <text key={key} ref={settle} text={key} />;
+		const [a, b, c] = [row("a"), row("b"), row("c")];
+		const order = signal([a, b, c]);
+		const h = await mount(() => ({ main: () => order() }));
+		const ops = h.run(() => order.set([c, a, b]));
+		expect(ops).toEqual([
+			["move", "main/c", "main", "main/a"],
+			["settle", "main/c"],
+		]);
+		expect([...h.doc().settled].sort()).toEqual(["main/a", "main/b", "main/c"]);
+	});
+
+	it("leaves a moved block unsettled when a live one takes its place in the same frame", async () => {
+		const live = signal(false);
+		const row = (key: string, done = true) => <text key={key} ref={done ? settle : undefined} text={key} />;
+		const h = await mount(() => ({
+			main: () => (live() ? [row("c", false), row("a"), row("b")] : [row("a"), row("b"), row("c")]),
+		}));
+		h.run(() => live.set(true));
+		expect(
+			h
+				.doc()
+				.tree("main")
+				.c?.map(node => node.id),
+		).toEqual(["main/c", "main/a", "main/b"]);
+		expect([...h.doc().settled].sort()).toEqual(["main/a", "main/b"]);
+	});
+
 	it("forgets a retention-evicted row without deleting it twice or using it as a live sibling", async () => {
 		const prepend = signal(false);
 		const keep = signal(true);
@@ -761,6 +806,15 @@ describe("native reconciler", () => {
 		// Rebuilt with the same request (a key moving the highlight): no reveal.
 		expect(reveals(() => rev.set(1))).toEqual([]);
 		expect(reveals(() => n.set(2))).toEqual([["reveal", "main/q", "start"]]);
+	});
+
+	it("scrolls a rebuilt node on a new request, never on the one its predecessor had", async () => {
+		const state = signal<{ text: string; scroll: ScrollRequest }>({ text: "a", scroll: { by: "end", n: 1 } });
+		const h = await mount(() => ({ main: () => <ansi key="log" scroll={state().scroll} text={state().text} /> }));
+		const scrolls = (next: { text: string; scroll: ScrollRequest }) =>
+			h.run(() => state.set(next)).filter(op => op[0] === "scroll");
+		expect(scrolls({ text: "b", scroll: { by: "end", n: 1 } })).toEqual([]);
+		expect(scrolls({ text: "c", scroll: { by: "page-down", n: 2 } })).toEqual([["scroll", "main/log", "page-down"]]);
 	});
 
 	it("scrolls on the first request an existing node gets, never on the one it was added with", async () => {
@@ -1141,6 +1195,41 @@ describe("native pacing and transport", () => {
 		expect(h.doc().nodes.has("main/form")).toBe(false);
 	});
 
+	it("sends an md the link schemes routed here and hands a click on one back as the href's select", async () => {
+		try {
+			const picked: string[] = [];
+			const acts: string[] = [];
+			const h = await mount(() => ({
+				main: (
+					<col key="reply" onSelect={href => picked.push(href)} onAction={act => acts.push(act)}>
+						<md key="text" text="[grow this](cc-stretch:open/1/0/2)" />
+						<md key="thought" text="[aside](cc-stretch:open/1/0/3)" links={[]} />
+						<md key="narrow" text="[aside](cc-stretch:open/1/0/4)" links={["cc-stretch", "unrouted"]} />
+						<button key="b" text="Link" />
+					</col>
+				),
+			}));
+			expect(h.doc().nodes.get("main/reply/text")?.p.links).toBeUndefined();
+			// Schemes routed after the reply is on screen reach it, and leave it once no longer routed.
+			h.run(() => setLinkSchemes(["cc-stretch"]));
+			expect(h.doc().nodes.get("main/reply/text")?.p.links).toEqual(["cc-stretch"]);
+			expect(h.doc().nodes.get("main/reply/thought")?.p.links).toEqual([]);
+			// A node's own `links` narrow the routed set: a scheme nobody routes is never claimed.
+			expect(h.doc().nodes.get("main/reply/narrow")?.p.links).toEqual(["cc-stretch"]);
+			h.fire({ ev: "action", sf: "s:t", id: "main/reply/text", act: "link", value: "cc-stretch:open/1/0/2" });
+			expect(picked).toEqual(["cc-stretch:open/1/0/2"]);
+			// Another node's own `link` action stays an action.
+			h.fire({ ev: "action", sf: "s:t", id: "main/reply/b", act: "link", value: "x" });
+			expect(acts).toEqual(["link"]);
+			h.run(() => setLinkSchemes([]));
+			expect(h.doc().nodes.get("main/reply/text")?.p.links).toBeUndefined();
+			// Nothing routed: a node's own `links` are not sent either.
+			expect(h.doc().nodes.get("main/reply/thought")?.p.links).toBeUndefined();
+		} finally {
+			setLinkSchemes([]);
+		}
+	});
+
 	it("echoes a key typed while a split redraw is in flight once the split is out", async () => {
 		const replace = signal(false);
 		const block = "界".repeat(72 * 1024);
@@ -1208,6 +1297,18 @@ describe("native pacing and transport", () => {
 		h.settle();
 		expect(h.frames()).toBe(sent + 1);
 		expect(h.doc().shape("main")).toEqual([{ k: "text", p: { text: "latest" } }]);
+	});
+
+	it("opens a held surface at once but sends its document only once released, whole", async () => {
+		const text = signal("welcome");
+		const h = await mount(() => ({ main: <text>{text}</text> }), {}, { held: true });
+		h.run(() => text.set("resumed transcript"));
+		expect(h.tern.sent("o")).toEqual([{ id: "s:t", mode: "inline" }]);
+		expect(h.frames()).toBe(0);
+		h.backend.release();
+		h.settle();
+		expect(h.frames()).toBe(1);
+		expect(h.doc().shape("main")).toEqual([{ k: "text", p: { text: "resumed transcript" } }]);
 	});
 
 	it("describes the surface again in place when the terminal loses a frame, at most once an interval", async () => {
@@ -1690,7 +1791,7 @@ describe("native events", () => {
 				),
 			}),
 			{},
-			key => (global.push(key.id), true),
+			{ onKey: key => (global.push(key.id), true) },
 		);
 		h.tern.event({ ev: "focus", sf: "s:t", id: "dock/0/0" });
 		h.tern.pump();

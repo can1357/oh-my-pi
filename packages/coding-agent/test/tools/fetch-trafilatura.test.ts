@@ -104,15 +104,13 @@ describe("read URL content extraction", () => {
 });
 
 describe("read URL: short-line documentation and linked documents", () => {
-	it("reads the document a short wrapper page links to", async () => {
+	it("reads the document a page with nothing else to read links to", async () => {
 		vi.spyOn(scraperUtils, "convertWithMarkit").mockResolvedValue({
 			ok: true,
 			content: `# Annual report 2025\n\n${"DOCUMENT_ONLY_MARKER revenue and costs by segment. ".repeat(20)}`,
 		});
-		const items = Array.from({ length: 12 }, (_, i) => `<li>Report fact ${i + 1}</li>`);
 		const wrapper = `<html><head><title>Annual report</title></head><body><main>
-<h1>Annual report 2025</h1><ul>${items.join("")}</ul>
-<p><a href="/report.pdf">Download PDF</a></p></main></body></html>`;
+<a href="/report.pdf">Download the report</a></main></body></html>`;
 		const { result } = readUrl({ "/page": () => html(wrapper), "/report.pdf": pdf });
 
 		expect((await result).content).toContain("DOCUMENT_ONLY_MARKER");

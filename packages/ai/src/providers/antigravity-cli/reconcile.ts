@@ -6,6 +6,7 @@ import * as AIError from "../../error";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
+	AntigravityCliPayload,
 	DeveloperMessage,
 	ImageContent,
 	Message,
@@ -40,6 +41,8 @@ export interface LedgerEntry {
 export interface Ledger {
 	entries: LedgerEntry[];
 	pendingToolCallId?: string;
+	/** Owning omp session id recorded when the ledger was written; only that session may resume in place. */
+	ownerSessionId?: string;
 }
 
 /** New user-side input for agy. */
@@ -56,8 +59,19 @@ export type TurnPlan =
 	  }
 	| { kind: "fresh"; replay: Message[] };
 
-/** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
-export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
+/**
+ * Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed.
+ * `recordedLedger` looks up a conversation's ledger, which still vouches for a checkpoint after local elisions
+ * changed the visible messages its digest covers.
+ * `hasConversation` skips checkpoints whose conversation store is no longer available on disk; it is asked
+ * newest candidate first and only until one store answers, so older conversations are never probed needlessly.
+ */
+export function planTurn(
+	messages: readonly Message[],
+	ledger: Ledger | undefined,
+	recordedLedger?: (conversationId: string) => Ledger | undefined,
+	hasConversation?: (conversationId: string) => boolean,
+): TurnPlan {
 	if (
 		ledger &&
 		messages.length > ledger.entries.length &&
@@ -76,21 +90,50 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 			return { kind: "resume", toolResult, input };
 		}
 	}
-	for (let index = messages.length - 1; index >= 0; index--) {
+
+	// Hash only through the last checkpoint. Finalize copies so later prefixes retain the earlier bytes.
+	let hash: Bun.CryptoHasher | undefined;
+	let hashed = 0;
+	const candidates: { payload: AntigravityCliPayload; checkpoint: AntigravityCliCheckpoint; replayStart: number }[] =
+		[];
+	const prefixes = new Map<string, LedgerPrefix>();
+	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index];
 		if (message?.role !== "assistant") continue;
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
-		if (transcriptDigest(messages.slice(0, index + 1)) !== payload.digest) continue;
+		hash ??= new Bun.CryptoHasher("sha256");
+		while (hashed <= index) updateTranscriptHash(hash, messages[hashed++]!);
+		if (hash.copy().digest("hex") !== payload.digest) {
+			let prefix = prefixes.get(payload.conversationId);
+			if (!prefix) {
+				prefix = { entries: recordedLedger?.(payload.conversationId)?.entries ?? [], held: 0 };
+				prefixes.set(payload.conversationId, prefix);
+			}
+			if (prefix.entries[index]?.turnDigest !== payload.digest || !holdsThrough(prefix, messages, index)) continue;
+		}
+		candidates.push({ payload, checkpoint: payload.checkpoint, replayStart: hashed });
+	}
+	// Store availability is probed from the newest transcript-valid checkpoint backwards and stops at the
+	// first store still on disk, so a usable newest checkpoint never lists account directories for every
+	// older conversation.
+	for (let index = candidates.length - 1; index >= 0; index--) {
+		const { payload, checkpoint, replayStart } = candidates[index]!;
+		if (hasConversation && !hasConversation(payload.conversationId)) continue;
 		return {
 			kind: "restore",
 			conversationId: payload.conversationId,
 			digest: payload.digest,
-			checkpoint: payload.checkpoint,
-			replay: messages.slice(index + 1),
+			checkpoint,
+			replay: messages.slice(replayStart),
 		};
 	}
 	return { kind: "fresh", replay: [...messages] };
+}
+
+function updateTranscriptHash(hash: Bun.SHA256 | Bun.CryptoHasher, message: Message): void {
+	hash.update(stableStringifyJson(messageContent(message)));
+	hash.update("\n");
 }
 
 /** The agy conversation the newest Antigravity CLI step ran in. */
@@ -107,10 +150,7 @@ export function latestConversationId(messages: readonly Message[]): string | und
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
 export function transcriptDigest(messages: readonly Message[]): string {
 	const hash = new Bun.SHA256();
-	for (const message of messages) {
-		hash.update(stableStringifyJson(messageContent(message)));
-		hash.update("\n");
-	}
+	for (const message of messages) updateTranscriptHash(hash, message);
 	return hash.digest("hex");
 }
 
@@ -142,6 +182,7 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 		if (!result || message.toolCallId !== result.id) return false;
 		if (message.prunedAt !== undefined) return true;
 		if (message.toolName !== result.name || message.isError !== result.isError) return false;
+		if (message.compactedAt !== undefined) return true;
 	}
 	if (entry.digest === transcriptDigest([message])) return true;
 	if (!entry.parts) return false;
@@ -156,6 +197,18 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 	if (dropped === undefined || dropped === 0) return false;
 	if (current.omitted === "all") return !current.parts.some(part => part.type === "image");
 	return typeof prior.omitted === "number" && current.omitted === prior.omitted + dropped;
+}
+
+/** A recorded ledger and how many of its leading entries the visible messages are known to match. */
+interface LedgerPrefix {
+	readonly entries: readonly LedgerEntry[];
+	held: number;
+}
+
+/** Whether the entries through `end` match, checking only those no earlier checkpoint reached. */
+function holdsThrough(prefix: LedgerPrefix, messages: readonly Message[], end: number): boolean {
+	while (prefix.held <= end && holds(prefix.entries[prefix.held]!, messages[prefix.held]!)) prefix.held++;
+	return prefix.held > end;
 }
 
 /**

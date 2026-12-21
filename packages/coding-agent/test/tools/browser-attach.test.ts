@@ -26,6 +26,7 @@ import {
 	probeCdpStatus,
 	waitForCdp,
 	waitForMainFrame,
+	keptProfileCacheArgs,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import {
 	ensureChromiumExecutable,
@@ -605,6 +606,70 @@ describe("pickElectronTarget", () => {
 		});
 	});
 
+	test.skipIf(process.platform !== "linux")(
+		"reuses Chromium whose launcher execs a wrapper by absolute path",
+		async () => {
+			// /usr/bin/google-chrome-stable can be a script of its own that execs /opt/google/chrome/google-chrome.
+			await using root = await TempDir.create("omp-browser-chain-");
+			using cdp = serveJson();
+			const launcher = root.join("bin", "google-chrome-stable");
+			const wrapper = root.join("opt", "google-chrome");
+			const profileDir = root.join("profile");
+			const profile = `--user-data-dir=${profileDir}`;
+			const browser = await copyBun(root.join("opt", "chrome"));
+			await Bun.write(wrapper, '#!/bin/bash\nHERE="$(dirname "$0")"\nexec -a "$0" "$HERE/chrome" "$@"\n');
+			await Bun.write(launcher, `#!/bin/bash\nexec "${wrapper}" $CHROME_USER_FLAGS "$@"\n`);
+			await fs.chmod(wrapper, 0o755);
+			await fs.chmod(launcher, 0o755);
+			await using child = await spawnReady(launcher, [profile, `--remote-debugging-port=${cdp.port}`]);
+			expect(await fs.readlink(`/proc/${child.pid}/exe`)).toBe(await fs.realpath(browser));
+			// The browser holds the profile: missing the chain reports it as held by another browser.
+			await fs.mkdir(profileDir);
+			await fs.symlink(`${os.hostname()}-${child.pid}`, path.join(profileDir, "SingletonLock"));
+			expect(await findReusableCdp(launcher, { appArgs: [profile] })).toEqual({
+				cdpUrl: `http://127.0.0.1:${cdp.port}`,
+				pid: child.pid,
+			});
+		},
+	);
+
+	test.skipIf(process.platform !== "linux")(
+		"does not follow a launcher into a program that is no browser",
+		async () => {
+			await using root = await TempDir.create("omp-browser-helper-");
+			using cdp = serveJson();
+			const launcher = root.join("bin", "google-chrome-stable");
+			const helper = await copyBun(root.join("opt", "launch-helper"));
+			const profile = `--user-data-dir=${root.join("profile")}`;
+			await Bun.write(launcher, `#!/bin/bash\nexec "${helper}" "$@"\n`);
+			await fs.chmod(launcher, 0o755);
+			await using child = await spawnReady(launcher, [profile, `--remote-debugging-port=${cdp.port}`]);
+			expect(await fs.readlink(`/proc/${child.pid}/exe`)).toBe(await fs.realpath(helper));
+			expect(await findReusableCdp(launcher, { appArgs: [profile] })).toBeNull();
+		},
+	);
+
+	test.skipIf(process.platform !== "linux")(
+		"keeps the launcher's browser when a later exec is a fallback",
+		async () => {
+			await using root = await TempDir.create("omp-browser-fallback-");
+			using cdp = serveJson();
+			const wrapper = root.join("google-chrome");
+			const profile = `--user-data-dir=${root.join("profile")}`;
+			const browser = await copyBun(root.join("chrome"));
+			await Bun.write(
+				wrapper,
+				'#!/bin/bash\nHERE="$(dirname "$0")"\nif [ -z "$USE_FLATPAK" ]; then\n\texec $HERE/chrome;\nfi\nexec /usr/bin/flatpak run com.google.Chrome "$@"\n',
+			);
+			await fs.chmod(wrapper, 0o755);
+			await using child = await spawnReady(browser, [profile, `--remote-debugging-port=${cdp.port}`]);
+			expect(await findReusableCdp(wrapper, { appArgs: [profile] })).toEqual({
+				cdpUrl: `http://127.0.0.1:${cdp.port}`,
+				pid: child.pid,
+			});
+		},
+	);
+
 	test.skipIf(process.platform === "win32")(
 		"reuses Chromium started by a compiled launcher through its profile lock",
 		async () => {
@@ -1074,6 +1139,19 @@ describe("spawned app arguments", () => {
 		]);
 	});
 
+	test("caps the page caches of an omp-owned Chromium profile unless the caller sizes or moves them", () => {
+		// Over a cap, Chromium on Windows drops the whole cache at the next start.
+		expect(keptProfileCacheArgs("win32")).toEqual([]);
+		const capped = (...appArgs: string[]) =>
+			buildSpawnArgs("/usr/bin/google-chrome-stable", appArgs).includes("--disk-cache-size=104857600");
+		expect(capped()).toBe(process.platform !== "win32");
+		expect(capped("--disk-cache-size=1")).toBe(false);
+		// Chromium takes one dash too, and the last size given wins.
+		expect(capped("-disk-cache-size=1")).toBe(false);
+		expect(capped("--disk-cache-dir=/home/me/cache")).toBe(false);
+		expect(capped("-disk-cache-dir=/home/me/cache")).toBe(false);
+	});
+
 	test("bypasses the OS keystore only for omp-owned Chromium profiles", () => {
 		const owned = buildSpawnArgs("/usr/bin/google-chrome-stable", ["--password-store=gnome"]);
 		expect(owned).toContain("--use-mock-keychain");
@@ -1142,6 +1220,11 @@ describe("pickElectronTarget relay path", () => {
 		relayTab("PAGE_1", "First", "https://x.test/PAGE_2"),
 		relayTab("PAGE_2", "Second", "about:blank"),
 	];
+	// PAGE_1's URL is a prefix of PAGE_10's, which is listed first.
+	const URL_PREFIX = [
+		relayTab("PAGE_10", "B", "https://x.test/docs/10"),
+		relayTab("PAGE_1", "A", "https://x.test/docs/1", { active: true }),
+	];
 	const BLANKS = [relayTab("PAGE_1", "", "about:blank"), relayTab("PAGE_2", "", "about:blank")];
 	const EXAMPLE = relayTab("PAGE_AVAILABLE", "Example", "https://example.com/");
 
@@ -1167,6 +1250,22 @@ describe("pickElectronTarget relay path", () => {
 			matcher: "PAGE_2",
 			picked: "PAGE_2",
 			untouched: ["PAGE_1"],
+		},
+		// #23563: the URL `browser.targets()` lists for a tab adopted the first tab whose URL contained it.
+		{
+			name: "adopts the tab a full URL names before an earlier tab whose URL contains it",
+			entries: URL_PREFIX,
+			matcher: "https://x.test/docs/1",
+			picked: "PAGE_1",
+			untouched: ["PAGE_10"],
+		},
+		{
+			name: "direct: adopts the tab a full URL names before an earlier tab whose URL contains it",
+			direct: true,
+			targets: URL_PREFIX,
+			matcher: "https://x.test/docs/1",
+			picked: "PAGE_1",
+			untouched: ["PAGE_10"],
 		},
 		{ name: "skips an active service worker page", entries: SW_TABS, picked: "PAGE_B", untouched: ["PAGE_A"] },
 		{

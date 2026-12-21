@@ -748,7 +748,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	});
 
 	it("updates native checklist matches outside the terminal TODO window", async () => {
-		cfgDisplayPinnedAgents.override(Settings.instance, "off");
+		cfgDisplayPinnedAgents.override(session.settings, "off");
 		await mode.init({ suppressWelcomeIntro: true });
 		const lastStatus = () =>
 			checklistItems(describeNode(() => resolveChildren(StatusHud({ model: mode.hud.status }))()[0])).at(-1)?.status;
@@ -778,7 +778,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	});
 
 	it("lights the transcript todo card's matching task after the sticky HUD auto-cleared", async () => {
-		cfgDisplayPinnedAgents.override(Settings.instance, "off");
+		cfgDisplayPinnedAgents.override(session.settings, "off");
 		cfgTasksTodoClearDelay.override(session.settings, 0);
 		await start();
 		const target = "Verify transcript repaint";
@@ -842,8 +842,21 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		expect(hudText()).toContain("more — expand");
 	});
 
+	it("hides a pinned agent's model badge without waiting for another progress update", async () => {
+		cfgTaskShowResolvedModelBadge.override(session.settings, true);
+		await start();
+		const payload = makeProgressPayload("Reviewer", 0, "Review", true);
+		await emitProgress({ ...payload, progress: { ...payload.progress, resolvedModelIdentity: "provider/model" } });
+		expect(hudText()).toContain("provider/model");
+
+		cfgTaskShowResolvedModelBadge.override(session.settings, false);
+		await Promise.resolve();
+		expect(hudText()).not.toContain("provider/model");
+		expect(hudText()).toContain("Reviewer");
+	});
+
 	it("advances a quiet call's elapsed marker from the terminal clock and drops it for an identical new call", async () => {
-		cfgDisplaySubagentLivePreview.override(Settings.instance, true);
+		cfgDisplaySubagentLivePreview.override(session.settings, true);
 		await start();
 		setSystemTime(1_000_000);
 		const payload = makeProgressPayload("Sleeper", 0, "Run sleep", true);
@@ -862,5 +875,10 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		expect(hudText()).not.toContain("bash: sleep 40 ·");
 		vi.advanceTimersByTime(6_000);
 		expect(hudText()).toContain("bash: sleep 40 ·");
+
+		cfgDisplaySubagentLivePreview.override(session.settings, false);
+		await Promise.resolve();
+		expect(hudText()).not.toContain("bash: sleep 40");
+		expect(hudText()).toContain("Sleeper");
 	});
 });

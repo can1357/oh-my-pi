@@ -1,10 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
+import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { defaultSessionModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { type RawSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
@@ -32,6 +36,7 @@ describe("SelectorController model selector writes", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
 	let session: AgentSession | undefined;
+	const children: AgentSession[] = [];
 	let state: SettingsTestState | undefined;
 
 	beforeEach(async () => {
@@ -45,6 +50,7 @@ describe("SelectorController model selector writes", () => {
 		vi.restoreAllMocks();
 		restoreSettingsTestState(state);
 		state = undefined;
+		await Promise.all(children.splice(0).map(child => child.dispose()));
 		await session?.dispose();
 		session = undefined;
 		authStorage.close();
@@ -54,12 +60,12 @@ describe("SelectorController model selector writes", () => {
 		tempDir.removeSync();
 	});
 
-	function start(
+	function createSession(
 		settings: Settings,
 		initial: Model,
 		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
-	): { controller: SelectorController; showError: () => unknown } {
-		const live = new AgentSession({
+	): AgentSession {
+		return new AgentSession({
 			agent: new Agent({ initialState: { model: initial, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.inMemory(),
 			settings,
@@ -67,6 +73,14 @@ describe("SelectorController model selector writes", () => {
 			obfuscator: new SecretObfuscator([]),
 			...scope,
 		});
+	}
+
+	function start(
+		settings: Settings,
+		initial: Model,
+		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
+	): { controller: SelectorController; showError: () => unknown } {
+		const live = createSession(settings, initial, scope);
 		session = live;
 		const showError = vi.fn();
 		const focused = signal<UiNode | null>(null);
@@ -105,7 +119,10 @@ describe("SelectorController model selector writes", () => {
 	}
 
 	type PickerProps = modelPickerModule.ModelPickerProps;
-	function openModelPicker(controller: SelectorController): {
+	function openModelPicker(
+		controller: SelectorController,
+		targets?: readonly { id: string; session: AgentSession }[],
+	): {
 		callbacks: PickerProps["callbacks"];
 		options: NonNullable<PickerProps["options"]>;
 	} {
@@ -114,7 +131,8 @@ describe("SelectorController model selector writes", () => {
 			opened = { callbacks: props.callbacks, options: props.options ?? {} };
 			return jsx("picker", {});
 		});
-		controller.showModelSelector({ temporaryOnly: true });
+		if (targets) controller.showAgentModelPicker(targets);
+		else controller.showModelSelector({ temporaryOnly: true });
 		if (!opened) throw new Error("model picker was not opened");
 		return opened;
 	}
@@ -126,6 +144,46 @@ describe("SelectorController model selector writes", () => {
 		if (project) await Bun.write(tempDir.join(".omp", "config.yml"), YAML.stringify(project));
 		return Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path(), configFiles });
 	}
+
+	it("applies a confirmed agent pick only to the snapshotted sessions, including effort and speed", async () => {
+		const settings = await projectSettings();
+		const origin = model("claude-sonnet-4-5");
+		const opus = model("claude-opus-4-5");
+		const { controller, showError } = start(settings, origin);
+		const first = createSession(settings, origin);
+		const second = createSession(settings, origin);
+		const other = createSession(settings, origin);
+		children.push(first, second, other);
+		const role = settings.getModelRole("default");
+		const targets = [
+			{ id: "first", session: first },
+			{ id: "second", session: second },
+		];
+		const meta = { thinkingLevel: Effort.High, speed: "fast" } as const;
+
+		const cancelled = openModelPicker(controller, targets);
+		cancelled.callbacks.onCancel();
+		await cancelled.callbacks.onPick(opus, "anthropic/claude-opus-4-5", meta);
+		expect([first.model?.id, second.model?.id]).toEqual([origin.id, origin.id]);
+
+		const opened = openModelPicker(controller, targets);
+		targets.splice(0, targets.length, { id: "other", session: other });
+		await opened.callbacks.onPick(opus, "anthropic/claude-opus-4-5", meta);
+
+		expect(showError).not.toHaveBeenCalled();
+		for (const child of [first, second]) {
+			expect([child.model?.id, child.configuredThinkingLevel(), child.effectiveServiceTier(opus)]).toEqual([
+				opus.id,
+				Effort.High,
+				"priority",
+			]);
+		}
+		for (const untouched of [session!, other]) {
+			expect(untouched.model?.id).toBe(origin.id);
+			expect(untouched.serviceTierByFamily.anthropic).toBeUndefined();
+		}
+		expect(settings.getModelRole("default")).toEqual(role);
+	});
 
 	it("shows and keeps the session's own level on its current model, not its role's", async () => {
 		const sonnet = model("claude-sonnet-4-5");
@@ -215,56 +273,148 @@ describe("SelectorController model selector writes", () => {
 		const { controller, showError } = start(Settings.isolated(), model("claude-sonnet-4-5"));
 		const { callbacks } = openModelPicker(controller);
 
-		// A deliberate pick of another model lands while the first apply is still awaiting
-		// the model switch; only a repeat of the same pick is dropped. The first apply is
-		// the slower one: it must not land after and overwrite the newer pick.
+		// Deliberate picks of other models land while the first apply is still awaiting the
+		// model switch; only a repeat of the same pick is dropped. The first apply is held
+		// open: it must not land after and overwrite the newer pick.
+		const applying = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const applied: string[] = [];
 		const realSetModelTemporary = session!.setModelTemporary.bind(session!);
 		vi.spyOn(session!, "setModelTemporary").mockImplementation(async (picked, level) => {
-			if (picked.id === "claude-opus-4-5") await new Promise(resolve => setTimeout(resolve, 50));
+			applied.push(picked.id);
+			if (picked.id === opus.id) {
+				applying.resolve();
+				await release.promise;
+			}
 			return realSetModelTemporary(picked, level);
 		});
 		const first = callbacks.onPick(opus, "anthropic/claude-opus-4-5", {});
-		const second = callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", {});
-		await Promise.all([first, second]);
+		await applying.promise;
+		const superseded = callbacks.onPick(model("claude-opus-4-7"), "anthropic/claude-opus-4-7", {});
+		const latest = callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", {});
+		// One loop turn drains every microtask, so a pick not queued behind the first would have started applying.
+		await scheduler.yield();
+		expect(applied).toEqual([opus.id]);
 
-		// The second pick applied despite the first being in flight and slower: the session
-		// ends on it, with one model_change recorded for the final choice.
-		expect(modelChanges()).toHaveLength(1);
+		release.resolve();
+		await Promise.all([first, superseded, latest]);
+
+		// The newest pick applied after the one in flight; the pick it superseded never did.
+		expect(applied).toEqual([opus.id, sonnet.id]);
+		expect(modelChanges()).toHaveLength(2);
 		expect(session!.model?.id).toBe("claude-sonnet-4-5");
 		expect(showError).not.toHaveBeenCalled();
 	});
 
-	it("saves only the edited fallback chain, never the chains a --config overlay supplies", async () => {
+	it.each(["fallback chain", "preset"] as const)("saves only the edited %s, not unrelated config", async edit => {
 		const overlayPath = tempDir.join("overlay.yml");
 		await Bun.write(overlayPath, YAML.stringify({ retry: { fallbackChains: { smol: ["overlay/cheap"] } } }));
-		const settings = await projectSettings(undefined, [overlayPath]);
+		const smol = "anthropic/claude-opus-4-5";
+		const project = edit === "preset" ? { modelRoleStorage: "session", modelRoles: { smol } } : undefined;
+		const settings = await projectSettings(project, [overlayPath]);
 		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
-
-		openModelHub(controller).onFallbackChainChange?.("slow", ["user/slow-fallback"]);
+		const hub = openModelHub(controller);
+		if (edit === "fallback chain") {
+			hub.onFallbackChainChange?.("slow", ["user/slow-fallback"]);
+		} else {
+			// No active preset: saving must capture the clear, not just the remaining assigned roles.
+			await hub.onUnassign("smol");
+			expect(settings.getModelRole("smol")).toBeUndefined();
+			hub.onSavePreset?.("mine");
+		}
 		await settings.flush();
 
 		expect(showError).not.toHaveBeenCalled();
 		const saved = YAML.parse(await Bun.file(tempDir.join("agent", "config.yml")).text()) as RawSettings;
-		expect(saved).toEqual({ retry: { fallbackChains: { slow: ["user/slow-fallback"] } } });
+		if (edit === "fallback chain") {
+			expect(saved).toEqual({ retry: { fallbackChains: { slow: ["user/slow-fallback"] } } });
+		} else {
+			expect(saved).toMatchObject({ modelPresets: { mine: { modelRoles: { smol: null } } } });
+			expect(await session!.newSession()).toBe(true);
+			expect(settings.getModelRole("smol")).toBe(smol);
+			await hub.onSwitchPreset?.("mine");
+			expect(settings.getModelRole("smol")).toBeUndefined();
+			expect(showError).not.toHaveBeenCalled();
+		}
 	});
 
-	// The session moved off the configured default earlier (an in-session pick); the hub shows the
-	// project default as assigned, so picking it sends unassign. A stale settings-derived scope is ignored.
-	it.each([false, true])(
-		"switches the session to the project default when its already-assigned chip is picked (stale scope: %p)",
-		async staleScope => {
-			const settings = await projectSettings({ modelRoles: { default: "anthropic/claude-opus-4-5" } });
-			const sonnet = model("claude-sonnet-4-5");
+	it.each([
+		{ scenario: "project default", staleScope: false },
+		{ scenario: "project default with stale scope", staleScope: true },
+		{ scenario: "session on startup preset", named: true },
+		{ scenario: "session changing storage to global", named: false },
+	] as const)("applies /models edits at the correct scope: $scenario", async row => {
+		const sonnet = model("claude-sonnet-4-5");
+		const opus = model("claude-opus-4-5");
+		const defaultRole = `anthropic/${opus.id}`;
+		if ("staleScope" in row) {
+			// Picking the already-assigned chip sends unassign even when the live model moved elsewhere.
+			const settings = await projectSettings({ modelRoles: { default: defaultRole } });
 			const { controller, showError } = start(
 				settings,
 				sonnet,
-				staleScope ? { scopedModels: [{ model: sonnet }], scopedModelsFromSettings: true } : undefined,
+				row.staleScope ? { scopedModels: [{ model: sonnet }], scopedModelsFromSettings: true } : undefined,
 			);
 			await openModelHub(controller).onUnassign("default");
 			expect(showError).not.toHaveBeenCalled();
-			expect(session?.model?.id).toBe("claude-opus-4-5");
-		},
-	);
+			expect(session?.model?.id).toBe(opus.id);
+			return;
+		}
+
+		const { named } = row;
+		const modelRoles = {
+			default: named ? "anthropic/claude-sonnet-4-6:medium" : `${defaultRole}:low`,
+			smol: defaultRole,
+		};
+		const configPath = tempDir.join("agent", "config.yml");
+		const config = YAML.stringify({
+			modelRoleStorage: "session",
+			modelRoles,
+			...(named && {
+				modelPreset: "work",
+				modelPresets: {
+					work: { modelRoles: { default: defaultRole, smol: defaultRole }, defaultThinkingLevel: "low" },
+				},
+			}),
+		});
+		await Bun.write(configPath, config);
+		const settings = await projectSettings();
+		settings.setSessionModelPreset(defaultSessionModelPreset(settings));
+		const launch = "anthropic/claude-sonnet-4-6";
+		settings.overrideModelRoles({ smol: parseArgs(["--smol", launch]).smol });
+		const { controller, showError } = start(settings, opus);
+		const hub = openModelHub(controller);
+		const picked = `anthropic/${sonnet.id}`;
+		await hub.onAssign(sonnet, "smol", undefined, picked);
+		expect(settings.getModelRole("smol")).toBe(picked);
+		if (named) {
+			await hub.onUnassign("smol");
+			expect(settings.getModelRole("smol")).toBeUndefined();
+		}
+		await hub.onAssign(sonnet, "default", Effort.High, picked);
+		expect(session!.model?.id).toBe(sonnet.id);
+		expect(session!.thinkingLevel).toBe(Effort.High);
+		expect(showError).not.toHaveBeenCalled();
+		await settings.flush();
+		expect(await Bun.file(configPath).text()).toBe(config);
+
+		if (!named) cfgModelRoleStorage.set(settings, "global");
+		expect(await session!.newSession()).toBe(true);
+		// The role edits stay with the transcript they were made in; the launch flag is back.
+		expect(settings.getModelRole("smol")).toBe(launch);
+		expect(settings.getModelRole("default")).toBe(named ? defaultRole : modelRoles.default);
+		// Session storage starts the new transcript fresh; global storage keeps the live model.
+		expect(session!.model?.id).toBe(named ? opus.id : sonnet.id);
+		expect(session!.thinkingLevel).toBe(named ? Effort.Low : Effort.High);
+		await settings.flush();
+		const after = await Bun.file(configPath).text();
+		if (named) {
+			expect(session!.sessionManager.getModelPreset()).toEqual({ preset: "work" });
+			expect(after).toBe(config);
+		} else {
+			expect(YAML.parse(after)).toEqual({ modelRoleStorage: "global", modelRoles });
+		}
+	});
 
 	it.each(["explicit", "settings"] as const)("keeps the live model on a disallowed %s-scope default", async scope => {
 		authStorage.keys.setRuntime("openrouter", "test-key");

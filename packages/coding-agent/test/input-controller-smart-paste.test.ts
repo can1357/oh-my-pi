@@ -295,7 +295,7 @@ describe("InputController.handleImagePaste image files on the clipboard", () => 
 	});
 
 	const PDF = "/Users/me/Documents/report.pdf";
-	// `readText` stands for pbpaste, which returns nothing for a Finder `public.file-url`; `readMacFileUrls` reaches it.
+	// A Finder selection can offer file URLs but no plain text.
 	it.each([
 		["a bare file path (Finder Cmd+C)", { text: "screenshot.png" }, 1],
 		["a `file://` URL", { text: "file://screenshot.png" }, 1],
@@ -463,7 +463,7 @@ describe("bracketed paste into the composer", () => {
 	}
 
 	it("runs the smart reader for an empty bracketed paste and attaches an image-only clipboard's bytes", async () => {
-		const t = wired(PNG_CLIPBOARD); // pbpaste returns empty for image-only pasteboards
+		const t = wired(PNG_CLIPBOARD);
 		t.paste("");
 		// The empty payload must not also reach the editor.
 		expect(t.editor.text()).toBe("");

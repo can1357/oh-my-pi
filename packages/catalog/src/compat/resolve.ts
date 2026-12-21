@@ -560,22 +560,26 @@ function detectOpenAICompat(
 		thinkingKeep: usesMoonshotKimiPreservedThinking ? "all" : undefined,
 		reasoningContentField: "reasoning_content",
 		mistralReasoningContentParts: undefined,
+		// Only Moonshot's own API 400s on Kimi tool turns without reasoning or content.
+		// Other hosts render the "." filler into the prompt, and K3 echoes it instead of
+		// thinking, so they only get real reasoning (`replayReasoningContent`).
 		requiresReasoningContentForToolCalls:
-			(facts.is("kimi") && !d.isOpenCodeProvider) ||
+			isMoonshotKimi ||
 			(isDeepseekFamily && reasoningCapable) ||
 			d.isXiaomiMimo ||
-			(d.isOpenRouter && reasoningCapable),
+			(d.isOpenRouter && reasoningCapable && !facts.is("kimi")),
 		requiresReasoningContentForAllAssistantTurns:
 			((isDeepseekFamily && reasoningCapable) || d.isXiaomiMimo) && !d.isOpenRouter,
 		allowsSyntheticReasoningContentForToolCalls: (!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo,
 		// Present as a key so models.yml `compat` can set it; unset unless configured.
 		syntheticReasoningContentFallback: undefined,
-		replayReasoningContent: d.isLocalOpenAICompatBackend,
+		// OpenCode rejects the field outside its own `when-thinking` rule.
+		replayReasoningContent: d.isLocalOpenAICompatBackend || (facts.is("kimi") && !d.isOpenCodeProvider),
 		qwenPreserveThinking:
 			(thinkingFormat === "qwen" || thinkingFormat === "qwen-chat-template") && d.isLocalOpenAICompatBackend,
 		// Template effort support is a reviewed backend × model contract in KDL.
 		qwenTemplateReasoningEffort: false,
-		requiresAssistantContentForToolCalls: facts.is("kimi") || d.isDirectDeepseekReasoning,
+		requiresAssistantContentForToolCalls: isMoonshotKimi || d.isDirectDeepseekReasoning,
 		cacheControlFormat: d.isOpenRouter && isAnthropicModel ? "anthropic" : undefined,
 		supportsPromptCacheBreakpoints,
 		promptCacheBreakpointTtl: supportsPromptCacheBreakpoints ? "30m" : undefined,
@@ -604,8 +608,9 @@ function detectOpenAICompat(
 		streamFirstEventTimeoutMs: undefined,
 		streamIdleTimeoutMs,
 		neutralizeDeepseekSpecialTokens: false,
-		// Present as a key so models.yml `compat` can set it; unset unless a rule assigns it.
+		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
 		stripThinkingHistory: undefined,
+		supportsArgumentGrammars: undefined,
 		// URL-derived like the Responses field; unset off the official OpenAI API.
 		officialEndpoint: endpoint.official || undefined,
 		streamMarkupHealingPattern: detectStreamMarkupHealing(endpoint),
@@ -623,6 +628,8 @@ function detectOpenAICompat(
 			facts.is("glm") && facts.revGte("4.7") && (endpoint.hosts.url.zai || endpoint.hosts.url.zhipu),
 		clampOutputToModelMax: d.isLocalOpenAICompatBackend,
 		stripImageInput: false,
+		// Present as a key so KDL `model-router #true` and models.yml `compat` can set it; unset unless assigned.
+		modelRouter: undefined,
 		rejectRootObjectUnion: false,
 		retryWithoutStrictOnGrammarError: false,
 		supportsPromptCacheKey: false,
@@ -766,6 +773,7 @@ function resolveOpenAIResponsesPolicy(
 		supportsSteering: false,
 		uncachedInstructions: false,
 		supportsAdditionalTools: false,
+		toolRedefinition: undefined,
 		requiresReasoningOffJuiceInstruction: false,
 		stripImageInput: false,
 		reasoningEffortMap: {},
@@ -786,12 +794,12 @@ function resolveOpenAIResponsesPolicy(
 		supportsNamedToolChoice: true,
 		reasoningContentField: "reasoning_content",
 		requiresReasoningContentForToolCalls:
-			(facts.is("kimi") || (isDeepseekFamily && reasoningCapable) || (isOpenRouter && reasoningCapable)) &&
-			reasoningCapable,
+			reasoningCapable &&
+			(facts.is("kimi") ? endpoint.hosts.model.moonshotNative : isDeepseekFamily || isOpenRouter),
 		requiresReasoningContentForAllAssistantTurns: isDeepseekFamily && reasoningCapable && !isOpenRouter,
 		allowsSyntheticReasoningContentForToolCalls: !isDeepseekFamily || !reasoningCapable,
 		syntheticReasoningContentFallback: undefined,
-		replayReasoningContent: false,
+		replayReasoningContent: facts.is("kimi"),
 		qwenPreserveThinking: false,
 		qwenTemplateReasoningEffort: false,
 		requiresThinkingAsText: false,
@@ -801,7 +809,7 @@ function resolveOpenAIResponsesPolicy(
 		foldUserAfterToolResult: false,
 		wrapToolResultJson: false,
 		splitToolCalls: false,
-		requiresAssistantContentForToolCalls: facts.is("kimi"),
+		requiresAssistantContentForToolCalls: facts.is("kimi") && endpoint.hosts.model.moonshotNative,
 		openRouterRouting: undefined,
 		vercelGatewayRouting: undefined,
 		isOpenRouterHost: isOpenRouter,
@@ -889,6 +897,7 @@ function pickResponsesOnly(compat: ResolvedOpenAIResponsesCompat): ResponsesOnly
 		supportsSteering: compat.supportsSteering,
 		uncachedInstructions: compat.uncachedInstructions,
 		supportsAdditionalTools: compat.supportsAdditionalTools,
+		toolRedefinition: compat.toolRedefinition,
 		officialEndpoint: compat.officialEndpoint,
 		harmonyLeakMitigation: compat.harmonyLeakMitigation,
 		cacheControlFormat: compat.cacheControlFormat,
@@ -934,6 +943,9 @@ function resolveAnthropicPolicy(
 		supportsMidConversationToolChanges: false,
 		supportsPerMessageEffort: false,
 		supportsThinkingDisplayUpdates: false,
+		supportsThinkingDisplayTitles: false,
+		sendsThinkingHeartbeat: false,
+		uncappedStrictSchemas: false,
 		supportsThinkingBindingControls: false,
 		supportsBetweenToolsThinking: false,
 		supportsForcedToolChoice: !requiresThinkingEnabled && !facts.family("fable", "mythos"),
@@ -956,6 +968,7 @@ function resolveAnthropicPolicy(
 		fastMode: undefined,
 		additiveSessionHeader: undefined,
 		disabledThinking: undefined,
+		toolRedefinition: undefined,
 		supportsNoneToolChoice: undefined,
 		streamIdleTimeoutMs: spec.compat?.streamIdleTimeoutMs,
 	};
@@ -1155,6 +1168,7 @@ interface RuleThinking {
 	efforts?: readonly Effort[];
 	defaultLevel?: Effort;
 	effortMap?: Partial<Record<Effort, string>>;
+	effortAliases?: Partial<Record<Effort, string>>;
 	effortBudgets?: Partial<Record<Effort, number>>;
 	requiresEffort?: boolean;
 	suppressWhenOff?: boolean;
@@ -1175,6 +1189,8 @@ function readRuleThinking(axes: ResolvedAxes): RuleThinking {
 	if (defaultLevel !== undefined) out.defaultLevel = defaultLevel;
 	const effortMap = effortRecord(raw.effortMap);
 	if (effortMap !== undefined) out.effortMap = effortMap;
+	const effortAliases = effortRecord(raw.effortAliases);
+	if (effortAliases !== undefined) out.effortAliases = effortAliases;
 	const effortBudgets = effortNumberRecord(raw.effortBudgets);
 	if (effortBudgets !== undefined) out.effortBudgets = effortBudgets;
 	if (typeof raw.requiresEffort === "boolean") out.requiresEffort = raw.requiresEffort;
@@ -1267,7 +1283,7 @@ function resolveThinkingPolicy<TApi extends Api>(
 	if (config.efforts.length === 0) {
 		throw new Error(`Model ${spec.provider}/${spec.id} resolved to an empty thinking range`);
 	}
-	const effortMap = mergeEffortMap(spec, rule.effortMap, compat, config.efforts);
+	const effortMap = mergeEffortMap(spec, rule, compat, config.efforts);
 	if (effortMap !== undefined) config.effortMap = effortMap;
 	if (rule.defaultLevel !== undefined) config.defaultLevel = rule.defaultLevel;
 	if (rule.effortBudgets !== undefined) config.effortBudgets = rule.effortBudgets;
@@ -1350,26 +1366,33 @@ function defaultSupportsDisplay<TApi extends Api>(spec: ModelSpec<TApi>, facts: 
 
 function mergeEffortMap(
 	spec: ModelSpec<Api>,
-	ruleMap: Partial<Record<Effort, string>> | undefined,
+	rule: RuleThinking,
 	compat: CompatOf<Api>,
 	efforts: readonly Effort[],
 ): Partial<Record<Effort, string>> | undefined {
+	const { effortMap: ruleMap, effortAliases: ruleAliases } = rule;
 	const detected =
 		(spec.api === "openai-completions" || spec.api === "openrouter") &&
 		modelMatchesHost({ provider: spec.provider, baseUrl: spec.baseUrl ?? "" }, "fireworks")
 			? FIREWORKS_THINKING_EFFORT_MAP
 			: undefined;
 	const configured = readCompatEffortMap(compat);
-	if (detected === undefined && ruleMap === undefined && configured === undefined) return undefined;
+	if (detected === undefined && ruleMap === undefined && ruleAliases === undefined && configured === undefined) {
+		return undefined;
+	}
 	const served = filterEffortMap({ ...detected, ...ruleMap, ...configured }, efforts);
-	const aliases = ruleMap === undefined ? undefined : effortAliases(ruleMap, efforts);
+	const aliases =
+		ruleMap === undefined && ruleAliases === undefined
+			? undefined
+			: effortAliases({ ...ruleAliases, ...ruleMap }, efforts);
 	return aliases === undefined ? served : { ...served, ...aliases };
 }
 
 /**
- * `thinking-effort-map` entries that send an unserved effort to a served tier
- * (`medium "high"` on a low/high/max ladder); `clampThinkingLevelForModel`
- * follows them instead of stepping down. Wire-value maps never alias.
+ * Rule entries (`thinking-effort-aliases`, or `thinking-effort-map`) that send an
+ * unserved effort to a served tier (`medium "high"` on a low/high/max ladder);
+ * `clampThinkingLevelForModel` follows them instead of stepping down. Entries for
+ * served efforts never alias, and wire-value maps never alias.
  */
 function effortAliases(
 	map: Partial<Record<Effort, string>>,
@@ -1399,7 +1422,7 @@ function fillExplicitThinking<TApi extends Api>(
 	rule: RuleThinking,
 ): ThinkingConfig {
 	const effortMap =
-		thinking.effortMap === undefined ? mergeEffortMap(spec, rule.effortMap, compat, thinking.efforts) : undefined;
+		thinking.effortMap === undefined ? mergeEffortMap(spec, rule, compat, thinking.efforts) : undefined;
 	const needsDisplay =
 		thinking.supportsDisplay === undefined && (rule.supportsDisplay ?? defaultSupportsDisplay(spec, facts));
 	const needsRequiresEffort =

@@ -247,7 +247,7 @@ describe("AgentSession advisor toggle", () => {
 
 	it("refreshes the live advisor when only the advisor route changes", async () => {
 		const routing = () =>
-			(session.getAdvisorAgent()?.state.model.compat as { openRouterRouting?: { only?: string[] } } | undefined)
+			(session.getAdvisorAgent()?.requireModel().compat as { openRouterRouting?: { only?: string[] } } | undefined)
 				?.openRouterRouting?.only;
 		session.settings.setModelRole("advisor", "openrouter/z-ai/glm-4.7@cerebras");
 		expect(session.setAdvisorEnabled(true)).toBe(true);

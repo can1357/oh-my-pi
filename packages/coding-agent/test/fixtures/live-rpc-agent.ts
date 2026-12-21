@@ -132,6 +132,7 @@ class FakeDictationController implements RpcDictationController {
 		if (this.#cancelled) return;
 		this.state = "recording";
 		callbacks.onStateChange("recording");
+		callbacks.onLevel?.(0.25);
 		target.setVolatileText("hello");
 	}
 

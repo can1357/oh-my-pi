@@ -113,7 +113,7 @@ function renderSelection(
 				return `${output}\n[Output capped at ${sqlite.MAX_RAW_QUERY_ROWS} rows; add a LIMIT/OFFSET clause to the query to page through more]`;
 			}
 			const offset = String(page.offset + result.rows.length);
-			const next = new URLSearchParams({ q: sql, limit: String(page.limit), offset });
+			const next = `q=${encodeURIComponent(sql)}&limit=${page.limit}&offset=${offset}`;
 			return `${output}\n[More rows; append ?${next} to the database path to continue]`;
 		}
 	}

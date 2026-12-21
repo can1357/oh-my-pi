@@ -200,7 +200,7 @@ pub(crate) fn bpe_for(enc: Encoding) -> &'static BpeEncoding {
 }
 
 #[cfg(test)]
-mod cl100k_scan_tests {
+pub(crate) mod cl100k_scan_tests {
 	//! Differentials justifying the cl100k-scanner aliases: piece boundaries
 	//! from `Splitter::Cl100k` vs the GLM-5 reference regex and from
 	//! `Splitter::Qwen2` vs the Qwen 2 one, over the corpus, the family's
@@ -222,7 +222,7 @@ mod cl100k_scan_tests {
 		}
 	}
 
-	fn random_strings(seed: u64, n: usize) -> Vec<String> {
+	pub(crate) fn random_strings(seed: u64, n: usize) -> Vec<String> {
 		let mut rng = Rng(seed);
 		let mut out = Vec::with_capacity(n * 2);
 		for _ in 0..n {

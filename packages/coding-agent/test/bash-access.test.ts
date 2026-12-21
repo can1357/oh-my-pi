@@ -164,6 +164,8 @@ describe.skipIf(process.platform === "win32")("bash access", () => {
 		changes.add({ path: "old.txt", before: "gone\n", after: null });
 		changes.add({ path: "fresh.txt", before: null, after: "other\n" });
 		changes.add({ path: "kept.txt", before: "kept\n", after: null });
+		// Same content as kept.txt, but its only copy is already paired: a plain delete.
+		changes.add({ path: "dup.txt", before: "kept\n", after: null });
 		changes.add({ path: "empty.txt", before: "", after: null });
 		changes.add({ path: "blank.txt", before: null, after: "" });
 
@@ -174,6 +176,7 @@ describe.skipIf(process.platform === "win32")("bash access", () => {
 			["edit", "kept.txt", "new/copy.txt"],
 			["edit", "old.txt", undefined],
 			["write", "fresh.txt", undefined],
+			["edit", "dup.txt", undefined],
 			["edit", "empty.txt", undefined],
 			["write", "blank.txt", undefined],
 		]);

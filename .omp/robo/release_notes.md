@@ -1,0 +1,2 @@
+- oh-my-pi local checks: run `bun check` and targeted `bun test <files>`; dependencies (`bun install`) and the omp-natives artifact cache are pre-populated. For touched Rust crates, run `cargo check -p <crate>`.
+- Bazel/vmon CI jobs cannot run locally: diagnose them from CI logs.

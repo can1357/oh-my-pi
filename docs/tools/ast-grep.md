@@ -82,7 +82,7 @@ Pattern grammar and language support exposed to the model:
 - Single file: native path is the file; output is a flat list of rendered match lines.
 - Directory + optional glob: native scan walks the directory, then filters by compiled glob.
 - Multiple explicit paths/globs: wrapper unions them into one synthetic scope or runs per-target native calls when paths only meet at root.
-- Internal URL inputs: walked and read natively through the URL filesystem; hits are named by full URL (`local://src/a.ts`). Readable external URLs are materialized to immutable temporary files.
+- Internal URL inputs: walked and read natively through the URL filesystem; hits are named by full URL (`local://src/a.ts`). Readable external URLs are materialized to immutable temporary files; hits are named by the URL without credentials, query, or fragment, with ` [1 of 2]`, ` [2 of 2]` in list order when different pages end up with one name; URLs that redirect to one page share a heading naming each. Page hits get no anchor.
 - Hashline output mode vs plain line-number mode: controlled by `resolveFileDisplayMode()`; hashline mode requires the edit tool and hashline edit mode, and per-file anchors additionally require a successful whole-file snapshot (`getEditStore(session).recordSnapshotFile()`) — over-cap or unreadable files fall back to plain output. URL hits of immutable schemes get no anchor; a mutable file-backed URL (`local://`) is snapshotted against the host file `router.locate()` returns.
 
 ## Side Effects
@@ -109,7 +109,8 @@ Pattern grammar and language support exposed to the model:
 
 ## Errors
 
-- TS wrapper throws `ToolError` for empty patterns, invalid `skip`, empty path entries, internal URLs the URL filesystem cannot stat (`Cannot search <url>: <handler diagnosis or tier refusal>`), and missing paths. Supported external read URLs are materialized before search rather than rejected.
+- TS wrapper throws `ToolError` for empty patterns, invalid `skip`, empty path entries, internal URLs the URL filesystem cannot stat (`Cannot search <url>: <handler diagnosis or tier refusal>`), and missing paths.
+- A failed or blocked external URL fetch stops the entire search, even when other paths are valid. A successful download with an empty body is searched as an empty file.
 - Native code returns hard errors for:
    - unreadable search roots or bad glob compilation,
    - cancellation (`Aborted: Signal`) or timeout (`Aborted: Timeout`).

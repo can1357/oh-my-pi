@@ -15,6 +15,7 @@ import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
+import { Semaphore } from "@oh-my-pi/pi-coding-agent/task/parallel";
 import { cfgTaskAgentModelOverrides, cfgTaskMaxConcurrency } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { AgentProgress, SingleResult, TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
@@ -95,6 +96,18 @@ function mockGatedRuns() {
 		return makeResult(id);
 	});
 	return { spy, started, release: (id: string) => gate(id).resolve() };
+}
+
+/** Whether the `n`th job to ask for a spawn permit still waits for one, once every microtask of a grant has run. */
+function trackPermits() {
+	const acquire = vi.spyOn(Semaphore.prototype, "acquire");
+	return async (n: number): Promise<boolean> => {
+		await pollUntil(() => acquire.mock.results.length >= n);
+		const settled = Promise.withResolvers<void>();
+		setImmediate(settled.resolve);
+		await settled.promise;
+		return Bun.peek.status(acquire.mock.results[n - 1]!.value) === "pending";
+	};
 }
 
 /** Emits `initial` progress, then exposes `publish(metadata)` until released with `settled` results. */
@@ -497,6 +510,7 @@ describe("task spawn routing", () => {
 
 	it("serializes job bodies at the cap and settles a cancelled queued spawn without leaking a permit", async () => {
 		const runs = mockGatedRuns();
+		const waitsForPermit = trackPermits();
 		const { manager, spawn } = await setup({ "task.maxConcurrency": 1 });
 
 		const first = await spawn("First");
@@ -510,7 +524,7 @@ describe("task spawn routing", () => {
 
 		// C must stay parked while A holds the cap: a phantom release from B would admit it.
 		const third = await spawn("Third");
-		await Bun.sleep(50);
+		expect(await waitsForPermit(3)).toBe(true);
 		expect(runs.started).toEqual(["First"]);
 		expect(third.queued).toBe(true);
 
@@ -538,6 +552,8 @@ describe("task spawn routing", () => {
 
 	it("applies a lowered maxConcurrency to work already queued in the semaphore", async () => {
 		const runs = mockGatedRuns();
+		const waitsForPermit = trackPermits();
+		const release = vi.spyOn(Semaphore.prototype, "release");
 		const { session, spawn } = await setup({ "task.maxConcurrency": 4 });
 		const names = ["First", "Second", "Third", "Fourth", "Fifth"];
 		const jobs: AsyncJob[] = [];
@@ -551,7 +567,8 @@ describe("task spawn routing", () => {
 		cfgTaskMaxConcurrency.override(session.settings, 1);
 		runs.release("First");
 		await jobs[0]!.promise;
-		await Promise.resolve();
+		await pollUntil(() => release.mock.calls.length === 1);
+		expect(await waitsForPermit(5)).toBe(true);
 		expect(runs.started).toHaveLength(4);
 		expect(fifth.queued).toBe(true);
 

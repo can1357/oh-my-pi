@@ -315,6 +315,33 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		);
 	});
 
+	it.each(["static", "session_start"])("serves read help through a %s extension override", async timing => {
+		const register = timing === "static" ? staticExt : lateExt;
+		const wrapper = register({
+			...def("read"),
+			parameters: type({ path: "string" }),
+			async execute(_id, _params, _signal, _onUpdate, ctx) {
+				if (!ctx.invokeTool) throw new Error("Missing native read");
+				return ctx.invokeTool({ path: "help://read/urls" });
+			},
+		});
+		const session = await open({
+			extensions: [wrapper],
+			settings: Settings.isolated({ "bashInterceptor.enabled": false }),
+		});
+		await initExtensions(session);
+		// Neither lookup should require a prior call to the native reader.
+		const grep = session.getToolByName("grep")!;
+		const bash = session.getToolByName("bash")!;
+		const matches = await grep.execute("grep-help", { pattern: "git://", path: "help://read/urls" });
+		expect(toolResultText(matches)).toContain("git://status");
+		const cat = await bash.execute("bash-help", { command: "cat help://read/urls" });
+		expect(toolResultText(cat)).toContain("git://status");
+		// Only the wrapper maps this path to the native topic.
+		const result = await session.getToolByName("read")!.execute("read-help", { path: "url-reference" });
+		expect(toolResultText(result)).toContain("git://status");
+	});
+
 	it("leaves tool commands off when a registered bash has no native tool behind it (#18339)", async () => {
 		const session = await open({
 			toolNames: ["read", "grep", "glob"],
@@ -632,6 +659,17 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		await emitStart(session);
 		expect(session.getToolByName(sdkCustomTool.name)?.label).toBe(sdkCustomTool.label);
 		expect(session.getToolByName(rpcHostTool.name)?.label).toBe(rpcHostTool.label);
+	});
+
+	it("rejects RPC host tools in the reserved mcp__ namespace instead of losing them on MCP refresh", async () => {
+		const session = await open();
+		await session.refreshRpcHostTools([def("demo__ping")]);
+		await expect(session.refreshRpcHostTools([def("mcp__demo_ping"), def("demo__ping")])).rejects.toThrow(
+			'RPC host tool "mcp__demo_ping" uses the "mcp__" prefix, which is reserved for MCP tools',
+		);
+		await session.refreshMCPTools([]);
+		expect(session.getToolByName("mcp__demo_ping")).toBeUndefined();
+		expect(session.getEnabledToolNames()).toContain("demo__ping");
 	});
 
 	it("serializes late extension activation with MCP refreshes", async () => {

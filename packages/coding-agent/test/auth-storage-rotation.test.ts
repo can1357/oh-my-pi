@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { type OAuthCredential, type UsageProvider, resolvedApiKeyBearer, withAuth } from "@oh-my-pi/pi-ai";
 import * as oauth from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
@@ -96,6 +97,7 @@ describe("AuthStorage account rotation", () => {
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+		setSystemTime();
 		oauth.unregisterOAuthProviders(source);
 		authStorage.close();
 		if (tempDir) removeSyncWithRetries(tempDir);
@@ -191,6 +193,12 @@ describe("AuthStorage account rotation", () => {
 	});
 
 	test("API key resolver waits out a sibling's sub-second block instead of surfacing a drained account's quota error", async () => {
+		// Only the wait for a sibling moves the clock, so no block can expire before the request needs it.
+		const startedAt = Date.now();
+		setSystemTime(startedAt);
+		vi.spyOn(scheduler, "wait").mockImplementation(async delayMs => {
+			setSystemTime(Date.now() + delayMs);
+		});
 		await setCodex("healthy", "drained");
 		// Park the drained account briefly so the request starts on the healthy one.
 		await authStorage.limits.markReached("openai-codex", undefined, { apiKey: "drained", retryAfterMs: 50 });
@@ -210,9 +218,10 @@ describe("AuthStorage account rotation", () => {
 				429,
 			);
 		const attemptedKeys: string[] = [];
-		const startedAt = Date.now();
+		const attemptedAt: number[] = [];
 		const result = await withAuth(registryResolver(), async key => {
 			attemptedKeys.push(key);
+			attemptedAt.push(Date.now() - startedAt);
 			if (key === "drained") throw googleRpc429("Quota exceeded for this account.", "411184.67s");
 			if (attemptedKeys.length === 1) throw googleRpc429("Quota exceeded for this model.", "0.3s");
 			return "ok";
@@ -220,7 +229,10 @@ describe("AuthStorage account rotation", () => {
 		// healthy → quota 429 (blocked 0.3 s); drained frees first and fails for days; the request then waits for, and resends, the healthy bearer.
 		expect(result).toBe("ok");
 		expect(attemptedKeys).toEqual(["healthy", "drained", "healthy"]);
-		expect(Date.now() - startedAt).toBeGreaterThanOrEqual(250);
+		// Neither account is asked again before its own block has ended.
+		expect(attemptedAt[0]).toBe(0);
+		expect(attemptedAt[1]).toBeGreaterThanOrEqual(50);
+		expect(attemptedAt[2]).toBeGreaterThanOrEqual(300);
 	});
 
 	test("API key resolver does not wait on a sibling blocked longer than a few seconds", async () => {

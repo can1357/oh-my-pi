@@ -398,9 +398,12 @@ it.each([false, true])(
 			await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
 			release();
 		}
-		// Real time on purpose: the lifecycle's idle timer is what would park the agent.
-		await Bun.sleep(50);
-		expect(AgentRegistry.global().get(AGENT_ID)?.status).not.toBe("parked");
+		// Each firing of the idle timer asks whether messages are pending and re-arms if so: a second ask means the
+		// first firing ran to its end without parking the agent.
+		const pendingAsked = vi.spyOn(session, "ircWakesPending", "get");
+		const status = () => AgentRegistry.global().get(AGENT_ID)?.status;
+		while (pendingAsked.mock.calls.length < 2 && status() !== "parked") await Bun.sleep(1);
+		expect(status()).not.toBe("parked");
 		if (pooled) await session.setWorkPoolYieldItems([]);
 		else release();
 		expect(await child.peerReply()).toBe("PEER_REPLY");

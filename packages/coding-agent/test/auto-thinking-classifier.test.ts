@@ -11,6 +11,7 @@ import {
 	AUTO_THINKING,
 	clampAutoThinkingEffort,
 	clampThinkingLevelToCeiling,
+	modelSupportsEffortCeiling,
 	parseConfiguredThinkingLevel,
 	parseEffort,
 	parseThinkingLevel,
@@ -26,7 +27,7 @@ const MAX_LADDER = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort
 const XHIGH_LADDER = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh];
 const request = "cut over the storage layer";
 
-function ladder(efforts: Effort[], defaultLevel?: Effort): Model {
+function ladder(efforts: Effort[], defaultLevel?: Effort, effortMap?: Partial<Record<Effort, string>>): Model {
 	const id = `mock-${efforts.join("-")}`;
 	return buildModel({
 		id,
@@ -35,7 +36,7 @@ function ladder(efforts: Effort[], defaultLevel?: Effort): Model {
 		provider: "mock",
 		baseUrl: "https://example.com",
 		reasoning: true,
-		thinking: { mode: "effort", efforts, defaultLevel },
+		thinking: { mode: "effort", efforts, defaultLevel, ...(effortMap ? { effortMap } : {}) },
 		input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 128_000,
@@ -290,6 +291,22 @@ describe("auto thinking classifier helpers", () => {
 			expect(clampAutoThinkingEffort(devinModel, effort)).toBeUndefined();
 		}
 		expect(resolveProvisionalAutoLevel(devinModel)).toBeUndefined();
+	});
+
+	it("maps effort ceilings through model aliases before stepping down", () => {
+		const aliased = ladder([Effort.Low, Effort.High, Effort.Max], undefined, {
+			[Effort.Medium]: Effort.High,
+			[Effort.XHigh]: Effort.Max,
+		});
+		// On a low/high/max host, a medium or xhigh cap takes the model's alias tier, not low.
+		expect(clampThinkingLevelToCeiling(aliased, Effort.Max, Effort.Medium)).toBe(Effort.High);
+		expect(clampThinkingLevelToCeiling(aliased, Effort.Max, Effort.XHigh)).toBe(Effort.Max);
+		expect(resolveTaskEffortLevel(aliased, "hi", Effort.Medium)).toBe(Effort.High);
+		expect(modelSupportsEffortCeiling(aliased, Effort.Medium)).toBe(true);
+
+		const highOnlyAliased = ladder([Effort.High], undefined, { [Effort.Medium]: Effort.High });
+		expect(modelSupportsEffortCeiling(highOnlyAliased, Effort.Medium)).toBe(true);
+		expect(modelSupportsEffortCeiling(ladder([Effort.High]), Effort.Medium)).toBe(false);
 	});
 
 	it("keeps persistent out of automatic and capped task efforts, even above max on the selector", () => {

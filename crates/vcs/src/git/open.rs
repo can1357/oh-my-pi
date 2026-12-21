@@ -201,6 +201,19 @@ pub(crate) fn status_with_fresh_index<'repo>(
 	status_with_index(repo, op, load_index_or_empty(repo, op)?)
 }
 
+/// [`status_with_fresh_index`] that stays out of submodule checkouts, which
+/// gitoxide would walk under their own config, filter drivers included. Pair it
+/// with [`GitRepo::gix_passive`].
+pub(crate) fn passive_status<'repo>(
+	repo: &'repo gix::Repository,
+	op: &'static str,
+) -> Result<gix::status::Platform<'repo, gix::progress::Discard>> {
+	Ok(status_with_fresh_index(repo, op)?.index_worktree_submodules(gix::status::Submodule::Given {
+		ignore:      gix::submodule::config::Ignore::Dirty,
+		check_dirty: false,
+	}))
+}
+
 /// Open options for repositories the agent operates on.
 ///
 /// - Environment: deny `GIT_*` location/object overrides — operations bind to
