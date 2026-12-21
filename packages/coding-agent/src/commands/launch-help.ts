@@ -102,6 +102,7 @@ export const launchHelp = {
 			description: "Restrict auxiliary services to the active model's provider (not a network firewall)",
 		}),
 		"no-lsp": Flags.boolean({ description: "Disable LSP tools, formatting, and diagnostics" }),
+		"no-mcp": Flags.boolean({ description: "Disable MCP server discovery and connections" }),
 		"no-pty": Flags.boolean({ description: "Disable PTY-based interactive bash execution" }),
 		tools: Flags.string({
 			description:
