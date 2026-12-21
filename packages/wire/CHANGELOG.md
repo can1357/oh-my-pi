@@ -4,7 +4,7 @@
 
 ### Added
 
-- `TspMarkdownProps.links`: link schemes the program handles itself, for Tern's `links` feature ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
+- Added `TspMarkdownProps.links` so applications can specify which link schemes they handle themselves when using Tern’s `links` feature ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias)).
 
 ## [19.8.0] - 2026-12-17
 

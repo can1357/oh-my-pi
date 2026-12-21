@@ -4,19 +4,29 @@
 
 ### Added
 
-- Native view: `md` nodes carry the routed link schemes as `links`, and Tern's `link` action on one arrives as a `select` of the href, as the terminal painter sends it ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
-- Added `holdFirstFrame` to `startHost` and `Host.releaseFirstFrame()`: a native surface opens at once but sends its document only once the app releases it (at most 10 s later), so Tern keeps showing what it shows until the document is whole.
+- Native Markdown nodes now expose routed link schemes through `links`. In Tern, activating a routed link emits a `select` event with the link’s URL, matching terminal behavior ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias)).
+- Use `startHost({ holdFirstFrame: true })` to open a native surface immediately while Tern keeps its current view visible. Call `Host.releaseFirstFrame()` when the first document is ready; the hold lasts at most 10 seconds.
+
+### Fixed
+
+- Switching away from an idle fullscreen omp window no longer triggers a false activity alert in tmux ([#23001](https://github.com/can1357/oh-my-pi/issues/23001)).
+- Fixed resize stalls in Kitty-compatible terminals with inline images and flashing in long transcripts. The visible screen redraws immediately, and another resize can interrupt scrollback restoration.
+- Fixed the terminal cursor disappearing when a focused dialog forwards edits to an editor. Set `EditorTerm.caretFocus` to the node whose focus should also keep the editor’s caret visible ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 
 ## [19.8.5] - 2026-12-20
 
 ### Changed
 
 - Updated the working spinner to a three-dot snake around the full Braille cell, so it is vertically centered instead of sitting high.
+- Annotation review wraps long lines of unstyled ASCII text faster ([#23022](https://github.com/can1357/oh-my-pi/pull/23022) by [@itskaism](https://github.com/itskaism)).
+- Inline dock updates use less CPU in long sessions with settled transcript history ([#23011](https://github.com/can1357/oh-my-pi/pull/23011) by [@itskaism](https://github.com/itskaism)).
 
 ### Fixed
 
 - Switching away from an idle fullscreen omp window no longer triggers a false activity alert in tmux ([#23001](https://github.com/can1357/oh-my-pi/issues/23001)).
 
+- Fixed clipped images drawing over unrelated rows when the dock exceeds the screen height or a resize temporarily borrows the alternate screen ([#23018](https://github.com/can1357/oh-my-pi/pull/23018) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
+- Markdown file references use language icons for recognized files and keep the generic file icon for unknown types.
 - Fixed resizes stalling in kitty-protocol terminals with inline images: the screen shown during a resize no longer re-sends every image in the transcript, only the ones on screen.
 - Fixed long transcripts flashing after a resize: the screen is redrawn at once and scrollback fills in behind it in small steps, which a further resize cancels instead of waiting for.
 - Fixed the hardware cursor disappearing when a focused dialog forwards edits to a terminal editor: `EditorTerm.caretFocus` names the node whose focus also shows the editor's caret ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
@@ -59,6 +69,7 @@
 - Markdown file references now show language icons for recognized file types and retain the generic file icon for unknown types.
 - Resizing now avoids stalls from off-screen Kitty images and flashing in long transcripts. The visible screen redraws immediately, and scrollback rebuilds in the background without blocking subsequent resizes.
 - Fixed the terminal cursor disappearing when a focused dialog forwards edits to an editor. Use `EditorTerm.caretFocus` to specify which other node can keep the editor’s caret visible while focused ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+- Fixed omp returning to its startup width about half a second after a pane resize on native Windows inside a Herdr desktop terminal ([#22990](https://github.com/can1357/oh-my-pi/issues/22990)).
 
 ## [19.6.1] - 2026-12-14
 

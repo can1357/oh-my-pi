@@ -5,6 +5,7 @@ import {
 	planTurn,
 	replayPrompt,
 	toolResultDelivery,
+	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
@@ -27,7 +28,84 @@ function turn(): Message[] {
 	];
 }
 
+function recordCheckpoint(messages: Message[], conversationId: string) {
+	const answer = assistantMessage([{ type: "text", text: conversationId }], { stopReason: "stop" });
+	messages.push(answer);
+	const payload = {
+		type: "antigravityCli" as const,
+		conversationId,
+		digest: transcriptDigest(messages),
+		checkpoint: { steps: messages.length, generations: messages.length, executions: messages.length },
+	};
+	answer.providerPayload = payload;
+	return payload;
+}
+
 describe("antigravity-cli planTurn", () => {
+	it("restores the newest unchanged prefix and replays only the edited suffix", () => {
+		const messages: Message[] = [user("café\n表")];
+		const first = recordCheckpoint(messages, "first");
+		// Persisted SHA-256 of the two canonical UTF-8 JSON lines, including the final newline.
+		expect(first.digest).toBe("695142fa13ecd30653c462dc58c9913ba0b16683398bb7734ea4a385a30bbf59");
+		messages.push(user([img("YQ==")]), ...turn().slice(1, 3));
+		const second = recordCheckpoint(messages, "second");
+		const split = messages.length;
+		messages.push(user("original"));
+		const third = recordCheckpoint(messages, "third");
+		expect(planTurn(messages, undefined)).toEqual({
+			kind: "restore",
+			conversationId: third.conversationId,
+			digest: third.digest,
+			checkpoint: third.checkpoint,
+			replay: [],
+		});
+
+		messages[split] = user("edited");
+		const pending = assistantMessage([{ type: "toolCall", id: "agy_2", name: "read", arguments: { path: "bar" } }]);
+		messages.push(pending);
+		pending.providerPayload = {
+			type: "antigravityCli",
+			conversationId: "pending",
+			digest: transcriptDigest(messages),
+		};
+		expect(planTurn(messages, undefined)).toEqual({
+			kind: "restore",
+			conversationId: second.conversationId,
+			digest: second.digest,
+			checkpoint: second.checkpoint,
+			replay: messages.slice(split),
+		});
+		messages[2] = user([img("Yg==")]);
+		expect(planTurn(messages, undefined)).toMatchObject({
+			kind: "restore",
+			digest: first.digest,
+			replay: messages.slice(2),
+		});
+	});
+
+	it("reads shared tool arguments once across stale checkpoints and skips uncheckpointed input", () => {
+		let reads = 0;
+		const args = {
+			get path() {
+				reads++;
+				return "foo";
+			},
+		};
+		const call = assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: args }]);
+		const messages: Message[] = [user("original"), call, toolResultMessage("agy_1")];
+		expect(planTurn(messages, undefined).kind).toBe("fresh");
+		expect(reads).toBe(0);
+		recordCheckpoint(messages, "first");
+		messages.push(user("next"));
+		recordCheckpoint(messages, "second");
+		messages.push(user("again"), call);
+		messages[0] = user("edited");
+		reads = 0;
+		const plan = planTurn(messages, undefined);
+		expect(reads).toBe(1);
+		expect(plan).toEqual({ kind: "fresh", replay: messages });
+	});
+
 	it("resumes the live conversation after omp prunes a tool result agy already received", () => {
 		const messages = turn();
 		const ledger = { entries: ledgerEntries(messages) };
