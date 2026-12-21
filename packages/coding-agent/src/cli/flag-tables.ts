@@ -96,6 +96,7 @@ const BOOLEAN_FIELDS = {
 	"--no-session": "noSession",
 	"--no-tools": "noTools",
 	"--no-lsp": "noLsp",
+	"--no-mcp": "noMcp",
 	"--no-pty": "noPty",
 	"--no-judge": "noJudge",
 	"--no-spotlight": "noSpotlight",

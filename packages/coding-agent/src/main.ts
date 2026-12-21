@@ -1765,6 +1765,7 @@ export async function buildSessionOptions(
 		options.requireYieldTool = true;
 	}
 	if (parsed.noLsp) options.enableLsp = false;
+	if (parsed.noMcp) options.enableMCP = false;
 	if (parsed.noSkills) {
 		options.skills = [];
 	} else if (parsed.skills && parsed.skills.length > 0) {
