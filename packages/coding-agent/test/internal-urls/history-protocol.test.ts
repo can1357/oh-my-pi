@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
+import { MessageChannel, type MessagePort } from "node:worker_threads";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
@@ -21,13 +23,42 @@ import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-c
 import { type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { installPeerBridge, PeerAgentSession } from "@oh-my-pi/pi-coding-agent/thread/peer-agent-session";
+import type { MainThreadLink, WorkerThreadLink } from "@oh-my-pi/pi-coding-agent/thread/protocol";
+import {
+	type RpcApi,
+	type RpcEndpoint,
+	type RpcFrame,
+	RpcLink,
+	type RpcMethod,
+} from "@oh-my-pi/pi-coding-agent/thread/rpc";
+import type { WorkerPeer } from "@oh-my-pi/pi-coding-agent/thread/services";
+import { agentsThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
+import { identityThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/identity";
+import { findRemoteSession } from "@oh-my-pi/pi-coding-agent/thread/session-directory";
+import type { SessionBridgeClient } from "@oh-my-pi/pi-coding-agent/thread/session-mirror";
+import { SessionPublisher } from "@oh-my-pi/pi-coding-agent/thread/session-publisher";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgCompactionExperimentalContextManagement } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { stubTool, useSessionHarness } from "../helpers/agent-session-9";
 import { resourceText } from "../helpers/resource-text";
 import { journalEntries, readText, sessionJsonl, userMessage } from "../helpers/ucodingagen8";
+
+const sessionHarness = useSessionHarness();
+
+function portEndpoint(port: MessagePort): RpcEndpoint {
+	return {
+		send: frame => port.postMessage(frame),
+		listen: handler => {
+			const listener = (frame: RpcFrame): void => handler(frame);
+			port.on("message", listener);
+			return () => port.off("message", listener);
+		},
+	};
+}
 
 function registerLive(id = "HubAgent", messages: unknown[] = [], kind: "sub" | "advisor" = "sub") {
 	AgentRegistry.global().register({
@@ -340,17 +371,31 @@ describe("history:// protocol", () => {
 			status: "running",
 		});
 
-		const read = async (query: string) =>
-			(await InternalUrlRouter.instance().resolve(`history://Remote?${query}`)).content;
-		const first = await read("turns=1");
-		expect(first).toContain("turn 1 of 2");
-		expect(first).toContain("first ask");
-		expect(first).not.toContain("second ask");
-		const last = await read("turns=-1");
-		expect(last).toContain("turn 2 of 2");
-		expect(last).toContain("second ask");
-		expect(last).toContain("reply after compaction");
-		expect(last).not.toContain("first ask");
+		const resolve = (query: string) => InternalUrlRouter.instance().resolve(`history://Remote?${query}`);
+		const first = await resolve("turns=1");
+		expect(first.content).toContain("turn 1 of 2");
+		expect(first.content).toContain("first ask");
+		expect(first.content).not.toContain("second ask");
+		expect(first.notes).toContain("Source: session file (read-only, running)");
+		const last = await resolve("turns=-1");
+		expect(last.content).toContain("turn 2 of 2");
+		expect(last.content).toContain("second ask");
+		expect(last.content).toContain("reply after compaction");
+		expect(last.content).not.toContain("first ask");
+
+		// When the session file has not been materialized on disk yet, fall back to session.messages.
+		AgentRegistry.global().register({
+			id: "Starting",
+			displayName: "task",
+			kind: "sub",
+			session: { messages: [userMessage("initial assignment", 1)] } as unknown as AgentSession,
+			sessionFile: path.join(tmp.path(), "unmaterialized.jsonl"),
+			status: "running",
+		});
+		const starting = await InternalUrlRouter.instance().resolve("history://Starting");
+		expect(starting.content).toContain("1 turn");
+		expect(starting.content).toContain("initial assignment");
+		expect(starting.notes).toContain("Source: live session");
 	});
 
 	it("history://<id> falls back to the session file when a live mirror has no entries yet", async () => {
@@ -381,17 +426,138 @@ describe("history:// protocol", () => {
 			status: "running",
 		});
 
-		const read = async (query: string) =>
-			(await InternalUrlRouter.instance().resolve(`history://Mirror?${query}`)).content;
-		const first = await read("turns=1");
-		expect(first).toContain("turn 1 of 2");
-		expect(first).toContain("first ask");
-		expect(first).not.toContain("second ask");
-		const last = await read("turns=-1");
-		expect(last).toContain("turn 2 of 2");
-		expect(last).toContain("second ask");
-		expect(last).toContain("reply after compaction");
-		expect(last).not.toContain("first ask");
+		const resolve = (query: string) => InternalUrlRouter.instance().resolve(`history://Mirror?${query}`);
+		const first = await resolve("turns=1");
+		expect(first.content).toContain("turn 1 of 2");
+		expect(first.content).toContain("first ask");
+		expect(first.content).not.toContain("second ask");
+		expect(first.notes).toContain("Source: session file (read-only, running)");
+		const last = await resolve("turns=-1");
+		expect(last.content).toContain("turn 2 of 2");
+		expect(last.content).toContain("second ask");
+		expect(last.content).toContain("reply after compaction");
+		expect(last.content).not.toContain("first ask");
+	});
+
+	it("history://<id> keeps compacted turns, running tool calls, and unmaterialized prompts across bridged handles", async () => {
+		using tmp = TempDir.createSync("history-bridged-live-");
+		const firstReplyEntered = Promise.withResolvers<void>();
+		const firstReplyGate = Promise.withResolvers<void>();
+		const toolEntered = Promise.withResolvers<void>();
+		const toolGate = Promise.withResolvers<void>();
+		let calls = 0;
+		const mock = createMockModel({
+			provider: "anthropic",
+			handler: async () => {
+				calls++;
+				if (calls === 1) {
+					firstReplyEntered.resolve();
+					await firstReplyGate.promise;
+					return { content: ["first reply"] };
+				}
+				if (calls === 2) {
+					return { content: [{ type: "toolCall", id: "live-call", name: "probe", arguments: {} }] };
+				}
+				return { content: ["second reply"] };
+			},
+		});
+		const probe = stubTool("probe", async () => {
+			await session.sessionManager.flush();
+			toolEntered.resolve();
+			await toolGate.promise;
+			return { content: [{ type: "text", text: "ok" }], details: {} };
+		});
+		const sessionManager = SessionManager.create(tmp.path(), tmp.path());
+		const { session } = sessionHarness.create({
+			model: mock,
+			tools: [probe],
+			toolRegistry: new Map([[probe.name, probe]]),
+			streamFn: mock.stream,
+			settings: { "compaction.enabled": false, "retry.enabled": false, "todo.enabled": false },
+			sessionManager,
+		});
+		const sessionFile = session.sessionFile;
+		if (!sessionFile) throw new Error("expected persisted session file path");
+
+		type BridgeBootstrap = { bridge: RpcMethod<[], unknown> };
+		const channel = new MessageChannel();
+		const mainLink = new RpcLink<BridgeBootstrap, RpcApi>(portEndpoint(channel.port1), { name: "main↔w1" });
+		const workerLink = new RpcLink<RpcApi, BridgeBootstrap>(portEndpoint(channel.port2), { name: "w1↔main" });
+		const workerPeer: WorkerPeer = { threadId: "w1", link: mainLink as unknown as MainThreadLink };
+		identityThreadService.installMain?.(workerPeer);
+		agentsThreadService.installMain?.(workerPeer);
+		identityThreadService.installWorker?.(workerLink as unknown as WorkerThreadLink);
+		agentsThreadService.installWorker?.(workerLink as unknown as WorkerThreadLink);
+		const { bridge } = agentsThreadService.globals!(workerPeer) as { bridge: unknown };
+		mainLink.handle("bridge", () => bridge);
+		const bridgeClient = (await workerLink.call("bridge")) as SessionBridgeClient;
+		installPeerBridge(bridgeClient);
+		const publisher = new SessionPublisher(session, bridgeClient);
+		sessionHarness.defer(() => {
+			publisher.close();
+			agentsThreadService.onWorkerExit?.(workerPeer, "test end");
+			installPeerBridge(undefined as unknown as SessionBridgeClient);
+			workerLink.close();
+			mainLink.close();
+			channel.port1.close();
+		});
+
+		while (!findRemoteSession(session.instanceKey)) await Bun.sleep(1);
+		const mirror = findRemoteSession(session.instanceKey)!;
+		const peer = new PeerAgentSession(session.instanceKey, "w1");
+		AgentRegistry.global().register({
+			id: "MirrorLive",
+			displayName: "task",
+			kind: "sub",
+			session: mirror,
+			sessionFile,
+			status: "running",
+		});
+		AgentRegistry.global().register({
+			id: "PeerLive",
+			displayName: "task",
+			kind: "sub",
+			session: peer,
+			sessionFile,
+			status: "running",
+		});
+
+		// Phase 1: prompt in flight before the first assistant reply, so the JSONL is not on disk yet.
+		const firstPrompt = session.prompt("first ask");
+		await firstReplyEntered.promise;
+		expect(await Bun.file(sessionFile).exists()).toBe(false);
+		for (const id of ["MirrorLive", "PeerLive"]) {
+			const res = await InternalUrlRouter.instance().resolve(`history://${id}`);
+			expect(res.content).toContain("1 turn");
+			expect(res.content).toContain("first ask");
+			expect(res.notes).toContain("Source: live session");
+		}
+		firstReplyGate.resolve();
+		await firstPrompt;
+
+		// Phase 2: compact turn 1 out of model context, then read while turn 2's tool call is executing.
+		const entries = session.sessionManager.getEntries();
+		const keptId = entries.at(-1)?.id;
+		if (!keptId) throw new Error("expected persisted first turn");
+		session.sessionManager.appendCompaction("earlier work", undefined, keptId, 100);
+		session.agent.replaceMessages(session.sessionManager.buildSessionContext().messages);
+		expect(JSON.stringify(session.messages)).not.toContain("first ask");
+
+		const secondPrompt = session.prompt("second ask");
+		await toolEntered.promise;
+		for (const id of ["MirrorLive", "PeerLive"]) {
+			const first = await InternalUrlRouter.instance().resolve(`history://${id}?turns=1`);
+			expect(first.content).toContain("turn 1 of 2");
+			expect(first.content).toContain("first ask");
+			expect(first.notes).toContain("Source: live session");
+			const last = await InternalUrlRouter.instance().resolve(`history://${id}?turns=-1`);
+			expect(last.content).toContain("turn 2 of 2");
+			expect(last.content).toContain("second ask");
+			expect(last.content).toContain("call probe");
+			expect(last.notes).toContain("Source: live session");
+		}
+		toolGate.resolve();
+		await secondPrompt;
 	});
 
 	it("history://<id> overrides a global detail level with named kinds", async () => {

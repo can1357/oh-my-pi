@@ -65,6 +65,7 @@ import type { RequestTraceState } from "../session/request-trace";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
+import type { TranscriptViewOptions } from "../session/transcript-view";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { TokenRateSnapshot } from "../utils/token-rate";
@@ -475,6 +476,8 @@ export type SessionHostProtocol = {
 	watchRawSse: RpcMethod<[sink: (delta: RawSseDebugDelta) => void], () => void>;
 	/** The session's captured raw SSE stream as text. */
 	rawSseText: RpcMethod<[], string>;
+	/** Render the session's full branch transcript on its home thread. */
+	renderTranscript: RpcMethod<[options: TranscriptViewOptions], string>;
 };
 
 /** One event and the meter update to apply before exposing it to main's subscribers. */
@@ -517,6 +520,7 @@ export type SessionBridgeProtocol = {
 	closed: RpcMethod<[key: string], void>;
 	read: RpcMethod<[session: AgentSessionHandle, fields: readonly PeerStateField[]], Partial<SessionMirrorState>>;
 	readMessages: RpcMethod<[session: AgentSessionHandle], AgentMessage[]>;
+	renderTranscript: RpcMethod<[session: AgentSessionHandle, options: TranscriptViewOptions], string | null>;
 	hasQueuedIrcFrom: RpcMethod<[session: AgentSessionHandle, from: string], boolean>;
 	subscribe: RpcMethod<[session: AgentSessionHandle, listener: AgentSessionEventListener], () => void>;
 	subscribeRunState: RpcMethod<[session: AgentSessionHandle, listener: (state: SessionRunState) => void], () => void>;

@@ -56,6 +56,7 @@ import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+import type { TranscriptViewOptions } from "./transcript-view";
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -188,6 +189,12 @@ export interface AgentSessionHandle {
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
 	/** `/reload` on this session: reload skills and commands, re-render and apply its head; true when it changed. */
 	reloadContext(keepCache?: boolean): Promise<boolean>;
+	/**
+	 * Render this session's full branch transcript (compacted turns and
+	 * running tool calls included) on its home thread; null when the home is
+	 * gone and no mirrored entries are held.
+	 */
+	renderTranscript(options: TranscriptViewOptions): Promise<string | null>;
 	/**
 	 * Dispose the session and release its resources. `wait` aborts when the caller stops waiting
 	 * (a teardown deadline); a worker-homed session then stops holding its worker for the answer.

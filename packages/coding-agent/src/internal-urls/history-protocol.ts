@@ -480,26 +480,44 @@ function branchTranscriptMessages(entries: readonly SessionEntry[], includeThink
 	return messages;
 }
 
+interface LiveTranscript {
+	content: string;
+	note: string;
+}
+
 /**
- * A live session's whole transcript, compacted turns included, with the calls
- * of its running turn. A handle to a session homed on another thread exposes
- * only the model context, which starts at the latest compaction, so its
- * persisted session file supplies the full branch instead. A mirror whose
- * entries have not been watched yet builds an empty transcript from them, so
- * it falls back to the file the same way.
+ * Render a live session's whole transcript, compacted turns and running tool
+ * calls included, on its home thread. When the handle cannot build a live
+ * transcript (a closed unwatched mirror, or a minimal handle without a home
+ * RPC), fall back to the persisted session file with file provenance, and
+ * back to `session.messages` when the file is not on disk yet.
  */
-async function liveTranscriptMessages(
+async function renderLiveTranscript(
 	session: AgentSessionHandle,
 	sessionFile: string | null | undefined,
+	status: AgentRef["status"],
 	storage: SessionStorage | undefined,
-): Promise<readonly AgentMessage[]> {
-	if (isAgentViewSession(session)) {
+	options: TranscriptViewOptions,
+): Promise<LiveTranscript> {
+	if (typeof Reflect.get(session, "renderTranscript") === "function") {
+		const content = await session.renderTranscript(options);
+		if (content !== null) return { content, note: "Source: live session" };
+	} else if (isAgentViewSession(session)) {
 		const transcript = session.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
-		if (transcript.length > 0 || !sessionFile) return transcript;
-		return loadSessionTranscriptReadOnly(sessionFile, storage);
+		if (transcript.length > 0) {
+			return { content: renderTranscriptMessages(transcript, options).text, note: "Source: live session" };
+		}
 	}
-	if (sessionFile) return loadSessionTranscriptReadOnly(sessionFile, storage);
-	return session.messages;
+	if (sessionFile) {
+		const persisted = await loadSessionTranscriptReadOnly(sessionFile, storage);
+		if (persisted.length > 0) {
+			return {
+				content: renderTranscriptMessages(persisted, options).text,
+				note: `Source: session file (read-only, ${status})`,
+			};
+		}
+	}
+	return { content: renderTranscriptMessages(session.messages, options).text, note: "Source: live session" };
 }
 
 /**
@@ -666,15 +684,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			throw new Error(`Unknown agent: ${agentId}\nKnown agents: ${knownStr}\nList all with history://`);
 		}
 
-		const notes: string[] = [];
-		let messages: readonly AgentMessage[];
-		if (ref.session) {
-			messages = await liveTranscriptMessages(ref.session, ref.sessionFile, storage);
-			notes.push("Source: live session");
-		} else if (ref.sessionFile) {
-			messages = await loadSessionTranscriptReadOnly(ref.sessionFile, storage);
-			notes.push(`Source: session file (read-only, ${ref.status})`);
-		} else {
+		if (!ref.session && !ref.sessionFile) {
 			// No live session and no retained sessionFile: the transcript may still
 			// be present in the caller's artifacts tree.
 			const retained = await this.#resolveRetained(url, ref.id, root, storage, reader);
@@ -700,10 +710,19 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			throw new Error(`Agent ${ref.id} has no transcript: session is gone and no session file was retained`);
 		}
 
-		const content = renderTranscriptMessages(
-			messages,
-			historyViewOptions(url, `# ${ref.id} (${ref.status})`, reader),
-		).text;
+		const options = historyViewOptions(url, `# ${ref.id} (${ref.status})`, reader);
+		const notes: string[] = [];
+		let content: string;
+		if (ref.session) {
+			const live = await renderLiveTranscript(ref.session, ref.sessionFile, ref.status, storage, options);
+			content = live.content;
+			notes.push(live.note);
+		} else {
+			const messages = await loadSessionTranscriptReadOnly(ref.sessionFile!, storage);
+			content = renderTranscriptMessages(messages, options).text;
+			notes.push(`Source: session file (read-only, ${ref.status})`);
+		}
+
 		return {
 			url: url.href,
 			content,

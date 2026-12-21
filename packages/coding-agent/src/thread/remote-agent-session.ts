@@ -108,6 +108,7 @@ import {
 import type { CustomEntry, SessionEntry } from "../session/session-entries";
 import { recordPredictionAcceptance, recordPredictionOffers } from "../session/session-index";
 import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
+import { renderTranscriptMessages, type TranscriptViewOptions } from "../session/transcript-view";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
@@ -626,6 +627,18 @@ export class RemoteAgentSession implements AgentViewSession {
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
 		});
+	}
+
+	async renderTranscript(options: TranscriptViewOptions): Promise<string | null> {
+		if (this.#closed === undefined && this.#host) {
+			try {
+				return await this.#command("renderTranscript", options);
+			} catch (error) {
+				if (!(error instanceof RpcClosedError)) throw error;
+			}
+		}
+		const transcript = this.buildTranscriptSessionContext({ keepInFlightToolCalls: false }).messages;
+		return transcript.length > 0 ? renderTranscriptMessages(transcript, options).text : null;
 	}
 
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined {
