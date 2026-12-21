@@ -4,7 +4,8 @@
 
 ### Added
 
-- `listProcessesWithEnvPrefixAsync` and `processInfoAsync` scan without blocking JavaScript, and `killProcessFamily` accepts scanned identities to skip reused PIDs ([#22683](https://github.com/can1357/oh-my-pi/pull/22683) by [@itskaism](https://github.com/itskaism)).
+- `listProcessesWithEnvPrefixAsync` and `processInfoAsync` scan without blocking JavaScript, and `killProcessFamily` accepts scanned identities to skip reused PIDs ([#22683](https://github.com/can1357/oh-my-pi/pull/22683) by [@itskaism](https://github.com/itskaism))
+
 ### Changed
 
 - On macOS, Windows and X11, the agent cursor is now a pixel arrow that fills on press and leaves a short trail during drags. Its rim stays lit until release ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
