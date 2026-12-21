@@ -6,6 +6,7 @@ import { withEndpointDescription } from "../provider-models/advertised-reasoning
 import { toModelSpec } from "../provider-models/bundled-references";
 import { listRequestCredentials, withCredentialHeaders } from "../provider-models/list-credentials";
 import {
+	type Api,
 	type FetchImpl,
 	type Model,
 	type ModelSpec,
@@ -99,6 +100,8 @@ export interface GeminiDiscoveryOptions {
 	 * pages read stand, as they always have.
 	 */
 	redirected?: boolean;
+	/** The APIs an override scoped to them sends to `baseUrl`; a row of another API keeps its vendor root. */
+	apis?: readonly Api[];
 }
 
 /**
@@ -164,7 +167,7 @@ export async function fetchGeminiModels(
 			const listedId = normalizeModelId(item.name);
 			if (!listedId) continue;
 			roster.add(listedId, id => {
-				const model = normalizeModel(item, id, baseUrl, bundledById, options.redirected === true);
+				const model = normalizeModel(item, id, baseUrl, bundledById, options.redirected === true, options.apis);
 				return model && options.redirected ? withEndpointDescription(item, model) : model;
 			});
 		}
@@ -228,6 +231,7 @@ function normalizeModel(
 	baseUrl: string,
 	bundledById: Map<string, ModelSpec<"google-generative-ai">>,
 	redirected: boolean,
+	apis: readonly Api[] | undefined,
 ): ModelSpec<"google-generative-ai"> | null {
 	// A redirected endpoint's list is its roster of every kind: a listed catalog
 	// model stays with the catalog's kind and runner even when it does not
@@ -238,6 +242,10 @@ function normalizeModel(
 	if (!supportsTextGeneration(item.supportedGenerationMethods) && !(redirected && local)) {
 		return null;
 	}
+	// A row whose API an override scoped to other APIs does not send to `baseUrl` (the native API under
+	// `api: openai-completions`, a judge under `api: google-generative-ai`) keeps its vendor root.
+	const rootFor = (api: Api, vendorRoot: string | undefined): string =>
+		apis === undefined || apis.includes(api) ? baseUrl : (vendorRoot ?? GOOGLE_GENERATIVE_AI_BASE_URL);
 
 	const reference = bundledById.get(id);
 	const contextWindow = normalizePositiveInt(item.inputTokenLimit, reference?.contextWindow ?? null);
@@ -255,22 +263,24 @@ function normalizeModel(
 			...reference,
 			id,
 			name,
-			baseUrl,
+			baseUrl: rootFor(reference.api, reference.baseUrl),
 			contextWindow,
 			maxTokens,
 			compat,
 		};
 	}
 	// A listing under the provider's own prefix (`google/gemini-decision-1`) borrows nothing from the
-	// catalog row of its local id but its kind and runner, as the OpenAI mapper's `listedTask` does.
-	const task =
-		local && local.api !== "google-generative-ai" ? { api: local.api, ...(local.kind && { kind: local.kind }) } : {};
+	// catalog row of its local id but a kind other than chat and its runner, as the OpenAI mapper's
+	// `listedTask` does: a judge keeps its judge API, an image model its image kind.
+	const tasked = local !== undefined && (local.api !== "google-generative-ai" || (local.kind ?? "chat") !== "chat");
+	const task = tasked ? { api: local.api, ...(local.kind !== undefined && { kind: local.kind }) } : undefined;
+	const api = task?.api ?? "google-generative-ai";
 	return {
 		id,
 		name,
 		api: "google-generative-ai",
 		provider: "google",
-		baseUrl,
+		baseUrl: rootFor(api, local?.baseUrl),
 		reasoning: inferReasoningFromIdentity(id),
 		input: inferInputFromIdentity(id),
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },

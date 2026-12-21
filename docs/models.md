@@ -145,15 +145,15 @@ Speech (`openai-speech`/`xai-tts`/`xiaomi-tts`) models take `voice`, sent when t
 
 ```yaml
 providers:
-   my-gateway:
-      baseUrl: https://gateway.example.com/v1
-      api: openai-completions
-      apiKey: GATEWAY_API_KEY
-      models:
-         - id: gemini/gemini-2.5-flash-preview-tts
-           api: openai-speech
-           voice: kore
-           speechFormats: [wav]
+  my-gateway:
+    baseUrl: https://gateway.example.com/v1
+    api: openai-completions
+    apiKey: GATEWAY_API_KEY
+    models:
+      - id: gemini/gemini-2.5-flash-preview-tts
+        api: openai-speech
+        voice: kore
+        speechFormats: [wav]
 ```
 
 `compat.base64SkipThoughtSignature` (Google APIs, default `false`): sends the unsigned-tool-call bypass sentinel base64-encoded. Set it on a `google-generative-ai` model behind a gateway that decodes `thoughtSignature` as base64 and answers the raw `skip_thought_signature_validator` literal with a 400, for example when Gemini replays another model's tool-call history:
@@ -275,7 +275,7 @@ endpoint. To opt in from OMP, set this in `config.yml`:
 
 ```yaml
 providers:
-   openaiResponsesWebsockets: true
+  openaiResponsesWebsockets: true
 ```
 
 The catalog's `supports-websockets` KDL rule marks capability, not enablement.
@@ -294,12 +294,12 @@ and disable WS for the affected model:
 
 ```yaml
 providers:
-   openai:
-      api: openai-responses
-      baseUrl: https://gateway.example.com/v1
-      modelOverrides:
-         gpt-5:
-            preferWebsockets: false
+  openai:
+    api: openai-responses
+    baseUrl: https://gateway.example.com/v1
+    modelOverrides:
+      gpt-5:
+        preferWebsockets: false
 ```
 
 Custom `models` entries accept the same boolean. WS uses the existing `/responses`
@@ -656,9 +656,10 @@ this list:
   (chat, embedding, image, speech, judge): the endpoint's list is the authority for every kind it
   serves. A catalog model the endpoint did not list is not offered: `omp models` does not list it,
   and no role, picker or fallback selects it. An id the catalog does not know is offered, unless
-  it is in another vendor's model family (below); when its row names one output (`embeddings` or
-  `image`, in `output`, `output_modalities` or `architecture.output_modalities`) and the provider
-  runs that kind, it is offered as that kind.
+  it is in another vendor's model family (below) or, for OpenAI, its name is not one OpenAI's chat
+  filter admits (an unbundled alias such as `team-chat`); when its row names one output
+  (`embeddings` or `image`, in `output`, `output_modalities` or `architecture.output_modalities`)
+  and the provider runs that kind, it is offered as that kind.
   Models declared under the provider's `models` are always offered. omp offers only models it can
   run: a listed Gemini id the catalog lacks is offered when its native row lists
   `generateContent`; a non-chat Gemini model (a Decisions judge, an `embedContent` embedding)
@@ -668,7 +669,8 @@ this list:
 - When the provider's `api` scopes the `baseUrl` to one API, only models of that API go to the
   endpoint, and the roster covers only them. A catalog model of another API, such as the Decisions
   judge under `api: openai-completions`, keeps its vendor root and stays offered whether the
-  endpoint lists it or not.
+  endpoint lists it or not. Anthropic's listed rows take the `baseUrl` whatever the scope, as
+  before.
 - For a listed model, each field below that the endpoint gives wins over the catalog, and a field
   it omits keeps the catalog's value:
 
@@ -757,12 +759,14 @@ a built-in provider at another endpoint:
 
 ```yaml
 providers:
-   claude-team:
-      api: anthropic-messages
-      baseUrl: https://gateway.example/teams/claude
-      apiKey: CLAUDE_TEAM_GATEWAY_KEY
+  claude-team:
+    api: anthropic-messages
+    baseUrl: https://gateway.example/teams/claude
+    apiKey: CLAUDE_TEAM_GATEWAY_KEY
 ```
 
+An extension that registers the entry at another address, or supplies its models, stops this list;
+one that registers only a key keeps it, and the list asks the entry's address with that key.
 Entries that declare `models` or `discovery` keep their own rules.
 
 ### A built-in provider at a LiteLLM gateway

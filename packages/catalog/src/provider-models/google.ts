@@ -8,8 +8,8 @@ export interface GoogleModelManagerConfig {
 	/** Endpoint of the native Gemini API (`…/v1beta`); the public endpoint when omitted. */
 	baseUrl?: string;
 	/**
-	 * The APIs an override scoped to them sends to `baseUrl`; undefined sends every API. A scope
-	 * without `google-generative-ai` leaves the native list at the public endpoint.
+	 * The APIs an override scoped to them sends to `baseUrl`; undefined sends every API. A listed row of
+	 * another API (the native one under `api: openai-completions`, a judge) keeps its vendor root.
 	 */
 	baseUrlApis?: readonly Api[];
 	fetch?: FetchImpl;
@@ -42,11 +42,10 @@ export function googleModelManagerOptions(
 	config?: GoogleModelManagerConfig,
 ): ModelManagerOptions<"google-generative-ai"> {
 	const apiKey = config?.apiKey;
-	// A scope that sends other APIs to `baseUrl` (`api: openai-completions` at a relay) leaves the native
-	// API, and so its list, at the public endpoint, as without the override.
-	const native = config?.baseUrlApis === undefined || config.baseUrlApis.includes("google-generative-ai");
-	const baseUrl = native ? config?.baseUrl : undefined;
-	const redirected = native && config?.redirected;
+	const baseUrl = config?.baseUrl;
+	const redirected = config?.redirected;
+	// A row whose API the scope does not send to `baseUrl` keeps its vendor root (`fetchGeminiModels`).
+	const apis = config?.baseUrlApis;
 	return {
 		providerId: "google",
 		...(redirected && DESCRIBED_ENDPOINT_ROWS),
@@ -54,7 +53,14 @@ export function googleModelManagerOptions(
 		...(apiKey
 			? {
 					fetchDynamicModels: signal =>
-						fetchGeminiModels({ apiKey, baseUrl, redirected, signal, fetch: toDiscoveryFetch(config?.fetch) }),
+						fetchGeminiModels({
+							apiKey,
+							baseUrl,
+							apis,
+							redirected,
+							signal,
+							fetch: toDiscoveryFetch(config?.fetch),
+						}),
 				}
 			: undefined),
 	};

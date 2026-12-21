@@ -271,14 +271,12 @@ class RemoteKeys
 	}
 	/**
 	 * The owner's own `keys.currentSource` kind, read fresh on every call. The availability table
-	 * stays stale after an owner-side `setRuntime`, and a worker that classified the table's
-	 * `source` itself would also count an empty override as a runtime key, so neither is read here.
+	 * stays stale after an owner-side `setRuntime`, and the table's `source`, for an `env` answer too,
+	 * counts an empty override as a runtime key, so neither is read here: the kind is the owner's.
 	 */
-	currentSource(provider: string, options?: AuthSourceOptions): AuthSource | undefined {
+	currentSource(provider: string, _options?: AuthSourceOptions): AuthSource | undefined {
 		const kind = this.#remote.callSync("keys.availabilityOf", provider).currentSourceKind;
-		if (kind === undefined) return undefined;
-		if (kind === "env") return this.#availability.source(provider, options?.env ?? "dedicated");
-		return { kind, concrete: true };
+		return kind === undefined ? undefined : { kind, concrete: true };
 	}
 	keyless(provider: string): boolean {
 		return this.#availability.of(provider).keyless;

@@ -350,30 +350,18 @@ function isVendorEndpoint(providerId: string, url: URL): boolean | undefined {
  */
 const ENDPOINT_ROSTER_CACHE_TTL_MS = 30 * 60 * 1000;
 
-/**
- * The one API a provider's model list describes, for providers whose list serves a single API. A
- * models.yml scope (`baseUrlApis`) without it leaves that list at the vendor. OpenAI's list serves
- * several APIs, and its seeds take the scope one by one (`vendorSeedIds`).
- */
-const SINGLE_API_LIST_PROVIDERS: Readonly<Record<string, Api>> = {
-	anthropic: "anthropic-messages",
-	google: "google-generative-ai",
-};
-
 /** A configured endpoint address as compared for its headers: trimmed, with no trailing slash. */
 function endpointAddress(baseUrl: string): string {
 	return baseUrl.trim().replace(/\/+$/, "");
 }
 
-/** The headers a model-list request keeps when a redirect takes it to another origin: none of its own. */
-const OFF_ORIGIN_HEADERS = new Set(["accept", "accept-encoding", "accept-language", "content-type", "user-agent"]);
-
 /**
  * `fetchImpl`, following each request's redirect chain itself (up to fetch's own limit of 20 hops).
  * A hop that stays on the request's origin keeps every header; from the first hop to another origin
- * onward the request carries only the content-negotiation headers above, so neither a configured
- * header nor a credential (`authorization`, `x-api-key`, `x-goog-api-key`, a cookie) follows it,
- * even if a later hop returns. fetch itself strips only `authorization` there.
+ * onward the request carries none of its own headers, so neither a configured header (a configured
+ * `User-Agent` included) nor a credential (`authorization`, `x-api-key`, `x-goog-api-key`, a cookie)
+ * follows it, even if a later hop returns; fetch adds its own defaults. fetch itself strips only
+ * `authorization` there.
  */
 function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
 	const bounded = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -391,11 +379,7 @@ function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
 			if (!next) return response;
 			if (!left && next.origin !== origin) {
 				left = true;
-				const kept = new Headers();
-				for (const [name, value] of new Headers(options.headers)) {
-					if (OFF_ORIGIN_HEADERS.has(name.toLowerCase())) kept.set(name, value);
-				}
-				options = { ...options, headers: kept };
+				options = { ...options, headers: new Headers() };
 			}
 			target = next.toString();
 		}
@@ -535,6 +519,8 @@ function startupModelCacheFresh(state: ProviderDiscoveryState, options: ModelMan
 interface ConfiguredModelDiscoveryResult {
 	models: Model<Api>[];
 	replaceRuntimeModels: boolean;
+	/** The rows land beside the provider's running rows and remove none (a runtime key's list). */
+	additive?: boolean;
 }
 
 /** One configured provider's discovery outcome within a discovery pass. */
@@ -548,6 +534,8 @@ interface RuntimeDiscoveryLanding {
 	replacedConfiguredProviders: string[];
 	/** Every provider whose runtime layer the pass rewrites. */
 	touchedProviders: Set<string>;
+	/** Touched providers whose running rows stay unless a landed row of the same id replaces them. */
+	additiveProviders: Set<string>;
 }
 
 /** References resolved during this discovery pass, never shared with another in-flight pass. */
@@ -3035,11 +3023,6 @@ export class ModelRegistry {
 		// A pi-native gateway and a `discovery:` entry have their own roster rules.
 		if (!baseUrl || (runtime?.transport ?? config?.transport) === "pi-native") return false;
 		if (this.#discoverableProviders.some(discovery => discovery.provider === providerId)) return false;
-		// A scope that sends other APIs to the address leaves the one this provider lists at its vendor
-		// (Google with `api: openai-completions` and a relay): the relay's list is not its roster.
-		const listedApi = SINGLE_API_LIST_PROVIDERS[providerId];
-		const apis = this.#endpointApis(providerId, config);
-		if (listedApi !== undefined && apis !== undefined && !apis.includes(listedApi)) return false;
 		const url = URL.parse(baseUrl);
 		if (url === null) return false;
 		// Foundry mode sends Anthropic's requests to `FOUNDRY_BASE_URL`: another address's list is not
@@ -3221,20 +3204,33 @@ export class ModelRegistry {
 	/**
 	 * Explicit discovery wins over extensions; inferred vendor discovery does not: it yields to an
 	 * extension that supplies the provider's models, by its own `fetchDynamicModels` or as a list, and
-	 * to a runtime registration that sets the provider's address or key. Such an entry asks its
-	 * models.yml address with the provider's current key, so after that registration it would send
-	 * the new key to the old address.
+	 * to a runtime registration that moves the provider to another address (`#vendorEntryMoved`). A
+	 * registration that only sets the key keeps it: the entry then lists its own address with that key,
+	 * as its model requests do.
 	 */
 	#activeConfiguredDiscoveries(): DiscoveryProviderConfig[] {
 		return this.#discoverableProviders.filter(provider => {
 			if (!provider.vendorProtocol) return true;
 			return (
-				this.#runtimeProviderOverrides.get(provider.provider)?.baseUrl === undefined &&
-				!this.#runtimeProviderApiKeys.has(provider.provider) &&
+				!this.#vendorEntryMoved(provider) &&
 				!this.#runtimeModelManagers.has(provider.provider) &&
 				!this.#runtimeModelOverlays.some(overlay => overlay.provider === provider.provider)
 			);
 		});
+	}
+
+	/**
+	 * Whether a runtime registration moved a vendor-protocol entry away from its models.yml address. Its
+	 * list asks that address with the provider's current key, so after such a move it would send the
+	 * registration's key to the old address.
+	 */
+	#vendorEntryMoved(provider: DiscoveryProviderConfig): boolean {
+		const runtimeAddress = this.#runtimeProviderOverrides.get(provider.provider)?.baseUrl;
+		return (
+			provider.vendorProtocol !== undefined &&
+			runtimeAddress !== undefined &&
+			endpointAddress(runtimeAddress) !== endpointAddress(provider.baseUrl ?? "")
+		);
 	}
 
 	/**
@@ -4227,7 +4223,10 @@ export class ModelRegistry {
 		for (const provider of replacedConfiguredProviders) touchedProviders.add(provider);
 		for (const provider of builtInDiscovery.replaceRuntimeProviders) touchedProviders.add(provider);
 		for (const provider of builtInDiscovery.authoritativeProviders) touchedProviders.add(provider);
-		return { discovered, replacedConfiguredProviders, touchedProviders };
+		const additiveProviders = new Set(
+			currentConfiguredDiscoveryResults.flatMap(result => (result.additive ? [result.provider.provider] : [])),
+		);
+		return { discovered, replacedConfiguredProviders, touchedProviders, additiveProviders };
 	}
 
 	/**
@@ -4307,10 +4306,8 @@ export class ModelRegistry {
 	): void {
 		const builtInDiscovery = this.#withoutSupersededProviders(passBuiltInDiscovery, generations);
 		this.#captureCatalogMetrics(builtInDiscovery.models, providerFilter === undefined);
-		const { discovered, replacedConfiguredProviders, touchedProviders } = this.#runtimeDiscoveryLanding(
-			configuredDiscoveryResults,
-			builtInDiscovery,
-		);
+		const { discovered, replacedConfiguredProviders, touchedProviders, additiveProviders } =
+			this.#runtimeDiscoveryLanding(configuredDiscoveryResults, builtInDiscovery);
 		if (
 			discovered.length === 0 &&
 			builtInDiscovery.authoritativeProviders.size === 0 &&
@@ -4359,8 +4356,12 @@ export class ModelRegistry {
 				model => !replacedProviderSet.has(model.provider),
 			);
 		}
+		// An additive provider's running rows stay, except one a landed row of the same id replaces.
+		const landed = new Set(discoveredModels.map(model => `${model.provider}\0${model.id}`));
 		this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(
-			model => !touchedProviders.has(model.provider),
+			model =>
+				!touchedProviders.has(model.provider) ||
+				(additiveProviders.has(model.provider) && !landed.has(`${model.provider}\0${model.id}`)),
 		);
 		this.#runtimeDiscoveredModels.push(...discoveredModels);
 		for (const provider of touchedProviders) {
@@ -4604,7 +4605,12 @@ export class ModelRegistry {
 		const cacheTtlMs = providerConfig.vendorProtocol ? ENDPOINT_ROSTER_CACHE_TTL_MS : DEFAULT_CACHE_TTL_MS;
 		const cached = readModelCache<Api>(cacheProviderId, cacheTtlMs, Date.now, this.#cacheDbPath);
 		const cacheOlderThanConfig = cached !== null && this.#isDiscoveryCacheOlderThanModelsConfig(cached.updatedAt);
-		const bypassFreshCache = providerConfig.discovery.type === "llama.cpp" && strategy === "online-if-uncached";
+		// A vendor entry under a runtime key asks its endpoint with that key: the fresh row is the
+		// configured key's list, which says nothing of what the runtime key reaches.
+		const bypassFreshCache =
+			strategy === "online-if-uncached" &&
+			(providerConfig.discovery.type === "llama.cpp" ||
+				(providerConfig.vendorProtocol !== undefined && this.#runtimeKeyInUse(providerConfig.provider)));
 		let effectiveStrategy =
 			strategy === "online-if-uncached" && (cacheOlderThanConfig || bypassFreshCache) ? "online" : strategy;
 		// The manager's own rule: an expired row, or a non-authoritative one past its retry interval, is refetched.
@@ -4614,6 +4620,7 @@ export class ModelRegistry {
 			cached?.authoritative === true,
 			cached ? Date.now() - cached.updatedAt : Number.POSITIVE_INFINITY,
 		);
+		const startKey = this.#configuredApiKey(providerConfig.provider);
 		const requiresAuth = !this.#keylessProviders.has(providerConfig.provider);
 		if (requiresAuth && willFetch) {
 			const apiKey = await this.#peekApiKeyForProvider(providerConfig.provider);
@@ -4677,11 +4684,12 @@ export class ModelRegistry {
 		let discoveryAuthRejected = false;
 		// The pass asks the address and key it started with. Once a reload or registration moves the entry
 		// (`#abortMovedConfiguredPasses`), it sends nothing more (a later page, a retry, a request whose key
-		// is read after the move) and its cache write, queued or not, stores nothing.
-		const startKey = this.#configuredApiKey(providerId);
+		// is read after the move) and its cache write, queued or not, stores nothing. Its key was read
+		// before the auth preflight, so a move during that await is a move too.
 		const pass = {
 			onRoute: () =>
 				this.#discoverableProviders.some(p => p.provider === providerId && p.baseUrl === providerConfig.baseUrl) &&
+				!this.#vendorEntryMoved(providerConfig) &&
 				this.#configuredApiKey(providerId) === startKey,
 			route: new AbortController(),
 		};
@@ -4798,6 +4806,7 @@ export class ModelRegistry {
 			),
 			// A vendor entry's list fetched with a runtime key replaces none of the rows it has: it adds its own.
 			replaceRuntimeModels: result.source === "provider" && !(providerConfig.vendorProtocol && runtimeKeyList),
+			...(providerConfig.vendorProtocol !== undefined && runtimeKeyList ? { additive: true } : {}),
 		};
 	}
 
@@ -5168,10 +5177,13 @@ export class ModelRegistry {
 		// description there (`"described"`), so a field the endpoint omits keeps the
 		// catalog's value, the shared catalog's included; the rows of any other
 		// manager replace the catalog's outright. A runtime key's list prunes nothing
-		// and sets no roster: its rows land beside the catalog's.
+		// and sets no roster: its rows land beside the catalog's. Its manager reads a
+		// namespace nothing writes, so a fresh row the configured key stored never
+		// stands in for asking the endpoint with the runtime key.
+		const cacheProviderId = this.#resolveStartupModelCacheProviderId(descriptor.providerId);
 		return {
 			...withModelsDev,
-			cacheProviderId: this.#resolveStartupModelCacheProviderId(descriptor.providerId),
+			cacheProviderId: runtimeKeyList ? `${cacheProviderId}:runtime-key` : cacheProviderId,
 			dynamicModelsAuthoritative:
 				!runtimeKeyList &&
 				(withModelsDev.dynamicModelsAuthoritative || withModelsDev.fetchDynamicModels !== undefined),
@@ -7461,10 +7473,11 @@ export class ModelRegistry {
 						// A row with no API of its own or the registration's builds no model.
 						const api = row.api ?? providerApi;
 						if (!api) continue;
-						// Only the row's own root is cached. The provider's effective URL is applied to
-						// every fetched and restored row as it is published (`#discoverWithModelManager`),
-						// so a models.yml URL since scoped away or removed cannot survive in the cache.
-						const modelDef = { ...row, baseUrl: withTrimmedBaseUrl(row).baseUrl ?? "" };
+						// A row with no root of its own takes the registration's address, as before; it is
+						// part of this cache's identity, so a cached row cannot outlive it. A models.yml URL is
+						// applied to every fetched and restored row as it is published (`#discoverWithModelManager`),
+						// so one since scoped away or removed cannot survive in the cache.
+						const modelDef = { ...row, baseUrl: withTrimmedBaseUrl(row).baseUrl ?? providerBaseUrl };
 						// Provider-level headers/authHeader stay off live rows: this
 						// registration's #runtimeProviderOverrides entry applies them at
 						// projection. Baked in, every row would be header-bearing, which the
@@ -7531,13 +7544,15 @@ export class ModelRegistry {
 			// registration set for the address it left; one at the same address merges into it.
 			if (nextRuntimeOverride.baseUrl !== undefined) {
 				const recorded = this.#runtimeAddressHeaders.get(providerName);
-				const sameAddress = recorded?.baseUrl === nextRuntimeOverride.baseUrl;
+				const sameAddress =
+					recorded !== undefined &&
+					endpointAddress(recorded.baseUrl) === endpointAddress(nextRuntimeOverride.baseUrl);
+				// Merged by name whatever its case, so the latest registration's value wins.
+				const headers = new Headers(sameAddress && recorded ? recorded.headers : undefined);
+				for (const [name, value] of Object.entries(config.headers ?? {})) headers.set(name, value);
 				this.#runtimeAddressHeaders.set(providerName, {
 					baseUrl: nextRuntimeOverride.baseUrl,
-					headers:
-						sameAddress && recorded
-							? { ...recorded.headers, ...(config.headers ?? {}) }
-							: { ...(config.headers ?? {}) },
+					headers: Object.fromEntries(headers),
 				});
 			}
 			if (this.#hasFullSnapshot) {

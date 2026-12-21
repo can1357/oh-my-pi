@@ -823,9 +823,13 @@ export async function discoverOllamaModels(
 		);
 		return { entries, metadataById };
 	};
+	// A configured `Authorization` header (a Basic-auth proxy in front of Ollama) is the list's credential,
+	// as before: the resolved key does not replace it.
+	const configured = { ...providerConfig.headers };
+	const authorizationConfigured = Object.keys(configured).some(name => name.toLowerCase() === "authorization");
 	const { entries, metadataById } = await withBearerKey(
-		await ctx.getBearerApiKeyResolver(providerConfig.provider),
-		{ ...providerConfig.headers },
+		authorizationConfigured ? undefined : await ctx.getBearerApiKeyResolver(providerConfig.provider),
+		configured,
 		list,
 	);
 	return entries.map(entry => {
@@ -1428,7 +1432,8 @@ async function discoverGeminiModelsList(
 				fetch: async (input, init) => {
 					const response = await ctx.fetch(input, init);
 					if (!response.ok) {
-						const error = new DiscoveryHttpError(response.status, String(input));
+						// The message names the address, not a query a configured root may carry (`?token=`).
+						const error = new DiscoveryHttpError(response.status, withoutQuery(String(input)));
 						if (isDiscoveryAuthRejection(error)) rejected = error;
 					}
 					return response;
@@ -1439,10 +1444,20 @@ async function discoverGeminiModelsList(
 		});
 	const apiKey = await ctx.getBearerApiKeyResolver(providerConfig.provider);
 	const specs = apiKey ? await withAuth(apiKey, attempt) : await attempt(undefined);
-	if (specs === null) throw new Error(`no Gemini model list at ${providerConfig.baseUrl ?? "the default endpoint"}`);
+	if (specs === null) {
+		throw new Error(
+			`no Gemini model list at ${providerConfig.baseUrl ? withoutQuery(providerConfig.baseUrl) : "the default endpoint"}`,
+		);
+	}
 	return specs.map(spec =>
 		buildProviderModel(providerConfig, { ...spec, provider: providerConfig.provider } as ModelSpec<Api>),
 	);
+}
+
+/** `url` without its query and fragment, for a message that logs and errors record. */
+function withoutQuery(url: string): string {
+	const parsed = URL.parse(url);
+	return parsed ? `${parsed.origin}${parsed.pathname}` : url.replace(/[?#].*$/, "");
 }
 
 export async function discoverLiteLLMModels(
