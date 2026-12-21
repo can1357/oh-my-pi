@@ -5,6 +5,7 @@
 ### Added
 
 - `flattenLine`, which collapses every whitespace run to one space and trims, moved here from `@oh-my-pi/pi-tui/text/sanitize` ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95))
+- `writeIfUnlocked`, which runs a write transaction only if it can take the write lock at once, and does nothing while another connection holds a lock or when the store cannot be written, for work a later open can do instead ([#23368](https://github.com/can1357/oh-my-pi/pull/23368) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.1] - 2026-12-18
 

@@ -9,6 +9,7 @@
 ### Fixed
 
 - Storing a graph fact again under its id replaces its words in fact search, instead of leaving the old words to find it by ([#23368](https://github.com/can1357/oh-my-pi/pull/23368) by [@sjawhar](https://github.com/sjawhar))
+- Fact search no longer finds a fact by words it held before an earlier release stored it again: the first open of such a store rebuilds the facts full-text index once, holding the write lock for a time that grows with the number of facts (about 0.1 s at 20,000 facts, 0.4 s at 80,000); it never waits for another process's write, and when one holds the lock a later open rebuilds instead ([#23368](https://github.com/can1357/oh-my-pi/pull/23368) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.5.1] - 2026-12-11
 

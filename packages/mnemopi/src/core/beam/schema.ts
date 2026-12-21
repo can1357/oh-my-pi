@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { initializeSqliteSchema } from "@oh-my-pi/pi-utils";
+import { initializeSqliteSchema, logger, writeIfUnlocked } from "@oh-my-pi/pi-utils";
 
 type PragmaTableInfoRow = {
 	name: string;
@@ -55,9 +55,30 @@ const FACTS_TRIGRAM_DDL = `CREATE VIRTUAL TABLE fts_facts_trigram USING fts5(
 	subject, predicate, object, content='facts', tokenize='trigram case_sensitive 0', columnsize=0
 )`;
 
-/** Creates and migrates a bank's BEAM tables; a current bank is only read (`initializeSqliteSchema`). */
+/**
+ * `beam_meta` key written in the transaction that rebuilds `fts_facts` from `facts`. A store without it can hold
+ * postings of rows an `INSERT OR REPLACE` removed, since a replace runs no delete trigger.
+ */
+const FACTS_INDEX_REBUILT = "fts_facts_rebuilt";
+
+/**
+ * Creates and migrates a bank's BEAM tables; a current bank is only read (`initializeSqliteSchema`). Then rebuilds
+ * `fts_facts` once per store, without waiting for the write lock: under another connection's lock, on a store that
+ * cannot be written, or when the rebuild fails, nothing is recorded and a later open tries again.
+ */
 export function initBeam(db: Database): void {
 	initializeSqliteSchema(db, () => applyBeamSchema(db));
+	using recorded = db.prepare<unknown, [string]>("SELECT 1 FROM beam_meta WHERE key = ?");
+	if (recorded.get(FACTS_INDEX_REBUILT) !== null) return;
+	try {
+		writeIfUnlocked(db, () => {
+			if (recorded.get(FACTS_INDEX_REBUILT) !== null) return;
+			db.run("INSERT INTO fts_facts(fts_facts) VALUES ('rebuild')");
+			db.run("INSERT INTO beam_meta (key, value) VALUES (?, '1')", [FACTS_INDEX_REBUILT]);
+		});
+	} catch (error) {
+		logger.warn("mnemopi: facts full-text index rebuild failed; a later open retries it", { error: String(error) });
+	}
 }
 
 function applyBeamSchema(db: Database): void {
@@ -484,6 +505,7 @@ function applyBeamSchema(db: Database): void {
 			VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
 		END`,
 	]);
+	db.run("CREATE TABLE IF NOT EXISTS beam_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
 	// INSERT OR REPLACE skips delete triggers and can leave replaced facts' words in an older index.
 	// Comparing stored definitions rebuilds it once; a current index stays read-only at open.
 	const storedTrigram = db

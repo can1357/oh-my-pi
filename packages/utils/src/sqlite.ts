@@ -539,6 +539,32 @@ function runInTransaction(db: Database, begin: string, body: () => void): void {
 	}
 }
 
+/**
+ * Runs `fn` in a write transaction that takes the lock without waiting, for work that a later open can do instead,
+ * such as a one-time repair of an index. While another connection holds a lock, or when the store cannot be written
+ * at all (a read-only file), it returns false and has done nothing; any other error is thrown after `fn`'s writes are
+ * rolled back. Inside a caller's transaction, `fn` runs in it as a savepoint.
+ */
+export function writeIfUnlocked(db: Database, fn: () => void): boolean {
+	try {
+		withoutWaiting(db, () => db.transaction(fn).immediate());
+		return true;
+	} catch (error) {
+		if (isSqliteBusyError(error) || isSqliteReadOnlyFamilyError(error)) return false;
+		throw error;
+	}
+}
+
+function withoutWaiting<T>(db: Database, fn: () => T): T {
+	const { timeout } = db.query<{ timeout: number }, []>("PRAGMA busy_timeout").get() ?? { timeout: 0 };
+	db.run("PRAGMA busy_timeout = 0");
+	try {
+		return fn();
+	} finally {
+		db.run(`PRAGMA busy_timeout = ${timeout}`);
+	}
+}
+
 /** A scratch copy of a quarantined store, opened for salvage reads. */
 export interface SalvageSource extends Disposable {
 	db: Database;
@@ -869,6 +895,16 @@ export function isSqliteBusyError(err: unknown): boolean {
 /** The base `SQLITE_READONLY` that `PRAGMA query_only` gives a statement that would write. */
 function isSqliteReadOnlyError(err: unknown): boolean {
 	return err !== null && typeof err === "object" && "code" in err && err.code === "SQLITE_READONLY";
+}
+
+/**
+ * The whole `SQLITE_READONLY` family: unlike {@link isSqliteReadOnlyError}, also the extended codes a store that
+ * cannot be written gives, such as `SQLITE_READONLY_CANTINIT` for a read-only WAL store.
+ */
+function isSqliteReadOnlyFamilyError(err: unknown): boolean {
+	if (err === null || typeof err !== "object" || !("code" in err)) return false;
+	const code = err.code;
+	return typeof code === "string" && code.startsWith("SQLITE_READONLY");
 }
 
 /** SQLite's cannot-open result-code family: base `SQLITE_CANTOPEN` and its extended variants. */
