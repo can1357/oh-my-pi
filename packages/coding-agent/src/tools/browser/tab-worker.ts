@@ -53,6 +53,7 @@ import {
 	clickOpTimeout,
 	resolveOpTimeouts,
 	resolveWaitTimeout,
+	untilAbortedOrReleased,
 	ZERO_MATCH_FAIL_FAST_MS,
 	ZERO_MATCH_POLL_MS,
 } from "./op-timeouts";
@@ -1882,6 +1883,7 @@ async function collectObservationEntries(
 	node: SerializedAXNode,
 	entries: ObservationEntry[],
 	options: {
+		signal?: AbortSignal;
 		viewportOnly: boolean;
 		includeAll: boolean;
 		compact: boolean;
@@ -1891,6 +1893,7 @@ async function collectObservationEntries(
 	},
 	underMenu = false,
 ): Promise<void> {
+	throwIfAborted(options.signal);
 	const emptyStructural =
 		(node.role === "generic" || node.role === "none" || node.role === "group") &&
 		!node.name &&
@@ -1904,8 +1907,20 @@ async function collectObservationEntries(
 		let handle: ElementHandle | null = null;
 		let inViewport = true;
 		if (options.viewportOnly) {
-			handle = await resolveObservedElement(observed);
-			inViewport = (await handle?.isIntersectingViewport().catch(() => false)) ?? false;
+			try {
+				handle = await untilAbortedOrReleased(options.signal, resolveObservedElement(observed), async late => {
+					await late?.dispose().catch(() => undefined);
+				});
+				throwIfAborted(options.signal);
+				const resolved = handle;
+				inViewport = resolved
+					? await untilAborted(options.signal, () => resolved.isIntersectingViewport().catch(() => false))
+					: false;
+				throwIfAborted(options.signal);
+			} catch (error) {
+				await handle?.dispose().catch(() => undefined);
+				throw error;
+			}
 		}
 		if (inViewport) {
 			const id = core.observeElement(observed, handle ?? undefined);
@@ -3024,7 +3039,7 @@ export class WorkerCore {
 					arming.catch(() => undefined),
 				);
 			if (opts?.awaitNavigation) await this.#awaitRequestedNavigation(opSignal, perOpTimeoutMs);
-			if (!watchdog && !dialogs) return await fn(opSignal);
+			if (!watchdog && !dialogs) return await untilAborted(opSignal, () => fn(opSignal));
 			const racedSignal = AbortSignal.any([opSignal, earlyAc.signal]);
 			const racers = [fn(racedSignal)];
 			if (watchdog) racers.push(this.#zeroMatchWatchdog(watchdog.selector, label, watchdog.afterMs, racedSignal));
@@ -3038,7 +3053,7 @@ export class WorkerCore {
 					}),
 				);
 			}
-			return await Promise.race(racers);
+			return await untilAborted(opSignal, () => Promise.race(racers));
 		} catch (err) {
 			// Fail fast with a named, attributable error instead of the opaque whole-cell timeout:
 			// our per-op deadline fired, or puppeteer's own (equal) timeout fired first — having
@@ -4137,6 +4152,7 @@ export class WorkerCore {
 		for (const tree of trees) {
 			if (options.compact) collectInteractiveObservationAncestors(tree.snapshot, interactiveAncestors);
 			await collectObservationEntries(this, tree.frame, tree.snapshot, entries, {
+				signal: options.signal,
 				includeAll,
 				viewportOnly,
 				compact: options.compact ?? false,
