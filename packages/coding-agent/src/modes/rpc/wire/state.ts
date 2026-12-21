@@ -101,6 +101,25 @@ export const stateDefs = {
 		"UsageLimitLowPriority | UsageLimitWrapUp",
 		"Provider-neutral state of an account past its usage limit, discriminated by `stage`.",
 	),
+	AdvisorStatus: doc(
+		"'running' | 'paused' | 'quota_exhausted' | 'error' | 'no_model'",
+		"`paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status.",
+	),
+	AdvisorModel: doc(
+		{ provider: "string", id: "string" },
+		"The model an advisor runs on, by provider and id only; transport fields such as headers are never sent.",
+	),
+	AdvisorInfo: doc(
+		{
+			name: "string",
+			status: "AdvisorStatus",
+			"model?": doc(
+				"AdvisorModel",
+				"The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.",
+			),
+		},
+		"One configured advisor: its name, runtime status, and resolved model.",
+	),
 	SessionState: {
 		"model?": "ModelInfo",
 		"thinkingLevel?": "ThinkingLevel",
@@ -127,6 +146,20 @@ export const stateDefs = {
 		autoCompactionEnabled: absentAs("boolean", false),
 		fastModeEnabled: absentAs("boolean", false),
 		fastModeActive: absentAs("boolean", false),
+		planModeEnabled: absentAs(doc("boolean", "Plan mode is on; `/plan on` and `/plan off` switch it."), false),
+		"fastModeSupported?": doc(
+			"boolean",
+			"Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown.",
+		),
+		extendedContextEnabled: absentAs(doc("boolean", "Larger context windows are on (`/extended-context`)."), false),
+		computerActive: absentAs(doc("boolean", "Computer use is loaded in this session (`/computer`)."), false),
+		dictationAvailable: absentAs(
+			doc(
+				"boolean",
+				"`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.",
+			),
+			false,
+		),
 		slowModeSupported: absentAs(doc("boolean", "`/slow` applies to the active model."), false),
 		slowModeEnabled: absentAs(
 			doc("boolean", "`/slow` is on for the active model; always `false` when `slowModeSupported` is `false`."),
@@ -136,6 +169,17 @@ export const stateDefs = {
 		"usageLimit?": doc(
 			"UsageLimitState",
 			"Usage-limit stage of the active model's account; absent outside wrap-up and low priority.",
+		),
+		advisorEnabled: absentAs(
+			doc("boolean", "The advisor setting is on for this session, even when no advisor model resolved."),
+			false,
+		),
+		advisors: absentAs(
+			doc(
+				"AdvisorInfo[]",
+				"Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false.",
+			),
+			[],
 		),
 		tokensPerSecond: absentAs("number | null", null),
 		messageCount: absentAs("number.integer", 0),
