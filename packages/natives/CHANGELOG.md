@@ -6,6 +6,7 @@
 
 - Fixed live voice calls hanging on macOS, and ignoring cancel, while the microphone permission prompt is unanswered ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
 - Fixed a live voice call hung up while another microphone open was pending starting capture once that open finished.
+- Fixed X11 takeover and desktop input leaving a key or mouse button held for the whole X session when omp was killed mid-call; a watcher process now releases them ([#19531](https://github.com/can1357/oh-my-pi/pull/19531) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.5] - 2026-12-20
 
