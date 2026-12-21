@@ -2284,30 +2284,60 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await sentReasoningEffort(advertised!, { reasoning: Effort.High })).toBe("high");
 	});
 
-	test("discovery sends explicit minimal effort instead of clamping it to low, except on GPT-6", async () => {
-		const levels = ["low", "none", "minimal", "high"];
-		const [flat, nested, gpt] = await discoverRows([
-			{ id: "acme-flat", supported_reasoning_levels: levels, default_reasoning_level: "minimal" },
-			{ id: "acme-nested", reasoning: { supported_efforts: levels, default_effort: "minimal" } },
-			{
-				id: "openai/gpt-6.1-sol",
-				supported_reasoning_levels: levels,
+	test.each(["openai-models-list", "proxy"] as const)(
+		"%s discovery sends both minimal and max when a custom route advertises them",
+		async type => {
+			const levels = ["max", "low", "none", "minimal", "high"];
+			const [flat, nested] = await discoverRows(
+				[
+					{ id: "acme-flat", supported_reasoning_levels: levels, default_reasoning_level: "minimal" },
+					{ id: "acme-nested", reasoning: { supported_efforts: levels, default_effort: "minimal" } },
+				],
+				type,
+			);
+
+			for (const model of [flat, nested]) {
+				expect(model.thinking).toMatchObject({
+					efforts: [Effort.Minimal, Effort.Low, Effort.High, Effort.Max],
+					defaultLevel: Effort.Minimal,
+				});
+				expect(await sentReasoningEffort(model, { reasoning: Effort.Minimal }, true)).toBe("minimal");
+				expect(await sentReasoningEffort(model, { reasoning: Effort.Max }, true)).toBe("max");
+				expect(await sentReasoningEffort(model, { disableReasoning: true })).toBe("none");
+			}
+		},
+	);
+
+	test("discovery respects model-specific minimal support across GPT generations", async () => {
+		const [classic, ...restricted] = await discoverRows(
+			["gpt-5.1", "gpt-5.2", "gpt-5.4", "gpt-5.6", "openai/gpt-6.1-sol"].map(id => ({
+				id,
+				supported_reasoning_levels: ["minimal", "low", "high"],
 				default_reasoning_level: "minimal",
 				reasoning_effort_map: { medium: "minimal" },
+			})),
+		);
+		expect(classic.thinking?.defaultLevel).toBe(Effort.Minimal);
+		expect(await sentReasoningEffort(classic, { reasoning: Effort.Minimal }, true)).toBe("minimal");
+		expect(restricted).toHaveLength(4);
+		for (const model of restricted) {
+			expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
+			expect(model.thinking?.defaultLevel).not.toBe(Effort.Minimal);
+			expect(model.thinking?.effortMap?.medium).toBeUndefined();
+			expect(await sentReasoningEffort(model, { reasoning: Effort.Minimal }, true)).toBe("low");
+		}
+	});
+
+	test("discovery only maps requests to efforts advertised by the route", async () => {
+		const [model] = await discoverRows([
+			{
+				id: "acme-limited",
+				supported_reasoning_levels: ["low", "high"],
+				reasoning_effort_map: { medium: "max", xhigh: "high" },
 			},
 		]);
-
-		for (const model of [flat, nested]) {
-			expect(model.thinking).toMatchObject({
-				efforts: [Effort.Minimal, Effort.Low, Effort.High],
-				defaultLevel: Effort.Minimal,
-			});
-			expect(await sentReasoningEffort(model, { reasoning: Effort.Minimal }, true)).toBe("minimal");
-			expect(await sentReasoningEffort(model, { disableReasoning: true })).toBe("none");
-		}
-		expect(gpt.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
-		expect(gpt.thinking?.defaultLevel).not.toBe(Effort.Minimal);
-		expect(gpt.thinking?.effortMap?.medium).toBeUndefined();
+		expect(model.thinking?.effortMap).toEqual({ xhigh: "high" });
+		expect(await sentReasoningEffort(model, { reasoning: Effort.Medium }, true)).not.toBe("max");
 	});
 
 	test("openai-models-list discovery reads advertised reasoning ladders from the reasoning object shape", async () => {

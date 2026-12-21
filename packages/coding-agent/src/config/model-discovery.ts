@@ -10,8 +10,8 @@ import { classifyNetworkCause } from "@oh-my-pi/pi-ai/error";
 import { getAppleFoundationModelsAvailability } from "@oh-my-pi/pi-ai/providers/apple-foundation-models";
 import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
-import { parseRevision } from "@oh-my-pi/pi-catalog/compat/revision";
-import { AmbiguousIdentityError, classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { hasModelScopedEffortLadder, resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
 	getBundledModelReferenceIndex,
 	inheritReferenceThinking,
@@ -1092,21 +1092,20 @@ function extractOpenAIModelsListOutputTask(item: {
 
 function advertisedReasoningEffort(value: unknown, efforts: readonly StandardEffort[]): StandardEffort | undefined {
 	if (typeof value !== "string") return undefined;
-	const normalized = value.toLowerCase() as StandardEffort;
-	return efforts.includes(normalized) ? normalized : undefined;
+	const normalized = value.toLowerCase();
+	return efforts.find(effort => effort === normalized);
 }
 
-function extractReasoningLevels(entries: string[], provider: string, id: string): StandardEffort[] {
+function extractReasoningLevels(entries: string[], spec: ModelSpec<Api>): StandardEffort[] {
 	if (!entries.length) return [];
 	// Keep the canonical order and exclude switches like `none` and modes like `persistent`.
 	const efforts = STANDARD_EFFORTS.filter(effort => entries.includes(effort));
-	if (efforts[0] !== Effort.Minimal) return efforts;
+	if (efforts[0] !== Effort.Minimal || !hasModelScopedEffortLadder(spec)) return efforts;
 
-	// GPT-6 rejects minimal even when a gateway advertises it.
-	const identity = classifyModel(provider, id, { lenient: true });
-	if (identity.class === "openai" && identity.revision && parseRevision(identity.revision)?.[0] === 6) {
-		efforts.shift();
-	}
+	// Only a model-specific rule can veto minimal. Do not intersect the whole
+	// advertised ladder with provider defaults or an inherited reference.
+	const policy = resolveModelPolicy({ ...spec, reasoning: true, thinking: undefined });
+	if (policy.thinking?.efforts.includes(Effort.Minimal) === false) efforts.shift();
 	return efforts;
 }
 
@@ -1139,8 +1138,7 @@ function advertisedReasoningEnabled(providerConfig: DiscoveryProviderConfig): bo
  * charge). A stray ladder beside `reasoning: false` is ignored.
  */
 function extractAdvertisedReasoning(
-	provider: string,
-	id: string,
+	spec: ModelSpec<Api>,
 	item: {
 		metadata?: unknown;
 		pricing?: unknown;
@@ -1167,7 +1165,7 @@ function extractAdvertisedReasoning(
 		item.reasoning_required ??
 		(reasoningObject?.mandatory === true ? true : undefined);
 	const entries = advisoryEffortEntries(raw);
-	const efforts = extractReasoningLevels(entries, provider, id);
+	const efforts = extractReasoningLevels(entries, spec);
 	if (efforts.length === 0) {
 		if (reasoning === true) return { kind: "native" };
 		return reasoningObject?.mandatory === true && typeof requiresEffort === "boolean"
@@ -1214,9 +1212,9 @@ function extractReasoningEffortMap(
 	if (!isRecord(value)) return undefined;
 	let effortMap: Partial<Record<Effort, Effort>> | undefined;
 	for (const [rawRequested, rawServed] of Object.entries(value)) {
-		const requested = rawRequested.toLowerCase() as StandardEffort;
+		const requested = advertisedReasoningEffort(rawRequested, STANDARD_EFFORTS);
 		const served = advertisedReasoningEffort(rawServed, efforts);
-		if (served !== undefined && STANDARD_EFFORTS.includes(requested)) (effortMap ??= {})[requested] = served;
+		if (requested !== undefined && served !== undefined) (effortMap ??= {})[requested] = served;
 	}
 	return effortMap;
 }
@@ -1382,13 +1380,6 @@ export async function discoverOpenAIModelsList(
 				? resolveLiteLLMApi(item, id, providerConfig.api)
 				: providerConfig.api;
 		const contextWindow = reportedContextWindow ?? DISCOVERY_DEFAULT_CONTEXT_WINDOW;
-		// A row that advertises its own reasoning ladder (codex-lb `metadata`
-		// fields, or the top-level equivalents) is authoritative for its route:
-		// ids absent from the bundled catalog would otherwise stay non-reasoning
-		// and never send `reasoning_effort`.
-		const advertisedReasoning = advertisedReasoningEnabled(providerConfig)
-			? extractAdvertisedReasoning(providerConfig.provider, id, item)
-			: undefined;
 		// Relays in front of the Codex backend republish its per-model tier list
 		// (bare ids or codex-rs `{ id }` objects; codex-lb nests it under
 		// `metadata`). It is what lets Ultrafast reach an advertising relay row.
@@ -1432,9 +1423,12 @@ export async function discoverOpenAIModelsList(
 					: {}),
 			},
 		} as ModelSpec<Api>;
-		const prepared = skipAmbiguousModel(providerConfig.provider, id, () =>
-			withAdvertisedEfforts(spec, advertisedReasoning, api === "anthropic-messages"),
-		);
+		const prepared = skipAmbiguousModel(providerConfig.provider, id, () => {
+			const advertised = advertisedReasoningEnabled(providerConfig)
+				? extractAdvertisedReasoning(spec, item)
+				: undefined;
+			return withAdvertisedEfforts(spec, advertised, api === "anthropic-messages");
+		});
 		if (prepared) specs.push(prepared);
 	}
 	const built: Model<Api>[] = [];
@@ -1602,14 +1596,6 @@ export async function discoverProxyModels(
 			"supportsReasoningEffort" in reference.compat
 				? reference.compat.supportsReasoningEffort
 				: undefined;
-		// A proxy that dispatches with its own catalog advertises the ladder it
-		// accepts for each row. That ladder is authoritative over the reference
-		// guess: cross-provider references carry no thinking at all, so rows whose
-		// ids are absent from the bundled catalog would otherwise stay
-		// non-reasoning and never send `reasoning_effort`.
-		const advertised = advertisedReasoningEnabled(providerConfig)
-			? extractAdvertisedReasoning(providerConfig.provider, id, item)
-			: undefined;
 		const discoveryName = typeof item.name === "string" ? item.name.trim() : "";
 		const displayName =
 			(discoveryName && discoveryName !== id ? discoveryName : undefined) ??
@@ -1664,9 +1650,12 @@ export async function discoverProxyModels(
 						...(referenceEffortSupport !== undefined ? { supportsReasoningEffort: referenceEffortSupport } : {}),
 					},
 		} as ModelSpec<Api>;
-		const model = skipAmbiguousModel(providerConfig.provider, id, () =>
-			buildProviderModel(providerConfig, withAdvertisedEfforts(spec, advertised, isAnthropic)),
-		);
+		const model = skipAmbiguousModel(providerConfig.provider, id, () => {
+			const advertised = advertisedReasoningEnabled(providerConfig)
+				? extractAdvertisedReasoning(spec, item)
+				: undefined;
+			return buildProviderModel(providerConfig, withAdvertisedEfforts(spec, advertised, isAnthropic));
+		});
 		if (model) discovered.push(model);
 	}
 	return discovered;
