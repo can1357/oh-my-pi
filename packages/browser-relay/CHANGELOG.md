@@ -17,6 +17,9 @@
 ### Fixed
 
 - Fixed a lagging cursor in the browser relay during clicks and drags, including after a drop ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz)).
+### Fixed
+
+- Fixed download-manager extensions such as IDM reporting that omp had already named their download `''`: the extension now joins Chrome's filename choice only while an agent names a download ([#23116](https://github.com/can1357/oh-my-pi/issues/23116))
 
 ## [19.6.0] - 2026-12-12
 
