@@ -1628,7 +1628,8 @@ microphone track while that phase lasts. The server sends no `live_levels` and
 no `speaking` phase for these sessions. `voice`, `instructions`, `live_stop` and
 the frames work as for `live_start`. The server cannot see the client's peer, so
 send `live_stop` when that peer disconnects (`connectionstatechange` to `failed`
-or `closed`); otherwise the session stays open.
+or `closed`); otherwise the session stays open. `live.idleStopMinutes` does not end
+these sessions, because the server cannot hear the peer's playback.
 
 `live_stop` responds after the session has stopped and succeeds when none is
 active. `live_mute` sets the microphone mute, or toggles it when `muted` is
