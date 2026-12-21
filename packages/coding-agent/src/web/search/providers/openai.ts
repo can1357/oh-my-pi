@@ -14,16 +14,19 @@ import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery } from "../query";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
-import { searchReasoningEffort, withHardTimeout } from "./utils";
+import { searchReasoningEffort, siteHosts, withHardTimeout } from "./utils";
 
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 100;
+/** OpenAI caps each `web_search.filters` domain list at 100 entries. */
+const MAX_DOMAIN_FILTERS = 100;
 
-function getSearchQuery(params: SearchParams): { query: string; sites: string[] } {
+function getSearchQuery(params: SearchParams): { query: string; sites: string[]; excludedSites: string[] } {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 	return {
 		query: parsed.hasDirectives ? formatQuery(parsed, GOOGLE_QUERY_SYNTAX) : params.query,
 		sites: parsed.sites,
+		excludedSites: parsed.excludedSites,
 	};
 }
 
@@ -33,17 +36,23 @@ function acceptsNamedToolChoice(model: Model<Api>): boolean {
 }
 
 function buildRequestBody(params: SearchParams): Record<string, unknown> {
-	const { query, sites } = getSearchQuery(params);
+	const { query, sites, excludedSites } = getSearchQuery(params);
 	const tool: Record<string, unknown> = { type: "web_search" };
 	// Sent only when off, since live access is OpenAI's default. One-shot
 	// callers that run before settings load keep that default.
 	if (isSettingsInitialized() && !cfgProvidersOpenaiExternalWebAccess.get(settings)) {
 		tool.external_web_access = false;
 	}
-	if (sites.length > 0) {
-		const allowedDomains = [...new Set(sites.map(site => site.split("/", 1)[0]).filter(Boolean))];
-		if (allowedDomains.length > 0) tool.filters = { allowed_domains: allowedDomains };
-	}
+	// Up to 100 `allowed_domains` and 100 `blocked_domains`, sent together: an
+	// allow list does not cover an excluded subdomain inside it. A path exclusion
+	// (`-site:quora.com/answers`) must not block the whole host, so only host-only
+	// exclusions go upstream; the central post-filter enforces the rest.
+	const allowedDomains = siteHosts(sites).slice(0, MAX_DOMAIN_FILTERS);
+	const blockedDomains = [...new Set(excludedSites.filter(site => !site.includes("/")))].slice(0, MAX_DOMAIN_FILTERS);
+	const filters: Record<string, string[]> = {};
+	if (allowedDomains.length > 0) filters.allowed_domains = allowedDomains;
+	if (blockedDomains.length > 0) filters.blocked_domains = blockedDomains;
+	if (Object.keys(filters).length > 0) tool.filters = filters;
 
 	const body: Record<string, unknown> = {
 		model: params.model.requestModelId ?? params.model.id,
