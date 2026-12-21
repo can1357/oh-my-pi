@@ -117,6 +117,7 @@ import {
 	formatModelShares,
 	isCriticalAllowance,
 	shownWindowLabel,
+	summarizeUsageCredits,
 	summarizeUsageResetCredits,
 	usageUnavailable,
 } from "../../session/usage-display";
@@ -2436,7 +2437,7 @@ export class CommandController {
 				label: `${label}…`,
 				startedAt,
 				variant: { kind: "compaction" },
-				interruptKey: this.ctx.maintenanceInterruptKey(),
+				interruptKey: this.ctx.viewInterruptKey(),
 			};
 			this.ctx.eventController.setManualCompactionSpec(session, manualSpec);
 			if (this.ctx.viewSession === session) {
@@ -2950,10 +2951,13 @@ export function renderUsageReports(
 			);
 		}
 
+		const creditAccountLines: string[] = [];
 		const resetAccountLines: string[] = [];
 		for (const report of providerReports) {
+			const credits = summarizeUsageCredits(report);
 			const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
-			if (!resets || resets.bankedCount <= 0) continue;
+			const hasResets = resets !== undefined && resets.bankedCount > 0;
+			if (!credits && !hasResets) continue;
 			const identityLabel =
 				typeof report.metadata?.email === "string" && report.metadata.email
 					? report.metadata.email
@@ -2981,6 +2985,11 @@ export function renderUsageReports(
 						!!activeAccount &&
 						((!!activeAccount.accountId && activeAccount.accountId === report.metadata?.accountId) ||
 							(!!activeAccount.email && activeAccount.email === report.metadata?.email));
+			if (credits) {
+				const line = `    • ${label}: ${credits.text}${isActive ? " (active)" : ""}`;
+				creditAccountLines.push(uiTheme.fg(credits.tone ?? "dim", line));
+			}
+			if (!hasResets) continue;
 			const availability =
 				resets.redeemableCount === resets.bankedCount ? "" : ` · ${resets.redeemableCount} usable now`;
 			resetAccountLines.push(
@@ -3000,6 +3009,9 @@ export function renderUsageReports(
 				const reason = sanitizeText(resets.unavailableReason.replace(/[\r\n\t]+/g, " "));
 				resetAccountLines.push(`        unavailable: ${reason}`);
 			}
+		}
+		if (creditAccountLines.length > 0) {
+			lines.push(`  ${uiTheme.fg("accent", "Purchased credits")}`, ...creditAccountLines);
 		}
 		if (resetAccountLines.length > 0) {
 			lines.push(

@@ -2,17 +2,46 @@
 
 ## [Unreleased]
 
+### Added
+
+- Read selected Finder files with `readMacFileUrlsFromClipboard()` and keep original Linux clipboard image encodings with `readImageFromClipboard({ preserveEncoding: true })`.
+
+### Changed
+
+- SVG and PDF previews can draw text on machines without installed fonts, and PDF extraction recognizes headings, lists, and tables from page layout.
+
 ### Fixed
 
-- Fixed the `computer` tool's takeover clicks and mouse holds on macOS doing nothing in Blender and other apps that act where they last saw the pointer move ([#24509](https://github.com/can1357/oh-my-pi/pull/24509) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed slow accessibility reads on Windows: in six stock apps, `ax()` and `find()` now take less than half the time ([#24447](https://github.com/can1357/oh-my-pi/pull/24447) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed background `type` and `press` on Windows failing with `PostMessageW failed with Win32 error 1400` when their Return had worked and closed its dialog ([#24496](https://github.com/can1357/oh-my-pi/pull/24496) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
-- Fixed ending a process group whose id is 1 signalling every process you may signal ([#24034](https://github.com/can1357/oh-my-pi/issues/24034), [#24060](https://github.com/can1357/oh-my-pi/pull/24060) by [@koeria](https://github.com/koeria)).
-- npm and Bun installs on macOS now get the Developer ID-signed and notarized native addon, as the standalone binary already did.
-- Fixed the `computer` tool's background clicks on macOS 27 stretching a resizable window to the screen's top-left corner, and background drags pressing the control a second time ([#24508](https://github.com/can1357/oh-my-pi/pull/24508) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed macOS computer use reporting a press as failed after the app had carried it out, as on a Contacts card's Company box: `press()`, `perform()` and `raise()` now throw `AxUnconfirmed` ([#24510](https://github.com/can1357/oh-my-pi/pull/24510) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed slow macOS `computer` screenshots, zooms and window lookups, which repeated a Screen Recording permission check that takes longer than listing every window ([#24511](https://github.com/can1357/oh-my-pi/pull/24511) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed `computer` letter shortcuts such as `ctrl+c` on Wayland when a non-Latin keyboard layout is active and a Latin layout is also configured ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz)).
+- Sped up Linux accessibility queries with `ax()` and `find()`: reading a Chrome window takes about 15% less time, and reading a gedit window about 8% less ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz)).
+- PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error when cancellation or a timeout occurs before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
+- Fixed built-in `pgrep` to include the calling host process when it matches and ancestors are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.8.15] - 2026-12-27
+
+### Changed
+
+- The `computer` tool’s `find()` is about one-third faster in macOS windows with long lists ([#24512](https://github.com/can1357/oh-my-pi/pull/24512) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
+- Fixed `computer.ax()` incorrectly reporting elements in macOS Contacts rows as unreadable ([#24512](https://github.com/can1357/oh-my-pi/pull/24512) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed macOS takeover clicks and mouse holds being ignored in Blender and other apps that rely on the last pointer position ([#24509](https://github.com/can1357/oh-my-pi/pull/24509) by [@will-bogusz](https://github.com/will-bogusz)).
+- The embedded shell’s `env NAME=VALUE command` now preserves non-UTF-8 bytes in environment values passed to the command ([#24638](https://github.com/can1357/oh-my-pi/issues/24638)).
+- Improved Windows accessibility performance: `ax()` and `find()` took less than half as long in tests across six built-in apps ([#24447](https://github.com/can1357/oh-my-pi/pull/24447) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed false Windows input failures when background `type` or `press` closes a dialog with Return, or when takeover input opens or closes a window ([#24496](https://github.com/can1357/oh-my-pi/pull/24496) by [@will-bogusz](https://github.com/will-bogusz), [#24489](https://github.com/can1357/oh-my-pi/pull/24489) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed shell builtins losing piped or here-document input shared with a running external program ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- Fixed terminating process group 1 incorrectly sending the signal to every process the caller could signal ([#24034](https://github.com/can1357/oh-my-pi/issues/24034), [#24060](https://github.com/can1357/oh-my-pi/pull/24060) by [@koeria](https://github.com/koeria)).
+- macOS installations via npm and Bun now receive the same Developer ID–signed and notarized native addon as the standalone binary.
+- Fixed background clicks on macOS 27 unexpectedly stretching resizable windows and background drags pressing controls twice ([#24508](https://github.com/can1357/oh-my-pi/pull/24508) by [@will-bogusz](https://github.com/will-bogusz)).
+- On macOS, `press()`, `perform()`, and `raise()` now throw `AxUnconfirmed` when the action’s outcome cannot be verified instead of reporting a definite failure ([#24510](https://github.com/can1357/oh-my-pi/pull/24510) by [@will-bogusz](https://github.com/will-bogusz)).
+- Sped up `computer` screenshots, zoom operations, and window lookups on macOS ([#24511](https://github.com/can1357/oh-my-pi/pull/24511) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed `computer` shortcuts sending the wrong keys or failing under some Windows and X11 keyboard layouts. On X11, `press("a")` now sends lowercase `a` even with Caps Lock on ([#24475](https://github.com/can1357/oh-my-pi/pull/24475) by [@will-bogusz](https://github.com/will-bogusz), [#24477](https://github.com/can1357/oh-my-pi/pull/24477) by [@will-bogusz](https://github.com/will-bogusz)).
+- On Windows, background typing now warns when text may still be queued in an unresponsive app instead of reporting it as delivered, helping avoid duplicate input on retry ([#24518](https://github.com/can1357/oh-my-pi/pull/24518) by [@will-bogusz](https://github.com/will-bogusz)).
+- On macOS, `computer.apps.open()` now selects the running copy when an app name or ID matches multiple installations and only one is running ([#24395](https://github.com/can1357/oh-my-pi/pull/24395) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed macOS `setValue` incorrectly throwing `AxFailed` after successfully writing to a password field ([#24381](https://github.com/can1357/oh-my-pi/pull/24381) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed cancelled or timed-out macOS computer calls still pressing controls, raising windows, or writing values after a slow app responded ([#24382](https://github.com/can1357/oh-my-pi/pull/24382) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed macOS `el.press()` reporting success without activating controls in Electron 35–44 apps. `el.click()` now scrolls offscreen Chromium controls into view before clicking them ([#24426](https://github.com/can1357/oh-my-pi/pull/24426) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.8.13] - 2026-12-24
 
@@ -2332,61 +2361,4 @@
 
 - Fixed `matchesKey` claiming `ctrl+m`/`ctrl+j`/`ctrl+i`/`ctrl+h`/`ctrl+[` for the single bytes terminals emit for Enter/Tab/Backspace/Escape in legacy mode. Pressing Enter no longer triggers a `ctrl+m` binding; the named keys now own those bytes and the colliding `ctrl+<letter>` combinations only match when the terminal disambiguates via the Kitty keyboard protocol or `modifyOtherKeys`. The same gate now also applies to `ctrl+alt+<letter>` legacy `ESC + <ctrl-char>` sequences (e.g. `\x1b\r` is Alt+Enter, not Ctrl+Alt+M). ([#1354](https://github.com/can1357/oh-my-pi/issues/1354))
 
-## [15.0.2] - 2026-05-15
-
-### Added
-
-- Added a per-release version sentinel napi export (`__piNativesV{major}_{minor}_{patch}`). The Rust `js_name` is bumped in lock-step with the package version by `scripts/release.ts`; the JS loader computes the expected name from `package.json#version` and throws an actionable error when the on-disk `.node` doesn't expose it. This converts the silent `<sym> is not a function` crash from a stale addon into a load-time failure pointing at the real fix.
-- Added `applyBashFixups(command)` — a synchronous brush-parser-driven rewrite that strips trailing `| head|tail …`, redundant `2>&1`, and the `|&` shorthand from top-level pipelines, returning `{ command, stripped }`. Replaces the hand-rolled top-level mask scanner in `pi-coding-agent`; tokenization, quoting, heredocs, command substitution, and nested compound commands are now handled by the real shell AST instead of regex/character-walking. Lives in `pi_shell::fixup` on the Rust side.
-
-### Fixed
-
-- Fixed `<sym> is not a function` crashes on Windows after `bun install -g @oh-my-pi/pi-coding-agent` updates while an `omp` process was running. Bun cannot overwrite a locked `node_modules/@oh-my-pi/pi-natives/native/pi_natives.win32-x64.node` and silently keeps the old binary alongside the new ESM wrapper, so the next launch loads mismatched code. The loader now mirrors the addon into `~/.omp/natives/<version>/` on Windows npm installs and prefers that copy at load time — each version gets its own filesystem path, so future updates land in `node_modules` unchallenged. The new version sentinel detects any remaining drift up front.
-- Fixed `$env:NAME` PowerShell references being collapsed to `:NAME` when brush forwarded a command to a PowerShell (or any) subprocess. `pi-shell` now defines `env=$env` as a non-exported global on every brush session so the bash parameter expansion of `$env` yields the literal `$env`, leaving `$env:NAME` intact. User-driven assignments (`env=prod`) push their own command-scope binding and shadow the fallback, preserving the bash POSIX contract. ([#1079](https://github.com/can1357/oh-my-pi/issues/1079))
-
-## [15.0.1] - 2026-05-14
-
-### Breaking Changes
-
-- Raised the minimum required Bun runtime version to >=1.3.14
-- Removed `PhotonImage` class, `ImageFormat` enum, and `SamplingFilter` enum from native exports. General-purpose image decode/resize/encode now uses [`Bun.Image`](https://bun.com/docs/runtime/image), which ships in Bun 1.3.14+ with statically-linked libjpeg-turbo, libspng, and libwebp plus SIMD geometry kernels — same operations, zero native-addon footprint. `encodeSixel` stays (no Bun equivalent for the SIXEL terminal protocol).
-- Removed `webp` Rust workspace dependency along with `PhotonImage`'s WebP encoder.
-
-## [14.9.9] - 2026-05-12
-
-### Breaking Changes
-
-- Removed `projfsOverlayProbe`, `projfsOverlayStart`, and `projfsOverlayStop` overlays APIs and `ProjfsOverlayProbeResult` type from the public natives interface
-
-### Added
-
-- Added unified isolation APIs `isoBackend`, `isoProbe`, `isoResolve`, `isoStart`, `isoStop`, `isoDiff`, and `isoIsUnavailableError` for selecting, probing, resolving, starting, stopping, and diffing isolated filesystems
-- Added `IsoBackendKind`, `IsoChangeKind`, `IsoDiff`, `IsoFileChange`, `IsoProbeResult`, and `IsoResolveResult` type exports to describe isolation backend capabilities and diff outcomes
-
-### Changed
-
-- Changed `native` exports to remove the platform-specific ProjFS-only overlay surface in favor of generic isolation controls
-
-## [14.9.5] - 2026-05-12
-
-### Fixed
-
-- Fixed shell cancellation occasionally killing the harness. The `pi_shell` descendant tracker harvested every descendant's `pgid` into the kill set, so any subprocess that inherited the harness's pgid (any helper spawned via APIs that do not call `setpgid` — sibling LSP/MCP processes, etc.) dragged `harness.pgid` into the list and the follow-up `kill(-harness.pgid, SIGTERM)` terminated the harness alongside the targets. The classifier now only adopts a `pgid` when its leader is itself one of the new descendants, and `kill_process_group` refuses the harness's own process group as a last-line defense.
-- Fixed macOS process-tree termination silently doing nothing. The descendant walk relied on `proc_listchildpids`, which on recent darwin kernels (25.4+) returns no entries when a process queries its own children, so `Process::descendants` came back empty and tree-kill cleanup never reached grandchildren. The walk now builds a one-shot `ppid → [pid]` map from `proc_listallpids` + `proc_pidinfo`, matching the approach already used by `find_by_path` and the Windows Toolhelp path.
-
-### Changed
-
-- Removed the 20 Hz background descendant tracker that scanned the harness's process tree for the entire lifetime of every shell command. Cancellation now does a small rescan-and-signal loop on demand (up to three waves — SIGTERM, then SIGKILL, then SIGKILL — with early exit as soon as no descendants remain). The previous tracker existed to pin process identities against PID reuse races, but `Process::from_pid` already pins identity by kernel start time / pidfd, so the constant scanning paid for nothing and added meaningful syscall load on macOS where each scan now does `proc_listallpids` + `proc_pidinfo` per pid.
-
-## [14.9.3] - 2026-05-10
-
-### Added
-
-- Added `idle`, `system`, and `user` options to `MacOSPowerAssertion` so callers can request specific macOS sleep-prevention modes (`caffeinate -i`, `-s`, and `-u`) in addition to the existing `display` option
-- Added support for combining multiple macOS power assertion flags in a single `MacOSPowerAssertion` handle
-
-### Changed
-
-- Changed `MacOSPowerAssertion.stop()` documentation to indicate it releases all held assertions and is safe to call repeatedly as a no-op
-
-Older entries are archived in [packages/natives/CHANGELOG.md@c8c16c38bce7](https://github.com/can1357/oh-my-pi/blob/c8c16c38bce7ac649c4227f382191ffecfee8274/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@21aadb78be87](https://github.com/can1357/oh-my-pi/blob/21aadb78be870891f7b11c4e1ff56960fa249eb2/packages/natives/CHANGELOG.md).

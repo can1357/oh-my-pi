@@ -463,6 +463,7 @@ Handlers and tool `execute` receive `ctx` with:
 
 - `ui`
 - `mode`: `"tui" | "rpc" | "json" | "print"`; ACP uses `"rpc"`. Check `"tui"` before using terminal-only components
+- `getApprovalMode()` returns the effective session mode without waiting for an approval prompt. For example, `--yolo --approval-mode write` returns `yolo` because `autoApprove` takes precedence. ACP sessions report `always-ask` in place of the default `yolo`, because the client is asked before `bash` commands and file deletes or moves; other tools still run as in `yolo`. Choosing `yolo` explicitly turns that off. Without a session it returns `undefined`. Use it for status displays, not to predict whether OMP will allow a particular call.
 - `hasUI`: whether this runner has a non-no-op UI context, not whether every UI method is supported
 - `cwd`
 - `sessionManager` (read-only)
@@ -578,7 +579,7 @@ const { id } = await ctx.startAgent!(
 );
 ```
 
-- It is listed in the roster, the Agent Hub, the tray, the subagent HUD and RPC subagent channels; a `task` job tracks each turn, so `wait` blocks on it and `cancel`, `proc://<id>/kill`, the Agent Hub or tray kill and RPC `cancel_subagent` abort `signal`. It has no local session: opening it (Agent Hub Enter, the tray, the HUD) shows its transcript, and the tray's stop kills it.
+- It is listed in the roster, the Agent Hub, the tray, the subagent HUD and RPC subagent channels; a `task` job tracks each turn, so `wait` blocks on it and `cancel`, `proc://<id>/kill`, the Agent Hub or tray kill and RPC `cancel_subagent` abort `signal`. It has no local session: opening it (Agent Hub Enter, the tray, the HUD) shows its transcript. The tray offers Kill for it but no Stop turn, since its turn cannot be stopped without ending the agent; a stop request from a host that still draws Stop turn shows a warning and leaves it running.
 - omp keeps its transcript from the messages `run` appends, beside the session's other subagent transcripts. `agent://<id>`, `history://<id>`, the Agent Hub transcript view and RPC `get_subagent_messages` read it during and after the run, and after a restart. Tokens, requests, cost, tool counts and active time in its progress come from the appended assistant messages and its turns.
 - `run`'s string is its result, written to `agent://<id>` and delivered to the agent; a rejection fails it. Both are capped like `startAsyncJob`'s. `run` should honour `signal`; a turn ends at its abort either way, and a late result is dropped.
 - Messages sent while a turn runs reach `spec.onMessage`: from agents (`write agent://<id>`, peer messaging, with `broadcast: true` for a main-agent broadcast) and from the operator (Agent Hub chat, the tray composer, collab chat, RPC `steer_subagent`, with `from: "user"` and `operator: true`). Throwing there fails that send with the error; without `onMessage` the agent refuses direct messages mid-turn. A broadcast it cannot take (no `onMessage`, or between turns) is dropped rather than reported as failed. The agent cannot message back: its results reach its owner as job results, and a peer `wait`ing on a reply from it is told so.
@@ -809,6 +810,8 @@ and `/new`. Commands retain their explicit prefill and session-transition action
 
 - `tool_call` (pre-exec, may block, revise the tool's execution `input`, or return passive `additionalContext`; for model-issued calls it fires at arg-prep time in the agent loop, so a revision is revalidated and seen by the batch's effect ordering, execution events, the persisted assistant message, and the approval gate alike; passive context from non-blocking handlers is delivered after the batch's tool results in assistant call order, before the next provider request)
 - `tool_result` (post-exec, may patch content/details/isError or return passive `additionalContext`; result context is delivered outside the tool output even when `event.isError` is true, so a failure-specific handler can guide the next model step)
+- `tool_call_final` (veto only, after input rewrites and host approval, before dispatch). A handler may return `{ block: true, reason }` but cannot revise the call or grant permission. Each handler receives its own copy of the effective `input` with named secrets masked, the call IDs, `toolName` and `masked` (whether `input` shows placeholders for named secrets the tool receives). For the approval mode, call `ctx.getApprovalMode()`. Calls denied earlier never reach this event. Registering it disables speculative task launch. Check `pi.supportsFinalToolCall` before relying on this event on older hosts.
+  - Like `tool_call`, the check covers calls OMP dispatches through a registered tool. Actions OMP performs itself, such as Cursor's native file delete, do not reach it. If an extension replaces a built-in tool and delegates to the original through `ctx.invokeTool`, OMP does not run `tool_call_final` again on the arguments the replacement passes to the built-in.
 - `tool_execution_start` / `tool_execution_update` / `tool_execution_end` (observability)
 - `tool_approval_requested` / `tool_approval_resolved` (emitted only when an approval handler is registered and a tool call waits for approval: by `wrapper.ts` for the interactive gate, and by the ACP permission gate while `session/request_permission` is pending, without awaiting handlers before the client dialog opens or before an approved call runs; see [Answering tool approvals](#answering-tool-approvals))
 
@@ -1732,7 +1735,7 @@ Nodes are drawn by the terminal and by Tern. Rows objects are drawn by the termi
 ## Constraints and pitfalls
 
 - Session actions are unavailable during extension load; registration methods, `getFlag`, and `exec` are available.
-- `tool_call` errors and timeouts block execution (fail-closed). Its budget is `extensionHandlers.toolCallTimeoutMs` (default 30,000 ms), paused during extension UI waits.
+- If a `tool_call` or `tool_call_final` handler throws or times out, OMP blocks execution. Each handler gets `extensionHandlers.toolCallTimeoutMs` (default 30,000 ms), paused during extension UI waits.
 - Most dispatched handlers have a 30-second budget; `session_shutdown` handlers run concurrently with a 2-second budget. Timing out stops waiting and cancels handler UI, but cannot undo arbitrary extension side effects.
 - Command name conflicts with built-ins are skipped with diagnostics.
 - Reserved shortcuts are ignored (`ctrl+c`, `ctrl+d`, `ctrl+z`, `ctrl+k`, `ctrl+p`, `ctrl+l`, `ctrl+o`, `ctrl+t`, `ctrl+g`, `ctrl+q`, `alt+m`, `shift+tab`, `shift+ctrl+p`, `alt+enter`, `escape`, `enter`); `getShortcutConflict` reports them as `reserved`.
