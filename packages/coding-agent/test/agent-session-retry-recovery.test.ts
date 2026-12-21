@@ -14,10 +14,10 @@ import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
 import { MEMORY_PUBLICATION_REFUSAL } from "@oh-my-pi/pi-coding-agent/memory-backend/publication";
-import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { assistantMessage, type SessionOptions, sonnet, useSessionHarness } from "./helpers/agent-session-9";
+import { assistantMessage, type SessionOptions, sonnet, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { refuseFirstPreparation } from "../../agent/test/helpers/queued-message-preparation";
 import { refusalRows, refusingAdmission } from "../../ai/test/helpers/refusing-admission";
@@ -329,6 +329,354 @@ describe("AgentSession retry recovery", () => {
 		await aborting;
 		await recoveringPrompt;
 		expect(retryEndEvents).toEqual([expect.objectContaining({ attempt: 1, success: true })]);
+	});
+
+	/**
+	 * Holds the first save of a retry's recovery until the session emits the event `until` accepts: a retry's end still
+	 * being recorded when a later reply, failure or retry happens.
+	 */
+	function holdFirstRecoveryUntil(
+		session: AgentSession,
+		sessionManager: SessionManager,
+		until: (event: AgentSessionEvent) => boolean,
+	): void {
+		const seen = Promise.withResolvers<void>();
+		session.subscribe(event => {
+			if (until(event)) seen.resolve();
+		});
+		let held = false;
+		const rewriteEntries = sessionManager.rewriteEntries.bind(sessionManager);
+		vi.spyOn(sessionManager, "rewriteEntries").mockImplementation(async () => {
+			if (!held) {
+				held = true;
+				await seen.promise;
+			}
+			await rewriteEntries();
+		});
+	}
+
+	/** Each failed entry's recovery: the response id of the reply that recovered it, or its status. */
+	const recoveries = (manager: SessionManager) =>
+		errorEntries(manager).map(({ message }) => {
+			const recovery = message.retryRecovery;
+			return recovery?.status === "recovered" ? recovery.supersededBy?.responseId : recovery?.status;
+		});
+
+	const reopened = async (sessionManager: SessionManager) => {
+		const reloaded = await SessionManager.open(
+			sessionManager.getSessionFile()!,
+			harness.dir.join("sessions"),
+			undefined,
+			{
+				suppressBreadcrumb: true,
+			},
+		);
+		harness.defer(() => reloaded.close());
+		return reloaded;
+	};
+
+	const RETRY_CALLS_TOOL = {
+		content: [{ type: "toolCall", name: "probe", arguments: {} }],
+		responseId: "resp-retry",
+	} as const;
+
+	// Failure mode: the retry's reply calls a tool, and the reply to the next request completes while the retry's end is
+	// still being recorded: the retry ends a second time, and that end rewrites the recovered attempt to name the later
+	// reply, in memory and on disk.
+	it("ends a recovered retry once, naming its own reply, when a later reply completes while the end is recorded", async () => {
+		const { session, sessionManager, retryEndEvents, prompt } = start({
+			tools: [stubTool("probe")],
+			mock: {
+				responses: [
+					{ throw: RETRIABLE_SERVER_ERROR },
+					RETRY_CALLS_TOOL,
+					{ content: ["answered after the tool"], responseId: "resp-after-tool" },
+				],
+			},
+			retry: { "features.unexpectedStopDetection": "none" },
+		});
+		holdFirstRecoveryUntil(
+			session,
+			sessionManager,
+			event =>
+				event.type === "message_end" &&
+				event.message.role === "assistant" &&
+				event.message.responseId === "resp-after-tool",
+		);
+		await prompt("Recover, then call a tool");
+		const marker = retryEndEvents[0]?.retryErrors?.[0]?.retryRecovery;
+
+		expect({
+			ends: retryEndEvents.map(event => ({ success: event.success, attempt: event.attempt })),
+			recoveredBy: recoveries(sessionManager),
+			memory: errorEntries(sessionManager)[0]?.message.retryRecovery,
+			disk: errorEntries(await reopened(sessionManager))[0]?.message.retryRecovery,
+		}).toEqual({ ends: [{ success: true, attempt: 1 }], recoveredBy: ["resp-retry"], memory: marker, disk: marker });
+	});
+
+	// Failure mode: a new failure ends while a recovered retry's end is still being recorded: it counts against the spent
+	// retry's budget and is never retried, and the end of that exhausted retry rewrites the first, recovered attempt as
+	// superseded on disk.
+	it("retries a failure that ends while a recovered retry's end is recorded, and keeps the first attempt recovered", async () => {
+		const { session, sessionManager, mock, retryEndEvents, prompt } = start({
+			tools: [stubTool("probe")],
+			mock: {
+				responses: [
+					{ throw: RETRIABLE_SERVER_ERROR },
+					RETRY_CALLS_TOOL,
+					{ throw: RETRIABLE_SERVER_ERROR },
+					{ content: ["answered after the second failure"], responseId: "resp-after-failure" },
+				],
+			},
+			retry: { "features.unexpectedStopDetection": "none" },
+		});
+		let failures = 0;
+		holdFirstRecoveryUntil(
+			session,
+			sessionManager,
+			event =>
+				event.type === "message_end" &&
+				event.message.role === "assistant" &&
+				event.message.stopReason === "error" &&
+				++failures === 2,
+		);
+		await prompt("Recover, call a tool, then fail again");
+
+		expect({
+			calls: mock.calls.length,
+			ends: retryEndEvents.map(event => ({ success: event.success, attempt: event.attempt })),
+			memory: recoveries(sessionManager),
+			disk: recoveries(await reopened(sessionManager)),
+		}).toEqual({
+			calls: 4,
+			ends: [
+				{ success: true, attempt: 1 },
+				{ success: true, attempt: 1 },
+			],
+			memory: ["resp-retry", "resp-after-failure"],
+			disk: ["resp-retry", "resp-after-failure"],
+		});
+	});
+
+	// Failure mode: a retry that starts while an earlier recovered retry's end is still being recorded shares that
+	// retry's state, which the earlier end then resets: the session reports no retry while the new retry's request is
+	// open, and the prompt is left to other waits.
+	it("keeps a retry that started while an earlier retry's end was recorded open until it ends", async () => {
+		const mock = createMockModel({
+			responses: [
+				{ throw: RETRIABLE_SERVER_ERROR },
+				RETRY_CALLS_TOOL,
+				{ throw: RETRIABLE_SERVER_ERROR },
+				{ content: ["answered the new retry"], responseId: "resp-after-failure" },
+			],
+		});
+		const reached = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		const { session, sessionManager, retryEndEvents } = start({
+			tools: [stubTool("probe")],
+			streamFn: async (model, context, options) => {
+				if (mock.calls.length === 3) {
+					reached.resolve();
+					await answer.promise;
+				}
+				return mock.stream(model, context, options);
+			},
+			retry: { "retry.maxRetries": 3, "features.unexpectedStopDetection": "none" },
+		});
+		let starts = 0;
+		holdFirstRecoveryUntil(session, sessionManager, event => event.type === "auto_retry_start" && ++starts === 2);
+		let settled = false;
+		const prompting = session.prompt("Recover, call a tool, then fail again").then(() => {
+			settled = true;
+		});
+		await reached.promise;
+		while (retryEndEvents.length === 0) {
+			const nextImmediate = Promise.withResolvers<void>();
+			setImmediate(nextImmediate.resolve);
+			await nextImmediate.promise;
+		}
+		// The earlier retry has ended; let what its end released run before reading the session.
+		const drained = Promise.withResolvers<void>();
+		setImmediate(drained.resolve);
+		await drained.promise;
+		const whileOpen = { retrying: session.isRetrying, settled };
+		answer.resolve();
+		await prompting;
+		await session.waitForIdle();
+
+		expect({
+			whileOpen,
+			ends: retryEndEvents.map(event => ({ success: event.success, attempt: event.attempt })),
+			recoveredBy: recoveries(sessionManager),
+			last: session.agent.state.messages.at(-1),
+		}).toMatchObject({
+			whileOpen: { retrying: true, settled: false },
+			ends: [
+				{ success: true, attempt: 1 },
+				{ success: true, attempt: 1 },
+			],
+			recoveredBy: ["resp-retry", "resp-after-failure"],
+			last: { content: [{ type: "text", text: "answered the new retry" }] },
+		});
+	});
+
+	// Failure mode: a run no prompt started (a background job's result) ends its retry on a failure the retry cannot
+	// recover while an observer still hears of that end, and a prompt that starts and fails meanwhile records its failed
+	// attempt where that end then clears it: the prompt's retry recovers, but its failed attempt is never marked recovered.
+	it("marks a prompt's failure recovered when the prompt started while an earlier retry's failed end was heard", async () => {
+		const sessionManager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+		const endReached = Promise.withResolvers<void>();
+		const releaseHandler = Promise.withResolvers<void>();
+		const extensionRunner = await harness.extensions(pi => {
+			pi.on("auto_retry_end", async event => {
+				if (event.success) return;
+				endReached.resolve();
+				await releaseHandler.promise;
+			});
+		}, sessionManager);
+		const { session, retryEndEvents, prompt, holdRetryContinuation } = start({
+			sessionManager,
+			extensionRunner,
+			mock: {
+				responses: [
+					{ throw: RETRIABLE_SERVER_ERROR },
+					{ throw: "unrecoverable model quirk" },
+					{ throw: RETRIABLE_SERVER_ERROR },
+					{ content: ["answered the prompt"], responseId: "resp-prompt" },
+				],
+			},
+			retry: { "features.unexpectedStopDetection": "none" },
+		});
+		const JOB_RESULT = "retry-recovery-job-result";
+		session.yieldQueue.register<string>(JOB_RESULT, {
+			build: entries => ({
+				role: "custom",
+				customType: JOB_RESULT,
+				content: entries.join("\n"),
+				display: true,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		try {
+			// Unlike a prompt, a triggered message or an IRC wake, a job result's run holds no in-flight bracket while its
+			// end is recorded, so a prompt can start during that end.
+			const delivered = session.yieldQueue.enqueueWithReceipt(JOB_RESULT, "The background job finished.");
+			await endReached.promise;
+			const continuation = holdRetryContinuation();
+			const prompting = prompt("Ask while the job's failed retry is still being heard");
+			// The prompt failed and its retry is queued while the job's retry end is still delivered.
+			await continuation.held;
+			releaseHandler.resolve();
+			const drained = Promise.withResolvers<void>();
+			setImmediate(drained.resolve);
+			await drained.promise;
+			continuation.release();
+			await prompting;
+			await delivered;
+		} finally {
+			releaseHandler.resolve();
+		}
+
+		expect({
+			ends: retryEndEvents.map(event => ({ success: event.success, attempt: event.attempt })),
+			memory: recoveries(sessionManager),
+			disk: recoveries(await reopened(sessionManager)),
+			last: session.agent.state.messages.at(-1),
+		}).toMatchObject({
+			ends: [
+				{ success: false, attempt: 1 },
+				{ success: true, attempt: 1 },
+			],
+			memory: [undefined, undefined, "resp-prompt"],
+			disk: [undefined, undefined, "resp-prompt"],
+			last: { content: [{ type: "text", text: "answered the prompt" }] },
+		});
+	});
+
+	// Failure mode: a classifier refusal starts a retry while an earlier recovered retry's end is still being recorded,
+	// and that end then clears the new retry's refusal walk: the new retry's next refusal walks back to the model that
+	// refused first.
+	it("keeps a refusal walk that started while an earlier retry's end was recorded off the model it left", async () => {
+		const declined = "Classifier declined this turn.";
+		const refusal: MockResponse = {
+			stopReason: "error",
+			stopDetails: { type: "refusal", category: "cyber", explanation: declined },
+			errorMessage: `Refusal (cyber): ${declined}`,
+		};
+		const models = { primary: sonnet(), fallback: getBundledModel("openai", "gpt-5.5")! };
+		const routes: Record<Route, string> = {
+			primary: `${models.primary.provider}/${models.primary.id}`,
+			fallback: `${models.fallback.provider}/${models.fallback.id}`,
+		};
+		harness.auth.keys.setRuntime(models.fallback.provider, "fallback-test-key");
+		const mocks = {
+			[routes.primary]: createMockModel({
+				id: models.primary.id,
+				provider: models.primary.provider,
+				responses: [
+					// A drop after reasoning retries the same model before the chain, so the first retry stays here.
+					drop,
+					RETRY_CALLS_TOOL,
+					refusal,
+					{ content: ["answered by the model that refused first"] },
+				],
+			}),
+			[routes.fallback]: createMockModel({
+				id: models.fallback.id,
+				provider: models.fallback.provider,
+				responses: [refusal],
+			}),
+		};
+		const requested: string[] = [];
+		const reached = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		const { session, sessionManager, retryEndEvents } = start({
+			tools: [stubTool("probe")],
+			streamFn: async (model, context, options) => {
+				const route = `${model.provider}/${model.id}`;
+				requested.push(route);
+				if (route === routes.fallback) {
+					reached.resolve();
+					await answer.promise;
+				}
+				return mocks[route].stream(model, context, options);
+			},
+			retry: {
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { [routes.primary]: [routes.fallback], [routes.fallback]: [routes.primary] },
+				"features.unexpectedStopDetection": "none",
+			},
+		});
+		let starts = 0;
+		holdFirstRecoveryUntil(session, sessionManager, event => event.type === "auto_retry_start" && ++starts === 2);
+		const prompting = session.prompt("Recover, call a tool, then get refused");
+		await reached.promise;
+		while (retryEndEvents.length === 0) {
+			const nextImmediate = Promise.withResolvers<void>();
+			setImmediate(nextImmediate.resolve);
+			await nextImmediate.promise;
+		}
+		// The earlier retry has ended; let its end finish before the fallback answers.
+		const drained = Promise.withResolvers<void>();
+		setImmediate(drained.resolve);
+		await drained.promise;
+		answer.resolve();
+		await prompting;
+		await session.waitForIdle();
+
+		expect({
+			requested,
+			ends: retryEndEvents.map(event => ({ success: event.success, attempt: event.attempt })),
+			recoveredBy: recoveries(sessionManager),
+		}).toEqual({
+			requested: [routes.primary, routes.primary, routes.primary, routes.fallback],
+			ends: [
+				{ success: true, attempt: 1 },
+				{ success: false, attempt: 1 },
+			],
+			recoveredBy: ["resp-retry", "superseded", undefined],
+		});
 	});
 
 	it("ends a retry cancelled on its own while the continuation is queued, without dispatching it", async () => {

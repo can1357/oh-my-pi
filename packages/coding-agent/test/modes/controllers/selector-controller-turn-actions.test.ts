@@ -44,13 +44,20 @@ function harness(draft = "") {
 		leaf = id in prompts ? (target.parentId ?? "") : id;
 		return { cancelled: false, editorText: prompts[id] };
 	});
+	/** "rewind resolved" when the promise `withRewind` returned resolves, "submit" when the composer sends. */
+	const order: string[] = [];
+	const withRewind = vi.fn((_abort: boolean, move: () => Promise<unknown>) => {
+		const rewound = move();
+		void rewound.then(() => order.push("rewind resolved"));
+		return rewound;
+	});
 	const ctx = {
 		sessionManager: {
 			getBranch: () => branch,
 			getEntry: (id: string) => branch.find(e => e.id === id),
 			getLeafId: () => leaf,
 		},
-		session: { navigateTree, isBusyForSnapshot: false, abortForRewind: async () => {} },
+		session: { navigateTree, isBusyForSnapshot: false, withRewind },
 		eventController: { resetTranscriptAnchors: () => {} },
 		statusLine: { refresh: () => {} },
 		cancelGoalContinuation: () => {},
@@ -74,6 +81,7 @@ function harness(draft = "") {
 			submit: () => {
 				editor.submitted.push(editor.text);
 				editor.text = "";
+				order.push("submit");
 			},
 		},
 		truncateTranscriptFromMessage: () => false,
@@ -84,7 +92,7 @@ function harness(draft = "") {
 		},
 		showError: vi.fn(),
 	} as unknown as InteractiveModeContext;
-	return { controller: new SelectorController(ctx), navigateTree, editor, statuses };
+	return { controller: new SelectorController(ctx), navigateTree, withRewind, editor, statuses, order };
 }
 
 describe("SelectorController turn actions", () => {
@@ -94,6 +102,8 @@ describe("SelectorController turn actions", () => {
 		await h.controller.runTurnAction("retry", { role: "assistant", at: 21 });
 
 		expect(h.navigateTree).toHaveBeenCalledWith("u2", REWIND);
+		// A turn's rewind stops the run first, also on an idle session.
+		expect(h.withRewind).toHaveBeenCalledWith(true, expect.any(Function));
 		expect(h.editor.submitted).toEqual(["second prompt"]);
 		expect(h.statuses).toEqual([]);
 	});
@@ -113,7 +123,23 @@ describe("SelectorController turn actions", () => {
 		await h.controller.runTurnAction("edit", { role: "user", at: 10 });
 
 		expect(h.navigateTree).toHaveBeenCalledWith("u1", REWIND);
+		expect(h.withRewind).toHaveBeenCalledWith(true, expect.any(Function));
 		expect(h.editor).toMatchObject({ text: "first prompt", submitted: [] });
 		expect(h.statuses).toEqual([]);
+	});
+
+	// Failure mode: the prompt is sent while the rewind still holds queue drains, before the deliveries it held go out.
+	it("retries a prompt cancelled before dispatch: sends it again only after the rewind resolved", async () => {
+		const h = harness();
+
+		await h.controller.runTurnAction(
+			"retry",
+			{ role: "user", at: 30 },
+			{ text: "cancelled prompt", submittedAt: 30, cancelled: false, started: false },
+		);
+
+		expect(h.navigateTree).not.toHaveBeenCalled();
+		expect(h.editor.submitted).toEqual(["cancelled prompt"]);
+		expect(h.order).toEqual(["rewind resolved", "submit"]);
 	});
 });

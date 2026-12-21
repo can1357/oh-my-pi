@@ -867,13 +867,13 @@ export class TurnRecovery {
 		if (message.stopReason !== "error" || this.#retryAttempt === 0 || compaction.continuationScheduled) return;
 		const attempt = this.#retryAttempt;
 		this.#retryAttempt = 0;
+		this.#clearPendingRetryErrors();
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_end",
 			success: false,
 			attempt,
 			finalError: message.errorMessage,
 		});
-		this.#clearPendingRetryErrors();
 	}
 
 	/** Persists an otherwise skipped terminal empty error turn. */
@@ -1194,21 +1194,25 @@ export class TurnRecovery {
 
 	/** Resolve the pending retry promise; the saga is over, and so is its refusal walk. */
 	resolveRetry(): void {
+		this.#takeRetrySaga()?.();
+	}
+
+	/** Takes the open saga's wait and per-saga budgets off this recovery; returns the release of the wait it took. */
+	#takeRetrySaga(): (() => void) | undefined {
 		this.#refusalWalkTried.clear();
 		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
-		if (this.#retryResolve) {
-			this.#retryResolve();
-			this.#retryResolve = undefined;
-			this.#retryPromise = undefined;
-		}
+		const release = this.#retryResolve;
+		this.#retryResolve = undefined;
+		this.#retryPromise = undefined;
+		return release;
 	}
 
 	/**
-	 * Ends a retry saga: records its outcome in the session (the terminal empty
-	 * error turn, the annotations on the attempts it retried), publishes
-	 * `auto_retry_end`, then resets the saga and resolves `retryPromise`.
-	 * Publishing and releasing run in `finally`, so a session write that throws
+	 * Ends a retry saga: takes the saga first (its pending errors, attempt, wait and budgets), so a completion or failure
+	 * that settles while this close awaits finds it over and starts a saga of its own; records its outcome in the session
+	 * (the terminal empty error turn, the annotations on the attempts it retried), publishes `auto_retry_end`, then
+	 * resolves the wait it took. Publishing and releasing run in `finally`, so a session write that throws
 	 * (a full disk, an unwritable transcript) still ends the saga before its
 	 * error propagates. Left pending, `retryPromise` keeps the in-flight prompt
 	 * waiting for a retry that never runs: the session reports streaming for
@@ -1218,14 +1222,19 @@ export class TurnRecovery {
 		end: RetrySagaEnd,
 		record: { terminalTurn?: AssistantMessage; retryErrors?: RetryErrorCompletion },
 	): Promise<void> {
+		const pendingErrors = this.#pendingRetryErrors;
+		this.#pendingRetryErrors = [];
+		this.#retryAttempt = 0;
+		const release = this.#takeRetrySaga();
 		const settled = Promise.withResolvers<void>();
 		const extensionWaitReleased = Promise.withResolvers<void>();
-		this.#closingRetry = { settled: settled.promise, releaseExtensionWait: extensionWaitReleased.resolve };
+		const closing = { settled: settled.promise, releaseExtensionWait: extensionWaitReleased.resolve };
+		this.#closingRetry = closing;
 		if (this.#host.abortInProgress()) extensionWaitReleased.resolve();
 		let retryErrors: RetryErrorUpdate[] | undefined;
 		try {
 			if (record.terminalTurn) await this.persistTerminalEmptyErrorTurn(record.terminalTurn);
-			if (record.retryErrors) retryErrors = await this.#markPendingRetryErrors(record.retryErrors);
+			if (record.retryErrors) retryErrors = await this.#markPendingRetryErrors(pendingErrors, record.retryErrors);
 		} finally {
 			try {
 				const delivery = this.#host.emitSessionEvent({
@@ -1243,10 +1252,8 @@ export class TurnRecovery {
 				});
 				await Promise.race([delivery, released]);
 			} finally {
-				this.#clearPendingRetryErrors();
-				this.#retryAttempt = 0;
-				this.#closingRetry = undefined;
-				this.resolveRetry();
+				if (this.#closingRetry === closing) this.#closingRetry = undefined;
+				release?.();
 				settled.resolve();
 			}
 		}
@@ -1332,15 +1339,18 @@ export class TurnRecovery {
 		});
 	}
 
-	async #markPendingRetryErrors(completion: RetryErrorCompletion): Promise<RetryErrorUpdate[]> {
-		if (this.#pendingRetryErrors.length === 0) return [];
+	async #markPendingRetryErrors(
+		pendingErrors: readonly PendingRetryError[],
+		completion: RetryErrorCompletion,
+	): Promise<RetryErrorUpdate[]> {
+		if (pendingErrors.length === 0) return [];
 		const branch = this.#host.sessionManager.getBranchView();
 		const branchById = new Map<string, SessionEntry>();
 		for (const entry of branch) {
 			branchById.set(entry.id, entry);
 		}
 		const retryErrors: RetryErrorUpdate[] = [];
-		for (const pending of this.#pendingRetryErrors) {
+		for (const pending of pendingErrors) {
 			let entry = branchById.get(pending.entryId);
 			if (entry?.type !== "message" || entry.message.role !== "assistant") {
 				entry = branch.findLast(

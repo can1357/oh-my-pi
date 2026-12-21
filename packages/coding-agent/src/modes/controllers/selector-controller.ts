@@ -55,6 +55,7 @@ import type {
 	SubmittedUserInput,
 } from "../../modes/types";
 import { AgentRegistry } from "../../registry/agent-registry";
+import type { NavigateTreeResult } from "../../session/agent-session";
 import { isLocalAgentSession } from "../../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
 import type { AiuTotals } from "../../session/aiu-billing";
@@ -1728,10 +1729,10 @@ export class SelectorController {
 			images: composer.pendingImages.slice(),
 			links: composer.pendingImageLinks.slice(),
 		};
-		let summarizing = false;
-		let removeEscape: (() => void) | undefined;
+		const summary: { running: boolean; removeEscape?: () => void } = { running: false };
 		try {
-			if (turn || this.ctx.session.isBusyForSnapshot) {
+			const abort = turn !== undefined || this.ctx.session.isBusyForSnapshot;
+			if (abort) {
 				if (this.ctx.loopModeEnabled) this.ctx.pauseLoop();
 				this.ctx.cancelGoalContinuation();
 				this.ctx.cancelPendingSubmission();
@@ -1739,112 +1740,14 @@ export class SelectorController {
 				this.ctx.compactionQueueOrigin = undefined;
 				this.ctx.compactionQueuedMessages = [];
 				this.ctx.updatePendingMessagesDisplay();
-				await this.ctx.session.abortForRewind();
 			}
-			// Before the first token the bubble exists, but the session may only record
-			// its user entry as the abort unwinds. Never substitute another turn by text.
-			const entry =
-				typeof target === "string"
-					? this.ctx.sessionManager.getEntry(target)
-					: this.ctx.sessionManager
-							.getBranch()
-							.findLast(
-								e =>
-									e.type === "message" &&
-									e.message.role === "user" &&
-									e.message.timestamp === target.submittedAt,
-							);
-			if (!entry) {
-				if (typeof target !== "string") {
-					// Cancelled before dispatch: there is no persisted turn to rewind past.
-					await this.#rebuildEditedTranscript();
-					if (target.richText) composer.setRichText(target.richText, target.images ?? [], target.imageLinks);
-					else composer.setDraft(target.text, target.images);
-					if (turn === "retry") this.ctx.composer.submit();
-				}
-				done();
-				return;
-			}
-			const entryId = entry.id;
-			const isUserTarget = isTranscriptEntry(entry) && isUserRequestEntry(entry);
-			const isAskResult =
-				entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "ask";
-			const realLeafId = this.ctx.sessionManager.getLeafId();
-			if (entryId === realLeafId && !isUserTarget && !isAskResult && options.part === undefined) {
-				done();
-				this.ctx.showStatus("Already at this point");
-				return;
-			}
-
-			let summarize = options.summarize === true;
-			let customInstructions: string | undefined;
-			if (!turn && !summarize && cfgBranchSummaryEnabled.get(settings)) {
-				done();
-				while (true) {
-					const choice = await this.ctx.showHookSelector(
-						"Summarize branch?",
-						["No summary", "Summarize", "Summarize with custom prompt"],
-						undefined,
-						{ kind: "user" },
-					);
-					if (choice === undefined) {
-						reopen?.();
-						return;
-					}
-					summarize = choice !== "No summary";
-					if (choice !== "Summarize with custom prompt") break;
-					customInstructions = await this.ctx.showHookEditor(
-						"Custom summarization instructions",
-						undefined,
-						undefined,
-						{ kind: "user" },
-					);
-					// Cancelling the custom prompt returns to the summary choice.
-					if (customInstructions !== undefined) break;
-				}
-			}
-
-			// A cut copy lands on a new entry: the transcript is drawn again, not truncated in place.
-			const treeRewind =
-				turn || options.part !== undefined ? undefined : this.#treeRewindBoundary(entryId, realLeafId);
-			if (summarize) {
-				// The summary runs under the composer, where the interrupt key aborts it.
-				done();
-				summarizing = true;
-				removeEscape = composer.addKeyHandler(key => {
-					if (!this.ctx.keybindings.matches(key, "app.interrupt")) return false;
-					this.ctx.session.abortBranchSummary();
-					return true;
-				});
-				this.ctx.showWorking("maintenance", {
-					label: "Summarizing branch…",
-					startedAt: Date.now(),
-					interruptKey: this.ctx.maintenanceInterruptKey(),
-				});
-			}
-			let result = await this.ctx.session.navigateTree(entryId, {
-				summarize,
-				customInstructions,
-				allowAskReopen: true,
-				requireIdle: true,
-				origin: "outside",
-				keepPart: options.part,
-			});
-			// A past `ask` answer is not landed on: its form opens again, and the fresh answer
-			// becomes a sibling branch (issue #5642).
-			if (result.reopenAsk) {
-				done();
-				const reanswer = await this.#reanswerAsk(result.reopenAsk.html);
-				if (!reanswer) return;
-				result = await this.ctx.session.navigateTree(entryId, {
-					summarize,
-					customInstructions,
-					allowAskReopen: true,
-					requireIdle: true,
-					reanswerAskResult: reanswer,
-					origin: "outside",
-				});
-			}
+			const moved = await this.ctx.session.withRewind(abort, () =>
+				this.#pickAndMove(target, options, done, summary),
+			);
+			// Sent once the rewind has released the deliveries it held, so they go out with the retried prompt.
+			if (moved === "submit") composer.submit();
+			if (!moved || moved === "submit") return;
+			const { result, isUserTarget, treeRewind } = moved;
 			if (result.aborted) {
 				done();
 				reopen?.();
@@ -1899,9 +1802,133 @@ export class SelectorController {
 			done();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		} finally {
-			if (summarizing) this.ctx.clearWorking("maintenance");
-			removeEscape?.();
+			if (summary.running) this.ctx.clearWorking("maintenance");
+			summary.removeEscape?.();
 		}
+	}
+
+	/**
+	 * The part of a rewind that {@link AgentSession.withRewind} runs after its abort, with queue drains held: the target
+	 * entry, the summary choice, the tree navigation, and an `ask` re-answer's second navigation. Undefined when the
+	 * rewind ends without a move; "submit" when it restored a prompt cancelled before dispatch that a retry sends again.
+	 */
+	async #pickAndMove(
+		target: string | SubmittedUserInput,
+		options: { reopen?: () => void; summarize?: boolean; turn?: "edit" | "retry"; part?: number },
+		done: () => void,
+		summary: { running: boolean; removeEscape?: () => void },
+	): Promise<
+		| {
+				result: NavigateTreeResult;
+				isUserTarget: boolean;
+				treeRewind: { message: AgentMessage; expectedLeafId: string } | undefined;
+		  }
+		| "submit"
+		| undefined
+	> {
+		const { reopen, turn } = options;
+		const composer = this.ctx.composer;
+		// Before the first token the bubble exists, but the session may only record
+		// its user entry as the abort unwinds. Never substitute another turn by text.
+		const entry =
+			typeof target === "string"
+				? this.ctx.sessionManager.getEntry(target)
+				: this.ctx.sessionManager
+						.getBranch()
+						.findLast(
+							e =>
+								e.type === "message" && e.message.role === "user" && e.message.timestamp === target.submittedAt,
+						);
+		if (!entry) {
+			if (typeof target !== "string") {
+				// Cancelled before dispatch: there is no persisted turn to rewind past.
+				await this.#rebuildEditedTranscript();
+				if (target.richText) composer.setRichText(target.richText, target.images ?? [], target.imageLinks);
+				else composer.setDraft(target.text, target.images);
+			}
+			done();
+			return typeof target !== "string" && turn === "retry" ? "submit" : undefined;
+		}
+		const entryId = entry.id;
+		const isUserTarget = isTranscriptEntry(entry) && isUserRequestEntry(entry);
+		const isAskResult =
+			entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "ask";
+		const realLeafId = this.ctx.sessionManager.getLeafId();
+		if (entryId === realLeafId && !isUserTarget && !isAskResult && options.part === undefined) {
+			done();
+			this.ctx.showStatus("Already at this point");
+			return;
+		}
+
+		let summarize = options.summarize === true;
+		let customInstructions: string | undefined;
+		if (!turn && !summarize && cfgBranchSummaryEnabled.get(settings)) {
+			done();
+			while (true) {
+				const choice = await this.ctx.showHookSelector(
+					"Summarize branch?",
+					["No summary", "Summarize", "Summarize with custom prompt"],
+					undefined,
+					{ kind: "user" },
+				);
+				if (choice === undefined) {
+					reopen?.();
+					return;
+				}
+				summarize = choice !== "No summary";
+				if (choice !== "Summarize with custom prompt") break;
+				customInstructions = await this.ctx.showHookEditor(
+					"Custom summarization instructions",
+					undefined,
+					undefined,
+					{ kind: "user" },
+				);
+				// Cancelling the custom prompt returns to the summary choice.
+				if (customInstructions !== undefined) break;
+			}
+		}
+
+		// A cut copy lands on a new entry: the transcript is drawn again, not truncated in place.
+		const treeRewind = turn || options.part !== undefined ? undefined : this.#treeRewindBoundary(entryId, realLeafId);
+		if (summarize) {
+			// The summary runs under the composer, where the interrupt key aborts it.
+			done();
+			summary.running = true;
+			summary.removeEscape = composer.addKeyHandler(key => {
+				if (!this.ctx.keybindings.matches(key, "app.interrupt")) return false;
+				this.ctx.session.abortBranchSummary();
+				return true;
+			});
+			this.ctx.showWorking("maintenance", {
+				label: "Summarizing branch…",
+				startedAt: Date.now(),
+				interruptKey: this.ctx.maintenanceInterruptKey(),
+			});
+		}
+		let result = await this.ctx.session.navigateTree(entryId, {
+			summarize,
+			customInstructions,
+			allowAskReopen: true,
+			requireIdle: true,
+			origin: "outside",
+			keepPart: options.part,
+		});
+		// A past `ask` answer is not landed on: its form opens again, and the fresh answer
+		// becomes a sibling branch (issue #5642).
+		if (result.reopenAsk) {
+			done();
+			const reanswer = await this.#reanswerAsk(result.reopenAsk.html);
+			if (!reanswer) return;
+			result = await this.ctx.session.navigateTree(entryId, {
+				summarize,
+				customInstructions,
+				allowAskReopen: true,
+				requireIdle: true,
+				reanswerAskResult: reanswer,
+				origin: "outside",
+			});
+		}
+		return { result, isUserTarget, treeRewind };
 	}
 
 	async #rebuildEditedTranscript(): Promise<void> {

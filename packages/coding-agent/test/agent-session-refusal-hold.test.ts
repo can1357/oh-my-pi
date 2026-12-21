@@ -47,6 +47,7 @@ import {
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import * as preciseStopClassifier from "@oh-my-pi/pi-coding-agent/session/precise-stop-classifier";
+import type { AdvisorToolFactory } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
@@ -5462,13 +5463,17 @@ describe("a live history edit that removes the running prompt", () => {
 		return input(message.content);
 	};
 
+	/** A saved branch as records in order. */
+	const savedSteps = (manager: SessionManager): string[] =>
+		manager.getBranch().flatMap(entry => {
+			if (entry.type === "message") return step(entry.message) ?? [];
+			return entry.type === "custom_message" ? (input(entry.content) ?? []) : [];
+		});
+
 	/** The transcript the next request is built from and the saved branch, as records in order. */
 	const steps = (h: Harness) => ({
 		transcript: h.s.messages.flatMap(message => step(message) ?? []),
-		saved: h.s.sessionManager.getBranch().flatMap(entry => {
-			if (entry.type === "message") return step(entry.message) ?? [];
-			return entry.type === "custom_message" ? (input(entry.content) ?? []) : [];
-		}),
+		saved: savedSteps(h.s.sessionManager),
 	});
 
 	/** The saved turn that calls the probe first. */
@@ -5955,15 +5960,69 @@ describe("a live history edit that removes the running prompt", () => {
 		});
 	});
 
+	/** The provider accepts the request and streams a call to the probe, then, once `gate` lets it, its classifier refuses the reply. */
+	const callThenRefusedByClassifier =
+		(gate: SetupGate): Turn =>
+		async stream => {
+			const toolCall: ToolCall = { type: "toolCall", id: "probe-1", name: "probe", arguments: {} };
+			const partial = reply([toolCall], "toolUse");
+			stream.push({ type: "start", partial });
+			stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+			stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial });
+			await gate.wait();
+			stream.push({
+				type: "error",
+				reason: "error",
+				error: { ...reply([toolCall], "error"), stopDetails: { type: "refusal" }, errorMessage: "Refusal" },
+			});
+		};
+
+	// Failure mode: a classifier refusal ends the reply whose call is unexecuted; the refusal stays out of the history,
+	// but the result the loop gives its call is saved, with or without a live branch first, so the saved history holds a
+	// tool result without its call, which a session resumed from it sends.
+	it.each<{ name: string; move: boolean; chain: string[] }>([
+		{ name: "with no history edit", move: false, chain: [EARLIER, "reply", FIRST] },
+		{ name: "after a branch at the prompt", move: true, chain: [EARLIER, "reply"] },
+	])("keeps the result of a call a classifier refusal left unexecuted out of the history $name", async row => {
+		const gate = hold();
+		const h = startSession([answer, callThenRefusedByClassifier(gate), answer], {
+			sessionManager: "persisted",
+			settings: { "retry.enabled": false },
+		});
+		await explicit(h.s, EARLIER);
+		const running = h.s.prompt(FIRST, PERSON);
+		await streamed(h, "toolcall_end");
+		await h.s.settleInFlightMessagePersistence();
+		if (row.move) await h.s.branch(userEntryId(h.s, FIRST));
+		gate.release();
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		const left = steps(h);
+		const from = h.provider.requests.length;
+		await explicit(h.s, NEXT);
+
+		expect({ ...left, next: sent(h.provider.requests[from]) }).toEqual({
+			transcript: row.chain,
+			saved: row.chain,
+			next: [...row.chain, NEXT],
+		});
+	});
+
 	/**
 	 * After an answered EARLIER and an answered EXPLICIT, the person's `prompt` runs, and its request plays `turn`, which
 	 * waits at `gate` once the request reached the provider. With `saved`, returns once the session also saved FIRST
 	 * (a keyword's prompt waits for the provider's acceptance, so it has no save to wait for). `earlierReply` is a
 	 * navigation target off EXPLICIT's exchange and FIRST.
 	 */
-	async function promptBeforeMove(turn: (gate: SetupGate) => Turn, prompt: string, saved: boolean) {
+	async function promptBeforeMove(
+		turn: (gate: SetupGate) => Turn,
+		prompt: string,
+		saved: boolean,
+		options: TestSessionOptions = {},
+	) {
 		const gate = hold();
-		const h = startSession([answer, answer, turn(gate), answer], { sessionManager: "persisted" });
+		const h = startSession([answer, answer, turn(gate), answer], { sessionManager: "persisted", ...options });
 		await explicit(h.s, EARLIER);
 		const earlierReply = h.s.sessionManager.getLeafId();
 		if (!earlierReply) throw new Error("Expected EARLIER's saved reply");
@@ -6218,6 +6277,266 @@ describe("a live history edit that removes the running prompt", () => {
 		expect({ ...steps(h), draft }).toEqual({ transcript: chain, saved: chain, draft: FIRST });
 	});
 
+	/** Waits at `gate` once the request reaches the provider, then fails it before the provider accepts it. */
+	const failedAt =
+		(gate: SetupGate): Turn =>
+		async stream => {
+			await gate.wait();
+			stream.push({
+				type: "error",
+				reason: "error",
+				error: { ...text("Partial answer", "error"), errorMessage: "provider failed the request" },
+			});
+		};
+
+	const refusedByClassifierAt =
+		(gate: SetupGate): Turn =>
+		async (stream, call) => {
+			await gate.wait();
+			contentRefusal(stream, call);
+		};
+
+	// Failure mode: a live branch or tree navigation lands after the person's prompt went out, and an abort, a provider
+	// error or a classifier refusal ends the request before the provider accepts it; the input derived for the prompt
+	// (its memory-recall notice, its keyword's notice) ends with it and is saved on its own where the move left the
+	// history: without the prompt, when the move took the prompt back into the editor, so the next request carries the
+	// notice alone; out of the request's order otherwise.
+	it.each<{
+		name: string;
+		turn: (gate: SetupGate) => Turn;
+		edit: (h: Harness, earlierReply: string) => Promise<string | undefined>;
+		end: (h: Harness, gate: SetupGate) => Promise<unknown>;
+		keyword?: true;
+		draft?: string;
+		records: string[];
+	}>([
+		{
+			name: "an abort after a branch at it, which took it back",
+			turn: writtenThenAborted,
+			edit: async h => (await h.s.branch(userEntryId(h.s, FIRST))).selectedText,
+			end: abortAt,
+			draft: FIRST,
+			records: [EARLIER, "reply", EXPLICIT, "reply", "reply"],
+		},
+		{
+			name: "an abort after a tree navigation to it, which took it back",
+			turn: writtenThenAborted,
+			edit: async h => (await h.s.navigateTree(userEntryId(h.s, FIRST), {})).editorText,
+			end: abortAt,
+			draft: FIRST,
+			records: [EARLIER, "reply", EXPLICIT, "reply", "reply"],
+		},
+		{
+			name: "a refusal of its admission after a branch at it, which took it back",
+			turn: refusedAt,
+			edit: async h => (await h.s.branch(userEntryId(h.s, FIRST))).selectedText,
+			end: async (_h, gate) => gate.release(),
+			draft: FIRST,
+			records: [EARLIER, "reply", EXPLICIT, "reply", "reply"],
+		},
+		{
+			name: "a refusal of its admission after a tree navigation to it, which took it back",
+			turn: refusedAt,
+			edit: async h => (await h.s.navigateTree(userEntryId(h.s, FIRST), {})).editorText,
+			end: async (_h, gate) => gate.release(),
+			draft: FIRST,
+			records: [EARLIER, "reply", EXPLICIT, "reply", "reply"],
+		},
+		{
+			name: "an abort after a tree navigation to an earlier reply",
+			turn: writtenThenAborted,
+			edit: async (h, earlierReply) => (await h.s.navigateTree(earlierReply, {})).editorText,
+			end: abortAt,
+			records: [EARLIER, "reply", FIRST, "recall", "reply"],
+		},
+		{
+			name: "a provider error after a tree navigation to an earlier reply",
+			turn: failedAt,
+			edit: async (h, earlierReply) => (await h.s.navigateTree(earlierReply, {})).editorText,
+			end: async (_h, gate) => gate.release(),
+			records: [EARLIER, "reply", FIRST, "recall", "reply"],
+		},
+		{
+			name: "a classifier refusal after a tree navigation to an earlier reply",
+			turn: refusedByClassifierAt,
+			edit: async (h, earlierReply) => (await h.s.navigateTree(earlierReply, {})).editorText,
+			end: async (_h, gate) => gate.release(),
+			records: [EARLIER, "reply", FIRST, "recall"],
+		},
+		{
+			name: "a classifier refusal of a keyword's prompt after a tree navigation to an earlier reply",
+			turn: refusedByClassifierAt,
+			edit: async (h, earlierReply) => (await h.s.navigateTree(earlierReply, {})).editorText,
+			end: async (_h, gate) => gate.release(),
+			keyword: true,
+			records: [EARLIER, "reply", "notice", FIRST],
+		},
+	])("records a prompt's derived input only with the prompt, in its request's order, at $name", async row => {
+		if (!row.keyword) prepareRecallFor(FIRST);
+		const { h, gate, running, earlierReply } = await promptBeforeMove(
+			row.turn,
+			row.keyword ? KEYWORD_FIRST : FIRST,
+			!row.keyword,
+			{ settings: { "retry.enabled": false } },
+		);
+		const draft = await row.edit(h, earlierReply);
+		await row.end(h, gate);
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		const left = steps(h);
+		const from = h.provider.requests.length;
+		await explicit(h.s, NEXT);
+
+		expect({ ...left, draft, next: sent(h.provider.requests[from]) }).toEqual({
+			transcript: row.records,
+			saved: row.records,
+			draft: row.draft,
+			next: [...row.records, NEXT],
+		});
+	});
+
+	// Failure mode: a refusal of the request's admission ends the person's request after a live tree navigation, and the
+	// prompt it holds is saved nowhere at the refusal, then behind the request that releases it, so a session resumed
+	// from the file reads the prompt after that request where the transcript shows it ahead; or the releasing request
+	// carries it twice, or out of its place.
+	it("records the prompt a refusal ends after a tree navigation ahead of the refusal and releases it in place", async () => {
+		const { h, gate, running, earlierReply } = await promptBeforeMove(refusedAt, KEYWORD_FIRST, false, {
+			settings: { "retry.enabled": false },
+		});
+		await h.s.navigateTree(earlierReply, {});
+		gate.release();
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		const refused = steps(h).saved;
+		const from = h.provider.requests.length;
+		await explicit(h.s, NEXT);
+		await h.s.settleInFlightMessagePersistence();
+
+		// The refused turn keeps its own record; the keyword's notice leaves with the refusal.
+		const chain = [EARLIER, "reply", FIRST, "reply"];
+		expect({ refused, next: sent(h.provider.requests[from]), ...steps(h) }).toEqual({
+			refused: chain,
+			next: [...chain, NEXT],
+			transcript: [...chain, NEXT, "reply"],
+			saved: [...chain, NEXT, "reply"],
+		});
+	});
+
+	// Failure mode: a refusal of the request's admission ends a request carrying held input after a live tree navigation,
+	// and the input it puts back on hold is carried by the next request the person sends but saved nowhere, so the file
+	// lacks what that request sent.
+	it("saves the held input a refusal after a tree navigation puts back once, with the request that carries it", async () => {
+		const gate = hold();
+		const h = startSession([answer, refuse, refusedAt(gate), answer], { sessionManager: "persisted" });
+		await explicit(h.s, EARLIER);
+		const earlierReply = h.s.sessionManager.getLeafId();
+		if (!earlierReply) throw new Error("Expected EARLIER's saved reply");
+		await refusedRun(h);
+		await holdInput(h.s);
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await gate.reached;
+		await h.s.settleInFlightMessagePersistence();
+		await h.s.navigateTree(earlierReply, {});
+		gate.release();
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		const refused = steps(h).saved;
+		const from = h.provider.requests.length;
+		await explicit(h.s, NEXT);
+		await h.s.settleInFlightMessagePersistence();
+		const held = [EXPLICIT, HELD_USER_TEXT, HELD_NEXT_TURN, "background"];
+
+		expect({
+			refused,
+			carried: held.map(value => sent(h.provider.requests[from]).filter(record => record === value).length),
+			saved: held.map(value => steps(h).saved.filter(record => record === value).length),
+		}).toEqual({ refused: [EARLIER, "reply", "reply"], carried: [1, 1, 1, 1], saved: [1, 1, 1, 1] });
+	});
+
+	// Failure mode: the input a refusal after a live tree navigation puts back keeps that move's mark, so when the next
+	// request carries it again its own saves save nothing; once that request is accepted and its reply then ends
+	// aborted or failed, no record of the run saves it either, and the file lacks what the accepted request sent.
+	it.each<{ name: string; next: Turn; end: (h: Harness) => Promise<unknown> }>([
+		{ name: "aborted", next: streamUntilAborted(Promise.withResolvers<void>()), end: h => h.s.abort() },
+		{
+			name: "ended by a provider failure",
+			next: stream => {
+				stream.push({ type: "start", partial: text("") });
+				stream.push({
+					type: "error",
+					reason: "error",
+					error: { ...text("", "error"), errorMessage: "provider failed the accepted request" },
+				});
+			},
+			end: async () => {},
+		},
+	])("saves once the held input a refusal after a move puts back when its accepted request is $name", async row => {
+		const gate = hold();
+		const h = startSession([answer, refuse, refusedAt(gate), row.next], {
+			sessionManager: "persisted",
+			settings: { "retry.enabled": false },
+		});
+		await explicit(h.s, EARLIER);
+		const earlierReply = h.s.sessionManager.getLeafId();
+		if (!earlierReply) throw new Error("Expected EARLIER's saved reply");
+		await refusedRun(h);
+		await holdInput(h.s);
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await gate.reached;
+		await h.s.settleInFlightMessagePersistence();
+		await h.s.navigateTree(earlierReply, {});
+		gate.release();
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		const from = h.provider.requests.length;
+		const accepted = streamed(h, "accepted");
+		const running = h.s.prompt(NEXT, PERSON);
+		await accepted;
+		await row.end(h);
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		const held = [EXPLICIT, HELD_USER_TEXT, HELD_NEXT_TURN, "background"];
+
+		expect({
+			carried: held.map(value => sent(h.provider.requests[from]).filter(record => record === value).length),
+			saved: held.map(value => steps(h).saved.filter(record => record === value).length),
+		}).toEqual({ carried: [1, 1, 1, 1], saved: [1, 1, 1, 1] });
+	});
+
+	// Failure mode: a new session or a switch aborts the person's request after a live tree navigation while the session
+	// is disconnected, and the abort's replay saves the prompt's memory-recall notice on its own where the move left the
+	// history, ahead of the prompt it was prepared for.
+	it.each<{ name: string; replace: (h: Harness) => Promise<unknown> }>([
+		{ name: "a new session", replace: h => h.s.newSession() },
+		{ name: "a switch to another session", replace: async h => h.s.switchSession(await targetSessionFile()) },
+	])(
+		"records a prompt's memory-recall notice in its request's order when $name aborts it after a tree navigation",
+		async row => {
+			prepareRecallFor(FIRST);
+			const { h, gate, running, earlierReply } = await promptBeforeMove(writtenThenAborted, FIRST, true);
+			await h.s.navigateTree(earlierReply, {});
+			await h.s.sessionManager.flush();
+			const file = h.s.sessionManager.getSessionFile();
+			if (!file) throw new Error("Expected a persisted session");
+			const abort = h.s.agent.abort.bind(h.s.agent);
+			vi.spyOn(h.s.agent, "abort").mockImplementation((...args) => {
+				abort(...args);
+				gate.release();
+			});
+			await row.replace(h);
+			await running.catch(() => undefined);
+			await h.s.waitForIdle();
+			const left = await SessionManager.open(file);
+			const saved = savedSteps(left);
+			await left.close();
+
+			expect(saved).toEqual([EARLIER, "reply", FIRST, "recall", "reply"]);
+		},
+	);
+
 	/** Holds the write of the session's next refusal report, and every save queued behind it, until `written` resolves. */
 	function holdReportWrite(h: Harness) {
 		const reportDir = h.s.sessionManager.getArtifactsDir();
@@ -6433,9 +6752,9 @@ describe("a live history edit that removes the running prompt", () => {
 	// Failure mode: the run's next request carries a background notice recorded after the probe's result, and a live
 	// tree navigation to the prompt lands after the request's write, leaving the notice on the branch it moved off: the
 	// provider accepts the request, and the notice comes back behind the run's earlier records with its reply instead
-	// of where the history stood at the acceptance. With no move it stays where it ended; a refusal holds it, so the
-	// selected history keeps only the refused reply; an abort records it ahead of the aborted reply, as an abort with no
-	// move does.
+	// of where the history stood at the acceptance. With no move it stays where it ended; an abort records it ahead of the
+	// aborted reply, as an abort with no move does, and so does a refusal, which then holds it: a refusal decides only
+	// whether the notice reaches the model, not where the history keeps it.
 	it.each<{
 		name: string;
 		move: boolean;
@@ -6462,7 +6781,7 @@ describe("a live history edit that removes the running prompt", () => {
 			move: true,
 			later: refusedAt,
 			end: async (_h, gate) => gate.release(),
-			records: ["reply"],
+			records: ["background", "reply"],
 		},
 		{
 			name: "aborted after a tree navigation to the prompt",
@@ -6484,6 +6803,107 @@ describe("a live history edit that removes the running prompt", () => {
 			transcript: row.records,
 			saved: row.records,
 		});
+	});
+
+	/** The failing sequence of the refused row above: its later request carries the notice, then is refused. */
+	async function refuseNoticeRequestAfterMove(): Promise<Harness> {
+		const { h, gate, running } = await noticeRequestHeld(refusedAt);
+		await h.s.navigateTree(userEntryId(h.s, FIRST), {});
+		gate.release();
+		await running.catch(() => undefined);
+		return h;
+	}
+
+	/**
+	 * A refusal of its admission ends a request whose own input, saved before a live tree navigation, the refusal
+	 * records again on the selected branch ahead of the refused reply: `held`, saved as `label`, is a background notice
+	 * the run's later request carries after a navigation to the prompt, or the person's prompt, saved at its claim,
+	 * after a navigation to an earlier reply.
+	 */
+	const REFUSED_AFTER_MOVE: Array<{ name: string; held: string; label: string; refuse: () => Promise<Harness> }> = [
+		{
+			name: "a background notice the run's later request carried",
+			held: MCP_MARKER,
+			label: "background",
+			refuse: refuseNoticeRequestAfterMove,
+		},
+		{
+			name: "the person's prompt",
+			held: FIRST,
+			label: FIRST,
+			refuse: async () => {
+				const { h, gate, running, earlierReply } = await promptBeforeMove(refusedAt, FIRST, true, {
+					settings: { "retry.enabled": false },
+				});
+				await h.s.navigateTree(earlierReply, {});
+				gate.release();
+				await running.catch(() => undefined);
+				return h;
+			},
+		},
+	];
+
+	/** Runs `refuse` until the session is idle with every save done, and registers a background job's result kind. */
+	async function refusedAfterMove(refuse: () => Promise<Harness>): Promise<Harness> {
+		const h = await refuse();
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		registerYieldKind(h.s, JOB_KIND, true);
+		return h;
+	}
+
+	// Failure mode: the refusal holds the copy the move left behind while its record on the selected branch goes out
+	// unheld, so a background job's result or a peer's message sends input the refusal withheld.
+	it.each(REFUSED_AFTER_MOVE)(
+		"holds $name a refusal records after a tree navigation until the person's next request carries it once",
+		async row => {
+			const h = await refusedAfterMove(row.refuse);
+			const from = h.provider.requests.length;
+			void h.s.yieldQueue.enqueueWithReceipt(JOB_KIND, JOB_RESULT).catch(() => undefined);
+			await h.s.waitForIdle();
+			await h.s.deliverIrcMessage(peerMessage("peer-after-moved-refusal"));
+			await h.s.waitForIdle();
+			const automatic = h.provider.requests.slice(from);
+			const next = h.provider.requests.length;
+			await explicit(h.s, NEXT);
+			await h.s.settleInFlightMessagePersistence();
+
+			expect({
+				automatic: automatic.map(request => [MCP_MARKER, FIRST].map(value => occurrences(request, value))),
+				next: occurrences(h.provider.requests[next], row.held),
+				saved: savedSteps(h.s.sessionManager).filter(record => record === row.label).length,
+			}).toEqual({
+				automatic: [
+					[0, 0],
+					[0, 0],
+				],
+				next: 1,
+				saved: 1,
+			});
+		},
+	);
+
+	// Failure mode: the refusal holds only the record on the selected branch, so after a navigation back to the copy
+	// the move left behind, a background job's result sends that copy.
+	it("holds the copy a tree navigation left behind of a background notice a refusal records on the selected branch", async () => {
+		const h = await refusedAfterMove(refuseNoticeRequestAfterMove);
+		const selected = new Set(h.s.sessionManager.getBranch().map(entry => entry.id));
+		const left = h.s.sessionManager
+			.getEntries()
+			.find(
+				entry =>
+					entry.type === "custom_message" && input(entry.content) === "background" && !selected.has(entry.id),
+			);
+		if (!left) throw new Error("Expected the notice's copy on the branch the move left");
+		await h.s.navigateTree(left.id, {});
+		const from = h.provider.requests.length;
+		void h.s.yieldQueue.enqueueWithReceipt(JOB_KIND, JOB_RESULT).catch(() => undefined);
+		await h.s.waitForIdle();
+
+		expect({
+			shown: steps(h).transcript.includes("background"),
+			automatic: h.provider.requests.slice(from).map(request => occurrences(request, MCP_MARKER)),
+		}).toEqual({ shown: true, automatic: [0] });
 	});
 
 	// Failure mode: a steer the run takes after a request the provider accepted after a live tree navigation is recorded
@@ -7021,5 +7441,300 @@ describe("a side turn beside the run's written request", () => {
 			carried: [],
 			earlier: 0,
 		});
+	});
+
+	const EXTENSION_TEXT = "User text an extension sent while no refusal held";
+
+	/** A side turn's slate that holds the probe: a first request whose reply calls it gets a second round. */
+	const probeSlate: AdvisorToolFactory = { names: () => ["probe"], create: () => ({ tools: [probeTool] }) };
+
+	/** The provider accepts the request: its reply starts, then calls the probe. */
+	const acceptedWithProbe: Turn = stream => {
+		stream.push({ type: "start", partial: text("") });
+		finishWithToolCall(stream);
+	};
+
+	/** When the run's request plays its ending, relative to the side turn. */
+	type SideEnding = "before the turn" | "during its first build" | "while its first request waits";
+
+	/**
+	 * The input `start` sends goes out in the run's request, which waits at its provider, then plays the first of `ends`;
+	 * the run's later requests play the rest. A side turn that may read takes that input in its first request, whose
+	 * reply calls the probe, so the turn sends a second one. The run's request plays `at` its point: before the side turn
+	 * starts, inside the session's pre-model transform (`transformContext`) as the side turn first converts its history,
+	 * or while the side turn's first request waits, which answers once the run settled. Returns how often each of
+	 * `values` occurs in the side turn's two requests.
+	 */
+	async function sideRounds(
+		start: (h: Harness) => Promise<unknown>,
+		ends: readonly [Turn, ...Turn[]],
+		values: readonly string[],
+		at: SideEnding = "while its first request waits",
+	): Promise<{ first: number[]; second: number[] }> {
+		const gate = hold();
+		const sideGate = hold();
+		const sideRequests: Context[] = [];
+		const side: StreamFn = (model, context) => {
+			sideRequests.push(context);
+			const stream = new AssistantMessageEventStream();
+			if (sideRequests.length === 1) void sideGate.wait().then(() => finishWithToolCall(stream));
+			else queueMicrotask(() => answer(stream, { model, context }));
+			return stream;
+		};
+		const [first, ...later] = ends;
+		const waitsThenEnds: Turn = async (stream, call) => {
+			await gate.wait();
+			await first(stream, call);
+		};
+		let settled: Promise<void> | undefined;
+		const settle = (): Promise<void> =>
+			(settled ??= (async () => {
+				gate.release();
+				await running;
+				await h.s.waitForIdle();
+			})());
+		const transformContext = async (messages: AgentMessage[]): Promise<AgentMessage[]> => {
+			if (at === "during its first build" && JSON.stringify(messages).includes(SIDE_QUESTION)) await settle();
+			return messages;
+		};
+		const h = startSession([waitsThenEnds, ...later, answer], {
+			config: { sideStreamFn: side, sideTools: probeSlate, transformContext },
+		});
+		const running = start(h).catch(() => undefined);
+		await gate.reached;
+		if (at === "before the turn") await settle();
+		const turn = h.s.runEphemeralTurn({
+			promptText: SIDE_QUESTION,
+			origin: "outside",
+			readTools: { names: ["probe"], maxRounds: 1 },
+		});
+		await sideGate.reached;
+		await settle();
+		sideGate.release();
+		await turn;
+		const counts = (context: Context | undefined) => values.map(value => occurrences(context, value));
+		return { first: counts(sideRequests[0]), second: counts(sideRequests[1]) };
+	}
+
+	// Failure mode: a side turn whose first request took the run's written request input, or a record the run made as it
+	// started, goes on to its next round after the provider refused that request, and that round sends what the refusal
+	// now holds. The turn's outside origin lets it run; it does not let it carry held input.
+	it.each<{ name: string; start: (h: Harness) => Promise<unknown>; input: string[] }>([
+		{ name: "a follow-up", start: h => h.s.followUp(EXPLICIT, undefined, PERSON), input: [EXPLICIT] },
+		{
+			name: "a prompt whose keyword adds a notice",
+			start: h => h.s.prompt(KEYWORD_PROMPT, PERSON),
+			input: [ULTRATHINK_TEXT, FIRST],
+		},
+		{ name: "an extension's user text", start: h => h.s.sendUserMessage(EXTENSION_TEXT), input: [EXTENSION_TEXT] },
+		{
+			name: "a peer's message the run recorded as it started",
+			start: h => h.s.deliverIrcMessage(peerMessage("peer-before-refusal")),
+			input: [PEER_MESSAGE],
+		},
+	])("leaves $name out of a side turn's next round after a refusal of the request that sent it", async row => {
+		const counts = await sideRounds(row.start, [refuse], row.input);
+
+		expect(counts).toEqual({ first: row.input.map(() => 1), second: row.input.map(() => 0) });
+	});
+
+	// Failure mode: the provider refuses the run's written request while a side turn builds its first round from a
+	// snapshot taken before the refusal, and that first round sends the input or the record the refusal now holds.
+	it.each<{ name: string; start: (h: Harness) => Promise<unknown>; input: string[] }>([
+		{ name: "a follow-up", start: h => h.s.followUp(EXPLICIT, undefined, PERSON), input: [EXPLICIT] },
+		{
+			name: "a peer's message the run recorded as it started",
+			start: h => h.s.deliverIrcMessage(peerMessage("peer-before-refusal")),
+			input: [PEER_MESSAGE],
+		},
+	])("leaves $name out of a side turn's first round when the refusal lands as the turn builds it", async row => {
+		const counts = await sideRounds(row.start, [refuse], row.input, "during its first build");
+
+		expect(counts).toEqual({ first: row.input.map(() => 0), second: row.input.map(() => 0) });
+	});
+
+	// Failure mode: a side turn's next round drops the run's request input the provider accepted, also when the run's
+	// next request is refused, or a side turn started after the refusal sends the input it holds in its first round.
+	it.each<{
+		name: string;
+		ends: readonly [Turn, ...Turn[]];
+		at: SideEnding;
+		counts: { first: number[]; second: number[] };
+	}>([
+		{
+			name: "the provider answered the run's request",
+			ends: [answer],
+			at: "while its first request waits",
+			counts: { first: [1], second: [1] },
+		},
+		{
+			name: "the provider accepted the run's request, then refused the run's next one",
+			ends: [acceptedWithProbe, refuse],
+			at: "while its first request waits",
+			counts: { first: [1], second: [1] },
+		},
+		{
+			name: "the refusal came before the side turn started",
+			ends: [refuse],
+			at: "before the turn",
+			counts: { first: [0], second: [0] },
+		},
+	])("sends a side turn's rounds the follow-up only while no refusal holds it, when $name", async row => {
+		const counts = await sideRounds(h => h.s.followUp(EXPLICIT, undefined, PERSON), row.ends, [EXPLICIT], row.at);
+
+		expect(counts).toEqual(row.counts);
+	});
+});
+
+describe("a peer message a boundary built before the run ended", () => {
+	const JOB_DURING_PEER = "Result of the job whose run a peer message reaches";
+	const LATER_JOB = "Result of a job that finished after the run ended";
+	const AT_STOP = "Follow-up the person queued while the job's run streamed";
+
+	/**
+	 * A job result's run streams until released; meanwhile a peer's message arrives and the person queues a follow-up, so
+	 * the run's stop boundary builds the peer message, then prepares the follow-up. `arm` runs just before the release.
+	 */
+	async function peerBuiltAtStop(arm: (h: Harness) => void, options: TestSessionOptions = {}): Promise<Harness> {
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const h = startSession([streamThen(streaming, proceed.promise, stop), answer], options);
+		registerYieldKind(h.s, JOB_KIND, true);
+		h.s.yieldQueue.enqueue(JOB_KIND, JOB_DURING_PEER);
+		await streaming.promise;
+		await h.s.deliverIrcMessage(peerMessage("peer-built-at-stop"));
+		await h.s.followUp(AT_STOP, undefined, PERSON);
+		arm(h);
+		proceed.resolve();
+		await h.s.waitForIdle();
+		return h;
+	}
+
+	const recorded = (h: Harness, value: string): number =>
+		h.s.messages.filter(message => JSON.stringify(message).includes(value)).length;
+
+	// Failure mode (control): the peer's message the stop boundary built does not go out with the follow-up's request.
+	it("sends the peer message the stop boundary built in the follow-up's own request", async () => {
+		const h = await peerBuiltAtStop(() => {});
+
+		const take = h.provider.requests.at(-1)!;
+		expect(behind(take, PEER_MESSAGE, [AT_STOP])).toEqual({ counts: [1, 1], behind: true });
+		expect({
+			carried: requestsCarrying(h.provider.requests, PEER_MESSAGE),
+			recorded: recorded(h, PEER_MESSAGE),
+		}).toEqual({ carried: 1, recorded: 1 });
+	});
+
+	const REFUSALS: Array<{
+		name: string;
+		settings?: Record<string, unknown>;
+		arm: (h: Harness, usage: { denyNext(): void }) => void;
+	}> = [
+		{
+			name: "its queued preparation",
+			arm: h => {
+				const prepare = h.agent.prepareQueuedMessages!;
+				h.agent.prepareQueuedMessages = async (...args) => {
+					h.agent.prepareQueuedMessages = prepare;
+					args[3]?.(REFUSAL);
+					throw REFUSAL;
+				};
+			},
+		},
+		{
+			name: "its memory publication",
+			arm: () => {
+				vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory").mockImplementationOnce(
+					async (_signal, _prompt, onRefusal) => {
+						onRefusal?.(REFUSAL);
+						throw REFUSAL;
+					},
+				);
+			},
+		},
+		{
+			name: "its dequeue's usage check",
+			settings: { "retry.usageAwareFallback": true },
+			arm: (_h, usage) => usage.denyNext(),
+		},
+	];
+
+	// Failure mode: the stop boundary takes the peer's message out of its queue and builds it, the refusal of the
+	// follow-up behind it ends the run before any request carries it, and the message is gone: no request ever sends it
+	// and the transcript never records it, so the peer is never answered.
+	it.each(REFUSALS)(
+		"holds the peer message the stop boundary built when $name is refused, for the person's next request",
+		async row => {
+			const usage = usageGate();
+			const h = await peerBuiltAtStop(h => row.arm(h, usage), { settings: row.settings });
+			expect(h.s.messages.some(message => message.role === "assistant" && message.errorDispatchRefused)).toBe(true);
+			void h.s.yieldQueue.enqueueWithReceipt(JOB_KIND, LATER_JOB).catch(() => undefined);
+			await h.s.waitForIdle();
+			expectCarriesNone(h.provider.requests, [PEER_MESSAGE]);
+
+			await explicit(h.s, NEXT);
+			expect(behind(h.provider.requests.at(-1), NEXT, [PEER_MESSAGE])).toEqual({ counts: [1, 1], behind: true });
+			expect(requestsCarrying(h.provider.requests, PEER_MESSAGE)).toBe(1);
+			expect(recorded(h, PEER_MESSAGE)).toBe(1);
+		},
+	);
+
+	// Failure mode: the follow-up's preparation fails without a refusal after the stop boundary built the peer's message,
+	// and the message is lost instead of going back to its queue for the session's next delivery.
+	it("delivers the peer message the stop boundary built once the follow-up's preparation fails", async () => {
+		const h = await peerBuiltAtStop(h => {
+			const prepare = h.agent.prepareQueuedMessages!;
+			h.agent.prepareQueuedMessages = async () => {
+				h.agent.prepareQueuedMessages = prepare;
+				throw new Error("queued preparation failed");
+			};
+		});
+		await h.s.waitForIdle();
+
+		expect({
+			carried: requestsCarrying(h.provider.requests, PEER_MESSAGE),
+			recorded: recorded(h, PEER_MESSAGE),
+		}).toEqual({ carried: 1, recorded: 1 });
+	});
+
+	// Failure mode: a refusal accepted partway through a work boundary's drain, after the peer's message was built, drops
+	// the built message with the drain: no request sends it and the transcript never records it.
+	it("holds the peer message a work boundary built before a refusal accepted later in that drain", async () => {
+		let refuseRun: ((error: unknown) => void) | undefined;
+		const setProvider = Agent.prototype.setAsideMessageProvider;
+		vi.spyOn(Agent.prototype, "setAsideMessageProvider").mockImplementation(function (this: Agent, provider) {
+			setProvider.call(
+				this,
+				provider &&
+					(async boundary => {
+						const asides = await provider(boundary);
+						if (boundary !== "work") return asides;
+						return [
+							...asides,
+							() => {
+								refuseRun?.(REFUSAL);
+								return null;
+							},
+						];
+					}),
+			);
+		});
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const h = startSession([streamThen(streaming, proceed.promise, finishWithToolCall), answer]);
+		h.agent.addBeforeModelCallHook((_signal, _context, onRefusal) => {
+			refuseRun ??= onRefusal;
+		});
+		const running = h.s.prompt(FIRST, PERSON).catch(() => undefined);
+		await streaming.promise;
+		await h.s.deliverIrcMessage(peerMessage("peer-built-before-refusal"));
+		proceed.resolve();
+		await running;
+		await h.s.waitForIdle();
+		expectCarriesNone(h.provider.requests, [PEER_MESSAGE]);
+
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, [PEER_MESSAGE])).toEqual({ counts: [1, 1], behind: true });
+		expect(recorded(h, PEER_MESSAGE)).toBe(1);
 	});
 });

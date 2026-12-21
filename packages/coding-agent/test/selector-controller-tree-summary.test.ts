@@ -49,6 +49,9 @@ interface TreeSummaryHarness {
 	/** Press `key` on the shown tree picker (from its `picker` node up, as the terminal routes it). */
 	press(key: KeyEvent): void;
 	showHookSelector: Mock<ShowHookSelector>;
+	withRewind: Mock<(abort: boolean, move: () => Promise<unknown>) => Promise<unknown>>;
+	/** For each summary choice, then each navigation, whether it ran inside the session's rewind. */
+	insideRewind: { choices: boolean[]; navigations: boolean[] };
 }
 
 function createHarness(summaryChoice: string): TreeSummaryHarness {
@@ -63,8 +66,22 @@ function createHarness(summaryChoice: string): TreeSummaryHarness {
 		},
 		children: [],
 	};
-	const showHookSelector = vi.fn<ShowHookSelector>(async () => summaryChoice);
+	let rewinding = false;
+	const insideRewind = { choices: [] as boolean[], navigations: [] as boolean[] };
+	const withRewind = vi.fn(async (_abort: boolean, move: () => Promise<unknown>) => {
+		rewinding = true;
+		try {
+			return await move();
+		} finally {
+			rewinding = false;
+		}
+	});
+	const showHookSelector = vi.fn<ShowHookSelector>(async () => {
+		insideRewind.choices.push(rewinding);
+		return summaryChoice;
+	});
 	const navigateTree = vi.fn<NavigateTree>(async () => {
+		insideRewind.navigations.push(rewinding);
 		navigation.resolve();
 		return { cancelled: false };
 	});
@@ -104,6 +121,7 @@ function createHarness(summaryChoice: string): TreeSummaryHarness {
 		reloadTodos: vi.fn(async () => {}),
 		session: {
 			navigateTree,
+			withRewind,
 			isBusyForSnapshot: false,
 			abortBranchSummary: vi.fn(),
 		},
@@ -119,6 +137,8 @@ function createHarness(summaryChoice: string): TreeSummaryHarness {
 			bubbleKey(pathTo([view], picker), key);
 		},
 		showHookSelector,
+		withRewind,
+		insideRewind,
 	};
 }
 
@@ -161,5 +181,19 @@ describe("SelectorController tree branch summaries", () => {
 			// The person picked the entry: an explicit request, which may summarize after a refused run.
 			origin: "outside",
 		});
+	});
+
+	// Failure mode: the summary choice waits between the rewind's abort and its move with queue drains running, so a
+	// background delivery the abort left waiting is recorded on the branch the move then leaves.
+	it("asks for the summary choice and navigates inside the session's rewind, with no run to stop", async () => {
+		cfgBranchSummaryEnabled.set(Settings.instance, true);
+		const harness = createHarness("No summary");
+		await harness.controller.showTreeSelector();
+		harness.press(ENTER);
+		await harness.navigation;
+
+		expect(harness.withRewind).toHaveBeenCalledTimes(1);
+		expect(harness.withRewind).toHaveBeenCalledWith(false, expect.any(Function));
+		expect(harness.insideRewind).toEqual({ choices: [true], navigations: [true] });
 	});
 });

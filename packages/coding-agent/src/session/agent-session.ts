@@ -34,6 +34,7 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentTurnEndContext,
+	ASIDE_MESSAGE_COMMIT,
 	ASIDE_MESSAGE_DISCARD,
 	type AsideMessage,
 	type AsideThunk,
@@ -1720,6 +1721,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The released records the run's latest model request contained ({@link #syncHeldRecords}). */
 	readonly #releasedInRequest = new Set<HeldRecordKey>();
 	/**
+	 * The entry of the copy a live branch or tree navigation left behind, by the entry of the record of the same message
+	 * on the selected branch ({@link #recordMovedInput}): both are one held record ({@link #heldRecordKey}).
+	 */
+	readonly #movedRecordCopies = new Map<string, string>();
+	/**
 	 * Withheld records of sessions this one left by a new session or a committed switch, by session id, with the file
 	 * that holds the session: no request in another transcript can carry them, so they wait here until a switch returns
 	 * to their session, and go once that file is gone ({@link #exchangeHeldRecords}) or this session is disposed.
@@ -1750,11 +1756,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	readonly #movedRequestInput = new WeakMap<AgentMessage, readonly AgentMessage[]>();
 	/**
-	 * The own input of a request the provider accepted after a live branch or tree navigation since its write, from that
-	 * acceptance until its record ({@link #queueMovedInputRecord}) runs: that record is its one writer, so the input's
-	 * own `message_end` saves, queued ahead of it, save nothing.
+	 * The own input of a request written before a live branch or tree navigation and not yet accepted, marked at that
+	 * move ({@link #markMovedRequestInput}): its own `message_end` saves save nothing, whatever settles it. One record
+	 * writes it, in the request's order, where the history then stands, and consumes the mark: the request's acceptance
+	 * ({@link #queueMovedInputRecord}) or its terminal reply ({@link #keepMovedRequestInput}), whatever ended it.
 	 */
-	readonly #inputRecordedAtAcceptance = new WeakSet<AgentMessage>();
+	readonly #movedInput = new WeakSet<AgentMessage>();
 	/**
 	 * Held next-turn messages and background deliveries a request carries as additions ({@link #takeHeldAdditions}),
 	 * until it is accepted: `commit` settles a delivery's entries, `restore` puts the message back where it was held.
@@ -2029,6 +2036,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#queuedMessageHoldEpoch = 0;
 	#queuedMessageDrainHold: QueuedMessageCohort | undefined;
 	#queueDrainPauseDepth = 0;
+	/** Moves running inside {@link withRewind}: a person's rewind keeps the interrupt's auto-resume suppression. */
+	#rewindMoves = 0;
 	#projectMoveInput?: PromiseWithResolvers<void>;
 	#projectMoveWake?: () => void;
 	#projectMoveScope?: { check(): void; adopt(paths: readonly ProjectPathMove[]): void };
@@ -2228,6 +2237,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#pendingRewindReport: string | undefined = undefined;
 	#lastCompletedRewind: CompletedRewindState | undefined = undefined;
 	#rewoundToolResultIds = new Set<string>();
+	/** Calls of a classifier refusal, which the history leaves out: the results the loop gives them stay out with it. */
+	readonly #refusedToolCallIds = new Set<string>();
 	#lastSuccessfulYieldToolCallId: string | undefined = undefined;
 	/**
 	 * Sticky across an in-flight prompt run: a successful `yield` makes the run
@@ -3820,6 +3831,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued: AsideThunk[] = records.map(record =>
 				asideThunk(() => {
 					builtRecords.add(record);
+					// Built, then dropped before a turn takes it (a refusal or failure later in this drain, or in the
+					// follow-up drain behind it): it goes back as an unaccepted request's records do, held while a refusal
+					// stands and otherwise at the head of its queue.
+					const settle = (): void => {
+						Reflect.deleteProperty(record, ASIDE_MESSAGE_COMMIT);
+						Reflect.deleteProperty(record, ASIDE_MESSAGE_DISCARD);
+					};
+					Object.defineProperties(record, {
+						[ASIDE_MESSAGE_COMMIT]: { configurable: true, value: settle },
+						[ASIDE_MESSAGE_DISCARD]: {
+							configurable: true,
+							value: () => {
+								settle();
+								Reflect.deleteProperty(record, UNACCEPTED_RETURN);
+								this.#returnDrainedAsides([record], this.#refusalInForce());
+							},
+						},
+					});
 					return record;
 				}, giveBackRecords),
 			);
@@ -6411,7 +6440,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			if (message.role === "custom" || message.role === "hookMessage") {
 				// Custom entries have no persistence key; one already saved carries its entry id.
-				if (sessionEntryIdOf(message) === undefined) this.#persistCustomMessage(message);
+				if (sessionEntryIdOf(message) === undefined) {
+					await this.#persistMessageEnd(message, this.#saveGeneration(), this.#placeInRunChain(message));
+				}
 				continue;
 			}
 			await this.#persistMessageEnd(message, this.#saveGeneration(), this.#placeInRunChain(message));
@@ -6464,23 +6495,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return;
 		}
-		if (this.#inputRecordedAtAcceptance.has(message)) return;
+		if (this.#movedInput.has(message)) return;
 		if (message.role === "hookMessage" || message.role === "custom") {
 			this.#persistCustomMessage(message);
-			return;
-		}
-		// A refused turn stays out of the transcript (#persistSessionMessageIfMissing
-		// skips it); keep a non-context record of it instead, with the provider frames
-		// that produced it. Recorded here, once per message_end, because mid-run
-		// compaction re-offers unpersisted turn messages.
-		if (message.role === "assistant" && this.#recovery.isClassifierRefusal(message)) {
-			this.sessionManager.appendCustomEntry(PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData(message));
-			await this.#saveRefusalReport(message);
-			return;
-		}
-		const index = place ? place.chain.records.indexOf(message) : -1;
-		if (place && index >= 0) {
-			this.#recordInRunChain(message, place, index);
 			return;
 		}
 		const moved = this.#movedRequestInput.get(message);
@@ -6492,6 +6509,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			})
 		) {
 			void this.#emitSessionEvent({ type: "transcript_rewritten" });
+		}
+		// A refused turn stays out of the transcript (#persistSessionMessageIfMissing
+		// skips it); keep a non-context record of it instead, with the provider frames
+		// that produced it. Recorded here, once per message_end, because mid-run
+		// compaction re-offers unpersisted turn messages.
+		if (message.role === "assistant" && this.#recovery.isClassifierRefusal(message)) {
+			for (const block of message.content) if (block.type === "toolCall") this.#refusedToolCallIds.add(block.id);
+			this.sessionManager.appendCustomEntry(PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData(message));
+			await this.#saveRefusalReport(message);
+			return;
+		}
+		if (message.role === "toolResult" && this.#refusedToolCallIds.delete(message.toolCallId)) return;
+		const index = place ? place.chain.records.indexOf(message) : -1;
+		if (place && index >= 0) {
+			this.#recordInRunChain(message, place, index);
+			return;
 		}
 		this.#persistSessionMessageIfMissing(message);
 	}
@@ -6560,21 +6593,48 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * At an aborted or failed reply to a request the provider never accepted, keeps for the reply's save that request's
-	 * own input the run recorded, when a live branch or tree navigation came after the write: the move dropped that
-	 * input's save, or left it on the branch it moved off, so the selected history would hold the reply alone. A refusal
-	 * holds that input instead, and a move that took the request back into the editor keeps it out of the history.
+	 * At the terminal reply (an abort, a provider error, a refusal) of a request the provider never accepted, keeps for
+	 * the reply's save that request's own input the run recorded, in the request's order, when a live branch or tree
+	 * navigation came after the write: the move dropped that input's save, or left it on the branch it moved off, so the
+	 * selected history would hold the reply alone. A refusal of the request's admission then holds that input, as it
+	 * holds a refused prompt no move left. A move that took the request back into the editor keeps it, with the input
+	 * derived for it, out of the history.
 	 */
 	#keepMovedRequestInput(reply: AssistantMessage, input: readonly AgentMessage[], chain: RunChain): void {
 		const request = this.#modelRequest;
 		if (request?.written === undefined || request.written === this.#historyMoves) return;
-		if (this.#recovery.isTerminalRefusal(reply) || this.#recovery.isClassifierRefusal(reply)) return;
-		const own = new Set(request.context);
-		const moved = input.filter(message => {
+		const ended = new Set(input);
+		const moved: AgentMessage[] = [];
+		let handedBack = false;
+		for (const message of request.context) {
+			if (!ended.has(message) || this.#carriedHeldInput(message)) continue;
 			const entryId = sessionEntryIdOf(message);
-			return own.has(message) && (entryId === undefined || !chain.handedBack.has(entryId));
-		});
+			if (entryId !== undefined && chain.handedBack.has(entryId)) handedBack = true;
+			// Derived input follows its prompt: the companions of a prompt the editor took back leave with it.
+			else if (handedBack && DERIVED_INPUT in message) this.#dropFromTranscript(message);
+			else moved.push(message);
+		}
 		if (moved.length > 0) this.#movedRequestInput.set(reply, moved);
+		// The mark is this record's: input it leaves, carried again later, saves through its own events.
+		for (const message of request.context) if (!moved.includes(message)) this.#movedInput.delete(message);
+	}
+
+	/** At a live branch or tree navigation, marks the own input of the request awaiting acceptance ({@link #movedInput}). */
+	#markMovedRequestInput(): void {
+		const request = this.#modelRequest;
+		if (request?.written === undefined) return;
+		// The previous reply, a copy in the context, and its results end the request's own input; the run's own records
+		// in it (a tool batch's context) stay the chain's to record.
+		for (let at = request.context.length - 1; at >= 0; at--) {
+			const message = request.context[at];
+			if (message.role === "assistant" || message.role === "toolResult") break;
+			if (!this.#runChain?.records.includes(message)) this.#movedInput.add(message);
+		}
+	}
+
+	/** Held input a request carries behind its own input ({@link #takeHeldAdditions}, {@link #releaseHeld}). */
+	#carriedHeldInput(message: AgentMessage): boolean {
+		return this.#pendingAdditions.has(message) || this.#pendingCarry.has(message);
 	}
 
 	/**
@@ -6588,10 +6648,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const ended = new Set(input);
 		const moved = request.context.filter(message => ended.has(message));
 		if (moved.length === 0) return;
-		for (const message of moved) this.#inputRecordedAtAcceptance.add(message);
 		const generation = this.#saveGeneration();
 		this.#queuePersistence(moved, () => {
-			for (const message of moved) this.#inputRecordedAtAcceptance.delete(message);
 			// A later move drops it, as it drops every input save queued before it.
 			if (this.#saveGeneration() !== generation) return;
 			// Saved behind every record saved before it and ahead of every record still waiting, it goes there in the
@@ -6610,15 +6668,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Records what of `input`, a request's own input a live branch or tree navigation took the selected history off, the
-	 * branch lacks: saved at the leaf, and put in the transcript at the index `at` gives. Returns whether it changed the
-	 * transcript, a change no message event shows. No earlier record of the run comes back with it.
+	 * branch lacks: saved at the leaf, and put in the transcript at the index `at` gives. That record consumes the
+	 * input's mark ({@link #movedInput}). Returns whether it changed the transcript, a change no message event shows. No
+	 * earlier record of the run comes back with it.
 	 */
 	#recordMovedInput(input: readonly AgentMessage[], at: (transcript: readonly AgentMessage[]) => number): boolean {
+		for (const message of input) this.#movedInput.delete(message);
 		const missing = input.filter(message => !isOneRunInstruction(message) && !this.#onSelectedBranch(message));
 		if (missing.length === 0) return false;
 		for (const message of missing) {
+			const left = this.#heldRecordKey(message);
 			if (message.role === "custom" || message.role === "hookMessage") this.#persistCustomMessage(message);
 			else this.#persistSessionMessageIfMissing(message);
+			// A refusal's hold, taken before this record or after it, holds the copy left behind with it.
+			const entryId = sessionEntryIdOf(message);
+			if (typeof left === "string" && entryId !== undefined && entryId !== left) {
+				this.#movedRecordCopies.set(entryId, left);
+			}
 		}
 		const transcript = this.agent.state.messages.filter(message => !missing.includes(message));
 		transcript.splice(at(transcript), 0, ...missing);
@@ -6676,12 +6742,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const missing = this.#offSelectedBranch(chain.records, index);
 			if (record.role !== "assistant" && missing.length > 0) {
 				// The loop builds its next request from its own context, which keeps the record.
-				const messages = this.agent.state.messages;
-				const at = messages.lastIndexOf(record);
-				if (at >= 0) {
-					this.agent.replaceMessages(messages.toSpliced(at, 1));
-					void this.#emitSessionEvent({ type: "transcript_rewritten" });
-				}
+				this.#dropFromTranscript(record);
 				return;
 			}
 			for (const at of missing) {
@@ -6718,6 +6779,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			transcript.splice(later < 0 ? transcript.length : later, 0, chain.records[at]);
 		}
 		this.agent.replaceMessages(transcript);
+		void this.#emitSessionEvent({ type: "transcript_rewritten" });
+	}
+
+	#dropFromTranscript(message: AgentMessage): void {
+		const messages = this.agent.state.messages;
+		const at = messages.lastIndexOf(message);
+		if (at < 0) return;
+		this.agent.replaceMessages(messages.toSpliced(at, 1));
 		void this.#emitSessionEvent({ type: "transcript_rewritten" });
 	}
 
@@ -10254,6 +10323,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		(this.editStore ??= new EditStore()).close();
 		for (const release of this.#retainedMemoryReleases) release();
 		this.#parkedHeldRecords.clear();
+		this.#movedRecordCopies.clear();
 	}
 
 	/** Releases deferred TTSR deliveries discarded by a session reset. */
@@ -10570,9 +10640,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const message of unaccepted) this.#withholdRecord(message);
 	}
 
-	/** The identity a held record keeps across rebuilds of the transcript: its session entry once recorded. */
+	/**
+	 * The identity a held record keeps across rebuilds of the transcript: its session entry once recorded, the entry of
+	 * the copy left behind for a record a move wrote again ({@link #movedRecordCopies}).
+	 */
 	#heldRecordKey(message: AgentMessage): HeldRecordKey {
-		return sessionEntryIdOf(message) ?? message;
+		const entryId = sessionEntryIdOf(message);
+		return entryId === undefined ? message : (this.#movedRecordCopies.get(entryId) ?? entryId);
 	}
 
 	#withholdRecord(message: AgentMessage): void {
@@ -10618,7 +10692,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Whether session entry `entryId` is a withheld or released record, which compaction must keep unsummarized. */
 	#isHeldEntry(entryId: string): boolean {
-		return this.#withheldRecords.has(entryId) || this.#releasedRecords.has(entryId);
+		const key = this.#movedRecordCopies.get(entryId) ?? entryId;
+		return this.#withheldRecords.has(key) || this.#releasedRecords.has(key);
 	}
 
 	/**
@@ -17726,6 +17801,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * A person's rewind (Esc Esc, `/tree`, a turn's Edit and Retry): stops the work of the conversation it leaves when
+	 * `abort` is set, then runs `move` (the choices the rewind still asks for and the tree navigation), with queue drains
+	 * held from the abort to the end of the move. A background delivery that waits meanwhile goes once, after the move,
+	 * to the history the move landed on, and the interrupt's auto-resume suppression outlasts the move.
+	 */
+	async withRewind<T>(abort: boolean, move: () => Promise<T>): Promise<T> {
+		let moved!: T;
+		await this.withQueueDrainPaused(async () => {
+			if (abort) await this.abortForRewind();
+			this.#rewindMoves++;
+			try {
+				moved = await move();
+			} finally {
+				this.#rewindMoves--;
+			}
+		});
+		return moved;
+	}
+
+	/**
 	 * Abort current operation and wait for agent to become idle.
 	 *
 	 * `reason` rides the agent's `AbortController` and surfaces verbatim on the aborted assistant
@@ -19942,17 +20037,42 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						rounds: Number.isFinite(toolRounds) ? toolRounds : undefined,
 					})
 				: sideChannelNoToolsReminder;
+		const writtenRequest = this.#modelRequest;
+		const writtenInput = this.#writtenRequestInput();
 		const snapshot = this.#buildEphemeralSnapshot(
+			writtenInput,
 			args.promptText,
 			history,
 			promptImages,
 			args.conversationKey,
 			reminder,
 		);
-		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
-		assertEphemeralTurnReady();
-		const buildSide = () => this.agent.buildSideRequestContext(llmMessages, undefined, args.signal);
-		const builtContext = await (this.#imageDescriptions?.sideRequest(buildSide) ?? buildSide());
+		// What every round sends: a refusal since the capture holds the input of the request it refused and every
+		// record it withheld. The turn's origin decides whether the turn runs, not what it sends.
+		const sendable = (messages: AgentMessage[]): AgentMessage[] => {
+			const refused =
+				writtenRequest?.written !== undefined && writtenRequest.refusals !== this.agent.refusalGeneration;
+			return this.#withoutWithheldRecords(
+				refused ? messages.filter(message => !writtenInput.includes(message)) : messages,
+			);
+		};
+		let replayed = this.#withoutWithheldRecords(snapshot);
+		const sideRequestContext = async (messages: AgentMessage[]): Promise<Context> => {
+			const llmMessages = await this.convertMessagesToLlm(messages, args.signal, model);
+			assertEphemeralTurnReady();
+			const buildSide = () => this.agent.buildSideRequestContext(llmMessages, undefined, args.signal);
+			return await (this.#imageDescriptions?.sideRequest(buildSide) ?? buildSide());
+		};
+		const rebuilt = async (): Promise<Context | undefined> => {
+			let built: Context | undefined;
+			for (let kept = sendable(replayed); kept.length < replayed.length; kept = sendable(replayed)) {
+				replayed = kept;
+				built = await sideRequestContext(kept);
+			}
+			return built;
+		};
+		const firstBuild = await sideRequestContext(replayed);
+		const builtContext = (await rebuilt()) ?? firstBuild;
 		// `AssistantMessageEventStream` has no iterator-return cancellation hook, so
 		// throwing out of the consumer loop below (a rejected `onTextDelta` delivery,
 		// an `error` event) would leave the transport streaming: still burning
@@ -20022,6 +20142,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const slate = toolRounds > 0 ? this.#sideTools?.create(new Set(toolNames)) : undefined;
 		const sideTools = new Map(slate?.tools.map(tool => [tool.name, tool]));
 		const roundMessages: Message[] = [];
+		let replayContext = sideContext;
 		try {
 			for (let round = 0; ; round++) {
 				// Rounds read as one reply: what the model wrote before its calls, then after them.
@@ -20085,10 +20206,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					),
 				);
 				roundMessages.push(roundMessage, ...results);
+				const built = await rebuilt();
+				if (built) replayContext = this.prepareConversationRequest(model, built, options).context;
 				assertEphemeralTurnReady();
 				context = obfuscateProviderContext(this.#obfuscator, {
-					...sideContext,
-					messages: [...sideContext.messages, ...roundMessages],
+					...replayContext,
+					messages: [...replayContext.messages, ...roundMessages],
 				});
 			}
 		} catch (error) {
@@ -20172,13 +20295,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A keyed conversation can cache its replayable side history.
 	 */
 	#buildEphemeralSnapshot(
+		writtenInput: readonly AgentMessage[],
 		promptText: string,
 		history?: readonly AgentMessage[],
 		images?: ImageContent[],
 		conversationKey?: string,
 		reminderText = sideChannelNoToolsReminder,
 	): AgentMessage[] {
-		const messages = [...this.messages, ...this.#writtenRequestInput()];
+		const messages = [...this.messages, ...writtenInput];
 		const streaming = this.agent.state.streamMessage;
 		if (streaming && streaming.role === "assistant" && Array.isArray(streaming.content)) {
 			const preservedBlocks: AssistantMessage["content"] = [];
@@ -20267,7 +20391,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The previous reply, a copy in the context, and its results end the request's own input.
 			if (message.role === "assistant" || message.role === "toolResult") break;
 			if (shown.has(message) || sessionEntryIdOf(message) !== undefined || chain.has(message)) break;
-			if (!this.#pendingAdditions.has(message) && !this.#pendingCarry.has(message)) input.push(message);
+			if (!this.#carriedHeldInput(message)) input.push(message);
 		}
 		return input.reverse();
 	}
@@ -20962,6 +21086,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// being replaced; the generation bump drops its pending setup.
 				this.#promptGeneration++;
 				this.#historyMoves++;
+				this.#markMovedRequestInput();
 				if (!leafId) {
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
@@ -21432,6 +21557,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// admitted on the abandoned branch before committing any tree changes.
 		this.#promptGeneration++;
 		this.#historyMoves++;
+		this.#markMovedRequestInput();
 		this.#maintenance.cancelSpeculation();
 		this.#maintenance.resetColdCompactionState();
 
@@ -21537,7 +21663,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.replaceMessagesFromSessionContext(displayContext.messages);
 		this.#restartHeads();
 		this.#rehydrateCheckpointRewindState();
+		const keepInterrupt = this.#rewindMoves > 0 && this.#advisors.autoResumeSuppressed;
 		this.#advisors.resetSessionState({ preserveCost: true });
+		if (keepInterrupt) this.#advisors.autoResumeSuppressed = true;
 		this.#todo.syncFromBranch();
 		this.#syncBranchRegistries();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
