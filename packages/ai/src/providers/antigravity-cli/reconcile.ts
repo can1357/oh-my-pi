@@ -56,6 +56,31 @@ export type TurnPlan =
 	  }
 	| { kind: "fresh"; replay: Message[] };
 
+/**
+ * Messages after the saved prefix for a side request that arrived while the live conversation
+ * was parked on a tool call, or after the tool result was delivered but before the next
+ * assistant message finished. The saved ledger still matches the transcript prefix, but the
+ * tail is not a resume: the result is missing, or additional messages sit between the ledger
+ * and the new input. Forking the whole saved conversation and replaying only this tail keeps
+ * the main turn and its pending tool state intact without replaying the prefix the fork
+ * already holds. Returns undefined when the tail is a plain resume or the prefix does not
+ * match.
+ */
+export function ledgerForkReplay(messages: readonly Message[], ledger: Ledger | undefined): Message[] | undefined {
+	if (!ledger || ledger.pendingToolCallId === undefined) return undefined;
+	if (messages.length <= ledger.entries.length) return undefined;
+	if (!ledger.entries.every((entry, index) => holds(entry, messages[index]!))) return undefined;
+	const tail = messages.slice(ledger.entries.length);
+	const first = tail[0]!;
+	if (
+		first.role === "toolResult" &&
+		first.toolCallId === ledger.pendingToolCallId &&
+		tail.slice(1).every(isInputMessage)
+	)
+		return undefined;
+	return tail;
+}
+
 /** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
 	if (

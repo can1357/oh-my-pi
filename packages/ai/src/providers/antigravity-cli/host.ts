@@ -51,6 +51,7 @@ import {
 	lateToolResultPrompt,
 	latestConversationId,
 	ledgerEntries,
+	ledgerForkReplay,
 	planTurn,
 	replayPrompt,
 	toolResultDelivery,
@@ -322,6 +323,19 @@ export class AgyHost implements ProviderSessionState {
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
 			const reattached = !this.#ledger && this.#reattach(context.messages);
 			let plan = planTurn(context.messages, this.#ledger);
+			// A side request that arrived mid-tool-loop may not be resumable, but its
+			// saved ledger still matches the prefix; fork the whole conversation and
+			// replay only the messages after that prefix instead of the transcript.
+			let forkReplay: Message[] | undefined;
+			let forkId: string | undefined;
+			if (reattached) {
+				const candidate = ledgerForkReplay(context.messages, this.#ledger);
+				const id = candidate ? latestConversationId(context.messages) : undefined;
+				if (candidate && id) {
+					forkReplay = candidate;
+					forkId = id;
+				}
+			}
 			if (reattached && plan.kind === "resume") {
 				// A failed prompt may have left its input in the store; a checkpoint at the ledger's end rewinds it exactly.
 				const exact = planTurn(context.messages, undefined);
@@ -354,7 +368,18 @@ export class AgyHost implements ProviderSessionState {
 				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 			}
 			let loadId: string | undefined;
-			if (plan.kind === "resume") {
+			let forked = false;
+			if (forkReplay && forkId) {
+				try {
+					const from = locateConversation(this.#geminiDir, forkId);
+					if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
+					loadId = this.#own(forkConversation(from, forkId, this.#geminiDir));
+					forked = true;
+				} catch {
+					logger.debug("Antigravity CLI conversation unavailable; replaying the supplied transcript");
+					plan = { kind: "fresh", replay: [...context.messages] };
+				}
+			} else if (plan.kind === "resume") {
 				const conversation = this.#conversation;
 				if (!conversation) throw new Error("Antigravity CLI conversation was lost");
 				if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
@@ -378,10 +403,16 @@ export class AgyHost implements ProviderSessionState {
 					this.#stopProcess();
 					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 					plan = { kind: "fresh", replay: [...context.messages] };
+					forked = false;
 				}
 			}
-			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
-			if (plan.kind === "fresh") {
+			const replay =
+				plan.kind === "resume"
+					? undefined
+					: forked && forkReplay
+						? replayPrompt(forkReplay)
+						: replayPrompt(plan.replay);
+			if (plan.kind === "fresh" && !forked) {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(
 					this.#requireProcess().connection.newSession({ cwd, mcpServers: [], _meta: systemMeta(system) }),
