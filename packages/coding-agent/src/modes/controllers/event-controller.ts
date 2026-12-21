@@ -71,7 +71,7 @@ import { vocalizer } from "../../tts/vocalizer";
 import type { TranscriptBlock } from "../../ui/shell";
 import { toolEditMode } from "../../ui/tools/edit";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
-import { type RunFlowStatus, setRunStatus } from "../../utils/run-status";
+import { type RunActivity, type RunFlowStatus, setRunActivity, setRunStatus } from "../../utils/run-status";
 import { reportProgramResume } from "../../utils/program-resume";
 import {
 	cfgCompletionNotify,
@@ -533,6 +533,16 @@ export class EventController {
 	#mainRetryPending = false;
 	/** {@link #stoppedWaiting} for the main session's run status, consumed by its `agent_end`. */
 	#mainStoppedWaiting = false;
+	/** Intents of the main run's executing tool calls, by call id, the newest started last. */
+	readonly #mainToolIntents = new Map<string, string>();
+	/**
+	 * What the main run is doing, for the program status `msg`: the newest
+	 * executing call's intent, kept after the call ends until another call
+	 * replaces it or a reply without tool calls ends that work, as the working row does.
+	 */
+	#mainIntent: string | undefined;
+	/** What the paused main run waits on, which the program status names over {@link #mainIntent}. */
+	#mainWait: RunActivity | undefined;
 	// Coalescing window for `message_update` events at the subscription boundary.
 	// `message_update` carries the CUMULATIVE assistant message (every update
 	// re-lists all content blocks), so when a burst of deltas arrives faster than
@@ -1301,7 +1311,50 @@ export class EventController {
 				this.#mainRunning = true;
 				this.#mainRunGeneration++;
 				setRunStatus({ state: "working" });
+				this.#resetMainActivity();
 				this.#syncTerminalProgress();
+				return;
+			case "tool_execution_start": {
+				const intent = this.#mainToolIntent(event);
+				if (intent === undefined) return;
+				this.#mainToolIntents.delete(event.toolCallId);
+				this.#mainToolIntents.set(event.toolCallId, intent);
+				this.#mainIntent = intent;
+				this.#publishMainActivity();
+				return;
+			}
+			case "tool_execution_end": {
+				if (!this.#mainToolIntents.delete(event.toolCallId)) return;
+				let newest: string | undefined;
+				for (const intent of this.#mainToolIntents.values()) newest = intent;
+				if (newest === undefined) return;
+				this.#mainIntent = newest;
+				this.#publishMainActivity();
+				return;
+			}
+			case "message_end": {
+				const { message } = event;
+				if (message.role !== "assistant" || message.stopReason === "aborted" || message.stopReason === "error")
+					return;
+				if (this.#mainToolIntents.size > 0 || message.content.some(block => block.type === "toolCall")) return;
+				this.#mainIntent = undefined;
+				this.#publishMainActivity();
+				return;
+			}
+			case "agent_pause": {
+				const session = this.ctx.session;
+				if (!event.yielded || session.wakeSources === undefined) return;
+				this.#mainWait = () => formatAsyncWaitLabel(session.wakeSources);
+				this.#publishMainActivity();
+				return;
+			}
+			case "advisor_catchup_start":
+				this.#mainWait = formatAdvisorWaitLabel(event.advisors);
+				this.#publishMainActivity();
+				return;
+			case "advisor_catchup_end":
+				this.#mainWait = undefined;
+				this.#publishMainActivity();
 				return;
 			case "auto_retry_start":
 				this.#mainRetryPending = true;
@@ -1328,6 +1381,7 @@ export class EventController {
 				return;
 			case "agent_end": {
 				this.#mainRunEnds++;
+				this.#resetMainActivity();
 				const stoppedWaiting = this.#mainStoppedWaiting;
 				this.#mainStoppedWaiting = false;
 				const status = stoppedWaiting
@@ -1338,6 +1392,31 @@ export class EventController {
 				return;
 			}
 		}
+	}
+
+	/** The intent a main-run tool call states, else the one its tool derives from the arguments. */
+	#mainToolIntent(event: Extract<AgentSessionEvent, { type: "tool_execution_start" }>): string | undefined {
+		const stated = workingIntentLabel(event.intent ?? (isRecord(event.args) ? event.args[INTENT_FIELD] : undefined));
+		if (stated !== undefined) return stated;
+		const tool = this.ctx.session.getToolByName(event.toolName);
+		if (typeof tool?.intent !== "function") return undefined;
+		try {
+			return normalizeIntent(tool.intent(event.args as never));
+		} catch {
+			// An intent function must never break the run's status.
+			return undefined;
+		}
+	}
+
+	#publishMainActivity(): void {
+		setRunActivity(this.#mainWait ?? this.#mainIntent);
+	}
+
+	#resetMainActivity(): void {
+		this.#mainToolIntents.clear();
+		this.#mainIntent = undefined;
+		this.#mainWait = undefined;
+		this.#publishMainActivity();
 	}
 
 	/**
@@ -1457,6 +1536,7 @@ export class EventController {
 		if (this.ctx.viewSession === this.ctx.session) this.#retryPending = false;
 		this.#mainStoppedWaiting = false;
 		this.#heldMainStatus = undefined;
+		this.#resetMainActivity();
 		if (!this.#viewRunning) {
 			setRunStatus({ state: "idle" });
 		}
