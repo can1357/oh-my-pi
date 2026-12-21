@@ -493,7 +493,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				await runtime.output(
 					[
 						`Session: ${session.sessionId}`,
-						`Title: ${session.sessionName}`,
+						...(session.sessionName ? [`Title: ${session.sessionName}`] : []),
 						`CWD: ${runtime.cwd}`,
 						...sessionModeRows(session).map(([label, value]) => `${label}: ${value}`),
 					].join("\n"),

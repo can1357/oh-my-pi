@@ -320,6 +320,29 @@ VALUES (?, ?, 'pending', ?, 0, 0)
 `).run(GLOBAL_KIND, globalJobKey(cwd), DEFAULT_RETRY_REMAINING);
 }
 
+/**
+ * Most recently updated thread rows, newest first: the candidates
+ * {@link claimStage1Jobs} considers, which `runPhase1` re-stats first.
+ */
+export function listRecentThreads(db: Database, limit: number): MemoryThread[] {
+	const rows = db
+		.prepare("SELECT id, updated_at, rollout_path, cwd, source_kind FROM threads ORDER BY updated_at DESC LIMIT ?")
+		.all(limit) as Array<{
+		id: string;
+		updated_at: number;
+		rollout_path: string;
+		cwd: string;
+		source_kind: string;
+	}>;
+	return rows.map(row => ({
+		id: row.id,
+		updatedAt: row.updated_at,
+		rolloutPath: row.rollout_path,
+		cwd: row.cwd,
+		sourceKind: row.source_kind,
+	}));
+}
+
 export function claimStage1Jobs(
 	db: Database,
 	params: {
