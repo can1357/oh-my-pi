@@ -205,6 +205,7 @@
 - In Tern, `/btw` answers now look like mid-turn asides, open and minimized, and their text and code blocks select and copy like the agent's own replies. Right-click the question for the side chat's own actions.
 - In Tern, the minimize button on a mid-turn aside now shows only while the pointer is on the aside, like the buttons on a `/btw` answer.
 - The stop-time todo reminder is no longer repeated on every new prompt while its open tasks are unchanged, and it tells the agent to leave blocked work open with what would unblock it instead of marking it complete.
+- The stop-time todo reminder is no longer repeated on every new prompt while its open tasks are unchanged, and it tells the agent to leave blocked work open with what would unblock it instead of marking it complete. ([#23732](https://github.com/can1357/oh-my-pi/pull/23732) by [@mattmireles](https://github.com/mattmireles))
 - Changed addressing so an explicit agent address takes precedence over the viewed chat and a focused agent can be addressed from the composer
 - Long sessions spend less time saving messages between tool calls ([#22680](https://github.com/can1357/oh-my-pi/pull/22680) by [@itskaism](https://github.com/itskaism)).
 - Long sessions spend less time finding the last compaction during turn checks and prompt-cache bridge estimates ([#23024](https://github.com/can1357/oh-my-pi/pull/23024) by [@itskaism](https://github.com/itskaism)).
