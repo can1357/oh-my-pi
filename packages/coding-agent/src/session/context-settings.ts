@@ -247,6 +247,128 @@ export const cfgCompactionModelThresholdsEnabled = register({
 	default: true,
 });
 
+function validateCompactionInteger(id: string, raw: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): void {
+	if (raw === undefined) return;
+	if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < min || raw > max) {
+		throw new Error(`compaction.${id} must be an integer from ${min} to ${max}`);
+	}
+}
+
+export const cfgCompactionHandoffAboveTokens = register({
+	id: "compaction.handoffAboveTokens",
+	type: "number",
+	default: 0,
+	validate: raw => validateCompactionInteger("handoffAboveTokens", raw),
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Fresh Handoff Above",
+		description:
+			"Start a fresh handoff if automatic compaction leaves more tokens than this or repeatedly saves too little. Off disables both triggers.",
+		options: [
+			{ value: "0", label: "Off" },
+			{ value: "64000", label: "64K tokens" },
+			{ value: "80000", label: "80K tokens" },
+			{ value: "96000", label: "96K tokens" },
+			{ value: "100000", label: "100K tokens" },
+			{ value: "120000", label: "120K tokens" },
+			{ value: "128000", label: "128K tokens" },
+			{ value: "140000", label: "140K tokens" },
+			{ value: "150000", label: "150K tokens" },
+			{ value: "200000", label: "200K tokens" },
+			{ value: "300000", label: "300K tokens" },
+			{ value: "500000", label: "500K tokens" },
+		],
+	},
+});
+
+export const cfgCompactionHandoffKeepRecentTokens = register({
+	id: "compaction.handoffKeepRecentTokens",
+	type: "number",
+	default: 20000,
+	validate: raw => validateCompactionInteger("handoffKeepRecentTokens", raw, 1),
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Fresh Handoff History",
+		description: "Target token budget for recent messages kept in full alongside a fresh handoff",
+		options: [
+			{ value: "1", label: "Newest group only" },
+			{ value: "5000", label: "5K tokens" },
+			{ value: "10000", label: "10K tokens" },
+			{ value: "20000", label: "20K tokens" },
+			{ value: "32000", label: "32K tokens" },
+			{ value: "64000", label: "64K tokens" },
+		],
+	},
+});
+
+export const cfgCompactionHandoffWeakReductionPercent = register({
+	id: "compaction.handoffWeakReductionPercent",
+	type: "number",
+	default: 20,
+	validate: raw => validateCompactionInteger("handoffWeakReductionPercent", raw, 0, 100),
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Weak Reduction Threshold",
+		description: "Count an automatic compaction as weak only if it saves less than this percentage of context tokens",
+		options: [
+			{ value: "5", label: "5%" },
+			{ value: "10", label: "10%" },
+			{ value: "15", label: "15%" },
+			{ value: "20", label: "20%" },
+			{ value: "25", label: "25%" },
+			{ value: "30", label: "30%" },
+			{ value: "50", label: "50%" },
+		],
+	},
+});
+
+export const cfgCompactionHandoffWeakReductionCount = register({
+	id: "compaction.handoffWeakReductionCount",
+	type: "number",
+	default: 2,
+	validate: raw => validateCompactionInteger("handoffWeakReductionCount", raw),
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Weak Reductions Before Handoff",
+		description:
+			"Consecutive weak reductions that trigger a fresh handoff even below the token cutoff. Requires Fresh Handoff Above.",
+		options: [
+			{ value: "0", label: "Off" },
+			{ value: "1", label: "1 reduction" },
+			{ value: "2", label: "2 reductions" },
+			{ value: "3", label: "3 reductions" },
+			{ value: "4", label: "4 reductions" },
+			{ value: "5", label: "5 reductions" },
+		],
+	},
+});
+
+export const cfgCompactionHandoffRecentInstructions = register({
+	id: "compaction.handoffRecentInstructions",
+	type: "number",
+	default: 0,
+	validate: raw => validateCompactionInteger("handoffRecentInstructions", raw),
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Fresh Handoff Instructions",
+		description:
+			"Quote up to this many recent user prompts from summarized history in a fresh handoff, space permitting",
+		options: [
+			{ value: "0", label: "Off" },
+			{ value: "1", label: "1 prompt" },
+			{ value: "2", label: "2 prompts" },
+			{ value: "3", label: "3 prompts" },
+			{ value: "5", label: "5 prompts" },
+			{ value: "10", label: "10 prompts" },
+		],
+	},
+});
+
 export const cfgCompactionHandoffSaveToDisk = register({
 	id: "compaction.handoffSaveToDisk",
 	type: "boolean",
@@ -477,6 +599,11 @@ export const cfgCompaction = combine({
 	keepRecentTokens: cfgCompactionKeepRecentTokens,
 	midTurnEnabled: cfgCompactionMidTurnEnabled,
 	asyncEnabled: cfgCompactionAsyncEnabled,
+	handoffAboveTokens: cfgCompactionHandoffAboveTokens,
+	handoffKeepRecentTokens: cfgCompactionHandoffKeepRecentTokens,
+	handoffWeakReductionPercent: cfgCompactionHandoffWeakReductionPercent,
+	handoffWeakReductionCount: cfgCompactionHandoffWeakReductionCount,
+	handoffRecentInstructions: cfgCompactionHandoffRecentInstructions,
 	handoffSaveToDisk: cfgCompactionHandoffSaveToDisk,
 	handoffTimeoutSeconds: cfgCompactionHandoffTimeoutSeconds,
 	autoContinue: cfgCompactionAutoContinue,
