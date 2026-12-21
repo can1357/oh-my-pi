@@ -60,7 +60,7 @@ Removed in the unified-flow refactor:
 ## Dispatcher mapping
 
 | Provider transport(s)                                                       | Dispatcher                                                                   |
-| -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | `openai-completions`                                                        | `adaptSchemaForStrict` (sanitize + enforce when strict mode is enabled)      |
 | `openai-responses`, `openai-codex-responses`                                | `sanitizeSchemaForOpenAIResponses` before strict-mode adaptation             |
 | `azure-openai-responses`                                                    | `sanitizeSchemaForOpenAIResponses`; emits `strict: false` without adaptation |

@@ -4,7 +4,13 @@ import { buildModel } from "./build";
 import { collapseBuiltVariants } from "./compat/collapse";
 import { isRosterManagedModel } from "./compat/providers";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
-import { type CacheEntry, forEachInSlices, readCacheForHeaderRestore, writeModelCacheAsync } from "./model-cache";
+import {
+	type CacheEntry,
+	claimModelCacheWrite,
+	forEachInSlices,
+	readCacheForHeaderRestore,
+	writeModelCacheAsync,
+} from "./model-cache";
 import {
 	getBundledModelSlice,
 	getBundledModelSliceHash,
@@ -513,7 +519,12 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const remoteUpdatedAt = anyRemoteFetchSucceeded ? now() : undefined;
 	if (shouldFetchFromNetwork && (options.shouldWriteCache?.() ?? true)) {
 		throwIfAborted(signal);
-		const persist = (updatedAt: number, snapshot: readonly Model<TApi>[], authoritative: boolean) =>
+		const persist = (
+			updatedAt: number,
+			snapshot: readonly Model<TApi>[],
+			authoritative: boolean,
+			sharedClaim?: number,
+		) =>
 			writeModelCacheAsync(
 				cacheProviderId,
 				updatedAt,
@@ -524,14 +535,17 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				staticModels,
 				restorableHeaderFallback,
 				signal,
+				sharedClaim,
 			);
 		// A retained roster is still the endpoint's last authoritative answer, also
 		// where re-merging it with today's static catalog changed its payload: the
 		// payload keeps that authority (`CacheEntry.payloadAuthoritative`) and only
-		// the freshness side row records the failed refresh.
+		// the freshness side row records the failed refresh. Both rows take one claim,
+		// so a newer list another refresh stores between them is never replaced.
 		const persistRetained = async (snapshot: readonly Model<TApi>[], storedAt: number, failedAt: number) => {
-			await persist(storedAt, snapshot, true);
-			await persist(failedAt, snapshot, false);
+			const claim = claimModelCacheWrite();
+			await persist(storedAt, snapshot, true, claim);
+			await persist(failedAt, snapshot, false, claim);
 		};
 		if (anyRemoteFetchSucceeded) {
 			if (retainedRoster) await persistRetained(models, cache!.updatedAt, remoteUpdatedAt!);

@@ -356,6 +356,23 @@ function endpointAddress(baseUrl: string): string {
 }
 
 /**
+ * `next`'s configured headers over `base`'s, by name whatever its case. Values stay as configured (a
+ * `!command` with a line continuation included): they are resolved when a request is sent, and never
+ * pass through `Headers`, which rejects a raw value such a command's output would not contain.
+ */
+function mergeConfiguredHeaders(
+	base: Readonly<Record<string, string>> | undefined,
+	next: Readonly<Record<string, string>> | undefined,
+): Record<string, string> {
+	const replaced = new Set(Object.keys(next ?? {}).map(name => name.toLowerCase()));
+	const merged: Record<string, string> = {};
+	for (const [name, value] of Object.entries(base ?? {})) {
+		if (!replaced.has(name.toLowerCase())) merged[name] = value;
+	}
+	return Object.assign(merged, next);
+}
+
+/**
  * `fetchImpl`, following each request's redirect chain itself (up to fetch's own limit of 20 hops).
  * A hop that stays on the request's origin keeps every header; from the first hop to another origin
  * onward the request carries none of its own headers, so neither a configured header (a configured
@@ -970,11 +987,12 @@ export class ModelRegistry {
 	#runtimeProviderApiKeys: Map<string, { keyConfig: string; fallback: boolean }> = new Map();
 	#runtimeProviderOverrides: Map<string, ProviderOverride> = new Map();
 	/**
-	 * Per provider, the address its runtime registrations set and the headers registered **for that
-	 * address**, merged across registrations that keep it. A list request to that address carries these
-	 * and no header a registration set for an address the provider has left (`#headersForAddress`).
+	 * Per provider, the address its runtime registrations set (none when none set one) and the headers
+	 * registered **for that address**, merged by name across registrations that keep it, as configured.
+	 * A list request to that address carries these and no header a registration set for an address the
+	 * provider has left (`#headersForAddress`).
 	 */
-	#runtimeAddressHeaders = new Map<string, { baseUrl: string; headers: Record<string, string> }>();
+	#runtimeAddressHeaders = new Map<string, { baseUrl?: string; headers: Record<string, string> }>();
 	// An endpoint override registered without models survives replacement of the
 	// fixed models; a gateway URL supplied by those models' registration does not.
 	#independentRuntimeRoutes = new Map<string, Pick<ProviderOverride, "baseUrl" | "transport">>();
@@ -1001,6 +1019,8 @@ export class ModelRegistry {
 	// The options of every extension manager: its rows, fetched or restored from its cache, take
 	// their root from `#runtimeRowBaseUrl`.
 	readonly #runtimeManagerOptions = new WeakSet<ModelManagerOptions<Api>>();
+	/** Built-in managers whose list asks with a runtime key: their rows remove none of the provider's. */
+	readonly #runtimeKeyManagerOptions = new WeakSet<ModelManagerOptions<Api>>();
 	#ignoreLocalModelConfig: boolean;
 	#fetch: FetchImpl;
 	#settings: Settings | undefined;
@@ -3085,7 +3105,12 @@ export class ModelRegistry {
 	 * earlier build could write with one, is never read.
 	 */
 	#endpointRosterCacheProviderId(providerId: string, namespace: string): string {
-		return resolveEndpointModelCacheProviderId(namespace, "endpoint-v3", {
+		// A Google row's root follows the scope (`fetchGeminiModels`' `apis`), so a scope change reads none
+		// of the rows an earlier scope stored.
+		const apis =
+			providerId === "google" ? this.#endpointApis(providerId, this.#providerOverrides.get(providerId)) : undefined;
+		const tag = apis === undefined ? "endpoint-v3" : `endpoint-v3:apis=${[...apis].sort().join(",")}`;
+		return resolveEndpointModelCacheProviderId(namespace, tag, {
 			baseUrl:
 				this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
 				this.#providerOverrides.get(providerId)?.baseUrl ??
@@ -4223,9 +4248,10 @@ export class ModelRegistry {
 		for (const provider of replacedConfiguredProviders) touchedProviders.add(provider);
 		for (const provider of builtInDiscovery.replaceRuntimeProviders) touchedProviders.add(provider);
 		for (const provider of builtInDiscovery.authoritativeProviders) touchedProviders.add(provider);
-		const additiveProviders = new Set(
-			currentConfiguredDiscoveryResults.flatMap(result => (result.additive ? [result.provider.provider] : [])),
-		);
+		const additiveProviders = new Set([
+			...currentConfiguredDiscoveryResults.flatMap(result => (result.additive ? [result.provider.provider] : [])),
+			...(builtInDiscovery.additiveProviders ?? []),
+		]);
 		return { discovered, replacedConfiguredProviders, touchedProviders, additiveProviders };
 	}
 
@@ -4415,6 +4441,7 @@ export class ModelRegistry {
 			models: discovery.models.filter(model => current(model.provider)),
 			authoritativeProviders: new Set([...discovery.authoritativeProviders].filter(current)),
 			replaceRuntimeProviders: new Set([...discovery.replaceRuntimeProviders].filter(current)),
+			additiveProviders: new Set([...(discovery.additiveProviders ?? [])].filter(current)),
 		};
 	}
 
@@ -4600,17 +4627,19 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 		forceLocalProbe: boolean,
 	): Promise<ConfiguredModelDiscoveryResult> {
-		const cacheProviderId = this.#configuredDiscoveryCacheProviderId(providerConfig);
+		// A vendor entry under a runtime key (`--api-key`) reads a namespace nothing writes, since a runtime
+		// key's list is never stored: neither a fresh row nor a failed refresh's fallback is the configured
+		// key's list, which says nothing of what the runtime key reaches.
+		const configuredCacheProviderId = this.#configuredDiscoveryCacheProviderId(providerConfig);
+		const cacheProviderId =
+			providerConfig.vendorProtocol !== undefined && this.#runtimeKeyInUse(providerConfig.provider)
+				? `${configuredCacheProviderId}:runtime-key`
+				: configuredCacheProviderId;
 		// A vendor-protocol entry's list stands as long as a redirected built-in provider's does.
 		const cacheTtlMs = providerConfig.vendorProtocol ? ENDPOINT_ROSTER_CACHE_TTL_MS : DEFAULT_CACHE_TTL_MS;
 		const cached = readModelCache<Api>(cacheProviderId, cacheTtlMs, Date.now, this.#cacheDbPath);
 		const cacheOlderThanConfig = cached !== null && this.#isDiscoveryCacheOlderThanModelsConfig(cached.updatedAt);
-		// A vendor entry under a runtime key asks its endpoint with that key: the fresh row is the
-		// configured key's list, which says nothing of what the runtime key reaches.
-		const bypassFreshCache =
-			strategy === "online-if-uncached" &&
-			(providerConfig.discovery.type === "llama.cpp" ||
-				(providerConfig.vendorProtocol !== undefined && this.#runtimeKeyInUse(providerConfig.provider)));
+		const bypassFreshCache = strategy === "online-if-uncached" && providerConfig.discovery.type === "llama.cpp";
 		let effectiveStrategy =
 			strategy === "online-if-uncached" && (cacheOlderThanConfig || bypassFreshCache) ? "online" : strategy;
 		// The manager's own rule: an expired row, or a non-authoritative one past its retry interval, is refetched.
@@ -4621,9 +4650,28 @@ export class ModelRegistry {
 			cached ? Date.now() - cached.updatedAt : Number.POSITIVE_INFINITY,
 		);
 		const startKey = this.#configuredApiKey(providerConfig.provider);
+		const providerId = providerConfig.provider;
+		// The pass asks the address and key it started with. It is registered before the auth preflight,
+		// so a reload or registration that moves the entry during that await aborts it
+		// (`#abortMovedConfiguredPasses`); once moved, it sends nothing more (a later page, a retry, a
+		// request whose key is read after the move) and its cache write, queued or not, stores nothing.
+		const pass = {
+			onRoute: () =>
+				this.#discoverableProviders.some(p => p.provider === providerId && p.baseUrl === providerConfig.baseUrl) &&
+				!this.#vendorEntryMoved(providerConfig) &&
+				this.#configuredApiKey(providerId) === startKey,
+			route: new AbortController(),
+		};
+		this.#configuredPasses.add(pass);
 		const requiresAuth = !this.#keylessProviders.has(providerConfig.provider);
 		if (requiresAuth && willFetch) {
-			const apiKey = await this.#peekApiKeyForProvider(providerConfig.provider);
+			let apiKey: string | undefined;
+			try {
+				apiKey = await this.#peekApiKeyForProvider(providerConfig.provider);
+			} catch (error) {
+				this.#configuredPasses.delete(pass);
+				throw error;
+			}
 			if (!isAuthenticated(apiKey)) {
 				this.#providerDiscoveryStates.set(providerConfig.provider, {
 					provider: providerConfig.provider,
@@ -4634,6 +4682,7 @@ export class ModelRegistry {
 					models: cached?.models.map(model => model.id) ?? [],
 				});
 				this.#lastDiscoveryWarnings.delete(providerConfig.provider);
+				this.#configuredPasses.delete(pass);
 				return {
 					models: cached ? this.#normalizeDiscoverableModels(providerConfig, cached.models) : [],
 					replaceRuntimeModels: false,
@@ -4641,7 +4690,6 @@ export class ModelRegistry {
 			}
 		}
 
-		const providerId = providerConfig.provider;
 		const discoveryType = providerConfig.discovery.type;
 		const optionalLocal =
 			providerConfig.optional &&
@@ -4682,17 +4730,6 @@ export class ModelRegistry {
 		let localProbeUnavailable = false;
 		let discoveryError: string | undefined;
 		let discoveryAuthRejected = false;
-		// The pass asks the address and key it started with. Once a reload or registration moves the entry
-		// (`#abortMovedConfiguredPasses`), it sends nothing more (a later page, a retry, a request whose key
-		// is read after the move) and its cache write, queued or not, stores nothing. Its key was read
-		// before the auth preflight, so a move during that await is a move too.
-		const pass = {
-			onRoute: () =>
-				this.#discoverableProviders.some(p => p.provider === providerId && p.baseUrl === providerConfig.baseUrl) &&
-				!this.#vendorEntryMoved(providerConfig) &&
-				this.#configuredApiKey(providerId) === startKey,
-			route: new AbortController(),
-		};
 		// Whether the list asked with a runtime key (`--api-key`) at any attempt, the first or a retry. It is
 		// read where each attempt selects its bearer (`#discoveryContext`), not at the preflight above: the
 		// list resolves its own key after that, and again on a retry.
@@ -4700,14 +4737,32 @@ export class ModelRegistry {
 		const discoveryContext = this.#discoveryContext(providerId, () => {
 			runtimeKeyList = true;
 		});
-		// A vendor-protocol entry's list follows its redirects through the credential boundary.
-		const sendOnRoute = this.#sendForOwner(
+		// A vendor-protocol entry's list follows its redirects through the credential boundary. Each request
+		// first checks that the entry is still on its route: one the entry left sends nothing.
+		const routed = this.#sendForOwner(
 			providerConfig.vendorProtocol ? withCredentialBoundary(discoveryContext.fetch) : discoveryContext.fetch,
 			pass.route.signal,
 		);
+		const sendOnRoute: FetchImpl = Object.assign(
+			async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+				if (!pass.onRoute()) pass.route.abort(new DOMException("the provider entry moved", "AbortError"));
+				return routed(input, init);
+			},
+			{ preconnect: routed.preconnect },
+		);
 		const fetchDynamicModels = async (): Promise<readonly ModelSpec<Api>[] | null> => {
 			try {
-				const resolvedHeaders = await resolveConfigHeaders(providerConfig.headers);
+				// A vendor entry's list carries its own headers and those a registration at its address set,
+				// merged as a built-in provider's list headers are (`#headersForAddress`).
+				const resolvedHeaders =
+					providerConfig.vendorProtocol !== undefined && providerConfig.baseUrl !== undefined
+						? Object.fromEntries(
+								await this.#headersForAddress(providerId, endpointAddress(providerConfig.baseUrl), {
+									baseUrl: providerConfig.baseUrl,
+									headers: providerConfig.headers,
+								}),
+							)
+						: await resolveConfigHeaders(providerConfig.headers);
 				const requestConfig = { ...providerConfig, headers: resolvedHeaders };
 				// The manager caches what the endpoint said; `modelOverrides` apply to the
 				// rows it returns, so a removed override leaves nothing behind in the cache.
@@ -4754,7 +4809,6 @@ export class ModelRegistry {
 			// runtime key (`--api-key`) is that key's and is never stored there.
 			shouldWriteCache: () => pass.onRoute() && !(providerConfig.vendorProtocol && runtimeKeyList),
 		});
-		this.#configuredPasses.add(pass);
 		let result: ModelResolutionResult<Api>;
 		try {
 			result = await manager.refresh(skipLocalProbe ? "offline" : effectiveStrategy, pass.route.signal);
@@ -4804,8 +4858,8 @@ export class ModelRegistry {
 					this.#applyProviderCompat(providerConfig.compat, result.models),
 				),
 			),
-			// A vendor entry's list fetched with a runtime key replaces none of the rows it has: it adds its own.
-			replaceRuntimeModels: result.source === "provider" && !(providerConfig.vendorProtocol && runtimeKeyList),
+			replaceRuntimeModels: result.source === "provider",
+			// A vendor entry's list fetched with a runtime key removes none of the rows it has: it adds its own.
 			...(providerConfig.vendorProtocol !== undefined && runtimeKeyList ? { additive: true } : {}),
 		};
 	}
@@ -4964,6 +5018,7 @@ export class ModelRegistry {
 			});
 		}
 		const authoritativeProviders = new Set<string>();
+		const additiveProviders = new Set<string>();
 		const models: Model<Api>[] = [];
 		for (const discovery of discoveries) {
 			models.push(...discovery.models);
@@ -4973,8 +5028,9 @@ export class ModelRegistry {
 			for (const provider of discovery.replaceRuntimeProviders) {
 				replaceRuntimeProviders.add(provider);
 			}
+			for (const provider of discovery.additiveProviders ?? []) additiveProviders.add(provider);
 		}
-		return { models, authoritativeProviders, replaceRuntimeProviders };
+		return { models, authoritativeProviders, replaceRuntimeProviders, additiveProviders };
 	}
 
 	/**
@@ -5098,10 +5154,9 @@ export class ModelRegistry {
 		// (`#resolveStartupModelCacheProviderId`), whether its rows come from a dynamic fetch
 		// or only from the shared catalog. Managers with an explicit namespace (aggregators and
 		// local servers) keep their own. A redirected vendor that lists the endpoint's models
-		// keeps only its own model classes, by the endpoint test the roster uses
-		// (`isVendorEndpoint`); an endpoint whose list is the provider's roster
-		// (`#takesRosterFromEndpoint`) also keeps an id in no known class. A provider whose
-		// manager lists no models there (Bedrock's regional hosts) keeps what it lists.
+		// keeps only its own model classes and ids in no known class, by the endpoint test the
+		// roster uses (`isVendorEndpoint`). A provider whose manager lists no models there
+		// (Bedrock's regional hosts) keeps what it lists.
 		const ownsCacheScope =
 			providerBaseUrl !== undefined &&
 			managerOptions.cacheProviderId === undefined &&
@@ -5126,15 +5181,15 @@ export class ModelRegistry {
 							const models = await fetchVendorModels(signal);
 							if (!models) return null;
 							// An id of another vendor's family is never offered, also where the endpoint's
-							// list is the roster. Ownership and class read the id with the provider's own
-							// prefix stripped (`openai/gpt-4o-mini` is OpenAI's); the row keeps the id the
-							// endpoint listed, and sends it.
+							// list is the roster; an id in no known family is kept, as before (a private
+							// alias such as `team-coder:latest`). Ownership and class read the id with the
+							// provider's own prefix stripped (`openai/gpt-4o-mini` is OpenAI's); the row keeps
+							// the id the endpoint listed, and sends it.
 							return models.filter(model => {
 								const localId = providerLocalId(descriptor.providerId, model.id);
 								return (
 									providerOwnsModelId(descriptor.providerId, localId) ||
-									(redirected &&
-										classifyModel(descriptor.providerId, localId, { lenient: true }).class === "unknown")
+									classifyModel(descriptor.providerId, localId, { lenient: true }).class === "unknown"
 								);
 							});
 						},
@@ -5181,7 +5236,7 @@ export class ModelRegistry {
 		// namespace nothing writes, so a fresh row the configured key stored never
 		// stands in for asking the endpoint with the runtime key.
 		const cacheProviderId = this.#resolveStartupModelCacheProviderId(descriptor.providerId);
-		return {
+		const options: ModelManagerOptions<Api> = {
 			...withModelsDev,
 			cacheProviderId: runtimeKeyList ? `${cacheProviderId}:runtime-key` : cacheProviderId,
 			dynamicModelsAuthoritative:
@@ -5194,6 +5249,9 @@ export class ModelRegistry {
 			dynamicKindsAuthoritative: !runtimeKeyList,
 			cacheTtlMs: ENDPOINT_ROSTER_CACHE_TTL_MS,
 		};
+		// Its rows land beside the provider's running rows (`#discoverWithModelManager`).
+		if (runtimeKeyList) this.#runtimeKeyManagerOptions.add(options);
+		return options;
 	}
 
 	/**
@@ -5227,25 +5285,26 @@ export class ModelRegistry {
 
 	/**
 	 * The configured headers of every layer whose address is `address` (compared as configured, path
-	 * included, so `/team-a/v1` and `/team-b/v1` on one host are two addresses): the models.yml entry's
-	 * when it names that address, the runtime registration's when it does, and both when both do. A
-	 * runtime registration that sets no address of its own adds its headers to the entry's, as before.
-	 * A later layer's value wins over an earlier one's whatever the name's case.
+	 * included, so `/team-a/v1` and `/team-b/v1` on one host are two addresses): the file layer's (the
+	 * models.yml override, or a vendor entry's own `file`) when it names that address, the runtime
+	 * registrations' when they do, and both when both do. Registrations that set no address of their
+	 * own add their headers to the file layer's, as before. A later layer's value wins over an earlier
+	 * one's whatever the name's case.
 	 */
-	async #headersForAddress(providerId: string, address: string): Promise<Headers> {
-		const fileOverride = this.#providerOverrides.get(providerId);
-		const runtimeOverride = this.#runtimeProviderOverrides.get(providerId);
+	async #headersForAddress(
+		providerId: string,
+		address: string,
+		file: { baseUrl?: string; headers?: Record<string, string> } | undefined = this.#providerOverrides.get(
+			providerId,
+		),
+	): Promise<Headers> {
 		const at = (candidate: string | undefined): boolean =>
 			candidate !== undefined && endpointAddress(candidate) === address;
 		const recorded = this.#runtimeAddressHeaders.get(providerId);
-		const runtimeAddress = runtimeOverride?.baseUrl;
 		const sources =
-			runtimeAddress === undefined
-				? [fileOverride?.headers, runtimeOverride?.headers]
-				: [
-						at(fileOverride?.baseUrl) ? fileOverride?.headers : undefined,
-						at(runtimeAddress) && at(recorded?.baseUrl) ? recorded?.headers : undefined,
-					];
+			recorded?.baseUrl === undefined
+				? [file?.headers, recorded?.headers]
+				: [at(file?.baseUrl) ? file?.headers : undefined, at(recorded.baseUrl) ? recorded.headers : undefined];
 		const merged = new Headers();
 		for (const source of sources) {
 			const resolved = await createConfigHeaderResolver([source])?.();
@@ -5595,7 +5654,11 @@ export class ModelRegistry {
 					fresh: startupModelCacheFresh(state, options),
 				});
 			}
-			return { models, authoritativeProviders, replaceRuntimeProviders };
+			// A runtime key's list removes none of the provider's running rows (`#runtimeDiscoveryLanding`).
+			const additiveProviders = new Set<string>(
+				this.#runtimeKeyManagerOptions.has(options) && result.source === "provider" ? [options.providerId] : [],
+			);
+			return { models, authoritativeProviders, replaceRuntimeProviders, additiveProviders };
 		} catch (error) {
 			// A pass the owner's move aborted is no failure of the new owner's.
 			if (superseded()) return nothing;
@@ -7541,20 +7604,19 @@ export class ModelRegistry {
 			this.#runtimeProviderOverrides.set(providerName, nextRuntimeOverride);
 			// Headers belong to the address they were registered with. A registration that changes the
 			// address starts a new record, so a list sent there carries none of the headers an earlier
-			// registration set for the address it left; one at the same address merges into it.
-			if (nextRuntimeOverride.baseUrl !== undefined) {
-				const recorded = this.#runtimeAddressHeaders.get(providerName);
-				const sameAddress =
-					recorded !== undefined &&
-					endpointAddress(recorded.baseUrl) === endpointAddress(nextRuntimeOverride.baseUrl);
-				// Merged by name whatever its case, so the latest registration's value wins.
-				const headers = new Headers(sameAddress && recorded ? recorded.headers : undefined);
-				for (const [name, value] of Object.entries(config.headers ?? {})) headers.set(name, value);
-				this.#runtimeAddressHeaders.set(providerName, {
-					baseUrl: nextRuntimeOverride.baseUrl,
-					headers: Object.fromEntries(headers),
-				});
-			}
+			// registration set for the address it left; one at the same address, or one that sets no
+			// address, merges into it. Values are kept as configured (a `!command` included) and resolved
+			// when a list is sent, as the provider's other configured headers are.
+			const recorded = this.#runtimeAddressHeaders.get(providerName);
+			const sameAddress =
+				recorded !== undefined &&
+				(recorded.baseUrl === undefined || nextRuntimeOverride.baseUrl === undefined
+					? recorded.baseUrl === nextRuntimeOverride.baseUrl
+					: endpointAddress(recorded.baseUrl) === endpointAddress(nextRuntimeOverride.baseUrl));
+			this.#runtimeAddressHeaders.set(providerName, {
+				baseUrl: nextRuntimeOverride.baseUrl,
+				headers: mergeConfiguredHeaders(sameAddress ? recorded?.headers : undefined, config.headers),
+			});
 			if (this.#hasFullSnapshot) {
 				this.#unprojectedModels = this.#applyDiscoveryPolicies(
 					this.#unprojectedModels.map(model => {

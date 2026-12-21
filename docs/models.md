@@ -545,10 +545,10 @@ unset too; in `models.yml` the schema still requires a string. A custom model wi
 `baseUrl` uses its provider's, and a provider-level blank value meets none of the rules below that
 ask for `baseUrl`: they fail with the same message as an omitted one. A row from
 `fetchDynamicModels`, fetched or restored from its cache, with no `baseUrl` of its own takes the
-provider's effective one for the row's API (the registration's API when the row names none): a
-`models.yml` URL scoped by `api` moves only that API's rows. A cache this release writes keeps a
-row's own root alone, so the URL in force at each read applies; a cache written by an earlier
-build keeps the root it stored until that cache is refreshed. A row with neither is offered with
+registration's address, which its cache stores with it (the address is part of the cache's
+name). When the registration sets no address, the row takes the provider's effective one for the
+row's API (the registration's API when the row names none) at each read: a `models.yml` URL
+scoped by `api` moves only that API's rows. A row with neither is offered with
 no root: whether its request has one is known only when it is sent, where the transport resolves a
 root from its own endpoint, an environment variable or a credential. A transport that resolves
 none then refuses the request instead of sending it to a relative URL.
@@ -717,9 +717,10 @@ this list:
   stored in the configured key's row.
 - The endpoint is asked again 30 minutes after each online refresh, and the cached list is fresh for
   30 minutes. A running session keeps the address, headers, wire id and output ceiling its model
-  had when it started: a later list applies at its next model pick, a context-window setting change
-  or a restart. The one exception is the startup refinement (#10488): when the session starts
-  before the first list lands, that first list re-describes its model once.
+  had when it started: a later list applies when a model is next picked from the picker or with
+  `/model`, at a context-window setting change, or at a restart. A `--models` cycle keeps the
+  rows it resolved at startup, as before. The one exception is the startup refinement (#10488):
+  when the session starts before the first list lands, that first list re-describes its model once.
 - Changing the provider's `baseUrl` or key, at runtime or in models.yml, drops the old endpoint's
   list at once; a discovery still in flight for the old endpoint sends no further request, and
   neither lands nor stores its list. The catalog is offered until the new endpoint answers. A
