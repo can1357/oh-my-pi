@@ -571,6 +571,7 @@ import {
 } from "./prewalk";
 import {
 	formatRefusalReport,
+	maskRefusalSseFrames,
 	PROVIDER_REFUSAL_CUSTOM_TYPE,
 	providerRefusalData,
 	refusalReportFileName,
@@ -5933,8 +5934,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const { requestId, refusalTimeline } = message;
 		if (requestId && refusalTimeline) {
 			const frames = this.rawSseDebugBuffer.toRequestText(message.provider, requestId);
-			if (frames)
-				privateLog = `: source=${refusalTimeline.source} observed_events=${refusalTimeline.events.length}\n${frames}`;
+			if (frames) {
+				const maskedFrames = maskRefusalSseFrames(frames, message);
+				privateLog = `: source=${refusalTimeline.source} observed_events=${refusalTimeline.events.length}\n${maskedFrames}`;
+			}
 		}
 		try {
 			await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });

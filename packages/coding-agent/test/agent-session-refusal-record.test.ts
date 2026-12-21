@@ -5,6 +5,7 @@ import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Context } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { RawSseDebugBuffer } from "@oh-my-pi/pi-coding-agent/debug/raw-sse-buffer";
 import { formatRefusalReport, PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -169,6 +170,120 @@ it("saves every refused-response event after raw-frame eviction without includin
 	const local = await Bun.file(`${base}.private.sse.log`).text();
 	expect(local).toContain("private-signature");
 	expect(local).not.toMatch(/private-neighbor|event: message_start/);
+});
+
+it("masks issued and quoted fallback_credit_token in refusal records, reports, and raw SSE logs while redeeming the live handle on fallback", async () => {
+	const previousFoundry = Bun.env.CLAUDE_CODE_USE_FOUNDRY;
+	const previousFoundryUrl = Bun.env.FOUNDRY_BASE_URL;
+	Bun.env.CLAUDE_CODE_USE_FOUNDRY = "0";
+	delete Bun.env.FOUNDRY_BASE_URL;
+	h.defer(() => {
+		if (previousFoundry === undefined) delete Bun.env.CLAUDE_CODE_USE_FOUNDRY;
+		else Bun.env.CLAUDE_CODE_USE_FOUNDRY = previousFoundry;
+		if (previousFoundryUrl === undefined) delete Bun.env.FOUNDRY_BASE_URL;
+		else Bun.env.FOUNDRY_BASE_URL = previousFoundryUrl;
+	});
+
+	const token = "test-credit-token";
+	const requestId = "req_credit_refusal";
+	const refusalBody = [
+		wire("message_start", { message: { id: "msg_refused_credit", usage: { input_tokens: 4, output_tokens: 0 } } }),
+		wire("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "" } }),
+		wire("content_block_delta", {
+			index: 0,
+			delta: { type: "thinking_delta", thinking: "Reasoning before refusal" },
+		}),
+		wire("content_block_delta", { index: 0, delta: { type: "signature_delta", signature: "sig_refused_1" } }),
+		wire("content_block_stop", { index: 0 }),
+		wire("message_delta", {
+			delta: {
+				stop_reason: "refusal",
+				stop_details: {
+					type: "refusal",
+					category: "cyber",
+					explanation: `Blocked with token ${token}.`,
+					fallback_credit_token: token,
+					fallback_has_prefill_claim: true,
+				},
+			},
+			usage: { output_tokens: 6 },
+		}),
+		wire("message_stop"),
+	].join("");
+	const recoveryBody = [
+		wire("message_start", { message: { id: "msg_recovered", usage: { input_tokens: 5, output_tokens: 0 } } }),
+		wire("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+		wire("content_block_delta", { index: 0, delta: { type: "text_delta", text: " and recovered" } }),
+		wire("content_block_stop", { index: 0 }),
+		wire("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 4 } }),
+		wire("message_stop"),
+	].join("");
+
+	const primary = getBundledModel("anthropic", "claude-fable-5");
+	if (!primary) throw new Error("Expected bundled claude-fable-5");
+	const buffer = new RawSseDebugBuffer();
+	const outboundBodies: Array<Record<string, unknown>> = [];
+	const created = h.create({
+		model: primary,
+		sessionManager: SessionManager.create(h.dir.path(), h.dir.join("sessions")),
+		settings: {
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 1,
+			"retry.modelFallback": true,
+			"retry.fallbackChains": { default: ["anthropic/claude-opus-4-8"] },
+		},
+		defaultRole: true,
+		rawSseDebugBuffer: buffer,
+		streamFn: (model, context, options) => {
+			const fallbackCreditRedemption = created.session.consumeActiveFallbackCreditRedemption(model);
+			return streamSimple({ ...model, baseUrl: "http://127.0.0.1:1" }, context, {
+				...options,
+				apiKey: "test-key",
+				dumpRefusals: true,
+				...(fallbackCreditRedemption ? { fallbackCreditRedemption } : {}),
+				fetch: async (_input, init) => {
+					const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+					outboundBodies.push(parsed);
+					const isInitial = outboundBodies.length === 1;
+					return new Response(isInitial ? refusalBody : recoveryBody, {
+						headers: {
+							"content-type": "text/event-stream",
+							"request-id": isInitial ? requestId : "req_recovered",
+						},
+					});
+				},
+			});
+		},
+	});
+
+	await created.session.prompt("Run security check");
+	await created.session.waitForIdle();
+
+	expect(outboundBodies).toHaveLength(2);
+	expect(outboundBodies[1]).toMatchObject({
+		model: "claude-opus-4-8",
+		fallback_credit_token: token,
+	});
+
+	const records = refusalRecords(created.session);
+	expect(records).toHaveLength(1);
+	expect(records[0]?.data).toMatchObject({
+		requestId,
+		category: "cyber",
+		explanation: "Blocked with token [redacted].",
+		errorMessage: "Refusal (cyber): Blocked with token [redacted].",
+	});
+	expect(JSON.stringify(records)).not.toContain(token);
+
+	const base = path.join(created.session.sessionManager.getArtifactsDir()!, `refusal-${requestId}`);
+	const report = await Bun.file(`${base}.txt`).text();
+	expect(report).toContain("explanation: Blocked with token [redacted].");
+	expect(report).not.toContain(token);
+
+	const privateSse = await Bun.file(`${base}.private.sse.log`).text();
+	expect(privateSse).toContain('"fallback_credit_token":"[redacted]"');
+	expect(privateSse).toContain("Blocked with token [redacted].");
+	expect(privateSse).not.toContain(token);
 });
 
 it("writes no refusal report for a turn that fails without a refusal", async () => {

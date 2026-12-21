@@ -103,7 +103,9 @@ import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import {
 	appendRawHttpRequestDumpForRefusal,
+	collectAssistantFallbackCreditTokens,
 	finalizeErrorMessage,
+	maskFallbackCreditTokens,
 	type RawHttpRequestDump,
 } from "../utils/http-inspector";
 import {
@@ -2708,8 +2710,12 @@ const streamAnthropicOnce = (
 						throw AIError.status(streamError) !== undefined ? streamError : (localAbortReason ?? streamError);
 					}
 					const streamFailure = localAbortReason ?? streamError;
-					const streamFailureMessage =
+					const rawStreamFailureMessage =
 						streamFailure instanceof Error ? streamFailure.message : String(streamFailure);
+					const streamFailureMessage =
+						usingFallbackCredit && frozenRedemption?.token
+							? maskFallbackCreditTokens(rawStreamFailureMessage, new Set([frozenRedemption.token]))
+							: rawStreamFailureMessage;
 					// Every rung below replays only a request that streamed no content yet
 					// (replay-unsafe content implies a started block).
 					const beforeContent = firstTokenTime === undefined;
@@ -3090,6 +3096,8 @@ const streamAnthropicOnce = (
 			if (pendingRefusal && pendingRefusal.error === error && result.stopReason === "error") {
 				output.refusalTimeline = pendingRefusal.timeline;
 				result.message = await appendRawHttpRequestDumpForRefusal(result.message, rawRequestDump, output);
+			} else if (output.stopDetails?.type === "refusal") {
+				result.message = maskFallbackCreditTokens(result.message, collectAssistantFallbackCreditTokens(output));
 			}
 			applyFinalizeResult(output, result);
 			if (!transport) output.errorMessage = maybeAddReplayUnsignedThinkingHint(model, result.message);

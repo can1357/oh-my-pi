@@ -1,8 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 import {
+	appendRawHttpRequestDumpForRefusal,
 	buildHttp400DumpPayload,
+	buildRefusalDumpPayload,
 	type CapturedHttpErrorResponse,
 	finalizeErrorMessage,
 	pruneHttpRequestDumps,
@@ -11,6 +14,7 @@ import {
 	shouldDumpRejectedRequest,
 } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { assistant } from "./helpers/uai5";
 
 class HttpError extends Error {
 	constructor(
@@ -102,6 +106,76 @@ describe("HTTP request dumps", () => {
 
 	it("skips errors without an HTTP status", () => {
 		expect(shouldDumpRejectedRequest(new Error("network reset"))).toBe(false);
+	});
+
+	it("redacts fallback_credit_token in rejected request dumps and returned error diagnostics without mutating the request", async () => {
+		const token = "test-credit-token";
+		const requestBody = {
+			model: "claude-opus-4-8",
+			fallback_credit_token: token,
+			messages: [{ role: "user", content: "hi" }],
+		};
+		const creditDump: RawHttpRequestDump = { ...dump, body: requestBody };
+		const quotedMessage = `400 invalid fallback_credit_token "${token}"`;
+		const error = new HttpError(400, quotedMessage);
+
+		const payload = buildHttp400DumpPayload(creditDump, error, quotedMessage);
+		expect(payload.body).toEqual({ ...requestBody, fallback_credit_token: "[redacted]" });
+		expect(payload.errorResponse).toEqual({
+			status: 400,
+			message: '400 invalid fallback_credit_token "[redacted]"',
+		});
+		expect(requestBody.fallback_credit_token).toBe(token);
+
+		expect(await finalizeErrorMessage(error, creditDump)).toBe('400 invalid fallback_credit_token "[redacted]"');
+		expect(await finalizeErrorMessage(new HttpError(500, `500 upstream quoted ${token}`), creditDump)).toBe(
+			"500 upstream quoted [redacted]",
+		);
+	});
+
+	it("redacts issued fallback_credit_token in refusal dumps and returned messages while preserving the live reply handle", async () => {
+		const token = "test-issued-token";
+		const reply: AssistantMessage = assistant([{ type: "text", text: "partial" }], {
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-fable-5",
+			requestId: "req_refusal_1",
+			stopReason: "error",
+			stopDetails: {
+				type: "refusal",
+				category: "cyber",
+				explanation: `Refused with credit ${token}`,
+				fallback_credit_token: token,
+				fallback_has_prefill_claim: true,
+			},
+			fallbackCreditHandle: {
+				token,
+				prefillClaim: true,
+				params: {
+					model: "claude-fable-5",
+					messages: [{ role: "user", content: "hi" }],
+					max_tokens: 1024,
+					stream: true,
+				},
+				expiresAt: Date.now() + 60_000,
+			},
+		});
+		const message = `Refusal (cyber): Refused with credit ${token}`;
+
+		const payload = buildRefusalDumpPayload(dump, message, reply);
+		expect(payload.errorResponse.message).toBe("Refusal (cyber): Refused with credit [redacted]");
+		expect(payload.reply.stopDetails).toEqual({
+			type: "refusal",
+			category: "cyber",
+			explanation: "Refused with credit [redacted]",
+			fallback_credit_token: "[redacted]",
+			fallback_has_prefill_claim: true,
+		});
+		expect(await appendRawHttpRequestDumpForRefusal(message, dump, reply)).toBe(
+			"Refusal (cyber): Refused with credit [redacted]",
+		);
+		expect(reply.stopDetails?.fallback_credit_token).toBe(token);
+		expect(reply.fallbackCreditHandle?.token).toBe(token);
 	});
 });
 
