@@ -12,6 +12,7 @@ import {
 	normalizeSingularityApiBaseUrl,
 } from "../wire/singularityapi";
 import { OTARI_US_BASE_URL } from "../wire/otari";
+import { resolvePrimeTeamId } from "../wire/prime-inference";
 import { normalizeStencilCloudOrigin } from "../wire/stencil-cloud";
 
 export interface ModelCacheProviderIdOptions {
@@ -63,6 +64,9 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// account rates, and discovery is authoritative.
 	refuseless: true,
 	verda: true,
+	// Prime Inference returns team-private models when X-Prime-Team-ID is set,
+	// and runtime discovery is authoritative.
+	"prime-inference": true,
 };
 
 function stencilCacheScope(baseUrl: string, apiKey: string | undefined): string {
@@ -265,6 +269,14 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
+		}
+		case "prime-inference": {
+			// Private team models appear only when `X-Prime-Team-ID` (`PRIME_TEAM_ID`)
+			// is sent, so scope the authoritative cache by key, team, and base URL.
+			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
+			const teamId = resolvePrimeTeamId(Bun.env) ?? "";
+			const scope = `${options.apiKey ?? ""}\u0000${teamId}\u0000${baseUrl}`;
+			return `prime-inference:models-v1:${Bun.hash(scope).toString(36)}`;
 		}
 		case "singularityapi-dev":
 		case "singularityapi-tech": {

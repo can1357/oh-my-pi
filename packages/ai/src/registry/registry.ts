@@ -5,6 +5,7 @@ import { buildProviderDefinition, type ProviderTransport } from "./build";
 import { cloudflareAiGatewayTransport } from "./cloudflare-ai-gateway";
 import { kiroTransport } from "./kiro";
 import { museCodeTransport } from "./muse-code";
+import { primeInferenceTransport } from "./prime-inference";
 import { snowflakeTransport } from "./snowflake";
 import type { ProviderDefinition } from "./types";
 
@@ -19,6 +20,7 @@ const TRANSPORTS: Record<string, ProviderTransport> = {
 	"cloudflare-ai-gateway": cloudflareAiGatewayTransport,
 	kiro: kiroTransport,
 	"muse-code": museCodeTransport,
+	"prime-inference": primeInferenceTransport,
 	snowflake: snowflakeTransport,
 };
 

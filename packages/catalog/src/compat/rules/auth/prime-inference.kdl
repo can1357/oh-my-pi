@@ -1,0 +1,7 @@
+// Opens https://app.primeintellect.ai/dashboard/tokens, prompts for an API key,
+// and validates `scope.inference.write` against `/api/v1/user/whoami`.
+auth "prime-inference" {
+	name "Prime Intellect (Prime Inference)"
+	connected-name "Prime Intellect"
+	login "custom" hook="prime-inference"
+}

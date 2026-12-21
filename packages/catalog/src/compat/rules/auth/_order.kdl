@@ -13,7 +13,7 @@ login-order "stencil" "google-ai-ultra" "google" "openai-codex" "openai-codex-de
 	"vercel-ai-gateway" "cloudflare-ai-gateway" "cloudflare-workers-ai" "snowflake" "litellm" "bifrost" "kilo" "zenmux" \
 	"opencode-zen" "opencode-go" "yolo-auto" "tavily" "kagi" "exa" "parallel" "typesafe" "liquid" "nace" "subq" "ollama" "ollama-cloud" \
 	"lm-studio" "llama.cpp" "vllm" "gmi-cloud" "singularityapi-dev" "singularityapi-tech" "coralbricks" "coralbricks-subscription" "modular" \
-	"mistral" "scaleway" "otari" "verda" "sarvam"
+	"mistral" "scaleway" "otari" "verda" "sarvam" "prime-inference"
 
 // One vendor's sign-in methods, regions and plans share a row in the interactive
 // `/login` picker, placed where the first member sits in login-order; opening it

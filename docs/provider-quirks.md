@@ -1769,6 +1769,23 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/open
 - **Speech rosters are seeded, not discovered**: `/models` lists transcription (`audio->transcription`) and TTS (`text->speech`) rows only under `?output_modalities=all`, so the bundled STT rows come from the authored seed. OpenRouter's `/audio/speech` speaks the `openai-speech` wire, but every TTS upstream rejects a request without an explicit model-specific `voice` (400 "An explicit voice is required for this TTS provider.") and each accepts only some formats (e.g. Gemini TTS: `pcm`/`wav`; ElevenLabs, Kokoro, Grok, MAI-Voice: `mp3`/`pcm`). The `tts` tool omits `voice` by default, so no OpenRouter TTS rows are seeded.
 - **Spec Mapping**: `openrouterModelManagerOptions` maps `modality` (`text`/`image`), pricing per million tokens (`prompt`, `completion`, `input_cache_read`, `input_cache_write`), `context_length`, `top_provider.max_completion_tokens`, and reasoning effort ladders via `mapOpenRouterThinking`.
 
+## Prime Inference (`prime-inference`)
+
+Prime Intellect serves hosted models and third-party gateway models through one OpenAI-compatible endpoint at `https://api.pinference.ai/api/v1`. Runtime discovery treats `/v1/models` as authoritative and scopes the model cache by API key, `PRIME_TEAM_ID`, and base URL.
+
+### Auth & usage
+
+- **Interactive login (`/login prime-inference`)**: Opens `https://app.primeintellect.ai/dashboard/tokens`, prompts for an API key (`packages/ai/src/registry/oauth/prime-inference.ts`), strips an optional `Bearer ` prefix, and validates `data.scope.inference.write === true` against `GET https://api.primeintellect.ai/api/v1/user/whoami`. `/v1/models` answers 200 without a key, so validation uses `whoami` and spends no tokens.
+- **Environment variables**: `PRIME_API_KEY` supplies the bearer token directly. Setting `PRIME_TEAM_ID` attaches `X-Prime-Team-ID` to inference requests (`packages/ai/src/registry/prime-inference.ts`) and model discovery (`packages/catalog/src/wire/prime-inference.ts`) unless a request or model config already sets that header.
+- **Wire compat**: `packages/catalog/src/compat/rules/providers/prime-inference.kdl` sets `max-tokens-field "max_tokens"`, `supports-store #false`, `supports-developer-role #false`, and `supports-strict-mode #false` across the gateway, and enables Anthropic prompt-cache breakpoints on `class "anthropic"`.
+
+### Catalog model handling
+
+- **Non-chat filtering**: `primeInferenceModelManagerOptions` drops rows whose `output_modalities` (or `specs.modalities.output`) omit `"text"`, excluding transcription, embedding, rerank, and decision models.
+- **Hosted vs gateway rows**: Hosted rows supply pricing (`*_usd_per_mtok`, including zero-cost free routes), limits, modalities, tool parameters, and reasoning effort ladders. Gateway rows with `specs: null` omit context and output limits and include unroutable 404 models, so `primeInferenceModelManagerOptions` drops spec-less `gateway` rows and keeps only rows that publish specs.
+- **Reasoning & tools**: `primeInferenceAdvertisedReasoning` maps `reasoning.supported_efforts`, `reasoning.default_effort`, and `reasoning.mandatory` through `withAdvertisedEfforts`. Tool support checks both `supported_parameters` (`supported_sampling_parameters`) and `supported_features`.
+- **Bundled seed**: `prime-inference` is in `CREDENTIAL_SCOPED_PROVIDERS`, so `models.json` bundles only the reviewed `PrimeIntellect/INTELLECT-4` and `PrimeIntellect/INTELLECT-4-free` seed rows.
+
 ## Qianfan (`qianfan`)
 
 Qianfan (Baidu Cloud) provides access to Baidu's hosted model family via an OpenAI-compatible v2 API using the OpenAI Chat Completions transport. Entry points include `packages/catalog/src/compat/rules/auth/qianfan.kdl` for auth policy and API key authentication, `packages/catalog/src/compat/rules/providers/qianfan.kdl` (compiled provider entry) for catalog registration, and `packages/catalog/src/provider-models/openai-compat.ts` (`qianfanModelManagerOptions`) for model manager options.

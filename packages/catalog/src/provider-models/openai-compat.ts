@@ -64,6 +64,7 @@ import {
 	parseGitHubCopilotApiKey,
 } from "../wire/github-copilot";
 import { normalizeModalBaseUrl } from "../wire/modal";
+import { PRIME_INFERENCE_API_BASE_URL, primeInferenceTeamHeaders } from "../wire/prime-inference";
 import {
 	SINGULARITYAPI_DEV_API_BASE_URL,
 	SINGULARITYAPI_TECH_API_BASE_URL,
@@ -3181,6 +3182,143 @@ export function basetenModelManagerOptions(config?: ProviderConfig): ModelManage
 
 export function togetherModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	return createSimpleOpenAICompletionsOptions("together", "https://api.together.xyz/v1", config);
+}
+
+const PRIME_EFFORT_BY_NAME: Readonly<Record<string, Effort>> = {
+	minimal: Effort.Minimal,
+	low: Effort.Low,
+	medium: Effort.Medium,
+	high: Effort.High,
+	xhigh: Effort.XHigh,
+	max: Effort.Max,
+};
+
+function toNonNegativeNumber(value: unknown, fallback: number): number {
+	const parsed = toNumber(value);
+	return parsed !== undefined && parsed >= 0 ? parsed : fallback;
+}
+
+function readStringList(value: unknown): string[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const items: string[] = [];
+	for (const item of value) {
+		if (typeof item === "string" && item.trim()) items.push(item.trim());
+	}
+	return items;
+}
+
+function primeInferenceAdvertisedReasoning(
+	entry: OpenAICompatibleModelRecord,
+	specs: Record<string, unknown> | undefined,
+	params: string[] | undefined,
+	features: string[],
+): AdvertisedReasoning | undefined {
+	if (specs?.supports_reasoning === false) return { kind: "none" };
+	const reasoningObj = isRecord(entry.reasoning) ? entry.reasoning : undefined;
+	const supportsReasoning =
+		specs?.supports_reasoning === true || features.includes("reasoning") || reasoningObj !== undefined;
+	if (!supportsReasoning) return undefined;
+
+	const requiresEffort = toBoolean(reasoningObj?.mandatory);
+	const rawEfforts = readStringList(reasoningObj?.supported_efforts) ?? [];
+	const acceptsReasoningEffort = params === undefined || params.includes("reasoning_effort");
+	if (acceptsReasoningEffort && rawEfforts.length > 0) {
+		const efforts: Effort[] = [];
+		for (const raw of rawEfforts) {
+			const mapped = PRIME_EFFORT_BY_NAME[raw.toLowerCase()];
+			if (mapped && !efforts.includes(mapped)) efforts.push(mapped);
+		}
+		if (efforts.length > 0) {
+			const acceptsNone = rawEfforts.some(raw => raw.toLowerCase() === "none");
+			const rawDefault =
+				typeof reasoningObj?.default_effort === "string" ? reasoningObj.default_effort.toLowerCase() : undefined;
+			const defaultLevel = rawDefault ? PRIME_EFFORT_BY_NAME[rawDefault] : undefined;
+			return {
+				kind: "ladder",
+				efforts,
+				acceptsNone,
+				...(defaultLevel !== undefined && efforts.includes(defaultLevel) ? { defaultLevel } : {}),
+				...(requiresEffort !== undefined ? { requiresEffort } : {}),
+			};
+		}
+	}
+
+	return {
+		kind: "native",
+		...(requiresEffort !== undefined ? { requiresEffort } : {}),
+	};
+}
+
+export function primeInferenceModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const baseUrl = config?.baseUrl ?? PRIME_INFERENCE_API_BASE_URL;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "prime-inference",
+		defaultBaseUrl: PRIME_INFERENCE_API_BASE_URL,
+		config,
+		headers: () => primeInferenceTeamHeaders(Bun.env),
+		cacheProviderId: resolveModelCacheProviderId("prime-inference", { apiKey: config?.apiKey, baseUrl }),
+		dynamicModelsAuthoritative: true,
+		requireApiKey: true,
+		mapModel: (entry, defaults, reference) => {
+			const specs = isRecord(entry.specs) ? entry.specs : undefined;
+			// Gateway entries without specs omit context/output limits and include
+			// unroutable 404 models (e.g. openai/gpt-6.2-astra); drop them.
+			if (entry.serving === "gateway" && !specs) {
+				return null;
+			}
+			const modalities = isRecord(specs?.modalities) ? specs.modalities : undefined;
+			const outputModalities = readStringList(entry.output_modalities) ?? readStringList(modalities?.output);
+			// Drop non-chat routes (transcription, embeddings, rerank, decisions).
+			if (outputModalities && outputModalities.length > 0 && !outputModalities.includes("text")) {
+				return null;
+			}
+
+			const model = mapWithBundledReference(entry, defaults, reference);
+			const inputModalities = readStringList(entry.input_modalities) ?? readStringList(modalities?.input);
+			const params =
+				readStringList(entry.supported_parameters) ?? readStringList(entry.supported_sampling_parameters);
+			const features = readStringList(entry.supported_features) ?? [];
+			const pricing = isRecord(entry.pricing) ? entry.pricing : undefined;
+
+			const contextWindow = toPositiveNumber(
+				entry.context_window ?? specs?.context_window ?? entry.context_length,
+				model.contextWindow,
+			);
+			const rawMaxTokens = toPositiveNumber(
+				entry.max_output_tokens ?? specs?.max_output_tokens ?? entry.max_output_length,
+				model.maxTokens,
+			);
+			const maxTokens =
+				contextWindow !== null && rawMaxTokens !== null && contextWindow > 0
+					? Math.min(rawMaxTokens, contextWindow)
+					: rawMaxTokens;
+
+			const cost = pricing
+				? {
+						input: toNonNegativeNumber(pricing.input_usd_per_mtok, model.cost.input),
+						output: toNonNegativeNumber(pricing.output_usd_per_mtok, model.cost.output),
+						cacheRead: toNonNegativeNumber(pricing.cache_read_usd_per_mtok, 0),
+						cacheWrite: toNonNegativeNumber(pricing.cache_write_usd_per_mtok, 0),
+					}
+				: model.cost;
+
+			const supportsTools =
+				params && params.length > 0 ? params.includes("tools") || features.includes("tools") : model.supportsTools;
+
+			const mapped: ModelSpec<"openai-completions"> = {
+				...model,
+				name: toModelName(entry.display_name ?? entry.name, model.name),
+				input: inputModalities ? toInputCapabilities(inputModalities) : model.input,
+				cost,
+				contextWindow,
+				maxTokens,
+				...(supportsTools !== undefined ? { supportsTools } : {}),
+			};
+			const advertised = primeInferenceAdvertisedReasoning(entry, specs, params, features);
+			return withAdvertisedEfforts(mapped, advertised, false) as ModelSpec<"openai-completions">;
+		},
+	});
 }
 
 export function chutesModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
