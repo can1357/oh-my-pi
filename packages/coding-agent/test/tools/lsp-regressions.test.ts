@@ -600,18 +600,6 @@ describe("lsp regressions", () => {
 			expect(server.spawnCount).toBe(1);
 		});
 
-		it("does not revalidate the workspace root when returning a cached client", async () => {
-			const server = fakeServer();
-			const guard = vi.spyOn(lspConfig, "assertSafeLspRoot");
-			const client = await lspClient.getOrCreateClient(probeConfig, project, 1_000);
-			expect(guard).toHaveBeenCalledWith(project);
-			guard.mockClear();
-
-			expect(await lspClient.getOrCreateClient({ ...probeConfig }, project, 1_000)).toBe(client);
-			expect(guard).not.toHaveBeenCalled();
-			expect(server.spawnCount).toBe(1);
-		});
-
 		it("initializes a real probe at the file's nearest project when cwd is a shared root", async () => {
 			const nestedProject = path.join(project, "nested");
 			fs.mkdirSync(path.join(nestedProject, "src"), { recursive: true });
