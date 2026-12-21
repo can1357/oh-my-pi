@@ -187,6 +187,7 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	ttsr_triggered: true,
 	todo_reminder: true,
 	todo_auto_clear: true,
+	todo_updated: true,
 	irc_message: true,
 	notice: true,
 	thinking_level_changed: true,
@@ -268,6 +269,7 @@ function isRpcLiveFrame(value: unknown): value is RpcLiveFrame {
 const DICTATION_FRAME_TYPES: Record<string, true> = {
 	dictation_state: true,
 	dictation_transcript: true,
+	dictation_levels: true,
 	dictation_end: true,
 };
 
@@ -718,7 +720,7 @@ export class RpcClient {
 		};
 	}
 
-	/** Subscribe to draft-only dictation state, full preview, and terminal frames. */
+	/** Subscribe to draft-only dictation state, full preview, microphone level, and terminal frames. */
 	onDictation(listener: RpcDictationListener): () => void {
 		this.#dictationListeners.add(listener);
 		return () => {
@@ -882,8 +884,13 @@ export class RpcClient {
 			...state,
 			fastModeEnabled: state.fastModeEnabled === true,
 			fastModeActive: state.fastModeActive === true,
+			extendedContextEnabled: state.extendedContextEnabled === true,
+			computerActive: state.computerActive === true,
+			dictationAvailable: state.dictationAvailable === true,
 			slowModeSupported: state.slowModeSupported === true,
 			slowModeEnabled: state.slowModeEnabled === true,
+			advisorEnabled: state.advisorEnabled === true,
+			advisors: state.advisors ?? [],
 			goal: state.goal ?? null,
 			tokensPerSecond:
 				typeof state.tokensPerSecond === "number" && Number.isFinite(state.tokensPerSecond)
@@ -1243,10 +1250,11 @@ export class RpcClient {
 	}
 
 	/**
-	 * Summarize the session into a handoff document and compact it in place.
+	 * Summarize the session into a handoff document and compact it in place, or with `local` save a model-free brief
+	 * and leave the session unchanged.
 	 */
-	async handoff(customInstructions?: string): Promise<RpcHandoffResult | null> {
-		const response = await this.#send({ type: "handoff", customInstructions });
+	async handoff(options?: { customInstructions?: string; local?: boolean }): Promise<RpcHandoffResult | null> {
+		const response = await this.#send({ type: "handoff", ...options });
 		return this.#getData(response);
 	}
 

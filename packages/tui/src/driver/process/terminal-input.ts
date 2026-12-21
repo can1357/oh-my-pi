@@ -285,6 +285,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#titlePushed = false;
 	/** Re-assert bracketed paste before input and output: some hosts reset it (iTerm2's state toggle, tmux panes). */
 	#rearmPaste = false;
+	/** At most one input-side rearm per read, and only before a paste is open. */
+	#rearmPasteOnInput = false;
 	/** Glyph Protocol handshake step awaiting a reply. */
 	#glyphPhase: "idle" | "support" | "confirm" = "idle";
 	/** tmux pane APC titles were turned off for TSP (restored on stop). */
@@ -513,10 +515,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		const finish = (): void => {
 			finished = true;
 			cancelIdle?.();
-			cancelDeadline();
+			cancelDeadline?.();
 			resolve();
 		};
-		const cancelDeadline = this.#clock.schedule(DRAIN_MAX_MS, finish);
+		let cancelDeadline: (() => void) | undefined;
 		const activity = (): void => {
 			if (!flushed || finished || pending > 0) return;
 			cancelIdle?.();
@@ -533,6 +535,9 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#quiesce();
 		if (fence) this.#port.write(DA1);
 		void flush().then(() => {
+			if (finished) return;
+			// The driver bounds the flush. Only now can the last DA1 have reached the terminal.
+			cancelDeadline = this.#clock.schedule(DRAIN_MAX_MS, finish);
 			flushed = true;
 			activity();
 		}, reject);
@@ -828,9 +833,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #onError = (): void => this.#disconnected("stdin failed");
 
 	readonly #onData = (chunk: Buffer | string): void => {
-		// Recover a mode the host reset before the user's next paste (not mid-paste: one write per read).
-		if (this.#drain) this.#drain.activity();
-		else if (this.#rearmPaste && !this.#decoder.inPaste) this.#port.write("\x1b[?2004h");
+		this.#rearmPasteOnInput = !this.#drain && this.#rearmPaste && !this.#decoder.inPaste;
+		this.#drain?.activity();
 		this.#decoder.process(chunk);
 	};
 
@@ -935,6 +939,14 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#onInput(event: InputEvent): void {
 		if (!this.#started) return;
+		// Recover a reset before the next paste, but never write in response to focus loss or a reply.
+		if (
+			this.#rearmPasteOnInput &&
+			(event.type === "key" || event.type === "mouse" || (event.type === "focus" && event.focused))
+		) {
+			this.#rearmPasteOnInput = false;
+			this.#port.write("\x1b[?2004h");
+		}
 		if (event.type === "tsp" && event.verb === "r" && !this.#capabilities.tsp) {
 			try {
 				const reply = JSON.parse(event.body) as { r?: unknown };
