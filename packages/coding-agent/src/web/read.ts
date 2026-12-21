@@ -50,6 +50,13 @@ export async function readUrl(url: string, options: ReadOptions): Promise<ReadOu
 	const http = session ?? (fetchOverride ? new HttpSession(fetchOverride) : sharedHttpSession);
 	const callerHeaders = new Headers(headers?.map(({ name, value }) => [name, value]));
 	const userAgent = callerHeaders.get("user-agent");
+	// Backend-supplied extra headers are scoped to their origin: names only, values stay in the native reader.
+	// Only a step that actually carries them gets the list: a remote-reader step, or a site step carrying an
+	// exact backend name/value pair (the YouTube Parallel path builds its backend request as a site step).
+	// Other steps carry the reader's or caller's own headers, so scoping a same-named caller header there
+	// would strip the caller's header on a cross-origin redirect.
+	const backendHeaders = (readerOptions.remote ?? []).flatMap(backend => backend.headers ?? []);
+	const originScopedHeaders = [...new Set(backendHeaders.map(header => header.name))];
 	callerHeaders.delete("user-agent");
 	const reader = new Reader({
 		...readerOptions,
@@ -76,6 +83,24 @@ export async function readUrl(url: string, options: ReadOptions): Promise<ReadOu
 				requestHeaders = Array.from(merged, ([name, value]) => ({ name, value }));
 			}
 			const cap = maxBytes === undefined ? step.maxBytes : Math.min(step.maxBytes ?? maxBytes, maxBytes);
+			const scopedHeaders =
+				step.purpose === "remote"
+					? originScopedHeaders
+					: step.purpose === "site"
+						? [
+								...new Set(
+									backendHeaders
+										.filter(header =>
+											(step.headers ?? []).some(
+												sent =>
+													sent.name.toLowerCase() === header.name.toLowerCase() &&
+													sent.value === header.value,
+											),
+										)
+										.map(header => header.name),
+								),
+							]
+						: undefined;
 			response = await http.request({
 				url: target,
 				method: initial ? (method ?? step.method) : step.method,
@@ -84,6 +109,7 @@ export async function readUrl(url: string, options: ReadOptions): Promise<ReadOu
 				maxBytes: cap,
 				skipBody,
 				retry: step.retry,
+				originScopedHeaders: scopedHeaders,
 				timeoutMs,
 				signal,
 			});

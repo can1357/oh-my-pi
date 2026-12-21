@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added per-backend `headers` to `ReaderRemoteBackend`: extra request headers on remote reader calls, never replacing a header the reader sets itself ([#23438](https://github.com/can1357/oh-my-pi/pull/23438) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.8.7] - 2026-12-21
 
 ### Changed

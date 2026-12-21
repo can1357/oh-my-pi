@@ -161,6 +161,8 @@ pub struct ReaderRemoteBackend {
 	pub api_key:  Option<String>,
 	/// Override the service's default base URL.
 	pub base_url: Option<String>,
+	/// Extra request headers; a header the reader sets itself keeps its value.
+	pub headers:  Option<Vec<ReaderHeader>>,
 }
 
 /// An HTTP header. Repeated header names are preserved in the header array.
@@ -348,7 +350,17 @@ impl Reader {
 				let kind = remote::Kind::parse(&backend.kind).ok_or_else(|| {
 					Error::from_reason("Invalid remote kind: expected jina, firecrawl, or parallel")
 				})?;
-				Ok(remote::Backend { kind, api_key: backend.api_key, base_url: backend.base_url })
+				Ok(remote::Backend {
+					kind,
+					api_key: backend.api_key,
+					base_url: backend.base_url,
+					headers: backend
+						.headers
+						.unwrap_or_default()
+						.into_iter()
+						.map(|header| (header.name, header.value))
+						.collect(),
+				})
 			})
 			.collect::<Result<Vec<_>>>()?;
 		Ok(Self {

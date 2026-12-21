@@ -55,11 +55,12 @@ fn open(url: &Url, context: &Context) -> Option<Action> {
 	canonical.query_pairs_mut().append_pair("v", &id);
 	if matches!(context.setting("providers.fetch").unwrap_or("auto"), "auto" | "parallel")
 		&& let Some(backend) = context.remote(remote::Kind::Parallel)
-		&& let Some(request) = remote::parallel_request(
+		&& let Some(mut request) = remote::parallel_request(
 			backend,
 			&canonical,
 			"Extract the main content of this YouTube video page",
 		) {
+		remote::append_backend_headers(&mut request, backend);
 		let request = Fetch {
 			url:       request.url,
 			method:    "POST",
@@ -311,6 +312,7 @@ mod tests {
 			kind:     remote::Kind::Parallel,
 			api_key:  Some("parallel-token".into()),
 			base_url: Some("https://parallel.test".into()),
+			headers:  vec![("X-Proxy-Token".to_owned(), "proxy".to_owned())],
 		});
 		setup
 			.settings
@@ -326,6 +328,7 @@ mod tests {
 			count += 1;
 			assert_eq!((request.method, request.url.as_str()), ("POST", PARALLEL));
 			assert!(request.headers.iter().any(|(k, v)| k == "x-api-key" && v == "parallel-token"));
+			assert!(request.headers.iter().any(|(k, v)| k == "X-Proxy-Token" && v == "proxy"));
 			let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
 			assert_eq!(
 				body,

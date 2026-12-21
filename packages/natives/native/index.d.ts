@@ -5011,6 +5011,8 @@ export interface ReaderRemoteBackend {
   apiKey?: string
   /** Override the service's default base URL. */
   baseUrl?: string
+  /** Extra request headers; a header the reader sets itself keeps its value. */
+  headers?: Array<ReaderHeader>
 }
 
 /** Result of the requested fetch or browser load. */
