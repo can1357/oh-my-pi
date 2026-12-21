@@ -2,7 +2,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AudioContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -21,6 +21,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { parseLoopArgs } from "@oh-my-pi/pi-coding-agent/modes/loop-limit";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import type { Skill } from "../src/extensibility/skills";
 import { Composer } from "../src/ui/composer/composer";
 
@@ -217,8 +218,12 @@ describe("queue shorthand sent while a turn streams", () => {
 			isKnownSlashCommand: (text: string) => helpers.isKnownSlashCommand(text),
 			flushCompactionQueue: (options?: { willRetry?: boolean; step?: boolean }) =>
 				helpers.flushCompactionQueue(options),
-			queueCompactionMessage: (...args: Parameters<UiHelpers["queueCompactionMessage"]>) =>
-				helpers.queueCompactionMessage(...args),
+			queueCompactionMessage: (
+				text: string,
+				mode: "steer" | "followUp",
+				images?: ImageContent[],
+				options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; audios?: AudioContent[] },
+			) => helpers.queueCompactionMessage(text, mode, images, options),
 			restoreCompactionQueueToEditor: (status?: string) => input.restoreCompactionQueueToEditor(status),
 			waitForSubmissionDispatches: () => input.waitForSubmissionDispatches(),
 			runQueuedStepsAtYield: () => {
