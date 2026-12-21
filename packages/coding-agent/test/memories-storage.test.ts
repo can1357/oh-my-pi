@@ -204,6 +204,48 @@ describe("memories/storage", () => {
 		}
 	});
 
+	// If this regresses, a startup whose candidates another startup claims between its first read and its write lock
+	// claims none of the past sessions still waiting: it tries only the jobs the other startup now runs.
+	test("claimStage1Jobs claims what is still claimable once another connection claims its candidates first", () =>
+		withDb(db => {
+			upsertThreads(
+				db,
+				["t1", "t2", "t3", "t4"].map((id, index) => thread(id, NOW - 13 * 3600 - index)),
+			);
+			const params = { ...stage1Params, maxRolloutsPerStartup: 2 };
+			const peer = openMemoryDb(dbPath);
+			try {
+				let peerClaims: string[] = [];
+				const transaction = db.transaction.bind(db);
+				vi.spyOn(db, "transaction").mockImplementation(insideTransaction => {
+					peerClaims = claimStage1Jobs(peer, { ...params, workerId: "peer-worker" }).map(claim => claim.threadId);
+					return transaction(insideTransaction);
+				});
+
+				const claims = claimStage1Jobs(db, params);
+
+				expect({
+					peerClaims,
+					claims: claims.map(claim => claim.threadId),
+					owners: db
+						.query<{ job_key: string; worker_id: string }, []>(
+							"SELECT job_key, worker_id FROM jobs WHERE kind = 'memory_stage1' ORDER BY job_key",
+						)
+						.all(),
+				}).toEqual({
+					peerClaims: ["t1", "t2"],
+					claims: ["t3"],
+					owners: [
+						{ job_key: "t1", worker_id: "peer-worker" },
+						{ job_key: "t2", worker_id: "peer-worker" },
+						{ job_key: "t3", worker_id: "test-worker" },
+					],
+				});
+			} finally {
+				closeMemoryDb(peer);
+			}
+		}));
+
 	// If this regresses, each startup's claim and each project clear walk the whole threads table, or the claim
 	// finds each stage-1 job without the index of its key.
 	test("claims and project clears find threads and jobs through indexes", () =>
