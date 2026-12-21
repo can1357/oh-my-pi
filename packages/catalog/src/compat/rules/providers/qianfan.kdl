@@ -3,6 +3,8 @@
 provider "qianfan" {
 	default-model "deepseek-v3.2"
 	env "QIANFAN_API_KEY"
+	// Baidu search (`/v2/ai_search/web_search`) on the same Qianfan key.
+	web-search "qianfan"
 	discovery label="Qianfan"
 
 	// residue: taxonomy ranks and exact globs do not isolate these models.
