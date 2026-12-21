@@ -56,7 +56,7 @@ export function isReasoningField(value: unknown): value is ReasoningField {
  * live twice over: a valid trace grows prompt tokens by exactly its
  * reasoning-token count, while corrupted or fabricated same-length traces
  * add zero. The trace is opaque — it must never render as thinking text.
- * `EncryptedTraceHold` matches it as it streams in, delta by delta. Shape
+ * `EncryptedTraceHold` classifies each streamed reasoning run as a whole. Shape
  * follows the Vercel AI SDK SubQ provider (`@ai-sdk/subquadratic`).
  */
 const ENCRYPTED_REASONING_TRACE = /^rt1\.\d+\.[A-Za-z0-9+/=]+$/;

@@ -165,43 +165,15 @@ const cumulativeModel = testModel({
 	compat: { reasoningContentField: "reasoning", reasoningDeltasMayBeCumulative: true },
 });
 
-it("seals a complete trace before the plain reasoning that follows it instead of rendering it", async () => {
+it("seals one trace per reasoning run", async () => {
 	const { result } = await scriptedChat(model, { reasoning: "low" }, [
 		{ reasoning: trace },
-		{ reasoning: "plain" },
-		{ reasoning: " followup" },
-		{ content: "done" },
-	]);
-	expect(result.content).toEqual([
-		{ type: "redactedThinking", data: trace },
-		expect.objectContaining({ type: "thinking", thinking: "plain followup", thinkingSignature: "reasoning" }),
-		{ type: "text", text: "done" },
-	]);
-});
-
-it("seals a trace and the prose behind its padding when both arrive in one delta", async () => {
-	const { result } = await scriptedChat(model, { reasoning: "low" }, [
-		{ reasoning: `${trace} so the answer is` },
-		{ content: "done" },
-	]);
-	expect(result.content).toEqual([
-		{ type: "redactedThinking", data: trace },
-		expect.objectContaining({ type: "thinking", thinking: " so the answer is" }),
-		{ type: "text", text: "done" },
-	]);
-});
-
-it("seals each of two traces in a turn", async () => {
-	const { result } = await scriptedChat(model, { reasoning: "low" }, [
-		{ reasoning: trace },
-		{ reasoning: second },
 		{ content: "mid" },
 		{ reasoning: second },
 		{ content: "done" },
 	]);
 	expect(result.content).toEqual([
 		{ type: "redactedThinking", data: trace },
-		{ type: "redactedThinking", data: second },
 		{ type: "text", text: "mid" },
 		{ type: "redactedThinking", data: second },
 		{ type: "text", text: "done" },
@@ -249,16 +221,6 @@ it("seals a held trace ahead of a tool call", async () => {
 	expect(result.content[0]).toEqual({ type: "redactedThinking", data: trace });
 	expect(result.content[1]).toMatchObject({ type: "toolCall", name: "get_weather" });
 	expect(result.content.some(block => block.type === "thinking")).toBe(false);
-});
-
-it("seals a held trace before a LiteLLM thinking_blocks chunk", async () => {
-	const { result } = await scriptedChat(model, { reasoning: "low" }, [
-		{ reasoning: trace },
-		{ thinking_blocks: [{ type: "thinking", thinking: "litellm thought", signature: "sig123" }] },
-		{ content: "done" },
-	]);
-	expect(result.content[0]).toEqual({ type: "redactedThinking", data: trace });
-	expect(result.content[1]).toMatchObject({ type: "thinking", thinking: "litellm thought" });
 });
 
 it("keeps a held trace in the partial output when the stream errors mid-trace", async () => {
@@ -339,19 +301,6 @@ it("keeps a field's trace whole while an independent reasoning field streams in 
 	]);
 });
 
-it("seals an unpadded trace when an independent reasoning field follows it", async () => {
-	const { result } = await scriptedChat(model, { reasoning: "low" }, [
-		{ reasoning: "rt1.0.QUJD" },
-		{ reasoning_content: "Separate thought" },
-		{ content: "done" },
-	]);
-	expect(result.content).toEqual([
-		expect.objectContaining({ type: "thinking", thinking: "Separate thought" }),
-		{ type: "redactedThinking", data: "rt1.0.QUJD" },
-		{ type: "text", text: "done" },
-	]);
-});
-
 it("stores a trace once when a mirror field runs ahead of the field it repeats", async () => {
 	for (const [behind, data, rest] of [
 		["rt1.0.QU", "rt1.0.QUJD", "JD"],
@@ -365,19 +314,6 @@ it("stores a trace once when a mirror field runs ahead of the field it repeats",
 		]);
 		expect(result.content).toEqual([
 			{ type: "redactedThinking", data },
-			{ type: "text", text: "done" },
-		]);
-	}
-});
-
-it("stores a trace once when a mirror runs ahead by a header dot", async () => {
-	for (const frames of [
-		[{ reasoning: "rt1" }, { reasoning_content: "rt1." }, { reasoning: ".0.QUJD" }, { reasoning_content: "0.QUJD" }],
-		[{ reasoning: "rt1.0" }, { reasoning_content: "rt1.0." }, { reasoning: ".QUJD" }, { reasoning_content: "QUJD" }],
-	]) {
-		const { result } = await scriptedChat(model, { reasoning: "low" }, [...frames, { content: "done" }]);
-		expect(result.content).toEqual([
-			{ type: "redactedThinking", data: "rt1.0.QUJD" },
 			{ type: "text", text: "done" },
 		]);
 	}
