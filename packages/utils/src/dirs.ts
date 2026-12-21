@@ -891,13 +891,18 @@ export function captureDeveloperPluginStateRoots(): void {
 captureDeveloperPluginStateRoots();
 
 const TEST_PLUGIN_STATE_DIR_PREFIX = "omp-test-plugins-";
+/** The exact name {@link testPluginStatePath} gives a process's directory: `<prefix><pid>-<uuid>`. */
+const TEST_PLUGIN_STATE_DIR_NAME = new RegExp(
+	`^${TEST_PLUGIN_STATE_DIR_PREFIX}(\\d+)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`,
+);
 let testPluginStateRoot: string | undefined;
 
 /**
  * Removes the plugin state directories of `bun test` processes that have stopped, which their
  * names (`omp-test-plugins-<pid>-<uuid>`) tell. A `bun test` process emits no `exit`, also after
  * a timeout, so it cannot remove its own directory; the next test process that makes one does.
- * A directory it cannot remove (another user's) stays.
+ * The OS temp dir is shared, so only a real directory of that exact name, owned by this user,
+ * goes: another entry with the prefix, a file, a link, or another user's directory stays.
  */
 function removeStoppedTestPluginStateDirs(tmpDir: string): void {
 	let entries: string[];
@@ -906,12 +911,15 @@ function removeStoppedTestPluginStateDirs(tmpDir: string): void {
 	} catch {
 		return;
 	}
+	const uid = process.getuid?.();
 	for (const entry of entries) {
-		if (!entry.startsWith(TEST_PLUGIN_STATE_DIR_PREFIX)) continue;
-		const pid = Number.parseInt(entry.slice(TEST_PLUGIN_STATE_DIR_PREFIX.length), 10);
-		if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || isPidAlive(pid)) continue;
+		const pid = Number(TEST_PLUGIN_STATE_DIR_NAME.exec(entry)?.[1]);
+		if (!pid || pid === process.pid || isPidAlive(pid)) continue;
+		const dir = path.join(tmpDir, entry);
 		try {
-			fs.rmSync(path.join(tmpDir, entry), { recursive: true, force: true });
+			const stat = fs.lstatSync(dir);
+			if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid)) continue;
+			fs.rmSync(dir, { recursive: true, force: true });
 		} catch {}
 	}
 }

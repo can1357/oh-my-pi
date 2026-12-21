@@ -297,15 +297,26 @@ test("resolves the plugin paths", () => {
 
 	// A `bun test` process emits no `exit`, also after a timeout, so the plugin state directory it
 	// made outlives it; the next test process that makes one removes those of stopped processes.
-	it("removes the plugin state directories of stopped test processes and keeps a live one's", async () => {
+	// The OS temp dir is shared, so only a directory of the exact generated name goes: not another
+	// entry with that prefix, not a file, and not a link (whose target must survive).
+	it("removes the plugin state directories of stopped test processes and nothing else", async () => {
 		const home = path.join(scratch, "developer-home");
 		const tmp = path.join(scratch, "tmp");
 		fs.mkdirSync(path.join(home, ".omp"), { recursive: true });
 		const stopped = Bun.spawn([process.execPath, "-e", ""]);
 		await stopped.exited;
-		const stoppedDir = path.join(tmp, `omp-test-plugins-${stopped.pid}-left-behind`);
-		const liveDir = path.join(tmp, `omp-test-plugins-${process.pid}-in-use`);
-		for (const dir of [stoppedDir, liveDir]) fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
+		const named = (pid: number) => path.join(tmp, `omp-test-plugins-${pid}-${crypto.randomUUID()}`);
+		const stoppedDir = named(stopped.pid);
+		const liveDir = named(process.pid);
+		const otherDir = path.join(tmp, `omp-test-plugins-${stopped.pid}-backup`);
+		const namedFile = named(stopped.pid);
+		const namedLink = named(stopped.pid);
+		const linkTarget = path.join(scratch, "link-target");
+		for (const dir of [stoppedDir, liveDir, otherDir, linkTarget]) {
+			fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
+		}
+		fs.writeFileSync(namedFile, "");
+		fs.symlinkSync(linkTarget, namedLink, "junction");
 		await runChildTest(
 			scratch,
 			home,
@@ -318,9 +329,10 @@ test("resolves the plugin paths", () => {
 `,
 			{ TMPDIR: tmp, TMP: tmp, TEMP: tmp },
 		);
-		expect({ stopped: fs.existsSync(stoppedDir), live: fs.existsSync(liveDir) }).toEqual({
-			stopped: false,
-			live: true,
-		});
+		expect(
+			[stoppedDir, liveDir, otherDir, namedFile, namedLink, path.join(linkTarget, "plugins")].map(entry =>
+				fs.existsSync(entry),
+			),
+		).toEqual([false, true, true, true, true, true]);
 	}, 30_000);
 });
