@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added opt-in `eval.speculation.enabled` to start literal JavaScript `completion()` calls before eval runs. Unused requests may incur charges. Set `eval.speculation.maxPerTurn` to cap launches ([#15773](https://github.com/can1357/oh-my-pi/pull/15773) by [@mvid](https://github.com/mvid))
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
