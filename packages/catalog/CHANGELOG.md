@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the OpenKodo provider with `/login openkodo`, `OPENKODO_API_KEY`, live discovery of chat models from the credential-scoped `/v1/models` roster (excluding image and video SKUs), and the bundled `deepseek-v4.1-flash-1214` default model ([#23396](https://github.com/can1357/oh-my-pi/pull/23396) by [@brunosmessias](https://github.com/brunosmessias))
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed

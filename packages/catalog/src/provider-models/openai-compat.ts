@@ -5790,6 +5790,60 @@ export function scalewayModelManagerOptions(config?: ProviderConfig): ModelManag
 	});
 }
 
+/** OpenKodo: credential-scoped `/v1/models` chat roster; chat rows advertise `tools`, and the bundled seed carries prices. */
+function mapOpenKodoModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+	reference: ModelSpec<"openai-completions"> | undefined,
+): ModelSpec<"openai-completions"> | null {
+	if (!Array.isArray(entry.supported_parameters) || !entry.supported_parameters.includes("tools")) return null;
+	const model = mapWithBundledReference(entry, defaults, reference);
+	const reasoningInfo = isRecord(entry.reasoning) ? entry.reasoning : undefined;
+	const reasoning =
+		typeof reasoningInfo?.supported === "boolean"
+			? reasoningInfo.supported
+			: typeof entry.reasoning === "boolean"
+				? entry.reasoning
+				: (reference?.reasoning ?? false);
+	const levels = Array.isArray(entry.reasoning_efforts)
+		? entry.reasoning_efforts
+		: reasoningInfo && Array.isArray(reasoningInfo.efforts)
+			? reasoningInfo.efforts
+			: undefined;
+	const efforts = reasoning ? parseWireEfforts(levels) : [];
+	const acceptsNone = levels?.includes("none") ?? false;
+	const advertised: AdvertisedReasoning = !reasoning
+		? { kind: "none" }
+		: efforts.length > 0
+			? { kind: "ladder", efforts, acceptsNone, requiresEffort: !acceptsNone }
+			: { kind: "native" };
+	const mapped = withAdvertisedEfforts(model, advertised, false) as ModelSpec<"openai-completions">;
+	const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
+	const inputModalities = architecture?.input_modalities;
+	return Array.isArray(inputModalities) ? { ...mapped, input: toInputCapabilities(inputModalities) } : mapped;
+}
+
+/** OpenKodo: credential-scoped authoritative `/v1/models`; the seed row is the sole bundled price reference. */
+export function openkodoModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("openkodo") ?? "https://api.openkodo.ai/v1";
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "openkodo",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("openkodo", {
+			apiKey: config?.apiKey,
+			baseUrl: config?.baseUrl ?? defaultBaseUrl,
+		}),
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		dynamicModelsAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		mapModel: mapOpenKodoModel,
+	});
+}
+
 /** Verda: authoritative per-project roster; the KDL seed is each live row's reference. */
 export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("verda")!;

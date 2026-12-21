@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the OpenKodo usage provider (5h, 7d, and monthly windows) and OpenCode Go-style key ranking (5h primary, 7d secondary, monthly display-only) ([#23396](https://github.com/can1357/oh-my-pi/pull/23396) by [@brunosmessias](https://github.com/brunosmessias))
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed
