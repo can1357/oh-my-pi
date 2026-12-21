@@ -178,17 +178,66 @@ describe("write tool batch flush under lsp.formatOnWrite", () => {
 			{ id: "b", name: "write" },
 		];
 		const tool = new WriteTool(session);
+		const results: Array<{ content: Array<{ type: string; text?: string }> }> = [];
 		for (const [index, { id }] of calls.entries()) {
 			const toolCall: ToolCallContext = { batchId, index, total: calls.length, toolCalls: calls };
 			const params = { path: path.join(root, `${id}.ts`), content: `const ${id}=1\n` };
-			await tool.execute(id, params, undefined, undefined, { ...context, toolCall });
+			results.push(await tool.execute(id, params, undefined, undefined, { ...context, toolCall }));
 		}
 		await journal.flush();
+
+		// Only the flushing entry has the formatting it reports on; the earlier
+		// entry's bytes are formatted by the flush, after it returned.
+		expect(results[0].content.map(part => part.text).join("\n")).not.toMatch(/reformatted on write/);
+		expect(results[1].content.map(part => part.text).join("\n")).toMatch(/reformatted on write/);
 
 		expect(await Bun.file(path.join(root, "a.ts")).text()).toBe("const a = 1;\n");
 		const draft = await createDraft({ cwd: root, journal, caller: "Main" });
 		expect(draft.selection().map(change => change.path)).toEqual(["a.ts", "b.ts"]);
 		expect(draft.summary()).not.toContain("unrecorded change");
+	});
+
+	it("reports reformatting when formatOnWrite changes a single write's bytes", async () => {
+		const root = await repoDir("omp-write-reformat-");
+		const session: ToolSession = {
+			cwd: root,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({ "lsp.formatOnWrite": true, "lsp.diagnosticsOnWrite": false }),
+			enableLsp: true,
+		};
+		const context: AgentToolContext = {
+			sessionManager,
+			modelRegistry: new ModelRegistry(authStorage, path.join(root, ".models.yml")),
+			model: undefined,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+		};
+		const tool = new WriteTool(session);
+		const drifted = await tool.execute(
+			"drifted",
+			{ path: path.join(root, "drifted.ts"), content: "const a=1\n" },
+			undefined,
+			undefined,
+			context,
+		);
+		const formatted = await tool.execute(
+			"formatted",
+			{ path: path.join(root, "formatted.ts"), content: "const b = 1;\n" },
+			undefined,
+			undefined,
+			context,
+		);
+
+		expect(await Bun.file(path.join(root, "drifted.ts")).text()).toBe("const a = 1;\n");
+		expect(drifted.content.map(part => (part.type === "text" ? (part.text ?? "") : "")).join("\n")).toMatch(
+			/reformatted on write/,
+		);
+		expect(formatted.content.map(part => (part.type === "text" ? (part.text ?? "") : "")).join("\n")).not.toMatch(
+			/reformatted on write/,
+		);
 	});
 });
 
