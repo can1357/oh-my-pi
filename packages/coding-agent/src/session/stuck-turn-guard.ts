@@ -18,6 +18,7 @@ import type { AgentMessage, AgentTurnEndContext } from "@oh-my-pi/pi-agent-core"
 import { type ChoiceAnswer, type Judge, judgeQuestions } from "@oh-my-pi/pi-ai";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
+import type { SecretObfuscator } from "../secrets/obfuscator";
 import questionFile from "../prompts/judge/stuck-turn.json" with { type: "json" };
 import stuckTurnNudgeTemplate from "../prompts/system/stuck-turn-nudge.md" with { type: "text" };
 import { buildSessionCut } from "./session-cut";
@@ -59,6 +60,8 @@ export interface StuckTurnGuardHost extends TurnEndCorrectiveSink {
 	promptGeneration(): number;
 	/** Whether plan mode (read-only until approval) is on; the guard does not run then. */
 	planModeEnabled(): boolean;
+	/** The session's secret obfuscator; its secrets are masked before the judge sees the session. */
+	obfuscator(): SecretObfuscator | undefined;
 }
 
 /** A verdict being asked for one completed turn; settle it with {@link StuckTurnGuard.settle}. */
@@ -81,13 +84,20 @@ export function stuckProbability(answer: ChoiceAnswer<StuckTurnMode>): number {
 	return total;
 }
 
-/** Whether every probability names a mode and lies in 0..1; judges past the discriminant are not trusted. */
+/** How far from 1 a distribution may total: each option's probability may be rounded on the wire. */
+const PROBABILITY_TOTAL_TOLERANCE = 0.05;
+
+/** Whether the probabilities name modes, lie in 0..1, and total 1; judges past the discriminant are not trusted. */
 function fitsModes(answer: ChoiceAnswer<StuckTurnMode>): boolean {
 	const probabilities: unknown = answer.probabilities;
 	if (typeof probabilities !== "object" || probabilities === null) return false;
-	return Object.entries(probabilities).every(
-		([mode, value]) => mode in questionFile.mode.criteria && typeof value === "number" && value >= 0 && value <= 1,
-	);
+	let total = 0;
+	for (const [mode, value] of Object.entries(probabilities)) {
+		if (!(mode in questionFile.mode.criteria) || typeof value !== "number" || !(value >= 0 && value <= 1))
+			return false;
+		total += value;
+	}
+	return Math.abs(total - 1) <= PROBABILITY_TOTAL_TOLERANCE;
 }
 
 /** Counts consecutive stuck turns of a run and nudges the model once a streak reaches the strike count. */
@@ -105,12 +115,17 @@ export class StuckTurnGuard {
 	/**
 	 * Starts the verdict for a completed tool-call turn, so the ask runs while
 	 * the rest of the turn-end work does. `undefined` when the guard is off, plan
-	 * mode is on, or the turn ends the run (no next request would carry a nudge).
+	 * mode is on, the turn ran no tools or is not finished (the next request
+	 * continues it), or the turn ends the run (no next request would carry a
+	 * nudge). `corrected` (another guard already corrected this turn) resets the
+	 * streak without asking, so that corrective gets a full streak of turns before
+	 * this guard can stack a second.
 	 */
 	ask(
 		messages: readonly AgentMessage[],
 		context: AgentTurnEndContext | undefined,
 		signal: AbortSignal | undefined,
+		corrected: boolean,
 	): PendingStuckVerdict | undefined {
 		// Plan mode is read-only until approval: a nudge to act would contradict it.
 		if (cfgModelStuckTurnGuardEnabled.get(this.#host.settings) !== true || this.#host.planModeEnabled()) {
@@ -122,22 +137,22 @@ export class StuckTurnGuard {
 			this.#generation = generation;
 			this.#strikes = 0;
 		}
-		if (context?.message.role !== "assistant" || !context.willContinue || signal?.aborted) return undefined;
+		if (corrected) {
+			this.#strikes = 0;
+			return undefined;
+		}
+		if (!context?.willContinue || context.continuesTurn || context.toolResults.length === 0) return undefined;
+		if (signal?.aborted) return undefined;
 		return { answer: this.#judge(messages, signal) };
 	}
 
 	/**
 	 * Counts the verdict toward the streak and injects the nudge into `messages`
-	 * when the streak reaches the strike count. `corrected` (another guard
-	 * already corrected this turn) resets the streak instead of counting it.
+	 * when the streak reaches the strike count.
 	 */
-	async settle(
-		messages: AgentMessage[],
-		pending: PendingStuckVerdict,
-		options: { signal?: AbortSignal; corrected?: boolean } = {},
-	): Promise<void> {
+	async settle(messages: AgentMessage[], pending: PendingStuckVerdict, signal?: AbortSignal): Promise<void> {
 		const answer = await pending.answer;
-		if (options.signal?.aborted) return;
+		if (signal?.aborted) return;
 		if (!answer) {
 			this.#strikes = 0;
 			return;
@@ -147,16 +162,13 @@ export class StuckTurnGuard {
 		const strikesNeeded = cfgModelStuckTurnGuardStrikes.get(settings);
 		const probability = stuckProbability(answer);
 		const stuck = probability >= threshold;
-		// A turn another guard corrected starts the streak over, so its corrective
-		// gets a full streak of turns before this one can stack a second.
-		this.#strikes = stuck && !options.corrected ? this.#strikes + 1 : 0;
+		this.#strikes = stuck ? this.#strikes + 1 : 0;
 		const due = this.#strikes >= strikesNeeded;
 		logger.debug("stuck-turn guard verdict", {
 			choice: answer.choice,
 			stuckProbability: probability,
 			threshold,
 			stuck,
-			corrected: options.corrected === true,
 			strikes: this.#strikes,
 			nudge: due,
 		});
@@ -187,7 +199,11 @@ export class StuckTurnGuard {
 		signal: AbortSignal | undefined,
 	): Promise<ChoiceAnswer<StuckTurnMode> | undefined> {
 		try {
-			const state = buildSessionCut(messages, STUCK_TURN_CUT_TOKENS);
+			const state = buildSessionCut(messages, STUCK_TURN_CUT_TOKENS, this.#host.obfuscator());
+			if (!state) {
+				logger.debug("stuck-turn guard: the latest turns exceed the judge's budget; not asking");
+				return undefined;
+			}
 			const timeout = AbortSignal.timeout(this.#timeoutMs);
 			const { answers } = await this.#host
 				.judge()

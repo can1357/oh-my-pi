@@ -66,7 +66,7 @@ describe("buildSessionCut", () => {
 			),
 		];
 
-		const cut = buildSessionCut(messages, 24_576);
+		const cut = buildSessionCut(messages, 24_576)!;
 
 		const goal = cut.goal.split("\n");
 		expect(goal).toHaveLength(3);
@@ -80,7 +80,7 @@ describe("buildSessionCut", () => {
 		expect(JSON.stringify(cut)).not.toContain("secret plan");
 		const call = assistant.tool_calls![0] as SessionCutCall;
 		expect(call.tool).toBe("bash");
-		expect(call.result).toStartWith("ok, 60 chars (omitted): 3 pass; 1 fail; Ran 4 tests across 1 file.; starts ");
+		expect(call.result).toStartWith("ok, 60 chars (omitted): starts ");
 	});
 
 	it("fits the budget by wearing down old entries, keeping the first message and the newest entries whole", () => {
@@ -98,7 +98,7 @@ describe("buildSessionCut", () => {
 		}
 		const budget = 3000;
 
-		const cut = buildSessionCut(messages, budget);
+		const cut = buildSessionCut(messages, budget)!;
 
 		expect(new Tokenizer().countTokens(JSON.stringify(cut))).toBeLessThanOrEqual(budget);
 		const entries = cut.history.filter((entry): entry is SessionCutEntry => "role" in entry);
@@ -116,10 +116,28 @@ describe("buildSessionCut", () => {
 		);
 	});
 
+	it("returns no cut when the newest entries alone exceed the budget", () => {
+		const batch = turn(1, "Reading everything.", "rg parser", "x".repeat(2000));
+		const [reply, result] = batch;
+		if (reply?.role !== "assistant" || result?.role !== "toolResult")
+			throw new Error("Expected a call and its result");
+		const ids = Array.from({ length: 200 }, (_, i) => `parallel-${i}`);
+		const messages: AgentMessage[] = [
+			user("fix it"),
+			{
+				...reply,
+				content: ids.map(id => ({ type: "toolCall", id, name: "bash", arguments: { command: `rg ${id}` } })),
+			},
+			...ids.map(toolCallId => ({ ...result, toolCallId })),
+		];
+
+		expect(buildSessionCut(messages, 3000)).toBeUndefined();
+	});
+
 	it("leaves a session that fits untouched", () => {
 		const messages: AgentMessage[] = [user("fix it"), ...turn(1, "Looking.", "rg foo", "src/foo.ts:1:foo")];
 
-		const cut = buildSessionCut(messages, 24_576);
+		const cut = buildSessionCut(messages, 24_576)!;
 
 		expect(cut.history).toEqual([
 			{ i: 0, role: "user", text: "fix it" },
@@ -146,7 +164,7 @@ describe("buildSessionCut", () => {
 			...turn(1, "Second look.", "rg bar", "second output, longer"),
 		];
 
-		const cut = buildSessionCut(messages, 24_576);
+		const cut = buildSessionCut(messages, 24_576)!;
 
 		const results = (cut.history as SessionCutEntry[])
 			.filter(entry => entry.role === "assistant")

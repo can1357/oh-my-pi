@@ -4,9 +4,8 @@
  * The goal is the user's last {@link GOAL_PROMPTS} requests. The history holds
  * the user's messages, the harness's (nudges, reminders, summaries), the
  * assistant's replies without their reasoning, and each tool call with its
- * input and a short result note in place of the output: status, size, a test or
- * lint tally when one is detectable, and the output's first
- * {@link RESULT_HEAD_CHARS} characters. Ported from nace-ai/intern's
+ * input and a short result note in place of the output: status, size, and the
+ * output's first {@link RESULT_HEAD_CHARS} characters. Ported from nace-ai/intern's
  * `session_cut.py` (Apache-2.0), where the notes raised System 1's answers to
  * session question probes from 84% to 95%.
  *
@@ -15,10 +14,13 @@
  * texts abridged to head and tail, oldest first; old texts collapsed to an
  * omission note; old calls shortened to one line; then the oldest entries left
  * out behind one note. The first message and the newest {@link PINNED_ENTRIES}
- * are never collapsed, shortened, or left out.
+ * are never collapsed, shortened, or left out; when they alone exceed the budget
+ * there is no cut.
  */
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { obfuscateMessages } from "../secrets/message-transform";
+import type { SecretObfuscator } from "../secrets/obfuscator";
 import { convertToLlm, isUserAuthoredMessage, textFromContent } from "./messages";
 
 /** Newest history entries kept whole: about the last three turns the stuck judge compares. */
@@ -27,16 +29,8 @@ const GOAL_PROMPTS = 3;
 const GOAL_CHARS = 500;
 const INPUT_CHARS = [1000, 200, 60] as const;
 const RESULT_HEAD_CHARS = 300;
-const TALLY_CHARS = 120;
 const TEXT_HEAD = 400;
 const TEXT_TAIL = 150;
-
-/** A command that runs tests, a linter, or a type checker, whose output may end in a tally. */
-const CHECK_COMMAND =
-	/(?:^|[\s;&|()'"])(?:bun\s+(?:run\s+)?(?:test|check|lint)|npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|pytest|jest|vitest|mocha|cargo\s+(?:test|nextest|clippy|check)|go\s+test|tsc|eslint|oxlint|biome|ruff|mypy|pyright|basedpyright)(?:\s|$)/;
-/** Summary lines of common test runners, linters, and type checkers. */
-const TALLY_LINE =
-	/^(?:(?:=+ )?(?:\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?),? ?)+in [\d.]+s.*|\d+ (?:pass|fail)|Ran \d+ tests? across .*|Tests?:\s+.*\d+ (?:passed|failed|total).*|Tests\s+\d+ (?:passed|failed).*|test result: .*|Found \d+ (?:errors?|warnings?).*|\S \d+ problems? \(.*\)|All checks passed!|Success: no issues found.*|\d+ errors?, \d+ warnings?.*)$/;
 
 /** One tool call as the cut shows it: input cut to fit and a note in place of the output. */
 export type SessionCutCall = { id: string; tool: string; input: string; result: string };
@@ -86,27 +80,9 @@ function abridge(text: string): string {
 	return `${text.slice(0, TEXT_HEAD)}\n[… ${text.length - TEXT_HEAD - TEXT_TAIL} chars omitted …]\n${text.slice(-TEXT_TAIL)}`;
 }
 
-/** A check's tally (tests, a linter, a type checker); undefined for anything that is not a check. */
-export function checkTally(command: string | undefined, output: string): string | undefined {
-	if (!command || !CHECK_COMMAND.test(command)) return undefined;
-	const found: string[] = [];
-	for (const raw of output.split("\n")) {
-		const line = raw.trim().replace(/^=+\s*|\s*=+$/g, "");
-		if (TALLY_LINE.test(line)) found.push(line);
-	}
-	// Runners such as `bun test` split one tally over lines (`3 pass`, `1 fail`, `Ran 4 tests …`).
-	return found.length > 0 ? truncate(found.slice(-3).join("; "), TALLY_CHARS) : undefined;
-}
-
-function outcomeOf(call: { name: string; arguments: Record<string, unknown> }, output: string): string | undefined {
-	const command =
-		call.name === "bash" && typeof call.arguments.command === "string" ? call.arguments.command : undefined;
-	const parts: string[] = [];
-	const tally = checkTally(command, output);
-	if (tally) parts.push(tally);
+function outcomeOf(output: string): string | undefined {
 	const folded = output.split(/\s+/).filter(Boolean).join(" ");
-	if (folded) parts.push(`starts ${JSON.stringify(truncate(folded, RESULT_HEAD_CHARS))}`);
-	return parts.length > 0 ? parts.join("; ") : undefined;
+	return folded ? `starts ${JSON.stringify(truncate(folded, RESULT_HEAD_CHARS))}` : undefined;
 }
 
 function callNote(call: CutCall): string {
@@ -125,56 +101,87 @@ function callLine(call: CutCall): string {
 	return call.outcome ? `${line}: ${call.outcome}` : line;
 }
 
-/** Text of a non-assistant message as the model reads it, through the session's own LLM conversion. */
-function llmText(message: AgentMessage): string {
-	return convertToLlm([message])
-		.filter(converted => converted.role === "user" || converted.role === "developer")
-		.map(converted => textFromContent(converted.content))
-		.filter(Boolean)
-		.join("\n\n");
-}
-
 function isOperatorMessage(message: AgentMessage): boolean {
 	if (message.role === "user") return !message.synthetic && message.attribution !== "agent";
 	return message.role === "custom" && isUserAuthoredMessage(message);
 }
 
-function sessionMessages(messages: readonly AgentMessage[]): CutMessage[] {
+/** One session message as the model reads it; a harness message can convert to several. */
+interface ProjectedMessage {
+	role: SessionCutEntry["role"] | "toolResult";
+	parts: Message[];
+}
+
+/**
+ * The session in the form requests send it, with the obfuscator's secrets
+ * masked. Masking runs over the whole list before anything is cut: a secret cut
+ * short would no longer match, and one a regex finds in one message is masked in
+ * the others too.
+ */
+function projectMessages(
+	messages: readonly AgentMessage[],
+	obfuscator: SecretObfuscator | undefined,
+): ProjectedMessage[] {
+	const projected = messages.map((message): ProjectedMessage => {
+		if (message.role === "assistant" || message.role === "toolResult")
+			return { role: message.role, parts: [message] };
+		const operator = isOperatorMessage(message);
+		// A user message keeps its own text; converting it could add the steering envelope.
+		if (operator && message.role === "user") return { role: "user", parts: [message] };
+		const parts = convertToLlm([message], undefined, obfuscator).filter(
+			converted => converted.role === "user" || converted.role === "developer",
+		);
+		return { role: operator ? "user" : "harness", parts };
+	});
+	if (!obfuscator?.obfuscates()) return projected;
+	const masked = obfuscateMessages(
+		obfuscator,
+		projected.flatMap(message => message.parts),
+	);
+	let next = 0;
+	return projected.map(({ role, parts }) => ({ role, parts: masked.slice(next, (next += parts.length)) }));
+}
+
+function sessionMessages(messages: readonly AgentMessage[], obfuscator: SecretObfuscator | undefined): CutMessage[] {
+	const projected = projectMessages(messages, obfuscator);
 	// Queued per call id, so calls that share an id each take their own result in order.
 	const results = new Map<string, ToolResultMessage[]>();
-	for (const message of messages) {
-		if (message.role !== "toolResult") continue;
-		const queue = results.get(message.toolCallId);
-		if (queue) queue.push(message);
-		else results.set(message.toolCallId, [message]);
+	for (const { parts } of projected) {
+		for (const part of parts) {
+			if (part.role !== "toolResult") continue;
+			const queue = results.get(part.toolCallId);
+			if (queue) queue.push(part);
+			else results.set(part.toolCallId, [part]);
+		}
 	}
 	const out: CutMessage[] = [];
 	let count = 0;
-	for (const message of messages) {
-		if (message.role === "toolResult") continue;
-		if (message.role === "assistant") {
-			const calls: CutCall[] = [];
-			for (const block of message.content) {
+	for (const { role, parts } of projected) {
+		if (role === "toolResult") continue;
+		const calls: CutCall[] = [];
+		for (const part of parts) {
+			if (part.role !== "assistant") continue;
+			for (const block of part.content) {
 				if (block.type !== "toolCall") continue;
 				const result = results.get(block.id)?.shift();
 				// No result yet: nothing to say of it.
 				if (!result) continue;
-				const output = result.content.map(part => (part.type === "text" ? part.text : "[image]")).join("\n");
+				const output = result.content.map(item => (item.type === "text" ? item.text : "[image]")).join("\n");
 				calls.push({
 					id: `t${++count}`,
 					tool: block.name,
 					args: block.arguments,
 					error: result.isError,
 					chars: output.length,
-					outcome: outcomeOf(block, output),
+					outcome: outcomeOf(output),
 				});
 			}
-			out.push({ role: "assistant", text: textFromContent(message.content), calls });
-			continue;
 		}
-		const operator = isOperatorMessage(message);
-		const text = operator && message.role === "user" ? textFromContent(message.content) : llmText(message);
-		out.push({ role: operator ? "user" : "harness", text, calls: [] });
+		const text = parts
+			.map(part => textFromContent(part.content))
+			.filter(Boolean)
+			.join("\n\n");
+		out.push({ role, text, calls });
 	}
 	return out;
 }
@@ -215,10 +222,15 @@ function entryTokens(entry: SessionCutEntry | SessionCutOmission): number {
  * The session as the stuck judge's state, within `maxTokens`. The first
  * message and the newest {@link PINNED_ENTRIES} history entries are never
  * collapsed, shortened, or left out; their texts are abridged only after every
- * older text was.
+ * older text was. `undefined` when these alone exceed `maxTokens`.
+ * `obfuscator`'s secrets are masked before any text is cut.
  */
-export function buildSessionCut(messages: readonly AgentMessage[], maxTokens: number): SessionCut {
-	const session = sessionMessages(messages);
+export function buildSessionCut(
+	messages: readonly AgentMessage[],
+	maxTokens: number,
+	obfuscator?: SecretObfuscator,
+): SessionCut | undefined {
+	const session = sessionMessages(messages, obfuscator);
 	const requests = session.filter(message => message.role === "user" && message.text.trim()).map(m => m.text);
 	const goal = requests
 		.slice(-GOAL_PROMPTS)
@@ -292,5 +304,7 @@ export function buildSessionCut(messages: readonly AgentMessage[], maxTokens: nu
 		if (gone > 0 && kept.length === 1) kept.push({ left_out: gone });
 		kept.push(entry);
 	}
+	// Only the pinned entries are left and they do not fit, such as one turn with a huge parallel batch.
+	if (tokens > maxTokens) return undefined;
 	return { goal, history: kept };
 }

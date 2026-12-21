@@ -3264,10 +3264,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#pendingRewindReport = undefined;
 				await this.#applyRewind(rewindReport, messages, context);
 			}
-			// The stuck-turn verdict runs alongside the rest of the turn-end work and
-			// settles before mid-run maintenance, so a nudge lands in the next request.
-			const stuckVerdict = this.#stuckTurnGuard.ask(messages, context, signal);
+			// The loop guard goes first: a turn it redirected needs no stuck-turn verdict.
 			const redirected = this.#loopGuards.recordTurn(messages, context);
+			// The verdict runs alongside the rest of the turn-end work and settles
+			// before mid-run maintenance, so a nudge lands in the next request.
+			const stuckVerdict = this.#stuckTurnGuard.ask(messages, context, signal, redirected);
 			await this.#prewalk.advanceAtTurnEnd(messages, context);
 			// A tool loop reaches neither a new prompt nor a scheduled continuation, where a fallback's
 			// primary is otherwise restored once its cooldown ends. So check where a tool batch leads into
@@ -3280,7 +3281,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
-			if (stuckVerdict) await this.#stuckTurnGuard.settle(messages, stuckVerdict, { signal, corrected: redirected });
+			if (stuckVerdict) await this.#stuckTurnGuard.settle(messages, stuckVerdict, signal);
 			await this.#maintenance.maintainContextMidRun(messages, signal, context);
 		});
 		this.yieldQueue = new YieldQueue({
@@ -3597,6 +3598,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			promptGeneration: () => this.#promptGeneration,
 			planModeEnabled: () => this.#planModeState?.enabled === true,
+			obfuscator: () => this.#obfuscator,
 			judge: () => {
 				const judge = resolveJudge({
 					settings: this.settings,

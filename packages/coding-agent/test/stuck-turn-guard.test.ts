@@ -2,27 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool, type AgentTurnEndContext } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ChoiceAnswer, Context, Judge, JudgmentRequest } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, type Context, NativeJudge, type ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	cfgModelStuckTurnGuardStrikes,
-	cfgModelStuckTurnGuardThreshold,
-} from "@oh-my-pi/pi-coding-agent/session/settings";
-import {
-	STUCK_TURN_NUDGE_TYPE,
-	StuckTurnGuard,
-	type StuckTurnGuardHost,
-	type StuckTurnMode,
-} from "@oh-my-pi/pi-coding-agent/session/stuck-turn-guard";
+import { STUCK_TURN_NUDGE_TYPE, StuckTurnGuard } from "@oh-my-pi/pi-coding-agent/session/stuck-turn-guard";
+import { TOOL_CALL_LOOP_REDIRECT_TYPE } from "@oh-my-pi/pi-coding-agent/session/tool-call-loop-redirect";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { asGlobalFetch, type FetchHandler, mockFetch } from "./helpers/fetch-mock";
 
 const zeroUsage = {
 	input: 0,
@@ -33,117 +26,129 @@ const zeroUsage = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 } satisfies AssistantMessage["usage"];
 
-type Verdict = Partial<Record<StuckTurnMode, number>> | "throw" | "hang" | ChoiceAnswer<StuckTurnMode>;
+/** Option probabilities as the wire carries them, a raw `mode` answer, or a transport outcome. */
+type Verdict = Record<string, unknown> | "throw" | "hang";
 
 /** P(re_investigating) + P(retrying) = 0.9: a strike at the default 0.8 threshold. */
 const STUCK: Verdict = { re_investigating: 0.6, retrying: 0.3, advancing: 0.1 };
 const ADVANCING: Verdict = { advancing: 0.85, re_investigating: 0.1, retrying: 0.05 };
 
-function choiceAnswer(probabilities: Partial<Record<StuckTurnMode, number>>): ChoiceAnswer<StuckTurnMode> {
-	const [choice] = Object.entries(probabilities).sort((a, b) => b[1] - a[1])[0]!;
-	return {
-		type: "choice",
-		choice: choice as StuckTurnMode,
-		probabilities: probabilities as Record<StuckTurnMode, number>,
-		confidence: 0.9,
-	};
+function modeAnswer(verdict: Record<string, unknown>): Record<string, unknown> {
+	if ("type" in verdict) return verdict;
+	const [choice] = Object.entries(verdict).sort((a, b) => Number(b[1]) - Number(a[1]))[0]!;
+	return { type: "choice", choice, probabilities: verdict, confidence: 0.9 };
 }
 
-/** A judge answering the `mode` question with each verdict in turn. */
-function scriptedJudge(verdicts: Verdict[], states: unknown[] = []): Judge {
-	let index = 0;
+/** A System One endpoint answering the `mode` question with each verdict in turn; `bodies` records the requests. */
+function scriptedEndpoint(verdicts: Verdict[]): { bodies: string[]; handler: FetchHandler } {
+	const bodies: string[] = [];
 	return {
-		label: "scripted",
-		judge: async (request: JudgmentRequest, options) => {
-			states.push(request.state);
-			const verdict = verdicts[index++] ?? ADVANCING;
-			if (verdict === "throw") throw new Error("judgment: no judge model available");
+		bodies,
+		handler: (_input, init) => {
+			const verdict = verdicts[bodies.length] ?? ADVANCING;
+			bodies.push(String(init?.body));
+			if (verdict === "throw") return new Response("rejected", { status: 400 });
 			if (verdict === "hang") {
-				const { promise, reject } = Promise.withResolvers<never>();
-				options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
+				const { promise, reject } = Promise.withResolvers<Response>();
+				init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
 				return promise;
 			}
-			return {
-				api: "stub",
-				provider: "stub",
-				model: "stub",
-				answers: { mode: typeof verdict === "object" && "type" in verdict ? verdict : choiceAnswer(verdict) },
-				usage: zeroUsage,
-			} as never;
+			return Response.json({ model: "jev-test", answers: { mode: modeAnswer(verdict) }, usage: {} });
 		},
 	};
 }
 
-function assistantTurn(index: number): AssistantMessage {
+function assistantTurn(index: number, ranTools: boolean): AssistantMessage {
 	return {
 		role: "assistant",
-		content: [{ type: "toolCall", id: `call-${index}`, name: "read", arguments: { path: "src/app.ts" } }],
+		content: ranTools
+			? [{ type: "toolCall", id: `call-${index}`, name: "read", arguments: { path: "src/app.ts" } }]
+			: [{ type: "text", text: "Still looking." }],
 		api: "openai-responses",
 		provider: "openai",
 		model: "gpt-test",
 		usage: zeroUsage,
-		stopReason: "toolUse",
+		stopReason: ranTools ? "toolUse" : "stop",
 		timestamp: index,
 	};
 }
 
+interface TurnOptions {
+	willContinue?: boolean;
+	continuesTurn?: boolean;
+	ranTools?: boolean;
+	corrected?: boolean;
+}
+
 interface Harness {
-	guard: StuckTurnGuard;
 	messages: AgentMessage[];
-	journal: { customType: string; details: unknown }[];
+	journal: () => { customType: string; details: unknown }[];
 	judgeCalls: () => number;
-	/** Runs one tool-call turn end through the guard. */
-	turn(options?: { willContinue?: boolean; corrected?: boolean }): Promise<void>;
+	/** Runs one turn end through the guard; a completed tool batch by default. */
+	turn(options?: TurnOptions): Promise<void>;
 	nextPrompt(): void;
 	setPlanMode(enabled: boolean): void;
 }
 
 function harness(verdicts: Verdict[], overrides: Record<string, unknown> = {}, timeoutMs?: number): Harness {
 	const settings = Settings.isolated({ "model.stuckTurnGuard.enabled": true, ...overrides });
-	const messages: AgentMessage[] = [
-		{ role: "user", content: "fix the flaky test", attribution: "user", timestamp: 0 },
-	];
-	const journal: Harness["journal"] = [];
-	let calls = 0;
+	const agent = new Agent({
+		initialState: {
+			messages: [{ role: "user", content: "fix the flaky test", attribution: "user", timestamp: 0 }],
+		},
+	});
+	const messages = agent.state.messages;
+	const sessionManager = SessionManager.inMemory();
 	let generation = 1;
 	let planMode = false;
-	const judge = scriptedJudge(verdicts);
-	const host: StuckTurnGuardHost = {
-		settings,
-		agent: { state: { messages }, appendMessage: () => {} } as unknown as StuckTurnGuardHost["agent"],
-		sessionManager: {
-			appendCustomMessageEntry: (customType: string, _content: unknown, _display: boolean, details: unknown) => {
-				journal.push({ customType, details });
-				return "entry";
-			},
-		} as unknown as StuckTurnGuardHost["sessionManager"],
-		promptGeneration: () => generation,
-		planModeEnabled: () => planMode,
-		judge: () => {
-			calls++;
-			return judge;
+	const endpoint = scriptedEndpoint(verdicts);
+	const judge = new NativeJudge({ apiKey: "test-key", fetch: mockFetch(endpoint.handler) });
+	const guard = new StuckTurnGuard(
+		{
+			settings,
+			agent,
+			sessionManager,
+			promptGeneration: () => generation,
+			planModeEnabled: () => planMode,
+			obfuscator: () => undefined,
+			judge: () => judge,
 		},
-	};
-	const guard = new StuckTurnGuard(host, timeoutMs);
+		timeoutMs,
+	);
 	let index = 0;
 	return {
-		guard,
 		messages,
-		journal,
-		judgeCalls: () => calls,
-		async turn({ willContinue = true, corrected = false } = {}) {
-			const message = assistantTurn(++index);
-			messages.push(message, {
-				role: "toolResult",
-				toolCallId: `call-${index}`,
-				toolName: "read",
-				content: [{ type: "text", text: "export const app = 1;" }],
-				isError: false,
-				timestamp: index,
-			});
-			const context: AgentTurnEndContext = { message, toolResults: [], additionalMessages: [], willContinue };
-			const pending = guard.ask(messages, context, undefined);
-			if (pending) await guard.settle(messages, pending, { corrected });
+		journal: () =>
+			sessionManager
+				.getEntries()
+				.flatMap(entry =>
+					entry.type === "custom_message" ? [{ customType: entry.customType, details: entry.details }] : [],
+				),
+		judgeCalls: () => endpoint.bodies.length,
+		async turn({ willContinue = true, continuesTurn = false, ranTools = true, corrected = false } = {}) {
+			const message = assistantTurn(++index, ranTools);
+			const toolResults: ToolResultMessage[] = ranTools
+				? [
+						{
+							role: "toolResult",
+							toolCallId: `call-${index}`,
+							toolName: "read",
+							content: [{ type: "text", text: "export const app = 1;" }],
+							isError: false,
+							timestamp: index,
+						},
+					]
+				: [];
+			messages.push(message, ...toolResults);
+			const context: AgentTurnEndContext = {
+				message,
+				toolResults,
+				additionalMessages: [],
+				willContinue,
+				continuesTurn,
+			};
+			const pending = guard.ask(messages, context, undefined, corrected);
+			if (pending) await guard.settle(messages, pending);
 		},
 		nextPrompt: () => {
 			generation++;
@@ -170,7 +175,7 @@ describe("StuckTurnGuard", () => {
 		await run.turn();
 		expect(nudges(run.messages)).toHaveLength(1);
 		expect(nudges(run.messages)[0]!.display).toBe(false);
-		expect(run.journal).toEqual([
+		expect(run.journal()).toEqual([
 			{
 				customType: STUCK_TURN_NUDGE_TYPE,
 				details: { strikes: 3, threshold: 0.8, choice: "re_investigating", stuckProbability: 0.8999999999999999 },
@@ -214,11 +219,17 @@ describe("StuckTurnGuard", () => {
 		expect(nudges(run.messages)).toHaveLength(1);
 	});
 
-	it("loads settings that leave the threshold and strike count unset, falling back to the defaults", async () => {
+	it.each([
+		{ key: "threshold", value: 0 },
+		{ key: "threshold", value: 1.5 },
+		{ key: "strikes", value: 0 },
+		{ key: "strikes", value: 2.5 },
+	])("rejects a persisted $key of $value on settings load", async ({ key, value }) => {
 		using box = TempDir.createSync("@pi-stuck-turn-settings-");
-		const settings = await Settings.loadReadOnly({ cwd: box.path(), agentDir: path.join(box.path(), "agent") });
-		expect(cfgModelStuckTurnGuardThreshold.get(settings)).toBe(0.8);
-		expect(cfgModelStuckTurnGuardStrikes.get(settings)).toBe(3);
+		await Bun.write(box.join("config.yml"), JSON.stringify({ model: { stuckTurnGuard: { [key]: value } } }));
+		await expect(Settings.loadReadOnly({ cwd: box.path(), agentDir: box.path() })).rejects.toThrow(
+			`model.stuckTurnGuard.${key}`,
+		);
 	});
 
 	it("fails open: a failed or timed-out verdict injects nothing and breaks the streak", async () => {
@@ -228,11 +239,11 @@ describe("StuckTurnGuard", () => {
 
 		expect(run.judgeCalls()).toBe(7);
 		expect(nudges(run.messages)).toHaveLength(0);
-		expect(run.journal).toHaveLength(0);
+		expect(run.journal()).toHaveLength(0);
 	});
 
 	it("treats a choice without probabilities as a failed verdict", async () => {
-		const bare = { type: "choice", choice: "retrying", confidence: 1 } as unknown as ChoiceAnswer<StuckTurnMode>;
+		const bare: Verdict = { type: "choice", choice: "retrying", confidence: 1 };
 		const run = harness([STUCK, STUCK, bare, STUCK, STUCK]);
 
 		for (let i = 0; i < 5; i++) await run.turn();
@@ -251,15 +262,42 @@ describe("StuckTurnGuard", () => {
 			{ retrying: 0.9, advancing: -0.5 },
 			STUCK,
 			STUCK,
-			{ retrying: 0.9, bogus: 0.1 } as Verdict,
+			{ retrying: 0.9, bogus: 0.1 },
 			STUCK,
 			STUCK,
-			{ retrying: Number.NaN, re_investigating: 0.9 },
+			{ retrying: null, re_investigating: 0.9, advancing: 0.1 },
 		]);
 
 		for (let i = 0; i < 12; i++) await run.turn();
 
 		expect(run.judgeCalls()).toBe(12);
+		expect(nudges(run.messages)).toHaveLength(0);
+	});
+
+	it("treats probabilities that do not total 1 as a failed verdict, allowing for rounding on the wire", async () => {
+		const over: Verdict = { re_investigating: 0.7, retrying: 0.7 };
+		const under: Verdict = { re_investigating: 0.45, retrying: 0.4 };
+		const malformed = harness([over, over, over, under, under, under]);
+		for (let i = 0; i < 6; i++) await malformed.turn();
+		expect(malformed.judgeCalls()).toBe(6);
+		expect(nudges(malformed.messages)).toHaveLength(0);
+
+		const rounded: Verdict = { re_investigating: 0.67, retrying: 0.17, advancing: 0.17 };
+		const run = harness([rounded, rounded, rounded]);
+		for (let i = 0; i < 3; i++) await run.turn();
+		expect(nudges(run.messages)).toHaveLength(1);
+	});
+
+	it.each([
+		{ label: "a paused reply that ran no tools", turn: { ranTools: false, continuesTurn: true } },
+		{ label: "a paused reply whose tools ran", turn: { ranTools: true, continuesTurn: true } },
+		{ label: "a continuing reply that ran no tools", turn: { ranTools: false } },
+	])("does not ask for $label", async ({ turn }) => {
+		const run = harness([STUCK, STUCK, STUCK]);
+
+		for (let i = 0; i < 3; i++) await run.turn(turn);
+
+		expect(run.judgeCalls()).toBe(0);
 		expect(nudges(run.messages)).toHaveLength(0);
 	});
 
@@ -278,16 +316,16 @@ describe("StuckTurnGuard", () => {
 		expect(nudges(run.messages)).toHaveLength(0);
 	});
 
-	it("resets the streak on a turn another guard corrected, giving that corrective a full streak", async () => {
-		// Reviewer's scenario: stuck, stuck + loop-guard redirect, stuck. Without the reset
-		// the third turn would stack a stuck nudge right after the redirect.
+	it("does not ask for a turn another guard corrected, and gives that corrective a full streak", async () => {
 		const run = harness([STUCK, STUCK, STUCK, STUCK, STUCK]);
 
 		await run.turn();
+		await run.turn();
 		await run.turn({ corrected: true });
+		expect(run.judgeCalls()).toBe(2);
+		await run.turn();
 		await run.turn();
 		expect(nudges(run.messages)).toHaveLength(0);
-		await run.turn();
 		await run.turn();
 		expect(nudges(run.messages)).toHaveLength(1);
 	});
@@ -316,6 +354,7 @@ describe("AgentSession stuck-turn guard", () => {
 		tempDir = TempDir.createSync("@pi-stuck-turn-guard-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		authStorage.keys.setRuntime("openai", "openai-test-key");
+		authStorage.keys.setRuntime("typesafe", "typesafe-test-key");
 	});
 
 	afterEach(async () => {
@@ -325,47 +364,54 @@ describe("AgentSession stuck-turn guard", () => {
 		tempDir.removeSync();
 	});
 
-	it("puts the nudge into the request after the third stuck turn", async () => {
-		const states: unknown[] = [];
-		const judge = scriptedJudge([STUCK, STUCK, STUCK], states);
-		const original = judgment.resolveJudge;
-		const resolveJudge = spyOn(judgment, "resolveJudge").mockImplementation(deps =>
-			deps.purpose === "stuck-turn" ? (judge as never) : original(deps),
-		);
+	/**
+	 * A session whose model reads `paths` one call per turn, then answers. Its `judge` role is a bundled
+	 * System One model, so verdicts pass role resolution and the wire; only the HTTP call is scripted.
+	 */
+	function startSession(options: {
+		paths: string[];
+		verdicts: Verdict[];
+		output?: string;
+		settings?: Record<string, unknown>;
+		obfuscator?: SecretObfuscator;
+	}): { session: AgentSession; contexts: Context[]; judgeBodies: string[] } {
+		const endpoint = scriptedEndpoint(options.verdicts);
+		spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(endpoint.handler));
 		const model = createMockModel({ provider: "openai", id: "gpt-test" }).model;
 		const readTool: AgentTool = {
 			name: "read",
 			label: "Read",
 			description: "Mock read tool",
 			parameters: type({ "path?": "string" }),
-			execute: async () => ({ content: [{ type: "text" as const, text: "export const app = 1;" }] }),
+			execute: async () => ({ content: [{ type: "text", text: options.output ?? "export const app = 1;" }] }),
 		};
 		const contexts: Context[] = [];
-		let callCount = 0;
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: ["Test"], tools: [readTool], messages: [] },
 			convertToLlm,
 			streamFn: (_model, context) => {
+				const path = options.paths[contexts.length];
+				const id = `tc-${contexts.length}`;
 				contexts.push(context);
-				const toolCallTurn = callCount < 3;
-				const id = `tc-${callCount++}`;
+				const reason = path === undefined ? "stop" : "toolUse";
 				const message: AssistantMessage = {
 					role: "assistant",
-					content: toolCallTurn
-						? [{ type: "toolCall", id, name: "read", arguments: { path: `src/${id}.ts` } }]
-						: [{ type: "text", text: "Done." }],
+					content:
+						path === undefined
+							? [{ type: "text", text: "Done." }]
+							: [{ type: "toolCall", id, name: "read", arguments: { path } }],
 					api: model.api,
 					provider: model.provider,
 					model: model.id,
 					usage: zeroUsage,
-					stopReason: toolCallTurn ? "toolUse" : "stop",
+					stopReason: reason,
 					timestamp: Date.now(),
 				};
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
 					stream.push({ type: "start", partial: message });
-					stream.push({ type: "done", reason: toolCallTurn ? "toolUse" : "stop", message });
+					stream.push({ type: "done", reason, message });
 				});
 				return stream;
 			},
@@ -374,24 +420,70 @@ describe("AgentSession stuck-turn guard", () => {
 			"compaction.enabled": false,
 			"todo.enabled": false,
 			"model.stuckTurnGuard.enabled": true,
+			...options.settings,
 		});
 		settings.setModelRole("default", `${model.provider}/${model.id}`);
+		settings.setModelRole("judge", "typesafe/jev-1.14.0");
 		session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			settings,
 			modelRegistry: new ModelRegistry(authStorage),
 			toolRegistry: new Map([[readTool.name, readTool]]),
+			obfuscator: options.obfuscator,
+		});
+		return { session, contexts, judgeBodies: endpoint.bodies };
+	}
+
+	it("puts the nudge into the request after the third stuck turn", async () => {
+		const { session, contexts, judgeBodies } = startSession({
+			paths: ["src/a.ts", "src/b.ts", "src/c.ts"],
+			verdicts: [STUCK, STUCK, STUCK],
 		});
 
 		await session.prompt("fix the flaky test");
 		await session.waitForIdle();
 
-		expect(resolveJudge.mock.calls.filter(([deps]) => deps.purpose === "stuck-turn")).toHaveLength(3);
-		expect(states[2]).toMatchObject({ goal: "fix the flaky test" });
+		expect(judgeBodies).toHaveLength(3);
+		expect(JSON.parse(judgeBodies[2]!)).toMatchObject({ state: { goal: "fix the flaky test" } });
 		expect(contexts).toHaveLength(4);
-		expect(JSON.stringify(contexts[2]!.messages)).not.toContain("stuck_turns_detected");
-		expect(JSON.stringify(contexts[3]!.messages)).toContain("stuck_turns_detected");
 		expect(nudges(session.agent.state.messages)).toHaveLength(1);
+		const nudge = nudges(session.agent.state.messages)[0]!.content;
+		expect(JSON.stringify(contexts[2]!.messages)).not.toContain(JSON.stringify(nudge).slice(1, -1));
+		expect(JSON.stringify(contexts[3]!.messages)).toContain(JSON.stringify(nudge).slice(1, -1));
+	});
+
+	it("keeps a configured secret out of the judge request, even one the cut would split", async () => {
+		const secret = "correct-horse-battery-staple";
+		const { session, judgeBodies } = startSession({
+			paths: [`config/${secret}.env`],
+			verdicts: [ADVANCING],
+			// The result note keeps 300 characters, so cutting before masking would leave a prefix of the secret.
+			output: `${"x".repeat(285)} ${secret}`,
+			obfuscator: new SecretObfuscator([{ type: "plain", content: secret }]),
+		});
+
+		await session.prompt(`log in with ${secret}`);
+		await session.waitForIdle();
+
+		expect(judgeBodies).toHaveLength(1);
+		expect(judgeBodies[0]).toContain("log in with");
+		expect(judgeBodies[0]).not.toContain(secret.slice(0, 8));
+	});
+
+	it("spends no judge call on a turn the tool-call loop guard redirected", async () => {
+		const { session, judgeBodies } = startSession({
+			paths: ["src/a.ts", "src/a.ts"],
+			verdicts: [STUCK, STUCK],
+			settings: { "model.toolCallLoopGuard.threshold": 2 },
+		});
+
+		await session.prompt("fix the flaky test");
+		await session.waitForIdle();
+
+		expect(
+			session.agent.state.messages.some(m => m.role === "custom" && m.customType === TOOL_CALL_LOOP_REDIRECT_TYPE),
+		).toBe(true);
+		expect(judgeBodies).toHaveLength(1);
 	});
 });
