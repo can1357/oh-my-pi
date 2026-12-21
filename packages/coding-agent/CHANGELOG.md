@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `tui.tmuxWindowName` to name the tmux window after the session. Turning it off or exiting restores the name and automatic rename setting ([#7850](https://github.com/can1357/oh-my-pi/pull/7850) by [@mvid](https://github.com/mvid)).
+- Set `tui.tmuxWindowNameColor` to apply the session accent to the tmux window. Turning it off or exiting restores the previous styles ([#7850](https://github.com/can1357/oh-my-pi/pull/7850) by [@mvid](https://github.com/mvid)).
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed

@@ -234,6 +234,7 @@ import {
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleStateEnabled,
 } from "../utils/title-generator";
+import { TmuxWindowNamer } from "../utils/tmux-session";
 import {
 	aggregateVibeWorkerTokensPerSecond,
 	type VibeOwnerScope,
@@ -385,6 +386,8 @@ import {
 	cfgTuiTextSizing,
 	cfgTuiTight,
 	cfgTuiTitlePrefix,
+	cfgTuiTmuxWindowName,
+	cfgTuiTmuxWindowNameColor,
 	cfgTuiTitleSpinner,
 	cfgMotionResolved,
 	cfgTuiTitleState,
@@ -538,6 +541,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { composerBorderColor } from "./interactive/border-color";
 import { sharedStartupCache } from "./interactive/startup-cache";
 import { statusLineHost } from "./status-line-host";
+import { sessionAccentHex } from "../ui/status/accent";
 import { statusModel } from "../ui/status/facts";
 
 /** Settings with live UI side effects; one coalesced listener applies them so a bulk reload rebuilds once. */
@@ -609,6 +613,8 @@ const cfgLiveUiSettings = combine({
 	"tui.titleState": cfgTuiTitleState,
 	"tui.titleSpinner": cfgTuiTitleSpinner,
 	"tui.titlePrefix": cfgTuiTitlePrefix,
+	"tui.tmuxWindowName": cfgTuiTmuxWindowName,
+	"tui.tmuxWindowNameColor": cfgTuiTmuxWindowNameColor,
 	motion: cfgMotionResolved,
 	"statusLine.preset": cfgStatusLinePreset,
 	"statusLine.leftSegments": cfgStatusLineLeftSegments,
@@ -1448,6 +1454,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	#autocompleteProviderFactories: AutocompleteProviderFactory[] = [];
 	#cleanupUnsubscribe?: () => void;
 	#signalTeardown?: SessionTeardown;
+	/**
+	 * Owns this mode's tmux window name. Instance-scoped so two in-process modes
+	 * cannot clobber each other's captured window name; restored by `shutdown()`
+	 * and, on signal/fatal exits, by the postmortem cleanup it registers itself.
+	 */
+	readonly #tmuxWindow = new TmuxWindowNamer();
 	readonly #version: string;
 	/** Kept so a live config-warning change can rebuild the header (#10048). */
 	#headerAfter: (() => JSXNode) | undefined;
@@ -2618,6 +2630,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			cwd: () => this.sessionManager.getCwd(),
 		});
 		setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
+		this.#syncTmuxWindow();
 		this.#applyVimModeSetting();
 		this.#syncVimStatus();
 		void this.#syncSessionPinned();
@@ -2785,6 +2798,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.statusLine.refresh();
 				this.updateEditorBorderColor();
 				this.#warnThemeLoadError();
+				this.#syncTmuxWindow();
 				// A committed theme swap replays history (not previews, not multiplexer panes).
 				const replay = !change.ephemeral && !insideMultiplexer(Bun.env);
 				// The header carries theme colors as text; a retired header block is only rebuilt with the replay.
@@ -3021,6 +3035,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			return cannotChange(error);
 		}
 		setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
+		// The tmux window name falls back to the cwd basename for unnamed sessions.
+		this.#syncTmuxWindow();
 		this.statusLine.invalidateVcs();
 		return true;
 	}
@@ -4001,6 +4017,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (anyPrefixed("statusLine.") || any("git.enabled")) this.statusLine.reloadSettings();
 		if (any("git.childRepoDiscovery")) this.statusLine.invalidateVcs();
 		if (any("statusLine.sessionAccent")) this.#handleSessionAccentInputsChanged();
+		else if (any("tui.tmuxWindowName", "tui.tmuxWindowNameColor")) this.#syncTmuxWindow();
 		// Advisor runtime start/stop has no session event; repaint its status segment.
 		if (any("advisor.enabled", "advisor.maxNotesPerUpdate", "tier.advisor")) this.statusLine.refresh();
 
@@ -4169,9 +4186,34 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.shell.transcript.redraw(blocks, block => redraw(block, this.#presenter.transcriptEntry(block)));
 	}
 
+	/**
+	 * Accent hex for this window's tmux status entry, or `undefined` when the
+	 * feature is off. Mirrors the status line: the session's hash-derived accent
+	 * when `statusLine.sessionAccent` is on and the session is named, the theme
+	 * accent otherwise.
+	 */
+	#tmuxWindowAccentHex(): string | undefined {
+		if (!cfgTuiTmuxWindowNameColor.get(this.settings)) return undefined;
+		const accentEnabled = cfgStatusLineSessionAccent.get(this.settings);
+		const sessionName = accentEnabled ? this.sessionManager.getSessionName() : undefined;
+		const theme = currentTheme();
+		return sessionAccentHex(theme, sessionName) ?? theme.hex("accent");
+	}
+
+	/** Single point for tmux window name and accent updates. */
+	#syncTmuxWindow(): void {
+		this.#tmuxWindow.setEnabled(cfgTuiTmuxWindowName.get(this.settings));
+		this.#tmuxWindow.sync(
+			this.sessionManager.getSessionName(),
+			this.sessionManager.getCwd(),
+			this.#tmuxWindowAccentHex(),
+		);
+	}
+
 	#handleSessionAccentInputsChanged(): void {
 		this.statusLine.refresh();
 		this.updateEditorBorderColor();
+		this.#syncTmuxWindow();
 	}
 
 	updateEditorBorderColor(): void {
@@ -7003,6 +7045,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			reportProgramResume();
 			disposeProgramResume();
 		}
+		this.#tmuxWindow.restore();
 		this.stop();
 		// Also waits out a hand-back an earlier stop() left in flight.
 		try {

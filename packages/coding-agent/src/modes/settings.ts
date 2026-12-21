@@ -862,6 +862,31 @@ export const cfgTuiShowLinkUrl = register({
 	},
 });
 
+export const cfgTuiTmuxWindowName = register({
+	id: "tui.tmuxWindowName",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Tmux Window Name",
+		description:
+			"Use the session name without its title card. Split panes share the name. Turning this off or exiting restores the previous name",
+	},
+});
+
+export const cfgTuiTmuxWindowNameColor = register({
+	id: "tui.tmuxWindowNameColor",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Tmux Window Accent",
+		description:
+			"Tint the tmux status entry with the session accent, even when renaming is off. Split panes share the styles. Turning this off or exiting restores the previous styles",
+	},
+});
 export const cfgTuiHyperlinks = register({
 	id: "tui.hyperlinks",
 	type: "enum",
