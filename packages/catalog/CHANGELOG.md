@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Mistral 5 Nano and Flash side requests failing with HTTP 400 when they sent a temperature alongside reasoning effort ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
