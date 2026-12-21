@@ -240,6 +240,8 @@ export async function memoryBeforeCwdMove(session: AgentSession): Promise<Memory
 			return { memoryRan: false };
 		case "hindsight":
 			return { memoryRan: session.getHindsightSessionState() !== undefined };
+		case "cognee":
+			return { memoryRan: session.getCogneeSessionState() !== undefined };
 		case "mnemopi":
 			return { memoryRan: session.getMnemopiSessionState() !== undefined };
 		default:

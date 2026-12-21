@@ -212,6 +212,7 @@ import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memor
 import { cfgMemoryBackend } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
+import type { CogneeParentMemory } from "./cognee/state";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
@@ -1111,6 +1112,8 @@ export interface CreateAgentSessionOptions {
 	parentHindsightSessionState?: HindsightSessionStateApi;
 	/** Parent Mnemopi state: subagents alias it; a top-level fork (`/tan`) inherits its delivered recall. */
 	parentMnemopiSessionState?: MnemopiSessionStateApi;
+	/** Parent Cognee memory (plain data) that subagents alias. */
+	parentCogneeMemory?: CogneeParentMemory;
 	/** Pre-allocated agent identity for IRC routing. Default: "Main" for top-level, parentTaskPrefix-derived for sub. */
 	agentId?: string;
 	/** Display name for the agent in IRC. Default: "main" or "sub". */
@@ -3109,6 +3112,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			isDisposed: () => session?.isDisposed ?? false,
 			getHindsightSessionState: () => session?.getHindsightSessionState(),
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),
+			getCogneeSessionState: () => session?.getCogneeSessionState(),
 			getAgentId: () => resolvedAgentId,
 			getAgentSession: () => session,
 			promptCacheFanout: cfgTaskPromptCacheFanout.get(settings) ? new PromptCacheFanout() : undefined,
@@ -7102,6 +7106,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				taskDepth,
 				parentHindsightSessionState: options.parentHindsightSessionState,
 				parentMnemopiSessionState: options.parentMnemopiSessionState,
+				parentCogneeMemory: options.parentCogneeMemory,
 			});
 		};
 		// Skill mutations the auto-learn capture reports, batched into one notice per run: the capture

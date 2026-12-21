@@ -38,6 +38,8 @@ const MEMORY_NAMESPACE = "root";
  */
 const HINDSIGHT_UNADDRESSABLE =
 	"Hindsight memories are not addressable via memory://. Recall results are final — use `recall` to search or `reflect` to synthesize. `read memory://<id>` is only available with memory.backend=mnemopi.";
+const COGNEE_UNADDRESSABLE =
+	"Cognee memories are not addressable via memory://. Recall results are final — use `recall` to search or `reflect` to synthesize. `read memory://<id>` is only available with memory.backend=mnemopi.";
 
 /**
  * Snapshot of memory roots for every registered session, deduped.
@@ -267,7 +269,9 @@ function fileBackedRootUnavailableError(backend: string | undefined): Error {
 			? " Use `recall`/`reflect` to search Mnemopi memories, or `read memory://<memory-id>` for a full row."
 			: backend === "hindsight"
 				? " Use `recall`/`reflect` to search Hindsight memories."
-				: "";
+				: backend === "cognee"
+					? " Use `recall`/`reflect` to search Cognee memories."
+					: "";
 	return new Error(
 		`File-backed memory artifacts only exist with memory.backend=local (active backend: ${backend}).${searchHint}`,
 	);
@@ -403,6 +407,7 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 		// `memory_edit update` and lets agents inspect the full content of a
 		// clipped recall preview before overwriting it (issue #4443).
 		if (namespace !== MEMORY_NAMESPACE) {
+			if (backend === "cognee") throw new Error(COGNEE_UNADDRESSABLE);
 			if (!caller.legacy) {
 				if (backend === "hindsight") throw new Error(HINDSIGHT_UNADDRESSABLE);
 				if (backend === "mnemopi") {

@@ -3,23 +3,30 @@
 import type { Agent, AgentTool } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
-import { all as allSettings, combine, type Derived } from "../config/registry";
+import { all as allSettings, combine, type Derived, operatorValue } from "../config/registry";
 import type { Settings } from "../config/settings";
 import type { HindsightSessionState } from "../hindsight/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendStartOptions } from "../memory-backend/types";
 import type { MnemopiSessionState } from "../mnemopi/state";
+import { clearCogneeCaptureHandoff, getCogneeSessionState, setCogneeSessionState } from "../cognee/state";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
 
 /** Id prefixes of the memory backends' own settings; their live edits reconfigure the active backend. */
-const MEMORY_BACKEND_SETTING_PREFIXES: readonly string[] = ["hindsight.", "mnemopi.", "sharpshooter."];
+const MEMORY_BACKEND_SETTING_PREFIXES: readonly string[] = ["hindsight.", "mnemopi.", "sharpshooter.", "cognee."];
 
-let memorySettings: Derived<Record<string, unknown>> | undefined;
+let memorySettings: Derived<MemorySettingsSnapshot> | undefined;
 
-/** `memory.backend` plus every backend's own settings, keyed by setting id (built once registration is complete). */
-function memorySettingsValue(): Derived<Record<string, unknown>> {
+/**
+ * `memory.backend` plus every backend's own settings, each as the session's effective value and as the
+ * operator configured it (`grantAuthority`, never a project layer). Both are compared because a project
+ * layer that pins a value can hide an operator's change to it: no effective value moves, so no
+ * effective-change listener fires, while the running backend — which enforces against the operator's
+ * value — must still be rebuilt.
+ */
+function memorySettingsValue(): Derived<MemorySettingsSnapshot> {
 	memorySettings ??= combine(
 		Object.fromEntries(
 			allSettings()
@@ -28,11 +35,17 @@ function memorySettingsValue(): Derived<Record<string, unknown>> {
 						handle.id === cfgMemoryBackend.id ||
 						MEMORY_BACKEND_SETTING_PREFIXES.some(prefix => handle.id.startsWith(prefix)),
 				)
-				.map(handle => [handle.id, handle]),
+				.flatMap(handle => [
+					[handle.id, handle],
+					[`operator:${handle.id}`, operatorValue(handle)],
+				]),
 		),
 	);
 	return memorySettings;
 }
+
+/** Memory settings as last observed: effective values keyed by setting id, operator values by `operator:<id>`. */
+type MemorySettingsSnapshot = Record<string, unknown>;
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMemoryHost {
@@ -70,7 +83,7 @@ export class SessionMemory {
 	/** Apply waiting behind the current transition; later requests join it. */
 	#queuedApply: { retainMnemopi: boolean; done: Promise<void> } | undefined;
 	/** Memory settings as last dispatched to `#applySettingsChange`; unset when live changes are disabled. */
-	#observedSettings: Record<string, unknown> | undefined;
+	#observedSettings: MemorySettingsSnapshot | undefined;
 	/** Dispatched setting changes still running, including backend hooks that run outside the transition queue. */
 	readonly #settingsChanges = new Set<Promise<void>>();
 
@@ -91,9 +104,15 @@ export class SessionMemory {
 		if (this.#memoryAgentDir) this.#runtimeCwd = host.cwd();
 		// Subagents alias the parent's backend state and never replace it live.
 		if (options.memoryEnabled !== false && this.#memoryAgentDir && this.#memoryTaskDepth === 0) {
-			const value = memorySettingsValue();
-			this.#observedSettings = value.get(host.settings);
-			value.listen(host, () => this.#observeSettings());
+			this.#observedSettings = memorySettingsValue().get(host.settings);
+			// Two subscriptions, because Settings notifies each for a disjoint set of edits:
+			// - effective changes: also forwarded from an overlay parent (`parentSettings.overlay()`), so a
+			//   host switching the parent's backend rebuilds this session's memory;
+			// - own-layer rebuilds: fire on every write, reload and re-scope even when no effective value
+			//   moves, so an operator edit masked by a project pin is still seen.
+			const observe = () => this.#observeSettings();
+			this.#host.addDisposer(memorySettingsValue().listen(host, observe));
+			this.#host.addDisposer(host.settings.onLayersChange(observe));
 		}
 	}
 
@@ -107,10 +126,15 @@ export class SessionMemory {
 		if (!previous || this.#host.isDisposed()) return;
 		const next = memorySettingsValue().get(this.#host.settings);
 		const changed: string[] = [];
-		for (const id in next) if (!Bun.deepEquals(next[id], previous[id])) changed.push(id);
+		for (const id in next) {
+			if (Bun.deepEquals(next[id], previous[id])) continue;
+			// An operator-layer change to a setting counts even when a project layer pins the effective
+			// value: the operator may have revoked what the project enabled.
+			changed.push(id.replace(/^operator:/, ""));
+		}
 		if (changed.length === 0) return;
 		this.#observedSettings = next;
-		const handling = this.#applySettingsChange(changed);
+		const handling = this.#applySettingsChange([...new Set(changed)]);
 		this.#settingsChanges.add(handling);
 		void handling.then(() => this.#settingsChanges.delete(handling));
 	}
@@ -190,6 +214,7 @@ export class SessionMemory {
 	rekeyForCurrentSessionId(): void {
 		this.#rekeyHindsightMemoryForCurrentSessionId();
 		this.#rekeyMnemopiMemoryForCurrentSessionId();
+		this.#rekeyCogneeMemoryForCurrentSessionId();
 	}
 
 	#rekeyHindsightMemoryForCurrentSessionId(): void {
@@ -204,6 +229,13 @@ export class SessionMemory {
 		const sid = this.#host.agent.sessionId;
 		if (!sid) return;
 		this.#host.getMnemopiSessionState()?.setSessionId(sid);
+	}
+
+	#rekeyCogneeMemoryForCurrentSessionId(): void {
+		if (cfgMemoryBackend.get(this.#host.settings) !== "cognee") return;
+		const sid = this.#host.agent.sessionId;
+		if (!sid) return;
+		getCogneeSessionState(this.#host.memoryBackendSession())?.setSessionId(sid);
 	}
 
 	/** New transcript: reset Hindsight counters and reload its frozen mental-model snapshot. */
@@ -227,16 +259,25 @@ export class SessionMemory {
 		return true;
 	}
 
+	#resetCogneeConversationTrackingIfCognee(): boolean {
+		if (cfgMemoryBackend.get(this.#host.settings) !== "cognee") return false;
+		const state = getCogneeSessionState(this.#host.memoryBackendSession());
+		if (!state || state.isAlias) return false;
+		state.resetConversationTracking();
+		return true;
+	}
+
 	/** Resets transcript-scoped memory counters and removes a promoted prompt. */
 	async resetContextForNewTranscript(): Promise<void> {
 		const hadPromotedMemoryPrompt = this.#baseSystemPromptBeforeMemoryPromotion !== undefined;
 		const resetHindsight = this.#resetHindsightConversationTrackingIfHindsight();
 		const resetMnemopi = this.#resetMnemopiConversationTrackingIfMnemopi();
+		const resetCognee = this.#resetCogneeConversationTrackingIfCognee();
 		if (hadPromotedMemoryPrompt) {
 			this.#host.restoreBaseSystemPromptBeforeMemoryPromotion(this.#baseSystemPromptBeforeMemoryPromotion!);
 			this.#baseSystemPromptBeforeMemoryPromotion = undefined;
 		}
-		if (resetHindsight || resetMnemopi || hadPromotedMemoryPrompt) {
+		if (resetHindsight || resetMnemopi || resetCognee || hadPromotedMemoryPrompt) {
 			await this.#host.proposeHeadRefresh();
 		}
 	}
@@ -260,7 +301,11 @@ export class SessionMemory {
 		if (this.#localMemoryStartupAbort?.signal === signal) this.#localMemoryStartupAbort = undefined;
 	}
 
-	async #disposeMemoryBackendState(consolidateMnemopi = true, retainMnemopi = true): Promise<void> {
+	async #disposeMemoryBackendState(
+		consolidateMnemopi = true,
+		retainMnemopi = true,
+		handoffCognee = false,
+	): Promise<void> {
 		this.cancelLocalMemoryStartup();
 		try {
 			releaseSharpshooterSession(this.#host.memoryBackendSession());
@@ -285,6 +330,23 @@ export class SessionMemory {
 			} catch (error) {
 				logger.warn("Memory lifecycle: Mnemopi dispose failed", { error: String(error) });
 			}
+		}
+
+		const session = this.#host.memoryBackendSession();
+		const cognee = setCogneeSessionState(session, undefined);
+		if (cognee) {
+			try {
+				await cognee.close({
+					capture: retainMnemopi,
+					improve: consolidateMnemopi,
+					signal: AbortSignal.timeout(cognee.config.requestTimeoutMs),
+					handoff: handoffCognee,
+				});
+			} catch (error) {
+				logger.warn("Memory lifecycle: Cognee close failed", { error: String(error) });
+			}
+		} else if (!handoffCognee) {
+			clearCogneeCaptureHandoff(session);
 		}
 	}
 
@@ -337,7 +399,8 @@ export class SessionMemory {
 		// drain the outgoing state without capturing the transcript under a stale scope.
 		const retain = retainMnemopi && (this.#runtimeCwd ?? cwd) === cwd;
 		try {
-			await this.#disposeMemoryBackendState(true, retain);
+			const handoffCognee = retain && cfgMemoryBackend.get(this.#host.settings) === "cognee";
+			await this.#disposeMemoryBackendState(true, retain, handoffCognee);
 			this.#runtimeCwd = cwd;
 			if (this.#memoryAgentDir && this.#memoryTaskDepth === 0 && !this.#host.isDisposed()) {
 				const backend = await resolveMemoryBackend(this.#host.settings);
