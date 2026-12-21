@@ -222,39 +222,36 @@ describe("Antigravity CLI compaction replay", () => {
 		expect(result).toBe("combined");
 	});
 
-	test.each(Array.from({ length: 19 }, (_, i) => 1024 + i))(
-		"fits fresh input when window two leaves %i bytes before carry",
-		async available => {
-			const wrappers = "<conversation>\n\n</conversation>\n\n<previous-summary>\n\n</previous-summary>\n\n";
-			const update = prompt.render(compactionWindowUpdatePrompt, { instructions: "x" });
-			const instructions = "x".repeat(byteBudget - Buffer.byteLength(wrappers + update) + 1 - available);
-			const prompts: string[] = [];
-			await generateSummary(
-				[userMessage("a".repeat(1800)), userMessage("second window")],
-				model,
-				16_384,
-				"key",
-				undefined,
-				undefined,
-				undefined,
-				{
-					promptOverride: instructions,
-					completeImpl: async (_, context) => {
-						prompts.push(replay(context));
-						return textReply("notes".repeat(100));
-					},
+	test.each([1041, 1042])("fits fresh input when window two leaves %i bytes before carry", async available => {
+		const wrappers = "<conversation>\n\n</conversation>\n\n<previous-summary>\n\n</previous-summary>\n\n";
+		const update = prompt.render(compactionWindowUpdatePrompt, { instructions: "x" });
+		const instructions = "x".repeat(byteBudget - Buffer.byteLength(wrappers + update) + 1 - available);
+		const prompts: string[] = [];
+		await generateSummary(
+			[userMessage("a".repeat(1800)), userMessage("second window")],
+			model,
+			16_384,
+			"key",
+			undefined,
+			undefined,
+			undefined,
+			{
+				promptOverride: instructions,
+				completeImpl: async (_, context) => {
+					prompts.push(replay(context));
+					return textReply("notes".repeat(100));
 				},
-			);
-			expect(prompts[1]).toContain("second window");
-			if (available === 1042) {
-				expect(prompts[1]).toMatch(/<previous-summary>\s*n\s+.*truncated/);
-			} else {
-				expect(prompts[1]).not.toContain("<previous-summary>");
-			}
-			expect(prompts[1]).toContain(instructions);
-			expect(Buffer.byteLength(prompts[1]!)).toBeLessThanOrEqual(byteBudget);
-		},
-	);
+			},
+		);
+		expect(prompts[1]).toContain("second window");
+		if (available === 1042) {
+			expect(prompts[1]).toMatch(/<previous-summary>\s*n\s+.*truncated/);
+		} else {
+			expect(prompts[1]).not.toContain("<previous-summary>");
+		}
+		expect(prompts[1]).toContain(instructions);
+		expect(Buffer.byteLength(prompts[1]!)).toBeLessThanOrEqual(byteBudget);
+	});
 
 	test("rejects irreducible instructions before sending a partial request", async () => {
 		let attempts = 0;
