@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Extensions that shadow a built-in tool and delegate via `ctx.invokeTool` no longer append duplicate truncation or artifact notices to tool output ([#23740](https://github.com/can1357/oh-my-pi/issues/23740))
+- Extensions that shadow a built-in tool and delegate via `ctx.invokeTool` no longer append duplicate truncation or artifact notices to tool output ([#23826](https://github.com/can1357/oh-my-pi/pull/23826) by [@bowe0145](https://github.com/bowe0145))
 
 ## [19.8.7] - 2026-12-21
 
