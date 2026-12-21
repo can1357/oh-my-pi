@@ -158,38 +158,68 @@ function manifestText(launcher: string, extensionIds: readonly string[]): string
 	return `${JSON.stringify(manifest, null, 2)}\n`;
 }
 
+/** A browser location {@link writeRelayNativeHost} could not write its manifest to. */
+export interface RelayNativeHostFailure {
+	manifest: string;
+	error: unknown;
+}
+
+/** The manifests {@link writeRelayNativeHost} wrote, and the browser locations it could not write. */
+export interface RelayNativeHostWrite {
+	manifests: string[];
+	failures: RelayNativeHostFailure[];
+}
+
 /**
  * Materialize the launcher and manifests admitting `extensionIds` (each install folder's path-derived id); the
- * Windows manifest must also be registered in HKCU.
+ * Windows manifest must also be registered in HKCU. A location that cannot be written is reported in `failures`, so
+ * one browser's unwritable directory does not block the others.
+ *
+ * @throws the first location's error when no manifest could be written, or the launcher's when it cannot be written.
  */
 export async function writeRelayNativeHost(
 	extensionIds: readonly string[],
 	options: RelayNativeHostOptions = {},
-): Promise<string[]> {
+): Promise<RelayNativeHostWrite> {
 	const { platform, dir, launcher, targets } = resolveHost(options);
-	if (targets.length === 0) return targets;
+	const manifests: string[] = [];
+	const failures: RelayNativeHostFailure[] = [];
+	if (targets.length === 0) return { manifests, failures };
 	await fs.mkdir(dir, { recursive: true });
 	await writeLauncher(launcher, platform, options, { keepEnv: false });
 	// An explicit install also repairs a current launcher Chrome can no longer run; startup refreshes leave its mode.
 	if (!(await canRunRelayNativeHostLauncher(launcher, platform))) await fs.chmod(launcher, 0o700);
 	const content = manifestText(launcher, extensionIds);
-	await Promise.all(
+	const written = await Promise.allSettled(
 		targets.map(async target => {
 			await fs.mkdir(path.dirname(target), { recursive: true });
 			await writeFileAtomically(target, content);
 		}),
 	);
-	return targets;
+	written.forEach((result, i) => {
+		const manifest = targets[i];
+		if (result.status === "fulfilled") manifests.push(manifest);
+		else failures.push({ manifest, error: result.reason });
+	});
+	if (manifests.length === 0) throw failures[0].error;
+	return { manifests, failures };
 }
 
-/** Install the native host manifest admitting `extensionIds` where the user's Chromium browsers look for it. */
-export async function registerRelayNativeHost(extensionIds: readonly string[]): Promise<void> {
-	const [manifest] = await writeRelayNativeHost(extensionIds);
-	if (process.platform !== "win32" || !manifest) return;
+/**
+ * Install the native host manifest admitting `extensionIds` where the user's Chromium browsers look for it; returns
+ * the browser locations it could not write. Throws when no location could be written or HKCU rejects the manifest.
+ */
+export async function registerRelayNativeHost(extensionIds: readonly string[]): Promise<RelayNativeHostFailure[]> {
+	const {
+		manifests: [manifest],
+		failures,
+	} = await writeRelayNativeHost(extensionIds);
+	if (process.platform !== "win32" || !manifest) return failures;
 	const result = await $`reg.exe add ${CHROME_REGISTRY_KEY} /ve /t REG_SZ /d ${manifest} /f`.quiet().nothrow();
 	if (result.exitCode !== 0) {
 		throw new Error(`Could not register the omp native messaging host: ${result.stderr.toString().trim()}`);
 	}
+	return failures;
 }
 
 /**

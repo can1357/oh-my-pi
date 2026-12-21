@@ -26,6 +26,7 @@
 
 ### Fixed
 
+- `omp browser-relay install` no longer aborts when one browser's native host folder cannot be written (e.g. Brave's on macOS when Brave is not installed); it warns, registers the other browsers and prints the manual steps ([#23815](https://github.com/can1357/oh-my-pi/issues/23815))
 - On Windows, eval `commit` stores symlink targets with `/` separators as Git for Windows does, so committed links no longer break on Linux and macOS or show as changed when untouched
 - A snapcompact archive redrawn for another model now sends every frame that model's request budget allows, instead of dropping frames past 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.

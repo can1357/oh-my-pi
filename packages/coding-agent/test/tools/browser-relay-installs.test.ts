@@ -227,7 +227,7 @@ describe("Chrome native host install", () => {
 				"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 				"pppppppppppppppppppppppppppppppp",
 			];
-			const targets = await writeRelayNativeHost(ids, {
+			const { manifests: targets } = await writeRelayNativeHost(ids, {
 				platform,
 				home: home.path(),
 				dir,
@@ -248,6 +248,42 @@ describe("Chrome native host install", () => {
 			}
 		});
 	}
+
+	// Root ignores directory permissions, so the unwritable location cannot be staged.
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"registers the other browsers when one browser's location cannot be written, and fails only when none can",
+		async () => {
+			const options = {
+				platform: "darwin" as const,
+				home: home.path(),
+				dir: home.join(".omp/browser-relay"),
+				command: [process.execPath],
+			};
+			const support = home.join("Library/Application Support");
+			const brave = path.join(support, "BraveSoftware");
+			const lockedSupport = home.join("locked/Library/Application Support");
+			await fs.mkdir(brave, { recursive: true });
+			await fs.mkdir(lockedSupport, { recursive: true });
+			await fs.chmod(brave, 0o500);
+			await fs.chmod(lockedSupport, 0o500);
+			try {
+				const { manifests, failures } = await writeRelayNativeHost([], options);
+				const braveManifest = path.join(brave, "Brave-Browser/NativeMessagingHosts", MANIFEST);
+				expect(failures.map(failure => failure.manifest)).toEqual([braveManifest]);
+				expect(manifests).toContain(path.join(support, "Google/Chrome/NativeMessagingHosts", MANIFEST));
+				expect(await Bun.file(path.join(support, "Google/Chrome/NativeMessagingHosts", MANIFEST)).exists()).toBe(
+					true,
+				);
+
+				await expect(writeRelayNativeHost([], { ...options, home: home.join("locked") })).rejects.toMatchObject({
+					code: "EACCES",
+				});
+			} finally {
+				await fs.chmod(brave, 0o700);
+				await fs.chmod(lockedSupport, 0o700);
+			}
+		},
+	);
 
 	it.skipIf(process.platform === "win32")(
 		"execs a source launcher with quoted arguments and discards Chrome's transport arguments, even after losing its execute bit",
