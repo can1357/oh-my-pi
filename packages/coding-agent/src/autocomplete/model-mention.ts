@@ -58,6 +58,23 @@ export interface ModelSuffixCompletion {
 }
 
 /**
+ * Whether applying `modifiers` to `selector` names or dispatches another literal model id in
+ * `available` (so the mention would resolve to that model instead of applying the modifiers).
+ */
+export function modelModifiersCollide(
+	selector: string,
+	modifiers: ModelMentionModifiers,
+	available: ReadonlySet<string> | undefined,
+): boolean {
+	if (!available) return false;
+	const canonical = withMentionModifiers(selector, modifiers);
+	if (canonical !== selector && available.has(canonical)) return true;
+	if (!modifiers.speed) return false;
+	const dispatch = withMentionModifiers(selector, { effort: modifiers.effort });
+	return dispatch !== selector && available.has(dispatch);
+}
+
+/**
  * Efforts, then speeds, of the model at `selector` that complete `suffix.typed`, keeping the
  * kind `suffix.fixed` already names. Drops rows whose selector, or the `:<effort>` selector they
  * dispatch, is an `available` model id: the mention would resolve to that literal model instead.
@@ -72,10 +89,8 @@ export function modelSuffixCompletions(
 	const completions: ModelSuffixCompletion[] = [];
 	const add = (keyword: string, modifiers: ModelMentionModifiers) => {
 		if (!keyword.startsWith(typed)) return;
-		const canonical = withMentionModifiers(selector, modifiers);
-		const dispatch = withMentionModifiers(selector, { effort: modifiers.effort });
-		if (available?.has(canonical) || (dispatch !== selector && available?.has(dispatch))) return;
-		completions.push({ selector: canonical, modifiers, keyword });
+		if (modelModifiersCollide(selector, modifiers, available)) return;
+		completions.push({ selector: withMentionModifiers(selector, modifiers), modifiers, keyword });
 	};
 	if (fixed?.kind !== "effort") {
 		const speed = fixed?.speed;
