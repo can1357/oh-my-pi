@@ -124,13 +124,14 @@ describe("collab guest extension turn guard", () => {
 				{ deliverAs: "followUp" },
 			);
 			pi.sendUserMessage("USER_CONTINUE");
+			void pi.tryStartTurn("GUEST_WAKE");
 		};
 		await mirrorHostRun();
 
 		expect(mock.calls).toHaveLength(0);
 		expect(agentSession.messages).toHaveLength(0);
 		expect(errors).toEqual([]);
-		expect(statuses).toHaveLength(3);
+		expect(statuses).toHaveLength(4);
 		for (const status of statuses) expect(status).toContain("host-only during a collab session");
 
 		// Left the session: the same reaction now owns a real local turn.

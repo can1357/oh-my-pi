@@ -1045,6 +1045,23 @@ describe("AgentSession retry fallback", () => {
 		expect([...events("retry_fallback_applied"), ...events("retry_fallback_succeeded")]).toMatchObject(seen);
 	});
 
+	it("only prompts for reserve and switches models after a guarded turn is admitted", async () => {
+		stubAnthropicUsage(h.registry, () => ({ state: "reserve", accounts: [RESERVED_SELECTED] }));
+		const { session, requested } = h.fallback({ chains: [MINI], settings: RESERVE_CONFIRM });
+		const confirm = vi.fn(async () => true);
+		session.setUsageFallbackConfirmer(confirm);
+		const original = session.model;
+		expect(await session.tryStartTurn("blocked", { shouldStart: () => false })).toBe(false);
+		expect(confirm).not.toHaveBeenCalled();
+		expect(session.model).toBe(original);
+		expect(requested).toEqual([]);
+
+		expect(await session.tryStartTurn("allowed")).toBe(true);
+		await session.waitForIdle();
+		expect(confirm).toHaveBeenCalledTimes(1);
+		expect(requested).toEqual([MINI]);
+	});
+
 	it("confirms before crossing models when every pooled account is inside reserve, letting the computer display sleep meanwhile", async () => {
 		stubAnthropicUsage(h.registry, () => ({
 			state: "reserve",
