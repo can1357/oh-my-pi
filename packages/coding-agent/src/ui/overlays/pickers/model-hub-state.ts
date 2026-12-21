@@ -278,6 +278,8 @@ export class ModelHubState {
 	readonly #currentSelector: ModelHubOptions["currentSelector"];
 	/** The opening freshness check is in flight (an empty scope shows as loading). */
 	#catalogRefreshing = false;
+	/** Stops following landings; set while the opening freshness check runs. */
+	#stopFollowing: (() => void) | undefined;
 
 	constructor(
 		source: ModelHubSource,
@@ -313,15 +315,20 @@ export class ModelHubState {
 		// An explicit --models scope does not depend on catalog freshness.
 		if (this.#scopedModels.length === 0) {
 			this.#catalogRefreshing = true;
+			const showError = (error: unknown): void => {
+				this.#configError = errorMessage(error);
+				this.#bump();
+			};
+			// Each provider's models show as they land, not once the slowest one answered.
+			this.#stopFollowing = this.registry.onCatalogLanded(() => void this.#afterRegistryRefresh().catch(showError));
 			this.registry
 				.refreshIfStale()
 				.then(changed => {
 					if (changed) return this.#afterRegistryRefresh();
 				})
-				.catch(error => {
-					this.#configError = errorMessage(error);
-				})
+				.catch(showError)
 				.finally(() => {
+					this.#stopFollowing?.();
 					this.#catalogRefreshing = false;
 					this.#bump();
 				});
@@ -331,6 +338,7 @@ export class ModelHubState {
 	/** Cancel pending provider refreshes (the host calls this when the hub closes). */
 	dispose(): void {
 		this.#disposed = true;
+		this.#stopFollowing?.();
 		for (const timer of this.#scheduledRefreshes.values()) clearTimeout(timer);
 		this.#scheduledRefreshes.clear();
 		this.#refreshingProviders.clear();
