@@ -3773,12 +3773,12 @@ export class TurnRecovery {
 			? `${terminalCause}\n\nUse /handoff --local to save your task and recorded tool activity for a fresh session without another model call.`
 			: terminalCause;
 
-		// Name the fallbacks the context guard skipped, so every saga exit below
-		// shows why no fallback was tried, not only its own reason.
+		// Log the skips even when recovery waits or succeeds without a final error.
 		const fitSkipped =
 			this.#contextFitRejections.length > 0
 				? `Fallback skipped for context fit: ${this.#contextFitRejections.join(", ")}.`
 				: undefined;
+		if (fitSkipped) logger.warn(fitSkipped, { sessionId });
 		const withFitSkipped = (error: string): string => (fitSkipped ? `${error}\n\n${fitSkipped}` : error);
 		if (retryBudgetExhausted && staleUsageLimit) {
 			// The spent attempts and their backoff belong to the replaced provider.
