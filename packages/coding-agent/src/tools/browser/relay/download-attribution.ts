@@ -54,7 +54,7 @@ export class DownloadAttributor {
 	readonly #armed = new Map<string, Arming>();
 	readonly #owners = new Map<
 		string,
-		{ owner: DownloadOwner; urls: string[]; finishedAt?: number; handedOver?: boolean }
+		{ owner: DownloadOwner; urls: string[]; ended?: "interrupted" | "complete"; finishedAt?: number }
 	>();
 
 	constructor(now: () => number = Date.now) {
@@ -149,21 +149,19 @@ export class DownloadAttributor {
 		return false;
 	}
 
-	/** Item `itemKey` reached a worker that armed its tab: that worker has it, and no later worker needs it. */
-	handOver(itemKey: string): void {
+	/**
+	 * Item `itemKey` changed to `state`. False for a change that tells its tab nothing new: any change of a completed
+	 * download (Chrome resends its size or end time), or a repeated interruption. Chrome can resume an interrupted
+	 * download, and the extension reads the item after Chrome reports the change, so a short resume may first show as
+	 * complete. The owner of an ended item is kept a while for Chrome's late changes.
+	 */
+	changed(itemKey: string, state: RelayDownloadItem["state"]): boolean {
 		const entry = this.#owners.get(itemKey);
-		if (entry) entry.handedOver = true;
-	}
-
-	/** Whether item `itemKey` reached a worker that armed its tab. */
-	handedOver(itemKey: string): boolean {
-		return this.#owners.get(itemKey)?.handedOver === true;
-	}
-
-	/** Item `itemKey` stopped running; its owner is kept a while for Chrome's late changes. */
-	finished(itemKey: string): void {
-		const entry = this.#owners.get(itemKey);
-		if (entry && entry.finishedAt === undefined) entry.finishedAt = this.#now();
+		if (!entry) return true;
+		if (entry.ended === "complete" || entry.ended === state) return false;
+		entry.ended = state === "in_progress" ? undefined : state;
+		entry.finishedAt = entry.ended === undefined ? undefined : this.#now();
+		return true;
 	}
 
 	/**
