@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Sessions that fell back after their model refused the content (for example `Refusal (cyber)`) now retry that model after a compaction, unless `retry.fallbackRevertPolicy` is `never` ([#14744](https://github.com/can1357/oh-my-pi/pull/14744) by [@mvid](https://github.com/mvid))
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
