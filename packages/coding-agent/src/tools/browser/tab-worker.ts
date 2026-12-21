@@ -339,6 +339,11 @@ declare module "devtools-protocol/types/protocol-mapping" {
 		interface Commands {
 			/** The omp relay's own command: the other extensions' frames it hid in the tab, for the worker driving it. */
 			"OMP.takeHiddenFrames": { paramsType: []; returnType: { frames?: unknown } };
+			/** How the relay draws input from this connection. */
+			"OMP.setCursorAppearance": {
+				paramsType: [NonNullable<SessionSnapshot["cursor"]>];
+				returnType: Record<string, never>;
+			};
 			/** The omp relay's own command: navigate a tab with Chrome's tab API, no debugger needed. */
 			"OMP.navigateTab": {
 				paramsType: [{ targetId: string; action: TabNavigation; url?: string; timeoutMs: number }];
@@ -2075,6 +2080,8 @@ export class WorkerCore {
 	#userDriven = false;
 	/** The tab is driven through the omp browser relay (Chrome's extension debugger API). */
 	#relay = false;
+	/** The caller slot and appearance last sent on this connection. */
+	#cursorSent: string | undefined;
 	/** Buttons and keys `tab.mouseDown` / `tab.keyDown` pressed and nothing released yet; a run that is cut off releases them. */
 	readonly #heldButtons = new Set<MouseButton>();
 	readonly #heldKeys = new Set<KeyInput>();
@@ -2636,6 +2643,7 @@ export class WorkerCore {
 		};
 		this.#active = active;
 		this.#unanswered = active;
+		this.#sendCursorAppearance(msg.session);
 		this.#downloads?.setRunActive(true);
 		for (const text of this.#heldDialogNotices.splice(0)) this.#notice(text);
 		this.#pageDialogs?.start(PAGE_DIALOG_LOOK_INTERVAL_MS);
@@ -2835,6 +2843,24 @@ export class WorkerCore {
 				},
 			});
 		}
+	}
+
+	/**
+	 * Tell the omp relay how its page overlay draws the input this run sends: the calling agent's cursor. Sent ahead of
+	 * that input on the same connection, so the relay holds it first, and never awaited: input waits for no answer. An
+	 * older relay refuses the method and draws its own arrow.
+	 */
+	#sendCursorAppearance(session: SessionSnapshot): void {
+		if (!this.#relay || !session.cursor || !this.#browser) return;
+		const sent = JSON.stringify(session.cursor);
+		if (sent === this.#cursorSent) return;
+		this.#cursorSent = sent;
+		browserConnection(this.#browser)
+			.send("OMP.setCursorAppearance", session.cursor)
+			.catch(() => {
+				// Cosmetic: the run's input goes on regardless. The next run sends it again unless another replaced it.
+				if (this.#cursorSent === sent) this.#cursorSent = undefined;
+			});
 	}
 
 	/** Refuse a helper whose CDP domain Chrome's extension debugger API, which the omp relay drives tabs through, lacks. */
@@ -4585,6 +4611,9 @@ export class WorkerCore {
 
 	async #close(keepPage: boolean): Promise<void> {
 		if (!this.#stop()) return;
+		// The relay must stop counting on this worker for the tab's downloads before the awaited teardown below: one
+		// that ends in that gap waits for the next worker instead of dying with this one.
+		this.#downloads?.disarm();
 		this.#clearElementCache();
 		const page = this.#page;
 		await this.#recording.close().catch(error => {

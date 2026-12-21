@@ -811,7 +811,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				// Key the header and executable bit on the verified post-write content so a drifted
 				// write (client format-on-save) still hands back a tag that matches the disk.
 				const madeExecutable = await maybeMarkExecutableForShebang(absolutePath, bridgeWrite.text);
-				return fileResult(bridgeWrite.text, cleanBytes, madeExecutable);
+				const bridgeBytes =
+					bridgeWrite.text === cleanContent ? cleanBytes : Buffer.byteLength(bridgeWrite.text, "utf8");
+				return fileResult(bridgeWrite.text, bridgeBytes, madeExecutable);
 			}
 
 			const { writethrough, deferred } = this.#lspWritethrough();
@@ -823,7 +825,18 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				writeContent,
 				signal,
 				undefined,
-				batchRequest,
+				batchRequest && {
+					...batchRequest,
+					onFormatted: (formattedFrom, formatted) => {
+						if (!before) return;
+						this.session.recordFileChange?.({
+							path: absolutePath,
+							tool: "write",
+							before: formattedFrom,
+							after: formatted,
+						});
+					},
+				},
 				dst => deferred?.begin(dst),
 				async committed => {
 					madeExecutable = await maybeMarkExecutableForShebang(absolutePath, committed);

@@ -310,7 +310,7 @@ async function runPrintModeCore(
 		cwd: session.sessionManager.getCwd(),
 		output: writeStderrLine,
 		refreshCommands: () => {},
-		reloadPlugins: () => Promise.resolve(),
+		reloadPlugins: () => session.refreshSkillsAndCommands(),
 		mcpManager,
 		reconnectMcpServer: mcpManager
 			? async (name, selected) => {
@@ -348,7 +348,7 @@ async function runPrintModeCore(
 	// are real in the headless runtime belong here: each runs a session API
 	// (`/mcp reauth` engine, `session.compact`,
 	// `session.retry`). Commands whose hooks would be stubs
-	// (`/reload-plugins` and friends) stay undispatched, and so does
+	// (`/reload keep` and friends) stay undispatched, and so does
 	// `/stats`: its dashboard server is in-process (`Bun.serve` inside this
 	// one-shot run), so launching it would open a browser tab that dies with
 	// the process and report a success the run cannot deliver. Keeping the
@@ -575,8 +575,10 @@ async function runPrintModeCore(
 	/**
 	 * Pre-turn prep shared by `promptTurn` and the dispatched
 	 * turn-scheduling commands (`/retry`): readiness binding, the strict
-	 * gate, the working indicator, and the uncommitted text output. Returns
-	 * whether the turn may run.
+	 * gate, the working indicator, and the text output sink. Returns whether
+	 * the turn may run. Text mode prints nothing until the run settles; JSON
+	 * mode streams live, and its consumer drops an attempt whose error
+	 * `message_end` is followed by `auto_retry_start`.
 	 */
 	const prepareAgentTurn = async (): Promise<boolean> => {
 		await ensureReadiness();
@@ -585,7 +587,7 @@ async function runPrintModeCore(
 			return false;
 		}
 		writeTextWorkingIndicator();
-		if (mode === "text") session.setTextOutputCommitted(false);
+		session.setTextOutput(mode === "text" ? "buffered" : "discardable");
 		return true;
 	};
 	// Read only once a prompt parses as `/skill:<name>`.
@@ -823,7 +825,7 @@ async function runPrintModeCore(
 			}
 		}
 		if (schemaResult !== undefined) stdout.writeLine(`${schemaResult}\n`);
-		session.setTextOutputCommitted(true);
+		session.setTextOutput("committed");
 	}
 	// JSON mode reports the result text mode prints as its own event: a result sent in sections is
 	// assembled only here, so no single `yield` event in the stream carries it.

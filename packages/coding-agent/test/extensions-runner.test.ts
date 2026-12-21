@@ -30,6 +30,7 @@ import {
 	testSetSessionShutdownHandlerTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
+	ContextEvent,
 	Extension,
 	ExtensionActions,
 	ExtensionContextActions,
@@ -1638,7 +1639,7 @@ describe("ExtensionRunner", () => {
 			expect(select).toHaveBeenCalledWith(
 				expect.stringContaining("Allow tool: dangerous_tool"),
 				["Approve", "Approve dangerous_tool for this session", "Deny"],
-				{ signal: expect.any(AbortSignal), approval: true },
+				{ signal: expect.any(AbortSignal), approval: true, toolCallId: "call" },
 			);
 		});
 
@@ -1680,6 +1681,22 @@ describe("ExtensionRunner", () => {
 			expect(formatApprovalDetails).not.toHaveBeenCalled();
 		});
 
+		it("refuses instead of prompting where no prompt may open, yet honors a session grant", async () => {
+			const runner = bareRunner();
+			const select = vi.fn(async (_title: string, options: string[]) => options[1]);
+			selectWith(runner, select);
+			const run = (id: string, approvalUnavailable?: string) =>
+				wrap(approvalTool, runner).execute(id, {}, undefined, undefined, { ...toolContext(), approvalUnavailable });
+			const noPrompt = "a background job cannot ask";
+			await expect(run("call-job", noPrompt)).rejects.toThrow(
+				'Tool "dangerous_tool" requires approval, but a background job cannot ask.',
+			);
+			expect(select).not.toHaveBeenCalled();
+			await run("call-grant");
+			await run("call-job-granted", noPrompt);
+			expect(select).toHaveBeenCalledTimes(1);
+		});
+
 		it("approving for this session skips later mode prompts of that tool and tier, until the session changes", async () => {
 			const runner = bareRunner();
 			const select = vi.fn(async (_title: string, options: string[]) => options[1]);
@@ -1699,6 +1716,7 @@ describe("ExtensionRunner", () => {
 			expect(select).toHaveBeenLastCalledWith(expect.any(String), ["Approve", "Deny"], {
 				signal: expect.any(AbortSignal),
 				approval: true,
+				toolCallId: "call-critical",
 			});
 			// A new session starts without the grant.
 			await sessionManager.newSession();
@@ -1780,8 +1798,10 @@ describe("ExtensionRunner", () => {
 			const runner = new ExtensionRunner([], new ExtensionRuntime(), tempDir.path(), persistent, modelRegistry);
 			const onDiskAtPrompt: unknown[][] = [];
 			const answers = ["Approve", "Deny"];
-			selectWith(runner, async () => {
+			const dialogOptions: (ExtensionUIDialogOptions | undefined)[] = [];
+			selectWith(runner, async (_title, _options, options) => {
 				onDiskAtPrompt.push(records());
+				dialogOptions.push(options);
 				return answers.shift();
 			});
 			const wrapper = wrap(approvalTool, runner);
@@ -1812,6 +1832,8 @@ describe("ExtensionRunner", () => {
 				parentToolCallId: "eval-call",
 			});
 			expect(onDiskAtPrompt).toEqual([[approvedRequest], [approvedRequest, approvedResolution, deniedRequest]]);
+			// The prompt names the call it gates, and for an eval-dispatched call the eval call too.
+			expect(dialogOptions[1]).toMatchObject({ toolCallId: "call-denied", parentToolCallId: "eval-call" });
 			expect(records()).toEqual([
 				approvedRequest,
 				approvedResolution,
@@ -3135,6 +3157,122 @@ describe("ExtensionRunner", () => {
 			if (streamed?.role !== "assistant") throw new Error("Expected the streamed assistant");
 			streamed.content.forEach((block, index) => Object.assign(block, { [kStreamingBlockIndex]: index }));
 			for (let pass = 0; pass < 2; pass++) expect(isPerCall(await runner.emitContext(messages))).not.toContain(true);
+		});
+
+		describe("onRewrite", () => {
+			const history = (): AgentMessage[] => [
+				{ role: "user", content: "task", timestamp: 1 },
+				...toolLoopStep("toolu_1", 2),
+			];
+			const pass = async (runner: ExtensionRunner, messages: AgentMessage[]) => {
+				const heard: string[][] = [];
+				await runner.emitContext(messages, undefined, extensions => heard.push(extensions));
+				return heard;
+			};
+
+			it("reports a hook that rewrites already-sent history differently than on the previous pass", async () => {
+				const runner = await rewritingRunner(`"[" + calls + "] "`);
+				const messages = history();
+				// The first sighting is the baseline, not a rewrite.
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([[extPath("rewrite.ts")]]);
+				expect(await pass(runner, messages)).toEqual([[extPath("rewrite.ts")]]);
+			});
+
+			it("stays silent for a hook that rewrites history the same way every pass, across appended turns", async () => {
+				const runner = await rewritingRunner(`"[tag] "`);
+				const messages = history();
+				expect(await pass(runner, messages)).toEqual([]);
+				messages.push(...toolLoopStep("toolu_2", 4));
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("stays silent for a hook that returns history unchanged", async () => {
+				const runner = await rewritingRunner(`""`);
+				const messages = history();
+				for (let index = 0; index < 3; index++) expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("stays silent for a hook that decorates only the newest history message differently each pass", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("tail", {
+						context: (event: ContextEvent) => {
+							calls++;
+							const last = event.messages.at(-1)!;
+							return { messages: [...event.messages.slice(0, -1), { ...last, timestamp: 1000 + calls }] };
+						},
+					}),
+				]);
+				const messages = history();
+				for (let index = 0; index < 3; index++) expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("stays silent when only brand-new injected messages change between passes", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("inject", {
+						context: (event: ContextEvent) => ({
+							messages: [
+								...event.messages,
+								{ role: "user", content: `volatile reminder ${++calls}`, timestamp: 99 },
+							],
+						}),
+					}),
+				]);
+				const messages = history();
+				for (let index = 0; index < 3; index++) expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("names every extension whose handler returned messages, not ones that returned nothing", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("observer", { context: () => undefined }),
+					inlineExtension("passthrough", {
+						context: (event: ContextEvent) => ({ messages: event.messages }),
+					}),
+					inlineExtension("stamper", {
+						context: (event: ContextEvent) => {
+							calls++;
+							return {
+								messages: event.messages.map(message =>
+									message.role === "user" && typeof message.content === "string"
+										? { ...message, content: `[${calls}] ${message.content}` }
+										: message,
+								),
+							};
+						},
+					}),
+				]);
+				const messages = history();
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([[extPath("passthrough.ts"), extPath("stamper.ts")]]);
+			});
+
+			it("reports a hook that stops rewriting already-sent history, putting the original bytes back", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("tagger", {
+						context: (event: ContextEvent) => {
+							calls++;
+							return {
+								messages: event.messages.map(message =>
+									calls < 3 && message.role === "user" && typeof message.content === "string"
+										? { ...message, content: `[tag] ${message.content}` }
+										: message,
+								),
+							};
+						},
+					}),
+				]);
+				const messages = history();
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([]);
+				// The third pass sends the untagged original under the tagged prefix the cache holds.
+				expect(await pass(runner, messages)).toEqual([[extPath("tagger.ts")]]);
+				expect(await pass(runner, messages)).toEqual([]);
+			});
 		});
 	});
 
