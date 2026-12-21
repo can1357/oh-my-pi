@@ -9,6 +9,10 @@
 
 - Fixed OpenAI remote compaction missing the prompt cache after history quoted reasoning tags or edit headers: the compaction request now replays history exactly as normal turns send it
 
+### Fixed
+
+- Branch summaries no longer leave an Antigravity CLI process and its conversation files running for five minutes ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.5] - 2026-12-20
 
 ### Added

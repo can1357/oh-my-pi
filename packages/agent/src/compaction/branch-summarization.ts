@@ -359,7 +359,7 @@ export async function generateBranchSummary(
 		response = await instrumentedCompleteSimple(
 			model,
 			{ systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT], messages: summarizationMessages },
-			{ apiKey, signal, maxTokens: 2048, metadata },
+			{ apiKey, signal, maxTokens: 2048, metadata, oneOff: true },
 			{ telemetry: options.telemetry, oneshotKind: "branch_summary", completeImpl: options.completeImpl, retry: {} },
 		);
 	} catch (error) {

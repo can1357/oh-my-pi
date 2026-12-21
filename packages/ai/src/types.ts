@@ -1162,6 +1162,14 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 */
 	cachedContent?: string;
 	/**
+	 * This request will not be continued. Antigravity CLI keeps a process and its
+	 * conversation files for any session id, including one minted here for a call
+	 * that omitted `sessionId`. A one-off request skips that minted id so the
+	 * finished process is disposed and its files deleted. Other providers still
+	 * get an inference id. Ignored when `sessionId` is set.
+	 */
+	oneOff?: boolean;
+	/**
 	 * Anthropic `server-side-fallback-2026-06-01` fallback chain (top-level
 	 * `fallbacks` request field). Opt-in ONLY — leaving this undefined is
 	 * the default and preserves the pre-fallback behavior on every

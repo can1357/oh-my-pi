@@ -39,6 +39,8 @@ const OPTION_TIERS = {
 	anthropicCompaction: "client",
 	anthropicPrefixMismatchBehavior: "client",
 	sessionId: "client",
+	// Local dispatch hint: consumed before the provider call, never a wire field.
+	oneOff: "server",
 	promptCacheKey: "client",
 	promptCache: "client",
 	statefulResponses: "client",

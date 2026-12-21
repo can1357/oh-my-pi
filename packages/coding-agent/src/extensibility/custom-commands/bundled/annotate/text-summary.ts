@@ -31,6 +31,9 @@ export async function generateTextReviewContextSummary(
 			disableReasoning: true,
 			maxTokens: 512,
 			signal: requestSignal,
+			// A one-off summary, not a turn of the live chat. Antigravity would
+			// otherwise keep a process and its files for a minted session id.
+			oneOff: true,
 		},
 	);
 	journal?.(message, sourceText);
