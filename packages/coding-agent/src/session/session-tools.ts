@@ -288,8 +288,14 @@ interface SystemPromptPreparation {
 	systemPrompt: string[];
 	/** Memory backend note to deliver with the turn ({@link MemoryPromptPreparation.notice}). */
 	memoryNotice?: MemoryPromptPreparation["notice"];
-	/** Publish staged state at validated delivery; false declines the prepared turn without mutation. */
-	commit?(): boolean;
+	/**
+	 * Publish staged state at validated delivery; false declines the prepared turn without mutation.
+	 *
+	 * `finalPrompt` is the prompt the turn actually sends: a `before_agent_start`
+	 * extension may have replaced the base prompt, and only the prompt that
+	 * reaches the provider may claim to carry a staged memory block.
+	 */
+	commit?(finalPrompt: readonly string[]): boolean;
 }
 
 export interface MountedMCPToolRouteSource {
@@ -733,6 +739,13 @@ export class SessionTools {
 	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
 	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
 	#headSignature: string | undefined;
+	/**
+	 * Records the memory block a rebuilt base prompt carries, once a request
+	 * actually sends that base. Publishing a rebuilt base — an idle tool, MCP or
+	 * policy reconcile — is not a dispatch, so the recorder waits here instead of
+	 * leaving a snapshot of a prompt no provider request carried.
+	 */
+	#pendingBaseMemoryCommit: (() => void) | undefined;
 	/** A tool-surface apply committed since {@link takeStepNotices} last looked. */
 	#stepNoticesDue = false;
 	/** Full enabled set, including tools demoted from the model-visible surface. */
@@ -926,6 +939,14 @@ export class SessionTools {
 	}
 
 	/**
+	 * The system prompt the agent sends right now: the per-turn override while
+	 * one is active, else the base.
+	 */
+	get effectiveSystemPrompt(): string[] {
+		return this.#turnSystemPromptOverride ?? this.#baseSystemPrompt;
+	}
+
+	/**
 	 * Replaces the controller-owned base prompt and its sources without applying them to the agent.
 	 * Pass the sources built with `prompt`; a prompt built before an appended memory promotion keeps
 	 * the current sources, since promotion only appends a block.
@@ -938,6 +959,23 @@ export class SessionTools {
 	/** Sources committed with the base prompt; appended blocks (memory promotion) keep them valid. */
 	get systemPromptSources(): SystemPromptSources | undefined {
 		return this.#systemPromptSources;
+	}
+
+	/**
+	 * Records the memory block the live prompt carries, now that a request is
+	 * about to send it.
+	 *
+	 * The recorder of the last base rebuild runs here rather than when that base
+	 * was applied: a session opened and left idle, or a base rebuilt by an idle
+	 * reconcile, must not leave a snapshot behind that a later resume would
+	 * restore instead of the current memory. An active per-turn override replaces
+	 * the base, so its block is left to the turn's own preparation.
+	 */
+	commitPendingMemorySnapshot(): void {
+		if (this.#turnSystemPromptOverride !== undefined) return;
+		const commit = this.#pendingBaseMemoryCommit;
+		this.#pendingBaseMemoryCommit = undefined;
+		commit?.();
 	}
 
 	/**
@@ -2117,6 +2155,10 @@ export class SessionTools {
 			this.#headSignature = rendered.signature;
 			this.#setBasePromptToolCommandNames(built.toolCommandCatalogNames);
 			this.#host.clearMemoryPromotionSnapshot();
+			// The memory block this prompt carries is recorded when a provider
+			// request actually sends it, never by publishing a rebuilt base, so
+			// the recorder waits here for the dispatch instead.
+			this.#pendingBaseMemoryCommit = built.commit;
 		}
 		// Notice baselines follow only what a render (or a renderer-less head) actually declares.
 		if (rendered || !this.#rebuildSystemPrompt) {
@@ -3243,7 +3285,9 @@ export class SessionTools {
 			}
 			const prepared = await this.#prepareBaseSystemPrompt();
 			if (commitIf && !commitIf()) return;
-			prepared?.commit?.();
+			// Publishing a rebuilt base is not a dispatch: the memory block it
+			// carries is recorded by the first request that actually sends it.
+			prepared?.commit?.(prepared.systemPrompt);
 		});
 	}
 
@@ -3329,7 +3373,26 @@ export class SessionTools {
 		signal?: AbortSignal,
 	): Promise<SystemPromptPreparation> {
 		const backend = await resolveMemoryBackend(this.#host.settings);
-		if (!isCurrent() || !backend.beforeAgentStartPrompt) return { systemPrompt: this.#baseSystemPrompt };
+		if (!isCurrent() || !backend.beforeAgentStartPrompt) {
+			// The local memory backend keeps its block in the base prompt, so a
+			// branch that moved off the staged snapshot — a `/tree` navigation
+			// or a checkpoint rewind — records a snapshot of its own when this
+			// turn is dispatched.
+			//
+			// Committing the preparation only validates the prompt the turn
+			// sends: a `before_agent_start` extension may replace the base with
+			// one that carries no memory block, and a transcript must not claim
+			// a block the provider never received. The block itself is recorded
+			// at the dispatch, so a turn that bails after this commit — an
+			// auto-thinking or pre-prompt compaction exit — leaves none behind.
+			return {
+				systemPrompt: this.#baseSystemPrompt,
+				commit: finalPrompt => {
+					backend.pendingInstructionsCommit?.(this.#host.sessionManager)?.commit(finalPrompt);
+					return true;
+				},
+			};
+		}
 
 		try {
 			const memory = await backend.beforeAgentStartPrompt(this.#host.memoryBackendSession(), promptText, signal);
@@ -3363,7 +3426,9 @@ export class SessionTools {
 				memoryNotice: memory.notice,
 				commit: () => {
 					if (!isCurrent() || !memory.commit()) return false;
-					refreshed?.commit?.();
+					// The refreshed base is the prompt that goes live, so it is
+					// the prompt a staged memory block may be recorded against.
+					refreshed?.commit?.(refreshed.systemPrompt);
 					// A handler may have refreshed tools or policy. Promote the recall onto
 					// that winning base, never replace it with the preparation's snapshot.
 					const currentBase = this.#baseSystemPrompt;

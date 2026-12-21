@@ -668,6 +668,14 @@ export interface BuildSystemPromptResult {
 	toolCommandCatalogNames?: readonly string[];
 	/** Tool catalog block 0 renders; undefined when omitted. */
 	toolCatalog?: RenderedToolCatalog;
+	/**
+	 * Publishes state the prompt was built from, once the prompt is committed.
+	 *
+	 * The memory block is recorded in the session transcript only here: a prompt
+	 * that was built but never committed must not leave a memory snapshot behind
+	 * that a resumed session would restore.
+	 */
+	commit?: () => void;
 }
 
 /** The tool catalog (`toolInventory`) a prompt renders: every tool's description and parameters. */

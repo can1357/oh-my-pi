@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A resumed session keeps the memory block its prompt was built from instead of rebuilding it from disk, so a lesson learned or a consolidation in another session no longer rewrites the whole prompt cache on the next turn ([#16465](https://github.com/can1357/oh-my-pi/pull/16465) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ### Added
 
