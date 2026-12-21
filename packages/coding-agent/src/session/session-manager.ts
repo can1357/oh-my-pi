@@ -242,7 +242,8 @@ function resolveGitBranch(cwd: string): string | undefined {
 		if (vcs.isPureJj(cwd)) return undefined;
 		const head = vcs.git(cwd)?.headSync();
 		return head?.kind === "ref" ? (head.branch ?? undefined) : undefined;
-	} catch {
+	} catch (error) {
+		logger.debug("Could not resolve session git branch", { cwd, error: String(error) });
 		return undefined;
 	}
 }

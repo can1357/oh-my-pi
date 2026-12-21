@@ -1,9 +1,10 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { getAgentDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 async function runGit(cwd: string, args: string[]): Promise<string> {
 	const proc = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe", windowsHide: true });
@@ -27,6 +28,18 @@ async function createRepo(root: string, name: string, branch: string): Promise<s
 	await runGit(repo, ["add", "README.md"]);
 	await runGit(repo, ["commit", "-q", "-m", "initial"]);
 	return repo;
+}
+
+/**
+ * A directory in no checkout. Discovery walks upward, so a temp root inside a
+ * repository breaks the premise; fail on that here, not on the feature.
+ */
+async function createPlainDir(root: string): Promise<string> {
+	const plain = path.join(root, "plain");
+	await fs.mkdir(plain, { recursive: true });
+	const enclosing = vcs.repo(plain);
+	if (enclosing) throw new Error(`Test needs a temp root outside any repository; ${plain} is inside one`);
+	return plain;
 }
 
 /** The header as an external consumer sees it: parsed back off the JSONL file. */
@@ -61,8 +74,7 @@ describe("session header gitBranch", () => {
 
 	it("omits the branch outside a checkout and on a detached HEAD", async () => {
 		using tempDir = TempDir.createSync("@omp-session-branch-absent-");
-		const plain = path.join(tempDir.path(), "plain");
-		await fs.mkdir(plain, { recursive: true });
+		const plain = await createPlainDir(tempDir.path());
 		const repo = await createRepo(tempDir.path(), "detached", "main");
 		await runGit(repo, ["checkout", "-q", "--detach"]);
 
@@ -72,6 +84,21 @@ describe("session header gitBranch", () => {
 		expect(outside.gitBranch).toBeUndefined();
 		expect(Object.hasOwn(outside, "gitBranch")).toBe(false);
 		expect(detached.gitBranch).toBeUndefined();
+	});
+
+	it("creates the session without a branch and logs why when HEAD is unreadable", async () => {
+		using tempDir = TempDir.createSync("@omp-session-branch-corrupt-");
+		const repo = await createRepo(tempDir.path(), "corrupt", "main");
+		await fs.writeFile(path.join(repo, ".git", "HEAD"), Buffer.from([0xff, 0xfe, 0x0a]));
+		using debug = spyOn(logger, "debug").mockImplementation(() => {});
+
+		const header = await persistedHeader(SessionManager.create(repo, path.join(tempDir.path(), "sessions")));
+
+		expect(Object.hasOwn(header, "gitBranch")).toBe(false);
+		expect(debug).toHaveBeenCalledWith(
+			"Could not resolve session git branch",
+			expect.objectContaining({ error: expect.stringContaining("UTF-8") }),
+		);
 	});
 
 	it("omits the branch in a pure-jj workspace nested inside a git checkout", async () => {
@@ -132,8 +159,7 @@ describe("session header gitBranch", () => {
 		using tempDir = TempDir.createSync("@omp-session-branch-move-out-");
 		await withSandboxedAgentDir(tempDir.path(), async () => {
 			const source = await createRepo(tempDir.path(), "source", "main");
-			const plain = path.join(tempDir.path(), "plain");
-			await fs.mkdir(plain, { recursive: true });
+			const plain = await createPlainDir(tempDir.path());
 			const manager = SessionManager.create(source, path.join(tempDir.path(), "sessions"));
 			manager.appendMessage({ role: "user", content: "work", timestamp: Date.now() });
 			await persistedHeader(manager);
