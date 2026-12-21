@@ -35,6 +35,7 @@ import {
 	type SearchProvider,
 	type SearchProviderFailure,
 } from "./provider";
+import { linkFullExcerpts, sessionSpillSaver } from "./excerpts";
 import { rankXAIProviders, targetsX, xaiModelChain, xSearchAvailable } from "./providers/xai";
 import { applyQueryConstraints, parseSearchQuery, scopeConstraints } from "./query";
 import {
@@ -42,6 +43,7 @@ import {
 	MAX_WEB_SEARCH_TIMEOUT_SECONDS,
 	getSearchProviderLabel,
 	SearchProviderError,
+	SNIPPET_CHARS,
 	type SearchFailureDetail,
 	type SearchResponse,
 	type SearchResultDetails,
@@ -136,7 +138,7 @@ function formatForLLM(response: SearchResponse, notes: readonly string[] = []): 
 		const agePart = age ? ` (${age})` : "";
 		parts.push(`[${i + 1}] ${src.title}${agePart}\n    ${src.url}`);
 		if (src.snippet) {
-			parts.push(`    ${truncate(src.snippet, 240)}`);
+			parts.push(`    ${truncate(src.snippet, SNIPPET_CHARS)}`);
 		}
 	}
 
@@ -729,11 +731,11 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 		params: SearchToolParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<SearchResultDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<SearchResultDetails>> {
 		const authStorage = this.#session.authStorage ?? (await discoverAuthStorage());
 		const sessionId = this.#session.getSessionId?.() ?? undefined;
-		return executeSearch(_toolCallId, params, {
+		const result = await executeSearch(_toolCallId, params, {
 			authStorage,
 			modelRegistry: this.#session.modelRegistry,
 			sessionId,
@@ -742,6 +744,11 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 			signal,
 			usageLedger: this.#session.sessionManager,
 		});
+		return linkFullExcerpts(
+			result,
+			sessionSpillSaver(this.#session),
+			context?.toolSecrets?.sanitizeText ?? this.#session.obfuscate,
+		);
 	}
 }
 
