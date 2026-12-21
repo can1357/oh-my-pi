@@ -153,10 +153,15 @@ function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<str
  * latency, so we always stream rather than maintaining a parallel
  * non-streaming path.
  */
+export interface PiNativeStreamOptions extends SimpleStreamOptions {
+	/** Request compact append-only text and thinking deltas on `/v1/pi/stream` (default false). */
+	compactTextDeltas?: boolean;
+}
+
 export function streamPiNative<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
-	options?: SimpleStreamOptions,
+	options?: PiNativeStreamOptions,
 ): AssistantMessageEventStreamType {
 	const stream = new AssistantMessageEventStream();
 
@@ -195,7 +200,7 @@ export function streamPiNative<TApi extends Api>(
 				context,
 				options: buildWireOptions(options),
 				stream: true,
-				compactTextDeltas: true,
+				...(options?.compactTextDeltas === true ? { compactTextDeltas: true } : {}),
 			});
 
 			const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs();
@@ -345,7 +350,10 @@ function materializeWireEvent(
 			return frame;
 		case "text_delta":
 		case "thinking_delta":
-			if (frame.partial !== undefined) return frame;
+			if (frame.partial !== undefined) {
+				streamedText[frame.contentIndex] = (streamedText[frame.contentIndex] ?? "") + frame.delta;
+				return frame;
+			}
 			break;
 		default:
 			return frame;

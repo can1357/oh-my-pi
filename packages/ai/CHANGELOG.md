@@ -4,7 +4,7 @@
 
 ### Added
 
-- The built-in pi-native client now automatically requests compact text and thinking deltas to reduce bandwidth. Raw HTTP callers can opt in with `compactTextDeltas: true`. Tool arguments still travel in full ([#23820](https://github.com/can1357/oh-my-pi/pull/23820) by [@joshrzemien](https://github.com/joshrzemien)).
+- Pi-native clients and raw HTTP callers can opt into `compactTextDeltas: true` to omit repeated `partial` snapshots on push-time-verified append-only text and thinking deltas while preserving provider metadata updates and full tool arguments; complete frames remain the default ([#23820](https://github.com/can1357/oh-my-pi/pull/23820) by [@joshrzemien](https://github.com/joshrzemien)).
 
 ### Fixed
 

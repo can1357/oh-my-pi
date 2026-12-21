@@ -199,10 +199,24 @@ describe("streamPiNative request shape", () => {
 			modelId: "anthropic/claude-sonnet-4-5",
 			context: baseContext,
 			stream: true,
-			compactTextDeltas: true,
 			options: { temperature: 0.7 },
 		});
+		expect(body()).not.toHaveProperty("compactTextDeltas");
 		expect(body()).not.toHaveProperty("compactDeltas");
+	});
+
+	it("sends compactTextDeltas only when explicitly requested", async () => {
+		const { fetch, body } = capture();
+		await streamPiNative(fakeModel(), baseContext, {
+			...key,
+			fetch,
+			compactTextDeltas: true,
+		}).result();
+		expect(body()).toMatchObject({
+			modelId: "anthropic/claude-sonnet-4-5",
+			stream: true,
+			compactTextDeltas: true,
+		});
 	});
 
 	it("omits unsupported OpenAI sampling overrides from the gateway envelope", async () => {
@@ -509,13 +523,20 @@ describe("pi-native delta round trips", () => {
 		await expect(collectEvents(stream)).rejects.toMatchObject({ kind: "envelope" });
 	});
 
-	it("preserves seeded text and mid-block rewrites, including the next delta after a correction", async () => {
+	it("preserves seeded text (including matching-prefix seeds) and mid-block rewrites", async () => {
 		const text = (value: string) => baseAssistant({ content: [{ type: "text", text: value }] });
 		const thought = (value: string) => baseAssistant({ content: [{ type: "thinking", thinking: value }] });
 		const source = streamOf([
 			{ type: "text_start", contentIndex: 0, partial: text("PRE:") },
 			{ type: "text_delta", contentIndex: 0, delta: "abc", partial: text("PRE:abc") },
 			{ type: "text_end", contentIndex: 0, content: "PRE:abc", partial: text("PRE:abc") },
+			{ type: "text_start", contentIndex: 0, partial: text("ha") },
+			{ type: "text_delta", contentIndex: 0, delta: "ha", partial: text("haha") },
+			{ type: "text_delta", contentIndex: 0, delta: "ha", partial: text("hahaha") },
+			{ type: "text_end", contentIndex: 0, content: "hahaha", partial: text("hahaha") },
+			{ type: "thinking_start", contentIndex: 0, partial: thought("ha") },
+			{ type: "thinking_delta", contentIndex: 0, delta: "ha", partial: thought("haha") },
+			{ type: "thinking_end", contentIndex: 0, content: "haha", partial: thought("haha") },
 			{ type: "thinking_start", contentIndex: 0, partial: thought("") },
 			{ type: "thinking_delta", contentIndex: 0, delta: "old", partial: thought("old") },
 			{ type: "thinking_delta", contentIndex: 0, delta: "!", partial: thought("new!") },
@@ -524,9 +545,53 @@ describe("pi-native delta round trips", () => {
 		]);
 		expect(await queuedBlocks(source, true)).toEqual([
 			{ type: "text", text: "PRE:abc" },
+			{ type: "text", text: "haha" },
+			{ type: "text", text: "hahaha" },
+			{ type: "thinking", thinking: "haha" },
 			{ type: "thinking", thinking: "old" },
 			{ type: "thinking", thinking: "new!" },
 			{ type: "thinking", thinking: "new!?" },
+		]);
+	});
+
+	it("preserves provider signature and message metadata updates on later deltas and resumes compacting", async () => {
+		const signedText = (value: string, textSignature?: string) =>
+			baseAssistant({
+				content: [{ type: "text", text: value, ...(textSignature ? { textSignature } : {}) }],
+			});
+		const signedThought = (value: string, thinkingSignature?: string, outputTokens = 0) =>
+			baseAssistant({
+				content: [{ type: "thinking", thinking: value, thinkingSignature, summary: true }],
+				usage: {
+					input: 0,
+					output: outputTokens,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: outputTokens,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			});
+		const source = streamOf([
+			{ type: "text_start", contentIndex: 0, partial: signedText("") },
+			{ type: "text_delta", contentIndex: 0, delta: "he", partial: signedText("he") },
+			{ type: "text_delta", contentIndex: 0, delta: "llo", partial: signedText("hello", "sig-1") },
+			{ type: "text_delta", contentIndex: 0, delta: "!", partial: signedText("hello!", "sig-1") },
+			{ type: "text_delta", contentIndex: 0, delta: "?", partial: signedText("hello!?", "sig-2") },
+			{ type: "text_end", contentIndex: 0, content: "hello!?", partial: signedText("hello!?", "sig-2") },
+			{ type: "thinking_start", contentIndex: 0, partial: signedThought("") },
+			{ type: "thinking_delta", contentIndex: 0, delta: "pl", partial: signedThought("pl") },
+			{ type: "thinking_delta", contentIndex: 0, delta: "an", partial: signedThought("plan", "tsig-1", 4) },
+			{ type: "thinking_delta", contentIndex: 0, delta: "!", partial: signedThought("plan!", "tsig-1", 4) },
+			{ type: "done", reason: "stop", message: signedThought("plan!", "tsig-1", 4) },
+		]);
+		expect(await queuedBlocks(source, true)).toEqual([
+			{ type: "text", text: "he" },
+			{ type: "text", text: "hello", textSignature: "sig-1" },
+			{ type: "text", text: "hello!", textSignature: "sig-1" },
+			{ type: "text", text: "hello!?", textSignature: "sig-2" },
+			{ type: "thinking", thinking: "pl", thinkingSignature: undefined, summary: true },
+			{ type: "thinking", thinking: "plan", thinkingSignature: "tsig-1", summary: true },
+			{ type: "thinking", thinking: "plan!", thinkingSignature: "tsig-1", summary: true },
 		]);
 	});
 
@@ -544,23 +609,24 @@ describe("pi-native delta round trips", () => {
 		expect(await queuedBlocks(source, true)).toEqual([first.content[0], second.content[0]]);
 	});
 
-	it("keeps queued deltas distinct across interleaved blocks even when full snapshots are ahead", async () => {
-		const partial = baseAssistant({
-			content: [
-				{ type: "thinking", thinking: "plan", thinkingSignature: "sig" },
-				{ type: "text", text: "haha" },
-			],
-		});
-		const source = streamOf([
-			{ type: "thinking_start", contentIndex: 0, partial },
-			{ type: "thinking_delta", contentIndex: 0, delta: "pl", partial },
-			{ type: "text_start", contentIndex: 1, partial },
-			{ type: "text_delta", contentIndex: 1, delta: "ha", partial },
-			{ type: "thinking_delta", contentIndex: 0, delta: "an", partial },
-			{ type: "text_delta", contentIndex: 1, delta: "ha", partial },
-			{ type: "done", reason: "stop", message: partial },
-		]);
-		expect(await queuedBlocks(source, true)).toEqual([
+	it("keeps queued deltas distinct and compacted across interleaved blocks on a live stream", async () => {
+		const thought = { type: "thinking" as const, thinking: "", thinkingSignature: "sig" };
+		const text = { type: "text" as const, text: "" };
+		const partial = baseAssistant({ content: [thought, text] });
+		const source = new AssistantMessageEventStream();
+		const result = queuedBlocks(source, true);
+		source.push({ type: "thinking_start", contentIndex: 0, partial });
+		thought.thinking += "pl";
+		source.push({ type: "thinking_delta", contentIndex: 0, delta: "pl", partial });
+		source.push({ type: "text_start", contentIndex: 1, partial });
+		text.text += "ha";
+		source.push({ type: "text_delta", contentIndex: 1, delta: "ha", partial });
+		thought.thinking += "an";
+		source.push({ type: "thinking_delta", contentIndex: 0, delta: "an", partial });
+		text.text += "ha";
+		source.push({ type: "text_delta", contentIndex: 1, delta: "ha", partial });
+		source.push({ type: "done", reason: "stop", message: partial });
+		expect(await result).toEqual([
 			{ type: "thinking", thinking: "pl", thinkingSignature: "sig" },
 			{ type: "text", text: "ha" },
 			{ type: "thinking", thinking: "plan", thinkingSignature: "sig" },

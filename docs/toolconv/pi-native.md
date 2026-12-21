@@ -77,8 +77,7 @@ Accept: text/event-stream
     "tools": []
   },
   "options": {},
-  "stream": true,
-  "compactTextDeltas": true
+  "stream": true
 }
 ```
 
@@ -131,10 +130,11 @@ rather than trying to serialize the client's `providerSessionState` map.
 
 ## Streaming response
 
-The gateway sends JSON `AssistantMessageEvent` frames over SSE. The built-in
-pi-native client sends `compactTextDeltas: true` automatically. Raw HTTP
-callers receive complete events unless they set the same flag. With the flag
-set, the gateway can omit `partial` from append-only text and thinking deltas:
+The gateway sends JSON `AssistantMessageEvent` frames over SSE. Complete events
+remain the default for both the built-in client and raw HTTP callers. Setting
+`compactTextDeltas: true` opts in so the gateway can omit `partial` from
+push-time-verified append-only text and thinking deltas whose non-text metadata
+has not changed:
 
 ```text
 data: {"type":"start",...}
@@ -153,12 +153,15 @@ The server stops after a canonical `done` or `error` event and then writes
 Cancelling the HTTP body propagates cancellation to the gateway request.
 
 The client builds each open block's text from its own deltas, starting at
-`text_start` or `thinking_start`. A full snapshot can already include queued
-deltas, so it is not an append position. Tool deltas always include the
-provider's arguments, even for raw custom input. If a block's text no longer
-matches the streamed prefix, the rest of that block travels in full. Clients
-and gateways that only know the older `compactDeltas` flag exchange full
-events with this version.
+`text_start` or `thinking_start`. While a compact encoder is active,
+`AssistantMessageEventStream` verifies append-only deltas at push time,
+distinguishing empty-started queued bursts from seeded or rewritten blocks
+without adding overhead when compaction is unused. When a block starts seeded,
+is rewritten, or any non-text block or message metadata changes (such as a
+provider signature, model fallback, or usage update), the gateway sends a full
+frame instead of compacting. Tool deltas always include the provider's
+arguments, even for raw custom input. Clients and gateways that only know the
+older `compactDeltas` flag exchange full events with this version.
 
 A caller abort cancels the response body. First-event and
 idle watchdogs use request options when supplied, otherwise the standard
