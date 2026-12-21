@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `mistral` web-search grounding for Mistral's own models (`mistral-`, `magistral-`, `devstral-`, `codestral-`, `ministral-`, `pixtral-`) on the `mistral` provider ([#22100](https://github.com/can1357/oh-my-pi/pull/22100) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
