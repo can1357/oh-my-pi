@@ -170,9 +170,11 @@ const ABORTED: unique symbol = Symbol("agent-loop-aborted");
 // The `Agent`'s own loop options, kept off the exported `AgentLoopConfig`; `agent.ts` sets each under the same
 // registered symbol.
 /**
- * Called synchronously when a request's provider stream starts (its first `start` event), with the input messages that
- * request carries. A request a gate stops, a failure ends, an admission refuses or an abort stops before its stream
- * starts never calls it, also when the start arrives after the abort.
+ * Called synchronously when a request is accepted: its provider stream starts (its first `start` event), or, with no
+ * start, the loop takes a provider reply that is no error or abort as its answer. It gets the input the run wrote
+ * since the last acceptance: earlier requests' input, which this request sends again in its context, then its own. A
+ * request whose reply is re-sampled, or that a gate, a failure, an error, a refusal or an abort ends first, never calls
+ * it, also when its start or reply arrives after the abort.
  */
 const INPUT_SENT: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-input-sent");
 /**
@@ -1584,6 +1586,14 @@ async function runLoopBody(
 	// `liveAccepted` reached the model inside it, `liveDeferred` did not.
 	let liveAccepted: AgentMessage[] = [];
 	let liveDeferred: AgentMessage[] = [];
+	// Input written to requests not accepted yet; undefined once the request being sent is accepted.
+	let unreportedInput: AgentMessage[] | undefined;
+	const acceptRequest = (): void => {
+		// A request an abort or a refusal settled first stays settled: a late acceptance carries and authorizes nothing.
+		if (!unreportedInput || signal?.aborted || record.refusal !== undefined) return;
+		reportInputSent(config, unreportedInput);
+		unreportedInput = undefined;
+	};
 	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		// A refusal the run accepted before the cancellation stays its outcome: the turn ends as refused, not here.
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage || record.refusal) return false;
@@ -1883,6 +1893,7 @@ async function runLoopBody(
 							prep.end("sent", turnMessages.length);
 							emitTurnInputs();
 							inputsEmitted = true;
+							unreportedInput = [...(unreportedInput ?? []), ...turnMessages];
 						},
 						message => {
 							const finalToolCalls = message.content.filter(
@@ -1906,11 +1917,7 @@ async function runLoopBody(
 								)
 							);
 						},
-						() => {
-							// A request an abort or a refusal settled before its provider started stays settled: a late start
-							// is no acceptance, so it carries and authorizes nothing.
-							if (!signal?.aborted && record.refusal === undefined) reportInputSent(config, turnMessages);
-						},
+						acceptRequest,
 					);
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
@@ -1981,6 +1988,7 @@ async function runLoopBody(
 						harmonyTruncateResumeCount++;
 						recovered = err.recovered;
 						message = recovered.message;
+						acceptRequest();
 						await emitHarmonyAudit(config, err, "truncate_resume", harmonyRetryAttempt);
 						owner.complete();
 						// A recovered message completes the turn, so the abort-retry counter
@@ -2632,8 +2640,8 @@ async function streamAssistantResponse(
 	prepared?: PreparedProviderCall,
 	onProviderStart?: () => void,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
-	/** Called at the provider stream's first `start` event: the request reached the model. */
-	onStreamStart?: () => void,
+	/** Accepts the request ({@link INPUT_SENT}). */
+	onAccepted?: () => void,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
 	const { model, context: llmContext, promptToolWireTools, ownedDialect } = providerCall;
@@ -2975,6 +2983,7 @@ async function streamAssistantResponse(
 								throw new HarmonyLeakInterruption(detection, removed, recovered);
 							}
 						}
+						if (event.type === "done" && !addedPartial) onAccepted?.();
 						finalMessage = snapshotAssistantMessage(finalMessage);
 						// Expand inline macros (and any other registered rewrite) on the
 						// finalized message before it reaches the context, the UI, or tool
@@ -3113,7 +3122,7 @@ async function streamAssistantResponse(
 								context.messages.push(partialMessage);
 								addedPartial = true;
 								turnSnapshot = snapshotAssistantMessage(partialMessage);
-								onStreamStart?.();
+								onAccepted?.();
 								stream.push({ type: "message_start", message: turnSnapshot });
 							}
 							break;
@@ -3269,6 +3278,7 @@ async function streamAssistantResponse(
 						throw new HarmonyLeakInterruption(detection, removed, recovered);
 					}
 				}
+				if (!addedPartial && trailing.stopReason !== "error" && trailing.stopReason !== "aborted") onAccepted?.();
 				if (config.transformAssistantMessage) {
 					await config.transformAssistantMessage(trailing, requestSignal, {
 						model,

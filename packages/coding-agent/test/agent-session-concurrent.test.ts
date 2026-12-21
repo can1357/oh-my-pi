@@ -865,6 +865,43 @@ describe("AgentSession TTSR resume gate", () => {
 		expect(calls.count).toBe(2);
 	});
 
+	// Failure mode: a leaked response that opened no stream is re-sampled, and the accepted re-sample never reports the
+	// prompt it sends again, so the session never learns that prompt reached the model.
+	it("reports the prompt once when the re-sample of a leaked response that opened no stream is accepted", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const { agent, calls } = scriptedAgent(
+			[
+				stream => stream.push({ type: "done", reason: "stop", message: msg("<|channel|>analysis leaked") }),
+				finish(),
+			],
+			{ model: CODEX },
+		);
+		const s = start({ agent, sessionManager });
+		const sessionInputSent = agent.onInputSent;
+		const reports: string[][] = [];
+		agent.onInputSent = messages => {
+			reports.push(messages.flatMap(message => (message.role === "user" ? [textParts(message.content)] : [])));
+			sessionInputSent?.(messages);
+		};
+
+		await run(s, "Answer once");
+
+		expect(calls.count).toBe(2);
+		expect(reports).toEqual([["Answer once"]]);
+		expect(
+			sessionManager
+				.getEntries()
+				.flatMap(entry =>
+					entry.type === "message" && (entry.message.role === "user" || entry.message.role === "assistant")
+						? [`${entry.message.role}: ${textParts(entry.message.content)}`]
+						: [],
+				),
+		).toEqual(["user: Answer once", "assistant: ok"]);
+		expect(s.queuedMessageCount).toBe(0);
+		expect(s.heldQueuedMessages.size).toBe(0);
+		expect(agent.hasQueuedMessages()).toBe(false);
+	});
+
 	it("still catches a phrase split across deltas of one message while a turn_start handler stalls", async () => {
 		// The turn-start reset must also run before the awaited fan-out, or a late
 		// reset wipes deltas already buffered for the current message.

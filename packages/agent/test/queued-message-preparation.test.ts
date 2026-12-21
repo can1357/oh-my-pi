@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import {
 	Agent,
@@ -8,12 +8,14 @@ import {
 	type AgentTool,
 	type StreamFn,
 } from "@oh-my-pi/pi-agent-core";
-import type { LiveSteering, ToolChoice } from "@oh-my-pi/pi-ai";
+import type { LiveSteering, SimpleStreamOptions, ToolChoice } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { refusalRows } from "../../ai/test/helpers/refusing-admission";
 import {
 	createAssistantMessage,
+	createHarmonyMitigationModel,
 	createUserMessage as user,
 	gate,
 	type RefusalGates,
@@ -1929,5 +1931,379 @@ describe("queue order a request that was not accepted restores", () => {
 		expect(requests).toEqual([["start"], ["start", "accepted live steer", "held companion"]]);
 		expect(mock.calls).toHaveLength(1);
 		expect(agent.peekSteeringQueue()).toEqual([companion, live]);
+	});
+});
+
+/**
+ * A ready agent on a Harmony-mitigated model. Its first request waits, written, in its stream function until `answer()`,
+ * then `first` plays that request's stream; later requests start and answer at once. `requests` keeps each request's
+ * user texts, `audits` each Harmony leak action; the leak audit then awaits `hooks.audit`.
+ */
+function answerFirstLater(first: (stream: AssistantMessageEventStream, options?: SimpleStreamOptions) => void) {
+	const written = Promise.withResolvers<void>();
+	const answered = Promise.withResolvers<void>();
+	const requests: string[][] = [];
+	const audits: string[] = [];
+	const hooks: { audit?: () => unknown } = {};
+	const streamFn: StreamFn = (_model, context, options) => {
+		const stream = new AssistantMessageEventStream();
+		requests.push(userTexts(context.messages));
+		if (requests.length === 1) {
+			written.resolve();
+			void answered.promise.then(() => first(stream, options));
+			return stream;
+		}
+		const message = createAssistantMessage([{ type: "text", text: "answered" }]);
+		queueMicrotask(() => {
+			stream.push({ type: "start", partial: message });
+			stream.push({ type: "done", reason: "stop", message });
+		});
+		return stream;
+	};
+	const agent = new Agent({
+		streamFn,
+		initialState: {
+			model: createHarmonyMitigationModel(),
+			messages: [createAssistantMessage([{ type: "text", text: "ready" }])],
+		},
+		onHarmonyLeak: async event => {
+			audits.push(event.action);
+			await hooks.audit?.();
+		},
+	});
+	return { agent, requests, audits, hooks, written: written.promise, answer: () => answered.resolve() };
+}
+
+/** Queues `steer` and `companion`, a held companion released for the next request, which carries it behind `steer`. */
+function queueWithHeldCompanion(agent: Agent, steer: AgentMessage, companion: AgentMessage) {
+	agent.followUp(companion);
+	agent.withholdQueuedMessages([companion]);
+	agent.releaseWithheldQueuedMessages();
+	agent.steer(steer);
+}
+
+describe("queued input a Harmony re-sample sends again", () => {
+	/** {@link answerFirstLater} whose first request leaks Harmony output, opened by a `start` only when `firstStarts`. */
+	function harmonyResample(firstStarts: boolean) {
+		return answerFirstLater(stream => {
+			const message = createAssistantMessage([
+				{ type: "text", text: "Some prose. analysis to=functions.edit code 大发官网" },
+			]);
+			if (firstStarts) stream.push({ type: "start", partial: message });
+			stream.push({ type: "done", reason: "stop", message });
+		});
+	}
+
+	const STARTS = [
+		["opens no stream", false],
+		["opens its stream", true],
+	] as const;
+
+	// Failure mode: the transcript drops replaced input that the leaked request wrote and its accepted re-sample sent.
+	it.each(STARTS)(
+		"records written input replaced before a re-sample once when the leaked request %s",
+		async (_, starts) => {
+			const { agent, requests, audits, written, answer } = harmonyResample(starts);
+			const original = user("written original replaced before the re-sample");
+			agent.steer(original);
+			const running = agent.continue(undefined, { queuedOnly: true });
+			await written;
+			agent.replaceQueues([], []);
+			answer();
+			await running;
+
+			expect(audits).toEqual(["abort_retry"]);
+			expect(requests).toEqual([
+				["written original replaced before the re-sample"],
+				["written original replaced before the re-sample"],
+			]);
+			expect(occurrences(agent, original)).toBe(1);
+			expect(agent.state.messages.indexOf(original)).toBe(1);
+			expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", content: [{ text: "answered" }] });
+		},
+	);
+
+	// Failure mode: a held companion the accepted re-sample sent never reaches the transcript and is held for a resend.
+	it.each(STARTS)("records a held companion once when the leaked request that carried it %s", async (_, starts) => {
+		const { agent, requests, audits, answer } = harmonyResample(starts);
+		const steer = user("queued steer");
+		const companion = user("held companion");
+		queueWithHeldCompanion(agent, steer, companion);
+		answer();
+		await agent.continue(undefined, { queuedOnly: true });
+
+		expect(audits).toEqual(["abort_retry"]);
+		expect(requests).toEqual([
+			["queued steer", "held companion"],
+			["queued steer", "held companion"],
+		]);
+		expect(occurrences(agent, steer)).toBe(1);
+		expect(occurrences(agent, companion)).toBe(1);
+		expect(agent.state.messages.indexOf(steer)).toBe(1);
+		expect(agent.state.messages.indexOf(companion)).toBe(2);
+		expect(agent.peekFollowUpQueue()).toEqual([]);
+	});
+
+	// Failure mode: input of a leaked request whose re-sample is refused is recorded or lost instead of going back queued.
+	it("keeps the input of a leaked request queued and unrecorded when its re-sample is refused", async () => {
+		const { agent, requests, audits, answer } = harmonyResample(false);
+		const refusal = new RangeError("usage denied");
+		let calls = 0;
+		agent.addBeforeModelCallHook((_signal, _context, onRefusal) => {
+			if (++calls < 2) return;
+			onRefusal(refusal);
+			throw refusal;
+		});
+		const steer = user("queued steer");
+		const companion = user("held companion");
+		queueWithHeldCompanion(agent, steer, companion);
+		answer();
+		await agent.continue(undefined, { queuedOnly: true });
+
+		expect(audits).toEqual(["abort_retry"]);
+		expect(requests).toEqual([["queued steer", "held companion"]]);
+		expect(refusedTurns(agent.state.messages)).toHaveLength(1);
+		expect(occurrences(agent, steer)).toBe(0);
+		expect(occurrences(agent, companion)).toBe(0);
+		expect(agent.peekSteeringQueue()).toEqual([steer]);
+		expect(agent.peekFollowUpQueue()).toEqual([companion]);
+		expect(agent.hasDeliverableQueuedMessages()).toBe(false);
+	});
+});
+
+describe("queued input of a request answered without a start", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	const parameters = type({ input: "string" });
+	const edit: AgentTool<typeof parameters> = {
+		name: "edit",
+		label: "Edit",
+		description: "Edits",
+		parameters,
+		async execute() {
+			return { content: [{ type: "text", text: "edited" }], details: {} };
+		},
+	};
+	const editCall = (input: string) =>
+		createAssistantMessage([{ type: "toolCall", id: "edit-1", name: "edit", arguments: { input } }], "toolUse");
+	const firstReply = () => createAssistantMessage([{ type: "text", text: "first reply" }]);
+	const replyEnding = (stream: AssistantMessageEventStream) =>
+		stream.push({ type: "done", reason: "stop", message: firstReply() });
+	const editEnding = (stream: AssistantMessageEventStream) =>
+		stream.push({ type: "done", reason: "toolUse", message: editCall("plain edit") });
+	/** An edit call whose leaked Harmony output the loop recovers by truncating it. */
+	const recoveredEditEnding = (stream: AssistantMessageEventStream) => {
+		// The loop leaves `tool_arg` scanning inert, so the detector's verdict is stubbed for this reply.
+		const input = "@fixtures/x.ts\n+line\nanalysis to=functions.edit code 大发官网\n";
+		const start = input.indexOf("analysis");
+		const detect = harmonyLeak.detectHarmonyLeakInAssistantMessage;
+		let stubbed = false;
+		vi.spyOn(harmonyLeak, "detectHarmonyLeakInAssistantMessage").mockImplementation((message, parseEnd) => {
+			if (stubbed) return detect(message, parseEnd);
+			stubbed = true;
+			return {
+				surface: "tool_arg",
+				contentIndex: 0,
+				toolName: "edit",
+				toolCallId: "edit-1",
+				signals: [{ classes: ["M", "T"], start, end: start + 22, text: "to=functions.edit" }],
+			};
+		});
+		stream.push({ type: "done", reason: "toolUse", message: editCall(input) });
+	};
+
+	/** How the first request's stream ends without a `start`, whether that accepts it, and the roles recorded after it. */
+	const ENDINGS: {
+		ending: string;
+		accepted: boolean;
+		after: string[];
+		play: (stream: AssistantMessageEventStream) => void;
+	}[] = [
+		{
+			ending: "a tool call the next request answers",
+			accepted: true,
+			after: ["assistant", "toolResult", "assistant"],
+			play: editEnding,
+		},
+		{
+			ending: "a tool call recovered from leaked Harmony output",
+			accepted: true,
+			after: ["assistant", "toolResult", "assistant"],
+			play: recoveredEditEnding,
+		},
+		{
+			ending: "a reply that ends the turn",
+			accepted: true,
+			after: ["assistant"],
+			play: replyEnding,
+		},
+		{
+			ending: "a reply the stream ends with, no terminal event",
+			accepted: true,
+			after: ["assistant"],
+			play: stream => stream.end(firstReply()),
+		},
+		{
+			ending: "a provider error",
+			accepted: false,
+			after: ["assistant"],
+			play: stream =>
+				stream.push({
+					type: "error",
+					reason: "error",
+					error: { ...createAssistantMessage([], "error"), errorMessage: "provider failed" },
+				}),
+		},
+	];
+
+	/** The transcript as message roles, with `named` messages by their name. */
+	const roles = (agent: Agent, named: Map<AgentMessage, string>) =>
+		agent.state.messages.map(message => named.get(message) ?? message.role);
+
+	// Failure mode: replaced input whose request is answered without a `start` is dropped though the answer is recorded.
+	it.each(ENDINGS)(
+		"records written input replaced before its request ends in $ending without a start only if that accepts it",
+		async ({ accepted, after, play }) => {
+			const { agent, written, answer } = answerFirstLater(play);
+			agent.setTools([edit]);
+			const original = user("written original replaced before the answer");
+			agent.steer(original);
+			const running = agent.continue(undefined, { queuedOnly: true });
+			await written;
+			agent.replaceQueues([], []);
+			answer();
+			await running;
+
+			expect(roles(agent, new Map([[original, "original"]]))).toEqual([
+				"assistant",
+				...(accepted ? ["original"] : []),
+				...after,
+			]);
+		},
+	);
+
+	// Failure mode: a held companion whose request is answered without a `start` is recorded after that answer, or never.
+	it.each(ENDINGS)(
+		"records a held companion before its request's answer when it ends in $ending without a start only if that accepts it",
+		async ({ accepted, after, play }) => {
+			const { agent, answer } = answerFirstLater(play);
+			agent.setTools([edit]);
+			const steer = user("queued steer");
+			const companion = user("held companion");
+			queueWithHeldCompanion(agent, steer, companion);
+			answer();
+			await agent.continue(undefined, { queuedOnly: true });
+
+			expect(
+				roles(
+					agent,
+					new Map([
+						[steer, "steer"],
+						[companion, "companion"],
+					]),
+				),
+			).toEqual(["assistant", "steer", ...(accepted ? ["companion"] : []), ...after]);
+			expect(agent.peekFollowUpQueue()).toEqual(accepted ? [] : [companion]);
+		},
+	);
+
+	/** Each hook the loop awaits after it took a no-start reply and before it records it, with a reply that reaches it. */
+	const AWAITS: {
+		at: string;
+		answers: "stop" | "toolUse";
+		play: (stream: AssistantMessageEventStream) => void;
+		arm: (agent: Agent, hooks: { audit?: () => unknown }, stop: () => void) => void;
+	}[] = [
+		{
+			at: "the reply's transform",
+			answers: "stop",
+			play: replyEnding,
+			arm: (agent, _hooks, stop) => {
+				agent.transformAssistantMessage = async () => stop();
+			},
+		},
+		{
+			at: "the transform of a reply the stream ends with, no terminal event",
+			answers: "stop",
+			play: stream => stream.end(firstReply()),
+			arm: (agent, _hooks, stop) => {
+				agent.transformAssistantMessage = async () => stop();
+			},
+		},
+		{
+			at: "tool-dispatch preparation",
+			answers: "toolUse",
+			play: editEnding,
+			arm: (agent, _hooks, stop) => {
+				agent.beforeToolCall = async () => {
+					stop();
+					return undefined;
+				};
+			},
+		},
+		{
+			at: "the Harmony recovery audit",
+			answers: "toolUse",
+			play: recoveredEditEnding,
+			arm: (_agent, hooks, stop) => {
+				hooks.audit = stop;
+			},
+		},
+	];
+
+	// Failure mode: an abort after the provider answered records the reply but queues the steer it answers to send again.
+	it.each(AWAITS)(
+		"records the steer before a no-start reply when an abort lands during $at",
+		async ({ answers, play, arm }) => {
+			const { agent, hooks, answer } = answerFirstLater(play);
+			agent.setTools([edit]);
+			arm(agent, hooks, () => agent.abort());
+			const steer = user("queued steer");
+			agent.steer(steer);
+			answer();
+			await agent.continue(undefined, { queuedOnly: true });
+
+			expect(occurrences(agent, steer)).toBe(1);
+			expect(agent.state.messages.indexOf(steer)).toBe(1);
+			expect(agent.state.messages[2]).toMatchObject({ role: "assistant", stopReason: answers });
+			expect(agent.peekSteeringQueue()).toEqual([]);
+		},
+	);
+
+	// Failure mode: an abort before the provider answers counts as acceptance and records a steer no reply answered.
+	it("keeps the steer queued and unrecorded when an abort lands before the no-start reply", async () => {
+		const { agent, written, answer } = answerFirstLater(replyEnding);
+		const steer = user("queued steer");
+		agent.steer(steer);
+		const running = agent.continue(undefined, { queuedOnly: true });
+		await written;
+		agent.abort();
+		answer();
+		await running;
+
+		expect(occurrences(agent, steer)).toBe(0);
+		expect(
+			agent.state.messages.map(message => (message.role === "assistant" ? message.stopReason : message.role)),
+		).toEqual(["stop", "aborted"]);
+		expect(agent.peekSteeringQueue()).toEqual([steer]);
+	});
+
+	// Failure mode: a refusal after the loop took a no-start reply sends the steer that reply answered back to its queue.
+	it("keeps the steer recorded when a refusal lands while the no-start reply is transformed", async () => {
+		const refusal = new RangeError("usage denied");
+		let refuse: ((error: unknown) => void) | undefined;
+		const { agent, answer } = answerFirstLater((stream, options) => {
+			refuse = options?.onDispatchRefusal;
+			replyEnding(stream);
+		});
+		agent.transformAssistantMessage = async () => refuse?.(refusal);
+		const steer = user("queued steer");
+		agent.steer(steer);
+		answer();
+		await agent.continue(undefined, { queuedOnly: true });
+
+		expect(roles(agent, new Map([[steer, "steer"]]))).toEqual(["assistant", "steer", "assistant"]);
+		expect(refusedTurns(agent.state.messages)).toHaveLength(1);
+		expect(agent.peekSteeringQueue()).toEqual([]);
 	});
 });
