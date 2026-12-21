@@ -866,21 +866,19 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 	});
 
 	it("does not rewrite sibling files outside the loaded extension's import graph", async () => {
-		// Only graph modules get load hooks. Importing `unrelated.ts` would not prove this:
-		// the process-wide specifier shim resolves its fork-scope import on Bun versions
-		// that run `onResolve` for every importer.
+		// Rewriting tags a module's relative imports with its load's `?mtime=`. A fork-scope import
+		// cannot tell: the process-wide specifier shim resolves it for any importer on Bun versions
+		// that run `onResolve` everywhere.
 		const dir = await writePackage({
-			"index.ts": extEntry('export { local } from "./local.ts";'),
-			"local.ts": 'export const local = "local-ok";',
-			"unrelated.ts": src(
-				'import { Effort } from "@earendil-works/pi-ai";',
-				'export const hasAi = typeof Effort === "object";',
-			),
+			"index.ts": extEntry('export { localUrl } from "./local.ts";'),
+			"local.ts": "export const localUrl = import.meta.url;",
+			"unrelated.ts": 'export { depUrl } from "./dep.ts";',
+			"dep.ts": "export const depUrl = import.meta.url;",
 		});
-		expect((await loadLegacy(dir)).local).toBe("local-ok");
-		const graph = await __collectLegacyPiExtensionSourcesForTests(path.join(dir, "index.ts"));
-		expect(graph.has(await fs.realpath(path.join(dir, "local.ts")))).toBe(true);
-		expect(graph.has(await fs.realpath(path.join(dir, "unrelated.ts")))).toBe(false);
+		expect((await loadLegacy(dir)).localUrl).toContain("?mtime=");
+		// Imported the way the loader imports graph modules, so a hook that wrongly claimed it would rewrite it.
+		const sibling = await import(`${await fs.realpath(path.join(dir, "unrelated.ts"))}?mtime=${Date.now()}`);
+		expect(sibling.depUrl).not.toContain("?mtime=");
 	});
 });
 

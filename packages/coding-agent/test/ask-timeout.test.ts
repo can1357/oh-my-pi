@@ -74,16 +74,18 @@ describe("AskTool timeout", () => {
 
 	it.each(["automatic", "reset", "queued"] as const)("submits the fallback from a %s countdown", async mode => {
 		let controls: ExtensionUIDialogOptions | undefined;
+		const presented = Promise.withResolvers<void>();
 		const { context, abort } = selectContext(
 			(_title, _options, options) => {
 				controls = options;
 				if (mode === "reset") options?.onTimeoutStart?.();
+				presented.resolve();
 				return Promise.withResolvers<string | undefined>().promise;
 			},
 			{ timeoutStartsOnPresentation: mode === "queued" },
 		);
 		const outcome = runAsk(DB_FORM, context);
-		await drainMicrotasks();
+		await presented.promise;
 		if (mode === "reset") {
 			vi.advanceTimersByTime(9);
 			controls?.onTimeoutReset?.();
@@ -105,9 +107,11 @@ describe("AskTool timeout", () => {
 	});
 
 	it("keeps answered fields and defaults the rest when a later field times out", async () => {
+		const countdownStarted = Promise.withResolvers<void>();
 		const select = vi.fn<AskSelect>(async (title, _options, dialogOptions) => {
 			if (title === "Which database?") return "SQLite";
 			dialogOptions?.onTimeoutStart?.();
+			countdownStarted.resolve();
 			return Promise.withResolvers<string | undefined>().promise;
 		});
 		const { context, abort } = selectContext(select);
@@ -116,8 +120,7 @@ describe("AskTool timeout", () => {
   <label>Notes <textarea name="notes">none</textarea></label>`;
 		const outcome = runAsk(DB_FORM.replace("</form>", `${tail}</form>`), context);
 
-		await drainMicrotasks();
-		await drainMicrotasks();
+		await countdownStarted.promise;
 		vi.advanceTimersByTime(10);
 		await outcome.settled;
 

@@ -427,6 +427,10 @@ jobs:
               echo "::notice title=Bazel build summary::${summary:-no process summary found}"
 
          # ---- both paths ----
+         # Load the addons with the bun every test job runs, on either runner.
+         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version-file: .bun-version
          # A corrupt download or cache entry must fail here, not as a
          # confusing dlopen error in every downstream test shard.
          - name: Smoke native addons
@@ -434,8 +438,8 @@ jobs:
            run: |
               set -euo pipefail
               # NOTE: `bun -e 'require("./x.node")'` swallows dlopen failures
-              # (exit 0 on a bogus addon); a script file enforces them in
-              # both bun and node. Verified against a corrupt .node fixture.
+              # (exit 0 on a bogus addon); a script file enforces them.
+              # Verified against a corrupt .node fixture.
               cat > "$RUNNER_TEMP/smoke-addons.js" <<'EOF'
               for (const f of process.argv.slice(2)) {
                const m = require(f);
@@ -445,9 +449,7 @@ jobs:
                }
               }
               EOF
-              loader=node
-              if command -v bun >/dev/null 2>&1; then loader=bun; fi
-              "$loader" "$RUNNER_TEMP/smoke-addons.js" \
+              bun "$RUNNER_TEMP/smoke-addons.js" \
                 "$PWD/ci-natives/natives-linux-x64/pi_natives.linux-x64.node"
          # Only main saves: an entry saved on any other ref is readable by
          # that ref alone yet counts against the shared 10 GB repo quota,
