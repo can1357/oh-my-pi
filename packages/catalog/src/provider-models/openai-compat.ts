@@ -436,6 +436,13 @@ function buildAnthropicDiscoveryHeaders(apiKey: string, baseUrl: string): Record
 	};
 }
 
+/** Input modalities Anthropic's `/v1/models` publishes for a model (`capabilities.image_input.supported`). */
+function anthropicPublishedInput(entry: OpenAICompatibleModelRecord): ("text" | "image")[] {
+	const capabilities = isRecord(entry.capabilities) ? entry.capabilities : undefined;
+	const imageInput = isRecord(capabilities?.image_input) ? capabilities.image_input : undefined;
+	return imageInput?.supported === true ? ["text", "image"] : ["text"];
+}
+
 function buildAnthropicReferenceMap(
 	modelsDevModels: readonly ModelSpec<"anthropic-messages">[],
 ): Map<string, ModelSpec<"anthropic-messages">> {
@@ -5150,7 +5157,8 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 					baseUrl: discoveryBaseUrl,
 					headers: buildAnthropicDiscoveryHeaders(apiKey, discoveryBaseUrl),
 					mapModel: (entry, defaults) => ({
-						...(references.get(defaults.id) ?? defaults),
+						// A model no catalog lists yet has only Anthropic's own capability flags to go by.
+						...(references.get(defaults.id) ?? { ...defaults, input: anthropicPublishedInput(entry) }),
 						id: defaults.id,
 						name: typeof entry.display_name === "string" ? entry.display_name : defaults.name,
 						api: "anthropic-messages",

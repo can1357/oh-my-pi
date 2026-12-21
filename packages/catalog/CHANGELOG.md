@@ -6,6 +6,10 @@
 
 - Added the `fireworks-nexus` provider: the `auto` router plus the open models and serving lanes your Nexus plan includes ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 
+### Fixed
+
+- Fixed newly released Claude models being treated as text-only until a catalog update listed them ([#23837](https://github.com/can1357/oh-my-pi/pull/23837) by [@pedropaulovc](https://github.com/pedropaulovc))
+
 ## [19.8.9] - 2026-12-22
 
 ### Added

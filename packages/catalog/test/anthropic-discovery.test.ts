@@ -29,3 +29,23 @@ it("discovers /v1/models from a bare host and merges vision for bundled and unbu
 		expect(models?.find(model => model.id === id)).toMatchObject({ baseUrl, input: ["text", "image"] });
 	}
 });
+
+it("takes image support from /v1/models for a Claude model no catalog lists yet", async () => {
+	const capabilities = (supported: boolean) => ({ image_input: { supported } });
+	const fetch: FetchImpl = async input =>
+		String(input).endsWith("/v1/models")
+			? Response.json({
+					data: [
+						{ type: "model", id: "claude-test-sees", capabilities: capabilities(true) },
+						{ type: "model", id: "claude-test-blind", capabilities: capabilities(false) },
+						{ type: "model", id: "claude-test-unknown", capabilities: null },
+					],
+				})
+			: new Response(null, { status: 404 });
+	const models = await anthropicModelManagerOptions({ apiKey: "sk-ant-test", fetch }).fetchDynamicModels?.();
+	expect(Object.fromEntries(models?.map(model => [model.id, model.input]) ?? [])).toEqual({
+		"claude-test-sees": ["text", "image"],
+		"claude-test-blind": ["text"],
+		"claude-test-unknown": ["text"],
+	});
+});
