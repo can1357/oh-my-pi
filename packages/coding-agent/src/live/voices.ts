@@ -1,18 +1,9 @@
 /**
- * Codex live voices, offered as `live.voice` suggestions: the id the session takes, labelled with the
- * name Codex shows. The account's list (`/settings/voices`) is authoritative; see {@link matchLiveVoice}.
+ * Additional voices in Codex's RealtimeVoicesList.v3 that the ChatGPT settings picker can omit.
+ * Only use these known realtime IDs as fallbacks, not every name suggested by the settings UI.
  */
-export const LIVE_VOICE_OPTIONS = [
-	{ value: "fathom", label: "Arbor" },
-	{ value: "vale", label: "Vale" },
-	{ value: "juniper", label: "Juniper" },
+const ADDITIONAL_CODEX_VOICES = [
 	{ value: "bubbie", label: "Bubbie" },
-	{ value: "breeze", label: "Breeze" },
-	{ value: "orbit", label: "Spruce" },
-	{ value: "maple", label: "Maple" },
-	{ value: "ember", label: "Ember" },
-	{ value: "cove", label: "Cove" },
-	{ value: "glimmer", label: "Sol" },
 	{ value: "aube", label: "Aube" },
 	{ value: "rivage", label: "Rivage" },
 	{ value: "miko", label: "Miko" },
@@ -25,9 +16,23 @@ export const LIVE_VOICE_OPTIONS = [
 	{ value: "haetsal", label: "Haetsal" },
 	{ value: "viola", label: "Viola" },
 	{ value: "rio", label: "Rio" },
+	{ value: "tinta", label: "Tinta" },
+] as const;
+
+/** `live.voice` suggestions: session IDs labelled with the names Codex shows. */
+export const LIVE_VOICE_OPTIONS = [
+	{ value: "fathom", label: "Arbor" },
+	{ value: "vale", label: "Vale" },
+	{ value: "juniper", label: "Juniper" },
+	{ value: "breeze", label: "Breeze" },
+	{ value: "orbit", label: "Spruce" },
+	{ value: "maple", label: "Maple" },
+	{ value: "ember", label: "Ember" },
+	{ value: "cove", label: "Cove" },
+	{ value: "glimmer", label: "Sol" },
+	...ADDITIONAL_CODEX_VOICES,
 	{ value: "tonada", label: "Tonada" },
 	{ value: "faro", label: "Faro" },
-	{ value: "tinta", label: "Tinta" },
 	{ value: "arrullo", label: "Arrullo" },
 ] as const;
 
@@ -38,15 +43,17 @@ export interface LiveVoice {
 }
 
 /**
- * The id of `requested` (an id or a display name, compared ignoring case and accents, so `sol` is
- * `glimmer`) among `voices`. Throws naming the available voices when none matches: the server would
- * otherwise accept the call and never open its data channel.
+ * Prefer the account's IDs and names (so `sol` is `glimmer`) over the built-in realtime IDs.
+ * Reject unknown voices before signaling: the server can accept a call but never open its data channel.
  */
 export function matchLiveVoice(requested: string, voices: readonly LiveVoice[]): string {
 	const wanted = requested.trim();
 	const same = (candidate: string) => candidate.localeCompare(wanted, undefined, { sensitivity: "base" }) === 0;
 	const match = voices.find(entry => same(entry.voice)) ?? voices.find(entry => same(entry.name));
 	if (match) return match.voice;
+	if (voices.length === 0) throw new Error("Codex returned no live voices.");
+	const additional = ADDITIONAL_CODEX_VOICES.find(entry => same(entry.value) || same(entry.label));
+	if (additional) return additional.value;
 	const available = voices.map(entry =>
 		entry.name.localeCompare(entry.voice, undefined, { sensitivity: "base" }) === 0
 			? entry.name

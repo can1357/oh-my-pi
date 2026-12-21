@@ -22,10 +22,12 @@ const authStorage = {
 } as unknown as AuthStorage;
 
 /**
- * Connects a Codex call over a faked network: the voice list answers with {@link VOICES}; signaling is
- * recorded and refused, so `connect` stops right after it.
+ * Records and refuses signaling so `connect` stops right after sending the session payload.
  */
-async function signalCodex(options: { voice?: string; initialItems?: LiveSessionPayload["initial_items"] }) {
+async function signalCodex(
+	options: { voice?: string; initialItems?: LiveSessionPayload["initial_items"] },
+	voices = VOICES.voices,
+) {
 	vi.spyOn(attestation, "generateCodexAttestation").mockResolvedValue(undefined);
 	const voiceRequests: Request[] = [];
 	const signals: { headers: Headers; session: LiveSessionPayload }[] = [];
@@ -33,7 +35,7 @@ async function signalCodex(options: { voice?: string; initialItems?: LiveSession
 		const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
 		if (request.url.includes("/settings/voices")) {
 			voiceRequests.push(request);
-			return Response.json(VOICES);
+			return Response.json({ ...VOICES, voices });
 		}
 		const body = (await request.json()) as { session: LiveSessionPayload };
 		signals.push({ headers: request.headers, session: body.session });
@@ -61,6 +63,44 @@ describe("Codex live voice", () => {
 		expect(voiceRequests.map(request => request.headers.get("authorization"))).toEqual(["Bearer codex-token"]);
 		expect(voiceRequests[0]?.headers.get("chatgpt-account-id")).toBe("acct-1");
 		expect(signals.map(signal => signal.session.audio)).toEqual([{ output: { voice: "glimmer" } }]);
+	});
+
+	test.each([
+		["haetsal", "haetsal"],
+		[" Hanul ", "hanul"],
+		["Rindō", "rindo"],
+	])("signals %s even when the settings picker omits it", async (voice, id) => {
+		const { signals } = await signalCodex({ voice });
+
+		expect(signals.map(signal => signal.session.audio)).toEqual([{ output: { voice: id } }]);
+	});
+
+	test("the account's voice ID takes precedence over a built-in realtime ID", async () => {
+		const { signals } = await signalCodex({ voice: "haetsal" }, [{ voice: "account-id", name: "Haetsal" }]);
+
+		expect(signals.map(signal => signal.session.audio)).toEqual([{ output: { voice: "account-id" } }]);
+	});
+
+	test("a catalog with no usable IDs fails before signaling a fallback", async () => {
+		const blankIds = [
+			{ voice: "", name: "Arbor" },
+			{ voice: "  ", name: "Haetsal" },
+		];
+		for (const voices of [[], blankIds]) {
+			const { outcome, signals } = await signalCodex({ voice: "haetsal" }, voices);
+
+			expect(outcome?.message).toBe("Codex returned no live voices.");
+			expect(signals).toEqual([]);
+		}
+	});
+
+	test("a blank ID cannot shadow a valid voice in the account catalog", async () => {
+		const { signals } = await signalCodex({ voice: "haetsal" }, [
+			{ voice: " ", name: "Haetsal" },
+			{ voice: "account-id", name: "Haetsal" },
+		]);
+
+		expect(signals.map(signal => signal.session.audio)).toEqual([{ output: { voice: "account-id" } }]);
 	});
 
 	test("an unknown voice fails before signaling, naming the account's voices", async () => {

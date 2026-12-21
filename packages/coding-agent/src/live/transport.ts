@@ -174,9 +174,8 @@ export interface LiveTransportOptions {
 	sessionId: string;
 	instructions: string;
 	/**
-	 * Voice id or display name; unset uses the account's selected voice. Codex resolves it against the
-	 * account's voice list, failing the connect when it names no voice there; Stencil Cloud and a custom
-	 * endpoint get it as is.
+	 * Voice id or display name; unset uses the account's selected voice. Codex checks the account's
+	 * voice list and additional realtime voices. Stencil Cloud and custom endpoints get it as is.
 	 */
 	voice?: string;
 	/** Earlier conversation the session starts with. */
@@ -286,7 +285,9 @@ function parseLiveVoices(body: unknown): LiveVoice[] {
 	if (!isRecord(body) || !Array.isArray(body.voices)) return voices;
 	for (const entry of body.voices) {
 		if (!isRecord(entry) || typeof entry.voice !== "string") continue;
-		voices.push({ voice: entry.voice, name: typeof entry.name === "string" ? entry.name : entry.voice });
+		const voice = entry.voice.trim();
+		if (!voice) continue;
+		voices.push({ voice, name: typeof entry.name === "string" ? entry.name : voice });
 	}
 	return voices;
 }
