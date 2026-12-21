@@ -279,7 +279,8 @@ export type WorkerOutbound =
 	/** Where the tab's browser window is on screen, whenever its worker locates it anew; for `browser.chromeDialogs()`. */
 	| { type: "native-window"; window?: NativeTabWindow }
 	| { type: "log"; level: "debug" | "warn" | "error"; msg: string; meta?: Record<string, unknown> }
-	| { type: "closed" };
+	/** `note`: what the caller of the close should know of the tab, such as a download still running. */
+	| { type: "closed"; note?: string };
 
 export interface Transport {
 	send(msg: WorkerOutbound | WorkerInbound, transferList?: Transferable[]): void;

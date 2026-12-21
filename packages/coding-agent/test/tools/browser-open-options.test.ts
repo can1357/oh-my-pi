@@ -2,7 +2,7 @@ import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterAll, afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, mock, onTestFinished, spyOn, vi } from "bun:test";
 import { CLAUDE_TRACE_DEBUG_CERT, CLAUDE_TRACE_DEBUG_KEY } from "@oh-my-pi/pi-coding-agent/cli/claude-trace-cli";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
@@ -23,7 +23,6 @@ import { resolveInitScriptSources } from "@oh-my-pi/pi-coding-agent/tools/browse
 import { getTab, releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { isEnoent } from "@oh-my-pi/pi-utils";
 import type { Browser, Page } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
@@ -168,17 +167,21 @@ describe("browser open options CDP helpers", () => {
 			target: () => ({ createCDPSession: async () => session }),
 			_connection: { send: async () => version, createSession: async () => session },
 		} as unknown as Browser;
-		const page = { frames: () => [{ _id: "frame" }], browserContext: () => ({}) } as unknown as Page;
+		const page = {
+			frames: () => [{ _id: "frame" }],
+			browserContext: () => ({}),
+			off: () => undefined,
+		} as unknown as Page;
 		const notices: string[] = [];
 		const downloads = new DownloadManager(browser, page, "tab", {
 			perTab,
 			relay: false,
 			notice: text => notices.push(text) > 0,
 		});
-		const begin = (guid: unknown, suggestedFilename: unknown) =>
+		const begin = (guid: unknown, suggestedFilename: unknown, url = "https://example.com/") =>
 			listeners.get("Browser.downloadWillBegin")!({
 				guid,
-				url: "https://example.com/",
+				url,
 				suggestedFilename,
 				frameId: "frame",
 			});
@@ -210,7 +213,9 @@ describe("browser open options CDP helpers", () => {
 			return { guid, saved };
 		};
 		const report = path.join(directory, "report.txt");
-		return { directory, elsewhere, downloads, notices, begin, end, complete, guidFile, report };
+		/** Where Chromium saves for a tab whose folder the user named. */
+		const hidden = path.join(directory, ".omp-downloads-tab");
+		return { directory, elsewhere, hidden, downloads, notices, begin, end, complete, guidFile, report };
 	}
 
 	it("names a fetched file after its Content-Disposition, else its URL, as a plain file name", () => {
@@ -315,9 +320,12 @@ describe("browser open options CDP helpers", () => {
 
 	it("leaves Chrome's folder alone in a connected browser with a window, and moves only the tab's file", async () => {
 		const behaviors: unknown[] = [];
-		const { directory, elsewhere, downloads, complete, report } = await fakeDownloads(async (method, params) => {
-			if (method === "Browser.setDownloadBehavior") behaviors.push(params);
-		}, false);
+		const { directory, elsewhere, downloads, begin, complete, report } = await fakeDownloads(
+			async (method, params) => {
+				if (method === "Browser.setDownloadBehavior") behaviors.push(params);
+			},
+			false,
+		);
 		// Chrome writes the file once omp listens, however long that took.
 		await downloads.enable(directory);
 		const saved = path.join(elsewhere, "report.txt");
@@ -327,6 +335,9 @@ describe("browser open options CDP helpers", () => {
 		expect(await Bun.file(report).text()).toBe("bytes");
 		expect(behaviors.length).toBeGreaterThan(0);
 		for (const params of behaviors) expect(params).toEqual({ behavior: "default", eventsEnabled: true });
+		// Its user finds a running download where Chrome shows it.
+		begin(crypto.randomUUID(), "report.txt");
+		expect(await downloads.close()).toBeUndefined();
 	});
 
 	it.each([
@@ -435,6 +446,188 @@ describe("browser open options CDP helpers", () => {
 		// A name the caller gave tells of no other file.
 		if (lands === "report (1).txt" && !("filename" in asks)) expectNamed(notices, "report.txt", lands);
 		else expect(notices).toEqual([]);
+	});
+
+	it("takes a finished download out of the hidden folder, whichever session of the browser moves it first", async () => {
+		const { directory, hidden, downloads, complete, report } = await fakeDownloads();
+		await downloads.enable(directory);
+		const guids = [crypto.randomUUID(), crypto.randomUUID()] as const;
+		await Bun.write(path.join(hidden, guids[0]), "bytes");
+		expect(await complete(guids[0], path.join(hidden, guids[0]))).toBe(report);
+		// Another tab's session heard this one finish first.
+		await Bun.write(path.join(directory, guids[1]), "later");
+		const moved = await complete(guids[1], path.join(hidden, guids[1]));
+		expect(moved).toBe(path.join(directory, "report (1).txt"));
+		expect(await Bun.file(moved).text()).toBe("later");
+		expect(await downloads.close()).toBeUndefined();
+		expect((await fs.readdir(directory)).sort()).toEqual(["report (1).txt", "report.txt"]);
+	});
+
+	it("takes a finished download out of the hidden folder while another session of the browser moves it", async () => {
+		const { directory, hidden, downloads, complete, report } = await fakeDownloads();
+		await downloads.enable(directory);
+		const guid = crypto.randomUUID();
+		const saved = path.join(hidden, guid);
+		await Bun.write(saved, "bytes");
+		// Between this session's first look and its next, the other one moves the file.
+		const { lstat } = fs;
+		spyOn(fs, "lstat").mockImplementationOnce((file =>
+			lstat(file).finally(() => fs.rename(saved, path.join(directory, guid)))) as typeof lstat);
+		expect(await complete(guid, saved)).toBe(report);
+		expect(await Bun.file(report).text()).toBe("bytes");
+		expect(await Bun.file(path.join(directory, guid)).exists()).toBe(false);
+	});
+
+	it("keeps the user's changes to a finished download when a backup brings its hidden folder back", async () => {
+		const { directory, hidden, downloads } = await fakeDownloads();
+		const guid = crypto.randomUUID();
+		const [own, saved] = [path.join(directory, guid), path.join(hidden, guid)];
+		await Bun.write(own, "the user's own");
+		await Bun.write(saved, "bytes");
+		await downloads.enable(directory);
+		expect(await Bun.file(own).text()).toBe("the user's own");
+		expect(await Bun.file(saved).text()).toBe("bytes");
+	});
+
+	it("takes a finished download no tab tracks out of another tab's hidden folder, under its GUID", async () => {
+		const { directory, elsewhere, downloads, end } = await fakeDownloads();
+		await downloads.enable(directory);
+		const guid = crypto.randomUUID();
+		const saved = path.join(elsewhere, ".omp-downloads-other", guid);
+		await Bun.write(saved, "bytes");
+		end(guid, "completed", saved);
+		const arrived = path.join(elsewhere, guid);
+		while (!(await Bun.file(arrived).exists())) await Bun.sleep(1);
+		expect(await Bun.file(arrived).text()).toBe("bytes");
+		expect(await fs.readdir(path.dirname(saved))).toEqual([]);
+	});
+
+	/** Longer ago than the time after which a leftover counts as abandoned. */
+	const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000 - 60_000);
+
+	const unfinishedName = () => `${crypto.randomUUID()}.crdownload`;
+
+	it("clears what ended tabs left in the hidden folders of the folder a tab opens with", async () => {
+		const { directory, downloads } = await fakeDownloads();
+		const guid = crypto.randomUUID();
+		const left = (tab: string, file: string) => path.join(directory, `.omp-downloads-${tab}`, file);
+		const files = {
+			complete: left("a", guid),
+			old: left("a", unfinishedName()),
+			fresh: left("b", unfinishedName()),
+			own: path.join(directory, "own", unfinishedName()),
+		};
+		for (const file of Object.values(files)) await Bun.write(file, "bytes");
+		// Chrome of another tab can have made this one just now, for a file it is about to save.
+		await fs.mkdir(path.join(directory, ".omp-downloads-fresh"));
+		const emptied = path.dirname(files.old);
+		for (const entry of [files.old, files.own, emptied]) await fs.utimes(entry, dayAgo, dayAgo);
+		await downloads.enable(directory);
+		expect((await fs.readdir(directory)).sort()).toEqual(
+			[".omp-downloads-b", ".omp-downloads-fresh", guid, "own"].sort(),
+		);
+		expect(await Bun.file(files.own).exists()).toBe(true);
+		expect(await Bun.file(files.fresh).exists()).toBe(true);
+		expect(await Bun.file(path.join(directory, guid)).text()).toBe("bytes");
+
+		// Each wait enables again, when Chromium may be about to save into the old, empty folder of a tab long open.
+		await fs.mkdir(emptied);
+		await fs.utimes(emptied, dayAgo, dayAgo);
+		await downloads.enable(directory);
+		expect(await fs.readdir(emptied)).toEqual([]);
+	});
+
+	it.each([
+		{ kind: "a file of another name", name: "keep.crdownload", make: (file: string) => Bun.write(file, "bytes") },
+		{
+			kind: "a link",
+			name: unfinishedName(),
+			make: async (file: string) => {
+				const target = path.join(await tempDir(), "own");
+				await Bun.write(target, "bytes");
+				await fs.utimes(target, dayAgo, dayAgo);
+				await fs.symlink(target, file);
+			},
+		},
+		{ kind: "a directory", name: unfinishedName(), make: (file: string) => fs.mkdir(file) },
+		{
+			kind: "a complete download it cannot move",
+			name: crypto.randomUUID(),
+			make: async (file: string) => {
+				await Bun.write(file, "bytes");
+				spyOn(fs, "rename").mockRejectedValueOnce(new Error("EACCES"));
+			},
+		},
+	])(
+		"deletes only Chromium's old unfinished file from a hidden folder, not $kind beside it",
+		async ({ name, make }) => {
+			const { directory, downloads } = await fakeDownloads();
+			const folder = path.join(directory, ".omp-downloads-personal");
+			const unfinished = path.join(folder, unfinishedName());
+			await Bun.write(unfinished, "bytes");
+			await make(path.join(folder, name));
+			for (const entry of [unfinished, path.join(folder, name)]) await fs.utimes(entry, dayAgo, dayAgo);
+			await downloads.enable(directory);
+			expect(await fs.readdir(folder)).toEqual([name]);
+		},
+	);
+
+	it("opens a tab when a leftover cannot be deleted, and still clears the others", async () => {
+		const { directory, downloads } = await fakeDownloads();
+		const folders = ["a", "b"].map(tab => path.join(directory, `.omp-downloads-${tab}`));
+		for (const folder of folders) {
+			const files = [path.join(folder, unfinishedName()), path.join(folder, unfinishedName())];
+			for (const file of files) await Bun.write(file, "bytes");
+			for (const entry of [...files, folder]) await fs.utimes(entry, dayAgo, dayAgo);
+		}
+		// Whichever the cleanup comes to first: the order in which a folder lists its entries is not the test's to choose.
+		spyOn(fs, "rm").mockRejectedValueOnce(new Error("EACCES"));
+		await downloads.enable(directory);
+		const [folder, ...others] = await fs.readdir(directory);
+		expect(others).toEqual([]);
+		expect(await fs.readdir(path.join(directory, folder!))).toHaveLength(1);
+	});
+
+	it("names its hidden folder at the close only for a running download whose file is there", async () => {
+		const { directory, hidden, elsewhere, downloads, begin } = await fakeDownloads();
+		await downloads.enable(directory);
+		const [own, other] = [crypto.randomUUID(), crypto.randomUUID()];
+		await Bun.write(path.join(hidden, `${own}.crdownload`), "bytes");
+		// Chrome has one folder for all its tabs: that of the tab that opened or waited last.
+		await Bun.write(path.join(elsewhere, ".omp-downloads-other", `${other}.crdownload`), "bytes");
+		begin(own, "own.txt", "https://example.com/own");
+		begin(other, "other.txt", "https://example.com/other");
+		const note = await downloads.close();
+		expect(note).toContain("https://example.com/own");
+		expect(note).toContain(hidden);
+		expect(note).not.toContain("https://example.com/other");
+	});
+
+	it("says nothing at the close of a running download that Chrome saves in another tab's folder", async () => {
+		const { directory, elsewhere, downloads, begin } = await fakeDownloads();
+		await downloads.enable(directory);
+		const guid = crypto.randomUUID();
+		await Bun.write(path.join(elsewhere, ".omp-downloads-other", `${guid}.crdownload`), "bytes");
+		begin(guid, "report.txt");
+		expect(await downloads.close()).toBeUndefined();
+	});
+
+	it("opens a tab on a folder it cannot list", async () => {
+		const { directory, downloads } = await fakeDownloads();
+		const listed = spyOn(fs, "readdir").mockRejectedValueOnce(new Error("EACCES"));
+		await downloads.enable(directory);
+		expect(listed).toHaveBeenCalledTimes(1);
+	});
+
+	it("lets Chromium save straight into the tab's temporary folder when the user named none", async () => {
+		const temporary = path.join(os.tmpdir(), "omp-downloads-tab");
+		tempDirs.push(temporary);
+		const paths: unknown[] = [];
+		const { downloads } = await fakeDownloads(async (_method, params) => {
+			paths.push((params as { downloadPath?: string }).downloadPath);
+		});
+		await downloads.enable();
+		expect(paths).toEqual([temporary]);
 	});
 
 	it.each(["a trailing slash", "a link"])(
@@ -1044,21 +1237,7 @@ await Promise.withResolvers().promise;`;
 			await open({ name: secondTab, url: `${server.url.href}?tab=second`, downloads: second });
 			gateOpened.resolve();
 			await firstDownload;
-			// Google Chrome also saves models it downloads for itself into the download folder for a while, under GUID
-			// names, so the folder need not be empty: none of its files may be the first tab's. One Chrome moved away
-			// in between reads as empty.
-			const firstContent = "tab first, download 1\n";
-			const strays: string[] = [];
-			for (const name of await fs.readdir(second)) {
-				const file = Bun.file(path.join(second, name));
-				if (file.size !== firstContent.length) continue;
-				const text = await file.text().catch(error => {
-					if (isEnoent(error)) return "";
-					throw error;
-				});
-				if (text === firstContent) strays.push(name);
-			}
-			expect(strays).toEqual([]);
+			expect((await fs.readdir(second)).filter(file => !file.startsWith(".omp-downloads-"))).toEqual([]);
 
 			await expectSaved(secondTab, second, "tab second, download 2\n");
 			await invoke({ action: "close", name: secondTab });
@@ -1176,6 +1355,91 @@ await Promise.withResolvers().promise;`;
 		expect(new Uint8Array(await Bun.file(own).arrayBuffer())).toEqual(payload);
 		expect(printed).toEqual([]);
 	});
+
+	it("keeps an unfinished download out of the user's sight, also after its tab closes, and says where it is", async () => {
+		const progressed = Promise.withResolvers<void>();
+		const ended = Promise.withResolvers<void>();
+		const held = (first: Uint8Array) =>
+			new Response(
+				new ReadableStream({
+					async start(controller) {
+						controller.enqueue(first);
+						await ended.promise;
+						controller.close();
+					},
+				}),
+				{ headers: { "content-type": "application/octet-stream", "content-disposition": "attachment" } },
+			);
+		const server = serve(url => {
+			switch (url.pathname) {
+				case "/file":
+					return held(payload);
+				case "/background":
+					return held(new Uint8Array(100_000));
+				case "/sw.js":
+					return new Response("self.addEventListener('install', () => self.skipWaiting());", {
+						headers: { "content-type": "text/javascript" },
+					});
+				case "/progressed":
+					progressed.resolve();
+					return new Response("");
+				default:
+					// Chrome tells its clients nothing of a Background Fetch, as of the models it fetches for itself.
+					return html(`${LINK}<script>(async () => {
+						await navigator.serviceWorker.register("/sw.js");
+						const { backgroundFetch } = await navigator.serviceWorker.ready;
+						const fetching = await backgroundFetch.fetch("one", ["/background"], { downloadTotal: 300000 });
+						fetching.onprogress = () => { if (fetching.downloaded > 0) fetch("/progressed"); };
+					})()</script>`);
+			}
+		});
+		const directory = await tempDir();
+		const hidden = async () =>
+			(await fs.readdir(directory)).map(file => (file.startsWith(".omp-downloads-") ? "hidden" : file));
+		try {
+			const { invoke, run, open } = browserHost();
+			const name = `download-${crypto.randomUUID()}`;
+			await open({ name, url: server.url.href, downloads: directory });
+			await progressed.promise;
+			expect(await hidden()).toEqual(["hidden"]);
+			const [folder] = await fs.readdir(directory);
+			// Chrome can be fetching a file of its own there too.
+			expect(await fs.readdir(path.join(directory, folder!))).toContainEqual(expect.stringMatching(/\.crdownload$/));
+
+			await run(name, "await tab.evaluate(() => document.querySelector('#download').click());");
+			// Chrome announces a download in its own time, and the close can tell only of one that omp has heard of.
+			let asked: string;
+			do asked = String(await rejectionOf(run(name, "await tab.waitForDownload({ timeout: 100 });")));
+			while (asked.includes("no download started"));
+			expect(asked).toContain(`${server.url.href}file`);
+			// The close names the folder of a file that is there, and Chrome makes the file in its own time too.
+			const saved = async () => {
+				const files = (await fs.readdir(path.join(directory, folder!))).map(file =>
+					path.join(directory, folder!, file),
+				);
+				const contents = await Promise.all(
+					files.map(file =>
+						Bun.file(file)
+							.bytes()
+							.catch(() => undefined),
+					),
+				);
+				return contents.some(content => content && Bun.deepEquals(content, payload));
+			};
+			while (!(await saved())) await Bun.sleep(10);
+			// The answer waits only so long for what the worker says of its close. That clock stands still here, since a
+			// slow machine takes longer.
+			onTestFinished(() => void vi.useRealTimers());
+			vi.useFakeTimers();
+			const closed = await invoke({ action: "close", name });
+			expect(await hidden()).toEqual(["hidden"]);
+			const answer = closed.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
+			expect(answer).toContain(`${server.url.href}file`);
+			expect(answer).toContain(path.join(directory, folder!));
+		} finally {
+			ended.resolve();
+		}
+	}, 60_000);
 
 	it("keeps the user's files in the folder a tab of a connected headless Chrome downloads to", async () => {
 		const fetched = Promise.withResolvers<void>();

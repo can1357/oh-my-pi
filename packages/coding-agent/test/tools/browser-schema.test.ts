@@ -103,7 +103,7 @@ describe("browser prelude", () => {
 		// Closing keeps its own budget.
 		const release = spyOn(supervisor, "releaseTab").mockResolvedValue(true);
 		await budget({ action: "close" }, 300_000);
-		expect(release).toHaveBeenCalledWith("docs", { kill: false, timeoutMs: 30_000 });
+		expect(release).toHaveBeenCalledWith("docs", expect.objectContaining({ kill: false, timeoutMs: 30_000 }));
 	});
 
 	it("preserves an infinite wait's bounded timeout through the rendered browser call", async () => {

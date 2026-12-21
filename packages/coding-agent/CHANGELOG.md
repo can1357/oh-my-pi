@@ -40,6 +40,7 @@
 - Returning to a long session within minutes of a recap or composer prediction no longer compacts a prompt the provider still has cached ([#24502](https://github.com/can1357/oh-my-pi/pull/24502) by [@will-bogusz](https://github.com/will-bogusz))
 - Browser downloads and `tab.fetchFile()` no longer replace a file that already has the name the page chose: they take the next free one, such as `report (1).pdf`, and say so. Only a `filename` you give still replaces a file.
 - With omp installed from npm, a page can no longer make `tab.fetchFile()` fail, or overwrite and remove a file named like its unfinished download.
+- Unfinished downloads and files that Chrome fetches for itself no longer appear in a tab's `downloads` folder. They stay in a hidden folder inside it, `.omp-downloads-<tab id>`, and closing a tab during a download names that folder if the file is there.
 
 ## [19.8.15] - 2026-12-27
 

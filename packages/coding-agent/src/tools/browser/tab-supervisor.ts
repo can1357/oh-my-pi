@@ -313,6 +313,8 @@ export interface ReleaseTabOptions {
 	keepPage?: boolean;
 	/** Maximum time for each asynchronous cleanup resource before close fails with diagnostics. */
 	timeoutMs?: number;
+	/** Shows the caller what the tab says of its close, such as a download still running. */
+	onNote?: (text: string) => void;
 }
 
 const tabs = new Map<string, TabSession>();
@@ -2172,7 +2174,8 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 	if (wasAlive && !tab.heldOut && !(tab.worker as ExitTrackedWorker)[kWorkerExited]) {
 		try {
 			tab.worker.send({ type: "close", keepPage: opts.keepPage });
-			await waitForClosed(tab);
+			const note = await waitForClosed(tab);
+			if (note !== undefined) opts.onNote?.(note);
 		} catch {
 			// The close by id below confirms an owned page is gone either way.
 		}
@@ -3332,13 +3335,13 @@ function closeAbandonedWorkerPage(browser: PuppeteerBrowserHandle, worker: Worke
 		.finally(() => void releaseBrowser(browser, { kill: false }).catch(() => undefined));
 }
 
-async function waitForClosed(tab: WorkerTabSession): Promise<void> {
-	const { promise, resolve } = Promise.withResolvers<void>();
+async function waitForClosed(tab: WorkerTabSession): Promise<string | undefined> {
+	const { promise, resolve } = Promise.withResolvers<string | undefined>();
 	const unsubscribe = tab.worker.onMessage(msg => {
-		if (msg.type === "closed") resolve();
+		if (msg.type === "closed") resolve(msg.note);
 	});
 	try {
-		await raceWithTimeout(promise, GRACE_MS, "Timed out closing browser tab worker");
+		return await raceWithTimeout(promise, GRACE_MS, "Timed out closing browser tab worker");
 	} finally {
 		unsubscribe();
 	}

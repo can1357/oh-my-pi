@@ -52,6 +52,7 @@ import {
 	releaseTabsForOwner,
 	releaseIdleTabsForOwner,
 	releaseTab,
+	type ReleaseTabOptions,
 	runInTab,
 	sameAllowedDomains,
 	type TabOpener,
@@ -1050,21 +1051,25 @@ async function closeBrowser(
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
-	const kill = !!params.kill;
+	const notes: string[] = [];
+	const options: ReleaseTabOptions = { kill: !!params.kill, timeoutMs, onNote: note => notes.push(note) };
+	let text: string;
 	if (params.all) {
 		// Only the caller's own tabs: another agent's tabs (a parent's, a sibling's)
 		// are reaped when that agent disposes. No owner (SDK callers) keeps the
 		// process-wide release.
 		const ownerId = tabOwnerId(session);
 		const count = await untilAborted(signal, () =>
-			ownerId ? releaseTabsForOwner(ownerId, { kill, timeoutMs }) : releaseAllTabs({ kill, timeoutMs }),
+			ownerId ? releaseTabsForOwner(ownerId, options) : releaseAllTabs(options),
 		);
-		const text = `Released ${count} managed tab${count === 1 ? "" : "s"}`;
-		return toolResult(details).text(text).done();
+		text = `Released ${count} managed tab${count === 1 ? "" : "s"}`;
+	} else {
+		const closed = await untilAborted(signal, () => releaseTab(name, options));
+		text = closed ? `Released managed tab ${JSON.stringify(name)}` : `No tab named ${JSON.stringify(name)}`;
 	}
-	const closed = await untilAborted(signal, () => releaseTab(name, { kill, timeoutMs }));
-	const text = closed ? `Released managed tab ${JSON.stringify(name)}` : `No tab named ${JSON.stringify(name)}`;
-	return toolResult(details).text(text).done();
+	return toolResult(details)
+		.text([text, ...notes].join("\n"))
+		.done();
 }
 
 function resolveBrowserRunCode(params: BrowserParams): string {
