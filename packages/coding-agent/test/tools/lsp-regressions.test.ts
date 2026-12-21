@@ -865,6 +865,20 @@ describe("lsp regressions", () => {
 			expect(capabilities).not.toContain("failed to start");
 		});
 
+		it("announces a plain write through a symlinked project to its server from a shared cwd", async () => {
+			const home = os.homedir();
+			const alias = path.join(home, "project");
+			fs.symlinkSync(project, alias, "junction");
+			const server = fakeServer();
+			await lspClient.getOrCreateClient(probeConfig, alias, 1_000);
+			const file = path.join(alias, "file.omp-root-probe");
+			await createLspWritethrough(home, {})(file, "probe\n");
+			const changes = server
+				.messages("workspace/didChangeWatchedFiles")
+				.map(message => message.params as { changes: Array<{ uri: string }> });
+			expect(changes.flatMap(params => params.changes.map(change => change.uri))).toEqual([fileToUri(file)]);
+		});
+
 		it("refuses workspace-wide calls and files outside a project from a shared cwd", async () => {
 			const tool = new LspTool(makeLspSession(os.tmpdir()));
 			await expect(

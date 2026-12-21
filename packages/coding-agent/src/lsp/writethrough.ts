@@ -455,7 +455,6 @@ async function runLspWritethrough(
 		enableFormat || enableDiagnostics
 			? await resolveWriteRoot(sessionCwd, dst, options.sourcePolicy)
 			: { root: sessionCwd, policy: options.sourcePolicy };
-	const documentPath = await workspaceDocumentPath(cwd, dst);
 
 	let finalContent = content;
 	// Bytes this operation has committed to disk; `undefined` until they land
@@ -484,7 +483,7 @@ async function runLspWritethrough(
 		if (writeNotified) return;
 		writeNotified = true;
 		try {
-			await notifyWorkspaceWatchedFiles(cwd, [{ filePath: documentPath, type: changeType }], notifySignal);
+			await notifyWorkspaceWatchedFiles(cwd, [{ filePath: dst, type: changeType }], notifySignal);
 		} catch (error) {
 			if (notifySignal?.aborted && !signal?.aborted) {
 				// The operation budget died mid-notify while the caller is still
@@ -511,6 +510,7 @@ async function runLspWritethrough(
 		await notifyWriteCommitted();
 		return { finalContent, diagnostics: undefined };
 	}
+	const documentPath = await workspaceDocumentPath(cwd, dst);
 	const { lspServers, customLinterServers } = splitServers(servers);
 	const useCustomFormatter = enableFormat && customLinterServers.length > 0;
 
