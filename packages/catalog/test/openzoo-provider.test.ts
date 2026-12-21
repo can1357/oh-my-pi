@@ -5,7 +5,6 @@ import * as path from "node:path";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { DiscoveryAuthRejectionError } from "@oh-my-pi/pi-catalog/discovery/auth-rejection";
 import { getBundledModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/bundled";
 import { resolveModelReference } from "@oh-my-pi/pi-catalog/identity/reference";
 import { createModelManager } from "@oh-my-pi/pi-catalog/model-manager";
@@ -14,11 +13,8 @@ import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-model
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { DEFAULT_MODEL_PER_PROVIDER, PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { MODELS_DEV_PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import {
-	OPENZOO_DEFAULT_BASE_URL,
-	openzooModelManagerOptions,
-	resolveOpenzooBaseUrl,
-} from "@oh-my-pi/pi-catalog/provider-models/openzoo";
+import { OPENZOO_DEFAULT_BASE_URL, resolveOpenzooBaseUrl } from "@oh-my-pi/pi-catalog/wire/openzoo";
+import { openzooModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openzoo";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 
 const ENV_KEYS = ["OPENZOO_BASE_URL", "OPENZOO_API_KEY"] as const;
@@ -144,9 +140,9 @@ describe("openzoo built-in provider", () => {
 		expect(getBundledProviders()).not.toContain("openzoo");
 	});
 
-	test("counts as authenticated without any env var; OPENZOO_API_KEY still wins", () => {
+	test("stays unauthenticated when OPENZOO_API_KEY is unset; OPENZOO_API_KEY resolves when set", () => {
 		delete Bun.env.OPENZOO_API_KEY;
-		expect(getEnvApiKey("openzoo")).toBe("openzoo-local");
+		expect(getEnvApiKey("openzoo")).toBeUndefined();
 		Bun.env.OPENZOO_API_KEY = "oz_tunnel-bearer";
 		expect(getEnvApiKey("openzoo")).toBe("oz_tunnel-bearer");
 	});
@@ -560,142 +556,6 @@ describe("openzoo built-in provider", () => {
 		expect(advertisedModels?.[0] && buildModel(advertisedModels[0]).compat.supportsPenaltyAndStopParams).toBe(true);
 	});
 
-	test("a parameter list gates top_k and min_p on their own", async () => {
-		// supportsSamplingParams stays on for temperature and top_p. Each
-		// extension is its own flag: listing top_k must not send min_p, and a
-		// row with no list keeps both at the default (on) so temperature-only
-		// hosts are unchanged.
-		const options = openzooModelManagerOptions({
-			baseUrl: OPENZOO_DEFAULT_BASE_URL,
-			fetch: async () =>
-				Response.json({
-					data: [
-						{ id: "example-lab/core-only", supported_parameters: ["temperature", "top_p"] },
-						{ id: "example-lab/top-k-only", supported_parameters: ["temperature", "top_p", "top_k"] },
-						{ id: "example-lab/min-p-only", supported_parameters: ["temperature", "top_p", "min_p"] },
-						{
-							id: "example-lab/both-extensions",
-							supported_parameters: ["temperature", "top_p", "top_k", "min_p"],
-						},
-						{ id: "example-lab/silent" },
-					],
-				}),
-		});
-		const models = await options.fetchDynamicModels?.();
-		const built = (id: string) => {
-			const model = models?.find(item => item.id === id);
-			return model ? buildModel(model) : undefined;
-		};
-
-		expect(built("example-lab/core-only")?.compat.supportsSamplingParams).toBe(true);
-		expect(built("example-lab/core-only")?.compat.supportsTopK).toBe(false);
-		expect(built("example-lab/core-only")?.compat.supportsMinP).toBe(false);
-
-		expect(built("example-lab/top-k-only")?.compat.supportsSamplingParams).toBe(true);
-		expect(built("example-lab/top-k-only")?.compat.supportsTopK).toBe(true);
-		expect(built("example-lab/top-k-only")?.compat.supportsMinP).toBe(false);
-
-		expect(built("example-lab/min-p-only")?.compat.supportsTopK).toBe(false);
-		expect(built("example-lab/min-p-only")?.compat.supportsMinP).toBe(true);
-
-		expect(built("example-lab/both-extensions")?.compat.supportsTopK).toBe(true);
-		expect(built("example-lab/both-extensions")?.compat.supportsMinP).toBe(true);
-
-		const silent = models?.find(model => model.id === "example-lab/silent");
-		expect(silent?.compat?.supportsTopK).toBeUndefined();
-		expect(silent?.compat?.supportsMinP).toBeUndefined();
-		expect(built("example-lab/silent")?.compat.supportsTopK).toBe(true);
-		expect(built("example-lab/silent")?.compat.supportsMinP).toBe(true);
-	});
-
-	test("an advertised top_k, min_p, or penalty set stays on when temperature or top_p is omitted", async () => {
-		// supportsSamplingParams is false because the core pair is incomplete.
-		// The control that was listed must stay true, or the request drops it
-		// under that flag and the route never sees the parameter it advertised.
-		const options = openzooModelManagerOptions({
-			baseUrl: OPENZOO_DEFAULT_BASE_URL,
-			fetch: async () =>
-				Response.json({
-					data: [
-						{ id: "example-lab/top-k-without-temperature", supported_parameters: ["top_p", "top_k"] },
-						{ id: "example-lab/min-p-without-top-p", supported_parameters: ["temperature", "min_p"] },
-						{
-							id: "example-lab/penalties-only",
-							supported_parameters: ["presence_penalty", "frequency_penalty", "repetition_penalty", "stop"],
-						},
-					],
-				}),
-		});
-		const models = await options.fetchDynamicModels?.();
-		const built = (id: string) => {
-			const model = models?.find(item => item.id === id);
-			return model ? buildModel(model) : undefined;
-		};
-		const topK = built("example-lab/top-k-without-temperature");
-		const minP = built("example-lab/min-p-without-top-p");
-		const penalties = built("example-lab/penalties-only");
-
-		expect(topK?.compat.supportsSamplingParams).toBe(false);
-		expect(topK?.compat.supportsTopK).toBe(true);
-		expect(topK?.compat.supportsMinP).toBe(false);
-		expect(topK?.compatConfig?.supportsTopK).toBe(true);
-
-		expect(minP?.compat.supportsSamplingParams).toBe(false);
-		expect(minP?.compat.supportsMinP).toBe(true);
-		expect(minP?.compat.supportsTopK).toBe(false);
-		expect(minP?.compatConfig?.supportsMinP).toBe(true);
-
-		expect(penalties?.compat.supportsSamplingParams).toBe(false);
-		expect(penalties?.compat.supportsPenaltyAndStopParams).toBe(true);
-		expect(penalties?.compatConfig?.supportsPenaltyAndStopParams).toBe(true);
-	});
-
-	test("a folded router alias keeps an omitted top_k or min_p off", async () => {
-		// An omit on any alias sticks, including over a later alias that lists
-		// the extension. An alias with no list does not invent an omit, and
-		// listing only top_k does not turn min_p on.
-		const omitted = openzooModelManagerOptions({
-			baseUrl: OPENZOO_DEFAULT_BASE_URL,
-			fetch: async () =>
-				Response.json({
-					data: [
-						{ id: "auto", owned_by: "openzoo", supported_parameters: ["temperature", "top_p"] },
-						{
-							id: "openzoo/auto",
-							owned_by: "openzoo",
-							supported_parameters: ["temperature", "top_p", "top_k", "min_p"],
-						},
-					],
-				}),
-		});
-		const omittedModels = await omitted.fetchDynamicModels?.();
-		expect(omittedModels?.map(model => model.id)).toEqual(["auto"]);
-		const omittedAuto = omittedModels?.[0] ? buildModel(omittedModels[0]) : undefined;
-		expect(omittedAuto?.compat.supportsSamplingParams).toBe(true);
-		expect(omittedAuto?.compat.supportsTopK).toBe(false);
-		expect(omittedAuto?.compat.supportsMinP).toBe(false);
-
-		const partial = openzooModelManagerOptions({
-			baseUrl: OPENZOO_DEFAULT_BASE_URL,
-			fetch: async () =>
-				Response.json({
-					data: [
-						{ id: "auto", owned_by: "openzoo" },
-						{
-							id: "openzoo/auto",
-							owned_by: "openzoo",
-							supported_parameters: ["temperature", "top_p", "top_k"],
-						},
-					],
-				}),
-		});
-		const partialModels = await partial.fetchDynamicModels?.();
-		const partialAuto = partialModels?.[0] ? buildModel(partialModels[0]) : undefined;
-		expect(partialAuto?.compat.supportsSamplingParams).toBe(true);
-		expect(partialAuto?.compat.supportsTopK).toBe(true);
-		expect(partialAuto?.compat.supportsMinP).toBe(false);
-	});
-
 	test("an explicit false vision flag stays text-only when nothing else advertises image input", async () => {
 		// supports_vision / supports_image / supports_image_in: false used to
 		// look omitted, so inputModalitiesReported stayed unset and the OpenZoo
@@ -868,41 +728,46 @@ describe("openzoo built-in provider", () => {
 		expect(opus && buildModel(opus).input).toEqual(["text", "image"]);
 	});
 
-	test("a public tunnel 401/403 is an auth rejection; a local 401 stays empty", async () => {
-		// fetchOpenAICompatibleModels turns every non-OK /models response into
-		// null. On a public tunnel that null never reached the registry's
-		// authentication handling, so a bad bearer looked like a dead proxy.
+	test("a public tunnel 401/403 reports fetchError and keeps cached fallback; a local 401 stays empty", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openzoo-auth-"));
 		try {
 			const tunnel = openzooModelManagerOptions({
 				baseUrl: "https://tunnel.example/v1",
 				fetch: async () => new Response("unauthorized", { status: 401 }),
 			});
-			const rejected = await tunnel.fetchDynamicModels?.().then(
-				() => null,
-				(error: unknown) => error,
-			);
-			expect(rejected).toBeInstanceOf(DiscoveryAuthRejectionError);
-			expect(rejected).toMatchObject({
-				status: 401,
-				message: "HTTP 401 from https://tunnel.example/v1/models",
-			});
+			await expect(tunnel.fetchDynamicModels?.()).rejects.toThrow("HTTP 401 from https://tunnel.example/v1/models");
 
 			const forbidden = openzooModelManagerOptions({
 				baseUrl: "https://tunnel.example/v1/",
 				fetch: async () => new Response("forbidden", { status: 403 }),
 			});
-			await expect(forbidden.fetchDynamicModels?.()).rejects.toMatchObject({ status: 403 });
+			await expect(forbidden.fetchDynamicModels?.()).rejects.toThrow(
+				"HTTP 403 from https://tunnel.example/v1/models",
+			);
 
+			// Model manager preserves the standard { models: null, error } contract:
+			// a tunnel 401 surfaces fetchError while keeping previously cached rows.
+			const cacheDbPath = path.join(tempDir, "models.db");
+			let unauthorized = false;
 			const manager = createModelManager({
 				...openzooModelManagerOptions({
 					baseUrl: "https://tunnel.example/v1",
-					fetch: async () => new Response("unauthorized", { status: 401 }),
+					fetch: async () =>
+						unauthorized
+							? new Response("unauthorized", { status: 401 })
+							: Response.json({ data: [{ id: "openzoo/auto", owned_by: "openzoo" }] }),
 				}),
 				staticModels: [],
-				cacheDbPath: path.join(tempDir, "models.db"),
+				cacheDbPath,
 			});
-			await expect(manager.refresh("online")).rejects.toBeInstanceOf(DiscoveryAuthRejectionError);
+			const warm = await manager.refresh("online");
+			expect(warm.models.map(model => model.id)).toEqual(["auto"]);
+
+			unauthorized = true;
+			const fallback = await manager.refresh("online");
+			expect(fallback.fetchError).toBe("HTTP 401 from https://tunnel.example/v1/models");
+			expect(fallback.source).toBe("cache");
+			expect(fallback.models.map(model => model.id)).toEqual(["auto"]);
 
 			const local = openzooModelManagerOptions({
 				baseUrl: "http://127.0.0.1:8402/v1",

@@ -8,19 +8,19 @@
  * bundled, and a successful discovery is authoritative.
  */
 import { type EffortVariantFamily, reviewedCollapseTable } from "../compat/collapse";
-import { hasLocalLoopbackBaseUrl } from "../hosts";
 import { classifyModel } from "../compat/taxonomy";
-import { DiscoveryAuthRejectionError } from "../discovery/auth-rejection";
 import { fetchOpenAICompatibleModels, type OpenAICompatibleModelRecord } from "../discovery/openai-compatible";
+import { hasLocalLoopbackBaseUrl } from "../hosts";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
 import type { ModelReferenceIndex } from "../identity/reference";
 import { resolveModelReference } from "../identity/reference";
 import type { ModelManagerOptions } from "../model-manager";
-import type { FetchImpl, ModelSpec, OpenAICompat, TokenCost } from "../types";
+import type { FetchImpl, ModelSpec, OpenAICompat, Provider, TokenCost } from "../types";
 import { discoveryFetch, isRecord, toPositiveNumber } from "../utils";
-import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
+import { OPENZOO_DEFAULT_BASE_URL, resolveOpenzooBaseUrl } from "../wire/openzoo";
+import { resolveModelCacheProviderId } from "./cache-provider-id";
 
-export const OPENZOO_DEFAULT_BASE_URL = "http://localhost:8402/v1";
+export { OPENZOO_DEFAULT_BASE_URL, resolveOpenzooBaseUrl };
 
 /**
  * The router model. The shim mints no auto row of its own, but the backend
@@ -35,22 +35,6 @@ export interface OpenzooModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
-}
-
-/**
- * Explicit config wins, then `OPENZOO_BASE_URL` (the proxy port is
- * user-configurable via `OPENZOO_PORT`, and a public tunnel URL is possible),
- * else the proxy default. Mirrors `LM_STUDIO_BASE_URL` / `LITELLM_BASE_URL`.
- */
-export function resolveOpenzooBaseUrl(baseUrl?: string): string {
-	// One normalization for every source. The resolved string is also the
-	// cache-namespace key, so a trailing slash on OPENZOO_BASE_URL must not
-	// spell a different endpoint than the same URL passed explicitly.
-	const raw = baseUrl?.trim() || getDefaultModelDiscoveryBaseUrl("openzoo") || OPENZOO_DEFAULT_BASE_URL;
-	// Strip the whole suffix. One slash at a time is not idempotent: the
-	// manager normalizes, then the cache id normalizes again, and a second
-	// slash left over hashes a different namespace than the restored row.
-	return raw.replace(/\/+$/, "");
 }
 
 function openzooVariantFamily(id: string): EffortVariantFamily | undefined {
@@ -106,9 +90,6 @@ function listIncludesEvery(value: unknown, tokens: readonly string[]): boolean {
 
 /**
  * Parameters gated by `supportsSamplingParams` (`temperature`, `top_p`).
- * `top_k` and `min_p` are not part of this group: ordinary rows advertise
- * temperature and top_p without those extensions, and requiring them would
- * drop temperature too. Each extension has its own flag.
  */
 const OPENZOO_SAMPLING_PARAMETERS = ["temperature", "top_p"] as const;
 
@@ -180,10 +161,7 @@ function liveOpenzooSupportsTools(entry: OpenAICompatibleModelRecord): boolean |
 	return listIncludes(entry.supported_parameters, "tools");
 }
 
-type OpenzooSamplingCompat = Pick<
-	OpenAICompat,
-	"supportsSamplingParams" | "supportsPenaltyAndStopParams" | "supportsTopK" | "supportsMinP"
->;
+type OpenzooSamplingCompat = Pick<OpenAICompat, "supportsSamplingParams" | "supportsPenaltyAndStopParams">;
 
 /**
  * Sampling compatibility the live row actually advertises.
@@ -193,10 +171,7 @@ type OpenzooSamplingCompat = Pick<
  * whenever the flag is on, and a route that did not advertise a control
  * rejects it with 400. `true` when the list includes every control in the
  * group, so a cached no does not survive a refresh that now advertises them.
- * `top_k`, `min_p`, and the penalty group are not cleared when temperature
- * or top_p is missing: a list that names one of those controls sets that
- * flag true even while `supportsSamplingParams` is false. `undefined` when
- * the list is absent — absence stays neutral.
+ * `undefined` when the list is absent — absence stays neutral.
  */
 function liveOpenzooSamplingCompat(entry: OpenAICompatibleModelRecord): OpenzooSamplingCompat | undefined {
 	if (!Array.isArray(entry.supported_parameters)) {
@@ -205,8 +180,6 @@ function liveOpenzooSamplingCompat(entry: OpenAICompatibleModelRecord): OpenzooS
 	return {
 		supportsSamplingParams: listIncludesEvery(entry.supported_parameters, OPENZOO_SAMPLING_PARAMETERS),
 		supportsPenaltyAndStopParams: listIncludesEvery(entry.supported_parameters, OPENZOO_PENALTY_AND_STOP_PARAMETERS),
-		supportsTopK: listIncludes(entry.supported_parameters, "top_k"),
-		supportsMinP: listIncludes(entry.supported_parameters, "min_p"),
 	};
 }
 
@@ -267,14 +240,12 @@ function liveOpenzooInput(entry: OpenAICompatibleModelRecord): ("text" | "image"
  * `supportsTools: true` so a cached no does not survive the refresh; a
  * missing list leaves that unset. The same list sets
  * `supportsSamplingParams` / `supportsPenaltyAndStopParams` false when it
- * omits that group's controls, and `supportsTopK` / `supportsMinP` false
- * unless that extension itself was listed. All four stay unset when the
- * list itself is absent. An explicit modality report, including a false
- * vision flag with no positive signal, sets `inputModalitiesReported` so
- * the image correction in `providers/openzoo.kdl` does not overwrite a
- * text-only row; an omitted report stays neutral and the correction fills
- * it at `buildModel` time. Pricing is always the proxy's: it is what the
- * wallet pays.
+ * omits that group's controls; both stay unset when the list itself is absent.
+ * An explicit modality report, including a false vision flag with no positive
+ * signal, sets `inputModalitiesReported` so the image correction in
+ * `providers/openzoo.kdl` does not overwrite a text-only row; an omitted report
+ * stays neutral and the correction fills it at `buildModel` time. Pricing is
+ * always the proxy's: it is what the wallet pays.
  *
  * `context_length` is deliberately ignored: the proxy reports the ceiling its
  * bind/retrieval layer accepts (128M tokens), not the transformer's window,
@@ -364,21 +335,12 @@ function mergeOpenzooSamplingCompat(
 		previous?.supportsPenaltyAndStopParams,
 		next?.supportsPenaltyAndStopParams,
 	);
-	const supportsTopK = mergeOpenzooAdvertisedBoolean(previous?.supportsTopK, next?.supportsTopK);
-	const supportsMinP = mergeOpenzooAdvertisedBoolean(previous?.supportsMinP, next?.supportsMinP);
-	if (
-		supportsSamplingParams === undefined &&
-		supportsPenaltyAndStopParams === undefined &&
-		supportsTopK === undefined &&
-		supportsMinP === undefined
-	) {
+	if (supportsSamplingParams === undefined && supportsPenaltyAndStopParams === undefined) {
 		return undefined;
 	}
 	return {
 		...(supportsSamplingParams !== undefined ? { supportsSamplingParams } : {}),
 		...(supportsPenaltyAndStopParams !== undefined ? { supportsPenaltyAndStopParams } : {}),
-		...(supportsTopK !== undefined ? { supportsTopK } : {}),
-		...(supportsMinP !== undefined ? { supportsMinP } : {}),
 	};
 }
 
@@ -399,13 +361,12 @@ function mergeOpenzooAdvertisedInput(
  * An alias whose parameter list omits `tools` marks the folded model not
  * tool-capable, and a later alias that lists `tools` does not clear that
  * mark. An alias with no list does not clear it either. A tools
- * advertisement is kept when no alias omitted tools. Sampling,
- * penalty/stop, top_k, and min_p flags fold the same way: an omit on any
- * alias sticks, and listing one extension does not turn the other on.
- * Advertised reasoning and image
- * input are a union: a later alias that reports either keeps it, and an
- * alias that omits them does not clear it. An explicit modality report on
- * any alias keeps the folded input from the image correction.
+ * advertisement is kept when no alias omitted tools. Sampling and
+ * penalty/stop flags fold the same way: an omit on any alias sticks.
+ * Advertised reasoning and image input are a union: a later alias that
+ * reports either keeps it, and an alias that omits them does not clear it.
+ * An explicit modality report on any alias keeps the folded input from the
+ * image correction.
  */
 export function createOpenzooModelMapper(
 	references: ModelReferenceIndex,
@@ -449,6 +410,50 @@ export function createOpenzooModelMapper(
 	};
 }
 
+/**
+ * Map a parsed `/v1/models` `data` array into deduped, id-sorted OpenZoo specs.
+ * Shared by both the catalog model manager and coding-agent implicit discovery.
+ */
+export function mapOpenzooModelRecords(
+	entries: readonly OpenAICompatibleModelRecord[],
+	options: {
+		baseUrl: string;
+		provider?: Provider;
+		references?: ModelReferenceIndex;
+	},
+): ModelSpec<"openai-completions">[] {
+	const provider = options.provider ?? "openzoo";
+	const references = options.references ?? getBundledModelReferenceIndex();
+	const mapModel = createOpenzooModelMapper(references);
+	const deduped = new Map<string, ModelSpec<"openai-completions">>();
+	for (const entry of entries) {
+		if (typeof entry.id !== "string" || entry.id.length === 0) continue;
+		const reasoning: unknown = Reflect.get(entry, "reasoning");
+		const supportsReasoning: unknown = Reflect.get(entry, "supports_reasoning");
+		const defaults: ModelSpec<"openai-completions"> = {
+			id: entry.id,
+			name: typeof entry.name === "string" && entry.name.length > 0 ? entry.name : entry.id,
+			api: "openai-completions",
+			provider,
+			baseUrl: options.baseUrl,
+			reasoning:
+				typeof reasoning === "boolean"
+					? reasoning
+					: typeof supportsReasoning === "boolean"
+						? supportsReasoning
+						: undefined,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: null,
+			maxTokens: null,
+		};
+		const mapped = mapModel(entry, defaults);
+		if (!mapped || mapped.id.length === 0) continue;
+		deduped.set(mapped.id, mapped);
+	}
+	return Array.from(deduped.values()).sort((left, right) => left.id.localeCompare(right.id));
+}
+
 export function openzooModelManagerOptions(
 	config?: OpenzooModelManagerConfig,
 ): ModelManagerOptions<"openai-completions"> {
@@ -458,13 +463,14 @@ export function openzooModelManagerOptions(
 		providerId: "openzoo",
 		cacheProviderId: resolveModelCacheProviderId("openzoo", { baseUrl }),
 		dynamicModelsAuthoritative: true,
-		fetchDynamicModels: async () => {
+		fetchDynamicModels: async signal => {
 			// Resolved here, not at options construction: walking the bundled
 			// reference index is only worth paying for when discovery actually runs.
 			const mapModel = createOpenzooModelMapper(getBundledModelReferenceIndex());
 			// The local proxy is keyless. A public tunnel checks the oz_ bearer
-			// and answers 401/403 when it is missing or wrong; that status has to
-			// survive as an auth rejection instead of a silent empty catalog.
+			// and answers 401/403 when it is missing or wrong; surface that error
+			// inside the standard `{ models: null, error }` contract so callers
+			// keep cached fallback rows while seeing why the refresh failed.
 			const tunnel = !hasLocalLoopbackBaseUrl(baseUrl);
 			let authStatus: 401 | 403 | undefined;
 			const fetchImpl: FetchImpl = async (input, init) => {
@@ -479,11 +485,12 @@ export function openzooModelManagerOptions(
 				provider: "openzoo",
 				baseUrl,
 				apiKey,
+				signal,
 				mapModel: (entry, defaults) => mapModel(entry, defaults),
 				fetch: fetchImpl,
 			});
 			if (models === null && authStatus !== undefined) {
-				throw new DiscoveryAuthRejectionError(authStatus, `${baseUrl}/models`);
+				throw new Error(`HTTP ${authStatus} from ${baseUrl}/models`);
 			}
 			return models;
 		},

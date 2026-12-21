@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the OpenZoo provider with live model discovery from its keyless local x402 proxy, per-token pricing, and an `auto` router entry ([#10535](https://github.com/can1357/oh-my-pi/pull/10535) by [@staccDOTsol](https://github.com/staccDOTsol)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
@@ -22,27 +26,6 @@
 
 ### Added
 
-- Added OpenZoo live model discovery from its keyless local proxy, including pricing and a single `auto` router entry.
-
-### Fixed
-
-- Fixed OpenZoo enabling reasoning on a thinking-named model whose live roster lists parameters and leaves reasoning out.
-- Fixed OpenZoo treating an OpenRouter `text->image` modality as image input; only the side before `->` counts, and a legacy `text+image` value still does.
-- Fixed OpenZoo sending temperature, top_p, penalties, or stop to a model whose live roster lists parameters and omits those controls.
-- Fixed OpenZoo sending `top_k` or `min_p` when the live roster lists temperature and top_p but omits that extension.
-- Fixed OpenZoo dropping `top_k`, `min_p`, or penalties when the live roster lists that control but omits temperature or top_p.
-- Fixed OpenZoo model-cache lookups missing rows when the proxy URL has more than one trailing slash.
-- Fixed OpenZoo marking a model image-capable when its live roster explicitly reports text-only input.
-- Fixed OpenZoo marking a model image-capable when its live roster sets vision support to false and reports no image input.
-- Fixed OpenZoo enabling reasoning on a thinking-named model whose live roster explicitly reports that it does not reason.
-- Fixed OpenZoo public-tunnel discovery treating an HTTP 401/403 from `/models` as an unavailable provider instead of an authentication failure.
-- Fixed the OpenZoo `auto` router hiding reasoning and image input when the live roster advertises them.
-- Fixed OpenZoo sessions sending native tool calls to models whose live roster lists parameters and omits tools.
-- Fixed OpenZoo models staying tool-disabled after a refresh when the live roster starts advertising tools.
-- Added Muse Glimmer 1.5 with image input, tools and a 1M-token context window, free with any stencil.so account via `/login stencil`
-- Added the native `subq` provider: Savant chat models on OpenAI Chat Completions, Snap decision models on the new `subq-systemone` judgment wire, key-scoped roster discovery, and `/login subq` API-key validation against the Decisions endpoint ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), continued in [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens))
-- Added Gemini Helium (`gemini-helium`, temporary alias `gemini-4-helium`) to the Google, Google AI Ultra, and Antigravity CLI rosters, with text and image input, tool support, 1M context, and a `minimal`-to-`xhigh` thinking ladder defaulting to `high`
-- Added an opt-in TypeSafe Jev 1.16 judge (`typesafe/jev-1.16.0`) with native image input, priced at TypeSafe's introductory rate until 2027-01-01; the default judge chain is unchanged ([#23267](https://github.com/can1357/oh-my-pi/pull/23267) by [@xiyihan0](https://github.com/xiyihan0)).
 - Added Muse Glimmer 1.5 with image input, tool support, and a 1M-token context window. It’s free with any stencil.so account via `/login stencil`.
 - Added the native `subq` provider for Savant chat models and Snap decision models. The provider discovers the models available to your API key, and `/login subq` validates the key against the Decisions endpoint ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens)).
 - Added Gemini Helium (`gemini-helium`, temporarily also available as `gemini-4-helium`) to Google, Google AI Ultra, and Antigravity CLI. It supports text and image input, tools, a 1M-token context window, and thinking levels from `minimal` to `xhigh`, defaulting to `high`.

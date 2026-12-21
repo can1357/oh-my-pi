@@ -9,16 +9,7 @@ import {
 	streamOpenAICompletions,
 } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type {
-	Api,
-	AssistantMessage,
-	Context,
-	FetchImpl,
-	Model,
-	ModelSpec,
-	OpenAICompat,
-	Tool,
-} from "@oh-my-pi/pi-ai/types";
+import type { Api, AssistantMessage, Context, Model, ModelSpec, OpenAICompat, Tool } from "@oh-my-pi/pi-ai/types";
 import { parseReasoningDetailsSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { withDefusedToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
@@ -1747,112 +1738,5 @@ describe("DeepSeek special tokens in outgoing text", () => {
 		const wire = JSON.stringify(convertMessages(model, quoting(model), model.compat));
 		expect(wire).toContain(`quote ${IMAGE_MARKER}`);
 		expect(wire).not.toContain("\u200b");
-	});
-});
-
-async function captureStreamSimpleCompletionsPayload(
-	model: Model<"openai-completions">,
-	options: Parameters<typeof streamSimple>[2],
-): Promise<Record<string, unknown>> {
-	const captured: Record<string, unknown>[] = [];
-	const fetchImpl: FetchImpl = async (_input, init) => {
-		if (typeof init?.body === "string") captured.push(JSON.parse(init.body) as Record<string, unknown>);
-		return new Response("data: [DONE]\n\n", { status: 200, headers: { "content-type": "text/event-stream" } });
-	};
-	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
-	void streamSimple(model, userContext(), {
-		apiKey: "test-key",
-		fetch: fetchImpl,
-		...options,
-		onPayload: payload => {
-			resolve(JSON.parse(JSON.stringify(payload)) as Record<string, unknown>);
-		},
-	}).result();
-	return promise;
-}
-
-describe("openai-completions sampling extensions", () => {
-	it("sends advertised top_k, min_p, and penalties when temperature and top_p are off", async () => {
-		const model = buildModel({
-			...gpt4oMiniSpec,
-			id: "example-lab/extensions-only",
-			provider: "openzoo",
-			baseUrl: "http://localhost:8402/v1",
-			api: "openai-completions",
-			compat: {
-				supportsSamplingParams: false,
-				supportsTopK: true,
-				supportsMinP: true,
-				supportsPenaltyAndStopParams: true,
-			},
-		} as ModelSpec<"openai-completions">);
-		const body = await captureStreamSimpleCompletionsPayload(model, {
-			temperature: 0.2,
-			topP: 0.9,
-			topK: 40,
-			minP: 0.05,
-			presencePenalty: 0.1,
-			frequencyPenalty: 0.2,
-			repetitionPenalty: 1.1,
-			stopSequences: ["END"],
-		});
-		expect(body.temperature).toBeUndefined();
-		expect(body.top_p).toBeUndefined();
-		expect(body.top_k).toBe(40);
-		expect(body.min_p).toBe(0.05);
-		expect(body.presence_penalty).toBe(0.1);
-		expect(body.frequency_penalty).toBe(0.2);
-		expect(body.repetition_penalty).toBe(1.1);
-		expect(body.stop).toBe("END");
-	});
-
-	it("still omits top_k and penalties for a reasoning model that did not advertise them", async () => {
-		const model = buildModel({
-			...gpt4oMiniSpec,
-			id: "gpt-5.6-luna",
-			provider: "github-copilot",
-			api: "openai-completions",
-		} as ModelSpec<"openai-completions">);
-		expect(model.compat.supportsSamplingParams).toBe(false);
-		expect(model.compatConfig?.supportsTopK).toBeUndefined();
-		const body = await captureStreamSimpleCompletionsPayload(model, {
-			temperature: 0.2,
-			topK: 40,
-			minP: 0.05,
-			presencePenalty: 0.1,
-			frequencyPenalty: 0.2,
-			stopSequences: ["END"],
-		});
-		expect(body.temperature).toBeUndefined();
-		expect(body.top_k).toBeUndefined();
-		expect(body.min_p).toBeUndefined();
-		expect(body.presence_penalty).toBeUndefined();
-		expect(body.frequency_penalty).toBeUndefined();
-		expect(body.stop).toBe("END");
-	});
-
-	it("omits top_k while still sending min_p when only top_k is turned off", async () => {
-		const model = buildModel({
-			...gpt4oMiniSpec,
-			id: "example-lab/partial-sampling",
-			provider: "openzoo",
-			baseUrl: "http://localhost:8402/v1",
-			api: "openai-completions",
-			compat: {
-				supportsSamplingParams: true,
-				supportsTopK: false,
-				supportsMinP: true,
-			},
-		} as ModelSpec<"openai-completions">);
-		const body = await captureStreamSimpleCompletionsPayload(model, {
-			temperature: 0.2,
-			topP: 0.9,
-			topK: 40,
-			minP: 0.05,
-		});
-		expect(body.temperature).toBe(0.2);
-		expect(body.top_p).toBe(0.9);
-		expect(body.top_k).toBeUndefined();
-		expect(body.min_p).toBe(0.05);
 	});
 });

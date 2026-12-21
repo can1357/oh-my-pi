@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { Context, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { captureRequest } from "./helpers/tai4";
 
@@ -29,38 +28,5 @@ describe("openai-responses sampling-param gating (#5606)", () => {
 			forceReasoningOff: true,
 		});
 		expect(body.reasoning).toEqual({ effort: "none" });
-	});
-
-	it("sends advertised top_k, min_p, and penalties when temperature is off", async () => {
-		const bundled = getBundledModel("openai", "gpt-4o-mini") as Model<"openai-responses">;
-		const { compat: _resolved, compatConfig: _authored, ...rest } = bundled;
-		const model = buildModel({
-			...rest,
-			id: "example-lab/extensions-only",
-			provider: "openzoo",
-			baseUrl: "http://localhost:8402/v1",
-			api: "openai-responses",
-			compat: {
-				supportsSamplingParams: false,
-				supportsTopK: true,
-				supportsMinP: true,
-				supportsPenaltyAndStopParams: true,
-			},
-		} as ModelSpec<"openai-responses">);
-		const body = await captureRequest(model, ctx, {
-			temperature: 0.2,
-			topP: 0.9,
-			topK: 40,
-			minP: 0.05,
-			presencePenalty: 0.1,
-			repetitionPenalty: 1.1,
-		});
-		expect(body.temperature).toBeUndefined();
-		expect(body.top_p).toBeUndefined();
-		expect(body.top_k).toBe(40);
-		expect(body.min_p).toBe(0.05);
-		expect(body.presence_penalty).toBe(0.1);
-		expect(body.repetition_penalty).toBe(1.1);
-		expect(body).not.toHaveProperty("frequency_penalty");
 	});
 });

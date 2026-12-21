@@ -11,10 +11,7 @@ import {
 	SINGULARITYAPI_TECH_API_BASE_URL,
 	normalizeSingularityApiBaseUrl,
 } from "../wire/singularityapi";
-// Cycle-safe: openzoo.ts imports resolveModelCacheProviderId from this module,
-// but both edges bind at call time, and sharing the resolver is the point —
-// two normalizers is exactly how the cache id and the fetch URL drifted apart.
-import { resolveOpenzooBaseUrl } from "./openzoo";
+import { resolveOpenzooBaseUrl } from "../wire/openzoo";
 import { OTARI_US_BASE_URL } from "../wire/otari";
 import { normalizeStencilCloudOrigin } from "../wire/stencil-cloud";
 
@@ -127,7 +124,7 @@ export function getDefaultModelDiscoveryBaseUrl(providerId: string): string | un
 		case "opencode-zen":
 			return "https://opencode.ai/inference/v1";
 		case "openzoo":
-			return Bun.env.OPENZOO_BASE_URL?.trim() || "http://localhost:8402/v1";
+			return resolveOpenzooBaseUrl();
 		case "vllm":
 			return "http://127.0.0.1:8000/v1";
 		default:

@@ -1,13 +1,11 @@
 /**
  * A session saved on openzoo/auto has no bundled row. When the discovery
- * cache is empty, resume must refresh the built-in OpenZoo catalog before
- * failing with "Could not restore model openzoo/auto". Bundled providers
- * stay off that path: a missing anthropic id is not a live-only catalog.
+ * cache is empty, resume refreshes the implicit/configured OpenZoo catalog
+ * via `getDiscoveryProviderId` before failing with "Could not restore model".
  *
- * The proxy URL and bearer live in this session's models.yml. Discovery
- * must use that scoped config; the test does not touch process env, so a
- * concurrent suite still sees the caller's OPENZOO_BASE_URL and
- * OPENZOO_API_KEY.
+ * The proxy URL and bearer live in this session's models.yml with
+ * `discovery: { type: openzoo }`, so the test stays hermetic without mutating
+ * `Bun.env.OPENZOO_BASE_URL` or `Bun.env.OPENZOO_API_KEY`.
  */
 import { expect, test } from "bun:test";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -30,13 +28,23 @@ test("cold session resume refreshes openzoo/auto and keeps advertised capabiliti
 	const tmp = await TempDir.create("@openzoo-resume-");
 	await Bun.write(
 		tmp.join("models.yml"),
-		["providers:", "  openzoo:", `    baseUrl: ${SCOPED_BASE_URL}`, `    apiKey: ${SCOPED_API_KEY}`, ""].join("\n"),
+		[
+			"providers:",
+			"  openzoo:",
+			"    api: openai-completions",
+			`    baseUrl: ${SCOPED_BASE_URL}`,
+			`    apiKey: ${SCOPED_API_KEY}`,
+			"    discovery:",
+			"      type: openzoo",
+			"",
+		].join("\n"),
 	);
 	const authStorage = createInMemoryAuthStorage();
 	const settings = Settings.isolated({});
 	const urls: string[] = [];
 	const authorization: (string | null)[] = [];
 	const registry = new ModelRegistry(authStorage, tmp.join("models.yml"), {
+		cacheDbPath: tmp.join("models.db"),
 		settings,
 		fetch: async (input, init) => {
 			urls.push(String(input));
@@ -57,7 +65,6 @@ test("cold session resume refreshes openzoo/auto and keeps advertised capabiliti
 	sessionManager.appendModelChange("openzoo/auto");
 	try {
 		expect(registry.find("openzoo", "auto")).toBeUndefined();
-		// The built-in live-only catalog is reachable; a bundled provider is not.
 		expect(registry.getDiscoveryProviderId("openzoo")).toBe("openzoo");
 		expect(registry.getDiscoveryProviderId("OpenZoo")).toBe("openzoo");
 		expect(registry.getDiscoveryProviderId("anthropic")).toBeUndefined();

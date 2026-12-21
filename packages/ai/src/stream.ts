@@ -58,7 +58,6 @@ import { streamKimi } from "./providers/kimi";
 import type { KiroOptions } from "./providers/kiro/stream";
 import type { OllamaChatOptions } from "./providers/ollama";
 import type { OpenAICompletionsOptions } from "./providers/openai-completions";
-import { openAISamplingAllowance, samplingCompatFlag } from "./providers/openai-shared";
 import { streamPiNative } from "./providers/pi-native-client";
 import { streamSynthetic } from "./providers/synthetic";
 import {
@@ -849,12 +848,7 @@ type SamplingOptions = Pick<
 
 /**
  * Strip unsupported sampling options before dispatching to an adapter or gateway.
- *
- * When `supportsSamplingParams` is false, temperature and top_p are dropped;
- * top_k, min_p, and the penalty group stay only when the authored spec
- * advertised that extension. When core sampling is on, the route's
- * samplingParameters list restricts temperature/top_p/top_k, except an authored
- * `supportsTopK: true` keeps top_k on routes whose list omits it.
+ * The model can reject all sampling overrides, or its route can allow only particular knobs.
  */
 function withSupportedSamplingParams<T extends SamplingOptions>(model: Model<Api>, options: T): T {
 	if (
@@ -870,18 +864,15 @@ function withSupportedSamplingParams<T extends SamplingOptions>(model: Model<Api
 	}
 	const compat = model.compat;
 	if (!compat) return options;
-	const allowance = openAISamplingAllowance(model);
-	if (!allowance.core) {
+	if ("supportsSamplingParams" in compat && compat.supportsSamplingParams === false) {
 		const supported = { ...options };
 		delete supported.temperature;
 		delete supported.topP;
-		if (!allowance.topK) delete supported.topK;
-		if (!allowance.minP) delete supported.minP;
-		if (!allowance.penaltyAndStop) {
-			delete supported.presencePenalty;
-			delete supported.repetitionPenalty;
-			delete supported.frequencyPenalty;
-		}
+		delete supported.topK;
+		delete supported.minP;
+		delete supported.presencePenalty;
+		delete supported.repetitionPenalty;
+		delete supported.frequencyPenalty;
 		return supported;
 	}
 
@@ -890,11 +881,7 @@ function withSupportedSamplingParams<T extends SamplingOptions>(model: Model<Api
 	if (!allowed) return options;
 	const dropTemperature = options.temperature !== undefined && !allowed.includes("temperature");
 	const dropTopP = options.topP !== undefined && !allowed.includes("top_p");
-	const authoredTopK = samplingCompatFlag(model.compatConfig, "supportsTopK");
-	const resolvedTopK = samplingCompatFlag(compat, "supportsTopK");
-	const keepTopKByAuthoredFlag =
-		options.topK !== undefined && authoredTopK === true && resolvedTopK !== false;
-	const dropTopK = options.topK !== undefined && !allowed.includes("top_k") && !keepTopKByAuthoredFlag;
+	const dropTopK = options.topK !== undefined && !allowed.includes("top_k");
 	if (!dropTemperature && !dropTopP && !dropTopK) return options;
 	const supported = { ...options };
 	if (dropTemperature) delete supported.temperature;

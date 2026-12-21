@@ -533,10 +533,6 @@ function detectOpenAICompat(
 		encryptedReasoningTrace: false,
 		supportsSamplingParams: true,
 		samplingParameters: STANDARD_SAMPLING_PARAMETERS,
-		// Present so a live roster or models.yml can turn one extension off
-		// without dropping temperature and top_p. Unset on a cached row still sends.
-		supportsTopK: true,
-		supportsMinP: true,
 		supportsPenaltyAndStopParams: !(isGrok && reasoningCapable),
 		reasoningEffortMap: {},
 		supportsUsageInStreaming: !isCerebrasHost,
@@ -776,8 +772,6 @@ function resolveOpenAIResponsesPolicy(
 		supportsReasoningParams: true,
 		supportsSamplingParams: true,
 		samplingParameters: STANDARD_SAMPLING_PARAMETERS,
-		supportsTopK: true,
-		supportsMinP: true,
 		supportsPenaltyAndStopParams: !isXaiHost,
 		thinkingFormat,
 		reasoningDisableMode: resolveReasoningDisableMode(thinkingFormat),

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry/registry";
 
 const OPENZOO_LOCAL_TOKEN = "openzoo-local";
@@ -26,12 +27,11 @@ describe("openzoo login", () => {
 		expect(apiKey).toBe("oz_tunnel-bearer");
 	});
 
-	it("counts as authenticated with no env var, and OPENZOO_API_KEY still wins", () => {
-		const resolve = openzoo.envKeys as () => string | undefined;
+	it("stays unauthenticated when OPENZOO_API_KEY is unset and resolves the env bearer when set", () => {
 		delete Bun.env.OPENZOO_API_KEY;
-		expect(resolve()).toBe(OPENZOO_LOCAL_TOKEN);
+		expect(getEnvApiKey("openzoo")).toBeUndefined();
 		Bun.env.OPENZOO_API_KEY = "oz_tunnel-bearer";
-		expect(resolve()).toBe("oz_tunnel-bearer");
+		expect(getEnvApiKey("openzoo")).toBe("oz_tunnel-bearer");
 	});
 
 	it("leaves the caller's OPENZOO_API_KEY in place for later tests", () => {

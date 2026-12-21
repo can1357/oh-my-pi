@@ -79,7 +79,6 @@ import {
 	getBundledModels,
 	getBundledModelSlice,
 	getBundledProviders,
-	isGeneratedProvider,
 } from "@oh-my-pi/pi-catalog/models";
 import {
 	isCredentialScopedModelCacheProvider,
@@ -98,6 +97,7 @@ import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-refere
 import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import { apiServesKind, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
+import { resolveOpenzooBaseUrl } from "@oh-my-pi/pi-catalog/wire/openzoo";
 import { STENCIL_PROVIDER, stencilCloudOriginOverride } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { groupModelCandidates, resolveProviderModelReference } from "../config/model-resolver";
@@ -210,16 +210,6 @@ setCodexAttestationProvider(generateCodexAttestation);
 
 /** One built-in discovery pass rewriting more payload rows than this is debug-logged. */
 const MODEL_CACHE_REWRITE_LOG_THRESHOLD = 5;
-/**
- * Built-in providers whose catalog is the live roster only: authoritative
- * discovery and no bundled rows. A cold cache has nothing to restore until a
- * scoped refresh runs, so session resume must be able to name them.
- */
-const BUILT_IN_LIVE_ONLY_PROVIDER_IDS: ReadonlySet<string> = new Set(
-	PROVIDER_DESCRIPTORS.filter(
-		descriptor => descriptor.dynamicModelsAuthoritative === true && !isGeneratedProvider(descriptor.providerId),
-	).map(descriptor => descriptor.providerId),
-);
 /** Minimum spacing of {@link ModelRegistry.retryUnavailableDiscovery} passes. */
 const DISCOVERY_RETRY_INTERVAL_MS = 60_000;
 /** Let another startup publish its local roster without waiting out a crashed owner's lease. */
@@ -3091,6 +3081,19 @@ export class ModelRegistry {
 			this.#implicitLocalProviders.add("lm-studio");
 			if (Bun.env.LM_STUDIO_BASE_URL) this.#implicitProviderEndpointEnv.set("lm-studio", "LM_STUDIO_BASE_URL");
 		}
+		if (!configuredProviders.has("openzoo") && !disabledProviders.has("openzoo")) {
+			const openzooEnvBaseUrl = Bun.env.OPENZOO_BASE_URL?.trim();
+			this.#discoverableProviders.push({
+				provider: "openzoo",
+				api: "openai-completions",
+				baseUrl: resolveOpenzooBaseUrl(),
+				discovery: { type: "openzoo" },
+				optional: !openzooEnvBaseUrl,
+			});
+			this.#keylessProviders.add("openzoo");
+			this.#implicitLocalProviders.add("openzoo");
+			if (openzooEnvBaseUrl) this.#implicitProviderEndpointEnv.set("openzoo", "OPENZOO_BASE_URL");
+		}
 	}
 
 	#loadCustomModels(): CustomModelsResult {
@@ -3791,6 +3794,11 @@ export class ModelRegistry {
 			// splits off as above.
 			return `${providerConfig.provider}:lm-studio-${reasoning}context-v2`;
 		}
+		if (providerConfig.discovery.type === "openzoo") {
+			return providerConfig.provider === "openzoo"
+				? resolveModelCacheProviderId("openzoo", { baseUrl: providerConfig.baseUrl })
+				: `${providerConfig.provider}:openzoo-models-v1:${Bun.hash(resolveOpenzooBaseUrl(providerConfig.baseUrl)).toString(36)}`;
+		}
 		if (providerConfig.discovery.type === "litellm") {
 			// rich-v11 invalidates rows that borrowed another provider's
 			// reasoning-effort pin, and `/v1/models` fallback rows cached before a
@@ -3859,7 +3867,10 @@ export class ModelRegistry {
 		const discoveryType = providerConfig.discovery.type;
 		const optionalLocal =
 			providerConfig.optional &&
-			(discoveryType === "ollama" || discoveryType === "llama.cpp" || discoveryType === "lm-studio");
+			(discoveryType === "ollama" ||
+				discoveryType === "llama.cpp" ||
+				discoveryType === "lm-studio" ||
+				discoveryType === "openzoo");
 		let finishLocalProbe: ((cooldownMs: number) => void) | undefined;
 		let skipLocalProbe = false;
 		if (optionalLocal && willFetch) {
@@ -5522,11 +5533,7 @@ export class ModelRegistry {
 			.map(provider => provider.provider);
 	}
 
-	/**
-	 * Canonical id of a discovery provider a scoped refresh can reach:
-	 * configured `models.yml` discovery, an extension `fetchDynamicModels`
-	 * manager, or a built-in live-only catalog (no bundled rows).
-	 */
+	/** Canonical id of a configured or extension-backed discovery provider. */
 	getDiscoveryProviderId(requestedId: string): string | undefined {
 		const normalized = requestedId.toLowerCase();
 		for (const { provider } of this.#discoverableProviders) {
@@ -5534,9 +5541,6 @@ export class ModelRegistry {
 		}
 		for (const provider of this.#runtimeModelManagers.keys()) {
 			if (provider.toLowerCase() === normalized) return provider;
-		}
-		for (const providerId of BUILT_IN_LIVE_ONLY_PROVIDER_IDS) {
-			if (providerId.toLowerCase() === normalized) return providerId;
 		}
 		return undefined;
 	}

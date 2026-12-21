@@ -234,30 +234,7 @@ export class KeyCascade implements KeysApi {
 	#hasDedicatedEnvAuth(provider: string): boolean {
 		const oauthTokenEnv = authPolicyFor(provider)?.oauthTokenEnv;
 		if (oauthTokenEnv) return oauthTokenEnv.some(name => Boolean($env[name]?.trim()));
-		return this.#envApiKey(provider) !== undefined;
-	}
-
-	/**
-	 * Env key the cascade may treat as a credential. A synthesized
-	 * `empty-fallback` (openzoo's `openzoo-local` when `OPENZOO_API_KEY` is
-	 * unset) is only the keyless stand-in: a stored API key that is not itself
-	 * that marker — including a source-less broker credential — wins, and the
-	 * placeholder is returned only when nothing stored can authenticate.
-	 */
-	#envApiKey(provider: string): string | undefined {
-		const envKey = getEnvApiKey(provider);
-		if (!envKey) return undefined;
-		return this.#keylessEnvYieldsToStored(provider, envKey) ? undefined : envKey;
-	}
-
-	#keylessEnvYieldsToStored(provider: string, envKey: string): boolean {
-		const login = authPolicyFor(provider)?.login;
-		if (login?.kind !== "api-key") return false;
-		const fallback = login.emptyFallback;
-		if (fallback === undefined || fallback === "" || envKey !== fallback) return false;
-		return this.#deps.pool
-			.credentials(provider)
-			.some(credential => credential.type === "api_key" && !this.isKeylessFallback(provider, credential));
+		return Boolean(getEnvApiKey(provider));
 	}
 
 	/**
@@ -282,7 +259,7 @@ export class KeyCascade implements KeysApi {
 		if (this.#deps.overrides.fallbackKey(provider) !== undefined) return { kind: "config", concrete: true };
 		if (
 			(env === "dedicated" && this.#hasDedicatedEnvAuth(provider)) ||
-			(env === "aliases" && (this.#hasDedicatedEnvAuth(provider) || this.#envApiKey(provider) !== undefined))
+			(env === "aliases" && (this.#hasDedicatedEnvAuth(provider) || Boolean(getEnvApiKey(provider))))
 		) {
 			return { kind: "env", envVar: getEnvApiKeyName(provider), concrete };
 		}
@@ -298,7 +275,7 @@ export class KeyCascade implements KeysApi {
 		}
 		const oauthTokenEnv = authPolicyFor(provider)?.oauthTokenEnv;
 		if (oauthTokenEnv) return oauthTokenEnv.some(name => Boolean($env[name]?.trim()));
-		const envApiKey = this.#envApiKey(provider);
+		const envApiKey = getEnvApiKey(provider);
 		return envApiKey !== undefined && envApiKey !== AUTHENTICATED_SENTINEL;
 	}
 
@@ -373,20 +350,10 @@ export class KeyCascade implements KeysApi {
 		const fallbackKey = this.#deps.overrides.fallbackKey(provider);
 		if (fallbackKey !== undefined) return this.#deps.overrides.resolve(fallbackKey);
 
-		const envKey = this.#envApiKey(provider);
+		const envKey = getEnvApiKey(provider);
 		if (envKey) return envKey;
 
-		// A real stored key beats a keyless marker (a broker bearer must win over
-		// a stored `openzoo-local`). When the marker is the only stored key,
-		// still return it: peek is how callers read the placeholder back, while
-		// source/describe keep treating it as unauthenticated.
-		const apiKeySelection =
-			this.#deps.selector.selectByType(
-				provider,
-				"api_key",
-				undefined,
-				credential => !this.isKeylessFallback(provider, credential),
-			) ?? this.#deps.selector.selectByType(provider, "api_key");
+		const apiKeySelection = this.#deps.selector.selectByType(provider, "api_key");
 		if (apiKeySelection) {
 			return this.#deps.overrides.resolve(apiKeySelection.credential.key);
 		}
@@ -541,7 +508,7 @@ export class KeyCascade implements KeysApi {
 			});
 		}
 
-		const envKey = this.#envApiKey(provider);
+		const envKey = getEnvApiKey(provider);
 		if (envKey && envKey !== AUTHENTICATED_SENTINEL && !this.#deps.blocks.isUnstoredKeyRefused(provider, tierScope)) {
 			// As on the ordinary environment path: the request is not
 			// OAuth-authenticated, so the session's OAuth pin must not attribute it.
@@ -661,7 +628,7 @@ export class KeyCascade implements KeysApi {
 			return this.#unstoredKey(provider, await this.#deps.overrides.resolve(fallbackKey), options);
 		}
 
-		const envKey = this.#envApiKey(provider);
+		const envKey = getEnvApiKey(provider);
 		if (envKey) return this.#unstoredKey(provider, envKey, options);
 		const storedApiKey = await this.#selectStoredApiKey(
 			provider,
@@ -775,7 +742,7 @@ export class KeyCascade implements KeysApi {
 		);
 		if (loginApiKeySource) return loginApiKeySource;
 		if (this.#deps.overrides.fallbackKey(provider) !== undefined) return "provider config (fallback)";
-		if (this.#envApiKey(provider)) return `env (over ${baseLabel})`;
+		if (getEnvApiKey(provider)) return `env (over ${baseLabel})`;
 		const apiKeySource = describeStored(
 			"api_key",
 			credential => credential.type !== "api_key" || credential.source !== "login",
