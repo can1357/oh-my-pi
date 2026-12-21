@@ -7,7 +7,7 @@
 import type { TspPrefsControl, TspPrefsProps, TspPrefsRow, TspSpan } from "@oh-my-pi/pi-wire";
 import type { UiNode } from "../../node";
 import type { Theme } from "../../theme/contract";
-import type { Hit } from "../paint";
+import type { Hit, PaintedPrefsScrollbar } from "../paint";
 import { nodeState } from "../widgets";
 
 /** Terminal-only facts a program may put on a `prefs` node's `term` prop. */
@@ -243,29 +243,51 @@ export interface PrefsScrollbarMeta {
 }
 
 const PREFS_SCROLL_REV = "scroll.rev";
-const kPrefsScrollbarMeta = Symbol("pi-tui.prefs.scrollbar-meta");
-
-interface PrefsScrollbarHitMeta extends PrefsScrollbarMeta {
-	readonly [kPrefsScrollbarMeta]: true;
-}
-
-function isPrefsScrollbarHitMeta(value: unknown): value is PrefsScrollbarHitMeta {
-	return typeof value === "object" && value !== null && kPrefsScrollbarMeta in value;
-}
 
 /** Read the painted scrollbar geometry carried on `hit`, if any. */
 export function prefsScrollbarOf(hit: Hit | undefined): PrefsScrollbarMeta | undefined {
-	return hit && isPrefsScrollbarHitMeta(hit.meta) ? hit.meta : undefined;
+	const bar = hit?.scrollbar;
+	if (!bar || (bar.kind !== "prefs-list" && bar.kind !== "prefs-opt")) return undefined;
+	return {
+		kind: bar.kind === "prefs-opt" ? "opt" : "list",
+		total: bar.total,
+		start: bar.start,
+		visible: bar.visible,
+		height: bar.height,
+		selected: bar.selected,
+		...(bar.pinned !== undefined ? { pinned: bar.pinned } : {}),
+		...(bar.context !== undefined ? { context: bar.context } : {}),
+	};
 }
 
 /** Attach immutable scrollbar metadata to every hit of `node` in `hits` (no-op when `meta` is undefined). */
 export function withPrefsScrollbar(node: UiNode, hits: readonly Hit[], meta: PrefsScrollbarMeta | undefined): Hit[] {
 	if (!meta) return [...hits];
-	const tagged = Object.freeze<PrefsScrollbarHitMeta>({ ...meta, [kPrefsScrollbarMeta]: true });
-	return hits.map(hit => (hit.node === node ? { ...hit, meta: tagged } : hit));
+	const scrollbar = Object.freeze<PaintedPrefsScrollbar>({
+		kind: meta.kind === "opt" ? "prefs-opt" : "prefs-list",
+		total: meta.total,
+		start: meta.start,
+		visible: meta.visible,
+		height: meta.height,
+		selected: meta.selected,
+		...(meta.pinned !== undefined ? { pinned: meta.pinned } : {}),
+		...(meta.context !== undefined ? { context: meta.context } : {}),
+	});
+	return hits.map(hit => (hit.node === node ? { ...hit, scrollbar } : hit));
 }
 
 const expiredPrefsPins = new WeakSet<PrefsScrollPin>();
+
+/** Pure read-only check for whether `pin` currently matches `selected`, `count`, and `context`. */
+export function peekPrefsScrollPin(
+	pin: PrefsScrollPin | null,
+	selected: string | undefined,
+	count: number,
+	context?: string,
+): number | undefined {
+	if (pin === null || expiredPrefsPins.has(pin)) return undefined;
+	return pin.selected === selected && pin.count === count && pin.context === context ? pin.start : undefined;
+}
 
 /**
  * Resolve a manual prefs scrollbar pin against the current selection, item count, and context.

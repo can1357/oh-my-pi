@@ -24,8 +24,9 @@ import { defineRolePainter, type Hit } from "@oh-my-pi/pi-tui/term/paint";
 import {
 	beginScrollbarDrag,
 	scrollbar,
+	type ScrollbarDrag,
+	scrollbarDragOffset,
 	scrollbarGeometry,
-	scrollbarOffsetForRow,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
@@ -277,7 +278,7 @@ defineRolePainter("col", "omp.model-browser", (node, cx) => {
 	return { rows, hits };
 });
 
-const browserScrollbarDrags = new WeakMap<UiNode, { readonly grab: number }>();
+const browserScrollbarDrags = new WeakMap<UiNode, ScrollbarDrag>();
 
 defineRoleWidget("col", "omp.model-browser", {
 	mouse(node, mouse, at, cx, hit) {
@@ -291,8 +292,8 @@ defineRoleWidget("col", "omp.model-browser", {
 			if (mouse.button !== "left" && mouse.button !== "none") return false;
 			if (overflow) {
 				const geom = scrollbarGeometry(total, browser.start, visible, visible);
-				const next = scrollbarOffsetForRow(geom, line, drag.grab);
-				if (next !== browser.start) browser.scrollTo(next);
+				const next = scrollbarDragOffset(geom, drag, line);
+				if (next !== undefined && next !== browser.start) browser.scrollTo(next);
 			}
 			if (mouse.action === "release") browserScrollbarDrags.delete(node);
 			return true;
@@ -310,7 +311,7 @@ defineRoleWidget("col", "omp.model-browser", {
 			if (overflow && row !== null && at.col === hit.width - 1) {
 				const geom = scrollbarGeometry(total, browser.start, visible, visible);
 				const { grab, jump } = beginScrollbarDrag(geom, row);
-				browserScrollbarDrags.set(node, { grab });
+				browserScrollbarDrags.set(node, { grab, pressRow: row, moved: false });
 				cx.capturePointer?.(() => {
 					browserScrollbarDrags.delete(node);
 				});

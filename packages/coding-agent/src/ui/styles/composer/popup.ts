@@ -26,12 +26,21 @@ import { mentionScopeStyle } from "../../../autocomplete/mentions/scopes";
 import { mentionStyle } from "../../../autocomplete/mentions/style";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent, keypathOf, pathTo } from "@oh-my-pi/pi-tui/dispatch";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	type Block,
+	defineRolePainter,
+	EMPTY_BLOCK,
+	type Hit,
+	type PaintContext,
+	type PaintedRowsScrollbar,
+	type PaintedVariableScrollbar,
+} from "@oh-my-pi/pi-tui/term/paint";
 import {
 	beginScrollbarDrag,
 	PICKER_SCROLLBAR_HIT,
+	type ScrollbarDrag,
+	scrollbarDragOffset,
 	scrollbarGeometry,
-	scrollbarOffsetForRow,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { defineRoleWidget, nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -64,47 +73,17 @@ interface AutocompleteScrollPin {
 	readonly signature: string;
 }
 
-interface AutocompleteScrollbarMeta {
-	readonly total: number;
-	readonly visible: number;
-	readonly height: number;
-	readonly first: number;
-	readonly maxFirst: number;
-	readonly offsets: readonly number[];
-	readonly selected: string | undefined;
-	readonly signature: string;
-}
-
 interface MentionScrollPin {
 	readonly start: number;
 	readonly selectedId: string | undefined;
 	readonly signature: string;
 }
 
-interface MentionScrollbarMeta {
-	readonly total: number;
-	readonly start: number;
-	readonly visible: number;
-	readonly height: number;
-	readonly selectedId: string | undefined;
-	readonly signature: string;
-}
-
-const kAutocompleteScrollbarMeta = Symbol("omp.autocomplete.scrollbar-meta");
-const kMentionScrollbarMeta = Symbol("omp.mention.scrollbar-meta");
-
-interface AutocompleteScrollbarHitMeta extends AutocompleteScrollbarMeta {
-	readonly [kAutocompleteScrollbarMeta]: true;
-}
-
-interface MentionScrollbarHitMeta extends MentionScrollbarMeta {
-	readonly [kMentionScrollbarMeta]: true;
-}
+type AutocompleteScrollbarMeta = Omit<PaintedVariableScrollbar, "kind">;
+type MentionScrollbarMeta = Omit<PaintedRowsScrollbar, "kind">;
 
 function autocompleteScrollbarOf(hit: Hit | undefined): AutocompleteScrollbarMeta | undefined {
-	if (!hit || typeof hit.meta !== "object" || hit.meta === null || !(kAutocompleteScrollbarMeta in hit.meta))
-		return undefined;
-	return hit.meta as AutocompleteScrollbarHitMeta;
+	return hit?.scrollbar?.kind === "variable" ? hit.scrollbar : undefined;
 }
 
 function withAutocompleteScrollbar(
@@ -113,26 +92,46 @@ function withAutocompleteScrollbar(
 	meta: AutocompleteScrollbarMeta | undefined,
 ): Hit[] {
 	if (!meta) return [...hits];
-	const tagged = Object.freeze<AutocompleteScrollbarHitMeta>({ ...meta, [kAutocompleteScrollbarMeta]: true });
-	return hits.map(hit => (hit.node === node ? { ...hit, meta: tagged } : hit));
+	const scrollbar = Object.freeze<PaintedVariableScrollbar>({ ...meta, kind: "variable" });
+	return hits.map(hit => (hit.node === node ? { ...hit, scrollbar } : hit));
 }
 
 function mentionScrollbarOf(hit: Hit | undefined): MentionScrollbarMeta | undefined {
-	if (!hit || typeof hit.meta !== "object" || hit.meta === null || !(kMentionScrollbarMeta in hit.meta))
-		return undefined;
-	return hit.meta as MentionScrollbarHitMeta;
+	return hit?.scrollbar?.kind === "rows" ? hit.scrollbar : undefined;
 }
 
 function withMentionScrollbar(node: UiNode, hits: readonly Hit[], meta: MentionScrollbarMeta | undefined): Hit[] {
 	if (!meta) return [...hits];
-	const tagged = Object.freeze<MentionScrollbarHitMeta>({ ...meta, [kMentionScrollbarMeta]: true });
-	return hits.map(hit => (hit.node === node ? { ...hit, meta: tagged } : hit));
+	const scrollbar = Object.freeze<PaintedRowsScrollbar>({ ...meta, kind: "rows" });
+	return hits.map(hit => (hit.node === node ? { ...hit, scrollbar } : hit));
 }
 
-const autocompleteDrags = new WeakMap<UiNode, { readonly grab: number }>();
+const autocompleteDrags = new WeakMap<UiNode, ScrollbarDrag>();
 const expiredAutocompletePins = new WeakSet<AutocompleteScrollPin>();
-const mentionDrags = new WeakMap<UiNode, { readonly grab: number }>();
+const mentionDrags = new WeakMap<UiNode, ScrollbarDrag>();
 const expiredMentionPins = new WeakSet<MentionScrollPin>();
+
+function currentAutocompleteSignature(node: UiNode): { selected: string | undefined; signature: string } | undefined {
+	const list = autocompleteList(node);
+	if (!list) return undefined;
+	const listProps = list.props() as { selected?: string };
+	const children = list.children();
+	const signature = `${children.length}\0${children[0]?.key() ?? ""}\0${children.at(-1)?.key() ?? ""}`;
+	return { selected: listProps.selected, signature };
+}
+
+function currentMentionSignature(node: UiNode): { selectedId: string | undefined; signature: string } {
+	const props = node.props() as TspPickerProps;
+	const items = props.items ?? [];
+	const order = props.order ?? items.map(item => item.id);
+	const byId = new Set(items.map(item => item.id));
+	let total = 0;
+	for (const entry of order) if (isPickerGroup(entry) || byId.has(entry)) total++;
+	return {
+		selectedId: props.selected ?? undefined,
+		signature: `${total}\0${props.scope ?? ""}\0${items[0]?.id ?? ""}\0${items.at(-1)?.id ?? ""}`,
+	};
+}
 
 function resolveAutocompleteScrollPin(
 	node: UiNode,
@@ -437,14 +436,16 @@ defineRoleWidget("overlay", "omp.autocomplete", {
 			const meta = autocompleteScrollbarOf(hit);
 			if (meta) {
 				const geom = autocompleteScrollbarGeometry(meta);
-				const rowOffset = scrollbarOffsetForRow(geom, at.row, drag.grab);
-				const nextFirst = firstItemForRowOffset(meta.offsets, meta.maxFirst, rowOffset);
-				if (nextFirst !== meta.first) {
-					nodeState<AutocompleteScrollPin | null>(node, AUTOCOMPLETE_SCROLL, () => null).set({
-						first: nextFirst,
-						selected: meta.selected,
-						signature: meta.signature,
-					});
+				const rowOffset = scrollbarDragOffset(geom, drag, at.row);
+				if (rowOffset !== undefined) {
+					const nextFirst = firstItemForRowOffset(meta.offsets, meta.maxFirst, rowOffset);
+					if (nextFirst !== meta.first) {
+						nodeState<AutocompleteScrollPin | null>(node, AUTOCOMPLETE_SCROLL, () => null).set({
+							first: nextFirst,
+							selected: meta.selected,
+							signature: meta.signature,
+						});
+					}
 				}
 			}
 			if (mouse.action === "release") autocompleteDrags.delete(node);
@@ -454,13 +455,25 @@ defineRoleWidget("overlay", "omp.autocomplete", {
 		if (mouse.action === "press" && (mouse.button === "wheel-up" || mouse.button === "wheel-down")) {
 			const meta = autocompleteScrollbarOf(hit);
 			if (meta) {
-				const delta = mouse.button === "wheel-up" ? -1 : 1;
-				const nextFirst = Math.max(0, Math.min(meta.maxFirst, meta.first + delta));
-				nodeState<AutocompleteScrollPin | null>(node, AUTOCOMPLETE_SCROLL, () => null).set({
-					first: nextFirst,
-					selected: meta.selected,
-					signature: meta.signature,
-				});
+				const live = currentAutocompleteSignature(node);
+				if (live && live.selected === meta.selected && live.signature === meta.signature) {
+					const pin = nodeState<AutocompleteScrollPin | null>(node, AUTOCOMPLETE_SCROLL, () => null);
+					const current = pin.peek();
+					const base =
+						current !== null &&
+						!expiredAutocompletePins.has(current) &&
+						current.selected === meta.selected &&
+						current.signature === meta.signature
+							? current.first
+							: meta.first;
+					const delta = mouse.button === "wheel-up" ? -1 : 1;
+					const nextFirst = Math.max(0, Math.min(meta.maxFirst, base + delta));
+					pin.set({
+						first: nextFirst,
+						selected: meta.selected,
+						signature: meta.signature,
+					});
+				}
 			}
 			return true;
 		}
@@ -470,7 +483,7 @@ defineRoleWidget("overlay", "omp.autocomplete", {
 				if (!meta) return true;
 				const geom = autocompleteScrollbarGeometry(meta);
 				const { grab, jump } = beginScrollbarDrag(geom, at.row);
-				autocompleteDrags.set(node, { grab });
+				autocompleteDrags.set(node, { grab, pressRow: at.row, moved: false });
 				cx.capturePointer?.(() => {
 					autocompleteDrags.delete(node);
 				});
@@ -495,8 +508,8 @@ defineRoleWidget("overlay", "omp.autocomplete", {
 					if (subPath.length > 0) {
 						const tail = keypathOf(subPath);
 						const key = cx.keypath && tail ? `${cx.keypath}/${tail}` : tail || cx.keypath;
-						if (!bubbleEvent(subPath, { type: "activate", key, item: hit.item })) {
-							bubbleEvent(subPath, { type: "select", key, item: hit.item });
+						if (!bubbleEvent(subPath, { type: "select", key, item: hit.item })) {
+							bubbleEvent(subPath, { type: "activate", key, item: hit.item });
 						}
 					}
 				}
@@ -675,7 +688,7 @@ function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
 	for (const entry of order) if (isPickerGroup(entry) || byId.has(entry)) total++;
 	const needsBar = total > listBudget && cx.width >= 2;
 	// The full width, as the slash popup takes; an overflowing list keeps the last column for its scrollbar.
-	const contentWidth = Math.max(16, cx.width - (needsBar ? 1 : 0));
+	const contentWidth = Math.max(0, cx.width - (needsBar ? 1 : 0));
 
 	// Measure aligned column widths across all visible items so every column lines up vertically.
 	let widestGlyph = 1;
@@ -706,11 +719,12 @@ function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
 	const tagsTotal = tagsCol > 0 ? colGap + tagsCol : 0;
 
 	// One cell of end margin, as the slash popup keeps.
-	const availForMain = Math.max(10, contentWidth - 1 - prefixWidth - factsTotal - tagsTotal);
-	const labelCol = Math.min(30, Math.max(10, Math.min(widestLabel, Math.floor(availForMain * 0.55))));
-	const remainingForDetail = availForMain - labelCol - colGap;
+	const availForMain = Math.max(1, contentWidth - 1 - prefixWidth - factsTotal - tagsTotal);
+	const tentativeLabelCol = Math.min(30, Math.max(1, Math.min(widestLabel, Math.floor(availForMain * 0.55))));
+	const remainingForDetail = availForMain - tentativeLabelCol - colGap;
 	// The detail column (else the label cell) takes the slack, so tags and facts end at the right edge.
 	const detailCol = widestDetail > 0 && remainingForDetail >= 8 ? remainingForDetail : 0;
+	const labelCol = detailCol > 0 ? tentativeLabelCol : Math.min(30, Math.max(1, Math.min(widestLabel, availForMain)));
 	const labelSpan = detailCol > 0 ? labelCol : availForMain;
 
 	type PaintedEntry = {
@@ -838,7 +852,16 @@ function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
 			...itemHits,
 			...levelHits,
 			...(needsBar
-				? [{ row: listTop, col: contentWidth, width: 1, height: slice.length, node, item: PICKER_SCROLLBAR_HIT }]
+				? [
+						{
+							row: listTop,
+							col: Math.min(contentWidth, cx.width - 1),
+							width: 1,
+							height: slice.length,
+							node,
+							item: PICKER_SCROLLBAR_HIT,
+						},
+					]
 				: []),
 		],
 		scrollbarMeta,
@@ -856,8 +879,8 @@ defineRoleWidget("picker", "omp.mention-picker", {
 			const meta = mentionScrollbarOf(hit);
 			if (meta) {
 				const geom = scrollbarGeometry(meta.total, meta.start, meta.visible, meta.height);
-				const next = scrollbarOffsetForRow(geom, at.row, drag.grab);
-				if (next !== meta.start) {
+				const next = scrollbarDragOffset(geom, drag, at.row);
+				if (next !== undefined && next !== meta.start) {
 					nodeState<MentionScrollPin | null>(node, MENTION_SCROLL, () => null).set({
 						start: next,
 						selectedId: meta.selectedId,
@@ -872,13 +895,25 @@ defineRoleWidget("picker", "omp.mention-picker", {
 		if (mouse.action === "press" && (mouse.button === "wheel-up" || mouse.button === "wheel-down")) {
 			const meta = mentionScrollbarOf(hit);
 			if (meta) {
-				const delta = mouse.button === "wheel-up" ? -1 : 1;
-				const next = Math.max(0, Math.min(Math.max(0, meta.total - meta.visible), meta.start + delta));
-				nodeState<MentionScrollPin | null>(node, MENTION_SCROLL, () => null).set({
-					start: next,
-					selectedId: meta.selectedId,
-					signature: meta.signature,
-				});
+				const live = currentMentionSignature(node);
+				if (live.selectedId === meta.selectedId && live.signature === meta.signature) {
+					const pin = nodeState<MentionScrollPin | null>(node, MENTION_SCROLL, () => null);
+					const current = pin.peek();
+					const base =
+						current !== null &&
+						!expiredMentionPins.has(current) &&
+						current.selectedId === meta.selectedId &&
+						current.signature === meta.signature
+							? current.start
+							: meta.start;
+					const delta = mouse.button === "wheel-up" ? -1 : 1;
+					const next = Math.max(0, Math.min(Math.max(0, meta.total - meta.visible), base + delta));
+					pin.set({
+						start: next,
+						selectedId: meta.selectedId,
+						signature: meta.signature,
+					});
+				}
 			}
 			return true;
 		}
@@ -888,7 +923,7 @@ defineRoleWidget("picker", "omp.mention-picker", {
 				if (!meta) return true;
 				const geom = scrollbarGeometry(meta.total, meta.start, meta.visible, meta.height);
 				const { grab, jump } = beginScrollbarDrag(geom, at.row);
-				mentionDrags.set(node, { grab });
+				mentionDrags.set(node, { grab, pressRow: at.row, moved: false });
 				cx.capturePointer?.(() => {
 					mentionDrags.delete(node);
 				});

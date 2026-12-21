@@ -28,6 +28,7 @@ import {
 	type PickerTerm,
 	pickerTerm,
 	resolvePickerScrollPin,
+	scrollWindow,
 	sheetHit,
 	withPickerScrollbar,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
@@ -293,6 +294,12 @@ definePickerLook(SELECT_LOOK, (node, cx): Block => {
 	const overflow = items.length > max && visible > 0 && cx.width >= 1;
 	const pin = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null)();
 	const pinnedStart = resolvePickerScrollPin(node, pin, props.selected, items.length, overflow, props.query);
+	const effectiveStart =
+		pinnedStart === undefined
+			? undefined
+			: pin?.following === true
+				? scrollWindow(items.length, selected, visible, pinnedStart).start
+				: pinnedStart;
 	const listTop = rows.length;
 	const list = selectList(
 		theme,
@@ -302,7 +309,7 @@ definePickerLook(SELECT_LOOK, (node, cx): Block => {
 		max,
 		hoverIdx >= 0 ? hoverIdx : undefined,
 		undefined,
-		pinnedStart,
+		effectiveStart,
 	);
 	rows.push(...list.rows);
 	if (items.length > max) rows.pop();
@@ -333,7 +340,8 @@ definePickerLook(SELECT_LOOK, (node, cx): Block => {
 			visible,
 			height: visible,
 			selected: props.selected,
-			pinned: pinnedStart !== undefined,
+			query: props.query,
+			pinned: pinnedStart !== undefined && pin?.following !== true,
 		};
 	}
 	return { rows, hits: withPickerScrollbar(node, hits, scrollbarMeta) };

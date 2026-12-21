@@ -217,9 +217,13 @@ function listRows(
 			used += next;
 			end++;
 		}
-		while (start > 0 && used + rowHeight(start - 1) <= budget) {
-			used += rowHeight(start - 1);
-			start--;
+		// Only backfill once the pinned window has reached the end of the list; otherwise
+		// advancing past a shorter row onto taller rows would pull `start` back to the prior row.
+		if (end === sessions.length) {
+			while (start > 0 && used + rowHeight(start - 1) <= budget) {
+				used += rowHeight(start - 1);
+				start--;
+			}
 		}
 	} else {
 		({ start, end } = sessionWindow(
@@ -348,7 +352,7 @@ function listRows(
 		start,
 		end,
 		rowWidth,
-		pinned: pinnedStart !== undefined,
+		pinned: pinnedStart !== undefined && pin?.following !== true,
 		context: key,
 	};
 }
@@ -464,6 +468,7 @@ function paintFrame(
 					visible: Math.max(1, list.end - list.start),
 					height: barHeight,
 					selected,
+					query,
 					pinned: list.pinned,
 					context: list.context,
 				};

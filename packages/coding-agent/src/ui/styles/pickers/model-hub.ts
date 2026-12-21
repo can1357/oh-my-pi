@@ -10,7 +10,12 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { beginScrollbarDrag, scrollbarGeometry, scrollbarOffsetForRow } from "@oh-my-pi/pi-tui/term/painters/picker";
+import {
+	beginScrollbarDrag,
+	type ScrollbarDrag,
+	scrollbarDragOffset,
+	scrollbarGeometry,
+} from "@oh-my-pi/pi-tui/term/painters/picker";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -490,7 +495,7 @@ function paintHub(node: UiNode, cx: PaintContext) {
 
 defineRolePainter("picker", "omp.model-hub", paintHub);
 
-const hubScrollbarDrags = new WeakMap<UiNode, { readonly grab: number }>();
+const hubScrollbarDrags = new WeakMap<UiNode, ScrollbarDrag>();
 
 defineRoleWidget("picker", "omp.model-hub", {
 	mouse(node, mouse, at, cx, hit) {
@@ -505,8 +510,8 @@ defineRoleWidget("picker", "omp.model-hub", {
 			if (mouse.button !== "left" && mouse.button !== "none") return false;
 			if (overflow) {
 				const geom = scrollbarGeometry(total, hub.browser.start, visible, visible);
-				const next = scrollbarOffsetForRow(geom, at.row - listTop, drag.grab);
-				if (next !== hub.browser.start) hub.browser.scrollTo(next);
+				const next = scrollbarDragOffset(geom, drag, at.row - listTop);
+				if (next !== undefined && next !== hub.browser.start) hub.browser.scrollTo(next);
 			}
 			if (mouse.action === "release") hubScrollbarDrags.delete(node);
 			return true;
@@ -527,7 +532,7 @@ defineRoleWidget("picker", "omp.model-hub", {
 				if (mouse.button === "left") {
 					const geom = scrollbarGeometry(total, hub.browser.start, visible, visible);
 					const { grab, jump } = beginScrollbarDrag(geom, barRow);
-					hubScrollbarDrags.set(node, { grab });
+					hubScrollbarDrags.set(node, { grab, pressRow: barRow, moved: false });
 					cx.capturePointer?.(() => {
 						hubScrollbarDrags.delete(node);
 					});

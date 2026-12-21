@@ -300,7 +300,7 @@ describe("overflow picker and panel scrollbar mouse interaction", () => {
 						registry={hubRegistry}
 						scopedModels={models.map(entry => ({ model: entry }))}
 						callbacks={{ onAssign: () => true, onUnassign: () => {}, onCancel: () => {} }}
-						options={{ currentSelector: "openai/hub-model-00" }}
+						options={{ currentSelector: () => "openai/hub-model-00" }}
 						terminalRows={() => 14}
 						onState={state => {
 							hubState = state;
@@ -455,7 +455,12 @@ describe("overflow picker and panel scrollbar mouse interaction", () => {
 		const provs = [{ id: "native", displayName: "OMP", enabled: true }];
 		const runtime: ExtensionDashboardRuntime = {
 			getDisabledExtensions: () => disabled,
-			setDisabledExtensions: ids => void disabled.splice(0, disabled.length, ...ids),
+			setExtensionDisabled: (id, off) => {
+				const idx = disabled.indexOf(id);
+				if (off && idx < 0) disabled.push(id);
+				else if (!off && idx >= 0) disabled.splice(idx, 1);
+			},
+			getToggleBlocks: () => ({ ids: new Map() }),
 			getProviders: () => provs,
 			loadExtensions: async () => extensions,
 			toggleProvider: () => true,
@@ -645,7 +650,12 @@ describe("overflow picker and panel scrollbar mouse interaction", () => {
 		const provs = [{ id: "native", displayName: "OMP", enabled: true }];
 		const runtime: ExtensionDashboardRuntime = {
 			getDisabledExtensions: () => disabled,
-			setDisabledExtensions: ids => void disabled.splice(0, disabled.length, ...ids),
+			setExtensionDisabled: (id, off) => {
+				const idx = disabled.indexOf(id);
+				if (off && idx < 0) disabled.push(id);
+				else if (!off && idx >= 0) disabled.splice(idx, 1);
+			},
+			getToggleBlocks: () => ({ ids: new Map() }),
 			getProviders: () => provs,
 			loadExtensions: async () => extensions,
 			toggleProvider: () => true,
@@ -857,7 +867,9 @@ describe("overflow picker and panel scrollbar mouse interaction", () => {
 			created_at: 1_800_000_000 - i * 60,
 		}));
 		const historySource: HistorySource = {
-			search: (_q, limit) => historyEntries.slice(0, limit),
+			searchSteps: (_q, limit) => ({
+				next: () => ({ done: true, value: historyEntries.slice(0, limit) }),
+			}),
 			getRecent: limit => historyEntries.slice(0, limit),
 			delete: () => {},
 		};
@@ -1093,7 +1105,12 @@ describe("overflow picker and panel scrollbar mouse interaction", () => {
 			})),
 		];
 		const historySource: HistorySource = {
-			search: (q, limit) => (q.includes("git") ? gitEntries.slice(0, limit) : recentEntries.slice(0, limit)),
+			searchSteps: (q, limit) => ({
+				next: () => ({
+					done: true,
+					value: q.includes("git") ? gitEntries.slice(0, limit) : recentEntries.slice(0, limit),
+				}),
+			}),
 			getRecent: limit => recentEntries.slice(0, limit),
 			delete: () => {},
 		};
@@ -1843,5 +1860,216 @@ describe("overflow picker and panel scrollbar mouse interaction", () => {
 		expect(
 			term.screen().some(line => line.includes("❯") && line.includes("Color-Blind Mode") && line.includes("true")),
 		).toBe(true);
+	});
+
+	test("SessionSelector (/resume) pinned wheel-down advances through mixed-height 1, 2, 2 sessions without backfilling to start 0", () => {
+		setCurrentTheme(theme);
+		// Searching "needle": session 0 matches only in its title (height 1), while sessions 1 and 2 match in body
+		// excerpts (height 2 each). With rows=11 (budget=3), start=0 shows [0, 1]. Wheel-down to start=1 must show
+		// [1] without backfilling 0, and a second wheel-down advances to [2].
+		const sessions = [
+			sessionEntry("s0", "Short needle 0", "2024-01-28T00:00:00Z", {
+				firstMessage: "",
+				allMessagesText: "",
+			}),
+			sessionEntry("s1", "Tall Session 1", "2024-01-27T00:00:00Z", {
+				firstMessage: "first needle detail",
+				allMessagesText: "first needle detail",
+			}),
+			sessionEntry("s2", "Tall Session 2", "2024-01-26T00:00:00Z", {
+				firstMessage: "second needle detail",
+				allMessagesText: "second needle detail",
+			}),
+		];
+		const picker = mountSessionSelector({ sessions }, { columns: 70, rows: 11 });
+		terminals.push(picker.term);
+		picker.term.type("needle");
+		picker.term.render();
+
+		const screen0 = picker.term.screen();
+		const s0Row = screen0.findIndex(line => line.includes("Short needle 0"));
+		expect(s0Row).toBeGreaterThan(-1);
+		expect(screen0.some(line => line.includes("Tall Session 1"))).toBe(true);
+		expect(screen0.some(line => line.includes("Tall Session 2"))).toBe(false);
+		const barCol = screen0[s0Row]!.indexOf("█");
+		expect(barCol).toBeGreaterThan(0);
+
+		// Drag scrollbar thumb down then back to top so the viewport is pinned at start=0.
+		picker.term.mouse({ action: "press", button: "left", row: s0Row, col: barCol, mods: [] });
+		picker.term.mouse({ action: "drag", button: "left", row: s0Row + 2, col: barCol, mods: [] });
+		picker.term.mouse({ action: "drag", button: "left", row: s0Row, col: barCol, mods: [] });
+		picker.term.mouse({ action: "release", button: "left", row: s0Row, col: barCol, mods: [] });
+		picker.term.render();
+		expect(picker.term.screen().some(line => line.includes("Short needle 0"))).toBe(true);
+
+		// First wheel-down from pinned start=0 -> must advance to start=1 (Tall Session 1), NOT backfill Short needle 0!
+		picker.term.mouse({ action: "press", button: "wheel-down", row: s0Row, col: 6, mods: [] });
+		picker.term.render();
+		expect(picker.term.screen().some(line => line.includes("Short needle 0"))).toBe(false);
+		expect(picker.term.screen().some(line => line.includes("Tall Session 1"))).toBe(true);
+
+		// Second wheel-down -> advances to start=2 (Tall Session 2).
+		picker.term.mouse({ action: "press", button: "wheel-down", row: s0Row, col: 6, mods: [] });
+		picker.term.render();
+		expect(picker.term.screen().some(line => line.includes("Tall Session 2"))).toBe(true);
+	});
+
+	test("SelectField keeps first visible option in place after clicking it at the bottom so a second click confirms it", () => {
+		setCurrentTheme(theme);
+		const items = Array.from({ length: 20 }, (_, i) => ({
+			value: `opt-${String(i).padStart(2, "0")}`,
+			label: `Choice ${String(i).padStart(2, "0")}`,
+		}));
+		const submitted: string[] = [];
+		const model = new SelectFieldModel({
+			items,
+			maxVisible: 6,
+			onSubmit: value => submitted.push(value),
+		});
+		const term = createTestTerminal(() => ({ layer: <SelectField model={model} label="Pick Option" /> }), {
+			columns: 60,
+			rows: 14,
+			theme,
+		});
+		terminals.push(term);
+		term.render();
+
+		const row0 = term.screen().findIndex(line => line.includes("Choice 00"));
+		expect(row0).toBeGreaterThan(-1);
+		const barCol = term.screen()[row0]!.indexOf("█");
+		expect(barCol).toBeGreaterThan(0);
+
+		// Scroll to bottom (Choice 14..19 visible).
+		term.mouse({ action: "press", button: "left", row: row0 + 5, col: barCol, mods: [] });
+		term.mouse({ action: "release", button: "left", row: row0 + 5, col: barCol, mods: [] });
+		term.render();
+		expect(term.screen()[row0]).toContain("Choice 14");
+
+		// First click at row0 selects Choice 14 without recentering the list.
+		term.mouse({ action: "press", button: "left", row: row0, col: 6, mods: [] });
+		term.render();
+		expect(term.screen()[row0]).toContain("Choice 14");
+		expect(submitted).toEqual([]);
+
+		// Second click at the exact same cell confirms Choice 14.
+		term.mouse({ action: "press", button: "left", row: row0, col: 6, mods: [] });
+		term.render();
+		expect(submitted).toEqual(["opt-14"]);
+	});
+
+	test("HistorySearch and PluginSelector keep viewport pin on Left/Right caret motion and ignore stale pin after same-frame query edit + wheel", () => {
+		setCurrentTheme(theme);
+
+		// 1. HistorySearch: Left/Right caret movement must not unpin; same-frame query edit + wheel must not revive stale pin.
+		const topEntry: HistorySearchEntry = { id: 1000, prompt: "alpha status", created_at: 1_800_000_000 };
+		const allEntries: HistorySearchEntry[] = [
+			topEntry,
+			...Array.from({ length: 24 }, (_, i) => ({
+				id: 900 - i,
+				prompt: `alpha entry ${String(i + 1).padStart(2, "0")}`,
+				created_at: 1_800_000_000 - (i + 1) * 60,
+			})),
+		];
+		const filteredEntries: HistorySearchEntry[] = [
+			topEntry,
+			...Array.from({ length: 24 }, (_, i) => ({
+				id: 500 - i,
+				prompt: `alpha filtered ${String(i + 1).padStart(2, "0")}`,
+				created_at: 1_799_000_000 - (i + 1) * 60,
+			})),
+		];
+		const historySource: HistorySource = {
+			searchSteps: (q, limit) => ({
+				next: () => ({ done: true, value: (q.includes("z") ? filteredEntries : allEntries).slice(0, limit) }),
+			}),
+			getRecent: limit => allEntries.slice(0, limit),
+			delete: () => {},
+		};
+		let histLayer!: UiNode;
+		const histTerm = createTestTerminal(
+			() => {
+				histLayer = (<HistorySearch source={historySource} onSelect={() => {}} onCancel={() => {}} />) as UiNode;
+				return { layer: histLayer };
+			},
+			{ columns: 76, rows: 18, theme },
+		);
+		terminals.push(histTerm);
+		histTerm.focus(histLayer.children()[0]!);
+		histTerm.type("al");
+		histTerm.render();
+
+		const h0 = histTerm.screen().findIndex(line => line.includes("alpha status"));
+		expect(h0).toBeGreaterThan(-1);
+		const hBarCol = histTerm.screen()[h0]!.indexOf("█");
+		let hBarEnd = h0;
+		while (hBarEnd + 1 < histTerm.screen().length && /[█│]/.test(histTerm.screen()[hBarEnd + 1]![hBarCol] ?? ""))
+			hBarEnd++;
+		histTerm.mouse({ action: "press", button: "left", row: hBarEnd, col: hBarCol, mods: [] });
+		histTerm.mouse({ action: "release", button: "left", row: hBarEnd, col: hBarCol, mods: [] });
+		histTerm.render();
+		expect(histTerm.screen().some(line => line.includes("alpha entry 24"))).toBe(true);
+		expect(histTerm.screen().some(line => line.includes("alpha status"))).toBe(false);
+
+		// Moving search caret with Left and Right must NOT discard the pinned viewport.
+		histTerm.press("left");
+		histTerm.press("right");
+		histTerm.render();
+		expect(histTerm.screen().some(line => line.includes("alpha entry 24"))).toBe(true);
+		expect(histTerm.screen().some(line => line.includes("alpha status"))).toBe(false);
+
+		// Same-frame query edit ("z") + wheel-down before render must NOT revive the stale pin.
+		histTerm.backend.dispatch({ type: "key", key: { id: "z", kind: "press", raw: "z", text: "z" } });
+		histTerm.backend.dispatch({
+			type: "mouse",
+			mouse: { action: "press", button: "wheel-down", row: h0 + 1, col: 6, mods: [] },
+		});
+		histTerm.render();
+		expect(histTerm.screen().some(line => line.includes("alpha status"))).toBe(true);
+		expect(histTerm.screen().some(line => line.includes("❯") && line.includes("alpha filtered 01"))).toBe(true);
+		expect(histTerm.screen().some(line => line.includes("alpha filtered 24"))).toBe(false);
+
+		// 2. PluginSelector: Left/Right caret movement preserves the pinned viewport.
+		const plugins: PluginItem[] = Array.from({ length: 30 }, (_, i) => ({
+			plugin: { name: `tool-${String(i).padStart(2, "0")}`, description: `Plugin tool ${i}` },
+			marketplace: "market",
+		}));
+		let pluginLayer!: UiNode;
+		const pluginTerm = createTestTerminal(
+			() => {
+				pluginLayer = (
+					<PluginSelector
+						marketplaceCount={1}
+						plugins={plugins}
+						installedIds={new Set()}
+						callbacks={{ onSelect: () => {}, onCancel: () => {} }}
+					/>
+				) as UiNode;
+				return { layer: pluginLayer };
+			},
+			{ columns: 70, rows: 26, theme },
+		);
+		terminals.push(pluginTerm);
+		const pluginPicker = pluginLayer.children()[0]!;
+		pluginTerm.focus(pluginPicker);
+		pluginTerm.type("tool");
+		pluginTerm.render();
+
+		const p0 = pluginTerm.screen().findIndex(line => line.includes("tool-00"));
+		expect(p0).toBeGreaterThan(-1);
+		const pBarCol = pluginTerm.screen()[p0]!.indexOf("█");
+		let pBarEnd = p0;
+		while (pBarEnd + 1 < pluginTerm.screen().length && /[█│]/.test(pluginTerm.screen()[pBarEnd + 1]![pBarCol] ?? ""))
+			pBarEnd++;
+		pluginTerm.mouse({ action: "press", button: "left", row: pBarEnd, col: pBarCol, mods: [] });
+		pluginTerm.mouse({ action: "release", button: "left", row: pBarEnd, col: pBarCol, mods: [] });
+		pluginTerm.render();
+		expect(pluginTerm.screen().some(line => line.includes("tool-29"))).toBe(true);
+		expect(pluginTerm.screen().some(line => line.includes("tool-00"))).toBe(false);
+
+		pluginTerm.press("left");
+		pluginTerm.press("right");
+		pluginTerm.render();
+		expect(pluginTerm.screen().some(line => line.includes("tool-29"))).toBe(true);
+		expect(pluginTerm.screen().some(line => line.includes("tool-00"))).toBe(false);
 	});
 });

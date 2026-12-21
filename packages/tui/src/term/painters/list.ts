@@ -39,7 +39,7 @@ definePainter("item", (node, cx) => {
 definePainter("list", (node, cx): Block => {
 	const props = node.props() as TspListProps;
 	const theme = cx.theme;
-	const items = node.children();
+	const items = node.children().filter(child => child.props().hidden !== true);
 	if (items.length === 0) {
 		const empty = styledText(theme, props.empty);
 		return empty

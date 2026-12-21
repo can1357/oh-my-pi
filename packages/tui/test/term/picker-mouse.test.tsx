@@ -1265,14 +1265,21 @@ describe("prefs overflow scrollbar mouse interaction", () => {
 		expect(pickerTerm.screen().some(line => line.includes("Item 23"))).toBe(true);
 		expect(pickerTerm.screen().some(line => line.includes("Item 00"))).toBe(false);
 
-		// Intercepted navigation keys clear the pin via Widget.onKeyHandled.
-		for (const key of ["up", "home", "pageUp", "left", "alt+up"]) {
+		// Intercepted navigation keys clear the pin via Widget.onKeyHandled;
+		// bare Left/Right do not (query editors use them for caret movement unless declared in term.navKeys).
+		for (const key of ["up", "home", "pageUp", "alt+up"]) {
 			pinPickerBottom();
 			pickerTerm.press(key);
 			pickerTerm.render();
 			expect(pickerTerm.screen().some(line => line.includes("Item 00"))).toBe(true);
 			expect(pickerTerm.screen().some(line => line.includes("Item 23"))).toBe(false);
 		}
+		pinPickerBottom();
+		pickerTerm.press("left");
+		pickerTerm.press("right");
+		pickerTerm.render();
+		expect(pickerTerm.screen().some(line => line.includes("Item 23"))).toBe(true);
+		expect(pickerTerm.screen().some(line => line.includes("Item 00"))).toBe(false);
 
 		// 2. <prefs> with two sections: Tab entering/exiting sectionFocus and external sectionFocus toggle unpin cleanly.
 		const sectionFocus = signal(false);
@@ -1605,5 +1612,439 @@ describe("prefs overflow scrollbar mouse interaction", () => {
 		expect(orderedValues()).toEqual(["o01", "o00"]);
 		expect(term.screen().some(line => line.includes("Ordered 00"))).toBe(true);
 		expect(term.screen().some(line => line.includes("Ordered 17"))).toBe(false);
+	});
+});
+
+describe("review regression coverage (wheel bursts, thumb click, prefs drag, list/menu/picker contracts)", () => {
+	test("pinned picker wheel burst advances by two steps across two backend.dispatch() calls before one render", () => {
+		const selected = signal("item-00");
+		const items = Array.from({ length: 20 }, (_, i) => ({
+			id: `item-${String(i).padStart(2, "0")}`,
+			label: `Item ${String(i).padStart(2, "0")}`,
+		}));
+		const term = mount(
+			() => ({
+				layer: (
+					<picker
+						title="Burst Picker"
+						items={items}
+						selected={selected}
+						term={{ maxRows: 6 }}
+						onSelect={id => selected.set(id)}
+					/>
+				),
+			}),
+			{ columns: 50, rows: 14 },
+		);
+
+		const screen0 = term.screen();
+		const row0 = screen0.findIndex(line => line.includes("Item 00"));
+		const barCol = screen0[row0]!.indexOf("█");
+		// Jump to start=3 (middle) so the picker is pinned, then move up to start=1.
+		term.mouse({ action: "press", button: "left", row: row0 + 2, col: barCol, mods: [] });
+		term.mouse({ action: "release", button: "left", row: row0 + 2, col: barCol, mods: [] });
+		term.render();
+		const before = term.screen();
+		const firstLineBefore = before[row0]!;
+		const matchBefore = /Item (\d\d)/.exec(firstLineBefore);
+		expect(matchBefore).not.toBeNull();
+		const startBefore = Number(matchBefore![1]);
+
+		// Dispatch two wheel-down reports before a single render.
+		term.backend.dispatch({
+			type: "mouse",
+			mouse: { action: "press", button: "wheel-down", row: row0 + 1, col: 6, mods: [] },
+		});
+		term.backend.dispatch({
+			type: "mouse",
+			mouse: { action: "press", button: "wheel-down", row: row0 + 1, col: 6, mods: [] },
+		});
+		term.render();
+		const firstLineAfter = term.screen()[row0]!;
+		const matchAfter = /Item (\d\d)/.exec(firstLineAfter);
+		expect(matchAfter).not.toBeNull();
+		expect(Number(matchAfter![1])).toBe(startBefore + 2);
+	});
+
+	test("clicking a rounded scrollbar thumb without dragging preserves start=1 (20 items, 6 visible)", () => {
+		const selected = signal("item-00");
+		const items = Array.from({ length: 20 }, (_, i) => ({
+			id: `item-${String(i).padStart(2, "0")}`,
+			label: `Item ${String(i).padStart(2, "0")}`,
+		}));
+		const term = mount(
+			() => ({
+				layer: (
+					<picker
+						title="Thumb Click"
+						items={items}
+						selected={selected}
+						term={{ maxRows: 6 }}
+						onSelect={id => selected.set(id)}
+					/>
+				),
+			}),
+			{ columns: 50, rows: 14 },
+		);
+
+		const screen0 = term.screen();
+		const row0 = screen0.findIndex(line => line.includes("Item 00"));
+		const barCol = screen0[row0]!.indexOf("█");
+		// Pin to bottom, then wheel up until start=1 (drawn thumb sits at row 0 due to rounding).
+		term.mouse({ action: "press", button: "left", row: row0 + 5, col: barCol, mods: [] });
+		term.mouse({ action: "release", button: "left", row: row0 + 5, col: barCol, mods: [] });
+		term.render();
+		// Scroll up from start=14 to start=1 (13 wheel-up steps).
+		for (let i = 0; i < 13; i++) {
+			term.mouse({ action: "press", button: "wheel-up", row: row0 + 1, col: 6, mods: [] });
+		}
+		term.render();
+		expect(term.screen()[row0]).toContain("Item 01");
+		expect(term.screen()[row0]![barCol]).toBe("█");
+
+		// Press and release at row 0 without vertical movement: must stay at Item 01 (not snap back to Item 00).
+		term.mouse({ action: "press", button: "left", row: row0, col: barCol, mods: [] });
+		term.mouse({ action: "drag", button: "left", row: row0, col: barCol - 2, mods: [] });
+		term.mouse({ action: "release", button: "left", row: row0, col: barCol - 2, mods: [] });
+		term.render();
+		expect(term.screen()[row0]).toContain("Item 01");
+		expect(term.screen().some(line => line.includes("Item 00"))).toBe(false);
+
+		// Dragging down then back up to row 0 IS a drag and moves to Item 00.
+		term.mouse({ action: "press", button: "left", row: row0, col: barCol, mods: [] });
+		term.mouse({ action: "drag", button: "left", row: row0 + 2, col: barCol, mods: [] });
+		term.mouse({ action: "drag", button: "left", row: row0, col: barCol, mods: [] });
+		term.mouse({ action: "release", button: "left", row: row0, col: barCol, mods: [] });
+		term.render();
+		expect(term.screen()[row0]).toContain("Item 00");
+	});
+
+	test("unfocused fullscreen wheel scrolls picker without leaving stuck hover highlight", () => {
+		const selected = signal("item-00");
+		const items = Array.from({ length: 12 }, (_, i) => ({
+			id: `item-${String(i).padStart(2, "0")}`,
+			label: `Item ${String(i).padStart(2, "0")}`,
+		}));
+		const term = mount(
+			() => ({
+				layer: (
+					<picker
+						title="Unfocused Wheel"
+						items={items}
+						selected={selected}
+						term={{ maxRows: 6 }}
+						onSelect={id => selected.set(id)}
+					/>
+				),
+			}),
+			{ columns: 50, rows: 14, screen: () => "fullscreen" },
+		);
+
+		const row2 = term.screen().findIndex(line => line.includes("Item 02"));
+		expect(row2).toBeGreaterThan(-1);
+		// Focus out, then deliver a wheel report: wheel must scroll, hover must stay clear.
+		term.backend.dispatch({ type: "focus", focused: false });
+		term.render();
+		term.mouse({ action: "press", button: "wheel-down", row: row2, col: 6, mods: [] });
+		term.render();
+		expect(selected()).toBe("item-01");
+		expect(term.rows()[row2]).not.toContain(selectedBgSgr);
+	});
+
+	test("prefs multi-select option drag released over scrollbar clears PREFS_DRAG", () => {
+		const options = Array.from({ length: 18 }, (_, i) => ({
+			value: `o${String(i).padStart(2, "0")}`,
+			label: `Option ${String(i).padStart(2, "0")}`,
+		}));
+		const values = signal<string[]>(["o00", "o01", "o02"]);
+		const changes: unknown[] = [];
+		const term = mount(
+			() => ({
+				layer: (
+					<prefs
+						title="Prefs Drag Cleanup"
+						page="general"
+						pages={[{ id: "general", label: "General" }]}
+						sections={[
+							{
+								id: "main",
+								title: "Main",
+								rows: [
+									{
+										id: "ordered",
+										label: "Ordered",
+										control: { k: "multi", ordered: true, values: values(), options },
+									},
+								],
+							},
+						]}
+						focus="ordered"
+						editing={{ row: "ordered", option: "o00" }}
+						onChange={event => {
+							changes.push(event.value);
+							if (Array.isArray(event.value)) values.set(event.value as string[]);
+						}}
+					/>
+				),
+			}),
+			{ columns: 70, rows: 18 },
+		);
+
+		const screen = term.screen();
+		const row0 = screen.findIndex(line => line.includes("Option 00"));
+		const row1 = screen.findIndex(line => line.includes("Option 01"));
+		expect(row0).toBeGreaterThan(-1);
+		expect(row1).toBeGreaterThan(-1);
+		const barCol = screen[row0]!.indexOf("█");
+		expect(barCol).toBeGreaterThan(0);
+
+		// Press Option 00, drag onto Option 01 (arms reorder), drag onto scrollbar column, and release there.
+		term.mouse({ action: "press", button: "left", row: row0, col: 8, mods: [] });
+		term.mouse({ action: "drag", button: "left", row: row1, col: 8, mods: [] });
+		term.mouse({ action: "drag", button: "left", row: row1, col: barCol, mods: [] });
+		term.mouse({ action: "release", button: "left", row: row1, col: barCol, mods: [] });
+		term.render();
+		expect(changes).toEqual([]);
+
+		// A later right-button release (or even left release) over an option must not commit the canceled drag.
+		term.mouse({ action: "release", button: "right", row: row1, col: 8, mods: [] });
+		term.mouse({ action: "release", button: "left", row: row1, col: 8, mods: [] });
+		term.render();
+		expect(changes).toEqual([]);
+		expect(values()).toEqual(["o00", "o01", "o02"]);
+	});
+
+	test("list widget preserves select-only clicks, disabled rules, hidden-child exclusion, and plain wheel pass-through", () => {
+		// 1. Select-only list: clicking an already-selected enabled row still emits select; disabled does not re-fire.
+		const selected1 = signal("a");
+		const clicks1: string[] = [];
+		const selectOnly = mount(
+			() => ({
+				dock: (
+					<list
+						selected={selected1}
+						onSelect={item => {
+							clicks1.push(item);
+							selected1.set(item);
+						}}
+					>
+						<item key="a" label="Alpha" />
+						<item key="b" label="Beta" disabled />
+					</list>
+				),
+			}),
+			{ columns: 30, rows: 5, screen: () => "fullscreen" },
+		);
+		const rowOf = (t: TestTerminal, label: string) => t.screen().findIndex(line => line.includes(label));
+		selectOnly.mouse({ action: "press", button: "left", row: rowOf(selectOnly, "Alpha"), col: 2, mods: [] });
+		expect(clicks1).toEqual(["a"]);
+		selectOnly.mouse({ action: "press", button: "left", row: rowOf(selectOnly, "Beta"), col: 2, mods: [] });
+		expect(clicks1).toEqual(["a", "b"]);
+		selectOnly.mouse({ action: "press", button: "left", row: rowOf(selectOnly, "Beta"), col: 2, mods: [] });
+		expect(clicks1).toEqual(["a", "b"]);
+
+		// 2. Hidden keyed children excluded from keyboard, wheel, Enter, and overflow stepIntoHidden; disabled skipped.
+		const selected2 = signal("a");
+		const events2: string[] = [];
+		let listNode!: UiNode;
+		const withHidden = mount(
+			() => ({
+				layer: (
+					<list
+						ref={node => {
+							listNode = node;
+						}}
+						selected={selected2}
+						max={2}
+						onSelect={item => {
+							events2.push(`select:${item}`);
+							selected2.set(item);
+						}}
+						onActivate={item => events2.push(`activate:${item}`)}
+					>
+						<item key="a" label="Visible A" />
+						<item key="h" label="Hidden Row" hidden />
+						<item key="d" label="Disabled D" disabled />
+						<item key="b" label="Visible B" />
+					</list>
+				),
+			}),
+			{ columns: 40, rows: 6 },
+		);
+		withHidden.focus(listNode);
+		withHidden.render();
+		expect(withHidden.screen().some(line => line.includes("Hidden Row"))).toBe(false);
+
+		// Down skips both hidden "h" and disabled "d", landing on "b".
+		withHidden.press("down");
+		expect(selected2()).toBe("b");
+		expect(events2).toEqual(["select:b"]);
+
+		// Wheel up skips both disabled "d" and hidden "h", landing back on "a".
+		withHidden.mouse({ action: "press", button: "wheel-up", row: rowOf(withHidden, "Visible B"), col: 2, mods: [] });
+		expect(selected2()).toBe("a");
+		expect(events2).toEqual(["select:b", "select:a"]);
+
+		// Clicking overflow "… more" skips hidden "h" and disabled "d" to land on "b".
+		const moreRow = withHidden.screen().findIndex(line => line.includes("more"));
+		expect(moreRow).toBeGreaterThan(-1);
+		withHidden.mouse({ action: "press", button: "left", row: moreRow, col: 2, mods: [] });
+		expect(selected2()).toBe("b");
+
+		// Even if external state points at a hidden key, Enter never activates it.
+		selected2.set("h");
+		withHidden.render();
+		withHidden.press("enter");
+		expect(events2.filter(e => e.startsWith("activate:"))).toEqual([]);
+
+		// 3. Plain non-selectable list leaves wheel to fullscreen transcript.
+		const many = Array.from({ length: 20 }, (_, i) => `line ${i}`);
+		const plain = mount(
+			() => ({
+				main: [
+					<rows lines={many} />,
+					<list>
+						<item key="x" label="Plain bullet" />
+					</list>,
+				],
+				dock: <rows lines={["draft"]} />,
+			}),
+			{ columns: 30, rows: 6, screen: () => "fullscreen" },
+		);
+		const bulletRow = rowOf(plain, "Plain bullet");
+		expect(bulletRow).toBeGreaterThanOrEqual(0);
+		expect(plain.backend.following).toBe(true);
+		plain.mouse({ action: "press", button: "wheel-up", row: bulletRow, col: 2, mods: [] });
+		expect(plain.backend.following).toBe(false);
+	});
+
+	test("open menu handles wheel over headers, separators, and disabled rows without making them clickable", () => {
+		const active = signal<string | undefined>("first");
+		const actions: string[] = [];
+		const toggles: boolean[] = [];
+		const transcript = Array.from({ length: 30 }, (_, i) => `transcript row ${i}`);
+		const term = mount(
+			() => ({
+				main: <rows lines={transcript} />,
+				dock: (
+					<menu
+						text="Actions"
+						open={true}
+						active={active}
+						items={[
+							{ header: "Section Header" },
+							{ id: "first", label: "First Action" },
+							"-",
+							{ id: "disabled", label: "Disabled Action", disabled: true },
+							{ id: "second", label: "Second Action" },
+						]}
+						onSelect={id => active.set(id)}
+						onAction={act => actions.push(act)}
+						onToggle={collapsed => toggles.push(collapsed)}
+					/>
+				),
+			}),
+			{ columns: 50, rows: 14, screen: () => "fullscreen" },
+		);
+
+		const screen = term.screen();
+		const headerRow = screen.findIndex(line => line.includes("Section Header"));
+		const sepRow = screen.findIndex(line => line.includes("├──"));
+		const disabledRow = screen.findIndex(line => line.includes("Disabled Action"));
+		expect(headerRow).toBeGreaterThan(-1);
+		expect(sepRow).toBeGreaterThan(-1);
+		expect(disabledRow).toBeGreaterThan(-1);
+		expect(term.backend.following).toBe(true);
+
+		// Wheel over header, separator, and disabled row steps active item without scrolling transcript.
+		term.mouse({ action: "press", button: "wheel-down", row: headerRow, col: 4, mods: [] });
+		expect(active()).toBe("second");
+		expect(term.backend.following).toBe(true);
+		term.mouse({ action: "press", button: "wheel-up", row: sepRow, col: 4, mods: [] });
+		expect(active()).toBe("first");
+		expect(term.backend.following).toBe(true);
+		term.mouse({ action: "press", button: "wheel-down", row: disabledRow, col: 4, mods: [] });
+		expect(active()).toBe("second");
+		expect(term.backend.following).toBe(true);
+
+		// Left-clicking header, separator, or disabled row does not trigger action, toggle, or select.
+		const beforeActive = active();
+		for (const row of [headerRow, sepRow, disabledRow]) {
+			term.mouse({ action: "press", button: "left", row, col: 4, mods: [] });
+		}
+		expect(actions).toEqual([]);
+		expect(toggles).toEqual([]);
+		expect(active()).toBe(beforeActive);
+	});
+
+	test("picker wheel after same-frame query change does not revive stale pin, and clicking first visible option keeps it in place for confirmation", () => {
+		const query = signal("");
+		const selected = signal("item-00");
+		const activated: string[] = [];
+		const makeItems = (prefix: string) =>
+			Array.from({ length: 20 }, (_, i) => ({
+				id: `item-${String(i).padStart(2, "0")}`,
+				label: `${prefix} ${String(i).padStart(2, "0")}`,
+			}));
+		const items = signal(makeItems("Alpha"));
+		const term = mount(
+			() => ({
+				layer: (
+					<picker
+						title="Query + Click"
+						query={query}
+						items={items}
+						selected={selected}
+						term={{ maxRows: 6 }}
+						onSelect={id => selected.set(id)}
+						onActivate={id => activated.push(id)}
+					/>
+				),
+			}),
+			{ columns: 50, rows: 14 },
+		);
+
+		const screen0 = term.screen();
+		const row0 = screen0.findIndex(line => line.includes("Alpha 00"));
+		const barCol = screen0[row0]!.indexOf("█");
+		// Pin to bottom (start = 14 -> items 14..19 visible).
+		term.mouse({ action: "press", button: "left", row: row0 + 5, col: barCol, mods: [] });
+		term.mouse({ action: "release", button: "left", row: row0 + 5, col: barCol, mods: [] });
+		term.render();
+		expect(term.screen()[row0]).toContain("Alpha 14");
+
+		// 1. Item 12: clicking first visible option (Alpha 14) keeps it at row0 so a second click at row0 activates it.
+		term.mouse({ action: "press", button: "left", row: row0, col: 6, mods: [] });
+		term.render();
+		expect(selected()).toBe("item-14");
+		expect(term.screen()[row0]).toContain("Alpha 14");
+		term.mouse({ action: "press", button: "left", row: row0, col: 6, mods: [] });
+		term.render();
+		expect(activated).toEqual(["item-14"]);
+
+		// After clicking back to selection-following, wheel moves selection cleanly.
+		term.mouse({ action: "press", button: "wheel-down", row: row0, col: 6, mods: [] });
+		term.render();
+		expect(selected()).toBe("item-15");
+
+		// 2. Item 8: pin again with selected=item-00, then in ONE frame change query (same count & selected) + wheel-down before render.
+		selected.set("item-00");
+		term.render();
+		term.mouse({ action: "press", button: "left", row: row0 + 5, col: barCol, mods: [] });
+		term.mouse({ action: "release", button: "left", row: row0 + 5, col: barCol, mods: [] });
+		term.render();
+		expect(term.screen()[row0]).toContain("Alpha 14");
+
+		query.set("beta");
+		items.set(makeItems("Beta"));
+		term.backend.dispatch({
+			type: "mouse",
+			mouse: { action: "press", button: "wheel-down", row: row0 + 1, col: 6, mods: [] },
+		});
+		term.render();
+		// Must NOT revive stale start=14/15 under the new query; wheel must advance selection from item-00 -> item-01.
+		expect(selected()).toBe("item-01");
+		expect(term.screen().some(line => line.includes("Beta 01"))).toBe(true);
+		expect(term.screen().some(line => line.includes("Beta 15"))).toBe(false);
 	});
 });

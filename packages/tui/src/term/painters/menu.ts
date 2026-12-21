@@ -66,6 +66,7 @@ definePainter("menu", (node, cx): Block => {
 	const border = (text: string): string => theme.fg("border", text);
 	const hovered = cx.hovered(node)?.item;
 	rows.push(border(box.topLeft + box.horizontal.repeat(inner + 2) + box.topRight));
+	const rowHits: Hit[] = [];
 	for (const item of props.items ?? []) {
 		if (item === "-") {
 			rows.push(border(box.teeRight + box.horizontal.repeat(inner + 2) + box.teeLeft));
@@ -83,9 +84,11 @@ definePainter("menu", (node, cx): Block => {
 		for (const line of rowText(theme, item, inner, highlighted))
 			rows.push(`${border(box.vertical)} ${line} ${border(box.vertical)}`);
 		if (!item.disabled)
-			hits.push({ row: start, col: 0, width: cx.width, height: rows.length - start, node, item: item.id });
+			rowHits.push({ row: start, col: 0, width: cx.width, height: rows.length - start, node, item: item.id });
 	}
 	rows.push(border(box.bottomLeft + box.horizontal.repeat(inner + 2) + box.bottomRight));
+	// Wheel-only body hit covering headers, separators, and disabled rows before clickable row hits.
+	hits.push({ row: 1, col: 0, width: cx.width, height: rows.length - 1, node }, ...rowHits);
 	// Narrower than the box itself: cut every row to the width.
 	return { rows: cx.width < 5 ? rows.map(row => truncate(row, cx.width, "")) : rows, hits };
 });

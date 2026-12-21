@@ -7,7 +7,12 @@
 import * as os from "node:os";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
-import { beginScrollbarDrag, scrollbarGeometry, scrollbarOffsetForRow } from "@oh-my-pi/pi-tui/term/painters/picker";
+import {
+	beginScrollbarDrag,
+	type ScrollbarDrag,
+	scrollbarDragOffset,
+	scrollbarGeometry,
+} from "@oh-my-pi/pi-tui/term/painters/picker";
 import { inputLine } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import { type TabStrip, tabBar } from "@oh-my-pi/pi-tui/term/painters/tabs";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
@@ -684,7 +689,7 @@ defineRolePainter("picker", "omp.extensions", (node, cx): Block => {
 	return { rows: layout.rows, hits: [{ row: 0, col: 0, width: cx.width, height: layout.rows.length, node }] };
 });
 
-const dashboardScrollbarDrags = new WeakMap<UiNode, { readonly pane: "list" | "inspector"; readonly grab: number }>();
+const dashboardScrollbarDrags = new WeakMap<UiNode, ScrollbarDrag & { readonly pane: "list" | "inspector" }>();
 
 defineRoleWidget("picker", "omp.extensions", {
 	mouse(node, mouse, at, cx, hit) {
@@ -708,8 +713,8 @@ defineRoleWidget("picker", "omp.extensions", {
 			if (drag.pane === "list" && listOverflow) {
 				model.list.maxVisible = listVisible;
 				const geom = scrollbarGeometry(listTotal, listStart, listVisible, listVisible);
-				const next = scrollbarOffsetForRow(geom, at.row - listTop, drag.grab);
-				if (next !== listStart) {
+				const next = scrollbarDragOffset(geom, drag, at.row - listTop);
+				if (next !== undefined && next !== listStart) {
 					model.list.scrollTo(next, listVisible);
 					model.touch();
 				}
@@ -720,8 +725,8 @@ defineRoleWidget("picker", "omp.extensions", {
 					layout.contentRows,
 					layout.contentRows,
 				);
-				const next = scrollbarOffsetForRow(geom, at.row - bodyTop, drag.grab);
-				if (next !== inspectorStart) {
+				const next = scrollbarDragOffset(geom, drag, at.row - bodyTop);
+				if (next !== undefined && next !== inspectorStart) {
 					model.inspectorScroll = next;
 					model.touch();
 				}
@@ -748,7 +753,7 @@ defineRoleWidget("picker", "omp.extensions", {
 				model.list.maxVisible = listVisible;
 				const geom = scrollbarGeometry(listTotal, listStart, listVisible, listVisible);
 				const { grab, jump } = beginScrollbarDrag(geom, listRow);
-				dashboardScrollbarDrags.set(node, { pane: "list", grab });
+				dashboardScrollbarDrags.set(node, { pane: "list", grab, pressRow: listRow, moved: false });
 				cx.capturePointer?.(() => {
 					dashboardScrollbarDrags.delete(node);
 				});
@@ -773,7 +778,7 @@ defineRoleWidget("picker", "omp.extensions", {
 					layout.contentRows,
 				);
 				const { grab, jump } = beginScrollbarDrag(geom, inspectorRow);
-				dashboardScrollbarDrags.set(node, { pane: "inspector", grab });
+				dashboardScrollbarDrags.set(node, { pane: "inspector", grab, pressRow: inspectorRow, moved: false });
 				cx.capturePointer?.(() => {
 					dashboardScrollbarDrags.delete(node);
 				});

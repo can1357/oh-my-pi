@@ -116,6 +116,7 @@ function paintOAuth(node: UiNode, cx: PaintContext): Block {
 			visible: term.maxRows,
 			height: end - start,
 			selected: props.selected,
+			query: props.query,
 			pinned,
 		};
 	}

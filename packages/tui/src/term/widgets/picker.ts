@@ -30,20 +30,23 @@ import {
 	PICKER_HOVER,
 	PICKER_SCROLL,
 	PICKER_SCROLLBAR_HIT,
+	peekPickerScrollPin,
 	type PickerScrollbarMeta,
 	type PickerScrollPin,
+	pickerEntries,
 	pickerNavIds,
 	pickerPage,
 	pickerScrollbarOf,
 	pickerTerm,
+	type ScrollbarDrag,
+	scrollbarDragOffset,
 	scrollbarGeometry,
-	scrollbarOffsetForRow,
 } from "../painters/picker";
 import { widgetActionOf, widgetKeyMatches } from "../keymap";
 import { defineWidget, nodeState, type WidgetContext } from "../widgets";
 
 /** Active scrollbar thumb drag per picker node. */
-const scrollbarDrags = new WeakMap<UiNode, { readonly grab: number }>();
+const scrollbarDrags = new WeakMap<UiNode, ScrollbarDrag>();
 
 /** Widget actions an action's chord stands for: any of their keys runs it. */
 const ALIASED = ["select.cancel", "select.confirm"] as const;
@@ -86,24 +89,59 @@ function select(node: UiNode, id: string | undefined, cx: WidgetContext): boolea
 	return true;
 }
 
+function isPickerScrollbarCurrent(node: UiNode, meta: PickerScrollbarMeta): boolean {
+	const props = node.props() as TspPickerProps & {
+		term?: {
+			readonly title?: string;
+			readonly field?: { readonly text?: string };
+			readonly filterLabel?: string;
+			readonly entries?: readonly unknown[];
+			readonly sessions?: readonly unknown[];
+		};
+	};
+	if (meta.selected !== props.selected) return false;
+	if ((meta.query ?? null) !== (props.query ?? null)) return false;
+	if (meta.context !== undefined) {
+		if (props.term?.filterLabel !== undefined && meta.context !== props.term.filterLabel) return false;
+		if (
+			props.term?.sessions !== undefined &&
+			props.term.field?.text !== undefined &&
+			meta.context !== `${props.term.title ?? ""}\0${props.term.field.text}`
+		) {
+			return false;
+		}
+	}
+	if (props.term?.sessions !== undefined) {
+		if (props.term.sessions.length !== meta.total) return false;
+	} else if (props.term?.entries !== undefined) {
+		if (props.term.entries.length !== meta.total) return false;
+	} else if (props.items !== undefined || props.order !== undefined) {
+		if (pickerEntries(props).length !== meta.total) return false;
+	}
+	return true;
+}
+
 function applyScrollbarStart(node: UiNode, meta: PickerScrollbarMeta, nextStart: number): void {
 	const clamped = Math.max(0, Math.min(nextStart, Math.max(0, meta.total - meta.visible)));
 	if (meta.setStart) {
 		meta.setStart(clamped);
 		return;
 	}
-	const props = node.props() as TspPickerProps;
+	if (!isPickerScrollbarCurrent(node, meta)) {
+		clearPickerScroll(node);
+		return;
+	}
 	const scroll = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null);
 	scroll.set({
 		start: clamped,
 		selected: meta.selected,
 		count: meta.total,
-		query: props.query,
+		query: meta.query,
 		...(meta.context !== undefined ? { context: meta.context } : {}),
 	});
 }
 
-function isPickerNavigationKey(key: KeyEvent): boolean {
+function isPickerNavigationKey(node: UiNode, key: KeyEvent): boolean {
 	if (key.kind === "release") return false;
 	return (
 		widgetKeyMatches(key, "select.up") ||
@@ -112,10 +150,9 @@ function isPickerNavigationKey(key: KeyEvent): boolean {
 		widgetKeyMatches(key, "select.pageDown") ||
 		key.id === "home" ||
 		key.id === "end" ||
-		key.id === "left" ||
-		key.id === "right" ||
 		key.id === "alt+up" ||
-		key.id === "alt+down"
+		key.id === "alt+down" ||
+		Boolean(pickerTerm(node).navKeys?.includes(key.id))
 	);
 }
 
@@ -142,7 +179,7 @@ defineWidget("picker", {
 		return false;
 	},
 	onKeyHandled(node, key) {
-		if (isPickerNavigationKey(key)) clearPickerScroll(node);
+		if (isPickerNavigationKey(node, key)) clearPickerScroll(node);
 	},
 	mouse(node, mouse, at, cx, hit) {
 		const drag = scrollbarDrags.get(node);
@@ -151,8 +188,8 @@ defineWidget("picker", {
 			const meta = pickerScrollbarOf(hit);
 			if (meta) {
 				const geom = scrollbarGeometry(meta.total, meta.start, meta.visible, meta.height);
-				const next = scrollbarOffsetForRow(geom, at.row, drag.grab);
-				if (next !== meta.start) applyScrollbarStart(node, meta, next);
+				const next = scrollbarDragOffset(geom, drag, at.row);
+				if (next !== undefined && next !== meta.start) applyScrollbarStart(node, meta, next);
 			}
 			if (mouse.action === "release") scrollbarDrags.delete(node);
 			return true;
@@ -169,18 +206,24 @@ defineWidget("picker", {
 				meta.pan(delta);
 				return true;
 			}
-			if (meta?.pinned === true) {
-				const props = node.props() as TspPickerProps;
+			if (meta && isPickerScrollbarCurrent(node, meta)) {
 				const scroll = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null);
-				const maxStart = Math.max(0, meta.total - meta.visible);
-				scroll.set({
-					start: Math.max(0, Math.min(maxStart, meta.start + delta)),
-					selected: meta.selected,
-					count: meta.total,
-					query: props.query,
-					...(meta.context !== undefined ? { context: meta.context } : {}),
-				});
-				return true;
+				const livePin = scroll.peek();
+				const activePinStart =
+					livePin?.following !== true
+						? peekPickerScrollPin(livePin, meta.selected, meta.total, meta.query, meta.context)
+						: undefined;
+				if (activePinStart !== undefined) {
+					const maxStart = Math.max(0, meta.total - meta.visible);
+					scroll.set({
+						start: Math.max(0, Math.min(maxStart, activePinStart + delta)),
+						selected: meta.selected,
+						count: meta.total,
+						query: meta.query,
+						...(meta.context !== undefined ? { context: meta.context } : {}),
+					});
+					return true;
+				}
 			}
 			clearPickerScroll(node);
 			return select(node, pickerStep(node, delta, { wrap: false }), cx);
@@ -189,9 +232,13 @@ defineWidget("picker", {
 			if (hit.item === PICKER_SCROLLBAR_HIT) {
 				const meta = pickerScrollbarOf(hit);
 				if (!meta) return true;
+				if (!meta.setStart && !isPickerScrollbarCurrent(node, meta)) {
+					clearPickerScroll(node);
+					return true;
+				}
 				const geom = scrollbarGeometry(meta.total, meta.start, meta.visible, meta.height);
 				const { grab, jump } = beginScrollbarDrag(geom, at.row);
-				scrollbarDrags.set(node, { grab });
+				scrollbarDrags.set(node, { grab, pressRow: at.row, moved: false });
 				cx.capturePointer?.(() => {
 					scrollbarDrags.delete(node);
 				});
@@ -199,10 +246,26 @@ defineWidget("picker", {
 				return true;
 			}
 			if (hit.item !== undefined) {
-				clearPickerScroll(node);
 				const props = node.props() as TspPickerProps;
-				if (hit.item === props.selected) cx.emit({ type: "activate", key: cx.keypath, item: hit.item });
-				else cx.emit({ type: "select", key: cx.keypath, item: hit.item });
+				if (hit.item === props.selected) {
+					clearPickerScroll(node);
+					cx.emit({ type: "activate", key: cx.keypath, item: hit.item });
+				} else {
+					const meta = pickerScrollbarOf(hit);
+					if (meta && !meta.setStart && isPickerScrollbarCurrent(node, meta)) {
+						nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null).set({
+							start: meta.start,
+							selected: hit.item,
+							count: meta.total,
+							query: meta.query,
+							...(meta.context !== undefined ? { context: meta.context } : {}),
+							following: true,
+						});
+					} else {
+						clearPickerScroll(node);
+					}
+					cx.emit({ type: "select", key: cx.keypath, item: hit.item });
+				}
 				return true;
 			}
 			// Consume clicks on non-item areas of the sheet so they never leak through to the transcript.

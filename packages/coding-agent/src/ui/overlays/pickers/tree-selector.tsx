@@ -875,6 +875,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			label: editor ? editor.line : undefined,
 			filterLabel: filter() === "default" ? "" : ` ${FILTER_LABELS[filter()]}`,
 			total: rows.length,
+			...(editor ? {} : { navKeys: ["left", "right"] }),
 		};
 	};
 

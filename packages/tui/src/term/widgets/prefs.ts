@@ -26,12 +26,13 @@ import type { MouseEvent } from "../../driver/contract";
 import type { KeyEvent } from "../../events";
 import type { UiNode } from "../../node";
 import type { Cell, Hit } from "../paint";
-import { beginScrollbarDrag, scrollbarGeometry, scrollbarOffsetForRow } from "../painters/picker";
+import { beginScrollbarDrag, type ScrollbarDrag, scrollbarDragOffset, scrollbarGeometry } from "../painters/picker";
 import {
 	cyclesInPlace,
 	findPrefsRow,
 	isSearching,
 	menuOptions,
+	peekPrefsScrollPin,
 	PREFS_DRAG,
 	PREFS_HOVER,
 	PREFS_OPT_SCROLLBAR_HIT,
@@ -235,11 +236,16 @@ function editingKey(
 }
 
 /** Active scrollbar drag state per prefs node. */
-const prefsScrollbarDrags = new WeakMap<UiNode, { readonly grab: number; readonly kind: "list" | "opt" }>();
+const prefsScrollbarDrags = new WeakMap<UiNode, ScrollbarDrag & { readonly kind: "list" | "opt" }>();
 
 function clearPrefsScroll(node: UiNode, key: typeof PREFS_SCROLL | typeof PREFS_OPTION_SCROLL): void {
 	const pin = nodeState<PrefsScrollPin | null>(node, key, () => null);
 	if (pin.peek() !== null) pin.set(null);
+}
+
+function clearPrefsOptionDrag(node: UiNode): void {
+	const drag = nodeState(node, PREFS_DRAG, () => undefined as { from: string; to: string } | undefined);
+	if (drag.peek() !== undefined) drag.set(undefined);
 }
 
 function setPrefsScroll(node: UiNode, meta: PrefsScrollbarMeta, nextStart: number): void {
@@ -251,6 +257,21 @@ function setPrefsScroll(node: UiNode, meta: PrefsScrollbarMeta, nextStart: numbe
 		count: meta.total,
 		...(meta.context !== undefined ? { context: meta.context } : {}),
 	});
+}
+
+function advancePinnedPrefsWheel(
+	node: UiNode,
+	meta: PrefsScrollbarMeta | undefined,
+	kind: "list" | "opt",
+	delta: number,
+): boolean {
+	if (!meta || meta.kind !== kind) return false;
+	const key = kind === "opt" ? PREFS_OPTION_SCROLL : PREFS_SCROLL;
+	const pin = nodeState<PrefsScrollPin | null>(node, key, () => null).peek();
+	const currentStart = peekPrefsScrollPin(pin, meta.selected, meta.total, meta.context);
+	if (currentStart === undefined) return false;
+	setPrefsScroll(node, meta, currentStart + delta);
+	return true;
 }
 
 function isPrefsNavigationKey(key: KeyEvent): boolean {
@@ -335,6 +356,7 @@ defineWidget("prefs", {
 		return pointer(node, props, mouse, at, cx, hit);
 	},
 	leave(node) {
+		clearPrefsOptionDrag(node);
 		const hover = nodeState(node, PREFS_HOVER, () => undefined as string | undefined);
 		if (hover.peek() !== undefined) hover.set(undefined);
 		const tabHover = nodeState(node, PREFS_TAB_HOVER, () => undefined as string | undefined);
@@ -358,8 +380,8 @@ function pointer(
 		const meta = prefsScrollbarOf(hit);
 		if (meta && meta.kind === barDrag.kind) {
 			const geom = scrollbarGeometry(meta.total, meta.start, meta.visible, meta.height);
-			const next = scrollbarOffsetForRow(geom, at.row, barDrag.grab);
-			if (next !== meta.start) setPrefsScroll(node, meta, next);
+			const next = scrollbarDragOffset(geom, barDrag, at.row);
+			if (next !== undefined && next !== meta.start) setPrefsScroll(node, meta, next);
 		}
 		if (mouse.action === "release") prefsScrollbarDrags.delete(node);
 		return true;
@@ -376,12 +398,17 @@ function pointer(
 		const optionHover = nodeState(node, PREFS_OPTION_HOVER, () => undefined as number | undefined);
 		const options = row.control.k === "multi" ? row.control.options : menuOptions(row.control);
 		if (item === PREFS_OPT_SCROLLBAR_HIT) {
+			if (mouse.action === "release") {
+				clearPrefsOptionDrag(node);
+				return true;
+			}
 			if (mouse.action === "press" && mouse.button === "left") {
+				clearPrefsOptionDrag(node);
 				const meta = prefsScrollbarOf(hit);
 				if (meta && meta.kind === "opt") {
 					const geom = scrollbarGeometry(meta.total, meta.start, meta.visible, meta.height);
 					const { grab, jump } = beginScrollbarDrag(geom, at.row);
-					prefsScrollbarDrags.set(node, { grab, kind: "opt" });
+					prefsScrollbarDrags.set(node, { grab, pressRow: at.row, moved: false, kind: "opt" });
 					cx.capturePointer?.(() => {
 						prefsScrollbarDrags.delete(node);
 					});
@@ -391,15 +418,12 @@ function pointer(
 			}
 			if (wheel !== 0 && mouse.action === "press") {
 				const meta = prefsScrollbarOf(hit);
-				if (meta?.kind === "opt" && meta.pinned === true) {
-					setPrefsScroll(node, meta, meta.start + wheel);
-					return true;
-				}
+				if (advancePinnedPrefsWheel(node, meta, "opt", wheel)) return true;
 				clearPrefsScroll(node, PREFS_OPTION_SCROLL);
 				editingKey(node, row, editing.option, { id: wheel < 0 ? "up" : "down", kind: "press", raw: "" }, cx);
 				return true;
 			}
-			if (mouse.action === "move") {
+			if (mouse.action === "move" || mouse.action === "drag") {
 				optionHover.set(undefined);
 				return true;
 			}
@@ -407,15 +431,13 @@ function pointer(
 		}
 		// Only the option rows take the pointer while an editor is open.
 		if (kind !== "opt") {
-			if (mouse.action === "move") optionHover.set(undefined);
+			if (mouse.action === "move" || mouse.action === "drag") optionHover.set(undefined);
+			if (mouse.action === "release") clearPrefsOptionDrag(node);
 			return true;
 		}
 		if (wheel !== 0) {
 			const meta = prefsScrollbarOf(hit);
-			if (meta?.kind === "opt" && meta.pinned === true) {
-				setPrefsScroll(node, meta, meta.start + wheel);
-				return true;
-			}
+			if (advancePinnedPrefsWheel(node, meta, "opt", wheel)) return true;
 			clearPrefsScroll(node, PREFS_OPTION_SCROLL);
 			editingKey(node, row, editing.option, { id: wheel < 0 ? "up" : "down", kind: "press", raw: "" }, cx);
 			return true;
@@ -440,6 +462,7 @@ function pointer(
 				return true;
 			}
 			if (mouse.action === "release") {
+				if (mouse.button !== "left" && mouse.button !== "none") return true;
 				const pressed = drag();
 				drag.set(undefined);
 				if (!pressed) return true;
@@ -473,7 +496,7 @@ function pointer(
 		if (meta && meta.kind === "list") {
 			const geom = scrollbarGeometry(meta.total, meta.start, meta.visible, meta.height);
 			const { grab, jump } = beginScrollbarDrag(geom, at.row);
-			prefsScrollbarDrags.set(node, { grab, kind: "list" });
+			prefsScrollbarDrags.set(node, { grab, pressRow: at.row, moved: false, kind: "list" });
 			cx.capturePointer?.(() => {
 				prefsScrollbarDrags.delete(node);
 			});
@@ -484,10 +507,7 @@ function pointer(
 	if (wheel !== 0) {
 		if (kind === "row" || kind === "content" || item === PREFS_SCROLLBAR_HIT) {
 			const meta = prefsScrollbarOf(hit);
-			if (meta?.kind === "list" && meta.pinned === true) {
-				setPrefsScroll(node, meta, meta.start + wheel);
-				return true;
-			}
+			if (advancePinnedPrefsWheel(node, meta, "list", wheel)) return true;
 			clearPrefsScroll(node, PREFS_SCROLL);
 			moveRow(node, wheel, false, cx);
 		}

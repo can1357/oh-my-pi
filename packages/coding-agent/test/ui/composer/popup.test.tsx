@@ -756,4 +756,143 @@ describe("composer completion dropdown mouse interaction", () => {
 		mentionTerm.render();
 		expect(mentionTerm.screen().some(line => line.includes("f-15.ts"))).toBe(true);
 	});
+
+	test("wheel bursts before repaint advance by two steps and stationary thumb click preserves start=1 in slash and mention popups", () => {
+		// 1. Slash autocomplete (20 items, 6 visible).
+		const commands: LiveAutocompleteItem[] = Array.from({ length: 20 }, (_, i) => ({
+			value: `cmd-${String(i).padStart(2, "0")}`,
+			label: `cmd-${String(i).padStart(2, "0")}`,
+			description: `Description ${i}`,
+		}));
+		const slashComposer = createRoot(
+			() => new Composer({ shape: "box", autocomplete: slashProvider(commands), autocompleteMaxVisible: 6 }),
+		);
+		const slashTerm = createTestTerminal(() => ({ dock: slashComposer.node }), {
+			columns: 60,
+			rows: 16,
+			theme,
+			screen: () => "fullscreen",
+		});
+		mounted.push(slashTerm);
+		slashTerm.focus(slashComposer.field);
+		slashTerm.type("/");
+		slashTerm.render();
+
+		const slashRow0 = slashTerm.screen().findIndex(line => line.includes("cmd-00"));
+		expect(slashRow0).toBeGreaterThan(-1);
+		const slashBarCol = slashTerm.screen()[slashRow0]!.length - 1;
+
+		// Wheel down once to start=1 (thumb still rounds to row 0); stationary thumb click must stay at cmd-01.
+		slashTerm.mouse({ action: "press", button: "wheel-down", row: slashRow0, col: 6, mods: [] });
+		slashTerm.render();
+		expect(slashTerm.screen()[slashRow0]).toContain("cmd-01");
+		expect(slashTerm.screen()[slashRow0]![slashBarCol]).toBe("█");
+		slashTerm.mouse({ action: "press", button: "left", row: slashRow0, col: slashBarCol, mods: [] });
+		slashTerm.mouse({ action: "release", button: "left", row: slashRow0, col: slashBarCol, mods: [] });
+		slashTerm.render();
+		expect(slashTerm.screen()[slashRow0]).toContain("cmd-01");
+		expect(slashTerm.screen().some(line => line.includes("cmd-00"))).toBe(false);
+
+		// Two wheel-down dispatches before one render must advance from cmd-01 -> cmd-03 (not cmd-02).
+		slashTerm.backend.dispatch({
+			type: "mouse",
+			mouse: { action: "press", button: "wheel-down", row: slashRow0 + 1, col: 6, mods: [] },
+		});
+		slashTerm.backend.dispatch({
+			type: "mouse",
+			mouse: { action: "press", button: "wheel-down", row: slashRow0 + 1, col: 6, mods: [] },
+		});
+		slashTerm.render();
+		expect(slashTerm.screen()[slashRow0]).toContain("cmd-03");
+
+		// 2. @ mention picker (20 files, 6 visible).
+		const files = Array.from({ length: 20 }, (_, i) => `file-${String(i).padStart(2, "0")}.ts`);
+		const mentionComposer = createRoot(
+			() => new Composer({ shape: "box", autocomplete: mentionProvider(files), autocompleteMaxVisible: 6 }),
+		);
+		const mentionTerm = createTestTerminal(() => ({ dock: mentionComposer.node }), {
+			columns: 60,
+			rows: 16,
+			theme,
+			screen: () => "fullscreen",
+		});
+		mounted.push(mentionTerm);
+		mentionTerm.focus(mentionComposer.field);
+		mentionTerm.type("@");
+		mentionTerm.render();
+
+		const mentionListTop = mentionTerm.screen().findIndex(line => line.includes("Files (20)"));
+		expect(mentionListTop).toBeGreaterThan(-1);
+		const mentionBarCol = mentionTerm.screen()[mentionListTop]!.length - 1;
+
+		// Wheel down once to start=1 (thumb still rounds to row 0); stationary thumb click must stay at file-00.ts.
+		mentionTerm.mouse({ action: "press", button: "wheel-down", row: mentionListTop, col: 6, mods: [] });
+		mentionTerm.render();
+		expect(mentionTerm.screen()[mentionListTop]).toContain("file-00.ts");
+		expect(mentionTerm.screen()[mentionListTop]![mentionBarCol]).toBe("█");
+		mentionTerm.mouse({ action: "press", button: "left", row: mentionListTop, col: mentionBarCol, mods: [] });
+		mentionTerm.mouse({ action: "release", button: "left", row: mentionListTop, col: mentionBarCol, mods: [] });
+		mentionTerm.render();
+		expect(mentionTerm.screen()[mentionListTop]).toContain("file-00.ts");
+		expect(mentionTerm.screen().some(line => line.includes("Files (20)"))).toBe(false);
+
+		// Two wheel-down dispatches before one render must advance from start=1 (file-00.ts) -> start=3 (file-02.ts).
+		mentionTerm.backend.dispatch({
+			type: "mouse",
+			mouse: { action: "press", button: "wheel-down", row: mentionListTop + 1, col: 6, mods: [] },
+		});
+		mentionTerm.backend.dispatch({
+			type: "mouse",
+			mouse: { action: "press", button: "wheel-down", row: mentionListTop + 1, col: 6, mods: [] },
+		});
+		mentionTerm.render();
+		expect(mentionTerm.screen()[mentionListTop]).toContain("file-02.ts");
+	});
+
+	test("wide @ mention picker spans full 140 columns and aligns scope tab hits with the rule-inset strip", () => {
+		const files = Array.from({ length: 18 }, (_, i) => `wide-file-${String(i).padStart(2, "0")}.ts`);
+		const composer = createRoot(
+			() => new Composer({ shape: "box", autocomplete: mentionProvider(files), autocompleteMaxVisible: 6 }),
+		);
+		const term = createTestTerminal(() => ({ dock: composer.node }), {
+			columns: 140,
+			rows: 16,
+			theme,
+			screen: () => "fullscreen",
+		});
+		mounted.push(term);
+		term.focus(composer.field);
+		term.type("@");
+		term.render();
+
+		const screen = term.screen();
+		const scopeRow = screen.findIndex(line => line.includes("Models"));
+		expect(scopeRow).toBeGreaterThan(-1);
+		const scopeLine = screen[scopeRow]!;
+		const horizontal = theme.symbols.box.horizontal;
+		// Leading two rule cells + trailing rule to the right edge (406466678da).
+		expect(scopeLine.startsWith(horizontal.repeat(2))).toBe(true);
+		expect(scopeLine.endsWith(horizontal)).toBe(true);
+		expect(visibleWidth(scopeLine)).toBe(140);
+
+		// Full-width row layout puts the scrollbar at the terminal's last column (139), not capped at 108 (e31058a3fe5).
+		const listTop = screen.findIndex(line => line.includes("Files (18)"));
+		expect(listTop).toBeGreaterThan(-1);
+		expect(visibleWidth(screen[listTop]!)).toBe(140);
+		expect(screen[listTop]![139]).toBe("█");
+
+		// Clicking the leading rule cells (col 0..1) or trailing rule must NOT switch scope.
+		term.mouse({ action: "press", button: "left", row: scopeRow, col: 0, mods: [] });
+		term.mouse({ action: "press", button: "left", row: scopeRow, col: 1, mods: [] });
+		term.mouse({ action: "press", button: "left", row: scopeRow, col: 138, mods: [] });
+		term.render();
+		expect(composer.text()).toBe("@");
+
+		// Clicking the exact "Models" tab text inside the rule-inset strip switches to the Models scope.
+		const modelsCol = scopeLine.indexOf("Models");
+		expect(modelsCol).toBeGreaterThan(2);
+		term.mouse({ action: "press", button: "left", row: scopeRow, col: modelsCol + 1, mods: [] });
+		term.render();
+		expect(composer.text()).toBe("@m:");
+	});
 });

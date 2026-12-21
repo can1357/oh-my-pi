@@ -31,7 +31,15 @@ import type { UiNode } from "../../node";
 import type { Theme } from "../../theme/contract";
 import { formatKeyCaps, keyHintPlatform, keyStyleOf } from "../../theme/keys";
 import { padTo, spaces, truncate, visibleWidth, wrap } from "../../text/width";
-import { type Block, definePainter, EMPTY_BLOCK, type Hit, type PaintContext, type Painter } from "../paint";
+import {
+	type Block,
+	definePainter,
+	EMPTY_BLOCK,
+	type Hit,
+	type PaintContext,
+	type PaintedPickerScrollbar,
+	type Painter,
+} from "../paint";
 import { nodeState } from "../widgets";
 import { stack, styledText } from "./layout";
 
@@ -74,6 +82,8 @@ export type PickerTerm = {
 	readonly hintWrap?: boolean;
 	/** Paragraphs under the hint, wrapped; `""` is a blank row. */
 	readonly notes?: readonly TspText[];
+	/** Extra key ids that navigate the list when consumed by `onKey` (e.g. `["left", "right"]` for paging). */
+	readonly navKeys?: readonly string[];
 };
 
 /** The picker's `term` facts (empty when absent). */
@@ -142,52 +152,33 @@ export const PICKER_SCROLL = "scroll";
 /** Picker state: bumped whenever a manual scroll pin retires so cached size slots invalidate. */
 const PICKER_SCROLL_REV = "scroll.rev";
 
-/** Pinned viewport start from scrollbar interaction. */
+/** Pinned viewport start from scrollbar interaction (or a click-anchor keeping the clicked row in place). */
 export interface PickerScrollPin {
 	readonly start: number;
 	readonly selected: string | null | undefined;
 	readonly count: number;
 	readonly query?: string | null;
 	readonly context?: string;
+	/**
+	 * When true, this entry anchors the viewport after a row click so the newly selected row stays
+	 * under the pointer without recentering, while wheel/key input stays in selection-following mode.
+	 */
+	readonly following?: boolean;
 }
 
 /** Scrollbar geometry of a painted overflowing picker list. */
-export interface PickerScrollbarMeta {
-	readonly total: number;
-	readonly start: number;
-	readonly visible: number;
-	readonly height: number;
-	readonly selected: string | null | undefined;
-	/** Whether the last paint honored an active manual scrollbar pin. */
-	readonly pinned?: boolean;
-	/** Opaque painter context key (e.g. session title/search or tree filter) mirrored onto `PickerScrollPin`. */
-	readonly context?: string;
-	/** Custom scroll setter for pickers whose backing model owns scroll state (e.g. `ModelBrowserState`). */
-	readonly setStart?: (nextStart: number) => void;
-	/** Custom wheel handler for pickers whose backing model owns scroll state. */
-	readonly pan?: (delta: number) => void;
-}
-
-const kPickerScrollbarMeta = Symbol("pi-tui.picker.scrollbar-meta");
-
-interface PickerScrollbarHitMeta extends PickerScrollbarMeta {
-	readonly [kPickerScrollbarMeta]: true;
-}
-
-function isPickerScrollbarHitMeta(value: unknown): value is PickerScrollbarHitMeta {
-	return typeof value === "object" && value !== null && kPickerScrollbarMeta in value;
-}
+export type PickerScrollbarMeta = Omit<PaintedPickerScrollbar, "kind">;
 
 /** Read the painted scrollbar geometry carried on `hit`, if any. */
 export function pickerScrollbarOf(hit: Hit | undefined): PickerScrollbarMeta | undefined {
-	return hit && isPickerScrollbarHitMeta(hit.meta) ? hit.meta : undefined;
+	return hit?.scrollbar?.kind === "picker" ? hit.scrollbar : undefined;
 }
 
 /** Attach immutable scrollbar metadata to every hit of `node` in `hits` (no-op when `meta` is undefined). */
 export function withPickerScrollbar(node: UiNode, hits: readonly Hit[], meta: PickerScrollbarMeta | undefined): Hit[] {
 	if (!meta) return [...hits];
-	const tagged = Object.freeze<PickerScrollbarHitMeta>({ ...meta, [kPickerScrollbarMeta]: true });
-	return hits.map(hit => (hit.node === node ? { ...hit, meta: tagged } : hit));
+	const scrollbar = Object.freeze<PaintedPickerScrollbar>({ ...meta, kind: "picker" });
+	return hits.map(hit => (hit.node === node ? { ...hit, scrollbar } : hit));
 }
 
 const expiredPickerPins = new WeakSet<PickerScrollPin>();
@@ -273,8 +264,11 @@ export function pickerScrollWindow(
 	const pinnedStart = resolvePickerScrollPin(node, pin, selectedId, total, valid && total > visible, query, context);
 	if (total <= visible) return { start: 0, end: total, pinned: false };
 	if (pinnedStart !== undefined) {
+		if (pin?.following === true && selectedIndex >= 0) {
+			return { ...scrollWindow(total, selectedIndex, visible, pinnedStart), pinned: false };
+		}
 		const start = Math.max(0, Math.min(pinnedStart, total - visible));
-		return { start, end: start + visible, pinned: true };
+		return { start, end: start + visible, pinned: pin?.following !== true };
 	}
 	return { ...scrollWindow(total, selectedIndex, visible, from), pinned: false };
 }
@@ -305,6 +299,23 @@ export function scrollbarOffsetForRow(geom: ScrollbarGeometry, row: number, grab
 	if (geom.travel <= 0 || geom.maxStart <= 0) return 0;
 	const thumbTop = Math.max(0, Math.min(geom.travel, row - grab));
 	return Math.round((thumbTop / geom.travel) * geom.maxStart);
+}
+
+/** Active scrollbar drag state tracking the press row so stationary thumb clicks do not jump. */
+export interface ScrollbarDrag {
+	readonly grab: number;
+	readonly pressRow: number;
+	moved: boolean;
+}
+
+/**
+ * Compute the next scroll offset for a scrollbar drag/release at track-relative `row`, or
+ * `undefined` when the pointer has not yet moved off the row where the drag started.
+ */
+export function scrollbarDragOffset(geom: ScrollbarGeometry, drag: ScrollbarDrag, row: number): number | undefined {
+	if (!drag.moved && row === drag.pressRow) return undefined;
+	drag.moved = true;
+	return scrollbarOffsetForRow(geom, row, drag.grab);
 }
 
 /**
@@ -564,6 +575,7 @@ export function paintPickerList(
 			visible,
 			height: end - start,
 			selected: props.selected,
+			query: props.query,
 			pinned,
 		};
 		return { rows, hits: withPickerScrollbar(node, hits, meta), scrollbar: meta };

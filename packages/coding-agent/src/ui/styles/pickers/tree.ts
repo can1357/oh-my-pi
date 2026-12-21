@@ -239,6 +239,7 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 				visible: maxRows,
 				height: end - start,
 				selected: props.selected,
+				query: props.query,
 				pinned,
 				context: term.filterLabel,
 			};

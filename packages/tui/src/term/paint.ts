@@ -50,6 +50,71 @@ export interface PaintedField {
 	readonly hitRow?: number;
 }
 
+/** Painted scrollbar geometry for a `picker` hit, preserved across container hit transforms. */
+export interface PaintedPickerScrollbar {
+	readonly kind: "picker";
+	readonly total: number;
+	readonly start: number;
+	readonly visible: number;
+	readonly height: number;
+	readonly selected: string | null | undefined;
+	/** `props.query` observed when this block was painted, to reject stale hits after a query edit. */
+	readonly query?: string | null;
+	/** Whether the last paint honored an active manual scrollbar pin. */
+	readonly pinned?: boolean;
+	/** Opaque painter context key (e.g. session title/search or tree filter) mirrored onto `PickerScrollPin`. */
+	readonly context?: string;
+	/** Custom scroll setter for pickers whose backing model owns scroll state (e.g. `ModelBrowserState`). */
+	readonly setStart?: (nextStart: number) => void;
+	/** Custom wheel handler for pickers whose backing model owns scroll state. */
+	readonly pan?: (delta: number) => void;
+}
+
+/** Painted scrollbar geometry for a `prefs` list or option-editor hit. */
+export interface PaintedPrefsScrollbar {
+	readonly kind: "prefs-list" | "prefs-opt";
+	readonly total: number;
+	readonly start: number;
+	readonly visible: number;
+	readonly height: number;
+	readonly selected: string | undefined;
+	/** Whether the last paint honored an active manual scrollbar pin. */
+	readonly pinned?: boolean;
+	/** Opaque painter context key (page/query/search or row/draft) mirrored onto `PrefsScrollPin`. */
+	readonly context?: string;
+}
+
+/** Painted scrollbar geometry for a variable-height list popup (e.g. composer autocomplete). */
+export interface PaintedVariableScrollbar {
+	readonly kind: "variable";
+	readonly total: number;
+	readonly visible: number;
+	readonly height: number;
+	readonly first: number;
+	readonly maxFirst: number;
+	readonly offsets: readonly number[];
+	readonly selected: string | undefined;
+	readonly signature: string;
+}
+
+/** Painted scrollbar geometry for a fixed-height row popup (e.g. composer mention picker). */
+export interface PaintedRowsScrollbar {
+	readonly kind: "rows";
+	readonly total: number;
+	readonly start: number;
+	readonly visible: number;
+	readonly height: number;
+	readonly selectedId: string | undefined;
+	readonly signature: string;
+}
+
+/** Immutable scrollbar geometry from one paint, carried on hits without untyped metadata. */
+export type PaintedScrollbar =
+	| PaintedPickerScrollbar
+	| PaintedPrefsScrollbar
+	| PaintedVariableScrollbar
+	| PaintedRowsScrollbar;
+
 /** A rectangle inside a block that a mouse event resolves to. */
 export interface Hit {
 	readonly row: number;
@@ -64,6 +129,8 @@ export interface Hit {
 	readonly act?: string;
 	/** Painted viewport geometry for an `editor`/`input` hit, preserved across container hit transforms. */
 	readonly field?: PaintedField;
+	/** Painted scrollbar geometry for a scrollable list/popup/prefs hit, preserved across container transforms. */
+	readonly scrollbar?: PaintedScrollbar;
 }
 
 /** What a painter returns: rows (none wider than the width it got), plus cursor and hit regions. */
@@ -134,6 +201,41 @@ function samePaintedField(a: PaintedField | undefined, b: PaintedField | undefin
 	return true;
 }
 
+function samePaintedScrollbar(a: PaintedScrollbar | undefined, b: PaintedScrollbar | undefined): boolean {
+	if (a === b) return true;
+	if (!a || !b || a.total !== b.total || a.visible !== b.visible || a.height !== b.height) return false;
+	if (a.kind === "picker" && b.kind === "picker") {
+		return (
+			a.start === b.start &&
+			a.selected === b.selected &&
+			a.query === b.query &&
+			a.pinned === b.pinned &&
+			a.context === b.context &&
+			a.setStart === b.setStart &&
+			a.pan === b.pan
+		);
+	}
+	if ((a.kind === "prefs-list" || a.kind === "prefs-opt") && a.kind === b.kind) {
+		return a.start === b.start && a.selected === b.selected && a.pinned === b.pinned && a.context === b.context;
+	}
+	if (a.kind === "variable" && b.kind === "variable") {
+		if (
+			a.first !== b.first ||
+			a.maxFirst !== b.maxFirst ||
+			a.selected !== b.selected ||
+			a.signature !== b.signature ||
+			a.offsets.length !== b.offsets.length
+		)
+			return false;
+		for (let i = 0; i < a.offsets.length; i++) if (a.offsets[i] !== b.offsets[i]) return false;
+		return true;
+	}
+	if (a.kind === "rows" && b.kind === "rows") {
+		return a.start === b.start && a.selectedId === b.selectedId && a.signature === b.signature;
+	}
+	return false;
+}
+
 /** Every observable part of the block counts, including pointer routing when no cell changed. */
 function sameBlock(a: Block, b: Block): boolean {
 	if (a === b) return true;
@@ -168,7 +270,8 @@ function sameBlock(a: Block, b: Block): boolean {
 					x.col !== y.col ||
 					x.width !== y.width ||
 					x.height !== y.height ||
-					!samePaintedField(x.field, y.field))
+					!samePaintedField(x.field, y.field) ||
+					!samePaintedScrollbar(x.scrollbar, y.scrollbar))
 			)
 				return false;
 		}

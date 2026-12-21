@@ -10,6 +10,7 @@ import {
 	type PickerScrollPin,
 	pickerTerm,
 	resolvePickerScrollPin,
+	scrollWindow,
 	withPickerScrollbar,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
@@ -42,10 +43,25 @@ function paint(node: UiNode, cx: PaintContext): Block {
 	);
 	const hover = items.findIndex(item => item.id === hoverId);
 	const visible = Math.min(items.length, PLUGIN_SELECTOR_ROWS);
+	const effectiveStart =
+		pinnedStart === undefined
+			? undefined
+			: pin?.following === true
+				? scrollWindow(items.length, selected, visible, pinnedStart).start
+				: pinnedStart;
 	const list =
 		items.length === 0
 			? undefined
-			: selectList(theme, options, selected, body, visible, hover >= 0 ? hover : undefined, undefined, pinnedStart);
+			: selectList(
+					theme,
+					options,
+					selected,
+					body,
+					visible,
+					hover >= 0 ? hover : undefined,
+					undefined,
+					effectiveStart,
+				);
 	const box = theme.symbols.box;
 	const border = (text: string): string => theme.fg("border", text);
 	const inner = Math.max(0, width - 2);
@@ -103,7 +119,8 @@ function paint(node: UiNode, cx: PaintContext): Block {
 			visible,
 			height: visible,
 			selected: props.selected,
-			pinned: pinnedStart !== undefined,
+			query: props.query,
+			pinned: pinnedStart !== undefined && pin?.following !== true,
 		};
 	}
 	return {

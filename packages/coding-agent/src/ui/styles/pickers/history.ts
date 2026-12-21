@@ -131,6 +131,7 @@ function paintHistory(node: UiNode, cx: PaintContext): Block {
 				visible,
 				height: end - start,
 				selected: props.selected,
+				query: props.query,
 				pinned,
 			};
 		}

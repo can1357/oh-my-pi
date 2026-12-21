@@ -75,7 +75,8 @@ defineWidget("menu", {
 		}
 		if (mouse.action !== "press" || mouse.button !== "left") return false;
 		const id = hit?.item;
-		if (!id) {
+		if (id === undefined) return false;
+		if (id === "") {
 			toggle(node, cx);
 			return true;
 		}
