@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added native web search for Z.AI and Zhipu GLM models as an explicit `web` role choice: a GLM model configured for the `web` role runs Z.AI's Web Search API on its own key and endpoint. A GLM session does not reach the per-call-billed API automatically ([#23439](https://github.com/can1357/oh-my-pi/pull/23439) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.8.7] - 2026-12-21
 
 ### Breaking Changes
