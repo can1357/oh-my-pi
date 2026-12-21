@@ -1576,6 +1576,109 @@ describe("Coding Agent Tools", () => {
 			expect(getTextOutput(result)).toContain("still-executed");
 			expect(result.details?.cwd).toBeUndefined();
 		});
+
+		it.each([
+			{
+				name: "a semicolon",
+				command: "cd does-not-exist && echo first; echo still-executed",
+				expected: "still-executed",
+			},
+			{
+				name: "an OR list",
+				command: "cd does-not-exist && echo first || echo fallback",
+				expected: "fallback",
+			},
+			{
+				name: "a newline",
+				command: "cd does-not-exist && echo first\necho still-executed",
+				expected: "still-executed",
+			},
+			{
+				name: "a newline after a conditional expression",
+				command: "cd does-not-exist && [[ true && true ]]\necho still-executed",
+				expected: "still-executed",
+			},
+			{
+				name: "a non-directory target",
+				command: "cd plain-file && echo first; echo still-executed",
+				expected: "still-executed",
+				createFile: true,
+			},
+		])("preserves shell semantics for a leading cd with $name", async ({ command, expected, createFile }) => {
+			if (createFile) put("plain-file", "not a directory\n");
+			const executeBash = vi.spyOn(bashExecutor, "executeBash");
+
+			const result = await bashTool.execute("bash", { command });
+			const output = getTextOutput(result);
+			expect(executeBash.mock.calls[0]?.[0]).toBe(command);
+			expect(output).toContain(expected);
+			expect(output).not.toContain("first");
+			expect(result.details?.cwd).toBeUndefined();
+		});
+
+		it.skipIf(process.platform === "win32").each([
+			["a plain background list", "cd sub-dir && true & pwd"],
+			["ANSI-C quotes before a background list", "cd sub-dir && echo $'\\'' & echo $'\\'' && pwd"],
+		])("keeps a leading cd && inside %s", async (_name, command) => {
+			put("sub-dir/");
+			const executeBash = vi.spyOn(bashExecutor, "executeBash");
+
+			const result = await bashTool.execute("bash", { command });
+			const directories = getTextOutput(result)
+				.split("\n")
+				.map(line => line.trim());
+			expect(executeBash.mock.calls[0]?.[0]).toBe(command);
+			expect(directories).toContain(fs.realpathSync(testDir));
+			expect(directories).not.toContain(path.join(fs.realpathSync(testDir), "sub-dir"));
+		});
+
+		it("hoists a leading cd && across a list operator onto an existing directory", async () => {
+			put("sub-dir/");
+			const executeBash = vi.spyOn(bashExecutor, "executeBash");
+
+			const result = await bashTool.execute("bash", { command: "cd sub-dir && pwd; pwd" });
+			expect(executeBash.mock.calls[0]?.[0]).toBe("pwd; pwd");
+			expect(executeBash.mock.calls[0]?.[1]?.cwd).toBe(path.join(testDir, "sub-dir"));
+			expect(result.details?.cwd).toBe(path.join(testDir, "sub-dir"));
+		});
+
+		it.each([
+			["parentheses", "cd does-not-exist && (echo first; echo nested); echo still-executed"],
+			["braces", "cd does-not-exist && { echo first; echo nested; }; echo still-executed"],
+			["command substitution", "cd does-not-exist && echo $(echo first; echo nested); echo still-executed"],
+			["backticks", "cd does-not-exist && echo `echo first; echo nested`; echo still-executed"],
+			["a heredoc", "cd does-not-exist && : <<'EOF'\nfirst; & ||\nEOF\necho still-executed"],
+		])("preserves shell semantics for %s in a leading cd remainder", async (_syntax, command) => {
+			const result = await bashTool.execute("bash", { command });
+			const output = getTextOutput(result);
+			expect(output).toContain("still-executed");
+			expect(output).not.toContain("first");
+			expect(output).not.toContain("nested");
+		});
+
+		it("ignores quoted, escaped, and redirection ampersands in a guarded cd remainder", async () => {
+			put("sub-dir/");
+			const tool = toolWith(BashTool, { "bashInterceptor.patterns": [] });
+			const executeBash = vi.spyOn(bashExecutor, "executeBash");
+			const rest = String.raw`printf '%s\n' '&' \& 2>&1 |& cat`;
+
+			const result = await tool.execute("bash", { command: `cd sub-dir && ${rest}` });
+			expect(executeBash.mock.calls[0]?.[0]).toBe(rest);
+			expect(executeBash.mock.calls[0]?.[1]?.cwd).toBe(path.join(testDir, "sub-dir"));
+			expect(getTextOutput(result)).toContain("&");
+		});
+
+		it("leaves a virtual leading cd target with a list operator to the shell", async () => {
+			const tool = toolWith(BashTool, { "bashInterceptor.enabled": false });
+			const executeBash = vi.spyOn(bashExecutor, "executeBash");
+			const command = "cd skill://does-not-exist && echo first; echo still-executed";
+
+			const result = await tool.execute("bash", { command });
+			expect(executeBash.mock.calls[0]?.[0]).toBe(command);
+			expect(getTextOutput(result)).toContain("still-executed");
+			expect(getTextOutput(result)).not.toContain("first");
+			expect(result.details?.cwd).toBeUndefined();
+		});
 	});
 
 	describe("search tool", () => {

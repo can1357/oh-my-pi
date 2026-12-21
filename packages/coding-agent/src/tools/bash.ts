@@ -109,6 +109,7 @@ import {
 	NON_POSIX_CONTROL_RE,
 } from "./bash-approval-policy";
 import {
+	classifyLeadingCdRemainder,
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
 	lexShellCommand,
@@ -2065,19 +2066,22 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working
 		// directory. The scanner captures only a single path token and defers to the
 		// shell for anything else (redirects, extra args, shell expansion), so it
-		// never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`. `&&` always
-		// hoists: a missing directory fails early, as the shell would short-circuit.
-		// `;` runs the rest even when `cd` fails, so it hoists only onto an existing
-		// host directory; anything else (URL targets included) stays with the shell.
-		// The target is a shell path: `/` is the filesystem root.
+		// never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`. A plain `&&`
+		// chain short-circuits as a whole. When a top-level `;`, newline, or `||`
+		// lets later statements run after a failed `cd`, hoist only onto an existing
+		// host directory. Background `&` and syntax the scanner cannot flatten always
+		// stay with the shell; `;` uses the same existing-directory check. URL targets
+		// never use the host check. The target is a shell path: `/` is the filesystem root.
 		let cwd: string | undefined;
 		const cd = extractLeadingCdTarget(command);
+		const cdRemainder = cd?.separator === "&&" ? classifyLeadingCdRemainder(cd.rest) : undefined;
 		const virtualTarget = cd !== null && InternalUrlRouter.instance().canHandle(cd.path);
-		const semicolonDirectory =
-			cd?.separator === ";" &&
-			!virtualTarget &&
-			(await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null))?.isDirectory();
-		if (cd && (cd.separator === "&&" || semicolonDirectory === true)) {
+		const checkHostDirectory = cd !== null && !virtualTarget && (cd.separator === ";" || cdRemainder === "list");
+		const hostDirectory =
+			checkHostDirectory &&
+			(await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null))?.isDirectory() ===
+				true;
+		if (cd && ((cd.separator === "&&" && cdRemainder === "and-chain") || hostDirectory)) {
 			cwd = cd.path;
 			command = cd.rest;
 			if (cd.separator === ";") ran.cdSeparator = ";";
