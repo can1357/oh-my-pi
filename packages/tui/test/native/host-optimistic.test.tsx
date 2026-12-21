@@ -72,15 +72,7 @@ async function launch(
 			conpty: false,
 			tmux: () => null,
 			probeTimeoutMs,
-			sink: {
-				write,
-				flush: () => Promise.resolve(),
-				onIdle: callback => {
-					callback();
-					return () => {};
-				},
-				discardQueued: () => {},
-			},
+			sink: { write, flush: () => Promise.resolve() },
 			stdin,
 			stdout: Object.assign(new EventEmitter(), { columns: 40, rows: 10 }),
 			events: new EventEmitter(),
@@ -217,9 +209,7 @@ describe("startHost optimistic native start in a Tern pane", () => {
 		expect(h.host.native).toBe(false);
 		expect(h.sent("o")).toBe(0);
 	});
-});
 
-describe("startHost native surface ownership", () => {
 	it("publishes nothing for a start cancelled while its handshake was pending", async () => {
 		const stdin = new Stdin();
 		const surface = createSurface(() => ({ main: <text>stale</text> }));
@@ -247,20 +237,7 @@ describe("startHost native surface ownership", () => {
 		stdin.emit("data", Buffer.from(HELLO_REPLY + DA1.repeat(3)));
 		await expect(starting).rejects.toThrow("terminal stopped during startup");
 		surface.dispose();
-		expect([nativeRendering(), nativeTspConnection() === connection]).toEqual([true, true]);
-	});
-
-	it("leaves a newer host's native surface published when an older one stops", async () => {
-		const older = await start(TERN);
-		const newer = await start(TERN);
-		// Both terminals confirm their surfaces, so neither falls back to rows meanwhile.
-		older.feed(HELLO_REPLY + DA1.repeat(3));
-		newer.feed(HELLO_REPLY + DA1.repeat(3));
-		const connection = nativeTspConnection();
-		expect([newer.host.native, connection === undefined]).toEqual([true, false]);
-		const stopping = older.host.stop();
-		older.feed(DA1);
-		await stopping;
+		expect(stdin.isRaw).toBe(false);
 		expect([nativeRendering(), nativeTspConnection() === connection]).toEqual([true, true]);
 	});
 });

@@ -266,7 +266,6 @@ import { SSHCommandController } from "./controllers/ssh-command-controller";
 import { TanCommandController } from "./controllers/tan-command-controller";
 import { TodoCommandController } from "./controllers/todo-command-controller";
 import { evaluateLoopCondition, type LoopConditionVerdict } from "./loop-condition";
-import { InteractiveModeStoppedError } from "./interactive-mode-stopped-error";
 import {
 	consumeLoopLimitIteration,
 	createLoopLimitRuntime,
@@ -797,20 +796,15 @@ type PlanPreModelState = {
 	thinkingLevel?: ConfiguredThinkingLevel;
 };
 
-// Process-wide registrations belong to the mode that installed them last: a mode stopped late, after a
-// successor started, must leave the successor's in place.
+// Process-wide registrations belong to the mode that installed them last: a mode stopped again, or stopped late,
+// must leave a successor's in place.
 let approvalOwner: InteractiveMode | undefined;
 let extensionLinksOwner: InteractiveMode | undefined;
-let terminalChromeOwner: InteractiveMode | undefined;
-let providerIconsOwner: InteractiveMode | undefined;
-let todoDescriptionsOwner: InteractiveMode | undefined;
 
 export class InteractiveMode implements InteractiveModeContext {
 	#ownsStartedUi: boolean;
 	#ownsTerminalChrome = false;
-	#initAttempt: AbortController | undefined;
 	#initializing: Promise<void> | undefined;
-	#stopped = false;
 	session: AgentSession;
 	sessionManager: SessionManager;
 	settings: Settings;
@@ -1088,8 +1082,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#hudPillsSyncQueued = true;
 		queueMicrotask(() => {
 			this.#hudPillsSyncQueued = false;
-			// A sync queued before the stop would follow the job manager again after the stop let it go.
-			if (this.#stopped) return;
 			this.#syncHudPills();
 			if (this.#trayShown()) this.#scheduleTraySync();
 			// A tangent's running note lives in the transcript, even if Tern has turned the tray off.
@@ -1539,7 +1531,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#eventBus;
 	}
 	readonly #extensionUiController: ExtensionUiController;
-	/** Settles pending `cfg://` approvals when the mode stops; stays aborted so queued ones deny. */
+	/**
+	 * From one `init` to the next `stop`, which aborts it: an init still in flight ends, pending `cfg://` approvals
+	 * settle, and queued ones deny.
+	 */
 	#dialogLifetime = new AbortController();
 	#cancelStartupBackground: (() => void) | undefined;
 	readonly #inputController: InputController;
@@ -1846,7 +1841,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.syncExtensionLinks();
 			}),
 		);
-		this.#claimProcessViews();
+		this.#claimExtensionLinks();
 
 		// A fresh session's meter keeps the prepainted bar's predicted context until startup reads begin.
 		const startupContext = session.messages.length === 0 ? this.#frame.predictedContext : undefined;
@@ -1932,6 +1927,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			onAssistantAction: (act, message, copyText) => this.#onTranscriptAction(act, message, copyText),
 			messages: this.#messageEnv,
 		});
+		// Transcript images without a file of their own link to a blob copy of their bytes.
+		this.#disposeImageBlobWriter = setImageBlobWriter((data, options) =>
+			this.viewSession.sessionManager.putBlobSync(data, options),
+		);
+		this.#disposeInlineImageLimits = followInlineImageLimits(() => this.shell.size().rows);
 		this.#tray = new TrayFeed(
 			{
 				input: () => {
@@ -2282,7 +2282,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Follow the started host: terminal appearance, mouse, link routing, the tray, frame settings. */
-	#bindShellHost(signal: AbortSignal): void {
+	#bindShellHost(): void {
 		this.#eventBusUnsubscribers.push(cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()));
 		this.shell.transcript.onSelect = href => this.#onTranscriptSelect(href);
 		// Fleet buttons (an unfolded agent's, a job thread's, a receipt's, a wait tile) act on their item.
@@ -2309,13 +2309,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				currentTheme().symbols.preset !== "unicode"
 			)
 				return;
-			void setSymbolPreset("nerd", signal);
+			void setSymbolPreset("nerd");
 		};
 		upgradeGlyphs();
 		this.#eventBusUnsubscribers.push(
 			host.driver.onCapabilities(upgradeGlyphs),
 			host.driver.onCapabilities(updateFigureCell),
-			followTerminal(host.driver, signal),
+			followTerminal(host.driver),
 			host.onFrame(frame => (this.#lastFrame = frame)),
 		);
 		// A palette change Ctrl+L's appearance query reveals recolors the replayed history too.
@@ -2503,37 +2503,35 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#frame.playWelcomeIntro();
 	}
 
+	/** Start the mode. A `stop()` before the start is over ends it: this resolves with `isInitialized` false. */
 	async init(options: InteractiveModeInitOptions = {}): Promise<void> {
-		// A stopped mode is terminal: stop disposed services that only construction acquires.
-		if (this.#stopped) throw new InteractiveModeStoppedError();
-		// Callers join the attempt in flight until it ends, also once `isInitialized` lets events through.
+		// Callers join the start in flight until it ends, also once `isInitialized` lets events through.
 		if (this.#initializing) return this.#initializing;
 		if (this.isInitialized) return;
-		const attempt = new AbortController();
-		this.#initAttempt = attempt;
-		const initializing = this.#init(options, attempt.signal).finally(() => {
-			this.#initializing = undefined;
-		});
+		// A previous stop left the old lifetime aborted; queued approvals must prompt on a live signal.
+		this.#dialogLifetime.abort();
+		this.#dialogLifetime = new AbortController();
+		const { signal } = this.#dialogLifetime;
+		const initializing = this.#init(options, signal)
+			.catch(error => {
+				if (!signal.aborted) throw error;
+			})
+			.finally(() => {
+				if (this.#initializing === initializing) this.#initializing = undefined;
+			});
 		this.#initializing = initializing;
 		return initializing;
 	}
 
-	/** Claim the process-wide link-click answer and transcript image hooks; a stop releases them. */
-	#claimProcessViews(): void {
+	#claimExtensionLinks(): void {
 		extensionLinksOwner = this;
 		setExtensionLinkClicksProvider(() => this.#extensionLinkClicksAvailable());
-		// Re-registered on every claim: a mode constructed since may have replaced them, whatever disposer this one
-		// still holds. Transcript images without a file of their own link to a blob copy of their bytes.
-		this.#disposeImageBlobWriter = setImageBlobWriter((data, options) =>
-			this.viewSession.sessionManager.putBlobSync(data, options),
-		);
-		this.#disposeInlineImageLimits = followInlineImageLimits(() => this.shell.size().rows);
 	}
 
+	/** Every step after an await first checks `signal`: a stopped start installs, starts and publishes nothing more. */
 	async #init(options: InteractiveModeInitOptions, signal: AbortSignal): Promise<void> {
-		this.#claimProcessViews();
+		this.#claimExtensionLinks();
 		// Picker and composer marks show this session's models.yml icons, not another registry's.
-		providerIconsOwner = this;
 		showProviderIconsFrom(this.session.modelRegistry.modelsConfigPath());
 		if (options.suppressWelcomeIntro) this.#frame.welcome.skipIntro();
 		this.#idleMaintenanceActivity.scheduledTurn = target =>
@@ -2575,7 +2573,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		approvalOwner = this;
 		// Process-global consent gate (subagents resolve through it); `Settings.instance` persists the decision to disk.
 		setAutoQaConsentHandler(
-			grievance => this.session.waitForUser(() => this.#promptAutoQaConsent(grievance, signal)),
+			grievance => this.session.waitForUser(() => this.#promptAutoQaConsent(grievance)),
 			Settings.instance,
 		);
 		// cfg:// writes are confirmed here; this session's changes get the settings panel's side effects.
@@ -2624,12 +2622,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			}),
 		);
 
-		todoDescriptionsOwner = this;
 		await logger.time("InteractiveMode.init:todos", () => this.#loadTodoList());
 		signal.throwIfAborted();
 
 		this.#syncFrameSettings();
 		if (!this.#ownsStartedUi) {
+			// Before the start, so that a stop during it reaches the shell.
 			this.#ownsStartedUi = true;
 			try {
 				await this.#startShell(options.clearInitialTerminalHistory === true, signal);
@@ -2642,10 +2640,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			// The keys were wired before the terminal started: it takes enhanced paste now.
 			this.#inputController.enableEnhancedPaste();
 		}
-		this.#bindShellHost(signal);
+		this.#bindShellHost();
 		pushTerminalTitle();
 		this.#ownsTerminalChrome = true;
-		terminalChromeOwner = this;
 		// The one path that releases the teardown latch: a late title write after shutdown cannot reach the parent tab.
 		initTerminalTitleState();
 		setTerminalTitleStateEnabled(cfgTuiTitleState.get(this.settings));
@@ -2694,17 +2691,13 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		const streamCwd = this.sessionManager.getCwd();
 		const publisher = await StreamPublisher.connectLazy({
-			signal,
 			cwd: streamCwd,
 			sessionId: this.sessionManager.getSessionId(),
 			title: path.basename(streamCwd),
 			frames: this.#frameSource(),
 			loadRedactor: () => StreamRedactor.load(streamCwd, cfgStreamRedactPatterns.get(this.settings)),
-			onStatus: status => {
-				if (!signal.aborted) this.statusLine.setModes({ stream: status ?? undefined });
-			},
+			onStatus: status => this.statusLine.setModes({ stream: status ?? undefined }),
 			onChat: message => {
-				if (signal.aborted) return;
 				const chat = truncateToWidth(
 					replaceTabs(sanitizeText(`${message.name}: ${message.text}`)).replace(/[\r\n]+/g, " "),
 					TRUNCATE_LENGTHS.LINE,
@@ -2722,7 +2715,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				cfgStreamRedactPatterns.listen(this.settings, async patterns => {
 					const load = ++redactorLoads;
 					const redactor = await StreamRedactor.load(streamCwd, patterns);
-					if (!signal.aborted && load === redactorLoads) publisher?.setRedactor(redactor);
+					if (load === redactorLoads) this.#streamPublisher?.setRedactor(redactor);
 				}),
 			);
 		}
@@ -2749,19 +2742,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#eventBusUnsubscribers.push(onTranscriptPresentersChanged(() => this.#syncTranscriptPresenters()));
 		this.#applyTranscriptPresenters();
 
-		const releaseBeforeSwitch = this.session.setSessionBeforeSwitchReconciler?.(async () => {
+		this.session.setSessionBeforeSwitchReconciler?.(async () => {
 			await this.#liveCommandController.stop();
-			if (signal.aborted) return;
 			await this.#quiesceVibeForSessionSwitch();
 		});
-		const releaseSwitch = this.session.setSessionSwitchReconciler?.(() =>
-			this.#reconcileModeFromSession({ preserveActiveGoal: true, signal }),
-		);
-		// The stop removes them only while they are still installed: a newer mode on this session may have replaced them.
-		this.#eventBusUnsubscribers.push(() => {
-			releaseBeforeSwitch?.();
-			releaseSwitch?.();
-		});
+		this.session.setSessionSwitchReconciler?.(() => this.#reconcileModeFromSession({ preserveActiveGoal: true }));
 		{
 			// Readiness precedes the restored modes' broadcast: a `mode_changed` handler may act on them.
 			using _hold = this.#holdModeChanges(signal);
@@ -2870,11 +2855,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// These toggles rebuild the system prompt without an event: repaint the context figure behind the rebuild.
 		const repaintAfterPromptRebuild = (): void =>
 			queueMicrotask(() => {
-				void this.session
-					.runToolRegistryMutation(async () => {})
-					.then(() => {
-						if (!signal.aborted) this.statusLine.refresh();
-					});
+				void this.session.runToolRegistryMutation(async () => {}).then(() => this.statusLine.refresh());
 			});
 		for (const cfg of [cfgComputerEnabled, cfgRatchetEnabled, cfgArchiveEnabled, cfgCommitEnabled]) {
 			this.#eventBusUnsubscribers.push(cfg.listen(this.settings, repaintAfterPromptRebuild));
@@ -3450,7 +3431,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/**
 	 * Defer `mode_changed` until a multi-step transition (goal entry/exit, session restore) settles; a restore whose
-	 * startup stopped reports nothing.
+	 * start was stopped (`signal`) reports nothing.
 	 */
 	#holdModeChanges(signal?: AbortSignal): Disposable {
 		this.#modeChangeHolds++;
@@ -4106,7 +4087,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Push the viewed session's link schemes to the Markdown painter (only while links route here); true when changed. */
 	#applyExtensionLinks(): boolean {
-		if (extensionLinksOwner !== this) return false;
 		const viewed = this.viewSession.extensionRunner;
 		viewed?.followSuspension(this.session.extensionRunner);
 		const schemes = this.#extensionLinkClicksAvailable() ? [...(viewed?.getLinkSchemes() ?? [])].sort() : [];
@@ -4592,7 +4572,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			todo.hidden.set(this.#todoHudHidden);
 			todo.descriptions.set(descriptions);
 		});
-		if (todoDescriptionsOwner === this) setActiveTodoDescriptions(descriptions);
+		setActiveTodoDescriptions(descriptions);
 	}
 
 	async #loadTodoList(source: AgentViewSession = this.session): Promise<void> {
@@ -4768,7 +4748,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#pendingPlanModelSwitch = false;
 	}
 
-	/** Apply (or defer) the model/thinking change implied by the resolved plan role; `signal` ends it uncommitted. */
+	/** Apply (or defer) the model/thinking change implied by the resolved plan role; not once `signal` aborted. */
 	async #applyPlanModelTransition(
 		currentModel: Model | undefined,
 		resolved: ResolvedModelRoleValue,
@@ -4784,9 +4764,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#pendingPlanModelSwitch = true;
 		} else if (transition.kind === "apply") {
 			try {
-				await this.session.setModelTemporary(transition.model, transition.thinkingLevel, undefined, signal);
+				await this.session.setModelTemporary(transition.model, transition.thinkingLevel);
 			} catch (error) {
-				// The stop ended the startup that asked for it: a failure is no news to anyone.
+				// Nobody is left to read about a plan model that a stopped start asked for.
 				if (!signal?.aborted)
 					this.showWarning(`Failed to switch to plan model for plan mode: ${errorMessage(error)}`);
 			}
@@ -4806,15 +4786,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	/**
-	 * Leave the transient modes. A stop (`signal`) that lands during one of its awaits lets the session's and tools'
-	 * cleanup complete, but no mode status is published after it and no vibe workers are suspended.
-	 */
 	async #clearTransientModeState(options?: {
 		preserveVibe?: boolean;
 		vibeScopeAlreadySuspended?: boolean;
 		restorePlanModel?: boolean;
-		signal?: AbortSignal;
 	}): Promise<void> {
 		if (this.planModeEnabled) {
 			const previousModel = this.#planModePreviousModelState;
@@ -4830,7 +4805,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.#pendingModelSwitch = undefined;
 				this.#pendingPlanModelSwitch = false;
 				this.#planModeHasEntered = false;
-				if (!options?.signal?.aborted) this.#updatePlanModeStatus();
+				this.#updatePlanModeStatus();
 			}
 			if (options?.restorePlanModel) await this.#restorePlanPreviousModel(previousModel ?? {});
 		}
@@ -4838,7 +4813,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.goalModeEnabled || this.goalModePaused) {
 			await this.#removeGoalToolPreservingRoster();
 			this.session.setGoalModeState(undefined);
-			this.#resetGoalMode(false, !options?.signal?.aborted);
+			this.#resetGoalMode(false);
 		}
 
 		if (this.vibeModeEnabled && !options?.preserveVibe) {
@@ -4849,11 +4824,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.vibeModeEnabled = false;
 			this.#vibeModePreviousTools = undefined;
 			this.#vibeModeOwnerScope = undefined;
-			if (options?.signal?.aborted) return;
 			if (ownerScope && !options?.vibeScopeAlreadySuspended) {
 				await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
 			}
-			if (options?.signal?.aborted) return;
 			this.#updateVibeModeStatus();
 		}
 
@@ -4866,7 +4839,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Reconcile mode state from session entries on resume/switch. */
 	async #reconcileModeFromSession(options?: { preserveActiveGoal?: boolean; signal?: AbortSignal }): Promise<void> {
-		// The mode's lifetime (startup's attempt): a stop ends the restore between its steps, never inside one.
+		// Startup's: a stop ends the restore between its steps, never inside one.
 		const signal = options?.signal;
 		// Report only the restored result, not the cleared state in between.
 		using _hold = this.#holdModeChanges(signal);
@@ -4889,10 +4862,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			preserveVibe,
 			vibeScopeAlreadySuspended,
 			restorePlanModel: Object.keys(sessionContext.models).length === 0,
-			signal,
 		});
 		if (signal?.aborted) return;
-		await VibeSessionRegistry.global().rehydrate(vibeSession, signal);
+		await VibeSessionRegistry.global().rehydrate(vibeSession);
 		if (signal?.aborted) return;
 		if (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused") {
 			if (!cfgGoalEnabled.get(this.session.settings)) {
@@ -4972,7 +4944,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	/** Enter plan mode when `plan.defaultOnStartup` applies (launch and `/new`); startup passes its attempt. */
+	/** Enter plan mode when `plan.defaultOnStartup` applies (launch and `/new`); startup passes its `signal`. */
 	async #applyPlanModeDefault(signal?: AbortSignal): Promise<void> {
 		if (shouldEnterPlanModeOnStartup(this.sessionManager, this.session.settings)) {
 			await this.#enterPlanMode({ signal });
@@ -4980,9 +4952,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/**
-	 * Enter plan mode. A `signal` (startup's attempt) aborted before the session's switch begins enters nothing.
-	 * Once the switch began, it still completes and is journaled, but no proposal handler is installed, no plan
-	 * context is sent, no plan model is applied and nothing reports the entry.
+	 * Enter plan mode. A startup stopped (`signal`) before the session's switch begins enters nothing. Once the switch
+	 * began, it completes and is journaled for whatever takes the session over, but the mode adds nothing to it.
 	 */
 	async #enterPlanMode(options?: {
 		planFilePath?: string;
@@ -5039,10 +5010,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (options?.previousModelState) this.#planModePreviousModelState = options.previousModelState;
 		// Resume already restored the active plan model.
 		if (!options?.preserveRestoredModel) await this.#applyPlanModeModel(options?.signal);
-		const live = !options?.signal?.aborted;
-		if (live) this.#updatePlanModeStatus();
+		const stopped = options?.signal?.aborted === true;
+		if (!stopped) this.#updatePlanModeStatus();
 		this.sessionManager.appendModeChange("plan", this.#planModeJournalData(planFilePath));
-		if (live) this.showStatus(`Plan mode enabled. Plan file: ${planFilePath}`, feedback.state);
+		if (!stopped) this.showStatus(`Plan mode enabled. Plan file: ${planFilePath}`, feedback.state);
 	}
 
 	#planModeJournalData(planFilePath: string): Record<string, unknown> {
@@ -5231,7 +5202,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Leave goal mode (optionally paused): continuation state cleared, status refreshed. */
-	#resetGoalMode(paused: boolean, report = true): void {
+	#resetGoalMode(paused: boolean): void {
 		this.goalModeEnabled = false;
 		this.goalModePaused = paused;
 		this.#goalToolAddedByMode = false;
@@ -5239,7 +5210,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#resetGoalContinuationSuppression();
 		this.cancelGoalContinuation();
 		this.syncIdleMaintenanceView();
-		if (report) this.#updateGoalModeStatus();
+		this.#updateGoalModeStatus();
 	}
 
 	async #hasPlanModeDraftContent(planFilePath: string): Promise<boolean> {
@@ -5985,7 +5956,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.lastAssistantUsage = undefined;
 			this.session.setVibeModeState({ enabled: true });
 			if (this.session.isStreaming) await this.session.sendVibeModeContext({ deliverAs: "steer" });
-			// A restore its startup's stop ended keeps the session's switch but reports nothing.
+			// A restore whose start was stopped keeps the session's switch but reports nothing.
 			if (options?.signal?.aborted) return;
 			this.#updateVibeModeStatus();
 			if (options?.persistModeChange !== false) this.sessionManager.appendModeChange("vibe", { previousTools });
@@ -6768,7 +6739,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * The report_tool_issue consent popup (mirrored to writable `/collab` guests). Shows the grievance that
 	 * triggered it, with every field that gets sent; a long report is previewed until the user asks for all of it.
 	 */
-	async #promptAutoQaConsent(grievance: AutoQaGrievance, signal: AbortSignal): Promise<boolean | null> {
+	async #promptAutoQaConsent(grievance: AutoQaGrievance): Promise<boolean | null> {
 		const pool = InteractiveMode.#AUTOQA_CONSENT_PROMPTS;
 		const [headline, body] = pool[Math.floor(Math.random() * pool.length)];
 		let preview = autoQaReportPreview(grievance.report);
@@ -6781,11 +6752,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			const choice = await this.#extensionUiController.showCollabAwareSelector(
 				`${headline}\n${body}\n\n${payload}\n\nYes also sends later reports without asking; review them with \`omp grievances\`.`,
 				preview === undefined ? ["Yes", "No"] : ["Yes", "No", AUTOQA_SHOW_FULL_REPORT],
-				{ signal },
+				undefined,
 				{ kind: "permission" },
 			);
-			// A stop dismissed it: no decision, so nothing is persisted.
-			if (signal.aborted) return null;
 			if (choice !== AUTOQA_SHOW_FULL_REPORT) return choice === "Yes";
 			preview = undefined;
 		}
@@ -6828,27 +6797,25 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	stop(): void {
-		this.#stopped = true;
-		this.#pinStateGeneration++;
 		this.#cancelStartupBackground?.();
 		this.#frame.releaseStartupInput();
 		// Latch the title and program status first: the cleanup below (dialogs releasing their blocked-status
 		// hold, working rows clearing) would otherwise publish run states into a terminal being handed back.
-		if (this.#ownsTerminalChrome && terminalChromeOwner === this) {
-			terminalChromeOwner = undefined;
+		if (this.#ownsTerminalChrome) {
+			this.#ownsTerminalChrome = false;
 			disposeProgramResume();
 			// Stop the title spinner and latch writes off before handing the title back so no tick re-emits it.
 			disposeTerminalTitleState();
 			disposeProgramStatus();
 			popTerminalTitle();
 		}
-		this.#ownsTerminalChrome = false;
-		this.#initAttempt?.abort(new InteractiveModeStoppedError());
 		this.#closeAttempt?.abort();
 		this.syncIdleMaintenanceView(null);
 		this.#hidePlanReview();
-		// Pending approvals deny; it stays aborted so queued ones deny on arrival.
+		// Ends a start in flight; the next `init` begins its own instead of joining it. Pending approvals deny; the
+		// lifetime stays aborted so queued ones deny on arrival.
 		this.#dialogLifetime.abort();
+		this.#initializing = undefined;
 		this.#streamPublisher?.dispose();
 		this.#streamPublisher = undefined;
 		void this.#recorder?.stop();
@@ -6885,20 +6852,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.statusLine.dispose();
 		this.unsubscribe?.();
 		this.#cleanupUnsubscribe?.();
-		this.#cleanupUnsubscribe = undefined;
 		// Process-global handlers must not outlive this instance.
 		if (approvalOwner === this) {
 			approvalOwner = undefined;
 			setAutoQaConsentHandler(null, null);
 			setCfgApprovalHost(null);
-		}
-		if (providerIconsOwner === this) {
-			providerIconsOwner = undefined;
-			showProviderIconsFrom(undefined);
-		}
-		if (todoDescriptionsOwner === this) {
-			todoDescriptionsOwner = undefined;
-			setActiveTodoDescriptions([]);
 		}
 		this.#disposeImageBlobWriter?.();
 		this.#disposeImageBlobWriter = undefined;
@@ -8538,7 +8496,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#inputController.registerExtensionShortcuts();
 	}
 
-	/** `signal` ends what the installed extension UI publishes, `session_start` included: startup passes its attempt. */
+	/** Once `signal` aborts, the installed extension UI publishes nothing: startup passes its own. */
 	initHooksAndCustomTools(signal?: AbortSignal): Promise<void> {
 		return this.#extensionUiController.initHooksAndCustomTools(signal);
 	}

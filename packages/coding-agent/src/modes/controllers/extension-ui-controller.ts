@@ -217,20 +217,7 @@ export class ExtensionUiController {
 	 */
 	#denyingSteering: readonly AgentMessage[] | undefined;
 	#toolUIContext: ExtensionUIContext | undefined;
-	/** Aborted once the mode that installed the extension UI stops ({@link initHooksAndCustomTools}). */
-	#lifetime: AbortSignal | undefined;
 	constructor(private ctx: InteractiveModeContext) {}
-
-	/** `run` while the mode that installed the extension UI lives; once it stopped, `stopped` answers instead. */
-	#live<A extends unknown[], R>(run: (...args: A) => R, stopped: NoInfer<(...args: A) => R>): (...args: A) => R {
-		return (...args) => (this.#lifetime?.aborted ? stopped(...args) : run(...args));
-	}
-
-	/** `signal` joined to the lifetime of the mode that installed the extension UI: a stopped mode's dialogs settle. */
-	#within(signal: AbortSignal | undefined): AbortSignal | undefined {
-		const lifetime = this.#lifetime;
-		return signal && lifetime ? AbortSignal.any([signal, lifetime]) : (signal ?? lifetime);
-	}
 
 	/** Ctrl+G in a dialog editor: the editor gets the terminal, the TUI stops rendering and reading keys until it exits. */
 	#editDialogExternally = async (text: string): Promise<string | null> => {
@@ -274,55 +261,52 @@ export class ExtensionUiController {
 	}
 
 	/**
-	 * Initialize the hook system with TUI-based UI context. Once `signal` aborts, what the context hands
-	 * extensions registers, publishes and shows nothing, its dialogs settle unanswered, and `session_start`'s
-	 * own work after its handlers is dropped.
+	 * Initialize the hook system with TUI-based UI context. Once `signal` aborts (the mode stopped), what the context
+	 * hands extensions registers, publishes and shows nothing, and its dialogs settle unanswered.
 	 */
 	async initHooksAndCustomTools(signal?: AbortSignal): Promise<void> {
-		this.#lifetime = signal;
 		const noop = (): void => {};
+		const live =
+			<A extends unknown[], R>(run: (...args: A) => R, stopped: NoInfer<(...args: A) => R>): ((...args: A) => R) =>
+			(...args) =>
+				signal?.aborted ? stopped(...args) : run(...args);
+		const within = (own: AbortSignal | undefined): AbortSignal | undefined =>
+			own && signal ? AbortSignal.any([own, signal]) : (own ?? signal);
 		const uiContext: ExtensionHostUIContext = {
 			timeoutStartsOnPresentation: true,
 			supportsEditor: true,
 			select: (title, options, dialogOptions) =>
-				this.showCollabAwareSelector(title, options, {
-					...dialogOptions,
-					signal: this.#within(dialogOptions?.signal),
-				}),
+				this.showCollabAwareSelector(title, options, { ...dialogOptions, signal: within(dialogOptions?.signal) }),
 			searchSelect: (title, source, dialogOptions) =>
-				this.showSearchSelector(title, source, { ...dialogOptions, signal: this.#within(dialogOptions?.signal) }),
+				this.showSearchSelector(title, source, { ...dialogOptions, signal: within(dialogOptions?.signal) }),
 			confirm: (title, message, dialogOptions) =>
-				this.showHookConfirm(title, message, { ...dialogOptions, signal: this.#within(dialogOptions?.signal) }),
+				this.showHookConfirm(title, message, { ...dialogOptions, signal: within(dialogOptions?.signal) }),
 			input: (title, placeholder, dialogOptions) =>
-				this.showHookInput(title, placeholder, { ...dialogOptions, signal: this.#within(dialogOptions?.signal) }),
+				this.showHookInput(title, placeholder, { ...dialogOptions, signal: within(dialogOptions?.signal) }),
 			askDialog: (questions, dialogOptions) =>
-				this.showAskDialog(questions, { ...dialogOptions, signal: this.#within(dialogOptions?.signal) }),
+				this.showAskDialog(questions, { ...dialogOptions, signal: within(dialogOptions?.signal) }),
 			formDialog: (html, dialogOptions) =>
-				this.showFormDialog(html, { ...dialogOptions, signal: this.#within(dialogOptions?.signal) }),
+				this.showFormDialog(html, { ...dialogOptions, signal: within(dialogOptions?.signal) }),
 			declinableFormDialog: (html, dialogOptions) =>
-				this.showDeclinableFormDialog(html, { ...dialogOptions, signal: this.#within(dialogOptions?.signal) }),
+				this.showDeclinableFormDialog(html, { ...dialogOptions, signal: within(dialogOptions?.signal) }),
 			approve: (prompt, dialogOptions) =>
-				this.showCollabAwareApproval(prompt, { ...dialogOptions, signal: this.#within(dialogOptions?.signal) }),
-			notify: this.#live((message, type) => this.showHookNotify(message, type), noop),
-			onTerminalInput: this.#live(
+				this.showCollabAwareApproval(prompt, { ...dialogOptions, signal: within(dialogOptions?.signal) }),
+			notify: live((message, type) => this.showHookNotify(message, type), noop),
+			onTerminalInput: live(
 				handler => this.addExtensionTerminalInputListener(handler),
 				() => noop,
 			),
-			rerenderMessage: this.#live(timestamp => this.#rerenderAssistantMessage(timestamp), noop),
-			refreshTranscript: this.#live(ids => this.ctx.refreshTranscriptPresentation(new Set(ids)), noop),
+			rerenderMessage: live(timestamp => this.#rerenderAssistantMessage(timestamp), noop),
+			refreshTranscript: live(ids => this.ctx.refreshTranscriptPresentation(new Set(ids)), noop),
 			getLinkClicksAvailable: extensionLinkClicksAvailable,
-			setStatus: this.#live((key, text) => this.setHookStatus(key, text), noop),
-			setWorkingMessage: this.#live(message => this.ctx.setWorkingMessage(message), noop),
-			setWidget: this.#live((key, content, options) => this.setHookWidget(key, content, options), noop),
-			setOwnedWidget: this.#live(
-				(owner, key, content, options) => this.setHookWidget(key, content, options, owner),
-				noop,
-			),
-			setTitle: this.#live(title => setExtensionTerminalTitle(title), noop),
-			custom: (factory, options) =>
-				this.showHookCustom(factory, { ...options, signal: this.#within(options?.signal) }),
-			setEditorText: this.#live(text => this.ctx.composer.setText(text), noop),
-			pasteToEditor: this.#live(text => {
+			setStatus: live((key, text) => this.setHookStatus(key, text), noop),
+			setWorkingMessage: live(message => this.ctx.setWorkingMessage(message), noop),
+			setWidget: live((key, content, options) => this.setHookWidget(key, content, options), noop),
+			setOwnedWidget: live((owner, key, content, options) => this.setHookWidget(key, content, options, owner), noop),
+			setTitle: live(title => setExtensionTerminalTitle(title), noop),
+			custom: (factory, options) => this.showHookCustom(factory, { ...options, signal: within(options?.signal) }),
+			setEditorText: live(text => this.ctx.composer.setText(text), noop),
+			pasteToEditor: live(text => {
 				// Through the composer's paste handling (image paths, large pastes collapsed into a
 				// chip) while the composer takes the keys; otherwise straight into the draft.
 				if (this.#composerFocused() && this.ctx.shell.paste(text)) return;
@@ -330,26 +314,26 @@ export class ExtensionUiController {
 			}, noop),
 			getEditorText: () => this.ctx.composer.text(),
 			editor: (title, prefill, dialogOptions, editorOptions) =>
-				this.#raceCollabDialog({ kind: "editor", title, prefill }, this.#within(dialogOptions?.signal), signal =>
+				this.#raceCollabDialog({ kind: "editor", title, prefill }, within(dialogOptions?.signal), signal =>
 					this.showHookEditor(title, prefill, { ...dialogOptions, signal }, editorOptions),
 				),
-			addAutocompleteProvider: this.#live(factory => this.ctx.addAutocompleteProvider(factory), noop),
+			addAutocompleteProvider: live(factory => this.ctx.addAutocompleteProvider(factory), noop),
 			composer: {
-				addKeyHandler: this.#live(
+				addKeyHandler: live(
 					handler => this.ctx.composer.addKeyHandler(key => handler(key)),
 					() => noop,
 				),
-				addDecorator: this.#live(
+				addDecorator: live(
 					decorator => this.ctx.composer.addDecorator(decorator),
 					() => noop,
 				),
-				setSubmitTransform: this.#live(transform => this.ctx.composer.setSubmitTransform(transform), noop),
-				setShape: this.#live((id, paddingX) => {
+				setSubmitTransform: live(transform => this.ctx.composer.setSubmitTransform(transform), noop),
+				setShape: live((id, paddingX) => {
 					if (id === undefined) this.ctx.syncComposerShape();
 					else this.ctx.composer.setShape(id, paddingX);
 				}, noop),
 				vimState: () => this.#vimState(),
-				onVimChange: this.#live(
+				onVimChange: live(
 					listener => {
 						const entry = { active: true, unsubscribe: () => {} };
 						const dispose = createRoot(disposeRoot => {
@@ -398,24 +382,22 @@ export class ExtensionUiController {
 				return theme && extensionTheme(theme);
 			},
 			// A theme object passed directly is not supported.
-			setTheme: this.#live(
+			setTheme: live(
 				async themeArg =>
 					typeof themeArg === "string"
-						? await setTheme(themeArg, this.#lifetime)
+						? await setTheme(themeArg)
 						: { success: false, error: "Direct theme object not supported" },
 				async () => ({ success: false, error: "The interactive session has stopped" }),
 			),
 			setFooter: () => {},
 			setHeader: () => {},
 			getToolsExpanded: () => this.ctx.toolOutputExpanded,
-			setToolsExpanded: this.#live(expanded => this.ctx.setToolsExpanded(expanded), noop),
-			openTerminal: this.#live(launchTerminal, () =>
-				Promise.reject(new Error("The interactive session has stopped")),
-			),
+			setToolsExpanded: live(expanded => this.ctx.setToolsExpanded(expanded), noop),
+			openTerminal: live(launchTerminal, () => Promise.reject(new Error("The interactive session has stopped"))),
 		};
 		this.ctx.setToolUIContext(uiContext, true);
 		this.#toolUIContext = uiContext;
-		this.ctx.session.setUsageFallbackConfirmer?.((confirmation, signal) => {
+		this.ctx.session.setUsageFallbackConfirmer?.((confirmation, turn) => {
 			const reserve =
 				confirmation.remainingPercent === undefined
 					? "inside the configured reserve margin"
@@ -423,7 +405,7 @@ export class ExtensionUiController {
 			return this.showHookConfirm(
 				"Coding-plan reserve reached",
 				`${confirmation.from} has ${reserve}. Switch to ${confirmation.to}? Choose No to keep using the current plan.`,
-				{ signal: this.#within(signal) },
+				{ signal: within(turn) },
 			);
 		});
 		this.#unsubscribeBeforeSessionSwitch?.();
@@ -552,9 +534,9 @@ export class ExtensionUiController {
 
 		extensionRunner.initialize(actions, contextActions, commandActions, uiContext, "tui");
 		extensionRunner.onError(
-			this.#live((error: ExtensionError) => this.showExtensionError(error.extensionPath, error.error), noop),
+			live((error: ExtensionError) => this.showExtensionError(error.extensionPath, error.error), noop),
 		);
-		await extensionRunner.emit({ type: "session_start" }, signal);
+		await extensionRunner.emit({ type: "session_start" });
 	}
 
 	/** The tool calls' `context.ui` (`undefined` before init); `/tree` `ask` re-answer (issue #5642) reuses it. */
@@ -605,11 +587,7 @@ export class ExtensionUiController {
 		return {
 			requestRender: () => revision.set(revision.peek() + 1),
 			size: () => this.ctx.shell.size(),
-			// The terminal is no longer this mode's to hand over once it stopped.
-			suspend: run =>
-				this.#lifetime?.aborted
-					? Promise.reject(new Error("The interactive session has stopped"))
-					: this.ctx.suspend(run),
+			suspend: run => this.ctx.suspend(run),
 		};
 	}
 

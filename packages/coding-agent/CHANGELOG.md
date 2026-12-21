@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Quitting while the interactive session is still starting now ends startup cleanly: it no longer goes on into setup screens, transcript replay or the prompt, and the plan mode, restored modes, theme loads and extension dialogs it had begun no longer show anything after the quit.
+- Quitting while an interactive session is still starting ends the startup instead of continuing to setup screens, the transcript or the prompt ([#24287](https://github.com/can1357/oh-my-pi/pull/24287) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.8.11] - 2026-12-23
 

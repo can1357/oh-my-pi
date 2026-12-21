@@ -223,8 +223,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		const setModel = vi.spyOn(session, "setModelTemporary").mockResolvedValue(undefined);
 		session.settings.setModelRole("plan", `anthropic/${replacement.id}`);
 		await Promise.resolve();
-		// A role reassignment is not a startup: it passes no options and no attempt signal.
-		expect(setModel).toHaveBeenCalledWith(replacement, undefined, undefined, undefined);
+		expect(setModel).toHaveBeenCalledWith(replacement, undefined);
 
 		setModel.mockClear();
 		let streaming = true;

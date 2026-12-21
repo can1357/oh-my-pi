@@ -551,7 +551,8 @@ export class EventController {
 	/** Whether a chained run is currently in flight (awaiting its own awaits). */
 	#dispatchInFlight = false;
 	#dispatchGeneration = 0;
-	#disposed = false;
+	/** From {@link dispose} until the mode starts again. */
+	#stopped = false;
 	/** The reply view a sent request holds until its assistant `message_start` adopts it (see #presentPendingReply). */
 	#pendingReply: AssistantView | undefined;
 	#unwatchRequests: (() => void) | undefined;
@@ -706,11 +707,8 @@ export class EventController {
 		if (recap) presentKeyedRow(this.ctx, `recap:${recap}`, () => recapBlock(recap));
 	}
 
-	/** Only the mode's stop disposes this controller: a stopped mode is terminal. */
 	dispose(): void {
-		this.#disposed = true;
-		// Continuations still resolving link targets for the transcript check the generation: none of them draws.
-		this.#dispatchGeneration++;
+		this.#stopped = true;
 		this.#unwatchRequests?.();
 		this.#unwatchRequests = undefined;
 		this.#detachToolApprovalPreviewWaiter?.();
@@ -1253,6 +1251,7 @@ export class EventController {
 	}
 
 	subscribeToAgent(): void {
+		this.#stopped = false;
 		// Serialize non-update dispatch behind any in-flight handler run:
 		// AgentSession.#emit fires listeners fire-and-forget (it does not await
 		// listener promises), so without this a rapid stream tail
@@ -1278,7 +1277,7 @@ export class EventController {
 		this.#unwatchMainRun?.();
 		this.#mainRunning = session.isRunActive;
 		if (this.#mainRunning) {
-			this.#publishRunStatus({ state: "working" });
+			setRunStatus({ state: "working" });
 			this.#syncTerminalProgress();
 		}
 		const unsubscribeEvents = session.subscribe(event => this.#trackMainRun(event));
@@ -1305,7 +1304,7 @@ export class EventController {
 				this.#mainStoppedWaiting = false;
 				this.#mainRunning = true;
 				this.#mainRunGeneration++;
-				this.#publishRunStatus({ state: "working" });
+				setRunStatus({ state: "working" });
 				this.#syncTerminalProgress();
 				return;
 			case "auto_retry_start":
@@ -1381,7 +1380,7 @@ export class EventController {
 			}
 		}
 		if (this.#viewRunning) this.#heldMainStatus = status;
-		else this.#publishRunStatus(status);
+		else setRunStatus(status);
 		this.#syncTerminalProgress();
 	}
 
@@ -1391,8 +1390,6 @@ export class EventController {
 	 * progress as well as the view.
 	 */
 	dispatchMainEvent(event: AgentSessionEvent): Promise<void> {
-		// A stopped mode drops it before any side effect: the run status belongs to whatever runs now.
-		if (this.#disposed) return Promise.resolve();
 		this.#trackMainRun(event);
 		return this.dispatchSessionEvent(event);
 	}
@@ -1402,10 +1399,9 @@ export class EventController {
 	 * `agent_start`, `agent_end` or compaction/retry edges never arrived (a collab
 	 * guest across a reconnect, or one that joined mid-compaction). A reported
 	 * `isCompacting` sets the compaction latch either way; absent (an older host), it
-	 * stays as the mirrored events left it. `isRetrying: false` clears the retry latch. A stopped mode ignores it.
+	 * stays as the mirrored events left it. `isRetrying: false` clears the retry latch.
 	 */
 	reconcileMainRun(running: boolean, options?: GuestHostActivity): void {
-		if (this.#disposed) return;
 		if (options?.isRetrying === false) this.#mainRetryPending = false;
 		const compacting = options?.isCompacting;
 		if (compacting !== undefined) this.#mainCompacting = compacting;
@@ -1424,7 +1420,7 @@ export class EventController {
 		if (!this.#mainRunning) {
 			this.#mainRunning = true;
 			this.#mainRunGeneration++;
-			this.#publishRunStatus({ state: "working" });
+			setRunStatus({ state: "working" });
 		}
 		this.#syncTerminalProgress();
 	}
@@ -1466,7 +1462,7 @@ export class EventController {
 		this.#mainStoppedWaiting = false;
 		this.#heldMainStatus = undefined;
 		if (!this.#viewRunning) {
-			this.#publishRunStatus({ state: "idle" });
+			setRunStatus({ state: "idle" });
 		}
 		this.#syncTerminalProgress();
 	}
@@ -1480,7 +1476,7 @@ export class EventController {
 		const other = target !== this.ctx.session;
 		const viewRunning = other && running;
 		if (this.#viewRunning && !viewRunning && !this.#mainRunning) {
-			this.#publishRunStatus(this.#heldMainStatus ?? { state: "idle" });
+			setRunStatus(this.#heldMainStatus ?? { state: "idle" });
 		}
 		this.#heldMainStatus = undefined;
 		this.#viewRunning = viewRunning;
@@ -1494,11 +1490,6 @@ export class EventController {
 	 */
 	#syncTerminalProgress(): void {
 		this.#setTerminalProgress(this.#mainRunning || this.#mainCompacting || this.#viewRunning || this.#viewCompacting);
-	}
-
-	/** The program's run status: a disposed controller's work, already past an await, no longer reports it. */
-	#publishRunStatus(status: RunFlowStatus): void {
-		if (!this.#disposed) setRunStatus(status);
 	}
 
 	/**
@@ -1576,7 +1567,6 @@ export class EventController {
 	 * snapshot first so ordering is preserved.
 	 */
 	async dispatchSessionEvent(event: AgentSessionEvent, subscription?: { readonly live: boolean }): Promise<void> {
-		if (this.#disposed) return;
 		if (event.type === "message_update") {
 			this.#enqueueMessageUpdate(event);
 			return;
@@ -1596,7 +1586,6 @@ export class EventController {
 	async runSerialized(run: () => Promise<void>): Promise<void> {
 		await this.#runSerialized(async () => {
 			await this.#flushPendingMessageUpdate();
-			if (this.#disposed) return;
 			await run();
 		});
 	}
@@ -1795,17 +1784,11 @@ export class EventController {
 	}
 
 	async handleEvent(event: AgentSessionEvent): Promise<void> {
-		// A stopped mode drops its events instead of starting again, also one that waited on a start the stop ended.
-		if (this.#disposed) return;
 		if (!this.ctx.isInitialized) {
-			try {
-				await this.ctx.init();
-			} catch (error) {
-				if (this.#disposed) return;
-				throw error;
-			}
-			// The start succeeded, but the mode may have stopped before this resumed.
-			if (this.#disposed) return;
+			// An event still queued when the mode stops must not start it again, nor run on the start that the stop ended.
+			if (this.#stopped) return;
+			await this.ctx.init();
+			if (this.#stopped) return;
 		}
 
 		const run = this.#handlers[event.type] as (e: AgentSessionEvent) => Promise<void>;
@@ -1843,7 +1826,7 @@ export class EventController {
 		this.#mainRunning = mainRunning;
 		this.#viewRunning = viewRunning;
 		if (mainRunning || !viewRunning) this.#heldMainStatus = undefined;
-		if (!mainRunning && !viewRunning && wasMainRunning) this.#publishRunStatus({ state: "idle" });
+		if (!mainRunning && !viewRunning && wasMainRunning) setRunStatus({ state: "idle" });
 		this.#syncTerminalProgress();
 	}
 
@@ -1937,7 +1920,7 @@ export class EventController {
 		if (this.ctx.viewSession !== this.ctx.session) {
 			// A focused subagent's run is the program's work too, whatever main does.
 			this.#viewRunning = true;
-			this.#publishRunStatus({ state: "working" });
+			setRunStatus({ state: "working" });
 			this.#syncTerminalProgress();
 		}
 		this.ctx.ensureWorkingRow();
@@ -2698,7 +2681,6 @@ export class EventController {
 				const sessionId = owner.sessionManager.getSessionId();
 				const sessionFile = owner.sessionManager.getSessionFile();
 				await owner.settleInFlightMessagePersistence();
-				if (this.#disposed) return;
 				if (
 					this.ctx.viewSession === owner &&
 					owner.sessionManager.getSessionId() === sessionId &&
@@ -3260,7 +3242,6 @@ export class EventController {
 		// The plan-mode reconciler queues a model switch to apply once the current
 		// stream ends; the continuation must not run on the old model.
 		await this.ctx.flushPendingModelSwitch();
-		if (this.#disposed) return;
 		// Nothing streams now, so a command issued from here mounts immediately;
 		// earlier queued panels would otherwise render out of order much later.
 		this.ctx.flushPendingCommandOutput();
@@ -3283,18 +3264,18 @@ export class EventController {
 			// Main is idle: the worker's run was the program's work, and its end settles the status.
 			// The latest finished work wins: a main status held while this run showed is dropped.
 			this.#heldMainStatus = undefined;
-			this.#publishRunStatus(this.#settledRunStatus(event, this.#retryPending));
+			setRunStatus(this.#settledRunStatus(event, this.#retryPending));
 		}
-		await this.#finishAgentEnd(event, stoppedWaiting ? { interrupted: true } : undefined);
-		// The stop ended the run's teardown: nothing after it reports, resumes or shuts down.
-		if (this.#disposed) return;
 		if (stoppedWaiting) {
+			await this.#finishAgentEnd(event, { interrupted: true });
 			const running = this.ctx.session.getAsyncJobSnapshot()?.running.length ?? 0;
 			if (running > 0) {
 				this.ctx.showStatus(
 					`Stopped waiting · ${running} background ${running === 1 ? "job" : "jobs"} still running (/jobs)`,
 				);
 			}
+		} else {
+			await this.#finishAgentEnd(event);
 		}
 		reportProgramResume();
 		// This run may be extension-started while the main input loop remains
@@ -3433,7 +3414,6 @@ export class EventController {
 		this.#toolArgsReveal.flushAll();
 		this.ctx.clearWorking("turn");
 		if (!options?.focusedWorkerEnd) await this.ctx.flushPendingModelSwitch();
-		if (this.#disposed) return;
 		this.#sealAbandonedForegroundTools();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
@@ -3627,17 +3607,14 @@ export class EventController {
 			this.ctx.clearTransientSessionUi();
 			this.ctx.lastAssistantUsage = undefined;
 			await this.ctx.renderInitialMessages();
-			if (this.#disposed) return;
 			this.ctx.statusLine.refresh();
 			await this.ctx.reloadTodos();
-			if (this.#disposed) return;
 			this.ctx.showStatus(label("done"), feedback.state);
 		} else {
 			this.ctx.showWarning(`${label("pending")} failed; continuing without maintenance`);
 		}
 		this.ctx.syncComposerState();
 		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
-		if (this.#disposed) return;
 		this.#ensureWorkingLoaderWhileStreaming();
 	}
 

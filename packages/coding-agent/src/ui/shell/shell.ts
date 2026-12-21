@@ -212,10 +212,13 @@ export class Shell {
 	}
 
 	async #start(options: ShellStartOptions, generation: number): Promise<void> {
-		// Wait out a hand-back in progress; a failed one already rejected its own stop() callers and must not
-		// block the next host. Without one, start the driver in this tick: a reply to its probe can arrive next.
-		if (this.#stopping) {
-			await this.#stopping.catch(() => {});
+		// Wait out a start that stop() cancelled (it hands its own host back) and a hand-back in progress: two drivers
+		// must not share the terminal. A failed one already rejected its own callers and must not block the next host.
+		// Without one, start the driver in this tick: a reply to its probe can arrive next.
+		const cancelled = this.#starting;
+		if (cancelled || this.#stopping) {
+			await cancelled?.catch(() => {});
+			await this.#stopping?.catch(() => {});
 			if (generation !== this.#generation) return;
 		}
 		const host = await startHost({

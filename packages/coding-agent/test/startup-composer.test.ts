@@ -13,7 +13,6 @@ import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { InteractiveModeStoppedError } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode-stopped-error";
 import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
 import {
 	applyStartupComposerPreferences,
@@ -200,12 +199,7 @@ class StartupCase {
 		mode.init = options => {
 			this.check();
 			const pending = init(options);
-			// The cancellation a stop gives an init is its expected end.
-			this.#observe(
-				pending.catch(error => {
-					if (!(error instanceof InteractiveModeStoppedError)) throw error;
-				}),
-			);
+			this.#observe(pending);
 			return pending;
 		};
 	}

@@ -312,16 +312,40 @@ describe("Shell", () => {
 			sink: {
 				write: data => term.options.sink!.write(data),
 				flush: () => flush.current?.() ?? Promise.resolve(),
-				// Its writes land at once, so it is idle at once; the hand-back still awaits a held flush.
-				onIdle: callback => {
-					callback();
-					return () => {};
-				},
-				discardQueued: () => {},
 			},
 		};
 		return { driver, flush };
 	}
+
+	it.each(["hands its host back", "fails"] as const)(
+		"starts the next host only once a start that stop() cancelled %s",
+		async outcome => {
+			const cancelled = Promise.withResolvers<Host>();
+			const handedBack = Promise.withResolvers<void>();
+			const startHost = vi.spyOn(tui, "startHost").mockReturnValueOnce(cancelled.promise);
+			const shell = new Shell();
+			const first = shell.start({ theme: currentTheme, native: false });
+			const stopping = shell.stop();
+			const second = shell.start({ theme: currentTheme, native: false, driver: heldTerminal().driver });
+			await flushMicrotasks();
+			expect(startHost).toHaveBeenCalledTimes(1);
+
+			if (outcome === "fails") {
+				cancelled.reject(new Error("no terminal"));
+				await expect(first).rejects.toThrow("no terminal");
+			} else {
+				cancelled.resolve({ stop: () => handedBack.promise } as unknown as Host);
+				await flushMicrotasks();
+				expect(startHost).toHaveBeenCalledTimes(1);
+				handedBack.resolve();
+				await first;
+			}
+			await Promise.all([stopping, second]);
+			expect(startHost).toHaveBeenCalledTimes(2);
+			expect(shell.host).toBeDefined();
+			await shell.stop();
+		},
+	);
 
 	it("a stop issued while a start waits on the previous hand-back stops the new host", async () => {
 		const { driver, flush } = heldTerminal();

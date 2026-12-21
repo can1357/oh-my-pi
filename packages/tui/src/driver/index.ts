@@ -20,10 +20,16 @@ import { isWsl } from "./caps/env";
 import type { FramePlan, InputEvent, ReplayListener, TerminalCapabilities, TerminalDriver } from "./contract";
 import { blobFiles, blobId } from "../native/blobs";
 import { KITTY_PROBE_PNG, kittyFilesProbeable, kittyPlaceholdersSupported, TerminalImages } from "./images";
-import type { CursorShape, MouseTracking, ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from "./io";
-import { OutputLease } from "./lease";
+import type { CursorShape, MouseTracking, TerminalIdentity, TerminalInput, TerminalPort } from "./io";
 import { isHerdrDesktopTerminal } from "./mux/detect";
-import { FrameWriter, type OutputSink, type ResizeScrollback, StallWatchdog, type StreamSink } from "./output";
+import {
+	FrameWriter,
+	type OutputSink,
+	type ResizeScrollback,
+	StallWatchdog,
+	type StreamSink,
+	streamSink,
+} from "./output";
 import { sendNotification, type TerminalNotification } from "./notify";
 import { createProcessInput, type ProcessInputOptions } from "./process";
 import { claimTerminal, releaseTerminal } from "./session";
@@ -82,11 +88,6 @@ export interface ProcessTerminalDriver extends TerminalDriver, Pick<TerminalInpu
 	 * restore input modes and raw mode. The sink is not flushed.
 	 */
 	restoreNow(): void;
-	/**
-	 * Whether this driver still holds the terminal: from its start until its hand-back is over and its sink is idle, or
-	 * until a driver started since claims the terminal.
-	 */
-	holdsTerminal(): boolean;
 }
 
 const SCROLLBACK_MODES: Readonly<Record<string, ResizeScrollback>> = {
@@ -101,8 +102,6 @@ const BACKLOG_DEFER_BYTES = 64 * 1024;
 const STALL_POLL_MS = 250;
 /** Ghostty drops graphics commands sent right after it starts. */
 const GHOSTTY_IMAGE_DELAY_MS = 100;
-/** What a replaced driver's writer wraps a screen switch in: nothing. */
-const NO_SCREEN_SWITCH: ScreenSwitch = { before: "", after: "" };
 
 /**
  * A tty stream over the terminal's private descriptor. Node's (and Bun's) `_refreshSize` re-reads the
@@ -146,29 +145,28 @@ export function createTerminalDriver(
 	// The sink is built before the input half (which writes through it), so its closures reach the half lazily.
 	const half: { input?: TerminalInput } = {};
 	const onStdoutError = (error: unknown): void => disconnected("stdout failed", error);
-	const lease = options.sink
-		? OutputLease.overSink(options.sink)
-		: OutputLease.overStream(output, { logPath: env.PI_TUI_WRITE_LOG || undefined });
-	// The waits this driver makes on its sink while it runs; its stop drops them unrun.
-	const runningWaits = lease.newWaits();
-	// release() has begun: its teardown runs once.
-	let releasing = false;
-	// release() is over: from here on this driver delivers nothing to its listeners.
-	let released = false;
-	// A replaced driver, or one whose hand-back released the terminal, delivers nothing to its listeners.
-	const silenced = (): boolean => released || lease.revoked;
+	const stream: StreamSink | undefined = options.sink
+		? "pending" in options.sink
+			? (options.sink as StreamSink)
+			: undefined
+		: streamSink(output, {
+				conpty: () => half.input?.identity.conpty ?? false,
+				logPath: env.PI_TUI_WRITE_LOG || undefined,
+				onError: error => {
+					if (running) onStdoutError(error);
+				},
+			});
+	const base: OutputSink = options.sink ?? stream!;
 	// Hosts reset bracketed paste (iTerm2's state toggle, tmux panes): re-assert it with output.
 	const sink: OutputSink = {
-		write: data => lease.write(half.input?.rearmsPaste ? `\x1b[?2004h${data}` : data),
-		// A flush the writer makes while stopped is the hand-back's, and carries its current give-up signal.
-		flush: () => (running ? runningWaits.flush() : lease.flush(giveUp?.signal)),
+		write: data => base.write(half.input?.rearmsPaste ? `\x1b[?2004h${data}` : data),
+		flush: () => base.flush(),
 	};
-	const port: TerminalPort = { write: data => sink.write(data), holdsTerminal: () => lease.holds() };
+	const port: TerminalPort = { write: data => sink.write(data) };
 	const terminal =
 		options.input?.(port) ??
 		createProcessInput(port, terminalOutput ? { ...options, stdout: terminalOutput } : options);
 	half.input = terminal;
-	lease.conpty = terminal.identity.conpty;
 	const capabilities: Signal<TerminalCapabilities> = signal(terminal.capabilities);
 	const replayListeners = new Set<ReplayListener>();
 	const inputListeners = new Set<(event: InputEvent) => void>();
@@ -176,7 +174,6 @@ export function createTerminalDriver(
 	// one, and one unsubscribed before its turn is skipped. A key that opens a page (Esc Esc's
 	// rewind) starts that page's backend mid-dispatch; a live Set would hand it the same key.
 	const deliver = (event: InputEvent): void => {
-		if (silenced()) return;
 		for (const listener of Array.from(inputListeners)) if (inputListeners.has(listener)) listener(event);
 	};
 	terminal.onInput(deliver);
@@ -225,11 +222,6 @@ export function createTerminalDriver(
 	let dead = false;
 	const disconnected = (reason: string, error?: unknown): void => {
 		if (dead) return;
-		// Here only: the restoreNow() below releases this driver, and its listeners must still hear this disconnect.
-		if (silenced()) {
-			stopStallPoll();
-			return;
-		}
 		dead = true;
 		stopStallPoll();
 		if (ownsProcessTerminal) postmortem.declareTerminalDead();
@@ -280,7 +272,7 @@ export function createTerminalDriver(
 		}
 		const armed = watchdog.armed || nativeWatchdog.armed;
 		if (armed && !stallPoll) {
-			stallPoll = setInterval(() => sampleStall(lease.pending()), STALL_POLL_MS);
+			stallPoll = setInterval(() => sampleStall(stream!.pending()), STALL_POLL_MS);
 			stallPoll.unref?.();
 		} else if (!armed && stallPoll) {
 			stopStallPoll();
@@ -289,13 +281,11 @@ export function createTerminalDriver(
 	// Frames skipped while the terminal is not draining wait for its drain, then repaint.
 	let deferred = false;
 	let restoredNow = false;
-	// The controller of an input-drain hand-back's current wait: its output wait, then its tail.
-	let giveUp: AbortController | undefined;
 	let pendingNativeClose = "";
 	/** Native (Tern) waiters arm the zero-progress stall watchdog; frame presents do not. */
 	const deferOutput = (resume: () => void, native: boolean): boolean => {
-		if (!lease.reportsBacklog || !running || !holding()) return false;
-		const pending = lease.pending();
+		if (!stream) return false;
+		const pending = stream.pending();
 		sampleStall(pending);
 		// ConPTY can resize while an async write is in flight. Don't queue more frames against
 		// the submitted grid; redraw at the current geometry once the outstanding bytes drain.
@@ -304,7 +294,7 @@ export function createTerminalDriver(
 		let waiting = false;
 		let drained = false;
 		if (native) nativeWaiters++;
-		runningWaits.onDrain(() => {
+		stream.onDrain(() => {
 			drained = true;
 			if (native && --nativeWaiters === 0) {
 				nativeWatchdog.reset();
@@ -356,25 +346,22 @@ export function createTerminalDriver(
 		resizeScrollback,
 		settleMs: options.resizeSettleMs,
 		queryCursor: () => {
-			if (!holding()) return Promise.resolve(null);
-			if (lease.pending() > 0) {
+			if (stream && stream.pending() > 0) {
 				const epoch = sessionEpoch;
-				return runningWaits.flush().then(() => (running && epoch === sessionEpoch ? terminal.queryCursor() : null));
+				return stream.flush().then(() => (running && epoch === sessionEpoch ? terminal.queryCursor() : null));
 			}
 			return terminal.queryCursor();
 		},
-		switchScreen: alternate => (holding() ? terminal.switchScreen(alternate) : NO_SCREEN_SWITCH),
+		switchScreen: alternate => terminal.switchScreen(alternate),
 		images,
 		canReplay: () => replayListeners.size > 0,
 		onInvalidate: (request, cause) => {
-			if (!holding()) return;
 			if (request === "replay") for (const listener of replayListeners) listener(cause);
 			emitResize();
 		},
 	});
 
 	terminal.onResize((columns, rows) => {
-		if (silenced()) return;
 		screenRows.set(rows);
 		writer.resize(columns, rows);
 		for (const listener of resizeListeners) listener(columns, rows);
@@ -384,6 +371,7 @@ export function createTerminalDriver(
 
 	let running = false;
 	let handingBack = false;
+	let released = false;
 	let sessionEpoch = 0;
 	let stopping: Promise<void> | undefined;
 	const stopWriter = (emergency = false): void => {
@@ -391,45 +379,14 @@ export function createTerminalDriver(
 		stopStallPoll();
 		writer.stop(emergency);
 	};
-	/** Stop without handing the terminal back, for a driver a newer one replaced: its writer writes nothing more. */
-	const abandonWriter = (): void => {
-		cancelKittyHold?.();
-		stopStallPoll();
-		writer.abandon();
-	};
-	/** Drops the waits this driver made on its sink while running, without running them. */
-	const dropRunningWaits = (): void => {
-		runningWaits.close();
-		deferred = false;
-		nativeWaiters = 0;
-	};
-	/**
-	 * Whether this driver's lease holds the terminal. A driver that still runs but finds its lease revoked stops its
-	 * writer and drops its running waits here, unrun.
-	 */
-	const holding = (): boolean => {
-		if (lease.holds()) return true;
-		if (running) {
-			abandonWriter();
-			dropRunningWaits();
-		}
-		return false;
-	};
-	/** Sleeps up to `ms`, until `pending` settles or `signal` aborts; leaves no timer or listener behind. */
-	const waitBounded = async (ms: number, pending: Promise<void>, signal: AbortSignal): Promise<void> => {
-		// A listener added to an aborted signal never fires.
-		if (signal.aborted) return;
+	const waitBounded = async (ms: number, pending?: Promise<void>): Promise<void> => {
 		const slice = Promise.withResolvers<void>();
-		const wake = (): void => slice.resolve();
-		const timer = setTimeout(wake, ms);
+		const timer = setTimeout(slice.resolve, ms);
 		timer.unref?.();
-		signal.addEventListener("abort", wake, { once: true });
 		try {
-			await Promise.race([pending, slice.promise]);
+			await (pending ? Promise.race([pending, slice.promise]) : slice.promise);
 		} finally {
 			clearTimeout(timer);
-			// A dropped entry's reactions keep this signal while the sink's flush is pending: leave no listener on it.
-			signal.removeEventListener("abort", wake);
 		}
 	};
 	const reemitPostStopRestore = (idempotentOnly: boolean, nativeClose: string): void => {
@@ -440,43 +397,35 @@ export function createTerminalDriver(
 		if (inputRestore) sink.write(inputRestore);
 	};
 	const release = (): void => {
-		if (releasing) return;
-		releasing = true;
-		// A driver started since owns stdin, raw mode and the descriptors: this one gives up only its own listeners.
-		const owner = lease.holds();
+		if (released) return;
+		released = true;
 		try {
-			terminal.stop(owner ? undefined : { terminal: false });
+			terminal.stop();
 		} finally {
-			// What the input sends inside its own stop() still belongs to this release; nothing it sends later does.
-			released = true;
-			lease.release();
 			releaseTerminal(driver);
 			if (ownsProcessTerminal) {
 				output.off("error", onStdoutError);
 				process.off("SIGWINCH", refreshSize);
-				// A capability listener the input's stop called may have started a successor, which reuses these descriptors.
-				if (lease.holds()) releaseTerminalOutput();
+				releaseTerminalOutput();
 			}
 		}
 	};
 	// Bound the output wait independently of the input fence: a slow but moving queue
 	// may take longer to deliver the query than the terminal has to answer it.
-	const flushForHandoff = async (outputWait: AbortController): Promise<void> => {
+	const flushForHandoff = async (): Promise<void> => {
 		let flushed = false;
-		const pending = lease.flush(outputWait.signal).then(() => {
+		const pending = sink.flush().then(() => {
 			flushed = true;
 			pendingNativeClose = "";
 			writer.clearPendingRestore();
 		});
-		if (lease.reportsBacklog) {
-			let lastPending = lease.pending();
+		if (stream) {
+			let lastPending = stream.pending();
 			let lastProgressAt = performance.now();
-			// This wait's own signal, not `restoredNow`: a restart resets that flag, and must not resume a wait that
-			// restoreNow() gave up.
-			while (!flushed && !outputWait.signal.aborted) {
-				await waitBounded(200, pending, outputWait.signal);
-				if (flushed || outputWait.signal.aborted) break;
-				const currentPending = lease.pending();
+			while (!flushed && !restoredNow) {
+				await waitBounded(200, pending);
+				if (flushed || restoredNow) break;
+				const currentPending = stream.pending();
 				if (currentPending < lastPending) {
 					lastPending = currentPending;
 					lastProgressAt = performance.now();
@@ -485,51 +434,29 @@ export function createTerminalDriver(
 				}
 			}
 		} else {
-			await waitBounded(1000, pending, outputWait.signal);
+			await waitBounded(1000, pending);
 		}
-		const interrupted = outputWait.signal.aborted;
-		// Nothing awaits `pending` or the writer's flushes any longer.
-		outputWait.abort();
-		if (flushed || interrupted || !lease.reportsBacklog) return;
-		// A driver started while this one waited owns the terminal now; its claim already discarded the queue.
-		if (!lease.holds()) return;
+		if (flushed || restoredNow || !stream) return;
+		// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
 		const nativeClose = pendingNativeClose;
-		const outcome = lease.dropsAsync ? lease.dropQueued() : lease.syncWrites("drop");
-		if (outcome === "dropped" || outcome === "in-flight") reemitPostStopRestore(outcome === "in-flight", nativeClose);
-		// A kept tail still drains asynchronously; give it the same bounded wait.
-		if (outcome !== undefined && lease.dropsAsync) {
-			const tail = new AbortController();
-			giveUp = tail;
-			await waitBounded(250, lease.flush(tail.signal), tail.signal);
-			tail.abort();
+		const outcome = stream.dropQueued ? stream.dropQueued() : stream.syncWrites?.("drop");
+		if (outcome === "dropped" || outcome === "in-flight") {
+			reemitPostStopRestore(outcome === "in-flight", nativeClose);
 		}
+		// A kept tail still drains asynchronously; give it the same bounded wait.
+		if (outcome !== undefined && stream.dropQueued) await waitBounded(250, sink.flush());
 	};
 	const handBack = async (emergency: boolean): Promise<void> => {
 		handingBack = true;
-		// The screen and input-mode restoration, the input drain and its re-emits hand the terminal back: a driver
-		// started since owns it, so this one only stops its own writer.
-		if (!lease.holds()) {
-			try {
-				abandonWriter();
-			} finally {
-				release();
-				handingBack = false;
-			}
-			return;
-		}
-		// On the input-drain path the hand-back awaits the sink only inside flushForHandoff's bounded waits: every flush
-		// made from here on carries the current give-up signal, so giving up drops it unsettled.
-		const outputWait = terminal.drainInput ? new AbortController() : undefined;
-		giveUp = outputWait;
 		try {
 			stopWriter(emergency);
 		} finally {
 			try {
-				if (terminal.drainInput && outputWait) {
+				if (terminal.drainInput) {
 					let flushing: Promise<void> | undefined;
 					try {
 						await terminal.drainInput(() => {
-							flushing = flushForHandoff(outputWait);
+							flushing = flushForHandoff();
 							return flushing;
 						});
 						// An interrupted drain can finish before the output wait.
@@ -541,14 +468,11 @@ export function createTerminalDriver(
 					try {
 						release();
 					} finally {
-						// This hand-back awaits this flush to its end, so nothing gives it up.
-						await lease.flush();
+						await sink.flush();
 					}
 				}
 			} finally {
 				handingBack = false;
-				giveUp = undefined;
-				lease.endHandBack();
 			}
 		}
 	};
@@ -556,10 +480,7 @@ export function createTerminalDriver(
 		if (stopping) return stopping;
 		if (!running) return Promise.resolve();
 		running = false;
-		lease.beginHandBack();
 		stopping = handBack(emergency);
-		// After the hand-back's synchronous part: writer.stop() has copied an undelivered leave into its restore.
-		dropRunningWaits();
 		return stopping;
 	};
 	const restoreOwner = async (): Promise<void> => {
@@ -588,19 +509,13 @@ export function createTerminalDriver(
 			if (stopping) await stopping;
 			stopping = undefined;
 			running = true;
-			releasing = false;
 			released = false;
-			// The terminal registry first: a claim that the lease's revocation starts is then the last in both.
 			claimTerminal(driver, restoreOwner, ownsProcessTerminal ? terminal.stdinListeners?.() : undefined);
-			lease.claim(error => {
-				if (running) onStdoutError(error);
-			});
-			runningWaits.open();
 			dead = false;
 			restoredNow = false;
 			pendingNativeClose = "";
 			sessionEpoch++;
-			lease.asyncWrites();
+			stream?.asyncWrites?.();
 			// Keep foreign fd-1/fd-2 writes off the viewport while we own the terminal; a failing output means
 			// it is gone. The private stream re-reads its size before the input half (whose SIGWINCH listener
 			// registers in `terminal.start()`) reads it, and catches up on a resize made while stopped.
@@ -613,8 +528,7 @@ export function createTerminalDriver(
 				}
 			}
 			await terminal.start();
-			// Stopped meanwhile, or a driver started since owns the terminal and set its width.
-			if (!running || !lease.holds()) return;
+			if (!running) return;
 			setJamoWidth(resolveJamoWidth(terminal.identity.id, env));
 			let kittyHold: Promise<void> | undefined;
 			if (terminal.identity.id === "ghostty" && terminal.capabilities.images === "kitty") {
@@ -646,74 +560,54 @@ export function createTerminalDriver(
 		stop: () => stop(false),
 		restoreNow() {
 			if (!running && !handingBack) return;
-			restoredNow = true;
-			// Decided before the renderer's teardown, which can write (a native surface close goes through `writeRaw`).
-			if (!lease.holds()) {
-				// A driver started since owns the terminal: nothing of this one may land on its screen.
-				running = false;
-				abandonWriter();
-				dropRunningWaits();
-				try {
-					stopRenderer?.();
-				} finally {
-					release();
-				}
-				return;
-			}
 			// A stop in progress already queued its teardown (screen, cursor, input modes) and cannot write it
 			// again: it goes out. A running session drops its stale frames and tears down afresh.
-			const interruptsStop = handingBack;
+			restoredNow = true;
 			try {
 				stopRenderer?.();
 			} finally {
 				running = false;
-				lease.beginHandBack();
-				dropRunningWaits();
 				try {
 					const nativeClose = pendingNativeClose;
 					if (handingBack) {
-						if (lease.syncWrites("flush") === "in-flight") reemitPostStopRestore(true, nativeClose);
-					} else if (lease.syncWrites("drop") === "dropped") {
+						if (stream?.syncWrites?.("flush") === "in-flight") {
+							reemitPostStopRestore(true, nativeClose);
+						}
+					} else if (stream?.syncWrites?.("drop") === "dropped") {
 						pendingNativeClose = "";
 						if (nativeClose) sink.write(nativeClose);
 						writer.reemitRestore("leave-alt");
 					}
 					stopWriter(true);
 				} finally {
-					// release() can end the input drain, after which the hand-back settles its window: give up first.
-					giveUp?.abort();
 					release();
-					// The interrupted stop finishes its own hand-back.
-					if (!interruptsStop) lease.endHandBack();
 				}
 			}
 		},
-		holdsTerminal: () => lease.holds(),
 		deferOutput: resume => deferOutput(resume, true),
 		present: (frame: FramePlan) => {
-			if (!running || !holding()) return undefined;
 			if (!deferred) deferred = deferOutput(repaintAfterDrain, false);
 			if (!deferred) return writer.present(frame);
 			// Skipped for the backlog; the last one is still written when the driver stops (a shutdown flush).
 			writer.hold(frame);
 			return undefined;
 		},
-		viewportRow: row => (running && holding() ? writer.viewportRow(row) : null),
+		viewportRow: row => writer.viewportRow(row),
 		replaysOnResize: () => writer.replaysOnWidthChange(),
 		writeRaw: (data: string) => {
-			if (!running || !holding()) return;
+			if (!running) return;
 			writer.writeRaw(data);
 			// A surface close the queue has not drained yet is replayed if teardown drops the queue; register
 			// after the write so an idle queue does not report it drained before it was queued.
-			if (lease.reportsBacklog && data.startsWith(TSP_CLOSE_PREFIX)) {
+			if (stream && data.startsWith(TSP_CLOSE_PREFIX)) {
 				pendingNativeClose += data;
 				const tracked = pendingNativeClose;
-				runningWaits.onDrain(() => {
+				stream.onDrain(() => {
 					if (pendingNativeClose === tracked) pendingNativeClose = "";
 				});
 			}
 			// Native (TSP) frames never pass `present`: a terminal that stopped reading them must still read as gone.
-			if (lease.reportsBacklog) sampleStall(lease.pending());
+			if (stream) sampleStall(stream.pending());
 		},
 		onInput(listener) {
 			inputListeners.add(listener);
@@ -724,10 +618,7 @@ export function createTerminalDriver(
 			resizeListeners.add(listener);
 			return () => resizeListeners.delete(listener);
 		},
-		onCapabilities: listener =>
-			terminal.onCapabilities(next => {
-				if (!silenced()) listener(next);
-			}),
+		onCapabilities: listener => terminal.onCapabilities(listener),
 		onReplay(listener) {
 			replayListeners.add(listener);
 			return () => replayListeners.delete(listener);
@@ -750,10 +641,7 @@ export function createTerminalDriver(
 		get tspExpected() {
 			return terminal.tspExpected;
 		},
-		onHelloSettled: listener =>
-			terminal.onHelloSettled(() => {
-				if (!silenced()) listener();
-			}),
+		onHelloSettled: listener => terminal.onHelloSettled(listener),
 		setMouse: (tracking, reportFocus) => terminal.setMouse(tracking, reportFocus),
 		refreshAppearance: () => terminal.refreshAppearance(),
 		passthrough: sequence => terminal.passthrough(sequence),

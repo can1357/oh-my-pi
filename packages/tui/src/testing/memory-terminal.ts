@@ -120,12 +120,6 @@ export function memoryTerminal(init: MemoryTerminalInit): MemoryTerminal {
 				if (replies) queueMicrotask(() => feed(replies));
 			},
 			flush: () => Promise.resolve(),
-			// Writes land at once: nothing is ever queued, so the sink is always idle.
-			onIdle: callback => {
-				callback();
-				return () => {};
-			},
-			discardQueued: () => {},
 		},
 		stdin,
 		stdout,
