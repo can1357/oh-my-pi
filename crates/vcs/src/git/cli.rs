@@ -64,6 +64,9 @@ struct OutputCapture {
 	retained:  Vec<u8>,
 	truncated: bool,
 	closed:    bool,
+	/// Set only when the reader observed EOF: a patch cut short by the drain
+	/// deadline or a read error is not a complete replayable patch.
+	complete:  bool,
 }
 
 impl OutputCapture {
@@ -87,6 +90,27 @@ impl OutputCapture {
 			text.push_str(TRUNCATION_MARKER);
 		}
 		text
+	}
+
+	/// A replayable UTF-8 patch cannot contain replacement characters
+	/// introduced by decoding or be returned with a truncated tail.
+	fn take_patch(&mut self, limit: usize) -> Result<String> {
+		self.closed = true;
+		if !self.complete {
+			return Err(Error::backend(
+				"git diff",
+				"stdout drain incomplete; patch is not replayable",
+			));
+		}
+		if self.truncated {
+			return Err(Error::OutputTooLarge { operation: "diffText", limit });
+		}
+		String::from_utf8(std::mem::take(&mut self.retained)).map_err(|error| {
+			Error::backend(
+				"git diff: patch is not valid UTF-8 and cannot be replayed",
+				error.utf8_error(),
+			)
+		})
 	}
 }
 
@@ -407,7 +431,7 @@ pub(crate) fn run_sync_write(
 	timeout: Duration,
 	input: &SyncWrite<'_>,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, args, timeout, OUTPUT_LIMIT_BYTES, Some(input))
+	run_sync_impl(cwd, args, timeout, OUTPUT_LIMIT_BYTES, false, Some(input))
 }
 
 /// [`run_sync`] with an explicit retention cap. The cap is a parameter rather
@@ -420,7 +444,19 @@ pub(crate) fn run_sync_capped(
 	timeout: Duration,
 	limit: usize,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, args, timeout, limit, None)
+	run_sync_impl(cwd, args, timeout, limit, false, None)
+}
+
+/// Run a reftable diff whose stdout will be replayed, not just displayed.
+pub(crate) fn run_sync_patch(
+	cwd: &Path,
+	args: &[String],
+	timeout: Duration,
+	limit: usize,
+) -> Result<String> {
+	Ok(run_sync_impl(cwd, args, timeout, limit, true, None)?
+		.into_checked(args)?
+		.stdout)
 }
 
 /// Shared synchronous runner: read-only when `write` is `None`.
@@ -429,6 +465,7 @@ fn run_sync_impl(
 	args: &[String],
 	timeout: Duration,
 	limit: usize,
+	require_utf8_patch: bool,
 	write: Option<&SyncWrite<'_>>,
 ) -> Result<CliOutput> {
 	let argv = hardened_args(args, write.is_none());
@@ -475,7 +512,7 @@ fn run_sync_impl(
 				return Err(Error::backend("git spawn stdin writer", err));
 			}
 		}
-		wait_sync(&argv, child, stdout, stderr, timeout)
+		wait_sync(&argv, child, stdout, stderr, timeout, require_utf8_patch.then_some(limit))
 	})
 }
 
@@ -486,6 +523,7 @@ fn wait_sync(
 	stdout: Option<SyncReader>,
 	stderr: Option<SyncReader>,
 	timeout: Duration,
+	patch_limit: Option<usize>,
 ) -> Result<CliOutput> {
 	let deadline = std::time::Instant::now() + timeout;
 	let status = loop {
@@ -513,14 +551,24 @@ fn wait_sync(
 	{
 		std::thread::sleep(Duration::from_millis(10));
 	}
-	let [stdout, stderr] = readers.map(|reader| {
-		reader.map_or_default(|reader| {
-			if reader.thread.is_finished() {
-				let _ = reader.thread.join();
-			}
-			reader.output.lock().unwrap().take()
-		})
-	});
+	let collect = |reader: Option<SyncReader>, patch_limit: Option<usize>| {
+		reader.map_or_else(
+			|| Ok(String::new()),
+			|reader| {
+				if reader.thread.is_finished() {
+					let _ = reader.thread.join();
+				}
+				let mut output = reader.output.lock().unwrap();
+				match patch_limit {
+					Some(limit) => output.take_patch(limit),
+					None => Ok(output.take()),
+				}
+			},
+		)
+	};
+	let [stdout, stderr] = readers;
+	let stderr = collect(stderr, None)?;
+	let stdout = collect(stdout, patch_limit.filter(|_| status.is_some_and(|s| s.success())))?;
 	let Some(status) = status else {
 		return Err(Error::CliTimeout { command: format!("git {}", argv.join(" ")) });
 	};
@@ -570,7 +618,11 @@ fn read_capped_sync(
 		}
 		let n = match stream.read(&mut buf) {
 			Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-			Ok(0) | Err(_) => break,
+			Ok(0) => {
+				output.lock().unwrap().complete = true;
+				break;
+			},
+			Err(_) => break,
 			Ok(n) => n,
 		};
 		if !output.lock().unwrap().append(&buf[..n], limit) {
@@ -611,7 +663,13 @@ fn sync_pipe_ready(stream: &impl AsRawPipe) -> std::io::Result<bool> {
 		)
 	};
 	if ok == 0 {
-		return Err(std::io::Error::last_os_error());
+		let err = std::io::Error::last_os_error();
+		// A closed writer is a normal EOF: let read() return 0 so the capture
+		// is marked complete instead of being rejected as a partial patch.
+		if err.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE as i32) {
+			return Ok(true);
+		}
+		return Err(err);
 	}
 	if available == 0 {
 		std::thread::sleep(READER_POLL_INTERVAL);
@@ -858,7 +916,7 @@ mod tests {
 			let stderr = spawn_sync_reader("git-cli-stderr", child.stderr.take(), OUTPUT_LIMIT_BYTES)
 				.expect("stderr reader");
 			captures.extend([Arc::clone(&stdout.output), Arc::clone(&stderr.output)]);
-			let out = wait_sync(&args, child, Some(stdout), Some(stderr), SYNC_TIMEOUT)
+			let out = wait_sync(&args, child, Some(stdout), Some(stderr), SYNC_TIMEOUT, None)
 				.expect("wait for alias");
 			assert_eq!(out.exit_code, 0, "alias failed: {out:?}");
 			assert_eq!(out.stdout, "out\n");

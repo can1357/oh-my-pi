@@ -18,6 +18,7 @@
 - Stdio MCP servers are now shared across concurrent omp sessions by default, including handshake-era servers, so sessions reuse one process instead of starting one per session.
 
 ### Fixed
+- Surfaced an isolated-task capture failure instead of reporting an empty delta when the committed-tree diff cannot be replayed ([#21697](https://github.com/can1357/oh-my-pi/pull/21697) by [@jchanghong023](https://github.com/jchanghong023)).
 
 - A snapcompact archive redrawn for another model now sends every frame that model's request budget allows, instead of dropping frames past 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
