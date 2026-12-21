@@ -371,7 +371,7 @@ describe("daemon lsp module workspace roots", () => {
 		expect((await requestingState(session)).notifications).toContain("workspace/didChangeWorkspaceFolders");
 	});
 
-	test("answers a server's workspaceFolders request with the root and the folders sessions added", async () => {
+	test("relays a server's workspaceFolders request to the attached session", async () => {
 		const client = await daemon();
 		const session = await connect(client, requestingServer());
 		await session.initialize();
@@ -381,11 +381,14 @@ describe("daemon lsp module workspace roots", () => {
 		session.notify("workspace/didChangeWorkspaceFolders", { event: { added: [added], removed: [] } });
 		expect((await requestingState(session)).workspaceFolders).toEqual([added.uri]);
 
-		const response = await session.request("test/serverRequest", { method: "workspace/workspaceFolders" });
-		expect(response).toEqual({
-			error: null,
-			result: [{ uri: Bun.pathToFileURL(cwd).href, name: path.basename(cwd) }, added],
-		});
+		const answer = session.request("test/serverRequest", { method: "workspace/workspaceFolders" });
+		const relayed = await waitFor(
+			() => session.messages.find(message => message.method === "workspace/workspaceFolders"),
+			"relayed workspaceFolders request",
+		);
+		const root = { uri: Bun.pathToFileURL(cwd).href, name: path.basename(cwd) };
+		session.send(encodeMessageFrame({ jsonrpc: "2.0", id: relayed.id, result: [root, added] }));
+		expect(await answer).toMatchObject({ result: [root, added] });
 	});
 });
 

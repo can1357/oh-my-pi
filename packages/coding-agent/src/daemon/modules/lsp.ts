@@ -728,19 +728,6 @@ class LspServerUnit implements ModuleUnit {
 	}
 
 	#handleServerRequest(message: LspJsonRpcRequest): void {
-		if (message.method === "workspace/workspaceFolders") {
-			const root = assertSafeLspRoot(this.#cwd);
-			const rootUri = Bun.pathToFileURL(root).href;
-			const folders = new Map<string, unknown>([
-				[rootUri, { uri: rootUri, name: path.basename(root) || "workspace" }],
-			]);
-			// Checkouts sessions added through didChangeWorkspaceFolders stay part of the workspace.
-			for (const session of this.#sessions) {
-				for (const [uri, folder] of session.workspaceFolders) if (!folders.has(uri)) folders.set(uri, folder);
-			}
-			this.#writeServer(rpcResult(message.id, [...folders.values()]));
-			return;
-		}
 		if (
 			message.method === "client/registerCapability" ||
 			message.method === "client/unregisterCapability" ||
