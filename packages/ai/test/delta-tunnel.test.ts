@@ -1,9 +1,12 @@
-import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import * as zlib from "node:zlib";
 import { AuthGatewayTunnel, type AuthGatewayTunnelLimits, AuthGatewayTunnelSocket } from "@oh-my-pi/pi-ai/auth-gateway";
 import {
+	decodeTunnelDelta,
+	decodeTunnelDeltaAsync,
 	decodeTunnelFrame,
 	encodeTunnelDelta,
+	encodeTunnelDeltaAsync,
 	encodeTunnelFrame,
 	TUNNEL_SUBPROTOCOL,
 	type TunnelFrame,
@@ -12,7 +15,7 @@ import {
 	tunnelBodySum,
 	tunnelRequestFrames,
 } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
-import { DeltaTunnelSessions } from "@oh-my-pi/pi-ai/providers/delta-tunnel-session";
+import { DeltaTunnelSession, DeltaTunnelSessions } from "@oh-my-pi/pi-ai/providers/delta-tunnel-session";
 import { ResponsesWebSocketTransportError } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
 import { complete, completeSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
@@ -157,6 +160,7 @@ interface Endpoint {
 	/** A reply to a request arriving while this is set stops after its first event until it resolves: keeps a turn in flight. */
 	gate?: Promise<void>;
 	tunnel: AuthGatewayTunnel;
+	socket?: Bun.ServerWebSocket<AuthGatewayTunnelSocket>;
 }
 
 function aborted(signal: AbortSignal): Promise<void> {
@@ -195,6 +199,7 @@ function startEndpoint(limits?: Partial<AuthGatewayTunnelLimits>): Endpoint {
 		websocket: {
 			...handlers,
 			message: (ws, message) => {
+				endpoint.socket = ws;
 				endpoint.wsBytes += message.length;
 				return handlers.message?.(ws, message);
 			},
@@ -466,6 +471,25 @@ describe("delta tunnel against the gateway tunnel server", () => {
 	});
 });
 
+function gateZstd(method: "zstdCompress" | "zstdDecompress") {
+	type Codec = (...args: Parameters<typeof zlib.zstdCompress>) => void;
+	const codecs: Record<typeof method, Codec> = zlib;
+	const original = codecs[method];
+	const pending = Promise.withResolvers<zlib.ZstdOptions>();
+	const gate = Promise.withResolvers<void>();
+	const spy = spyOn(codecs, method).mockImplementation((input, options, callback) => {
+		original(input, options, (error, result) => {
+			pending.resolve(options);
+			void gate.promise.then(() => callback(error, result));
+		});
+	});
+	cleanups.push(() => {
+		spy.mockRestore();
+		gate.resolve();
+	});
+	return { pending: pending.promise, release: gate.resolve };
+}
+
 /** A raw tunnel client, for driving a server frame by frame. */
 async function rawClient(url: string): Promise<{
 	socket: WebSocket;
@@ -524,6 +548,86 @@ function requestFrames(
 }
 
 describe("gateway tunnel server", () => {
+	for (const outcome of ["success", "bad_delta"]) {
+		it(`finishes a pending decode before closing for drain: ${outcome}`, async () => {
+			const endpoint = startEndpoint();
+			endpoint.replies.push(["data: one\n\n"]);
+			const client = await rawClient(endpoint.url);
+			await client.next();
+			const decode = gateZstd("zstdDecompress");
+			const body = '{"prompt":"hello"}';
+			for (const frame of requestFrames(1, body, undefined, header => {
+				if (outcome === "bad_delta") header.sum = tunnelBodySum(ENCODER.encode("{}"));
+			})) {
+				client.send(frame);
+			}
+			await decode.pending;
+			endpoint.tunnel.drain();
+			expect(await client.next()).toMatchObject({ type: "goaway", reason: "drain" });
+			decode.release();
+			if (outcome === "success") {
+				expect(await client.next()).toMatchObject({ type: "res_head", seq: 1, status: 200 });
+				expect(await client.next()).toMatchObject({ type: "res_data", seq: 1 });
+				expect(await client.next()).toMatchObject({ type: "res_end", seq: 1, complete: true });
+				expect(endpoint.bodies).toEqual([ENCODER.encode(body)]);
+			} else {
+				expect(await client.next()).toMatchObject({ type: "res_err", seq: 1, code: "bad_delta", started: false });
+				expect(endpoint.bodies).toEqual([]);
+			}
+			expect(await client.closed).toBe(4000);
+		});
+	}
+
+	it("does not dispatch a cancelled decode and accepts the next request", async () => {
+		const endpoint = startEndpoint();
+		const client = await rawClient(endpoint.url);
+		await client.next();
+		const decode = gateZstd("zstdDecompress");
+		for (const frame of requestFrames(1, "{}")) client.send(frame);
+		await decode.pending;
+		client.send({ type: "cancel", lane: 0, seq: 1 });
+		for (const frame of requestFrames(2, "{}")) client.send(frame);
+		expect(await client.next()).toMatchObject({ type: "res_err", seq: 2, code: "busy" });
+		decode.release();
+		expect(await client.next()).toMatchObject({ type: "res_err", seq: 1, code: "cancelled", started: false });
+		for (const frame of requestFrames(3, "[]")) client.send(frame);
+		expect(await client.next()).toMatchObject({ type: "res_head", seq: 3 });
+		expect(endpoint.bodies).toEqual([ENCODER.encode("[]")]);
+	});
+
+	it("defers zeroing the decoder's dictionary on close and never dispatches the turn", async () => {
+		const endpoint = startEndpoint();
+		endpoint.replies.push([]);
+		const client = await rawClient(endpoint.url);
+		await client.next();
+		const first = '{"prompt":"private"}';
+		for (const frame of requestFrames(1, first)) client.send(frame);
+		expect(await client.next()).toMatchObject({ type: "res_head", seq: 1 });
+		expect(await client.next()).toMatchObject({ type: "res_end", seq: 1, complete: true });
+
+		const decode = gateZstd("zstdDecompress");
+		const writes = spyOn(endpoint.socket!, "send");
+		cleanups.push(() => {
+			writes.mockRestore();
+		});
+		for (const frame of requestFrames(2, ` ${first}`, { seq: 1, body: first })) client.send(frame);
+		const { dictionary } = await decode.pending;
+		for (const frame of requestFrames(3, "{}")) client.send(frame);
+		expect(await client.next()).toMatchObject({ type: "res_err", seq: 3, code: "busy" });
+		client.socket.close();
+		await client.closed;
+		expect(dictionary).toEqual(ENCODER.encode(first));
+		decode.release();
+		const resumed = Promise.withResolvers<void>();
+		setImmediate(resumed.resolve);
+		await resumed.promise;
+		expect(dictionary).toEqual(new Uint8Array(first.length));
+		expect(endpoint.bodies).toEqual([ENCODER.encode(first)]);
+		expect(writes.mock.calls.map(([frame]) => decodeTunnelFrame(frame as Uint8Array))).toMatchObject([
+			{ type: "res_err", seq: 3, code: "busy" },
+		]);
+	});
+
 	it("refuses a bad delta, forgets the anchor, and serves the full resend", async () => {
 		const endpoint = startEndpoint();
 		const client = await rawClient(endpoint.url);
@@ -682,6 +786,20 @@ describe("gateway tunnel server", () => {
 		expect(await client.closed).toBe(4060);
 	});
 
+	it("rearms the idle limit after refusing a request", async () => {
+		const endpoint = startEndpoint({ idleMs: 30 });
+		const client = await rawClient(endpoint.url);
+		await client.next();
+		for (const frame of requestFrames(1, "{}", undefined, header => {
+			header.path = "/unsupported";
+		})) {
+			client.send(frame);
+		}
+		expect(await client.next()).toMatchObject({ type: "res_err", code: "unsupported_path", started: false });
+		expect(await client.next()).toMatchObject({ type: "goaway", reason: "idle" });
+		expect(await client.closed).toBe(4008);
+	});
+
 	it("closes a socket that sends no request for the idle limit", async () => {
 		const endpoint = startEndpoint({ idleMs: 30 });
 		const client = await rawClient(endpoint.url);
@@ -709,6 +827,7 @@ function startScripted(
 		refuse?: (req: Request, upgrade: number) => Response | undefined;
 		hello?: Partial<TunnelHello>;
 		onOpen?: (ws: ScriptSocket) => void;
+		onPong?: () => void;
 		/** Serves the tunnel under this path prefix, as a proxy in front that strips it before the server. */
 		mount?: string;
 	} = {},
@@ -731,6 +850,7 @@ function startScripted(
 				if (options.onOpen) return options.onOpen(ws);
 				ws.send(encodeTunnelFrame({ type: "hello", lane: 0, seq: 0, hello }));
 			},
+			pong: () => options.onPong?.(),
 			message: (ws, message) => {
 				if (typeof message === "string") return;
 				const frame = decodeTunnelFrame(message);
@@ -772,6 +892,59 @@ function refuse(ws: ScriptSocket, seq: number, code: string): void {
 
 describe("delta tunnel client", () => {
 	const bodyOf = (turn: number) => JSON.stringify({ turn, text: prose(3_000) });
+
+	it("aborts during encode with the caller's reason, not a retryable socket error, and clears the anchor", async () => {
+		const endpoint = startEndpoint();
+		endpoint.replies.push([]);
+		const url = `${endpoint.url.replace("http", "ws")}/v1/tunnel`;
+		const session = new DeltaTunnelSession(url, {}, undefined, 10_000);
+		cleanups.push(() => session.close());
+		const first = '{"prompt":"private"}';
+		const request = { path: "/v1/messages", headers: {}, body: ENCODER.encode(first) };
+		const response = await session.request(request, { anchors: true });
+		expect(await new Response(response.body).text()).toBe("");
+
+		const encode = gateZstd("zstdCompress");
+		const abort = new AbortController();
+		const next = session.request(
+			{ ...request, body: ENCODER.encode(` ${first}`), signal: abort.signal },
+			{ anchors: true },
+		);
+		await encode.pending;
+		const reason = new Error("stop encoding");
+		abort.abort(reason);
+		expect(request.body).toEqual(ENCODER.encode(first));
+		encode.release();
+		await expect(next).rejects.toBe(reason);
+		expect(request.body).toEqual(new Uint8Array(first.length));
+		expect(endpoint.bodies).toHaveLength(1);
+	});
+
+	it("moves a request to a fresh socket without sending on the one that sent GOAWAY during encode", async () => {
+		const peer = Promise.withResolvers<ScriptSocket>();
+		const pong = Promise.withResolvers<void>();
+		const server = startScripted(
+			(ws, seq, header) => {
+				peer.resolve(ws);
+				answer(ws, seq, `base ${header.base}`);
+			},
+			{ onPong: () => pong.resolve() },
+		);
+		const client = tunneled();
+		expect(await (await post(client.fetch, server.url, bodyOf(1))).text()).toBe("base 0");
+		const ws = await peer.promise;
+		const encode = gateZstd("zstdCompress");
+		const next = post(client.fetch, server.url, bodyOf(2));
+		await encode.pending;
+		ws.send(encodeTunnelFrame({ type: "goaway", lane: 0, seq: 0, reason: "drain" }));
+		ws.ping();
+		await pong.promise;
+		encode.release();
+		expect(await (await next).text()).toBe("base 0");
+		expect(server.requests.map(request => request.seq)).toEqual([1, 1]);
+		expect(server.upgrades).toBe(2);
+		expect(server.httpCalls).toBe(0);
+	});
 
 	it("resends in full on the same socket when the server no longer holds the anchor", async () => {
 		const server = startScripted((ws, seq, header, index) => {
@@ -1336,5 +1509,36 @@ describe("auth-gateway tunnel route", () => {
 		});
 		expect(response.status).toBe(401);
 		expect(client.sessions.wireRequestBytes).toBe(0);
+	});
+
+	it("async delta encode/decode matches sync framing byte-for-byte", async () => {
+		const anchor = {
+			seq: 1,
+			body: ENCODER.encode(
+				`{"messages":[${Array.from({ length: 200 }, (_, i) => `{"i":${i},"t":"payload_${i}"}`).join(",")}]}`,
+			),
+			resp: ENCODER.encode('{"reply":"tail"}'),
+		};
+		const next = ENCODER.encode(
+			`{"shifted":true,"messages":[${Array.from({ length: 201 }, (_, i) => `{"i":${i},"t":"payload_${i}"}`).join(",")}]}`,
+		);
+		const sync = encodeTunnelDelta(next, anchor);
+		const asyncEncoded = await encodeTunnelDeltaAsync(next, anchor);
+		expect(asyncEncoded.base).toBe(sync.base);
+		expect(asyncEncoded.keep).toBe(sync.keep);
+		expect(Buffer.compare(asyncEncoded.payload, sync.payload)).toBe(0);
+		const header = {
+			path: "/v1/pi/stream",
+			h: {},
+			base: asyncEncoded.base,
+			keep: asyncEncoded.keep,
+			len: next.length,
+			sum: tunnelBodySum(next),
+			plen: asyncEncoded.payload.length,
+		};
+		const syncDecoded = decodeTunnelDelta(header, asyncEncoded.payload, anchor);
+		const asyncDecoded = await decodeTunnelDeltaAsync(header, asyncEncoded.payload, anchor);
+		expect(Buffer.compare(asyncDecoded, syncDecoded)).toBe(0);
+		expect(Buffer.compare(asyncDecoded, next)).toBe(0);
 	});
 });

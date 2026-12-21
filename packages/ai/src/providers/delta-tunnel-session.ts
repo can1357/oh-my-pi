@@ -7,7 +7,7 @@ import * as zlib from "node:zlib";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import {
 	decodeTunnelFrame,
-	encodeTunnelDelta,
+	encodeTunnelDeltaAsync,
 	encodeTunnelFrame,
 	TUNNEL_DEFAULT_MAX_FRAME,
 	TUNNEL_PAYLOAD_SLACK,
@@ -104,12 +104,18 @@ function closeCodeOf(error: unknown): number | undefined {
 		: undefined;
 }
 
+function zeroAnchor(anchor: TunnelAnchor): void {
+	anchor.body.fill(0);
+	anchor.resp.fill(0);
+}
+
 /** One tunnel socket and the anchor it shares with the server. */
 export class DeltaTunnelSession {
 	readonly connection: ResponsesWebSocketConnection;
 	#hello = Promise.withResolvers<TunnelHello>();
 	#limits?: TunnelHello;
 	#anchor?: TunnelAnchor;
+	#encoding?: TunnelAnchor;
 	#seq = 0;
 	#draining = false;
 	#turnEnd?: PromiseWithResolvers<void>;
@@ -221,10 +227,8 @@ export class DeltaTunnelSession {
 
 	#dropAnchor(): void {
 		const anchor = this.#anchor;
-		if (!anchor) return;
-		anchor.body.fill(0);
-		anchor.resp.fill(0);
 		this.#anchor = undefined;
+		if (anchor && anchor !== this.#encoding) zeroAnchor(anchor);
 	}
 
 	/**
@@ -269,7 +273,17 @@ export class DeltaTunnelSession {
 			let anchor = options.anchors && limits.anchors ? this.#anchor : undefined;
 			for (;;) {
 				const seq = ++this.#seq;
-				const { base, keep, payload } = encodeTunnelDelta(request.body, anchor);
+				this.#encoding = anchor;
+				let delta;
+				try {
+					delta = await encodeTunnelDeltaAsync(request.body, anchor);
+				} finally {
+					this.#encoding = undefined;
+					if (anchor && this.#anchor !== anchor) zeroAnchor(anchor);
+				}
+				const { base, keep, payload } = delta;
+				if (signal?.aborted) throw signal.reason ?? new Error("aborted");
+				if (this.#draining) throw new DeltaTunnelUnsentError("socket", "tunnel socket is draining");
 				// A server closes on a larger payload outright, which would leave the request ambiguous.
 				if (payload.length > limits.max_body + TUNNEL_PAYLOAD_SLACK) {
 					throw new DeltaTunnelUnsentError("too_large", "request payload exceeds the tunnel limit");

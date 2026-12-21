@@ -11,7 +11,7 @@
 import * as zlib from "node:zlib";
 import { logger } from "@oh-my-pi/pi-utils";
 import {
-	decodeTunnelDelta,
+	decodeTunnelDeltaAsync,
 	decodeTunnelFrame,
 	encodeTunnelFrame,
 	TUNNEL_DEFAULT_MAX_FRAME,
@@ -155,12 +155,14 @@ export class AuthGatewayTunnel {
 	#dropAnchor(socket: AuthGatewayTunnelSocket): void {
 		const anchor = socket.anchor;
 		if (!anchor) return;
+		socket.anchor = undefined;
 		anchor.body.fill(0);
 		anchor.resp.fill(0);
-		socket.anchor = undefined;
 	}
 
-	#armIdle(ws: TunnelWebSocket): void {
+	#idle(ws: TunnelWebSocket): void {
+		const { closing } = ws.data;
+		if (closing) return ws.close(closing.code, closing.reason);
 		clearTimeout(ws.data.idleTimer);
 		ws.data.idleTimer = setTimeout(() => this.#goAway(ws, "idle", TunnelCloseCode.Idle), this.#limits.idleMs);
 		ws.data.idleTimer.unref();
@@ -183,7 +185,7 @@ export class AuthGatewayTunnel {
 				lanes: 1,
 			},
 		});
-		this.#armIdle(ws);
+		this.#idle(ws);
 		ws.data.lifetimeTimer = setTimeout(
 			() => this.#goAway(ws, "lifetime", TunnelCloseCode.Lifetime),
 			limits.lifetimeMs,
@@ -285,35 +287,51 @@ export class AuthGatewayTunnel {
 		const wireBytes = payload.length;
 		const query = header.path.indexOf("?");
 		const pathname = query === -1 ? header.path : header.path.slice(0, query);
+		const turn: Turn = { seq, abort: new AbortController() };
+		socket.turn = turn;
 		let refusal: string | undefined;
 		let body: Uint8Array | undefined;
 		if (!this.#paths.has(pathname)) refusal = "unsupported_path";
 		else if (header.len > this.#limits.maxBody) refusal = "too_large";
 		else if (socket.closing) refusal = "draining";
 		else {
+			// Own the anchor until zstd and the prefix copy finish, even if the socket closes.
+			const previous = socket.anchor;
+			socket.anchor = undefined;
 			try {
-				body = decodeTunnelDelta(header, payload, socket.anchor);
+				body = await decodeTunnelDeltaAsync(header, payload, previous);
 			} catch (error) {
-				if (!(error instanceof TunnelDeltaError)) throw error;
+				if (!(error instanceof TunnelDeltaError)) {
+					socket.turn = undefined;
+					throw error;
+				}
 				refusal = error.code;
-				this.#dropAnchor(socket);
+			} finally {
+				socket.anchor = previous;
+				if (!body || ws.readyState !== WebSocket.OPEN) this.#dropAnchor(socket);
 			}
 		}
-		if (refusal !== undefined || !body) {
-			logger.debug("auth-gateway tunnel refused", { peer: socket.caller.peer, seq, code: refusal, wireBytes });
-			this.#refuse(ws, seq, refusal ?? "bad_delta");
-			if (!socket.closing) this.#armIdle(ws);
+		if (ws.readyState !== WebSocket.OPEN) {
+			socket.turn = undefined;
 			return;
 		}
+		if (turn.abort.signal.aborted) refusal = "cancelled";
+		if (refusal !== undefined || !body) {
+			socket.turn = undefined;
+			logger.debug("auth-gateway tunnel refused", { peer: socket.caller.peer, seq, code: refusal, wireBytes });
+			this.#refuse(ws, seq, refusal ?? "bad_delta");
+			return this.#idle(ws);
+		}
 		const admission = socket.caller.admit();
-		if (!admission) return this.#fail(ws, TunnelCloseCode.Unauthenticated, "unauthorized");
+		if (!admission) {
+			socket.turn = undefined;
+			return this.#fail(ws, TunnelCloseCode.Unauthenticated, "unauthorized");
+		}
 
 		const hit = header.base !== 0;
 		this.#dropAnchor(socket);
 		const anchor: TunnelAnchor = { seq, body, resp: NO_BYTES };
 		socket.anchor = anchor;
-		const turn: Turn = { seq, abort: new AbortController() };
-		socket.turn = turn;
 		const requestHeaders = { ...socket.caller.headers };
 		for (const name of TUNNEL_TURN_HEADERS) {
 			if (Object.hasOwn(header.h, name)) requestHeaders[name] = header.h[name];
@@ -356,8 +374,7 @@ export class AuthGatewayTunnel {
 			responseBytes: sent,
 			complete,
 		});
-		if (socket.closing) ws.close(socket.closing.code, socket.closing.reason);
-		else this.#armIdle(ws);
+		this.#idle(ws);
 	}
 
 	/**
