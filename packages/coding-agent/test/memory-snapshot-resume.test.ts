@@ -142,6 +142,99 @@ describe("resumed session memory block (issue #15704)", () => {
 		}
 	});
 
+	// Failure mode: an ephemeral session moved to another project still has
+	// sessionFile === undefined, so the in-memory cache keyed only by file
+	// returns the old project's block. The destination is also visited
+	// (session-less) before the move, so a shared per-root fallback could
+	// return its pre-move lessons too.
+	it("does not reuse the in-memory cache when an ephemeral session moves to another project", async () => {
+		const dir = TempDir.createSync("memory-snapshot-ephemeral-move-");
+		try {
+			const agentDir = dir.join("agent");
+			const projectA = dir.join("project-a");
+			const projectB = dir.join("project-b");
+			const settings = Settings.isolated({ "memory.backend": "local" });
+			await saveLearnedLesson(agentDir, projectA, { content: "Lesson of project A" });
+			await saveLearnedLesson(agentDir, projectB, { content: "Lesson of project B before move" });
+
+			const manager = SessionManager.inMemory(projectA);
+			const session = { sessionManager: manager };
+			const before = await buildMemoryToolDeveloperInstructions(agentDir, projectA, settings, session);
+			expect(before).toContain("Lesson of project A");
+
+			// A session-less build visits B, then B learns a new lesson.
+			await buildMemoryToolDeveloperInstructions(agentDir, projectB, settings);
+			await saveLearnedLesson(agentDir, projectB, { content: "Lesson of project B after visit" });
+
+			await manager.moveTo(projectB);
+			const after = await buildMemoryToolDeveloperInstructions(agentDir, projectB, settings, session);
+
+			expect(after).toContain("Lesson of project B after visit");
+			expect(after).not.toContain("Lesson of project A");
+		} finally {
+			dir.removeSync();
+		}
+	});
+
+	// Failure mode: /new on an ephemeral session mints a new id while
+	// sessionFile stays undefined, so the in-memory cache hides new lessons.
+	it("does not reuse the in-memory cache after /new on an ephemeral session", async () => {
+		const dir = TempDir.createSync("memory-snapshot-ephemeral-new-");
+		try {
+			const agentDir = dir.join("agent");
+			const cwd = dir.join("project");
+			const settings = Settings.isolated({ "memory.backend": "local" });
+			await saveLearnedLesson(agentDir, cwd, { content: "Lesson before /new" });
+
+			const manager = SessionManager.inMemory(cwd);
+			const session = { sessionManager: manager };
+			const before = await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, session);
+			expect(before).toContain("Lesson before /new");
+
+			await saveLearnedLesson(agentDir, cwd, { content: "Lesson after /new" });
+			await manager.newSession();
+			const after = await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, session);
+
+			expect(after).toContain("Lesson after /new");
+		} finally {
+			dir.removeSync();
+		}
+	});
+
+	// Failure mode: a persisted move that keeps the same session directory
+	// leaves sessionFile unchanged, so the in-memory cache returns the old
+	// project's block.
+	it("does not reuse the in-memory cache when a persisted move keeps the same session file", async () => {
+		const dir = TempDir.createSync("memory-snapshot-same-file-move-");
+		try {
+			const agentDir = dir.join("agent");
+			const projectA = dir.join("project-a");
+			const projectB = dir.join("project-b");
+			const settings = Settings.isolated({ "memory.backend": "local" });
+			await saveLearnedLesson(agentDir, projectA, { content: "Lesson of project A" });
+			await saveLearnedLesson(agentDir, projectB, { content: "Lesson of project B" });
+
+			const sessionDir = dir.join("sessions");
+			const manager = SessionManager.create(projectA, sessionDir);
+			manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+			await manager.flush();
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("session has no file");
+			const session = { sessionManager: manager };
+			const before = await buildMemoryToolDeveloperInstructions(agentDir, projectA, settings, session);
+			expect(before).toContain("Lesson of project A");
+
+			await manager.moveTo(projectB, sessionDir);
+			expect(manager.getSessionFile()).toBe(sessionFile);
+			const after = await buildMemoryToolDeveloperInstructions(agentDir, projectB, settings, session);
+
+			expect(after).toContain("Lesson of project B");
+			expect(after).not.toContain("Lesson of project A");
+		} finally {
+			dir.removeSync();
+		}
+	});
+
 	// Failure mode: the startup refresh drops learned lessons when the first build had no session object.
 	it("keeps learned lessons when the startup refresh follows the SDK's first build", async () => {
 		const dir = TempDir.createSync("memory-snapshot-refresh-");
