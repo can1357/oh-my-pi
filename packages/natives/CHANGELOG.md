@@ -1,10 +1,42 @@
 # Changelog
 
 ## [Unreleased]
+
+## [19.8.7] - 2026-12-21
+
+### Changed
+
+- On macOS, Windows, and X11, the agent cursor is now a pixel arrow that fills on press, stays outlined until release, and leaves a short trail while dragging ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
+- The embedded shell’s `ls -C` and `ls -x` lay out large directories faster at typical terminal widths ([#23040](https://github.com/can1357/oh-my-pi/pull/23040) by [@itskaism](https://github.com/itskaism)).
+- Built-in `sed` uses less memory for substitutions on UTF-8 text ([#23039](https://github.com/can1357/oh-my-pi/pull/23039) by [@itskaism](https://github.com/itskaism)).
+- `diffLines` and `structuredPatchHunks` use less memory when files begin with many unchanged lines ([#23012](https://github.com/can1357/oh-my-pi/pull/23012) by [@itskaism](https://github.com/itskaism)).
+
+### Fixed
+
+- On macOS, live voice calls no longer hang while waiting for microphone permission. You can cancel while the prompt is open, and recording won’t start after the call ends ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
+- On macOS, the agent cursor no longer appears over foreground windows when the agent is working in a window behind them ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
+- The macOS shell now matches Bash by using only the lowest eight bits of external command exit codes. For example, an exit code of 256 is treated as success ([#23430](https://github.com/can1357/oh-my-pi/pull/23430) by [@will-bogusz](https://github.com/will-bogusz)).
+- On Linux, `PowerAssertion` modes `idle` and `system` now prevent sleep during agent turns without blocking the screensaver, screen lock, or monitor power-off. Use `display` to prevent those screen behaviors ([#21908](https://github.com/can1357/oh-my-pi/issues/21908)).
+
+## [19.8.5] - 2026-12-20
+
+### Fixed
+
+- Fixed `renderHtml` and `Reader` crashing or dropping text when emphasis tags are nested around a symbol, such as `Core<i><b>™</b></i> i9` ([#23479](https://github.com/can1357/oh-my-pi/issues/23479)).
+
+## [19.8.3] - 2026-12-19
+
+### Fixed
+
+- Fixed repeated macOS alerts about the native module failing to open when the Chrome extension was the first to launch `omp` after an update ([#22863](https://github.com/can1357/oh-my-pi/issues/22863), [#23228](https://github.com/can1357/oh-my-pi/pull/23228) by [@koeria](https://github.com/koeria)).
+- Fixed a Linux issue where running many `omp` processes slowed file locking system-wide and could delay startup by minutes ([#23233](https://github.com/can1357/oh-my-pi/pull/23233) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed restore, checkout, and patch application writing or deleting through a symlink in the worktree: a symlink at the path or a parent directory is now replaced instead of followed, removals no longer follow a symlinked parent, and restore no longer runs symlink targets through smudge filters ([#19315](https://github.com/can1357/oh-my-pi/pull/19315) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.8.1] - 2026-12-18
+
 ### Added
 
 - `TextPredictor.close()` stops the engine thread and frees the engine (model weights included) without waiting for garbage collection.
-
 
 ## [19.7.1] - 2026-12-17
 
@@ -2359,85 +2391,4 @@
 - Removed the host Zig CPU contract wrapper (`zig-safe-wrapper.ts`) and its `ZIG`/`PI_NATIVE_REAL_ZIG`/`PI_NATIVE_ZIG_TARGET`/`PI_NATIVE_ZIG_CPU` env handling, since the `zlob` Rust dependency that required Zig is gone
 - Removed the `ci-release-verify-natives` script and its AVX-512 marker scan from the release pipeline
 
-## [14.5.12] - 2026-04-30
-
-### Breaking Changes
-
-- Changed `waitForExit` to accept a single options object instead of a numeric timeout argument
-
-### Added
-
-- Added a `signal` option to `terminate` for cancelling termination while waiting for process shutdown
-- Added abort `signal` support to `waitForExit` via `ProcessWaitOptions`
-- Added a `ProcessWaitOptions` type and updated `waitForExit` to accept an options object
-
-## [14.5.9] - 2026-04-30
-
-### Fixed
-
-- Fixed shell minimizer output so successful commands whose noise is fully stripped still return `OK` instead of an artifact-only result
-
-## [14.5.6] - 2026-04-29
-
-### Added
-
-- Added shell minimizer support for CMake, CTest, Ninja, GoogleTest binaries, and Bun/Bunx wrappers that run those tools
-
-## [14.5.2] - 2026-04-26
-
-### Changed
-
-- Changed local native build profile from `dev` to `local` for non-CI builds, updating the profile used by the build and local build output label
-
-## [14.4.2] - 2026-04-26
-
-### Removed
-
-- Removed the `chunk` napi module (`ChunkState`, chunk schema, chunk rendering, chunk edit) and dropped `generate_chunk_schema()` from the build script
-
-## [14.3.0] - 2026-04-25
-
-### Added
-
-- Added `text` to `MinimizerResult` so consumers can replace rewritten output with the minimized replacement text
-- Added `settingsHash` to `MinimizerOptions` to verify the minimizer `settingsPath` contents against a xxHash64 digest before applying them
-- Added `minimized` output telemetry via `MinimizerResult` on `ShellExecuteResult` and `ShellRunResult`, exposing the applied minimizer filter and original/minimized byte counts when output is rewritten
-- Added a new `minimizer` option to `ShellExecuteOptions` and `ShellOptions` to configure per-command output minimization
-- Added the `MinimizerOptions` API with controls for enabling minimization, overriding settings via `settingsPath`, allow/deny lists (`only`, `except`), and `maxCaptureBytes` capture limits
-
-### Changed
-
-- Changed the shell output minimizer to more aggressively compact successful test runs, git output, large listings, grep/find results, source reads, and dependency manifests
-- Changed compound and piped shell commands to bypass output minimization entirely, keeping minimization limited to eligible whole-command output after the command exits
-
-### Fixed
-
-- Fixed chunk edit batches so later operations can reuse an initially validated checksum after an earlier operation changes that same chunk
-
-### Removed
-
-- Removed `PI_DEV` loader diagnostic env var and associated console logging in the native addon loader
-
-### Security
-
-- Added trust-gated loading for minimizer settings by requiring a matching `settingsHash` before accepting a settings file
-
-## [14.2.0] - 2026-04-23
-
-### Added
-
-- Added Dart support to `astGrep` and `astEdit` through the native tree-sitter Dart grammar ([#748](https://github.com/can1357/oh-my-pi/pull/748) by [@0fflineuser](https://github.com/0fflineuser))
-
-## [14.1.1] - 2026-04-14
-
-### Added
-
-- Added support for honoring the `ZIG` environment variable when resolving the Zig executable for native builds
-
-### Removed
-
-- Removed the `SearchDb` API from the natives type declarations
-- Removed the optional `db` parameter from `fuzzyFind`, `glob`, and `grep`
-- Removed the `fuzzyFind`, `glob`, and `grep` cache database argument previously used for search state
-
-Older entries are archived in [packages/natives/CHANGELOG.md@7355b4316582](https://github.com/can1357/oh-my-pi/blob/7355b4316582187c082c47cab951f128d4153e3b/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@966d6bc3ec8f](https://github.com/can1357/oh-my-pi/blob/966d6bc3ec8fde8e9f056b6f27f20c6fa1f0c691/packages/natives/CHANGELOG.md).

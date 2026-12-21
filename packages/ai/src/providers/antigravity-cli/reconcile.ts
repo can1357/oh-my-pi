@@ -2,9 +2,11 @@
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
+import * as AIError from "../../error";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
+	AntigravityCliPayload,
 	DeveloperMessage,
 	ImageContent,
 	Message,
@@ -75,21 +77,36 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 			return { kind: "resume", toolResult, input };
 		}
 	}
-	for (let index = messages.length - 1; index >= 0; index--) {
+
+	// Hash only through the last checkpoint. Finalize copies so later prefixes retain the earlier bytes.
+	let hash: Bun.CryptoHasher | undefined;
+	let hashed = 0;
+	let latest: AntigravityCliPayload | undefined;
+	let replayStart = 0;
+	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index];
 		if (message?.role !== "assistant") continue;
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
-		if (transcriptDigest(messages.slice(0, index + 1)) !== payload.digest) continue;
-		return {
-			kind: "restore",
-			conversationId: payload.conversationId,
-			digest: payload.digest,
-			checkpoint: payload.checkpoint,
-			replay: messages.slice(index + 1),
-		};
+		hash ??= new Bun.CryptoHasher("sha256");
+		while (hashed <= index) updateTranscriptHash(hash, messages[hashed++]!);
+		if (hash.copy().digest("hex") !== payload.digest) continue;
+		latest = payload;
+		replayStart = hashed;
 	}
-	return { kind: "fresh", replay: [...messages] };
+	if (!latest?.checkpoint) return { kind: "fresh", replay: [...messages] };
+	return {
+		kind: "restore",
+		conversationId: latest.conversationId,
+		digest: latest.digest,
+		checkpoint: latest.checkpoint,
+		replay: messages.slice(replayStart),
+	};
+}
+
+function updateTranscriptHash(hash: Bun.SHA256 | Bun.CryptoHasher, message: Message): void {
+	hash.update(stableStringifyJson(messageContent(message)));
+	hash.update("\n");
 }
 
 /** The agy conversation the newest Antigravity CLI step ran in. */
@@ -106,10 +123,7 @@ export function latestConversationId(messages: readonly Message[]): string | und
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
 export function transcriptDigest(messages: readonly Message[]): string {
 	const hash = new Bun.SHA256();
-	for (const message of messages) {
-		hash.update(stableStringifyJson(messageContent(message)));
-		hash.update("\n");
-	}
+	for (const message of messages) updateTranscriptHash(hash, message);
 	return hash.digest("hex");
 }
 
@@ -141,6 +155,7 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 		if (!result || message.toolCallId !== result.id) return false;
 		if (message.prunedAt !== undefined) return true;
 		if (message.toolName !== result.name || message.isError !== result.isError) return false;
+		if (message.compactedAt !== undefined) return true;
 	}
 	if (entry.digest === transcriptDigest([message])) return true;
 	if (!entry.parts) return false;
@@ -209,8 +224,11 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
 	}
 	if (bytes > REPLAY_TEXT_LIMIT) {
-		throw new Error(
-			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+		throw AIError.attach(
+			new Error(
+				`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+			),
+			AIError.create(AIError.Flag.ContextOverflow),
 		);
 	}
 	return blocks;

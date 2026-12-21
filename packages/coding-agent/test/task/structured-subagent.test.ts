@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
@@ -72,6 +73,8 @@ interface SessionOptions {
 	outputSchema?: unknown;
 	outputSchemaMode?: "strict";
 	sessionAgents?: readonly AgentDefinition[];
+	/** The parent's effective thinking level, which caps its subagents. */
+	thinkingLevel?: ThinkingLevel;
 }
 
 function session(options: SessionOptions = {}): ToolSession {
@@ -92,6 +95,7 @@ function session(options: SessionOptions = {}): ToolSession {
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getSessionAgents: () => options.sessionAgents ?? [],
+		getThinkingLevel: () => options.thinkingLevel,
 		getPlanModeState: () => (options.planMode ? { enabled: true } : undefined),
 	} as unknown as ToolSession;
 }
@@ -393,14 +397,23 @@ describe("structured subagent policy", () => {
 });
 
 describe("structured subagent dispatch", () => {
-	it("forwards parent-authorized model agents and drops the effort hint of a level-tagged one", async () => {
+	it("forwards parent-authorized model agents and exempts a level-tagged one from effort hints and the parent's effort", async () => {
 		mockDiscovery();
 		const inheritedAgent: AgentDefinition = { ...AGENT, name: "m1", model: ["b/y:high"], thinkingLevel: Effort.High };
+		const levelless: AgentDefinition = { ...AGENT, name: "m2", model: ["b/y"], thinkingLevel: "auto" };
+		const parent = session({ sessionAgents: [inheritedAgent, levelless], thinkingLevel: ThinkingLevel.Low });
 		const dispatched = captureDispatch();
-		await settle({ session: session({ sessionAgents: [inheritedAgent] }), agent: "m1", effort: "hi" });
+		await settle({ session: parent, agent: "m1", effort: "hi" });
+		await settle({ session: parent, agent: "m2" });
 
-		expect(dispatched[0]).toMatchObject({ inheritedSessionAgents: [inheritedAgent], thinkingLevel: Effort.High });
+		expect(dispatched[0]).toMatchObject({
+			inheritedSessionAgents: [inheritedAgent, levelless],
+			thinkingLevel: Effort.High,
+		});
 		expect(dispatched[0]?.effort).toBeUndefined();
+		expect(dispatched[0]?.parentThinkingLevel).toBeUndefined();
+		// A tag without a level picks only the model: the parent's effort still caps it.
+		expect(dispatched[1]?.parentThinkingLevel).toBe(ThinkingLevel.Low);
 	});
 
 	it("pins a tagged agent to its model until an operator override or a spawn hook replaces it", async () => {
