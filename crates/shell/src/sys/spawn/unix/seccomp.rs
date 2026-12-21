@@ -51,7 +51,7 @@ use std::{
 use omp_vfs::ChangeCollector;
 
 use self::arch::{AUDIT_ARCH, TRACED};
-use super::errno;
+use super::{ChildRedir, ChildRedirs, Source, dup_from, errno};
 
 const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
 const SECCOMP_GET_ACTION_AVAIL: libc::c_uint = 2;
@@ -428,6 +428,30 @@ impl ChildSetup {
 		Ok((Self { sock: child, filter }, ParentChannel { sock: parent }))
 	}
 
+	/// A fork, including a helper fallback, uses the original socket after
+	/// installing the program's fds, the measuring pipe and any redirections.
+	/// Skip only occupied numbers: a high target may be near RLIMIT_NOFILE.
+	pub(super) fn avoid_targets(
+		&mut self,
+		fds: &[(RawFd, Source)],
+		redirs: Option<&ChildRedirs>,
+	) -> io::Result<()> {
+		let reserved = |sock| {
+			fds.iter().any(|(target, _)| *target == sock)
+				|| redirs.is_some_and(|steps| {
+					steps.list.iter().any(|step| match step {
+						ChildRedir::Open { fds, .. } => fds.contains(&sock),
+						ChildRedir::Dup { fd, src, .. } => *fd == sock || *src == sock,
+						ChildRedir::Close { fd } => *fd == sock,
+					})
+				})
+		};
+		while reserved(self.sock.as_raw_fd()) {
+			self.sock = dup_from(self.sock.as_fd(), self.sock.as_raw_fd() + 1)?;
+		}
+		Ok(())
+	}
+
 	/// Installs the filter and sends its listener to the parent, then closes
 	/// the listener and this end of the socket. Without the filter (no
 	/// `PR_SET_NO_NEW_PRIVS`, a refused filter, a tree under a listener
@@ -784,14 +808,12 @@ fn normalize(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
-	use std::{env, hint::black_box, sync::atomic::Ordering};
 	use std::{
-		fs,
+		env, fs,
 		io::{self, Write as _},
 		iter, mem,
 		os::{
-			fd::OwnedFd,
+			fd::{AsRawFd as _, OwnedFd},
 			unix::{ffi::OsStrExt as _, fs::PermissionsExt as _, process::CommandExt as _},
 		},
 		path::{Path, PathBuf},
@@ -799,6 +821,8 @@ mod tests {
 		sync::{Arc, Mutex},
 		thread,
 	};
+	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+	use std::{hint::black_box, sync::atomic::Ordering};
 
 	use bstr::BString;
 	use omp_vfs::{ChangeCollector, ChangeSink, Fs};
@@ -811,8 +835,10 @@ mod tests {
 		},
 		ChildSetup, supported,
 	};
+	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+	use crate::{bash::Rlimit, sys::rlimit};
 	use crate::{
-		bash::{EnvView, ExitStatus, ExtProc, Signal, StdioSpec},
+		bash::{ChildRedir, ChildRedirs, EnvView, ExitStatus, ExtProc, OpenFlags, Signal, StdioSpec},
 		sys::{
 			StdFile,
 			spawn::{NativeSpawner, SpawnChanges},
@@ -1042,7 +1068,8 @@ mod tests {
 			};
 			let (reader, mut release) = io::pipe().unwrap();
 			let flush = thread::spawn(move || {
-				// Background jobs get null stdin. Keep the filter alive on fd 3 until flush returns.
+				// Background jobs get null stdin. Keep the filter alive on fd 3
+				// until flush returns.
 				let args = &["-c", "echo ok > a.txt; exec 3<&0; read reply <&3 &"];
 				let status = if via == Via::Hook {
 					tracked.run_hooked("/bin/sh", args, reader.into())
@@ -1059,6 +1086,139 @@ mod tests {
 			release.write_all(b"done\n").unwrap();
 			assert_eq!(status, ExitStatus::Exited(0), "{via:?}");
 			assert_eq!(changes, [change("a.txt", None, Some("ok\n"))], "{via:?}");
+		}
+	}
+
+	/// Descriptor allocation, resource limits and page faults are process-wide.
+	fn alone(name: &str) -> bool {
+		const ALONE: &str = "OMP_SPAWN_TEST_ALONE";
+		if env::var(ALONE).as_deref() == Ok(name) {
+			return true;
+		}
+		let test = format!("sys::spawn::unix::seccomp::tests::{name}");
+		let output = Command::new(env::current_exe().expect("test binary"))
+			.args(["--exact", &test, "--nocapture"])
+			.env(ALONE, name)
+			.output()
+			.expect("child test");
+		let stdout = String::from_utf8_lossy(&output.stdout);
+		let stderr = String::from_utf8_lossy(&output.stderr);
+		eprint!("{stderr}");
+		assert!(output.status.success() && stdout.contains(" 1 passed;"), "{stdout}{stderr}");
+		false
+	}
+
+	/// Probe the same allocation order as a spawn with `streams` null devices.
+	/// The runner may have handed the test descriptors besides stdio.
+	fn socket_after(streams: usize) -> i32 {
+		let _held: Vec<_> = (0..streams)
+			.map(|_| fs::File::open("/dev/null").unwrap())
+			.collect();
+		let (setup, _channel) = ChildSetup::new().unwrap();
+		setup.child_sock().as_raw_fd()
+	}
+
+	fn require_null(fd: i32, command: &str) -> String {
+		format!("test /proc/$$/fd/{fd} -ef /dev/null && {command}")
+	}
+
+	#[test]
+	fn child_redirections_leave_the_tracking_socket_intact() {
+		if !alone("child_redirections_leave_the_tracking_socket_intact") {
+			return;
+		}
+		let Some(tracked) = Tracked::new(&[]) else {
+			return;
+		};
+		let fd = socket_after(3);
+		let script = format!(
+			"test /proc/$$/fd/{fd} -ef /dev/null && test /proc/$$/fd/{} -ef /dev/null && test ! -e \
+			 /proc/$$/fd/{} && echo ok > out",
+			fd + 1,
+			fd + 2
+		);
+		let argv = argv(&["/bin/sh", "-c", &script]);
+		let env = EnvView::default();
+		let mut spec = spec(&argv, &env, NEW);
+		spec.cwd = tracked.log.root.as_os_str().as_bytes().into();
+		spec.redirs = Some(ChildRedirs {
+			list:      vec![
+				ChildRedir::Open {
+					fds:   vec![fd],
+					path:  "/dev/null".into(),
+					flags: OpenFlags::WRITE,
+					mode:  0,
+					diag:  "open: ".into(),
+				},
+				ChildRedir::Dup { fd: fd + 1, src: 1, diag: "dup: ".into() },
+				ChildRedir::Close { fd: fd + 2 },
+			],
+			exec_diag: "exec: ".into(),
+		});
+		let mut child = NativeSpawner::default()
+			.spawn_tracked(spec, Some(SpawnChanges::Shared(tracked.collector.clone())))
+			.unwrap();
+		assert_eq!(wait(&mut child), ExitStatus::Exited(0));
+		assert_eq!(tracked.changes(), [change("out", None, Some("ok\n"))]);
+	}
+
+	#[test]
+	fn the_measuring_pipe_leaves_the_tracking_socket_intact() {
+		if !alone("the_measuring_pipe_leaves_the_tracking_socket_intact") {
+			return;
+		}
+		let Some(tracked) = Tracked::new(&[]) else {
+			return;
+		};
+		// The measuring pipe gets the target immediately above the extra fd.
+		let extra = socket_after(4) - 1;
+		let script = require_null(extra, "echo ok > out");
+		let argv = argv(&["/bin/sh", "-c", &script]);
+		let env = EnvView::default();
+		let mut spec = spec(&argv, &env, NEW);
+		spec.cwd = tracked.log.root.as_os_str().as_bytes().into();
+		spec.extra_fds.push((extra, StdioSpec::Null));
+		let mut child = NativeSpawner::default()
+			.spawn_measured_tracked(spec, Some(SpawnChanges::Shared(tracked.collector.clone())))
+			.unwrap();
+		assert_eq!(wait(&mut child), ExitStatus::Exited(0));
+		assert_eq!(tracked.changes(), [change("out", None, Some("ok\n"))]);
+	}
+
+	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+	#[test]
+	fn helper_fd_pressure_falls_back_to_a_tracked_spawn() {
+		if !alone("helper_fd_pressure_falls_back_to_a_tracked_spawn") {
+			return;
+		}
+		let Some(tracked) = Tracked::new(&[]) else {
+			return;
+		};
+		// Leave five slots above the target. The program needs four, but
+		// neither helper can fit its own targets and sources there too.
+		let (soft, hard) = rlimit::get(Rlimit::Nofile).unwrap();
+		let limit =
+			libc::rlimit { rlim_cur: rlimit::to_raw(soft).min(64), rlim_max: rlimit::to_raw(hard) };
+		// SAFETY: only the isolated test process lowers its soft limit.
+		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
+		let extra = i32::try_from(limit.rlim_cur).unwrap() - 6;
+		let env = EnvView::default();
+		let spawner = NativeSpawner::default();
+		for (measured, name) in [(false, "plain"), (true, "measured")] {
+			let script = require_null(extra, &format!("echo ok > {name}"));
+			let argv = argv(&["/bin/sh", "-c", &script]);
+			let mut spec = spec(&argv, &env, NEW);
+			spec.cwd = tracked.log.root.as_os_str().as_bytes().into();
+			spec.extra_fds.push((extra, StdioSpec::Null));
+			let changes = Some(SpawnChanges::Shared(tracked.collector.clone()));
+			let mut child = if measured {
+				spawner.spawn_measured_tracked(spec, changes)
+			} else {
+				spawner.spawn_tracked(spec, changes)
+			}
+			.unwrap();
+			assert_eq!(wait(&mut child), ExitStatus::Exited(0), "measured: {measured}");
+			assert_eq!(tracked.changes(), [change(name, None, Some("ok\n"))]);
 		}
 	}
 
@@ -1081,24 +1241,7 @@ mod tests {
 	#[test]
 	fn a_tracked_spawn_leaves_the_hosts_pages_alone() {
 		const PAGES: usize = 16_384;
-		const ALONE: &str = "OMP_SPAWN_TEST_ALONE";
-		// Under cargo test the other tests of this process fork too, and their
-		// forks turn these pages copy-on-write as well: measure in a process
-		// that runs this test alone.
-		if env::var_os(ALONE).is_none() {
-			let output = Command::new(env::current_exe().expect("test binary"))
-				.args([
-					"--exact",
-					"sys::spawn::unix::seccomp::tests::a_tracked_spawn_leaves_the_hosts_pages_alone",
-					"--nocapture",
-				])
-				.env(ALONE, "1")
-				.output()
-				.expect("child test");
-			let stdout = String::from_utf8_lossy(&output.stdout);
-			let stderr = String::from_utf8_lossy(&output.stderr);
-			eprint!("{stderr}");
-			assert!(output.status.success() && stdout.contains(" 1 passed;"), "{stdout}{stderr}");
+		if !alone("a_tracked_spawn_leaves_the_hosts_pages_alone") {
 			return;
 		}
 		let Some(tracked) = Tracked::new(&[]) else {
@@ -1255,6 +1398,9 @@ mod tests {
 	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
 	#[test]
 	fn a_refused_helper_forks_tracked_and_is_not_tried_again() {
+		if !alone("a_refused_helper_forks_tracked_and_is_not_tried_again") {
+			return;
+		}
 		/// Ends the refusal however the test ends: `REFUSED` holds for the
 		/// rest of this thread.
 		struct Unrefuse;
@@ -1267,9 +1413,22 @@ mod tests {
 		let Some(tracked) = Tracked::new(&[]) else {
 			return;
 		};
+		// Build the helper first so its memfd cannot take the extra fd's
+		// number when the spawner moves the socket out of the way.
+		let setup = Arc::new(ChildSetup::new().unwrap().0);
+		drop(track::Track::attach(&mut Vec::new(), &setup).unwrap());
+		drop(setup);
+		let extra = socket_after(4);
+		let script = require_null(extra, "echo one > one.txt");
 		let unrefuse = Unrefuse;
 		track::REFUSING.set(true);
-		let first = tracked.run(Via::Spawner, "/bin/sh", &["-c", "echo one > one.txt"]);
+		let mut child = tracked
+			.spawn_with(Via::Spawner, "/bin/sh", &["-c", &script], None, vec![(
+				extra,
+				StdioSpec::Null,
+			)])
+			.unwrap();
+		let first = wait(&mut child);
 		let second = tracked.run(Via::Spawner, "/bin/sh", &["-c", "echo two > two.txt"]);
 		let refusals = track::REFUSALS.get();
 		let remembered = track::REFUSED.with(|refused| refused.load(Ordering::Relaxed));
@@ -1289,14 +1448,20 @@ mod tests {
 	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
 	#[test]
 	fn a_spawn_launch_forks_anyway_keeps_the_hook() {
+		if !alone("a_spawn_launch_forks_anyway_keeps_the_hook") {
+			return;
+		}
 		let Some(tracked) = Tracked::new(&[]) else {
 			return;
 		};
-		let argv = argv(&["/bin/sh", "-c", "echo x > x.txt"]);
+		let extra = socket_after(4);
+		let script = require_null(extra, "echo x > x.txt");
+		let argv = argv(&["/bin/sh", "-c", &script]);
 		let env = EnvView::default();
 		let mut spec = spec(&argv, &env, NEW);
 		spec.cwd = tracked.log.root.as_os_str().as_bytes().into();
 		spec.umask ^= 0o002;
+		spec.extra_fds.push((extra, StdioSpec::Null));
 		// A helper launch would be counted here (and refused).
 		track::REFUSING.set(true);
 		let spawned = NativeSpawner::default()

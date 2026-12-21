@@ -24,8 +24,8 @@
 //! 3. sends the listener over `SOCK` (`SCM_RIGHTS`) and closes it; one it
 //!    cannot send ends the helper with status 126 and a message on fd 2;
 //! 4. closes `SOCK` and execs `PATH` with `ARGV`;
-//! 5. writes a failed exec's errno on `ERR` (a native `i32`) and exits with
-//!    status 127.
+//! 5. if marking `ERR` close-on-exec or the exec fails, writes its errno on
+//!    `ERR` (a native `i32`) and exits with status 127.
 //!
 //! These are the steps of [`ChildSetup::install_in_child`] and the exec, in
 //! the same order: the filter is the last thing installed before the
@@ -56,7 +56,7 @@ std::arch::global_asm!(
 	".hidden __omp_track_helper",
 	"__omp_track_helper:",
 	// Frame (rbx): sock_fprog +0, iovec +16, msghdr +32, control message
-	// (one descriptor) +88, payload byte +112, exec errno +116, send result
+	// (one descriptor) +88, payload byte +112, errno +116, send result
 	// +120.
 	"mov r12, rsp",
 	"and rsp, -16",
@@ -98,6 +98,9 @@ std::arch::global_asm!(
 	"mov esi, 2",
 	"mov edx, 1",
 	"syscall",
+	// The parent waits for EOF before it starts the supervisor.
+	"test rax, rax",
+	"js .Lomp_track_error",
 	// `oom-track`: like oom::raise_self, before the filter can trap open.
 	"mov rax, [r12 + 8]",
 	"cmp byte ptr [rax], 'o'",
@@ -200,7 +203,8 @@ std::arch::global_asm!(
 	"lea rdx, [r12 + rax * 8 + 16]",
 	"mov eax, 59",
 	"syscall",
-	// The exec failed: write(ERR, errno, 4); exit_group(127)
+	// fcntl or execve failed: write(ERR, errno, 4); exit_group(127)
+	".Lomp_track_error:",
 	"neg eax",
 	"mov dword ptr [rbx + 116], eax",
 	"mov eax, 1",
@@ -405,5 +409,66 @@ impl Track {
 			return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(errno)));
 		}
 		Ok((pid, place))
+	}
+}
+
+#[cfg(all(test, target_arch = "x86_64", target_env = "gnu"))]
+mod tests {
+	use std::{
+		ffi::OsStr,
+		io,
+		os::unix::{ffi::OsStrExt as _, process::CommandExt as _},
+		process::Command,
+	};
+
+	use super::helper;
+
+	#[test]
+	fn a_failed_cloexec_reports_errno_before_exec() {
+		let Some(helper) = helper() else {
+			eprintln!("track helper unavailable: skipped");
+			return;
+		};
+		// Deny fcntl only in the helper process, leaving its ERR pipe (stdout)
+		// writable. Even a helper that misses the error cannot block on a
+		// supervisor: stdin is no listener socket and `true` needs none.
+		let insn = |code, jf, k| libc::sock_filter { code: code as u16, jt: 0, jf, k };
+		let mut filter = [
+			insn(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+			insn(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, libc::SYS_fcntl as u32),
+			insn(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ERRNO | libc::EIO as u32),
+			insn(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
+		];
+		let mut command = Command::new(OsStr::from_bytes(helper.path()));
+		command.arg0("track").args(["0", "1", "/bin/true", "true"]);
+		// SAFETY: the child only makes raw syscalls with live stack data.
+		unsafe {
+			command.pre_exec(move || {
+				let prog =
+					libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+				if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1u64, 0u64, 0u64, 0u64) < 0
+					|| libc::syscall(
+						libc::SYS_seccomp,
+						libc::SECCOMP_SET_MODE_FILTER,
+						0,
+						&raw const prog,
+					) < 0
+				{
+					return Err(io::Error::last_os_error());
+				}
+				Ok(())
+			});
+		}
+		let output = match command.output() {
+			Err(err)
+				if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES | libc::ENOSYS)) =>
+			{
+				eprintln!("host refused the filter or helper: skipped ({err})");
+				return;
+			},
+			result => result.unwrap(),
+		};
+		assert_eq!(output.status.code(), Some(127));
+		assert_eq!(output.stdout, libc::EIO.to_ne_bytes());
 	}
 }

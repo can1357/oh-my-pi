@@ -411,19 +411,23 @@ fn child_fd(
 	}
 }
 
+fn dup_from(fd: BorrowedFd<'_>, floor: RawFd) -> io::Result<OwnedFd> {
+	// SAFETY: fcntl on an fd we hold; returns a new descriptor.
+	let lifted = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, floor) };
+	if lifted < 0 {
+		return Err(io::Error::last_os_error());
+	}
+	// SAFETY: a successful F_DUPFD_CLOEXEC returned a descriptor we own.
+	Ok(unsafe { OwnedFd::from_raw_fd(lifted) })
+}
+
 /// Move every source fd above every target fd, so installing one target
 /// (`dup2`) can never clobber a source still to be installed.
 fn lift(fds: &mut [(i32, Source)]) -> io::Result<()> {
 	let floor = fds.iter().map(|(t, _)| *t).max().unwrap_or(2).max(2) + 1;
 	for (_, fd) in fds.iter_mut() {
 		if fd.as_raw_fd() < floor {
-			// SAFETY: fcntl on an fd we hold; returns a new descriptor.
-			let lifted = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, floor) };
-			if lifted < 0 {
-				return Err(io::Error::last_os_error());
-			}
-			// SAFETY: a successful F_DUPFD_CLOEXEC returned a descriptor we own.
-			*fd = Source::Owned(unsafe { OwnedFd::from_raw_fd(lifted) });
+			*fd = Source::Owned(dup_from(fd.as_fd(), floor)?);
 		}
 	}
 	Ok(())
@@ -671,21 +675,17 @@ pub(super) fn spawn(
 	// A setuid program would refuse (or escape) the filter: untracked. A
 	// failed setup only loses the tracking, never the spawn.
 	#[cfg(target_os = "linux")]
-	let (seccomp, channel) = if changes.is_some()
+	let tracking = (changes.is_some()
 		&& seccomp::supported()
-		&& !seccomp::is_setuid_or_setgid(Path::new(OsStr::from_bytes(path)))
-	{
-		match seccomp::ChildSetup::new() {
-			Ok((setup, channel)) => (Some(Arc::new(setup)), Some(channel)),
-			Err(_) => (None, None),
-		}
-	} else {
-		(None, None)
-	};
+		&& !seccomp::is_setuid_or_setgid(Path::new(OsStr::from_bytes(path))))
+	.then(seccomp::ChildSetup::new)
+	.and_then(Result::ok);
 	#[cfg(not(target_os = "linux"))]
 	let seccomp: Option<Seccomp> = None;
 	#[cfg(not(target_os = "linux"))]
 	drop(changes);
+	#[cfg(target_os = "linux")]
+	let direct_len = fds.len();
 	#[cfg(target_os = "linux")]
 	let report = (measured
 		&& redirs.is_none()
@@ -695,6 +695,13 @@ pub(super) fn spawn(
 	.flatten();
 	#[cfg(not(target_os = "linux"))]
 	let _ = measured;
+	#[cfg(target_os = "linux")]
+	let (seccomp, channel) = tracking
+		.and_then(|(mut setup, channel)| {
+			setup.avoid_targets(&fds, redirs.as_ref()).ok()?;
+			Some((Arc::new(setup), channel))
+		})
+		.unzip();
 	let program =
 		Program { path, argv, env, cwd, umask, ign: sigmask_ign, rlimits, tty, closed: &closed };
 	// A tracked spawn the measuring helper does not take starts the program
@@ -711,6 +718,20 @@ pub(super) fn spawn(
 		},
 		_ => None,
 	};
+	#[cfg(target_os = "linux")]
+	let (report, track) = match lift(&mut fds) {
+		Ok(()) => (report, track),
+		// The helper's extra targets can leave too few slots below RLIMIT_NOFILE.
+		// Sources already moved are still valid above the program's lower floor.
+		Err(_) if fds.len() > direct_len => {
+			fds.truncate(direct_len);
+			drop((report, track));
+			lift(&mut fds)?;
+			(None, None)
+		},
+		Err(error) => return Err(error),
+	};
+	#[cfg(not(target_os = "linux"))]
 	lift(&mut fds)?;
 	let tracker = Tracker::new(pumps.iter().map(Pump::outputs).sum());
 	// Polled by the `ExtProc`; dropped (stopping every pump) on any failure
