@@ -499,6 +499,18 @@ export const cfgCompaction = combine({
  */
 export type CompactionSettings = SettingValueOf<typeof cfgCompaction> & { baseWindowTokens?: number };
 
+export const cfgSnapcompactArchiveRecall = register({
+	id: "snapcompact.archiveRecall",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "context",
+		group: "Experimental",
+		label: "Snapcompact Archive Recall",
+		description: "When rebuilding a Snapcompact context, remind the model how to look up compacted dialogue.",
+	},
+});
+
 // Experimental: snapcompact inline imaging (transient, per-request; never persisted)
 export const cfgSnapcompactSystemPrompt = register({
 	id: "snapcompact.systemPrompt",

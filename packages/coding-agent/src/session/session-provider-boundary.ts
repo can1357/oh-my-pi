@@ -21,7 +21,7 @@ import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import { imageAttachmentSource } from "../utils/image-source";
 import { blobExtensionForImageMimeType } from "../utils/image-format";
 import { convertToLlm } from "./messages";
-import { cfgCompactionV2RetainedMessageBudget } from "./context-settings";
+import { cfgCompactionV2RetainedMessageBudget, cfgSnapcompactArchiveRecall } from "./context-settings";
 import {
 	getReadableCompactionEntry,
 	type SessionContext,
@@ -124,6 +124,7 @@ export class SessionProviderBoundary {
 			maxFrameDataBytes: snapcompact.frameDataBytesBudget(model),
 			model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
+			snapcompactArchiveRecall: cfgSnapcompactArchiveRecall.get(this.#host.settings),
 		});
 	}
 

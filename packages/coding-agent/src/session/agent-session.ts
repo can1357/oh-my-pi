@@ -791,7 +791,6 @@ import {
 	cfgBranchSummaryReserveTokens,
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
-	cfgCompactionV2RetainedMessageBudget,
 	cfgExtendedContext,
 	cfgWorkspaceAdditionalDirectories,
 } from "./context-settings";
@@ -18970,11 +18969,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recordModelPreset();
 
 		// Update agent state — build display context to populate agent messages.
-		const stateContext = this.sessionManager.buildSessionContext({
-			maxFrameDataBytes: frameDataBytesBudget(this.model),
-			model: this.model,
-			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
-		});
+		const stateContext = this.#providerBoundary.buildDisplaySessionContext();
 		await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 		const displayContext = this.#withEvalStateContext(stateContext);
 		// Re-seed the announced mounts from the retained branch, so the next mount delta is
@@ -19012,11 +19007,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				summaryEntry,
 				fromExtension: summaryText ? fromExtension : undefined,
 			});
-			const rawContext = this.sessionManager.buildSessionContext({
-				maxFrameDataBytes: frameDataBytesBudget(this.model),
-				model: this.model,
-				retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
-			});
+			const rawContext = this.#providerBoundary.buildDisplaySessionContext();
 			return {
 				editorText,
 				editorRichText,

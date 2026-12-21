@@ -159,6 +159,12 @@ The automatic paths are intentionally different:
    - Uses `reason: "idle"` and does not auto-continue afterward.
    - Methods that do not need a warm prefix (`spotlight`, `shake`, `smolscan`, `snapcompact`) run before a returning user's next submission, not on the timer. Switching models also checks these methods at the next user submission without waiting for the idle timeout, so a switch onto a model whose window cannot hold the context lands at once and compacts there, then falls through to the threshold pass if the context still does not fit. The idle threshold still applies, except that a switched submission the target's own threshold pass would compact runs from that lower trigger: that pass compacts anyway, and prefix-free methods suit the cold target better. Switching back before submitting cancels the switch trigger. A submission sent while the agent is still running counts too: the pass runs before the queued message goes out, at the next turn boundary or after an interrupt.
 
+### Recovering a decision after Snapcompact
+
+The images are pages of the earlier conversation, not screenshots of the current task. The frame budget can leave gaps. Set `snapcompact.archiveRecall: true` to remind the model to verify missing details in the original text when replaying the archive. The reminder is off by default.
+
+For example, `grep` a distinctive term in `history://current/archive` or `read` `history://current/archive?turns=-3` for the last three compacted turns. This view includes only the calling session's compacted user and assistant text since the last reset. It excludes reasoning, tools and the live tail. It does not require experimental context management.
+
 ### Payload-rejection guard
 
 HTTP 413 / payload rejections are not automatically treated as token overflow. A known window with at least 10% locally estimated headroom and provider input usage within that window, or explicit image-limit evidence without usage-backed overflow, blocks automatic continuation and emits a payload-budget warning rather than promoting or compacting.
