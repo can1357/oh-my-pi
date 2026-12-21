@@ -42,6 +42,10 @@
 ### Fixed
 
 - Models that cannot turn thinking off no longer offer Off as a thinking level; choosing it applies their lowest effort
+### Fixed
+
+- The daemon client waits up to 2 seconds for one dial attempt instead of 250 ms. A loaded host no longer makes a probe or an attach report the daemon as lost. The budget also applies to the startup spawn loop and daemon handoffs, while immediate connection errors are unchanged ([#23054](https://github.com/can1357/oh-my-pi/pull/23054) by [@nick-maderight](https://github.com/nick-maderight)).
+- The browser relay keeps a PDF it saved for the tab's next `tab.waitForDownload()` when Chrome reattaches the tab before the save ends. The save no longer goes to a connection that does not take downloads ([#23054](https://github.com/can1357/oh-my-pi/pull/23054) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ## [19.8.7] - 2026-12-21
 
@@ -145,45 +149,6 @@
 - Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
 - `learn` ignores blank optional `skill` values on lesson-only calls instead of failing or requesting write approval ([#22888](https://github.com/can1357/oh-my-pi/issues/22888)).
 - Replies to `/skill:<name>` now stream below the skill card ([#22861](https://github.com/can1357/oh-my-pi/issues/22861)).
-- On Windows, eval `commit` stores symlink targets with `/` separators as Git for Windows does, so committed links no longer break on Linux and macOS or show as changed when untouched
-- The daemon client waits up to 2 seconds for one dial attempt instead of 250 ms. A loaded host no longer makes a probe or an attach report the daemon as lost. The budget also applies to the startup spawn loop and daemon handoffs, while immediate connection errors are unchanged ([#23054](https://github.com/can1357/oh-my-pi/pull/23054) by [@nick-maderight](https://github.com/nick-maderight)).
-- The browser relay keeps a PDF it saved for the tab's next `tab.waitForDownload()` when Chrome reattaches the tab before the save ends. The save no longer goes to a connection that does not take downloads ([#23054](https://github.com/can1357/oh-my-pi/pull/23054) by [@nick-maderight](https://github.com/nick-maderight)).
-- A snapcompact archive redrawn for another model now sends every frame that model's request budget allows, instead of dropping frames past 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
-- Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
-- On Bun 1.5, an npm-installed omp no longer exits mid-startup when an extension imports `@oh-my-pi/pi-natives` ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
-- A disposed session releases its conversation messages again instead of keeping them in memory through its message index ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
-- SDK model lists passed to model resolution are no longer given a hidden property, so they still compare equal to copies of themselves ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
-- In a Chrome relay tab, `tab.waitForDownload()` no longer misses a download that finished while Chrome had detached omp, for example a PDF Chrome showed in its viewer and omp saved as the tab's download ([#23760](https://github.com/can1357/oh-my-pi/pull/23760) by [@H4vC](https://github.com/H4vC)).
-- In a Chrome relay tab, a download Chrome resumes after an interruption is now reported as complete with its file instead of staying interrupted, a download that finishes while the tab's worker closes reaches the next worker, and a download kept more than five minutes is no longer handed to a later wait ([#23160](https://github.com/can1357/oh-my-pi/pull/23160) by [@nick-maderight](https://github.com/nick-maderight)).
-- A Node or Bun program omp runs no longer occasionally leaves a file it writes out of the session's change tracking.
-- Reading a PDF page as an image no longer occasionally fails with "Timed out rendering PDF page N in Chromium" ([#23805](https://github.com/can1357/oh-my-pi/pull/23805) by [@H4vC](https://github.com/H4vC)).
-- In Tern, a chat woken from hibernation keeps showing its conversation until it is back, instead of switching to an empty chat with only the welcome card while omp loads.
-- A command that writes into a file or pipe instead of printing (`cmd > build.log`, `cmd | tail`) now shows that output live, under the file's name, on its bash card and in a wait card's job console, instead of "No output yet". This also covers a finished background job that printed nothing itself, where the "(no output)" notice used to show, in the jobs sheet too.
-- Local HTML files that declare no charset no longer show garbled text such as `Â·` for `·` in browser tabs driven through Chromium (omp's own Chromium, an attached Chrome, or the relay). A page that is valid UTF-8 now loads as UTF-8, while pages that name their own encoding or aren't UTF-8 load as before.
-- `omp --help` and shell completions now list `--session`, `--fork`, `--plugin-dir`, `--trusted-extension`, `--provider-session-id`, and `--prompt-cache-key` ([#23780](https://github.com/can1357/oh-my-pi/pull/23780) by [@eggpeat](https://github.com/eggpeat))
-- A Python eval cell that replaces `time.sleep` (for example with a no-op) no longer makes the kernel's parent watchdog spin at 100% CPU; it now waits on its own timer ([#23707](https://github.com/can1357/oh-my-pi/pull/23707) by [@mavliev](https://github.com/mavliev))
-- `omp worktree clear` no longer deletes a live PR checkout whose `.git` file links back with a relative path, as Git writes it when `worktree.useRelativePaths` is on ([#23505](https://github.com/can1357/oh-my-pi/pull/23505) by [@camjac251](https://github.com/camjac251)).
-- Fixed failed `@@:find` edits suggesting a copy-ready replacement for unrelated text such as a box border or a line of Chinese characters ([#23431](https://github.com/can1357/oh-my-pi/pull/23431) by [@will-bogusz](https://github.com/will-bogusz))
-- Status line updates are faster in long sessions when the `tree` segment is off ([#22672](https://github.com/can1357/oh-my-pi/pull/22672) by [@itskaism](https://github.com/itskaism)).
-- `lsp diagnostics *` runs the project's `tsc` or the one on `PATH` instead of `npx tsc`, which downloaded and ran the unrelated `tsc` npm package when the project had no local `typescript`; with no `tsc` installed it reports the TypeScript check as skipped ([#23729](https://github.com/can1357/oh-my-pi/issues/23729))
-- Reading XLSX, PPTX, and EPUB files now works when their XML uses non-default namespace prefixes (for example `<x:worksheet>` from Open XML SDK) instead of returning no output ([#23567](https://github.com/can1357/oh-my-pi/issues/23567))
-- `/restart`, quitting, and SIGTERM no longer hang at 100% CPU when a subagent has a tool call such as `bash` still running ([#23596](https://github.com/can1357/oh-my-pi/issues/23596)).
-- `read` returns URLs served as shell scripts or config files (`application/x-sh`, `application/x-shellscript`, `application/yaml`, `application/toml`, and similar) as text instead of a binary notice ([#23109](https://github.com/can1357/oh-my-pi/issues/23109)).
-- `/session info` no longer prints `Title: undefined` for an unnamed session in RPC, ACP, and a focused subagent view ([#22975](https://github.com/can1357/oh-my-pi/issues/22975))
-- With `core.fileMode=false` (git's default on Windows), eval `commit` no longer drops or adds executable bits on text-only edits; files keep their committed mode as with `git commit` ([#22893](https://github.com/can1357/oh-my-pi/issues/22893))
-- Fixed extensions in compiled binaries failing to import `@oh-my-pi/pi-coding-agent/goals/guided-interview` (and other `goals` modules) ([#22268](https://github.com/can1357/oh-my-pi/issues/22268))
-
-### Fixed
-
-- Turning off Tern's Agents tray or Pinned Agents now hides existing cards immediately ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
-- Show, Retry, Stop and Open in agent receipts and threads, and agent mentions, keep working with Tern's Agents tray or Pinned Agents off ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
-- Pinned agents' live previews and model badges now follow changes to the session's settings ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
-- Running tangent notes now disappear when their jobs finish even with the Agents tray off ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
-### Fixed
-
-- RPC hosts started with `--no-ui` no longer list `/plan`, which they cannot run.
-- `/goal budget` refuses a value with a suffix such as `12k` instead of setting a budget of 12 tokens.
-- `omp update` now updates through mise under the tool name your mise config uses (such as the `oh-my-pi` shorthand) instead of overwriting the binary ([#23624](https://github.com/can1357/oh-my-pi/pull/23624) by [@a-glapinski](https://github.com/a-glapinski)).
 
 ## [19.8.6] - 2026-12-20
 
