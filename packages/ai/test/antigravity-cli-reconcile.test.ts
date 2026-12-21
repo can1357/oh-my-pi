@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import {
 	ledgerEntries,
 	planTurn,
@@ -45,6 +46,65 @@ describe("antigravity-cli planTurn", () => {
 		const foreign = turn();
 		foreign[2] = toolResultMessage("agy_2", "[Uneventful result elided]", { prunedAt: 1 });
 		expect(planTurn([...foreign, user("next")], ledger).kind).toBe("fresh");
+	});
+
+	it("resumes after a tool result is compacted", () => {
+		const compacted = turn();
+		const compactedLedger = { entries: ledgerEntries(compacted) };
+		compacted[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]", { compactedAt: 1 });
+		const next = user("continue");
+		expect(planTurn([...compacted, next], compactedLedger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
+
+		const withImage = [
+			user("read screenshot"),
+			assistantMessage([{ type: "toolCall", id: "agy_img", name: "read", arguments: { path: "shot.png" } }]),
+			toolResultMessage("agy_img", "", {
+				content: [{ type: "text", text: "x".repeat(200) }, img("SHOT")],
+			}),
+			assistantMessage([{ type: "text", text: "seen" }], { stopReason: "stop" }),
+		];
+		const imageLedger = { entries: ledgerEntries(withImage) };
+		withImage[2] = toolResultMessage("agy_img", "", {
+			content: [{ type: "text", text: "head\n[… 10 lines compacted (~80 tokens)]" }, img("SHOT")],
+			compactedAt: 2,
+		});
+		expect(planTurn([...withImage, next], imageLedger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
+	});
+
+	it("reseeds on unannotated compaction or mismatched compact metadata", () => {
+		const base = turn();
+		const ledger = { entries: ledgerEntries(base) };
+		const next = user("next");
+
+		const unannotatedCompact = [...base];
+		unannotatedCompact[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]");
+		expect(planTurn([...unannotatedCompact, next], ledger).kind).toBe("fresh");
+
+		const renamedCompact = [...base];
+		renamedCompact[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]", {
+			toolName: "bash",
+			compactedAt: 1,
+		});
+		expect(planTurn([...renamedCompact, next], ledger).kind).toBe("fresh");
+
+		const erroredCompact = [...base];
+		erroredCompact[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]", {
+			isError: true,
+			compactedAt: 1,
+		});
+		expect(planTurn([...erroredCompact, next], ledger).kind).toBe("fresh");
+
+		const foreignCompact = [...base];
+		foreignCompact[2] = toolResultMessage("agy_2", "head\n[… 40 lines compacted (~400 tokens)]", { compactedAt: 1 });
+		expect(planTurn([...foreignCompact, next], ledger).kind).toBe("fresh");
 	});
 
 	it("resumes after shaking assistant text and thinking while clamping a user image", () => {
@@ -225,5 +285,26 @@ describe("antigravity-cli replayPrompt", () => {
 
 		expect(blocks.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
 		expect(blocks.at(-1)).toEqual({ type: "text", text: "commit and push the changes" });
+	});
+
+	it("classifies an oversized replay as a context overflow", async () => {
+		const error = (() => {
+			try {
+				replayPrompt([user("x".repeat(150_001))]);
+			} catch (error) {
+				return error;
+			}
+			throw new Error("replayPrompt accepted a transcript above the replay limit");
+		})();
+		const finalized = await AIError.finalize(error, { api: "antigravity-acp", provider: "antigravity-cli" });
+
+		expect(AIError.is(finalized.id, AIError.Flag.ContextOverflow)).toBe(true);
+		expect(
+			AIError.isContextOverflow({
+				stopReason: finalized.stopReason,
+				errorId: finalized.id,
+				errorMessage: finalized.message,
+			}),
+		).toBe(true);
 	});
 });

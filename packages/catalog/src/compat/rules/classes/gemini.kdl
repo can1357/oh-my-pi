@@ -96,6 +96,13 @@ class "gemini" {
 			thinking-upgrade-neutral "missing"
 			thinking-efforts "low" "medium" "high" "xhigh"
 		}
+		// Gemini Helium (temporary alias `gemini-4-helium`) reintroduces `minimal`
+		// below `low` (default `high`).
+		models "gemini-helium" "gemini-4-helium" {
+			thinking-upgrade-neutral #true
+			thinking-efforts "minimal" "low" "medium" "high" "xhigh"
+			thinking-default-level "high"
+		}
 	}
 	// These existing discovery routes may infer false despite the models' known thinking support.
 	on "google" "google-vertex" "opencode-zen" {
@@ -143,7 +150,7 @@ class "gemini" {
 	// https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-hydrogen#long-decodes
 	// https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-argon
 	on "google" "google-vertex" {
-		models "gemini-4-argon" "gemini-4-carbon" "gemini-4-hydrogen" "gemini-4-neon" {
+		models "gemini-4-argon" "gemini-4-carbon" "gemini-4-hydrogen" "gemini-4-neon" "gemini-helium" "gemini-4-helium" {
 			limits-patch {
 				max-tokens 262144
 			}
