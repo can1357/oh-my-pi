@@ -48,6 +48,7 @@ import { liveAfterGc } from "../helpers/gc";
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgEvalToolsEnabled } from "@oh-my-pi/pi-coding-agent/eval/settings";
 import { cfgTaskEnableEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { workerResultSchema } from "@oh-my-pi/pi-coding-agent/worker-result";
 
 type Request = Partial<StructuredSubagentRequest>;
 type Config = Record<string, unknown>;
@@ -277,6 +278,25 @@ describe("structured subagent policy", () => {
 			"the inherited session schema and mode last",
 			{ agent: { output: undefined }, session: { ...inherited, outputSchemaMode: "strict" } },
 			{ schema: { source: "session", mode: "strict", outputSchemaOverridesAgent: false } },
+		],
+		[
+			"no inherited contract under a worker report: it belongs to the spawn that opted in",
+			{
+				agent: { output: undefined },
+				session: { outputSchema: workerResultSchema({ mode: "status" }), outputSchemaMode: "strict" },
+			},
+			{ structured: false, schema: { source: "none", schema: undefined, mode: "permissive" } },
+		],
+		[
+			"no inherited contract under a Lean proof report: it belongs to the spawn that opted in",
+			{
+				agent: { output: undefined },
+				session: {
+					outputSchema: workerResultSchema({ mode: "lean4", statement: "True" }),
+					outputSchemaMode: "strict",
+				},
+			},
+			{ structured: false, schema: { source: "none", schema: undefined, mode: "permissive" } },
 		],
 		["an invalid agent schema permissively", { agent: { output: false } }, { schema: PERMISSIVE_AGENT }],
 		["no result contract when the caller opts out", { call: { structured: false } }, { structured: false }],

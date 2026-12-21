@@ -12,6 +12,7 @@ import { type ByteSource, fileByteSource, memoryByteSource } from "./source";
 import type {
 	ArchiveDirectoryEntry,
 	ArchiveFormat,
+	ArchiveIndexEntry,
 	ArchiveMemberContent,
 	ArchivePathCandidate,
 	ArchiveSource,
@@ -155,17 +156,37 @@ export function archiveEntryText(entries: ReadonlyMap<string, Uint8Array>, entry
 	return bytes ? UTF8_DECODER.decode(bytes) : undefined;
 }
 
+/** Where {@link extractArchive} writes one selected member. */
+export interface ExtractTarget {
+	/** Path under the extraction dir. */
+	path: string;
+	/** Permission bits for a file, in place of the recorded ones. */
+	mode?: number;
+}
+
+/** Options for {@link extractArchive}. */
+export interface ExtractArchiveOptions extends OpenArchiveOptions {
+	/**
+	 * Picks the members to write and where: `undefined` skips the entry. Every
+	 * member is written at its archive path when unset; a symlink cannot move.
+	 */
+	select?: (entry: ArchiveIndexEntry) => ExtractTarget | undefined;
+	/** Stops extraction between members once aborted. */
+	signal?: AbortSignal;
+}
+
 /**
- * Extract every member to `destDir`: files (with mode bits when recorded),
- * directories, and symlinks (targets validated to stay inside `destDir`).
- * Entries that would escape via `..` or absolute paths are rejected.
- * Returns the number of filesystem entries written.
+ * Extract every member (or every {@link ExtractArchiveOptions.select}ed one) to
+ * `destDir`: files (with mode bits when recorded), directories, and symlinks
+ * (targets validated to stay inside `destDir`). Entries that would escape via
+ * `..` or absolute paths are rejected. Returns the number of filesystem entries written.
  */
 export async function extractArchive(
 	input: ArchiveSource,
 	destDir: string,
-	options: OpenArchiveOptions = {},
+	options: ExtractArchiveOptions = {},
 ): Promise<number> {
+	const { select, signal } = options;
 	const archive = await openArchive(input, options);
 	const extractRoot = path.resolve(destDir);
 	await fs.mkdir(extractRoot, { recursive: true });
@@ -173,15 +194,21 @@ export async function extractArchive(
 
 	// Directories first so empty ones materialize, then files, then symlinks
 	// (a symlink's target may be created after it in index order).
-	const files: { path: string; mode?: number }[] = [];
-	const links: { path: string; target: string }[] = [];
+	const files: { path: string; output: string; mode?: number }[] = [];
+	const links: { path: string; output: string; target: string }[] = [];
 	for (const entry of archive.indexEntries()) {
-		const outputPath = path.resolve(extractRoot, entry.path);
+		const target = select ? select(entry) : { path: entry.path };
+		if (!target) continue;
+		const outputPath = path.resolve(extractRoot, target.path);
 		if (outputPath !== extractRoot && !outputPath.startsWith(extractRoot + path.sep)) {
 			throw new ArchiveError(`Archive entry escapes extraction dir: ${entry.path}`);
 		}
 		if (entry.storage?.type === "link") {
-			links.push({ path: entry.path, target: entry.storage.targetPath });
+			// Link targets are archive-root-relative, so a link only extracts at its own path.
+			if (target.path !== entry.path) {
+				throw new ArchiveError(`Archive symlink cannot be relocated: ${entry.path} -> ${target.path}`);
+			}
+			links.push({ path: entry.path, output: target.path, target: entry.storage.targetPath });
 			continue;
 		}
 		if (entry.isDirectory) {
@@ -189,12 +216,13 @@ export async function extractArchive(
 			count++;
 			continue;
 		}
-		files.push({ path: entry.path, mode: entry.mode });
+		files.push({ path: entry.path, output: target.path, mode: target.mode ?? entry.mode });
 	}
 
 	for (const file of files) {
+		signal?.throwIfAborted();
 		const extracted = await archive.readFile(file.path);
-		const outputPath = path.resolve(extractRoot, file.path);
+		const outputPath = path.resolve(extractRoot, file.output);
 		await Bun.write(outputPath, extracted.bytes);
 		const permissions = (file.mode ?? 0) & 0o777;
 		if (permissions) await fs.chmod(outputPath, permissions);
@@ -202,7 +230,8 @@ export async function extractArchive(
 	}
 
 	for (const link of links) {
-		const outputPath = path.resolve(extractRoot, link.path);
+		signal?.throwIfAborted();
+		const outputPath = path.resolve(extractRoot, link.output);
 		// Reader link targets are archive-root-relative (raw targets survive
 		// only for links that escape the root, which cannot be materialized).
 		// Rewrite to a target relative to the link's own directory so the

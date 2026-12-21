@@ -2,6 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import type { AgentProgress as WireAgentProgress } from "@oh-my-pi/pi-wire";
 import type { HandedOffJob } from "../session/agent-session-types";
+import type { WorkerResult, WorkerResultMode, WorkerResultRequest } from "../worker-result";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 
@@ -94,6 +95,11 @@ export interface TaskItem {
 	outputSchema?: unknown;
 	/** Validation behavior for a caller-provided or inherited output schema. */
 	schemaMode?: "permissive" | "strict";
+	/**
+	 * Opt-in typed worker report; the spawn yields a validated {@link WorkerResult} instead of an `outputSchema`
+	 * payload. `{ lean4 }` fixes the proposition the worker must prove.
+	 */
+	workerResult?: WorkerResultRequest;
 	/** Eval-defined tool names exposed to this child. */
 	tools?: string[];
 	/** Run this spawn in an isolated worktree (batch form; flat form carries it top-level). */
@@ -127,6 +133,8 @@ export interface TaskParams {
 	outputSchema?: unknown;
 	/** Validation behavior for a caller-provided or inherited output schema. */
 	schemaMode?: "permissive" | "strict";
+	/** See {@link TaskItem.workerResult} (flat form). */
+	workerResult?: WorkerResultRequest;
 	/** Eval-defined tool names exposed to the flat-form child. */
 	tools?: string[];
 	/** Batch form (`task.batch`): one subagent per item. */
@@ -278,6 +286,8 @@ export interface AgentProgress extends WireAgentProgress {
 		attempt: number;
 		errorMessage: string;
 	};
+	/** Status of the validated worker report on a settled run (see {@link SingleResult.workerResult}); never the run status. */
+	workerResultStatus?: WorkerResult["status"];
 	/**
 	 * Snapshot of the most recent `task` tool call's in-flight `TaskToolDetails`,
 	 * captured from `tool_execution_update`. Lets the parent UI surface live
@@ -320,6 +330,11 @@ export interface SingleResult {
 	 * selected an output schema or strict schema mode.
 	 */
 	structuredOutput?: StructuredSubagentOutput;
+	/**
+	 * The child's validated worker report, present only when the spawn opted in via `workerResult` and the
+	 * run itself succeeded. It is the worker's claim, separate from the run outcome; it authorizes nothing.
+	 */
+	workerResult?: { mode: WorkerResultMode; report: WorkerResult };
 	durationMs: number;
 	/** Cumulative input + output + cacheWrite tokens across all turns. Excludes cacheRead (re-reads cached context every turn, making cumulative sum misleading). */
 	tokens: number;

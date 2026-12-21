@@ -1111,6 +1111,11 @@ export function getFastembedCacheDir(): string {
 	return dirs.rootSubdir(path.join("cache", "fastembed"), "cache");
 }
 
+/** Get the managed Lean 4 toolchain root (~/.omp/cache/lean4). */
+export function getLeanToolchainDir(): string {
+	return dirs.rootSubdir(path.join("cache", "lean4"), "cache");
+}
+
 /** Get the on-demand fastembed runtime install root (~/.omp/cache/fastembed-runtime). */
 export function getFastembedRuntimeDir(): string {
 	return dirs.rootSubdir(path.join("cache", "fastembed-runtime"), "cache");

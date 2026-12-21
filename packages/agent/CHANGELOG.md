@@ -6,6 +6,10 @@
 
 - `AgentState.model` is now typed `Model | undefined` (an agent can start or be put on no model), `Agent.setModel` accepts `undefined`, and `Agent.requireModel()` returns the model or throws `No model configured` ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko))
 
+### Added
+
+- Added `AgentTool.verbatimArgs`: such a tool receives its arguments exactly as the model sent them, without normalization, coercion or healing ([#23199](https://github.com/can1357/oh-my-pi/pull/23199) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Added

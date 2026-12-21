@@ -17,6 +17,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { buildWorkPoolOutputSchema } from "@oh-my-pi/pi-coding-agent/task/workpool-yield";
+import { workerResultSchema } from "@oh-my-pi/pi-coding-agent/worker-result";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
@@ -56,6 +57,7 @@ async function restoreInterruptedChild(
 		pause?: "async-result" | "user-prompt";
 		backgroundKind?: "eval" | "bash";
 		workPoolBatch?: boolean;
+		workerResult?: boolean;
 	} = {},
 ) {
 	const background = Promise.withResolvers<string>();
@@ -86,7 +88,7 @@ async function restoreInterruptedChild(
 	child.appendSessionInit({
 		systemPrompt: ["test"],
 		task: "report what notes.txt says",
-		tools: options.yields || options.workPoolBatch ? ["read", "yield"] : ["read"],
+		tools: options.yields || options.workPoolBatch || options.workerResult ? ["read", "yield"] : ["read"],
 		agent: "task",
 		resolvedModel: `mock/${SPAWN_MODEL}`,
 		...(options.workPoolBatch
@@ -94,6 +96,13 @@ async function restoreInterruptedChild(
 					outputSchema: buildWorkPoolOutputSchema([{ id: "pool#1", index: 1 }]),
 					outputSchemaMode: "strict" as const,
 					workPoolYieldItems: [workPoolItem],
+				}
+			: {}),
+		...(options.workerResult
+			? {
+					outputSchema: workerResultSchema({ mode: "status" }),
+					outputSchemaMode: "strict" as const,
+					workerResult: "status" as const,
 				}
 			: {}),
 	});
@@ -169,6 +178,10 @@ async function restoreInterruptedChild(
 					const answer = `restored: 42 (${id})`;
 					if (options.workPoolBatch) {
 						return { content: [{ type: "toolCall", name: "yield", arguments: { key: 1, data: answer } }] };
+					}
+					if (options.workerResult) {
+						const report = { status: "blocked", summary: answer, evidence: [], requestedActions: [] };
+						return { content: [{ type: "toolCall", name: "yield", arguments: { data: report } }] };
 					}
 					if (options.yields) {
 						return { content: [{ type: "toolCall", name: "yield", arguments: { data: answer } }] };
@@ -263,6 +276,15 @@ it("delivers a revived subagent's yielded answer to the parent once, as its rest
 	expect(readResults[SPAWN_MODEL]).toHaveLength(1);
 	expect(deliveredIds).toEqual([AGENT_ID]);
 	expect(workspace.manager.getAllJobs().map(job => job.id)).toEqual([AGENT_ID]);
+}, 20_000);
+
+it("holds a cold-revived worker to its report and delivers the validated report to the parent", async () => {
+	const { delivered, deliveredIds } = await restoreInterruptedChild({ workerResult: true });
+
+	expect(deliveredIds).toEqual([AGENT_ID]);
+	expect(workspace.manager.getJob(AGENT_ID)?.status).toBe("completed");
+	expect(delivered).toContain('<worker-result mode="status" status="blocked">');
+	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
 }, 20_000);
 
 it("hands a revived subagent's still-running bash job to the parent and delivers its answer at once", async () => {

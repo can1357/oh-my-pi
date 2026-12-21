@@ -36,6 +36,7 @@ import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" 
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
 import { AgentRegistry, agentTranscriptStorage, isResumable } from "../registry/agent-registry";
 import { truncateForPrompt } from "../tools/approval";
+import { normalizeSchema } from "../tools/jtd-to-json-schema";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
 import { isSessionIrcEnabled } from "../irc/messaging";
@@ -57,6 +58,7 @@ import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
 import { renderStepsBrief } from "./steps";
 import { repairTaskParams } from "./repair-args";
 import {
+	inheritedSchemaMode,
 	invalidModelSelectorReason,
 	normalizeModelSelector,
 	renderSubagentUserPrompt,
@@ -87,6 +89,12 @@ import {
 } from "./settings";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { TASK_EFFORTS, type TaskEffort } from "../thinking/levels";
+import {
+	resolveWorkerResultRequest,
+	type WorkerResultContract,
+	workerResultInstructions,
+	workerResultSchema,
+} from "../worker-result";
 
 function createUsageTotals(): Usage {
 	return {
@@ -355,6 +363,43 @@ function validateTaskInput(item: TaskItem | undefined, label: string, stepsEnabl
 		: `${label} is missing \`task\`. Every task needs complete, self-contained instructions.`;
 }
 
+/** Key `workerResultSchema` marks its built-in schema with; reserved, so a caller schema never opts in by accident. */
+const WORKER_RESULT_SCHEMA_MARKER = "x-omp-worker-result";
+
+/**
+ * Check a spawn's opt-in worker report: a known mode that owns the result contract alone. Without the
+ * opt-in, a caller `outputSchema` may not carry the reserved marker: only `workerResult` selects the report.
+ */
+function validateWorkerResultRequest(item: TaskItem | TaskParams, label: string): string | undefined {
+	const mode = item.workerResult;
+	if (mode === undefined) {
+		const schema = normalizeSchema(item.outputSchema).normalized;
+		const marked = isRecord(schema) && Object.hasOwn(schema, WORKER_RESULT_SCHEMA_MARKER);
+		return marked
+			? `${label} \`outputSchema\` uses the reserved \`${WORKER_RESULT_SCHEMA_MARKER}\` key. Request a worker report with \`workerResult\` instead.`
+			: undefined;
+	}
+	const contract = resolveWorkerResultRequest(mode);
+	if (typeof contract === "string") {
+		return `${label} has invalid \`workerResult\` ${JSON.stringify(mode)}: ${contract}, or omit it.`;
+	}
+	if (item.outputSchema !== undefined) {
+		return `${label} sets both \`workerResult\` and \`outputSchema\`: the worker report is the output contract. Drop \`outputSchema\`.`;
+	}
+	if (item.schemaMode !== undefined && item.schemaMode !== "strict") {
+		return `${label} \`workerResult\` always validates strictly: drop \`schemaMode\` or set it to "strict".`;
+	}
+	return undefined;
+}
+
+/** The contract of a spawn whose `workerResult` passed {@link validateWorkerResultRequest}. */
+function workerResultContractOf(params: TaskParams): WorkerResultContract | undefined {
+	if (params.workerResult === undefined) return undefined;
+	const contract = resolveWorkerResultRequest(params.workerResult);
+	if (typeof contract === "string") throw new Error(`Unvalidated workerResult request: ${contract}`);
+	return contract;
+}
+
 function validateSpawnParams(
 	params: TaskParams,
 	batchEnabled: boolean,
@@ -372,6 +417,11 @@ function validateSpawnParams(
 		if (params.task !== undefined || params.steps !== undefined) {
 			return "Top-level `task` or `steps` is not part of the batch shape. Put the work in `tasks[]` items.";
 		}
+		// The batch shape reads the opt-in per item only; a root-level one would be dropped silently,
+		// launching ordinary runs where the caller asked for a checked report.
+		if (Object.hasOwn(params, "workerResult")) {
+			return "A batch sets `workerResult` per item, in `tasks[].workerResult`, not at the top level.";
+		}
 		for (let i = 0; i < tasks.length; i++) {
 			const item = tasks[i];
 			const label = `Task ${i + 1}${item?.name ? ` (\`${item.name}\`)` : ""}`;
@@ -381,6 +431,8 @@ function validateSpawnParams(
 			if (effortError) return effortError;
 			const modelError = validateModel(item, label, settings);
 			if (modelError) return modelError;
+			const workerResultError = validateWorkerResultRequest(item, label);
+			if (workerResultError) return workerResultError;
 			const wakeError = validateWake(item.wake, label);
 			if (wakeError) return wakeError;
 		}
@@ -406,7 +458,8 @@ function validateSpawnParams(
 	return (
 		validateTaskInput(params, "The call", stepsEnabled) ??
 		validateEffort(params.effort, "The call") ??
-		validateModel(params, "The call", settings)
+		validateModel(params, "The call", settings) ??
+		validateWorkerResultRequest(params, "The call")
 	);
 }
 
@@ -434,6 +487,7 @@ function resolveSpawnItems(params: TaskParams): TaskItem[] {
 	if ("solutionSpace" in params) item.solutionSpace = params.solutionSpace;
 	if ("outputSchema" in params) item.outputSchema = params.outputSchema;
 	if ("schemaMode" in params) item.schemaMode = params.schemaMode;
+	if ("workerResult" in params) item.workerResult = params.workerResult;
 	if ("tools" in params) item.tools = params.tools;
 	if ("effort" in params) item.effort = params.effort;
 	if ("isolated" in params) item.isolated = params.isolated;
@@ -459,6 +513,7 @@ function spawnParamsFor(params: TaskParams, item: TaskItem, defaultAgent: string
 	if (params.context !== undefined) spawn.context = params.context;
 	if ("outputSchema" in item) spawn.outputSchema = item.outputSchema;
 	if ("schemaMode" in item) spawn.schemaMode = item.schemaMode;
+	if (item.workerResult !== undefined) spawn.workerResult = item.workerResult;
 	if ("tools" in item) spawn.tools = item.tools;
 	if ("effort" in item) spawn.effort = item.effort;
 	if ("model" in item) spawn.model = item.model;
@@ -964,7 +1019,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			ircEnabled: isSessionIrcEnabled(this.session),
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
-			strictSchemaDefault: this.session.outputSchemaMode === "strict",
+			strictSchemaDefault: inheritedSchemaMode(this.session) === "strict",
 			settings: this.session.settings,
 		});
 	}
@@ -985,17 +1040,37 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 
 	/**
-	 * Result contract for a spawn: with `task.structured` the caller's
+	 * Result contract for a spawn: an opted-in `workerResult` always gets its built-in schema, strictly
+	 * validated, whatever `task.structured` says. Otherwise, with `task.structured` the caller's
 	 * `outputSchema`/`schemaMode` pass through; without it the child gets no
 	 * schema or `yield` tool and returns its final message, unless its agent
 	 * declares `structured: true` (resolved in the shared subagent policy).
 	 */
-	#resultParams(params: TaskParams): Pick<StructuredSubagentRequest, "outputSchema" | "schemaMode" | "structured"> {
+	#resultParams(
+		params: TaskParams,
+	): Pick<StructuredSubagentRequest, "outputSchema" | "schemaMode" | "structured" | "workerResult"> {
+		const contract = workerResultContractOf(params);
+		if (contract) {
+			return {
+				outputSchema: workerResultSchema(contract),
+				schemaMode: "strict",
+				workerResult: params.workerResult,
+			};
+		}
 		if (!this.#isStructured()) return { structured: false };
 		return {
 			...(Object.hasOwn(params, "outputSchema") ? { outputSchema: params.outputSchema } : {}),
 			...(Object.hasOwn(params, "schemaMode") ? { schemaMode: params.schemaMode } : {}),
 		};
+	}
+
+	/** The child's prompt context: the batch's shared `context`, then an opted-in worker report contract. */
+	#spawnContext(params: TaskParams): string | undefined {
+		const shared = this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined;
+		const contract = workerResultContractOf(params);
+		if (!contract) return shared;
+		const instructions = workerResultInstructions(contract);
+		return shared ? `${shared}\n\n${instructions}` : instructions;
 	}
 
 	/**
@@ -1140,7 +1215,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			session: this.session,
 			invocationKind: "task",
 			assignment: spawnAssignment(params),
-			context: this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined,
+			context: this.#spawnContext(params),
 			agent: params.agent,
 			...spawnModelFields(params),
 			...this.#resultParams(params),
@@ -1787,6 +1862,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					progress.cost = singleResult?.usage?.cost.total ?? 0;
 					progress.extractedToolData = singleResult?.extractedToolData;
 					progress.retryFailure = singleResult?.retryFailure;
+					progress.workerResultStatus = singleResult?.workerResult?.report.status;
 					progress.retryState = undefined;
 					progress.description = singleResult?.description ?? progress.description;
 					progress.modelRole = singleResult?.modelRole ?? progress.modelRole;
@@ -1813,7 +1889,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						// Mark the job itself failed; the failed agent stays interrogable.
 						throw new TaskJobError(deliveryText, structured);
 					}
-					return structured ? { text: deliveryText, structured } : deliveryText;
+					return { text: deliveryText, taskSummary: true, ...(structured ? { structured } : {}) };
 				} catch (error) {
 					if (error instanceof TaskJobError) {
 						throw error;
@@ -2018,7 +2094,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = spawnAssignment(params);
-		const context = this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined;
+		const context = this.#spawnContext(params);
 		let latestProgress: AgentProgress | undefined;
 		try {
 			const execution = await runStructuredSubagent({

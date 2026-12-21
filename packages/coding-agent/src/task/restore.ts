@@ -214,6 +214,7 @@ async function startRevival(
 					? buildWorkPoolOutputSchema(init.workPoolYieldItems)
 					: init.outputSchema,
 				outputSchemaMode: init.outputSchemaMode,
+				workerResult: init.workerResult,
 				signal,
 				eventBus: options.eventBus,
 				subagentEventBus: options.subagentEventBus,
@@ -226,7 +227,7 @@ async function startRevival(
 			if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
 				throw new AsyncJobError(text, structuredOutput);
 			}
-			return structuredOutput ? { text, structured: structuredOutput } : text;
+			return { text, taskSummary: true, ...(structuredOutput ? { structured: structuredOutput } : {}) };
 		},
 		{ id, agentId: id, ownerId: ref.parentId },
 	);
