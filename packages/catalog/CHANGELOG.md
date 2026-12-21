@@ -5,6 +5,7 @@
 ### Added
 
 - Added the Grok Imagine Image 2.0 and Grok Imagine Image models to the Stencil provider.
+- Added Gemini Decision 2 as a judge model on Stencil Cloud, up to 1,000 questions per request.
 - Added Claude Opus 5.6 on OpenCode Console, and Claude Opus 5.6 and Sonnet 5.6 on Command Code, to the bundled catalog.
 
 ### Changed

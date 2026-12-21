@@ -127,7 +127,8 @@ describe("Stencil Cloud model discovery", () => {
 		expect(byId.get("anthropic/claude-opus-5-5")).toMatchObject({ api: "anthropic-messages", baseUrl: origin });
 		expect(byId.get("openai/gpt-6.2-sol")).toMatchObject({ api: "openai-responses", baseUrl: `${origin}/v1` });
 		expect(byId.get("openai/gpt-6.3-astra")?.input).toEqual(["text", "image", "audio"]);
-		expect(byId.get("jev-latest")).toMatchObject({ api: "stencil-systemone", kind: "judge", baseUrl: origin });
+		for (const id of ["jev-latest", "gemini-decision-2"])
+			expect(byId.get(id)).toMatchObject({ api: "stencil-systemone", kind: "judge", baseUrl: origin });
 		expect(byId.get("xai/grok-imagine-image-2.0")).toMatchObject({
 			api: "openai-images",
 			kind: "image",
@@ -231,7 +232,8 @@ describe("Stencil Cloud model discovery", () => {
 
 		expect(requests).toEqual([{ url: "https://cloud.example.test/v1/models", authorization: "Bearer sk-omp-test" }]);
 		const byId = new Map(models.map(model => [model.id, model]));
-		expect([...byId.keys()].filter(id => !id.startsWith("jev-")).sort()).toEqual([
+		const chat = models.filter(model => model.kind !== "judge").map(model => model.id);
+		expect(chat.sort()).toEqual([
 			"anthropic/claude-sonnet-5-5",
 			"deepseek/deepseek-v4.1-flash",
 			"google/gemini-4-neon",

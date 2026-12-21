@@ -207,6 +207,13 @@ provider "stencil" {
 			limits
 			supports-tools #false
 		}
+		model "gemini-decision-2" name="Gemini Decision 2" api="stencil-systemone" base-url="https://cloud.stencil.so" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.1 output=0 cache-read=0 cache-write=0
+			limits context=262144
+			supports-tools #false
+		}
 	}
 
 	// GPT reasoning summaries come back sparse under `"auto"` (GPT-6.3 Astra at
@@ -257,6 +264,14 @@ provider "stencil" {
 			max-pixels 2458624
 			min-side 280
 			max-side 1568
+		}
+	}
+	models "gemini-decision-*" {
+		kind "judge"
+		// Cloud's 16 MiB body cap, counted as base64 with room for the questions.
+		judgment-image-input {
+			mime-types "image/png,image/jpeg,image/webp,image/gif"
+			max-total-bytes 11534336
 		}
 	}
 }
