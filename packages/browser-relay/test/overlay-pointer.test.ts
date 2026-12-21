@@ -1,5 +1,6 @@
 import { expect, it, vi } from "bun:test";
 import { Event, parseHTML } from "@oh-my-pi/pi-utils/dom";
+import { ART, rampsOf } from "../extension/overlay/art";
 import { Pointer } from "../extension/overlay/pointer";
 
 /**
@@ -22,6 +23,8 @@ function mountDom(context: (canvas: HTMLCanvasElement) => unknown, reducedMotion
 		matchMedia: () => ({ matches: reducedMotion }),
 		requestAnimationFrame: (draw: () => void) => setTimeout(draw, 10),
 		cancelAnimationFrame: clearTimeout,
+		// A decoded sheet is the PNG it came from, so a test can see which one a canvas shows.
+		createImageBitmap: async (blob: Blob) => ({ png: Buffer.from(await blob.arrayBuffer()).toString("base64") }),
 	};
 	const saved = Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
 	Object.assign(globalThis, globals);
@@ -215,11 +218,7 @@ it("keeps a quiet hold but not another agent's path, even when their gradients m
 		const pointer = new Pointer(() => {});
 		const cursor = pointer.layer.querySelector(".cursor")!;
 		const arrow = cursor.querySelector(".arrow")!;
-		const first = {
-			driver: "chat",
-			slot: 0,
-			appearance: { dark: false, fill: [0x6972ff, 0x4465ff, 0x005bfb] as const },
-		};
+		const first = { driver: "chat", slot: 0, appearance: { dark: false, palette: 4 } };
 		pointer.input({ kind: "press", x: 10, y: 10, button: "left", clickCount: 1, ...first });
 		pointer.input({ kind: "move", x: 130, y: 10, buttons: 1, ...first });
 		const painted = (selector: string) => ink.has(cursor.querySelector<HTMLCanvasElement>(selector)!);
@@ -292,68 +291,77 @@ it("keeps the trail's dark edge under the color where it crosses itself", () => 
 	}
 });
 
-it("paints the arrow and each ring in the appearance of the input that drew them", () => {
+it("shows the native sheets and rim of the palette each input names", async () => {
+	const sheets = new Map<HTMLCanvasElement, string>();
 	const paints = new Map<HTMLCanvasElement, Set<string>>();
 	const restore = mountDom(canvas => {
 		const colors = new Set<string>();
 		paints.set(canvas, colors);
-		const gradient = { addColorStop: (_: number, color: string) => colors.add(color) };
 		return {
 			canvas,
-			fillStyle: "" as unknown,
-			fillRect(this: { fillStyle: unknown }) {
-				if (typeof this.fillStyle === "string") colors.add(this.fillStyle);
+			fillStyle: "",
+			fillRect(this: { fillStyle: string }) {
+				colors.add(this.fillStyle);
 			},
-			createRadialGradient: () => gradient,
-			getImageData: (_x: number, _y: number, w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
-			putImageData() {},
-			clearRect() {},
-			translate() {},
-			rotate() {},
-			setTransform() {},
+			clearRect: () => sheets.delete(canvas),
+			drawImage: (bitmap: { png: string }) => sheets.set(canvas, bitmap.png),
 		};
 	}, true);
+	// Decoding a sheet settles in microtasks; fake timers don't hold them.
+	const decoded = async () => {
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+	};
 	try {
 		const pointer = new Pointer(() => {});
 		const canvas = (selector: string) => pointer.layer.querySelector<HTMLCanvasElement>(selector)!;
-		const colors = (selector: string) => [...paints.get(canvas(selector))!].join(" ");
-		const blue = { dark: false, fill: [0x6972ff, 0x4465ff, 0x005bfb] as const };
+		const sheet = (selector: string) => sheets.get(canvas(selector));
+		const rim = () => [...paints.get(canvas(".grip"))!];
+		const blue = { dark: false, palette: 4 };
 		const press = (x: number, appearance?: typeof blue) =>
 			pointer.input({ kind: "press", x, y: 10, button: "left", clickCount: 1, appearance });
 
 		press(10, blue);
-		expect(colors(".arrow")).toContain("#6972ff");
-		expect(colors(".arrow")).not.toContain("#ffb46e");
-		expect(colors(".ring")).toContain("#6972ff");
+		await decoded();
+		expect(sheet(".arrow")).toBe(ART.palettes[4]!.arrow.light);
+		expect(sheet(".ring")).toBe(ART.palettes[4]!.ring);
 
 		// Reduced motion keeps the rim through a keyboard handoff, without a trail.
 		pointer.input({ kind: "move", x: 40, y: 10, buttons: 1, appearance: blue });
-		expect(colors(".grip")).toContain("#6972ff");
+		expect(rim().length).toBeGreaterThan(0);
+		expect(rim().every(color => rampsOf(4).mid.includes(color))).toBe(true);
 		expect(pointer.layer.querySelector(".comet")).toBeNull();
+		// An older relay's input names no appearance: Main's light arrow, and its rim.
 		pointer.input({ kind: "key" });
-		expect(colors(".arrow")).toContain("#ffb46e");
-		expect(colors(".arrow")).not.toContain("#6972ff");
-		expect(colors(".grip")).toContain("#ffb46e");
-		expect(colors(".grip")).not.toContain("#6972ff");
+		await decoded();
+		expect(sheet(".arrow")).toBe(ART.palettes[0]!.arrow.light);
+		expect(rim().every(color => rampsOf(0).mid.includes(color))).toBe(true);
 		pointer.input({ kind: "release", x: 60, y: 10 });
 		expect(pointer.layer.querySelector(".grip")).toBeNull();
 
 		// Switching callers must not recolor a fading ring or leave stale colors on the next click.
 		press(80);
-		expect(colors(".ring")).toContain("#ffbd71");
-		expect(colors(".ring:last-of-type")).toContain("#6972ff");
+		await decoded();
+		expect(sheet(".ring")).toBe(ART.palettes[0]!.ring);
+		expect(sheet(".ring:last-of-type")).toBe(ART.palettes[4]!.ring);
 		canvas(".ring").dispatchEvent(new Event("animationend") as unknown as globalThis.Event);
 		press(120, blue);
-		expect(colors(".ring")).toContain("#6972ff");
-		expect(colors(".ring")).not.toContain("#ffbd71");
+		// The reused ring never flashes Main's colors while the agent's sheet decodes.
+		expect(sheet(".ring")).toBeUndefined();
+		await decoded();
+		expect(sheet(".ring")).toBe(ART.palettes[4]!.ring);
 
-		pointer.input({ kind: "key", appearance: { dark: true } });
-		expect(colors(".arrow")).toContain("#1c1523");
-		expect(colors(".arrow")).toContain("#c65a32");
-		pointer.input({ kind: "key", appearance: { ...blue, dark: true } });
-		expect(colors(".arrow")).toContain("#1c1523");
-		expect(colors(".arrow")).toContain("#6972ff");
-		expect(colors(".arrow")).not.toContain("#c65a32");
+		pointer.input({ kind: "key", appearance: { dark: true, palette: 0 } });
+		// The arrow keeps its last sheet until the next one is ready: it never blinks out.
+		expect(sheet(".arrow")).toBe(ART.palettes[4]!.arrow.light);
+		await decoded();
+		expect(sheet(".arrow")).toBe(ART.palettes[0]!.arrow.dark);
+		pointer.input({ kind: "key", appearance: { dark: true, palette: 4 } });
+		await decoded();
+		expect(sheet(".arrow")).toBe(ART.palettes[4]!.arrow.dark);
+		// A newer relay's palette this extension has no art for draws Main's.
+		pointer.input({ kind: "key", appearance: { dark: false, palette: ART.palettes.length } });
+		await decoded();
+		expect(sheet(".arrow")).toBe(ART.palettes[0]!.arrow.light);
 	} finally {
 		restore();
 	}

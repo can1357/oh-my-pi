@@ -3345,14 +3345,15 @@ impl DesktopSession {
 		self.core.cancellation.set_deadline(deadline);
 	}
 
-	/// Select the dark or light agent cursor from the next frame on.
-	/// Omit the three 0xRRGGBB stops to restore the Pass palette.
-	#[napi(
-		ts_args_type = "dark: boolean, fill?: readonly [number, number, number] | undefined | null"
-	)]
-	pub fn set_agent_cursor_appearance(&self, dark: bool, fill: Option<(u32, u32, u32)>) {
-		let fill = fill.map(|(a, b, c)| [a, b, c].map(|rgb| rgb & 0xffffff));
-		*self.core.cursor_state.appearance.lock() = cursor::Appearance { dark, fill };
+	/// Draw the agent cursor in the dark or light face and palette `palette`
+	/// (0 is Main's Pass; see `agentCursorArt`) from the next frame on.
+	#[napi]
+	pub fn set_agent_cursor_appearance(&self, dark: bool, palette: u32) -> Result<()> {
+		let appearance = cursor::Appearance::new(dark, palette).ok_or_else(|| {
+			napi::Error::from_reason(format!("unknown agent cursor palette {palette}"))
+		})?;
+		*self.core.cursor_state.appearance.lock() = appearance;
+		Ok(())
 	}
 
 	#[napi]

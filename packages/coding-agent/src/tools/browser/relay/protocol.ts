@@ -112,19 +112,23 @@ export const CANCELLED_RELEASE_POINT = -7919;
 export type OverlayAction = "mount" | "unmount" | "hide" | "show";
 
 /**
- * How the overlay draws the arrow of the agent that sent an input: `dark` for the dark face, `fill` its three gradient
- * stops (0xRRGGBB). Without `fill` the arrow keeps omp's own colors; an input without an appearance draws the light face.
+ * How the overlay draws the arrow of the agent that sent an input: `dark` for the dark face, and `palette` an index
+ * into the agent cursor art the native addon exports (0 is Main's Pass).
  */
 export interface OverlayAppearance {
 	dark: boolean;
-	fill?: readonly [number, number, number];
+	palette: number;
 }
+
+/** Main's light arrow: what the relay draws for a client that never named an appearance. */
+export const MAIN_OVERLAY_APPEARANCE: OverlayAppearance = { dark: false, palette: 0 };
 
 /**
  * Acknowledged root-session input for the overlay to draw; `x`/`y` are viewport CSS pixels as sent to
  * `Input.dispatchMouseEvent`, and a move's `buttons` is the pressed-buttons mask it was sent with, if any.
- * `driver` identifies the connection across relay bridges, `slot` the caller on it (omitted for Main).
- * Older relays omit both. A cancellation ends that driver's hold without drawing the off-page release.
+ * `driver` identifies the connection across relay bridges, `slot` the caller on it (omitted for Main), and
+ * `appearance` how the caller's arrow looks. Older relays omit all three. A cancellation ends that driver's hold
+ * without drawing the off-page release.
  */
 export type OverlayInput = { driver?: string; slot?: number; appearance?: OverlayAppearance } & (
 	| { kind: "cancel"; driver: string }

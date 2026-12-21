@@ -5,6 +5,7 @@ use super::{
 	Appearance,
 	drag::{Extent, Mark, Marks},
 	motion::Frame,
+	palette::{Palette, palette},
 };
 
 /// Side of the sprite's cell and the hotspot's offset from its top-left
@@ -55,15 +56,18 @@ type Face = [[Pixel; 20]; 24];
 /// The arrow's interior on the face grid: blade cell `(x, y)` is
 /// `[y + 1][x + 1]`, and the outline covers every pixel next to one.
 pub(super) type Blade = [[bool; 20]; 24];
-const PAPER: Pixel = 0xfffffaf2u32.to_le_bytes();
-const OUTLINE: Pixel = 0xff110d18u32.to_le_bytes();
+pub(super) const PAPER_RGB: u32 = 0xfffaf2;
+pub(super) const OUTLINE_RGB: u32 = 0x110d18;
+const PAPER: Pixel = (0xff000000 | PAPER_RGB).to_le_bytes();
+const OUTLINE: Pixel = (0xff000000 | OUTLINE_RGB).to_le_bytes();
 pub(super) const INK: u32 = 0x1c1523;
 pub(super) const HIGHLIGHT: u32 = 0xfff3d6;
-/// The Pass gradient's stops, and the dusk shades the dark face lays under
-/// them.
-pub(super) const PASS: [u32; 3] = [0xffb46e, 0xff929c, 0xff7bef];
-pub(super) const DUSK: [u32; 4] = [0xc65a32, 0xb73c62, 0xb83e8d, 0x7e357d];
 const ORDER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+/// The ordered-dither threshold of each cell of the 4×4 tile, row by row.
+pub(super) fn grain_tile() -> [f64; 16] {
+	ORDER.map(|n| (f64::from(n) + 0.5) / 16.0)
+}
 
 /// Ordered dither, fixed to the pixel grid so a moving mark never swims.
 pub(super) fn grain(x: i32, y: i32) -> f64 {
@@ -75,10 +79,15 @@ pub(super) fn diagonal(u: f64, v: f64) -> f64 {
 	((0.214f64.mul_add(v, u) - 3.4) / 14.6).clamp(0.0, 1.0)
 }
 
+/// `a` blended `t` of the way to `b`, as packed sRGB.
+pub(super) fn blend(a: u32, b: u32, t: f64) -> u32 {
+	u32::from_le_bytes(mix(a, b, t)) & 0x00ff_ffff
+}
+
 /// `color` 40% toward ink, as packed sRGB: an agent's caps, and its dark
 /// face's step from gradient to ink.
 pub(super) fn darken(color: u32) -> u32 {
-	u32::from_le_bytes(mix(color, INK, 0.4)) & 0x00ff_ffff
+	blend(color, INK, 0.4)
 }
 
 /// Only the current session palette and its five press steps stay resident.
@@ -118,7 +127,7 @@ impl Sprite {
 		let index = step as usize;
 		let face = self.faces[index].get_or_insert_with(|| face(index, appearance));
 		let layout = Layout::new(marks.extent(), scale);
-		draw(frame, marks.dots(), layout, scale, face, appearance.fill, &mut self.pixels);
+		draw(frame, marks.dots(), layout, scale, face, palette(appearance.palette), &mut self.pixels);
 		self.drawn = Some(key);
 		self.marks.clear();
 		self.marks.extend_from_slice(marks.dots());
@@ -239,7 +248,8 @@ fn face(press: usize, appearance: Appearance) -> Face {
 			}
 		}
 	}
-	let [left, mid, right] = appearance.fill.unwrap_or(PASS);
+	let colors = palette(appearance.palette);
+	let [left, mid, right] = colors.stops;
 	for y in 0..=last_y as usize {
 		for x in 0..=last_x as usize {
 			if !mask[y + 1][x + 1] {
@@ -283,10 +293,8 @@ fn face(press: usize, appearance: Appearance) -> Face {
 				fill
 			} else if distance <= -0.6 {
 				(0xff000000 | INK).to_le_bytes()
-			} else if appearance.fill.is_some() {
-				(0xff000000 | darken(u32::from_le_bytes(fill))).to_le_bytes()
 			} else {
-				(0xff000000u32 | DUSK[(u as usize / 4).min(3)]).to_le_bytes()
+				(0xff000000 | colors.dusk(u, u32::from_le_bytes(fill) & 0x00ff_ffff)).to_le_bytes()
 			};
 		}
 	}
@@ -301,9 +309,9 @@ fn over(dst: &mut Pixel, src: Pixel, alpha: f32) {
 	}
 }
 
-fn corona(out: &mut Canvas, scale: f64, progress: f32, fill: Option<[u32; 3]>) {
-	let [inner, middle, outer] = fill.unwrap_or([0xff852c, 0xff7659, 0xff76b9]);
-	let alpha = 1.0 - progress;
+/// One click ring `progress` of the way out, at opacity `alpha`.
+fn corona(out: &mut Canvas, scale: f64, progress: f32, alpha: f32, colors: &Palette) {
+	let [inner, middle, outer] = colors.halo;
 	let t = f64::from(progress);
 	let glow_radius = (-10.0f64).mul_add((1.0 - t).powi(3), 14.0);
 	// Sample the glow in device pixels. Only the marks and face snap to the
@@ -314,7 +322,9 @@ fn corona(out: &mut Canvas, scale: f64, progress: f32, fill: Option<[u32; 3]>) {
 		let y = (row as f64 + 0.5) / scale - HOTSPOT;
 		for col in span.clone() {
 			let x = (col as f64 + 0.5) / scale - HOTSPOT;
-			let d = (x.hypot(y) - glow_radius) / 3.0;
+			// 32 steps each side of the ring are smooth at any scale, and keep
+			// the relay's sheets to a palette PNG.
+			let d = ((x.hypot(y) - glow_radius) / 3.0 * 32.0).round() / 32.0;
 			if d.abs() < 1.0 {
 				let glow = if d < 0.0 {
 					mix(middle, inner, -d)
@@ -332,11 +342,7 @@ fn corona(out: &mut Canvas, scale: f64, progress: f32, fill: Option<[u32; 3]>) {
 			}
 		}
 	};
-	const ORBIT: [u32; 6] = [0xf1a461, 0xed8b67, 0xed797c, 0xed7199, 0xed6ab1, 0xdf68cc];
-	let orbit = fill.map(|colors| colors.map(|rgb| u32::from_le_bytes(mix(rgb, INK, 0.1))));
-	let colors = orbit
-		.as_ref()
-		.map_or(ORBIT.as_slice(), <[u32; 3]>::as_slice);
+	let orbit = &colors.orbit;
 	let radius = glow_radius.round() as i32;
 	for i in 0..36 {
 		if i % 9 == 0 || (i % 2 == 1 && f64::from(i) / 37.0 < t) {
@@ -347,7 +353,7 @@ fn corona(out: &mut Canvas, scale: f64, progress: f32, fill: Option<[u32; 3]>) {
 		let x = cos.mul_add(d, 0.5).floor() as i32;
 		let y = sin.mul_add(d, 0.5).floor() as i32;
 		let band = (f64::from(y + 5).mul_add(0.18, f64::from(x + 9)) / 19.0).clamp(0.0, 1.0);
-		let color = colors[(band * (colors.len() - 1) as f64).round() as usize];
+		let color = orbit[(band * (orbit.len() - 1) as f64).round() as usize];
 		dot(x, y, color);
 		if i % 3 == 1 {
 			dot(
@@ -358,8 +364,8 @@ fn corona(out: &mut Canvas, scale: f64, progress: f32, fill: Option<[u32; 3]>) {
 		}
 	}
 	// Left, top and right marks straddle the ring. Shade just their ends.
-	let ticks = fill.unwrap_or([0xffbd71, 0xff78bd, 0xff79e6]);
-	let shadows = fill.map_or([0xc65a32, 0xb73c62, 0xb83e8d], |colors| colors.map(darken));
+	let ticks = colors.ticks;
+	let shadows = [colors.caps[0], colors.caps[1], colors.caps[2]];
 	let length = (3.0 * (1.0 - t)).round() as i32 + 1;
 	let outer = radius + (length + 1) / 2;
 	for offset in -1..=0 {
@@ -390,7 +396,7 @@ fn draw(
 	layout: Layout,
 	scale: f64,
 	face: &Face,
-	fill: Option<[u32; 3]>,
+	colors: &Palette,
 	out: &mut Vec<u8>,
 ) {
 	let stride = layout.width as usize;
@@ -399,7 +405,7 @@ fn draw(
 	let pixels = out.as_chunks_mut::<4>().0;
 	let mut canvas = Canvas { pixels, stride, left: layout.left as usize, top: layout.top as usize };
 	for &progress in frame.ripples.iter().flatten() {
-		corona(&mut canvas, scale, progress, fill);
+		corona(&mut canvas, scale, progress, 1.0 - progress, colors);
 	}
 	// Snap shared cell edges, not widths, so fractional DPI leaves no seams.
 	// Point p from the hotspot spans these pixels of the overlay.
@@ -437,6 +443,65 @@ fn draw(
 			*byte = (f32::from(*byte) * frame.opacity).round() as u8;
 		}
 	}
+}
+
+/// Straight-alpha RGBA rows from premultiplied BGRA ones.
+fn straight_rgba(pixels: &[Pixel]) -> Vec<u8> {
+	let mut out = Vec::with_capacity(pixels.len() * 4);
+	for &[b, g, r, a] in pixels {
+		let unmultiply = |c: u8| {
+			if a == 0 {
+				0
+			} else {
+				((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8
+			}
+		};
+		out.extend_from_slice(&[unmultiply(r), unmultiply(g), unmultiply(b), a]);
+	}
+	out
+}
+
+/// Rows between the relay's arrow poses; two clear rows keep Chrome from
+/// sampling the next tip at fractional zoom.
+pub(super) const ARROW_STRIDE: usize = 26;
+/// Side of one relay click-ring cell, centered on the contact.
+pub(super) const RING_CELL: usize = 36;
+/// Relay click-ring frames, from the press to the last step out.
+pub(super) const RING_FRAMES: usize = 25;
+
+/// The relay's arrow sheet: the five press poses at 1x, 20 wide and
+/// [`ARROW_STRIDE`] apart, tip at (1, 1), as straight RGBA rows.
+pub(super) fn arrow_sheet(appearance: Appearance) -> (u32, u32, Vec<u8>) {
+	let height = 24 + 4 * ARROW_STRIDE;
+	let mut pixels = vec![[0u8; 4]; 20 * height];
+	for press in 0..5 {
+		for (y, line) in face(press, appearance).iter().enumerate() {
+			let row = press * ARROW_STRIDE + y;
+			pixels[row * 20..(row + 1) * 20].copy_from_slice(line);
+		}
+	}
+	(20, height as u32, straight_rgba(&pixels))
+}
+
+/// The relay's click-ring sheet: [`RING_FRAMES`] cells of [`RING_CELL`]
+/// square stacked top to bottom, at full opacity; the page fades the ring as
+/// it steps through them.
+pub(super) fn ring_sheet(index: u8) -> (u32, u32, Vec<u8>) {
+	let side = side(1.0) as usize;
+	let inset = HOTSPOT as usize - RING_CELL / 2;
+	let mut cell = vec![[0u8; 4]; side * side];
+	let mut pixels = vec![[0u8; 4]; RING_CELL * RING_CELL * RING_FRAMES];
+	for frame in 0..RING_FRAMES {
+		cell.fill([0; 4]);
+		let mut canvas = Canvas { pixels: &mut cell, stride: side, left: 0, top: 0 };
+		corona(&mut canvas, 1.0, frame as f32 / (RING_FRAMES - 1) as f32, 1.0, palette(index));
+		for y in 0..RING_CELL {
+			let from = (y + inset) * side + inset;
+			let to = (frame * RING_CELL + y) * RING_CELL;
+			pixels[to..to + RING_CELL].copy_from_slice(&cell[from..from + RING_CELL]);
+		}
+	}
+	(RING_CELL as u32, (RING_CELL * RING_FRAMES) as u32, straight_rgba(&pixels))
 }
 
 #[cfg(test)]
@@ -514,15 +579,15 @@ mod tests {
 	fn switching_appearance_repaints_a_stationary_cursor_and_its_ripple() {
 		let mut sprite = Sprite::default();
 		let f = frame(0.0, [Some(0.0), None, None]);
-		let dark = Appearance { dark: true, fill: None };
+		let dark = Appearance { dark: true, palette: 0 };
 		assert!(sprite.render(&f, &Marks::default(), 1.0, dark));
 		let pass = sprite.pixels.clone();
 		assert_eq!(pixel(&pass, 1.0, (1.0, 5.0)), PAPER);
 		assert_eq!(pixel(&pass, 1.0, (3.0, 6.0)), (0xff000000 | INK).to_le_bytes());
 		assert_eq!(pixel(&pass, 1.0, (0.0, 6.0)), (0xff000000 | HIGHLIGHT).to_le_bytes());
-		let blue = Appearance { fill: Some([0x44cfff, 0x3e99ff, 0x3b6cff]), ..dark };
+		let blue = Appearance { palette: 4, ..dark };
 		assert!(sprite.render(&f, &Marks::default(), 1.0, blue));
-		assert_eq!(pixel(&sprite.pixels, 1.0, (-5.0, 0.0)), [255, 207, 68, 255]);
+		assert_eq!(pixel(&sprite.pixels, 1.0, (-5.0, 0.0)), [255, 227, 138, 255]);
 		let corner = pixel(&sprite.pixels, 1.0, (17.0, 12.0));
 		assert!((luminance(corner) + 0.05) / (luminance(OUTLINE) + 0.05) >= 7.0);
 		assert!(!sprite.render(&Frame { x: 30.0, ..f }, &Marks::default(), 1.0, blue));

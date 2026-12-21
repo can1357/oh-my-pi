@@ -1,13 +1,13 @@
 /**
  * The agent arrow with its press ring, drag trail and input symbols. It draws only acknowledged input,
  * so a ring always means “omp pressed here”, and it never waits on or delays that input. Each input carries the
- * appearance of the agent that sent it; one without draws omp's own light arrow.
+ * appearance of the agent that sent it; an older relay's input, without one, draws Main's light arrow.
  */
-import type { OverlayAppearance, OverlayInput } from "../messages";
+import { MAIN_OVERLAY_APPEARANCE, type OverlayAppearance, type OverlayInput } from "../messages";
+import { ART, paintArrow, paintRing, signalPainter } from "./art";
 import { el, skipMotion } from "./dom";
 import { Drag } from "./drag";
 import { type Point, planTrip, TRIP, type Trip, tripPointAt } from "./motion";
-import { paintArrow, paintRing, signalPainter } from "./raster";
 
 /** A key or wheel symbol settles after the strike, then fades after the last input in a burst. */
 const STRIKE_MS = 90;
@@ -34,7 +34,6 @@ interface Contact {
 	dragging: boolean;
 }
 
-const DRAG_SLOP = 3;
 type Input = Exclude<OverlayInput, { kind: "cancel" }>;
 
 /** Only a button event or a move's button mask changes the hold. Keys and wheels leave it alone. */
@@ -51,7 +50,7 @@ function nextContact(held: Contact | null, input: Input, now: number): Contact |
 				return { from: input, driver: input.driver, since: now, dragging: true };
 			}
 			if (!held) return null;
-			if (held.dragging || Math.hypot(input.x - held.from.x, input.y - held.from.y) <= DRAG_SLOP) return held;
+			if (held.dragging || Math.hypot(input.x - held.from.x, input.y - held.from.y) <= ART.slop) return held;
 			return { ...held, dragging: true };
 		default:
 			return held;
@@ -89,8 +88,8 @@ export class Pointer {
 	#signalFrame: number | undefined;
 	#strikeTimer: number | undefined;
 	#signalTimer: number | undefined;
-	/** What the arrow is painted in now: its face, then its agent's fill stops (none for omp's own). */
-	#look = "light ";
+	/** What the arrow is painted in now: its face and palette. */
+	#look = "";
 	#spareRing: HTMLCanvasElement | undefined;
 	#releaseTimer: number | undefined;
 	#restTimer: number | undefined;
@@ -101,7 +100,6 @@ export class Pointer {
 	constructor(onAim: (point: Point | null) => void) {
 		this.#onAim = onAim;
 		this.layer.setAttribute("aria-hidden", "true");
-		paintArrow(this.#arrow);
 		this.#lean.append(this.#arrow);
 		this.#cursor.append(this.#signal, this.#lean);
 		this.layer.append(this.#cursor);
@@ -124,15 +122,17 @@ export class Pointer {
 		this.#slot = input.slot;
 		if (handoff) this.#lastPress = null;
 
-		const look = `${input.appearance?.dark === true ? "dark" : "light"} ${input.appearance?.fill?.join() ?? ""}`;
-		const changed = look !== this.#look;
-		if (changed) {
+		const appearance = input.appearance ?? MAIN_OVERLAY_APPEARANCE;
+		const look = `${appearance.dark} ${appearance.palette}`;
+		// The first input paints the arrow; another agent's look repaints it, but not its first one.
+		const changed = this.#look !== "" && look !== this.#look;
+		if (look !== this.#look) {
 			this.#look = look;
 			this.#paintSignal = undefined;
-			paintArrow(this.#arrow, input.appearance);
+			paintArrow(this.#arrow, appearance);
 		}
 		const target = input.kind === "key" ? this.#lastAim : input;
-		this.#updateContact(input, target, now, handoff || changed);
+		this.#updateContact(input, appearance, target, now, handoff || changed);
 		this.#appear();
 
 		if (target) {
@@ -150,9 +150,9 @@ export class Pointer {
 				now - last.at < MULTI_CLICK_MS &&
 				Math.hypot(input.x - last.x, input.y - last.y) < 2;
 			this.#lastPress = { x: input.x, y: input.y, at: now };
-			if (!repeat) this.#ring(input, input.appearance);
+			if (!repeat) this.#ring(input, appearance);
 		}
-		if (input.kind === "key" || input.kind === "wheel") this.#showSignal(input.kind, input.appearance);
+		if (input.kind === "key" || input.kind === "wheel") this.#showSignal(input.kind, appearance);
 		else this.#hideSignal();
 		this.#onAim(target);
 
@@ -167,7 +167,13 @@ export class Pointer {
 		}, EXPIRE_AFTER_MS);
 	}
 
-	#updateContact(input: Input, target: Point | null, now: number, restart: boolean): void {
+	#updateContact(
+		input: Input,
+		appearance: OverlayAppearance,
+		target: Point | null,
+		now: number,
+		restart: boolean,
+	): void {
 		const previous = this.#held;
 		const held = nextContact(previous, input, now);
 		this.#held = held;
@@ -176,7 +182,7 @@ export class Pointer {
 		if (restart || input.kind === "press" || (input.kind === "move" && (!previous || !held))) this.#stopDrag();
 		if (held?.dragging && target) {
 			const from = restart || previous?.dragging ? target : held.from;
-			this.#drag ??= new Drag(this.#lean, from, now, input.appearance?.fill);
+			this.#drag ??= new Drag(this.#lean, from, now, appearance);
 			if (input.kind === "move") this.#drag.move(target, now);
 		} else if (input.kind === "release" && previous?.dragging) {
 			this.#drag?.move(input, now);
@@ -307,14 +313,10 @@ export class Pointer {
 	}
 
 	/** Ring the press at `point` in the colors of the agent that pressed; rings still fading keep theirs. */
-	#ring(point: Point, appearance: OverlayAppearance | undefined): void {
+	#ring(point: Point, appearance: OverlayAppearance): void {
 		const ring = this.#spareRing ?? this.#makeRing();
 		this.#spareRing = undefined;
-		const colors = appearance?.fill?.join() ?? "";
-		if (ring.dataset.colors !== colors) {
-			ring.dataset.colors = colors;
-			paintRing(ring, appearance?.fill);
-		}
+		paintRing(ring, appearance);
 		ring.style.setProperty("translate", `${point.x.toFixed(2)}px ${point.y.toFixed(2)}px`);
 		this.layer.prepend(ring);
 	}
@@ -330,7 +332,7 @@ export class Pointer {
 		return ring;
 	}
 
-	#showSignal(kind: "key" | "wheel", appearance: OverlayAppearance | undefined): void {
+	#showSignal(kind: "key" | "wheel", appearance: OverlayAppearance): void {
 		clearTimeout(this.#strikeTimer);
 		clearTimeout(this.#signalTimer);
 		const paint = (this.#paintSignal ??= signalPainter(appearance));

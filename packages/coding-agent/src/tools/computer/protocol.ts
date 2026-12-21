@@ -25,7 +25,7 @@ export interface ComputerSessionSnapshot {
 	display: string;
 	/** `computer.agentCursor`: show the native agent cursor overlay when the session is created. */
 	agentCursor: boolean;
-	/** Omitted when the run leaves the cursor alone. A missing fill restores Main's palette. */
+	/** Omitted when the run leaves the cursor alone, as an inspection does. */
 	cursorAppearance?: CursorAppearance;
 	readOnly: boolean;
 	/** `computer.takeover`: when window input takes over rather than running in the background. */

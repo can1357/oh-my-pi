@@ -212,7 +212,7 @@ mod tests {
 			ripples: [Some(0.45), None, None],
 		};
 		let marks = Marks::default();
-		let look = Appearance { dark: true, fill: Some([0x44cfff, 0x3e99ff, 0x3b6cff]) };
+		let look = Appearance { dark: true, palette: 4 };
 		let side = sprite::side(SCALE) as usize;
 		let mut pixels = vec![0; side * side * 4];
 		helper

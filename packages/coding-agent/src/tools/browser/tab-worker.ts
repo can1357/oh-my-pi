@@ -2858,7 +2858,8 @@ export class WorkerCore {
 		browserConnection(this.#browser)
 			.send("OMP.setCursorAppearance", session.cursor)
 			.catch(() => {
-				// Cosmetic: the run's input goes on regardless.
+				// Cosmetic: the run's input goes on regardless. The next run sends it again unless another replaced it.
+				if (this.#cursorSent === sent) this.#cursorSent = undefined;
 			});
 	}
 

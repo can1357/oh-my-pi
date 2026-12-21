@@ -406,7 +406,7 @@ impl Motion {
 			press: frame.press,
 			reduced: self.reduced,
 			now,
-			fill: appearance.fill,
+			palette: appearance.palette,
 		};
 		drag.paint(&scene, marks);
 	}

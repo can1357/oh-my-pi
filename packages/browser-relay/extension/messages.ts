@@ -16,7 +16,11 @@ import type {
 	PanelPastSession,
 } from "../../coding-agent/src/tools/browser/relay/protocol";
 
-export { NATIVE_HOST, OVERLAY_HOST_TAG } from "../../coding-agent/src/tools/browser/relay/protocol";
+export {
+	MAIN_OVERLAY_APPEARANCE,
+	NATIVE_HOST,
+	OVERLAY_HOST_TAG,
+} from "../../coding-agent/src/tools/browser/relay/protocol";
 export type { FromNativeHost, ToNativeHost } from "../../coding-agent/src/tools/browser/relay/protocol";
 export type { OverlayAppearance, OverlayInput, PanelCollabHost, PanelInstall, PanelPastSession };
 

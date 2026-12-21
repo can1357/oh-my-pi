@@ -29,6 +29,7 @@ import { redactUrlForLog } from "../../../utils/redact-url";
 import { DOWNLOAD_ARM_GRACE_MS, DownloadAttributor, type DownloadOwner } from "./download-attribution";
 import { readRelayInstalls } from "./installs";
 import { listPanelPastSessions } from "./panel-sessions";
+import cursorPalettes from "../../cursor-palettes.generated.json" with { type: "json" };
 import type {
 	ExtToRelayMessage,
 	HiddenFrame,
@@ -57,6 +58,7 @@ import {
 	isOlderOmpVersion,
 	isOmpVersion,
 	isTabWideSwitch,
+	MAIN_OVERLAY_APPEARANCE,
 	OVERLAY_PROTOCOL_VERSION,
 	TAB_WIDE_SWITCHES,
 } from "./protocol";
@@ -124,7 +126,7 @@ class CdpConnection {
 	readonly explicitChildren = new Set<string>();
 	/** The same tab can receive input from several chat bridges, each numbering connections from 1. */
 	readonly cursorDriver = crypto.randomUUID();
-	/** How the overlay draws this connection's input (`OMP.setCursorAppearance`); unset draws omp's light arrow. */
+	/** How the overlay draws this connection's input (`OMP.setCursorAppearance`); unset draws Main's light arrow. */
 	cursor?: { appearance: OverlayAppearance; slot?: number };
 
 	constructor(
@@ -476,16 +478,14 @@ function overlayInputOf(
 	return { kind, x, y, button, clickCount };
 }
 
-const isRgb = (value: unknown): value is number =>
-	typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xffffff;
-
-/** The appearance an `OMP.setCursorAppearance` names, or undefined (omp's light arrow) for none or a malformed one. */
+/** The appearance an `OMP.setCursorAppearance` names, or undefined (Main's light arrow) for none or a malformed one. */
 function overlayAppearanceOf(value: unknown): OverlayAppearance | undefined {
 	if (!isRecord(value) || typeof value.dark !== "boolean") return undefined;
-	const { dark, fill } = value;
-	if (fill === undefined) return { dark };
-	if (!Array.isArray(fill) || fill.length !== 3 || !fill.every(isRgb)) return undefined;
-	return { dark, fill: [fill[0], fill[1], fill[2]] };
+	const { dark, palette } = value;
+	if (typeof palette !== "number" || !Number.isInteger(palette) || palette < 0 || palette >= cursorPalettes.length) {
+		return undefined;
+	}
+	return { dark, palette };
 }
 
 /** How long after a tab's document response says PDF Chrome may still turn it into a download by itself. */
@@ -1657,7 +1657,12 @@ export class RelayBridge {
 						JSON.stringify({
 							t: "input",
 							tabId: tab.tabId,
-							input: { ...input, driver: conn.cursorDriver, ...cursor },
+							input: {
+								...input,
+								driver: conn.cursorDriver,
+								slot: cursor?.slot,
+								appearance: cursor?.appearance ?? MAIN_OVERLAY_APPEARANCE,
+							},
 						} satisfies RelayToExtMessage),
 					);
 				}

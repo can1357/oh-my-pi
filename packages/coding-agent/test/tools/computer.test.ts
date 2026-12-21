@@ -793,13 +793,14 @@ describe("computer prelude", () => {
 		await call({ action: "capabilities" });
 		cfgComputerAgentCursor.override(session.settings, true);
 		await call(run);
-		const fill = setAgentCursorAppearance.mock.calls[0]?.[1];
-		expect(fill).toEqual([expect.any(Number), expect.any(Number), expect.any(Number)]);
+		const palette = setAgentCursorAppearance.mock.calls[0]?.[1];
+		expect(palette).toBeGreaterThan(0);
+		// Main's turn names Pass, palette 0, rather than leaving the subagent's colors in place.
 		expect(setAgentCursorAppearance.mock.calls).toEqual([
-			[false, fill],
-			[true, fill],
-			[true, undefined],
-			[false, undefined],
+			[false, palette],
+			[true, palette],
+			[true, 0],
+			[false, 0],
 		]);
 	});
 

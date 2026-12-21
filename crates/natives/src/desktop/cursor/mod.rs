@@ -11,8 +11,10 @@
 //! failure turns it off for the session ([`AgentCursor::available`]) and never
 //! fails or blocks the input it announces.
 
+mod art;
 mod drag;
 mod motion;
+mod palette;
 mod sprite;
 
 use std::{
@@ -40,12 +42,19 @@ pub(super) enum Scope {
 
 impl Scope {
 	pub(super) fn window(window: &DesktopWindow) -> Self {
+		Self::of(Some(window))
+	}
+
+	/// The scope of an action in `window`, or in a window that could not be
+	/// identified. Only macOS places the cursor relative to a window; elsewhere
+	/// it is always drawn over the display.
+	pub(super) fn of(window: Option<&DesktopWindow>) -> Self {
 		if !cfg!(target_os = "macos") {
 			return Self::Display;
 		}
-		match (window.id.parse::<u32>(), window.pid) {
-			(Ok(id), Some(pid)) if id != 0 && pid != 0 => {
-				Self::Window { id, pid, origin: (window.x, window.y) }
+		match window.map(|w| (w.id.parse::<u32>(), w.pid, (w.x, w.y))) {
+			Some((Ok(id), Some(pid), origin)) if id != 0 && pid != 0 => {
+				Self::Window { id, pid, origin }
 			},
 			_ => Self::Hidden,
 		}
@@ -83,11 +92,23 @@ mod platform {
 	}
 }
 
-/// A missing fill selects the signature Pass palette. Stops are packed sRGB.
+/// The face and palette the cursor draws in. A session starts as Main: the
+/// light face in Pass, palette 0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Appearance {
-	pub dark: bool,
-	pub fill: Option<[u32; 3]>,
+	pub dark:    bool,
+	/// An index below [`palette::COUNT`].
+	pub palette: u8,
+}
+
+impl Appearance {
+	/// The appearance a session's host names, if `palette` exists.
+	pub(super) fn new(dark: bool, palette: u32) -> Option<Self> {
+		let palette = u8::try_from(palette)
+			.ok()
+			.filter(|&p| usize::from(p) < palette::COUNT)?;
+		Some(Self { dark, palette })
+	}
 }
 
 /// A native overlay showing [`Frame`]s. Created, used and dropped on the
@@ -157,7 +178,7 @@ pub(in crate::desktop) fn announce_element_click(
 	};
 	POINTER.with_borrow_mut(|scope| {
 		if let Some((cursor, token)) = scope {
-			cursor.lead((x, y), window.map_or(Scope::Hidden, Scope::window), token);
+			cursor.lead((x, y), Scope::of(window), token);
 			cursor.click(count);
 		}
 	});
@@ -486,9 +507,13 @@ fn run(
 			{
 				// A parked cursor follows its window. After a move, the old
 				// global position is no longer a valid starting point either.
+				// A held button keeps its press and drag: the hold outlives
+				// where the window was.
 				scope = *target;
-				motion = Motion::new(now);
-				motion.set_reduced(surface.reduced_motion());
+				if !motion.held() {
+					motion = Motion::new(now);
+					motion.set_reduced(surface.reduced_motion());
+				}
 			}
 			match command {
 				Command::Lead(to, _, reply) => {

@@ -2348,7 +2348,7 @@ export class ComputerWorkerCore {
 			this.#checkEscape();
 			session.setRunDeadline(deadline - performance.now());
 			const { cursorAppearance } = message.session;
-			if (cursorAppearance) session.setAgentCursorAppearance?.(cursorAppearance.dark, cursorAppearance.fill);
+			if (cursorAppearance) session.setAgentCursorAppearance?.(cursorAppearance.dark, cursorAppearance.palette);
 			const { displayTurn } = active;
 			if (displayTurn !== undefined && displayTurn > this.#releasedTurn) session.holdDisplayUntilReleased();
 			// Under `refuse` no foreground control stands, including a grant the
