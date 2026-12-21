@@ -8,7 +8,7 @@ import {
 	type AgentTool,
 	type QueuedMessageGate,
 } from "@oh-my-pi/pi-agent-core";
-import { LiveSteeringChannel } from "@oh-my-pi/pi-agent-core/live-steering";
+import type { StreamFn } from "@oh-my-pi/pi-agent-core/types";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createAssistantMessage, createUserMessage as user } from "./helpers";
@@ -19,20 +19,6 @@ function userTexts(messages: readonly AgentMessage[]): string[] {
 		return typeof message.content === "string"
 			? [message.content]
 			: message.content.filter(block => block.type === "text").map(block => block.text);
-	});
-}
-
-function occurrenceOrder(messages: readonly AgentMessage[], shared: AgentMessage): string[] {
-	return messages.map(message => {
-		if (message === shared) return "m";
-		if (message.role === "assistant" && message.stopReason === "aborted") return "aborted";
-		if (message.role === "assistant") {
-			return message.content
-				.filter(block => block.type === "text")
-				.map(block => block.text)
-				.join("");
-		}
-		return userTexts([message])[0] ?? message.role;
 	});
 }
 
@@ -950,6 +936,24 @@ describe("queued message gate", () => {
 		});
 	});
 
+	it("a release that throws a value without a string form still lets an aborted run end", async () => {
+		const { agent, followUp, reached, release } = heldFollowUpRun();
+		agent.queuedMessageGate = {
+			claim: () => [],
+			release: () => {
+				throw Object.create(null);
+			},
+		};
+		const running = agent.prompt("first");
+		await reached;
+		agent.abort();
+		release();
+
+		expect(await settled(running)).toBe("resolved");
+		await agent.waitForIdle();
+		expect(agent.peekFollowUpQueue()).toEqual([followUp]);
+	});
+
 	it("withdrawing with a throwing release still hands back the follow-up the run took", async () => {
 		const { agent, followUp, reached, release } = heldFollowUpRun();
 		agent.queuedMessageGate = throwingReleaseGate().gate;
@@ -1328,13 +1332,62 @@ describe("queued message gate", () => {
 		await agent.continue(undefined, { queuedOnly: true });
 		await agent.continue(undefined, { queuedOnly: true });
 
-		// The moved copy joins the same request through the run's first steering poll.
+		// The moved copy joins the same request through the run's first steering poll, which claims it
+		// again, so its claim from the follow-up queue is released.
 		expect({ sent: sent(mock), queued: agent.hasQueuedMessages(), released: userTexts(released) }).toEqual({
 			sent: [["twice", "twice"]],
 			queued: false,
-			released: [],
+			released: ["twice"],
 		});
 	});
+
+	it.each([
+		{ edit: "pops one copy", reenter: (agent: Agent) => void agent.popLastFollowUp(), recorded: 1, released: 1 },
+		{ edit: "aborts and resets", reenter: abortThenReset, recorded: 0, released: 2 },
+	])(
+		"a claim callback that $edit gets each of two queued copies of a follow-up recorded or released once",
+		async ({ reenter, recorded, released }) => {
+			const { agent } = readySetup({ followUpMode: "all" });
+			const twice = user("twice");
+			const tracking = trackingGate();
+			agent.queuedMessageGate = reentrantGate(tracking.gate, () => reenter(agent), "claim");
+			agent.followUp(twice);
+			agent.followUp(twice);
+
+			await settled(agent.continue(undefined, { queuedOnly: true }));
+
+			expect({ recorded: occurrences(agent, twice), released: tracking.released }).toEqual({
+				recorded,
+				released: Array(released).fill(twice),
+			});
+		},
+	);
+
+	it.each([{ change: "unset" }, { change: "replaced" }])(
+		"a claim the final batch no longer holds is released through the gate that made it when its callback $change that gate",
+		async ({ change }) => {
+			const { agent } = readySetup({ followUpMode: "all" });
+			const [first, vetoed] = [user("first"), user("vetoed")];
+			const [own, other] = [trackingGate(), trackingGate()];
+			let claims = 0;
+			agent.queuedMessageGate = {
+				claim: (_queue, candidates) => {
+					claims++;
+					// The first pass claims `first`; the second vetoes it, which leaves that claim over.
+					if (claims === 1) return candidates.filter(message => message === vetoed);
+					agent.queuedMessageGate = change === "unset" ? undefined : other.gate;
+					return candidates;
+				},
+				release: own.gate.release,
+			};
+			agent.followUp(first);
+			agent.followUp(vetoed);
+
+			await settled(agent.continue(undefined, { queuedOnly: true }));
+
+			expect({ claims, own: own.released, other: other.released }).toEqual({ claims: 2, own: [first], other: [] });
+		},
+	);
 
 	it("a claim callback that also removes the message it vetoes keeps it out of the delivery", async () => {
 		const { mock, agent } = readySetup({ followUpMode: "all" });
@@ -1756,87 +1809,6 @@ describe("queued message gate", () => {
 		}
 	});
 
-	it.each([{ withdraw: true }, { withdraw: false }])(
-		"a recorded acquisition keeps its terminal position when a later acquisition is aborted (withdraw: $withdraw)",
-		async ({ withdraw }) => {
-			const m = user("shared");
-			const reached = Promise.withResolvers<void>();
-			const resume = Promise.withResolvers<void>();
-			const acquired: AgentMessage[] = [];
-			const released: AgentMessage[] = [];
-			const recorded: AgentMessage[] = [];
-			const terminals: AgentMessage[][] = [];
-			const mock = createMockModel({
-				handler: () => {
-					if (mock.calls.length === 1) agent.followUp(m);
-					return { content: [`answer ${mock.calls.length}`] };
-				},
-			});
-			const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-			const ready = createAssistantMessage([{ type: "text", text: "ready" }]);
-			agent.replaceMessages([ready]);
-			agent.queuedMessageGate = {
-				claim: (_queue, messages) => {
-					acquired.push(...messages);
-					return [];
-				},
-				release: messages => released.push(...messages),
-			};
-			agent.subscribe(event => {
-				if (event.type === "message_end") recorded.push(event.message);
-				if (event.type === "agent_end") terminals.push([...event.messages]);
-			});
-			agent.addBeforeModelCallHook(async () => {
-				if (mock.calls.length !== 1) return;
-				reached.resolve();
-				await resume.promise;
-			});
-			agent.followUp(m);
-			const running = agent.continue();
-			try {
-				await reached.promise;
-				const withdrawn = withdraw ? agent.withdrawUndeliveredQueuedMessages() : undefined;
-				agent.abort();
-				expect({
-					acquired,
-					withdrawn,
-					released,
-					recorded: userTexts(agent.state.messages),
-					terminalMessages: terminals,
-					delivering: agent.peekDeliveringMessages(),
-				}).toEqual({
-					acquired: [m, m],
-					withdrawn: withdraw ? { steering: [], followUp: [m] } : undefined,
-					released: withdraw ? [m] : [],
-					recorded: ["shared"],
-					terminalMessages: [],
-					delivering: withdraw ? [] : [m],
-				});
-				resume.resolve();
-				expect(await settled(running)).toBe("resolved");
-				expect({
-					released,
-					transcript: occurrenceOrder(agent.state.messages, m),
-					terminalOrder: terminals.map(messages => occurrenceOrder(messages, m)),
-					recordedOccurrences: recorded.filter(message => message === m).length,
-					followUp: agent.peekFollowUpQueue(),
-					delivering: agent.peekDeliveringMessages(),
-				}).toEqual({
-					released: [m],
-					transcript: ["ready", "m", "answer 1", "aborted"],
-					terminalOrder: [["m", "answer 1", "aborted"]],
-					recordedOccurrences: 1,
-					followUp: withdraw ? [] : [m],
-					delivering: [],
-				});
-			} finally {
-				agent.abort();
-				resume.resolve();
-				await settled(running);
-			}
-		},
-	);
-
 	it("withdrawing a batch's later follow-up while its provider call aborts keeps it out of agent_end and the transcript", async () => {
 		const [kept, withdrawn] = [user("kept"), user("withdrawn")];
 		const aborted = Promise.withResolvers<void>();
@@ -2022,375 +1994,44 @@ describe("queued message gate", () => {
 		}
 	});
 
-	it("a host that prompts with the live steering batch it was asked to prepare gets that prompt recorded", async () => {
-		const steer = user("steer");
-		const claimed = Promise.withResolvers<void>();
-		const mock = createMockModel({ handler: { content: ["done"] } });
+	it("an old run that ends after a reset keeps the live-steered mark of the message its successor recorded", async () => {
+		const steer = user("use tabs");
+		const oldTook = Promise.withResolvers<void>();
+		const endOld = Promise.withResolvers<void>();
+		const mock = createMockModel({ handler: { content: ["answer"] } });
 		let calls = 0;
-		const agent = new Agent({
-			initialState: { model: mock.model },
-			streamFn: async (model, context, options) => {
-				if (++calls > 1) return mock.stream(model, context, options);
-				const live = options?.liveSteering;
-				const signal = options?.signal;
-				if (!live || !signal) throw new Error("live steering was not offered");
-				const stream = new AssistantMessageEventStream();
-				signal.addEventListener("abort", () => stream.fail(new Error("aborted")), { once: true });
-				await live.wait(signal);
-				if (!(await live.claim(signal))) throw new Error("steer was not claimed");
-				claimed.resolve();
-				return stream;
-			},
-		});
-		let exposed: AgentMessage[] | undefined;
-		agent.prepareQueuedMessages = messages => {
-			// A host may keep the array it was handed.
-			exposed = messages as AgentMessage[];
-			return undefined;
-		};
-		const first = settled(agent.prompt("start"));
-		agent.steer(steer);
-		await claimed.promise;
-		const withdrawn = agent.withdrawUndeliveredQueuedMessages();
-		agent.abort();
-		await first;
-		agent.prepareQueuedMessages = undefined;
-		if (!exposed) throw new Error("the preparation did not see the live batch");
-		const terminals: AgentMessage[][] = [];
-		agent.subscribe(event => {
-			if (event.type === "agent_end") terminals.push([...event.messages]);
-		});
-
-		const second = await settled(agent.prompt(exposed));
-
-		expect({
-			withdrawn,
-			second,
-			recorded: occurrences(agent, steer),
-			terminalCopies: terminals.map(messages => messages.filter(message => message === steer).length),
-		}).toEqual({
-			withdrawn: { steering: [steer], followUp: [] },
-			second: "resolved",
-			recorded: 1,
-			terminalCopies: [1],
-		});
-	});
-
-	it.each([{ which: "accepted" as const }, { which: "deferred" as const }])(
-		"a provider that prompts with its live steering source's $which array after a withdrawal, an abort and a reset gets that prompt recorded",
-		async ({ which }) => {
-			const [taken, declined] = [user("taken live"), user("declined live")];
-			const prompted = which === "accepted" ? taken : declined;
-			const mock = createMockModel({ handler: { content: ["done"] } });
-			let calls = 0;
-			let arrays: { accepted: AgentMessage[]; deferred: AgentMessage[] } | undefined;
-			let withdrawn: { steering: AgentMessage[]; followUp: AgentMessage[] } | undefined;
-			let second: Promise<string> | undefined;
-			const agent = new Agent({
-				initialState: { model: mock.model },
-				streamFn: async (model, context, options) => {
-					if (++calls > 1) return mock.stream(model, context, options);
-					const live = options?.liveSteering;
-					const signal = options?.signal;
-					if (!(live instanceof LiveSteeringChannel) || !signal) throw new Error("live steering was not offered");
-					await live.wait(signal);
-					(await live.claim(signal))?.accept();
-					(await live.claim(signal))?.reject();
-					arrays = { accepted: live.accepted, deferred: live.deferred };
-					withdrawn = agent.withdrawUndeliveredQueuedMessages();
-					// Aborted, the old run sends no further request that could also carry the steering.
-					agent.abort();
-					agent.reset();
-					const held = live[which];
-					if (Array.isArray(held)) second = settled(agent.prompt(held));
-					return mock.stream(model, context, options);
-				},
-			});
-			const inputEvents: string[] = [];
-			const terminals: AgentMessage[][] = [];
-			agent.subscribe(event => {
-				if ((event.type === "message_start" || event.type === "message_end") && event.message === prompted) {
-					inputEvents.push(event.type);
-				}
-				if (event.type === "agent_end") terminals.push([...event.messages]);
-			});
-
-			const first = settled(agent.prompt("start"));
-			agent.steer(taken);
-			agent.steer(declined);
-			await first;
-			const outcome = second ? await second : "not prompted";
-			await agent.waitForIdle();
-
-			expect({
-				arrays,
-				withdrawn,
-				outcome,
-				sent: sent(mock).filter(texts => texts.includes(userTexts([prompted])[0])).length,
-				recorded: occurrences(agent, prompted),
-				inputEvents,
-				terminalCopies: terminals.map(messages => messages.filter(message => message === prompted).length),
-			}).toEqual({
-				arrays: { accepted: [taken], deferred: [declined] },
-				withdrawn: { steering: [taken, declined], followUp: [] },
-				outcome: "resolved",
-				sent: 1,
-				recorded: 1,
-				inputEvents: ["message_start", "message_end"],
-				terminalCopies: [1],
-			});
-		},
-	);
-
-	it.each<{
-		path: string;
-		queue: "steering" | "followUp";
-		start: (agent: Agent, trigger: AgentMessage) => Promise<void>;
-	}>([
-		{
-			path: "run poll",
-			queue: "steering",
-			start: (agent, trigger) => {
-				agent.steer(trigger);
-				return agent.prompt("first");
-			},
-		},
-		{
-			path: "continuation steering",
-			queue: "steering",
-			start: (agent, trigger) => {
-				agent.steer(trigger);
-				return agent.continue();
-			},
-		},
-		{
-			path: "continuation follow-up",
-			queue: "followUp",
-			start: (agent, trigger) => {
-				agent.followUp(trigger);
-				return agent.continue();
-			},
-		},
-	])(
-		"a host that prompts with the batch a superseded take withdrew and gave up gets that prompt recorded ($path)",
-		async ({ queue, start }) => {
-			const { agent } = readySetup();
-			const [trigger, fresh] = [user("trigger"), user("fresh")];
-			const enqueue = (message: AgentMessage) =>
-				queue === "steering" ? agent.steer(message) : agent.followUp(message);
-			const holdTake = Promise.withResolvers<void>();
-			const successorHeld = Promise.withResolvers<void>();
-			const resumeSuccessor = Promise.withResolvers<void>();
-			let started = false;
-			let successorHolding = false;
-			let withdrew = false;
-			let successor: Promise<string> = Promise.resolve("not started");
-			let exposed: AgentMessage[] | undefined;
-			let withdrawn: { steering: AgentMessage[]; followUp: AgentMessage[] } | undefined;
-			agent.prepareQueuedMessages = messages => {
-				// A host may keep the array it was handed.
-				if (messages.includes(fresh)) exposed ??= messages as AgentMessage[];
-				return undefined;
-			};
-			// Withdraws the superseded take's batch once its record exists, before the take hands it back.
-			agent.onQueueChange(() => {
-				if (withdrew || !agent.peekDeliveringMessages().includes(fresh)) return;
-				withdrew = true;
-				withdrawn = agent.withdrawUndeliveredQueuedMessages();
-			});
-			agent.addBeforeQueuedMessageDequeueHook(async () => {
-				if (started) return;
-				started = true;
-				agent.reset();
-				successor = settled(agent.prompt("second"));
-				enqueue(fresh);
-				await holdTake.promise;
-			});
-			agent.addBeforeModelCallHook(async () => {
-				if (!started || successorHolding) return;
-				successorHolding = true;
-				successorHeld.resolve();
-				await resumeSuccessor.promise;
-			});
-			const old = settled(start(agent, trigger));
-			try {
-				await successorHeld.promise;
-				holdTake.resolve();
-				expect(await old).toBe("resolved");
-				resumeSuccessor.resolve();
-				expect(await successor).toBe("resolved");
-				if (!exposed) throw new Error("the preparation did not see the batch");
-				const terminals: AgentMessage[][] = [];
-				agent.subscribe(event => {
-					if (event.type === "agent_end") terminals.push([...event.messages]);
-				});
-
-				const outcome = await settled(agent.prompt(exposed));
-
-				expect({
-					withdrawn,
-					outcome,
-					recorded: occurrences(agent, fresh),
-					terminalCopies: terminals.map(messages => messages.filter(message => message === fresh).length),
-				}).toEqual({
-					withdrawn: {
-						steering: queue === "steering" ? [fresh] : [],
-						followUp: queue === "followUp" ? [fresh] : [],
-					},
-					outcome: "resolved",
-					recorded: 1,
-					terminalCopies: [1],
-				});
-			} finally {
-				holdTake.resolve();
-				resumeSuccessor.resolve();
-				await Promise.all([old, successor]);
+		const streamFn: StreamFn = async (model, context, options) => {
+			const { liveSteering: live, signal } = options ?? {};
+			if (!live || !signal) throw new Error("live steering was not offered");
+			calls++;
+			if (calls > 2) return mock.stream(model, context, options);
+			await live.wait(signal);
+			const claim = await live.claim(signal);
+			if (!claim) throw new Error("the run did not take the steer");
+			if (calls === 2) {
+				claim.accept();
+				return mock.stream(model, context, options);
 			}
-		},
-	);
-
-	it("a host that withdraws a batch during its delivery and prompts with the array it was asked to prepare gets that prompt recorded", async () => {
-		const { mock, agent } = readySetup();
-		const steer = user("steer");
-		let exposed: AgentMessage[] | undefined;
-		let acted = false;
-		let withdrawn: { steering: AgentMessage[]; followUp: AgentMessage[] } | undefined;
-		let second: Promise<string> | undefined;
-		agent.prepareQueuedMessages = messages => {
-			// A host may keep the array it was handed.
-			exposed = messages as AgentMessage[];
-			return undefined;
+			oldTook.resolve();
+			const stream = new AssistantMessageEventStream();
+			void endOld.promise.then(() => stream.fail(new Error("ended")));
+			return stream;
 		};
-		// Acts on the notification that follows the delivery record, before the continuation resumes.
-		agent.onQueueChange(() => {
-			if (acted || !exposed || !agent.peekDeliveringMessages().includes(steer)) return;
-			acted = true;
-			withdrawn = agent.withdrawUndeliveredQueuedMessages();
-			agent.reset();
-			const kept = exposed;
-			const { promise, resolve } = Promise.withResolvers<string>();
-			second = promise;
-			queueMicrotask(() => resolve(settled(agent.prompt(kept))));
-		});
-		const inputEvents: string[] = [];
-		const terminals: AgentMessage[][] = [];
-		agent.subscribe(event => {
-			if ((event.type === "message_start" || event.type === "message_end") && event.message === steer) {
-				inputEvents.push(event.type);
-			}
-			if (event.type === "agent_end") terminals.push([...event.messages]);
-		});
+		const agent = new Agent({ streamFn, initialState: { model: mock.model } });
+		const old = settled(agent.prompt("old"));
 		agent.steer(steer);
+		await oldTook.promise;
+		agent.reset();
+		const successor = agent.prompt("successor");
+		agent.steer(steer);
+		await successor;
+		const marked = () => agent.state.messages.filter(message => message.role === "user" && message.liveSteered);
+		expect(marked()).toEqual([steer]);
 
-		const first = await settled(agent.continue());
-		if (!second) throw new Error("the queue listener did not see the delivery");
-		const outcome = await second;
-		await agent.waitForIdle();
+		endOld.resolve();
+		await old;
 
-		expect({
-			first,
-			withdrawn,
-			outcome,
-			sent: sent(mock),
-			recorded: occurrences(agent, steer),
-			inputEvents,
-			terminalCopies: terminals.map(messages => messages.filter(message => message === steer).length),
-		}).toEqual({
-			first: "resolved",
-			withdrawn: { steering: [steer], followUp: [] },
-			outcome: "resolved",
-			sent: [["steer"]],
-			recorded: 1,
-			inputEvents: ["message_start", "message_end"],
-			terminalCopies: [1],
-		});
-	});
-
-	it.each([{ context: false }, { context: true }])(
-		"a host that prompts with the batch array it was asked to prepare gets that prompt recorded (context: $context)",
-		async ({ context }) => {
-			const { mock, agent } = readySetup();
-			const followUp = user("follow-up");
-			const reached = Promise.withResolvers<void>();
-			const resume = Promise.withResolvers<void>();
-			let held = false;
-			let exposed: AgentMessage[] | undefined;
-			agent.prepareQueuedMessages = messages => {
-				// A host may keep the array it was handed.
-				exposed = messages as AgentMessage[];
-				return context ? { commit: () => [user("prepared context")] } : undefined;
-			};
-			agent.addBeforeModelCallHook(async () => {
-				if (held) return;
-				held = true;
-				reached.resolve();
-				await resume.promise;
-			});
-			agent.followUp(followUp);
-			const first = agent.continue();
-			await reached.promise;
-			const withdrawn = agent.withdrawUndeliveredQueuedMessages();
-			agent.abort();
-			resume.resolve();
-			expect(await settled(first)).toBe("resolved");
-			agent.prepareQueuedMessages = undefined;
-			if (!exposed) throw new Error("the preparation did not see the batch");
-			const terminals: AgentMessage[][] = [];
-			agent.subscribe(event => {
-				if (event.type === "agent_end") terminals.push([...event.messages]);
-			});
-
-			const second = await settled(agent.prompt(exposed));
-
-			expect({
-				withdrawn,
-				second,
-				sent: sent(mock),
-				recorded: occurrences(agent, followUp),
-				terminalCopies: terminals.map(messages => messages.filter(message => message === followUp).length),
-			}).toEqual({
-				withdrawn: { steering: [], followUp: [followUp] },
-				second: "resolved",
-				sent: [["follow-up"]],
-				recorded: 1,
-				terminalCopies: [1],
-			});
-		},
-	);
-
-	it("a prompt aborted before its model call keeps its message when initial steering took the same message", async () => {
-		const { agent } = setup();
-		const m = user("shared");
-		const reached = Promise.withResolvers<void>();
-		const resume = Promise.withResolvers<void>();
-		const released: AgentMessage[] = [];
-		agent.queuedMessageGate = { claim: () => [], release: messages => released.push(...messages) };
-		const terminals: AgentMessage[][] = [];
-		agent.subscribe(event => {
-			if (event.type === "agent_end") terminals.push([...event.messages]);
-		});
-		agent.addBeforeModelCallHook(async () => {
-			reached.resolve();
-			await resume.promise;
-		});
-		agent.steer(m);
-		const running = agent.prompt(m);
-		await reached.promise;
-		agent.abort();
-		resume.resolve();
-
-		expect(await settled(running)).toBe("resolved");
-		expect({
-			transcript: occurrenceOrder(agent.state.messages, m),
-			terminalOrder: terminals.map(messages => occurrenceOrder(messages, m)),
-			released,
-			steering: agent.peekSteeringQueue(),
-		}).toEqual({
-			transcript: ["m", "aborted"],
-			terminalOrder: [["m", "aborted"]],
-			released: [m],
-			steering: [m],
-		});
+		expect(marked()).toEqual([steer]);
 	});
 
 	it("releases a claimed batch that goes back to its queue undelivered", async () => {

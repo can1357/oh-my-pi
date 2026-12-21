@@ -47,10 +47,6 @@ interface SteeredRunOptions {
 	first?: MockResponse;
 	tools?: AgentTool[];
 	getToolContext?: AgentLoopConfig["getToolContext"];
-	/** Replaces the default host queue, which hands out a new array per poll. */
-	getSteeringMessages?: AgentLoopConfig["getSteeringMessages"];
-	/** Rewrites each request's context and each live steering batch before conversion. */
-	transformContext?: AgentLoopConfig["transformContext"];
 }
 
 /**
@@ -79,10 +75,9 @@ async function runSteered(
 	const config: AgentLoopConfig = {
 		model: mock.model,
 		convertToLlm,
-		getSteeringMessages: setup.getSteeringMessages ?? (async () => queue.splice(0)),
+		getSteeringMessages: async () => queue.splice(0),
 		waitForSteeringMessages: async () => {},
 		getToolContext: setup.getToolContext,
-		transformContext: setup.transformContext,
 	};
 	const context: AgentContext = { systemPrompt: [""], messages: [], tools: setup.tools ?? [] };
 	const run = agentLoop([createUserMessage("start")], context, config, undefined, streamFn);
@@ -124,17 +119,6 @@ const liveSteeredTexts = (transcript: AgentMessage[]) =>
 		.filter(message => message.role === "user" && message.liveSteered)
 		.map(message => textOf(message as Message));
 
-/** User texts the run emitted as input (`message_end`) or ended with (`agent_end`), in order. */
-const userTextsOf = (events: AgentEvent[], type: "message_end" | "agent_end"): string[] =>
-	events
-		.flatMap(event => {
-			if (event.type === "message_end" && type === "message_end") return [event.message];
-			if (event.type === "agent_end" && type === "agent_end") return event.messages;
-			return [];
-		})
-		.filter(message => message.role === "user")
-		.map(message => textOf(message as Message));
-
 describe("agent loop live steering", () => {
 	it("records accepted steering right after the steered response and holds later input for the next boundary", async () => {
 		let claimedView: string[] | undefined;
@@ -174,136 +158,6 @@ describe("agent loop live steering", () => {
 		expect(contexts[1]).toEqual(["<user>start</user>", "first", "<user>use tabs</user>", "<user>also lint</user>"]);
 		expect(contexts).toHaveLength(2);
 		expect(liveSteeredTexts(transcript)).toEqual([]);
-	});
-
-	it("records both of two claims in flight that the host answered with the same steering array", async () => {
-		const steer = createUserMessage("use tabs");
-		const batch = [steer];
-		let offering = false;
-		const { contexts, transcript, events } = await runSteered(
-			async live => {
-				offering = true;
-				const signal = new AbortController().signal;
-				const claims = await Promise.all([live.claim(signal), live.claim(signal)]);
-				offering = false;
-				for (const claim of claims) claim?.accept();
-			},
-			{ getSteeringMessages: async () => (offering ? batch : []) },
-		);
-
-		const copies = (messages: readonly AgentMessage[]) => messages.filter(message => message === steer).length;
-		expect({
-			continuation: contexts[1],
-			recorded: copies(transcript),
-			inputEvents: events
-				.filter(
-					event => (event.type === "message_start" || event.type === "message_end") && event.message === steer,
-				)
-				.map(event => event.type),
-			terminalCopies: events.flatMap(event => (event.type === "agent_end" ? [copies(event.messages)] : [])),
-		}).toEqual({
-			continuation: ["<user>start</user>", "first", "<user>use tabs</user>", "<user>use tabs</user>"],
-			recorded: 2,
-			inputEvents: ["message_start", "message_end", "message_start", "message_end"],
-			terminalCopies: [2],
-		});
-	});
-
-	it.each([
-		{ settle: "accepting the later claim, then rejecting the earlier", accept: "later" as const },
-		{ settle: "rejecting the later claim, then accepting the earlier", accept: "earlier" as const },
-	])(
-		"gives each claim its own take's steering when the host refills one array between takes, $settle",
-		async ({ accept }) => {
-			const [earlierSteer, laterSteer] = [createUserMessage("use tabs"), createUserMessage("also lint")];
-			const batch = [earlierSteer];
-			let offering = false;
-			let views: string[][] = [];
-			const { contexts, transcript, events } = await runSteered(
-				async live => {
-					offering = true;
-					const signal = new AbortController().signal;
-					const earlier = await live.claim(signal);
-					batch.splice(0, batch.length, laterSteer);
-					const later = await live.claim(signal);
-					offering = false;
-					views = [earlier, later].map(claim => claim?.messages.map(textOf) ?? []);
-					if (accept === "later") {
-						later?.accept();
-						earlier?.reject();
-					} else {
-						later?.reject();
-						earlier?.accept();
-					}
-				},
-				{ getSteeringMessages: async () => (offering ? batch : []) },
-			);
-
-			const [accepted, rejected] = accept === "later" ? ["also lint", "use tabs"] : ["use tabs", "also lint"];
-			expect({
-				views,
-				continuation: contexts[1],
-				liveSteered: liveSteeredTexts(transcript),
-				inputs: userTextsOf(events, "message_end"),
-				terminal: userTextsOf(events, "agent_end"),
-			}).toEqual({
-				views: [["<user>use tabs</user>"], ["<user>also lint</user>"]],
-				continuation: ["<user>start</user>", "first", `<user>${accepted}</user>`, `<user>${rejected}</user>`],
-				liveSteered: [accepted],
-				inputs: ["start", accepted, rejected],
-				terminal: ["start", accepted, rejected],
-			});
-		},
-	);
-
-	it("gives each claim its own take's steering when a later take's conversion finishes first", async () => {
-		const [earlierSteer, laterSteer] = [createUserMessage("use tabs"), createUserMessage("also lint")];
-		const batch = [earlierSteer];
-		let offering = false;
-		const converting = Promise.withResolvers<void>();
-		const convert = Promise.withResolvers<void>();
-		let views: string[][] = [];
-		const { contexts, transcript, events } = await runSteered(
-			async live => {
-				offering = true;
-				const signal = new AbortController().signal;
-				const earlier = live.claim(signal);
-				await converting.promise;
-				batch.splice(0, batch.length, laterSteer);
-				const later = await live.claim(signal);
-				offering = false;
-				later?.accept();
-				convert.resolve();
-				const held = await earlier;
-				held?.reject();
-				views = [held, later].map(claim => claim?.messages.map(textOf) ?? []);
-			},
-			{
-				getSteeringMessages: async () => (offering ? batch : []),
-				// Holds the earlier take's conversion until the later claim has settled.
-				transformContext: async messages => {
-					if (messages.length === 1 && messages[0] === earlierSteer) {
-						converting.resolve();
-						await convert.promise;
-					}
-					return messages;
-				},
-			},
-		);
-
-		expect({
-			views,
-			continuation: contexts[1],
-			liveSteered: liveSteeredTexts(transcript),
-			inputs: userTextsOf(events, "message_end"),
-			terminal: userTextsOf(events, "agent_end"),
-		}).toEqual({
-			views: [["<user>use tabs</user>"], ["<user>also lint</user>"]],
-			continuation: ["<user>start</user>", "first", "<user>also lint</user>", "<user>use tabs</user>"],
-			liveSteered: ["also lint"],
-			inputs: ["start", "also lint", "use tabs"],
-			terminal: ["start", "also lint", "use tabs"],
-		});
 	});
 
 	it("keeps steering whose provider view is not a user message out of the live response", async () => {

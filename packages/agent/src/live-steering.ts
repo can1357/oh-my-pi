@@ -24,16 +24,6 @@ export interface LiveSteeringQueue {
 	toProvider(messages: AgentMessage[], signal: AbortSignal): Promise<UserMessage[] | undefined>;
 }
 
-/**
- * Hears each batch as it joins {@link LiveSteeringChannel.accepted} or
- * {@link LiveSteeringChannel.deferred}, with the array {@link LiveSteeringQueue.take} returned for it.
- * The provider can read those public arrays, so the loop keeps what it tracks per batch here instead.
- */
-export interface LiveSteeringSink {
-	accepted(messages: readonly AgentMessage[]): void;
-	deferred(messages: readonly AgentMessage[]): void;
-}
-
 /** One provider call's {@link LiveSteering} source. */
 export class LiveSteeringChannel implements LiveSteering {
 	/** Steering the provider delivered into the in-flight response, in queue order. */
@@ -41,11 +31,9 @@ export class LiveSteeringChannel implements LiveSteering {
 	/** Steering taken from the queue but not delivered; always queued after {@link accepted}. */
 	readonly deferred: AgentMessage[] = [];
 	readonly #queue: LiveSteeringQueue;
-	readonly #sink: LiveSteeringSink | undefined;
 
-	constructor(queue: LiveSteeringQueue, sink?: LiveSteeringSink) {
+	constructor(queue: LiveSteeringQueue) {
 		this.#queue = queue;
-		this.#sink = sink;
 	}
 
 	wait(signal: AbortSignal): Promise<void> {
@@ -81,7 +69,6 @@ export class LiveSteeringChannel implements LiveSteering {
 		}
 		if (!providerMessages) {
 			this.deferred.push(...messages);
-			this.#sink?.deferred(messages);
 			return undefined;
 		}
 		let settled = false;
@@ -91,13 +78,11 @@ export class LiveSteeringChannel implements LiveSteering {
 				if (settled) return;
 				settled = true;
 				this.accepted.push(...messages);
-				this.#sink?.accepted(messages);
 			},
 			reject: () => {
 				if (settled) return;
 				settled = true;
 				this.deferred.push(...messages);
-				this.#sink?.deferred(messages);
 			},
 		};
 	}

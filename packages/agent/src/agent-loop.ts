@@ -65,18 +65,7 @@ import { editPayloadTools, inbandSystemPrompt, restoreReplyText } from "@oh-my-p
 import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { isExcludedFromContext } from "./message-context";
-import {
-	bindInputEvent,
-	bindInputOccurrences,
-	bindTerminalOccurrences,
-	createInputOccurrence,
-	type InputOccurrence,
-	inputJournal,
-	removeInputOccurrences,
-	takeInputOccurrences,
-	undeliveredCheck,
-} from "./input-occurrences";
-import { LiveSteeringChannel, type LiveSteeringQueue } from "./live-steering";
+import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
@@ -793,11 +782,6 @@ export function agentLoop(
 	(async () => {
 		try {
 			const newMessages: AgentMessage[] = [...prompts];
-			const initial = [...prompts];
-			const occurrences = takeInputOccurrences(prompts);
-			bindInputOccurrences(initial, occurrences);
-			const journal = inputJournal(stream);
-			for (const [index, occurrence] of occurrences.entries()) journal.set(index, occurrence);
 			const currentContext: AgentContext = {
 				...context,
 				messages: [...context.messages, ...prompts],
@@ -808,7 +792,7 @@ export function agentLoop(
 
 			stream.push({ type: "agent_start" });
 
-			await runLoop(currentContext, newMessages, config, signal, stream, streamFn, initial);
+			await runLoop(currentContext, newMessages, config, signal, stream, streamFn, prompts);
 		} catch (err) {
 			stream.fail(err);
 		}
@@ -1349,22 +1333,13 @@ function endAgentStream(
 	telemetry: AgentTelemetry | undefined,
 	stepCount: number,
 ): void {
-	const event = buildAgentEndEvent(newMessages, telemetry, stepCount);
-	bindTerminalOccurrences(event, inputJournal(stream));
-	stream.push(event);
+	stream.push(buildAgentEndEvent(newMessages, telemetry, stepCount));
 	stream.end(newMessages);
 }
-function emitInputMessages(
-	stream: EventStream<AgentEvent, AgentMessage[]>,
-	occurrences: readonly InputOccurrence[],
-): void {
-	for (const occurrence of occurrences) {
-		const start: AgentEvent = { type: "message_start", message: occurrence.message };
-		const end: AgentEvent = { type: "message_end", message: occurrence.message };
-		bindInputEvent(start, occurrence);
-		bindInputEvent(end, occurrence);
-		stream.push(start);
-		stream.push(end);
+function emitInputMessages(stream: EventStream<AgentEvent, AgentMessage[]>, messages: readonly AgentMessage[]): void {
+	for (const message of messages) {
+		stream.push({ type: "message_start", message });
+		stream.push({ type: "message_end", message });
 	}
 }
 
@@ -1384,7 +1359,7 @@ function injectExecutionAdditionalContext(
 	const contextMessage = createAdditionalContextMessage(additionalContext);
 	currentContext.messages.push(contextMessage);
 	newMessages.push(contextMessage);
-	emitInputMessages(stream, [createInputOccurrence(contextMessage)]);
+	emitInputMessages(stream, [contextMessage]);
 	return contextMessage;
 }
 
@@ -1451,7 +1426,7 @@ async function runLoopBody(
 	const softRequirementState = config.softToolRequirementState ?? { escalations: 0 };
 	let preserveSoftRequirementState = false;
 
-	let pendingMessages: InputOccurrence[] = [];
+	let pendingMessages: AgentMessage[] = [];
 	// From the run's start or a dequeue of input to the request carrying it: the next request's
 	// preparation timing starts there, since that input shows in the transcript only once it opens.
 	let deliveryLaps: Laps | undefined = new Laps();
@@ -1459,28 +1434,21 @@ async function runLoopBody(
 	let preparation: RequestPreparation | undefined;
 	// Steering the provider took from the queue during the last response:
 	// `liveAccepted` reached the model inside it, `liveDeferred` did not.
-	let liveAccepted: InputOccurrence[] = [];
-	let liveDeferred: InputOccurrence[] = [];
-	// The message-level callback cannot tell a prompt from a queued copy of the same message.
-	const exactUndelivered = undeliveredCheck(config.isUndeliveredQueuedMessage);
-	const undelivered = (occurrence: InputOccurrence): boolean =>
-		exactUndelivered
-			? exactUndelivered(occurrence)
-			: occurrence.disposition === "pending" && !!config.isUndeliveredQueuedMessage?.(occurrence.message);
-	const endAbortedBeforeModel = async (messages: InputOccurrence[], turnOpen: boolean): Promise<boolean> => {
+	let liveAccepted: AgentMessage[] = [];
+	let liveDeferred: AgentMessage[] = [];
+	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
 		preparation?.end("aborted", messages.length);
-		const removed = new Set(messages.filter(undelivered));
-		removeInputOccurrences(newMessages, inputJournal(stream), removed);
-		// Turn input was appended last; removing from the end leaves an earlier recorded occurrence of the same message.
-		for (const occurrence of [...removed].reverse()) {
-			const index = currentContext.messages.lastIndexOf(occurrence.message);
-			if (index >= 0) currentContext.messages.splice(index, 1);
+		const undelivered = new Set(messages.filter(message => config.isUndeliveredQueuedMessage?.(message)));
+		for (const list of [currentContext.messages, newMessages]) {
+			for (let i = list.length - 1; i >= 0; i--) {
+				if (undelivered.has(list[i])) list.splice(i, 1);
+			}
 		}
 		if (!turnOpen) stream.push({ type: "turn_start" });
 		emitInputMessages(
 			stream,
-			messages.filter(occurrence => !removed.has(occurrence)),
+			messages.filter(message => !undelivered.has(message)),
 		);
 		const aborted = emitAbortedAssistantMessage(null, false, new Set(), currentContext, config, stream, signal);
 		newMessages.push(aborted);
@@ -1489,7 +1457,7 @@ async function runLoopBody(
 		return true;
 	};
 	try {
-		let messagesToEmit = [...takeInputOccurrences(initialMessages)];
+		let messagesToEmit = [...initialMessages];
 		if (isDeadlineExceeded(config.deadline)) {
 			emitInputMessages(stream, messagesToEmit);
 			endAgentStream(stream, newMessages, telemetry, stepCounter.count);
@@ -1499,9 +1467,7 @@ async function runLoopBody(
 		// Skip when the run is already externally aborted — dequeuing would strand
 		// the messages in a run that is about to die.
 		try {
-			pendingMessages = signal?.aborted
-				? []
-				: [...takeInputOccurrences((await config.getSteeringMessages?.(signal)) || [])];
+			pendingMessages = signal?.aborted ? [] : (await config.getSteeringMessages?.(signal)) || [];
 			deliveryLaps.lap("steeringMs");
 		} catch (error) {
 			if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, false))) return;
@@ -1600,12 +1566,10 @@ async function runLoopBody(
 				const turnMessages = messagesToEmit;
 				messagesToEmit = [];
 				if (pendingMessages.length > 0) {
-					for (const occurrence of pendingMessages) {
-						const message = occurrence.message;
+					for (const message of pendingMessages) {
 						currentContext.messages.push(message);
-						inputJournal(stream).set(newMessages.length, occurrence);
 						newMessages.push(message);
-						turnMessages.push(occurrence);
+						turnMessages.push(message);
 						(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
 					}
 					pendingMessages = [];
@@ -1616,7 +1580,9 @@ async function runLoopBody(
 				const emitTurnInputs = () => {
 					emitInputMessages(
 						stream,
-						signal?.aborted ? turnMessages.filter(occurrence => !undelivered(occurrence)) : turnMessages,
+						signal?.aborted
+							? turnMessages.filter(message => !config.isUndeliveredQueuedMessage?.(message))
+							: turnMessages,
 					);
 				};
 				try {
@@ -1642,7 +1608,7 @@ async function runLoopBody(
 								for (const reminder of softReq.reminder) {
 									currentContext.messages.push(reminder);
 									newMessages.push(reminder);
-									turnMessages.push(createInputOccurrence(reminder));
+									turnMessages.push(reminder);
 								}
 							}
 						} else {
@@ -1803,10 +1769,10 @@ async function runLoopBody(
 						continue;
 					}
 				} finally {
-					const live = preparedProviderCall.liveSteering;
-					if (live) {
-						liveAccepted.push(...live.accepted);
-						liveDeferred.push(...live.deferred);
+					const channel = preparedProviderCall.liveSteering;
+					if (channel) {
+						liveAccepted.push(...channel.accepted);
+						liveDeferred.push(...channel.deferred);
 					}
 				}
 				if (recovered) {
@@ -1879,7 +1845,8 @@ async function runLoopBody(
 					await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, { willContinue: false });
 					turnOpen = false;
 
-					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+					stream.push(buildAgentEndEvent(newMessages, telemetry, stepCounter.count));
+					stream.end(newMessages);
 					return;
 				}
 
@@ -1985,7 +1952,7 @@ async function runLoopBody(
 						config,
 						telemetry,
 						invokeAgentSpan,
-						[...liveAccepted, ...liveDeferred].map(occurrence => occurrence.message),
+						[...liveAccepted, ...liveDeferred],
 					);
 					toolResults.push(...executionResult.toolResults);
 					unresolvedToolCallIds = executionResult.unresolvedToolCallIds;
@@ -2081,7 +2048,7 @@ async function runLoopBody(
 				const live = signal?.aborted ? [] : [...liveAccepted, ...liveDeferred];
 				const liveReachedModel = !signal?.aborted && liveAccepted.length > 0;
 				if (liveReachedModel) {
-					for (const { message } of liveAccepted) {
+					for (const message of liveAccepted) {
 						if (message.role === "user") message.liveSteered = true;
 					}
 				}
@@ -2096,14 +2063,12 @@ async function runLoopBody(
 					const steeringLaps = new Laps();
 					const steering = signal?.aborted
 						? []
-						: [...live, ...takeInputOccurrences((await config.getSteeringMessages?.(signal)) || [])];
+						: [...live, ...((await config.getSteeringMessages?.(signal)) || [])];
 					steeringLaps.lap("steeringMs");
 					if (steering.length > 0) deliveryLaps = steeringLaps;
 					if (hasMoreToolCalls) {
 						// Mid-work: fold any non-interrupting asides into the next turn alongside steering.
-						const asides = signal?.aborted
-							? []
-							: takeInputOccurrences(resolveAsides(await config.getAsideMessages?.("work")));
+						const asides = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("work"));
 						steeringLaps.lap("asidesMs");
 						pendingMessages = asides.length > 0 ? [...steering, ...asides] : steering;
 					} else {
@@ -2133,24 +2098,15 @@ async function runLoopBody(
 			// Re-poll steering too: a steer can land between the stop-boundary dequeue
 			// above and this yield point (e.g. queued while onBeforeYield ran). Without
 			// this poll it would strand in the queue until the next manual prompt.
-			const lateSteering = signal?.aborted
-				? []
-				: takeInputOccurrences((await config.getSteeringMessages?.(signal)) || []);
+			const lateSteering = signal?.aborted ? [] : (await config.getSteeringMessages?.(signal)) || [];
 			yieldLaps.lap("steeringMs");
-			const asideMessages = signal?.aborted
-				? []
-				: takeInputOccurrences(resolveAsides(await config.getAsideMessages?.("stop")));
+			const asideMessages = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"));
 			yieldLaps.lap("asidesMs");
-			let followUpMessages: readonly InputOccurrence[];
+			let followUpMessages: AgentMessage[];
 			try {
-				followUpMessages = signal?.aborted
-					? []
-					: takeInputOccurrences((await config.getFollowUpMessages?.(signal)) || []);
+				followUpMessages = signal?.aborted ? [] : (await config.getFollowUpMessages?.(signal)) || [];
 			} catch (error) {
-				discardAsides(
-					asideMessages.map(occurrence => occurrence.message),
-					toError(error),
-				);
+				discardAsides(asideMessages, toError(error));
 				throw error;
 			}
 			yieldLaps.lap("followUpMs");
@@ -2167,10 +2123,7 @@ async function runLoopBody(
 
 		endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 	} finally {
-		discardAsides(
-			pendingMessages.map(occurrence => occurrence.message),
-			new Error("Aside message was not committed before the agent loop ended"),
-		);
+		discardAsides(pendingMessages, new Error("Aside message was not committed before the agent loop ended"));
 		if (!preserveSoftRequirementState) {
 			softRequirementState.id = undefined;
 			softRequirementState.forcedToolChoice = undefined;
@@ -2205,18 +2158,9 @@ interface PreparedProviderCall {
 	promptToolWireTools: Context["tools"];
 	ownedDialect: Dialect | undefined;
 	/** Steering source offered to the provider for this call. */
-	liveSteering?: LiveSteeringCall;
+	liveSteering?: LiveSteeringChannel;
 	/** Preparation phases of the call, when the loop times it ({@link RequestPreparation}). */
 	laps?: Laps;
-}
-
-/** A provider call's live steering source, with the occurrences behind the steering it took. */
-interface LiveSteeringCall {
-	channel: LiveSteeringChannel;
-	/** Accepted by the provider, in queue order. */
-	accepted: InputOccurrence[];
-	/** Taken but not delivered; always queued after {@link accepted}. */
-	deferred: InputOccurrence[];
 }
 
 /** Request preparation that took at least this long logs at warn, so a slow step shows without debug logs. */
@@ -2279,31 +2223,16 @@ function openLiveSteering(
 	config: AgentLoopConfig,
 	loopSignal: AbortSignal | undefined,
 	prepared: PreparedProviderCall,
-): LiveSteeringCall | undefined {
+): LiveSteeringChannel | undefined {
 	const { getSteeringMessages, waitForSteeringMessages } = config;
 	if (!getSteeringMessages || !waitForSteeringMessages || prepared.ownedDialect) return undefined;
 	const bound = (signal: AbortSignal): AbortSignal => (loopSignal ? AbortSignal.any([signal, loopSignal]) : signal);
-	// Each take's provenance, keyed by the array that take returned, until the provider accepts or defers it.
-	const pending = new Map<readonly AgentMessage[], readonly InputOccurrence[]>();
-	const accepted: InputOccurrence[] = [];
-	const deferred: InputOccurrence[] = [];
-	const settle = (batch: readonly AgentMessage[], into: InputOccurrence[]): void => {
-		into.push(...(pending.get(batch) ?? []));
-		pending.delete(batch);
-	};
-	const queue: LiveSteeringQueue = {
+	return new LiveSteeringChannel({
 		wait: signal => waitForSteeringMessages(bound(signal)),
 		take: async signal => {
 			const messages = await getSteeringMessages(bound(signal));
-			if (messages.length === 0) return messages;
-			config.onLiveSteeringTaken?.(messages);
-			// Taken after onLiveSteeringTaken reads it: the host's array hands its provenance over once.
-			const occurrences = takeInputOccurrences(messages);
-			// A host may return one array to several takes and refill it between them, so each take
-			// gets an array of its own: settlement finds that take's provenance in any order.
-			const batch = [...messages];
-			pending.set(batch, occurrences);
-			return batch;
+			if (messages.length > 0) config.onLiveSteeringTaken?.(messages);
+			return messages;
 		},
 		toProvider: async (messages, signal) => {
 			const transformed = config.transformContext
@@ -2327,12 +2256,7 @@ function openLiveSteering(
 			}
 			return userMessages.length > 0 ? userMessages : undefined;
 		},
-	};
-	const channel = new LiveSteeringChannel(queue, {
-		accepted: messages => settle(messages, accepted),
-		deferred: messages => settle(messages, deferred),
 	});
-	return { channel, accepted, deferred };
 }
 
 async function prepareProviderCall(
@@ -2604,7 +2528,7 @@ async function streamAssistantResponse(
 				signal: finalRequestSignal,
 				onResponse: captureOnResponse,
 				cursorOnToolResult: collectCursorToolResult,
-				liveSteering: providerCall.liveSteering?.channel,
+				liveSteering: providerCall.liveSteering,
 			});
 			if (promptToolWireTools && ownedDialect) {
 				// Re-materialize in-band tool-call text as native toolCall content blocks
