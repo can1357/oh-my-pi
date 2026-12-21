@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import type { CacheRetention } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { CACHE_RETENTION_SETTING_VALUES } from "../config/cache-retention";
 import { combine, effect, register, type ScopeLike, type Setting, type SettingValueOf } from "../config/registry";
@@ -1441,6 +1442,15 @@ export const cfgProvidersCacheRetention = register({
 		],
 	},
 });
+
+/**
+ * `providers.cacheRetention` as a request's `cacheRetention`. `auto` leaves it
+ * unset so provider defaults and the `PI_CACHE_RETENTION` override keep working.
+ */
+export function configuredCacheRetention(scope: ScopeLike): CacheRetention | undefined {
+	const retention = cfgProvidersCacheRetention.get(scope);
+	return retention === "auto" ? undefined : retention;
+}
 
 export const cfgProvidersCacheWarming = register({
 	id: "providers.cacheWarming",

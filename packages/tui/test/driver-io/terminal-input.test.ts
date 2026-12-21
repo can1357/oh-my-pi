@@ -609,18 +609,22 @@ describe("ProcessTerminalInput input, resize, title and mouse", () => {
 });
 
 describe("ProcessTerminalInput terminal quirks", () => {
-	it("re-asserts bracketed paste before reads inside tmux, never mid-paste", async () => {
+	it("rearms paste for input in tmux without marking the pane active on focus loss", async () => {
 		const h = await started({ env: TMUX });
 		expect(h.input.rearmsPaste).toBe(true);
 		h.writes.length = 0;
-		h.feed("a");
+		h.feed("\x1b[", "O", DA1);
+		expect(h.received).toEqual([{ type: "focus", focused: false }]);
+		expect(h.out()).toBe("");
+		h.feed("ab");
 		expect(h.out()).toBe("\x1b[?2004h");
 		h.writes.length = 0;
 		h.feed("\x1b[200~one");
 		h.feed(" two");
-		expect(h.out()).toBe("\x1b[?2004h");
+		expect(h.out()).toBe("");
 		h.feed("\x1b[201~");
-		await h.input.stop();
+		expect(h.received.at(-1)).toEqual({ type: "paste", paste: { text: "one two" } });
+		h.input.stop();
 		expect(h.input.rearmsPaste).toBe(false);
 	});
 
@@ -714,6 +718,37 @@ describe("ProcessTerminalInput terminal quirks", () => {
 			h.clock.advance(600);
 			expect(h.input.columns).toBe(140);
 			expect(h.resizes).toEqual([[140, 30]]);
+		});
+
+		it("returns to the native console's size, not stdout's startup size", async () => {
+			// Resizes of a native Windows console reach only its batch reader; stdout keeps the startup 100×30.
+			let deliver: ((text: string) => void) | undefined;
+			let resize: ((columns: number, rows: number) => void) | undefined;
+			const h = setup({
+				...WIN32,
+				env: HERDR,
+				consoleMode: {
+					enable: () => 7,
+					restore: () => {},
+					read: (onText, onResize) => {
+						deliver = onText;
+						resize = onResize;
+						return () => {};
+					},
+				},
+			});
+			const done = h.input.start();
+			deliver!(`${DA1}${DA1}${DA1}`);
+			await done;
+			deliver!("\x1b[?2048;2$y");
+			resize!(90, 30);
+			deliver!("\x1b[48;30;90;600;900t");
+			h.clock.advance(600);
+			expect([h.input.rows, h.input.columns]).toEqual([30, 90]);
+			// A peek report still returns to the console's size.
+			deliver!("\x1b[48;20;80;400;800t");
+			h.clock.advance(600);
+			expect([h.input.rows, h.input.columns]).toEqual([30, 90]);
 		});
 	});
 
