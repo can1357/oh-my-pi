@@ -15,10 +15,14 @@
 
 - Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
+- Typing in the `/rewind` filter keeps the selection near where you started instead of jumping to old turns that match half-typed words
 - When omp is connected to your own Chrome (`app` with a CDP URL), a tab's `downloads` folder now receives only that tab's files. Your other downloads and Chrome's own files stay in Chrome's folder; before, they went to the tab's folder and could replace or delete files there. In such a Chrome, `tab.waitForDownload()` needs version 138 or later ([#24785](https://github.com/can1357/oh-my-pi/pull/24785) by [@sjawhar](https://github.com/sjawhar)).
+- `/copy` no longer lists hidden context messages, so pressing `Enter` right after resuming a session copies the last reply
+- `/copy` and `/annotate session` now navigate like `/rewind`: `←`/`→` jump between user turns and `f` filters turns by words. Browse a turn's blocks with `Tab` instead of `→`
 
 ### Fixed
 
+- `/review pr://<N>` now reviews that PR in the checkout's repository, and `/review` accepts `pr://` references on GitHub Enterprise hosts ([#24054](https://github.com/can1357/oh-my-pi/pull/24054) by [@pwagland](https://github.com/pwagland)).
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
@@ -28,6 +32,8 @@
 - Session ownership is reported as unknown, not available, if the daemon stalls while registering an offline claim ([#24659](https://github.com/can1357/oh-my-pi/pull/24659) by [@eggpeat](https://github.com/eggpeat)).
 - Rejected edits now retain a single explanation when they overlap an earlier operation in the same call ([#24534](https://github.com/can1357/oh-my-pi/pull/24534) by [@eggpeat](https://github.com/eggpeat)).
 - `read` now returns the requested bioRxiv or medRxiv preprint revision with version-specific article and PDF links. If the revision doesn’t exist, it returns the latest version and explains why ([#24528](https://github.com/can1357/oh-my-pi/pull/24528) by [@gudkovWay](https://github.com/gudkovWay)).
+- Browser downloads and `tab.fetchFile()` no longer replace a file that already has the name the page chose: they take the next free one, such as `report (1).pdf`, and say so. Only a `filename` you give still replaces a file ([#24785](https://github.com/can1357/oh-my-pi/pull/24785) by [@sjawhar](https://github.com/sjawhar)).
+- With omp installed from npm, a page can no longer make `tab.fetchFile()` fail, or overwrite and remove a file named like its unfinished download ([#24785](https://github.com/can1357/oh-my-pi/pull/24785) by [@sjawhar](https://github.com/sjawhar)).
 - Starting `/live` mid-chat no longer fails when truncating an earlier message would split an emoji or icon ([#24515](https://github.com/can1357/oh-my-pi/pull/24515) by [@camjac251](https://github.com/camjac251)).
 - `tab.waitForText` now matches case-insensitively on non-native Tern tabs unless `exact` is set ([#24482](https://github.com/can1357/oh-my-pi/pull/24482) by [@eggpeat](https://github.com/eggpeat)).
 - `help://read` and its topics now work in `omp read` and through `read`, `grep`, and `bash` when a `read` override delegates without supplying its own documentation ([#24436](https://github.com/can1357/oh-my-pi/pull/24436) by [@DragonFSKY](https://github.com/DragonFSKY)).
@@ -38,8 +44,6 @@
 - On Linux and macOS, the browser profiles omp keeps for each project and each `app` browser now hold at most about 100 MB of downloaded pages and 100 MB of compiled scripts; logins and site data are not touched. Windows keeps Chromium's own limits ([#24581](https://github.com/can1357/oh-my-pi/pull/24581) by [@will-bogusz](https://github.com/will-bogusz))
 - Spotlight now keeps the `== a.ts` or `==> a.log <==` line a command printed above each section when shortening `bash` output other than test logs, instead of leaving lines under the previous section's label ([#24432](https://github.com/can1357/oh-my-pi/pull/24432) by [@will-bogusz](https://github.com/will-bogusz))
 - Returning to a long session within minutes of a recap or composer prediction no longer compacts a prompt the provider still has cached ([#24502](https://github.com/can1357/oh-my-pi/pull/24502) by [@will-bogusz](https://github.com/will-bogusz))
-- Browser downloads and `tab.fetchFile()` no longer replace a file that already has the name the page chose: they take the next free one, such as `report (1).pdf`, and say so. Only a `filename` you give still replaces a file ([#24785](https://github.com/can1357/oh-my-pi/pull/24785) by [@sjawhar](https://github.com/sjawhar)).
-- With omp installed from npm, a page can no longer make `tab.fetchFile()` fail, or overwrite and remove a file named like its unfinished download ([#24785](https://github.com/can1357/oh-my-pi/pull/24785) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.8.15] - 2026-12-27
 
