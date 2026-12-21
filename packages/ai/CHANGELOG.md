@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Anthropic requests with large, nested tool arguments take less time to prepare ([#23037](https://github.com/can1357/oh-my-pi/pull/23037) by [@itskaism](https://github.com/itskaism)).
+
 ### Fixed
 
 - Fixed SubQ encrypted reasoning traces showing as thinking text or stored twice when a trace is repeated on two reasoning fields (mirrors ahead or behind) or the host streams cumulative snapshots. A reasoning run counts as a trace only when its whole text is one, as in SubQ's own SDK. Long traces now stream in linear time, and only the first trace of a turn is replayed, because SubQ ignores two traces joined in one field; on a turn with both a trace and plain reasoning, the trace wins the reasoning field ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
@@ -24,6 +28,7 @@
 - Fixed Google AI Ultra showing an upgrade-your-subscription error when Google requires account verification; the error now keeps Google's verification link ([#23483](https://github.com/can1357/oh-my-pi/issues/23483)).
 - Fixed relay errors reading `upstream_http2_stream_error: Upstream HTTP/2 stream failed` ending the turn; they now auto-retry. Codex turns cut by a gateway's `upstream_stream_truncated` error event now retry instead of failing outright ([#23444](https://github.com/can1357/oh-my-pi/issues/23444), [#23487](https://github.com/can1357/oh-my-pi/issues/23487)).
 - Fixed in-band tool calls stopping after one is refused as incomplete. The refused call and its parse error are now shown to the model as written, without a zero-width space after `<` that the model previously copied into later calls ([#23472](https://github.com/can1357/oh-my-pi/issues/23472)).
+- Anthropic tool-call replay no longer drops a literal `__proto__` key from tool arguments that contain malformed text ([#23037](https://github.com/can1357/oh-my-pi/pull/23037) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.8.3] - 2026-12-19
 
