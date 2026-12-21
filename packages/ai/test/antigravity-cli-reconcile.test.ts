@@ -48,6 +48,65 @@ describe("antigravity-cli planTurn", () => {
 		expect(planTurn([...foreign, user("next")], ledger).kind).toBe("fresh");
 	});
 
+	it("resumes after a tool result is compacted", () => {
+		const compacted = turn();
+		const compactedLedger = { entries: ledgerEntries(compacted) };
+		compacted[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]", { compactedAt: 1 });
+		const next = user("continue");
+		expect(planTurn([...compacted, next], compactedLedger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
+
+		const withImage = [
+			user("read screenshot"),
+			assistantMessage([{ type: "toolCall", id: "agy_img", name: "read", arguments: { path: "shot.png" } }]),
+			toolResultMessage("agy_img", "", {
+				content: [{ type: "text", text: "x".repeat(200) }, img("SHOT")],
+			}),
+			assistantMessage([{ type: "text", text: "seen" }], { stopReason: "stop" }),
+		];
+		const imageLedger = { entries: ledgerEntries(withImage) };
+		withImage[2] = toolResultMessage("agy_img", "", {
+			content: [{ type: "text", text: "head\n[… 10 lines compacted (~80 tokens)]" }, img("SHOT")],
+			compactedAt: 2,
+		});
+		expect(planTurn([...withImage, next], imageLedger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
+	});
+
+	it("reseeds on unannotated compaction or mismatched compact metadata", () => {
+		const base = turn();
+		const ledger = { entries: ledgerEntries(base) };
+		const next = user("next");
+
+		const unannotatedCompact = [...base];
+		unannotatedCompact[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]");
+		expect(planTurn([...unannotatedCompact, next], ledger).kind).toBe("fresh");
+
+		const renamedCompact = [...base];
+		renamedCompact[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]", {
+			toolName: "bash",
+			compactedAt: 1,
+		});
+		expect(planTurn([...renamedCompact, next], ledger).kind).toBe("fresh");
+
+		const erroredCompact = [...base];
+		erroredCompact[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]", {
+			isError: true,
+			compactedAt: 1,
+		});
+		expect(planTurn([...erroredCompact, next], ledger).kind).toBe("fresh");
+
+		const foreignCompact = [...base];
+		foreignCompact[2] = toolResultMessage("agy_2", "head\n[… 40 lines compacted (~400 tokens)]", { compactedAt: 1 });
+		expect(planTurn([...foreignCompact, next], ledger).kind).toBe("fresh");
+	});
+
 	it("resumes after shaking assistant text and thinking while clamping a user image", () => {
 		const fence = "```ts\nconst oldSource = true;\n```";
 		const answer = assistantMessage(

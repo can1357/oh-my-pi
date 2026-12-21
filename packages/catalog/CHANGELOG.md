@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Mistral 5 Nano and Flash side requests failing with HTTP 400 when they sent a temperature alongside reasoning effort ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
+- Fixed OpenCode Console (Zen) and OpenCode Go listing their video, image, speech, transcription, embedding, and realtime models as chat models that failed on first use ([#23523](https://github.com/can1357/oh-my-pi/issues/23523))
+
+### Added
+
+- Added Sarvam Token Factory as a built-in provider with Sarvam 105B and seven serverless open-weight chat models. Sign in with `/login sarvam` or set `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam))
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
