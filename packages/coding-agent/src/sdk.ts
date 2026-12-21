@@ -188,7 +188,6 @@ import { trackPerfSession } from "./perf/sampler";
 import { holdSharedMcp } from "./mcp/host/access";
 import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "./lsp/startup-events";
 import {
-	applyExaApiKeyEnv,
 	deduplicateMCPToolsByName,
 	discoverAndLoadMCPTools,
 	getMCPToolOriginKey,
@@ -3459,7 +3458,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								await deferredMCPManager.disconnectAll();
 								return;
 							}
-							applyExaApiKeyEnv(mcpResult.exaApiKeys);
 							logMCPLoadErrors(mcpResult.errors);
 							// Connected MCP tools are
 							// enabled and mounted as tool commands right away, so a turn whose
@@ -3500,7 +3498,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (cfgMcpNotifications.get(settings)) {
 					discoveredMCPManager.setNotificationsEnabled(true);
 				}
-				applyExaApiKeyEnv(mcpResult.exaApiKeys);
 
 				// Log MCP errors
 				for (const { path, error } of mcpResult.errors) {
@@ -6200,7 +6197,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							await owningMcpManager.disconnectAll();
 							return undefined;
 						}
-						applyExaApiKeyEnv(result.exaApiKeys);
 						logMCPLoadErrors(result.errors);
 						return result;
 					};

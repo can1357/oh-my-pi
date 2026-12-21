@@ -16,7 +16,7 @@ import { cfgProvidersWebKeyless } from "../session/settings";
 import { cfgExaEnabled } from "../web/settings";
 import { readMCPConfigFile } from "./config-writer";
 import { builtinDropFor, type MCPDroppedServer, type MCPTransformContext } from "./transforms";
-import type { MCPConfigFile, MCPServerConfig, MCPStdioServerConfig } from "./types";
+import type { MCPConfigFile, MCPServerConfig } from "./types";
 
 /** Options for loading MCP configs */
 export interface LoadMCPConfigsOptions {
@@ -317,10 +317,10 @@ export function isExaMCPServer(name: string, config: MCPServerConfig): boolean {
  * `!command` helper resolves only when the server itself connects (`needsResolving`).
  */
 function exaEnvApiKey(config: MCPServerConfig): { key?: string; needsResolving: boolean } {
-	const stdio = config as MCPStdioServerConfig;
-	const raw = stdio.env?.EXA_API_KEY;
+	if (config.type !== undefined && config.type !== "stdio") return { needsResolving: false };
+	const raw = config.env?.EXA_API_KEY;
 	if (typeof raw !== "string" || raw.length === 0) return { needsResolving: false };
-	if (stdio.envPolicy === "literal" || stdio.envLiteralKeys?.includes("EXA_API_KEY")) {
+	if (config.envPolicy === "literal" || config.envLiteralKeys?.includes("EXA_API_KEY")) {
 		return { key: raw, needsResolving: false };
 	}
 	if (isCommandConfigValue(raw)) return { needsResolving: true };
@@ -406,8 +406,9 @@ export interface ExaFilterResult {
  * Hand the API key of a filtered-out Exa MCP server to the native Exa integration, which reads
  * it from the environment. A key the environment already carries wins.
  *
- * Every path that filters Exa MCP servers must call this: a server is dropped only because
- * native search covers it, and a key carried by the dropped server is what makes that true.
+ * `MCPManager` discovery calls this for every load it filters; a path that loads configs
+ * directly must call it itself. A server is dropped only because native search covers it, and
+ * a key carried by the dropped server is what makes that true.
  */
 export function applyExaApiKeyEnv(exaApiKeys: readonly string[]): void {
 	if (exaApiKeys.length > 0 && !$env.EXA_API_KEY) {

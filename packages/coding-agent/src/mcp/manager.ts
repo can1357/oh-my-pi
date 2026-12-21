@@ -32,6 +32,7 @@ import {
 	unsubscribeFromResources,
 } from "./client";
 import {
+	applyExaApiKeyEnv,
 	isBrowserMCPServer,
 	type LoadMCPConfigsOptions,
 	type LoadMCPConfigsResult,
@@ -964,13 +965,19 @@ export class MCPManager implements MCPManagerApi {
 		return merged;
 	}
 
-	/** Load configs and remember which servers built-in transforms dropped. */
+	/**
+	 * Load configs, hand any key a folded Exa server carried to native search, and remember
+	 * which servers built-in transforms dropped. Every manager discovery — startup, reload, and
+	 * the live project-config and browser-filter reconciles — goes through here, so no caller
+	 * can fold an Exa server away and lose its key.
+	 */
 	async #discoverConfigs(options: LoadMCPConfigsOptions): Promise<LoadMCPConfigsResult> {
 		// The session's own credentials, as the OAuth lookups below use them.
 		const loaded = await this.loadConfigs(this.cwd, {
 			...options,
 			authStorage: this.#authStorage ?? undefined,
 		});
+		applyExaApiKeyEnv(loaded.exaApiKeys);
 		this.#builtinDrops.clear();
 		const dropped = loaded.dropped ?? {};
 		for (const name in dropped) {

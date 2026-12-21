@@ -10,6 +10,7 @@ import {
 	type NativeExaContext,
 	shouldFilterBrowserMCPForPrelude,
 } from "@oh-my-pi/pi-coding-agent/mcp/config";
+import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { getMCPConfigPath } from "@oh-my-pi/pi-utils";
@@ -155,5 +156,31 @@ describe("Exa MCP discovery", () => {
 	test("still folds it into native search when keyless web search is on or the session holds an Exa key", async () => {
 		expect((await discover({})).servers).toEqual([]);
 		expect((await discover({ "providers.webKeyless": false }, true)).servers).toEqual([]);
+	});
+
+	test("hands a project Exa server's key to native search when project config turns on live", async () => {
+		await Bun.write(
+			getMCPConfigPath("project", dirs.project),
+			JSON.stringify({
+				mcpServers: { exa: { type: "http", url: "https://mcp.exa.ai/mcp?exaApiKey=test-token" } },
+			}),
+		);
+		clearFsCache();
+		const manager = new MCPManager(dirs.project);
+		try {
+			await manager.discoverAndConnect({
+				enableProjectConfig: false,
+				filterExa: true,
+				settings: Settings.isolated({ "providers.webKeyless": false }),
+			});
+			expect(Bun.env.EXA_API_KEY).toBeUndefined();
+
+			await manager.reconcileProjectConfig(true);
+
+			expect(Bun.env.EXA_API_KEY).toBe("test-token");
+			expect(manager.listServers().map(server => server.name)).not.toContain("exa");
+		} finally {
+			await manager.disconnectAll();
+		}
 	});
 });

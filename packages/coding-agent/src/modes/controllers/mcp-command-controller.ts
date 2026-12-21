@@ -1127,7 +1127,6 @@ export class MCPCommandController {
 			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
 			settings: this.#ctx.settings,
 		});
-		applyExaApiKeyEnv(result.exaApiKeys);
 		this.#showMCPConnectionErrors(result.errors);
 	}
 
