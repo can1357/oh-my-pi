@@ -756,6 +756,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	applyAgentModelChange: (publisher, change) => settle(publisher, publisher.session.applyAgentModelChange(change)),
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),
 	reloadContext: (publisher, keepCache) => settle(publisher, publisher.session.reloadContext(keepCache)),
+	inheritableContext: publisher => publisher.session.inheritableContext(),
 	emitIrcRelayObservation: (publisher, record) => publisher.session.emitIrcRelayObservation(record),
 	watch: (publisher, on) => publisher.watch(on),
 	settleInFlightMessagePersistence: async publisher =>
@@ -774,6 +775,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		if (message) session.withdrawQueuedMessage(message);
 		publisher.schedule();
 	},
+	withdrawQueuedInput: async publisher => settle(publisher, publisher.session.withdrawQueuedInput().then(toWireData)),
 	setTodoPhases: (publisher, phases) => {
 		publisher.session.setTodoPhases(phases);
 		publisher.schedule();
@@ -823,6 +825,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	},
 	watchRawSse: (publisher, sink) => publisher.watchRawSse(sink),
 	rawSseText: publisher => publisher.rawSseText(),
+	renderTranscript: (publisher, options) => publisher.session.renderTranscript(options),
 };
 
 async function settle<T>(publisher: SessionPublisher, pending: Promise<T>): Promise<T> {

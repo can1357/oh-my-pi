@@ -16,7 +16,7 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import { type ResolvedModelRoleValue, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import type { ExtensionAskDialogResult, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
@@ -39,6 +39,7 @@ import type {
 	AgentSessionEvent,
 	UsageFallbackConfirmation,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession as LiveAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	type CustomMessage,
 	type HookMessage,
@@ -429,7 +430,14 @@ class FakeAgentSession {
 	}
 	setActiveToolsByName(_toolNames: string[]): void {}
 	setMcpServerInstructionsSource(_source: unknown): void {}
+	setHostMcpManager(_manager: unknown): void {}
 	async refreshSkillsAndCommands(): Promise<void> {}
+	readonly effectiveExtensionRoots = undefined;
+	reloadSources = LiveAgentSession.prototype.reloadSources;
+	async reloadAll(reload: () => Promise<unknown>) {
+		await reload();
+		return { head: "unchanged", errors: [] };
+	}
 	async reload(): Promise<void> {}
 	async sendCustomMessage(_message: string, _options?: unknown): Promise<void> {}
 	async sendUserMessage(_content: string, _options?: unknown): Promise<void> {}
@@ -2207,19 +2215,24 @@ describe("ACP agent", () => {
 	});
 
 	it("includes extension-registered commands in available_commands_update and excludes ACP-builtin collisions", async () => {
-		const { harness, sessionId, session } = await openSession();
+		const { harness, sessionId, session } = await openSession({ extensionRunners: true });
 		// Extension command colliding with a custom TS command; extension wins (dispatch order).
 		session.customCommands = [{ command: { name: "my-ext-cmd", description: "Custom TS version" } }];
-		// "fast" collides with an ACP builtin; "model:foo" would dispatch to the `/model` builtin.
-		(session as { extensionRunner: unknown }).extensionRunner = {
-			getRegisteredCommands: (reserved?: Set<string>) =>
-				[
-					{ name: "my-ext-cmd", description: "Extension command", handler: async () => {} },
-					{ name: "fast", description: "Would shadow builtin", handler: async () => {} },
-					{ name: "model:foo", description: "Colon-shadowed by /model", handler: async () => {} },
-				].filter(cmd => !reserved?.has(cmd.name)),
-		};
-		await promptText(harness, sessionId, "/reload keep");
+		const file = path.join(harness.cwdA, "commands.ts");
+		const source = (description: string) => `export default pi => {
+			const register = (name, description) => pi.registerCommand(name, { description, handler: async () => {} });
+			register("my-ext-cmd", ${JSON.stringify(description)});
+			register("fast", "Would shadow builtin");
+			register("model:foo", "Colon-shadowed by /model");
+		};`;
+		const load = () => loadExtensions([file], harness.cwdA);
+		const runner = session.extensionRunner!;
+		await Bun.write(file, source("Original extension command"));
+		await runner.addExtensions((await load()).extensions);
+		runner.setExtensionReloader(async () => load);
+
+		await Bun.write(file, source("Extension command"));
+		await promptText(harness, sessionId, "/reload");
 
 		const commands = advertisedCommands(harness, sessionId);
 		const names = commands.map(command => command.name);
@@ -4034,6 +4047,35 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			expect(namesOf(refreshSpy.mock.calls[0]?.[0])).toEqual([`mcp__delayed_${DELAYED_MCP_TOOL_NAME}`]);
 		} finally {
 			refreshSpy.mockRestore();
+		}
+	}, 15_000);
+
+	it("exposes record.mcpManager to the session and clears it on close (#23390)", async () => {
+		const harness = await createHarness();
+		const hostManagerSpy = spyOn(FakeAgentSession.prototype, "setHostMcpManager");
+		try {
+			const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [delayedServer] });
+			const installed = hostManagerSpy.mock.calls.at(-1)?.[0] as
+				| { getConnectedServers?: () => string[] }
+				| undefined;
+			expect(installed).toBeDefined();
+			expect(typeof installed?.getConnectedServers).toBe("function");
+
+			await harness.agent.closeSession({ sessionId: created.sessionId });
+			expect(hostManagerSpy.mock.calls.at(-1)?.[0]).toBeUndefined();
+		} finally {
+			hostManagerSpy.mockRestore();
+		}
+	}, 15_000);
+
+	it("clears host mcpManager when no MCP servers are configured (#23390)", async () => {
+		const harness = await createHarness();
+		const hostManagerSpy = spyOn(FakeAgentSession.prototype, "setHostMcpManager");
+		try {
+			await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+			expect(hostManagerSpy.mock.calls.at(-1)?.[0]).toBeUndefined();
+		} finally {
+			hostManagerSpy.mockRestore();
 		}
 	}, 15_000);
 
