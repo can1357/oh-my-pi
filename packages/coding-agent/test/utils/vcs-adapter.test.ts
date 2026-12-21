@@ -5,7 +5,7 @@ import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
-import { git } from "../helpers/ucodingagen14";
+import { git, gitEnv } from "../helpers/ucodingagen14";
 
 const repos: TempDir[] = [];
 function tempRepo(init = true): string {
@@ -145,7 +145,11 @@ try {
 	await fs.rm(dir, { recursive: true, force: true });
 }
 `;
-		const result = await $`${process.execPath} --eval ${script}`.cwd(packageRoot).quiet().nothrow();
+		const result = await $`${process.execPath} --eval ${script}`
+			.cwd(packageRoot)
+			.env(gitEnv(packageRoot))
+			.quiet()
+			.nothrow();
 		// Surface the child's output so a red run names the actual VcsError.
 		expect(result.exitCode, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`).toBe(0);
 	});
@@ -156,9 +160,16 @@ describe("test Git helper isolation", () => {
 		const repo = tempRepo();
 		const sentinel = tempRepo();
 		const externalDir = TempDir.createSync("omp-git-helper-env-");
-		repos.push(externalDir);
+		const templateDir = TempDir.createSync("omp-git-helper-template-");
+		const homeDir = TempDir.createSync("omp-git-helper-home-");
+		repos.push(externalDir, templateDir, homeDir);
 		const externalConfig = externalDir.join("gitconfig");
-		await Bun.write(externalConfig, "[user]\n\tname = External\n");
+		const externalBefore = "[user]\n\tname = External\n";
+		await Bun.write(externalConfig, externalBefore);
+		await Bun.write(templateDir.join("info", "exclude"), "tracked.txt\n");
+		await Bun.write(homeDir.join(".config", "git", "ignore"), "tracked.txt\n");
+		await Bun.write(path.join(repo, "tracked.txt"), "tracked\n");
+		const hashed = tempRepo(false);
 		const names = [
 			"GIT_DIR",
 			"GIT_COMMON_DIR",
@@ -173,8 +184,16 @@ describe("test Git helper isolation", () => {
 			"GIT_CONFIG_KEY_0",
 			"GIT_CONFIG_VALUE_0",
 			"GIT_DEFAULT_HASH",
+			"GIT_DEFAULT_REF_FORMAT",
+			"GIT_TEMPLATE_DIR",
+			"GIT_AUTHOR_DATE",
+			"GIT_COMMITTER_DATE",
+			"HOME",
+			"USERPROFILE",
+			"XDG_CONFIG_HOME",
 		] as const;
 		const saved = new Map(names.map(name => [name, process.env[name]]));
+		let commitSha = "";
 		try {
 			process.env.GIT_DIR = path.join(sentinel, ".git");
 			process.env.GIT_COMMON_DIR = path.join(sentinel, ".git");
@@ -189,20 +208,36 @@ describe("test Git helper isolation", () => {
 			process.env.GIT_CONFIG_KEY_0 = "user.name";
 			process.env.GIT_CONFIG_VALUE_0 = "Counted";
 			process.env.GIT_DEFAULT_HASH = "sha256";
+			process.env.GIT_DEFAULT_REF_FORMAT = "reftable";
+			process.env.GIT_TEMPLATE_DIR = templateDir.path();
+			process.env.GIT_AUTHOR_DATE = "not a date";
+			process.env.GIT_COMMITTER_DATE = "not a date";
+			process.env.HOME = homeDir.path();
+			process.env.USERPROFILE = homeDir.path();
+			process.env.XDG_CONFIG_HOME = homeDir.join(".config");
 
 			expect(path.resolve(repo, git(repo, "rev-parse", "--git-common-dir"))).toBe(path.resolve(repo, ".git"));
+			expect(path.resolve(repo, git(repo, "rev-parse", "--git-path", "index"))).toBe(
+				path.join(repo, ".git", "index"),
+			);
 			git(repo, "config", "user.name", "Fixture");
 			expect(git(repo, "config", "--get", "user.name")).toBe("Fixture");
-			expect(await Bun.file(externalConfig).text()).toBe("[user]\n\tname = External\n");
+			git(repo, "add", "tracked.txt");
+			git(repo, "commit", "-m", "fixture");
+			commitSha = git(repo, "rev-parse", "HEAD");
 
-			const hashed = tempRepo(false);
 			git(hashed, "init", "-q", "-b", "main");
 			expect(git(hashed, "rev-parse", "--show-object-format")).toBe("sha1");
+			expect(git(hashed, "rev-parse", "--show-ref-format")).toBe("files");
 		} finally {
 			for (const [name, value] of saved) {
 				if (value === undefined) delete process.env[name];
 				else process.env[name] = value;
 			}
 		}
+		expect(await Bun.file(externalConfig).text()).toBe(externalBefore);
+		expect(
+			await Bun.file(path.join(repo, ".git", "objects", commitSha.slice(0, 2), commitSha.slice(2))).exists(),
+		).toBe(true);
 	});
 });

@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, vi } from "bun:test";
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
@@ -164,26 +165,57 @@ export function usePlatformEnv(envKeys: readonly string[] = []): (platform: Node
 const GIT_ENV = {
 	GIT_AUTHOR_NAME: "t",
 	GIT_AUTHOR_EMAIL: "t@example.com",
+	GIT_AUTHOR_DATE: "2001-02-03T04:05:06Z",
 	GIT_COMMITTER_NAME: "t",
 	GIT_COMMITTER_EMAIL: "t@example.com",
+	GIT_COMMITTER_DATE: "2001-02-03T04:05:06Z",
 	GIT_DEFAULT_HASH: "sha1",
+	GIT_DEFAULT_REF_FORMAT: "files",
 	GIT_CONFIG_GLOBAL: "/dev/null",
 	GIT_CONFIG_SYSTEM: "/dev/null",
+	LC_ALL: "C",
+	LC_MESSAGES: "C",
 };
+const GIT_PLUMBING_ENV = [
+	"PATH",
+	"Path",
+	"SYSTEMROOT",
+	"SystemRoot",
+	"COMSPEC",
+	"ComSpec",
+	"PATHEXT",
+	"Pathext",
+	"TEMP",
+	"TMP",
+	"TMPDIR",
+] as const;
 
-/** Runs `git` in `cwd` with a fixed identity, SHA-1 fixtures, no inherited location/config environment and no user/system config; returns trimmed stdout. */
-export function git(cwd: string, ...args: string[]): string {
+/** Child environment for Git fixtures: only executable plumbing plus fixed identity, dates, hash/ref format, neutral home/config paths and C diagnostics. */
+export function gitEnv(cwd: string): Record<string, string> {
 	const env: Record<string, string> = {};
-	for (const [name, value] of Object.entries(process.env)) {
+	for (const name of GIT_PLUMBING_ENV) {
+		const value = process.env[name];
 		if (value !== undefined) env[name] = value;
 	}
-	for (const name of Object.keys(env)) {
-		const upper = name.toUpperCase();
-		if (upper === "GIT_CONFIG" || upper.startsWith("GIT_CONFIG_")) delete env[name];
-	}
+	const neutralHome = path.join(cwd, ".git", "omp-empty-home");
+	Object.assign(env, GIT_ENV, {
+		HOME: neutralHome,
+		USERPROFILE: neutralHome,
+		XDG_CONFIG_HOME: path.join(cwd, ".git", "omp-empty-xdg"),
+	});
 	stripGitRepoLocationEnv(env);
-	Object.assign(env, GIT_ENV);
-	const result = Bun.spawnSync({ cmd: ["git", ...args], cwd, env, stdout: "pipe", stderr: "pipe" });
+	return env;
+}
+
+/** Runs `git` in `cwd` with a fixed identity, SHA-1/files fixtures, no inherited Git settings and no host ignore/config files; returns trimmed stdout. */
+export function git(cwd: string, ...args: string[]): string {
+	const result = Bun.spawnSync({
+		cmd: ["git", ...args],
+		cwd,
+		env: gitEnv(cwd),
+		stdout: "pipe",
+		stderr: "pipe",
+	});
 	if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
 	return result.stdout.toString().trim();
 }
