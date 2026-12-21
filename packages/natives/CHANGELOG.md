@@ -6,6 +6,11 @@
 
 - `msysTmpAlias(path)` in `@oh-my-pi/pi-natives/path` returns the temp-dir path a POSIX `/tmp/x` names on Windows, the same one the embedded shell uses ([#23611](https://github.com/can1357/oh-my-pi/pull/23611) by [@c-w-z](https://github.com/c-w-z)).
 
+### Fixed
+
+- Fixed live voice calls hanging on macOS, and ignoring cancel, while the microphone permission prompt is unanswered ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
+- Fixed a live voice call hung up while another microphone open was pending starting capture once that open finished.
+
 ## [19.8.5] - 2026-12-20
 
 ### Fixed
