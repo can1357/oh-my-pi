@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Sarvam Token Factory as a built-in provider with Sarvam 105B and seven serverless open-weight chat models. Sign in with `/login sarvam` or set `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam))
+
+## [19.8.6] - 2026-12-20
+
+### Fixed
+
+- Stencil Cloud requests now carry up to 90 images instead of 5, and inline images stay under Cloud's 64 MiB request limit. Long sessions with screenshots no longer drop an early image on every new one and pay to re-cache the whole conversation.
+
+## [19.8.5] - 2026-12-20
+
+### Fixed
+
+- Fixed DeepSeek V4 thinking-level mapping on hosts that use the low/high/max effort scale: Medium now runs at `high` instead of `low`, and XHigh runs at `high`. Hosts that publish their own medium or xhigh levels keep them.
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
