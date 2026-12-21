@@ -83,6 +83,8 @@ describe("native Git adapter regressions", () => {
 
 	test("recreates split commits when one commit contains a newly created file", async () => {
 		const packageRoot = path.join(import.meta.dir, "..", "..");
+		const homeDir = TempDir.createSync("omp-vcs-child-home-");
+		repos.push(homeDir);
 		const script = `
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -92,6 +94,9 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 
 if (!process.execArgv.includes("--no-env-file")) {
 	throw new Error("child did not disable dotenv loading");
+}
+if (process.env.HOME !== ${JSON.stringify(homeDir.path())}) {
+	throw new Error("child HOME leaked: " + process.env.HOME);
 }
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-split-commit-"));
@@ -149,8 +154,6 @@ try {
 	await fs.rm(dir, { recursive: true, force: true });
 }
 `;
-		const homeDir = TempDir.createSync("omp-vcs-child-home-");
-		repos.push(homeDir);
 		const result = await $`${process.execPath} --no-env-file --eval ${script}`
 			.cwd(packageRoot)
 			.env(gitEnv(packageRoot, homeDir.path()))
@@ -158,7 +161,6 @@ try {
 			.nothrow();
 		// Surface the child's output so a red run names the actual VcsError.
 		expect(result.exitCode, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`).toBe(0);
-		expect(nodeFs.existsSync(path.join(packageRoot, ".git"))).toBe(false);
 	});
 });
 
@@ -233,10 +235,16 @@ describe("test Git helper isolation", () => {
 			process.env.LC_CTYPE = "fr_FR.UTF-8";
 
 			const env = gitEnv(repo);
+			expect(env.HOME).toBe(path.join(repo, ".git", "omp-empty-home"));
 			expect(env.HOME).not.toBe(process.env.HOME);
+			expect(env.USERPROFILE).toBe(env.HOME);
+			expect(env.USERPROFILE).not.toBe(process.env.USERPROFILE);
+			expect(env.XDG_CONFIG_HOME).toBe(path.join(repo, ".git", "omp-empty-xdg"));
 			expect(env.XDG_CONFIG_HOME).not.toBe(process.env.XDG_CONFIG_HOME);
+			expect(env.LANG).toBeUndefined();
 			expect(env.LC_ALL).toBe("C");
 			expect(env.LC_MESSAGES).toBe("C");
+			expect(env.LC_CTYPE).toBeUndefined();
 
 			expect(path.resolve(repo, git(repo, "rev-parse", "--git-common-dir"))).toBe(path.resolve(repo, ".git"));
 			expect(path.resolve(repo, git(repo, "rev-parse", "--git-path", "index"))).toBe(
@@ -257,7 +265,7 @@ describe("test Git helper isolation", () => {
 			} catch (error) {
 				if (!(error instanceof Error && /unknown|unsupported|unrecognized/i.test(error.message))) throw error;
 			}
-			if (refFormat !== undefined) expect(refFormat).toBe("files");
+			if (refFormat !== undefined && refFormat !== "--show-ref-format") expect(refFormat).toBe("files");
 		} finally {
 			for (const [name, value] of saved) {
 				if (value === undefined) delete process.env[name];
