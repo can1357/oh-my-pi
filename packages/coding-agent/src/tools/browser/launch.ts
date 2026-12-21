@@ -10,6 +10,8 @@ import {
 	isEnoent,
 	isRecord,
 	logger,
+	postmortem,
+	removeSyncWithRetries,
 	removeWithRetries,
 	toError,
 	untilAborted,
@@ -50,7 +52,13 @@ import stealthWorkerScript from "../puppeteer/13_stealth_worker.txt" with { type
 import { ToolError } from "../tool-errors";
 import { withDownload } from "../../downloads/activity";
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
-import { findUserDataDirInArgs, gracefulKillTreeOnce, killTreeOnce, probeCdpResponse } from "./attach";
+import {
+	findUserDataDirInArgs,
+	gracefulKillTreeOnce,
+	keptProfileCacheArgs,
+	killTreeOnce,
+	probeCdpResponse,
+} from "./attach";
 
 export const DEFAULT_VIEWPORT = { width: 1365, height: 768, deviceScaleFactor: 1.25 };
 
@@ -121,6 +129,8 @@ export const RENDERER_PRIORITY_ARGS: readonly string[] =
 	process.platform === "darwin" ? ["--disable-features=MacAllowBackgroundingRenderProcesses"] : [];
 
 const STEALTH_ACCEPT_LANGUAGE = "en-US,en";
+/** The language the stealth override claims first, which `Intl` must agree with. */
+const STEALTH_LOCALE = STEALTH_ACCEPT_LANGUAGE.split(",")[0]!;
 
 const USER_AGENT_TARGET_TIMEOUT_MS = 5_000;
 // Dedicated workers inherit their page's override; shared and service workers are targets of their own.
@@ -1050,11 +1060,12 @@ export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promis
 	// treat the profile as non-temporary, so `ChromeLauncher.cleanUserDataDir`
 	// becomes a no-op and can no longer reject its eager process-exit hook with an
 	// unhandled EBUSY when Chromium still holds the profile lock on Windows
-	// (issue #7058). `removeUserDataDir` cleans it up on our terms instead.
+	// (issue #7058). `closeLaunchedBrowser` removes it on our terms instead.
+	let browser: Browser | undefined;
 	let userDataDir: string | undefined;
 	let profileDir = findUserDataDirInArgs(launchArgs);
 	if (!profileDir) {
-		userDataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-chrome-profile-"));
+		userDataDir = await createOwnedProfile("omp-chrome-profile-", () => browser);
 		profileDir = userDataDir;
 		launchArgs.push(`--user-data-dir=${userDataDir}`);
 	}
@@ -1088,7 +1099,6 @@ export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promis
 				],
 				protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
 			});
-		let browser: Browser;
 		try {
 			browser = await launch(executablePath);
 		} catch (error) {
@@ -1096,24 +1106,21 @@ export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promis
 			if (executablePath === undefined || (await Bun.file(executablePath).exists())) throw error;
 			browser = await launch(await ensureChromiumExecutable());
 		}
-		try {
-			const wsEndpoint = pipe ? await activePortEndpoint(activePortFile, staleActivePort) : browser.wsEndpoint();
-			return { browser, wsEndpoint, userDataDir };
-		} catch (error) {
-			await closeLaunchedBrowser({ browser, userDataDir });
-			throw error;
-		}
+		const wsEndpoint = pipe ? await activePortEndpoint(activePortFile, staleActivePort) : browser.wsEndpoint();
+		return { browser, wsEndpoint, userDataDir };
 	} catch (error) {
-		if (userDataDir) await removeUserDataDir(userDataDir);
+		if (browser) await closeLaunchedBrowser({ browser, userDataDir });
+		else if (userDataDir) await removeUserDataDir(userDataDir);
 		throw error;
 	}
 }
 
 /**
- * Close a browser {@link launchHeadlessBrowser} started.
+ * Close a browser {@link launchHeadlessBrowser} started, and remove its profile
+ * folder when omp owns it.
  *
- * With an omp-owned `userDataDir` (deleted next) a graceful shutdown saves
- * nothing that survives, so the process tree is killed outright. That also
+ * With an omp-owned `userDataDir` a graceful shutdown saves nothing that
+ * survives, so the process tree is killed outright. That also
  * spares builds whose graceful shutdown never finishes (observed: Chrome for
  * Testing 150 on macOS 27 outlives both `Browser.close` and SIGTERM) the close
  * timeout plus the SIGTERM grace on every close. A caller-supplied profile
@@ -1125,8 +1132,9 @@ export async function closeLaunchedBrowser({
 	userDataDir,
 }: Pick<LaunchHeadlessResult, "browser" | "userDataDir">): Promise<void> {
 	const pid = browser.process()?.pid;
-	if (userDataDir !== undefined && pid !== undefined) {
-		await killTreeOnce(pid).catch(() => undefined);
+	if (userDataDir !== undefined) {
+		if (pid !== undefined) await killTreeOnce(pid).catch(() => undefined);
+		await removeUserDataDir(userDataDir);
 		return;
 	}
 	try {
@@ -1267,8 +1275,40 @@ export async function resolveSharedBrowserLaunchSpec(opts: {
 	});
 	return {
 		executablePath,
-		args: [...defaults.filter(arg => !ignored.has(arg)), "--no-startup-window", "--remote-debugging-port=0"],
+		args: [
+			...defaults.filter(arg => !ignored.has(arg)),
+			...keptProfileCacheArgs(),
+			"--no-startup-window",
+			"--remote-debugging-port=0",
+		],
 	};
+}
+
+/** Cancels the exit cleanup of each temporary profile this process has not removed yet, by path. */
+const profileExitCleanups = new Map<string, () => void>();
+
+/**
+ * Create a temporary Chromium profile directory. {@link removeUserDataDir} removes
+ * it once its browser is closed; a process that exits before then removes it on
+ * the way out, killing the browser `running` returns.
+ */
+export async function createOwnedProfile(prefix: string, running: () => Browser | undefined): Promise<string> {
+	const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), prefix));
+	const removeAtExit = (): void => {
+		try {
+			// An exit handler cannot wait for Chromium to close, and a running one writes its profile back. One that
+			// already exited is left alone: the OS may have given its pid to another process.
+			const child = running()?.process();
+			if (child?.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+				Process.fromPid(child.pid)?.killTree();
+			}
+			removeSyncWithRetries(dir);
+		} catch (error) {
+			warnProfileLeft(dir, error);
+		}
+	};
+	profileExitCleanups.set(dir, postmortem.register("browser-profile", removeAtExit, { exitOnly: true }));
+	return dir;
 }
 
 /**
@@ -1276,18 +1316,24 @@ export async function resolveSharedBrowserLaunchSpec(opts: {
  * window on Windows in which Chromium (or an orphaned browser subprocess) still
  * holds the profile lock. The shared temp remover centralizes retry handling
  * for EBUSY/EPERM/ENOTEMPTY; if the directory is still busy afterwards we warn
- * and leave it for a later cleanup pass rather than throwing — a shutdown cleanup
+ * and leave it for the exit cleanup rather than throwing — a shutdown cleanup
  * failure must never crash the process (issue #7058).
  */
 export async function removeUserDataDir(dir: string): Promise<void> {
 	try {
 		await removeWithRetries(dir);
+		profileExitCleanups.get(dir)?.();
+		profileExitCleanups.delete(dir);
 	} catch (error) {
-		logger.warn("Left Chromium profile directory in place after cleanup failure", {
-			dir,
-			error: error instanceof Error ? error.message : String(error),
-		});
+		warnProfileLeft(dir, error);
 	}
+}
+
+function warnProfileLeft(dir: string, error: unknown): void {
+	logger.warn("Left Chromium profile directory in place after cleanup failure", {
+		dir,
+		error: error instanceof Error ? error.message : String(error),
+	});
 }
 
 export async function applyViewport(page: Page, viewport?: Viewport): Promise<void> {
@@ -1447,6 +1493,30 @@ function wrapSession(session: CDPSession): PuppeteerCdpClient {
 	return {
 		send: async (method, params) => session.send(method as never, params as never),
 	};
+}
+
+/**
+ * Pin the ICU locale (`Intl`, `toLocaleString`) of the renderer behind `session` to `locale`, and
+ * of every out-of-process frame that attaches under it, which the page's override does not reach.
+ * Chromium no longer derives it from `--lang` on every host, and the user-agent override's accept
+ * language never touches it.
+ */
+async function pinLocale(session: CDPSession, locale: string): Promise<void> {
+	session.on("Target.attachedToTarget", event => {
+		if (event.targetInfo.type !== "iframe") return;
+		const frame = session.connection()?.session(event.sessionId);
+		// Sent before Puppeteer resumes the paused frame, so its first script already sees the locale.
+		if (frame) void pinLocale(frame, locale);
+	});
+	try {
+		await session.send("Emulation.setLocaleOverride", { locale });
+	} catch (error) {
+		// Chromium allows one locale override per renderer process: a session that already pinned
+		// this renderer (another tab's, say) keeps it, which leaves the same locale in effect.
+		logger.debug("Failed to apply locale override", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
 }
 
 async function sendUserAgentOverride(client: PuppeteerCdpClient, override: UserAgentOverride): Promise<void> {
@@ -1769,6 +1839,7 @@ const STEALTH_PROBE = `(() => {
 		plugins: navigator.plugins?.length ?? 0,
 		cores: navigator.hardwareConcurrency,
 		language: navigator.languages?.[0] ?? navigator.language,
+		locale: Intl.DateTimeFormat().resolvedOptions().locale,
 		h264: video.canPlayType('video/mp4; codecs="avc1.42E01E"'),
 		webdriver: navigator.webdriver,
 		focused: document.hasFocus(),
@@ -1787,6 +1858,8 @@ interface StealthProbe {
 	plugins: number;
 	cores: number;
 	language: string;
+	/** `Intl`'s default locale: the host's, whatever `navigator.languages` claims. */
+	locale: string;
 	h264: string;
 	webdriver: boolean;
 	focused: boolean;
@@ -1819,8 +1892,7 @@ function stealthScriptsFor(probe: StealthProbe, platform: string): readonly stri
 	if (probe.plugins === 0) scripts.push(stealthPluginsScript);
 	// A single-core report is the usual headless tell; the worker needs the same answer.
 	if (probe.cores > 0 && probe.cores < 4) scripts.push(stealthHardwareScript, stealthWorkerScript);
-	const language = STEALTH_ACCEPT_LANGUAGE.split(",")[0];
-	if (probe.language !== language) scripts.push(stealthLocaleScript, stealthWorkerScript);
+	if (probe.language !== STEALTH_LOCALE) scripts.push(stealthLocaleScript, stealthWorkerScript);
 	if (!probe.h264) scripts.push(stealthCodecsScript);
 	if (
 		probe.outerHeight <= probe.innerHeight ||
@@ -1847,6 +1919,12 @@ export interface StealthState {
 	stealthScripts?: readonly string[];
 	/** Bootstrap replayed into cross-origin (out-of-process) frames, which page-level injection misses. */
 	stealthSource?: string;
+	/**
+	 * Locale pinned through `Emulation.setLocaleOverride` so `Intl` agrees with the claimed
+	 * languages; `null` when the browser's own `Intl` locale already does. A tab's emulation
+	 * controller restores it when `tab.emulate({ locale: null })` clears a custom locale.
+	 */
+	locale?: string | null;
 }
 
 /** Apply stealth patches + UA override to a headless page. Idempotent within a tab. */
@@ -1860,8 +1938,16 @@ export async function applyStealthPatches(browser: Browser, page: Page, state: S
 	if (client) {
 		await sendUserAgentOverride(client, state.override);
 	}
-	state.stealthScripts ??= stealthScriptsFor(await probeStealth(page), state.override.platform);
-	const scripts = state.stealthScripts ?? [];
+	if (!state.stealthScripts || state.locale === undefined) {
+		const probe = await probeStealth(page);
+		state.stealthScripts ??= stealthScriptsFor(probe, state.override.platform);
+		// The host's ICU locale leaks through `Intl` beside the claimed `navigator.languages`.
+		state.locale ??= probe.locale && probe.locale !== STEALTH_LOCALE ? STEALTH_LOCALE : null;
+	}
+	// Through the page's own client, which `tab.emulate({ locale })` uses too: Chromium refuses a
+	// second session's locale override in the same renderer, but lets the owner replace it.
+	if (state.locale) await pinLocale(page.mainFrame().client, state.locale);
+	const scripts = state.stealthScripts;
 	state.stealthSource = scripts.length > 0 ? buildStealthInjectionScript(scripts) : undefined;
 	const targetState = {
 		browserSession: state.browserSession,
@@ -1870,7 +1956,6 @@ export async function applyStealthPatches(browser: Browser, page: Page, state: S
 	};
 	await configureUserAgentTargets(browser, targetState);
 	state.browserSession = targetState.browserSession;
-	state.stealthScripts ??= stealthScriptsFor(await probeStealth(page), state.override.platform);
 	// No patch needed means no bootstrap at all: every native the page can inspect stays native.
 	if (state.stealthScripts.length > 0) {
 		await page.evaluateOnNewDocument(buildStealthInjectionScript(state.stealthScripts));

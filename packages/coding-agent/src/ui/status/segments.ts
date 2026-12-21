@@ -13,6 +13,7 @@ import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { StatusLineSegmentId } from "../../config/status-line-schema";
 import { STATUS_LINE_PRESETS } from "../../modes/view-model/status-line/presets";
+import { promptCacheLook } from "../../modes/view-model/status-line/prompt-cache";
 import type { StatusLineSegmentOptions, StatusLineSettings } from "../../modes/view-model/status-line/types";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import { truncateToWidth } from "../../utils/text-width";
@@ -601,7 +602,11 @@ function usageSeg(input: SegInput): SegView | null {
 	const quota = input.facts.quota;
 	const resets = input.options.usage?.showResetCredits === false ? undefined : quota?.resetCredits;
 	const limited = quota?.limitedAccounts;
-	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !limited && !resets)) {
+	const paid = quota?.paidCredits;
+	if (
+		!quota ||
+		(!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !limited && !resets && !paid)
+	) {
 		return null;
 	}
 	const groups: TspSpan[][] = [];
@@ -633,6 +638,7 @@ function usageSeg(input: SegInput): SegView | null {
 		if (limited.resetMinutes !== undefined) spans.push(span(` (${resetSpan(limited.resetMinutes, "m")})`, "muted"));
 		groups.push(spans);
 	}
+	if (paid) groups.push([span(sanitizeStatusText(paid.balance), "warning")]);
 	if (resets) {
 		let text = `✦ ${resets.bankedCount}`;
 		if (resets.redeemableCount !== resets.bankedCount) text += ` (${resets.redeemableCount} usable)`;
@@ -859,18 +865,17 @@ export function segmentView(
 		case "cache": {
 			const cache = facts.promptCache;
 			if (!cache) return null;
-			const warm = cache.state === "warm";
+			const look = promptCacheLook(cache);
+			const warning = look === "uncached" ? "warning" : undefined;
+			const icon = look === "uncached" ? "cacheCold" : "cacheWarm";
+			// An unverified entry draws the cached glyph with a question mark: nothing confirms a read.
+			const unverified = look === "unverified";
 			return view(
 				input,
-				[
-					span(
-						warm ? glyph(input, "icon.cacheWarm") : glyph(input, "icon.cacheCold"),
-						warm ? undefined : "warning",
-					),
-				],
-				[{ icon: warm ? "cacheWarm" : "cacheCold", s: warm ? "dim" : "warning", space: "none" }],
+				[span(`${glyph(input, `icon.${icon}`)}${unverified ? "?" : ""}`, warning)],
+				[{ icon, s: warning ?? "dim", space: "none" }, ...(unverified ? [{ t: "?", s: "dim" }] : [])],
 				undefined,
-				warm ? undefined : "warning",
+				warning,
 			);
 		}
 		case "session_name": {

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ChangeJournal, type ChangeRecord } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
+import { CHANGE_BLOBS_DIR } from "@oh-my-pi/pi-coding-agent/session/artifacts-dir-entries";
 import { cleanupTempDirs, tempDir as artifactsDir } from "./helpers/tcodingagen38";
 
 const FILE = "/repo/src/a.ts";
@@ -13,9 +14,12 @@ function record(journal: ChangeJournal, before: string | null, after: string | n
 }
 
 /** What `journal` replays for {@link FILE}, as `[before, after]` per write. */
-async function replay(journal: ChangeJournal): Promise<Array<[string | null, string | null]> | undefined> {
+async function replay(
+	journal: ChangeJournal,
+	settled?: string | null,
+): Promise<Array<[string | null, string | null]> | undefined> {
 	const records = (await journal.read()).filter((entry): entry is ChangeRecord => entry.type === "change");
-	return (await journal.snapshots(records))?.map(write => [write.before, write.after]);
+	return (await journal.snapshots(records, settled))?.map(write => [write.before, write.after]);
 }
 
 async function bytesUnder(dir: string): Promise<number> {
@@ -91,5 +95,36 @@ describe("change journal", () => {
 		const third = new ChangeJournal(dir);
 		record(third, "one\nuser\ntwo\nthree\nfour\n", "five\n");
 		expect(await replay(third)).toEqual([["one\nuser\ntwo\nthree\nfour\n", "five\n"]]);
+	});
+
+	it("replays the writes HEAD lacks from HEAD's content, without the committed history before them", async () => {
+		const dir = await artifactsDir();
+		const journal = new ChangeJournal(dir);
+		record(journal, "seed\n", "a\n");
+		record(journal, "a\n", "a\nb\n");
+		record(journal, "a\nb\n", "a\nb\nc\n");
+		await journal.flush();
+		// Losing the first write's stored base breaks the whole chain, not the part after HEAD.
+		await fs.rm(path.join(dir, CHANGE_BLOBS_DIR), { recursive: true });
+
+		expect(await replay(journal)).toBeUndefined();
+		expect(await replay(journal, "a\nb\n")).toEqual([
+			["a\nb\n", "a\nb\n"],
+			["a\nb\n", "a\nb\nc\n"],
+		]);
+	});
+
+	it("finds the write HEAD holds in a checkout with CRLF line endings", async () => {
+		const dir = await artifactsDir();
+		const journal = new ChangeJournal(dir);
+		record(journal, "seed\r\n", "a\r\n");
+		record(journal, "a\r\n", "a\r\nb\r\n");
+		await journal.flush();
+		await fs.rm(path.join(dir, CHANGE_BLOBS_DIR), { recursive: true });
+
+		expect(await replay(journal, "a\n")).toEqual([
+			["a\r\n", "a\r\n"],
+			["a\r\n", "a\r\nb\r\n"],
+		]);
 	});
 });
