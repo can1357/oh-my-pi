@@ -225,8 +225,9 @@ export const promptZonesEnabled: Accessor<boolean> = () => promptZones();
 
 function syncPromptZones(): void {
 	const { state } = shownStatus();
-	const hasDroppableRecord =
-		runtime.reported !== undefined && runtime.supported && (state === "working" || state === "blocked");
+	const rootDroppable = runtime.reported !== undefined && (state === "working" || state === "blocked");
+	// Job records are `working` too, and outlive a root that went back to the prompt.
+	const hasDroppableRecord = runtime.supported && (rootDroppable || runtime.reportedJobs.size > 0);
 	promptZones.set(!hasDroppableRecord);
 }
 
@@ -260,6 +261,7 @@ export function setRunActivity(activity: RunActivity | undefined): void {
 export function setProgramStatusJobs(jobs: readonly ProgramStatusJob[]): void {
 	runtime.jobs = jobs;
 	report();
+	syncPromptZones();
 }
 
 /**
