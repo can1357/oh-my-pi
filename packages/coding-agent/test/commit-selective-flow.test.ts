@@ -693,6 +693,31 @@ describe("selective commit flow", () => {
 		);
 	});
 
+	it("keeps a link checked out as a plain file without core.symlinks, as git add does", async () => {
+		const repo = await emptyRepo();
+		await repo.git("config", "core.fileMode", "false");
+		await repo.git("config", "core.symlinks", "false");
+		await repo.seed({ "AGENTS.md": "# Agents\n" });
+		await Bun.write(repo.at(".git/link-target"), "AGENTS.md");
+		const target = (await repo.git("hash-object", "-w", ".git/link-target")).trim();
+		await repo.git("update-index", "--add", "--cacheinfo", `120000,${target},CLAUDE.md`);
+		await repo.git("commit", "-qm", "link CLAUDE.md");
+		await repo.git("checkout", "--", "CLAUDE.md");
+		expect((await fs.lstat(repo.at("CLAUDE.md"))).isFile()).toBe(true);
+
+		await repo.edit({ "CLAUDE.md": "docs/AGENTS.md" });
+		const draft = await repo.draft();
+		draft.take({ path: "CLAUDE.md" });
+		await repo.commit(draft, "docs: retargeted CLAUDE.md");
+
+		const oracleIndex = { GIT_INDEX_FILE: repo.at(".git/oracle-index") };
+		await git(repo.root, ["read-tree", "HEAD~1"], oracleIndex);
+		await git(repo.root, ["add", "-A"], oracleIndex);
+		expect(await repo.git("rev-parse", "HEAD^{tree}")).toBe(await git(repo.root, ["write-tree"], oracleIndex));
+		expect(await repo.git("ls-tree", "HEAD", "CLAUDE.md")).toMatch(/^120000 /);
+		expect(await repo.git("cat-file", "-p", "HEAD:CLAUDE.md")).toBe("docs/AGENTS.md");
+	});
+
 	it("makes the first commit of a repository without commits", async () => {
 		const repo = await emptyRepo();
 		await repo.edit({ "first.txt": "first\n", "second.txt": "second\n" });
