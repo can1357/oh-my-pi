@@ -5006,7 +5006,7 @@ export interface ReaderOutput {
 /** Configuration for one remote reader. */
 export interface ReaderRemoteBackend {
   /** Remote reader service. */
-  kind: "jina" | "firecrawl" | "parallel"
+  kind: "jina" | "firecrawl" | "parallel" | "zai"
   /** API key for the service. */
   apiKey?: string
   /** Override the service's default base URL. */

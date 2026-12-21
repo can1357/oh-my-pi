@@ -19,7 +19,6 @@ import {
 	sniffArchiveFormat,
 } from "@oh-my-pi/pi-utils/ar";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import type { Settings } from "../config/settings";
 import type { ToolSession } from "../sdk";
 import { URL_SEARCH_DIR } from "../session/artifacts-dir-entries";
 import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-output";
@@ -226,22 +225,66 @@ function buildBinaryNotice(finalUrl: string, mime: string, byteLength?: number, 
 	return `[Binary content: ${mime || "application/octet-stream"}, ${size}${failure ? `; ${failure}` : ""}] ${finalUrl}`;
 }
 
-async function remoteReaderOptions(settings: Settings) {
+/**
+ * Remote readers in priority order: Parallel, Firecrawl and Jina. Z.AI's Web
+ * Reader ({@link resolveZaiReader}) joins only while `providers.fetch` names
+ * it: it bills per call, so `auto` never reaches it. The native reader asks
+ * the configured readers only for a page behind a 2xx bot wall or one that
+ * renders to nothing, unless `providers.fetch` names an available one: that
+ * reader moves first and runs before the local rendering.
+ */
+async function remoteReaderOptions({ session, signal }: RenderContext) {
+	const { settings } = session;
 	const storage = settings.getStorage();
 	const provider = cfgProvidersFetch.get(settings);
 	const remote: ReaderRemoteBackend[] = [];
-	const [parallelKey, firecrawlKey, jinaCredential] = await Promise.all([
+	const [parallelKey, firecrawlKey, jinaCredential, zai] = await Promise.all([
 		findParallelApiKey(storage),
 		findFirecrawlApiKey(storage),
 		findCredential(storage, getEnvApiKey("jina"), "jina"),
+		provider === "zai" ? resolveZaiReader(session, signal) : Promise.resolve(undefined),
 	]);
 	if (parallelKey) remote.push({ kind: "parallel", apiKey: parallelKey });
 	if (firecrawlKey) remote.push({ kind: "firecrawl", apiKey: firecrawlKey, baseUrl: configuredFirecrawlBaseUrl() });
 	const jinaKey = jinaCredential?.trim() || undefined;
 	if (jinaKey || cfgProvidersWebKeyless.get(settings)) remote.push({ kind: "jina", apiKey: jinaKey });
+	if (zai) remote.push(zai);
 	const preferredIndex = remote.findIndex(({ kind }) => kind === provider);
 	if (preferredIndex > 0) remote.unshift(...remote.splice(preferredIndex, 1));
-	return { remote, preferRemote: provider !== "auto" && provider !== "local" };
+	// A preferred reader this session cannot use leaves the local rendering first.
+	return { remote, preferRemote: preferredIndex >= 0 };
+}
+
+/**
+ * Z.AI's Web Reader (`<origin of model.baseUrl>/api/paas/v4/reader`) on the session model's own key
+ * and host, for a `zai` or mainland `zhipu-coding-plan` model. Resolved only when `providers.fetch`
+ * names `zai`, so no GLM key or header resolution happens on ordinary fetches. The key is resolved
+ * once and the native reader sends one request: a refused read falls through to the next reader
+ * and never retries, rotates, or blocks the session's chat credential. `undefined` without a model
+ * registry, for other providers' models, and without a credential.
+ */
+async function resolveZaiReader(
+	session: ToolSession,
+	signal: AbortSignal | undefined,
+): Promise<ReaderRemoteBackend | undefined> {
+	const { modelRegistry } = session;
+	const model = session.getActiveModel?.();
+	if (!modelRegistry || (model?.provider !== "zai" && model?.provider !== "zhipu-coding-plan")) return undefined;
+	try {
+		const apiKey = await resolveApiKeyOnce(
+			modelRegistry.resolver(model, session.getSessionId?.() ?? undefined),
+			signal,
+		);
+		if (!apiKey) return undefined;
+		return {
+			kind: "zai",
+			apiKey,
+			baseUrl: new URL(model.baseUrl).origin,
+		};
+	} catch {
+		if (signal?.aborted) throw new ToolAbortError();
+		return undefined;
+	}
 }
 
 /** Matches the hosts the native reader's GitLab handler serves (`crates/web/src/sites/gitlab.rs`). */
@@ -408,7 +451,7 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 		apiUserAgent: USER_AGENT,
 		nowMs: Date.now(),
 		...(!raw && (await siteReaderOptions(url, ctx))),
-		...(!raw && (await remoteReaderOptions(session.settings))),
+		...(!raw && (await remoteReaderOptions(ctx))),
 		timeoutMs: timeout * 1000,
 		signal,
 		fetch: session.fetch,
