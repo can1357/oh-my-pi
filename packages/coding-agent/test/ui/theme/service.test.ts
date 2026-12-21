@@ -3,7 +3,6 @@ import {
 	applyTerminalCapabilities,
 	enableAutoTheme,
 	endThemePreview,
-	followSystemAppearance,
 	getAvailableThemesWithPaths,
 	getCurrentThemeName,
 	getResolvedThemeColors,
@@ -19,7 +18,6 @@ import {
 	setTheme,
 	setThemeSlot,
 	stopThemeWatcher,
-	type SystemAppearanceWatcher,
 	type ThemeChange,
 } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
@@ -176,72 +174,5 @@ describe("theme queries", () => {
 		const colors = await getResolvedThemeColors("dark");
 		for (const key in colors) expect(colors[key]).toMatch(/^#[0-9a-f]{6}$/i);
 		expect(colors.accent).toBe(currentTheme().hex("accent"));
-	});
-});
-
-describe("followSystemAppearance", () => {
-	/** A controllable appearance watcher that records how many times it was stopped. */
-	function fakeWatcher() {
-		const reports: Array<(appearance: "dark" | "light") => void> = [];
-		let stops = 0;
-		const watch: SystemAppearanceWatcher = report => {
-			reports.push(report);
-			return { stop: () => stops++ };
-		};
-		return { watch, reports, stops: () => stops };
-	}
-
-	it("re-queries the terminal background once per macOS appearance change, not for the initial report", () => {
-		const { watch, reports, stops } = fakeWatcher();
-		let refreshes = 0;
-		const dispose = followSystemAppearance({ refreshAppearance: () => refreshes++ }, { platform: "darwin", watch });
-
-		// The watcher reports the current appearance on start; that is not a change.
-		reports[0]!("dark");
-		expect(refreshes).toBe(0);
-
-		// A repeat of the same value (e.g. distributed notification + poll fallback) is not a change.
-		reports[0]!("dark");
-		expect(refreshes).toBe(0);
-
-		reports[0]!("light");
-		expect(refreshes).toBe(1);
-		reports[0]!("light");
-		expect(refreshes).toBe(1);
-
-		reports[0]!("dark");
-		expect(refreshes).toBe(2);
-
-		dispose();
-		expect(stops()).toBe(1);
-		// Late callbacks queued before the watcher stopped no longer reach the driver.
-		reports[0]!("light");
-		expect(refreshes).toBe(2);
-		dispose();
-		expect(stops()).toBe(1);
-	});
-
-	it("does not start a watcher off macOS", () => {
-		let starts = 0;
-		const watch: SystemAppearanceWatcher = () => {
-			starts++;
-			return { stop() {} };
-		};
-		const dispose = followSystemAppearance({ refreshAppearance() {} }, { platform: "linux", watch });
-		expect(starts).toBe(0);
-		dispose();
-	});
-
-	it("starts once and disables itself when the watcher cannot start", () => {
-		let attempts = 0;
-		const watch: SystemAppearanceWatcher = () => {
-			attempts++;
-			throw new Error("native appearance watcher missing");
-		};
-		const dispose = followSystemAppearance({ refreshAppearance() {} }, { platform: "darwin", watch });
-		expect(attempts).toBe(1);
-		dispose();
-		dispose();
-		expect(attempts).toBe(1);
 	});
 });
