@@ -74,7 +74,7 @@ async function startCall(
 	const controlCalls: string[] = [];
 	let busy = false;
 	let runActive = false;
-	const awaitedSends: { count: number; resolve: () => void }[] = [];
+	const awaitedSends: { done: () => boolean; resolve: () => void }[] = [];
 	/** `graceful` of each transport close: a graceful one collects the call's final usage. */
 	const closes: boolean[] = [];
 	const ended = Promise.withResolvers<Error | undefined>();
@@ -94,7 +94,7 @@ async function startCall(
 			setMuted: async () => {},
 			send: async (message: SentMessage) => {
 				sent.push(message);
-				for (const waiter of awaitedSends) if (sent.length >= waiter.count) waiter.resolve();
+				for (const waiter of awaitedSends) if (waiter.done()) waiter.resolve();
 			},
 			close: async (graceful: boolean) => {
 				closes.push(graceful);
@@ -173,7 +173,26 @@ async function startCall(
 		sends: (count: number) => {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			if (sent.length >= count) resolve();
-			else awaitedSends.push({ count, resolve });
+			else awaitedSends.push({ done: () => sent.length >= count, resolve });
+			return promise;
+		},
+		/** The run answers whatever is pending with `text` and ends. */
+		reply: (text: string) => {
+			emit!({ type: "agent_start" });
+			const message = assistant(text);
+			emit!({ type: "message_start", message });
+			emit!({ type: "message_end", message });
+			emit!({ type: "agent_end", messages: [message] });
+		},
+		/** Queues an unclaimed update behind every final and resolves once it reached the transport. */
+		flush: () => {
+			const marker = "Unrelated background note.";
+			const reached = () => sent.some(message => message.content?.some(part => part.text.includes(marker)));
+			const { promise, resolve } = Promise.withResolvers<void>();
+			awaitedSends.push({ done: reached, resolve });
+			const message = assistant(marker);
+			emit!({ type: "message_start", message });
+			emit!({ type: "message_end", message });
 			return promise;
 		},
 		emit: (event: AgentSessionEvent) => emit!(event),
@@ -706,5 +725,228 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		vi.advanceTimersByTime(60 * MINUTE);
 		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		await call.controller.stop();
+	});
+});
+
+describe("live duplicate delegations", () => {
+	const finals = (sent: SentMessage[]) =>
+		sent
+			.filter(message => message.type === "delegation.context.append" && message.channel === undefined)
+			.map(message => [message.delegation_item_id, message.content?.[0]?.text]);
+
+	test("a repeat with no caller input in between starts no second agent turn and is answered once, on the newest id", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.delegate("d2", "Check the build status");
+		call.reply("The build is green.");
+		await call.flush();
+		await call.controller.stop();
+
+		expect(call.backendSees()).toHaveLength(1);
+		expect(finals(call.sent)).toEqual([["d2", expect.stringContaining("The build is green.")]]);
+	});
+
+	test("a repeat after the first was answered is closed on its own id without a second readout", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.reply("The build is green.");
+		call.delegate("d2", "Check the build status");
+		await call.flush();
+		await call.controller.stop();
+
+		expect(call.backendSees()).toHaveLength(1);
+		expect(finals(call.sent)).toEqual([
+			["d1", expect.stringContaining("The build is green.")],
+			["d2", expect.stringContaining("Nothing new to report")],
+		]);
+	});
+
+	test("a repeat a minute after the answer runs instead of being closed from it", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.reply("The build is green.");
+		const now = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(now + 61_000);
+		call.delegate("d2", "Check the build status");
+		clock.mockRestore();
+		await call.controller.stop();
+
+		expect(call.backendSees()).toHaveLength(2);
+	});
+
+	test("a repeat after an agent update arrived runs, since the answer may be stale", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.reply("The build is green.");
+		await call.flush();
+		call.delegate("d2", "Check the build status");
+		await call.controller.stop();
+
+		expect(call.backendSees()).toHaveLength(2);
+	});
+
+	test("the request's own turn finishing after its delegation counts as caller input and the repeat runs", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.turn("user", "Check the build status.");
+		call.delegate("d2", "Check the build status");
+
+		expect(call.backendSees()).toHaveLength(2);
+		await call.controller.stop();
+	});
+
+	test("a repeat after the caller spoke again runs as its own request", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.turn("user", "Check the build status.");
+		call.turn("assistant", "Looking.");
+		call.turn("user", "Please check again.");
+		call.delegate("d2", "Check the build status");
+
+		expect(call.backendSees()).toHaveLength(2);
+		await call.controller.stop();
+	});
+
+	test("bare answers to consecutive questions each reach the agent, even with identical transcripts", async () => {
+		const call = await startCall();
+		call.turn("assistant", "Keep the old config?");
+		call.turn("user", "Yes.");
+		call.delegate("d1", "Yes");
+		call.reply("Delete the cache?");
+		call.turn("assistant", "Delete the cache?");
+		call.server({ type: "input_transcript.added", item: { text: "Yes." } });
+		call.turn("user", "Yes.");
+		call.delegate("d2", "Yes");
+		call.reply("Restart the service?");
+		call.turn("assistant", "Restart the service?");
+		call.server({ type: "input_transcript.added", item: { text: "Yes!" } });
+		call.turn("user", "Yes!");
+		call.delegate("d3", "Yes");
+
+		expect(call.backendSees()).toHaveLength(3);
+		expect(call.backendSees()[2]).toContain("Restart the service?");
+		await call.controller.stop();
+	});
+
+	test("a partial that repeats the stored words is no new caller input", async () => {
+		const call = await startCall();
+		call.server({ type: "input_transcript.added", item: { text: "check the build" } });
+		call.delegate("d1", "Check the build status");
+		call.server({ type: "input_transcript.added", item: { text: "check the build" } });
+		call.delegate("d2", "Check the build status");
+
+		expect(call.backendSees()).toHaveLength(1);
+		await call.controller.stop();
+	});
+
+	test("a new partial turn with the same short words as the finished one is new caller input", async () => {
+		const call = await startCall();
+		call.turn("user", "Yes");
+		call.delegate("d1", "Yes");
+		call.server({ type: "input_transcript.added", item: { text: "Yes" } });
+		call.delegate("d2", "Yes");
+
+		expect(call.backendSees()).toHaveLength(2);
+		await call.controller.stop();
+	});
+
+	test("a growing partial caller transcript is new input at every step", async () => {
+		const call = await startCall();
+		call.server({ type: "input_transcript.added", item: { text: "check" } });
+		call.delegate("d1", "Check the build status");
+		call.server({ type: "input_transcript.added", item: { text: "check the build" } });
+		call.delegate("d2", "Check the build status");
+
+		expect(call.backendSees()).toHaveLength(2);
+		await call.controller.stop();
+	});
+
+	test("a partial caller transcript alone reopens the request", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.reply("The build is green.");
+		call.server({ type: "input_transcript.added", item: { text: "check it" } });
+		call.delegate("d2", "Check the build status");
+
+		expect(call.backendSees()).toHaveLength(2);
+		await call.controller.stop();
+	});
+
+	test.each(["", "   "])(
+		"a finished caller turn with no words (%j) reopens a pending and an answered request",
+		async blank => {
+			const call = await startCall();
+			call.delegate("d1", "Check the build status");
+			call.turn("user", blank);
+			call.delegate("d2", "Check the build status");
+			call.reply("The build is green.");
+			call.turn("user", blank);
+			call.delegate("d3", "Check the build status");
+
+			expect(call.backendSees()).toHaveLength(3);
+			await call.controller.stop();
+		},
+	);
+
+	test("requests differing in code symbols are not duplicates", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check C++ support");
+		call.delegate("d2", "Check C# support");
+
+		expect(call.backendSees()).toHaveLength(2);
+		await call.controller.stop();
+	});
+
+	test.each([
+		["Run git grep -l TODO", "Run git grep -L TODO"],
+		["Explain Ruby Array#sort", "Explain Ruby Array#sort!"],
+		["Check the build status", "check the build status."],
+	])("requests that differ at all (%j, %j) are not duplicates", async (first, second) => {
+		const call = await startCall();
+		call.delegate("d1", first);
+		call.delegate("d2", second);
+
+		expect(call.backendSees()).toHaveLength(2);
+		await call.controller.stop();
+	});
+
+	test("a caller barge-in counts as input even before any transcript arrives", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Yes");
+		call.reply("Delete the cache?");
+		call.server({ type: "turn.interrupted", heard_text: "Delete the", full_text: "Delete the cache?" });
+		call.delegate("d2", "Yes");
+
+		expect(call.backendSees()).toHaveLength(2);
+		await call.controller.stop();
+	});
+
+	test("a repeat is not folded into an older request when another request came in between", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.delegate("d2", "Which port is it on");
+		call.delegate("d3", "Check the build status");
+
+		expect(call.backendSees()).toHaveLength(3);
+		await call.controller.stop();
+	});
+
+	test("an answer given to another request is never replayed for an earlier one", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Fix the login");
+		call.emit({ type: "agent_start" });
+		call.setBusy(true);
+		call.delegate("d2", "Which port");
+		call.answer(assistant("Port 8080."));
+		call.delegate("d3", "Fix the login");
+		call.answer(assistant("Login fixed."));
+		await call.flush();
+		await call.controller.stop();
+
+		expect(call.backendSees()).toHaveLength(3);
+		expect(finals(call.sent)).toEqual([
+			["d2", expect.stringContaining("Port 8080.")],
+			["d3", expect.stringContaining("Login fixed.")],
+		]);
 	});
 });

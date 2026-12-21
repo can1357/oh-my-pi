@@ -19,6 +19,7 @@
 - Long sessions spend less time saving messages between tool calls ([#22680](https://github.com/can1357/oh-my-pi/pull/22680) by [@itskaism](https://github.com/itskaism)).
 - Long sessions spend less time finding the last compaction during turn checks and prompt-cache bridge estimates ([#23024](https://github.com/can1357/oh-my-pi/pull/23024) by [@itskaism](https://github.com/itskaism)).
 - Stdio MCP servers are now shared across concurrent omp sessions by default, including handshake-era servers, so sessions reuse one process instead of starting one per session.
+- Live voice sessions now hold delegated results, progress and agent updates while you speak, judged from partial transcripts as they arrive, and send them in order once your turn has ended (15 s at most), so the voice answers you instead of reading a result over you. Updates also wait until the voice has stopped speaking. Set `live.holdContextWhileUserSpeaks` to `false` to send them at once. Route switches now also send a held answer as an update and drop control results of the old media, with or without the hold ([#22382](https://github.com/can1357/oh-my-pi/pull/22382) by [@svnscha](https://github.com/svnscha))
 
 ### Fixed
 
@@ -30,6 +31,7 @@
 - In Tern, a chat woken from hibernation keeps showing its conversation until it is back, instead of switching to an empty chat with only the welcome card while omp loads.
 - A command that writes into a file or pipe instead of printing (`cmd > build.log`, `cmd | tail`) now shows that output live, under the file's name, on its bash card and in a wait card's job console, instead of "No output yet". This also covers a finished background job that printed nothing itself, where the "(no output)" notice used to show, in the jobs sheet too.
 - Local HTML files that declare no charset no longer show garbled text such as `Â·` for `·` in browser tabs driven through Chromium (omp's own Chromium, an attached Chrome, or the relay). A page that is valid UTF-8 now loads as UTF-8, while pages that name their own encoding or aren't UTF-8 load as before.
+- Fixed `/live` voice calls running the same request twice when the voice model repeats a delegation before you speak again. The repeat now starts no second agent turn and is closed without a second readout of the answer, as long as no speech from you was detected in between and the answer is under a minute old with no agent update since. Anything detected between two identical requests, any other request in between, or a stale answer makes the repeat run ([#23745](https://github.com/can1357/oh-my-pi/pull/23745) by [@svnscha](https://github.com/svnscha))
 
 ### Fixed
 
