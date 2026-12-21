@@ -4,15 +4,14 @@
 
 ### Changed
 
-- On macOS, Windows and X11, the agent cursor is now a pixel arrow that fills on press and leaves a short trail during drags. Its rim stays lit until release ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
+- On macOS, Windows, and X11, the agent cursor is now a pixel arrow that fills on press, stays outlined until release, and leaves a short trail while dragging ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ### Fixed
 
-- Fixed live voice calls hanging on macOS, and ignoring cancel, while the microphone permission prompt is unanswered ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
-- Fixed a live voice call hung up while another microphone open was pending starting capture once that open finished.
-- Fixed the macOS agent cursor appearing over your other windows when the agent works in a window behind them ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
-- On macOS, the shell now uses the low byte of external commands' exit codes like Bash, so an exit of 256 counts as success ([#23430](https://github.com/can1357/oh-my-pi/pull/23430) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed `PowerAssertion` on Linux blocking the screensaver, screen lock and monitor power-off during every agent turn: `idle` and `system` now take a login1 `sleep` inhibitor, and screen inhibition is left to `display` ([#21908](https://github.com/can1357/oh-my-pi/issues/21908))
+- Fixed live voice calls hanging on macOS while waiting for microphone permission. Canceling now works while the prompt is open, and ending a call while microphone access is pending no longer lets recording start afterward ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
+- Fixed the macOS agent cursor appearing over foreground windows when the agent is working in a window behind them ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
+- The macOS shell now handles external command exit codes like Bash, using only the lowest eight bits. For example, an exit code of 256 is treated as success ([#23430](https://github.com/can1357/oh-my-pi/pull/23430) by [@will-bogusz](https://github.com/will-bogusz)).
+- On Linux, `PowerAssertion` modes `idle` and `system` now prevent sleep without blocking the screensaver, screen lock, or monitor power-off during agent turns. Use `display` to prevent those screen behaviors ([#21908](https://github.com/can1357/oh-my-pi/issues/21908)).
 
 ## [19.8.5] - 2026-12-20
 
@@ -2417,10 +2416,4 @@
 
 - Changed local native build profile from `dev` to `local` for non-CI builds, updating the profile used by the build and local build output label
 
-## [14.4.2] - 2026-04-26
-
-### Removed
-
-- Removed the `chunk` napi module (`ChunkState`, chunk schema, chunk rendering, chunk edit) and dropped `generate_chunk_schema()` from the build script
-
-Older entries are archived in [packages/natives/CHANGELOG.md@5a277aea7765](https://github.com/can1357/oh-my-pi/blob/5a277aea77656337e2d51aa749b28fe98e0a6c0d/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@b7cccf0300c8](https://github.com/can1357/oh-my-pi/blob/b7cccf0300c8990c80486e09a3f5d174f079d145/packages/natives/CHANGELOG.md).
