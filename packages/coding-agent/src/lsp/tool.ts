@@ -476,10 +476,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			lspRoot = await resolveLspRoot(this.session.cwd, targetPath, sessionPolicy);
 		} catch (error) {
 			if (!(error instanceof UnsafeLspRootError)) throw error;
-			// Independent linters do not initialize or index an LSP workspace.
+			// Independent linters do not initialize or index an LSP workspace, and a file in no
+			// project can still be renamed: the unsafe cwd's config holds no server to ask.
 			const fallback = getConfig(this.session.cwd, sessionPolicy);
 			const servers = targetPath ? getServersForFile(fallback, targetPath) : [];
-			if (action !== "status" && (action !== "diagnostics" || servers.length === 0)) {
+			if (action !== "status" && action !== "rename_file" && (action !== "diagnostics" || servers.length === 0)) {
 				throw error;
 			}
 			lspRoot = { root: this.session.cwd, policy: sessionPolicy };

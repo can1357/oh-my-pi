@@ -792,6 +792,16 @@ describe("lsp regressions", () => {
 			expect(state).not.toContain(venv);
 		});
 
+		it("renames a file that belongs to no project when cwd is a non-repository home", async () => {
+			const home = os.homedir();
+			const file = path.join(home, "loose.md");
+			fs.writeFileSync(file, "loose\n");
+			const text = await runLsp({ action: "rename_file", file, new_name: path.join(home, "moved.md") }, home);
+			expect(text).toContain("no language server handles these files");
+			expect(fs.existsSync(file)).toBe(false);
+			expect(fs.readFileSync(path.join(home, "moved.md"), "utf8")).toBe("loose\n");
+		});
+
 		it("refuses workspace-wide calls and files outside a project from a shared cwd", async () => {
 			const tool = new LspTool(makeLspSession(os.tmpdir()));
 			await expect(
