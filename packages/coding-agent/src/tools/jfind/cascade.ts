@@ -230,6 +230,8 @@ class Cascade {
 	readonly #options: CascadeOptions;
 	/** Caller cancellation and the deadline: every request and scan stops on either. */
 	readonly #signal: AbortSignal | undefined;
+	/** One scope per search: a wave deadline's timeout cooldown lasts for this run, not the whole session. */
+	readonly #timeoutScope = {};
 	readonly stats: FindStats = {
 		listed: 0,
 		requests: 0,
@@ -282,7 +284,9 @@ class Cascade {
 		const started = performance.now();
 		try {
 			// A judge that settles after the abort is not waited for, so nothing reaches the stats once the call ended.
-			const result = await untilAborted(signal, () => judge.judge(request, { signal }));
+			const result = await untilAborted(signal, () =>
+				judge.judge(request, { signal, timeoutScope: this.#timeoutScope }),
+			);
 			this.stats.requests++;
 			this.stats.apiMs += performance.now() - started;
 			this.stats.inputTokens += result.usage.input;
