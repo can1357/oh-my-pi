@@ -653,7 +653,7 @@ export class EventController {
 			ttsr_triggered: e => this.#handleTtsrTriggered(e),
 			todo_reminder: e => this.#handleTodoReminder(e),
 			todo_auto_clear: e => this.#handleTodoAutoClear(e),
-			// The panel already refreshes from the tool result that caused the change.
+			// The panel refreshes itself: from `todo` and `eval` tool results, and directly on `/todo`.
 			todo_updated: async () => {},
 			irc_message: e => this.#handleIrcMessage(e),
 			notice: e => this.#handleNotice(e),

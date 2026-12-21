@@ -13,6 +13,7 @@
 - Connect Sarvam Token Factory models with `/login sarvam` or `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam))
 - Desktop and Chrome relay cursors now show the acting agent's colors. Choose a light or dark arrow with `tools.agentCursorStyle` ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
 - RPC dictation sends `dictation_levels` frames with the microphone level of the capture while it records, at most every 100 ms, so clients can show that the microphone hears the user ([#23476](https://github.com/can1357/oh-my-pi/pull/23476) by [@pasquale95](https://github.com/pasquale95))
+- RPC sends a `todo_updated` event with the new list when it changes outside the `todo` tool (an eval cell, `/todo`, `set_todos`), including inside subagents, so clients can follow a subagent's plan live; ACP clients get the same change as a plan update ([#23533](https://github.com/can1357/oh-my-pi/pull/23533) by [@pasquale95](https://github.com/pasquale95))
 
 ### Changed
 
@@ -41,7 +42,6 @@
 ### Fixed
 
 - `omp update` now updates through mise under the tool name your mise config uses (such as the `oh-my-pi` shorthand) instead of overwriting the binary ([#23624](https://github.com/can1357/oh-my-pi/pull/23624) by [@a-glapinski](https://github.com/a-glapinski)).
-- RPC sends a `todo_updated` event with the new list when it changes outside the `todo` tool (an eval cell, `/todo`, `set_todos`), including inside subagents, so clients can follow a subagent's plan live ([#23533](https://github.com/can1357/oh-my-pi/pull/23533) by [@pasquale95](https://github.com/pasquale95))
 
 ## [19.8.6] - 2026-12-20
 

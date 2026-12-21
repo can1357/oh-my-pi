@@ -4917,7 +4917,7 @@ func (v TodoAutoClearEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"todo_auto_clear"`, nil)
 }
 
-// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos` on a local session. A direct `todo` call reports its list in its tool result.
+// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.
 type TodoUpdatedEvent struct {
 	Phases []TodoPhase `json:"phases"`
 }

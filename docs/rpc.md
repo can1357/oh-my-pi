@@ -945,7 +945,7 @@ Common event types:
 - `advisor_cost_changed`, `advisor_yielded`
 - `advisor_catchup_start` (`advisors`: the named advisors the run is parked on), `advisor_catchup_end`
 - `ttsr_triggered` (rule injection)
-- `todo_reminder`, `todo_auto_clear`
+- `todo_reminder`, `todo_auto_clear`, `todo_updated` (`phases`: the list after a change made outside the `todo` tool result, such as a `todo` call inside an eval cell, `/todo`, or `set_todos`)
 - `irc_message`, `notice`, `goal_updated`
 - `queue_update`
 

@@ -266,6 +266,8 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 		}
 		case "todo_auto_clear":
 			return [toSessionNotification(sessionId, { sessionUpdate: "plan", entries: [] })];
+		case "todo_updated":
+			return [toSessionNotification(sessionId, toPlanUpdate(event.phases))];
 		default:
 			return [];
 	}
@@ -409,6 +411,10 @@ function mapTodoResultToPlanUpdate(
 	if (!Array.isArray(phases)) {
 		return undefined;
 	}
+	return toPlanUpdate(phases);
+}
+
+function toPlanUpdate(phases: unknown[]): SessionUpdate {
 	return {
 		sessionUpdate: "plan",
 		entries: extractTodoEntries(phases).map(todo => ({

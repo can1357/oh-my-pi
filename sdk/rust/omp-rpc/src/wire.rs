@@ -4296,7 +4296,7 @@ pub struct TodoReminderEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TodoAutoClearEvent {}
 
-/// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos` on a local session. A direct `todo` call reports its list in its tool result.
+/// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TodoUpdatedEvent {
 	pub phases: Vec<TodoPhase>,
@@ -4388,7 +4388,7 @@ pub enum RpcAgentEvent {
 	TtsrTriggered(TtsrTriggeredEvent),
 	TodoReminder(TodoReminderEvent),
 	TodoAutoClear(TodoAutoClearEvent),
-	/// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos` on a local session. A direct `todo` call reports its list in its tool result.
+	/// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.
 	TodoUpdated(TodoUpdatedEvent),
 	IrcMessage(IrcMessageEvent),
 	Notice(NoticeEvent),
