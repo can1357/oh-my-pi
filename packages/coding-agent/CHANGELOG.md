@@ -7,6 +7,8 @@
 - Added the "Thinking titles instead of summaries" setting (`thinkingTitles`), which shows what Claude is working on in the thinking block and the working line while it thinks.
 - Added Grok Voice 3.0 for `/live` calls on Stencil Cloud: set `live.model` to `xai/grok-voice-3.0`. It uses this machine's microphone and speaker, not a remote viewer's.
 - `generate_image` now works with only a Stencil login, using Grok Imagine Image 2.0 when no other image provider is available.
+- Mid-turn asides can be minimized to one line with `Alt+S` (`app.btw.fold`) or, in Tern, the minimize button. They also minimize on their own when you send another aside or the agent finishes its turn; a request passed to the agent stays visible
+- In Tern, `Alt+S` also minimizes a `/btw` note when it is newer than the latest aside
 
 ### Changed
 
@@ -16,6 +18,7 @@
 
 - Fixed thinking titles appearing cut off or unmarked when secret obfuscation is enabled; each title now arrives whole with secrets masked
 - Tern shows the live `Thinking…` row with Hide Thinking Blocks on, without showing reasoning text or leaving a row in history ([#23830](https://github.com/can1357/oh-my-pi/issues/23830)).
+- In Tern, a `/btw` question asked after a mid-turn aside now appears below it instead of above
 
 ## [19.8.8] - 2026-12-21
 
