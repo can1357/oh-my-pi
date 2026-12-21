@@ -60,6 +60,7 @@ import {
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
 import { DAEMON_WORKER_ARG } from "./daemon/protocol";
+import { runMcpCli } from "./mcp/cli-client";
 import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
 import { listenForPerfWindows } from "./perf/thread-listener";
 import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
@@ -537,6 +538,8 @@ export async function runCli(argv: string[]): Promise<void> {
 	if (isNativeShell(argv[0])) {
 		await runNativeShell(argv);
 	}
+	// `omp mcp …` talks to the calling session's socket; its argv (`--help` included) is the tool's.
+	if (argv[0] === "mcp") await runMcpCli(argv.slice(1));
 	// A shell process (a named service, a pty command): the argv after the
 	// selector is its own, its command's flags included, so it dispatches
 	// before anything reads flags out of it.

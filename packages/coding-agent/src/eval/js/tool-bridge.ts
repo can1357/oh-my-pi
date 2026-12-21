@@ -364,7 +364,12 @@ async function runEvalMcpCall(args: unknown, options: ToolBridgeOptions): Promis
 	if (!isEvalNamespaceTool(tool)) throw new ToolError(`${request.label} is not an MCP namespace method`);
 	const { result } = await runSessionTool(tool, request.args, options);
 	try {
-		const value = await mcpNamespaceValue(request.label, result, options.session.localProtocolOptions ?? {});
+		const value = await mcpNamespaceValue(
+			request.label,
+			result,
+			options.session.localProtocolOptions ?? {},
+			request.structured,
+		);
 		options.emitStatus?.({ op: request.label });
 		return value;
 	} catch (error) {

@@ -77,6 +77,14 @@ export function sessionShellEnv(session: { id?: string | null; file?: string | n
 	return { PI_SESSION_ID: session.id ?? "", PI_SESSION_FILE: session.file ?? "" };
 }
 
+/** Derives a persistent shell's session env and the snapshot it sources from the shared ones. */
+export interface ShellLayer {
+	env(env: Record<string, string>): Record<string, string>;
+	/** One command's env override; a PATH it carries (a direnv `.envrc`'s) keeps the layer's directories. */
+	commandEnv(env: Record<string, string>): Record<string, string>;
+	snapshot(path: string | null): string | null;
+}
+
 export interface BashExecutorOptions {
 	cwd?: string;
 	/** Milliseconds before aborting the command; 0 disables the executor deadline. */
@@ -118,6 +126,8 @@ export interface BashExecutorOptions {
 	gitGuard?: boolean;
 	/** ovnfs command for the git guard's separate-checkout guidance. */
 	ovnfs?: string;
+	/** Per-session layer over the shell config: the persistent shell's session env and snapshot (`mcp.cliShims`). */
+	shellLayer?: ShellLayer;
 	/**
 	 * Filesystem for `scheme://` paths in this run of the embedded shell (a URL
 	 * `cwd` included). External shells and processes never see it.
@@ -930,7 +940,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// the configured shell `prefix` after any `unset -v` it prepends. A URL cwd
 	// has no `.envrc` on the host. The rc snapshot is independent, so both load
 	// concurrently.
-	const [snapshotPath, preflight] = await Promise.all([
+	const [sharedSnapshotPath, preflight] = await Promise.all([
 		bashShell ? getOrCreateSnapshot(shell, shellEnv) : null,
 		applyDirenvPreflight(command, commandCwd ?? process.cwd(), {
 			callerEnv: options?.env,
@@ -941,7 +951,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			commandPrefix: prefix,
 		}),
 	]);
-	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
+	const snapshotPath = options?.shellLayer ? options.shellLayer.snapshot(sharedSnapshotPath) : sharedSnapshotPath;
+	const nonInteractiveEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
+	const commandEnv = options?.shellLayer?.commandEnv(nonInteractiveEnv) ?? nonInteractiveEnv;
 	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
 	// paths, and the embedded shell runs the POSIX line better directly.
@@ -1028,9 +1040,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 	// The embedded shell reads its builtin switches from the session env; a
 	// different env also keys a separate persistent session.
+	const baseSessionEnv = options?.shellLayer?.env(shellEnv) ?? shellEnv;
 	const sessionEnv = options?.gitGuard
-		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
-		: shellEnv;
+		? { ...baseSessionEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
+		: baseSessionEnv;
 	// Daemon-backed commands like ovnfs report over the touch channel even on Linux: the writes
 	// happen outside the invoking process tree. Only interpreter preloads are redundant with seccomp.
 	const touchTracked = Boolean(options?.filesystem?.onFileChange);

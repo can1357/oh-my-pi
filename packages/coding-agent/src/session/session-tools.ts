@@ -266,6 +266,10 @@ interface SessionToolsOptions {
 	 * while `eval` is top-level; read at every apply.
 	 */
 	bindsMcpToEval?: () => boolean;
+	/** Whether enabled MCP tools present as PATH shims (`mcp.cliShims`) while `bash` is top-level; read at every apply. */
+	bindsMcpToCli?: () => boolean;
+	/** CLI-bound names of the construction slate ({@link SessionTools.getCliBoundToolNames}). */
+	cliBoundToolNames?: Iterable<string>;
 	/** Live `mcp.namespaceThreshold`: MCP servers with more tools present as one namespace (0 disables). */
 	mcpNamespaceThreshold?: () => number;
 	/** Eval-bound names of the construction slate ({@link SessionTools.getEvalBoundToolNames}). */
@@ -739,9 +743,12 @@ export class SessionTools {
 	#enabledToolNames = new Set<string>();
 	/** Enabled MCP tools presented only as eval namespace methods: neither top-level nor a tool command. */
 	#evalBoundNames = new Set<string>();
+	/** Enabled MCP tools presented only as `mcp.cliShims` shell commands. */
+	#cliBoundNames = new Set<string>();
 	/** Enabled mountable tools presented top-level only because `bash`, the command transport, is not enabled. */
 	#transportDemotedNames = new Set<string>();
 	#bindsMcpToEval: SessionToolsOptions["bindsMcpToEval"];
+	#bindsMcpToCli: SessionToolsOptions["bindsMcpToCli"];
 	/**
 	 * Tool command names the current base system prompt renders in its catalog
 	 * (the last rebuild's {@link BuildSystemPromptResult.toolCommandCatalogNames}). Consulted
@@ -843,6 +850,7 @@ export class SessionTools {
 		this.#modelInstructions = options.modelInstructions;
 		this.#getMcpServerInstructions = options.getMcpServerInstructions;
 		this.#bindsMcpToEval = options.bindsMcpToEval;
+		this.#bindsMcpToCli = options.bindsMcpToCli;
 		this.#mcpNamespaceThreshold = options.mcpNamespaceThreshold;
 		this.#toolCommands = options.toolCommands;
 		if (this.#toolCommands && this.#toolCommands.tools !== this.#toolRegistry) {
@@ -870,6 +878,10 @@ export class SessionTools {
 		for (const name of this.#toolCommands?.mountedNames ?? []) this.#enabledToolNames.add(name);
 		for (const name of options.evalBoundToolNames ?? []) {
 			this.#evalBoundNames.add(name);
+			this.#enabledToolNames.add(name);
+		}
+		for (const name of options.cliBoundToolNames ?? []) {
+			this.#cliBoundNames.add(name);
 			this.#enabledToolNames.add(name);
 		}
 		this.#presentedMounts = this.#collectPresentedMounts();
@@ -1214,6 +1226,7 @@ export class SessionTools {
 				mappings: projection.mappings.map(mapping => [mapping.label, mapping.path] as const),
 				hasOmittedMappings: projection.hasOmittedMappings,
 				commands: commands.map(command => [command.name, command.tree.size] as const),
+				...(this.#cliBoundNames.size > 0 ? { cli: [...this.#cliBoundNames].sort() } : {}),
 			}) ?? "{}"
 		);
 	}
@@ -1266,6 +1279,11 @@ export class SessionTools {
 	/** Enabled MCP tools presented as eval namespace methods (`mcp.evalNamespaces`); the SDK builds their preludes. */
 	getEvalBoundToolNames(): string[] {
 		return [...this.#evalBoundNames];
+	}
+
+	/** Enabled MCP tools presented as `mcp.cliShims` shell commands; the SDK serves and shims them. */
+	getCliBoundToolNames(): string[] {
+		return [...this.#cliBoundNames];
 	}
 
 	/** Whether the edit tool is registered. */
@@ -1865,10 +1883,18 @@ export class SessionTools {
 						.map(({ name }) => name)
 				: [],
 		);
+		const cliBound = new Set(
+			selectedTools.some(({ name }) => name === "bash") && this.#bindsMcpToCli?.() === true
+				? selectedTools
+						.filter(({ name, tool }) => isEvalNamespaceTool(tool) && !(exclusive && evalBound.has(name)))
+						.map(({ name }) => name)
+				: [],
+		);
 		const mountEligible = selectedTools.filter(
 			({ name, tool }) =>
 				this.#toolCommands !== undefined &&
 				!(exclusive && evalBound.has(name)) &&
+				!cliBound.has(name) &&
 				!isPresentationPinned(name) &&
 				isMountableAsToolCommand(tool),
 		);
@@ -1879,7 +1905,7 @@ export class SessionTools {
 		const tools: AgentTool[] = [];
 		const validToolNames: string[] = [];
 		for (const { name, tool } of selectedTools) {
-			if (mountNames.has(name) || evalBound.has(name)) continue;
+			if (mountNames.has(name) || evalBound.has(name) || cliBound.has(name)) continue;
 			tools.push(this.#wrapToolForAcpPermission(tool));
 			validToolNames.push(name);
 		}
@@ -1899,9 +1925,11 @@ export class SessionTools {
 		const previousActiveToolNames = this.getActiveToolNames();
 		const previousEnabledToolNames = this.#enabledToolNames;
 		const previousEvalBoundNames = this.#evalBoundNames;
+		const previousCliBoundNames = this.#cliBoundNames;
 		const previousTransportDemotedNames = this.#transportDemotedNames;
-		this.#enabledToolNames = new Set([...validToolNames, ...mountNames, ...evalBound]);
+		this.#enabledToolNames = new Set([...validToolNames, ...mountNames, ...evalBound, ...cliBound]);
 		this.#evalBoundNames = evalBound;
+		this.#cliBoundNames = cliBound;
 		this.#transportDemotedNames = transportDemotedNames;
 		this.#setMountedNames(mountNames);
 		this.#setActiveToolNames?.(validToolNames);
@@ -1936,6 +1964,7 @@ export class SessionTools {
 			this.#setActiveToolNames?.(previousActiveToolNames);
 			this.#enabledToolNames = previousEnabledToolNames;
 			this.#evalBoundNames = previousEvalBoundNames;
+			this.#cliBoundNames = previousCliBoundNames;
 			this.#transportDemotedNames = previousTransportDemotedNames;
 			throw error;
 		}
@@ -1945,6 +1974,7 @@ export class SessionTools {
 			this.#setActiveToolNames?.(previousActiveToolNames);
 			this.#enabledToolNames = previousEnabledToolNames;
 			this.#evalBoundNames = previousEvalBoundNames;
+			this.#cliBoundNames = previousCliBoundNames;
 			this.#transportDemotedNames = previousTransportDemotedNames;
 			return;
 		}

@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 
 /** One invocation of a tool command in the embedded shell. */
 export interface ToolCliRequest {
@@ -838,6 +838,15 @@ export async function parseToolArgs(
 
 function errorResult(name: string, message: string, exitCode: number): ToolCliResult {
 	return { stdout: "", stderr: `${name}: ${message}\n`, exitCode };
+}
+
+/** Whether {@link parseToolArgs} reads stdin for `argv`: `-` before `--`, alone or as a flag's value (`--json=-`). */
+export function toolArgvReadsStdin(argv: readonly string[]): boolean {
+	for (const argument of argv) {
+		if (argument === "--") return false;
+		if (argument === "-" || (argument.startsWith("--") && argument.endsWith("=-"))) return true;
+	}
+	return false;
 }
 
 /** Whether the command line requests help before the end-of-options marker. */

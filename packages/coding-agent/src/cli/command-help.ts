@@ -175,6 +175,17 @@ export const setupHelp = {
 	description: "Run onboarding setup or install dependencies for optional features",
 } satisfies CommandMetadata;
 
+export const mcpHelp = {
+	description: "List, describe, or call the calling session's MCP tools (mcp.cliShims)",
+	args: {
+		args: {
+			kind: "string",
+			description: "list [--json] [<server>] | describe <server.tool> | call <server.tool> [ARGS]",
+			multiple: true,
+		},
+	},
+} satisfies CommandMetadata;
+
 export const shellHelp = { description: "Interactive shell console" } satisfies CommandMetadata;
 
 const NATIVE_SHELL_DESCRIPTIONS = {

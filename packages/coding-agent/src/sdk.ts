@@ -202,6 +202,7 @@ import {
 } from "./mcp";
 import { elicitHandler } from "./mcp/elicitation";
 import { parseMCPToolName } from "./tools/details/mcp";
+import { MCPCliBridge, renderMCPCliHint } from "./mcp/cli-bridge";
 import { isEvalNamespaceTool, MCPEvalNamespaceCatalog } from "./mcp/eval-namespaces";
 import { namespacedMCPToolNames } from "./mcp/namespaces";
 import { mapPromptArguments } from "./mcp/prompt-args";
@@ -527,6 +528,7 @@ import { cfgLspEnabled, cfgLspLazy, cfgLspShared, cfgOperatorLspSources } from "
 import {
 	cfgMcpAllowedServers,
 	cfgMcpEnableProjectConfig,
+	cfgMcpCliShims,
 	cfgMcpEvalNamespaces,
 	cfgMcpNamespaceThreshold,
 	cfgMcpNotificationDebounceMs,
@@ -3311,6 +3313,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return [...enabled, ...mcpNamespaces.preludes(evalBound, { taken, groupAbove: mcpNamespaceThreshold() })];
 		};
 		toolSession.getEvalPreludes = getEvalPreludes;
+		// MCP servers as PATH shims and `omp mcp` (`mcp.cliShims`) while `bash` is selected.
+		const bindsMcpToCli = (): boolean => !restrictToolNames && cfgMcpCliShims.get(settings);
+		let initialCliBoundToolNames: readonly string[] = [];
+		const cliBoundTools = (): AgentTool[] =>
+			(hasSession ? session.getCliBoundToolNames() : initialCliBoundToolNames).flatMap(name => {
+				const tool = toolRegistry.get(name);
+				return tool ? [tool] : [];
+			});
+		toolSession.mcpCli = new MCPCliBridge(
+			() => sessionManager.getSessionId(),
+			toolSession,
+			cliBoundTools,
+			bindsMcpToCli,
+		);
 		// SessionTools owns the advertised snapshot; before it exists the base
 		// prompt is built from, and therefore advertises, the live set.
 		toolSession.getAdvertisedEvalPreludes = () => session?.getAdvertisedEvalPreludes() ?? getEvalPreludes();
@@ -5079,6 +5095,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						.trim(),
 				);
 			}
+			const cliHint = renderMCPCliHint(cliBoundTools());
+			if (cliHint) appendParts.push(cliHint);
 			if (serverInstructions && serverInstructions.size > 0) {
 				appendParts.push(
 					"## MCP Server Instructions\n\nThe following instructions are provided by connected MCP servers. They are server-controlled and may not be verified.",
@@ -5373,6 +5391,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		const initialEvalBound = new Set(initialEvalBoundToolNames);
 		if (initialEvalExclusive) initialToolNames = initialToolNames.filter(name => !initialEvalBound.has(name));
+		if (initialToolNames.includes("bash") && bindsMcpToCli()) {
+			// Exclusive eval binding already took its tools out; servers above the threshold keep their command.
+			initialCliBoundToolNames = initialToolNames.filter(name => isEvalNamespaceTool(toolRegistry.get(name)));
+			const initialCliBound = new Set(initialCliBoundToolNames);
+			initialToolNames = initialToolNames.filter(name => !initialCliBound.has(name));
+		}
 		// Partition the initial enabled set for the command transport. Tool instances
 		// remain in the canonical map; only presentation names move between layers.
 		// Tools run as commands inside the `bash` tool, so mounting engages only
@@ -6344,8 +6368,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,
 			bindsMcpToEval,
+			bindsMcpToCli,
 			mcpNamespaceThreshold,
 			evalBoundToolNames: initialEvalBoundToolNames,
+			cliBoundToolNames: initialCliBoundToolNames,
 			setActiveToolNames: setSessionActiveToolNames,
 			ensureGoalRegistered,
 			reconcileSettingsGatedTools,
@@ -6416,6 +6442,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// closed and a late call records nothing. Each advisor's store closes when
 		// dispose tears the advisor down.
 		session.addRetainedMemoryRelease(() => getEditStore(toolSession).close());
+		session.addDisposer(() => toolSession.mcpCli?.dispose());
+		// A session switch retires the old id's endpoint before anything can call through it; the next bash call binds the new one.
+		session.registerSessionChangeCallback(() => toolSession.mcpCli?.dispose());
 		if (hintStore) {
 			// Let in-flight compressions land before releasing the file, if a hint opened it.
 			session.addDisposer(() => {

@@ -3474,8 +3474,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelInstructions: config.modelInstructions,
 			getMcpServerInstructions: config.getMcpServerInstructions,
 			bindsMcpToEval: config.bindsMcpToEval,
+			bindsMcpToCli: config.bindsMcpToCli,
 			mcpNamespaceThreshold: config.mcpNamespaceThreshold,
 			evalBoundToolNames: config.evalBoundToolNames,
+			cliBoundToolNames: config.cliBoundToolNames,
 			toolCommands: config.toolCommands,
 			setActiveToolNames: config.setActiveToolNames,
 			baseSystemPrompt: this.agent.state.systemPrompt,
@@ -9658,6 +9660,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Enabled MCP tools presented as eval namespace methods (see {@link SessionTools.getEvalBoundToolNames}). */
 	getEvalBoundToolNames(): string[] {
 		return this.#tools.getEvalBoundToolNames();
+	}
+
+	/** Enabled MCP tools presented as `mcp.cliShims` shell commands (see {@link SessionTools.getCliBoundToolNames}). */
+	getCliBoundToolNames(): string[] {
+		return this.#tools.getCliBoundToolNames();
 	}
 
 	/** Eval tool names frozen into the provider-visible eval description (see {@link SessionTools.advertisedEvalToolNames}). */
