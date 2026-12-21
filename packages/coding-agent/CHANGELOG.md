@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- OpenAI-compatible `/v1/models` discovery now reads Radiance-style nested `capabilities` metadata: `capabilities.image` advertises image input, and `capabilities.reasoning_efforts` provides the model's real reasoning ladder (with `none` as the off-switch) instead of falling back to generic defaults. The OpenRouter `reasoning` object keeps precedence over the nested ladder ([#23677](https://github.com/can1357/oh-my-pi/pull/23677) by [@koeria](https://github.com/koeria))
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed

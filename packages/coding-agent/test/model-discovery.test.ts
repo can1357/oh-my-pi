@@ -383,6 +383,55 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("gw", "unpriced")?.cost).toEqual(ZERO_COST);
 	});
 
+	test("openai-models-list reads Radiance-style nested capabilities (image flag, reasoning_efforts ladder)", async () => {
+		const registry = await discoverGateway("openai-models-list", [
+			{
+				id: "flashnext",
+				max_model_len: 272000,
+				capabilities: {
+					image: true,
+					reasoning: true,
+					reasoning_efforts: ["none", "minimal", "low", "high", "xhigh"],
+				},
+			},
+			// Precedence stays intact: a row carrying both the OpenRouter object and
+			// the nested capabilities ladder keeps the object's ladder and defaults.
+			{
+				id: "both-shapes",
+				max_model_len: 272000,
+				reasoning: { supported_efforts: ["medium"], default_effort: "medium", mandatory: true },
+				capabilities: { reasoning: true, reasoning_efforts: ["none", "low", "high"] },
+			},
+			{
+				id: "flat-first",
+				input_modalities: ["text"],
+				supported_reasoning_levels: ["high"],
+				capabilities: { image: true, reasoning: false },
+			},
+			{ id: "text-only" },
+		]);
+
+		const flash = registry.find("gw", "flashnext");
+		expect(flash?.input).toEqual(["text", "image"]);
+		expect(flash?.reasoning).toBe(true);
+		expect(flash?.thinking?.mode).toBe("effort");
+		// `none` is the off-switch; `minimal` is not a served tier and is filtered.
+		expect(flash?.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.XHigh]);
+		expect(flash?.compat).toMatchObject({ reasoningDisableMode: "none-effort" });
+
+		const both = registry.find("gw", "both-shapes");
+		expect(both?.thinking?.efforts).toEqual([Effort.Medium]);
+		expect(both?.thinking).toMatchObject({ defaultLevel: Effort.Medium, requiresEffort: true });
+
+		const flat = registry.find("gw", "flat-first");
+		expect(flat?.input).toEqual(["text"]);
+		expect(flat?.thinking?.efforts).toEqual([Effort.High]);
+
+		// A row without usable capability metadata keeps the fallback behavior.
+		const plain = registry.find("gw", "text-only");
+		expect(plain?.input).toEqual(["text"]);
+	});
+
 	test("does not coalesce or apply discovery across provider config changes", async () => {
 		writeRawModelsJson({ gw: provider("http://127.0.0.1:9992", "openai-models-list") });
 		const oldResponse = Promise.withResolvers<Response>();
