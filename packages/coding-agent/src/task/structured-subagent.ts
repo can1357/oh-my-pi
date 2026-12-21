@@ -1226,7 +1226,8 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		promptCacheMember?.leave();
 		if (temporaryHolds) {
 			// Only an agent the lifecycle adopted still holds the lease; it releases it with the agent.
-			if (agentId === undefined || !AgentLifecycleManager.global().has(agentId)) {
+			// For a refused launch, `has` answers for the agent holding the id, not for this launch.
+			if (agentId === undefined || settled?.refused || !AgentLifecycleManager.global().has(agentId)) {
 				await temporaryHolds.releaseAgent();
 			}
 			const shouldRetainArtifacts =

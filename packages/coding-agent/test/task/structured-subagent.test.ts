@@ -735,6 +735,34 @@ describe("structured subagent artifacts and results", () => {
 		}
 	});
 
+	it("removes the temporary lease of a launch refused because another agent holds its id", async () => {
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		try {
+			mockDiscovery();
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				const holder = AgentRegistry.global().register({
+					id: options.id,
+					displayName: "holder",
+					kind: "sub",
+					session: null,
+					status: "parked",
+				});
+				AgentLifecycleManager.global().adopt(options.id, { idleTtlMs: 0 }, holder);
+				return { ...result(), id: options.id, exitCode: 1, error: "id in use", refused: true };
+			});
+
+			const settled = await settle({ retainArtifacts: false });
+
+			expect(AgentLifecycleManager.global().has(settled.result.id)).toBe(true);
+			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+			expect(artifactsDirsFromRegistry()).toEqual([]);
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
 	it("reports a run that failed before yielding as unavailable, not schema-invalid", async () => {
 		// Production 2026-09-21: a stream that died mid-prose was delivered as "schema invalid" with its
 		// half-streamed text as payload. Nothing was validated: status is "unavailable", the error is the
