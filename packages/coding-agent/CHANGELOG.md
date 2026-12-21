@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Terminals that show program status over OSC 7501, such as Rex, now show what the agent is working on (the current tool's intent, or the background jobs and agents a paused run waits on) and list each running background job or agent as its own entry.
+
+### Changed
+
+- In terminals that confirm OSC 7501 program status, the terminal title no longer carries the run-state separator or spinner, since the terminal shows that state itself.
+
 ## [19.8.10] - 2026-12-22
 
 ### Added

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import {
 	disposeProgramStatus,
 	holdBlockedStatus,
@@ -6,7 +6,9 @@ import {
 	promptZonesEnabled,
 	resendProgramStatus,
 	setProgramStatusEnabled,
+	setProgramStatusJobs,
 	setProgramStatusSupported,
+	setRunActivity,
 	setRunStatus,
 	settleStartupRun,
 } from "@oh-my-pi/pi-coding-agent/utils/run-status";
@@ -27,6 +29,27 @@ const status = (state: string, msg?: string, kind?: string) =>
 		].join(":"),
 	);
 const question = (msg: string) => holdBlockedStatus({ state: "blocked", kind: "question", msg });
+const jobRecord = (id: string, title: string, progress?: number) =>
+	report(
+		[
+			"state=working",
+			`id=jobs/${id}`,
+			"app=omp",
+			...(progress === undefined ? [] : [`progress=${progress}`]),
+			`title=${Buffer.from(title).toString("base64")}`,
+		].join(":"),
+	);
+/** The `key=value` pairs of a report, as the terminal splits them. */
+function reportFields(sequence: string): Map<string, string> {
+	const body = /^\x1b\]7501;(.*)\x1b\\$/.exec(sequence)?.[1];
+	if (body === undefined) throw new Error(`not a report: ${JSON.stringify(sequence)}`);
+	return new Map(
+		body.split(":").map(pair => {
+			const separator = pair.indexOf("=");
+			return [pair.slice(0, separator), pair.slice(separator + 1)];
+		}),
+	);
+}
 
 /** Decode the `msg` value of a report back into the text a terminal would show. */
 function decodedMsg(sequence: string): Uint8Array {
@@ -38,10 +61,12 @@ function decodedMsg(sequence: string): Uint8Array {
 describe("run status OSC 7501 reporting", () => {
 	let writes: string[];
 	let restoreTerminal: () => void;
+	let shownByTerminal: Mock<typeof titleGenerator.setTerminalTitleStateShownByTerminal>;
 
 	beforeEach(() => {
 		// The title is a separate surface with its own suite; keep its writes and spinner out of these.
 		vi.spyOn(titleGenerator, "setTerminalTitleState").mockImplementation(() => {});
+		shownByTerminal = vi.spyOn(titleGenerator, "setTerminalTitleStateShownByTerminal").mockImplementation(() => {});
 		({ writes, restore: restoreTerminal } = captureTerminalWrites());
 		// Order-independent baseline: the UI owns the terminal, reporting on, idle reported.
 		initProgramStatus();
@@ -72,6 +97,83 @@ describe("run status OSC 7501 reporting", () => {
 			status("error", "boom"),
 			status("error"),
 		]);
+	});
+
+	it("says what the working run does as msg, re-reading a live activity, and drops it once the run stops working", () => {
+		setRunStatus({ state: "working" });
+		setRunActivity("Reading the config");
+		setRunActivity("Reading the config");
+		let waitedOn = "Waiting for background job build";
+		setRunActivity(() => waitedOn);
+		waitedOn = "Waiting for 2 background jobs: build, test";
+		// Any job change re-reads the live label.
+		setProgramStatusJobs([]);
+		question("Deploy now?")();
+		setRunStatus({ state: "done" });
+		// Activity outside a working run is dropped, not stored for the next one.
+		setRunActivity("Late intent");
+		setRunStatus({ state: "working" });
+
+		expect(writes).toEqual([
+			status("working"),
+			status("working", "Reading the config"),
+			status("working", "Waiting for background job build"),
+			status("working", "Waiting for 2 background jobs: build, test"),
+			status("blocked", "Deploy now?", "question"),
+			status("working", "Waiting for 2 background jobs: build, test"),
+			status("done"),
+			status("working"),
+		]);
+	});
+
+	it("keeps one working child record per background job, writing only changes and clearing ended jobs", () => {
+		const build = { id: "bun-build", title: "Build the binary" };
+		setProgramStatusJobs([build, { id: "Scout", title: "Map the repo", progress: 40.4 }]);
+		setProgramStatusJobs([build, { id: "Scout", title: "Map the repo", progress: 40.4 }]);
+		setProgramStatusJobs([{ id: "Scout", title: "Map the repo", progress: 75 }]);
+		// A shell prompt drops working records, so a resume re-sends the jobs with the root.
+		resendProgramStatus();
+		setProgramStatusEnabled(false);
+		setProgramStatusJobs([build]);
+
+		expect(writes).toEqual([
+			jobRecord("bun-build", "Build the binary"),
+			jobRecord("Scout", "Map the repo", 40),
+			report("state=clear:id=jobs/bun-build"),
+			jobRecord("Scout", "Map the repo", 75),
+			status("idle"),
+			jobRecord("Scout", "Map the repo", 75),
+			CLEAR,
+		]);
+	});
+
+	it("gives every job a distinct id the protocol accepts, bounds titles, and caps the job records", () => {
+		const longTitle = "x".repeat(400);
+		setProgramStatusJobs([
+			{ id: "a/b", title: longTitle },
+			{ id: "a b", title: "space" },
+			{ id: "j".repeat(40), title: "long id" },
+			...Array.from({ length: 40 }, (_, index) => ({ id: `job-${index}`, title: `Job ${index}` })),
+		]);
+
+		const ids = writes.map(sequence => reportFields(sequence).get("id")!);
+		expect(ids).toHaveLength(32);
+		expect(new Set(ids).size).toBe(32);
+		for (const id of ids) expect(id).toMatch(/^jobs\/[A-Za-z0-9_.+-]{1,32}$/);
+		const title = Buffer.from(reportFields(writes[0]!).get("title")!, "base64");
+		expect(title.length).toBeLessThanOrEqual(192);
+	});
+
+	it("hands the run state to a terminal only while it confirmed OSC 7501 and reporting is on", () => {
+		setProgramStatusSupported(true);
+		expect(shownByTerminal).toHaveBeenLastCalledWith(true);
+		setProgramStatusEnabled(false);
+		expect(shownByTerminal).toHaveBeenLastCalledWith(false);
+		setProgramStatusEnabled(true);
+		expect(shownByTerminal).toHaveBeenLastCalledWith(true);
+		// A new UI claim starts unconfirmed: its probe has not been answered yet.
+		initProgramStatus();
+		expect(shownByTerminal).toHaveBeenLastCalledWith(false);
 	});
 
 	it("cuts a long msg on a character boundary within the protocol's 2048-byte decoded limit", () => {

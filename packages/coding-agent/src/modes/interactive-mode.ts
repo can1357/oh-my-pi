@@ -206,8 +206,10 @@ import {
 	holdAcceptedRun,
 	holdBlockedStatus,
 	initProgramStatus,
+	type ProgramStatusJob,
 	promptZonesEnabled,
 	setProgramStatusEnabled,
+	setProgramStatusJobs,
 	setProgramStatusSupported,
 	settleStartupRun,
 } from "../utils/run-status";
@@ -1019,6 +1021,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		pills.jobWidgets.set(this.session.getRunningJobWidgets().filter(entry => background.has(entry.id)));
 		this.statusLine.refreshJobs();
 		this.#syncJobLines();
+		this.#syncProgramStatusJobs();
+	}
+	/** Report the main session's running background jobs, background agents' included, as program status records. */
+	#syncProgramStatusJobs(): void {
+		const manager = this.session.asyncJobManager;
+		const jobs: ProgramStatusJob[] = [];
+		for (const entry of this.session.getAsyncJobSnapshot()?.running ?? []) {
+			const job = manager?.getJob(entry.id);
+			if (!job || job.foreground) continue;
+			jobs.push({ id: entry.id, title: entry.intent ?? entry.label, progress: entry.completionPercent });
+		}
+		setProgramStatusJobs(jobs);
 	}
 	/** Feed the job lines: the main session's live background jobs that run no agent (an agent's job is its card's). */
 	#syncJobLines(): void {
@@ -1038,6 +1052,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#jobLinesSyncTimer = setTimeout(() => {
 			this.#jobLinesSyncTimer = undefined;
 			this.#syncJobLines();
+			this.#syncProgramStatusJobs();
 		}, SUBAGENT_OBSERVER_UI_COALESCE_MS);
 		this.#jobLinesSyncTimer.unref?.();
 	}
