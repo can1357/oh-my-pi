@@ -99,6 +99,16 @@ export function parseSel(sel: string | undefined): ParsedSelector {
 	return { kind: "none" };
 }
 
+/** Parse `parseSel` without throwing on malformed bounds (e.g. `0`, `10-5`), returning `{ kind: "none" }`. */
+export function parseSelSafe(sel: string | undefined): ParsedSelector {
+	if (!sel) return { kind: "none" };
+	try {
+		return parseSel(sel);
+	} catch {
+		return { kind: "none" };
+	}
+}
+
 /** Offset/limit of a selector's FIRST range for internal pagination; multi-range callers branch on `isMultiRange` first. */
 export function selToOffsetLimit(parsed: ResolvedSelector): { offset?: number; limit?: number } {
 	if (parsed.kind !== "lines") return {};

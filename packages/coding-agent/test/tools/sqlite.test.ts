@@ -1,11 +1,12 @@
 import { Database } from "bun:sqlite";
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import * as sqliteReader from "@oh-my-pi/pi-coding-agent/tools/sqlite-reader";
 import {
 	listTables,
 	parseSqlitePathCandidates,
@@ -16,6 +17,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/sqlite-reader";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 function createSession(cwd: string, overrides: Partial<ToolSession> = {}): ToolSession {
@@ -435,12 +437,115 @@ describe("SQLite tool support", () => {
 		expect(await read(`${sqlitePath}:raw`)).toContain("users");
 		expect(await read(`${sqlitePath}?q=SELECT name FROM users ORDER BY id:1-3:raw`)).toContain("Alice");
 		expect(await read(`${sqlitePath}?q=SELECT name FROM users ORDER BY id:1-2:raw`)).not.toContain("Alice");
+		// `:raw` keeps full cell and row width instead of capping columns at 40 and lines at 120.
+		expect(await read(`${sqlitePath}?q=SELECT payload FROM wide_rows:raw`)).toContain("x".repeat(320));
+		expect(await read(`${sqlitePath}?q=SELECT payload FROM wide_rows`)).not.toContain("x".repeat(320));
 		// A numeric row key is a lookup, not a line selector.
 		expect(await read(`${sqlitePath}:users:1`)).toContain("Alice");
 		expect(await read(`${sqlitePath}:users:1:raw`)).toContain("Alice");
 		const vscdb = await stampFreshDb("state.vscdb");
 		expect(await read(`${vscdb}?q=SELECT name FROM users ORDER BY id LIMIT 1:raw`)).toContain("Alice");
 		expect(await read(`${vscdb}:raw?q=SELECT name FROM users ORDER BY id LIMIT 1`)).toContain("Alice");
+		expect(await read(`${vscdb}:raw`)).toContain("users (6 rows)");
+		expect(await read(`${vscdb}:raw:1-1`)).toContain("composite (1 rows)");
+	});
+
+	it("preserves colon-bearing row keys, tables named raw, and SQL comments", async () => {
+		const kvPath = path.join(tmpDir, "kv-keys.sqlite");
+		const kvDb = new Database(kvPath);
+		try {
+			const wideValue = `RIGHT:${"y".repeat(150)}`;
+			kvDb.run("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+			kvDb
+				.prepare("INSERT INTO kv VALUES (?, ?), (?, ?), (?, ?)")
+				.run("user", "WRONG", "user:1", wideValue, "literal:raw", "LITERAL_RAW");
+			kvDb.run("CREATE TABLE raw (id INTEGER PRIMARY KEY, label TEXT NOT NULL)");
+			kvDb.run("INSERT INTO raw VALUES (1, 'first'), (2, 'second'), (3, 'third')");
+		} finally {
+			kvDb.close();
+		}
+
+		expect(await read(`${kvPath}:kv:user:1`)).toContain("RIGHT:");
+		expect(await read(`${kvPath}:kv:user:1`)).not.toContain("WRONG");
+		const kvRaw = await read(`${kvPath}:kv:user:1:raw`);
+		expect(kvRaw).toContain(`RIGHT:${"y".repeat(150)}`);
+		expect(kvRaw).not.toContain("WRONG");
+		expect(await read(`${kvPath}:kv:literal:raw`)).toContain("LITERAL_RAW");
+
+		const pagedRaw = await read(`${kvPath}:raw?limit=2`);
+		expect(pagedRaw).toContain("first");
+		expect(pagedRaw).toContain("second");
+		expect(pagedRaw).not.toContain("third");
+		expect(await read(`${kvPath}:raw?limit=2:raw`)).toContain("first");
+		expect(await read(`${kvPath}:raw`)).toContain("CREATE TABLE raw");
+
+		const commentRows = await read(`${sqlitePath}?q=SELECT name FROM users ORDER BY id -- page:100`);
+		expect(commentRows).toContain("Alice");
+		expect(commentRows).not.toContain("beyond end");
+		expect(await read(`${sqlitePath}?q=SELECT+name+FROM+users+ORDER+BY+id+--+page:100`)).toContain("Alice");
+		expect(await read(`${sqlitePath}?q=SELECT name FROM users -- note%0AORDER BY id:1-3:raw`)).toContain("Alice");
+		expect(await read(`${sqlitePath}?q=SELECT name FROM users -- note%0AORDER BY id:1-2:raw`)).not.toContain("Alice");
+	});
+
+	it("keeps suffix-resolved line selection aligned and preserves table-list cap metadata on :raw", async () => {
+		const nestedPath = path.join(tmpDir, "nested", "suffix-target.sqlite");
+		await Bun.write(nestedPath, fixtureBytes);
+		const exact = await readTool.execute("sqlite-exact", {
+			path: `${nestedPath}?q=SELECT name FROM users ORDER BY id:3-3`,
+		});
+		const viaSuffix = await readTool.execute("sqlite-suffix", {
+			path: "suffix-target.sqlite?q=SELECT name FROM users ORDER BY id:3-3",
+		});
+		const textOf = (result: typeof exact) =>
+			result.content
+				.filter(block => block.type === "text")
+				.map(block => block.text ?? "")
+				.join("\n");
+		const exactText = textOf(exact);
+		const viaSuffixText = textOf(viaSuffix);
+		const firstNewline = viaSuffixText.indexOf("\n");
+		expect(viaSuffixText.slice(0, firstNewline)).toContain("resolved to 'nested/suffix-target.sqlite'");
+		expect(viaSuffixText.slice(firstNewline + 1)).toBe(exactText);
+		expect(viaSuffix.details?.totalLines).toBe(exact.details?.totalLines);
+		expect(exactText).toContain("Alice");
+		expect(exactText).not.toContain("| name");
+		const rawViaSuffix = textOf(
+			await readTool.execute("sqlite-suffix-raw", {
+				path: "suffix-target.sqlite?q=SELECT name FROM users ORDER BY id:3-3:raw",
+			}),
+		);
+		expect(rawViaSuffix).not.toContain("resolved to");
+		expect(rawViaSuffix.trim()).toBe("| Alice |");
+
+		const manyTablesPath = path.join(tmpDir, "many-tables.sqlite");
+		const manyDb = new Database(manyTablesPath);
+		try {
+			manyDb.run("BEGIN");
+			for (let i = 1; i <= 501; i++) manyDb.run(`CREATE TABLE t_${String(i).padStart(3, "0")} (id INTEGER)`);
+			manyDb.run("COMMIT");
+		} finally {
+			manyDb.close();
+		}
+		const rawList = await readTool.execute("sqlite-many-raw", { path: `${manyTablesPath}:raw` });
+		expect(rawList.details?.raw).toBe(true);
+		expect(rawList.details?.meta?.limits?.resultLimit).toEqual({ reached: 500, suggestion: 1000 });
+	});
+
+	it("aborts extensionless SQLite bare reads when cancellation arrives during header sniffing", async () => {
+		const vscdb = await stampFreshDb("abort-state.vscdb");
+		const controller = new AbortController();
+		const sniffSpy = vi.spyOn(sqliteReader, "isSqliteFile").mockImplementation(async () => {
+			controller.abort();
+			return true;
+		});
+		const openSpy = vi.spyOn(piUtils, "openSqliteReader");
+		try {
+			await expect(readTool.execute("sqlite-abort", { path: vscdb }, controller.signal)).rejects.toThrow(/abort/i);
+			expect(openSpy).not.toHaveBeenCalled();
+		} finally {
+			sniffSpy.mockRestore();
+			openSpy.mockRestore();
+		}
 	});
 	it("keeps rendered tables within the width budget, falling back to vertical row blocks for many columns (#3107)", () => {
 		const wide = renderTable(["id", "payload"], [{ id: 1, payload: "x".repeat(320) }], pageOpts("wide_rows", 1));

@@ -176,6 +176,7 @@ import {
 	isRawSelector,
 	type ParsedSelector,
 	parseSel,
+	parseSelSafe,
 	type ResolvedSelector,
 	resolveTailSelector,
 	selToOffsetLimit,
@@ -1073,83 +1074,6 @@ function rangeValueToSelector(value: unknown): string | undefined {
 		if (obj.limit != null) return offsetLimitToSelector(undefined, obj.limit);
 	}
 	return undefined;
-}
-
-/** Parse `parseSel` without throwing on malformed bounds (e.g. `0`, `10-5`), returning `{ kind: "none" }`. */
-function parseSelSafe(sel: string | undefined): ParsedSelector {
-	if (!sel) return { kind: "none" };
-	try {
-		return parseSel(sel);
-	} catch {
-		return { kind: "none" };
-	}
-}
-
-function isLineOrRawSelectorChunk(chunk: string): boolean {
-	const parsed = parseSelSafe(chunk);
-	return parsed.kind === "raw" || parsed.kind === "lines" || parsed.kind === "tail";
-}
-
-/**
- * Peel a read selector (`:raw`, `:N-M`, `:N-M:raw`, …) off a SQLite path before
- * `resolveSqliteReadPath` sees it. A trailing selector is peeled when it is
- * `:raw` (in any compound), when it follows a `?` query string, or when it
- * comes after a `:table:<key>` row lookup; a bare `:table:<key>` is left
- * untouched so numeric keys are never mistaken for line numbers. A selector
- * written before the `?` (`file.db:raw?q=…`, inserted by
- * `translateReadRangeArguments`) is peeled the same way.
- */
-function peelSqliteReadSelector(
-	readPath: string,
-	split: { path: string; sel?: string },
-): { path: string; sel: string } | null {
-	if (split.sel !== undefined) {
-		const parsed = parseSelSafe(split.sel);
-		if (parsed.kind === "none" || parsed.kind === "conflicts" || parsed.kind === "image") return null;
-		const basename = split.path.split(/[\\/]/).at(-1) ?? "";
-		const colonCount = (basename.match(/:/g) ?? []).length;
-		// `splitPathAndSel` folds `:range:raw` into one selector, so
-		// `file.db:users:1:raw` looks like a line range on `file.db:users`.
-		// When the range chunk follows a `:table` segment it is the row key:
-		// keep it and peel only `:raw`.
-		const chunks = split.sel.split(":");
-		if (
-			chunks.length === 2 &&
-			chunks[1]?.toLowerCase() === "raw" &&
-			colonCount === 1 &&
-			!split.path.includes("?") &&
-			isLineOrRawSelectorChunk(chunks[0]!)
-		) {
-			return { path: `${split.path}:${chunks[0]}`, sel: "raw" };
-		}
-		if (isRawSelector(parsed) || split.path.includes("?")) return { path: split.path, sel: split.sel };
-		if (colonCount >= 2) return { path: split.path, sel: split.sel };
-		return null;
-	}
-	const queryIndex = readPath.indexOf("?");
-	if (queryIndex === -1) return null;
-	let before = readPath.slice(0, queryIndex);
-	const chunks: string[] = [];
-	while (chunks.length < 2) {
-		const colon = before.lastIndexOf(":");
-		if (colon <= 0) break;
-		const chunk = before.slice(colon + 1);
-		if (!chunk) break;
-		const parsed = parseSelSafe(chunk);
-		if (parsed.kind !== "raw" && parsed.kind !== "lines" && parsed.kind !== "tail") break;
-		if (parsed.kind !== "raw") {
-			const basenameBefore = before.slice(0, colon).split(/[\\/]/).at(-1) ?? "";
-			const precedingColons = (basenameBefore.match(/:/g) ?? []).length;
-			if (precedingColons === 1) {
-				const precedingSegment = basenameBefore.slice(basenameBefore.lastIndexOf(":") + 1);
-				if (!isLineOrRawSelectorChunk(precedingSegment)) break;
-			}
-		}
-		chunks.unshift(chunk);
-		before = before.slice(0, colon);
-	}
-	if (chunks.length === 0) return null;
-	return { path: `${before}${readPath.slice(queryIndex)}`, sel: chunks.join(":") };
 }
 
 /** Parse `offset`/`limit` into `A-B`, `A-`, or `-N` (when `offset < 0` without `limit`). */
@@ -2816,20 +2740,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				);
 			}
 
-			const peeledSqliteSelector = peelSqliteReadSelector(readPath, literalSplit);
-			const sqlitePath = await resolveSqliteReadPath(
-				this.session,
-				peeledSqliteSelector?.path ?? readPath,
-				suffixCache,
-				signal,
-			);
+			const sqlitePath = await resolveSqliteReadPath(this.session, readPath, suffixCache, signal);
 			// A disassembler database stored as SQLite (Binary Ninja `.bndb`) belongs to its backend:
 			// views take the disassembler route below and a bare read shows database metadata.
 			if (sqlitePath && !databaseOwner(sqlitePath.absolutePath)) {
-				if (sqlitePath.suffixResolution && peeledSqliteSelector) {
-					markRawSuffixResolution(sqlitePath.suffixResolution, isRawSelector(parseSel(peeledSqliteSelector.sel)));
-				}
-				return readSqlite(this.session, sqlitePath, peeledSqliteSelector?.sel, signal, programmatic);
+				return readSqlite(this.session, sqlitePath, { signal, programmatic });
 			}
 			const jsonPath = located
 				? located.jsonSelector && (await resolveLocatedJsonReadPath(literalSplit.path, located.jsonSelector))
@@ -3222,7 +3137,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			if (looksBinary) {
 				// A database without a `.db`/`.sqlite` name (`state.vscdb`, Chrome's `History`) lists its tables.
 				if (parsed.kind === "none" && (await isSqliteFile(absolutePath))) {
-					return readSqlite(this.session, { absolutePath, sqliteSubPath: "", queryString: "", suffixResolution });
+					return readSqlite(
+						this.session,
+						{ absolutePath, sqliteSubPath: "", queryString: "", suffixResolution },
+						{ signal, programmatic },
+					);
 				}
 				return toolResult<ReadToolDetails>({ resolvedPath: absolutePath, suffixResolution })
 					.text(

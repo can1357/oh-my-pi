@@ -83,9 +83,9 @@ function sanitizeCell(value: string): string {
 	return replaceTabs(value).replaceAll(/\r?\n/g, "\\n");
 }
 
-/** Tabs expanded and truncated to the render width. */
-function fitLine(line: string): string {
-	return truncateToWidth(replaceTabs(line), MAX_RENDER_WIDTH);
+/** Tabs expanded, truncated to the render width unless `raw` keeps full width. */
+function fitLine(line: string, raw = false): string {
+	return raw ? replaceTabs(line) : truncateToWidth(replaceTabs(line), MAX_RENDER_WIDTH);
 }
 
 function stringifySqliteValue(value: unknown): string {
@@ -101,59 +101,66 @@ function stringifySqliteValue(value: unknown): string {
 	}
 }
 
-/** Display width of `text` as a cell, clamped to the column bounds. */
-function cellWidth(text: string): number {
-	return Math.max(MIN_COLUMN_WIDTH, Math.min(MAX_COLUMN_WIDTH, Bun.stringWidth(sanitizeCell(text))));
+/** Display width of `text` as a cell, clamped to the column bounds unless `raw` keeps full width. */
+function cellWidth(text: string, raw = false): number {
+	const width = Bun.stringWidth(sanitizeCell(text));
+	return Math.max(MIN_COLUMN_WIDTH, raw ? width : Math.min(MAX_COLUMN_WIDTH, width));
 }
 
-function padCell(value: string, width: number): string {
-	const truncated = truncateToWidth(sanitizeCell(value), width);
+function padCell(value: string, width: number, raw = false): string {
+	const sanitized = sanitizeCell(value);
+	const truncated = raw ? sanitized : truncateToWidth(sanitized, width);
 	return `${truncated}${" ".repeat(Math.max(0, width - Bun.stringWidth(truncated)))}`;
 }
 
 /** Vertical fallback for too-wide tables, like `psql`'s expanded mode: aligned `column: value` lines per row. */
-function buildVerticalBlocks(columns: string[], rows: SqliteRow[]): string {
+function buildVerticalBlocks(columns: string[], rows: SqliteRow[], raw = false): string {
 	if (rows.length === 0) return "(no rows)";
-	const nameWidth = Math.max(...columns.map(cellWidth));
+	const nameWidth = Math.max(...columns.map(column => cellWidth(column, raw)));
 	return rows
 		.map((row, index) =>
 			[
 				`── Row ${index + 1} ──`,
 				...columns.map(column =>
-					fitLine(`${padCell(column, nameWidth)}: ${sanitizeCell(stringifySqliteValue(row[column]))}`),
+					fitLine(`${padCell(column, nameWidth, raw)}: ${sanitizeCell(stringifySqliteValue(row[column]))}`, raw),
 				),
 			].join("\n"),
 		)
 		.join("\n\n");
 }
 
-function buildAsciiTable(columns: string[], rows: SqliteRow[]): string {
+function buildAsciiTable(columns: string[], rows: SqliteRow[], raw = false): string {
 	if (columns.length === 0) {
 		return rows.length === 0 ? "(no rows)" : "(rows returned without named columns)";
 	}
 	const overhead = columns.length * COLUMN_SEPARATOR_WIDTH + TABLE_FRAME_WIDTH;
 	// At the floor width the header cannot fit; every cell would collapse to an ellipsis (#3107).
 	if (MIN_COLUMN_WIDTH * columns.length + overhead > MAX_RENDER_WIDTH) {
-		return buildVerticalBlocks(columns, rows);
+		return buildVerticalBlocks(columns, rows, raw);
 	}
 
 	const widths = columns.map(column =>
-		rows.reduce((width, row) => Math.max(width, cellWidth(stringifySqliteValue(row[column]))), cellWidth(column)),
+		rows.reduce(
+			(width, row) => Math.max(width, cellWidth(stringifySqliteValue(row[column]), raw)),
+			cellWidth(column, raw),
+		),
 	);
-	// Shrink the widest column one cell at a time until the row fits.
-	for (let total = widths.reduce((sum, width) => sum + width, overhead); total > MAX_RENDER_WIDTH; total--) {
-		const widest = Math.max(...widths);
-		widths[widths.indexOf(widest)] = widest - 1;
+	if (!raw) {
+		// Shrink the widest column one cell at a time until the row fits.
+		for (let total = widths.reduce((sum, width) => sum + width, overhead); total > MAX_RENDER_WIDTH; total--) {
+			const widest = Math.max(...widths);
+			widths[widths.indexOf(widest)] = widest - 1;
+		}
 	}
 
 	const formatRow = (cells: string[]) =>
-		`| ${cells.map((cell, index) => padCell(cell, widths[index]!)).join(" | ")} |`;
+		`| ${cells.map((cell, index) => padCell(cell, widths[index]!, raw)).join(" | ")} |`;
 	const lines = [formatRow(columns), `| ${widths.map(width => "-".repeat(width)).join(" | ")} |`];
 	if (rows.length === 0) lines.push("(no rows)");
 	for (const row of rows) {
 		lines.push(formatRow(columns.map(column => stringifySqliteValue(row[column]))));
 	}
-	return lines.map(fitLine).join("\n");
+	return lines.map(line => fitLine(line, raw)).join("\n");
 }
 
 function parsePage(params: URLSearchParams): { limit: number; offset: number } {
@@ -168,14 +175,32 @@ function parsePage(params: URLSearchParams): { limit: number; offset: number } {
 	return { limit: Math.min(parse("limit", 1, DEFAULT_QUERY_LIMIT), MAX_QUERY_LIMIT), offset: parse("offset", 0, 0) };
 }
 
-function getTableMasterRow(db: Database, table: string): { sql: string | null } {
-	const row = db
+function findTableMasterRow(db: Database, table: string): { sql: string | null } | null {
+	return db
 		.query<{ sql: string | null }, [string]>(
 			"SELECT sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name = ?",
 		)
 		.get(table);
+}
+
+function getTableMasterRow(db: Database, table: string): { sql: string | null } {
+	const row = findTableMasterRow(db, table);
 	if (!row) throw new ToolError(`SQLite table '${table}' not found`);
 	return row;
+}
+
+export function hasTable(db: Database, table: string): boolean {
+	return findTableMasterRow(db, table) !== null;
+}
+
+export function hasRow(db: Database, table: string, key: string): boolean {
+	try {
+		const lookup = resolveTableRowLookup(db, table);
+		const row = lookup.kind === "pk" ? getRowByKey(db, table, lookup, key) : getRowByRowId(db, table, key);
+		return row !== null;
+	} catch {
+		return false;
+	}
 }
 
 function getTableInfoRows(db: Database, table: string): SqliteTableInfoRow[] {
@@ -630,13 +655,14 @@ export function formatRemainingRows(count: TableRowCount, shown: number): string
 	return `${remaining}${marker} more rows`;
 }
 
-export function renderTableList(tables: SqliteTableSummary[]): string {
+export function renderTableList(tables: SqliteTableSummary[], options?: { raw?: boolean }): string {
 	if (tables.length === 0) return "(no tables)";
+	const raw = options?.raw === true;
 	return tables
 		.map(({ name, count }) => {
 			const rows =
 				count.kind === "estimate" ? `~${count.rows}` : count.kind === "atLeast" ? `${count.rows}+` : count.rows;
-			return fitLine(`${name} (${rows} rows)`);
+			return fitLine(`${name} (${rows} rows)`, raw);
 		})
 		.join("\n");
 }
@@ -644,15 +670,21 @@ export function renderTableList(tables: SqliteTableSummary[]): string {
 export function renderSchema(
 	createSql: string,
 	sampleRows: { columns: string[]; rows: Record<string, unknown>[] },
+	options?: { raw?: boolean },
 ): string {
-	const schema = createSql.split("\n").map(fitLine).join("\n");
-	return [schema, "", "Sample rows:", buildAsciiTable(sampleRows.columns, sampleRows.rows)].join("\n");
+	const raw = options?.raw === true;
+	const schema = createSql
+		.split("\n")
+		.map(line => fitLine(line, raw))
+		.join("\n");
+	return [schema, "", "Sample rows:", buildAsciiTable(sampleRows.columns, sampleRows.rows, raw)].join("\n");
 }
 
-export function renderRow(row: Record<string, unknown>): string {
+export function renderRow(row: Record<string, unknown>, options?: { raw?: boolean }): string {
 	const entries = Object.entries(row);
 	if (entries.length === 0) return "(no columns)";
-	return entries.map(([column, value]) => fitLine(`${column}: ${stringifySqliteValue(value)}`)).join("\n");
+	const raw = options?.raw === true;
+	return entries.map(([column, value]) => fitLine(`${column}: ${stringifySqliteValue(value)}`, raw)).join("\n");
 }
 
 export function renderTable(
@@ -666,9 +698,10 @@ export function renderTable(
 		dbPath: string;
 		where?: string;
 		order?: string;
+		raw?: boolean;
 	},
 ): string {
-	const table = buildAsciiTable(columns, rows);
+	const table = buildAsciiTable(columns, rows, meta.raw === true);
 	const nextOffset = meta.offset + rows.length;
 	const remaining = formatRemainingRows(meta.totalCount, nextOffset);
 	if (remaining === null) return table;
