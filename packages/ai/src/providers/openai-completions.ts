@@ -1262,12 +1262,11 @@ const streamOpenAICompletionsOnce = (
 				finishToolCallBlock(block);
 			};
 			finishOpenBlocksOnError = () => {
-				applyHeldReasoning(encryptedTraceHold.flush());
+				applyHeldReasoning(encryptedTraceHold.end());
 				if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
 				finishPendingToolCallBlocks();
 			};
 			const appendText = (text: string): void => {
-				applyHeldReasoning(encryptedTraceHold.flush());
 				if (currentBlock?.type !== "text") {
 					// Leave toolCall blocks pending across text transitions: chunks after
 					// the first typically carry only `index`, so a finished (de-registered)
@@ -1319,7 +1318,6 @@ const streamOpenAICompletionsOnce = (
 			let liteLLMThinkingBlock: ThinkingContent | undefined;
 			const appendLiteLLMThinkingBlock = (entry: unknown): void => {
 				if (typeof entry !== "object" || entry === null) return;
-				applyHeldReasoning(encryptedTraceHold.flush());
 				const type = Reflect.get(entry, "type");
 				if (type === "redacted_thinking") {
 					const data = Reflect.get(entry, "data");
@@ -1374,14 +1372,10 @@ const streamOpenAICompletionsOnce = (
 				: ["reasoning_content", "reasoning", "reasoning_text"];
 			// Encrypted reasoning traces (SubQ's `rt1...` scheme) arrive in the
 			// plain reasoning fields but are opaque ciphertext, not thinking
-			// text. `encryptedTraceHold` holds deltas while they can still be a
-			// trace so no fragment renders; a sealed trace becomes a
-			// `redactedThinking` block (the encoder replays its data) and text
-			// that is not a trace is released as thinking unchanged.
-			// `heldReasoningMirror` first merges a trace repeated on several
-			// reasoning fields, the way `thinkingStream` merges plain reasoning.
-			// A mirror that runs ahead continues the field it repeats, so its
-			// extension feeds that field's scan instead of ending it.
+			// text. `encryptedTraceHold` holds a field's reasoning run while it
+			// can still be a trace, so no fragment renders. At the run's end a
+			// whole-run trace becomes a `redactedThinking` block (the encoder
+			// replays its data); a run that stops matching streams as thinking.
 			const encryptedTraceHold = new EncryptedTraceHold();
 			const applyHeldReasoning = (released: readonly HeldReasoningRelease[]): void => {
 				for (const item of released) {
@@ -1395,29 +1389,17 @@ const streamOpenAICompletionsOnce = (
 					output.content.push({ type: "redactedThinking", data: item.data });
 				}
 			};
-			const heldReasoningOwner = new WeakMap<ThinkingContent, ReasoningField>();
-			const heldReasoningMirror = new StreamingReasoning(
-				(text, previous, source) => {
-					if (!firstTokenTime) firstTokenTime = performance.now();
-					const block = previous ?? { type: "thinking", thinking: "" };
-					block.thinking += text;
-					if (isReasoningField(source)) {
-						const owner = heldReasoningOwner.get(block) ?? source;
-						heldReasoningOwner.set(block, owner);
-						applyHeldReasoning(encryptedTraceHold.push(owner, text));
-					}
-					return block;
-				},
-				{ continueMirrors: true },
-			);
 			const pushReasoningField = (field: ReasoningField, delta: string): void => {
-				if (encryptedReasoningTrace) heldReasoningMirror.push(field, delta);
-				else thinkingStream.push(field, delta);
+				if (!encryptedReasoningTrace) {
+					thinkingStream.push(field, delta);
+					return;
+				}
+				if (!firstTokenTime) firstTokenTime = performance.now();
+				applyHeldReasoning(encryptedTraceHold.push(field, delta));
 			};
 			// A visible answer or tool call ends the reasoning run, held text included.
 			const boundaryReasoning = (text?: string): void => {
-				applyHeldReasoning(encryptedTraceHold.boundary());
-				heldReasoningMirror.boundary(text);
+				applyHeldReasoning(encryptedTraceHold.end());
 				thinkingStream.boundary(text);
 			};
 
@@ -1474,10 +1456,8 @@ const streamOpenAICompletionsOnce = (
 			const applyHealing = (events: readonly InbandScanEvent[], chunkHasToolCalls = false): void => {
 				for (const event of events) {
 					if (event.type === "text") appendProcessedText(event.text);
-					else if (event.type === "thinkingDelta") {
-						applyHeldReasoning(encryptedTraceHold.flush());
-						thinkingStream.push("inline", event.delta);
-					} else if (event.type === "thinkingEnd") thinkingStream.endInline();
+					else if (event.type === "thinkingDelta") thinkingStream.push("inline", event.delta);
+					else if (event.type === "thinkingEnd") thinkingStream.endInline();
 					else if (event.type === "toolEnd" && !chunkHasToolCalls) emitHealedToolCall(event.name, event.arguments);
 				}
 			};
@@ -1736,7 +1716,6 @@ const streamOpenAICompletionsOnce = (
 							pushReasoningField(field, delta);
 						}
 						if (reasoningDetailsText) {
-							applyHeldReasoning(encryptedTraceHold.flush());
 							thinkingStream.push("details", reasoningDetailsText);
 						}
 					}
@@ -1818,7 +1797,6 @@ const streamOpenAICompletionsOnce = (
 
 							if (!block) {
 								if (currentBlock?.type !== "toolCall") {
-									applyHeldReasoning(encryptedTraceHold.flush());
 									finishCurrentBlock(currentBlock);
 								}
 								block = {
@@ -2015,7 +1993,7 @@ const streamOpenAICompletionsOnce = (
 				abortTracker.getLocalAbortReason() !== undefined ||
 				abortTracker.wasCallerAbort();
 			const persistReasoningOpaque = failedTurn ? undefined : reasoningOpaque;
-			applyHeldReasoning(encryptedTraceHold.flush());
+			applyHeldReasoning(encryptedTraceHold.end());
 			if (receivedReasoningDetails.length > 0 || persistReasoningOpaque !== undefined) {
 				// Bind replay state to the actual reasoning field, not an earlier
 				// inline block that came through the markup healer.

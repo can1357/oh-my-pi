@@ -2650,7 +2650,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 ### Special casings
 
 - Savant chat models use `openai-completions` at `https://api.subq.ai/v1`. The host fixes temperature at 1, always reasons, returns its trace on `message.reasoning`, and takes `reasoning_effort` values `low`, `high`, and `max` (`minimal`/`medium`/`xhigh` are aliases). Sampling controls and forced tool choice are off.
-- The reasoning trace is an encrypted `rt1.<version>.<base64>` payload, and `subq.kdl` sets `encrypted-reasoning-trace` (`encryptedReasoningTrace` in compat): traces are held out of thinking text, stored as redacted thinking, and replayed on the reasoning field, one per turn. Base64 characters right after an unpadded trace cannot be told from more ciphertext and stay with it.
+- The reasoning trace is an encrypted `rt1.<version>.<base64>` payload, and `subq.kdl` sets `encrypted-reasoning-trace` (`encryptedReasoningTrace` in compat): a reasoning run (one field's reasoning up to the answer, a tool call, or the stream's end) is a trace only when its whole text matches, as in SubQ's own SDK. Traces are held out of thinking text, stored as redacted thinking, and replayed on the reasoning field, one per turn.
 - Snap decision models use `subq-systemone` at `POST https://api.subq.ai/v1/systemone`: the System One body with top-level images as `{ mediaType, base64 }` objects. Snap 1.3 and later take 16 images and 256 questions; the retired ids it routes keep 4 images and 128 questions.
 
 ### Auth & usage

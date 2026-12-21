@@ -4,15 +4,6 @@ import { isReasoningPlaceholder, type MISTRAL_CONTENT_PARTS_SIGNATURE, type Reas
 type Channel = ReasoningField | typeof MISTRAL_CONTENT_PARTS_SIGNATURE | "details" | "inline";
 type Emit = (text: string, previous: ThinkingContent | undefined, source: Channel) => ThinkingContent;
 
-interface StreamingReasoningOptions {
-	/**
-	 * A mirror that runs ahead of the channel it repeats continues that block
-	 * (`previous` is the mirrored block), punctuation included, so every channel
-	 * stays aligned against the whole text. Only for blocks no signature covers.
-	 */
-	continueMirrors?: boolean;
-}
-
 /**
  * Merge native reasoning and inline markup in arrival order. The first channel
  * streams immediately. A mirror catches up against the emitted block, even if
@@ -26,10 +17,7 @@ export class StreamingReasoning {
 	#pending = "";
 	#pendingSource?: Channel;
 
-	constructor(
-		private readonly emit: Emit,
-		private readonly options: StreamingReasoningOptions = {},
-	) {}
+	constructor(private readonly emit: Emit) {}
 
 	/** The channel to prefer when a single frame contains two identical representations. */
 	get source(): Channel | undefined {
@@ -89,19 +77,8 @@ export class StreamingReasoning {
 			// A shared opening is not proof of duplication. Restore it on
 			// divergence, but emit only the extension of a fully mirrored block.
 			const remaining = prior.slice(start);
-			if (fragment.startsWith(remaining)) {
-				text = fragment.slice(remaining.length);
-				if (this.options.continueMirrors) {
-					// The channel that led the block has covered everything before the
-					// extension; the others keep their offsets into the same block.
-					const matched = (this.#matched ??= {});
-					if (this.#source) matched[this.#source] = prior.length;
-					delete matched[source];
-					this.#source = source;
-					this.#block = this.emit(text, this.#block, source);
-					return;
-				}
-			} else if (offset) text = prior.slice(0, offset) + text;
+			if (fragment.startsWith(remaining)) text = fragment.slice(remaining.length);
+			else if (offset) text = prior.slice(0, offset) + text;
 			if (isReasoningPlaceholder(text)) return;
 		}
 		this.#matched = undefined;
