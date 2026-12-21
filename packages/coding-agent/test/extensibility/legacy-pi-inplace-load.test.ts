@@ -866,7 +866,9 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 	});
 
 	it("does not rewrite sibling files outside the loaded extension's import graph", async () => {
-		// `unrelated.ts` is not imported, so its fork-scope import must stay unresolved.
+		// Only graph modules get load hooks. Importing `unrelated.ts` would not prove this:
+		// the process-wide specifier shim resolves its fork-scope import on Bun versions
+		// that run `onResolve` for every importer.
 		const dir = await writePackage({
 			"index.ts": extEntry('export { local } from "./local.ts";'),
 			"local.ts": 'export const local = "local-ok";',
@@ -876,8 +878,9 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 			),
 		});
 		expect((await loadLegacy(dir)).local).toBe("local-ok");
-		const siblingUrl = `${await realUrl(path.join(dir, "unrelated.ts"))}?nonce=${Date.now()}`;
-		await expect(import(siblingUrl)).rejects.toThrow(/@earendil-works\/pi-ai/);
+		const graph = await __collectLegacyPiExtensionSourcesForTests(path.join(dir, "index.ts"));
+		expect(graph.has(await fs.realpath(path.join(dir, "local.ts")))).toBe(true);
+		expect(graph.has(await fs.realpath(path.join(dir, "unrelated.ts")))).toBe(false);
 	});
 });
 

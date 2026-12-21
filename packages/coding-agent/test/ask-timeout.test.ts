@@ -48,9 +48,10 @@ function selectContext(select: AskSelect, extra: Record<string, unknown> = {}) {
 	return { context, abort };
 }
 
+/** `settled` resolves once the ask settles either way; awaiting it never depends on how many microtasks that takes. */
 function runAsk(html: string, context: AgentToolContext) {
-	const outcome: { result?: AskExecutionResult; rejection?: unknown } = {};
-	void createAskTool()
+	const outcome: { result?: AskExecutionResult; rejection?: unknown; settled?: Promise<void> } = {};
+	outcome.settled = createAskTool()
 		.execute("ask-timeout", { html }, undefined, undefined, context)
 		.then(
 			value => {
@@ -94,7 +95,7 @@ describe("AskTool timeout", () => {
 		expect(outcome.result).toBeUndefined();
 		if (mode === "queued") controls?.onTimeoutStart?.();
 		vi.advanceTimersByTime(mode === "reset" ? 1 : 10);
-		await drainMicrotasks();
+		await outcome.settled;
 		expect(outcome.rejection).toBeUndefined();
 		expect(outcome.result?.details).toMatchObject({
 			answers: [{ name: "db", question: "Which database?", answer: "Postgres" }],
@@ -118,8 +119,7 @@ describe("AskTool timeout", () => {
 		await drainMicrotasks();
 		await drainMicrotasks();
 		vi.advanceTimersByTime(10);
-		await drainMicrotasks();
-		await drainMicrotasks();
+		await outcome.settled;
 
 		expect(outcome.rejection).toBeUndefined();
 		expect(select).toHaveBeenCalledTimes(2);
