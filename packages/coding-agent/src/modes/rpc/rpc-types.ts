@@ -472,6 +472,10 @@ export interface RpcSubagentSnapshot {
 	task?: string;
 	assignment?: string;
 	sessionFile?: string;
+	/** The child's own session id (its `PI_SESSION_ID`). */
+	sessionId: string;
+	/** The child's model as `provider/modelId`. */
+	model?: string;
 	lastUpdate: number;
 	progress?: AgentProgress;
 	parentToolCallId?: string;

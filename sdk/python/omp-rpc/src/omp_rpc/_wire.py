@@ -1085,11 +1085,15 @@ class SubagentSnapshot:
     agent: str
     agent_source: AgentSource
     status: SubagentStatus
+    session_id: str
+    """The child's own session id (its `PI_SESSION_ID`)."""
     last_update: int
     description: str | None = None
     task: str | None = None
     assignment: str | None = None
     session_file: str | None = None
+    model: str | None = None
+    """The child's model as `provider/modelId`."""
     progress: JsonObject | None = None
     """Raw `AgentProgress` record."""
     parent_tool_call_id: str | None = None
@@ -1551,6 +1555,10 @@ class SubagentLifecyclePayload:
     index: int
     description: str | None = None
     session_file: str | None = None
+    session_id: str | None = None
+    """The child's own session id (its `PI_SESSION_ID`); set on start."""
+    model: str | None = None
+    """The child's model as `provider/modelId`; set on start."""
     parent_tool_call_id: str | None = None
     detached: bool | None = None
     """The subagent runs as a detached background job."""
@@ -2747,11 +2755,13 @@ def parse_subagent_snapshot(value: object, path: str = "SubagentSnapshot") -> Su
         agent=required(payload, "agent", decode_str, path),
         agent_source=required(payload, "agentSource", _decode_agent_source, path),
         status=required(payload, "status", _decode_subagent_status, path),
+        session_id=required(payload, "sessionId", decode_str, path),
         last_update=required(payload, "lastUpdate", decode_int, path),
         description=optional(payload, "description", decode_str, path),
         task=optional(payload, "task", decode_str, path),
         assignment=optional(payload, "assignment", decode_str, path),
         session_file=optional(payload, "sessionFile", decode_str, path),
+        model=optional(payload, "model", decode_str, path),
         progress=optional(payload, "progress", decode_json_object, path),
         parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
     )
@@ -3263,6 +3273,8 @@ def parse_subagent_lifecycle_payload(value: object, path: str = "SubagentLifecyc
         index=required(payload, "index", decode_int, path),
         description=optional(payload, "description", decode_str, path),
         session_file=optional(payload, "sessionFile", decode_str, path),
+        session_id=optional(payload, "sessionId", decode_str, path),
+        model=optional(payload, "model", decode_str, path),
         parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
         detached=optional(payload, "detached", decode_bool, path),
     )

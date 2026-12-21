@@ -1169,6 +1169,8 @@ Subagent forwarding defaults to `"off"`. `set_subagent_subscription` selects:
 - `"events"`: lifecycle, progress, and full subagent event frames
 
 `get_subagents` returns the registry snapshot sorted by subagent index and id.
+Each entry (and the `started` lifecycle frame) carries the child's own
+`sessionId` and its `model` as `provider/modelId`.
 `get_subagent_messages` selects a transcript by `subagentId` or a registered
 `sessionFile` (`subagentId` takes precedence); arbitrary file paths are rejected.
 `fromByte` supports incremental reads, defaults to zero, and is clamped to a

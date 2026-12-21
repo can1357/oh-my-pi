@@ -29,6 +29,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AsyncResultEntry } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { readSessionHeaderPrefix } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
 import { loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -223,7 +224,13 @@ describe("ExtensionContext.startAgent", () => {
 		await start();
 		const agent = gated();
 		const { id, jobId } = await ctx.startAgent!(
-			{ name: "Reviewer", agent: "remote-reviewer", description: "review PR 42", task: "Review PR 42" },
+			{
+				name: "Reviewer",
+				agent: "remote-reviewer",
+				description: "review PR 42",
+				task: "Review PR 42",
+				model: "remote/model",
+			},
 			agent.run,
 		);
 
@@ -234,6 +241,9 @@ describe("ExtensionContext.startAgent", () => {
 		expect(path.dirname(ref.sessionFile!)).toBe(session!.sessionManager.getSessionFile()!.slice(0, -6));
 		expect(session!.asyncJobManager!.getJob(jobId)).toMatchObject({ type: "task", agentId: id, ownerId: "Main" });
 		expect(lifecycleStatuses(id)).toEqual(["started"]);
+		const header = await readSessionHeaderPrefix(ref.sessionFile!);
+		const started = frames.find(frame => frame.channel === TASK_SUBAGENT_LIFECYCLE_CHANNEL);
+		expect(started?.payload).toMatchObject({ sessionId: header!.header.id, model: "remote/model" });
 		agent.open("done");
 	});
 

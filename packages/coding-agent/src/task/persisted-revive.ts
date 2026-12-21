@@ -512,6 +512,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			timedPromotion: spec.timedPromotion,
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,
+			parentSessionId: parentSession?.sessionManager.getSessionId(),
 			oauthAccountPools,
 			...(thinkingLevelCeiling !== undefined ? { thinkingLevelCeiling } : {}),
 			// A per-call model is held to the operator's current grants, not the transcript's, and never switches models.

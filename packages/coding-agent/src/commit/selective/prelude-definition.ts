@@ -169,7 +169,11 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 					},
 					{
 						hookSession: {
-							...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
+							...sessionShellEnv({
+								id: owningSessionId(session),
+								file: session.getSessionFile(),
+								parentId: session.parentSessionId,
+							}),
 							PI_TOOL_CALL_ID: toolCallId,
 						},
 						signal,

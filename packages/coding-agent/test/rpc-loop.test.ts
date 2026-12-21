@@ -311,6 +311,7 @@ describe("RpcLoopController", () => {
 		};
 		const session = {
 			settings,
+			parentSessionId: undefined,
 			sessionManager: {
 				getSessionId: () => state.sessionId,
 				getCwd: () => os.tmpdir(),

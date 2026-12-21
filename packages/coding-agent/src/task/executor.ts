@@ -759,6 +759,8 @@ export interface ExecutorOptions {
 	 * and the agent's transcript places it.
 	 */
 	rootSessionId?: string;
+	/** Id of the spawning session, forwarded to the child as `PI_PARENT_SESSION_ID`. */
+	parentSessionId?: string;
 	/** Same-type siblings share a cache route without sharing conversation state. */
 	parentPromptCacheKey?: string;
 	/** This spawn's place among the subagents its parent starts together; its first request writes or awaits their shared head. */
@@ -4128,6 +4130,12 @@ interface StartedSubagentLifecycle {
 	emitFallbackSettled(status: SubagentRunEnd, description?: string): void;
 }
 
+/** The child's own session id and `provider/modelId`, carried on its lifecycle start so hosts can address it. */
+function subagentIdentity(session: Pick<AgentSession, "sessionId" | "model">): { sessionId: string; model?: string } {
+	const model = session.model;
+	return { sessionId: session.sessionId, ...(model ? { model: `${model.provider}/${model.id}` } : {}) };
+}
+
 /** Publish a subagent's `started` lifecycle frame on both buses; returns a handle for republishing or fallback settlement. */
 function emitSubagentStarted(
 	options: {
@@ -4137,7 +4145,13 @@ function emitSubagentStarted(
 		description?: string;
 	},
 	agent: Pick<AgentDefinition, "name" | "source">,
-	start: { id: string; detached?: boolean; sessionFile?: string; index: number },
+	start: {
+		id: string;
+		detached?: boolean;
+		sessionFile?: string;
+		index: number;
+		session: Pick<AgentSession, "sessionId" | "model">;
+	},
 ): StartedSubagentLifecycle {
 	const payload: SubagentLifecyclePayload = {
 		id: start.id,
@@ -4149,6 +4163,7 @@ function emitSubagentStarted(
 		status: "started",
 		sessionFile: start.sessionFile,
 		index: start.index,
+		...subagentIdentity(start.session),
 	};
 	const emit = (frame: SubagentLifecyclePayload) =>
 		emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, frame);
@@ -4213,7 +4228,7 @@ export function observeSubagentRun(session: AgentSession, options: ObserveSubage
 		maxRuntimeMs: 0,
 		completionProbe: false,
 	});
-	emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index: 0 });
+	emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index: 0, session });
 	monitor.setActiveSession(session);
 	const detach = monitor.attach(session);
 	return {
@@ -4379,7 +4394,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			onYieldAccepted: registerWakeJob,
 		});
 
-		const lifecycle = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
+		const lifecycle = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index, session });
 
 		turnMonitor.setActiveSession(session);
 		const unsubscribeTurn = turnMonitor.attach(session);
@@ -4916,7 +4931,7 @@ async function driveFollowUpTurn(
 		completionProbe: options.completionProbe ?? false,
 	});
 
-	const lifecycle = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
+	const lifecycle = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index, session });
 	let outcome: DriveOutcome | undefined;
 	let releaseIrcWakes: (() => void) | undefined;
 	try {
@@ -6221,6 +6236,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					parentSessionKey: options.parentSessionKey,
 					// The child's own spawns join the same main session's tree; a warm revive builds from this spec too.
 					rootSessionId: options.rootSessionId,
+					parentSessionId: options.parentSessionId,
 					agentId: id,
 					agentDisplayName: agent.name,
 					agentName: agent.name,
@@ -6404,6 +6420,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				detached: options.detached,
 				sessionFile: subtaskSessionFile,
 				index,
+				session,
 			});
 
 			const subagentToolNames = session.getEnabledToolNames();
