@@ -228,6 +228,11 @@ behavior {
 	// metadata-less non-chat rows behind the `<bifrost-provider>/` prefix.
 	exclude-models provider="bifrost" substring="embed" substring="rerank" substring="-tts" substring="transcribe" \
 		substring="whisper" substring="realtime" substring="/dall-e" substring="/gpt-image-" substring="moderation"
+	// Sarvam's sarvam-105b-conversations is a voice-agent variant with a 32K
+	// window and reasoning always off (docs.sarvam.ai/api/token-factory/models/
+	// sarvam-105b#conversational-variant): too small for a coding session's
+	// system prompt and tools.
+	exclude-models provider="sarvam" exact="sarvam-105b-conversations"
 	// SuperGrok's roster interleaves media models the chat picker cannot
 	// serve; the dedicated tool surfaces route them instead.
 	exclude-models provider="xai-oauth" exact="grok-imagine-image-quality" exact="grok-imagine-image-2.0" \
