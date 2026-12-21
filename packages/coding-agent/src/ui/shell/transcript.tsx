@@ -178,6 +178,19 @@ export class Transcript {
 	);
 	#host: TranscriptHost | undefined;
 	#insertionPoint: TranscriptBlock | undefined;
+	/**
+	 * What a live fold group does when an operation is about to drop a block
+	 * ({@link unfoldBeforeDrop}): a group's row reinserts its stowed members
+	 * before it, so the drop takes them too; a member leaves its group and a
+	 * stowed one returns to the list, so its removal disposes it. A member never
+	 * outlives the transcript entry it belongs to this way.
+	 */
+	#dropHandler: ((block: TranscriptBlock) => void) | undefined;
+
+	/** The handler fold groups register (one transcript has one presenter folding it). */
+	setDropHandler(handler: ((block: TranscriptBlock) => void) | undefined): void {
+		this.#dropHandler = handler;
+	}
 
 	/** A `select` no handler inside its block took: an extension link label clicked in Markdown (its href). */
 	onSelect: ((item: string) => void) | undefined;
@@ -282,6 +295,15 @@ export class Transcript {
 	}): void {
 		const staged = this.#target.peek();
 		if (staged === this.#shown) return;
+		if (!options?.preserve) {
+			// The members of a dropped fold group return before the drop reads the list: they
+			// reinsert into the shown blocks, so the retargeting comes first (while staged, edits
+			// would land in the staged list). After it every edit is the commit's own.
+			this.#target.set(this.#shown);
+			// Parked blocks stay as they are for {@link unpark}; only those that go hand their members back.
+			const parkExcept = options?.parkExcept;
+			this.#unfoldBeforeDropping(block => !block.head && (!parkExcept || parkExcept.has(block)));
+		}
 		batch(() => {
 			const built = staged.take();
 			this.#target.set(this.#shown);
@@ -290,7 +312,7 @@ export class Transcript {
 				this.#repair = undefined;
 				this.#cover.set(false);
 				for (const block of this.#parked.take()) {
-					if (!borrowed.has(block)) block.dispose();
+					if (!borrowed.has(block)) this.#disposeParked(block);
 				}
 				for (const [first, wrapper] of this.#parkedWrappers) this.#wrappers.set(first, wrapper);
 				this.#parkedWrappers.clear();
@@ -313,6 +335,8 @@ export class Transcript {
 			// A focus catch-up stages only the new suffix. Keep the inline document covered until both are ready.
 			const tail = this.staged ? this.#blocks.take() : [];
 			this.#target.set(this.#shown);
+			// The shown blocks go: a fold group among them hands its members back first, so they go too.
+			this.#unfoldBeforeDropping(block => !block.head);
 			for (const [first, wrapper] of this.#parkedWrappers) this.#wrappers.set(first, wrapper);
 			this.#parkedWrappers = new Map();
 			const retired = this.#swap(parked, "dispose", tail);
@@ -321,17 +345,23 @@ export class Transcript {
 		});
 	}
 
-	/** Dispose the parked blocks. */
+	/** Dispose the parked blocks (a parked fold group's stowed members with its row). */
 	dropParked(): void {
 		this.#cover.set(false);
 		if (this.#repair) {
 			// A settings/session reset during a yielded repair: its staged rows now belong only to that stage.
-			for (const block of this.#parked.take()) if (!this.#repair.borrowed.has(block)) block.dispose();
+			for (const block of this.#parked.take()) if (!this.#repair.borrowed.has(block)) this.#disposeParked(block);
 			this.#repair.borrowed.clear();
 			this.#repair.candidates.clear();
-		} else this.#parked.clear();
+		} else for (const block of this.#parked.take()) this.#disposeParked(block);
 		for (const wrapper of this.#parkedWrappers.values()) wrapper.dispose();
 		this.#parkedWrappers.clear();
+	}
+
+	/** Dispose a parked block; a parked fold group ends first, taking its stowed members with it. */
+	#disposeParked(block: TranscriptBlock): void {
+		this.unfoldBeforeDrop(block);
+		block.dispose();
 	}
 
 	/**
@@ -375,6 +405,8 @@ export class Transcript {
 	abort(): void {
 		const staged = this.#target.peek();
 		if (staged === this.#shown) return;
+		// A fold group in the staged list hands its members back first, so the drop takes them too.
+		this.#unfoldBeforeDropping(() => true);
 		this.#target.set(this.#shown);
 		staged.clear();
 		this.#repair = undefined;
@@ -411,15 +443,72 @@ export class Transcript {
 	}
 
 	/**
+	 * Mount a block without listing it: the caller places it with {@link insertAt}
+	 * (a fold group's row mounts before its members make room for it). `factory`
+	 * must build exactly one node.
+	 */
+	mount(factory: () => JSXNode, options?: BlockOptions): TranscriptBlock {
+		return this.#mount(factory, options);
+	}
+
+	/**
 	 * Remove every block but `keep`, in one pass; scrollback is rebuilt once when any removed
 	 * block had rows there.
 	 */
 	retain(keep: ReadonlySet<TranscriptBlock>): void {
+		this.#unfoldBeforeDropping(block => !keep.has(block));
 		// Asked before the removed blocks are disposed.
 		const retired = this.#blocks.peek().some(block => !keep.has(block) && this.retired(block));
 		this.#nativeRuns.checkOrder = true;
 		this.#blocks.retain(block => keep.has(block));
 		if (retired) this.#host?.replayHistory({ preserveDock: true });
+	}
+
+	/**
+	 * Take `block` out of the list without disposing it: its node leaves the
+	 * terminal while the block itself stays live ({@link insertAt} returns it).
+	 * A fold group stows its members this way. False when the block is not listed.
+	 */
+	detach(block: TranscriptBlock): boolean {
+		this.#nativeRuns.checkOrder = true;
+		return this.#blocks.detach(block);
+	}
+
+	/** Return a detached block at `index`, before whatever holds it now. */
+	insertAt(index: number, block: TranscriptBlock): void {
+		this.#nativeRuns.checkOrder = true;
+		this.#blocks.insertAt(index, block);
+	}
+
+	/** `block`'s position in the list, -1 when it is not listed (a stowed fold member). */
+	indexOf(block: TranscriptBlock): number {
+		return this.#blocks.peek().indexOf(block);
+	}
+
+	/**
+	 * Let a fold group hand its stowed members back before an operation drops
+	 * its row ({@link retain}, {@link truncate}, {@link commit}, {@link clear},
+	 * {@link remove}), so the members go or stay with it instead of leaking
+	 * live blocks nothing draws; a member about to go ({@link remove}) leaves
+	 * its group first, stowed or not. No-op for any other block.
+	 */
+	unfoldBeforeDrop(block: TranscriptBlock): void {
+		this.#dropHandler?.(block);
+	}
+
+	/**
+	 * {@link unfoldBeforeDrop} every listed block `drops` selects. The list is read again
+	 * after each one: a group stowed among another group's members (a span row inside
+	 * a folded-turns row) returns right under that row, so the walk reaches it and it hands
+	 * back its own members in turn.
+	 */
+	#unfoldBeforeDropping(drops: (block: TranscriptBlock, index: number) => boolean): void {
+		const handler = this.#dropHandler;
+		if (handler === undefined) return;
+		for (let i = 0; i < this.#blocks.length; i++) {
+			const block = this.#blocks.peek()[i]!;
+			if (drops(block, i)) handler(block);
+		}
 	}
 
 	/** Mount a block before `anchor` (at the end when it is gone). */
@@ -466,6 +555,7 @@ export class Transcript {
 
 	/** Remove `block`; scrollback is rebuilt when it had rows there. */
 	remove(block: TranscriptBlock): void {
+		this.unfoldBeforeDrop(block);
 		if (this.staged && this.#blocks.remove(block)) return;
 		const retired = this.retired(block);
 		// A shown block may go while a rebuild is staged (a notice, a displaced card).
@@ -477,7 +567,8 @@ export class Transcript {
 	/**
 	 * Remove `block` and every block after it. Scrollback is rebuilt when any
 	 * of them had rows there; `replay: false` reports that instead (returns
-	 * false) so the caller can choose a full rebuild.
+	 * false) so the caller can choose a full rebuild. Fold groups stowed under
+	 * `block` hand their members back first, so the cut drops them too.
 	 */
 	truncate(block: TranscriptBlock, options?: { replay?: boolean }): boolean {
 		const index = this.#blocks.peek().indexOf(block);
@@ -487,6 +578,7 @@ export class Transcript {
 			.slice(index)
 			.some(entry => this.retired(entry));
 		if (retired && options?.replay === false) return false;
+		this.#unfoldBeforeDropping((_, at) => at >= index);
 		this.#nativeRuns.checkOrder = true;
 		this.#blocks.truncate(index);
 		if (retired) this.#host?.replayHistory();
@@ -507,6 +599,7 @@ export class Transcript {
 	/** Remove every block; `history` also clears terminal scrollback (session switch, `/clear`). */
 	clear(options?: { history?: boolean }): void {
 		this.abort();
+		this.#unfoldBeforeDropping(() => true);
 		this.#nativeRuns.checkOrder = true;
 		this.#blocks.clear();
 		for (const run of this.#wrappers.values()) run.dispose();
@@ -526,7 +619,9 @@ export class Transcript {
 	 * The main region as Tern receives it: runs of two or more consecutive
 	 * compact blocks wrapped in one gapless `col` (reactive). A wrapper is
 	 * reused while its run starts with the same block and settles with its
-	 * last member.
+	 * last member. A call never goes into a wrapper: Tern's work fold reads
+	 * only main's own children (it never folds a nested tool), so a compact
+	 * call (tucked, or a one-row presentation) stays one of them.
 	 */
 	readonly nativeNodes: Accessor<readonly UiNode[]> = structural(previous =>
 		this.#nativeRuns.nodes(this.#shown.entries(), previous),
@@ -596,6 +691,21 @@ export class Transcript {
 		this.#byNode.set(entry.node, block);
 		return block;
 	}
+}
+
+/**
+ * Whether `block` joins a compact run: a compact block that is not a call. A call is a `tool` node,
+ * or a block in a call's role (`omp.tool.read`, a read group's column).
+ */
+function joinsRun(block: TranscriptBlock): boolean {
+	if (!block.compact()) return false;
+	return !block.native().some(node => {
+		const props: object = node.props();
+		return (
+			node.kind === "tool" ||
+			("role" in props && typeof props.role === "string" && props.role.startsWith("omp.tool."))
+		);
+	});
 }
 
 /** Blocks per chunk of {@link NativeRuns}. */
@@ -748,24 +858,24 @@ class NativeRuns {
 				// counted, so the pass disposes only those nothing holds.
 				runs: computed(() => {
 					let head = 0;
-					while (head < blocks.length && blocks[head]!.compact()) trackEdge(blocks[head++]!);
+					while (head < blocks.length && joinsRun(blocks[head]!)) trackEdge(blocks[head++]!);
 					if (head === blocks.length) {
 						this.#release(chunk.wrappers);
 						chunk.wrappers = NO_WRAPPERS;
 						return { head, tail: 0, nodes: [] };
 					}
 					let last = blocks.length;
-					while (blocks[last - 1]!.compact()) trackEdge(blocks[--last]!);
+					while (joinsRun(blocks[last - 1]!)) trackEdge(blocks[--last]!);
 					const nodes: UiNode[] = [];
 					const wrappers: CompactRun[] = [];
 					let end = head;
 					for (let start = head; start < last; start = end) {
 						end = start + 1;
-						if (!blocks[start]!.compact()) {
+						if (!joinsRun(blocks[start]!)) {
 							pushAll(nodes, blocks[start]!.native());
 							continue;
 						}
-						while (blocks[end]!.compact()) end++;
+						while (joinsRun(blocks[end]!)) end++;
 						this.#run(blocks, start, end, nodes, wrappers);
 					}
 					this.#release(chunk.wrappers);

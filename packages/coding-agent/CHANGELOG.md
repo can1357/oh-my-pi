@@ -9,6 +9,9 @@
 - Set `modelRoleStorage: session` to keep `/models` role edits and preset switches local to the current session (resuming it brings them back) without changing config or what new sessions start on ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
 - Extension link schemes (`pi.registerLinkScheme`) now work in Tern's native view: when Tern lists its `links` feature, clicking a claimed link raises `link_activate` as in a plain terminal ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
 - Markdown files in `~/.omp/agent/model-instructions/` or `.omp/model-instructions/` add their text to the system prompt only for models matching the globs in their frontmatter, at a named section (for example the end of Tool Policy › General), without forking the whole prompt ([#23546](https://github.com/can1357/oh-my-pi/pull/23546) by [@wolfiesch](https://github.com/wolfiesch))
+- `Alt+Z` (`app.tools.collapseOlder`) folds each finished span of tool activity above the latest prompt into one `Worked for 4m 05s · 5 steps` row in the terminal, while Tern keeps the cards for its own work fold; `display.autoCollapseToolActivity` does it on each new prompt ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
+- Back-to-back `wait` polls fold under one `Waited for 19m 00s · N calls` row and back-to-back IRC sends under one `Sent N messages` row naming the recipients, the newest call shown under it, in the terminal; Tern keeps each call for its own work fold ([#21510](https://github.com/can1357/oh-my-pi/pull/21510) by [@Xytronix](https://github.com/Xytronix))
+- `display.autoCollapseKeepTurns` (default 3) folds settled turns above the most recent prompts into one `Worked for 44m 50s · N turns` row in the terminal when `display.autoCollapseToolActivity` is on; Tern keeps the turns for its own work fold ([#21511](https://github.com/can1357/oh-my-pi/pull/21511) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
@@ -16,6 +19,7 @@
 - Long sessions spend less time saving messages between tool calls ([#22680](https://github.com/can1357/oh-my-pi/pull/22680) by [@itskaism](https://github.com/itskaism)).
 - Long sessions spend less time finding the last compaction during turn checks and prompt-cache bridge estimates ([#23024](https://github.com/can1357/oh-my-pi/pull/23024) by [@itskaism](https://github.com/itskaism)).
 - Stdio MCP servers are now shared across concurrent omp sessions by default, including handshake-era servers, so sessions reuse one process instead of starting one per session.
+- Tool cards report elapsed time from when the card first appeared, so thinking or queue time before execution counts ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
@@ -24,6 +28,7 @@
 - In Tern, a chat woken from hibernation keeps showing its conversation until it is back, instead of switching to an empty chat with only the welcome card while omp loads.
 - A command that writes into a file or pipe instead of printing (`cmd > build.log`, `cmd | tail`) now shows that output live, under the file's name, on its bash card and in a wait card's job console, instead of "No output yet". This also covers a finished background job that printed nothing itself, where the "(no output)" notice used to show, in the jobs sheet too.
 - Local HTML files that declare no charset no longer show garbled text such as `Â·` for `·` in browser tabs driven through Chromium (omp's own Chromium, an attached Chrome, or the relay). A page that is valid UTF-8 now loads as UTF-8, while pages that name their own encoding or aren't UTF-8 load as before.
+- In Tern, compact tool calls (tucked by `Alt+Z`, or drawn as one row) are no longer packed with their compact neighbours into one column, so Tern's own work fold can fold them ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
