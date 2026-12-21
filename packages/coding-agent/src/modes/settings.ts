@@ -2,6 +2,7 @@ import { combine, effect, register, type Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import type { ThemePreferences } from "../ui/theme/service";
 import { MOTION_MODES, MOTION_PRESETS } from "../config/motion-presets";
+import { PROGRAM_RESUME_MODES } from "../utils/program-resume";
 import { MAGIC_KEYWORDS, type MagicKeywordId } from "./magic-keywords";
 import { TREE_FILTER_MODES } from "./view-model/overlays/tree-selector";
 import { DEFAULT_USAGE_ITEMS, USAGE_ITEMS, type UsageItem } from "./view-model/overlays/usage-row";
@@ -598,6 +599,14 @@ export const cfgTerminalShowProgress = register({
 		description:
 			"Emit OSC 9;4 indeterminate progress while the agent or context maintenance is running (always on in Tern)",
 	},
+});
+
+/** Terminal recovery can reopen the conversation without restarting interrupted work. */
+export const cfgTerminalProgramResumeMode = register({
+	id: "terminal.programResumeMode",
+	type: "enum",
+	values: PROGRAM_RESUME_MODES,
+	default: "restore",
 });
 
 export const cfgTerminalProgramStatus = register({

@@ -2,11 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as crypto from "node:crypto";
 import * as path from "node:path";
 import {
+	buildResumeArgv,
 	clearProgramResume,
 	disposeProgramResume,
 	formatResumeClear,
 	formatResumeReport,
 	initProgramResume,
+	type ProgramResumeMode,
 	reportProgramResume,
 	resendProgramResume,
 	resetProgramResumeForTests,
@@ -146,6 +148,31 @@ describe("OSC 7577 program resume reporting", () => {
 		state.cwd = "/tmp/work-c";
 		reportProgramResume();
 		expect(writes).toHaveLength(5);
+	});
+
+	it("changes terminal recovery without changing /restart or replaying the launch prompt", () => {
+		process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
+		const baseCmd = ["/usr/local/bin/omp"];
+		const launchArgs = ["--restore", "/tmp/old.jsonl", "--config=work.yml", "initial prompt"];
+		let mode: ProgramResumeMode = "resume";
+		const file = path.resolve("/tmp/current.jsonl");
+		let persisted = false;
+		initProgramResume({
+			mode: () => mode,
+			sessionFile: () => (persisted ? file : undefined),
+			cwd: () => "/tmp",
+			baseCmd: () => baseCmd,
+			launchArgs: () => launchArgs,
+		});
+		expect(decodeArgv(latest(1).argv)).toEqual([...baseCmd, "--config=work.yml"]);
+		persisted = true;
+		reportProgramResume();
+		expect(decodeArgv(latest(2).argv)).toEqual([...baseCmd, "--resume", file, "--config=work.yml"]);
+		const restart = [...baseCmd, "--restore", file, "--config=work.yml"];
+		expect(buildResumeArgv(file, "/tmp", { baseCmd, launchArgs })).toEqual(restart);
+		mode = "restore";
+		reportProgramResume();
+		expect(decodeArgv(latest(3).argv)).toEqual(restart);
 	});
 
 	it("does not clear on disposeProgramResume (/restart or non-user teardown) and clears when a command cannot be reported", () => {
