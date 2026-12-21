@@ -173,6 +173,7 @@ describe("auth-broker wire surface", () => {
 	});
 
 	test("preserves an HTTP rejection when the caller aborts while reading its body", async () => {
+		const caller = new AbortController();
 		const client = new AuthBrokerClient({
 			url: "http://broker.invalid",
 			token: BROKER_TOKEN,
@@ -184,11 +185,16 @@ describe("auth-broker wire surface", () => {
 						controller.enqueue(new TextEncoder().encode("forbidden"));
 						signal?.addEventListener("abort", () => controller.error(signal.reason), { once: true });
 					},
+					// Asked for more only once the client has read the first chunk.
+					pull() {
+						caller.abort();
+					},
 				});
 				return new Response(body, { status: 401 });
 			}) as typeof fetch,
 		});
-		const error = await client.fetchSnapshot({ signal: AbortSignal.timeout(10) }).catch((e: unknown) => e);
+		const error = await client.fetchSnapshot({ signal: caller.signal }).catch((e: unknown) => e);
+		expect(caller.signal.aborted).toBe(true);
 		expect(error).toBeInstanceOf(AuthBrokerError);
 		expect(error).toMatchObject({ status: 401 });
 	});

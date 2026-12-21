@@ -1,4 +1,3 @@
-import { YAML } from "bun";
 import { truncate } from "./format";
 import * as logger from "./logger";
 
@@ -67,7 +66,7 @@ function quoteAmbiguousPlainScalars(metadata: string): string | undefined {
 }
 
 function parseYamlRecord(metadata: string, repairTabs: boolean): Record<string, unknown> | null {
-	const loaded = YAML.parse(repairTabs ? metadata.replaceAll("\t", "  ") : metadata);
+	const loaded = Bun.YAML.parse(repairTabs ? metadata.replaceAll("\t", "  ") : metadata);
 	if (loaded === null || loaded === undefined) return null;
 	if (typeof loaded !== "object" || Array.isArray(loaded)) return null;
 	return loaded as Record<string, unknown>;
@@ -206,7 +205,7 @@ export function parseFrontmatter(
 			let value: unknown = raw;
 			if (raw.length > 0) {
 				try {
-					const parsed = YAML.parse(raw);
+					const parsed = Bun.YAML.parse(raw);
 					if (parsed !== null && typeof parsed !== "object") value = parsed;
 					else if (Array.isArray(parsed)) value = parsed;
 				} catch {

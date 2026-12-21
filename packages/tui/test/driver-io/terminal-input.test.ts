@@ -2,7 +2,11 @@ import { describe, expect, it } from "bun:test";
 import { EventEmitter } from "node:events";
 import * as os from "node:os";
 import type { InputEvent, TerminalCapabilities } from "../../src/driver/contract";
-import { type ProcessInputOptions, ProcessTerminalInput } from "../../src/driver/process";
+import {
+	type MacAppearanceWatcherFactory,
+	type ProcessInputOptions,
+	ProcessTerminalInput,
+} from "../../src/driver/process";
 import { kittyQueryFile } from "../../src/driver/images/kitty";
 import { FakeClock } from "./fake-clock";
 
@@ -31,6 +35,22 @@ const KITTY = { KITTY_WINDOW_ID: "1" };
 const TMUX = { TMUX: "/tmp/t,1,0" };
 const WIN32 = { conpty: true, nativeWindowsConsole: true, platform: "win32" } as const;
 
+/** A controllable macOS appearance watcher that records starts and stops. */
+function macWatcher() {
+	const reports: Array<(appearance: "dark" | "light") => void> = [];
+	let stops = 0;
+	const macAppearance: MacAppearanceWatcherFactory = report => {
+		reports.push(report);
+		return { stop: () => stops++ };
+	};
+	return {
+		macAppearance,
+		report: (appearance: "dark" | "light") => reports.at(-1)?.(appearance),
+		starts: () => reports.length,
+		stops: () => stops,
+	};
+}
+
 function setup(options: Partial<ProcessInputOptions> = {}) {
 	const clock = new FakeClock();
 	const stdin = new FakeStdin();
@@ -49,6 +69,7 @@ function setup(options: Partial<ProcessInputOptions> = {}) {
 			conpty: false,
 			tmux: () => null,
 			windowsTerminalCell: async () => null,
+			macAppearance: () => ({ stop() {} }),
 			...options,
 		},
 	);
@@ -460,6 +481,72 @@ describe("ProcessTerminalInput probe replies", () => {
 		expect(h.backgroundQueries()).toBe(before + 1);
 		h.clock.advance(10 * 60_000);
 		expect(h.backgroundQueries()).toBe(before + 1);
+	});
+
+	it("starts the macOS appearance fallback only when Mode 2031 is not reported", async () => {
+		const supported = macWatcher();
+		const h = setup({ macAppearance: supported.macAppearance });
+		const starting = h.input.start();
+		h.feed("\x1b[?2031;2$y", DA1, DA1, DA1);
+		await starting;
+		expect(supported.starts()).toBe(0);
+		h.input.stop();
+
+		const unsupported = macWatcher();
+		const other = await started({ macAppearance: unsupported.macAppearance });
+		expect(unsupported.starts()).toBe(1);
+		other.input.stop();
+		expect(unsupported.stops()).toBe(1);
+
+		const linux = macWatcher();
+		const otherPlatform = await started({ platform: "linux", macAppearance: linux.macAppearance });
+		expect(linux.starts()).toBe(0);
+		otherPlatform.input.stop();
+	});
+
+	it("re-queries the background on macOS appearance changes with bounded retries", async () => {
+		const watcher = macWatcher();
+		const h = await started({ macAppearance: watcher.macAppearance });
+		h.feed(DA1); // Settle the startup emoji-width probe sentinel.
+		const before = h.backgroundQueries();
+
+		// The report made on start carries the current appearance, not a change.
+		watcher.report("dark");
+		expect(h.backgroundQueries()).toBe(before);
+
+		watcher.report("light");
+		let queries = before + 1;
+		expect(h.backgroundQueries()).toBe(queries);
+		for (const delay of [25, 50, 100, 250, 500, 1000]) {
+			h.feed(DA1);
+			h.clock.advance(delay);
+			queries++;
+			expect(h.backgroundQueries()).toBe(queries);
+		}
+		h.feed(DA1);
+		h.clock.advance(10_000);
+		expect(h.backgroundQueries()).toBe(queries);
+
+		// A later change starts a fresh bounded sequence; stop detaches the watcher and cancels it.
+		watcher.report("dark");
+		expect(h.backgroundQueries()).toBe(queries + 1);
+		h.input.stop();
+		expect(watcher.stops()).toBe(1);
+		h.clock.advance(1000);
+		expect(h.backgroundQueries()).toBe(queries + 1);
+	});
+
+	it("stops the macOS fallback once Mode 2031 support is reported", async () => {
+		const watcher = macWatcher();
+		const h = await started({ macAppearance: watcher.macAppearance });
+		expect(watcher.starts()).toBe(1);
+		h.feed("\x1b[?2031;2$y");
+		expect(watcher.stops()).toBe(1);
+		const before = h.backgroundQueries();
+		watcher.report("light");
+		expect(h.backgroundQueries()).toBe(before);
+		h.input.stop();
+		expect(watcher.stops()).toBe(1);
 	});
 
 	it("polls the background under Windows Terminal without Mode 2031", () => {

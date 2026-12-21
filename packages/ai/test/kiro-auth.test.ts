@@ -162,13 +162,17 @@ describe("Kiro device login", () => {
 		});
 	});
 
-	it("Builder ID signs in on us-east-1 without a Start URL, region, or profile", async () => {
+	it("Builder ID signs in on us-east-1 without a Start URL or region and routes by the fixed Builder ID profile", async () => {
+		const builderProfile = "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX";
 		const { fetch, calls } = server(oidcHandler(() => json({}, 500)));
 		const row = (await loginKiroHook(controller(fetch, "2").ctrl)) as OAuthCredentials;
 		expect(calls[1]?.body).toMatchObject({ startUrl: "https://view.awsapps.com/start" });
 		expect(calls.every(call => call.url.startsWith("https://oidc.us-east-1.amazonaws.com/"))).toBe(true);
-		expect(row).toMatchObject({ region: "us-east-1", kiroOidcRegion: "us-east-1" });
-		expect(row.kiroProfileArn).toBeUndefined();
+		expect(row).toMatchObject({ region: "us-east-1", kiroOidcRegion: "us-east-1", kiroProfileArn: builderProfile });
+		expect(decodeKiroCredential(encodeKiroOAuthRow(row), {})).toMatchObject({
+			region: "us-east-1",
+			profileArn: builderProfile,
+		});
 	});
 });
 
