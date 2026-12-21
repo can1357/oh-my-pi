@@ -10,6 +10,10 @@
 
 - A request whose model has an empty or whitespace base URL now fails with "did not resolve a base URL" before anything is sent, instead of going to a relative URL: `openai-responses`, the judgment APIs (`typesafe`, `openai-decisions`, `openrouter-decisions`, `workers-ai-systemone`), and the embedding, speech, rerank, video, transcription and image runners, which share one guard (`requestBaseUrl`). An image model with an empty root threw `ValidationError` "has no base URL" before; it now throws `ConfigurationError` with the message above. A model with no base URL of its own still reaches the transport's own endpoint, and a hosted image whose carrier's root is blank uses the carrier's vendor endpoint ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))
 - OpenAI Responses and Codex requests send a model's `reasoningMode` only when the model's `reasoning` is true, as they already did for the effort ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+### Fixed
+
+- Fixed SubQ encrypted reasoning traces showing as thinking text or stored twice when a trace is repeated on two reasoning fields (mirrors ahead or behind) or the host streams cumulative snapshots. A reasoning run counts as a trace only when its whole text is one, as in SubQ's own SDK. Long traces now stream in linear time, and only the first trace of a turn is replayed, because SubQ ignores two traces joined in one field; on a turn with both a trace and plain reasoning, the trace wins the reasoning field ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
+- The auth gateway now returns encrypted `rt1` reasoning traces as opaque `thinking_blocks` (streaming and not) instead of dropping them or showing them as reasoning text, and sends echoed `thinking_blocks` traces on to the SubQ model. A trace is never adopted as another model's own reasoning: a target that cannot replay traces drops it ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
 
 ## [19.8.5] - 2026-12-20
 
@@ -20,6 +24,7 @@
 
 ### Fixed
 
+- Fixed provider usage probes and GitHub Copilot billing-mode discovery ignoring the configured provider proxy ([#22706](https://github.com/can1357/oh-my-pi/pull/22706) by [@iamSmallY](https://github.com/iamSmallY)).
 - Fixed Google AI Ultra showing an upgrade-your-subscription error when Google requires account verification; the error now keeps Google's verification link ([#23483](https://github.com/can1357/oh-my-pi/issues/23483)).
 - Fixed relay errors reading `upstream_http2_stream_error: Upstream HTTP/2 stream failed` ending the turn; they now auto-retry. Codex turns cut by a gateway's `upstream_stream_truncated` error event now retry instead of failing outright ([#23444](https://github.com/can1357/oh-my-pi/issues/23444), [#23487](https://github.com/can1357/oh-my-pi/issues/23487)).
 - Fixed in-band tool calls stopping after one is refused as incomplete. The refused call and its parse error are now shown to the model as written, without a zero-width space after `<` that the model previously copied into later calls ([#23472](https://github.com/can1357/oh-my-pi/issues/23472)).

@@ -31,6 +31,7 @@
 - GMI Cloud retains all five reasoning efforts for `arcee-ai/Trinity-Large`. GMI, Fireworks, LiteLLM and Ollama Cloud can borrow a model's reasoning capabilities without sending requests to another provider's effort-specific model ids ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))
 - Command Code's discovered models are read back at startup when its base URL is configured without `/v1` ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))
 - Google's model list request, and a `google-generative-ai` endpoint's, now sends the API key in the `x-goog-api-key` header instead of a `key` query parameter, so the key no longer appears in a URL that logs, proxies or error messages record ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- Added Sarvam Token Factory as a built-in provider with Sarvam 105B and seven serverless open-weight chat models. Sign in with `/login sarvam` or set `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam))
 
 ## [19.8.6] - 2026-12-20
 
