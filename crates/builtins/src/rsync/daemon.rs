@@ -16,7 +16,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use base64::Engine as _;
+use stencil_encoding::base64::{Engine as _, STANDARD_NO_PAD};
 use sha2::Digest;
 
 use crate::{
@@ -80,7 +80,7 @@ impl AuthDigest {
 			Self::Md4 => md4::md4(&[&[], password, challenge]).to_vec(),
 			Self::Md4Old => md4::md4(&[&[0; 4], password, challenge]).to_vec(),
 		};
-		base64::engine::general_purpose::STANDARD_NO_PAD.encode(sum)
+		STANDARD_NO_PAD.encode(sum)
 	}
 }
 

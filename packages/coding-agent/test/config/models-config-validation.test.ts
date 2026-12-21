@@ -174,7 +174,7 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 	const catalogModalities = (AXES["input-modalities"].values ?? []).filter(
 		(value): value is string => typeof value === "string",
 	);
-	const videoModel = { id: "some/video-capable-model", input: ["text", "image", "video"] };
+	const unsupportedModel = { id: "some/3d-capable-model", input: [...catalogModalities, "3d"] };
 	const firstInput = (result: { value?: ModelsConfig }) => result.value?.providers?.openrouter?.models?.[0]?.input;
 	const modelsJson = (...models: { id: string; input: unknown[] }[]) =>
 		JSON.stringify({ providers: { openrouter: { baseUrl, apiKey: "sk-test", api: "openai-completions", models } } });
@@ -186,19 +186,19 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 	}
 
 	test("an unsupported modality is dropped with a warning naming it and the vocabulary, kept on the cached result", () => {
-		const config = ModelsConfigFile.relocate(writeModelsFile(videoModel));
+		const config = ModelsConfigFile.relocate(writeModelsFile(unsupportedModel));
 		const result = config.tryLoad();
 		if (result.status !== "ok") throw new Error("expected the file to load");
-		expect(firstInput(result)).toEqual(["text", "image"]);
+		expect(firstInput(result)).toEqual(catalogModalities);
 		const [warning] = result.warnings;
-		const parts = ['provider "openrouter"', `model "${videoModel.id}"`, 'modality "video"', ...catalogModalities];
+		const parts = ['provider "openrouter"', `model "${unsupportedModel.id}"`, 'modality "3d"', ...catalogModalities];
 		for (const part of parts) expect(warning).toContain(part);
 		// The process-wide handle returns its cached result, findings included.
 		expect(config.tryLoad()).toBe(result);
 	});
 
 	test("a malformed entry stays a schema error whose dropped-modality warning does not outlive it", () => {
-		const file = writeModelsFile({ id: "m", input: ["video", 7] });
+		const file = writeModelsFile({ id: "m", input: ["3d", 7] });
 		const config = ModelsConfigFile.relocate(file);
 		const failed = config.tryLoad();
 		if (failed.status !== "error") throw new Error("expected the file to fail validation");
@@ -213,7 +213,7 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 	});
 
 	test("a model whose only modality is unsupported keeps the catalog default", () => {
-		const result = ModelsConfigFile.relocate(writeModelsFile({ id: "only-video", input: ["video"] })).tryLoad();
+		const result = ModelsConfigFile.relocate(writeModelsFile({ id: "only-3d", input: ["3d"] })).tryLoad();
 		if (result.status !== "ok") throw new Error("expected the file to load");
 		expect(firstInput(result)).toBeUndefined();
 	});
@@ -221,15 +221,59 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 	test("the registry loads the model and reports the dropped modality once", async () => {
 		const authStorage = await AuthStorage.create(":memory:");
 		try {
-			const registry = new ModelRegistry(authStorage, writeModelsFile(videoModel));
+			const registry = new ModelRegistry(authStorage, writeModelsFile(unsupportedModel));
 			// `omp models refresh` force-reparses; the constructor's warning must not be joined by a second copy.
 			await registry.refresh("offline", { refreshCommandCredentials: true });
 			expect(registry.getError()).toBeUndefined();
-			const input: readonly string[] = registry.getAll().find(entry => entry.id === videoModel.id)?.input ?? [];
-			expect(input).toEqual(["text", "image"]);
-			const warnings = registry.drainConfigWarnings().filter(warning => warning.includes('modality "video"'));
+			const input: readonly string[] =
+				registry.getAll().find(entry => entry.id === unsupportedModel.id)?.input ?? [];
+			expect(input).toEqual(catalogModalities);
+			const warnings = registry.drainConfigWarnings().filter(warning => warning.includes('modality "3d"'));
 			expect(warnings).toHaveLength(1);
-			expect(warnings[0]).toContain(`model "${videoModel.id}"`);
+			expect(warnings[0]).toContain(`model "${unsupportedModel.id}"`);
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	test("keeps an explicit input list when an override or a runtime registration rebuilds the model", async () => {
+		const file = path.join(TempDir.createSync("models-config-input-rebuild-").path(), "models.yml");
+		const proxy = { baseUrl, apiKey: "sk-test", api: "google-generative-ai" };
+		const models = [{ id: "gemini-4-neon", input: ["text", "image"] }];
+		const modelOverrides = { "gemini-4-neon": { name: "Renamed" } };
+		fs.writeFileSync(
+			file,
+			JSON.stringify({
+				providers: { renamed: { ...proxy, models, modelOverrides }, rerouted: { ...proxy, models } },
+			}),
+		);
+		const authStorage = await AuthStorage.create(":memory:");
+		try {
+			const registry = new ModelRegistry(authStorage, file);
+			registry.registerProvider("rerouted", { baseUrl: "https://other.example/v1", headers: { "x-test": "1" } });
+			expect(registry.find("renamed", "gemini-4-neon")).toMatchObject({ name: "Renamed", input: ["text", "image"] });
+			expect(registry.find("rerouted", "gemini-4-neon")).toMatchObject({
+				baseUrl: "https://other.example/v1",
+				input: ["text", "image"],
+			});
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	test("a custom provider does not take audio or video from another provider's row", async () => {
+		const file = path.join(TempDir.createSync("models-config-lent-input-").path(), "models.yml");
+		const models = [{ id: "gemini-2.5-pro" }];
+		fs.writeFileSync(
+			file,
+			JSON.stringify({ providers: { gateway: { baseUrl, apiKey: "sk-test", api: "openai-completions", models } } }),
+		);
+		const authStorage = await AuthStorage.create(":memory:");
+		try {
+			expect(new ModelRegistry(authStorage, file).find("gateway", "gemini-2.5-pro")?.input).toEqual([
+				"text",
+				"image",
+			]);
 		} finally {
 			authStorage.close();
 		}

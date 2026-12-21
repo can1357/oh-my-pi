@@ -52,12 +52,21 @@ describe("QwenCloud Token Plan login", () => {
 	});
 
 	test("stores an optional console Cookie without sending it to inference", async () => {
-		const cookie = "session_id=test; login_aliyunid_csrf=csrf-token";
+		const cookie = `session_id=test; login_aliyunid_csrf=csrf-token; tfstk=${"a".repeat(1200)}`;
 		const { credential } = await login(["1", "sk-sp-test", `Cookie: ${cookie}`]);
 		expect(JSON.parse(credential)).toEqual({ token: "sk-sp-test", cookie });
 		const setup = resolveOpenAIRequestSetup(qwenModel(), { apiKey: credential, messages: [] });
 		expect(setup.headers.Authorization).toBe("Bearer sk-sp-test");
 		expect(JSON.stringify(setup)).not.toContain("session_id=test");
+	});
+
+	test.each([
+		["truncated", `tfstk=${"a".repeat(1017)}…`, "appears truncated"],
+		["non-Latin-1", "session_id=测试", "cannot be sent"],
+		["CRLF", "session_id=test\r\nother=value", "cannot be sent"],
+		["NUL", "session_id=test\0value", "cannot be sent"],
+	])("rejects an invalid quota Cookie before saving the credential (%s)", async (_case, cookie, reason) => {
+		await expect(login(["2", "sk-sp-test", cookie])).rejects.toThrow(reason);
 	});
 
 	test("rejects a single cookie value with actionable guidance", async () => {
