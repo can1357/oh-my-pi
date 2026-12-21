@@ -4508,6 +4508,10 @@
 				},
 				"errorId": {
 					"type": "integer"
+				},
+				"preserveFailedTurn": {
+					"type": "boolean",
+					"description": "True when the failed assistant turn and its tool results stay in the retry's request; false when the retry drops that turn. Absent from servers that predate it: unknown."
 				}
 			},
 			"required": [

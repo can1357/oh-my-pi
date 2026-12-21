@@ -73,6 +73,7 @@ const RETRY_START: AgentSessionEvent = {
 	maxAttempts: 3,
 	delayMs: 1000,
 	errorMessage: "overloaded",
+	preserveFailedTurn: false,
 };
 const TASK_END = toolEnd("call-task-1", "task", { content: [], details: {} });
 

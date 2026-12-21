@@ -1247,9 +1247,9 @@ type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]
 /** A held record's identity: its session entry id once recorded, else the message itself. */
 type HeldRecordKey = string | AgentMessage;
 
-/** A model loop's own records, in the order it made them: see {@link AgentSession} `#runChain`. */
+/** A model loop's own records, in the order its accepted requests hold them: see {@link AgentSession} `#runChain`. */
 interface RunChain {
-	readonly records: AgentMessage[];
+	records: AgentMessage[];
 	/** The prompt generation under which the selected branch was last seen holding every record. */
 	verified: number | undefined;
 	/**
@@ -1257,6 +1257,11 @@ interface RunChain {
 	 * and was saved after it is missing from the rebuilt transcript, whenever the reply that answers it ends.
 	 */
 	shown: HistoryRebuild | undefined;
+	/**
+	 * Whether the loop's tool turn is open: its results ended and the turn has not. The developer message the loop adds
+	 * after a tool batch's results ends in this window, before the turn ends; request input ends after the next starts.
+	 */
+	toolTurnOpen: boolean;
 }
 
 /** A branch's or tree navigation's rebuild of the transcript: the leaf it showed the history through. */
@@ -1264,10 +1269,9 @@ interface HistoryRebuild {
 	readonly leaf: string | null;
 }
 
-/** A reply or tool result of a model loop as it ended: its place in the loop's {@link RunChain}. */
+/** A reply, tool result or batch context of a model loop as it ended, with the loop's {@link RunChain}, which holds it. */
 interface RunChainPlace {
 	readonly chain: RunChain;
-	readonly index: number;
 	/** The prompt generation net of history moves when it ended: see {@link AgentSession} `#recordGeneration`. */
 	readonly generation: number;
 	/** The latest history rebuild when it ended. */
@@ -1707,11 +1711,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#unacceptedPromptInput: ReadonlySet<AgentMessage> = new Set();
 	/**
-	 * The live model loop's own records, in order: the input its accepted requests carried, and its replies and tool
-	 * results as they end. A live branch or tree navigation may move the history off them; a reply of the loop then
+	 * The live model loop's own records, in the order its accepted requests hold them: each accepted request's input and
+	 * the held records it carried in place ({@link #extendRunChain}), and the loop's replies, tool results and tool-batch
+	 * context as they end. A live branch or tree navigation may move the history off them; a reply of the loop then
 	 * records those the selected branch lacks ahead of itself ({@link #recordInRunChain}).
 	 */
 	#runChain: RunChain | undefined;
+	/**
+	 * The live loop's latest primary model request: its context as {@link #syncHeldRecords} left it, and, once it is
+	 * handed to the provider, the history moves it was written under ({@link #writtenRequestInput}).
+	 */
+	#modelRequest: { readonly context: readonly AgentMessage[]; written: number | undefined } | undefined;
 	/**
 	 * Held next-turn messages and background deliveries a request carries as additions ({@link #takeHeldAdditions}),
 	 * until it is accepted: `commit` settles a delivery's entries, `restore` puts the message back where it was held.
@@ -3961,6 +3971,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setOnModelCallHandoff(() => {
 			const model = this.agent.state.model;
 			this.#replyPendingFor = model ? cacheModelKey(model.provider, model.id) : undefined;
+			if (this.#modelRequest) this.#modelRequest.written = this.#historyMoves;
 		});
 		// Past the send admission: the captured head went out.
 		this.agent.setOnModelCallDispatch(() => {
@@ -4380,7 +4391,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			),
 		);
 		this.addDisposer(
-			this.agent.addBeforeModelCallHook((_signal, context) => this.#syncHeldRecords(context.messages)),
+			this.agent.addBeforeModelCallHook((_signal, context) => {
+				this.#modelRequest = { context: context.messages, written: undefined };
+				this.#syncHeldRecords(context.messages);
+			}),
 		);
 		// Every model call folds held head drift when that has become free (cold cache, forced event, model switch).
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#tools.reconcileHead()));
@@ -6414,7 +6428,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#saveRefusalReport(message);
 			return;
 		}
-		if (place) this.#recordInRunChain(message, place);
+		const index = place ? place.chain.records.indexOf(message) : -1;
+		if (place && index >= 0) this.#recordInRunChain(message, place, index);
 		else this.#persistSessionMessageIfMissing(message);
 	}
 
@@ -6446,7 +6461,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Places `message` in the live loop's chain when it is a reply or a tool result the loop records. */
+	/** Places `message` in the live loop's chain when it is a reply, a tool result or its batch's context the loop records. */
 	#placeInRunChain(message: AgentMessage): RunChainPlace | undefined {
 		const chain = this.#runChain;
 		if (!chain) return undefined;
@@ -6458,36 +6473,65 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				return undefined;
 			}
-		} else if (message.role !== "toolResult") {
+		} else if (message.role === "toolResult") {
+			chain.toolTurnOpen = true;
+		} else if (message.role !== "developer" || !chain.toolTurnOpen) {
 			return undefined;
 		}
 		chain.records.push(message);
-		return {
-			chain,
-			index: chain.records.length - 1,
-			generation: this.#recordGeneration(),
-			rebuild: this.#historyRebuild,
-		};
+		return { chain, generation: this.#recordGeneration(), rebuild: this.#historyRebuild };
 	}
 
 	/**
-	 * Records `record`, a reply or tool result of a loop, behind the loop's earlier records. Where the history may have
-	 * moved since the selected branch was last seen holding them all (a live branch or tree navigation, a dropped save,
-	 * input accepted after it was recorded), those the branch lacks are recorded first, once and in order. A tool result
-	 * leaves them, and itself, to the loop's next reply and stays out of the transcript until then, so a loop that ends
-	 * without one adds nothing to the history the move selected and no later request carries the result without its call.
-	 * The transcript then holds them in that order too: a move that rebuilt it before their saves left them out, and with
-	 * them a record that ended before that rebuild. Each change to the transcript here sends one `transcript_rewritten`,
-	 * and no message events, since views would draw those records at its tail.
+	 * An accepted full request brings its input and the held records it carried in place into the live loop's chain, in
+	 * the order of its context: its input follows every record there, and a carried record keeps the place
+	 * {@link #syncHeldRecords} gave it, right after a record that sync found by the same identity, never after a reply
+	 * (the context holds a copy of each reply). History from before the run that no request of the run carried stays
+	 * out, and so do one-run instructions, which are never saved.
 	 */
-	#recordInRunChain(record: AgentMessage, { chain, index, rebuild }: RunChainPlace): void {
+	#extendRunChain(input: readonly AgentMessage[]): void {
+		const chain = this.#runChain;
+		if (!chain || (input.length === 0 && this.#releasedInRequest.size === 0)) return;
+		const known = new Map(chain.records.map((record, at) => [this.#heldRecordKey(record), at]));
+		const joins = (message: AgentMessage): boolean =>
+			!known.has(this.#heldRecordKey(message)) && !isOneRunInstruction(message);
+		const records: AgentMessage[] = [];
+		let next = 0;
+		for (const message of this.#modelRequest?.context ?? []) {
+			const key = this.#heldRecordKey(message);
+			const at = known.get(key);
+			if (at !== undefined && at >= next) {
+				records.push(...chain.records.slice(next, at + 1));
+				next = at + 1;
+			} else if (this.#releasedInRequest.has(key) && joins(message)) {
+				records.push(message);
+			}
+		}
+		records.push(...chain.records.slice(next), ...input.filter(joins));
+		if (records.length === chain.records.length) return;
+		chain.records = records;
+		// Recorded before its request was accepted, a record may have left the selected branch since.
+		chain.verified = undefined;
+	}
+
+	/**
+	 * Records `record`, a reply, a tool result or the context a tool batch adds after its results, at `index` of its
+	 * loop's chain, behind the loop's earlier records. Where the history may have moved since the selected branch was last
+	 * seen holding them all (a live branch or tree navigation, a dropped save, a record that joined with an accepted
+	 * request), those the branch lacks are recorded first, once and in the chain's order. A tool result or a batch's
+	 * context leaves them, and itself, to the loop's next reply and stays out of the transcript until then, so a loop that
+	 * ends without one adds nothing to the history the move selected and no later request carries it without its call.
+	 * The transcript then holds them where the branch does: those recorded here right before `record`, and a record a move
+	 * left out of the transcript it rebuilt before the record's save, and one that ended before that rebuild, in the
+	 * chain's order. Each change to the transcript here sends one `transcript_rewritten`, and no message events, since
+	 * views would draw those records at its tail.
+	 */
+	#recordInRunChain(record: AgentMessage, { chain, rebuild }: RunChainPlace, index: number): void {
 		const recorded: number[] = [];
 		if (chain.verified !== this.#promptGeneration) {
-			const missing = this.#offSelectedBranch(chain.records, index).filter(
-				at => !isOneRunInstruction(chain.records[at]),
-			);
-			if (record.role === "toolResult" && missing.length > 0) {
-				// The loop builds its next request from its own context, which keeps the result.
+			const missing = this.#offSelectedBranch(chain.records, index);
+			if (record.role !== "assistant" && missing.length > 0) {
+				// The loop builds its next request from its own context, which keeps the record.
 				const messages = this.agent.state.messages;
 				const at = messages.lastIndexOf(record);
 				if (at >= 0) {
@@ -6522,8 +6566,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (unshown.length === 0 && !recordUnshown) return;
 		const order = new Map(chain.records.map((message, at) => [this.#heldRecordKey(message), at]));
 		const transcript = [...messages];
+		const recordKey = this.#heldRecordKey(record);
 		for (const at of recordUnshown ? [...unshown, index] : unshown) {
-			const later = transcript.findIndex(message => (order.get(this.#heldRecordKey(message)) ?? -1) > at);
+			const later = recorded.includes(at)
+				? transcript.findIndex(message => this.#heldRecordKey(message) === recordKey)
+				: transcript.findIndex(message => (order.get(this.#heldRecordKey(message)) ?? -1) > at);
 			transcript.splice(later < 0 ? transcript.length : later, 0, chain.records[at]);
 		}
 		this.agent.replaceMessages(transcript);
@@ -6576,6 +6623,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			records: chain.records.filter((_, at) => !off.has(at)),
 			verified: this.#promptGeneration,
 			shown: chain.shown,
+			toolTurnOpen: chain.toolTurnOpen,
 		};
 	}
 
@@ -6799,6 +6847,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#runAuthority = false;
 			this.#requestAuthority = false;
 			this.#runChain = undefined;
+			this.#modelRequest = undefined;
 		}
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
@@ -6818,13 +6867,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#loopEnd) this.#pauseLoop(this.#loopEnd);
 			this.#loopEnd = undefined;
 			this.#openRun();
-			this.#runChain = { records: [], verified: this.#promptGeneration, shown: this.#historyRebuild };
+			this.#runChain = {
+				records: [],
+				verified: this.#promptGeneration,
+				shown: this.#historyRebuild,
+				toolTurnOpen: false,
+			};
 			this.#runEpoch++;
 			this.#maintenance.noteTurnStarted();
 		}
 		// This must happen before event fan-out awaits: streamed tool-call deltas
 		// can otherwise queue validation that a delayed turn-start reset erases.
 		if (event.type === "turn_start") this.#streamingEditGuard.reset();
+		if (event.type === "turn_end" && this.#runChain) this.#runChain.toolTurnOpen = false;
 		// Count a tool result the turn-end hook did not see (issue #3651), BEFORE any await in this handler: a stale count
 		// could trip a spurious nudge after a `todo` call, or miss the threshold until a later turn.
 		if (event.type === "message_end" && event.message.role === "toolResult") this.#countTodoResult(event.message);
@@ -9408,6 +9463,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#disconnectedMessageCount = undefined;
 		// The loop the disconnect cut off ended unseen: its records leave the run chain.
 		this.#runChain = undefined;
+		this.#modelRequest = undefined;
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.#wakeQueueDrainWaiters();
@@ -10581,6 +10637,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#forgetWithdrawnCarry();
 		const live = LIVE_FRAME in messages;
+		// Live-steered input joins the chain with the run's next full request, which holds it after the reply it steered.
+		if (!live) this.#extendRunChain(messages);
 		const carriedRecords = !live && this.#releasedInRequest.size > 0;
 		let omittedRecords = false;
 		// A full request carried the released records it contained; the others are withheld again. A live frame carries
@@ -10597,13 +10655,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (this.#unacceptedPromptInput.size > 0) {
 			const unaccepted = new Set(this.#unacceptedPromptInput);
-			const answered = messages.filter(message => unaccepted.delete(message));
+			for (const message of messages) unaccepted.delete(message);
 			this.#unacceptedPromptInput = unaccepted;
-			if (answered.length > 0 && this.#runChain) {
-				this.#runChain.records.push(...answered);
-				// Recorded before its request was accepted, the input may have left the selected branch since.
-				this.#runChain.verified = undefined;
-			}
 		}
 		const deferredOwner = live ? undefined : this.#deferredOwner;
 		const deferring = live ? this.#hold.carrierGeneration(messages, carried) : undefined;
@@ -19943,9 +19996,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Build a message snapshot for an ephemeral side-channel turn. Includes the
-	 * in-flight streaming assistant reply, detached side history, and the current
-	 * prompt after the no-tools reminder. A keyed conversation can cache its
-	 * replayable side history.
+	 * input of the run's written request, the in-flight streaming assistant reply,
+	 * detached side history, and the current prompt after the no-tools reminder.
+	 * A keyed conversation can cache its replayable side history.
 	 */
 	#buildEphemeralSnapshot(
 		promptText: string,
@@ -19954,7 +20007,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		conversationKey?: string,
 		reminderText = sideChannelNoToolsReminder,
 	): AgentMessage[] {
-		const messages = [...this.messages];
+		const messages = [...this.messages, ...this.#writtenRequestInput()];
 		const streaming = this.agent.state.streamMessage;
 		if (streaming && streaming.role === "assistant" && Array.isArray(streaming.content)) {
 			const preservedBlocks: AssistantMessage["content"] = [];
@@ -20015,6 +20068,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!conversationKey) markPerCallContextMessage(sidePrompt);
 		messages.push(sidePrompt);
 		return messages;
+	}
+
+	/**
+	 * The input of the live loop's written request that the transcript lacks while its events wait for the provider's
+	 * acceptance: the tail of that request's context, never saved. A live branch or tree navigation since the write
+	 * leaves none, since the selected history lacks what that input follows; a record such a move took off the history
+	 * was saved, so the tail stops there.
+	 */
+	#writtenRequestInput(): AgentMessage[] {
+		const request = this.#modelRequest;
+		if (request?.written !== this.#historyMoves) return [];
+		const shown = new Set(this.messages);
+		let start = request.context.length;
+		while (start > 0) {
+			const message = request.context[start - 1];
+			// The previous reply, a copy in the context, and its results end the request's own input.
+			if (message.role === "assistant" || message.role === "toolResult") break;
+			if (shown.has(message) || sessionEntryIdOf(message) !== undefined) break;
+			start--;
+		}
+		return request.context.slice(start);
 	}
 
 	// =========================================================================

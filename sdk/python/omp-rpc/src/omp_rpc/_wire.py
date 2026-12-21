@@ -1294,6 +1294,8 @@ class AutoRetryStartEvent:
     delay_ms: int
     error_message: str
     error_id: int | None = None
+    preserve_failed_turn: bool | None = None
+    """True when the failed assistant turn and its tool results stay in the retry's request; false when the retry drops that turn. Absent from servers that predate it: unknown."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2921,6 +2923,7 @@ def parse_auto_retry_start_event(value: object, path: str = "AutoRetryStartEvent
         delay_ms=required(payload, "delayMs", decode_int, path),
         error_message=required(payload, "errorMessage", decode_str, path),
         error_id=optional(payload, "errorId", decode_int, path),
+        preserve_failed_turn=optional(payload, "preserveFailedTurn", decode_bool, path),
     )
 
 

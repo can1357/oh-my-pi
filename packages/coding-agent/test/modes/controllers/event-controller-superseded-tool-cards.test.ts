@@ -63,7 +63,14 @@ describe("EventController retracts tool cards of superseded turns", () => {
 		await syntheticAbort("call-attempt-1");
 		expect(countCommand()).toBe(1);
 
-		await send({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 0, errorMessage: "overloaded" });
+		await send({
+			type: "auto_retry_start",
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 0,
+			errorMessage: "overloaded",
+			preserveFailedTurn: false,
+		});
 		expect(countCommand()).toBe(0);
 		await send({ type: "auto_retry_end", success: true, attempt: 1 });
 		await stream(bash("call-attempt-2"), "toolUse");

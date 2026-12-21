@@ -138,6 +138,7 @@ describe("EventController error banner", () => {
 			delayMs: 3_600_000,
 			errorMessage,
 			errorId: message.errorId,
+			preserveFailedTurn: false,
 		});
 		const now = Date.now();
 		expect(ctx.showWorking).toHaveBeenCalledWith(
@@ -229,6 +230,7 @@ describe("EventController error banner", () => {
 			delayMs: 0,
 			errorMessage: providerError,
 			errorId: message.errorId,
+			preserveFailedTurn: false,
 		});
 		expect(clearPinnedError).toHaveBeenCalled();
 		showPinnedError.mockClear();
@@ -267,6 +269,7 @@ describe("EventController error banner", () => {
 			delayMs: 500,
 			errorMessage,
 			errorId: message.errorId,
+			preserveFailedTurn: false,
 		});
 
 		expect(clearPinnedError).toHaveBeenCalledTimes(1);

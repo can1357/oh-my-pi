@@ -316,7 +316,9 @@ describe("RPC queued-message editing", () => {
 			expect(userTexts(messages)).toEqual(expectedUserTurns);
 		}, 30_000);
 
-		test("withdraws a steer the streaming response already claimed live", async () => {
+		// Failure mode: abort_and_restore_queue hands a steer the streaming response already claimed back to the editor,
+		// though the model may have read it, so resubmitting it sends it twice; or the abort drops it from the transcript.
+		test("keeps a steer the streaming response already claimed live with its run", async () => {
 			await startStreamingTurn("live-steer");
 			await client.steer("live steer");
 			// Claimed: it left the pending queue but stays listed until the transcript records it.
@@ -325,11 +327,10 @@ describe("RPC queued-message editing", () => {
 				"Provider never claimed the steer",
 			);
 
-			expect(await client.abortAndRestoreQueue()).toEqual({
-				steering: [{ text: "live steer", richText: ["live steer"] }],
-				followUp: [],
-			});
-			expect(userTexts(await transcriptAfterNextPrompt())).toEqual(expectedUserTurns);
+			expect(await client.abortAndRestoreQueue()).toEqual({ steering: [], followUp: [] });
+			const messages = await transcriptAfterNextPrompt();
+			// Recorded once with its aborted run, ahead of the next prompt.
+			expect(userTexts(messages)).toEqual(turns("start a long turn", "live steer", "after abort"));
 		}, 30_000);
 
 		test("under protocol v1, a result over the frame limit drops images and still returns every text", async () => {

@@ -4203,6 +4203,9 @@ pub struct AutoRetryStartEvent {
 	pub error_message: String,
 	#[serde(rename = "errorId", default, skip_serializing_if = "Option::is_none")]
 	pub error_id: Option<i64>,
+	/// True when the failed assistant turn and its tool results stay in the retry's request; false when the retry drops that turn. Absent from servers that predate it: unknown.
+	#[serde(rename = "preserveFailedTurn", default, skip_serializing_if = "Option::is_none")]
+	pub preserve_failed_turn: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

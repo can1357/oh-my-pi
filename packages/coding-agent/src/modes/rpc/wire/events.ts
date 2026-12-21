@@ -114,6 +114,10 @@ export const eventDefs = {
 		delayMs: "number.integer",
 		errorMessage: "string",
 		"errorId?": "number.integer",
+		"preserveFailedTurn?": doc(
+			"boolean",
+			"True when the failed assistant turn and its tool results stay in the retry's request; false when the retry drops that turn. Absent from servers that predate it: unknown.",
+		),
 	},
 	AutoRetryEndEvent: {
 		type: "'auto_retry_end'",

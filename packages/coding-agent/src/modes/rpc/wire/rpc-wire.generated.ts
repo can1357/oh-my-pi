@@ -1090,6 +1090,8 @@ export interface AutoRetryStartEvent {
 	delayMs: number;
 	errorMessage: string;
 	errorId?: number;
+	/** True when the failed assistant turn and its tool results stay in the retry's request; false when the retry drops that turn. Absent from servers that predate it: unknown. */
+	preserveFailedTurn?: boolean;
 }
 
 export interface AutoRetryEndEvent {

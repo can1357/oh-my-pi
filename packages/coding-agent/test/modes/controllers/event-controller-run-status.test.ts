@@ -108,6 +108,7 @@ describe("EventController run status at turn end", () => {
 			maxAttempts: 3,
 			delayMs: 100,
 			errorMessage: "overloaded",
+			preserveFailedTurn: false,
 		});
 		emit(agentEnd([assistant("error", "overloaded")]));
 		await settled();
@@ -309,7 +310,14 @@ describe("EventController reconcileMainRun and resetMainRun", () => {
 		const blocked = controller.runSerialized(() => blocker.promise);
 
 		emit(AGENT_START);
-		emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 100, errorMessage: "rate limit" });
+		emit({
+			type: "auto_retry_start",
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 100,
+			errorMessage: "rate limit",
+			preserveFailedTurn: false,
+		});
 		// The host's settled snapshot arrives while the mirrored start still waits its turn.
 		const reconciled = controller.reconcileHostViewActivity(true, { isRetrying: false, isCompacting: false });
 		blocker.resolve();
@@ -325,7 +333,14 @@ describe("EventController reconcileMainRun and resetMainRun", () => {
 		const { controller, emit, settled } = subscribedController();
 
 		emit(AGENT_START);
-		emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 100, errorMessage: "rate limit" });
+		emit({
+			type: "auto_retry_start",
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 100,
+			errorMessage: "rate limit",
+			preserveFailedTurn: false,
+		});
 		controller.reconcileMainRun(false, { isRetrying: false });
 		await settled();
 

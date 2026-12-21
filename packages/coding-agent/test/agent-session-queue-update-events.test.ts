@@ -200,14 +200,19 @@ describe("AgentSession queue_update events", () => {
 		expect(result).toMatchObject({ snapshot, removed: [true, true, true], remaining: EMPTY });
 	});
 
-	it("announces a live steer claim and its withdrawal by the interrupt path", async () => {
+	// Failure mode: the interrupt path hands a steer the provider already claimed back to the editor, though the model
+	// may have read it, so it is sent a second time or lost from the conversation.
+	it("announces a live steer claim and keeps it with its run on the interrupt path", async () => {
 		const { target, updates, running } = await claimLiveSteer(false);
 		expect(updates.at(-1)).toEqual({ steering: ["use tabs"], followUp: [], liveSteered: 1 });
 
-		expect(target.clearQueue({ forInterrupt: true }).steering.map(message => message.text)).toEqual(["use tabs"]);
-		expect(updates.at(-1)).toEqual(EMPTY);
+		expect(target.clearQueue({ forInterrupt: true }).steering).toEqual([]);
 		await target.abort();
 		await running;
+		expect({ recorded: recordedUserMessages(target.messages, "use tabs"), last: updates.at(-1) }).toEqual({
+			recorded: 1,
+			last: EMPTY,
+		});
 	});
 
 	it("keeps a live-steered message listed until the run restores it", async () => {

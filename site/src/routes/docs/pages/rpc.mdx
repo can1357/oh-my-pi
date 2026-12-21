@@ -483,7 +483,7 @@ Subagent frames are off by default. With `"progress"`, omp sends `subagent_lifec
 | `message_start`, `message_update`, `message_end` | Around one message | `messageId`, `message`; updates add `assistantMessageEvent` |
 | `tool_execution_start`, `tool_execution_update`, `tool_execution_end` | Around one tool call | `toolCallId`, `toolName`, then `args`, `partialResult`, or `result` and `isError` |
 | `auto_compaction_start`, `auto_compaction_end`, `manual_compaction_start`, `manual_compaction_end` | Around a compaction | `reason`, `action`, `result?`, `aborted` |
-| `auto_retry_start`, `auto_retry_end` | Around a retry | `attempt`, `maxAttempts`, `delayMs`, `errorMessage` |
+| `auto_retry_start`, `auto_retry_end` | Around a retry | `attempt`, `maxAttempts`, `delayMs`, `errorMessage`, `preserveFailedTurn?` (true when the failed turn stays in the retry's request; absent from older servers) |
 | `retry_fallback_applied`, `retry_fallback_succeeded` | A retry switched models | `from`, `to`, `role` |
 | `model_changed`, `thinking_level_changed` | The model or thinking level changed | Read the new values with `get_state` |
 | `queue_update` | The waiting messages changed | `steering`, `followUp` |

@@ -217,7 +217,15 @@ export type AgentEvent =
 			errorMessage?: string;
 			skipped?: boolean;
 	  }
-	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
+	| {
+			type: "auto_retry_start";
+			attempt: number;
+			maxAttempts: number;
+			delayMs: number;
+			errorMessage: string;
+			/** True when the failed assistant turn and its tool results stay in the retry's request; false when the retry drops that turn. Absent from hosts that predate it: unknown. */
+			preserveFailedTurn?: boolean;
+	  }
 	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
 	| { type: "thinking_level_changed"; thinkingLevel?: string }
 	/** The transcript changed away from its tail; the entries sent so far hold it in order. */

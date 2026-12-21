@@ -610,7 +610,14 @@ describe("live Cursor focus recovery without another delta", () => {
 		for (const [i, block] of stable.entries()) expect(ctx.shell.transcript.blocks()[i]).toBe(block);
 
 		ctx.parkView = helpers.parkView.bind(helpers);
-		await main.emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 1, errorMessage: "temporary" });
+		await main.emit({
+			type: "auto_retry_start",
+			attempt: 1,
+			maxAttempts: 2,
+			delayMs: 1,
+			errorMessage: "temporary",
+			preserveFailedTurn: false,
+		});
 		await focus.focusAgent("Worker");
 		messages.push(reply("RETRIED_ANSWER", 4));
 		await focus.unfocus();

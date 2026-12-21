@@ -259,10 +259,14 @@ Client helpers:
 
 Session-level retry events:
 
-- `auto_retry_start { attempt, maxAttempts, delayMs, errorMessage, errorId? }`
+- `auto_retry_start { attempt, maxAttempts, delayMs, errorMessage, errorId?, preserveFailedTurn }`
 - `auto_retry_end { success, attempt, finalError?, retryErrors? }`
 - `retry_fallback_applied { from, to, role, reason? }`
 - `retry_fallback_succeeded { model, role }`
+
+`preserveFailedTurn` is true when the failed assistant turn and its tool results
+stay in the retry's request (a resolved interrupted tool turn, or tool calls
+proven unexecuted), and false when the retry drops that turn.
 
 `from`, `to`, and `role` retain their existing selector semantics.
 The optional `reason` explains the decision using the triggering health snapshot

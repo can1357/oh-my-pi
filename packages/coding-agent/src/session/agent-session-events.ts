@@ -81,6 +81,8 @@ export type AgentSessionEvent =
 			delayMs: number;
 			errorMessage: string;
 			errorId?: number;
+			/** True when the failed assistant turn and its tool results stay in the retry's request; false when the retry drops that turn. */
+			preserveFailedTurn: boolean;
 	  }
 	| {
 			type: "auto_retry_end";

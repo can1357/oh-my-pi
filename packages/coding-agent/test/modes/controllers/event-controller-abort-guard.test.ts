@@ -54,7 +54,14 @@ function message(stopReason: StopReason): AssistantMessage {
 
 const agentEnd = (...reasons: StopReason[]): AgentEnd =>
 	({ type: "agent_end", messages: reasons.map(message) }) as AgentEnd;
-const retryStart = { type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 100, errorMessage: "overloaded" };
+const retryStart = {
+	type: "auto_retry_start",
+	attempt: 1,
+	maxAttempts: 3,
+	delayMs: 100,
+	errorMessage: "overloaded",
+	preserveFailedTurn: false,
+};
 const retryEnd = (success: boolean) => ({ type: "auto_retry_end", success, attempt: 1 });
 
 /** A controller whose `viewSession` has no last assistant message (the refusal was pruned). */

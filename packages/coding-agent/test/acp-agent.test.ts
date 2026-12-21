@@ -1387,6 +1387,7 @@ describe("ACP agent", () => {
 			maxAttempts: 2,
 			delayMs: 500,
 			errorMessage: `${errorMessage}\nraw-http-request=/tmp/omp-test-request.json`,
+			preserveFailedTurn: false,
 		});
 		expect(harness.extNotifications).toEqual([]);
 

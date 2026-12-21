@@ -4246,6 +4246,40 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
+	const UNRUN_CALL = { type: "toolCall", id: "unrun-call", name: "record", arguments: { value: "no" } } as const;
+	it.each([
+		{
+			name: "keeps a malformed-call turn whose tool call never ran",
+			model: GEMINI_1_5,
+			reply: { content: [UNRUN_CALL], stopReason: "error" as const, errorMessage: MALFORMED_FUNCTION_CALL },
+			preserveFailedTurn: true,
+			request: [
+				{ role: "user" },
+				{ role: "assistant", stopReason: "error", content: [UNRUN_CALL] },
+				{ role: "toolResult", toolCallId: UNRUN_CALL.id },
+			],
+		},
+		{
+			name: "drops an overloaded turn that called no tool",
+			model: MINI,
+			reply: { content: [], stopReason: "error" as const, errorMessage: OVERLOADED_503 },
+			preserveFailedTurn: false,
+			request: [{ role: "user" }],
+		},
+	])("auto_retry_start says whether the retry $name", async ({ model, reply, preserveFailedTurn, request }) => {
+		const { session, contexts, events } = h.fallback({
+			model,
+			settings: NO_FALLBACK_RETRY,
+			respond: { [model]: [reply] },
+		});
+
+		await turn(session, "retry after a failed turn");
+
+		expect(events("auto_retry_start")).toEqual([expect.objectContaining({ preserveFailedTurn })]);
+		expect(contexts).toHaveLength(2);
+		expect(contexts[1].messages).toMatchObject(request);
+	});
+
 	const TRANSCRIBED_CALL = "```call:default_api:read{i:Read call_frame.rs,path:src/call_frame.rs:215-320}```";
 	it.each([
 		{
