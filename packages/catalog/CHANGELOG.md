@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `zai-api` web-search grounding to `zai` and `zhipu-coding-plan` models, so GLM sessions search through Z.AI's Web Search API ([#22134](https://github.com/can1357/oh-my-pi/pull/22134) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

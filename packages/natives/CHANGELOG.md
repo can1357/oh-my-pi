@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `zai` remote reader kind (Z.AI Web Reader) and per-backend `headers` to `ReaderRemoteBackend` ([#22134](https://github.com/can1357/oh-my-pi/pull/22134) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.8.7] - 2026-12-21
 
 ### Changed
