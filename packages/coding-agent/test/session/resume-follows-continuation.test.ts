@@ -59,11 +59,11 @@ const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 let agentDir: TempDir;
 let tempDir: TempDir;
 // Session ownership is a daemon lease; this process and every holder share one isolated daemon.
-let daemon: IsolatedDaemon;
+let daemon: IsolatedDaemon | undefined;
 beforeAll(async () => {
 	daemon = await IsolatedDaemon.running();
-});
-afterAll(() => daemon.dispose(), IsolatedDaemon.DISPOSE_TIMEOUT_MS);
+}, IsolatedDaemon.SETUP_TIMEOUT_MS);
+afterAll(() => daemon?.dispose(), IsolatedDaemon.DISPOSE_TIMEOUT_MS);
 
 beforeEach(() => {
 	agentDir = TempDir.createSync("omp-resume-continuation-agent-");

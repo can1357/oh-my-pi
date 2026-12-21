@@ -185,51 +185,59 @@ test("moves nested session buckets, sidecars and history without rewriting conve
 	expect(getRow(composer, "SELECT project,value FROM entries")).toEqual({ project: newCwd, value: "preferences" });
 });
 
-test("refuses a move when another operation holds a journal but cannot pause it", async () => {
-	const id = crypto.randomUUID();
-	const journal = sessionFile(source, id);
-	const initial = newJournal(source, id, "");
-	await Bun.write(journal, initial);
-	const { daemon, conn } = await TestDaemon.start();
-	daemonDir = daemon.dir;
-	try {
-		expect(
-			await conn.request({
-				op: "call",
-				module: SESSION_LEASES_KIND,
-				method: "claim",
-				params: { profile: sessionRoot, key: `session:${id}` },
-			}),
-		).toEqual({ result: true });
-		const result = await cli(source, destination);
-		expect(result.code).not.toBe(0);
-		expect(result.stderr).toContain(id);
-		expect(await Bun.file(journal).text()).toBe(initial);
-		expect(await Bun.file(path.join(source, "nested", "keep.txt")).text()).toBe("workspace data");
-		expect(await fs.stat(destination).catch(() => undefined)).toBeUndefined();
-	} finally {
-		await daemon.dispose();
-	}
-});
-
-test("a reachable daemon rejecting the move client is not an offline move", async () => {
-	const { daemon } = await TestDaemon.start();
-	daemonDir = daemon.dir;
-	const token = path.join(daemonDir, "token");
-	try {
-		await fs.rename(token, `${token}.saved`);
+test(
+	"refuses a move when another operation holds a journal but cannot pause it",
+	async () => {
+		const id = crypto.randomUUID();
+		const journal = sessionFile(source, id);
+		const initial = newJournal(source, id, "");
+		await Bun.write(journal, initial);
+		const { daemon, conn } = await TestDaemon.start();
+		daemonDir = daemon.dir;
 		try {
+			expect(
+				await conn.request({
+					op: "call",
+					module: SESSION_LEASES_KIND,
+					method: "claim",
+					params: { profile: sessionRoot, key: `session:${id}` },
+				}),
+			).toEqual({ result: true });
 			const result = await cli(source, destination);
 			expect(result.code).not.toBe(0);
+			expect(result.stderr).toContain(id);
+			expect(await Bun.file(journal).text()).toBe(initial);
 			expect(await Bun.file(path.join(source, "nested", "keep.txt")).text()).toBe("workspace data");
 			expect(await fs.stat(destination).catch(() => undefined)).toBeUndefined();
 		} finally {
-			await fs.rename(`${token}.saved`, token);
+			await daemon.dispose();
 		}
-	} finally {
-		await daemon.dispose();
-	}
-});
+	},
+	TestDaemon.DISPOSING_TEST_TIMEOUT_MS,
+);
+
+test(
+	"a reachable daemon rejecting the move client is not an offline move",
+	async () => {
+		const { daemon } = await TestDaemon.start();
+		daemonDir = daemon.dir;
+		const token = path.join(daemonDir, "token");
+		try {
+			await fs.rename(token, `${token}.saved`);
+			try {
+				const result = await cli(source, destination);
+				expect(result.code).not.toBe(0);
+				expect(await Bun.file(path.join(source, "nested", "keep.txt")).text()).toBe("workspace data");
+				expect(await fs.stat(destination).catch(() => undefined)).toBeUndefined();
+			} finally {
+				await fs.rename(`${token}.saved`, token);
+			}
+		} finally {
+			await daemon.dispose();
+		}
+	},
+	TestDaemon.DISPOSING_TEST_TIMEOUT_MS,
+);
 
 test("a live RPC host keeps its session and writes the next turn only at the moved path", async () => {
 	const { daemon } = await TestDaemon.start();

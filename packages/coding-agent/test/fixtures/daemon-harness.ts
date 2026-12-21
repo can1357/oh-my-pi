@@ -201,6 +201,12 @@ export class IsolatedDaemon {
 	 */
 	static readonly DISPOSE_TIMEOUT_MS = TEARDOWN_TIMEOUT_MS + 5_000;
 
+	/**
+	 * Timeout of a hook that starts the daemon. The hook's own timeout is the only limit on that start
+	 * ({@link client}), and the 5 s bun gives a hook by default can be too short on a loaded machine.
+	 */
+	static readonly SETUP_TIMEOUT_MS = 30_000;
+
 	/** Timeout of a test whose body disposes an IsolatedDaemon: bun's default 5 s, and what dispose() may take. */
 	static readonly DISPOSING_TEST_TIMEOUT_MS = 5_000 + IsolatedDaemon.DISPOSE_TIMEOUT_MS;
 

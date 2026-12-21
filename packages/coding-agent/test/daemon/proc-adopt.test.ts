@@ -18,7 +18,7 @@ afterEach(async () => {
 	child = undefined;
 	await daemon?.dispose();
 	daemon = undefined;
-});
+}, TestDaemon.DISPOSE_TIMEOUT_MS);
 
 /** Start a daemon and a foreign `sh -c script` child whose stdout goes to `root/<out>` (when given). */
 async function startWithChild(

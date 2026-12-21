@@ -77,9 +77,9 @@ function gatedHook<T>(): { hook: () => Promise<T>; reached: Promise<void>; answe
 }
 
 describe("switchSession failure keeps the current session's lease", () => {
-	let shared: TempDir;
-	let daemon: IsolatedDaemon;
-	let authStorage: AuthStorage;
+	let shared: TempDir | undefined;
+	let daemon: IsolatedDaemon | undefined;
+	let authStorage: AuthStorage | undefined;
 	let modelRegistry: ModelRegistry;
 	const sessions: AgentSession[] = [];
 	const temps: TempDir[] = [];
@@ -89,17 +89,21 @@ describe("switchSession failure keeps the current session's lease", () => {
 		shared = TempDir.createSync("omp-switch-lease-shared-");
 		authStorage = await AuthStorage.create(path.join(shared.path(), "auth.db"));
 		modelRegistry = new ModelRegistry(authStorage, path.join(shared.path(), "models.yml"));
-	});
+	}, IsolatedDaemon.SETUP_TIMEOUT_MS);
 
 	afterEach(async () => {
 		for (const session of sessions.splice(0)) await session.dispose();
 		for (const temp of temps.splice(0)) temp.removeSync();
 	});
 
+	// Setup can fail after it started the daemon: what it had not made yet must not keep the daemon running.
 	afterAll(async () => {
-		authStorage.close();
-		shared.removeSync();
-		await daemon.dispose();
+		try {
+			authStorage?.close();
+			shared?.removeSync();
+		} finally {
+			await daemon?.dispose();
+		}
 	}, IsolatedDaemon.DISPOSE_TIMEOUT_MS);
 
 	async function createOwnedSession(

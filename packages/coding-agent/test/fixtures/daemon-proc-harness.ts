@@ -33,6 +33,10 @@ const PACKAGE_ROOT = path.resolve(import.meta.dir, "..", "..");
 const CLI_ENTRY = path.join(PACKAGE_ROOT, "src", "cli.ts");
 const START_TIMEOUT_MS = 20_000;
 const HELLO_TIMEOUT_MS = 5_000;
+/** How long dispose() waits for the daemon to exit by itself before it kills it. */
+const EXIT_TIMEOUT_MS = 5_000;
+/** How long dispose() keeps killing processes still in the private fixture tree before it fails. */
+const SWEEP_TIMEOUT_MS = 10_000;
 
 /** Poll `probe` until it returns a value other than undefined, or fail after `timeoutMs`. */
 export async function until<T>(
@@ -207,6 +211,19 @@ export class TestDaemon {
 	#proc: Bun.Subprocess | undefined;
 	#spawns = 0;
 
+	/**
+	 * How long {@link dispose} may take, and so the timeout an afterEach that calls it needs (bun gives
+	 * a hook 5 s by default). A daemon that does not answer costs HELLO_TIMEOUT_MS and then
+	 * EXIT_TIMEOUT_MS before it is killed, and the sweep takes at most SWEEP_TIMEOUT_MS. The other 10 s
+	 * cover the dial, the stop of each unit (about 1 s for one that ignores SIGTERM), the kills and the
+	 * removal of the root. The requests have no limit of their own, so a daemon that stops answering
+	 * after the hello still runs into this one.
+	 */
+	static readonly DISPOSE_TIMEOUT_MS = HELLO_TIMEOUT_MS + EXIT_TIMEOUT_MS + SWEEP_TIMEOUT_MS + 10_000;
+
+	/** Timeout of a test whose body disposes a TestDaemon: bun's default 5 s, and what dispose() may take. */
+	static readonly DISPOSING_TEST_TIMEOUT_MS = 5_000 + TestDaemon.DISPOSE_TIMEOUT_MS;
+
 	private constructor(root: string, env: Record<string, string>) {
 		this.root = root;
 		this.dir = path.join(root, "daemon");
@@ -324,7 +341,7 @@ export class TestDaemon {
 				// Unreachable: killed below.
 			}
 			const proc = this.#proc!;
-			await Promise.race([proc.exited, Bun.sleep(5_000)]);
+			await Promise.race([proc.exited, Bun.sleep(EXIT_TIMEOUT_MS)]);
 			if (this.running) {
 				proc.kill("SIGKILL");
 				await proc.exited;
@@ -346,7 +363,7 @@ export class TestDaemon {
 		if (process.platform === "linux") {
 			// A detached child can survive a crash before its PID reaches #track.
 			const logs = `${this.dir}/units/`;
-			await until(async () => {
+			const sweep = async (): Promise<true | undefined> => {
 				let found = false;
 				for (const entry of await fs.readdir("/proc")) {
 					const pid = Number(entry);
@@ -362,7 +379,8 @@ export class TestDaemon {
 					owner.signal(os.constants.signals.SIGKILL);
 				}
 				return found ? undefined : true;
-			}, "fixture processes to release their working directories and logs");
+			};
+			await until(sweep, "fixture processes to release their working directories and logs", SWEEP_TIMEOUT_MS);
 		}
 		await fs.rm(this.root, { recursive: true, force: true });
 	}
