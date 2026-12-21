@@ -12,6 +12,7 @@ import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
+import { isAgentViewSession } from "../session/agent-session-handle";
 import type { UsageStatistics } from "../session/session-entries";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../session/compaction/labels";
@@ -104,7 +105,21 @@ export function createAgentHubRuntime(
 				: undefined,
 		lifecycle: () => options.lifecycle ?? AgentLifecycleManager.global(),
 		irc: options.irc ?? IrcBus.global(),
-		activity: options.activity ?? new AgentActivityIndex({ remote: options.remote }),
+		activity:
+			options.activity ??
+			new AgentActivityIndex({
+				remote: options.remote,
+				// A live session that registers the name as a non-built-in tool runs an extension's tool.
+				extensionTool: (agentId, toolName) => {
+					const session = registry.get(agentId)?.session;
+					return (
+						!!session &&
+						isAgentViewSession(session) &&
+						session.getToolByName(toolName) !== undefined &&
+						!session.hasBuiltInTool(toolName)
+					);
+				},
+			}),
 		manageActivityLive: !options.activity,
 		transcript: agentTranscriptSource,
 		loadPersisted: shouldContinue =>

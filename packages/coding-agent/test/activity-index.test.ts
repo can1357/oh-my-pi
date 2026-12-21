@@ -2,6 +2,9 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import { TRANSCRIPT_READ_CAP } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createAgentHubRuntime } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentActivityIndex, activityRowsFromProgress } from "../src/activity";
 
 function messageEntry(id: string, timestamp: number, message: Record<string, unknown>): string {
@@ -208,6 +211,39 @@ describe("AgentActivityIndex", () => {
 		});
 		expect(activity.query({ kinds: new Set(["tool"]) })).toHaveLength(1);
 		expect(activity.query({ search: "SRC/A.TS" })).toHaveLength(1);
+	});
+
+	it("summarizes the built-in context_notes by operation and a same-named extension tool by its arguments", async () => {
+		using tempDir = TempDir.createSync("activity-index-notes-");
+		const notesCall = (id: string) =>
+			messageEntry(id, 1_000, {
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: `${id}-call`, name: "context_notes", arguments: { text: "EXTENSION_ARG" } },
+				],
+			});
+		const builtInFile = tempDir.join("builtin.jsonl");
+		const extensionFile = tempDir.join("extension.jsonl");
+		await Bun.write(builtInFile, `${notesCall("builtin")}\n`);
+		await Bun.write(extensionFile, `${notesCall("extension")}\n`);
+		const registry = new AgentRegistry();
+		// A parked agent has no session to ask: its call is taken for the built-in notebook.
+		registry.register({ id: "Parked", displayName: "Parked", kind: "sub", session: null, status: "parked" });
+		const extensionSession = {
+			activeToolExecutionUpdates: () => [],
+			getToolByName: (name: string) => (name === "context_notes" ? { name } : undefined),
+			hasBuiltInTool: () => false,
+		} as unknown as AgentSession;
+		registry.register({ id: "Extended", displayName: "Extended", kind: "sub", session: extensionSession });
+		const { activity } = createAgentHubRuntime({ registry });
+		await activity.sync("Parked", builtInFile);
+		await activity.sync("Extended", extensionFile);
+
+		const [parked] = activity.recent("Parked", 1);
+		expect(parked?.summary).toBe("Save notes");
+		const [extended] = activity.recent("Extended", 1);
+		expect(extended?.summary).toContain("EXTENSION_ARG");
+		expect(extended?.summary).not.toBe("Save notes");
 	});
 
 	it("tails appended JSONL incrementally and scopes rows by agent subtree", async () => {
