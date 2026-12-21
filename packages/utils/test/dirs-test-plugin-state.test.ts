@@ -52,6 +52,38 @@ function developerPluginPaths(): string[] {
 	return candidates.filter(candidate => roots.some(root => pathIsWithin(root, candidate)));
 }
 
+const utilsUrl = pathToFileURL(Bun.resolveSync("@oh-my-pi/pi-utils", import.meta.dir)).href;
+
+/**
+ * Runs `source` as the test file of a `bun test` child whose HOME, the developer's home for that
+ * child, is `home`, and returns the JSON the child printed after `RESULT `.
+ */
+async function runChildTest<T>(dir: string, home: string, source: string): Promise<T> {
+	fs.writeFileSync(path.join(dir, "child.test.ts"), source);
+	const child = Bun.spawn([process.execPath, "test", "./child.test.ts"], {
+		cwd: dir,
+		env: {
+			...process.env,
+			HOME: home,
+			USERPROFILE: home,
+			XDG_DATA_HOME: undefined,
+			PI_CONFIG_DIR: undefined,
+			PI_CODING_AGENT_DIR: undefined,
+			PI_TEST_RUNTIME: undefined,
+		},
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [exitCode, stdout, stderr] = await Promise.all([
+		child.exited,
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+	]);
+	const line = `${stdout}\n${stderr}`.split("\n").find(entry => entry.startsWith("RESULT "));
+	if (exitCode !== 0 || !line) throw new Error(`${stdout}\n${stderr}`);
+	return JSON.parse(line.slice("RESULT ".length));
+}
+
 // Plugin tests spy on these getters to point PluginManager at a temp directory. A test body
 // that outlives its test (a timeout) runs on after afterEach restored the spies and the
 // environment, and reaches the real getters: they must not name the developer's files.
@@ -140,4 +172,28 @@ describe("plugin state under bun test", () => {
 			pluginsDir: path.join(home, ".omp", "plugins"),
 		});
 	});
+
+	// `env.ts` applies OMP's own `.env` files (`~/.omp/.env`) after `dirs.ts` loaded, and an
+	// `XDG_DATA_HOME` set there moves the developer's plugin state under that XDG root.
+	it("resolves no plugin path inside an XDG data root that only OMP's .env sets", async () => {
+		const home = path.join(scratch, "developer-home");
+		const xdgDataHome = path.join(home, "xdg-data");
+		fs.mkdirSync(path.join(home, ".omp"), { recursive: true });
+		fs.mkdirSync(path.join(xdgDataHome, "omp"), { recursive: true });
+		fs.writeFileSync(path.join(home, ".omp", ".env"), `XDG_DATA_HOME=${xdgDataHome}\n`);
+		const result = await runChildTest<{ xdgDataHome: string; paths: string[] }>(
+			scratch,
+			home,
+			`import { test } from "bun:test";
+import { getMarketplacesRegistryPath, getPluginsLockfile } from ${JSON.stringify(utilsUrl)};
+
+test("resolves the plugin paths", () => {
+	const paths = [getPluginsLockfile(), getMarketplacesRegistryPath()];
+	console.log("RESULT " + JSON.stringify({ xdgDataHome: process.env.XDG_DATA_HOME, paths }));
+});
+`,
+		);
+		expect(result.xdgDataHome).toBe(xdgDataHome);
+		expect(result.paths.filter(candidate => pathIsWithin(home, candidate))).toEqual([]);
+	}, 30_000);
 });

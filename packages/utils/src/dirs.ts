@@ -868,11 +868,25 @@ export function getLogPath(date = new Date(), pid = process.pid): string {
 /**
  * The roots holding the plugin state (plugins directory, marketplaces registry) that omp uses
  * with the environment this process started with: the home config root and, when set,
- * `$XDG_DATA_HOME/omp`. Captured at module load, like {@link RESOLVER_HOME}, so a home or XDG
- * directory a test makes for itself afterwards is not taken for the developer's.
+ * `$XDG_DATA_HOME/omp`. Captured at module load, like {@link RESOLVER_HOME}, and again once
+ * `env.ts` has applied OMP's `.env` files ({@link captureDeveloperPluginStateRoots}), so a home or
+ * XDG directory a test makes for itself afterwards is not taken for the developer's.
  */
-const DEVELOPER_PLUGIN_STATE_ROOTS = [path.join(RESOLVER_HOME, getConfigDirName())];
-if (process.env.XDG_DATA_HOME) DEVELOPER_PLUGIN_STATE_ROOTS.push(path.join(process.env.XDG_DATA_HOME, APP_NAME));
+const DEVELOPER_PLUGIN_STATE_ROOTS: string[] = [];
+
+/**
+ * @internal Startup seam for `env.ts`, which calls it right after applying OMP's `.env` files: an
+ * `XDG_DATA_HOME` or `PI_CONFIG_DIR` set there moves the developer's plugin state, and this adds
+ * the roots of the environment as it is now to {@link DEVELOPER_PLUGIN_STATE_ROOTS}.
+ */
+export function captureDeveloperPluginStateRoots(): void {
+	const roots = [path.join(RESOLVER_HOME, getConfigDirName())];
+	if (process.env.XDG_DATA_HOME) roots.push(path.join(process.env.XDG_DATA_HOME, APP_NAME));
+	for (const root of roots) {
+		if (!DEVELOPER_PLUGIN_STATE_ROOTS.includes(root)) DEVELOPER_PLUGIN_STATE_ROOTS.push(root);
+	}
+}
+captureDeveloperPluginStateRoots();
 
 let testPluginStateRoot: string | undefined;
 
