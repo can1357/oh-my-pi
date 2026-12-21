@@ -164,6 +164,17 @@ describe("run status OSC 7501 reporting", () => {
 		expect(title.length).toBeLessThanOrEqual(192);
 	});
 
+	it("keeps prompt marks off while a job record outlives the run, and brings them back when the last job ends", () => {
+		// An OSC 133 prompt mark drops every `working` record, children included.
+		setProgramStatusSupported(true);
+		setRunStatus({ state: "working" });
+		setProgramStatusJobs([{ id: "bun-build", title: "Build the binary" }]);
+		setRunStatus({ state: "done" });
+		expect(promptZonesEnabled()).toBe(false);
+		setProgramStatusJobs([]);
+		expect(promptZonesEnabled()).toBe(true);
+	});
+
 	it("hands the run state to a terminal only while it confirmed OSC 7501 and reporting is on", () => {
 		setProgramStatusSupported(true);
 		expect(shownByTerminal).toHaveBeenLastCalledWith(true);
