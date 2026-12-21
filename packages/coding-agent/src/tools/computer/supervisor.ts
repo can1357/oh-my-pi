@@ -17,6 +17,7 @@ import type { ToolSession } from "../index";
 import { ToolAbortError, ToolError, toWorkerErrorPayload } from "../tool-errors";
 import {
 	COMPUTER_WORKER_ARG,
+	type ComputerConsent,
 	type ComputerEscapeScope,
 	type ComputerRunResult,
 	type ComputerSessionSnapshot,
@@ -39,17 +40,27 @@ const SMOKE_TIMEOUT_MS = 5_000;
 const CAPABILITIES_TIMEOUT_MS = 10_000;
 const RESTART_MESSAGE = "computer worker restarted; captures and ax refs were reset";
 
-/**
- * The user's `tools.approval["computer.control"]` policy. The approval mode never decides it: the default `yolo`
- * would hand the user's foreground to every headless run, so without an explicit entry the user is asked.
- */
-function controlPolicy(context: ApprovalContextSource): ApprovalPolicy {
+const confirmationTitles: Record<ComputerConsent, string> = {
+	control: "Allow foreground computer control?",
+	captureScoped: "Capture this exact screen target?",
+	frames: "Allow continuous screen capture?",
+	gesture: "Send this gesture to the selected window?",
+	paste: "Paste this exact content into the selected field?",
+	viewer: "Read this connected remote viewer window?",
+	systemAudio: "Record machine-wide audio output?",
+};
+
+/** An explicit deny vetoes the operation. No policy can stand in for the local user's answer. */
+function consentPolicy(context: ApprovalContextSource, operation: ComputerConsent): ApprovalPolicy {
 	const { userPolicies } = resolveApprovalFromContext(context);
-	return resolveApproval({ name: "computer.control", approval: "exec" }, undefined, "always-ask", userPolicies).policy;
+	return resolveApproval({ name: `computer.${operation}`, approval: "exec" }, undefined, "always-ask", userPolicies)
+		.policy;
 }
 
 /** Runs desktop scripts and owns their persistent worker session. */
 export interface ComputerController {
+	/** Visibility is fixed when the native session opens, even if the next session's setting changes. */
+	readonly activeAgentCursor?: boolean;
 	run(
 		code: string,
 		timeoutMs: number,
@@ -57,7 +68,8 @@ export interface ComputerController {
 		signal?: AbortSignal,
 		context?: AgentToolContext,
 	): Promise<ComputerRunResult>;
-	revokeControl?(): Promise<void>;
+	/** Ends task control; normal completion may keep an already presented annotation. */
+	revokeControl?(options?: { preserveCanvas: boolean }): Promise<void>;
 	/** The owner's agent turn `turn` ended: let the display sleep now, keeping control, refs and the worker. */
 	releaseDisplay?(turn: number): void;
 	/**
@@ -188,6 +200,11 @@ export class ComputerSupervisor implements ComputerController {
 	readonly #callSessionTool: ComputerSessionToolCaller;
 	readonly #timeouts: ComputerSupervisorTimeouts;
 	#worker?: ComputerWorkerHandle;
+	#activeAgentCursor?: boolean;
+
+	get activeAgentCursor(): boolean | undefined {
+		return this.#activeAgentCursor;
+	}
 	#startPromise?: Promise<void>;
 	#startReject?: (error: unknown) => void;
 	#startResolve?: () => void;
@@ -282,6 +299,18 @@ export class ComputerSupervisor implements ComputerController {
 		context?: AgentToolContext,
 	): Promise<ComputerRunResult> {
 		this.#admit(signal);
+		const runContext = context ?? this.#session.getToolContext?.();
+		const provider = runContext?.toolCall?.providerMetadata;
+		if (
+			provider?.type === "computer" &&
+			provider.pendingSafetyChecks.length &&
+			(runContext?.providerSafetyApproved !== true ||
+				runContext.hasUI !== true ||
+				this.#session.tuiTranscript !== true)
+		)
+			throw new ToolError(
+				"PermissionDenied: pending provider safety checks require explicit local interactive approval",
+			);
 		const epoch = this.#controlEpoch;
 		const session = { ...snapshot };
 		this.#startingRuns.add(session);
@@ -294,7 +323,7 @@ export class ComputerSupervisor implements ComputerController {
 
 		const id = `computer-${++this.#nextId}`;
 		const { promise, resolve, reject } = Promise.withResolvers<ComputerRunResult>();
-		const pending: PendingRun = { resolve, reject, signal, context, toolCalls: new Map() };
+		const pending: PendingRun = { resolve, reject, signal, context: runContext, toolCalls: new Map() };
 		this.#pending.set(id, pending);
 		const abort = (): void => {
 			this.#safeSend({ type: "abort", id });
@@ -367,6 +396,9 @@ export class ComputerSupervisor implements ComputerController {
 				this.#startResolve?.();
 				this.#startResolve = undefined;
 				this.#startReject = undefined;
+				return;
+			case "session-opened":
+				this.#activeAgentCursor = message.agentCursor;
 				return;
 			case "control-revoked":
 				this.#revocations.get(message.id)?.();
@@ -451,14 +483,15 @@ export class ComputerSupervisor implements ComputerController {
 		pending: PendingRun,
 		controller: AbortController,
 	): Promise<ControlVerdict> {
-		const context = pending.context ?? this.#session.getToolContext?.();
-		const policy = controlPolicy(context ?? { settings: this.#session.settings });
+		const context = pending.context;
+		const policy = consentPolicy(
+			{ ...context, settings: context?.settings ?? this.#session.settings },
+			message.operation,
+		);
 		let verdict: ControlVerdict;
-		if (policy === "allow") {
-			verdict = "approved";
-		} else if (policy === "deny") {
+		if (!Object.hasOwn(confirmationTitles, message.operation) || policy === "deny") {
 			verdict = "denied";
-		} else if (!context?.ui || context.hasUI === false) {
+		} else if (this.#session.tuiTranscript !== true || !context?.ui || context.hasUI !== true) {
 			verdict = "no-ui";
 		} else if (message.timeoutMs <= 0) {
 			// The run has no time left to wait in; a prompt would close before anyone could answer it.
@@ -475,20 +508,22 @@ export class ComputerSupervisor implements ComputerController {
 					!signal.aborted &&
 					(await untilAborted(signal, () =>
 						context.ui!.confirm(
-							"Allow foreground computer control?",
-							`${message.reason}\n\nFor this task only. Use the host interrupt to stop and revoke control. This does not authorize external side effects.`,
+							confirmationTitles[message.operation],
+							message.operation === "control"
+								? `${message.reason}\n\nFor this task only. Use the host interrupt to stop and revoke control. This does not authorize external side effects.`
+								: `${message.reason}\n\nThis approval is for this operation only. No additional transfer, input, or external side effect is authorized.`,
 							{ signal },
 						),
 					)) === true;
 			} catch (error) {
 				if (!deadline.aborted || controller.signal.aborted) throw error;
 			}
-			verdict = approved ? "approved" : deadline.aborted ? "unanswered" : "denied";
+			verdict = deadline.aborted ? "unanswered" : approved ? "approved" : "denied";
 		}
 		return controller.signal.aborted || this.#pending.get(message.runId) !== pending ? "denied" : verdict;
 	}
 
-	async revokeControl(): Promise<void> {
+	async revokeControl({ preserveCanvas = false }: { preserveCanvas?: boolean } = {}): Promise<void> {
 		this.#controlEpoch += 1;
 		for (const pending of this.#pending.values()) {
 			for (const controller of pending.toolCalls.values()) controller.abort(new ToolAbortError());
@@ -497,7 +532,7 @@ export class ComputerSupervisor implements ComputerController {
 		const id = `computer-revoke-${++this.#nextId}`;
 		const acknowledged = Promise.withResolvers<void>();
 		this.#revocations.set(id, acknowledged.resolve);
-		this.#safeSend({ type: "revoke-control", id });
+		this.#safeSend({ type: "revoke-control", id, preserveCanvas });
 		try {
 			await withTimeout(acknowledged.promise, CLOSE_TIMEOUT_MS, "Timed out revoking computer control");
 		} catch (error) {
@@ -554,6 +589,7 @@ export class ComputerSupervisor implements ComputerController {
 	async #terminate(reason: unknown): Promise<void> {
 		const worker = this.#worker;
 		this.#worker = undefined;
+		this.#activeAgentCursor = undefined;
 		this.#startPromise = undefined;
 		this.#startReject?.(reason);
 		this.#startReject = undefined;

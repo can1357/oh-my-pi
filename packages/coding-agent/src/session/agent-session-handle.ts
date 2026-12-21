@@ -17,6 +17,7 @@ import type { TodoPhase } from "../tools/details/todo";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
+import type { ModelSpeed } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
@@ -185,6 +186,8 @@ export interface AgentSessionHandle {
 	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState>;
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
+	/** `/reload` on this session: reload skills and commands, re-render and apply its head; true when it changed. */
+	reloadContext(keepCache?: boolean): Promise<boolean>;
 	/**
 	 * Dispose the session and release its resources. `wait` aborts when the caller stops waiting
 	 * (a teardown deadline); a worker-homed session then stops holding its worker for the answer.
@@ -290,6 +293,12 @@ export function isAgentViewSession(session: AgentSessionHandle): session is Agen
 	return typeof Reflect.get(session, "activeToolExecutionUpdates") === "function";
 }
 
+/** Optional session-local settings applied with a temporary model switch. */
+export interface TemporaryModelOptions {
+	ephemeral?: boolean;
+	speed?: ModelSpeed;
+}
+
 /** Extra surface the TUI reads on a focused subagent (`ctx.viewSession`). */
 export interface AgentViewSession extends AgentSessionHandle {
 	/** Child checkout used by this session's internal URLs. */
@@ -366,7 +375,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: TemporaryModelOptions,
 	): Promise<void>;
 	/** Model-role cycle for the given role order. */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined;

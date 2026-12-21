@@ -362,7 +362,9 @@ describe("InteractiveMode plan review rendering", () => {
 		await mode.handlePlanModeCommand();
 
 		expect(confirm.mock.calls).toEqual(
-			confirms ? [["Exit plan mode?", "This exits plan mode without approving a plan."]] : [],
+			confirms
+				? [["Exit plan mode?", "This exits plan mode without approving a plan.", undefined, { kind: "user" }]]
+				: [],
 		);
 		expect(mode.planModeEnabled).toBe(confirms);
 	});
