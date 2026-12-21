@@ -1,0 +1,44 @@
+// Catalog entry for "prime-inference": Prime Intellect's OpenAI-compatible
+// inference gateway at https://api.pinference.ai/api/v1.
+//
+// `/v1/models` lists hosted Prime clusters and gateway routes, plus private
+// team models when `X-Prime-Team-ID` (`PRIME_TEAM_ID`) is sent. Runtime
+// discovery is authoritative and credential/team-scoped; only the reviewed
+// INTELLECT-4 seed rows are bundled.
+provider "prime-inference" {
+	default-model "PrimeIntellect/INTELLECT-4-free"
+	env "PRIME_API_KEY"
+	base-url "https://api.pinference.ai/api/v1"
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="Prime Intellect (Prime Inference)"
+
+	seed api="openai-completions" base-url="https://api.pinference.ai/api/v1" bundle="always" {
+		model "PrimeIntellect/INTELLECT-4" name="INTELLECT-4" {
+			reasoning #true
+			input "text"
+			cost input=0.1 output=0.4 cache-read=0.01 cache-write=0.1
+			limits context=1048576 max-tokens=131072
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+			thinking-default-level "max"
+		}
+		model "PrimeIntellect/INTELLECT-4-free" name="INTELLECT-4 (free, non ZDR)" {
+			reasoning #true
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=131072
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+			thinking-default-level "max"
+		}
+	}
+
+	on-api "openai-completions" {
+		max-tokens-field "max_tokens"
+		supports-store #false
+		supports-developer-role #false
+		supports-strict-mode #false
+		sampling-parameters "temperature" "top_p"
+	}
+}

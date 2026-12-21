@@ -17,5 +17,6 @@ export const API_KEY_LOGIN_HOOKS: Record<string, Lazy<LoginHook>> = {
 	"cloudflare-workers-ai": () => import("../oauth/cloudflare-workers-ai").then(m => m.loginCloudflareWorkersAi),
 	kilo: () => import("../oauth/kilo").then(m => m.loginKilo),
 	otari: () => import("../oauth/otari").then(m => m.loginOtari),
+	"prime-inference": () => import("../oauth/prime-inference").then(m => m.loginPrimeInference),
 	xiaomi: () => import("../oauth/xiaomi").then(m => m.loginXiaomi),
 };

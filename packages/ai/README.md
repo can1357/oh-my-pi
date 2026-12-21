@@ -990,6 +990,7 @@ alongside it.
 Provider endpoint defaults for the current OpenAI-compatible integrations:
 
 - Together: `https://api.together.xyz/v1`
+- Prime Inference: `https://api.pinference.ai/api/v1`
 - Moonshot: `https://api.moonshot.ai/v1`
 - Qianfan: `https://qianfan.baidubce.com/v2`
 - NVIDIA: `https://integrate.api.nvidia.com/v1`
