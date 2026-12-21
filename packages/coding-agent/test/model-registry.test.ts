@@ -1063,9 +1063,11 @@ describe("ModelRegistry", () => {
 						"gpt-5",
 					),
 				});
-				const dbPath = override ? path.join(tempDir, "capabilities.db") : cacheDb;
-				const options = override ? { cacheDbPath: dbPath } : undefined;
-				const initial = create(undefined, options);
+				// Without an override the registry must find models.db beside models.json by itself, so that row stays on disk.
+				const dbPath = override ? cacheDb : path.join(tempDir, "models.db");
+				const openRegistry = () =>
+					new ModelRegistry(authStorage, modelsJsonPath, override ? { cacheDbPath: dbPath } : undefined);
+				const initial = openRegistry();
 				expect(initial.find("custom-thinking", "unknown-local")?.thinking?.unverified).toBe(true);
 				const attempts = [{ format: "openai" as const, effort: Effort.Medium, accepted: true, observed: false }];
 				for (const id of ids) {
@@ -1081,7 +1083,7 @@ describe("ModelRegistry", () => {
 					writeThinkingCapability(model, { enable }, dbPath);
 				}
 
-				const restored = create(undefined, options);
+				const restored = openRegistry();
 				const learned = restored.find("custom-thinking", "unknown-local");
 				expect(learned?.reasoning).toBe(true);
 				expect(learned?.thinking?.unverified).not.toBe(true);

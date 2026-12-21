@@ -235,18 +235,7 @@ describe("task sibling prompt-cache routing", () => {
 			}
 			return { after, headers };
 		}
-		return {
-			directory,
-			authStorage,
-			settings,
-			requests,
-			find,
-			createSession,
-			createParent,
-			runTask,
-			childFor,
-			forkAndReopen,
-		};
+		return { directory, requests, find, createSession, createParent, runTask, childFor, forkAndReopen };
 	}
 
 	function registryRef(child: AgentSession) {
@@ -450,11 +439,8 @@ describe("task sibling prompt-cache routing", () => {
 		async (requested, provider, modelId, expected) => {
 			const h = await createHarness({ keys: [provider] });
 			const session = await h.createSession({
-				// The registry the SDK would build itself (no discovery fetch), over an in-memory cache.
-				modelRegistry: new ModelRegistry(h.authStorage, h.directory.join("models.yml"), {
-					settings: h.settings,
-					cacheDbPath: ":memory:",
-				}),
+				// The SDK refreshes in the background only a registry that it opened itself.
+				modelRegistry: undefined,
 				modelPattern: requested,
 				modelPatternParentFallback: `${provider}/${modelId}`,
 				taskPromptCacheKey: "parent:task",
