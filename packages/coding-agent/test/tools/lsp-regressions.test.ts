@@ -802,6 +802,69 @@ describe("lsp regressions", () => {
 			expect(fs.readFileSync(path.join(home, "moved.md"), "utf8")).toBe("loose\n");
 		});
 
+		it("finds a server installed since the first call after a file reload from a shared cwd", async () => {
+			const bin = path.join(fixture.path(), "bin");
+			fs.mkdirSync(bin);
+			const originalPath = process.env.PATH;
+			process.env.PATH = [bin, originalPath].join(path.delimiter);
+			try {
+				const late = { command: "late-probe-ls", fileTypes: [".late-probe"], rootMarkers: [".git"] };
+				fs.writeFileSync(path.join(os.homedir(), "lsp.json"), JSON.stringify({ servers: { late } }));
+				const file = path.join(project, "file.late-probe");
+				fs.writeFileSync(file, "probe\n");
+				fakeServer();
+				expect(await runLsp({ action: "capabilities", file }, os.tmpdir())).toContain("No language server found");
+				const launcher = path.join(bin, process.platform === "win32" ? "late-probe-ls.exe" : "late-probe-ls");
+				fs.writeFileSync(launcher, "#!/bin/sh\n", { mode: 0o755 });
+				expect(await runLsp({ action: "reload", file }, os.tmpdir())).toContain("Reloaded late");
+				expect(await runLsp({ action: "capabilities", file }, os.tmpdir())).toContain("late:");
+			} finally {
+				restoreEnvValue("PATH", originalPath);
+			}
+		});
+
+		it("replaces only the reconfigured server after a file reload from a shared cwd", async () => {
+			const web = path.join(project, "web");
+			fs.mkdirSync(web);
+			fs.writeFileSync(path.join(project, "outer.marker"), "");
+			fs.writeFileSync(path.join(web, "inner.marker"), "");
+			const probe = (name: string, marker: string, settings: Record<string, unknown> = {}) => ({
+				command: process.execPath,
+				args: probeConfig.args,
+				fileTypes: [`.${name}`],
+				rootMarkers: [marker],
+				settings,
+			});
+			const configure = (settings: Record<string, unknown>) =>
+				fs.writeFileSync(
+					path.join(os.homedir(), "lsp.json"),
+					JSON.stringify({
+						servers: {
+							edited: probe("edited", "inner.marker", settings),
+							inner: probe("kept", "inner.marker"),
+							// Its marker is above the root, so only a lookup of its file enables it.
+							outer: probe("kept", "outer.marker", { outer: true }),
+						},
+					}),
+				);
+			const edited = path.join(web, "file.edited");
+			const kept = path.join(web, "file.kept");
+			fs.writeFileSync(edited, "probe\n");
+			fs.writeFileSync(kept, "probe\n");
+			configure({ version: 1 });
+			expect(await runLsp({ action: "capabilities", file: edited }, os.tmpdir())).toContain("edited:");
+			expect(await runLsp({ action: "capabilities", file: kept }, os.tmpdir())).toContain("outer:");
+			expect(lspClient.getActiveClients()).toHaveLength(3);
+
+			configure({ version: 2 });
+			expect(await runLsp({ action: "reload", file: edited }, os.tmpdir())).toContain("Reloaded edited");
+			// The old `edited` process is gone and the other two still run.
+			expect(lspClient.getActiveClients()).toHaveLength(3);
+			const capabilities = await runLsp({ action: "capabilities", file: kept }, os.tmpdir());
+			expect(capabilities).toContain("outer:");
+			expect(capabilities).not.toContain("failed to start");
+		});
+
 		it("refuses workspace-wide calls and files outside a project from a shared cwd", async () => {
 			const tool = new LspTool(makeLspSession(os.tmpdir()));
 			await expect(

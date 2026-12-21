@@ -53,7 +53,9 @@ import {
 	describeMissingServers,
 	getConfig,
 	getServersForFile,
+	isUnsafeLspRoot,
 	type LspRoot,
+	refreshConfig,
 	resolveLspRoot,
 	UnsafeLspRootError,
 } from "./config";
@@ -486,7 +488,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			lspRoot = { root: this.session.cwd, policy: sessionPolicy };
 		}
 		const { root: workspaceRoot, policy: sourcePolicy } = lspRoot;
-		const config = getConfig(workspaceRoot, sourcePolicy);
+		let config = getConfig(workspaceRoot, sourcePolicy);
 
 		// Status action doesn't need a file
 		if (action === "status") {
@@ -1524,6 +1526,14 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				content: [{ type: "text", text: outputs.join("\n") }],
 				details: { action, serverName: servers.map(([name]) => name).join(", "), success: true, request: params },
 			};
+		}
+
+		if (action === "reload" && resolvedFile && isUnsafeLspRoot(this.session.cwd)) {
+			// `reload *` names no project from an unsafe cwd, so reloading a file rereads its project's config.
+			const refreshed = refreshConfig(workspaceRoot, sourcePolicy, resolvedFile);
+			config = refreshed.config;
+			reconcileIdleChecker();
+			await shutdownStaleClients(workspaceRoot, refreshed.inUse, signal);
 		}
 
 		const candidates = resolvedFile ? getLspServersForFile(config, resolvedFile) : [];

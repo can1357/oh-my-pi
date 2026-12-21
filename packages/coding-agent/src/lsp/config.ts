@@ -53,6 +53,8 @@ interface NestedServers {
 	candidates: Readonly<Record<string, ServerConfig>>;
 	/** Servers of each marker directory outside `cwd`, built on its first lookup. */
 	external: Map<string, ProjectServers>;
+	/** The files whose lookup activated servers, in order, so a reread config can activate them again. */
+	activatedBy: string[];
 }
 
 /** The nested servers a project outside the session cwd has a root marker for, split by whether the binary resolves. */
@@ -710,7 +712,7 @@ export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SO
 	return {
 		servers,
 		idleTimeoutMs,
-		nested: { cwd, servers: nested, candidates: { ...nested }, external: new Map() },
+		nested: { cwd, servers: nested, candidates: { ...nested }, external: new Map(), activatedBy: [] },
 		unresolved,
 		policy,
 	};
@@ -761,6 +763,7 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 		projectDir ??= markerDir;
 	}
 	if (projectDir === undefined) return;
+	nested.activatedBy.push(filePath);
 	selectTypescriptServer(activated, projectDir);
 	Object.assign(config.servers, activated);
 }
@@ -850,6 +853,26 @@ export function getConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SOU
 		byPolicy.set(key, config);
 	}
 	return config;
+}
+
+/**
+ * Reread the config for `cwd` under `policy` from disk, with the servers `filePath` and the earlier
+ * lookups activated. `inUse` also lists the servers of the other policies' configs for `cwd`, which
+ * stay cached: a client matching none of `inUse` is superseded.
+ */
+export function refreshConfig(
+	cwd: string,
+	policy: LspSourcePolicy,
+	filePath: string,
+): { config: LspConfig; inUse: ServerConfig[] } {
+	const byPolicy = configCache.get(cwd);
+	const key = policyKey(policy);
+	const activatedBy = byPolicy?.get(key)?.nested?.activatedBy ?? [];
+	byPolicy?.delete(key);
+	const config = getConfig(cwd, policy);
+	for (const file of [...activatedBy, filePath]) activateNestedServers(config, file);
+	const configs = configCache.get(cwd)?.values() ?? [];
+	return { config, inUse: Array.from(configs).flatMap(cached => Object.values(cached.servers)) };
 }
 
 /**
