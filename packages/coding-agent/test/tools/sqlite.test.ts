@@ -428,6 +428,20 @@ describe("SQLite tool support", () => {
 		);
 	});
 
+	it("peels :raw and line selectors appended to SQLite query paths", async () => {
+		expect(await read(`${sqlitePath}?q=SELECT id, name FROM users ORDER BY id LIMIT 2:raw`)).toContain("Alice");
+		expect(await read(`${sqlitePath}?q=SELECT id, name FROM users ORDER BY id LIMIT 2:raw`)).not.toContain("Carol");
+		expect(await read(`${sqlitePath}:users?limit=2:raw`)).toContain("Alice");
+		expect(await read(`${sqlitePath}:raw`)).toContain("users");
+		expect(await read(`${sqlitePath}?q=SELECT name FROM users ORDER BY id:1-3:raw`)).toContain("Alice");
+		expect(await read(`${sqlitePath}?q=SELECT name FROM users ORDER BY id:1-2:raw`)).not.toContain("Alice");
+		// A numeric row key is a lookup, not a line selector.
+		expect(await read(`${sqlitePath}:users:1`)).toContain("Alice");
+		expect(await read(`${sqlitePath}:users:1:raw`)).toContain("Alice");
+		const vscdb = await stampFreshDb("state.vscdb");
+		expect(await read(`${vscdb}?q=SELECT name FROM users ORDER BY id LIMIT 1:raw`)).toContain("Alice");
+		expect(await read(`${vscdb}:raw?q=SELECT name FROM users ORDER BY id LIMIT 1`)).toContain("Alice");
+	});
 	it("keeps rendered tables within the width budget, falling back to vertical row blocks for many columns (#3107)", () => {
 		const wide = renderTable(["id", "payload"], [{ id: 1, payload: "x".repeat(320) }], pageOpts("wide_rows", 1));
 		for (const line of wide.split("\n")) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(120);

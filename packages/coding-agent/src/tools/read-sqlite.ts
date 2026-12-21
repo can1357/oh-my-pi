@@ -6,7 +6,8 @@ import type { ReadToolDetails } from "./details/read";
 import { applyListLimit } from "./list-limit";
 import type { LimitsInput } from "./output-meta";
 import { resolveReadPath } from "./path-utils";
-import { prependSuffixResolutionNotice, toReadTruncationStats } from "./read-format";
+import { buildInMemorySelectorResult, prependSuffixResolutionNotice, toReadTruncationStats } from "./read-format";
+import { parseSel, type ParsedSelector } from "./read-selector";
 import {
 	findSuffixMatchCached,
 	isNotFoundError,
@@ -137,8 +138,11 @@ export function headTruncatedResult(
 }
 
 export async function readSqlite(
+	session: ToolSession,
 	resolvedSqlitePath: ResolvedSqliteReadPath,
+	lineSelector?: string,
 	signal?: AbortSignal,
+	programmatic?: boolean,
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
 	const { absolutePath, suffixResolution } = resolvedSqlitePath;
@@ -149,16 +153,31 @@ export async function readSqlite(
 	try {
 		db = openSqliteReader(absolutePath);
 		throwIfAborted(signal);
+		const parsedLineSelector: ParsedSelector | undefined =
+			lineSelector && !/^(?:conflicts|img)$/i.test(lineSelector) ? parseSel(lineSelector) : undefined;
+		const applyLineSelector = (output: string): Promise<AgentToolResult<ReadToolDetails>> | undefined =>
+			parsedLineSelector && parsedLineSelector.kind !== "none"
+				? buildInMemorySelectorResult(session, output, parsedLineSelector, {
+						details,
+						sourcePath: absolutePath,
+						entityLabel: "SQLite output",
+						programmatic,
+						immutable: true,
+					})
+				: undefined;
 		if (selector.kind !== "list") {
-			const output = renderSelection(db, selector, absolutePath);
-			return toolResult<ReadToolDetails>(details)
-				.text(prependSuffixResolutionNotice(output, suffixResolution))
-				.sourcePath(absolutePath)
-				.done();
+			const output = prependSuffixResolutionNotice(renderSelection(db, selector, absolutePath), suffixResolution);
+			return (
+				(await applyLineSelector(output)) ??
+				toolResult<ReadToolDetails>(details).text(output).sourcePath(absolutePath).done()
+			);
 		}
 		const listLimit = applyListLimit(sqlite.listTables(db), { limit: 500 });
 		const output = prependSuffixResolutionNotice(sqlite.renderTableList(listLimit.items), suffixResolution);
-		return headTruncatedResult(details, output, absolutePath, { resultLimit: listLimit.meta.resultLimit?.reached });
+		return (
+			(await applyLineSelector(output)) ??
+			headTruncatedResult(details, output, absolutePath, { resultLimit: listLimit.meta.resultLimit?.reached })
+		);
 	} catch (error) {
 		if (error instanceof ToolError) throw error;
 		throw new ToolError(errorMessage(error));
