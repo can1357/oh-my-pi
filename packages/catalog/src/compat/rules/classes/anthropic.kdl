@@ -377,6 +377,15 @@ class "anthropic" {
 			}
 		}
 	}
+	// Thinking titles: short status lines in place of each block's summary, under
+	// `thinking.display: "titles"` (beta thinking-display-titles-2026-12-01).
+	// Claude 4 and later; Vertex and Bedrock stay off until verified.
+	// https://platform.claude.com/docs/en/build-with-claude/thinking/titles
+	on "anthropic" "cloudflare-ai-gateway" {
+		revision ">=4" {
+			supports-thinking-display-titles #true
+		}
+	}
 	on "aimlapi" "gitlab-duo" "kilo" "nanogpt" "venice" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
 	}
@@ -468,12 +477,18 @@ class "anthropic" {
 	}
 	// The 5.6 Messages API defaults to medium and rejects explicit thinking-off
 	// tags. Set the mode on Stencil too, whose roster does not carry a wire mode.
+	// Summaries arrive only after a block's reasoning ends, with empty deltas until then:
+	// https://platform.claude.com/docs/en/build-with-claude/thinking/reference/blocks#summaries-that-dont-stream
+	// Strict schemas are limited only in tool count:
+	// https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#explicit-limits
 	on-api "anthropic-messages" {
 		family "opus" {
 			revision "=5.6" {
 				thinking-mode "anthropic-adaptive"
 				thinking-efforts "low" "medium" "high" "xhigh" "max"
 				thinking-default-level "medium"
+				sends-thinking-heartbeat #true
+				uncapped-strict-schemas #true
 			}
 		}
 		family "sonnet" {
@@ -481,6 +496,8 @@ class "anthropic" {
 				thinking-mode "anthropic-adaptive"
 				thinking-efforts "low" "medium" "high" "xhigh" "max"
 				thinking-default-level "medium"
+				sends-thinking-heartbeat #true
+				uncapped-strict-schemas #true
 			}
 		}
 	}
