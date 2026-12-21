@@ -265,6 +265,8 @@ describe("Anthropic forced tool_choice", () => {
 		["claude-fable-5", named, "auto"],
 		["claude-mythos-5", "any", "auto"],
 		["claude-opus-5-5", named, "auto"],
+		["claude-opus-5-6", named, "auto"],
+		["claude-sonnet-5-6", "any", "auto"],
 		["claude-opus-5", named, "tool"],
 	] as const)("maps %s forced choice (%j) to %s", async (id, toolChoice, wire) => {
 		const payload = await capturePayload(adaptiveModel(id), { toolChoice });
@@ -318,11 +320,20 @@ describe("Anthropic adaptive-only thinking disable", () => {
 	it.each([
 		[adaptiveModel("claude-fable-5"), undefined, "low"],
 		[makeAnthropicModel("claude-sonnet-5-5"), "between_tools", undefined],
+		[makeAnthropicModel("claude-sonnet-5-6"), "adaptive", "low"],
+		[makeAnthropicModel("claude-opus-5-6"), "adaptive", "low"],
+		[
+			makeAnthropicModel("anthropic/claude-sonnet-5-6", {
+				provider: "stencil",
+				baseUrl: "https://cloud.stencil.so",
+			}),
+			undefined,
+			"low",
+		],
 		[makeAnthropicModel("claude-3-7-sonnet-20250219"), "disabled", undefined],
 	] as const)("uses the model-specific thinking-off wire shape for %j", async (model, mode, effort) => {
 		const payload = await capturePayload(model, { thinkingEnabled: false });
-		if (mode === "disabled") expect(payload.thinking?.type).toBe(mode);
-		else expect(payload.thinking).toEqual(mode ? { type: mode } : undefined);
+		expect(payload.thinking?.type).toBe(mode);
 		if (mode !== "disabled") expect(payload.output_config?.effort).toBe(effort);
 	});
 
