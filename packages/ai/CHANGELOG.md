@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Interrupted turns now retry after transient WebSocket closes, missed pongs and truncated tunnel responses. Intentional and protocol closes still end the turn.
+- Interrupted turns now retry after transient WebSocket closes, missed pongs and truncated tunnel responses. Intentional and protocol closes still end the turn ([#23817](https://github.com/can1357/oh-my-pi/pull/23817) by [@joshrzemien](https://github.com/joshrzemien)).
 - Fixed SubQ encrypted reasoning traces showing as thinking text or stored twice when a trace is repeated on two reasoning fields (mirrors ahead or behind) or the host streams cumulative snapshots. A reasoning run counts as a trace only when its whole text is one, as in SubQ's own SDK. Long traces now stream in linear time, and only the first trace of a turn is replayed, because SubQ ignores two traces joined in one field; on a turn with both a trace and plain reasoning, the trace wins the reasoning field ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
 - The auth gateway now returns encrypted `rt1` reasoning traces as opaque `thinking_blocks` (streaming and not) instead of dropping them or showing them as reasoning text, and sends echoed `thinking_blocks` traces on to the SubQ model. A trace is never adopted as another model's own reasoning: a target that cannot replay traces drops it ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
 - Antigravity CLI now keeps its live conversation intact instead of replaying the transcript after tool results are compacted ([#23782](https://github.com/can1357/oh-my-pi/pull/23782) by [@eggpeat](https://github.com/eggpeat))
