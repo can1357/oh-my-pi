@@ -2626,8 +2626,11 @@ export class Settings {
 	#editSessionModelPreset(edit: Pick<SessionModelPreset, "roles" | "defaultThinkingLevel">): void {
 		const current = this.#sessionModelPreset;
 		if (!current) return;
-		const saved = this.#sessionPresetValues(this.#ownLayers(), { preset: current.preset }, false);
-		const next: SessionModelPreset = { preset: current.preset };
+		const saved =
+			current.preset === undefined
+				? undefined
+				: this.#sessionPresetValues(this.#ownLayers(), { preset: current.preset }, false);
+		const next: SessionModelPreset = current.preset === undefined ? {} : { preset: current.preset };
 		const roles: Record<string, string | null> = { ...current.roles };
 		for (const [role, value] of Object.entries(edit.roles ?? {})) {
 			if (saved && Object.hasOwn(saved.modelRoles, role) && saved.modelRoles[role] === value) delete roles[role];
@@ -2642,7 +2645,7 @@ export class Settings {
 		if (next.defaultThinkingLevel === current.defaultThinkingLevel && settingValuesEqual(next.roles, current.roles)) {
 			return;
 		}
-		this.setSessionModelPreset(next);
+		this.setSessionModelPreset(next.preset === undefined && !hasSessionModelPresetEdits(next) ? undefined : next);
 		for (const listener of Array.from(this.#sessionPresetEditListeners)) {
 			try {
 				listener();
@@ -2671,7 +2674,8 @@ export class Settings {
 		operator: boolean,
 	): SessionPresetValues | undefined {
 		if (!preset) return undefined;
-		const entry = this.#ownedModelPresetIn(layers, preset.preset, operator)?.entry;
+		const entry =
+			preset.preset === undefined ? undefined : this.#ownedModelPresetIn(layers, preset.preset, operator)?.entry;
 		const base = isRecord(entry) && isRecord(entry.modelRoles) ? entry : undefined;
 		if (!base && !hasSessionModelPresetEdits(preset)) return undefined;
 		const modelRoles: Record<string, string | null> = {};

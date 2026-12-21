@@ -5,6 +5,7 @@
 ### Added
 
 - Added an `envRemove` option to `getShellConfig()`: the listed names (none when omitted) are left out of the returned env and reported as `ShellConfig.envRemove`; `removeEnvNames()` drops names from a copied env, and `DEFAULT_ENV_DENYLIST` exports the provider API keys the Python kernel withholds ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
+- `prompt.blocks(source)` lists the `{% block %}` and `{% slot %}` anchor names a template declares
 
 ## [19.8.3] - 2026-12-19
 
