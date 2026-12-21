@@ -8,7 +8,6 @@
 ### Fixed
 
 - Fixed OpenAI remote compaction missing the prompt cache after history quoted reasoning tags or edit headers: the compaction request now replays history exactly as normal turns send it
-- Structurally compacted tool results now record `compactedAt` separately from `prunedAt`, so Antigravity CLI keeps its live conversation intact while tighter passes can still elide them ([#23782](https://github.com/can1357/oh-my-pi/pull/23782) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.5] - 2026-12-20
 

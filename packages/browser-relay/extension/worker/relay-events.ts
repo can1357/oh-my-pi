@@ -129,8 +129,9 @@ function determineFilename(
 	if (!forwarded(item)) {
 		const own = ownNames.get(item.url);
 		ownNames.delete(item.url);
-		syncFilenameListener();
+		// Answer before the listener may go: Chrome drops a removed listener's pending suggestion.
 		suggest(own === undefined ? undefined : { filename: own });
+		syncFilenameListener();
 		return;
 	}
 	// Chrome's tentative name, before the relay's rename or a " (1)" suffix.
