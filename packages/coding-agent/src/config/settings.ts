@@ -1333,6 +1333,19 @@ export class Settings {
 	}
 
 	/**
+	 * Like {@link getProvenance} for one entry `key` of a record setting: the layer whose value for that
+	 * entry wins. A `null` entry counts as set, since it removes the entry from the merged record.
+	 */
+	getEntryProvenance(setting: AnySetting, key: string): SettingProvenance {
+		const segments = [...setting.segments, key];
+		if (getByPath(this.#overrides, segments) !== undefined) return "runtime";
+		if (getByPath(this.#configOverlay, segments) !== undefined) return "overlay";
+		if (getByPath(projectLayerForMerge(this.#project), segments) !== undefined) return "project";
+		if (getByPath(this.#global, segments) !== undefined) return "global";
+		return this.#parent?.getEntryProvenance(setting, key) ?? "default";
+	}
+
+	/**
 	 * Highest layer that replaces the global value of list `setting` instead of merging with it: a
 	 * runtime override (not a soft-pinned default), or a `--config` overlay / project value that is
 	 * `null` or empty. `undefined` when the global list is in effect.

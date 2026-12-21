@@ -9,6 +9,7 @@
 - Set `modelRoleStorage: session` to keep `/models` role edits and preset switches local to the current session (resuming it brings them back) without changing config or what new sessions start on ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
 - Extension link schemes (`pi.registerLinkScheme`) now work in Tern's native view: when Tern lists its `links` feature, clicking a claimed link raises `link_activate` as in a plain terminal ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
 - Markdown files in `~/.omp/agent/model-instructions/` or `.omp/model-instructions/` add their text to the system prompt only for models matching the globs in their frontmatter, at a named section (for example the end of Tool Policy › General), without forking the whole prompt ([#23546](https://github.com/can1357/oh-my-pi/pull/23546) by [@wolfiesch](https://github.com/wolfiesch))
+- Added a Task models entry to the `/models` sidebar: the `task` role with its fallback chain, then the `task.perCallModelAllow` models, where you can add or remove a model, make it the task role's model, set its `task.maxEffortByModel` cap, and see when no chat role grants it ([#21686](https://github.com/can1357/oh-my-pi/pull/21686) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
@@ -16,6 +17,7 @@
 - Long sessions spend less time saving messages between tool calls ([#22680](https://github.com/can1357/oh-my-pi/pull/22680) by [@itskaism](https://github.com/itskaism)).
 - Long sessions spend less time finding the last compaction during turn checks and prompt-cache bridge estimates ([#23024](https://github.com/can1357/oh-my-pi/pull/23024) by [@itskaism](https://github.com/itskaism)).
 - Stdio MCP servers are now shared across concurrent omp sessions by default, including handshake-era servers, so sessions reuse one process instead of starting one per session.
+- Moved the per-call model allowlist (`task.perCallModelAllow`) from the Settings panel to the Task models entry of `/models` ([#21686](https://github.com/can1357/oh-my-pi/pull/21686) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
