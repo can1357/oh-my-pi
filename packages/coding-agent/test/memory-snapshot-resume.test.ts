@@ -1,7 +1,9 @@
 import { describe, expect, it } from "bun:test";
+import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	buildMemoryToolDeveloperInstructions,
+	getMemoryRoot,
 	refreshMemoryToolDeveloperInstructionsCacheAfterStartup,
 	saveLearnedLesson,
 } from "@oh-my-pi/pi-coding-agent/memories";
@@ -195,6 +197,37 @@ describe("resumed session memory block (issue #15704)", () => {
 			await manager.newSession();
 			const after = await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, session);
 
+			expect(after).toContain("Lesson after /new");
+		} finally {
+			dir.removeSync();
+		}
+	});
+
+	// Failure mode: startup refresh captures the old session before awaiting disk
+	// reads and writes back to the live session afterwards, poisoning a /new
+	// session that landed during the await with the previous session's lessons.
+	it("does not overwrite a new session when /new lands during startup refresh", async () => {
+		const dir = TempDir.createSync("memory-snapshot-refresh-new-");
+		try {
+			const agentDir = dir.join("agent");
+			const cwd = dir.join("project");
+			const settings = Settings.isolated({ "memory.backend": "local" });
+			await saveLearnedLesson(agentDir, cwd, { content: "Lesson before /new" });
+
+			const manager = SessionManager.inMemory(cwd);
+			const session = { sessionManager: manager };
+			const before = await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, session);
+			expect(before).toContain("Lesson before /new");
+
+			await saveLearnedLesson(agentDir, cwd, { content: "Lesson after /new" });
+			await Bun.write(path.join(getMemoryRoot(agentDir, cwd), "memory_summary.md"), "Consolidated summary\n");
+
+			const refresh = refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings);
+			await manager.newSession();
+			await refresh;
+
+			const after = await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, session);
+			expect(after).toContain("Consolidated summary");
 			expect(after).toContain("Lesson after /new");
 		} finally {
 			dir.removeSync();
