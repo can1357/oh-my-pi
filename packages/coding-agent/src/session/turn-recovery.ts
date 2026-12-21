@@ -346,8 +346,12 @@ export interface TurnRecoveryHost {
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
 	/** Hard per-session effort ceiling on `model`; fallback recovery must never raise thinking above it. */
 	thinkingLevelCeiling(model: Model): Effort | undefined;
-	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
+	/** The session never switches to a retry fallback model (a per-call `model` subagent without runtime fallbacks). */
 	modelFallbackDisabled?(): boolean;
+	/** The only chain key the session's own fallback walk consults (a per-call `model` subagent's `subagent:<id>` chain). */
+	exclusiveRetryFallbackRole?(): string | undefined;
+	/** Throws for a model the session may not dispatch to; a refused fallback candidate is skipped. */
+	assertDispatchModel?: (model: Model) => void;
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	isCompacting(): boolean;
@@ -2475,6 +2479,12 @@ export class TurnRecovery {
 		currentModel: Model | null | undefined = this.#host.model(),
 		options?: { pinnedRole?: string; roleHint?: string },
 	): string[] {
+		// A per-call worker walks only its own chain: a model-keyed, wildcard or role chain that
+		// covers its model was never approved for it.
+		if (!(options && "pinnedRole" in options)) {
+			const exclusive = this.#host.exclusiveRetryFallbackRole?.();
+			if (exclusive) return [exclusive];
+		}
 		// An explicitly supplied pin (even undefined) belongs to a separate owner, e.g. an advisor;
 		// never inherit the main session's active fallback role for it.
 		const pinned = options && "pinnedRole" in options ? options.pinnedRole : this.#activeRetryFallback?.role;
@@ -2573,7 +2583,14 @@ export class TurnRecovery {
 		) {
 			return false;
 		}
-		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
+		// A per-call worker leaves its model only after a failed request, never on a usage forecast.
+		if (
+			!cfgRetryModelFallback.get(this.#host.settings) ||
+			this.#host.modelFallbackDisabled?.() ||
+			this.#host.exclusiveRetryFallbackRole?.()
+		) {
+			return false;
+		}
 
 		const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, signal);
 		if (!fallback) return false;
@@ -2625,7 +2642,14 @@ export class TurnRecovery {
 	 * credential returns.
 	 */
 	async applyMissingCredentialFallback(signal: AbortSignal): Promise<boolean> {
-		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
+		// A per-call worker with no credential for its own model fails instead of silently running elsewhere.
+		if (
+			!cfgRetryModelFallback.get(this.#host.settings) ||
+			this.#host.modelFallbackDisabled?.() ||
+			this.#host.exclusiveRetryFallbackRole?.()
+		) {
+			return false;
+		}
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
@@ -2651,6 +2675,7 @@ export class TurnRecovery {
 				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
 				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
+				if (!this.#dispatchAllowed(candidateModel)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidateModel.provider !== currentModel.provider) continue;
 				const ceiling = this.#host.thinkingLevelCeiling(candidateModel);
 				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidateModel, ceiling)) continue;
@@ -2716,6 +2741,20 @@ export class TurnRecovery {
 			return await Promise.race([confirmer(confirmation, signal), aborted.promise]);
 		} finally {
 			signal.removeEventListener("abort", onAbort);
+		}
+	}
+
+	/** Whether the session may dispatch to `model`; a candidate the dispatch check refuses is not a fallback. */
+	#dispatchAllowed(model: Model): boolean {
+		try {
+			this.#host.assertDispatchModel?.(model);
+			return true;
+		} catch (error) {
+			logger.debug("Retry fallback candidate refused by dispatch check", {
+				model: formatModelStringWithRouting(model),
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return false;
 		}
 	}
 
@@ -2884,7 +2923,7 @@ export class TurnRecovery {
 				if (options?.refusalWalk && this.#refusalWalkTried.has(formatRetryFallbackBaseSelector(selector))) continue;
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
-				if (!candidate) continue;
+				if (!candidate || !this.#dispatchAllowed(candidate)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
 				// A candidate that would leave the request exactly as it is — same
 				// routed model, same effective thinking level — is not a switch, and
@@ -3102,13 +3141,16 @@ export class TurnRecovery {
 	 * Switch the active model from a Fireworks Fast (`-fast`) variant to its base
 	 * (Standard) id and stick there for the rest of the session — the auto
 	 * fallback that makes Fast a safe default. Returns false when the current
-	 * model is not a fast variant, the base id is missing, or it has no key.
+	 * model is not a fast variant, the base id is missing, or it has no key, and
+	 * for a session that walks only its own chain (a per-call worker), which
+	 * reaches the base model only through that chain.
 	 */
 	async #tryFireworksFastFallback(currentSelector: string, failedMessage: AssistantMessage): Promise<boolean> {
+		if (this.#host.exclusiveRetryFallbackRole?.()) return false;
 		const model = this.#activeFireworksFastModel();
 		if (!model) return false;
 		const baseModel = this.#host.modelRegistry.find("fireworks", toFireworksBaseModelId(model.id));
-		if (!baseModel) return false;
+		if (!baseModel || !this.#dispatchAllowed(baseModel)) return false;
 		const apiKey = await this.#host.modelRegistry.getApiKey(baseModel, this.#host.sessionId());
 		if (!apiKey) return false;
 		const baseSelector = formatModelStringWithRouting(baseModel);
@@ -3172,7 +3214,7 @@ export class TurnRecovery {
 		);
 		const primaryModel =
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
-		if (!primaryModel) return false;
+		if (!primaryModel || !this.#dispatchAllowed(primaryModel)) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
 		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId(), { signal });

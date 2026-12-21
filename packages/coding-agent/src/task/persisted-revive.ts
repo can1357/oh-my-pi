@@ -61,7 +61,12 @@ import {
 	PerCallModelUnavailableError,
 	type PerCallModelGrants,
 } from "./model-approval";
-import { cfgTaskAgentAccountPools, cfgTaskCapEffortAtParent, taskEffortCeiling } from "./settings";
+import {
+	cfgTaskAgentAccountPools,
+	cfgTaskCapEffortAtParent,
+	perCallModelFallbacksEnabled,
+	taskEffortCeiling,
+} from "./settings";
 import type { AgentDefinition } from "./types";
 
 /**
@@ -322,6 +327,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				);
 			}
 			await spec.modelRegistry.awaitBackgroundRefresh();
+			// A runtime fallback lasts only for the session that took it: revival starts on the spawn's model.
 			perCallModel = resolveExactModelIdentity(init.perCallModelIdentity, spec.modelRegistry);
 			if (!perCallModel) {
 				throw new PerCallModelError(
@@ -511,10 +517,14 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			rootSessionId: spec.rootSessionId,
 			oauthAccountPools,
 			...(thinkingLevelCeiling !== undefined ? { thinkingLevelCeiling } : {}),
-			// A per-call model is held to the operator's current grants, not the transcript's, and never switches models.
+			// A per-call model is held to the operator's current grants, not the transcript's,
+			// switches models only through its own approved runtime fallbacks, and never promotes context.
 			...(assertApprovedModel
 				? {
-						disableModelFallback: true,
+						// A file from before per-call chains were model-owned may hold the inherited `default` chain.
+						disableModelFallback: !(init.perCallOwnFallbackChain && perCallModelFallbacksEnabled(spec.settings)),
+						disableContextPromotion: true,
+						exclusiveRetryFallbackRole: subagentRetryFallbackRole(ref.id),
 						disableServerSideFallback: true,
 						assertDispatchModel: (model: Model) => {
 							assertApprovedModel(model);
