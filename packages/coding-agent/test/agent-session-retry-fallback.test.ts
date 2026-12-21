@@ -725,6 +725,69 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
+	it("walks past a chain entry whose usage reports it depleted under usage-aware fallback", async () => {
+		const checks = depleteUsageOf(h, "gpt-4o-mini");
+		const { session, requested, events } = h.fallback({
+			chains: [MINI, GPT4O],
+			settings: USAGE_AWARE,
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
+		});
+
+		await turn(session, "Recover past the entry its usage reports exhausted");
+
+		expect(checks).toContain("gpt-4o-mini");
+		// The walk itself skips the depleted entry: its only hop lands on the next one.
+		expect(events("retry_fallback_applied").map(event => `${event.from} -> ${event.to}`)).toEqual([
+			`${SONNET} -> ${GPT4O}`,
+		]);
+		expect(requested).toEqual([SONNET, GPT4O]);
+		expect(sel(session.model!)).toBe(GPT4O);
+	});
+
+	it("walks a fallback chain without probing usage when usage-aware fallback is off", async () => {
+		const usageHealth = vi
+			.spyOn(h.registry.authStorage.health, "model")
+			.mockResolvedValue({ state: "depleted", accounts: [] });
+		const { session, requested } = h.fallback({
+			chains: [MINI, GPT4O],
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
+		});
+
+		await turn(session, "Recover on the first chain entry");
+
+		expect(usageHealth).not.toHaveBeenCalled();
+		expect(requested).toEqual([SONNET, MINI]);
+	});
+
+	it("sends no fallback request when the retry is aborted while a chain entry's usage probe is pending", async () => {
+		const probeStarted = Promise.withResolvers<void>();
+		const probe = Promise.withResolvers<ModelUsageHealth>();
+		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async (_provider, options) => {
+			if (options.modelId !== "gpt-4o") return { state: "healthy", accounts: [] };
+			probeStarted.resolve();
+			return probe.promise;
+		});
+		const { session, requested } = h.fallback({
+			chains: [GPT4O],
+			settings: USAGE_AWARE,
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
+		});
+
+		const run = session.prompt("Cancel the retry while the fallback's usage loads");
+		try {
+			await withTimeout(probeStarted.promise, 2_000, "fallback usage probe did not start");
+			session.abortRetry();
+			probe.resolve({ state: "unknown", accounts: [] });
+			await withTimeout(session.waitForIdle(), 2_000, "cancelled retry did not settle");
+			await run;
+		} finally {
+			probe.resolve({ state: "unknown", accounts: [] });
+		}
+
+		expect(requested).toEqual([SONNET]);
+		expect(sel(session.model!)).toBe(SONNET);
+	});
+
 	it("retries a Codex quota failure on a background result without waiting for speculative handoff", async () => {
 		const codex = bundled("openai-codex/gpt-6.2-sol");
 		const opus = "anthropic/claude-opus-5-5";

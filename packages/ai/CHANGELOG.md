@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Bifrost virtual-key budget and rate-limit usage reporting ([#20287](https://github.com/can1357/oh-my-pi/pull/20287) by [@Xytronix](https://github.com/Xytronix))
+
+### Fixed
+
+- Usage-aware fallback now sees when a config- or env-keyed Bifrost or LiteLLM gateway key is out of quota ([#20287](https://github.com/can1357/oh-my-pi/pull/20287) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed
