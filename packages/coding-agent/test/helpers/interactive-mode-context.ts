@@ -54,7 +54,12 @@ import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AppFrame } from "../../src/modes/interactive/frame";
 import { TranscriptPresenter } from "../../src/modes/interactive/transcript";
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
-import { cfgTerminalShowImages, type ToolActivityMode, usageItems } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import {
+	cfgDisplayRequestStatusDelaySeconds,
+	cfgTerminalShowImages,
+	type ToolActivityMode,
+	usageItems,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type {
 	InteractiveModeContext,
 	PresentOptions,
@@ -373,6 +378,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		get viewSession() {
 			return viewSession ?? this.session;
 		},
+		commandSession: () => viewSession ?? session,
 		sessionManager,
 		focusedAgentId: undefined,
 		settings: contextSettings,
@@ -518,6 +524,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				mcpMarkdown: signal(false),
 				readPreview: signal(false),
 				usageItems: signal(usageItems(contextSettings)),
+				requestDelayMs: signal(cfgDisplayRequestStatusDelaySeconds.get(contextSettings) * 1000),
 			},
 			pendingShellRuns: new ViewList(),
 			linkTargets: () => getAssistantMessageLinkTargets(built),

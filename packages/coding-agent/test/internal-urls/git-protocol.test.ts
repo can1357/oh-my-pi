@@ -8,6 +8,8 @@ import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { GitProtocolHandler, InternalUrlRouter, listGitTags } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { getInternalUrlSuggestions } from "@oh-my-pi/pi-coding-agent/internal-urls/completion";
+import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
+import { ShellFsFileType, ShellFsOp } from "@oh-my-pi/pi-natives";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -186,7 +188,7 @@ describe("GitProtocolHandler", () => {
 		expect(patch.content.map(block => (block.type === "text" ? block.text : "")).join("\n")).toContain(
 			"+export const feature = 1;",
 		);
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await expect(read.execute("read-after-rebuild", { path: "git://branch/main" })).rejects.toThrow(
 			"git:// requires a git repository",
 		);
@@ -276,6 +278,82 @@ describe("GitProtocolHandler", () => {
 
 		const image = await read.execute("show-image", { path: "git://show/feat/unified-selector:nested/x%231.png" });
 		expect(image.content.some(block => block.type === "image")).toBe(true);
+	});
+
+	describe("git show JSON selectors", () => {
+		const fixture = '{"items":[1,2,3],"label":"paper receipt"}';
+		const uri = "git://show/main:nested/data.json";
+		let read: ReadTool;
+
+		beforeEach(async () => {
+			await Bun.write(path.join(repoDir, "nested/data.json"), fixture);
+			git(repoDir, "add", "nested/data.json");
+			git(repoDir, "commit", "-m", "Add JSON fixture");
+			read = new ReadTool({
+				cwd: repoDir,
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings: Settings.isolated(),
+			});
+		});
+
+		it.each([
+			["q=keys", JSON.stringify(["items", "label"], null, 2)],
+			["query=.label&raw=true", "paper receipt"],
+		])("applies ?%s to the committed file under its URL identity", async (query, expected) => {
+			const target = `${uri}?${query}`;
+			const result = await read.execute("show-json", { path: target });
+			expect(result.content).toEqual([{ type: "text", text: expected }]);
+			expect(result.details?.meta?.source).toEqual({ type: "internal", value: target });
+		});
+
+		it("reports invalid git show JSON filters as jq errors", async () => {
+			await expect(read.execute("show-invalid-filter", { path: `${uri}?q=%5B` })).rejects.toThrow(
+				/Failed to execute JSON query:/,
+			);
+		});
+
+		it("rejects a directory instead of running jq over its listing", async () => {
+			await expect(read.execute("show-directory-query", { path: "git://show/main:nested?q=keys" })).rejects.toThrow(
+				/not a directory/,
+			);
+		});
+
+		it("reads a committed non-JSON text file whole when the URL carries a selector key", async () => {
+			const result = await read.execute("show-text-query", { path: "git://show/main:README.md?raw=true" });
+			expect(result.content).toEqual([{ type: "text", text: "# Demo\nhello world" }]);
+		});
+
+		it("lists a git show directory to the shell filesystem", async () => {
+			await Bun.write(path.join(repoDir, "nested/sub/inner.txt"), "inner\n");
+			git(repoDir, "add", "nested/sub/inner.txt");
+			git(repoDir, "commit", "-m", "Add nested directory");
+			const filesystem = new InternalUrlFilesystem({ context: { cwd: repoDir }, tier: "read" });
+			const listing = await filesystem.handle({ op: ShellFsOp.ReadDir, path: "git://show/main:nested" });
+			expect(listing.entries).toContainEqual({ name: "data.json", fileType: ShellFsFileType.File });
+			expect(listing.entries).toContainEqual({ name: "sub", fileType: ShellFsFileType.Dir });
+		});
+
+		it("does not treat a query with unrelated keys as a JSON selector", async () => {
+			const result = await read.execute("show-unrelated-query", { path: `${uri}?q=keys&download=1:raw` });
+			expect(result.content).toContainEqual({ type: "text", text: fixture });
+		});
+
+		it("keeps a binary blob's image route when the URL carries a JSON selector", async () => {
+			await Bun.write(path.join(repoDir, "nested/logo.png"), Buffer.from(TINY_PNG_BASE64, "base64"));
+			git(repoDir, "add", "nested/logo.png");
+			git(repoDir, "commit", "-m", "Add binary fixture");
+			const result = await read.execute("show-binary-query", { path: "git://show/main:nested/logo.png?raw=true" });
+			expect(result.content.some(block => block.type === "image")).toBe(true);
+		});
+
+		it("retains git log's own limit query when read through the same tool", async () => {
+			const result = await read.execute("log-limit", { path: "git://log/main?limit=1" });
+			const text = result.content.find(block => block.type === "text")?.text;
+			expect(text).toContain("Add JSON fixture");
+			expect(text).not.toContain("Update README on main");
+		});
 	});
 
 	it("rejects git://show with a missing revision, an option-like revision, or a path absent at the revision", async () => {

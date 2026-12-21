@@ -154,6 +154,7 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 		endTime: job.endTime,
 		label: job.label,
 		intent: job.intent,
+		toolCallId: job.toolCallId,
 		resultText: job.resultText,
 		errorText: job.errorText,
 		structured: job.structured,
@@ -164,6 +165,8 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 		agentOutputPublished: job.agentOutputPublished,
 		queued: job.queued,
 		foreground: job.foreground,
+		deliveryGroup: job.deliveryGroup,
+		waveHeldUntil: job.waveHeldUntil,
 		foregroundWindowSpent: job.foregroundWindowSpent,
 		process: process
 			? {
@@ -206,7 +209,9 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 		onProgress: options?.onProgress,
 		queued: options?.queued,
 		foreground: options?.foreground,
+		deliveryGroup: options?.deliveryGroup,
 		intent: options?.intent,
+		toolCallId: options?.toolCallId,
 		process: feed?.process,
 		widgetInputs: feed?.widgetInputs,
 	};

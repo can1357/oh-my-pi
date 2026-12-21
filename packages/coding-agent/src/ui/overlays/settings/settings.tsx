@@ -27,13 +27,16 @@ import {
 	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { PREFS_MENU_FOOTER_ROLE, PREFS_SEARCH_ROLE } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import type { PrefsTerm } from "@oh-my-pi/pi-tui/term/painters/prefs-model";
 import { slugify } from "@oh-my-pi/pi-utils";
 import type { TspPrefsControl, TspPrefsProps, TspPrefsRow, TspPrefsSection, TspSpan } from "@oh-my-pi/pi-wire";
 import {
+	editedValues,
 	getSettingDef,
 	getSettingsForTab,
+	offeredOptions,
 	SETTING_TABS,
 	type SettingDef,
 	type SettingsHost,
@@ -377,10 +380,11 @@ export function SettingsWindow(props: {
 	};
 
 	const multiValue = (def: SettingDef & { type: "multiselect" }, value: unknown): string => {
+		const offered = offeredOptions(def);
 		const labels = Array.isArray(value)
 			? value.flatMap(entry => {
 					const option =
-						typeof entry === "string" ? def.options.find(candidate => candidate.value === entry) : undefined;
+						typeof entry === "string" ? offered.find(candidate => candidate.value === entry) : undefined;
 					return option ? [option.label] : [];
 				})
 			: [];
@@ -392,7 +396,7 @@ export function SettingsWindow(props: {
 		const limits = settings.normalizeProviderLimits(value);
 		const pairs = Object.entries(limits).sort(([a], [b]) => a.localeCompare(b));
 		if (pairs.length === 0) return "Unlimited";
-		return pairs.map(([provider, limit]) => `${provider}: ${limit}`).join(", ");
+		return pairs.map(([provider, limit]) => `${providerDisplayName(provider)}: ${limit}`).join(", ");
 	};
 
 	const defaultLabel = (def: SettingDef): string => {
@@ -714,7 +718,7 @@ export function SettingsWindow(props: {
 				return;
 			}
 			case "multiselect":
-				editing.set({ kind: "multi", row: id, option: def.options[0]?.value ?? "" });
+				editing.set({ kind: "multi", row: id, option: offeredOptions(def)[0]?.value ?? "" });
 				return;
 			case "providerLimits":
 				editing.set({
@@ -782,7 +786,7 @@ export function SettingsWindow(props: {
 	const applyMulti = (id: string, values: readonly string[]): void => {
 		const def = getSettingDef(entries, id);
 		if (def?.type !== "multiselect") return;
-		const next = values.filter(value => def.options.some(option => option.value === value));
+		const next = editedValues(def, settings.get(def.path), values);
 		settings.set(def.path, next);
 		callbacks.onChange(def.path, next);
 		if (editing()?.row === id) live.set(live() + 1);
@@ -1185,17 +1189,23 @@ export function SettingsWindow(props: {
 				};
 			case "providerLimits":
 				return { k: "action", label: "Edit…", act: "edit" };
-			case "multiselect":
+			case "multiselect": {
+				const offered = offeredOptions(def);
 				return {
 					k: "multi",
-					values: Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [],
-					options: def.options.map(option => ({
+					values: Array.isArray(value)
+						? value.filter(
+								(v): v is string => typeof v === "string" && offered.some(option => option.value === v),
+							)
+						: [],
+					options: offered.map(option => ({
 						value: option.value,
 						label: option.label,
 						detail: option.description,
 					})),
 					ordered: def.ordered || undefined,
 				};
+			}
 		}
 	};
 

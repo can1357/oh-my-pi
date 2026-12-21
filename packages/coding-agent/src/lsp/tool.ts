@@ -26,9 +26,11 @@ import {
 	describeActiveProgress,
 	ensureWorkspaceFolders,
 	getActiveClients,
+	getClientForFile,
 	getOrCreateClient,
 	isRustAnalyzerClient,
 	type LspServerStatus,
+	openEditedDocuments,
 	realPathOf,
 	reconcileFileFromDisk,
 	reconcileIdleChecker,
@@ -258,6 +260,7 @@ async function selectClientForAction(
 	candidates: Array<[string, ServerConfig]>,
 	action: string,
 	cwd: string,
+	filePath: string,
 	signal: AbortSignal | undefined,
 ): Promise<SelectedClient | { unsupported: string[] }> {
 	const provider = ACTION_PROVIDERS[action];
@@ -266,7 +269,7 @@ async function selectClientForAction(
 	for (const [name, config] of candidates) {
 		let client: LspClient;
 		try {
-			client = await getOrCreateClient(config, cwd, undefined, signal);
+			client = await getClientForFile(config, cwd, filePath, signal);
 		} catch (err) {
 			if (candidates.length === 1 || err instanceof ToolAbortError || signal?.aborted) throw err;
 			notes.push(`${name}: failed to start (${err instanceof Error ? err.message : String(err)})`);
@@ -616,7 +619,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							reportedServers.push(serverName);
 							continue;
 						}
-						const client = await getOrCreateClient(serverConfig, this.session.cwd, undefined, signal);
+						const client = await getClientForFile(serverConfig, this.session.cwd, resolved, signal);
 						// Sync open dependencies, then make the server compute the target's
 						// diagnostics against current disk state. A report cached from an earlier
 						// call cannot be trusted: a dependency OMP never opened may have changed.
@@ -1274,7 +1277,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			}
 
 			try {
-				const client = await getOrCreateClient(chosenConfig, this.session.cwd, undefined, signal);
+				const client = resolvedTarget
+					? await getClientForFile(chosenConfig, this.session.cwd, resolvedTarget, signal)
+					: await getOrCreateClient(chosenConfig, this.session.cwd, undefined, signal);
 				if (documentPath) {
 					await reconcileFileFromDisk(client, documentPath, signal);
 				}
@@ -1518,7 +1523,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		if (action === "reload") clearInitializationFailure(serverConfig, this.session.cwd);
 
 		try {
-			const selected = await selectClientForAction(candidates, action, this.session.cwd, signal);
+			const selected = await selectClientForAction(candidates, action, this.session.cwd, resolvedFile!, signal);
 			if ("unsupported" in selected) {
 				const ext = path.extname(resolvedFile!) || path.basename(resolvedFile!);
 				const notes = selected.unsupported.map(note => `  ${note}`).join("\n");
@@ -1953,16 +1958,22 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						};
 					}
 
-					const result = (await sendRequest(
-						client,
-						"textDocument/rename",
-						{
-							textDocument: { uri },
-							position,
-							newName: new_name,
-						},
-						signal,
-					)) as WorkspaceEdit | null;
+					// Ranges for a file the server does not have open come from its index, which
+					// may predate an edit made outside OMP. Open those files and ask again until
+					// every edited file's ranges are computed against its disk text.
+					let result: WorkspaceEdit | null;
+					do {
+						result = (await sendRequest(
+							client,
+							"textDocument/rename",
+							{
+								textDocument: { uri },
+								position,
+								newName: new_name,
+							},
+							signal,
+						)) as WorkspaceEdit | null;
+					} while (result && (await openEditedDocuments(client, result, signal)));
 
 					if (!result) {
 						output = "Rename returned no edits";

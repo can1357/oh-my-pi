@@ -18,6 +18,7 @@ import { rawBackspaceIsCtrl, synchronizedOutputOverride } from "../caps/env";
 import type { InputEvent, TerminalCapabilities } from "../contract";
 import { type Clock, systemClock } from "../input/clock";
 import { GLYPH_CONFIRMATION_CODEPOINT, GLYPH_SUPPORT_QUERY, glyphRegistrations, parseGlyphReply } from "../glyphs";
+import { kittyFilesProbeable, kittyQueryFile } from "../images/kitty";
 import { InputDecoder, type InputDecoderOptions } from "../input/decoder";
 import type { TerminalReply } from "../input/replies";
 import type {
@@ -149,6 +150,8 @@ const nativeConsoleMode: ConsoleMode = {
 };
 
 const DA1 = "\x1b[c";
+/** Image id of the kitty file query (`a=q` keeps nothing under it). */
+const KITTY_FILE_QUERY_ID = 1;
 /** Bound a shutdown drain even on a silent terminal. After the barrier, wait out one quiet input window. */
 const DRAIN_MAX_MS = 1000;
 const DRAIN_IDLE_MS = 50;
@@ -282,6 +285,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#titlePushed = false;
 	/** Re-assert bracketed paste before input and output: some hosts reset it (iTerm2's state toggle, tmux panes). */
 	#rearmPaste = false;
+	/** At most one input-side rearm per read, and only before a paste is open. */
+	#rearmPasteOnInput = false;
 	/** Glyph Protocol handshake step awaiting a reply. */
 	#glyphPhase: "idle" | "support" | "confirm" = "idle";
 	/** tmux pane APC titles were turned off for TSP (restored on stop). */
@@ -290,6 +295,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#savedConsoleMode: number | null = null;
 	/** Stops the native console reader that replaces `stdin` reads (see {@link ConsoleMode.read}). */
 	#stopConsoleReader: (() => void) | null = null;
+	/** The size the native console reader last reported; libuv never sees those resizes, so stdout keeps its startup size. */
+	#consoleSize: { columns: number; rows: number } | null = null;
 	#progress = false;
 	#cancelProgress: (() => void) | null = null;
 	/** The cursor shape last written; undefined until one is set (and after a stop restored the user's). */
@@ -303,6 +310,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	// OSC 99 capability query id while it is pending.
 	#notifyProbe: string | null = null;
 	// Graphics.
+	/** The pending kitty file query's answer. */
+	#kittyFileQuery: { ok: boolean } | null = null;
 	#sixelAdvertised = false;
 	#sixelGeometry = false;
 	#forcedImages: boolean;
@@ -444,7 +453,10 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#stopConsoleReader =
 				this.#consoleMode.read?.(
 					this.#onData,
-					(columns, rows) => this.#resize({ columns, rows }),
+					(columns, rows) => {
+						this.#consoleSize = { columns, rows };
+						this.#resize(this.#consoleSize);
+					},
 					() => this.#disconnected("stdin failed"),
 				) ?? null;
 		}
@@ -508,10 +520,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		const finish = (): void => {
 			finished = true;
 			cancelIdle?.();
-			cancelDeadline();
+			cancelDeadline?.();
 			resolve();
 		};
-		const cancelDeadline = this.#clock.schedule(DRAIN_MAX_MS, finish);
+		let cancelDeadline: (() => void) | undefined;
 		const activity = (): void => {
 			if (!flushed || finished || pending > 0) return;
 			cancelIdle?.();
@@ -528,6 +540,9 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#quiesce();
 		if (fence) this.#port.write(DA1);
 		void flush().then(() => {
+			if (finished) return;
+			// The driver bounds the flush. Only now can the last DA1 have reached the terminal.
+			cancelDeadline = this.#clock.schedule(DRAIN_MAX_MS, finish);
 			flushed = true;
 			activity();
 		}, reject);
@@ -587,6 +602,7 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#decoder.clear();
 			this.#stopConsoleReader?.();
 			this.#stopConsoleReader = null;
+			this.#consoleSize = null;
 			this.#stdin.off("data", this.#onData);
 			this.#stdin.off("end", this.#onEnd);
 			this.#stdin.off("close", this.#onClose);
@@ -713,6 +729,27 @@ export class ProcessTerminalInput implements TerminalInput {
 		return request.promise;
 	}
 
+	/**
+	 * Ask whether the terminal loads kitty images from our files (`t=f`), naming `path` (a PNG):
+	 * true when it answers OK ahead of the query's DA1 sentinel. Unanswered (a terminal that ignores
+	 * the query answers DA1 alone), refused, or not asked (see `kittyFilesProbeable`; nothing is
+	 * written then): false. Bounded by the startup probe wait.
+	 */
+	queryKittyFile(path: string): Promise<boolean> {
+		const query = kittyQueryFile(path, KITTY_FILE_QUERY_ID);
+		const probeable = kittyFilesProbeable(this.#env, { images: this.#capabilities.images, ssh: this.#identity.ssh });
+		if (!this.#started || !probeable || query === null || this.#kittyFileQuery) return Promise.resolve(false);
+		const answer = { ok: false };
+		this.#kittyFileQuery = answer;
+		const { promise: timeout, resolve } = Promise.withResolvers<void>();
+		const cancel = this.#schedule(this.#probeTimeoutMs, resolve);
+		return Promise.race([this.#probe(query, () => {}), timeout]).then(() => {
+			cancel();
+			if (this.#kittyFileQuery === answer) this.#kittyFileQuery = null;
+			return answer.ok;
+		});
+	}
+
 	passthrough(sequence: string): string {
 		return wrapPassthrough(sequence, this.#multiplexer);
 	}
@@ -802,9 +839,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #onError = (): void => this.#disconnected("stdin failed");
 
 	readonly #onData = (chunk: Buffer | string): void => {
-		// Recover a mode the host reset before the user's next paste (not mid-paste: one write per read).
-		if (this.#drain) this.#drain.activity();
-		else if (this.#rearmPaste && !this.#decoder.inPaste) this.#port.write("\x1b[?2004h");
+		this.#rearmPasteOnInput = !this.#drain && this.#rearmPaste && !this.#decoder.inPaste;
+		this.#drain?.activity();
 		this.#decoder.process(chunk);
 	};
 
@@ -818,8 +854,9 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#resize(this.#osSize());
 	};
 
-	/** The pty size, keeping the current dimension where stdout reports none. */
+	/** The pty size: the native console reader's last report, else stdout's, keeping the current dimension where stdout reports none. */
 	#ptySize(): { columns: number; rows: number } {
+		if (this.#consoleSize) return this.#consoleSize;
 		const columns = this.#stdout.columns;
 		const rows = this.#stdout.rows;
 		return {
@@ -909,6 +946,14 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#onInput(event: InputEvent): void {
 		if (!this.#started) return;
+		// Recover a reset before the next paste, but never write in response to focus loss or a reply.
+		if (
+			this.#rearmPasteOnInput &&
+			(event.type === "key" || event.type === "mouse" || (event.type === "focus" && event.focused))
+		) {
+			this.#rearmPasteOnInput = false;
+			this.#port.write("\x1b[?2004h");
+		}
 		if (event.type === "tsp" && event.verb === "r" && !this.#capabilities.tsp) {
 			try {
 				const reply = JSON.parse(event.body) as { r?: unknown };
@@ -1284,6 +1329,9 @@ export class ProcessTerminalInput implements TerminalInput {
 				this.#settleCursor(position);
 				return;
 			}
+			case "kittyGraphics":
+				if (this.#kittyFileQuery && reply.id === KITTY_FILE_QUERY_ID) this.#kittyFileQuery.ok = reply.ok;
+				return;
 			case "da2":
 			case "dsr":
 				return;

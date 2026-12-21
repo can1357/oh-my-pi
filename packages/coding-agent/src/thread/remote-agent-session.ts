@@ -53,7 +53,7 @@ import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
 import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot } from "../modes/view-model/overlays/agent-hub-projection";
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import {
@@ -66,6 +66,7 @@ import {
 	type AgentViewSessionManager,
 	type AgentViewState,
 	isLocalAgentSession,
+	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
 import type {
@@ -97,6 +98,7 @@ import { BlobStore, type BlobPutOptions, type BlobPutResult, lazyImageDataSync }
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import { resolveRoleModelCycle, serviceTierForModel } from "../session/model-controls";
+import { computeOwnerWake, hasOwnerWake } from "../session/owner-wake";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import {
 	buildSessionContext,
@@ -127,9 +129,10 @@ import {
 	type SessionViewState,
 	applyWirePatch,
 	meteredDelta,
+	rebuildToolUpdate,
 	type TokenRateUpdate,
 	toWireData,
-	type WireStreamUpdate,
+	type WireSessionEvent,
 } from "./session-mirror";
 
 /** Main-side proxy of a worker's publisher (remote-object kind `"agent-session-host"`). */
@@ -192,8 +195,13 @@ export function emptyMirrorState(): SessionMirrorState {
 
 /** Published state of a mirror that never received (or no longer has) data from its home. */
 function emptyPublishedState(): PublishedSessionState {
-	const { sessionStats, effectiveExtensionRoots, ...rest } = emptyMirrorState();
-	return { ...rest, ownSessionStats: sessionStats, extensionRoots: effectiveExtensionRoots };
+	const { sessionStats, effectiveExtensionRoots, hasPendingWake, ...rest } = emptyMirrorState();
+	return {
+		...rest,
+		pendingWake: hasPendingWake,
+		ownSessionStats: sessionStats,
+		extensionRoots: effectiveExtensionRoots,
+	};
 }
 
 /** View state of a mirror main has not watched yet. */
@@ -253,6 +261,8 @@ export interface RemoteAgentSessionInit {
 	readonly modelRegistry?: ModelRegistry | null;
 	/** Main job manager the worker session registers its async jobs with. */
 	readonly asyncJobManager?: AsyncJobManagerApi | null;
+	/** Main agent registry the worker session uses for wake decisions. */
+	readonly agentRegistry?: AgentRegistryApi | null;
 	/** Hold the home worker alive for one awaited command; returns an idempotent release. */
 	readonly retainHome?: () => () => void;
 }
@@ -293,6 +303,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #abandonOn = new Set<AbortSignal>();
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
+	readonly #agentRegistry: AgentRegistryApi | undefined;
 	#state: PublishedSessionState;
 	/** Per-subagent spend reads the tree roll-up reuses between calls; see {@link getSessionStats}. */
 	readonly #subagentSpend = new WeakMap<object, AgentCostSnapshot>();
@@ -311,7 +322,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	#builtInTools = new Set<string>();
 	#runToolCallIds = new Set<string>();
 	readonly #activeUpdates = new Map<string, ToolExecutionUpdateEvent>();
-	/** Streaming assistant message the last forwarded event carried; a {@link WireStreamUpdate} patches it. */
+	/** Streaming assistant message the last forwarded event carried; the next delta patches it. */
 	#streamBase: AgentMessage | undefined;
 	#entries: SessionEntry[] = [];
 	readonly #entryIndex = new SessionEntryIndex();
@@ -334,6 +345,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#retainHome = init.retainHome;
 		this.#modelRegistry = init.modelRegistry ?? undefined;
 		this.#asyncJobs = init.asyncJobManager ?? undefined;
+		this.#agentRegistry = init.agentRegistry ?? undefined;
 		this.#state = init.state;
 		this.#pendingToolCalls = new Set(init.state.pendingToolCalls);
 		this.#messages = init.messages;
@@ -437,7 +449,10 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	get hasPendingWake(): boolean {
-		return this.#state.hasPendingWake;
+		const pending = this.#state.pendingWake;
+		return typeof pending === "boolean"
+			? pending
+			: hasOwnerWake(computeOwnerWake(this.#asyncJobs, this.#agentRegistry, this.agentId), pending);
 	}
 
 	get messages(): AgentMessage[] {
@@ -607,6 +622,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		return buildSessionContext(this.#entries, this.#entryIndex.leafId(), this.#entryIndex.entriesById(), {
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
+			includeLiveTranscript: options?.includeLiveTranscript,
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
 		});
@@ -655,7 +671,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: TemporaryModelOptions,
 	): Promise<void> {
 		return this.#command("setModelTemporary", toWireData(model), thinkingLevel, options);
 	}
@@ -751,6 +767,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	commitTodoPhases(phases: TodoPhase[]): void {
 		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
 		this.setTodoPhases(phases);
+		// The home worker only applies the list; the event belongs to the session that committed it.
+		this.#dispatch({ type: "todo_updated", phases });
 	}
 
 	/**
@@ -928,6 +946,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
+	reloadContext(keepCache?: boolean): Promise<boolean> {
+		return this.#command("reloadContext", keepCache);
+	}
+
 	/**
 	 * Dispose on the home worker; a session that is already gone counts as disposed. Once `wait`
 	 * aborts, every command in flight here (this dispose included, also once the home closed the
@@ -1044,10 +1066,14 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/** Bridge only: dispatch one forwarded event to subscribers. */
-	applyEvent(forwarded: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined): void {
+	applyEvent(forwarded: WireSessionEvent, tokenRate: TokenRateUpdate | undefined): void {
 		if (this.#closed !== undefined) return;
 		const event = this.#rebuildEvent(forwarded);
 		this.#trackEvent(event, tokenRate);
+		this.#dispatch(event);
+	}
+
+	#dispatch(event: AgentSessionEvent): void {
 		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
 		for (const listener of [...this.#listeners]) {
 			try {
@@ -1103,7 +1129,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			...this.#state,
 			isStreaming: false,
 			runStartedAt: undefined,
-			hasPendingWake: false,
+			pendingWake: false,
 			streamMessage: null,
 		};
 		if (wasRunning) this.applyRunState("idle");
@@ -1118,7 +1144,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */
-	#rebuildEvent(forwarded: AgentSessionEvent | WireStreamUpdate): AgentSessionEvent {
+	#rebuildEvent(forwarded: WireSessionEvent): AgentSessionEvent {
+		if ("toolPatch" in forwarded) return rebuildToolUpdate(this.#activeUpdates, forwarded);
 		if ("patch" in forwarded) {
 			const message = applyWirePatch(this.#streamBase, forwarded.patch) as AgentMessage;
 			this.#streamBase = message;
