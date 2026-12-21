@@ -50,6 +50,11 @@ function summaryEntries(summaryOf: string): string {
 	return `json_each('[' || replace(json_quote(CAST(${summaryOf} AS TEXT)), ',', '","') || ']')`;
 }
 
+// Substring recall never ranks this index, so per-row sizes are unnecessary.
+const FACTS_TRIGRAM_DDL = `CREATE VIRTUAL TABLE fts_facts_trigram USING fts5(
+	subject, predicate, object, content='facts', tokenize='trigram case_sensitive 0', columnsize=0
+)`;
+
 /** Creates and migrates a bank's BEAM tables; a current bank is only read (`initializeSqliteSchema`). */
 export function initBeam(db: Database): void {
 	initializeSqliteSchema(db, () => applyBeamSchema(db));
@@ -479,14 +484,17 @@ function applyBeamSchema(db: Database): void {
 			VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
 		END`,
 	]);
-	// Substring search over facts: a trigram index finds the rows whose subject, predicate or object contains a
-	// string of three or more characters. It folds case, as the `LIKE` it serves does for ASCII. The triggers keep
-	// it in step with `facts`; a store made before it existed gets the existing facts indexed.
-	const trigramExisted = tableExists(db, "fts_facts_trigram");
+	// INSERT OR REPLACE skips delete triggers and can leave replaced facts' words in an older index.
+	// Comparing stored definitions rebuilds it once; a current index stays read-only at open.
+	const storedTrigram = db
+		.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'fts_facts_trigram'")
+		.get()?.sql;
+	const makeTrigram = storedTrigram !== FACTS_TRIGRAM_DDL;
+	if (makeTrigram) {
+		if (storedTrigram !== undefined) db.run("DROP TABLE fts_facts_trigram");
+		db.run(FACTS_TRIGRAM_DDL);
+	}
 	runAll(db, [
-		`CREATE VIRTUAL TABLE IF NOT EXISTS fts_facts_trigram USING fts5(
-			subject, predicate, object, content='facts', tokenize='trigram case_sensitive 0'
-		)`,
 		`CREATE TRIGGER IF NOT EXISTS facts_trigram_ai AFTER INSERT ON facts BEGIN
 			INSERT INTO fts_facts_trigram(rowid, subject, predicate, object)
 			VALUES (new.rowid, new.subject, new.predicate, new.object);
@@ -502,7 +510,7 @@ function applyBeamSchema(db: Database): void {
 			VALUES (new.rowid, new.subject, new.predicate, new.object);
 		END`,
 	]);
-	if (!trigramExisted) db.run("INSERT INTO fts_facts_trigram(fts_facts_trigram) VALUES ('rebuild')");
+	if (makeTrigram) db.run("INSERT INTO fts_facts_trigram(fts_facts_trigram) VALUES ('rebuild')");
 
 	for (const table of ["working_memory", "episodic_memory"] as const) {
 		addColumnIfMissing(db, table, "event_date", "TEXT DEFAULT NULL");

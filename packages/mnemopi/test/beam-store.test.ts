@@ -1,4 +1,5 @@
 import { beamState, owned } from "./helpers/Umnemopi1";
+import type { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { FACT_SESSION_READ_CAP, factRecall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
 import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
@@ -21,7 +22,8 @@ import {
 import type { BeamEvent, BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
 import { EpisodicGraph } from "@oh-my-pi/pi-mnemopi/core/episodic-graph";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
-import { transaction } from "@oh-my-pi/pi-mnemopi/db";
+import { openDatabase, transaction } from "@oh-my-pi/pi-mnemopi/db";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 const states: BeamMemoryState[] = [];
 
@@ -666,5 +668,114 @@ describe("graph fact writes", () => {
 		});
 
 		expect(graph.getFact("fact-team")?.object).toBe("weekly rollouts");
+	});
+});
+
+describe("a trigram index that holds postings of replaced facts", () => {
+	// SQLite preserves whitespace in stored definitions, so this matches the earlier schema's text.
+	const EARLIER_TRIGRAM_DDL = `CREATE VIRTUAL TABLE fts_facts_trigram USING fts5(
+			subject, predicate, object, content='facts', tokenize='trigram case_sensitive 0'
+		)`;
+
+	function trigramIntegrityCheck(db: Database): void {
+		db.run("INSERT INTO fts_facts_trigram(fts_facts_trigram, rank) VALUES ('integrity-check', 1)");
+	}
+
+	function trigramMatches(db: Database, word: string): number[] {
+		return db
+			.query<{ rowid: number }, [string]>("SELECT rowid FROM fts_facts_trigram WHERE fts_facts_trigram MATCH ?")
+			.all(`"${word}"`)
+			.map(row => row.rowid);
+	}
+
+	function makeStale(db: Database): number {
+		db.run("DROP TABLE fts_facts_trigram");
+		db.run(EARLIER_TRIGRAM_DDL);
+		db.run("INSERT INTO fts_facts_trigram(fts_facts_trigram) VALUES ('rebuild')");
+		using store = db.prepare(
+			"INSERT OR REPLACE INTO facts (fact_id, session_id, subject, predicate, object) VALUES ('fact-1', 'session-a', 'service', 'uses', ?)",
+		);
+		store.run("amber lantern");
+		store.run("violet kettle");
+		expect(() => trigramIntegrityCheck(db)).toThrow();
+		expect(trigramMatches(db, "amber")).not.toEqual([]);
+		return db.query<{ rowid: number }, []>("SELECT rowid FROM facts WHERE fact_id = 'fact-1'").get()?.rowid ?? -1;
+	}
+
+	function expectRepaired(db: Database, rowid: number): void {
+		expect(() => trigramIntegrityCheck(db)).not.toThrow();
+		expect(trigramMatches(db, "amber")).toEqual([]);
+		expect(trigramMatches(db, "violet")).toEqual([rowid]);
+	}
+
+	// If this regresses, opening an older store leaves replaced facts' old words in the trigram index.
+	it("is made again at the next open", () => {
+		const beam = makeState("session-a");
+		const rowid = makeStale(beam.db);
+
+		initBeam(beam.db);
+
+		expectRepaired(beam.db, rowid);
+	});
+
+	// If this regresses, a repair is lost under contention or a repaired store needs the write lock at every open.
+	it("repairs after the write lock is free and later opens need no write lock", () => {
+		using dir = TempDir.createSync("mnemopi-trigram-repair-");
+		const dbPath = dir.join("mnemopi.db");
+		using db = openDatabase(dbPath);
+		initBeam(db);
+		const rowid = makeStale(db);
+		using writer = openDatabase(dbPath);
+		db.run("PRAGMA busy_timeout = 0");
+		writer.run("BEGIN IMMEDIATE");
+		try {
+			expect(() => initBeam(db)).toThrow(/locked/);
+			expect(db.query("SELECT sql FROM sqlite_master WHERE name = 'fts_facts_trigram'").get()).toEqual({
+				sql: EARLIER_TRIGRAM_DDL,
+			});
+		} finally {
+			writer.run("ROLLBACK");
+		}
+
+		initBeam(db);
+		expectRepaired(db, rowid);
+
+		writer.run("BEGIN IMMEDIATE");
+		try {
+			initBeam(db);
+			expect(trigramMatches(db, "amber")).toEqual([]);
+			expect(trigramMatches(db, "violet")).toEqual([rowid]);
+		} finally {
+			writer.run("ROLLBACK");
+		}
+	});
+
+	// If this regresses, a failed rebuild loses the earlier index or prevents a later open from repairing it.
+	it("rolls a failed rebuild back and retries at a later open", () => {
+		const beam = makeState("session-a");
+		const rowid = makeStale(beam.db);
+		// Unindexed rows force the rebuild to allocate pages beyond the store's current size.
+		beam.db.run("DROP TRIGGER facts_trigram_ai");
+		using insert = beam.db.prepare(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object) VALUES (?, 'session-a', 'team', 'keeps', ?)",
+		);
+		beam.db.transaction(() => {
+			for (let i = 0; i < 2_000; i++) insert.run(`unindexed-${i}`, `pewter compass ${i}`);
+		})();
+		beam.db.run(`CREATE TRIGGER facts_trigram_ai AFTER INSERT ON facts BEGIN
+			INSERT INTO fts_facts_trigram(rowid, subject, predicate, object) VALUES (new.rowid, new.subject, new.predicate, new.object);
+		END`);
+		const { page_count } = beam.db.query<{ page_count: number }, []>("PRAGMA page_count").get() ?? { page_count: 0 };
+		beam.db.run(`PRAGMA max_page_count = ${page_count}`);
+
+		expect(() => initBeam(beam.db)).toThrow(/full/);
+		expect(beam.db.query("SELECT sql FROM sqlite_master WHERE name = 'fts_facts_trigram'").get()).toEqual({
+			sql: EARLIER_TRIGRAM_DDL,
+		});
+		expect(() => trigramIntegrityCheck(beam.db)).toThrow();
+
+		beam.db.run("PRAGMA max_page_count = 1073741823");
+		initBeam(beam.db);
+		expectRepaired(beam.db, rowid);
 	});
 });
