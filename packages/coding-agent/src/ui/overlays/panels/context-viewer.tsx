@@ -638,9 +638,9 @@ function Overview(props: { readonly model: ContextViewerModel }): JSXNode {
 	return [
 		...head,
 		<col key="overview" grow={1} min={{ h: 0 }}>
+			{/* No `actions`: a list sends select and activate itself, and Tern shrinks a clickable child of a column to its content. */}
 			<list
 				key="categories"
-				actions={{ click: "select", dblclick: "activate" }}
 				onSelect={item => chooseCategory(item, false)}
 				onActivate={item => chooseCategory(item, true)}
 				selected={model.overviewKey ?? null}
