@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, mock as bunMock, spyOn } from "bun:test";
 import * as path from "node:path";
-import { scheduler, setImmediate } from "node:timers/promises";
+import * as timers from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager, type AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async";
@@ -260,7 +260,7 @@ describe("AgentSession aside delivery", () => {
 			});
 			await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
 			await session.deliverIrcMessage(ircMessage("parked-peer", "Peer", "Main", "deferred wake"));
-			await setImmediate();
+			await timers.setImmediate();
 			session.subscribe(event => {
 				if (event.type === "tool_execution_start" && event.toolName === "wait") waitStarted.resolve();
 			});
@@ -617,7 +617,7 @@ describe("AgentSession aside delivery", () => {
 
 		// newSession never rolls its generation back: the aside drops while the readiness hook is held.
 		normalize.release.resolve();
-		await setImmediate();
+		await timers.setImmediate();
 		expect(asideError).toBeInstanceOf(PromptDroppedError);
 		expect(session.isSessionTransitioning).toBe(true);
 		expect(ready).toBe(false);
@@ -787,12 +787,12 @@ describe("AgentSession aside delivery", () => {
 			ready = true;
 		});
 		normalize.release.resolve();
-		await setImmediate();
+		await timers.setImmediate();
 		expect(asideSettled).toBe(false);
 
 		failSetSessionFile.resolve();
 		await rollbackReached.promise;
-		await setImmediate();
+		await timers.setImmediate();
 		// The restored generation owns the aside again while readiness still awaits reconciliation.
 		expect(asideSettled).toBe(true);
 		expect(session.isSessionTransitioning).toBe(true);
@@ -890,8 +890,8 @@ describe("AgentSession aside delivery", () => {
 
 	it("finishes a wake turn paused on its own job as superseded when a newer wake starts a turn", async () => {
 		// Keep the idle delivery windows asynchronous without waiting a second per delivery.
-		const wait = scheduler.wait.bind(scheduler);
-		spyOn(scheduler, "wait").mockImplementation((_delay, options) => wait(0, options));
+		const wait = timers.scheduler.wait.bind(timers.scheduler);
+		spyOn(timers.scheduler, "wait").mockImplementation((_delay, options) => wait(0, options));
 		const gate = Promise.withResolvers<string>();
 		const manager = new AsyncJobManager({});
 		AsyncJobManager.setInstance(manager);
