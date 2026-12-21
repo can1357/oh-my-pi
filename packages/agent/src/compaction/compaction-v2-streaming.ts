@@ -91,6 +91,8 @@ export interface CompactionV2Request {
 	retainedMessageBudget: number;
 	sessionId?: string;
 	promptCacheKey?: string;
+	/** Codex cache route of a fork; see `SummaryOptions.cacheAffinitySessionId`. */
+	cacheAffinitySessionId?: string;
 }
 
 /** Response collected from the V2 stream and converted into replacement history. */
@@ -121,7 +123,7 @@ export function getCompactionV2Endpoint(model: Model): string | undefined {
 	if (api === "openai-codex-responses" || model.provider === "openai-codex") {
 		return resolveOpenAiCodexResponsesEndpoint(model.baseUrl);
 	}
-	return resolveOpenAiResponsesEndpoint(model.baseUrl);
+	return resolveOpenAiResponsesEndpoint(model.baseUrl, model.provider);
 }
 
 /** Check whether a model can use streaming V2 compaction. */
@@ -170,9 +172,12 @@ function compactionInputHasBinaryMedia(input: unknown): boolean {
 		if (item === null || typeof item !== "object") continue;
 		const record = item as Record<string, unknown>;
 		const type = record.type;
-		if (type === "input_image" || type === "input_file") return true;
+		if (type === "input_image" || type === "input_file" || type === "computer_screenshot") return true;
 		if (Array.isArray(record.content) && compactionInputHasBinaryMedia(record.content)) return true;
 		if (Array.isArray(record.output) && compactionInputHasBinaryMedia(record.output)) return true;
+		if (record.output !== null && typeof record.output === "object" && !Array.isArray(record.output)) {
+			if (compactionInputHasBinaryMedia([record.output])) return true;
+		}
 	}
 	return false;
 }
@@ -189,12 +194,12 @@ function shouldUseOpenAIResponsesWebSocketTransport(model: Model): model is Mode
 	);
 }
 
-function resolveOpenAiResponsesEndpoint(baseUrl: string | undefined): string {
-	const rawBase = baseUrl && baseUrl.length > 0 ? baseUrl : "https://api.openai.com/v1";
+function resolveOpenAiResponsesEndpoint(baseUrl: string | undefined, provider?: string): string {
+	const envBase = provider === "openai" ? $env.OPENAI_BASE_URL?.trim() : undefined;
+	const rawBase = baseUrl && baseUrl.length > 0 ? baseUrl : envBase || "https://api.openai.com/v1";
 	const normalizedBase = rawBase.replace(/\/+$/, "");
 	if (normalizedBase.endsWith("/responses")) return normalizedBase;
-	if (normalizedBase.endsWith("/v1")) return `${normalizedBase}/responses`;
-	return `${normalizedBase}/v1/responses`;
+	return `${normalizedBase}/responses`;
 }
 
 function resolveOpenAiCodexResponsesEndpoint(baseUrl: string | undefined): string {
@@ -293,6 +298,7 @@ export function buildCompactionV2RequestFromBody(
 	options?: {
 		sessionId?: string;
 		promptCacheKey?: string;
+		cacheAffinitySessionId?: string;
 		retainedMessageBudget?: number;
 		retainedUserItems?: unknown[];
 		responsesLite?: boolean;
@@ -308,6 +314,7 @@ export function buildCompactionV2RequestFromBody(
 		retainedMessageBudget: resolveCompactionV2RetainedMessageBudget(options?.retainedMessageBudget),
 		sessionId: options?.sessionId,
 		promptCacheKey: options?.promptCacheKey,
+		cacheAffinitySessionId: options?.cacheAffinitySessionId,
 	};
 }
 
@@ -363,6 +370,7 @@ export async function requestCompactionV2Streaming(
 			await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
 		codexMetadata = createOpenAICodexCompatibilityMetadata({
 			sessionId: request.sessionId,
+			cacheAffinitySessionId: request.cacheAffinitySessionId,
 			providerSessionState: options?.providerSessionState,
 			requestKind: "compaction",
 			compaction: createOpenAICodexCompactionRequestContext({
@@ -444,11 +452,13 @@ async function attemptCompactionV2Streaming(
 			signal,
 			fetch: fetchImpl,
 			sessionId: request.sessionId,
+			cacheAffinitySessionId: request.cacheAffinitySessionId,
 			providerSessionState: options.providerSessionState,
 			preferWebsockets: options.preferWebsockets,
 			codexAccessPrograms: options.codexAccessPrograms,
 			responsesLite: request.responsesLite,
 			isolateCompactionTransport: options.isolateCompactionTransport,
+			allowPostSendSseReplay: !compactionInputHasBinaryMedia(body.input),
 			codexCompaction: createOpenAICodexCompactionRequestContext({
 				context: options.codexCompaction,
 				implementation: "responses_compaction_v2",
@@ -457,10 +467,16 @@ async function attemptCompactionV2Streaming(
 		return collectCompactionV2Events(eventStream, request);
 	}
 
-	const headers = buildCompactionV2Headers(model, apiKey, request, options.codexMetadata);
+	const { headers, endpoint: resolvedEndpoint } = buildCompactionV2Transport(
+		model,
+		apiKey,
+		request,
+		endpoint,
+		options.codexMetadata,
+	);
 	if (shouldUseOpenAIResponsesWebSocketTransport(model)) {
 		const eventStream = await openOpenAIResponsesCompactionEventStream(model, body, {
-			endpoint,
+			endpoint: resolvedEndpoint,
 			headers,
 			sessionId: request.sessionId,
 			providerSessionState: options.providerSessionState,
@@ -494,7 +510,7 @@ async function attemptCompactionV2Streaming(
 		}
 	}
 
-	const response = await fetchImpl(endpoint, {
+	const response = await fetchImpl(resolvedEndpoint, {
 		method: "POST",
 		headers,
 		body: stringifyJson(withCodexRoutingFieldsFirst(body)),
@@ -504,7 +520,7 @@ async function attemptCompactionV2Streaming(
 	if (!response.ok) {
 		const cause = await captureOpenAIHttpError(response);
 		logger.warn("V2 remote compaction failed", {
-			endpoint,
+			endpoint: resolvedEndpoint,
 			status: response.status,
 			statusText: response.statusText,
 			errorText: cause.captured.bodyText ?? "",
@@ -522,49 +538,61 @@ async function attemptCompactionV2Streaming(
 	return collectCompactionV2Output(response, request);
 }
 
-function buildCompactionV2Headers(
+function buildCompactionV2Transport(
 	model: Model,
 	apiKey: string,
 	request: CompactionV2Request,
+	endpoint: string,
 	codexMetadata?: OpenAICodexCompatibilityMetadata,
-): Record<string, string> {
+): { headers: Record<string, string>; endpoint: string } {
 	const api = compactionV2Api(model);
 	const cacheOptions = { sessionId: request.sessionId, promptCacheKey: request.promptCacheKey };
 	const routingSessionId = getOpenAIResponsesRoutingSessionId(cacheOptions);
 	const promptCacheSessionId = getOpenAIPromptCacheKey(cacheOptions);
-	const headers: Record<string, string> =
-		api === "azure-openai-responses"
-			? {
-					"content-type": "application/json",
-					"api-key": apiKey,
-					...model.headers,
-				}
-			: {
-					"content-type": "application/json",
-					...resolveOpenAIRequestSetup(
-						{
-							// `on-api` scoped cache policy must see the request this
-							// compaction actually sends, not the active lane.
-							...remoteCompactionPolicyModel(model),
-							baseUrl: model.baseUrl,
-							headers: model.headers,
-							compat: {
-								sessionHeader:
-									model.compat && "sessionHeader" in model.compat ? model.compat.sessionHeader : undefined,
-							},
-						},
-						{
-							apiKey,
-							messages: [],
-							sessionId: request.sessionId ?? routingSessionId,
-							promptCacheSessionId,
-							// The family affinity key rides only an explicit
-							// prompt-cache identity; the sessionId-derived cache-id
-							// fallback never does.
-							promptCacheAffinityKey: request.promptCacheKey ? promptCacheSessionId : undefined,
-						},
-					).headers,
-				};
+	let resolvedEndpoint = endpoint;
+	let headers: Record<string, string>;
+	if (api === "azure-openai-responses") {
+		headers = {
+			"content-type": "application/json",
+			"api-key": apiKey,
+			...model.headers,
+		};
+	} else {
+		const setup = resolveOpenAIRequestSetup(
+			{
+				// `on-api` scoped cache policy must see the request this
+				// compaction actually sends, not the active lane.
+				...remoteCompactionPolicyModel(model),
+				baseUrl: model.baseUrl,
+				headers: model.headers,
+				compat: {
+					sessionHeader: model.compat && "sessionHeader" in model.compat ? model.compat.sessionHeader : undefined,
+				},
+			},
+			{
+				apiKey,
+				messages: [],
+				sessionId: request.sessionId ?? routingSessionId,
+				promptCacheSessionId,
+				// The family affinity key rides only an explicit
+				// prompt-cache identity; the sessionId-derived cache-id
+				// fallback never does.
+				promptCacheAffinityKey: request.promptCacheKey ? promptCacheSessionId : undefined,
+			},
+		);
+		headers = { "content-type": "application/json", ...setup.headers };
+		const hasExplicitEndpointOverride =
+			(model.remoteCompaction?.v2Endpoint?.length ?? 0) > 0 ||
+			(model.remoteCompaction?.streamingEndpoint?.length ?? 0) > 0;
+		if (
+			api === "openai-responses" &&
+			model.provider !== "openai-codex" &&
+			!hasExplicitEndpointOverride &&
+			setup.baseUrl
+		) {
+			resolvedEndpoint = resolveOpenAiResponsesEndpoint(setup.baseUrl, model.provider);
+		}
+	}
 	if (api === "openai-codex-responses" || model.provider === "openai-codex") {
 		applyCodexRequestHeaders(headers, {
 			accessToken: apiKey,
@@ -576,7 +604,7 @@ function buildCompactionV2Headers(
 	}
 	if (codexMetadata) Object.assign(headers, codexMetadata.headers);
 
-	return headers;
+	return { headers, endpoint: resolvedEndpoint };
 }
 
 interface CompactionV2CollectionState {
@@ -781,7 +809,9 @@ function formatCompactionV2Failure(event: Record<string, unknown>, type: string)
 
 function isRetryableCompactionError(error: Error): boolean {
 	// Post-send WebSocket failures must not silently replay over HTTP.
-	if (error instanceof ResponsesWebSocketTransportError) return false;
+	if (error instanceof ResponsesWebSocketTransportError || error.name === "CodexWebSocketTransportError") {
+		return false;
+	}
 	// The gateway's synthetic auth_unavailable is an HTTP 503, but the
 	// captured response cause classifies it as auth. Let provider fallback run
 	// immediately instead of spending the transient retry budget.

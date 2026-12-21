@@ -488,12 +488,22 @@ async function cmdRelease(versionOrBump: string, signing: SigningMode | undefine
 	// 6. Run checks
 	console.log("Running checks...");
 	await $`bun run check`;
+	// The check compares setting defaults with the last stable release; from here on, that is this one.
+	if (versionOrBump !== "canary") await $`bun packages/coding-agent/scripts/setting-defaults.ts --release`;
 	console.log();
 
 	// 7. Commit
 	console.log("Committing...");
 	await git(["add", "."]);
-	await git(["commit", "-m", `chore: bump version to ${version}`, ...(signing ? ["-m", `Signing: ${signing}`] : [])]);
+	// -S: CI's artifacts are signed only for a commit a maintainer GPG-signed (scripts/codesign.ts), so a missing key
+	// fails here instead of mid-release.
+	await git([
+		"commit",
+		"-S",
+		"-m",
+		`chore: bump version to ${version}`,
+		...(signing ? ["-m", `Signing: ${signing}`] : []),
+	]);
 	console.log();
 
 	// 8. Tag, then push branch + tag atomically — pushing the tag by object id.
@@ -534,7 +544,7 @@ async function cmdRelease(versionOrBump: string, signing: SigningMode | undefine
 		// group. Reword the body, not the subject.
 		console.log("\nTo retry after fixing (repeat until CI passes):");
 		const signingLine = signing ? ` -m "Signing: ${signing}"` : "";
-		console.log(`  git commit -m "chore: bump version to ${version}" -m "<what was fixed>"${signingLine}`);
+		console.log(`  git commit -S -m "chore: bump version to ${version}" -m "<what was fixed>"${signingLine}`);
 		console.log(`  git tag -f v${version}`);
 		console.log(
 			`  git push --atomic origin refs/heads/main:refs/heads/main "+$(git rev-parse HEAD):refs/tags/v${version}"`,

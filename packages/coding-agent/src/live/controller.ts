@@ -1,7 +1,7 @@
 import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { logger, MAX_TIMER_DELAY_MS, prompt, toError } from "@oh-my-pi/pi-utils";
+import { logger, MAX_TIMER_DELAY_MS, prompt, toError, truncate } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
@@ -173,11 +173,14 @@ function normalizeSpeech(text: string): string {
 		.trim();
 }
 
-/** Shortens `text` to `max` characters, keeping its start and end. */
+/** Shortens `text` to at most `max` characters, keeping its start and end without cutting a surrogate pair. */
 function clipText(text: string, max: number): string {
 	if (text.length <= max) return text;
 	const half = Math.floor((max - 3) / 2);
-	return `${text.slice(0, half)} … ${text.slice(text.length - half)}`;
+	let tail = text.length - half;
+	const unit = text.charCodeAt(tail);
+	if (unit >= 0xdc00 && unit <= 0xdfff) tail += 1;
+	return `${truncate(text, half, "")} … ${text.slice(tail)}`;
 }
 
 /** The newest turns within `maxTurns` and `maxChars` (each clipped to `turnChars`), oldest first. */
@@ -410,7 +413,10 @@ export class LiveSessionController {
 							liveHostDeviceChoice(this.#session.settings),
 						))
 					: undefined;
-			await this.#connectMedia(route, buildLiveInitialItems(this.#priorHistory));
+			const connecting = this.#connectMedia(route, buildLiveInitialItems(this.#priorHistory));
+			// Sends queued while the media connects wait for it, as they do during a switch.
+			this.#sendChain = connecting.catch(() => {});
+			await connecting;
 			this.#voiceInUse = this.#transport?.voice ?? "default";
 			logger.info("Live call started", {
 				voice: this.#voiceInUse,
@@ -644,6 +650,8 @@ export class LiveSessionController {
 		const mediaIndex = this.#mediaIndex;
 		this.#remoteCall = undefined;
 		this.#transport = undefined;
+		// The next call's server has seen no state yet.
+		this.#lastSentLiveState = "";
 		if (transport) {
 			try {
 				await transport.close(graceful);
@@ -742,7 +750,8 @@ export class LiveSessionController {
 		this.#unlistenIdleStop = undefined;
 		this.#unsubscribeSession?.();
 		this.#unsubscribeSession = undefined;
-		await this.#sendChain;
+		// Until the call is up its own connect holds the chain, and only closing the media ends that.
+		if (this.#callRecorded) await this.#sendChain;
 		const sendClose = !this.#transportAbort.signal.aborted && this.#providerAllowed();
 		let cleanupError = await this.#closeMedia(sendClose);
 		this.#transportAbort.abort();
@@ -920,9 +929,9 @@ export class LiveSessionController {
 		return parts.join("\n");
 	}
 
-	/** Sends the replaceable live-state snapshot when connected to a custom endpoint and state changed. */
+	/** Sends the replaceable live-state snapshot to a custom endpoint when the state changed. */
 	#pushLiveState(): void {
-		if (!this.#endpoint || !this.#transport || this.#stopped) return;
+		if (!this.#endpoint || this.#stopped) return;
 		const state = this.#formatLiveState();
 		if (state === this.#lastSentLiveState) return;
 		this.#lastSentLiveState = state;
@@ -1272,9 +1281,9 @@ export class LiveSessionController {
 		this.#emitTranscript({ role, turn, text: normalized, final });
 	}
 
-	/** Sends `message` on the current call; during a switch it waits for the new one. */
+	/** Sends `message` on the current call; while its media connects, at the start or for a switch, it waits. */
 	#queueSend(message: LiveClientMessage): void {
-		if (this.#stopped || (!this.#transport && !this.#reconnecting)) return;
+		if (this.#stopped) return;
 		this.#sendChain = this.#sendChain
 			.then(async () => {
 				const transport = this.#transport;

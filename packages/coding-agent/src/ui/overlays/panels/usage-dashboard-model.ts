@@ -12,12 +12,15 @@ import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { UnavailableUsageAccount } from "../../../modes/view-model/overlays/usage-dashboard";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { formatCodexUsageReportLabel } from "../../../slash-commands/helpers/active-oauth-account";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../../slash-commands/helpers/usage-amounts";
 import {
 	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
+	summarizeUsageCredits,
 	summarizeUsageResetCredits,
+	type UsageCreditsSummary,
 	type UsageResetSummary,
 } from "../../../session/usage-display";
 import type { AiuTotals } from "../../../session/aiu-billing";
@@ -74,7 +77,14 @@ export interface ProviderCard {
 	/** Nothing used anywhere: collapses into the "untouched" line. */
 	readonly idle: boolean;
 	readonly resetCredits?: ResetCredits;
+	/** Purchased credits per account, for accounts where they pay or a cap stops them. */
+	readonly credits?: readonly AccountCredits[];
 	readonly daybreakAccounts?: readonly string[];
+}
+
+export interface AccountCredits {
+	readonly account: string;
+	readonly summary: UsageCreditsSummary;
 }
 
 /** Quota rows a card shows before "+N more". */
@@ -147,6 +157,17 @@ function accountIdentity(report: UsageReport, index: number): string {
 	return (
 		pick(metadata?.email) ?? pick(metadata?.accountId) ?? report.limits[0]?.scope.accountId ?? `account ${index + 1}`
 	);
+}
+
+/**
+ * Whose credits a row names, on the card and in Details alike: Codex workspaces
+ * sharing an email carry their workspace, as `/usage` labels them.
+ */
+export function creditAccountLabel(report: UsageReport, peers: readonly UsageReport[], index: number): string {
+	const identity = accountIdentity(report, index);
+	return report.provider === "openai-codex"
+		? formatCodexUsageReportLabel(report, peers, identity, undefined, false)
+		: identity;
 }
 
 function resetCreditsOf(reports: readonly UsageReport[], nowMs: number): ResetCredits | undefined {
@@ -238,6 +259,10 @@ export function buildProviderCards(
 		const daybreak = providerReports.flatMap((report, index) =>
 			report.metadata?.daybreak === true ? [accountIdentity(report, index)] : [],
 		);
+		const credits = providerReports.flatMap((report, index) => {
+			const summary = summarizeUsageCredits(report);
+			return summary?.tone ? [{ account: creditAccountLabel(report, providerReports, index), summary }] : [];
+		});
 		const card: ProviderCard = {
 			provider,
 			name: providerDisplayName(provider),
@@ -250,9 +275,11 @@ export function buildProviderCards(
 				provider !== "google-ai-ultra" &&
 				missing.length === 0 &&
 				!resetCredits &&
+				credits.length === 0 &&
 				daybreak.length === 0 &&
 				windows.every(window => window.fraction !== undefined && window.fraction < IDLE_FRACTION),
 			resetCredits,
+			...(credits.length > 0 ? { credits } : {}),
 			...(daybreak.length > 0 ? { daybreakAccounts: daybreak } : {}),
 		};
 		cards.push({

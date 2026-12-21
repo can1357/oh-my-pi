@@ -28,7 +28,7 @@ import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
-import type { AgentViewSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, hasOpenRun } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
 import {
@@ -501,7 +501,7 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#session = session;
 			this.#startupContext = undefined;
 			const existing = this.#meters.get(session);
-			if (existing?.since !== undefined && session.runStartedAt === undefined && !session.isStreaming) {
+			if (existing?.since !== undefined && !hasOpenRun(session)) {
 				this.#clearOpenMeterWatcher(session);
 				existing.activeMs += Math.max(0, Date.now() - existing.since);
 				existing.since = undefined;

@@ -54,6 +54,7 @@ import {
 	type Message,
 	type MessageAttribution,
 	type Model,
+	type NeuronDose,
 	type ProviderInputTransformation,
 	type ReasoningSummary,
 	OPENAI_MAX_OUTPUT_TOKENS,
@@ -1034,6 +1035,8 @@ export type OpenAICompletionsParams = Omit<ChatCompletionCreateParamsStreaming, 
 	top_k?: number;
 	min_p?: number;
 	repetition_penalty?: number;
+	/** Stencil Cloud's name for {@link StreamOptions.doses}. */
+	steering?: readonly NeuronDose[];
 	thinking?: { type: "enabled" | "disabled"; effort?: string; keep?: "all"; clear_thinking?: false };
 	enable_thinking?: boolean;
 	preserve_thinking?: boolean;
@@ -1580,6 +1583,7 @@ export function isCompiledGrammarTooLargeStrictError(
 
 interface StrictToolsRetryContext {
 	model: OpenAIModelIdentity;
+	/** A tool went out `strict` or with an argument grammar. */
 	strictToolsApplied: boolean;
 	tools: Tool[] | undefined;
 }
@@ -1628,7 +1632,7 @@ export function shouldRetryWithoutStrictTools(
 		.filter((value): value is string => typeof value === "string" && value.trim().length > 0)
 		.join("\n");
 	if (
-		/wrong_api_format|mixed values for 'strict'|tool[s]?\b.*strict|\bstrict\b.*tool|tool parameters? schema|invalid schema for function|structured[_ -]?outputs?\b[^\n]*(?:not (?:supported|available|enabled)|unsupported)|(?:not support|unsupported)[^\n]*structured[_ -]?outputs?\b/i.test(
+		/wrong_api_format|x-grammar|mixed values for 'strict'|tool[s]?\b.*strict|\bstrict\b.*tool|tool parameters? schema|invalid schema for function|structured[_ -]?outputs?\b[^\n]*(?:not (?:supported|available|enabled)|unsupported)|(?:not support|unsupported)[^\n]*structured[_ -]?outputs?\b/i.test(
 			messageParts,
 		)
 	) {
@@ -4898,8 +4902,14 @@ export function hasExecutableIncompleteResponsesToolCalls(output: AssistantMessa
 		// compatibility encoder force-closes still-open calls before forwarding an
 		// upstream `length` stop. Only an explicit arguments/input-done event sets
 		// this marker; an open ordinary call can instead prove completion with its
-		// retained strict-complete JSON.
-		if (pending[kStreamingArgumentsDone]) continue;
+		// retained strict-complete JSON. The encoder also sends a cut function
+		// call's streamed text as its arguments-done, so the marker proves such a
+		// call finished only when those arguments parsed; it sends no input-done
+		// for a custom call the stop may have cut.
+		if (pending[kStreamingArgumentsDone]) {
+			if (pending.customWireName === undefined && "__parseError" in pending.arguments) return false;
+			continue;
+		}
 		if (pending.customWireName !== undefined || rawArguments === undefined) return false;
 		if (classifyJsonPrefix(rawArguments) !== "complete") return false;
 	}
