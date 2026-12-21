@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, mock as bunMock, spyOn } from "bun:test";
 import * as path from "node:path";
-import { setImmediate } from "node:timers/promises";
+import { scheduler, setImmediate } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager, type AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async";
@@ -889,6 +889,9 @@ describe("AgentSession aside delivery", () => {
 	});
 
 	it("finishes a wake turn paused on its own job as superseded when a newer wake starts a turn", async () => {
+		// Keep the idle delivery windows asynchronous without waiting a second per delivery.
+		const wait = scheduler.wait.bind(scheduler);
+		spyOn(scheduler, "wait").mockImplementation((_delay, options) => wait(0, options));
 		const gate = Promise.withResolvers<string>();
 		const manager = new AsyncJobManager({});
 		AsyncJobManager.setInstance(manager);
@@ -900,6 +903,7 @@ describe("AgentSession aside delivery", () => {
 					secondCalled.resolve();
 					return { content: ["still waiting"] };
 				},
+				{ content: ["watcher still running"] },
 				{ content: ["final: watcher-done"] },
 			],
 			config: { agentId: "SubAgent", ownedAsyncJobManager: manager },
@@ -933,11 +937,16 @@ describe("AgentSession aside delivery", () => {
 		await session.waitForIdle();
 		expect(closes).toEqual([{ superseded: true }]);
 
+		await session.deliverIrcMessage(ircMessage("m3", "Peer", "SubAgent", "status?"));
+		await session.waitForIdle();
+		expect(mock.calls.length).toBe(3);
+		expect(closes).toEqual([{ superseded: true }, { superseded: true }]);
+
 		gate.resolve("BUILD GREEN");
 		await session.waitForTurnObservations();
-		expect(mock.calls.length).toBe(3);
-		expect(sent(mock, 2)).toContain("watcher-done");
-		expect(closes).toEqual([{ superseded: true }, undefined]);
+		expect(mock.calls.length).toBe(4);
+		expect(sent(mock, 3)).toContain("watcher-done");
+		expect(closes).toEqual([{ superseded: true }, { superseded: true }, undefined]);
 	});
 
 	it("waits for a wake turn's observer to report after the session has gone idle", async () => {

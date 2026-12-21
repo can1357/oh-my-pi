@@ -3876,6 +3876,8 @@ interface WakeTurnJob {
 	outcome: PromiseWithResolvers<AsyncJobRunResult>;
 	/** Cancels the turn the job stands for now. */
 	cancel: AbortController;
+	/** Widget readers keep their cursor across turns of the same job. */
+	tools: TextTap;
 	/** The progress record of the turn the job stands for now, which its running and settled reports carry. */
 	progress: AgentProgress;
 	/** Reports that turn's progress on the job; set once the job runs. */
@@ -4249,13 +4251,12 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		const ownerWoken = wakeSources(records, id).some(source => source.from === ownerId);
 		// Cancelling the job cancels the turn it stands for.
 		const jobCancel = new AbortController();
-		// The turn's finished tool calls, which the job's widget reads like a first run's.
-		const tools = new TextTap(TOOLS_SOURCE_ID, TOOLS_SOURCE_LABEL);
 		// A job carried from a superseded turn: its parent waits on this turn's answer as on its own wake's.
 		let wakeJob = carriedWakeJob;
 		carriedWakeJob = undefined;
 		const carriedIn = wakeJob !== undefined;
-		if (wakeJob) wakeJob.cancel = jobCancel;
+		// A turn can start collecting tool results before a parent steer or yield registers its job.
+		const tools = wakeJob?.tools ?? new TextTap(TOOLS_SOURCE_ID, TOOLS_SOURCE_LABEL);
 		const registerWakeJob = (): void => {
 			if (wakeJob) return;
 			const manager = session.asyncJobManager;
@@ -4264,6 +4265,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				ownerId,
 				outcome: Promise.withResolvers<AsyncJobRunResult>(),
 				cancel: jobCancel,
+				tools,
 				progress: turnMonitor.progress,
 			};
 			try {
@@ -4273,6 +4275,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					({ jobId, signal, reportProgress }) => {
 						signal.addEventListener("abort", () => job.cancel.abort(signal.reason), { once: true });
 						const report = (state: WakeJobUpdate["state"], text: string, progress: AgentProgress): void => {
+							if (state !== "running") job.tools.close();
 							try {
 								options.onWakeJob?.({ jobId, state, text, progress });
 							} catch (error) {
@@ -4304,8 +4307,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						widgetInputs: createTaskWidgetInputs({
 							manager,
 							agentId: id,
-							tools: () => tools,
-							progress: turnMonitor.progress,
+							tools: () => job.tools,
+							get progress() {
+								return job.progress;
+							},
 						}),
 					},
 				);
@@ -4342,12 +4347,16 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			onYieldAccepted: registerWakeJob,
 		});
 
-		if (wakeJob) wakeJob.progress = turnMonitor.progress;
+		if (wakeJob) {
+			wakeJob.cancel = jobCancel;
+			wakeJob.progress = turnMonitor.progress;
+		}
 		const lifecycle = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
 
 		turnMonitor.setActiveSession(session);
 		const unsubscribeTurn = turnMonitor.attach(session);
-		if (ownerWoken) registerWakeJob();
+		if (carriedIn) turnMonitor.scheduleProgress(true);
+		else if (ownerWoken) registerWakeJob();
 		// Only a message_end from the agent loop proves the queued parent steer
 		// entered this turn. Receipt alone cannot claim a peer's earlier answer.
 		let ownerPrompted = false;
@@ -4371,7 +4380,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			const runtimeLimitExceeded = turnMonitor.runtimeLimitExceeded();
 			const budgetExceeded = turnMonitor.abortKind() === "budget";
 			const aborted =
-				runtimeLimitExceeded || budgetExceeded || (lastAssistant?.stopReason === "aborted" && !yielded);
+				runtimeLimitExceeded ||
+				budgetExceeded ||
+				(!yielded && (jobCancel.signal.aborted || lastAssistant?.stopReason === "aborted"));
 			// Two error lanes. `error` carries full diagnostics (a thrown turn
 			// error's stack) for `done.error`, logs, and lifecycle. `errorForPeer`
 			// carries only the short, attributed message: a stack trace injected
@@ -4400,7 +4411,12 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// soon as this finish yields, and takes the job over from here.
 			const carried =
 				close?.superseded === true && wakeJob !== undefined && !yielded && errorForPeer === undefined && !aborted;
-			if (carried) carriedWakeJob = wakeJob;
+			let notifiedOwnerId = wakeJob?.ownerId;
+			if (carried) {
+				carriedWakeJob = wakeJob;
+				// Finalizing this monitor still emits terminal progress, but no longer owns the job.
+				wakeJob = undefined;
+			}
 			if (yielded) {
 				// Acceptance boundary for an autonomous wake turn (#11079): the
 				// turn's terminal yield is settled, so terminalize the ref here
@@ -4444,7 +4460,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					detached: true,
 					followUpTurn: true,
 					undriven: true,
-					publishMessageResult: ownerWoken || ownerPrompted || userPrompted || carriedIn,
+					publishMessageResult: !carried && (ownerWoken || ownerPrompted || userPrompted || carriedIn),
 					// A cancelled wake job must not replace the accepted result.
 					signal: jobCancel.signal,
 					sessionFile,
@@ -4482,10 +4498,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// yielded nor produced a message result leaves the previous turn's
 				// output there, which `agent://<id>` must not be offered for.
 				const outputPublished = result?.outputPath !== undefined;
-				let notifiedOwnerId = wakeJob?.ownerId;
-				if (carried) {
-					// The turn that ends the run delivers the job.
-				} else if (wakeJob && (yielded || messageResult) && result) {
+				if (wakeJob && (yielded || messageResult) && result) {
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					const structured = result.structuredOutput;
 					if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {

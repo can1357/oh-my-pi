@@ -20,6 +20,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, TurnObserverFinish } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
+import * as probeModule from "@oh-my-pi/pi-coding-agent/task/completion-probe";
 import {
 	attachIrcWakeTurnMonitor,
 	type IrcWakeTurnMonitorOptions,
@@ -705,10 +706,141 @@ describe("runSubprocess result acceptance", () => {
 		]);
 	});
 
+	it("reads the current wake's stage and watch through the original widget across handoffs", async () => {
+		let estimate: probeModule.CompletionProbeOptions["onEstimate"] | undefined;
+		vi.spyOn(probeModule, "startCompletionProbe").mockImplementation(options => {
+			estimate = options.onEstimate;
+		});
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const observer = idleChild(harness, undefined, { completionProbe: true });
+		const first = observer([ircRecord("Parent", "start the build", "m1")]);
+		const inputs = jobs.getJob(AGENT_ID)!.widgetInputs!;
+		estimate?.({ percent: 20, stage: "building", watch: "compiler errors" }, 0);
+		expect(inputs.brief()).toMatchObject({ stage: "building", watch: "compiler errors" });
+		harness.emitAssistantText("build running");
+
+		const building = first?.(undefined, { superseded: true });
+		const second = observer([ircRecord("Parent", "check the tests", "m2")]);
+		await building;
+		estimate?.({ percent: 60, stage: "testing", watch: "failures" }, 0);
+		expect(inputs.brief()).toMatchObject({ task: "check the tests", stage: "testing", watch: "failures" });
+		harness.emitAssistantText("tests running");
+
+		const testing = second?.(undefined, { superseded: true });
+		const third = observer([ircRecord("Peer", "results?", "m3")]);
+		await testing;
+		// Peer wakes have no probe. Neither field from the previous assignment should survive.
+		expect(inputs.brief()).toEqual({ kind: "task", task: "results?" });
+		harness.emitAssistantText("tests passed");
+		await third?.();
+	});
+
+	it("keeps a widget's tools cursor live across two handoffs until the job settles", async () => {
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const observer = idleChild(harness);
+		const first = observer([ircRecord("Parent", "start the build", "m1")]);
+		const job = jobs.getJob(AGENT_ID)!;
+		const inputs = job.widgetInputs!;
+		const tools = inputs.sources()[0]!;
+		harness.emitToolResult("bash", "build started");
+		const started = tools.read(0);
+		expect(started.text).toContain("build started");
+		harness.emitAssistantText("building");
+
+		const building = first?.(undefined, { superseded: true });
+		const second = observer([ircRecord("Peer", "status?", "m2")]);
+		await building;
+		harness.emitToolResult("read", "build log");
+		const middle = tools.read(started.end);
+		expect(middle.text).toContain("build log");
+		expect(middle.open).toBe(true);
+		harness.emitAssistantText("still building");
+
+		const checking = second?.(undefined, { superseded: true });
+		const third = observer([ircRecord("Parent", "verify output", "m3")]);
+		await checking;
+		harness.emitToolResult("bash", "verified");
+		expect(inputs.sources()[0]).toBe(tools);
+		expect(tools.read(middle.end).text).toContain("verified");
+		harness.emitAssistantText("all done");
+		await third?.();
+		await job.promise;
+		expect(tools.read(0).open).toBe(false);
+	});
+
+	it("reports the new assignment to wait before its first event without completing the paused turn", async () => {
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const statuses: string[] = [];
+		const observer = idleChild(harness, undefined, {
+			onWakeJob: update => statuses.push(update.progress.status),
+		});
+		const first = observer([ircRecord("Parent", "start the build", "m1")]);
+		harness.emitAssistantText("building");
+		const building = first?.(undefined, { superseded: true });
+		const second = observer([ircRecord("Peer", "status?", "m2")]);
+		await building;
+
+		expect(jobs.getJob(AGENT_ID)?.latestDetails?.progress).toMatchObject([{ task: "status?", status: "running" }]);
+		expect(statuses).not.toContain("completed");
+		harness.emitAssistantText("build passed");
+		await second?.();
+		await jobs.waitForAll();
+		expect(statuses.at(-1)).toBe("completed");
+	});
+
+	it("does not hand a cancelled wake job to the next parent request", async () => {
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const observer = idleChild(harness, artifactsDir);
+		await writeAccepted(artifactsDir);
+		const first = observer([ircRecord("Parent", "start the build", "m1")]);
+		harness.emitAssistantText("building");
+		expect(jobs.cancel(AGENT_ID)).toBe(true);
+		const cancelled = first?.(undefined, { superseded: true });
+		const second = observer([ircRecord("Parent", "check the logs instead", "m2")]);
+		await cancelled;
+		await expectAcceptedKept(artifactsDir);
+		harness.emitAssistantText("found the failure");
+		await second?.();
+		await jobs.waitForAll();
+
+		expect(jobs.getAllJobs({ ownerId: "Parent" })).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ status: "cancelled", id: AGENT_ID }),
+				expect.objectContaining({ status: "completed", resultText: "found the failure" }),
+			]),
+		);
+	});
+
+	it("cancels the current peer wake through the original job and keeps the accepted files", async () => {
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const observer = idleChild(harness, artifactsDir);
+		await writeAccepted(artifactsDir);
+		const first = observer([ircRecord("Parent", "start the build", "m1")]);
+		const job = jobs.getJob(AGENT_ID)!;
+		harness.emitAssistantText("building");
+		const building = first?.(undefined, { superseded: true });
+		const second = observer([ircRecord("Peer", "status?", "m2")]);
+		await building;
+		harness.emitAssistantText("cancelled answer");
+		expect(jobs.cancel(job.id)).toBe(true);
+		await second?.();
+		await job.promise;
+
+		expect(job.status).toBe("cancelled");
+		expect(job.widgetInputs!.sources()[0]!.read(0).open).toBe(false);
+		await expectAcceptedKept(artifactsDir);
+	});
+
 	it("completes a carried job with a peer-woken turn's answer and publishes that answer", async () => {
 		const jobs = manager();
 		const harness = createHarness({ asyncJobManager: jobs });
 		const observer = idleChild(harness, artifactsDir);
+		await writeAccepted(artifactsDir);
 
 		const first = observer([ircRecord("Parent", "start your watcher", "m1")]);
 		harness.emitAssistantText("waiting on my watcher");
@@ -716,14 +848,21 @@ describe("runSubprocess result acceptance", () => {
 		// A peer, not the parent, wakes the newer turn; the parent still waits on the run.
 		const second = observer([ircRecord("Peer", "status?", "m2")]);
 		await firstFinished;
+		await expectAcceptedKept(artifactsDir);
+		harness.emitAssistantText("watcher still running");
+		const secondFinished = second?.(undefined, { superseded: true });
+		const third = observer([ircRecord("Peer", "any change?", "m3")]);
+		await secondFinished;
+		await expectAcceptedKept(artifactsDir);
 		harness.emitAssistantText("final: watcher-done");
-		await second?.(undefined);
+		await third?.();
 
 		await new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
 		expect(jobs.getAllJobs().map(job => [job.id, job.status, job.resultText, job.agentOutputPublished])).toEqual([
 			[AGENT_ID, "completed", "final: watcher-done", true],
 		]);
 		expect(await Bun.file(path.join(artifactsDir, `${AGENT_ID}.md`)).text()).toContain("final: watcher-done");
+		expect(await Bun.file(path.join(artifactsDir, `${AGENT_ID}.json`)).exists()).toBe(false);
 	});
 
 	it.each(["Parent", "OtherAgent"])(
