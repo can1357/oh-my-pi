@@ -5,6 +5,7 @@
 ### Added
 
 - Added Tokenlane as a provider with API key sign-in and automatic discovery of chat models that support tools ([#23028](https://github.com/can1357/oh-my-pi/pull/23028) by [@jannikhst](https://github.com/jannikhst))
+- Added Sarvam Token Factory as a built-in provider with Sarvam 105B and seven serverless open-weight chat models. Sign in with `/login sarvam` or set `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam))
 
 ## [19.8.6] - 2026-12-20
 

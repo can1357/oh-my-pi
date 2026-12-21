@@ -137,6 +137,7 @@ Plain provider credential names come from `env` entries in `packages/catalog/src
 | `OTARI_BASE_URL`                      | Otari API root override                            | Using `otari` provider                                         | API root including its prefix (`https://eu.api.otari.ai/api/v1` for EU, `https://host.example.com/api/v1` self-hosted); skips the `/login otari` region prompt and redirects discovery and requests for credentials that store no region |
 | `TOKENLANE_API_KEY`                   | Tokenlane business workspace key                   | Using `tokenlane` provider                                     | Validated against `https://api.tokenlane.de/v1/key` |
 | `VERDA_INFERENCE_API_KEY`             | Verda Inference auth                               | Using `verda` provider                                         | Project-scoped key; validated against `https://inference.verda.com/v1/models` |
+| `SARVAM_API_KEY`                      | Sarvam Token Factory auth                          | Using `sarvam` provider                                        | Serverless chat models; validated with a one-token chat completion (`/v2/models` is public) |
 
 ### GitHub/Copilot tokens
 
