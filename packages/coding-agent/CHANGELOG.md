@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- `omp gc` no longer stops on the first directory or file it cannot read (for example a root-owned directory under `sessions/`): it skips it, reports it among the run's errors, and carries on. While any session directory or transcript goes unread, the blob sweep deletes no blobs, archiving leaves usage stats in place, and collab replicas are kept unless every terminal breadcrumb was read ([#21433](https://github.com/can1357/oh-my-pi/pull/21433) by [@Xytronix](https://github.com/Xytronix))
 - A snapcompact archive redrawn for another model now sends every frame that model's request budget allows, instead of dropping frames past 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
 - On Bun 1.5, an npm-installed omp no longer exits mid-startup when an extension imports `@oh-my-pi/pi-natives` ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
