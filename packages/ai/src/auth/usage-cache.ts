@@ -10,6 +10,8 @@ import { isRecord } from "../utils";
 const USAGE_CACHE_PREFIX = "usage_cache:";
 const USAGE_FORCE_REFRESH_CACHE_PREFIX = "force-refresh:";
 const USAGE_REPORT_KEY_PREFIX = "report:";
+const USAGE_THROTTLE_KEY_PREFIX = "usage-throttle:";
+const USAGE_HELD_REFRESH_KEY_PREFIX = "held-refresh:";
 // A user refresh may delete ordinary reports in bulk, but not bypass a provider's minimum TTL.
 const GUARDED_REPORT_KEY_PREFIX = "guarded-report:";
 /** Minimum interval between non-exhausted header snapshots; used by UsageService. */
@@ -291,9 +293,32 @@ export class UsageCache {
 		return root === DEFAULT_CLAUDE_API_BASE_URL ? "default" : root;
 	}
 
+	#endpointKey(request: Pick<UsageRequestDescriptor, "provider" | "baseUrl">): string {
+		return `${this.#usageCacheProviderKey(request.provider)}:${this.#reportBaseUrl(request)}`;
+	}
+
 	/** Endpoint-wide 429 cooldown: the usage endpoint limits per source IP, not per account. */
 	throttleKey(request: Pick<UsageRequestDescriptor, "provider" | "baseUrl">): string {
-		return `usage-throttle:${this.#usageCacheProviderKey(request.provider)}:${this.#reportBaseUrl(request)}`;
+		return `${USAGE_THROTTLE_KEY_PREFIX}${this.#endpointKey(request)}`;
+	}
+
+	/**
+	 * When a user refresh last found this endpoint held by a 429, else 0. A
+	 * report fetched no later than that is still owed the refresh: it stands in
+	 * while the hold lasts and is neither fresh nor a failure fallback after it.
+	 */
+	heldRefreshAt(request: Pick<UsageRequestDescriptor, "provider" | "baseUrl">): number {
+		return this.get<number>(`${USAGE_HELD_REFRESH_KEY_PREFIX}${this.#endpointKey(request)}`)?.value ?? 0;
+	}
+
+	/** Record a user refresh against `endpoint` when a 429 holds it; whether one does. */
+	#holdRefresh(endpoint: string, now: number): boolean {
+		if ((this.get<null>(`${USAGE_THROTTLE_KEY_PREFIX}${endpoint}`)?.expiresAt ?? 0) <= now) return false;
+		this.set(`${USAGE_HELD_REFRESH_KEY_PREFIX}${endpoint}`, {
+			value: now,
+			expiresAt: now + USAGE_LAST_GOOD_RETENTION_MS,
+		});
+		return true;
 	}
 
 	#usageCacheProviderKey(provider: Provider): string {
@@ -418,7 +443,7 @@ export class UsageCache {
 			}
 			for (const key of keys) this.set(this.failureKey(key), { value: null, expiresAt: 0 });
 		}
-		if (!this.deletePrefix(`usage-throttle:${this.#usageCacheProviderKey(provider)}:`)) {
+		if (!this.deletePrefix(`${USAGE_THROTTLE_KEY_PREFIX}${this.#usageCacheProviderKey(provider)}:`)) {
 			this.set(this.throttleKey({ provider, baseUrl }), { value: null, expiresAt: 0 });
 		}
 		this.invalidate(provider, baseUrl, spentReset);
@@ -455,7 +480,8 @@ export class UsageCache {
 	 *
 	 * An endpoint held by a 429 keeps its snapshots: no probe can run until the
 	 * hold ends, so dropping them would only leave its accounts without a report
-	 * until then. The first read after the hold probes as usual.
+	 * until then. The refresh is recorded against the endpoint instead (see
+	 * {@link heldRefreshAt}), so the first read after the hold probes.
 	 */
 	async clearReports(
 		provider: string | undefined,
@@ -464,24 +490,29 @@ export class UsageCache {
 		this.#manualEpoch += 1;
 		this.#bumpRefreshEpoch(provider);
 		const now = Date.now();
-		const requests = (await collectRequests()).filter(request => !provider || request.provider === provider);
-		const held = requests.filter(request => (this.get<null>(this.throttleKey(request))?.expiresAt ?? 0) > now);
-		const kept = held.flatMap(request => {
-			const key = this.reportKey(request);
-			const entry = this.getStale<UsageReport | null>(key);
-			return entry ? [{ key, entry }] : [];
-		});
-		const prefix = provider
-			? `${USAGE_REPORT_KEY_PREFIX}${this.#usageCacheProviderKey(provider)}:`
-			: USAGE_REPORT_KEY_PREFIX;
-		if (this.deletePrefix(prefix)) {
-			for (const { key, entry } of kept) this.set(key, entry);
+		if (this.#store.deleteCachePrefix) {
+			// Held endpoints come from the holds the store has, so a configured base
+			// URL counts and no credential is resolved. The store spares their rows
+			// in the delete itself: nothing is copied back over a concurrent write.
+			const scope = provider ? `${this.#usageCacheProviderKey(provider)}:` : "";
+			const throttles = `${USAGE_CACHE_PREFIX}${USAGE_THROTTLE_KEY_PREFIX}`;
+			const reports = `${USAGE_CACHE_PREFIX}${USAGE_REPORT_KEY_PREFIX}`;
+			const spared: string[] = [];
+			for (const key of this.#store.listCacheKeys?.(`${throttles}${scope}`) ?? []) {
+				const endpoint = key.slice(throttles.length);
+				if (!this.#holdRefresh(endpoint, now)) continue;
+				// The account identity opens with the credential type; naming it keeps
+				// `host:port` endpoints from matching a hold on `host`.
+				spared.push(`${reports}${endpoint}:oauth|`, `${reports}${endpoint}:api_key|`);
+			}
+			this.#store.deleteCachePrefix(`${reports}${scope}`, spared);
 		} else {
 			// Third-party stores may not support prefix deletion. Clear every active
 			// request key instead, including API-key and environment credentials.
-			for (const request of requests) {
+			for (const request of await collectRequests()) {
+				if (provider && request.provider !== provider) continue;
 				if (this.#usageProviders(request.provider)?.minRefreshIntervalMs) continue;
-				if (held.includes(request)) continue;
+				if (this.#holdRefresh(this.#endpointKey(request), now)) continue;
 				this.set(this.reportKey(request), {
 					value: null,
 					expiresAt: 0,

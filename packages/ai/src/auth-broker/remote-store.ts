@@ -1329,11 +1329,21 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		this.#cache.delete(key);
 	}
 
-	/** Drop all cache rows whose keys start with the supplied prefix. */
-	deleteCachePrefix(prefix: string): void {
+	/** Drop all cache rows whose keys start with `prefix`, sparing keys that start with any of `except`. */
+	deleteCachePrefix(prefix: string, except?: readonly string[]): void {
 		for (const key of this.#cache.keys()) {
-			if (key.startsWith(prefix)) this.#deleteCache(key);
+			if (key.startsWith(prefix) && !except?.some(spared => key.startsWith(spared))) this.#deleteCache(key);
 		}
+	}
+
+	/** Keys of the unexpired cache rows that start with `prefix`. */
+	listCacheKeys(prefix: string): string[] {
+		const now = Date.now();
+		const keys: string[] = [];
+		for (const [key, entry] of this.#cache) {
+			if (key.startsWith(prefix) && entry.expiresAtSec * 1000 > now) keys.push(key);
+		}
+		return keys;
 	}
 
 	cleanExpiredCache(): void {
