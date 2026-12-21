@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Reduced first-turn Hindsight mental-model timeouts on large banks by sharing one content listing with auto-seed ([#23098](https://github.com/can1357/oh-my-pi/pull/23098) by [@koeria](https://github.com/koeria))
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
