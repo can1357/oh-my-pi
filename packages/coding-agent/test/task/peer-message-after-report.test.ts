@@ -289,9 +289,14 @@ it("keeps the report when a peer message arrives during the final report turn, a
 	expect(child.delivered()).not.toContain("PEER_REPLY");
 });
 
-it.each([PARENT_ID, CHILD_ID])(
-	"keeps the report and artifact when a notice from %s interrupts the final report turn",
-	async from => {
+it.each([
+	{ from: PARENT_ID, kind: "notice" },
+	{ from: CHILD_ID, kind: "notice" },
+	{ from: PARENT_ID, kind: "progress" },
+	{ from: CHILD_ID, kind: "progress" },
+])(
+	"keeps the report and artifact when $kind from $from arrives during the final report turn",
+	async ({ from, kind }) => {
 		if (from === CHILD_ID) {
 			AgentRegistry.global().register({
 				id: CHILD_ID,
@@ -308,9 +313,10 @@ it.each([PARENT_ID, CHILD_ID])(
 			respond: (_request, context) => ({ content: [latestInput(context).includes(body) ? "Noted." : REPORT] }),
 		});
 		await report.started;
-		const receipt = await IrcBus.global().send({ from, to: AGENT_ID, body, notice: true });
+		const notice = kind === "notice";
+		const receipt = await IrcBus.global().send({ from, to: AGENT_ID, body, notice, progress: !notice });
 		expect(receipt.outcome).toBe("injected");
-		expect(AgentRegistry.global().get(AGENT_ID)?.session?.hasIrcInterrupts()).toBe(true);
+		expect(AgentRegistry.global().get(AGENT_ID)?.session?.hasIrcInterrupts()).toBe(notice);
 
 		vi.useFakeTimers();
 		try {

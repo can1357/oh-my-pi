@@ -88,6 +88,18 @@ describe("IrcBridge with a streaming recipient", () => {
 		expect(rest).toMatchObject([{ id: "b1", broadcast: true }, { id: "p1" }, { id: "b2", broadcast: true }]);
 	});
 
+	it("keeps a parent's progress note quiet while a streaming child waits for the answer", async () => {
+		const { bridge, steered } = makeBridge(true);
+		await bridge.deliver({ id: "p1", from: "Main", to: "Child", body: "checking", ts: 1, progress: true });
+		expect(steered).toHaveLength(0);
+		expect(bridge.hasInterrupts()).toBe(false);
+		const [record] = bridge.drainPending() as CustomMessage[];
+		expect(record?.details).toMatchObject({ from: "Main", progress: true });
+		expect(record?.details).not.toHaveProperty("fromParent");
+		expect(record?.content).toContain("reply follows later");
+		expect(record?.display).toBe(true);
+	});
+
 	it("lets a parent's notice interrupt a streaming child without steering it as a request", async () => {
 		const { bridge, steered } = makeBridge(true);
 		await bridge.deliver({ id: "n1", from: "Main", to: "Child", body: "watcher: job ended", ts: 1, notice: true });

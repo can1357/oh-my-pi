@@ -132,7 +132,7 @@ export class IrcBridge {
 		void pending.finally(() => this.#pendingReplies.delete(pending));
 	}
 
-	/** Takes interrupts before asides, optionally keeping peer messages, broadcasts and notices for a wake turn. */
+	/** Takes interrupts before asides, optionally keeping peer messages, broadcasts and updates for a wake turn. */
 	drainPending(options?: { keepPeerMessages?: boolean }): AgentMessage[] {
 		if (options?.keepPeerMessages) {
 			const isPeer = (record: AgentMessage) => this.isPeerMessage(record);
@@ -212,7 +212,7 @@ export class IrcBridge {
 		return records;
 	}
 
-	/** Delivers without awaiting a wake turn. Before the first assignment, parent notices join its context. */
+	/** Delivers without awaiting a wake turn. Before the first assignment, parent updates join its context. */
 	async deliver(msg: IrcMessage, awaitingAssignment = false): Promise<"injected" | "woken"> {
 		if (this.#host.isDisposed()) throw new Error("Recipient session is disposed.");
 		const streaming = this.#host.isStreaming();
@@ -220,9 +220,7 @@ export class IrcBridge {
 		const registry = AgentRegistry.global();
 		const parentId = registry.get(msg.to)?.parentId;
 		const fromParent = parentId === msg.from;
-		// A subagent's result answers its parent, and its run may be waiting on its
-		// own descendants, whose questions it must see in-run. Broadcasts and
-		// notices from either can interrupt work but must not replace a finished report.
+		// A subagent may be waiting on its descendants, so it must see their questions during the run.
 		let fromDescendant = false;
 		const seen = new Set<string>();
 		for (
@@ -249,25 +247,23 @@ export class IrcBridge {
 			}
 			walked.add(id);
 		}
+		// Even a parent's or descendant's update must not replace a finished report or trigger a reply.
+		const update = msg.progress === true || msg.notice === true;
 		const peerMessage =
-			parentId !== undefined && (msg.broadcast === true || msg.notice === true || (!fromParent && !fromDescendant));
-		// An idle subagent runs a monitored wake turn whose output is relayed
-		// back to the sender (task executor `relayWakeTurnOutput`); the main
-		// agent, mid-turn asides, relays, broadcast legs and progress notes have no such relay.
+			parentId !== undefined && (msg.broadcast === true || update || (!fromParent && !fromDescendant));
+		// Only direct requests to an idle subagent get a wake-turn relay (task executor `relayWakeTurnOutput`).
 		const relayOnStop =
 			!streaming &&
 			!planModeIdle &&
 			msg.to !== MAIN_AGENT_ID &&
 			msg.wakeRelay !== true &&
 			msg.broadcast !== true &&
-			msg.progress !== true &&
-			msg.notice !== true;
+			!update;
 		// A progress note, or a broadcast leg from a peer rather than the
 		// recipient's ancestor, asks nothing of the recipient, so a busy one reads
 		// it at its next step boundary without being interrupted.
 		const quiet = msg.progress === true || (msg.broadcast === true && !fromAncestor);
-		// A direct message from the parent steers a busy child as a request the parent waits on; a notice from the
-		// parent asks nothing, so it interrupts like a peer's message and is never such a request.
+		// Consuming a parent steer registers a job that sends the turn's result to the parent.
 		const parentRequest = fromParent && !peerMessage;
 		// The body is agent-authored (a peer's message, or a wake relay's
 		// `<task-result>` around a subagent's output), so it must not close the
@@ -300,13 +296,13 @@ export class IrcBridge {
 				...(msg.progress ? { progress: true } : {}),
 				...(msg.notice ? { notice: true } : {}),
 				// Marks a request of the parent's, which a rebuilt context keeps (session-context `isRolloverRequestEntry`).
-				...(fromParent && msg.notice !== true ? { fromParent: true } : {}),
+				...(fromParent && !update ? { fromParent: true } : {}),
 			},
 			attribution: "agent",
 			timestamp: msg.ts,
 		};
-		// A parent's startup notice belongs with the assignment. Only later notices risk replacing its report.
-		if (peerMessage && !(awaitingAssignment && fromParent && msg.notice)) this.#peerMessages.add(record);
+		// A parent's startup update belongs with the assignment. Only later updates risk replacing its report.
+		if (peerMessage && !(awaitingAssignment && fromParent && update)) this.#peerMessages.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 		if (streaming) {
 			if (parentRequest) {

@@ -23,11 +23,12 @@ const workspace = useMockWorkspace("omp-irc-before-assignment-", MOCK_API_SOURCE
 it.each([
 	{ label: "the parent", from: MAIN_AGENT_ID, ownTurn: false },
 	{ label: "a peer", from: "SiblingScout", ownTurn: true },
+	{ label: "a parent progress note", from: MAIN_AGENT_ID, ownTurn: false, progress: true },
 	{ label: "a direct parent notice", from: MAIN_AGENT_ID, ownTurn: false, notice: true },
 	{ label: "a parked parent notice", from: MAIN_AGENT_ID, ownTurn: false, notice: true, parked: true },
 ])(
 	"delivers the assignment when $label reaches the subagent during startup",
-	async ({ from, ownTurn, notice, parked }) => {
+	async ({ from, ownTurn, notice, parked, progress }) => {
 		const cwd = workspace.join("home", "work");
 		const artifactsDir = workspace.join("artifacts");
 
@@ -45,7 +46,8 @@ it.each([
 		const authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("mock", "test-key");
 		const modelRegistry = new ModelRegistry(authStorage);
-		const message = { from, to: AGENT_ID, body: notice ? "Build finished." : IRC_BODY, notice };
+		const body = notice ? "Build finished." : progress ? "Build started." : IRC_BODY;
+		const message = { from, to: AGENT_ID, body, notice, progress };
 		const requests: string[] = [];
 		const ircSeen = Promise.withResolvers<void>();
 		const mock = createMockModel({
@@ -105,10 +107,9 @@ it.each([
 			// waits for a turn of its own after the run, whose result must not answer the peer.
 			expect(requests.every(request => request.includes(ASSIGNMENT))).toBe(true);
 			expect(requests[0]!.includes(message.body)).toBe(!ownTurn);
-			if (notice) {
-				expect(requests[0]).toContain("no reply is expected");
-				expect(requests).toHaveLength(1);
-			}
+			if (notice) expect(requests[0]).toContain("no reply is expected");
+			if (progress) expect(requests[0]).toContain("reply follows later");
+			if (notice || progress) expect(requests).toHaveLength(1);
 		} finally {
 			authStorage.close();
 		}

@@ -4,8 +4,7 @@
 
 ### Added
 
-- `/live` calls now end after 10 minutes without speech or agent work, so a forgotten or muted call stops billing by the minute. Set `live.idleStopMinutes` to change the wait, or `0` to keep calls open ([#23409](https://github.com/can1357/oh-my-pi/pull/23409) by [@camjac251](https://github.com/camjac251)).
-- Write to `agent://<id>?notice` to wake a peer without requesting a reply, answering an open question or relaying the peer's output back to you ([#21868](https://github.com/can1357/oh-my-pi/pull/21868) by [@itskaism](https://github.com/itskaism)).
+- Use `agent://<id>?notice` to wake a peer without requesting or sending a reply. Late `?progress` updates no longer replace subagent reports ([#21868](https://github.com/can1357/oh-my-pi/pull/21868) by [@itskaism](https://github.com/itskaism)).
 - Added `encryptedReasoningTrace` to the `models.yml` compat overrides, so SubQ models served through a custom provider can opt into redacted `rt1` reasoning traces ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
 - In Tern, Switch model on an agent card accepts suffixes such as `:high:fast`. Select several running or queued agents to steer, stop, kill, or switch their models together.
 - Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
