@@ -67,6 +67,7 @@ export interface WriteDetails {
 		readonly outcome?: "applied" | "declined" | "unchanged";
 		readonly effective?: string;
 		readonly presetEdit?: string;
+		readonly sessionEdit?: true;
 	};
 	readonly touchesNoFiles?: boolean;
 }
@@ -363,6 +364,7 @@ function cfgView(url: string, content: string | undefined, result: ToolResult<Wr
 	if (details?.outcome === "declined") badges.push({ label: "declined", color: "warning" });
 	if (details?.outcome === "unchanged") badges.push({ label: "unchanged", color: "muted" });
 	if (details?.presetEdit !== undefined) badges.push({ label: "preset edit", color: "warning" });
+	if (details?.sessionEdit) badges.push({ label: "session edit", color: "warning" });
 	const icon =
 		result === undefined
 			? "pending"
@@ -388,6 +390,7 @@ function cfgView(url: string, content: string | undefined, result: ToolResult<Wr
 	if (details?.outcome === "declined") label.push({ t: " " }, { s: "warning strong", t: "declined" });
 	if (details?.outcome === "unchanged") label.push({ t: " " }, { s: "muted", t: "unchanged" });
 	if (details?.presetEdit !== undefined) label.push({ t: " " }, { s: "warning strong", t: "preset edit" });
+	if (details?.sessionEdit) label.push({ t: " " }, { s: "warning strong", t: "session edit" });
 	const next: TspSpan = {
 		s: "toolOutput",
 		t: cleanText(details?.value ?? content?.trim() ?? "…"),
