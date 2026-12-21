@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { TaskTool, taskSchema } from "@oh-my-pi/pi-coding-agent/task";
 import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { cfgTaskPerCallModel, cfgTaskPerCallModelAllow } from "@oh-my-pi/pi-coding-agent/task/settings";
@@ -214,6 +215,48 @@ describe("task spawn validation", () => {
 		controller.abort();
 		// Without the signal the call waits on discovery until the test times out.
 		await pending;
+	});
+
+	it("shows a background spawn canceled during model discovery as aborted, not failed", async () => {
+		const scout = loadBundledAgents().find(agent => agent.name === "scout");
+		if (!scout) throw new Error("Expected the bundled scout agent");
+		mockDiscovery([scout]);
+		const target = createMockModel({ id: "target" });
+		const manager = new AsyncJobManager({});
+		const session = createSession({ "task.perCallModel": "on", modelRoles: { review: "mock/target" } });
+		const running = Promise.withResolvers<void>();
+		let waits = 0;
+		Object.assign(session, {
+			asyncJobManager: manager,
+			modelRegistry: {
+				getAll: () => [target],
+				getAvailable: () => [target],
+				// The tool's own preflight settles; the background run's then waits on discovery.
+				awaitBackgroundRefresh: () => {
+					if (++waits === 1) return Promise.resolve();
+					running.resolve();
+					return Promise.withResolvers<void>().promise;
+				},
+				isBackgroundRefreshPending: () => true,
+			},
+		});
+		const statuses: (string | undefined)[] = [];
+		try {
+			const tool = await TaskTool.create(session);
+			await tool.execute(
+				"tool-call",
+				{ agent: "scout", task: "Map auth.", solutionSpace: "focused inspection", model: "@review" },
+				undefined,
+				update => statuses.push(update.details?.progress?.[0]?.status),
+			);
+			await running.promise;
+			const job = manager.getAllJobs()[0]!;
+			manager.cancel(job.id);
+			await job.promise;
+			expect(statuses.at(-1)).toBe("aborted");
+		} finally {
+			await manager.dispose();
+		}
 	});
 
 	it("advertises approved selectors only while task.perCallModel is on", async () => {

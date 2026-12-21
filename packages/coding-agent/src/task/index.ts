@@ -1784,7 +1784,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						(singleResult.aborted ?? false) ||
 						singleResult.exitCode !== 0 ||
 						singleResult.error !== undefined;
-					progress.status = singleResult?.aborted ? "aborted" : resultFailed ? "failed" : "completed";
+					// A cancel during model discovery settles the spawn before there is a child result to mark aborted.
+					const aborted = singleResult ? singleResult.aborted === true : runSignal.aborted;
+					progress.status = aborted ? "aborted" : resultFailed ? "failed" : "completed";
 					progress.durationMs = singleResult?.durationMs ?? Math.max(0, Date.now() - startedAt);
 					progress.tokens = singleResult?.tokens ?? 0;
 					progress.requests = singleResult?.requests ?? 0;

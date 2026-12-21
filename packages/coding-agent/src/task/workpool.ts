@@ -425,7 +425,8 @@ export class WorkPool {
 					}
 				} catch (error) {
 					const output = error instanceof Error ? error.message : String(error);
-					return this.#settleTurn(agent, batch, { exitCode: 1, output, error: output });
+					// A cancel can reject before the executor has a result to report it with.
+					return this.#settleTurn(agent, batch, { exitCode: 1, output, error: output, aborted: signal.aborted });
 				}
 				return this.#settleTurn(agent, batch, result);
 			},

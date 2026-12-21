@@ -17,6 +17,7 @@ import type { AgentDefinition } from "../../src/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { WorkPool, WorkPoolRegistry } from "../../src/task/workpool";
 import type { ToolSession } from "../../src/tools";
+import { untilAborted } from "@oh-my-pi/pi-utils";
 
 const AGENT: AgentDefinition = {
 	name: "scout",
@@ -228,6 +229,23 @@ describe("WorkPool dispatch", () => {
 		expect(followUp?.message).not.toContain("todo");
 		follow.resolve();
 		await finishPool(session, workpool);
+	});
+
+	it("reports a batch canceled while its worker still discovers models as cancelled, not failed", async () => {
+		const session = makeSession([], 1);
+		const discovering = Promise.withResolvers<void>();
+		// Preflight rejects the way an aborted catalog wait does, before the executor has a result to return.
+		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(request => {
+			discovering.resolve();
+			return untilAborted(request.signal, Promise.withResolvers<StructuredSubagentResult>().promise);
+		});
+		const workpool = pool(session, "canceled", "@review");
+		workpool.push(["first"]);
+		await discovering.promise;
+		session.asyncJobManager?.cancel(workpool.batches[0]!.jobId, { ownerId: "Main" });
+		await until(() => workpool.batches[0]?.status !== "running");
+		expect(workpool.batches[0]?.status).toBe("cancelled");
+		expect(workpool.items[0]?.status).toBe("cancelled");
 	});
 
 	it("marks only the submitted error item failed after a mixed-result batch", async () => {
