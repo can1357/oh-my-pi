@@ -361,6 +361,7 @@ mod sys {
 	use std::{ffi::CStr, io, mem, ptr};
 
 	use bstr::BString;
+	use omp_builtins::proc_sys;
 
 	use super::{ProcInfo, ProcState};
 
@@ -406,34 +407,61 @@ mod sys {
 	}
 
 	pub fn info(pid: i32) -> Option<ProcInfo> {
-		let bi = bsdinfo(pid)?;
-		// SAFETY: plain syscall without pointer arguments.
-		let sid = unsafe { libc::getsid(pid) };
+		let Some(bi) = bsdinfo(pid) else {
+			// The kernel keeps this record of another user's process from us.
+			// Such a process still links ours to their ancestors.
+			return any_users_info(pid);
+		};
 		let name = c_name(&bi.pbi_name);
 		let name = if name.is_empty() {
 			c_name(&bi.pbi_comm)
 		} else {
 			name
 		};
-		let state = match bi.pbi_status {
+		Some(ProcInfo {
+			pid,
+			ppid: bi.pbi_ppid as i32,
+			pgid: bi.pbi_pgid as i32,
+			sid: session(pid),
+			state: state(bi.pbi_status),
+			name: BString::from(name),
+			start: start(bi.pbi_start_tvsec, bi.pbi_start_tvusec),
+		})
+	}
+
+	/// `pid` from the record that is open to every user, with the same start
+	/// time as in the full one; the name is cut to 16 bytes.
+	fn any_users_info(pid: i32) -> Option<ProcInfo> {
+		let record = proc_sys::kinfo_proc(pid)?;
+		let (seconds, micros) = record.start_time()?;
+		Some(ProcInfo {
+			pid,
+			ppid: record.ppid(),
+			pgid: record.pgid(),
+			sid: session(pid),
+			state: state(record.status()),
+			name: BString::from(record.comm()),
+			start: start(seconds, micros),
+		})
+	}
+
+	fn session(pid: i32) -> i32 {
+		// SAFETY: plain syscall without pointer arguments.
+		unsafe { libc::getsid(pid) }
+	}
+
+	const fn state(status: u32) -> ProcState {
+		match status {
 			2 => ProcState::Running,  // SRUN
 			3 => ProcState::Sleeping, // SSLEEP
 			4 => ProcState::Stopped,  // SSTOP
 			5 => ProcState::Zombie,   // SZOMB
 			_ => ProcState::Other,
-		};
-		Some(ProcInfo {
-			pid,
-			ppid: bi.pbi_ppid as i32,
-			pgid: bi.pbi_pgid as i32,
-			sid,
-			state,
-			name: BString::from(name),
-			start: bi
-				.pbi_start_tvsec
-				.saturating_mul(1_000_000)
-				.saturating_add(bi.pbi_start_tvusec),
-		})
+		}
+	}
+
+	const fn start(seconds: u64, micros: u64) -> u64 {
+		seconds.saturating_mul(1_000_000).saturating_add(micros)
 	}
 
 	pub fn now() -> io::Result<u64> {
@@ -522,5 +550,46 @@ mod tests {
 		assert!(signal_pinned(&p, Signal::Kill).unwrap());
 		let status = child.wait().unwrap();
 		assert!(!status.success());
+	}
+
+	/// A process of root's, such as `sudo`, links what a service runs to the
+	/// service, and a command to what it started.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_process_of_roots_links_ours_below_it_to_ours_above() {
+		use std::{io::BufRead as _, process::Stdio};
+
+		let (mut window, terminal) = crate::testkit::login::below_login();
+		let mut window = window
+			.args(["/bin/sh", "-c", "echo $$; read -r _"])
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut line = String::new();
+		std::io::BufReader::new(window.stdout.take().unwrap())
+			.read_line(&mut line)
+			.unwrap();
+		let below: i32 = line
+			.trim()
+			.parse()
+			.unwrap_or_else(|_| panic!("the process below login gave no pid: {line:?}"));
+
+		let table = list().unwrap();
+		let find = |pid: i32| table.iter().find(|p| p.pid == pid);
+		let above = find(window.id() as i32).expect("the process above login");
+		let below = find(below).expect("the process below login");
+		let login = find(below.ppid).expect("no record of login");
+		assert_eq!((login.name.as_slice(), login.ppid), (&b"login"[..], above.pid));
+		// The process above leads the group and the session of all three.
+		assert_eq!((login.pgid, login.sid), (above.pid, above.pid));
+		assert!(
+			above.start <= login.start && login.start <= below.start,
+			"{above:?} {login:?} {below:?}"
+		);
+
+		// Hangs up on all three. After a newline, macOS would hold the exiting
+		// `sh` until somebody reads the terminal's echo.
+		drop(terminal);
+		window.wait().unwrap();
 	}
 }

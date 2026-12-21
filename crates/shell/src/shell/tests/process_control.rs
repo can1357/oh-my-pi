@@ -1494,6 +1494,60 @@ async fn kill_builtin_refuses_ancestors_but_not_unrelated_processes() {
 	assert!(output.contains("child=0"), "an unrelated child must remain signallable: {output:?}");
 }
 
+/// A terminal window on macOS runs its shell below `login`, a process of
+/// root's, and the window is above that. This test's shell runs below a
+/// `login`, in a test process of its own.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn kill_builtin_below_login_reaches_others_but_no_ancestor() {
+	use std::process::Stdio;
+
+	use crate::testkit::login::{ABOVE_LOGIN, below_login};
+	const NAME: &str =
+		"shell::tests::process_control::kill_builtin_below_login_reaches_others_but_no_ancestor";
+	let Ok(above) = std::env::var(ABOVE_LOGIN) else {
+		let (window, _terminal) = below_login();
+		let output = Command::from(window)
+			.arg(std::env::current_exe().expect("current test executable"))
+			.args(["--exact", NAME, "--nocapture"])
+			.output()
+			.await
+			.expect("the run below login");
+		let (out, err) =
+			(String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+		// Not the exit status: `login` ends with 0 whatever its command did.
+		assert!(out.contains("test result: ok. 1 passed"), "below login:\n{out}\n{err}");
+		return;
+	};
+	// SAFETY: getppid has no preconditions.
+	let parent = unsafe { libc::getppid() };
+	let owner = Command::new("/bin/ps")
+		.args(["-o", "uid=", "-p", &parent.to_string()])
+		.output()
+		.await
+		.expect("start ps");
+	assert_eq!(String::from_utf8_lossy(&owner.stdout).trim(), "0", "root's process is between");
+	// Not started by the shell, which signals its own jobs without the guard.
+	// It lives until this test closes its input.
+	let mut other = std::process::Command::new("/bin/cat")
+		.stdin(Stdio::piped())
+		.stdout(Stdio::null())
+		.spawn()
+		.expect("start cat");
+	// `CONT` harms nothing where the guard lets it through.
+	let (_, output) = execute_captured(format!(
+		"kill -CONT {}; echo other=$?; kill -CONT {above}; echo above=$?",
+		other.id()
+	))
+	.await;
+	let lived = other.try_wait().expect("the state of cat").is_none();
+	other.wait().expect("the end of cat");
+	assert!(lived, "cat ended before both signals were judged");
+	assert!(output.starts_with("other=0\n"), "a process that is no ancestor: {output:?}");
+	assert!(output.contains("refusing to signal the shell process"), "the ancestor: {output:?}");
+	assert!(output.ends_with("above=1\n"), "the ancestor: {output:?}");
+}
+
 /// `pkill` removes the shell PID from the candidate set before sending the
 /// selected signal, even when that PID is requested explicitly.
 #[tokio::test(flavor = "multi_thread")]

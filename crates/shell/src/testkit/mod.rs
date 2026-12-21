@@ -10,12 +10,15 @@
 //! - [`store_conformance`]: the `StateStore` contract, for any store.
 //! - `program` (Unix): a program a test writes and then runs, written so that
 //!   no other test's child can make the kernel refuse to run it.
+//! - `login` (macOS): a process of root's between two of the test user's.
 //! - [`golden`]: the golden event checker.
 
 mod conformance;
 pub mod fault;
 pub mod golden;
 mod host;
+#[cfg(target_os = "macos")]
+pub mod login;
 mod memfs;
 #[cfg(unix)]
 pub mod program;
