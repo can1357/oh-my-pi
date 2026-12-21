@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { serialize } from "bun:jsc";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,6 +15,7 @@ import * as agentParser from "@oh-my-pi/pi-coding-agent/task/agents";
 import { discoverAgents } from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createAgentFileCache } from "@oh-my-pi/pi-coding-agent/task/discovery-cache";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import packageJson from "../../package.json" with { type: "json" };
 
 function markdown(
 	name: string,
@@ -22,15 +24,25 @@ function markdown(
 	model?: string,
 	tools?: string,
 	skills?: string,
+	restrictTools?: boolean,
 ): string {
 	const fields = [`name: ${name}`, `description: ${description}`];
 	if (model) fields.push(`model: ${model}`);
 	if (tools) fields.push(`tools: ${tools}`);
 	if (skills) fields.push(`skills: ${skills}`);
+	if (restrictTools) fields.push("restrictTools: true");
 	return ["---", ...fields, "---", body].join("\n");
 }
 
-const OMP_AGENT_MD = markdown("omp-test-agent", "OMP-native test agent.", "You are an OMP task agent.");
+const OMP_AGENT_MD = markdown(
+	"omp-test-agent",
+	"OMP-native test agent.",
+	"You are an OMP task agent.",
+	undefined,
+	"read",
+	undefined,
+	true,
+);
 const CLAUDE_AGENT_MD = markdown("cc-test-agent", "Claude Code agent.", "body", "sonnet", "Read, Grep");
 
 async function writeAgent(root: string, name: string, body: string): Promise<void> {
@@ -131,7 +143,31 @@ describe("discoverAgents", () => {
 
 		expect(names).toContain("omp-test-agent");
 		expect(names).not.toContain("cc-test-agent");
+		expect(agents.find(agent => agent.name === "omp-test-agent")?.restrictTools).toBe(true);
 		expect(projectAgentsDir).toBe(path.join(projectDir, ".omp", "agents"));
+	});
+
+	test("reparses cached agents from before restrictTools", async () => {
+		const file = path.join(projectDir, "probe.md");
+		const snapshot = path.join(tempHome, "agents.bin");
+		await Bun.write(file, OMP_AGENT_MD);
+		const stat = await fs.stat(file, { bigint: true });
+		const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+		const agent = {
+			name: "omp-test-agent",
+			description: "OMP-native test agent.",
+			systemPrompt: "You are an OMP task agent.",
+			source: "project",
+			filePath: file,
+			tools: ["read"],
+		};
+		const entries = new Map([[file, { signature, agent }]]);
+		await Bun.write(
+			snapshot,
+			serialize({ version: `${packageJson.version}:4`, entries }, { binaryType: "nodebuffer" }),
+		);
+
+		expect((await createAgentFileCache(snapshot).load(file, "project"))?.restrictTools).toBe(true);
 	});
 
 	test("reuses a persisted parse, but reparses a same-size edit with a restored mtime", async () => {

@@ -6200,6 +6200,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			outputSchema: entry.outputSchema,
 			outputSchemaMode: entry.outputSchemaMode,
 			restrictToolNames: entry.restrictToolNames,
+			strictToolAllowlist: entry.strictToolAllowlist,
 			mcpServers: entry.mcpServers,
 			readSummarize: entry.readSummarize,
 			memory: entry.memory,
