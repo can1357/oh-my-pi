@@ -4,6 +4,65 @@ provider "kilo" {
 	default-model "anthropic/claude-opus-5"
 	env "KILO_API_KEY"
 	discovery label="Kilo Gateway" allow-unauthenticated=#true
+	kind-apis {
+		stt "openrouter-transcriptions"
+	}
+
+	// Kilo Gateway's `/audio/transcriptions` takes OpenRouter's JSON `input_audio`
+	// body, which Kilo's own clients send; `/models` lists no STT rows, so they are authored.
+	// Billing is per audio duration, which has no catalog cost axis.
+	seed api="openrouter-transcriptions" base-url="https://api.kilo.ai/api/gateway" bundle="always" {
+		model "nvidia/parakeet-tdt-0.6b-v3" name="NVIDIA: Parakeet TDT 0.6B v3" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "openai/whisper-large-v3-turbo" name="OpenAI: Whisper Large V3 Turbo" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "openai/gpt-4o-mini-transcribe" name="OpenAI: GPT-4o Mini Transcribe" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "google/chirp-3" name="Google: Chirp 3" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		// Free dictation: Kilo's transcription models are all paid, but this free
+		// audio-input chat model transcribes through chat completions with an
+		// `input_audio` part (cost 0, live 2026-11-13).
+		model "nemotron-omni-transcribe" name="NVIDIA: Nemotron 3 Nano Omni (free, transcribe)" api="openai-chat-transcribe" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+			request-model-id "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+		}
+	}
+	models "nvidia/parakeet-tdt-0.6b-v3" "openai/whisper-large-v3-turbo" "openai/gpt-4o-mini-transcribe" \
+		"google/chirp-3" "nemotron-omni-transcribe" {
+		kind "stt"
+	}
+	// Billed per audio second, which the zero token rates cannot express: keep
+	// the picker from listing these rows as free.
+	models "nvidia/parakeet-tdt-0.6b-v3" "openai/whisper-large-v3-turbo" "openai/gpt-4o-mini-transcribe" \
+		"google/chirp-3" {
+		pricing-status "variable"
+	}
+
 
 	// Replaces the reasoning-gated K2.6 stream-idle baseline.
 	models "moonshotai/kimi-k2.6" {

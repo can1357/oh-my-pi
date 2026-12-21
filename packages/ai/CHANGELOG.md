@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `openrouter-transcriptions` (Kilo Gateway) and `openai-chat-transcribe` (audio-capable chat models) transcription runners ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
+- HTTP 400/413 request dumps replace recorded `input_audio` data with a length marker ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

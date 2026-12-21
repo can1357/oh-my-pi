@@ -65,12 +65,14 @@ export function userContext(content: string, timestamp = 0): Context {
 	return { messages: [{ role: "user", content, timestamp }] };
 }
 
-interface CapturedRequest {
+export interface CapturedRequest {
 	url: string;
 	method: string | undefined;
 	headers: Headers;
 	body: unknown;
 	signal: AbortSignal | null | undefined;
+	/** The proxy the request was routed through (Bun's `proxy` fetch option). */
+	proxy: unknown;
 }
 
 export function captureFetch(respond: (request: CapturedRequest) => Response | Promise<Response>) {
@@ -84,6 +86,7 @@ export function captureFetch(respond: (request: CapturedRequest) => Response | P
 			headers,
 			body: json === undefined ? init?.body : (JSON.parse(json) as unknown),
 			signal: init?.signal,
+			proxy: init && "proxy" in init ? init.proxy : undefined,
 		};
 		requests.push(request);
 		return respond(request);

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Kilo Gateway speech-to-text rows (Parakeet TDT 0.6B v3, Whisper Large V3 Turbo, GPT-4o Mini Transcribe, Chirp 3) and a free `nemotron-omni-transcribe` row that transcribes through the free Nemotron 3 Nano Omni chat model ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
