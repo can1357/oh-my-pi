@@ -285,6 +285,7 @@ describe("/panel slash command", () => {
 				sessionManager: { getCwd: () => process.cwd() },
 				setSlashCommands: () => {},
 			},
+			{ plan: true, loop: false, goal: false },
 			async () => [],
 		);
 		const advertised = toAcpAvailableCommands(commands).find(command => command.name === "panel");
