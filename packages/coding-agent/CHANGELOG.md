@@ -472,6 +472,7 @@
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
 - `learn` no longer reports an error, or asks for write approval, when a model fills the optional `skill` field with blank placeholders on a lesson-only call ([#22888](https://github.com/can1357/oh-my-pi/issues/22888))
+- A `/skill:<name>` submission's reply now streams below its skill card instead of above it ([#22861](https://github.com/can1357/oh-my-pi/issues/22861))
 
 ## [19.6.1] - 2026-12-14
 
