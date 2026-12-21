@@ -490,7 +490,6 @@ describe("websocket tunnel close classification", () => {
 		"websocket closed (1006)",
 		"websocket closed (1012)",
 		"websocket closed (1013)",
-		"websocket pong timeout",
 		"tunnel closed before the response ended",
 		"tunnel response was cut short",
 	])("classifies %j as a retriable transient stream drop", errorMessage => {
