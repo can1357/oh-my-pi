@@ -54,6 +54,7 @@
 - `read` returns URLs served as shell scripts or config files (`application/x-sh`, `application/x-shellscript`, `application/yaml`, `application/toml`, and similar) as text instead of a binary notice ([#23109](https://github.com/can1357/oh-my-pi/issues/23109)).
 - `/session info` no longer prints `Title: undefined` for an unnamed session in RPC, ACP, and a focused subagent view ([#22975](https://github.com/can1357/oh-my-pi/issues/22975))
 - With `core.fileMode=false` (git's default on Windows), eval `commit` no longer drops or adds executable bits on text-only edits; files keep their committed mode as with `git commit` ([#22893](https://github.com/can1357/oh-my-pi/issues/22893))
+- With `core.symlinks=false` (git's default on Windows), eval `commit` keeps a symlink checked out as a plain file as a symlink when its target text is edited, as `git add` does, instead of committing it as a regular file ([#22923](https://github.com/can1357/oh-my-pi/issues/22923))
 - Fixed extensions in compiled binaries failing to import `@oh-my-pi/pi-coding-agent/goals/guided-interview` (and other `goals` modules) ([#22268](https://github.com/can1357/oh-my-pi/issues/22268))
 - A subagent whose provider ends the turn aborted without an error message is now reported as "Aborted with no reported cause" instead of "Cancelled by caller" when nobody cancelled it ([#23574](https://github.com/can1357/oh-my-pi/issues/23574)).
 - `@` completion no longer lists a running session twice, once as a peer and once from history
