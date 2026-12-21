@@ -472,7 +472,7 @@ describe("delta tunnel against the gateway tunnel server", () => {
 });
 
 function gateZstd(method: "zstdCompress" | "zstdDecompress") {
-	type Codec = (...args: Parameters<typeof zlib.zstdCompress>) => void;
+	type Codec = (input: zlib.InputType, options: zlib.ZstdOptions, callback: zlib.CompressCallback) => void;
 	const codecs: Record<typeof method, Codec> = zlib;
 	const original = codecs[method];
 	const pending = Promise.withResolvers<zlib.ZstdOptions>();
@@ -623,9 +623,10 @@ describe("gateway tunnel server", () => {
 		await resumed.promise;
 		expect(dictionary).toEqual(new Uint8Array(first.length));
 		expect(endpoint.bodies).toEqual([ENCODER.encode(first)]);
-		expect(writes.mock.calls.map(([frame]) => decodeTunnelFrame(frame as Uint8Array))).toMatchObject([
-			{ type: "res_err", seq: 3, code: "busy" },
-		]);
+		expect(writes).toHaveBeenCalledTimes(1);
+		const frame = writes.mock.calls[0][0];
+		if (!(frame instanceof Uint8Array)) throw new Error("Expected a binary tunnel frame");
+		expect(decodeTunnelFrame(frame)).toMatchObject({ type: "res_err", seq: 3, code: "busy" });
 	});
 
 	it("refuses a bad delta, forgets the anchor, and serves the full resend", async () => {
