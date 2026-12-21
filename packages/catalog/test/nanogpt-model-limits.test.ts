@@ -52,22 +52,31 @@ describe("nanogpt model limits mapping", () => {
 				id: "gpt-5.4-mini",
 				context_length: 300_000,
 				max_output_tokens: 64_000,
+				capabilities: { vision: false },
 				pricing: { prompt: 0.8, completion: 4.8, ...PER_M },
 			},
-			// Not bundled: the live name and limits are all there is.
-			{ id: "nimbz/gemma-4-31b-v2", name: "Gemma 4 V2 31B", context_length: 65_536, max_output_tokens: 8_192 },
+			// Not bundled: the live name, limits and image support are all there is.
+			{
+				id: "nimbz/gemma-4-31b-v2",
+				name: "Gemma 4 V2 31B",
+				context_length: 65_536,
+				max_output_tokens: 8_192,
+				capabilities: { vision: true },
+			},
 		]);
 		const argon = models.get("google/gemini-4-argon")!.cost;
 		expect([argon.input, argon.output]).toEqual([2, 10]);
 		expect(argon.cacheRead).toBeCloseTo(0.1, 10);
 		expect(argon.cacheWrite).toBeCloseTo(0.1875, 10);
 		expect(models.get("gpt-5.4-mini")).toMatchObject({
+			input: ["text", "image"],
 			cost: { input: 0.8, output: 4.8, cacheRead: 0.075, cacheWrite: 0 },
 			contextWindow: 300_000,
 			maxTokens: 64_000,
 		});
 		expect(models.get("nimbz/gemma-4-31b-v2")).toMatchObject({
 			name: "Gemma 4 V2 31B",
+			input: ["text", "image"],
 			contextWindow: 65_536,
 			maxTokens: 8_192,
 		});
