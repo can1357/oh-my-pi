@@ -2,10 +2,11 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { pickDefaultAvailableModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
 import { CacheWarmer, promptCacheTtlMs } from "../src/session/cache-warmer";
-import { offlineFetch, useRegistryFixture, writeProviders } from "./helpers/t-model-3";
+import { offlineFetch, providerIds, useRegistryFixture, writeProviders } from "./helpers/t-model-3";
 
 const OPUS = "us.anthropic.claude-opus-4-8";
 const SHORT: SimpleStreamOptions = { cacheRetention: "short" };
@@ -96,6 +97,132 @@ describe("ModelRegistry default custom models config", () => {
 				file === winner ? `https://${file}.example.com/v1` : undefined,
 			);
 		}
+	});
+
+	test("cold Stencil rows follow the deployment without flattening native wire paths", async () => {
+		const previous = Bun.env.STENCIL_CLOUD_URL;
+		try {
+			Bun.env.STENCIL_CLOUD_URL = "http://localhost:9876/gateway/v1/";
+			for (const configured of [false, true]) {
+				const origin = configured ? "https://explicit.example" : "http://localhost:9876/gateway";
+				const path = await writeProviders(
+					fx.dir.join("models.yml"),
+					configured ? { stencil: { baseUrl: origin } } : {},
+				);
+				const registry = new ModelRegistry(fx.auth, path, { fetch: offlineFetch });
+				for (const [id, suffix] of [
+					["deepseek/deepseek-v4.1-flash", "/v1"],
+					["openai/gpt-6.2-sol", "/v1"],
+					["anthropic/claude-opus-5-5", ""],
+					["jev-latest", ""],
+				] as const) {
+					expect(registry.find("stencil", id)?.baseUrl).toBe(origin + suffix);
+				}
+			}
+		} finally {
+			if (previous === undefined) delete Bun.env.STENCIL_CLOUD_URL;
+			else Bun.env.STENCIL_CLOUD_URL = previous;
+		}
+	});
+
+	test("a Stencil login without a pass can select Glimmer without inheriting pass chat models or judges", async () => {
+		const provider = "stencil";
+		const id = "meta/muse-glimmer-1.5";
+		const access = "stencil-account";
+		await fx.auth.credentials.set(provider, {
+			type: "oauth",
+			access,
+			refresh: "refresh-test",
+			expires: Date.now() + 3_600_000,
+			accountId: "free-account",
+		});
+		const path = fx.dir.join("models.yml");
+		const registry = new ModelRegistry(fx.auth, path, {
+			fetch: async (_url, init) => {
+				if (new Headers(init?.headers).get("authorization") !== `Bearer ${access}`) {
+					return new Response("Unauthorized", { status: 401 });
+				}
+				return Response.json({
+					data: [
+						{
+							id,
+							poolTier: "free",
+							contextWindow: 1_048_576,
+							capabilities: ["streaming", "tools", "vision", "reasoning"],
+						},
+					],
+				});
+			},
+		});
+		await registry.refreshProvider(provider, "online");
+		expect(providerIds(registry, provider)).toEqual([id]);
+		const selected = pickDefaultAvailableModel(registry.getAvailableForProviders(new Set([provider])))!;
+		expect(selected).toMatchObject({
+			id,
+			api: "openai-completions",
+			pricingStatus: "free",
+			input: ["text", "image"],
+			supportsTools: true,
+			thinking: { efforts: ["low", "medium", "high", "xhigh"], defaultLevel: "xhigh" },
+		});
+		expect(await registry.getApiKey(selected)).toBe(access);
+		const warm = new ModelRegistry(fx.auth, path, { fetch: offlineFetch });
+		await warm.hydrateCredentialScopedModelCaches(new Set([provider]));
+		expect(providerIds(warm, provider)).toEqual([id]);
+	});
+
+	test.each(["direct", "pi-native"] as const)("warm Stencil %s discovery isolates Max speeds", async transport => {
+		const provider = "stencil";
+		const id = "openai/gpt-6.2-sol";
+		const baseUrl = "https://pass.example.test";
+		const path = await writeProviders(fx.dir.join("models.yml"), {
+			stencil: transport === "direct" ? { baseUrl } : { baseUrl, transport },
+		});
+		const maxKey = "sk-omp-max-test";
+		fx.auth.keys.setRuntime(provider, maxKey);
+		const registry = new ModelRegistry(fx.auth, path, {
+			fetch: async (url, init) => {
+				expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${maxKey}`);
+				if (transport === "direct") {
+					expect(String(url)).toBe(`${baseUrl}/v1/models`);
+					return Response.json({ data: [{ id, capabilities: ["streaming", "fast", "ultrafast"] }] });
+				}
+				expect(String(url)).toBe(`${baseUrl}/v1/pi/models`);
+				return Response.json({
+					models: [
+						{
+							provider,
+							id,
+							name: "Sol",
+							api: "openai-responses",
+							input: ["text"],
+							reasoning: true,
+							contextWindow: 128_000,
+							maxTokens: 32_000,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							serviceTiers: ["priority", "ultrafast"],
+						},
+					],
+				});
+			},
+		});
+		await registry.refreshProvider(provider, "online");
+		expect(registry.find(provider, id)?.serviceTiers).toEqual(["priority", "ultrafast"]);
+
+		const warm = new ModelRegistry(fx.auth, path, { fetch: offlineFetch });
+		const scope = new Set([provider]);
+		expect(warm.find(provider, id)?.serviceTiers).toBeUndefined();
+		await warm.hydrateCredentialScopedModelCaches(scope);
+		expect(warm.find(provider, id)?.serviceTiers).toEqual(["priority", "ultrafast"]);
+		fx.auth.keys.setRuntime(provider, "sk-omp-other-workspace");
+		await warm.hydrateCredentialScopedModelCaches(scope);
+		expect(warm.find(provider, id)?.serviceTiers).toBeUndefined();
+		fx.auth.keys.setRuntime(provider, maxKey);
+		await warm.hydrateCredentialScopedModelCaches(scope);
+		expect(warm.find(provider, id)?.serviceTiers).toEqual(["priority", "ultrafast"]);
+		fx.auth.keys.removeRuntime(provider);
+		await warm.hydrateCredentialScopedModelCaches(scope);
+		expect(warm.find(provider, id)?.serviceTiers).toBeUndefined();
 	});
 
 	test("retains STB decoder metadata on a renamed custom provider and loads Bedrock cache capabilities from an override", async () => {
