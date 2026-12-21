@@ -186,7 +186,12 @@ import {
 	type YieldItem,
 } from "./task-details";
 import { yieldSectionShapes } from "./yield-assembly";
-import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants } from "./model-approval";
+import {
+	assertPerCallModelApproved,
+	PerCallModelError,
+	type PerCallModelGrants,
+	resolveExactCandidate,
+} from "./model-approval";
 import { assembleYieldResult, endsRunOnYield, yieldItem } from "./yield-sections";
 import {
 	cfgTaskPrewalk,
@@ -571,6 +576,8 @@ export interface ExecutorOptions {
 	journalTaskLabel?: CompletionJournal;
 	/** Set for a per-call `model`; every model the child sends to must stay approved by these grants. */
 	perCallModelGrants?: PerCallModelGrants;
+	/** Per-call selectors preflight had no catalog to approve; each must be approved here, even when a spawn hook replaced them. */
+	unapprovedModelSelectors?: string[];
 	/** The dispatched model patterns are the caller's per-call selection, not a spawn-hook replacement; their explicit `:level`s are the caller's. */
 	callerSelectedModel?: boolean;
 	/**
@@ -5772,11 +5779,28 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
 						)
 					: undefined;
-			// The child's own account pools apply only once its session exists, so probe
-			// candidate credentials through them now rather than through the parent's scope.
-			const probeScope = options.oauthAccountPools
-				? new SessionAccountPoolScope(authStorage, options.oauthAccountPools, id)
-				: undefined;
+			let candidatePatterns = modelPatterns;
+			const { perCallModelGrants: grants } = options;
+			if (grants) {
+				// Preflight skips approval while the registry is cold or absent, so hold every literal the call
+				// offered to it before any credential is looked up: an unapproved or non-chat one fails the
+				// call even when an approved one is ahead of it.
+				const available = modelRegistry.getAvailable("all");
+				const catalog = modelRegistry.getAll("all");
+				const approve = (pattern: string): boolean => {
+					const candidate = resolveExactCandidate(pattern, available, catalog).model;
+					if (candidate) assertPerCallModelApproved(candidate, grants, modelRegistry);
+					return candidate !== undefined;
+				};
+				options.unapprovedModelSelectors?.forEach(approve);
+				candidatePatterns = modelPatterns.filter(approve);
+			}
+			// The child's own account pools apply only once its session exists, so probe per-call
+			// candidates through them now rather than through the parent's scope.
+			const probeScope =
+				options.perCallModelGrants && options.oauthAccountPools
+					? new SessionAccountPoolScope(authStorage, options.oauthAccountPools, id)
+					: undefined;
 			const {
 				model,
 				thinkingLevel: resolvedThinkingLevel,
@@ -5785,12 +5809,17 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				warning: modelResolutionWarning,
 			} = await awaitAbortable(
 				resolveModelOverrideWithAuthFallback(
-					modelPatterns,
+					candidatePatterns,
 					options.pinnedModel ? undefined : options.parentActiveModelPattern,
 					probeScope?.registry(modelRegistry) ?? modelRegistry,
 					settings,
 					id,
-					{ exactOnly: !!options.perCallModelGrants, allowedProvider, getApiKey: options.getApiKey },
+					{
+						exactOnly: !!options.perCallModelGrants,
+						allowedProvider,
+						getApiKey: options.getApiKey,
+						signal: abortSignal,
+					},
 				).finally(() => probeScope?.release()),
 			);
 			if (cfgOffline.get(settings) && !model) {
@@ -5834,21 +5863,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					resolvedProvider: model.provider,
 					resolvedModel: model.id,
 				});
-			}
-			// Preflight skips these checks while the registry is cold or absent, so hold the model
-			// a per-call child actually starts on, and every other literal it was offered, to them
-			// before its session exists: an unapproved candidate fails the call even when an
-			// approved one ahead of it is selected.
-			if (options.perCallModelGrants && model) {
-				assertPerCallModelApproved(model, options.perCallModelGrants, modelRegistry);
-				// The whole catalog: a non-chat literal ahead of the chosen model fails instead of vanishing.
-				const catalog = modelRegistry.getAvailable("all");
-				for (const pattern of modelPatterns) {
-					const candidate = resolveModelOverride([pattern], { getAvailable: () => catalog }, settings, {
-						exactOnly: true,
-					}).model;
-					if (candidate) assertPerCallModelApproved(candidate, options.perCallModelGrants, modelRegistry);
-				}
 			}
 			// The tagged or exact-name override tier dispatch resolved for this
 			// agent. The session evaluates it against its final model —

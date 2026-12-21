@@ -970,6 +970,61 @@ describe("per-call model preflight", () => {
 		await expect(pending).rejects.toThrow();
 	});
 
+	it.each([
+		{ name: "aliases an unconfigured role", review: "@smol" },
+		{ name: "aliases the default role", review: "*" },
+	])("does not borrow modelRoles.default through a role that $name", async ({ review }) => {
+		// `mock/target` holds its own grant as the default role, so approval alone cannot catch the borrowed value.
+		await expect(
+			resolvePerCall(pick("@review", { config: { modelRoles: { review, default: "mock/target" } } })),
+		).rejects.toThrow(/No available approved model matches/);
+	});
+
+	it("expands a role through an alias of another configured role", async () => {
+		const policy = await resolvePerCall(
+			pick("@review", { config: { modelRoles: { review: "@smol:low", smol: "mock/target:high" } } }),
+		);
+		expect(policy.modelOverride).toEqual(["mock/target:low"]);
+	});
+
+	it("skips an unavailable literal candidate instead of running its base model at that level", async () => {
+		mockDiscovery();
+		const worker = createMockModel({ id: "worker", reasoning: true });
+		const unavailable = createMockModel({ id: "worker:low" });
+		const perCall = perCallSession({ config: { modelRoles: { review: "mock/worker", smol: "mock/other" } } });
+		Object.assign(perCall.modelRegistry!, {
+			getAll: () => [worker, unavailable, other],
+			getAvailable: () => [worker, other],
+		});
+		const policy = await resolveEffectiveSubagentPolicy(
+			request({ session: perCall, perCallModel: ["mock/worker:low", "mock/other"] }),
+		);
+		expect(policy.modelOverride).toEqual(["mock/other"]);
+	});
+
+	it("rejects a non-chat literal whose level-stripped base is an approved chat model", async () => {
+		mockDiscovery();
+		const worker = Object.assign(createMockModel({ id: "worker", reasoning: true }), {
+			thinking: { mode: "effort", efforts: [Effort.High] },
+		});
+		const imageLow = { ...createMockModel({ id: "worker:low" }), kind: "image" as const };
+		const perCall = perCallSession({ config: { modelRoles: { review: "mock/worker" } } });
+		Object.assign(perCall.modelRegistry!, {
+			getAll: (kind?: string) => (kind === "all" ? [worker, imageLow] : [worker]),
+			getAvailable: (kind?: string) => (kind === "all" ? [worker, imageLow] : [worker]),
+		});
+		await expect(
+			resolveEffectiveSubagentPolicy(request({ session: perCall, perCallModel: "mock/worker:low" })),
+		).rejects.toThrow(/is a image model/);
+	});
+
+	it.each([{ model: "@review" }, { model: ["mock/target", "mock/other"] }] satisfies { model: string | string[] }[])(
+		"fails $model when discovery settled without any available model",
+		async ({ model }) => {
+			await expect(resolvePerCall(pick(model, { cold: true }))).rejects.toThrow(/No available (approved )?model/);
+		},
+	);
+
 	it("keeps a clamped level from naming a distinct catalog model", async () => {
 		mockDiscovery(AGENT);
 		// `mock/worker` supports only high effort, and `mock/worker:high` is a different model.
@@ -1234,6 +1289,69 @@ describe("per-call model preflight", () => {
 		}
 	});
 
+	it("closes auth storage it discovered with the child: after a one-shot run, or once a parked agent is released", async () => {
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});
+		vi.spyOn(ModelRegistry.prototype, "awaitBackgroundRefresh").mockResolvedValue(undefined);
+		vi.spyOn(ModelRegistry.prototype, "getAll").mockReturnValue([target, other, painter]);
+		vi.spyOn(ModelRegistry.prototype, "getAvailable").mockReturnValue([target, other]);
+		mockDiscovery();
+		try {
+			for (const outcome of ["one-shot", "parked", "isolation setup failure"] as const) {
+				const storage = createInMemoryAuthStorage();
+				const close = vi.spyOn(storage, "close");
+				vi.spyOn(sdkModule, "discoverAuthStorage").mockResolvedValue(storage);
+				const closedDuringRun: number[] = [];
+				vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+					if (outcome === "parked") {
+						const ref = AgentRegistry.global().register({
+							id: options.id,
+							displayName: "worker",
+							kind: "sub",
+							session: null,
+							status: "parked",
+						});
+						AgentLifecycleManager.global().adopt(options.id, { idleTtlMs: 0, onRelease: options.onRelease }, ref);
+					} else {
+						// What the executor does for a child it does not keep.
+						await options.onRelease?.();
+					}
+					closedDuringRun.push(close.mock.calls.length);
+					return { ...result(), id: options.id };
+				});
+				const isolatedRun = outcome === "isolation setup failure";
+				if (isolatedRun) {
+					vi.spyOn(isolationRunner, "prepareIsolationContext").mockResolvedValue({ repoRoot: "/tmp" } as never);
+					vi.spyOn(isolationRunner, "runIsolatedSubprocess").mockRejectedValue(new Error("no workspace"));
+				}
+				const noRegistry = Object.assign(
+					perCallSession({ config: { ...REVIEW, "task.isolation.enabled": isolatedRun } }),
+					{ modelRegistry: undefined, authStorage: undefined },
+				);
+				const pending = settle({
+					session: noRegistry,
+					perCallModel: "@review",
+					...(isolatedRun ? { isolation: { requested: true } } : {}),
+				});
+				if (isolatedRun) {
+					await expect(pending).rejects.toThrow("no workspace");
+				} else {
+					const settled = await pending;
+					expect(closedDuringRun).toEqual([0]);
+					if (outcome === "parked") {
+						expect(close).not.toHaveBeenCalled();
+						await AgentLifecycleManager.global().release(settled.result.id);
+					}
+				}
+				expect(close).toHaveBeenCalledTimes(1);
+			}
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
 	it("hands auth storage it discovered to the dispatched child, and closes it when the run stops first", async () => {
 		mockDiscovery();
 		vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});
@@ -1270,7 +1388,6 @@ describe("per-call model preflight", () => {
 					// The child session runs on this registry: the run resolved it once and left it open for the child.
 					expect(dispatched[0]?.modelRegistry?.authStorage).toBe(storage);
 					expect(closedAtDispatch).toEqual([0]);
-					expect(close).not.toHaveBeenCalled();
 				}
 			} finally {
 				storage.close();

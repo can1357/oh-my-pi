@@ -13,6 +13,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { TaskEffort } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockDiscovery, taskSession, testAgent } from "../helpers/Ucodingagen10";
 
@@ -33,7 +34,8 @@ let runs = 0;
 async function runWorker(options: {
 	model: Model;
 	models?: Model[];
-	perCallModel: string | string[];
+	/** Omit for an ordinary spawn on the agent's configured routing. */
+	perCallModel?: string | string[];
 	effort?: TaskEffort;
 	spawnHookModel?: string;
 	settings?: Settings;
@@ -43,6 +45,9 @@ async function runWorker(options: {
 	withoutSessionRegistry?: boolean;
 	/** Run the parent session inside these OAuth account pools. */
 	parentAccountPools?: OAuthAccountPools;
+	/** Further session members, such as an SDK host's `getApiKey`. */
+	session?: Partial<ToolSession>;
+	signal?: AbortSignal;
 }) {
 	const { model } = options;
 	const models = options.models ?? [model];
@@ -92,6 +97,7 @@ async function runWorker(options: {
 		enableIrc: false,
 		getSessionAgents: () => [],
 		emitBeforeSubagentSpawn: options.spawnHookModel ? async () => ({ model: options.spawnHookModel }) : undefined,
+		...options.session,
 	});
 	const execution = await runStructuredSubagent({
 		session,
@@ -99,6 +105,7 @@ async function runWorker(options: {
 		assignment: options.assignment ?? "Answer the question.",
 		agent: "worker",
 		perCallModel: options.perCallModel,
+		signal: options.signal,
 		effort: options.effort,
 		structured: false,
 		identity: { id: agentId },
@@ -184,6 +191,53 @@ describe("per-call exact selection after background discovery", () => {
 		expect(result.output).toBe("Pooled answer.");
 	});
 
+	it("keeps an ordinary spawn on its configured primary when only the host callback has no key for it", async () => {
+		const primary = createMockModel({ id: "primary", handler: () => ({ content: ["Primary answer."] }) });
+		const second = createMockModel({ id: "second", handler: () => ({ content: ["Second answer."] }) });
+		const result = await runWorker({
+			model: primary,
+			models: [primary, second],
+			settings: perCallSettings(primary, {
+				"task.agentModelOverrides": { worker: "mock/primary, mock/second" },
+			}),
+			session: {
+				getActiveModelString: () => "mock/second",
+				getApiKey: model => (model.id === second.id ? "host-key" : undefined),
+			},
+		});
+		expect(result.output).toBe("Primary answer.");
+		expect(second.calls).toHaveLength(0);
+	});
+
+	it("probes no further candidate once the spawn is canceled", async () => {
+		const first = createMockModel({ id: "first" });
+		const second = createMockModel({ id: "second" });
+		const probing = Promise.withResolvers<void>();
+		const firstKey = Promise.withResolvers<undefined>();
+		const probed: string[] = [];
+		const controller = new AbortController();
+		const pending = runWorker({
+			model: first,
+			models: [first, second],
+			perCallModel: ["mock/first", "mock/second"],
+			settings: perCallSettings(first, { modelRoles: { review: "mock/first", smol: "mock/second" } }),
+			signal: controller.signal,
+			session: {
+				getApiKey: model => {
+					probed.push(model.id);
+					probing.resolve();
+					return firstKey.promise;
+				},
+			},
+		});
+		await probing.promise;
+		controller.abort();
+		expect((await pending).aborted).toBe(true);
+		firstKey.resolve(undefined);
+		await Bun.sleep(0);
+		expect(probed).toEqual(["first"]);
+	});
+
 	it("refuses the next request once the operator revokes the grant mid-run", async () => {
 		const settings = perCallSettings(createMockModel({ id: "revoked-model" }), { "retry.enabled": false });
 		const model = createMockModel({
@@ -234,6 +288,58 @@ describe("per-call exact selection after background discovery", () => {
 			}
 		},
 	);
+
+	it("refuses an unapproved first candidate before any credential lookup when preflight has no registry", async () => {
+		const approved = createMockModel({ id: "approved", handler: () => ({ content: ["Approved answer."] }) });
+		const unapproved = createMockModel({ id: "unapproved" });
+		const probed: string[] = [];
+		const result = await runWorker({
+			model: approved,
+			models: [approved, unapproved],
+			perCallModel: ["mock/unapproved", "mock/approved"],
+			withoutSessionRegistry: true,
+			session: {
+				getApiKey: model => {
+					probed.push(model.id);
+					return "host-key";
+				},
+			},
+		});
+		expect(failure(result)).toMatch(/mock\/unapproved is not approved/);
+		expect(probed).toEqual([]);
+	});
+
+	it("still refuses an unapproved literal that a spawn hook replaced before deferred approval", async () => {
+		const approved = createMockModel({ id: "approved", handler: () => ({ content: ["Approved answer."] }) });
+		const unapproved = createMockModel({ id: "unapproved" });
+		const result = await runWorker({
+			model: approved,
+			models: [approved, unapproved],
+			perCallModel: "mock/unapproved",
+			withoutSessionRegistry: true,
+			spawnHookModel: "mock/approved",
+		});
+		expect(failure(result)).toMatch(/mock\/unapproved is not approved/);
+		expect(approved.calls).toHaveLength(0);
+	});
+
+	it("skips an unavailable literal candidate instead of running its base when preflight has no registry", async () => {
+		const worker = reasoningModel("worker", [Effort.Low, Effort.High]);
+		const other = createMockModel({ id: "other", handler: () => ({ content: ["Other answer."] }) });
+		const unavailable = createMockModel({ id: "worker:low" });
+		const result = await runWorker({
+			model: worker,
+			models: [worker, other],
+			perCallModel: ["mock/worker:low", "mock/other"],
+			withoutSessionRegistry: true,
+			settings: perCallSettings(worker, { modelRoles: { review: "mock/worker", smol: "mock/other" } }),
+			setup: () => {
+				vi.spyOn(ModelRegistry.prototype, "getAll").mockReturnValue([worker, unavailable, other]);
+			},
+		});
+		expect(result.output).toBe("Other answer.");
+		expect(worker.calls).toHaveLength(0);
+	});
 
 	it.each([
 		{ label: "clamps a :high selector to task.maxEffort", efforts: [Effort.Low, Effort.Medium, Effort.High] },

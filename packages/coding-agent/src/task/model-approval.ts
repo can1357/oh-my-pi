@@ -24,6 +24,7 @@ import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	type ModelMatchPreferences,
+	type ModelOverrideResolution,
 	normalizeModelPatternList,
 	resolveExplicitModelRole,
 	resolveModelOverride,
@@ -81,6 +82,23 @@ type ApprovalRegistry = Pick<ModelRegistry, "getAll" | "getAvailable">;
 function exactIdentity(entry: string, catalog: Model<Api>[]): string | undefined {
 	const model = resolveModelOverride([entry], { getAvailable: () => catalog }, undefined, { exactOnly: true }).model;
 	return model ? formatModelStringWithRouting(model) : undefined;
+}
+
+/**
+ * Resolve an exact selector among `available`, only to the model it names in the full catalog of every
+ * kind: an unavailable or non-chat `x:low` never turns into its base `x` at low effort.
+ */
+export function resolveExactCandidate(
+	selector: string,
+	available: Model<Api>[],
+	catalog: Model<Api>[],
+): ModelOverrideResolution {
+	const resolved = resolveModelOverride([selector], { getAvailable: () => available }, undefined, { exactOnly: true });
+	if (!resolved.model) return resolved;
+	const named = exactIdentity(selector, catalog);
+	return named === undefined || named === formatModelStringWithRouting(resolved.model)
+		? resolved
+		: { explicitThinkingLevel: false };
 }
 
 /** A parent only grants a route that an exact selector can represent without discarding routing policy. */
