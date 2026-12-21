@@ -112,9 +112,9 @@ class LeaseBridge {
 		const seen = Atomics.load(this.#state, 0);
 		Atomics.store(this.#state, 2, 0);
 		this.#worker.postMessage({ type: "request", ...request } satisfies LeaseWorkerInput);
-		if (Atomics.wait(this.#state, 0, seen, 10_000) === "timed-out") {
+		if (!waitPast(this.#state, seen, 10_000)) {
 			const handoff = Atomics.load(this.#state, 2);
-			if (!handoff || Atomics.wait(this.#state, 0, seen, handoff) === "timed-out") {
+			if (!handoff || !waitPast(this.#state, seen, handoff)) {
 				// A claim the daemon still grants on this connection stays this process's to take back.
 				this.close();
 				const delayMs = Math.min((stalls.get(this.endpoint)?.delayMs ?? STALL_MIN_MS / 2) * 2, STALL_MAX_MS);
@@ -132,6 +132,21 @@ class LeaseBridge {
 		if (!reply) throw new Error("Session lease daemon connection was lost");
 		if ("error" in reply) throw new Error(reply.error);
 		return reply.result;
+	}
+}
+
+/**
+ * Wait until `state[0]` moves past `seen`; false once `timeoutMs` passes first. The worker counts a reply before it
+ * notifies, so the previous request's notify can wake this wait before any reply to this one: "ok" alone does not
+ * mean the word changed.
+ */
+function waitPast(state: Int32Array, seen: number, timeoutMs: number): boolean {
+	const deadline = performance.now() + timeoutMs;
+	for (;;) {
+		if (Atomics.load(state, 0) !== seen) return true;
+		const left = deadline - performance.now();
+		if (left <= 0) return false;
+		Atomics.wait(state, 0, seen, left);
 	}
 }
 
