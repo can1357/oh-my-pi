@@ -7,7 +7,13 @@ const cliEntry = path.resolve(import.meta.dir, "../../src/cli.ts");
 async function spot(cwd: string, url: URL, stdin: string) {
 	const proc = Bun.spawn([process.execPath, cliEntry, "spot", "--json", "-"], {
 		cwd,
-		env: { ...process.env, PI_CODING_AGENT_DIR: cwd, STENCIL_SPOTLIGHT_URL: url.href, STENCIL_API_KEY: "test-key" },
+		env: {
+			...process.env,
+			PI_CODING_AGENT_DIR: cwd,
+			PI_SPOTLIGHT_EXPERIMENT: "1",
+			STENCIL_SPOTLIGHT_URL: url.href,
+			STENCIL_API_KEY: "test-key",
+		},
 		stdin: new Blob([stdin]),
 		stdout: "pipe",
 		stderr: "pipe",

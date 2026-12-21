@@ -97,6 +97,7 @@ import {
 	liquidModelManagerOptions,
 	localModelManagerOptions,
 	naceModelManagerOptions,
+	subqModelManagerOptions,
 	typesafeModelManagerOptions,
 	webModelManagerOptions,
 } from "./special";
@@ -175,6 +176,7 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	"singularityapi-tech": config => singularityApiTechModelManagerOptions(config),
 	stencil: config => stencilModelManagerOptions(config),
 	stepfun: config => stepfunModelManagerOptions(config),
+	subq: config => subqModelManagerOptions(config),
 	synthetic: config => syntheticModelManagerOptions(config),
 	together: config => togetherModelManagerOptions(config),
 	typesafe: config => typesafeModelManagerOptions(config),

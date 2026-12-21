@@ -14,7 +14,7 @@ import { resolveSttModelSpec, type SttModelKey } from "./models";
 import { evaluateSubmitTrigger } from "./submit-trigger";
 import { encodePcm16Wav, floatToPcm16, rmsLevel } from "./wav";
 
-import { cfgSttLanguage, cfgSttSubmitTrigger } from "./settings";
+import { cfgSttEnabled, cfgSttLanguage, cfgSttSubmitTrigger } from "./settings";
 
 export type SttState = "idle" | "recording" | "transcribing";
 
@@ -70,6 +70,31 @@ export interface STTControllerDependencies {
 	registry: SttRegistry;
 	getSessionId?: () => string;
 	getSessionProvider?: () => string | undefined;
+}
+
+/** First `modelRoles.dictation` candidate; offline mode keeps only the session provider's models. */
+function resolveDictationCandidate(
+	settings: Settings,
+	registry: ModelBrowserRegistry,
+	sessionProvider: string | undefined,
+): RoleChainCandidate | undefined {
+	const pool = roleCandidatePool("dictation", settings, registry);
+	return resolveRoleChain("dictation", settings, pool).find(
+		candidate => !cfgOffline.get(settings) || candidate.model.provider === sessionProvider,
+	);
+}
+
+/**
+ * Whether dictation can start: `stt.enabled` is on and, in offline mode, a dictation model matches the session
+ * provider. Online without a candidate, the built-in local model runs.
+ */
+export function isDictationAvailable(
+	settings: Settings,
+	registry: ModelBrowserRegistry,
+	sessionProvider: string | undefined,
+): boolean {
+	if (!cfgSttEnabled.get(settings)) return false;
+	return !cfgOffline.get(settings) || resolveDictationCandidate(settings, registry, sessionProvider) !== undefined;
 }
 
 /** Coordinates native microphone capture with streaming local or buffered cloud transcription. */
@@ -182,10 +207,7 @@ export class STTController {
 
 	#resolveCandidate(): RoleChainCandidate | undefined {
 		if (!this.#registry) return undefined;
-		const pool = roleCandidatePool("dictation", this.#settings, this.#registry);
-		return resolveRoleChain("dictation", this.#settings, pool).find(
-			candidate => !cfgOffline.get(this.#settings) || candidate.model.provider === this.#getSessionProvider?.(),
-		);
+		return resolveDictationCandidate(this.#settings, this.#registry, this.#getSessionProvider?.());
 	}
 
 	#resolveModelKey(model = this.#resolveCandidate()?.model): SttModelKey {

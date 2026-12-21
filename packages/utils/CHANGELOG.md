@@ -4,7 +4,13 @@
 
 ### Added
 
-- `flattenLine`, which collapses every whitespace run to one space and trims, moved here from `@oh-my-pi/pi-tui/text/sanitize` ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95))
+- `prompt.blocks(source)` lists the `{% block %}` and `{% slot %}` anchor names a template declares
+
+## [19.8.3] - 2026-12-19
+
+### Added
+
+- The utils package now exports `flattenLine`, previously available from `@oh-my-pi/pi-tui/text/sanitize`. It collapses consecutive whitespace into a single space and trims leading and trailing whitespace ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95)).
 
 ## [19.8.1] - 2026-12-18
 

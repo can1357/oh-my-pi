@@ -87,11 +87,13 @@ pub fn normalize_text(source: &str) -> NormalizedText {
 		if character.is_ascii_whitespace() {
 			continue;
 		}
-		let normalized = if character.is_ascii() {
-			character.to_string()
-		} else {
-			normalize_unicode(&character.to_string())
-		};
+		if character.is_ascii() {
+			text.push(character);
+			starts.push(start);
+			ends.push(end);
+			continue;
+		}
+		let normalized = normalize_unicode(character.encode_utf8(&mut [0; 4]));
 		text.push_str(&normalized);
 		starts.extend(iter::repeat_n(start, normalized.len()));
 		ends.extend(iter::repeat_n(end, normalized.len()));
