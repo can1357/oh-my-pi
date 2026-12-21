@@ -51,6 +51,10 @@
 
 - Spotlight turned off by a missing or unpaid plan (HTTP 402) turns back on within a minute of the account subscribing, instead of after several hours
 
+### Fixed
+
+- Fixed disassembler (Ghidra/IDA/Binary Ninja) initial analysis running on after the subagent or session that started it ended, or after omp exited
+
 ## [19.8.5] - 2026-12-20
 
 ### Added
