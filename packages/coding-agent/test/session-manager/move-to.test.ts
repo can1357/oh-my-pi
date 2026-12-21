@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import type { FileEntry, SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
@@ -229,6 +230,73 @@ describe("SessionManager.moveTo", () => {
 			stop();
 			await applyMoveControl({ phase: "thaw", token });
 			agentPauseGate.resume();
+			await session.dispose();
+			auth.close();
+		}
+	});
+
+	// Failure mode: a background delivery queued during the move starts a model turn when its idle delivery window
+	// closes, while the move holds every queued turn; or, held, it is never delivered once the runtime thaws.
+	it("holds a background delivery for the whole move and delivers it once after the runtime thaws", async () => {
+		/** The session's idle delivery window: how long a delivery waits before its turn starts. */
+		const IDLE_DELIVERY_WINDOW_MS = 1_000;
+		const KIND = "move-job-result";
+		const RESULT = "Result of a background job that finished during the move";
+		const journal = SessionManager.create(cwdA);
+		const auth = await AuthStorage.create(":memory:");
+		auth.keys.setRuntime("anthropic", "test-key");
+		const agent = new Agent({
+			initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+			getApiKey: () => "test-key",
+			streamFn: createMockModel({ responses: [{ content: ["answer to the job result"] }] }).stream,
+			convertToLlm,
+		});
+		const session = new AgentSession({
+			agent,
+			sessionManager: journal,
+			ownedAsyncJobManager: new AsyncJobManager({}),
+			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+			modelRegistry: new ModelRegistry(auth),
+		});
+		session.yieldQueue.register<string>(KIND, {
+			build: entries => ({
+				role: "custom",
+				customType: KIND,
+				content: entries.join("\n"),
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+			outside: true,
+		});
+		const wait = scheduler.wait.bind(scheduler);
+		const windowEnded = Promise.withResolvers<void>();
+		const waits = spyOn(scheduler, "wait").mockImplementation(async (delayMs, options) => {
+			await wait(0, options);
+			if (delayMs === IDLE_DELIVERY_WINDOW_MS) windowEnded.resolve();
+		});
+		const token = crypto.randomUUID();
+		try {
+			await applyMoveControl({ phase: "freeze", token, ids: [journal.getSessionId()] });
+			session.yieldQueue.enqueue(KIND, RESULT);
+			await windowEnded.promise;
+			// The window closes in the microtasks after its wait ends.
+			const closed = Promise.withResolvers<void>();
+			setImmediate(closed.resolve);
+			await closed.promise;
+			const duringMove = { streaming: session.isStreaming, waiting: session.yieldQueue.has(KIND) };
+			await applyMoveControl({ phase: "thaw", token });
+			await session.waitForIdle();
+
+			const delivered = agent.state.messages.filter(message => JSON.stringify(message).includes(RESULT));
+			expect({ duringMove, delivered: delivered.length, waiting: session.yieldQueue.has(KIND) }).toEqual({
+				duringMove: { streaming: false, waiting: true },
+				delivered: 1,
+				waiting: false,
+			});
+		} finally {
+			waits.mockRestore();
+			await applyMoveControl({ phase: "thaw", token });
 			await session.dispose();
 			auth.close();
 		}

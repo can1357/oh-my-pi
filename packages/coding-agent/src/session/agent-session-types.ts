@@ -615,9 +615,9 @@ export interface PromptOptions {
 }
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
- *  before it reached the agent (an abort or usage preflight denial raced turn
- *  setup), so it was never persisted to the session. A prompt carrying
- *  {@link PromptOptions.followUps} is also reported when its setup throws or the
+ *  before it reached the agent (an abort or a prompt-generation change superseded
+ *  turn setup), so it was never persisted to the session. A prompt carrying
+ *  {@link PromptOptions.followUps} is also reported when its setup throws (as a usage preflight denial does) or the
  *  extension command it ran fails, so the follow-ups are never lost with it. */
 export interface DroppedPrompt {
 	/** Original structured draft, when supplied. */

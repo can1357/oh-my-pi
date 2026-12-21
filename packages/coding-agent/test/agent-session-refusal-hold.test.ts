@@ -5095,30 +5095,6 @@ describe("a live history edit that removes the running prompt", () => {
 			},
 		},
 		{
-			name: "an abort of a request the provider accepts after the navigation",
-			waiting:
-				gate =>
-				async (stream, { options }) => {
-					await gate.wait();
-					options?.signal?.addEventListener(
-						"abort",
-						() => stream.push({ type: "error", reason: "aborted", error: text("", "aborted") }),
-						{ once: true },
-					);
-					stream.push({ type: "start", partial: text("") });
-				},
-			end: async (h, gate) => {
-				const accepted = Promise.withResolvers<void>();
-				const unsubscribe = h.s.subscribe(event => {
-					if (event.type === "message_start" && event.message.role === "assistant") accepted.resolve();
-				});
-				gate.release();
-				await accepted.promise;
-				unsubscribe();
-				await h.s.abort();
-			},
-		},
-		{
 			name: "a refusal before the provider accepted the request",
 			waiting: gate => async (stream, call) => {
 				await gate.wait();
@@ -5138,6 +5114,38 @@ describe("a live history edit that removes the running prompt", () => {
 			transcript: prompts.transcript.filter(entry => entry !== "reply"),
 			saved: prompts.saved.filter(entry => entry !== "reply"),
 		}).toEqual({ transcript: [EARLIER], saved: [EARLIER] });
+	});
+
+	// Failure mode: the provider accepts the request after a tree navigation to its prompt took the prompt back into the
+	// editor, and an abort ends the run: the acceptance committed the prompt, yet the selected history lacks it.
+	it("records the prompt the provider accepts after a tree navigation to it, whose draft stays in the editor, before an abort", async () => {
+		const { h, gate, running } = await runningPrompt(gate => async (stream, { options }) => {
+			await gate.wait();
+			options?.signal?.addEventListener(
+				"abort",
+				() => stream.push({ type: "error", reason: "aborted", error: text("", "aborted") }),
+				{ once: true },
+			);
+			stream.push({ type: "start", partial: text("") });
+		});
+		const { editorText } = await h.s.navigateTree(userEntryId(h.s, FIRST), {});
+		const accepted = Promise.withResolvers<void>();
+		const unsubscribe = h.s.subscribe(event => {
+			if (event.type === "message_start" && event.message.role === "assistant") accepted.resolve();
+		});
+		gate.release();
+		await accepted.promise;
+		unsubscribe();
+		await h.s.abort();
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+
+		const prompts = recorded(h);
+		expect({
+			transcript: prompts.transcript.filter(entry => entry !== "reply"),
+			saved: prompts.saved.filter(entry => entry !== "reply"),
+			draft: editorText,
+		}).toEqual({ transcript: [EARLIER, FIRST], saved: [EARLIER, FIRST], draft: FIRST });
 	});
 
 	// Failure mode: a request the provider never accepted records the prompt a live branch removed, though no reply
@@ -5426,17 +5434,22 @@ describe("a live history edit that removes the running prompt", () => {
 	const OWN_INPUT = "Request an extension relayed for an outside caller";
 	const TOOL_CONTEXT = "Context a hook added to the probe's call";
 	const DIRECTIVE = "Directive the host queued as a hidden follow-up";
+	const RECALL_NOTICE = "Memory recall changes prepared for the running prompt";
 
 	/**
-	 * The input a run answers, by its content: a prompt, a follow-up, a peer's message, a keyword's notice, the context a
-	 * tool batch adds after its results.
+	 * The input a run answers, by its content: a prompt, a follow-up, a peer's message, a keyword's notice, the context
+	 * a tool batch adds after its results, a background notice, a prompt's memory-recall notice, input a refusal held.
 	 */
 	const input = (content: unknown): string | undefined => {
 		const serializedContent = JSON.stringify(content);
 		if (serializedContent.includes(PEER_MESSAGE)) return "peer";
 		if (serializedContent.includes(ULTRATHINK_TEXT)) return "notice";
 		if (serializedContent.includes(TOOL_CONTEXT)) return "context";
-		return [EARLIER, FIRST, NEXT, EXPLICIT, OWN_INPUT, DIRECTIVE].find(value => serializedContent.includes(value));
+		if (serializedContent.includes(MCP_MARKER)) return "background";
+		if (serializedContent.includes(RECALL_NOTICE)) return "recall";
+		return [EARLIER, FIRST, NEXT, EXPLICIT, OWN_INPUT, DIRECTIVE, HELD_USER_TEXT, HELD_NEXT_TURN].find(value =>
+			serializedContent.includes(value),
+		);
 	};
 
 	/** A record as a label: the input a run answers, a turn calling the probe, its result, a reply. */
@@ -5848,6 +5861,363 @@ describe("a live history edit that removes the running prompt", () => {
 		}).toEqual({ later: [FIRST, "call", "result", "context"], transcript: [], saved: [], next: [NEXT] });
 	});
 
+	// Failure mode: the context a tool batch adds ends after a branch while the tool ran and waits, with the result it
+	// follows, for the loop's next reply; a side turn while the request after that batch waits sends the context alone.
+	it("leaves the context a tool batch adds after a branch while the tool ran out of a side turn while the next request waits", async () => {
+		const gate = hold();
+		const { h, running } = await resultAfterBranch(writtenThenAborted(gate), true);
+		await gate.reached;
+		await h.s.runEphemeralTurn({ promptText: SIDE_QUESTION, tools: false, origin: "outside" });
+		gate.release();
+		await running;
+		await h.s.waitForIdle();
+
+		expect({ later: sent(h.provider.requests[1]), side: sent(h.provider.sideRequests[0]) }).toEqual({
+			later: [FIRST, "call", "result", "context"],
+			side: [],
+		});
+	});
+
+	/**
+	 * The provider accepts the request and streams a call to the probe, then waits at `gate`; the run then ends with the
+	 * call unexecuted: aborted by an abort meanwhile, or with a provider error.
+	 */
+	const callThenEnds =
+		(gate: SetupGate): Turn =>
+		async (stream, { options }) => {
+			const toolCall: ToolCall = { type: "toolCall", id: "probe-1", name: "probe", arguments: {} };
+			const partial = reply([toolCall], "toolUse");
+			stream.push({ type: "start", partial });
+			stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+			stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial });
+			await gate.wait();
+			if (options?.signal?.aborted) return;
+			stream.push({
+				type: "error",
+				reason: "error",
+				error: { ...reply([toolCall], "error"), errorMessage: "provider rejected the stream" },
+			});
+		};
+
+	const abortAt = async (h: Harness, gate: SetupGate) => {
+		const aborting = h.s.abort();
+		gate.release();
+		await aborting;
+	};
+
+	// Failure mode: the run ends aborted or with an error while the call its accepted reply made is unexecuted, after a
+	// live branch moved the history off the prompt; the reply is saved where the branch left the history, and the
+	// result the loop gives its call waits for a reply that never comes, so the history keeps the call without a result.
+	it.each<{ name: string; move: boolean; end: (h: Harness, gate: SetupGate) => Promise<unknown>; chain: string[] }>([
+		{
+			name: "an abort after a branch at the prompt",
+			move: true,
+			end: abortAt,
+			chain: [EARLIER, "reply", "call", "result"],
+		},
+		{
+			name: "a provider error after a branch at the prompt",
+			move: true,
+			end: async (_h, gate) => gate.release(),
+			chain: [EARLIER, "reply", "call", "result"],
+		},
+		{
+			name: "an abort with no history edit",
+			move: false,
+			end: abortAt,
+			chain: [EARLIER, "reply", FIRST, "call", "result"],
+		},
+	])("records the result of a call left unexecuted right after its reply when $name ends the run", async row => {
+		const gate = hold();
+		const h = startSession([answer, callThenEnds(gate), answer], { sessionManager: "persisted" });
+		await explicit(h.s, EARLIER);
+		const streamed = Promise.withResolvers<void>();
+		const unsubscribe = h.s.subscribe(event => {
+			if (event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_end") streamed.resolve();
+		});
+		const running = h.s.prompt(FIRST, PERSON);
+		await streamed.promise;
+		unsubscribe();
+		await h.s.settleInFlightMessagePersistence();
+		if (row.move) await h.s.branch(userEntryId(h.s, FIRST));
+		await row.end(h, gate);
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		const left = steps(h);
+		const from = h.provider.requests.length;
+		await explicit(h.s, NEXT);
+
+		expect({ ...left, next: sent(h.provider.requests[from]) }).toEqual({
+			transcript: row.chain,
+			saved: row.chain,
+			next: [...row.chain, NEXT],
+		});
+	});
+
+	/**
+	 * After an answered EARLIER and an answered EXPLICIT, the person's `prompt` runs, and its request plays `turn`, which
+	 * waits at `gate` once the request reached the provider. With `saved`, returns once the session also saved FIRST
+	 * (a keyword's prompt waits for the provider's acceptance, so it has no save to wait for). `earlierReply` is a
+	 * navigation target off EXPLICIT's exchange and FIRST.
+	 */
+	async function promptBeforeMove(turn: (gate: SetupGate) => Turn, prompt: string, saved: boolean) {
+		const gate = hold();
+		const h = startSession([answer, answer, turn(gate), answer], { sessionManager: "persisted" });
+		await explicit(h.s, EARLIER);
+		const earlierReply = h.s.sessionManager.getLeafId();
+		if (!earlierReply) throw new Error("Expected EARLIER's saved reply");
+		await explicit(h.s, EXPLICIT);
+		const recorded = Promise.withResolvers<void>();
+		h.s.subscribe(event => {
+			if (event.type === "message_end" && label(event.message) === FIRST) recorded.resolve();
+		});
+		const running = h.s.prompt(prompt, PERSON);
+		await gate.reached;
+		if (saved) {
+			await recorded.promise;
+			await h.s.settleInFlightMessagePersistence();
+		}
+		return { h, gate, running, earlierReply };
+	}
+
+	/** Resolves once the run's reply started (`accepted`: the provider accepted its request) or streamed an event of `type`. */
+	function streamed(h: Harness, type: "accepted" | "toolcall_end" | "text_delta"): Promise<void> {
+		const reached = Promise.withResolvers<void>();
+		const unsubscribe = h.s.subscribe(event => {
+			if (
+				type === "accepted"
+					? event.type === "message_start" && event.message.role === "assistant"
+					: event.type === "message_update" && event.assistantMessageEvent.type === type
+			) {
+				reached.resolve();
+			}
+		});
+		return reached.promise.finally(unsubscribe);
+	}
+
+	/** The live moves that leave the selected history without FIRST, each with the history it selects ahead of the run. */
+	const MOVES: Array<{
+		move: string;
+		saved: boolean;
+		edit: (h: Harness, earlierReply: string) => Promise<unknown>;
+		ahead: string[];
+	}> = [
+		{
+			move: "a branch at EARLIER before the prompt's save",
+			saved: false,
+			edit: h => h.s.branch(userEntryId(h.s, EARLIER)),
+			ahead: [],
+		},
+		{
+			move: "a branch at EARLIER after the prompt's save",
+			saved: true,
+			edit: h => h.s.branch(userEntryId(h.s, EARLIER)),
+			ahead: [],
+		},
+		{
+			move: "a tree navigation to an earlier reply",
+			saved: true,
+			edit: (h, earlierReply) => h.s.navigateTree(earlierReply, {}),
+			ahead: [EARLIER, "reply"],
+		},
+	];
+
+	/** Once `gate` lets it, the provider accepts the request and streams a call to the probe, or text, then waits. */
+	const acceptedStreaming =
+		(content: "call" | "text") =>
+		(gate: SetupGate): Turn =>
+		async stream => {
+			await gate.wait();
+			const toolCall: ToolCall = { type: "toolCall", id: "probe-1", name: "probe", arguments: {} };
+			const partial = content === "call" ? reply([toolCall], "toolUse") : text("Partial answer");
+			stream.push({ type: "start", partial });
+			if (content === "call") {
+				stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial });
+			} else {
+				stream.push({ type: "text_start", contentIndex: 0, partial });
+				stream.push({ type: "text_delta", contentIndex: 0, delta: "Partial answer", partial });
+			}
+		};
+
+	const KEYWORD_FIRST = `${FIRST}, ultrathink`;
+
+	// Failure mode: a live branch or tree navigation lands after the person's prompt went out and before the provider
+	// accepts it; the move drops the prompt's save, or leaves it on the branch it moved off, and the run's reply is
+	// recorded where the move left the history without the prompt it answers, or the prompt is saved nowhere at all.
+	it.each(
+		[
+			{
+				ending: "an abort of a call",
+				prompt: FIRST,
+				turn: acceptedStreaming("call"),
+				records: [FIRST, "call", "result"],
+			},
+			{
+				ending: "an abort of a keyword prompt's call",
+				prompt: KEYWORD_FIRST,
+				turn: acceptedStreaming("call"),
+				records: ["notice", FIRST, "call", "result"],
+			},
+			{ ending: "an abort of text", prompt: FIRST, turn: acceptedStreaming("text"), records: [FIRST, "reply"] },
+			{ ending: "a completed reply", prompt: FIRST, turn: writtenThenAborted, records: [FIRST, "reply"] },
+		].flatMap(ending =>
+			// A keyword's prompt waits for the provider's acceptance, so no move lands after its save.
+			MOVES.filter(move => ending.prompt === FIRST || !move.saved || move.ahead.length > 0).map(move => ({
+				...ending,
+				...move,
+				saved: move.saved && ending.prompt === FIRST,
+			})),
+		),
+	)("records the prompt the provider accepts after $move ahead of $ending", async row => {
+		const { h, gate, running, earlierReply } = await promptBeforeMove(row.turn, row.prompt, row.saved);
+		await row.edit(h, earlierReply);
+		if (row.turn === writtenThenAborted) gate.release();
+		else {
+			const content = streamed(h, row.records.includes("call") ? "toolcall_end" : "text_delta");
+			gate.release();
+			await content;
+			await h.s.abort();
+		}
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		const left = steps(h);
+		const from = h.provider.requests.length;
+		await explicit(h.s, NEXT);
+
+		const chain = [...row.ahead, ...row.records];
+		expect({ ...left, next: sent(h.provider.requests[from]) }).toEqual({
+			transcript: chain,
+			saved: chain,
+			next: [...chain, NEXT],
+		});
+	});
+
+	// Failure mode: an abort before the provider accepts the person's request follows a live branch or tree navigation
+	// that dropped the prompt's save or left it on the branch it moved off: the aborted reply is recorded where the move
+	// left the history without the prompt, and the prompt is saved nowhere there, nor handed back to the editor.
+	it.each([
+		...MOVES.map(move => ({ ...move, prompt: FIRST, records: [FIRST, "reply"] })),
+		{
+			...MOVES[2],
+			move: `${MOVES[2].move}, a keyword's prompt`,
+			prompt: KEYWORD_FIRST,
+			records: ["notice", FIRST, "reply"],
+		},
+	])("records the prompt ahead of an abort of its unaccepted request after $move", async row => {
+		const { h, gate, running, earlierReply } = await promptBeforeMove(
+			writtenThenAborted,
+			row.prompt,
+			row.saved && row.prompt === FIRST,
+		);
+		await row.edit(h, earlierReply);
+		await abortAt(h, gate);
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+
+		const chain = [...row.ahead, ...row.records];
+		expect(steps(h)).toEqual({ transcript: chain, saved: chain });
+	});
+
+	// Failure mode: a provider error ends the request a live tree navigation came after the write of, before or after the
+	// provider accepted it, and the error is recorded where the move left the history without the prompt it answers.
+	it.each<{ name: string; turn: (gate: SetupGate) => Turn }>([
+		{
+			name: "before the provider accepts the request",
+			turn: gate => async stream => {
+				await gate.wait();
+				stream.push({
+					type: "error",
+					reason: "error",
+					error: { ...text("Partial answer", "error"), errorMessage: "provider failed the request" },
+				});
+			},
+		},
+		{
+			name: "after the provider accepted the request",
+			turn: gate => async stream => {
+				await gate.wait();
+				stream.push({ type: "start", partial: text("") });
+				stream.push({
+					type: "error",
+					reason: "error",
+					error: { ...text("Partial answer", "error"), errorMessage: "provider failed the request" },
+				});
+			},
+		},
+	])("records the prompt ahead of a provider error $name after a tree navigation", async row => {
+		const { h, gate, running, earlierReply } = await promptBeforeMove(row.turn, FIRST, true);
+		await h.s.navigateTree(earlierReply, {});
+		gate.release();
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+
+		const chain = [EARLIER, "reply", FIRST, "reply"];
+		expect(steps(h)).toEqual({ transcript: chain, saved: chain });
+	});
+
+	// Failure mode: the prompt the provider accepted after a live tree navigation is recorded at the run's end instead of
+	// at its acceptance, so it lands after the steer the response took live after it.
+	it("records the prompt accepted after a tree navigation ahead of a steer its response then took live", async () => {
+		const steered = Promise.withResolvers<void>();
+		const takesSteer =
+			(gate: SetupGate): Turn =>
+			async (stream, call) => {
+				await gate.wait();
+				stream.push({ type: "start", partial: text("") });
+				const live = call.options?.liveSteering;
+				const signal = call.options?.signal;
+				if (!live || !signal) throw new Error("Expected a live steering channel");
+				await live.wait(signal);
+				const claim = await live.claim(signal);
+				if (!claim) throw new Error("Expected the person's steer");
+				claim.accept();
+				steered.resolve();
+			};
+		const { h, gate, running, earlierReply } = await promptBeforeMove(takesSteer, FIRST, true);
+		await h.s.navigateTree(earlierReply, {});
+		const accepted = streamed(h, "accepted");
+		gate.release();
+		await accepted;
+		await h.s.steer(NEXT, undefined, PERSON);
+		await steered.promise;
+		await h.s.abort();
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+
+		// A live steer splits the reply: what streamed before the steer, the steer, then the rest.
+		const chain = [EARLIER, "reply", FIRST, "reply", NEXT, "reply"];
+		expect(steps(h)).toEqual({ transcript: chain, saved: chain });
+	});
+
+	// Failure mode: an abort of the person's unaccepted request records the prompt that a live branch or tree navigation
+	// to it took back into the editor, so the prompt is both in the history and in the editor.
+	it.each<{ name: string; edit: (h: Harness) => Promise<{ draft: string }> }>([
+		{
+			name: "a branch at it",
+			edit: async h => ({ draft: (await h.s.branch(userEntryId(h.s, FIRST))).selectedText }),
+		},
+		{
+			name: "a tree navigation to it",
+			edit: async h => ({ draft: (await h.s.navigateTree(userEntryId(h.s, FIRST), {})).editorText ?? "" }),
+		},
+	])("keeps the prompt out of the history, in the editor, when $name took it back before an abort", async row => {
+		const { h, gate, running } = await promptBeforeMove(writtenThenAborted, FIRST, true);
+		const { draft } = await row.edit(h);
+		await abortAt(h, gate);
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+
+		const chain = [EARLIER, "reply", EXPLICIT, "reply", "reply"];
+		expect({ ...steps(h), draft }).toEqual({ transcript: chain, saved: chain, draft: FIRST });
+	});
+
 	/** Holds the write of the session's next refusal report, and every save queued behind it, until `written` resolves. */
 	function holdReportWrite(h: Harness) {
 		const reportDir = h.s.sessionManager.getArtifactsDir();
@@ -6036,6 +6406,187 @@ describe("a live history edit that removes the running prompt", () => {
 		await h.s.waitForIdle();
 
 		expect(behind(h.provider.requests[from], EXPLICIT, HELD)).toEqual({ counts: [1, 1, 1, 1], behind: true });
+	});
+
+	/**
+	 * The person's FIRST runs: its first request waits until a background notice is queued, then calls the probe; the
+	 * run's next request carries the notice after the probe's result and plays `later`, which waits at `gate` once the
+	 * request reached the provider. Returns the run once that request waits and the session saved what came before it.
+	 */
+	async function noticeRequestHeld(later: (gate: SetupGate) => Turn) {
+		const queued = hold();
+		const gate = hold();
+		const callsOnceQueued: Turn = async (stream, call) => {
+			await queued.wait();
+			callsProbe("probe-1")(stream, call);
+		};
+		const h = startSession([callsOnceQueued, later(gate), answer], { sessionManager: "persisted" });
+		const running = h.s.prompt(FIRST, PERSON);
+		await queued.reached;
+		h.s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		queued.release();
+		await gate.reached;
+		await h.s.settleInFlightMessagePersistence();
+		return { h, gate, running };
+	}
+
+	// Failure mode: the run's next request carries a background notice recorded after the probe's result, and a live
+	// tree navigation to the prompt lands after the request's write, leaving the notice on the branch it moved off: the
+	// provider accepts the request, and the notice comes back behind the run's earlier records with its reply instead
+	// of where the history stood at the acceptance. With no move it stays where it ended; a refusal holds it, so the
+	// selected history keeps only the refused reply; an abort records it ahead of the aborted reply, as an abort with no
+	// move does.
+	it.each<{
+		name: string;
+		move: boolean;
+		later: (gate: SetupGate) => Turn;
+		end: (h: Harness, gate: SetupGate) => Promise<unknown>;
+		records: string[];
+	}>([
+		{
+			name: "accepted after a tree navigation to the prompt",
+			move: true,
+			later: writtenThenAborted,
+			end: async (_h, gate) => gate.release(),
+			records: ["background", FIRST, "call", "result", "reply"],
+		},
+		{
+			name: "accepted with no history edit",
+			move: false,
+			later: writtenThenAborted,
+			end: async (_h, gate) => gate.release(),
+			records: [FIRST, "call", "result", "background", "reply"],
+		},
+		{
+			name: "refused after a tree navigation to the prompt",
+			move: true,
+			later: refusedAt,
+			end: async (_h, gate) => gate.release(),
+			records: ["reply"],
+		},
+		{
+			name: "aborted after a tree navigation to the prompt",
+			move: true,
+			later: writtenThenAborted,
+			end: abortAt,
+			records: ["background", "reply"],
+		},
+	])("records a background notice the run's next request carries when that request is $name", async row => {
+		const { h, gate, running } = await noticeRequestHeld(row.later);
+		if (row.move) await h.s.navigateTree(userEntryId(h.s, FIRST), {});
+		await row.end(h, gate);
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+
+		expect({ request: sent(h.provider.requests[1]), ...steps(h) }).toEqual({
+			request: [FIRST, "call", "result", "background"],
+			transcript: row.records,
+			saved: row.records,
+		});
+	});
+
+	// Failure mode: a steer the run takes after a request the provider accepted after a live tree navigation is recorded
+	// ahead of the input that acceptance recorded, or not at all, so the history no longer holds what the run sent in
+	// the order it sent it.
+	it("records a steer accepted later in the run behind the input recorded at an acceptance after a tree navigation", async () => {
+		const streaming = hold();
+		const callsAfterSteer =
+			(gate: SetupGate): Turn =>
+			async stream => {
+				await gate.wait();
+				stream.push({ type: "start", partial: text("") });
+				await streaming.wait();
+				finishWithToolCall(stream);
+			};
+		const { h, gate, running } = await noticeRequestHeld(callsAfterSteer);
+		await h.s.navigateTree(userEntryId(h.s, FIRST), {});
+		gate.release();
+		await streaming.reached;
+		await h.s.steer(NEXT, undefined, PERSON);
+		streaming.release();
+		await running;
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+
+		const chain = ["background", FIRST, "call", "result", "call", "result", NEXT, "reply"];
+		expect({ request: sent(h.provider.requests[2]), ...steps(h) }).toEqual({
+			request: [FIRST, "call", "result", "background", "call", "result", NEXT],
+			transcript: chain,
+			saved: chain,
+		});
+	});
+
+	/** The session's agent start for input holding `value` prepares RECALL_NOTICE, a memory-recall notice behind it. */
+	function prepareRecallFor(value: string): void {
+		const build = SessionTools.prototype.buildSystemPromptForAgentStart;
+		vi.spyOn(SessionTools.prototype, "buildSystemPromptForAgentStart").mockImplementation(async function (
+			this: SessionTools,
+			...args
+		) {
+			const prepared = await build.apply(this, args);
+			if (!args[0].includes(value)) return prepared;
+			return { ...prepared, memoryNotice: { content: RECALL_NOTICE, details: undefined } };
+		});
+	}
+
+	// Failure mode: a prompt's memory-recall notice waits for its request's acceptance, and a live branch at the prompt
+	// lands after the write: the provider accepts the request, and the notice is recorded ahead of the prompt it was
+	// prepared for, out of the order the request sent them.
+	it("records a prompt and its memory-recall notice accepted after a branch at it in the order its request sent them", async () => {
+		prepareRecallFor(FIRST);
+		const gate = hold();
+		const h = startSession([writtenThenAborted(gate), answer], { sessionManager: "persisted" });
+		const prompted = Promise.withResolvers<void>();
+		h.s.subscribe(event => {
+			if (event.type === "message_end" && step(event.message) === FIRST) prompted.resolve();
+		});
+		const running = h.s.prompt(FIRST, PERSON);
+		await gate.reached;
+		await prompted.promise;
+		await h.s.settleInFlightMessagePersistence();
+		h.s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await h.s.branch(userEntryId(h.s, FIRST));
+		gate.release();
+		await running;
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+
+		const chain = [FIRST, "recall", "reply", "background", "reply"];
+		expect({ request: sent(h.provider.requests[0]), ...steps(h) }).toEqual({
+			request: [FIRST, "recall"],
+			transcript: chain,
+			saved: chain,
+		});
+	});
+
+	// Failure mode: the person's follow-up carries the input a refusal held, with its memory-recall notice, and a live
+	// tree navigation lands after the request's write: the provider accepts it, and the held input and the notice are
+	// recorded in the order their events ended, not the order the request sent them, or twice.
+	it("records the held input a follow-up carries, accepted after a tree navigation, once in that request's order", async () => {
+		prepareRecallFor(EXPLICIT);
+		const gate = hold();
+		const h = startSession([answer, refuse, writtenThenAborted(gate), answer], { sessionManager: "persisted" });
+		await explicit(h.s, EARLIER);
+		const earlierReply = h.s.sessionManager.getLeafId();
+		if (!earlierReply) throw new Error("Expected EARLIER's saved reply");
+		await refusedRun(h);
+		await holdInput(h.s);
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await gate.reached;
+		await h.s.settleInFlightMessagePersistence();
+		await h.s.navigateTree(earlierReply, {});
+		gate.release();
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+
+		const carried = [EXPLICIT, HELD_USER_TEXT, "recall", HELD_NEXT_TURN, "background"];
+		const chain = [EARLIER, "reply", ...carried, FIRST, "reply"];
+		expect({ request: sent(h.provider.requests[2]), ...steps(h) }).toEqual({
+			request: [EARLIER, "reply", FIRST, "reply", ...carried],
+			transcript: chain,
+			saved: chain,
+		});
 	});
 
 	describe("drawn live", () => {
@@ -6230,8 +6781,11 @@ describe("a side turn beside the run's written request", () => {
 
 	const KEYWORD_PROMPT = `${FIRST}, ultrathink`;
 
-	/** A session whose side requests land in `sideRequests`, each answered once `sideGate`, when given, lets it. */
-	function sideSession(turns: Turn[], sideGate?: SetupGate) {
+	/**
+	 * A session over `turns` and `options` whose side requests land in `sideRequests`, each answered once `sideGate`, when
+	 * given, lets it.
+	 */
+	function sideSession(turns: Turn[], sideGate?: SetupGate, options: TestSessionOptions = {}) {
 		const sideRequests: Context[] = [];
 		const side: StreamFn = (model, context) => {
 			sideRequests.push(context);
@@ -6239,7 +6793,7 @@ describe("a side turn beside the run's written request", () => {
 			void (sideGate ? sideGate.wait() : Promise.resolve()).then(() => answer(stream, { model, context }));
 			return stream;
 		};
-		return { h: startSession(turns, { config: { sideStreamFn: side } }), sideRequests };
+		return { h: startSession(turns, { ...options, config: { sideStreamFn: side } }), sideRequests };
 	}
 
 	const sideTurn = (h: Harness) =>
@@ -6310,6 +6864,140 @@ describe("a side turn beside the run's written request", () => {
 		await h.s.waitForIdle();
 
 		expect(runInput(sideRequests[0])).toEqual(["notice", FIRST]);
+	});
+
+	// Failure mode: a side turn while the person's request is written carries the input a refusal held, which that
+	// request carries after its own input and the transcript records only once the provider accepts it, so the side turn
+	// sends held input while the hold stands.
+	it.each<{
+		name: string;
+		enter: (h: Harness) => Promise<unknown>;
+		start: (h: Harness) => Promise<unknown>;
+		held: string[];
+		carried: string[];
+	}>([
+		{
+			name: "held next-turn context and a held delivery a prompt takes",
+			enter: h => {
+				h.s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+				return h.s.sendCustomMessage(
+					{ customType: "held-next-turn", content: HELD_NEXT_TURN, display: false },
+					{ deliverAs: "nextTurn", triggerTurn: true },
+				);
+			},
+			start: h => h.s.prompt(`${EXPLICIT}, ultrathink`, PERSON),
+			held: [HELD_NEXT_TURN, MCP_MARKER],
+			carried: ["notice", EXPLICIT],
+		},
+		{
+			name: "held queued input a follow-up's batch releases",
+			enter: h => h.s.sendUserMessage(HELD_USER_TEXT),
+			start: h => h.s.followUp(EXPLICIT, undefined, PERSON),
+			held: [HELD_USER_TEXT],
+			carried: [EXPLICIT],
+		},
+	])("leaves out of a side turn the $name, beside the request's own input", async row => {
+		const gate = hold();
+		const { h, sideRequests } = sideSession([refuse, writtenThenAborted(gate), answer]);
+		await refusedRun(h);
+		await row.enter(h);
+		const running = row.start(h);
+		await gate.reached;
+		await sideTurn(h);
+		gate.release();
+		await running;
+		await h.s.waitForIdle();
+
+		expect({
+			carried: runInput(sideRequests[0]),
+			held: row.held.filter(value => occurrences(sideRequests[0], value) > 0),
+		}).toEqual({ carried: row.carried, held: [] });
+	});
+
+	// Failure mode: a side turn after the provider refused the run's written request, or after an abort of it, and before
+	// the run ends, carries that request's input, which the refusal or the abort hands back or drops.
+	it.each<{ name: string; streamFn: (gate: SetupGate) => StreamFn; end: (h: Harness) => Promise<unknown> }>([
+		{
+			name: "a refusal",
+			streamFn: gate => async (_model, _context, options) => {
+				options?.onDispatchRefusal?.(REFUSAL);
+				await gate.wait();
+				const stream = new AssistantMessageEventStream();
+				stream.fail(REFUSAL);
+				return stream;
+			},
+			end: async () => {},
+		},
+		{
+			name: "an abort",
+			streamFn: gate => async () => {
+				await gate.wait();
+				return new AssistantMessageEventStream();
+			},
+			end: h => h.s.abort(),
+		},
+	])("leaves the written request input out of a side turn after $name, before its run ends", async row => {
+		const gate = hold();
+		const { h, sideRequests } = sideSession([answer], undefined, { agent: { streamFn: row.streamFn(gate) } });
+		const running = h.s.prompt(KEYWORD_PROMPT, PERSON);
+		await gate.reached;
+		const ending = row.end(h);
+		await sideTurn(h);
+		gate.release();
+		await ending;
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+
+		expect(runInput(sideRequests[0])).toEqual([]);
+	});
+
+	// Failure mode: a side turn after the provider accepted the run's request, while the run prepares its next request,
+	// carries the steer that next request takes from the queue, which no request has sent yet.
+	it("leaves out of a side turn the steer the run takes after the provider accepted its written request", async () => {
+		const toolStarted = Promise.withResolvers<void>();
+		const releaseTool = Promise.withResolvers<void>();
+		const preparing = hold();
+		let holdNextRequest = false;
+		const prepare = SessionMemory.prototype.prepareMemoryRequest;
+		// The run's own request preparation names the memory it installs; a side turn's names none.
+		vi.spyOn(SessionMemory.prototype, "prepareMemoryRequest").mockImplementation(async function (
+			this: SessionMemory,
+			...args
+		) {
+			if (holdNextRequest && args[1] === "installed") {
+				holdNextRequest = false;
+				await preparing.wait();
+			}
+			return prepare.apply(this, args);
+		});
+		const tool: AgentTool = {
+			...probeTool,
+			execute: async () => {
+				holdNextRequest = true;
+				toolStarted.resolve();
+				await releaseTool.promise;
+				return { content: [{ type: "text", text: "probed" }] };
+			},
+		};
+		const callsProbe: Turn = stream => {
+			stream.push({ type: "start", partial: text("") });
+			finishWithToolCall(stream);
+		};
+		const { h, sideRequests } = sideSession([callsProbe, answer], undefined, { tools: [tool] });
+		const running = h.s.prompt(FIRST, PERSON);
+		await toolStarted.promise;
+		await h.s.steer(EXPLICIT, undefined, PERSON);
+		releaseTool.resolve();
+		await preparing.reached;
+		await sideTurn(h);
+		preparing.release();
+		await running;
+		await h.s.waitForIdle();
+
+		expect({ carried: runInput(sideRequests[0]), next: occurrences(h.provider.requests[1], EXPLICIT) }).toEqual({
+			carried: [FIRST],
+			next: 1,
+		});
 	});
 
 	// Failure mode: a side turn after a live branch or tree navigation while the run's request waits carries that

@@ -349,8 +349,8 @@ than a byte-for-byte native provider transcript.
 - The send counts once the main session admits it; sending turns the rail green, fills a
   reserved column on every line with the send arrow (`nav.selected`, `➤` by default) and
   relabels the row below "Injected into main session", without moving rows or the text
-  column. If the session drops it before dispatch (an Esc race, a usage preflight denial,
-  the cost cap) or refuses it before it reaches the transcript (no model or API key), the
+  column. If the session drops it before dispatch (an Esc race, the cost cap) or refuses it
+  before it reaches the transcript (no model or API key, a usage preflight denial), the
   block turns back to pending with the reason or a "not sent" status, and the key is the
   one way to retry: the text does not also land in the editor. A failure after the message
   reached the transcript or the steer queue keeps the block sent; Esc while the steer still

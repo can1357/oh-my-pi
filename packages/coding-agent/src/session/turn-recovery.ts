@@ -1257,14 +1257,13 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Durably record a terminal empty error turn (`stopReason: "error"` with no
-	 * substantive content) that `#persistSessionMessageIfMissing` skipped, so the
-	 * session JSONL keeps a record of why the run stopped instead of ending at the
-	 * last tool result. A no-op for non-empty/non-error turns and idempotent via
-	 * the already-persisted guard; the turn is dropped from active context by the
-	 * caller (or `isProviderRefusalMessage`/`isEmptyErrorTurn` filters) so it is
-	 * never replayed on the wire. Used by the retry-lifecycle dead-ends and the
-	 * non-retry terminal error tail.
+	 * Durably record a terminal empty error turn (`isEmptyErrorTurn`) that `#persistSessionMessageIfMissing`
+	 * skipped, so the session JSONL records why the run stopped instead of ending at the last tool result. A
+	 * no-op for other turns; idempotent via the already-persisted guard. Saving leaves the active context
+	 * alone: a retry removes the failed turn itself (`#applyRetryPolicy`), and a terminal turn stays in the
+	 * live agent state, where `getLastAssistantMessage` reads its error, so the next request's context holds
+	 * it until a rebuild leaves it out (`buildBranchContext`). Whether it reaches the wire is the provider
+	 * replay's decision (`transformMessages`).
 	 */
 	async #persistTerminalEmptyErrorTurn(message: AssistantMessage): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);

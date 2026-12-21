@@ -13,7 +13,7 @@ import type { ExtensionAPI, ExtensionFactory } from "@oh-my-pi/pi-coding-agent/e
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -936,4 +936,70 @@ describe("a transition that aborts the person's prompt while its request waits u
 			saved: inputLabels(h.sessionManager.buildSessionContext().messages),
 		}).toEqual({ switched: false, refusals: 1, saved: ["earlier", "notice", "prompt"] });
 	}, 8_000);
+});
+
+describe("a transcript edit while a background job's result waits for its delivery window", () => {
+	/** The requests sent since `from`, each as the markers of its messages. */
+	const sentSince = (h: Harness, from: number): string[][] =>
+		h.provider.requests.slice(from).map(request => labels(request.messages));
+
+	const EDITS = [
+		{
+			name: "a job result waits and the rewind moves to an earlier entry",
+			queued: true,
+			navigate: true,
+			saved: [EARLIER, EARLIER_REPLY, JOB_RESULT, JOB_REPLY],
+			sent: [[EARLIER, EARLIER_REPLY, JOB_RESULT]],
+		},
+		{
+			name: "a job result waits and the leaf stays where it was",
+			queued: true,
+			navigate: false,
+			saved: [EARLIER, EARLIER_REPLY, FIRST, FIRST_REPLY, JOB_RESULT, JOB_REPLY],
+			sent: [[EARLIER, EARLIER_REPLY, FIRST, FIRST_REPLY, JOB_RESULT]],
+		},
+		{
+			name: "nothing waits and the rewind moves to an earlier entry",
+			queued: false,
+			navigate: true,
+			saved: [EARLIER, EARLIER_REPLY],
+			sent: [],
+		},
+	];
+
+	// Failure mode: the abort inside the edit (/rewind, /tree, Esc Esc) opens an idle delivery window that closes
+	// before the edit ends and starts a model turn for the job's result on the branch the edit abandons; the edit waits
+	// out that whole turn. Or the result, held back, is never delivered once the edit ends.
+	it.each(EDITS)("starts no turn inside the edit and delivers what waits once after it when $name", async row => {
+		const { h, write } = await jobResult();
+		if (row.queued) await write();
+		const before = h.provider.requests.length;
+		await h.session.abortForRewind();
+		const duringEdit = { sent: sentSince(h, before), saved: savedLabels(h) };
+		if (row.navigate) await h.session.navigateTree(entryHolding(h, EARLIER_REPLY), {});
+		await h.session.waitForIdle();
+
+		const results = h.session.sessionManager.getEntries().filter(entry => JSON.stringify(entry).includes(JOB_RESULT));
+		expect({ duringEdit, saved: savedLabels(h), results: results.length, sent: sentSince(h, before) }).toEqual({
+			duringEdit: { sent: [], saved: [EARLIER, EARLIER_REPLY, FIRST, FIRST_REPLY] },
+			saved: row.saved,
+			results: row.queued ? 1 : 0,
+			sent: row.sent,
+		});
+	});
+
+	// Contrast: an abort outside a transcript edit leaves idle delivery as it is: the job's result starts a turn of its
+	// own once the delivery window the abort opens closes.
+	it("delivers a job result as a turn of its own after an idle abort outside a transcript edit", async () => {
+		const { h, write } = await jobResult();
+		await write();
+		const before = h.provider.requests.length;
+		await h.session.abort({ reason: USER_INTERRUPT_LABEL });
+		await h.session.waitForIdle();
+
+		expect({ saved: savedLabels(h), sent: sentSince(h, before) }).toEqual({
+			saved: [EARLIER, EARLIER_REPLY, FIRST, FIRST_REPLY, JOB_RESULT, JOB_REPLY],
+			sent: [[EARLIER, EARLIER_REPLY, FIRST, FIRST_REPLY, JOB_RESULT]],
+		});
+	});
 });
