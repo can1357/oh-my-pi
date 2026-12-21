@@ -132,6 +132,7 @@ import {
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
+import type { AsyncJobSnapshotItem } from "../session/agent-session-types";
 import {
 	type BashExecutionMessage,
 	type PythonExecutionMessage,
@@ -1013,32 +1014,32 @@ export class InteractiveMode implements InteractiveModeContext {
 		pills.agentsRunning.set(showAgents ? this.#runningSubagentCount : 0);
 		pills.agentsInSession.set(showAgents ? this.#inspectableSubagentCount : 0);
 		this.#syncJobWidgetsListener();
+		const running = this.session.getAsyncJobSnapshot()?.running ?? [];
 		const background = new Set<string>();
-		for (const job of this.session.getAsyncJobSnapshot()?.running ?? []) {
+		for (const job of running) {
 			if (job.agentId === undefined) background.add(job.id);
 		}
 		pills.jobsRunning.set(background.size);
 		pills.jobWidgets.set(this.session.getRunningJobWidgets().filter(entry => background.has(entry.id)));
 		this.statusLine.refreshJobs();
-		this.#syncJobLines();
-		this.#syncProgramStatusJobs();
+		this.#syncJobLines(running);
+		this.#syncProgramStatusJobs(running);
 	}
 	/** Report the main session's running background jobs, background agents' included, as program status records. */
-	#syncProgramStatusJobs(): void {
-		const manager = this.session.asyncJobManager;
-		const jobs: ProgramStatusJob[] = [];
-		for (const entry of this.session.getAsyncJobSnapshot()?.running ?? []) {
-			const job = manager?.getJob(entry.id);
-			if (!job || job.foreground) continue;
-			jobs.push({ id: entry.id, title: entry.intent ?? entry.label, progress: entry.completionPercent });
-		}
-		setProgramStatusJobs(jobs);
+	#syncProgramStatusJobs(running: readonly AsyncJobSnapshotItem[]): void {
+		setProgramStatusJobs(
+			running.map((entry): ProgramStatusJob => ({
+				id: entry.id,
+				title: entry.intent ?? entry.label,
+				progress: entry.completionPercent,
+			})),
+		);
 	}
 	/** Feed the job lines: the main session's live background jobs that run no agent (an agent's job is its card's). */
-	#syncJobLines(): void {
+	#syncJobLines(running: readonly AsyncJobSnapshotItem[]): void {
 		const manager = this.session.asyncJobManager;
 		const jobs: AsyncJob[] = [];
-		for (const entry of this.session.getAsyncJobSnapshot()?.running ?? []) {
+		for (const entry of running) {
 			const job = entry.agentId === undefined ? manager?.getJob(entry.id) : undefined;
 			if (job && !job.foreground) jobs.push(job);
 		}
@@ -1051,8 +1052,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#jobLinesSyncTimer) return;
 		this.#jobLinesSyncTimer = setTimeout(() => {
 			this.#jobLinesSyncTimer = undefined;
-			this.#syncJobLines();
-			this.#syncProgramStatusJobs();
+			const running = this.session.getAsyncJobSnapshot()?.running ?? [];
+			this.#syncJobLines(running);
+			this.#syncProgramStatusJobs(running);
 		}, SUBAGENT_OBSERVER_UI_COALESCE_MS);
 		this.#jobLinesSyncTimer.unref?.();
 	}

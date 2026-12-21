@@ -1401,7 +1401,7 @@ export class EventController {
 		const tool = this.ctx.session.getToolByName(event.toolName);
 		if (typeof tool?.intent !== "function") return undefined;
 		try {
-			return normalizeIntent(tool.intent(event.args as never));
+			return normalizeIntent(tool.intent(event.args));
 		} catch {
 			// An intent function must never break the run's status.
 			return undefined;
