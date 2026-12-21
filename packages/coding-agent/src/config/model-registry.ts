@@ -600,8 +600,10 @@ export type ResolvedRequestAuth =
 	  }
 	| { ok: false; error: string };
 
+const kCatalogRevision = Symbol("modelRegistry.catalogRevision");
 const kAvailability = Symbol("modelRegistry.fullAvailability");
 interface FullCatalog extends Array<Model<Api>> {
+	[kCatalogRevision]?: object;
 	[kAvailability]?: { known: readonly string[]; providers: Map<string, boolean> };
 }
 
@@ -5053,9 +5055,9 @@ export class ModelRegistry {
 		if (!this.#catalogMetrics.isEmpty) this.#catalogMetrics.resolve(model);
 	}
 
-	/** Identity of the current full catalog snapshot. Credential availability is checked separately. */
+	/** Opaque identity of the current full catalog snapshot. Credential availability is checked separately. */
 	get catalogRevision(): object {
-		return this.#models;
+		return (this.#models[kCatalogRevision] ??= {});
 	}
 
 	/**
@@ -5102,11 +5104,12 @@ export class ModelRegistry {
 	 * Get all models (built-in + custom) of one catalog kind.
 	 * If custom config had errors, returns only built-in models. The default
 	 * excludes role-specific runners so existing session callers remain chat-only.
-	 * Pass `"all"` to retrieve the complete catalog.
+	 * Pass `"all"` for a shallow copy of the complete catalog. Reordering it
+	 * must not change the snapshot used by the provider index.
 	 */
 	getAll(kind: ModelKind | "all" = "chat"): Model<Api>[] {
 		const models = this.#ensureFullSnapshot();
-		if (kind === "all") return models;
+		if (kind === "all") return models.slice();
 		let snapshots = this.#fullKindSnapshots.get(models);
 		if (!snapshots) {
 			snapshots = {};

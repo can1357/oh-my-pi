@@ -18,6 +18,7 @@
 - Changed addressing so an explicit agent address takes precedence over the viewed chat and a focused agent can be addressed from the composer
 - Long sessions spend less time saving messages between tool calls ([#22680](https://github.com/can1357/oh-my-pi/pull/22680) by [@itskaism](https://github.com/itskaism)).
 - Long sessions spend less time finding the last compaction during turn checks and prompt-cache bridge estimates ([#23024](https://github.com/can1357/oh-my-pi/pull/23024) by [@itskaism](https://github.com/itskaism)).
+- Repeated single-provider model listings are faster after the full catalog loads ([#23026](https://github.com/can1357/oh-my-pi/pull/23026) by [@itskaism](https://github.com/itskaism)).
 - Stdio MCP servers are now shared across concurrent omp sessions by default, including handshake-era servers, so sessions reuse one process instead of starting one per session.
 
 ### Fixed
@@ -64,7 +65,6 @@
 - The line that explains a stalled reply's request (waiting for a response, retrying, no data) now waits a minute instead of twenty seconds before it shows. Set `display.requestStatusDelaySeconds` to change the wait.
 - The subagent tray and the Tape now list running and queued agents newest first. Rows still never move as agents work.
 - Subagents never think harder than the agent that spawned them. The parent's current thinking level (its resolved level under `auto`) caps the child's `auto` turns, agent-definition and `:level` selections, `effort` hints and later effort changes, including after a revive. A parent thinking `off` spawns subagents with thinking off. A subagent model whose lowest effort is above the parent's runs at that lowest effort. A model you tag with a level (`^model:level`) keeps that level.
-- Repeated single-provider model listings are faster after the full catalog loads ([#23026](https://github.com/can1357/oh-my-pi/pull/23026) by [@itskaism](https://github.com/itskaism)).
 
 ### Fixed
 
