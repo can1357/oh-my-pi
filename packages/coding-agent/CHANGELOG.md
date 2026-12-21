@@ -4,9 +4,9 @@
 
 ### Added
 
-- Set `steeringAsideHold` to `answer` to unpin an aside once its reply and any delivery are complete, instead of waiting for the agent to finish ([#23613](https://github.com/can1357/oh-my-pi/pull/23613) by [@bdbb](https://github.com/bdbb)).
 - Added `encryptedReasoningTrace` to the `models.yml` compat overrides, so SubQ models served through a custom provider can opt into redacted `rt1` reasoning traces ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
 - In Tern, Switch model on an agent card accepts suffixes such as `:high:fast`. Select several running or queued agents to steer, stop, kill, or switch their models together.
+- Set `steeringAsideHold` to `answer` to unpin an aside once its reply and any delivery are complete, instead of waiting for the agent to finish ([#23613](https://github.com/can1357/oh-my-pi/pull/23613) by [@bdbb](https://github.com/bdbb)).
 - Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
 - Set `modelRoleStorage: session` to keep `/models` role edits and preset switches local to the current session (resuming it brings them back) without changing config or what new sessions start on ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
 - Extension link schemes (`pi.registerLinkScheme`) now work in Tern's native view: when Tern lists its `links` feature, clicking a claimed link raises `link_activate` as in a plain terminal ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
@@ -27,9 +27,9 @@
 
 ### Fixed
 
-- An aside card ("Passed to the agent") settles once its answer and request are final, so the next long reply no longer keeps its earlier rows out of the terminal's scrollback ([#23338](https://github.com/can1357/oh-my-pi/issues/23338), [#23371](https://github.com/can1357/oh-my-pi/pull/23371) by [@azharpratama](https://github.com/azharpratama)).
 - A snapcompact archive redrawn for another model now sends every frame that model's request budget allows, instead of dropping frames past 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
+- An aside card ("Passed to the agent") settles once its answer and request are final, so the next long reply no longer keeps its earlier rows out of the terminal's scrollback ([#23338](https://github.com/can1357/oh-my-pi/issues/23338), [#23371](https://github.com/can1357/oh-my-pi/pull/23371) by [@azharpratama](https://github.com/azharpratama)).
 - On Bun 1.5, an npm-installed omp no longer exits mid-startup when an extension imports `@oh-my-pi/pi-natives` ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
 - A disposed session releases its conversation messages again instead of keeping them in memory through its message index ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
 - SDK model lists passed to model resolution are no longer given a hidden property, so they still compare equal to copies of themselves ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
