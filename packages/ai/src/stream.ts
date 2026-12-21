@@ -48,7 +48,6 @@ import type { AntigravityCliOptions } from "./providers/antigravity-cli";
 import type { AppleFoundationModelsOptions } from "./providers/apple-foundation-models";
 import type { CursorOptions } from "./providers/cursor";
 import type { DevinOptions } from "./providers/devin";
-import { type FactoryDroidOptions, streamFactoryDroid } from "./providers/factory-droid";
 import { streamGitLabDuo } from "./providers/gitlab-duo";
 import { type GitLabDuoWorkflowOptions, streamGitLabDuoWorkflow } from "./providers/gitlab-duo-workflow";
 import type { GoogleOptions } from "./providers/google";
@@ -99,6 +98,7 @@ import { AssistantMessageEventStream } from "./utils/event-stream";
 import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withResolvedHeaders } from "./utils/model-headers";
+import { withResponseCredential } from "./utils/provider-response";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import { withDefusedToolMarkup } from "./utils/tool-markup-defuse";
 import { withTransportFetch } from "./utils/transport-fetch";
@@ -647,12 +647,6 @@ function streamDispatch<TApi extends Api>(
 	if (model.api === "bedrock-converse-stream") {
 		return streamBedrock(model as Model<"bedrock-converse-stream">, context, requestOptions as BedrockOptions);
 	}
-	if (model.api === "factory-droid-agent") {
-		return streamFactoryDroid(model as Model<"factory-droid-agent">, context, {
-			...(requestOptions as FactoryDroidOptions),
-			waitForTerminalDrain: limited,
-		});
-	}
 
 	const { model: providerModel, options: preparedOptions } = prepareProviderRequest(
 		model,
@@ -995,6 +989,7 @@ function streamSimpleRequest<TApi extends Api>(
 					...requestOptions,
 					apiKey: resolvedApiKeyBearer(resolved),
 					credentialId,
+					onResponse: withResponseCredential(requestOptions.onResponse, credentialId),
 					oauthIdentity: credential?.oauthIdentity,
 					...(withheldTier ? { serviceTier: undefined } : {}),
 				};
@@ -1755,6 +1750,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "bedrock-converse-stream": {
 			const bedrockBase: BedrockOptions = {
 				...base,
+				estimatedPromptTokens: options?.estimatedPromptTokens,
 				// Explicit reasoning-off must fold here like the anthropic-messages
 				// branch: the provider gates thinking only on `reasoning`, and the
 				// budget path below must not inflate a capped request for thinking
@@ -2084,27 +2080,6 @@ function mapOptionsForApi<TApi extends Api>(
 				externalToolExecutor: options?.cursorExternalToolExecutor,
 				wireModelId: resolveWireModelId(cursorModel, effort),
 				hideThinkingSummary: options?.hideThinkingSummary,
-			});
-		}
-
-		case "factory-droid-agent": {
-			const factoryModel = model as Model<"factory-droid-agent">;
-			const reasoning =
-				options?.reasoning && !options.disableReasoning && !options.forceReasoningOff
-					? requireSupportedEffort(factoryModel, options.reasoning)
-					: undefined;
-			return castApi<"factory-droid-agent">({
-				...base,
-				// The wrapper resolves native defaults for the selected OAuth
-				// account; do not turn the discovery scope's cap into a caller cap.
-				maxTokens: options?.maxTokens,
-				reasoning,
-				disableReasoning: options?.disableReasoning || options?.forceReasoningOff,
-				disableServerSideFallback: options?.disableServerSideFallback,
-				hideThinkingSummary: options?.hideThinkingSummary,
-				textVerbosity: options?.textVerbosity,
-				serviceTier: options?.serviceTier,
-				toolChoice: options?.toolChoice,
 			});
 		}
 

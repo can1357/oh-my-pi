@@ -651,6 +651,37 @@ class GoalResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class LoopIterationsLimit:
+    """A loop bounded by a count of automatic iterations."""
+    kind: Literal["iterations"] = "iterations"
+    initial: int
+    remaining: int
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LoopDurationLimit:
+    """A loop bounded by time; `deadlineMs` is epoch milliseconds."""
+    kind: Literal["duration"] = "duration"
+    duration_ms: int
+    deadline_ms: int
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LoopCondition:
+    """`--while`/`--until` gate: `until` continues while the command fails, otherwise while it succeeds."""
+    command: str
+    until: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LoopState:
+    """Loop mode: `waiting` for its first prompt, `running` its prompt, or `paused` until the next host prompt."""
+    state: Literal["waiting", "running", "paused"]
+    limit: LoopLimit | None = None
+    condition: LoopCondition | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class UsageLimitLowPriority:
     """Requests are served on the provider's low-priority (slow) lane."""
     stage: Literal["low_priority"] = "low_priority"
@@ -715,6 +746,8 @@ class SessionState:
     """Larger context windows are on (`/extended-context`)."""
     computer_active: bool = False
     """Computer use is loaded in this session (`/computer`)."""
+    dictation_available: bool = False
+    """`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider."""
     slow_mode_supported: bool = False
     """`/slow` applies to the active model."""
     slow_mode_enabled: bool = False
@@ -742,6 +775,8 @@ class SessionState:
     context_usage: ContextUsage | None = None
     goal: GoalModeState | None = None
     """Current goal mode; null when the session has no goal."""
+    loop: LoopState | None = None
+    """Loop mode; null when off. `/loop` switches it."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1400,6 +1435,13 @@ class TodoAutoClearEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class TodoUpdatedEvent:
+    """The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result."""
+    type: Literal["todo_updated"] = "todo_updated"
+    phases: tuple[TodoPhase, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class IrcMessageEvent:
     type: Literal["irc_message"] = "irc_message"
     message: CustomMessage
@@ -1603,6 +1645,14 @@ class DictationTranscriptEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class DictationLevelsEvent:
+    """Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends."""
+    type: Literal["dictation_levels"] = "dictation_levels"
+    capture_id: str
+    level: float
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class DictationEndEvent:
     """Exactly one terminal frame per capture; text is the accumulated result."""
     type: Literal["dictation_end"] = "dictation_end"
@@ -1633,6 +1683,13 @@ class CommandOutputEvent:
     """Output of a builtin slash command."""
     type: Literal["command_output"] = "command_output"
     text: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LoopUpdatedEvent:
+    """Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`)."""
+    type: Literal["loop_updated"] = "loop_updated"
+    loop: LoopState | None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1941,15 +1998,19 @@ AssistantMessageEvent: TypeAlias = AssistantStartEvent | AssistantTextStartEvent
 """Streaming update for one assistant message, discriminated by `type`."""
 
 
+LoopLimit: TypeAlias = LoopIterationsLimit | LoopDurationLimit
+"""A loop's budget, discriminated by `kind`: iterations left, or a deadline."""
+
+
 UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
 
 
-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
-RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
+RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
 """Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`."""
 
 
@@ -2248,6 +2309,41 @@ def parse_goal_result(value: object, path: str = "GoalResult") -> GoalResult:
     )
 
 
+def parse_loop_iterations_limit(value: object, path: str = "LoopIterationsLimit") -> LoopIterationsLimit:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["iterations"]]', literal(frozenset({"iterations"}))), path)
+    return LoopIterationsLimit(
+        initial=required(payload, "initial", decode_int, path),
+        remaining=required(payload, "remaining", decode_int, path),
+    )
+
+
+def parse_loop_duration_limit(value: object, path: str = "LoopDurationLimit") -> LoopDurationLimit:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["duration"]]', literal(frozenset({"duration"}))), path)
+    return LoopDurationLimit(
+        duration_ms=required(payload, "durationMs", decode_int, path),
+        deadline_ms=required(payload, "deadlineMs", decode_int, path),
+    )
+
+
+def parse_loop_condition(value: object, path: str = "LoopCondition") -> LoopCondition:
+    payload = expect_object(value, path)
+    return LoopCondition(
+        command=required(payload, "command", decode_str, path),
+        until=required(payload, "until", decode_bool, path),
+    )
+
+
+def parse_loop_state(value: object, path: str = "LoopState") -> LoopState:
+    payload = expect_object(value, path)
+    return LoopState(
+        state=required(payload, "state", cast('Decoder[Literal["waiting", "running", "paused"]]', literal(frozenset({"waiting", "running", "paused"}))), path),
+        limit=optional(payload, "limit", parse_loop_limit, path),
+        condition=optional(payload, "condition", parse_loop_condition, path),
+    )
+
+
 def parse_usage_limit_low_priority(value: object, path: str = "UsageLimitLowPriority") -> UsageLimitLowPriority:
     payload = expect_object(value, path)
     required(payload, "stage", cast('Decoder[Literal["low_priority"]]', literal(frozenset({"low_priority"}))), path)
@@ -2306,6 +2402,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         fast_mode_supported=optional(payload, "fastModeSupported", decode_bool, path),
         extended_context_enabled=defaulted(payload, "extendedContextEnabled", decode_bool, path, False),
         computer_active=defaulted(payload, "computerActive", decode_bool, path, False),
+        dictation_available=defaulted(payload, "dictationAvailable", decode_bool, path, False),
         slow_mode_supported=defaulted(payload, "slowModeSupported", decode_bool, path, False),
         slow_mode_enabled=defaulted(payload, "slowModeEnabled", decode_bool, path, False),
         slow_mode_scope=optional(payload, "slowModeScope", _decode_slow_mode_scope, path),
@@ -2323,6 +2420,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         dump_tools=defaulted(payload, "dumpTools", array(parse_tool_descriptor), path, ()),
         context_usage=optional(payload, "contextUsage", parse_context_usage, path),
         goal=defaulted(payload, "goal", nullable(parse_goal_mode_state), path, None),
+        loop=defaulted(payload, "loop", nullable(parse_loop_state), path, None),
     )
 
 
@@ -3039,6 +3137,14 @@ def parse_todo_auto_clear_event(value: object, path: str = "TodoAutoClearEvent")
     )
 
 
+def parse_todo_updated_event(value: object, path: str = "TodoUpdatedEvent") -> TodoUpdatedEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["todo_updated"]]', literal(frozenset({"todo_updated"}))), path)
+    return TodoUpdatedEvent(
+        phases=required(payload, "phases", array(parse_todo_phase), path),
+    )
+
+
 def parse_irc_message_event(value: object, path: str = "IrcMessageEvent") -> IrcMessageEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["irc_message"]]', literal(frozenset({"irc_message"}))), path)
@@ -3263,6 +3369,15 @@ def parse_dictation_transcript_event(value: object, path: str = "DictationTransc
     )
 
 
+def parse_dictation_levels_event(value: object, path: str = "DictationLevelsEvent") -> DictationLevelsEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["dictation_levels"]]', literal(frozenset({"dictation_levels"}))), path)
+    return DictationLevelsEvent(
+        capture_id=required(payload, "captureId", decode_str, path),
+        level=required(payload, "level", decode_float, path),
+    )
+
+
 def parse_dictation_end_event(value: object, path: str = "DictationEndEvent") -> DictationEndEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["dictation_end"]]', literal(frozenset({"dictation_end"}))), path)
@@ -3296,6 +3411,14 @@ def parse_command_output_event(value: object, path: str = "CommandOutputEvent") 
     required(payload, "type", cast('Decoder[Literal["command_output"]]', literal(frozenset({"command_output"}))), path)
     return CommandOutputEvent(
         text=required(payload, "text", decode_str, path),
+    )
+
+
+def parse_loop_updated_event(value: object, path: str = "LoopUpdatedEvent") -> LoopUpdatedEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["loop_updated"]]', literal(frozenset({"loop_updated"}))), path)
+    return LoopUpdatedEvent(
+        loop=required(payload, "loop", nullable(parse_loop_state), path),
     )
 
 
@@ -3619,6 +3742,10 @@ def parse_logout_result(value: object, path: str = "LogoutResult") -> LogoutResu
     )
 
 
+def parse_loop_limit(value: object, path: str = "LoopLimit") -> LoopLimit:
+    return dispatch("kind", _LOOP_LIMIT_CASES)(value, path)
+
+
 def parse_usage_limit_state(value: object, path: str = "UsageLimitState") -> UsageLimitState:
     return dispatch("stage", _USAGE_LIMIT_STATE_CASES)(value, path)
 
@@ -3634,6 +3761,12 @@ def parse_notification(value: object, path: str = "notification") -> RpcNotifica
     if not isinstance(tag, str) or tag not in _RPC_NOTIFICATION_CASES:
         return UnknownNotification(decode_json_object(payload, path))
     return _RPC_NOTIFICATION_CASES[tag](payload, tag)
+
+
+_LOOP_LIMIT_CASES: Final[dict[str, Decoder[LoopLimit]]] = {
+        "iterations": parse_loop_iterations_limit,
+        "duration": parse_loop_duration_limit,
+}
 
 
 _USAGE_LIMIT_STATE_CASES: Final[dict[str, Decoder[UsageLimitState]]] = {
@@ -3673,6 +3806,7 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "ttsr_triggered": parse_ttsr_triggered_event,
         "todo_reminder": parse_todo_reminder_event,
         "todo_auto_clear": parse_todo_auto_clear_event,
+        "todo_updated": parse_todo_updated_event,
         "irc_message": parse_irc_message_event,
         "notice": parse_notice_event,
         "thinking_level_changed": parse_thinking_level_changed_event,
@@ -3697,12 +3831,14 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "live_end": parse_live_end_event,
         "dictation_state": parse_dictation_state_event,
         "dictation_transcript": parse_dictation_transcript_event,
+        "dictation_levels": parse_dictation_levels_event,
         "dictation_end": parse_dictation_end_event,
         "btw_delta": parse_btw_delta_event,
         "btw_record": parse_btw_record_event,
         "command_output": parse_command_output_event,
         "session_info_update": parse_session_info_update_event,
         "config_update": parse_config_update_event,
+        "loop_updated": parse_loop_updated_event,
         "rpc_frame_error": parse_rpc_frame_error_event,
         "agent_start": parse_rpc_agent_event,
         "agent_end": parse_rpc_agent_event,
@@ -3734,6 +3870,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "ttsr_triggered": parse_rpc_agent_event,
         "todo_reminder": parse_rpc_agent_event,
         "todo_auto_clear": parse_rpc_agent_event,
+        "todo_updated": parse_rpc_agent_event,
         "irc_message": parse_rpc_agent_event,
         "notice": parse_rpc_agent_event,
         "thinking_level_changed": parse_rpc_agent_event,
@@ -4154,11 +4291,13 @@ class WireClient:
         params["name"] = name
         self._command("set_session_name", params)
 
-    def handoff(self, custom_instructions: str | None = None) -> HandoffResult | None:
-        """Hand the conversation off to a fresh session; null when no handoff was produced."""
+    def handoff(self, *, custom_instructions: str | None = None, local: bool | None = None) -> HandoffResult | None:
+        """Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced."""
         params: dict[str, object] = {}
         if custom_instructions is not None:
             params["customInstructions"] = custom_instructions
+        if local is not None:
+            params["local"] = local
         data = self._command("handoff", params)
         return None if data is None else parse_handoff_result(data, "handoff")
 
@@ -4293,6 +4432,10 @@ class WireClient:
         """Subscribe to `dictation_transcript`: Full accumulated draft preview; replaces the previous preview for this capture."""
         return self._listen("dictation_transcript", listener)
 
+    def on_dictation_levels(self, listener: Callable[[DictationLevelsEvent], None]) -> Callable[[], None]:
+        """Subscribe to `dictation_levels`: Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends."""
+        return self._listen("dictation_levels", listener)
+
     def on_dictation_end(self, listener: Callable[[DictationEndEvent], None]) -> Callable[[], None]:
         """Subscribe to `dictation_end`: Exactly one terminal frame per capture; text is the accumulated result."""
         return self._listen("dictation_end", listener)
@@ -4316,6 +4459,10 @@ class WireClient:
     def on_config_update(self, listener: Callable[[ConfigUpdateEvent], None]) -> Callable[[], None]:
         """Subscribe to `config_update`: A builtin slash command changed the model configuration."""
         return self._listen("config_update", listener)
+
+    def on_loop_updated(self, listener: Callable[[LoopUpdatedEvent], None]) -> Callable[[], None]:
+        """Subscribe to `loop_updated`: Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`)."""
+        return self._listen("loop_updated", listener)
 
     def on_rpc_frame_error(self, listener: Callable[[RpcFrameErrorEvent], None]) -> Callable[[], None]:
         """Subscribe to `rpc_frame_error`: An event could not fit within the transport limits and was dropped."""
@@ -4441,6 +4588,10 @@ class WireClient:
         """Subscribe to `todo_auto_clear` frames."""
         return self._listen("todo_auto_clear", listener)
 
+    def on_todo_updated(self, listener: Callable[[TodoUpdatedEvent], None]) -> Callable[[], None]:
+        """Subscribe to `todo_updated`: The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result."""
+        return self._listen("todo_updated", listener)
+
     def on_irc_message(self, listener: Callable[[IrcMessageEvent], None]) -> Callable[[], None]:
         """Subscribe to `irc_message` frames."""
         return self._listen("irc_message", listener)
@@ -4537,6 +4688,7 @@ __all__ = [
     "CustomMessage",
     "DeveloperMessage",
     "DictationEndEvent",
+    "DictationLevelsEvent",
     "DictationStateEvent",
     "DictationTranscriptEvent",
     "EditorUiRequest",
@@ -4577,6 +4729,12 @@ __all__ = [
     "LogoutAccountConnection",
     "LogoutAccountLink",
     "LogoutResult",
+    "LoopCondition",
+    "LoopDurationLimit",
+    "LoopIterationsLimit",
+    "LoopLimit",
+    "LoopState",
+    "LoopUpdatedEvent",
     "ManualCompactionEndEvent",
     "ManualCompactionStartEvent",
     "MessageContent",
@@ -4663,6 +4821,7 @@ __all__ = [
     "TodoPhase",
     "TodoReminderEvent",
     "TodoStatus",
+    "TodoUpdatedEvent",
     "TokenUsage",
     "ToolCall",
     "ToolDescriptor",
@@ -4746,6 +4905,7 @@ __all__ = [
     "parse_custom_message",
     "parse_developer_message",
     "parse_dictation_end_event",
+    "parse_dictation_levels_event",
     "parse_dictation_state_event",
     "parse_dictation_transcript_event",
     "parse_editor_ui_request",
@@ -4779,6 +4939,12 @@ __all__ = [
     "parse_logout_account_connection",
     "parse_logout_account_link",
     "parse_logout_result",
+    "parse_loop_condition",
+    "parse_loop_duration_limit",
+    "parse_loop_iterations_limit",
+    "parse_loop_limit",
+    "parse_loop_state",
+    "parse_loop_updated_event",
     "parse_manual_compaction_end_event",
     "parse_manual_compaction_start_event",
     "parse_message_end_event",
@@ -4850,6 +5016,7 @@ __all__ = [
     "parse_todo_item",
     "parse_todo_phase",
     "parse_todo_reminder_event",
+    "parse_todo_updated_event",
     "parse_token_usage",
     "parse_tool_call",
     "parse_tool_descriptor",

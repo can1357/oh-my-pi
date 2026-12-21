@@ -63,6 +63,7 @@ function createRuntime() {
 		isStreaming: false,
 		sessionFile: undefined as string | undefined,
 		sessionId: "fake-session-id",
+		sessionName: undefined as string | undefined,
 		titleGenerationSignal: new AbortController().signal,
 		// A typed title passes through uncarded; a bare /rename has nothing to generate from.
 		renameTitle: async (title?: string) => title || null,
@@ -146,6 +147,7 @@ function createRuntime() {
 interface Fake {
 	session: {
 		isStreaming: boolean;
+		sessionName: string | undefined;
 		model: FakeModel | undefined;
 		_todoPhases: TodoPhase[];
 		exportToHtml(): Promise<string>;
@@ -187,10 +189,23 @@ const emptySnapshot = () => ({
 });
 
 /** Commands whose observable effect is their result and the text they print. */
-const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | RegExp>; setup?: (t: Fake) => void }> = [
+const outputCases: Array<{
+	cmd: string;
+	failed?: boolean;
+	out: Array<string | RegExp>;
+	/** Substrings the output must not contain. */
+	absent?: string[];
+	setup?: (t: Fake) => void;
+}> = [
 	{
 		cmd: "/session info",
 		out: ["Session: fake-session-id", "Fast tier: off", "Slow mode: off", "Computer use: disabled"],
+		absent: ["Title:"],
+	},
+	{
+		cmd: "/session info",
+		out: ["Session: fake-session-id\nTitle: Release notes\nCWD: /tmp/project"],
+		setup: t => (t.session.sessionName = "Release notes"),
 	},
 	{ cmd: "/jobs", out: ["background jobs"] },
 	{ cmd: "/jobs", out: ["background jobs"], setup: t => (t.runtime.session.getAsyncJobSnapshot = emptySnapshot) },
@@ -267,6 +282,7 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 	{ cmd: "/marketplace help", out: ["Marketplace commands", "install"] },
 	{ cmd: "/marketplace install", failed: true, out: ["TUI-only"] },
 	{ cmd: "/marketplace uninstall", failed: true, out: ["TUI-only"] },
+	{ cmd: "/loop 3 x", failed: true, out: ["Loop mode is not available in this mode."] },
 ];
 
 describe("ACP builtin slash commands", () => {
@@ -274,11 +290,12 @@ describe("ACP builtin slash commands", () => {
 		initTheme();
 	});
 
-	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, out, setup }) => {
+	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, out, absent = [], setup }) => {
 		const t = createRuntime();
 		setup?.(t);
 		expect(await run(cmd, t.runtime)).toEqual(failed ? FAILED : CONSUMED);
 		for (const text of out) expect(t.output[0]).toMatch(text);
+		for (const text of absent) expect(t.output[0]).not.toContain(text);
 	});
 
 	// Unknown, legacy, and TUI-only commands fall through to the model.
@@ -290,7 +307,6 @@ describe("ACP builtin slash commands", () => {
 		"/resume",
 		"/tree",
 		"/branch",
-		"/loop",
 		"/hotkeys",
 		"/extensions",
 		"/agents",
@@ -758,6 +774,22 @@ describe("/todo", () => {
 			{ name: "Build", tasks: [expect.objectContaining({ content: "Wire setup" })] },
 		]);
 		expect(fakeSessionManager._customEntries.map(entry => entry.customType)).toEqual(["user_todo_edit"]);
+	});
+	it.each([
+		{ verb: "done", status: "completed" },
+		{ verb: "drop", status: "abandoned" },
+	])("bare /todo $verb marks every task $status", async ({ verb, status }) => {
+		const { output, session, runtime } = createRuntime();
+		session._todoPhases = [
+			{ name: "Release", tasks: [{ content: "Ship it", status: "pending" }] },
+			{ name: "Docs", tasks: [{ content: "Write the notes", status: "in_progress" }] },
+		];
+		expect(await run(`/todo ${verb}`, runtime)).toEqual(CONSUMED);
+		expect(output[0]).toBe(`Marked all tasks ${status}.`);
+		expect(session._todoPhases).toEqual([
+			{ name: "Release", tasks: [{ content: "Ship it", status }] },
+			{ name: "Docs", tasks: [{ content: "Write the notes", status }] },
+		]);
 	});
 
 	it.each([
@@ -1246,4 +1278,15 @@ describe("/plan in text-mode hosts", () => {
 		expect(await run("/plan on", runtime)).toEqual(FAILED);
 		expect(output[0]).toContain("not available");
 	});
+});
+
+describe("/goal in text-mode hosts", () => {
+	it.each(["/goal ship it", "/guided-goal ship it"])(
+		"reports %s as unavailable where the host has no goal controller",
+		async text => {
+			const { runtime, output } = createRuntime();
+			expect(await run(text, runtime)).toEqual(FAILED);
+			expect(output[0]).toContain("not available");
+		},
+	);
 });

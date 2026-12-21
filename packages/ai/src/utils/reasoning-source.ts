@@ -48,6 +48,30 @@ export function isReasoningField(value: unknown): value is ReasoningField {
 	return value === "reasoning_content" || value === "reasoning" || value === "reasoning_text";
 }
 
+/**
+ * Encrypted reasoning traces (`rt1.<version>.<base64>`) are one shape SubQ
+ * Savant returns its chain-of-thought in (other requests return plain text):
+ * the `reasoning` fields then carry only the wrapped trace, and sending it
+ * back on an assistant turn makes SubQ decrypt it into the prompt — verified
+ * live twice over: a valid trace grows prompt tokens by exactly its
+ * reasoning-token count, while corrupted or fabricated same-length traces
+ * add zero. The trace is opaque — it must never render as thinking text.
+ * `EncryptedTraceHold` classifies each streamed reasoning run as a whole. Shape
+ * follows the Vercel AI SDK SubQ provider (`@ai-sdk/subquadratic`).
+ */
+const ENCRYPTED_REASONING_TRACE = /^rt1\.\d+\.[A-Za-z0-9+/=]+$/;
+
+export function isEncryptedReasoningTrace(text: string): boolean {
+	return ENCRYPTED_REASONING_TRACE.test(text);
+}
+
+/** The encrypted traces among `content`'s redacted blocks, in order. */
+export function encryptedReasoningTraces(content: AssistantMessage["content"]): string[] {
+	return content.flatMap(block =>
+		block.type === "redactedThinking" && isEncryptedReasoningTrace(block.data) ? [block.data] : [],
+	);
+}
+
 /** Whether `signature` names the thinking text's source rather than signing it. */
 export function isReasoningSourceSignature(signature: string): boolean {
 	return isReasoningField(signature) || signature === MISTRAL_CONTENT_PARTS_SIGNATURE;

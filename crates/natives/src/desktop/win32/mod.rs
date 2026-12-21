@@ -1080,7 +1080,8 @@ public static class Pager {
 		const ACROSS: usize = 4;
 		const NATIVE_WHEELS: usize = 5;
 		let mut list = WpfList::open();
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), false);
+		let mut worker =
+			Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), Default::default());
 		let token = CancellationSource::default().token();
 		let target = Target::Window(list.window.expose_provenance().to_string());
 		let mut per_notch = 3_u32;
@@ -1211,7 +1212,8 @@ public static class Pager {
 		const FIRST: usize = 1;
 		const SECOND: usize = 2;
 		let mut pager = WpfList::launch(WPF_PAGER);
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), false);
+		let mut worker =
+			Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), Default::default());
 		let token = CancellationSource::default().token();
 		let target = Target::Window(pager.window.expose_provenance().to_string());
 		let mut per_notch = 3_u32;

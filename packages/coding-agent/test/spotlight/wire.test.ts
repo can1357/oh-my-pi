@@ -365,7 +365,11 @@ describe("spotlight shaping hooks", () => {
 describe("Spotlight request transport", () => {
 	it.each([undefined, "whiskers-1.0.0", "local-ranker"])("sends the configured Spotlight model %s", async model => {
 		const url = "http://spotlight.test/v1/spotlight";
-		const settings = Settings.isolated({ "spotlight.url": url, ...(model && { "spotlight.model": model }) });
+		const settings = Settings.isolated({
+			"spotlight.experiment.enabled": true,
+			"spotlight.url": url,
+			...(model && { "spotlight.model": model }),
+		});
 		const credential = new StencilCredential();
 		vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
 		vi.spyOn(globalThis, "fetch").mockImplementation(
@@ -605,7 +609,7 @@ describe("spotlight access verdicts in agent.db", () => {
 		async refusal => {
 			const url = `http://denied-db-${refusal.status}.test/v1/spotlight`;
 			const apiKey = "sk-stencil-denied-db";
-			const { rows, storage } = agentDb();
+			const { rows, storage, open } = agentDb();
 			const deny = vi.fn(async () =>
 				Response.json({ error: refusal.error, message: refusal.message }, { status: refusal.status }),
 			);
@@ -613,19 +617,78 @@ describe("spotlight access verdicts in agent.db", () => {
 			expect(deny).toHaveBeenCalledTimes(1);
 			expect([...rows.keys()].join(" ")).not.toContain(apiKey);
 
-			const unsent = vi.fn(deny);
+			const other = open();
 			await expect(
-				client(url, apiKey, storage, asGlobalFetch(unsent)).rank({
+				client(url, apiKey, other, asGlobalFetch(deny)).rank({
 					state: {},
 					source: "test",
 					items: ["line"],
 					questions: { q: "probe" },
 				}),
 			).rejects.toMatchObject({ status: refusal.status, code: refusal.error });
-			expect(unsent).not.toHaveBeenCalled();
-			expect(spotlightAccess(url, apiKey, storage)).toBe("denied");
+			expect(deny).toHaveBeenCalledTimes(1);
+			expect(spotlightAccess(url, apiKey, other)).toBe("denied");
 		},
 	);
+
+	it("lifts a 402 within a minute once the account subscribes, re-checking with a bodyless GET", async () => {
+		const url = "http://plan-recheck-db.test/v1/spotlight";
+		const apiKey = "sk-stencil-plan-recheck";
+		const { storage, open } = agentDb();
+		let subscribed = false;
+		const answer = vi.fn(async (_url: unknown, init?: RequestInit) => {
+			if (!subscribed) {
+				return Response.json(
+					{ error: "plan_required", message: "An active omp pass plan is required." },
+					{ status: 402 },
+				);
+			}
+			if (init?.method === "GET") return new Response(null, { status: 204 });
+			return Response.json({ answers: { line: { scores: [0.5] } }, usage: { input_tokens: 1 } });
+		});
+		const fetch = asGlobalFetch(answer);
+		await client(url, apiKey, storage, fetch).probeAccess();
+		expect(spotlightAccess(url, apiKey, storage)).toBe("denied");
+
+		subscribed = true;
+		// Before the re-check is due, nothing is sent.
+		const ranker = client(url, apiKey, open(), fetch);
+		expect((await scoreOnce(ranker)).scores).toBeNull();
+		expect(answer).toHaveBeenCalledTimes(1);
+
+		const now = Date.now() + 61_000;
+		vi.spyOn(Date, "now").mockReturnValue(now);
+		const later = open();
+		expect(spotlightAccess(url, apiKey, later)).toBe("unknown");
+		await client(url, apiKey, later, fetch).probeAccess();
+		expect(answer).toHaveBeenCalledTimes(2);
+		expect(answer.mock.calls[1][1]?.method).toBe("GET");
+		expect(spotlightAccess(url, apiKey, open())).toBe("granted");
+		expect((await scoreOnce(client(url, apiKey, open(), fetch))).scores).toEqual([0.5]);
+	});
+
+	it("re-checks a due 402 from a refused ranking without sending the ranking", async () => {
+		const url = "http://plan-rank-recheck-db.test/v1/spotlight";
+		const apiKey = "sk-stencil-plan-rank-recheck";
+		const { storage, open } = agentDb();
+		let subscribed = false;
+		const answer = vi.fn(async (_url: unknown, init?: RequestInit) => {
+			if (!subscribed) return Response.json({ error: "plan_required", message: "No plan." }, { status: 402 });
+			if (init?.method === "GET") return new Response(null, { status: 204 });
+			return Response.json({ answers: { line: { scores: [0.5] } }, usage: { input_tokens: 1 } });
+		});
+		const fetch = asGlobalFetch(answer);
+		await client(url, apiKey, storage, fetch).probeAccess();
+		subscribed = true;
+		vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+
+		const ranker = client(url, apiKey, open(), fetch);
+		expect((await scoreOnce(ranker)).scores).toBeNull();
+		// Joins the background re-check the refused ranking started.
+		await ranker.probeAccess();
+		expect(answer.mock.calls.slice(1).map(call => call[1]?.method)).toEqual(["GET"]);
+		expect((await scoreOnce(ranker)).scores).toEqual([0.5]);
+	});
 });
 
 describe("spotlight refusals from in front of Cloud", () => {

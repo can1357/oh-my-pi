@@ -3131,6 +3131,77 @@ pub struct GoalResult {
 	pub state: Option<GoalModeState>,
 }
 
+/// A loop bounded by a count of automatic iterations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopIterationsLimit {
+	pub initial: i64,
+	pub remaining: i64,
+}
+
+/// A loop bounded by time; `deadlineMs` is epoch milliseconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopDurationLimit {
+	#[serde(rename = "durationMs")]
+	pub duration_ms: i64,
+	#[serde(rename = "deadlineMs")]
+	pub deadline_ms: i64,
+}
+
+/// A loop's budget, discriminated by `kind`: iterations left, or a deadline.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoopLimit {
+	/// A loop bounded by a count of automatic iterations.
+	Iterations(LoopIterationsLimit),
+	/// A loop bounded by time; `deadlineMs` is epoch milliseconds.
+	Duration(LoopDurationLimit),
+}
+
+impl LoopLimit {
+	/// Decodes from JSON, dispatching on `kind`.
+	pub fn from_value(value: Value) -> Result<Self, serde_json::Error> {
+		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("kind").and_then(Value::as_str) {
+			Some("iterations") => |value| serde_json::from_value(value).map(Self::Iterations),
+			Some("duration") => |value| serde_json::from_value(value).map(Self::Duration),
+			other => {
+				return Err(serde_json::Error::custom(format!("unknown LoopLimit kind {other:?}")));
+			}
+		};
+		decode(value)
+	}
+}
+
+impl Serialize for LoopLimit {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		match self {
+			Self::Iterations(member) => serialize_tagged(member, &[("kind", "iterations")], serializer),
+			Self::Duration(member) => serialize_tagged(member, &[("kind", "duration")], serializer),
+		}
+	}
+}
+
+impl<'de> Deserialize<'de> for LoopLimit {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		Self::from_value(Value::deserialize(deserializer)?).map_err(D::Error::custom)
+	}
+}
+
+/// `--while`/`--until` gate: `until` continues while the command fails, otherwise while it succeeds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopCondition {
+	pub command: String,
+	pub until: bool,
+}
+
+/// Loop mode: `waiting` for its first prompt, `running` its prompt, or `paused` until the next host prompt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopState {
+	pub state: LoopStateState,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<LoopLimit>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub condition: Option<LoopCondition>,
+}
+
 /// Where `/slow` lives: persisted config shared by every session, or this session's flex tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SlowModeScope {
@@ -3304,6 +3375,9 @@ pub struct SessionState {
 	/// Computer use is loaded in this session (`/computer`).
 	#[serde(rename = "computerActive", default = "default_session_state_computer_active")]
 	pub computer_active: bool,
+	/// `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.
+	#[serde(rename = "dictationAvailable", default = "default_session_state_dictation_available")]
+	pub dictation_available: bool,
 	/// `/slow` applies to the active model.
 	#[serde(rename = "slowModeSupported", default = "default_session_state_slow_mode_supported")]
 	pub slow_mode_supported: bool,
@@ -3348,6 +3422,9 @@ pub struct SessionState {
 	/// Current goal mode; null when the session has no goal.
 	#[serde(default = "default_session_state_goal")]
 	pub goal: Option<GoalModeState>,
+	/// Loop mode; null when off. `/loop` switches it.
+	#[serde(default = "default_session_state_loop")]
+	pub r#loop: Option<LoopState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4293,6 +4370,12 @@ pub struct TodoReminderEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TodoAutoClearEvent {}
 
+/// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TodoUpdatedEvent {
+	pub phases: Vec<TodoPhase>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IrcMessageEvent {
 	pub message: CustomMessage,
@@ -4379,6 +4462,8 @@ pub enum RpcAgentEvent {
 	TtsrTriggered(TtsrTriggeredEvent),
 	TodoReminder(TodoReminderEvent),
 	TodoAutoClear(TodoAutoClearEvent),
+	/// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.
+	TodoUpdated(TodoUpdatedEvent),
 	IrcMessage(IrcMessageEvent),
 	Notice(NoticeEvent),
 	/// The effective thinking level changed.
@@ -4423,6 +4508,7 @@ impl RpcAgentEvent {
 			Some("ttsr_triggered") => |value| serde_json::from_value(value).map(Self::TtsrTriggered),
 			Some("todo_reminder") => |value| serde_json::from_value(value).map(Self::TodoReminder),
 			Some("todo_auto_clear") => |value| serde_json::from_value(value).map(Self::TodoAutoClear),
+			Some("todo_updated") => |value| serde_json::from_value(value).map(Self::TodoUpdated),
 			Some("irc_message") => |value| serde_json::from_value(value).map(Self::IrcMessage),
 			Some("notice") => |value| serde_json::from_value(value).map(Self::Notice),
 			Some("thinking_level_changed") => |value| serde_json::from_value(value).map(Self::ThinkingLevelChanged),
@@ -4469,6 +4555,7 @@ impl Serialize for RpcAgentEvent {
 			Self::TtsrTriggered(member) => serialize_tagged(member, &[("type", "ttsr_triggered")], serializer),
 			Self::TodoReminder(member) => serialize_tagged(member, &[("type", "todo_reminder")], serializer),
 			Self::TodoAutoClear(member) => serialize_tagged(member, &[("type", "todo_auto_clear")], serializer),
+			Self::TodoUpdated(member) => serialize_tagged(member, &[("type", "todo_updated")], serializer),
 			Self::IrcMessage(member) => serialize_tagged(member, &[("type", "irc_message")], serializer),
 			Self::Notice(member) => serialize_tagged(member, &[("type", "notice")], serializer),
 			Self::ThinkingLevelChanged(member) => serialize_tagged(member, &[("type", "thinking_level_changed")], serializer),
@@ -4749,6 +4836,14 @@ pub struct DictationTranscriptEvent {
 	pub text: String,
 }
 
+/// Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DictationLevelsEvent {
+	#[serde(rename = "captureId")]
+	pub capture_id: String,
+	pub level: f64,
+}
+
 /// Exactly one terminal frame per capture; text is the accumulated result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DictationEndEvent {
@@ -4780,6 +4875,13 @@ pub struct BtwRecordEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandOutputEvent {
 	pub text: String,
+}
+
+/// Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopUpdatedEvent {
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub r#loop: Option<LoopState>,
 }
 
 /// A builtin slash command changed the session title.
@@ -5492,6 +5594,8 @@ pub enum RpcNotification {
 	DictationState(DictationStateEvent),
 	/// Full accumulated draft preview; replaces the previous preview for this capture.
 	DictationTranscript(DictationTranscriptEvent),
+	/// Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends.
+	DictationLevels(DictationLevelsEvent),
 	/// Exactly one terminal frame per capture; text is the accumulated result.
 	DictationEnd(DictationEndEvent),
 	/// Text appended to the running side question's latest answer.
@@ -5504,6 +5608,8 @@ pub enum RpcNotification {
 	SessionInfoUpdate(SessionInfoUpdateEvent),
 	/// A builtin slash command changed the model configuration.
 	ConfigUpdate(ConfigUpdateEvent),
+	/// Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`).
+	LoopUpdated(LoopUpdatedEvent),
 	/// An event could not fit within the transport limits and was dropped.
 	RpcFrameError(RpcFrameErrorEvent),
 	/// A session event, discriminated by `type`; `set_event_filter` selects which are sent.
@@ -5531,14 +5637,16 @@ impl RpcNotification {
 			Some("live_end") => |value| serde_json::from_value(value).map(Self::LiveEnd),
 			Some("dictation_state") => |value| serde_json::from_value(value).map(Self::DictationState),
 			Some("dictation_transcript") => |value| serde_json::from_value(value).map(Self::DictationTranscript),
+			Some("dictation_levels") => |value| serde_json::from_value(value).map(Self::DictationLevels),
 			Some("dictation_end") => |value| serde_json::from_value(value).map(Self::DictationEnd),
 			Some("btw_delta") => |value| serde_json::from_value(value).map(Self::BtwDelta),
 			Some("btw_record") => |value| serde_json::from_value(value).map(Self::BtwRecord),
 			Some("command_output") => |value| serde_json::from_value(value).map(Self::CommandOutput),
 			Some("session_info_update") => |value| serde_json::from_value(value).map(Self::SessionInfoUpdate),
 			Some("config_update") => |value| serde_json::from_value(value).map(Self::ConfigUpdate),
+			Some("loop_updated") => |value| serde_json::from_value(value).map(Self::LoopUpdated),
 			Some("rpc_frame_error") => |value| serde_json::from_value(value).map(Self::RpcFrameError),
-			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
+			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -5563,12 +5671,14 @@ impl Serialize for RpcNotification {
 			Self::LiveEnd(member) => serialize_tagged(member, &[("type", "live_end")], serializer),
 			Self::DictationState(member) => serialize_tagged(member, &[("type", "dictation_state")], serializer),
 			Self::DictationTranscript(member) => serialize_tagged(member, &[("type", "dictation_transcript")], serializer),
+			Self::DictationLevels(member) => serialize_tagged(member, &[("type", "dictation_levels")], serializer),
 			Self::DictationEnd(member) => serialize_tagged(member, &[("type", "dictation_end")], serializer),
 			Self::BtwDelta(member) => serialize_tagged(member, &[("type", "btw_delta")], serializer),
 			Self::BtwRecord(member) => serialize_tagged(member, &[("type", "btw_record")], serializer),
 			Self::CommandOutput(member) => serialize_tagged(member, &[("type", "command_output")], serializer),
 			Self::SessionInfoUpdate(member) => serialize_tagged(member, &[("type", "session_info_update")], serializer),
 			Self::ConfigUpdate(member) => serialize_tagged(member, &[("type", "config_update")], serializer),
+			Self::LoopUpdated(member) => serialize_tagged(member, &[("type", "loop_updated")], serializer),
 			Self::RpcFrameError(member) => serialize_tagged(member, &[("type", "rpc_frame_error")], serializer),
 			Self::RpcAgentEvent(member) => member.serialize(serializer),
 			Self::Unknown(value) => value.serialize(serializer),
@@ -5601,7 +5711,7 @@ impl RpcServerFrame {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("response") => |value| serde_json::from_value(value).map(Self::Response),
 			Some("host_tool_call" | "host_tool_cancel" | "host_uri_request" | "host_uri_cancel") => |value| serde_json::from_value(value).map(Self::RpcHostRequest),
-			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
+			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_levels" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "loop_updated" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -6077,6 +6187,8 @@ pub struct SetSessionNameParams {
 pub struct HandoffParams {
 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
 	pub custom_instructions: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub local: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6434,6 +6546,27 @@ impl<'de> Deserialize<'de> for LitCompleted {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LoopStateState {
+	#[serde(rename = "waiting")]
+	Waiting,
+	#[serde(rename = "running")]
+	Running,
+	#[serde(rename = "paused")]
+	Paused,
+}
+
+impl LoopStateState {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Waiting => "waiting",
+			Self::Running => "running",
+			Self::Paused => "paused",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LogoutAccountType {
 	#[serde(rename = "api_key")]
 	ApiKey,
@@ -6601,6 +6734,10 @@ fn default_session_state_computer_active() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
 
+fn default_session_state_dictation_available() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
 fn default_session_state_slow_mode_supported() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
@@ -6654,6 +6791,10 @@ fn default_session_state_dump_tools() -> Vec<ToolDescriptor> {
 }
 
 fn default_session_state_goal() -> Option<GoalModeState> {
+	serde_json::from_str("null").expect("valid wire default")
+}
+
+fn default_session_state_loop() -> Option<LoopState> {
 	serde_json::from_str("null").expect("valid wire default")
 }
 
@@ -7806,11 +7947,13 @@ impl Command for SetSessionNameCommand {
 	}
 }
 
-/// Hand the conversation off to a fresh session; null when no handoff was produced.
+/// Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct HandoffCommand {
 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
 	pub custom_instructions: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub local: Option<bool>,
 }
 
 impl Command for HandoffCommand {
