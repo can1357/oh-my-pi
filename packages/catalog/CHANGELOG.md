@@ -5,6 +5,7 @@
 ### Added
 
 - Added DeepSeek-Flash to `minimax-code` and `minimax-code-cn` (Token Plan / M Plan only; 1M context, 393,216 max output, thinking can be turned off); Token Plan login now validates the key with DeepSeek-Flash ([#22799](https://github.com/can1357/oh-my-pi/pull/22799) by [@SaladDay](https://github.com/SaladDay))
+- Added Sarvam Token Factory as a built-in provider with Sarvam 105B and seven serverless open-weight chat models. Sign in with `/login sarvam` or set `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam))
 
 ## [19.8.6] - 2026-12-20
 
