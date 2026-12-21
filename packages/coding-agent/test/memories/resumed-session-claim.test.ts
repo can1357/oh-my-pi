@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
@@ -9,21 +8,24 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { startMemoryStartupTask } from "@oh-my-pi/pi-coding-agent/memories";
 import { closeMemoryDb, openMemoryDb } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { getAgentDbPath } from "@oh-my-pi/pi-utils";
+import { getAgentDbPath, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 
 const HOUR = 60 * 60;
 const now = Math.floor(Date.now() / 1000);
+let tmp: TempDir;
 let dir: string;
 
 beforeEach(() => {
-	dir = fs.mkdtempSync(path.join(os.tmpdir(), "memory-resumed-"));
+	tmp = TempDir.createSync("memory-resumed-");
+	dir = tmp.path();
 	fs.mkdirSync(path.join(dir, "agent"));
 });
 afterEach(() => {
 	setSystemTime();
 	vi.restoreAllMocks();
-	fs.rmSync(dir, { recursive: true, force: true });
+	// A closed SQLite handle can hold the agent DB on Windows until it is collected.
+	tmp.removeSync();
 });
 
 const folder = (project: string) => path.join(dir, "sessions", project);
@@ -59,7 +61,10 @@ async function startup(project: string, id: string): Promise<void> {
 		},
 		settings,
 		model,
-		proposeHeadRefresh: async () => done.resolve(),
+		proposeHeadRefresh: async () => {},
+		// The whole startup task, not only its head refresh, must finish before the temp dir goes:
+		// it still holds the memory DB open until then (EBUSY on Windows).
+		endLocalMemoryStartup: () => done.resolve(),
 	} as unknown as AgentSession;
 	const modelRegistry = {
 		find: () => model,
