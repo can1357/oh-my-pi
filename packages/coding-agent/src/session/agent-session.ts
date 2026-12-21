@@ -9090,6 +9090,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.rawSseDebugBuffer.clear();
 		this.requests.dispose();
 		this.sessionManager.releaseRetainedEntries();
+		// Holds the released branch view and its entries.
+		this.#branchMessageIndex = undefined;
 		// Native snapshots (up to 64 MiB per store) behind a small JS wrapper that
 		// never pressures a collection into freeing them; nothing reads them after dispose.
 		// Closed, and created closed when no call made one yet, so a call still in
