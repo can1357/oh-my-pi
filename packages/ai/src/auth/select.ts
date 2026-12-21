@@ -39,7 +39,7 @@ import {
 	oauthAccountKey,
 	type StoredAuthCredential,
 } from "./types";
-import type { UsageService } from "./usage";
+import type { KnownUsageOptions, UsageService } from "./usage";
 import {
 	isUsageLimitReached,
 	normalizeUsageFraction,
@@ -506,7 +506,7 @@ export class CredentialSelector {
 		providerKey: string,
 		selection: OAuthSelection,
 		blockScopes: string | readonly string[] | undefined,
-		options?: AuthApiKeyOptions,
+		options?: KnownUsageOptions,
 	): Promise<UsageRankingResult<OAuthCredential>> {
 		const blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, selection.index, blockScopes);
 		if (
@@ -516,7 +516,10 @@ export class CredentialSelector {
 			return { selection, usage: null, usageChecked: false, blockedUntil };
 		}
 		const usage = await this.#deps.usage.known(provider, selection.credential, options);
-		return { selection, usage, usageChecked: true, blockedUntil };
+		// The read's refresh may have reconciled the block; re-read so a heal within this
+		// pass lifts the candidate instead of leaving it pinned to the pre-read block.
+		const blockedAfter = this.#deps.blocks.blockedUntil(provider, providerKey, selection.index, blockScopes);
+		return { selection, usage, usageChecked: true, blockedUntil: blockedAfter };
 	}
 
 	/** Fetch the report one candidate's ranking reads: a heal probe when blocked, else its plain report. */
@@ -591,6 +594,7 @@ export class CredentialSelector {
 		order: number[];
 		planGate: PlanGate | undefined;
 		tier: ServiceTierPreference | undefined;
+		waitForTierUsage: boolean;
 		credentials: OAuthSelection[];
 		options?: AuthApiKeyOptions;
 		strategy?: CredentialRankingStrategy;
@@ -617,6 +621,47 @@ export class CredentialSelector {
 					: null;
 			}),
 		);
+
+		// Ordinary routing never waits for quota I/O. For a selected service tier,
+		// join pending reports only when missing entitlement/plan data could
+		// otherwise send this request to an account that can't serve the tier.
+		const { tier, planGate } = args;
+		if (args.waitForTierUsage && tier && (tier.gate || planGate)) {
+			let pending: number[] | undefined;
+			for (const [index, result] of usageResults.entries()) {
+				if (!result || result.blockedUntil !== undefined) continue;
+				const plan = planGate ? planGate(result.usage) : true;
+				if (plan === false) continue;
+				const offers = this.#offersServiceTier(
+					args.provider,
+					args.providerKey,
+					result.selection,
+					result.usage,
+					tier,
+				);
+				if (offers === false) continue;
+				if (this.#gateOnUsage(args, result, strategy, nowMs).blockedUntil !== undefined) continue;
+				if (offers === true && plan === true) {
+					pending = undefined;
+					break;
+				}
+				if (offers === true || tier.gate) (pending ??= []).push(index);
+			}
+			if (pending) {
+				const options = { ...args.options, waitForRefresh: true };
+				await Promise.all(
+					pending.map(async index => {
+						usageResults[index] = await this.#knownOAuthSelectionUsage(
+							args.provider,
+							args.providerKey,
+							usageResults[index]!.selection,
+							args.blockScopes ?? args.blockScope,
+							options,
+						);
+					}),
+				);
+			}
+		}
 
 		for (let orderPos = 0; orderPos < usageResults.length; orderPos += 1) {
 			const result = usageResults[orderPos];
@@ -758,7 +803,7 @@ export class CredentialSelector {
 				: undefined;
 		const sessionPreferredCanRefreshOrUse =
 			sessionPreferredCredential !== undefined &&
-			(sessionPreferredCredential.refresh.trim().length > 0 ||
+			((sessionPreferredCredential.refresh ?? "").trim().length > 0 ||
 				Date.now() + oauthRefreshSkewMs(provider) < sessionPreferredCredential.expires);
 		// Skip ranking when the session already has a working preferred credential and its prompt
 		// cache may still be warm. Providers without a verified idle boundary retain indefinite
@@ -822,6 +867,7 @@ export class CredentialSelector {
 					provider,
 					planGate,
 					tier,
+					waitForTierUsage: !sessionPinIsExplicit,
 					order: rankingOrder,
 					credentials,
 					options,

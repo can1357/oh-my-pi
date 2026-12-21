@@ -23,17 +23,32 @@ describe("file change cards", () => {
 		expect(cards.map(card => [card.id, card.name])).toEqual([["call:change:1", "write"]]);
 	});
 
-	it("draws several changed files as one card under the directory they share", () => {
-		const cards = fileChangeCalls("call", "bash", {
-			changes: [write(outside("a.rs"), 3), write(outside("tests/b.rs"), 1)],
-		});
-		expect(cards).toHaveLength(1);
-		expect(cards[0]).toMatchObject({ id: "call:changes", name: "changes", args: { path: outside("") } });
+	it("keeps a small mixed edit and write in order, with their own previews and stable result IDs", () => {
+		const edit = { tool: "edit", args: { path: outside("a.rs") }, inner: { diff: "-1 old\n+1 new" } };
+		const created = write(outside("b.rs"), 3);
+		const cards = fileChangeCalls("call", "bash", { changes: [edit, { op: "noise" }, created] });
+		expect(cards).toMatchObject([
+			{ id: "call:change:0", name: "edit", args: edit.args, result: { details: edit.inner } },
+			{ id: "call:change:2", name: "write", args: created.args, result: { details: created.inner } },
+		]);
+	});
+
+	it("groups ten file previews under their common directory, not nine and an unrelated entry", () => {
+		const changes = Array.from({ length: 9 }, (_, i) => write(outside(`tests/${i}.rs`), 1));
+		const small = fileChangeCalls("call", "eval", { changes: [...changes, { op: "noise" }] });
+		expect(small.map(card => card.args.path)).toEqual(changes.map(change => change.args.path));
+		changes.push(write(outside("lib.rs"), 3));
+		const cards = fileChangeCalls("call", "eval", { changes });
+		expect(cards).toMatchObject([{ id: "call:changes", name: "changes", args: { path: outside("") } }]);
+		expect(cards[0]!.args.changes).toEqual(changes.map(({ tool, args, inner }) => ({ tool, args, inner })));
 	});
 
 	it("names no directory when the files share only the working directory", () => {
 		const cards = fileChangeCalls("call", "bash", {
-			changes: [write(path.resolve("a.ts"), 1), write(path.resolve("src/b.ts"), 1)],
+			changes: [
+				write(path.resolve("a.ts"), 1),
+				...Array.from({ length: 9 }, (_, i) => write(path.resolve(`src/${i}.ts`), 1)),
+			],
 		});
 		expect(cards[0]?.args.path).toBeUndefined();
 	});

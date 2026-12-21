@@ -15,7 +15,8 @@ import {
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
 import type { TspTrayStatus } from "@oh-my-pi/pi-wire";
-import type { AsyncJob, AsyncJobManagerApi } from "../../src/async/job-manager";
+import type { PipeStreams } from "@oh-my-pi/pi-natives";
+import type { AsyncJob, AsyncJobManagerApi, AsyncJobProcess } from "../../src/async/job-manager";
 import { InputController } from "../../src/modes/controllers/input-controller";
 import { type FleetRow, FleetThreads, type FleetThreadsHost, fleetMentions } from "../../src/modes/fleet-threads";
 import type { InteractiveModeContext } from "../../src/modes/types";
@@ -333,19 +334,91 @@ describe("wait cards", () => {
 		});
 	});
 
-	it("puts a settled task's result, not its envelope, in a single-job disclosure", () => {
-		const card = waitCall(
-			[
-				snapshot("Scout", "task", "completed", {
-					resultText: '<task-result name="Scout">\n<output>\nFound the regression.\n</output>\n</task-result>',
-				}),
+	/** A bash job's process redirecting into `/tmp/ship.log`, which holds `run.log`; `run.wrote` is its own last write. */
+	function shipProcess(run: { log: string; open: boolean; wrote?: number }): AsyncJobProcess {
+		const streams = {
+			list: () => [
+				{
+					id: 1,
+					kind: "file",
+					producer: "ship.py >/tmp/ship.log",
+					consumer: "/tmp/ship.log",
+					total: run.log.length,
+					open: run.open,
+					modified: 9_000,
+				},
 			],
-			[],
-		);
-		expect(card.view()?.label).toBe("Scout");
-		expect(byRole(card.view()?.body, "omp.wait.output").map(node => propsOf(node).text)).toEqual([
-			"Found the regression.",
-		]);
+			read: () => ({ start: 0, end: run.log.length, data: Buffer.from(run.log), open: run.open }),
+		} as unknown as PipeStreams;
+		return {
+			command: "ship.py >/tmp/ship.log",
+			cwd: "/work",
+			pids: () => [],
+			streams,
+			outputModified: () => run.wrote,
+		};
+	}
+
+	/** What a single-job wait card's console shows: the source it names and its output. */
+	function consoleOf(card: ToolCall) {
+		const body = card.view()?.body;
+		return {
+			source: byRole(body, "omp.wait.source").map(node => (propsOf(node).spans as readonly { t: string }[])[0]?.t),
+			output: byRole(body, "omp.wait.output").map(node => propsOf(node).text),
+		};
+	}
+
+	it("shows the log a running job redirects into, read again on a poll, until its own output flows", () => {
+		vi.useFakeTimers();
+		const run: { log: string; open: boolean; wrote?: number } = { log: "tofu: plan 1 to add\n", open: true };
+		const process = shipProcess(run);
+		const jobs = jobManager([job("ship-prod", "running", { progressText: "", process })]);
+		const { threads } = fleet({ jobs: () => jobs.manager });
+		const card = waitCall([snapshot("ship-prod", "bash", "running", { step: "ship.py" })], []);
+		card.setRenderContext({ fleet: threads satisfies FleetView });
+		try {
+			createRoot(dispose => {
+				expect(consoleOf(card)).toEqual({ source: ["/tmp/ship.log"], output: ["tofu: plan 1 to add"] });
+				// Writes to the file raise no job event: the poll reads them.
+				run.log += "tofu: rollout verified\n";
+				vi.advanceTimersByTime(500);
+				expect(consoleOf(card).output).toEqual(["tofu: plan 1 to add\ntofu: rollout verified"]);
+				run.wrote = 9_900;
+				jobs.set([job("ship-prod", "running", { progressText: "retrying push", process })]);
+				expect(consoleOf(card)).toEqual({ source: [], output: ["retrying push"] });
+				dispose();
+			});
+		} finally {
+			threads.dispose();
+			vi.useRealTimers();
+		}
+	});
+
+	it("shows a settled job's log over its no-output notice, but its result when it wrote output itself", () => {
+		const settled = (resultText: string, wrote?: number) =>
+			job("ship-prod", "completed", {
+				resultText,
+				endTime: 6_000,
+				process: shipProcess({ log: "tofu: rollout verified\n", open: false, wrote }),
+			});
+		const jobs = jobManager([settled("(no output, exit code 0)")]);
+		const { threads } = fleet({ jobs: () => jobs.manager });
+		const card = waitCall([snapshot("ship-prod", "bash", "completed")], []);
+		card.setRenderContext({ fleet: threads satisfies FleetView });
+		createRoot(dispose => {
+			expect(consoleOf(card)).toEqual({ source: ["/tmp/ship.log"], output: ["tofu: rollout verified"] });
+			jobs.set([settled("deployed", 5_000)]);
+			expect(consoleOf(card)).toEqual({ source: [], output: ["deployed"] });
+			dispose();
+		});
+	});
+
+	it("keeps a lone subagent's tile, which opens its chat, instead of a single-job disclosure", () => {
+		const card = waitCall([snapshot("GeminiRootCause", "task", "running", { agentUrlId: "Gemini" })], []);
+		const view = card.view();
+		expect(view?.preview).not.toBe("none");
+		expect(byRole(view?.body, "omp.job.tile").map(act)).toEqual(["fleet.open=Gemini"]);
+		expect(byRole(view?.body, "omp.wait.output")).toEqual([]);
 	});
 
 	it("show a command job's output under its tile, live while it runs; a task's tile and an agent row open its chat", () => {
@@ -670,8 +743,12 @@ describe("receipts", () => {
 
 describe("composer address", () => {
 	it("reads only a leading local agent mention as the address", () => {
-		expect(draftAddress("agent://UxDialogs tighten the radius")).toEqual({ id: "UxDialogs", bodyFrom: 18 });
-		expect(draftAddress("  agent://UxDialogs")).toEqual({ id: "UxDialogs", bodyFrom: 19 });
+		expect(draftAddress("agent://UxDialogs tighten the radius")).toEqual({ ids: ["UxDialogs"], bodyFrom: 18 });
+		expect(draftAddress("  agent://UxDialogs")).toEqual({ ids: ["UxDialogs"], bodyFrom: 19 });
+		expect(draftAddress("agent://A + agent://B agent://C is the point")).toEqual({
+			ids: ["A", "B"],
+			bodyFrom: 22,
+		});
 		expect(draftAddress("ask agent://UxDialogs")).toBeUndefined();
 		expect(draftAddress("agent://4242/Worker hi")).toBeUndefined();
 		expect(draftAddress("agent://all hi")).toBeUndefined();
@@ -683,7 +760,7 @@ describe("composer address", () => {
 			id === "UxDialogs" ? { status: "running", doing: "running · Edit dialog.css" } : undefined,
 		);
 		composer.setText("agent://UxDialogs tighten the radius");
-		expect(composer.address()).toMatchObject({ id: "UxDialogs", status: "running" });
+		expect(composer.address()).toMatchObject({ ids: ["UxDialogs"], status: "running" });
 		const part = byRole(composer.node, "omp.composer.to")[0]!;
 		expect(propsOf(part)).toMatchObject({ ref: "UxDialogs", status: "running" });
 		composer.setText("agent://Nobody hi");
@@ -694,17 +771,18 @@ describe("composer address", () => {
 		expect(composer.clearAddress()).toBe(false);
 	});
 
-	it.each(["typed address", "address chip"])(
+	it.each(["typed address", "address chip", "selected group"])(
 		"sends a %s to the agent without touching the viewed session",
 		async kind => {
 			const prompt = vi.fn(async () => true);
-			const sendToAgent = vi.fn(async () => {});
+			const sendToAgent = vi.fn<InteractiveModeContext["sendToAgent"]>(async () => {});
+			const recipients = kind === "selected group" ? ["UxDialogs", "UxMenus"] : ["UxDialogs"];
 			const ctx = {
 				composer: new Composer(),
 				session: { isStreaming: false, isCompacting: false, prompt, extensionRunner: undefined },
 				viewSession: { isStreaming: false, prompt },
 				approvalOwnsComposer: false,
-				isAddressable: (id: string) => id === "UxDialogs",
+				isAddressable: (id: string) => recipients.includes(id),
 				sendToAgent,
 				showError: vi.fn(),
 				sessionManager: { putBlob: vi.fn(), getSessionId: () => "s" },
@@ -715,22 +793,22 @@ describe("composer address", () => {
 
 			if (kind === "typed address") ctx.composer.setText("agent://UxDialogs tighten the radius");
 			else {
-				ctx.composer.addressTo("UxDialogs");
+				ctx.composer.addressTo(recipients);
 				ctx.composer.insertText("tighten the radius");
 			}
 			ctx.composer.submit();
 			await controller.waitForSubmissionDispatches();
-			expect(sendToAgent).toHaveBeenCalledWith("UxDialogs", "tighten the radius", undefined, [
-				expect.stringMatching(/^\s*tighten the radius$/),
-			]);
+			expect(sendToAgent.mock.calls).toEqual(
+				recipients.map(id => [id, "tighten the radius", undefined, ["tighten the radius"]]),
+			);
 			expect(prompt).not.toHaveBeenCalled();
 
 			// A bare address sends nothing and stays for the message.
-			ctx.composer.addressTo("UxDialogs");
+			ctx.composer.addressTo(recipients);
 			ctx.composer.submit();
 			await controller.waitForSubmissionDispatches();
-			expect(sendToAgent).toHaveBeenCalledTimes(1);
-			expect(ctx.composer.expandedText()).toBe("agent://UxDialogs ");
+			expect(sendToAgent).toHaveBeenCalledTimes(recipients.length);
+			expect(ctx.composer.expandedText()).toBe(`${recipients.map(id => `agent://${id}`).join(" + ")} `);
 		},
 	);
 });
