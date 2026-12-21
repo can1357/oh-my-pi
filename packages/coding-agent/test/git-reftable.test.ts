@@ -8,13 +8,18 @@ import { git } from "./helpers/ucodingagen14";
 
 // The help-text grep false-positives: git 2.44 lists --ref-format but rejects `reftable`
 // (reftable arrived in 2.45). Probe the operation itself instead.
+function unsupportedReftable(error: unknown): boolean {
+	const message = error instanceof Error ? error.message : String(error);
+	return /unknown (?:option.*ref-format|ref storage format.*reftable)/i.test(message);
+}
+
 const reftableProbeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reftable-probe-"));
 let supportsReftable = false;
 try {
 	git(reftableProbeDir, "init", "--ref-format=reftable", "--initial-branch=main");
 	supportsReftable = true;
-} catch {
-	supportsReftable = false;
+} catch (error) {
+	if (!unsupportedReftable(error)) throw error;
 } finally {
 	await removeWithRetries(reftableProbeDir).catch(() => {});
 }
@@ -30,8 +35,6 @@ describe.skipIf(!supportsReftable)("git reftable support", () => {
 		// resolution has independent main/feature-branch targets to resolve.
 		sharedRepoDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reftable-"));
 		git(sharedRepoDir, "init", "--ref-format=reftable", "--initial-branch=main");
-		git(sharedRepoDir, "config", "user.name", "Test User");
-		git(sharedRepoDir, "config", "user.email", "test@example.com");
 		await fs.writeFile(path.join(sharedRepoDir, "file.txt"), "hello world");
 		git(sharedRepoDir, "add", "file.txt");
 		git(sharedRepoDir, "commit", "-m", "initial commit");

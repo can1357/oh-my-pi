@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
@@ -165,21 +166,23 @@ const GIT_ENV = {
 	GIT_AUTHOR_EMAIL: "t@example.com",
 	GIT_COMMITTER_NAME: "t",
 	GIT_COMMITTER_EMAIL: "t@example.com",
+	GIT_DEFAULT_HASH: "sha1",
 	GIT_CONFIG_GLOBAL: "/dev/null",
 	GIT_CONFIG_SYSTEM: "/dev/null",
 };
-const GIT_LOCATION_VARS = [
-	"GIT_DIR",
-	"GIT_WORK_TREE",
-	"GIT_INDEX_FILE",
-	"GIT_OBJECT_DIRECTORY",
-	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
-];
 
-/** Runs `git` in `cwd` with a fixed identity, no user/system config and no inherited repo location; returns trimmed stdout. */
+/** Runs `git` in `cwd` with a fixed identity, SHA-1 fixtures, no inherited location/config environment and no user/system config; returns trimmed stdout. */
 export function git(cwd: string, ...args: string[]): string {
-	const env: Record<string, string | undefined> = { ...process.env, ...GIT_ENV };
-	for (const name of GIT_LOCATION_VARS) delete env[name];
+	const env: Record<string, string> = {};
+	for (const [name, value] of Object.entries(process.env)) {
+		if (value !== undefined) env[name] = value;
+	}
+	for (const name of Object.keys(env)) {
+		const upper = name.toUpperCase();
+		if (upper === "GIT_CONFIG" || upper.startsWith("GIT_CONFIG_")) delete env[name];
+	}
+	stripGitRepoLocationEnv(env);
+	Object.assign(env, GIT_ENV);
 	const result = Bun.spawnSync({ cmd: ["git", ...args], cwd, env, stdout: "pipe", stderr: "pipe" });
 	if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
 	return result.stdout.toString().trim();

@@ -150,3 +150,59 @@ try {
 		expect(result.exitCode, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`).toBe(0);
 	});
 });
+
+describe("test Git helper isolation", () => {
+	test("ignores inherited repository and configuration environment", async () => {
+		const repo = tempRepo();
+		const sentinel = tempRepo();
+		const externalDir = TempDir.createSync("omp-git-helper-env-");
+		repos.push(externalDir);
+		const externalConfig = externalDir.join("gitconfig");
+		await Bun.write(externalConfig, "[user]\n\tname = External\n");
+		const names = [
+			"GIT_DIR",
+			"GIT_COMMON_DIR",
+			"GIT_WORK_TREE",
+			"GIT_INDEX_FILE",
+			"GIT_OBJECT_DIRECTORY",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_CONFIG",
+			"GIT_CONFIG_GLOBAL",
+			"GIT_CONFIG_SYSTEM",
+			"GIT_CONFIG_COUNT",
+			"GIT_CONFIG_KEY_0",
+			"GIT_CONFIG_VALUE_0",
+			"GIT_DEFAULT_HASH",
+		] as const;
+		const saved = new Map(names.map(name => [name, process.env[name]]));
+		try {
+			process.env.GIT_DIR = path.join(sentinel, ".git");
+			process.env.GIT_COMMON_DIR = path.join(sentinel, ".git");
+			process.env.GIT_WORK_TREE = sentinel;
+			process.env.GIT_INDEX_FILE = path.join(sentinel, ".git", "index");
+			process.env.GIT_OBJECT_DIRECTORY = path.join(sentinel, ".git", "objects");
+			process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES = path.join(sentinel, ".git", "alt-objects");
+			process.env.GIT_CONFIG = externalConfig;
+			process.env.GIT_CONFIG_GLOBAL = externalConfig;
+			process.env.GIT_CONFIG_SYSTEM = externalConfig;
+			process.env.GIT_CONFIG_COUNT = "1";
+			process.env.GIT_CONFIG_KEY_0 = "user.name";
+			process.env.GIT_CONFIG_VALUE_0 = "Counted";
+			process.env.GIT_DEFAULT_HASH = "sha256";
+
+			expect(path.resolve(repo, git(repo, "rev-parse", "--git-common-dir"))).toBe(path.resolve(repo, ".git"));
+			git(repo, "config", "user.name", "Fixture");
+			expect(git(repo, "config", "--get", "user.name")).toBe("Fixture");
+			expect(await Bun.file(externalConfig).text()).toBe("[user]\n\tname = External\n");
+
+			const hashed = tempRepo(false);
+			git(hashed, "init", "-q", "-b", "main");
+			expect(git(hashed, "rev-parse", "--show-object-format")).toBe("sha1");
+		} finally {
+			for (const [name, value] of saved) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+		}
+	});
+});
