@@ -27,6 +27,7 @@
 ### Fixed
 
 - On Windows, eval `commit` stores symlink targets with `/` separators as Git for Windows does, so committed links no longer break on Linux and macOS or show as changed when untouched
+- The session picker lists hardlinked transcript aliases and their symlink rows as separate sessions instead of merging them into one and dropping the other ([#22503](https://github.com/can1357/oh-my-pi/pull/22503) by [@Dave3991](https://github.com/Dave3991))
 - A snapcompact archive redrawn for another model now sends every frame that model's request budget allows, instead of dropping frames past 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
 - On Bun 1.5, an npm-installed omp no longer exits mid-startup when an extension imports `@oh-my-pi/pi-natives` ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
@@ -58,6 +59,7 @@
 - Show, Retry, Stop and Open in agent receipts and threads, and agent mentions, keep working with Tern's Agents tray or Pinned Agents off ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
 - Pinned agents' live previews and model badges now follow changes to the session's settings ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
 - Running tangent notes now disappear when their jobs finish even with the Agents tray off ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
+
 ### Fixed
 
 - RPC hosts started with `--no-ui` no longer list `/plan`, which they cannot run.
@@ -645,9 +647,6 @@
 - Syntax highlighting no longer freezes the UI on large Git diffs.
 - `/force` reports when the current model cannot force a tool (including Claude Opus 5.5 and Sonnet 5.5), and eager todos use a reminder instead of claiming a forced call ([#22468](https://github.com/can1357/oh-my-pi/issues/22468)).
 - On Windows, headed managed Chromium (`headed: true`) opens a visible desktop window instead of a hidden one ([#22459](https://github.com/can1357/oh-my-pi/issues/22459))
-- On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
-- `omp mv` on a large session store finishes in seconds instead of minutes
-- The session picker lists hardlinked transcript aliases and their symlink rows as separate sessions instead of merging them into one and dropping the other ([#22503](https://github.com/can1357/oh-my-pi/pull/22503) by [@Dave3991](https://github.com/Dave3991))
 
 ## [19.4.11] - 2026-12-10
 

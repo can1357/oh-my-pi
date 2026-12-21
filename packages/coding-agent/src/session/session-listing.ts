@@ -1705,7 +1705,7 @@ function sessionIdFromSessionPath(file: string): string | undefined {
 function realDirOf(dir: string, realDirs: Map<string, Promise<string>>): Promise<string> {
 	let realDir = realDirs.get(dir);
 	if (!realDir) {
-		realDir = fs.promises.realpath(dir).catch(() => path.resolve(dir));
+		realDir = fs.promises.realpath(dir);
 		realDirs.set(dir, realDir);
 	}
 	return realDir;
