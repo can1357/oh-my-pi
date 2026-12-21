@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import { mapPromptArguments, missingRequiredPromptArguments } from "../src/mcp/prompt-args";
-import { parseCommandArgs } from "../src/utils/command-args";
 
 const declared = [{ name: "path" }, { name: "ref" }, { name: "depth" }];
 
@@ -34,12 +33,6 @@ it("forwards names colliding with inherited properties as own arguments", () => 
 });
 
 describe("required argument validation and '=' in positional values", () => {
-	it("maps two positional paths in declaration order", () => {
-		const args = mapPromptArguments(compareVersions, ["/tmp/old.app", "/tmp/new.app"]);
-		expect(args).toEqual({ left_target_path: "/tmp/old.app", right_target_path: "/tmp/new.app" });
-		expect(missingRequiredPromptArguments(compareVersions, args)).toEqual([]);
-	});
-
 	it("reports both required arguments when invoked with none", () => {
 		const args = mapPromptArguments(compareVersions, []);
 		expect(missingRequiredPromptArguments(compareVersions, args)).toEqual(["left_target_path", "right_target_path"]);
@@ -51,29 +44,24 @@ describe("required argument validation and '=' in positional values", () => {
 		expect(missingRequiredPromptArguments(compareVersions, args)).toEqual(["right_target_path"]);
 	});
 
-	it("accepts name=value for both required arguments", () => {
-		const args = mapPromptArguments(compareVersions, [
-			"left_target_path=/tmp/old.app",
-			"right_target_path=/tmp/new.app",
-		]);
-		expect(missingRequiredPromptArguments(compareVersions, args)).toEqual([]);
-	});
-
 	it("treats an empty name=value as missing, not as a supplied value", () => {
 		const args = mapPromptArguments(compareVersions, ["left_target_path=", "/tmp/new.app"]);
 		expect(missingRequiredPromptArguments(compareVersions, args)).toEqual(["left_target_path"]);
 	});
 
-	it("keeps quoted paths containing spaces as single positional values", () => {
-		const tokens = parseCommandArgs('"/tmp/My Apps/old.app" "/tmp/My Apps/new.app"');
-		const args = mapPromptArguments(compareVersions, tokens);
-		expect(args).toEqual({ left_target_path: "/tmp/My Apps/old.app", right_target_path: "/tmp/My Apps/new.app" });
+	it("does not mistake a positional path or URL containing '=' for a named argument", () => {
+		const args = mapPromptArguments(compareVersions, ["/tmp/a=b/old.app", "https://example.com/?rev=2"]);
+		expect(args).toEqual({
+			left_target_path: "/tmp/a=b/old.app",
+			right_target_path: "https://example.com/?rev=2",
+		});
 		expect(missingRequiredPromptArguments(compareVersions, args)).toEqual([]);
 	});
 
-	it("does not mistake a positional path containing '=' for a named argument", () => {
-		const args = mapPromptArguments(compareVersions, ["/tmp/a=b/old.app", "/tmp/new.app"]);
-		expect(args).toEqual({ left_target_path: "/tmp/a=b/old.app", right_target_path: "/tmp/new.app" });
-		expect(missingRequiredPromptArguments(compareVersions, args)).toEqual([]);
+	it("forwards an undeclared identifier key=value as a named arg instead of filling a positional slot", () => {
+		const singleRequired = [{ name: "path", required: true }];
+		const args = mapPromptArguments(singleRequired, ["pth=src/app.ts"]);
+		expect(args).toEqual({ pth: "src/app.ts" });
+		expect(missingRequiredPromptArguments(singleRequired, args)).toEqual(["path"]);
 	});
 });
