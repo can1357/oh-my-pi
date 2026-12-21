@@ -2827,15 +2827,23 @@ async fn finished_run_cleanup_keeps_queued_runs_abort_token() {
 	let shell = Arc::new(Shell::new(None));
 	let dir = tempfile::tempdir().expect("temp dir");
 	let marker = dir.path().join("ran");
+	let gate = dir.path().join("gate");
+	// The command waits for the gate, so the run cannot end before the first
+	// poll returns, however loaded the host is.
 	let mut first = pin!(shell.run(
 		ShellRunOptions {
-			command: format!(": > {}", quote_arg(&marker.to_string_lossy())),
+			command: format!(
+				"while [ ! -e {} ]; do sleep 0.01; done; : > {}",
+				quote_arg(&gate.to_string_lossy()),
+				quote_arg(&marker.to_string_lossy())
+			),
 			..Default::default()
 		},
 		None,
 		CancelToken::default(),
 	));
 	assert!(poll_once(&mut first).await.is_none(), "first run is in flight");
+	fs::write(&gate, "").expect("open gate");
 	time::timeout(Duration::from_secs(5), async {
 		while !marker.exists() {
 			time::sleep(Duration::from_millis(10)).await;
