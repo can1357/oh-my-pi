@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `ImageGenerationRequest.reasoning`, a thinking effort for image models with a reasoning ladder: Gemini image models send it as `generationConfig.thinkingConfig.thinkingLevel`, and an effort outside the model's ladder is omitted ([#20881](https://github.com/can1357/oh-my-pi/pull/20881) by [@Xytronix](https://github.com/Xytronix))
+
+### Fixed
+
+- Fixed Gemini image generation leaving thinking tokens out of its usage: Google bills them as output, so they now count toward output and total tokens and are reported as reasoning tokens, as for chat ([#20881](https://github.com/can1357/oh-my-pi/pull/20881) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

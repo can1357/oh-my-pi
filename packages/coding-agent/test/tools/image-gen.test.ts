@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import { type Api, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -265,6 +266,91 @@ describe("imageGenTool catalog routing", () => {
 		);
 		expect((await run()).details?.model).toBe("gemini-selected-image");
 		expect(requests[0]?.url).toBe("https://google.example/v1/models/gemini-selected-image:generateContent");
+	});
+
+	describe("thinking effort", () => {
+		const effortModel = (id = "gemini-3.1-flash-image"): Model<Api> =>
+			buildModel({
+				id,
+				name: id,
+				api: "google-generative-ai",
+				provider: "google",
+				baseUrl: "https://google.example/v1beta",
+				kind: "image",
+				reasoning: true,
+				thinking: { mode: "google-level", efforts: [Effort.Minimal, Effort.High], defaultLevel: Effort.Minimal },
+				input: ["text", "image"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 65_536,
+				maxTokens: 32_768,
+			});
+
+		/** Runs the tool with `role` as the image role and returns the request's `thinkingConfig`. */
+		async function thinkingConfig(params: { subject: string; model?: string }, role: string) {
+			const configs: unknown[] = [];
+			const ctx = createContext({
+				models: [effortModel()],
+				settings: Settings.isolated({ modelRoles: { image: role } }),
+				fetch: async (_input, init) => {
+					configs.push(JSON.parse(String(init?.body)).generationConfig.thinkingConfig);
+					return geminiImageResponse();
+				},
+			});
+			await generate(ctx, params);
+			expect(configs).toHaveLength(1);
+			return configs[0];
+		}
+
+		function geminiImageResponse(): Response {
+			return new Response(
+				JSON.stringify({
+					candidates: [{ content: { parts: [{ inlineData: { data: PNG_DATA, mimeType: "image/png" } }] } }],
+				}),
+				{ status: 200 },
+			);
+		}
+
+		it("sends the thinking level of the role entry, and none without one", async () => {
+			const model = "google/gemini-3.1-flash-image";
+			expect(await thinkingConfig({ subject: "a banana" }, `${model}:high`)).toEqual({ thinkingLevel: "HIGH" });
+			expect(await thinkingConfig({ subject: "a banana" }, model)).toBeUndefined();
+		});
+
+		it("sends the thinking level of a request model override", async () => {
+			expect(
+				await thinkingConfig(
+					{ subject: "a banana", model: "google/gemini-3.1-flash-image:minimal" },
+					"google/gemini-3.1-flash-image:high",
+				),
+			).toEqual({ thinkingLevel: "MINIMAL" });
+		});
+
+		it("clamps a level off the model's ladder like chat", async () => {
+			expect(await thinkingConfig({ subject: "a banana" }, "google/gemini-3.1-flash-image:xhigh")).toEqual({
+				thinkingLevel: "HIGH",
+			});
+		});
+
+		it("sends each fallback candidate its own thinking level", async () => {
+			const configs: unknown[] = [];
+			const ctx = createContext({
+				models: [effortModel(), effortModel("gemini-3.1-flash-lite-image")],
+				settings: Settings.isolated({
+					modelRoles: { image: "google/gemini-3.1-flash-image:high" },
+					"retry.fallbackChains": { image: ["google/gemini-3.1-flash-lite-image:minimal"] },
+				}),
+				fetch: async (_input, init) => {
+					configs.push(JSON.parse(String(init?.body)).generationConfig.thinkingConfig);
+					if (configs.length === 1) {
+						return new Response(JSON.stringify({ error: { message: "overloaded" } }), { status: 503 });
+					}
+					return geminiImageResponse();
+				},
+			});
+			const result = await generate(ctx, { subject: "a banana" });
+			expect(result.details?.model).toBe("gemini-3.1-flash-lite-image");
+			expect(configs).toEqual([{ thinkingLevel: "HIGH" }, { thinkingLevel: "MINIMAL" }]);
+		});
 	});
 
 	it("routes OpenAI hosted images through the active same-provider carrier", async () => {
