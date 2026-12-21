@@ -171,7 +171,9 @@ describe("collectThreads", () => {
 				}
 			};
 
-			expect([await readAgainAfter(1_000), await readAgainAfter(-10_000), await readAgainAfter(3_000)]).toEqual([
+			// 100 ms either side of the 2 s window: the clock stays where stampedAt sets it, and the change time loses
+			// under 1 ms to whole milliseconds, so a window off 2 s by more than 100 ms fails one of the two.
+			expect([await readAgainAfter(1_900), await readAgainAfter(-10_000), await readAgainAfter(2_100)]).toEqual([
 				true,
 				true,
 				false,
