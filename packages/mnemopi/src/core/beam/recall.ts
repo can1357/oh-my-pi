@@ -574,12 +574,12 @@ function factVisibilityWhere(beam: BeamMemoryState, tableAlias: string): { where
 export const FACT_SESSION_READ_CAP = 5_000;
 
 function sessionFactsWithinReadCap(beam: BeamMemoryState): boolean {
-	const row = queryGet(
-		beam,
-		`SELECT count(*) AS n FROM (SELECT 1 FROM facts WHERE ${factScopeWhere(beam, "")} LIMIT ?)`,
-		[beam.sessionId, FACT_SESSION_READ_CAP + 1],
+	return (
+		queryGet(beam, `SELECT 1 FROM facts WHERE ${factScopeWhere(beam, "")} LIMIT 1 OFFSET ?`, [
+			beam.sessionId,
+			FACT_SESSION_READ_CAP,
+		]) === null
 	);
-	return asNumber(row?.n) <= FACT_SESSION_READ_CAP;
 }
 
 function buildWhere(
