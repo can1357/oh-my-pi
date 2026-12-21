@@ -1288,6 +1288,8 @@ interface ModelRequest {
 	readonly refusals: number;
 	/** The history moves it was handed to the provider under, until the provider accepts it. */
 	written: number | undefined;
+	/** Whether the provider accepted it: its acceptance records its input, so its terminal reply records none. */
+	accepted: boolean;
 }
 
 /** A branch's or tree navigation's rebuild of the transcript: the leaf it showed the history through. */
@@ -1764,7 +1766,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * The own input of a request written before a live branch or tree navigation and not yet accepted, marked at that
 	 * move ({@link #markMovedRequestInput}): its own `message_end` saves save nothing, whatever settles it, and a later
 	 * request that sends it again carries the mark. One record writes it, in the request's order, where the history then
-	 * stands, and consumes the mark: the acceptance of the request carrying it ({@link #queueMovedInputRecord}), its
+	 * stands, and consumes the mark: the acceptance of the request carrying it ({@link #queueRunChainRecord}), its
 	 * terminal reply ({@link #keepMovedRequestInput}), which also clears the mark of input it leaves unrecorded, or a
 	 * later reply of its run ({@link #recordInRunChain}).
 	 */
@@ -2016,6 +2018,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#fallbackExtensionTimers: ManagedTimers | undefined = undefined;
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
+	/** A `transcript_rewritten` waits for the saves queued before it ({@link #requestTranscriptRedraw}). */
+	#transcriptRedrawPending = false;
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
 	#persistedMessageKeys: { anchor: string; keys: Set<string> } | undefined;
 	readonly #promptPreludes = new WeakMap<AgentMessage, boolean>();
@@ -4472,14 +4476,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		this.addDisposer(
 			this.agent.addBeforeModelCallHook((signal, context) => {
+				// The sync puts released records back into the context, so the request's own input ends only after it.
+				this.#syncHeldRecords(context.messages);
 				this.#modelRequest = {
 					context: context.messages,
 					inputEnd: context.messages.length,
 					signal,
 					refusals: this.agent.refusalGeneration,
 					written: undefined,
+					accepted: false,
 				};
-				this.#syncHeldRecords(context.messages);
 			}),
 		);
 		// Every model call folds held head drift when that has become free (cold cache, forced event, model switch).
@@ -6608,7 +6614,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#keepMovedRequestInput(reply: AssistantMessage, input: readonly AgentMessage[], chain: RunChain): void {
 		const request = this.#modelRequest;
-		if (!request || !this.#inputMoved(request)) return;
+		if (!request || request.accepted || !this.#inputMoved(request)) return;
 		const ended = new Set(input);
 		const moved: AgentMessage[] = [];
 		let handedBack = false;
@@ -6660,32 +6666,79 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * At the acceptance of a request a live branch or tree navigation came after the write of, queues the record of its
-	 * own input the run recorded before that acceptance ({@link #recordMovedInput}), in the order of the request's
-	 * context, behind the saves queued so far. It is that input's one writer: the input that waited for the acceptance
-	 * ended with it and queued its own saves first, which would put it at the leaf in the order its events ended, ahead
-	 * of the input that did not wait.
+	 * At the acceptance of `request`, which a live branch or tree navigation came after the write of, queues the record
+	 * of what the selected branch lacks of its loop's chain, which now holds the request's input, behind the saves queued
+	 * so far. Saved one by one as their events end, that input would precede the run's earlier records, and input that
+	 * waited for the acceptance would precede the input that did not; a later navigation keeps it, recorded where that
+	 * one left the history, and a new session or switch drops it.
 	 */
-	#queueMovedInputRecord(request: ModelRequest, input: readonly AgentMessage[]): void {
-		const ended = new Set(input);
-		const moved = request.context.filter(message => ended.has(message));
-		if (moved.length === 0) return;
-		const generation = this.#saveGeneration();
-		this.#queuePersistence(moved, () => {
-			// A later move drops it, as it drops every input save queued before it.
-			if (this.#saveGeneration() !== generation) return;
-			// Saved behind every record saved before it and ahead of every record still waiting, it goes there in the
-			// transcript too. The transcript at the acceptance gives no place: the move's rebuild may still replace it.
-			const recorded = this.#recordMovedInput(
-				moved,
-				transcript => transcript.findLastIndex(message => sessionEntryIdOf(message) !== undefined) + 1,
+	#queueRunChainRecord(request: ModelRequest, input: readonly AgentMessage[]): void {
+		const chain = this.#runChain;
+		if (!chain) return;
+		const generation = this.#recordGeneration();
+		this.#queuePersistence(input, () => this.#restoreRunChainAtAcceptance(request, chain, generation)).catch(
+			(error: unknown) => logger.warn("Failed to record a moved request's input", { error: String(error) }),
+		);
+	}
+
+	/**
+	 * Records what the selected branch lacks of `chain`: the run's earlier records, the held records `request` carried in
+	 * place, then its input, once and in the chain's order, each consuming its mark, and every mark of the request's own
+	 * input goes. The transcript then holds the chain, from its first record the branch lacked or did not show, in the
+	 * chain's order right after the last saved record outside it, and one redraw follows the saves still queued. A new
+	 * session or switch since the acceptance, which changed the record `generation`, drops it.
+	 */
+	#restoreRunChainAtAcceptance(request: ModelRequest, chain: RunChain, generation: number): void {
+		if (this.#recordGeneration() !== generation) return;
+		const missing = new Set(this.#offSelectedBranch(chain.records, chain.records.length));
+		for (const at of missing) {
+			const record = chain.records[at];
+			this.#movedInput.delete(record);
+			if (record.role === "custom" || record.role === "hookMessage") this.#persistCustomMessage(record);
+			else this.#persistSessionMessageIfMissing(record);
+		}
+		for (let at = Math.min(request.inputEnd, request.context.length) - 1; at >= 0; at--) {
+			const message = request.context[at];
+			if (message.role === "assistant" || message.role === "toolResult") break;
+			this.#movedInput.delete(message);
+		}
+		const shown = new Set(this.agent.state.messages.map(message => this.#heldRecordKey(message)));
+		const since = this.#entriesSinceHistoryRebuild();
+		const first = chain.records.findIndex((record, at) => {
+			const entryId = sessionEntryIdOf(record);
+			return (
+				missing.has(at) || (entryId !== undefined && since.has(entryId) && !shown.has(this.#heldRecordKey(record)))
 			);
-			// Views redraw from what is saved: one that redrew now would drop a record that ended since the acceptance and
-			// still waits behind this one for its save, and that save redraws none.
-			if (recorded) {
-				void this.#queuePersistence(moved, () => void this.#emitSessionEvent({ type: "transcript_rewritten" }));
-			}
-		}).catch((error: unknown) => logger.warn("Failed to record a moved request's input", { error: String(error) }));
+		});
+		if (first < 0) return;
+		const span = chain.records.slice(first);
+		const inSpan = new Set(span.map(record => this.#heldRecordKey(record)));
+		const transcript = this.agent.state.messages.filter(message => !inSpan.has(this.#heldRecordKey(message)));
+		transcript.splice(transcript.findLastIndex(message => sessionEntryIdOf(message) !== undefined) + 1, 0, ...span);
+		this.agent.replaceMessages(transcript);
+		this.#requestTranscriptRedraw();
+	}
+
+	/**
+	 * Sends one `transcript_rewritten` once the saves queued so far, and those queued while it waits, are done: views
+	 * redraw from what is saved, so a redraw ahead of a record's save would drop that record, and its save redraws none.
+	 */
+	#requestTranscriptRedraw(): void {
+		if (this.#transcriptRedrawPending) return;
+		this.#transcriptRedrawPending = true;
+		const tail = this.#messageEndPersistenceTail;
+		void tail.then(() => this.#sendTranscriptRedraw(tail));
+	}
+
+	/** Sends the redraw {@link #requestTranscriptRedraw} queued behind `tail`, or waits again when a save came after it. */
+	#sendTranscriptRedraw(tail: Promise<void>): void {
+		const current = this.#messageEndPersistenceTail;
+		if (current !== tail) {
+			void current.then(() => this.#sendTranscriptRedraw(current));
+			return;
+		}
+		this.#transcriptRedrawPending = false;
+		void this.#emitSessionEvent({ type: "transcript_rewritten" });
 	}
 
 	/**
@@ -10897,18 +10950,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#forgetWithdrawnCarry();
 		const live = LIVE_FRAME in messages;
 		const request = this.#modelRequest;
+		// Accepted after a live branch or tree navigation since the write of its own input, the request has its loop's chain
+		// recorded where the history now stands once the chain holds that input.
+		const moved = !live && request !== undefined && this.#inputMoved(request);
 		if (!live && request) {
-			// Accepted after a live branch or tree navigation since the write of its own input, the request records all that
-			// input, the input that waited for the acceptance and the input that did not, where the history now stands, in
-			// its order.
-			if (this.#runChain && this.#inputMoved(request)) {
-				this.#queueMovedInputRecord(request, this.#runChain.endedInput);
-			}
+			request.accepted = true;
 			// Accepted, the request's input reaches the transcript with its events: no side request reads it from the request.
 			request.written = undefined;
 		}
 		// Live-steered input joins the chain with the run's next full request, which holds it after the reply it steered.
 		if (!live) this.#extendRunChain(messages);
+		if (moved && request) this.#queueRunChainRecord(request, messages);
 		const carriedRecords = !live && this.#releasedInRequest.size > 0;
 		let omittedRecords = false;
 		// A full request carried the released records it contained; the others are withheld again. A live frame carries
@@ -12946,6 +12998,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const commandText = await this.#runPromptCommand(text, options, followUps, undefined);
 			if (commandText !== undefined) {
 				const expanded = this.#expandPrompt(commandText, text, options);
+				// The abort that starts a new session or switch bumps this at once, the session generation only after awaits.
+				const promptGeneration = this.#promptGeneration;
 				const input = await this.#prepareUserInput(
 					expanded.text,
 					expanded.richText,
@@ -12966,6 +13020,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					synthetic: options?.synthetic,
 					userInitiated: options?.userInitiated,
 					onPromptQueued: options?.onPromptQueued,
+					promptGeneration,
 				});
 				if (!kept) {
 					this.#reportDroppedPrompt(text, options, followUps);
@@ -13003,6 +13058,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			synthetic?: boolean;
 			userInitiated?: boolean;
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+			promptGeneration?: number;
 		},
 	): Promise<boolean> {
 		return this.#queueUserMessage(text, images, mode, {
@@ -13665,6 +13721,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				synthetic: options?.synthetic,
 				userInitiated: options?.userInitiated,
 				onPromptQueued: options?.onPromptQueued,
+				// A claim can wait for a busy agent after setup's last generation check, so an abort can land before this.
+				promptGeneration: preflightGeneration,
 			});
 			if (!kept) {
 				this.#reportDroppedPrompt(typedText, options, followUps);
