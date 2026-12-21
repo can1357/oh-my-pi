@@ -77,6 +77,7 @@ const notificationDefs = {
 			"LiveEndEvent",
 			"DictationStateEvent",
 			"DictationTranscriptEvent",
+			"DictationLevelsEvent",
 			"DictationEndEvent",
 			"BtwDeltaEvent",
 			"BtwRecordEvent",

@@ -37,6 +37,7 @@ import {
 	getOrCreateClient,
 	isRustAnalyzerClient,
 	type LspServerStatus,
+	openEditedDocuments,
 	realPathOf,
 	reconcileFileFromDisk,
 	reconcileIdleChecker,
@@ -1974,16 +1975,22 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						};
 					}
 
-					const result = (await sendRequest(
-						client,
-						"textDocument/rename",
-						{
-							textDocument: { uri },
-							position,
-							newName: new_name,
-						},
-						signal,
-					)) as WorkspaceEdit | null;
+					// Ranges for a file the server does not have open come from its index, which
+					// may predate an edit made outside OMP. Open those files and ask again until
+					// every edited file's ranges are computed against its disk text.
+					let result: WorkspaceEdit | null;
+					do {
+						result = (await sendRequest(
+							client,
+							"textDocument/rename",
+							{
+								textDocument: { uri },
+								position,
+								newName: new_name,
+							},
+							signal,
+						)) as WorkspaceEdit | null;
+					} while (result && (await openEditedDocuments(client, result, signal)));
 
 					if (!result) {
 						output = "Rename returned no edits";

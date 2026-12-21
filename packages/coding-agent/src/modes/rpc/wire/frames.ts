@@ -119,6 +119,10 @@ export const frameDefs = {
 		{ type: "'dictation_transcript'", captureId: "string", text: "string" },
 		"Full accumulated draft preview; replaces the previous preview for this capture.",
 	),
+	DictationLevelsEvent: doc(
+		{ type: "'dictation_levels'", captureId: "string", level: "number" },
+		"Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends.",
+	),
 	DictationEndEvent: doc(
 		{ type: "'dictation_end'", captureId: "string", text: "string", "error?": "string" },
 		"Exactly one terminal frame per capture; text is the accumulated result.",
@@ -191,6 +195,10 @@ export const frameDefs = {
 		"parentToolCallId?": doc(
 			"string",
 			"On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call.",
+		),
+		"planFilePath?": doc(
+			"string",
+			"Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise.",
 		),
 		"timeout?": "number.integer",
 	},
