@@ -270,6 +270,31 @@ test("resolves the plugin paths", () => {
 		30_000,
 	);
 
+	// With a profile active, the developer's plugins directory is the profile's, so a temp home
+	// whose plugins directory links there names the developer's files too.
+	it("resolves a temp home whose plugins directory links to the active profile's to the isolated paths", async () => {
+		const home = path.join(scratch, "developer-home");
+		const profilePlugins = path.join(home, ".omp", "profiles", "work", "plugins");
+		const tempHome = path.join(scratch, "temp-home");
+		fs.mkdirSync(profilePlugins, { recursive: true });
+		fs.mkdirSync(path.join(tempHome, ".omp"), { recursive: true });
+		fs.symlinkSync(profilePlugins, path.join(tempHome, ".omp", "plugins"), "junction");
+		const result = await runChildTest<{ linked: string; isolated: string }>(
+			scratch,
+			home,
+			`import { test } from "bun:test";
+import { getPluginsLockfile } from ${JSON.stringify(utilsUrl)};
+
+test("resolves the plugin paths", () => {
+	const linked = getPluginsLockfile(${JSON.stringify(tempHome)});
+	console.log("RESULT " + JSON.stringify({ linked, isolated: getPluginsLockfile() }));
+});
+`,
+			{ OMP_PROFILE: "work" },
+		);
+		expect(result.linked).toBe(result.isolated);
+	}, 30_000);
+
 	// A `bun test` process emits no `exit`, also after a timeout, so the plugin state directory it
 	// made outlives it; the next test process that makes one removes those of stopped processes.
 	it("removes the plugin state directories of stopped test processes and keeps a live one's", async () => {
