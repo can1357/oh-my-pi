@@ -8,6 +8,7 @@ import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import { invalidateCommandConfig, isCommandConfigValue, resolveConfigValue } from "../config/resolve-config-value";
+import type { Settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { AuthStorage } from "../session/auth-storage";
 import {
@@ -253,6 +254,8 @@ export interface MCPDiscoverOptions {
 	builtinTransforms?: MCPTransformContext;
 	/** The session's server allow-list (`mcp.allowedServers`, `--only-mcp`); omitted or empty: none applies. */
 	allowedServers?: readonly string[];
+	/** The session's settings, to tell whether its native Exa search covers an Exa MCP server; see `LoadMCPConfigsOptions`. */
+	settings?: Settings;
 	/** Called when MCP server connection state changes. */
 	onStatus?: (event: McpConnectionStatusEvent) => void;
 	/** Non-blocking discovery window in milliseconds; environment override wins. */
@@ -920,6 +923,7 @@ export class MCPManager implements MCPManagerApi {
 				extensionRoots: options?.extensionRoots,
 				builtinTransforms: options?.builtinTransforms,
 				allowedServers: options?.allowedServers,
+				settings: options?.settings,
 			});
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -962,7 +966,11 @@ export class MCPManager implements MCPManagerApi {
 
 	/** Load configs and remember which servers built-in transforms dropped. */
 	async #discoverConfigs(options: LoadMCPConfigsOptions): Promise<LoadMCPConfigsResult> {
-		const loaded = await this.loadConfigs(this.cwd, options);
+		// The session's own credentials, as the OAuth lookups below use them.
+		const loaded = await this.loadConfigs(this.cwd, {
+			...options,
+			authStorage: this.#authStorage ?? undefined,
+		});
 		this.#builtinDrops.clear();
 		const dropped = loaded.dropped ?? {};
 		for (const name in dropped) {
@@ -1007,6 +1015,7 @@ export class MCPManager implements MCPManagerApi {
 			extensionRoots: options.extensionRoots,
 			builtinTransforms: options.builtinTransforms,
 			allowedServers: options.allowedServers,
+			settings: options.settings,
 		});
 		// Every server whose resolution depends on the flag: project-level ones
 		// known now, plus project-level ones the enabled load resolves.
@@ -1044,6 +1053,7 @@ export class MCPManager implements MCPManagerApi {
 			extensionRoots: options?.extensionRoots,
 			builtinTransforms: options?.builtinTransforms,
 			allowedServers: options?.allowedServers,
+			settings: options?.settings,
 		});
 		const browserConfigs: Record<string, MCPServerConfig> = {};
 		const browserSources: Record<string, SourceMeta> = {};
