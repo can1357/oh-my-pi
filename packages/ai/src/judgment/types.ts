@@ -152,6 +152,11 @@ export interface JudgmentGatewayRoute {
 
 export interface JudgeOptions {
 	signal?: AbortSignal;
+	/**
+	 * Shared scope for timeout cooldowns that should not outlive one caller run,
+	 * such as a `find` cascade whose phase budgets are shorter than the attempt timeout.
+	 */
+	timeoutScope?: object;
 }
 
 /** Answers typed questions about a state. Implementations are stateless and safe to share. */

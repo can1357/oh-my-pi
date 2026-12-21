@@ -188,12 +188,14 @@ const CANDIDATE_TTL_MS = 1_000;
 const kRejections = Symbol("judgment.rejections");
 const kRejectionListeners = Symbol("judgment.rejectionListeners");
 const kTimeouts = Symbol("judgment.timeouts");
+const kScopedTimeouts = Symbol("judgment.scopedTimeouts");
 /** Last resolved judge role chain, carried by the registry it was drawn from. */
 const kRoleChain = Symbol("judgment.roleChain");
 interface RegistryWithRejections extends ModelRegistry {
 	[kRejections]?: Map<string, CandidateRejection>;
 	[kRejectionListeners]?: Set<() => void>;
 	[kTimeouts]?: Map<string, number>;
+	[kScopedTimeouts]?: WeakMap<object, Map<string, number>>;
 	[kRoleChain]?: {
 		settings: Settings;
 		revision: number;
@@ -687,6 +689,7 @@ export class ChainJudge implements Judge {
 		const candidates = this.#resolveCandidates(request);
 		const rejections = this.#rejections();
 		const timeouts = this.#timeouts();
+		const scopedTimeouts = options.timeoutScope ? this.#scopedTimeouts(options.timeoutScope) : undefined;
 		// A slow judge only gives way to a fallback the user configured: the per-attempt deadline and the
 		// timed-out-route skip apply while an explicit candidate remains, and a timeout never hands the work
 		// to an implicit (priority-default or session) candidate.
@@ -708,7 +711,8 @@ export class ChainJudge implements Judge {
 				rejections.delete(identity);
 			}
 			const timeoutKey = `${this.#deps.sessionId ?? ""}\0${identity}`;
-			if (configuredFallbackRemains && (timeouts.get(timeoutKey) ?? 0) > Date.now()) {
+			const timedOutUntil = Math.max(timeouts.get(timeoutKey) ?? 0, scopedTimeouts?.get(timeoutKey) ?? 0);
+			if (configuredFallbackRemains && timedOutUntil > Date.now()) {
 				lastUnavailable = `${identity} timed out recently`;
 				timedOutBefore = true;
 				continue;
@@ -738,9 +742,10 @@ export class ChainJudge implements Judge {
 				if (signal?.aborted) {
 					const reason = signal.reason;
 					// A wave deadline can expire before the attempt timer arms its fallback; record
-					// the timeout so the next wave skips this route and reaches the configured fallback.
+					// the timeout in the wave's scope so the next wave skips this route and reaches the
+					// configured fallback, without benching unrelated judgments in the session.
 					if (timeout !== undefined && reason instanceof Error && reason.name === "TimeoutError") {
-						timeouts.set(timeoutKey, Date.now() + CANDIDATE_TIMEOUT_COOLDOWN_MS);
+						(scopedTimeouts ?? timeouts).set(timeoutKey, Date.now() + CANDIDATE_TIMEOUT_COOLDOWN_MS);
 					}
 					throw reason instanceof Error ? reason : new AIError.AbortError("judgment aborted");
 				}
@@ -829,6 +834,21 @@ export class ChainJudge implements Judge {
 			this.#deps.sessionId === undefined
 				? (this.#anonymousTimeouts ??= new Map())
 				: (registry[kTimeouts] ??= new Map());
+		const now = Date.now();
+		for (const [identity, expiresAt] of timeouts) {
+			if (expiresAt <= now) timeouts.delete(identity);
+		}
+		return timeouts;
+	}
+
+	#scopedTimeouts(scope: object): Map<string, number> {
+		const registry: RegistryWithRejections = this.#deps.registry;
+		const scoped = (registry[kScopedTimeouts] ??= new WeakMap());
+		let timeouts = scoped.get(scope);
+		if (!timeouts) {
+			timeouts = new Map();
+			scoped.set(scope, timeouts);
+		}
 		const now = Date.now();
 		for (const [identity, expiresAt] of timeouts) {
 			if (expiresAt <= now) timeouts.delete(identity);

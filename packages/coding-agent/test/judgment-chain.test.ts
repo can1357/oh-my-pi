@@ -852,16 +852,25 @@ describe("ChainJudge", () => {
 			expect(fixture.attempted).toEqual(["loopback-primary", "loopback-backup"]);
 		}, 7_000);
 
-		it("records a wave deadline timeout so the next call uses the configured fallback", async () => {
+		it("keeps a wave deadline timeout scoped to its find run so unrelated judgments still try the primary", async () => {
 			using fixture = nativeLoopback();
+			const judge = new ChainJudge(fixture.deps);
+			const timeoutScope = {};
 			const controller = new AbortController();
-			const pending = new ChainJudge(fixture.deps).judge(request, { signal: controller.signal });
+			const pending = judge.judge(request, { signal: controller.signal, timeoutScope });
 			await fixture.started;
 			controller.abort(new DOMException("wave budget expired", "TimeoutError"));
 			await expect(pending).rejects.toThrow("wave budget expired");
 			expect(fixture.attempted).toEqual(["loopback-primary"]);
-			expect((await new ChainJudge(fixture.deps).judge(request)).model).toBe("loopback-backup");
+			expect((await judge.judge(request, { timeoutScope })).model).toBe("loopback-backup");
 			expect(fixture.attempted).toEqual(["loopback-primary", "loopback-backup"]);
+			expect((await new ChainJudge(fixture.deps).judge(request)).model).toBe("loopback-backup");
+			expect(fixture.attempted).toEqual([
+				"loopback-primary",
+				"loopback-backup",
+				"loopback-primary",
+				"loopback-backup",
+			]);
 		});
 
 		it("propagates caller cancellation of a hung native attempt without failover or a cooldown", async () => {
