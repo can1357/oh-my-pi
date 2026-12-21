@@ -225,6 +225,11 @@ export declare class DesktopSession {
    * lock gives up shortly before it.
    */
   setRunDeadline(remainingMs: number): void
+  /**
+   * Draw the agent cursor in the dark or light face and palette `palette`
+   * (0 is Main's Pass; see `agentCursorArt`) from the next frame on.
+   */
+  setAgentCursorAppearance(dark: boolean, palette: number): void
   capture(target: string, caps?: CaptureCaps | undefined | null): Promise<DesktopCapture>
   /**
    * Capture a fresh native-detail region without replacing the full input
@@ -1546,6 +1551,31 @@ export declare function __ompSetGrammarDir(dir: string): void
  * with an actionable error instead of a later `<sym> is not a function` crash.
  */
 export declare function __piNativesBuildVersion(): string | null
+
+/**
+ * The agent cursor's art for the generated files. Written by
+ * `bun run gen:cursor-art`.
+ */
+export declare function agentCursorArt(): AgentCursorArt
+
+/** The agent cursor's art, one JSON document per generated file. */
+export interface AgentCursorArt {
+  /**
+   * The page overlay's sheets, ramps and constants:
+   * `packages/browser-relay/extension/overlay/cursor-art.generated.json`.
+   */
+  relay: string
+  /**
+   * Scripted drags and the comet each shows, for the relay's trail port:
+   * `packages/browser-relay/test/fixtures/cursor-trail.generated.json`.
+   */
+  trail: string
+  /**
+   * Each palette's three stops, for matching subagents to theme colors:
+   * `packages/coding-agent/src/tools/cursor-palettes.generated.json`.
+   */
+  palettes: string
+}
 
 /** Parses and classifies a bash or zsh command for `bash` tool approval. */
 export declare function analyzeBashApproval(command: string, dialect?: 'bash' | 'zsh'): BashApprovalAnalysis

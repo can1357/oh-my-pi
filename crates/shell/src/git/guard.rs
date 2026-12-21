@@ -49,6 +49,7 @@ use std::{
 use omp_vcs::git::GitRepo;
 
 use super::is_git_repo_location_var;
+use crate::ascii::{starts_with_ignore_case, strip_prefix_ignore_case};
 
 /// Exit status of a refused command; git's own for a refused operation.
 pub const REFUSED_EXIT: u8 = 1;
@@ -1006,25 +1007,24 @@ impl<'a> Invocation<'a> {
 					at += 1;
 				},
 				"-c" => {
-					let setting = args.get(at)?.to_ascii_lowercase();
-					if let Some(value) = setting.strip_prefix("submodule.recurse") {
-						recurse = Some(!matches!(value, "=false" | "=no" | "=off" | "=0"));
+					if let Some(value) = strip_prefix_ignore_case(args.get(at)?, "submodule.recurse") {
+						recurse = Some(
+							!["=false", "=no", "=off", "=0"]
+								.iter()
+								.any(|off| value.eq_ignore_ascii_case(off)),
+						);
 					}
 					at += 1;
 				},
 				"--config-env" => {
 					// Its value comes from the environment; assume it turns
 					// recursion on.
-					let setting = args.get(at)?.to_ascii_lowercase();
-					if setting.starts_with("submodule.recurse=") {
+					if starts_with_ignore_case(args.get(at)?, "submodule.recurse=") {
 						recurse = Some(true);
 					}
 					at += 1;
 				},
-				arg if arg
-					.to_ascii_lowercase()
-					.starts_with("--config-env=submodule.recurse=") =>
-				{
+				arg if starts_with_ignore_case(arg, "--config-env=submodule.recurse=") => {
 					recurse = Some(true);
 				},
 				"--namespace" | "--super-prefix" | "--attr-source" => at += 1,

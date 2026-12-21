@@ -1126,6 +1126,26 @@ export const cfgDisplayCacheMissMarker = register({
 	},
 });
 
+export const cfgDisplayRequestStatusDelaySeconds = register({
+	id: "display.requestStatusDelaySeconds",
+	type: "number",
+	default: 60,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Request Status Delay",
+		description:
+			"Seconds a reply may show no progress before a line under it explains what its provider request is doing (waiting, retrying, or receiving no data)",
+		options: [
+			{ value: "20", label: "20 seconds" },
+			{ value: "30", label: "30 seconds" },
+			{ value: "60", label: "1 minute" },
+			{ value: "120", label: "2 minutes" },
+			{ value: "300", label: "5 minutes" },
+		],
+	},
+});
+
 export const cfgDisplayShellVisualization = register({
 	id: "display.shellVisualization",
 	type: "boolean",

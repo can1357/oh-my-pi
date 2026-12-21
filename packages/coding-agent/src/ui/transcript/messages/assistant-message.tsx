@@ -156,6 +156,8 @@ export interface AssistantMessageModel {
 	readonly request?: Reactive<RequestTrace | undefined>;
 	/** Show the connection line's details (the transcript-wide expand). */
 	readonly requestExpanded?: Reactive<boolean>;
+	/** Wait (ms) before the connection line shows (`display.requestStatusDelaySeconds`); undefined: a minute. */
+	readonly requestDelayMs?: Reactive<number>;
 	/** A TTSR rule rewound this partial answer. */
 	readonly rewound?: Reactive<boolean>;
 	/** Whether a host handles transcript actions (controls are only shown when one does). */
@@ -771,6 +773,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				finalized={() => flag(model.finalized, false)}
 				expanded={requestFold.expanded}
 				actions={actions}
+				delayMs={() => read(model.requestDelayMs)}
 			/>
 			{() => {
 				const info = read(model.servedModelMismatch);
@@ -1032,6 +1035,8 @@ function ReplyPart(props: {
 				}
 				<md
 					key="body"
+					// A thought's links stay as written, as in the terminal: no extension scheme is routed from it.
+					links={[]}
 					text={() => {
 						const part = thinking();
 						return part?.stream && !part.marks?.length
