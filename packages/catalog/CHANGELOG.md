@@ -109,6 +109,10 @@
 - Amazon Bedrock cross-region inference profiles now use consistent region labels in their display names, including US and global profiles.
 - Standardized capitalization of GLM, DeepSeek, and MiniMax model names across providers.
 
+### Changed
+
+- Sped up catalog lookups for proxy model IDs that match entries or their aliases ([#23038](https://github.com/can1357/oh-my-pi/pull/23038) by [@itskaism](https://github.com/itskaism))
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
