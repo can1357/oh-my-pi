@@ -444,3 +444,148 @@ describe("stats cache metrics", () => {
 		expect(getOverallStats().cacheRate).toBeCloseTo(800 / 900, 8);
 	});
 });
+
+describe("stats cost backfill reads", () => {
+	type MessageRow = Record<string, string | number | null>;
+
+	// Pinned rather than the bundled card, whose prices follow upstream catalog refreshes.
+	const tariff = { ...codexModel, cost: { input: 2, output: 10, cacheRead: 0.5, cacheWrite: 1.25 } };
+	const indexBuilds = /^CREATE INDEX IF NOT EXISTS (idx_messages_cost_missing|idx_messages_no_cache_input_missing) /;
+	const backfillReads =
+		/\bFROM messages\s+WHERE (cost_total = 0 AND total_tokens > 0|cost_no_cache_input IS NULL)\s*$/;
+
+	/** Seeds a store an older release left, with both cost backfills due at the next open; returns its rows. */
+	async function seedPendingBackfills(): Promise<MessageRow[]> {
+		await initDb();
+		closeDb();
+		const database = new Database(getStatsDbPath());
+		const insert = database.prepare(`
+			INSERT INTO messages (
+				session_file, entry_id, folder, model, provider, api, timestamp, duration, ttft, stop_reason,
+				input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, premium_requests,
+				cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total, cost_no_cache_input
+			) VALUES ('/tmp/session.jsonl', ?, '/tmp/project', ?, ?, ?, ?, 1000, 100, 'stop',
+				?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+		`);
+		for (let index = 0; index < 50; index++) {
+			// 0: zero cost, no estimate; 1: zero cost; 2: no estimate; 3: settled; 4: no tokens, zero cost, no estimate.
+			const kind = index % 5;
+			// Token counts grow with the index, so a read limited to larger requests misses the first rows.
+			const tokens = kind === 4 ? [0, 0, 0, 0] : [1 + 37 * index, 3 + index, 11 * index, 5 * index];
+			const costs = kind === 2 || kind === 3 ? [0.001, 0.002, 0.0003, 0.0004] : [0, 0, 0, 0];
+			insert.run(
+				`e${index}`,
+				CODEX.model,
+				CODEX.provider,
+				CODEX.api,
+				Date.now(),
+				...tokens,
+				tokens.reduce((total, value) => total + value, 0),
+				...costs,
+				costs.reduce((total, value) => total + value, 0),
+				kind === 1 || kind === 3 ? 0.25 : null,
+			);
+		}
+		insert.finalize();
+		database.run("DELETE FROM meta WHERE key IN ('catalog_cost_backfill', 'cost_no_cache_input_v1')");
+		database.run("DROP INDEX IF EXISTS idx_messages_cost_missing");
+		database.run("DROP INDEX IF EXISTS idx_messages_no_cache_input_missing");
+		const rows = database.query<MessageRow, []>("SELECT * FROM messages ORDER BY id").all();
+		database.close();
+		return rows;
+	}
+
+	/** `message` as the open leaves it: repriced at {@link tariff} where each backfill's condition matched it. */
+	function repaired(message: MessageRow): MessageRow {
+		const [input, output, cacheRead, cacheWrite] = [
+			message.input_tokens,
+			message.output_tokens,
+			message.cache_read_tokens,
+			message.cache_write_tokens,
+		] as number[];
+		const costs = {
+			cost_input: (2 / 1e6) * input,
+			cost_output: (10 / 1e6) * output,
+			cost_cache_read: (0.5 / 1e6) * cacheRead,
+			cost_cache_write: (1.25 / 1e6) * cacheWrite,
+		};
+		const total = costs.cost_input + costs.cost_output + costs.cost_cache_read + costs.cost_cache_write;
+		return {
+			...message,
+			...(message.cost_total === 0 &&
+				(message.total_tokens as number) > 0 && {
+					...Object.fromEntries(Object.entries(costs).map(([column, cost]) => [column, expect.closeTo(cost, 12)])),
+					cost_total: expect.closeTo(total, 12),
+				}),
+			...(message.cost_no_cache_input === null && {
+				cost_no_cache_input: expect.closeTo((2 / 1e6) * (input + cacheRead + cacheWrite), 12),
+			}),
+		};
+	}
+
+	// If this regresses, the first open after each upgrade reads every stored message to find the rows to repair.
+	it("builds each backfill's partial index before its read, which searches it", async () => {
+		await seedPendingBackfills();
+
+		const executed = await executedStatements(new RegExp(`${indexBuilds.source}|${backfillReads.source}`), () =>
+			initDb(),
+		);
+
+		// The plans are read after the open, so only the order shows that each index was there for its read.
+		const database = await initDb();
+		expect(
+			executed.map(
+				({ sql }) =>
+					indexBuilds.exec(sql)?.[1] ??
+					database
+						.query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${sql}`)
+						.all()
+						.map(row => row.detail),
+			),
+		).toEqual([
+			"idx_messages_cost_missing",
+			["SEARCH messages USING INDEX idx_messages_cost_missing (cost_total=?)"],
+			"idx_messages_no_cache_input_missing",
+			["SEARCH messages USING INDEX idx_messages_no_cache_input_missing (cost_no_cache_input=?)"],
+		]);
+		// A full index on the same column plans the same SEARCH but holds, and updates, an entry for every message.
+		expect(
+			database
+				.query<{ name: string; sql: string }, []>(
+					"SELECT name, sql FROM sqlite_master WHERE name IN ('idx_messages_cost_missing', 'idx_messages_no_cache_input_missing') ORDER BY name",
+				)
+				.all()
+				.map(({ name, sql }) => [name, sql.replace(/\s+/g, " ").split(" WHERE ")[1]]),
+		).toEqual([
+			["idx_messages_cost_missing", "cost_total = 0 AND total_tokens > 0"],
+			["idx_messages_no_cache_input_missing", "cost_no_cache_input IS NULL"],
+		]);
+	});
+
+	// If this regresses, an open with no backfill to run holds the write lock to read the table for an unused index.
+	it("builds no index on a store whose backfills already ran", async () => {
+		await seedPendingBackfills();
+		const database = new Database(getStatsDbPath());
+		database.run(
+			"INSERT OR REPLACE INTO meta (key, value) VALUES ('catalog_cost_backfill', ?), ('cost_no_cache_input_v1', 'complete')",
+			[VERSION],
+		);
+		database.close();
+
+		expect(await executedStatements(indexBuilds, () => initDb())).toEqual([]);
+	});
+
+	// If this regresses, an upgrade leaves zero-cost or unestimated rows unrepaired, or rewrites rows it must keep.
+	it("repairs every row each backfill's condition matches and keeps every other row", async () => {
+		const lookup = spyOn(catalogModels, "getBundledModel").mockReturnValue(tariff);
+		try {
+			const rows = await seedPendingBackfills();
+
+			const database = await initDb();
+
+			expect(database.query<MessageRow, []>("SELECT * FROM messages ORDER BY id").all()).toEqual(rows.map(repaired));
+		} finally {
+			lookup.mockRestore();
+		}
+	});
+});

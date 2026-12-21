@@ -795,17 +795,26 @@ function calculateNoCacheInputCost(
 	return calculateUncachedInputCost(cost, promptInputTokens, timestamp);
 }
 
+// The rows each backfill reads; its partial index holds exactly them, so the read can use the index. A changed WHERE
+// needs a new index name: CREATE INDEX IF NOT EXISTS finds the index by name, so under the old name a store keeps the
+// old index and the read scans again.
+const CATALOG_COST_BACKFILL_ROWS = "cost_total = 0 AND total_tokens > 0";
+const NO_CACHE_INPUT_BACKFILL_ROWS = "cost_no_cache_input IS NULL";
+
 function backfillMissingCatalogCosts(database: Database): void {
 	const ran = database.query("SELECT value FROM meta WHERE key = ?").get(CATALOG_COST_BACKFILL_KEY) as
 		| { value: string }
 		| undefined;
 	if (ran?.value === VERSION) return;
+	database.run(
+		`CREATE INDEX IF NOT EXISTS idx_messages_cost_missing ON messages(cost_total) WHERE ${CATALOG_COST_BACKFILL_ROWS}`,
+	);
 	const markRan = database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
 	const rows = database
 		.query(`
 			SELECT id, provider, model, timestamp, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
 			FROM messages
-			WHERE cost_total = 0 AND total_tokens > 0
+			WHERE ${CATALOG_COST_BACKFILL_ROWS}
 		`)
 		.all() as CostBackfillRow[];
 
@@ -859,12 +868,15 @@ function backfillNoCacheInputCosts(database: Database): void {
 		| { value: string }
 		| undefined;
 	if (row?.value === BACKFILL_COMPLETE) return;
+	database.run(
+		`CREATE INDEX IF NOT EXISTS idx_messages_no_cache_input_missing ON messages(cost_no_cache_input) WHERE ${NO_CACHE_INPUT_BACKFILL_ROWS}`,
+	);
 	const markComplete = database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
 	const rows = database
 		.query(`
 			SELECT id, provider, model, timestamp, input_tokens, cache_read_tokens, cache_write_tokens
 			FROM messages
-			WHERE cost_no_cache_input IS NULL
+			WHERE ${NO_CACHE_INPUT_BACKFILL_ROWS}
 		`)
 		.all() as NoCacheInputCostBackfillRow[];
 

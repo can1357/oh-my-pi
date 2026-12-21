@@ -5,6 +5,7 @@
 ### Changed
 
 - Syncing a Spotlight session's needed lines no longer reads every stored needed-lines row for each tool call ([#23367](https://github.com/can1357/oh-my-pi/pull/23367) by [@sjawhar](https://github.com/sjawhar))
+- After each later upgrade, the first `omp stats` open finds the zero-cost rows to reprice through an index instead of reading every message. Known limit: the first open of this version reads the table once for each cost repair it still has to run, and holds the write lock while it does (about 3.5 s at 5.5 million messages with the store in memory), so another omp process writing stats in that window can pass its 5 s busy timeout ([#23367](https://github.com/can1357/oh-my-pi/pull/23367) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.4] - 2026-12-19
 
