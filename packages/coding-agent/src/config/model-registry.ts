@@ -452,8 +452,11 @@ const kProviderOverrideBuild = Symbol("model-registry.providerOverrideBuild");
 const kTransportOverrideBuild = Symbol("model-registry.transportOverrideBuild");
 /** A replacement row's capacity merge in `#mergeResolvedModels`. */
 const kCapacityMerge = Symbol("model-registry.capacityMerge");
+
 /** A discovered row's `mergeDiscoveredModel` result (`#mergeDiscoveredModelMemoized`). */
 const kDiscoveredMerge = Symbol("model-registry.discoveredMerge");
+
+type ConfiguredProviderEntry = NonNullable<ModelsConfig["providers"]>[string];
 
 /**
  * Composition results memoized on the row they derive from. Recomposing after
@@ -634,6 +637,9 @@ export class ModelRegistry {
 	#cachedAuthoritativeProviders: Set<string> = new Set();
 	#runtimeDiscoveredModels: Model<Api>[] = [];
 	#runtimeAuthoritativeProviders: Set<string> = new Set();
+	// The models.yml entry each provider's discovered rows were last landed under. A static
+	// reload can keep the rows while the entry changes, so the loaded entry cannot stand in.
+	#landedProviderConfigs: Map<string, ConfiguredProviderEntry | undefined> = new Map();
 	// Providers whose cache-backed rows a discovery pass replaced since the last static reload.
 	#replacedCacheProviders: Set<string> = new Set();
 	#catalogMetrics = new CatalogMetricsIndex();
@@ -2040,6 +2046,11 @@ export class ModelRegistry {
 		const warnings = this.#configWarnings;
 		this.#configWarnings = [];
 		return warnings;
+	}
+
+	/** `provider`'s entry in the models.yml load the current overrides and custom models come from. */
+	#configuredProviderEntry(provider: string): ConfiguredProviderEntry | undefined {
+		return this.#publishedModelsLoad?.value?.providers?.[provider];
 	}
 
 	#publishModelsFileWarnings(result: LoadResult<ModelsConfig>): void {
@@ -3759,6 +3770,7 @@ export class ModelRegistry {
 		);
 		this.#runtimeDiscoveredModels.push(...discoveredModels);
 		for (const provider of touchedProviders) {
+			this.#landedProviderConfigs.set(provider, this.#configuredProviderEntry(provider));
 			// An older pass can land after a newer pass recorded its discovery
 			// state. Invalidate the state's landing witness even in that order.
 			const state = this.#providerDiscoveryStates.get(provider);
@@ -6134,7 +6146,8 @@ export class ModelRegistry {
 	/**
 	 * Rebind extension sources without exposing an empty dynamic catalog: the
 	 * registrations change in one synchronous step, in which a provider its source
-	 * registers again unchanged keeps its live rows. The promise then covers
+	 * registers again unchanged keeps its live rows, unless its models.yml entry
+	 * changed since they landed. The promise then covers
 	 * hydrating the other runtime providers from the cache. Sources/providers
 	 * omitted from the replacement are removed. A mirror leaves registrations to
 	 * its owner and only waits for the owner's offline runtime hydration.
@@ -6176,7 +6189,8 @@ export class ModelRegistry {
 				previous?.sourceId === sourceId &&
 				providersWithRows.has(provider) &&
 				!configuredProviders.has(provider) &&
-				sameDynamicRowInputs(previous.config, config)
+				sameDynamicRowInputs(previous.config, config) &&
+				Bun.deepEquals(this.#landedProviderConfigs.get(provider), this.#configuredProviderEntry(provider), true)
 			) {
 				kept.add(provider);
 			}

@@ -826,6 +826,31 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(registry.getProviderDiscoveryState(provider)?.status).toBe("ok");
 	});
 
+	for (const reload of ["the replacement itself", "an unrelated provider's removal before it"]) {
+		test(`source replacement applies a models.yml override edited since the rows landed, reloaded by ${reload}`, async () => {
+			const provider = "tenant-provider";
+			const withTenant = (tenant: string) => ({ [provider]: { headers: { "x-tenant": tenant } } });
+			const target = withConfig(withTenant("old"));
+			const config = () => runtime({ fetchDynamicModels: async () => [spec("tenant-model")] });
+			register(provider, config(), "ext://runtime", target);
+			register("unrelated-provider", runtime({ models: [baseModel] }), "ext://atomic", target);
+			await target.refreshRuntimeProviders("online");
+			const tenant = async () => {
+				const model = target.find(provider, "tenant-model");
+				return model && (await target.resolveModelHeaders(model))?.["x-tenant"];
+			};
+			expect(await tenant()).toBe("old");
+
+			fs.writeFileSync(modelsJsonPath, JSON.stringify({ providers: withTenant("new") }));
+			if (reload !== "the replacement itself") target.unregisterProvider("unrelated-provider");
+			await target.replaceSourceRegistrations(
+				["ext://runtime"],
+				[{ name: provider, config: config(), sourceId: "ext://runtime" }],
+			);
+			expect(await tenant()).toBe("new");
+		});
+	}
+
 	test("source replacement drops live rows built from a different endpoint", async () => {
 		const provider = "moved-provider";
 		const fetchDynamicModels = async () => [spec("with-headers", { headers: { "x-model": "secret" } })];
