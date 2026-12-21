@@ -14,6 +14,9 @@
  *   instead of disabling it.
  * - Writes, disables, and rate-limit blocks stay in memory. A disabled login
  *   stays hidden until its source lends a different access token.
+ * - A source registered again for a provider, which session setup does when a
+ *   subagent starts, takes over the logins its predecessor lent until its own
+ *   first listing.
  * - A lent login for an account the store already holds is left out, so the
  *   pool's duplicate pruning never deletes the stored row.
  * - `coversUsage` is false for lent logins, so their usage is probed and cached
@@ -131,33 +134,53 @@ interface LentBlock {
  */
 export class CredentialSources {
 	readonly #lenders = new Map<string, Lender>();
+	/** Sources withdrawn this turn whose logins a `set` that follows can lend on; dropped otherwise. */
+	readonly #parked = new Map<string, Lender>();
 	readonly #rows = new Map<number, LentRow>();
 	readonly #blocks = new Map<number, Map<string, LentBlock>>();
 	readonly #listeners = new Set<() => void>();
 	#closed = false;
 
-	/** Lend `source`'s logins to `provider`, replacing its previous source. */
+	/**
+	 * Lend `source`'s logins to `provider`, replacing its previous source. The logins the
+	 * previous source lent stay in the pool until the new source's first listing reconciles
+	 * them: session setup withdraws a provider's source and lends it again back to back, and
+	 * the pool would otherwise have no login for the provider until that listing answers.
+	 */
 	set(provider: string, source: CredentialSource): void {
 		if (this.#closed) return;
-		const dropped = this.#drop(provider);
+		const previous = this.#parked.get(provider) ?? this.#lenders.get(provider);
+		this.#parked.delete(provider);
+		if (previous) this.#stop(previous);
 		const lender: Lender = {
 			provider,
 			source,
 			abort: new AbortController(),
-			rows: new Map(),
+			rows: previous?.rows ?? new Map(),
 			timer: undefined,
 			listing: undefined,
 		};
 		this.#lenders.set(provider, lender);
 		lender.timer = setInterval(() => void this.#list(lender), source.pollMs ?? DEFAULT_POLL_MS);
 		lender.timer.unref();
-		if (dropped) this.#emit();
 		void this.#list(lender);
 	}
 
-	/** Withdraw `provider`'s source and the logins it lent. */
+	/**
+	 * Withdraw `provider`'s source. Its logins go at the end of this turn, so a `set` that
+	 * follows synchronously lends them on and the pool never sees the provider without them.
+	 */
 	remove(provider: string): void {
-		if (this.#drop(provider)) this.#emit();
+		const lender = this.#lenders.get(provider);
+		if (!lender) return;
+		this.#lenders.delete(provider);
+		this.#stop(lender);
+		this.#parked.set(provider, lender);
+		queueMicrotask(() => {
+			if (this.#parked.get(provider) !== lender) return;
+			this.#parked.delete(provider);
+			if (this.#forget(lender)) this.#emit();
+		});
 	}
 
 	/** Re-list every source now; resolves once each listing settled. */
@@ -174,10 +197,7 @@ export class CredentialSources {
 	/** Stop every source; the logins stay readable but never change again. */
 	close(): void {
 		this.#closed = true;
-		for (const lender of this.#lenders.values()) {
-			clearInterval(lender.timer);
-			lender.abort.abort();
-		}
+		for (const lender of this.#lenders.values()) this.#stop(lender);
 		this.#listeners.clear();
 	}
 
@@ -259,7 +279,9 @@ export class CredentialSources {
 			throw unavailable(provider, `its source failed: ${String(error)}`, error);
 		}
 		if (fetched === null) {
-			if (lender.rows.get(row.key) === row) {
+			// A source replaced while this refresh waited no longer speaks for the provider's logins:
+			// its successor's own listing decides whether the login stays.
+			if (this.#lenders.get(row.provider) === lender && lender.rows.get(row.key) === row) {
 				lender.rows.delete(row.key);
 				this.#rows.delete(id);
 				this.#emit();
@@ -350,13 +372,14 @@ export class CredentialSources {
 		return listed;
 	}
 
-	/** Stop `provider`'s source and forget its logins; true when any were lent. Blocks outlive it by id. */
-	#drop(provider: string): boolean {
-		const lender = this.#lenders.get(provider);
-		if (!lender) return false;
-		this.#lenders.delete(provider);
+	/** Stop `lender`'s polling and any listing in flight. */
+	#stop(lender: Lender): void {
 		clearInterval(lender.timer);
 		lender.abort.abort();
+	}
+
+	/** Forget `lender`'s logins; true when any were lent. Blocks outlive them by id. */
+	#forget(lender: Lender): boolean {
 		for (const row of lender.rows.values()) this.#rows.delete(row.id);
 		return lender.rows.size > 0;
 	}
