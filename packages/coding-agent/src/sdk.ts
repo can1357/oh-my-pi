@@ -80,6 +80,8 @@ import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mo
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import {
 	disabledProviderIds,
+	enabledModelScope,
+	filterAvailableModelsByEnabledPatterns,
 	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
@@ -2611,6 +2613,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		!hasExplicitModel && hasExistingSession
 			? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
 			: [];
+	// A child reopening its transcript restores a saved model without a fresh selector;
+	// enabledModels may have narrowed since, so a subagent restores only in-scope models.
+	// The scope resolves against the full available pool: judged against the saved model
+	// alone, a bare or fuzzy pattern would accept any id that merely contains it.
+	const restoreSessionModelSelector = (selector: string) => {
+		const restored = resolveSessionModelSelector(modelRegistry, selector);
+		if (!restored || !isSubagentSession) return restored;
+		const inScope = enabledModelScope(settings, modelRegistry.getAvailable());
+		return !inScope || inScope(restored.model) ? restored : undefined;
+	};
 	const modelMatchPreferences = getModelMatchPreferences(settings);
 	const defaultRoleValue = settings.getModelRole("default");
 	const hasModelScope = cfgEnabledModels.get(settings).length > 0;
@@ -2683,7 +2695,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			let failedSessionModel: string | undefined;
 			for (let i = 0; i < sessionModelStrings.length; i++) {
 				const sessionModelStr = sessionModelStrings[i];
-				const restored = resolveSessionModelSelector(modelRegistry, sessionModelStr);
+				const restored = restoreSessionModelSelector(sessionModelStr);
 				if (restored) {
 					model = restored.model;
 					restoredSessionModelIndex = i;
@@ -3735,7 +3747,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (!hasExplicitModel && sessionRetryLimit > 0) {
 			const restoreSessionModel = (): boolean => {
 				for (let i = 0; i < sessionRetryLimit; i++) {
-					const restored = resolveSessionModelSelector(modelRegistry, sessionModelStrings[i]);
+					const restored = restoreSessionModelSelector(sessionModelStrings[i]);
 					if (restored) {
 						const restoredModel = restored.model;
 						model = restoredModel;
@@ -3785,6 +3797,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		) {
 			throw new SessionModelRestoreError(sessionModelStrings[0]);
 		}
+		// A revived child passes its captured model explicitly, which skips the restore check above;
+		// enabledModels may have narrowed since, so judge it now that extension models are registered.
+		if (isSubagentSession && options.model) {
+			const inScope = enabledModelScope(settings, modelRegistry.getAvailable());
+			if (inScope && !inScope(options.model)) throw new SessionModelRestoreError(formatModelString(options.model));
+		}
 		// Resolve deferred --model/subagent patterns now that extension models are
 		// registered. Use the same CLI resolver as the immediate path so bare role
 		// names, exact model names, and provider selectors keep one precedence rule.
@@ -3805,6 +3823,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			await logger.time("resolveModelDiscoveryDeferredRetry", startRuntimeDiscovery);
 			const matchPreferences = getModelMatchPreferences(settings);
 			const disabledProviders = new Set(cfgDisabledProviders.get(settings));
+			const inRuntimeScope = isSubagentSession
+				? enabledModelScope(
+						settings,
+						modelRegistry.getAll().filter(candidate => !disabledProviders.has(candidate.provider)),
+					)
+				: undefined;
 			const runtimeResolved = deferredModelPatterns.some(pattern =>
 				pattern.split(",").some(selector => {
 					const trimmedSelector = selector.trim();
@@ -3824,7 +3848,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// is unreachable, so a match on one likewise must not count: otherwise
 					// a disabled first selector suppresses the discovery refresh an enabled
 					// later selector still needs.
-					return resolved.model !== undefined && !disabledProviders.has(resolved.model.provider);
+					return (
+						resolved.model !== undefined &&
+						!disabledProviders.has(resolved.model.provider) &&
+						(inRuntimeScope === undefined || inRuntimeScope(resolved.model))
+					);
 				}),
 			);
 			if (!runtimeResolved && modelRegistry.getDiscoverableProviders().length > 0) {
@@ -3832,21 +3860,38 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					modelRegistry.refresh("online-if-uncached"),
 				);
 			}
-			const allEnabledModels =
+			const enabledPatterns = isSubagentSession ? cfgEnabledModels.get(settings) : [];
+			const allEnabledModels = filterAvailableModelsByEnabledPatterns(
 				disabledProviders.size === 0
 					? modelRegistry.getAll()
-					: modelRegistry.getAll().filter(candidate => !disabledProviders.has(candidate.provider));
-			const availableModels =
+					: modelRegistry.getAll().filter(candidate => !disabledProviders.has(candidate.provider)),
+				enabledPatterns,
+				settings,
+			);
+			const availableModels = filterAvailableModelsByEnabledPatterns(
 				disabledProviders.size === 0
 					? modelRegistry.getAvailable()
-					: modelRegistry.getAvailable().filter(candidate => !disabledProviders.has(candidate.provider));
+					: modelRegistry.getAvailable().filter(candidate => !disabledProviders.has(candidate.provider)),
+				enabledPatterns,
+				settings,
+			);
+			// A scoped subagent canonicalizes each selector inside the scope: resolved against the full
+			// registry, a bare id could bind to an excluded copy and hide an allowed one with the same id.
+			const expansionRegistry =
+				enabledPatterns.length === 0
+					? modelRegistry
+					: {
+							getAll: () => allEnabledModels,
+							getAvailable: () => availableModels,
+							hasProvider: (provider: string) => modelRegistry.hasProvider(provider),
+						};
 			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
 				pattern.split(",").flatMap(selector => {
 					const trimmedSelector = selector.trim();
 					if (!trimmedSelector) return [];
 					const resolved = resolveCliModel({
 						cliModel: trimmedSelector,
-						modelRegistry,
+						modelRegistry: expansionRegistry,
 						settings,
 						preferences: matchPreferences,
 					});
@@ -4094,12 +4139,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const hint =
 					deferredModelPatterns.length === 1 ? providerModelHint(deferredModelPatterns[0], allEnabledModels) : "";
 				modelFallbackMessage = `Model ${requested} not found${hint ? `.${hint}` : ""}`;
+				// A selector the catalog resolves outside the enabledModels scope is an exclusion, not a
+				// missing model: the child fails rather than running on its parent's model instead.
+				const scopeExcluded =
+					enabledPatterns.length > 0 &&
+					expandedModelPatterns.some(
+						({ pattern }) =>
+							parseModelPattern(
+								pattern,
+								modelRegistry.getAll().filter(candidate => !disabledProviders.has(candidate.provider)),
+								matchPreferences,
+							).model !== undefined,
+					);
 				// A subagent whose own patterns match nothing runs on its parent's model
 				// rather than starting with none; the message names the substitution.
-				const parentFallback = options.modelPatternParentFallback
-					? parseModelPattern(options.modelPatternParentFallback, availableModels, matchPreferences)
-					: undefined;
-				if (parentFallback?.model) {
+				const parentFallback =
+					options.modelPatternParentFallback && !scopeExcluded
+						? parseModelPattern(options.modelPatternParentFallback, availableModels, matchPreferences)
+						: undefined;
+				if (scopeExcluded) {
+					modelFallbackMessage = `Model ${requested} is outside enabledModels`;
+				} else if (parentFallback?.model) {
 					model = parentFallback.model;
 					if (parentFallback.explicitThinkingLevel) restoredSessionThinkingLevel = parentFallback.thinkingLevel;
 					adoptThinkingForModel(parentFallback.model);
@@ -4307,6 +4367,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				logger.warn("Prewalk startup warning", { warning });
 				options.onPrewalkWarning?.(warning);
 			}
+		}
+		// A revived child carries the prewalk target captured at spawn; enabledModels may have narrowed
+		// since, and the handoff switches models without a scope check, so disarm a target now outside it.
+		if (
+			isSubagentSession &&
+			prewalk &&
+			enabledModelScope(settings, modelRegistry.getAvailable())?.(prewalk.target) === false
+		) {
+			logger.warn("Subagent prewalk target is outside enabledModels; skipping prewalk", {
+				target: formatModelStringWithRouting(prewalk.target),
+			});
+			prewalk = undefined;
 		}
 
 		if (model) {
@@ -5653,7 +5725,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
 						notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
 						onLane: lane => session?.noteAnthropicSlowModeLane(lane),
-						disableServerSideFallback: options.disableServerSideFallback,
+						// A provider-side chain switches models without the client's enabledModels check,
+						// so a scoped subagent never opts into one.
+						disableServerSideFallback:
+							options.disableServerSideFallback ||
+							(isSubagentSession && cfgEnabledModels.get(settings).length > 0),
 					}),
 					currentCostGate,
 				),
@@ -6247,6 +6323,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			assertDispatchModel: options.assertDispatchModel,
 			disableModelFallback: options.disableModelFallback,
+			modelFallbackScopedToEnabledModels: isSubagentSession,
 			initialRetryFallback,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
 			prewalk,
