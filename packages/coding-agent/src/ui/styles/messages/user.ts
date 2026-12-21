@@ -207,17 +207,17 @@ function paintUser(node: UiNode, cx: PaintContext): Block {
 		const gap = Math.max(0, cx.width - 2 - visibleWidth(marker) - visibleWidth(emoji));
 		rows[0] = fillRow(theme, BG, ` ${marker}${" ".repeat(gap)}${emoji}`, cx.width);
 	}
-	const selection: SelectionRow[] | undefined = bubble.selection ? [...bubble.selection] : undefined;
+	let selection: SelectionRow[] | undefined = bubble.selection ? [...bubble.selection] : undefined;
 	// Images sit under the bubble, after the prompt mark's row: their rows keep the exact shape the
 	// image protocol needs. One under another: a `row` sizes children by visible width, and an image
 	// row's is all escapes.
 	const strip = cx.images && node.children().find(child => roleOf(child) === "omp.user.images");
 	for (const image of strip ? strip.children() : []) {
-		const imgRows = cx.paint(image, cx.width).rows;
-		rows.push("", ...imgRows);
+		const painted = cx.paint(image, cx.width);
+		if (!selection && painted.selection) selection = [...selectionRowsOf({ rows })];
+		rows.push("", ...painted.rows);
 		if (selection) {
-			selection.push(DECORATIVE_ROW);
-			for (let i = 0; i < imgRows.length; i++) selection.push(DECORATIVE_ROW);
+			selection.push(DECORATIVE_ROW, ...selectionRowsOf(painted));
 		}
 	}
 	return term.zones

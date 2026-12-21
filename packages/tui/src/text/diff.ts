@@ -18,6 +18,7 @@ import { diffWords } from "@oh-my-pi/pi-natives";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { TspDiffHunk } from "@oh-my-pi/pi-wire";
+import { BLANK_LINE_ROW, defaultSelectionRow, type SelectionRow, wrapWithSelection } from "../term/selection";
 import { type Theme, themeCacheId } from "../theme/contract";
 import { highlightCode } from "./highlight";
 import { languageFromPath } from "./lang";
@@ -298,6 +299,47 @@ export function renderDiff(text: string, options: DiffRenderOptions): string[] {
 const LEADING_SGR = /^(?:\x1b\[[0-9;:]*m)*/;
 const DIFF_GUTTER = /^(\s*[+-]?\s*\d*)([|│])(.*)$/s;
 const wrappedDiffRowCache = new LRUCache<string, readonly string[]>({ max: 1024 });
+
+/** Wrapped diff rows paired with gutter-excluding, soft-wrap-aware selection metadata. */
+export interface WrappedDiffRow {
+	readonly rows: readonly string[];
+	readonly selection: readonly SelectionRow[];
+}
+
+const wrappedDiffRowSelectionCache = new LRUCache<string, WrappedDiffRow>({ max: 1024 });
+
+/**
+ * One rendered diff row wrapped to `width` with selection metadata excluding
+ * the diff gutter (and continuation `│`) while preserving logical soft wraps.
+ */
+export function wrapDiffRowWithSelection(row: string, width: number): WrappedDiffRow {
+	if (width <= 0) return { rows: [row], selection: [defaultSelectionRow(row)] };
+	if (row === "") return { rows: [""], selection: [BLANK_LINE_ROW] };
+	const cacheKey = row.length <= 4096 ? `${width}|${widthEpoch()}\0${row}` : undefined;
+	if (cacheKey !== undefined) {
+		const cached = wrappedDiffRowSelectionCache.get(cacheKey);
+		if (cached) return cached;
+	}
+	const open = LEADING_SGR.exec(row)![0];
+	const rest = row.slice(open.length);
+	const body = rest.endsWith("\x1b[39m") ? rest.slice(0, -5) : rest;
+	const match = DIFF_GUTTER.exec(body);
+	let result: WrappedDiffRow;
+	if (match === null || match[1] === "" || (match[2] === "|" && !/^[+\-\s]\s*\d+$/.test(match[1]!))) {
+		result = wrapWithSelection(row, width);
+	} else {
+		const prefix = `${match[1]}${match[2]}`;
+		const prefixWidth = visibleWidth(prefix);
+		const continuation = `${spaces(prefixWidth - 1)}${match[2]}`;
+		const wrapped = wrapWithSelection(match[3]!, Math.max(1, width - prefixWidth), prefixWidth);
+		result = {
+			rows: wrapped.rows.map((segment, index) => `${open}${index === 0 ? prefix : continuation}${segment}\x1b[39m`),
+			selection: wrapped.selection,
+		};
+	}
+	if (cacheKey !== undefined) wrappedDiffRowSelectionCache.set(cacheKey, result);
+	return result;
+}
 
 /**
  * One rendered diff row wrapped to `width`: content wraps beside the gutter,

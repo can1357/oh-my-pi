@@ -12,6 +12,14 @@ import { plainVisibleText, trimTrailingAsciiSpaces, visibleWidth, type WrapJoin,
 /** How the end of a selectable segment joins with its continuation on the next visual row. */
 export type SelectionJoin = WrapJoin;
 
+/** Logical separator text emitted between two visual rows joined by `join`. */
+export function selectionJoinText(join: SelectionJoin): string {
+	if (join === "none") return "";
+	if (join === "space") return " ";
+	if (join === "newline") return "\n";
+	return join;
+}
+
 /** Logical coordinates of a table cell within its owning `Block`. */
 export interface SelectionTableCell {
 	/** Table index within the owning `Block` (shifted on block composition so tables never collide). */
@@ -40,6 +48,8 @@ export interface SelectionSegment {
 	readonly join: SelectionJoin;
 	/** Present when this segment belongs to a table cell. */
 	readonly table?: SelectionTableCell;
+	/** True when a zero-width table-cell segment is an explicit content blank line rather than alignment padding. */
+	readonly blank?: true;
 }
 
 /** Per-row selection metadata for a painted `Block` (parallel to `Block.rows`). */
@@ -96,6 +106,7 @@ export function sameSelection(a: readonly SelectionRow[] | undefined, b: readonl
 				sx.startCol !== sy.startCol ||
 				sx.endCol !== sy.endCol ||
 				sx.join !== sy.join ||
+				sx.blank !== sy.blank ||
 				!sameTableCell(sx.table, sy.table)
 			)
 				return false;
@@ -161,6 +172,7 @@ export function offsetSelectionRow(
 			startCol: seg.startCol + colOffset,
 			endCol: seg.endCol + colOffset,
 			join: seg.join,
+			...(seg.blank ? { blank: true as const } : {}),
 			...(seg.table
 				? {
 						table: {
@@ -228,6 +240,7 @@ export function sliceSelection(
 				startCol: seg.startCol + colOffset,
 				endCol: seg.endCol + colOffset,
 				join: isLastTruncated ? "newline" : seg.join,
+				...(seg.blank ? { blank: true as const } : {}),
 				...(seg.table
 					? {
 							table: {
@@ -268,6 +281,7 @@ export function clipSelectionRow(row: SelectionRow, maxCol: number): SelectionRo
 					startCol,
 					endCol,
 					join: seg.join,
+					...(seg.blank ? { blank: true as const } : {}),
 					table: { ...seg.table, cellEndCol },
 				});
 			} else {

@@ -18,7 +18,6 @@ import {
 	offsetSelectionRow,
 	selectableSpanRow,
 	type SelectionRow,
-	type SelectionSegment,
 	selectionRowsOf,
 	sliceSelection,
 	trimmedEndCol,
@@ -209,8 +208,13 @@ function paintRow(node: UiNode, cx: PaintContext): Block {
 			const childSelection = selectionRowsOf(block);
 			let maxId = nextTableId - 1;
 			for (let r = 0; r < childSelection.length && r < height; r++) {
+				const cell = block.rows[r] ?? "";
+				const retainedWidth =
+					i === blocks.length - 1 || visibleWidth(cell) <= widths[i]!
+						? widths[i]!
+						: visibleWidth(truncate(cell, widths[i]!, "", false));
 				const clipped =
-					i === blocks.length - 1 ? childSelection[r]! : clipSelectionRow(childSelection[r]!, widths[i]!);
+					i === blocks.length - 1 ? childSelection[r]! : clipSelectionRow(childSelection[r]!, retainedWidth);
 				if (clipped.blank) hasBlank![r] = true;
 				const rowShifted = offsetSelectionRow(clipped, 0, col, nextTableId);
 				if (rowShifted.segments.length === 0) continue;
@@ -220,7 +224,7 @@ function paintRow(node: UiNode, cx: PaintContext): Block {
 					if (seg.table && seg.table.tableId > maxId) maxId = seg.table.tableId;
 				}
 				const existing = selection[r]!.segments;
-				selection[r] = { segments: [...existing, ...rowShifted.segments] as SelectionSegment[] };
+				selection[r] = { segments: [...existing, ...rowShifted.segments] };
 			}
 			nextTableId = maxId + 1;
 		}

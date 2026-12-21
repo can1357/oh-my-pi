@@ -77,8 +77,8 @@ function titleRows(card: DefaultCard, theme: Theme, content: number): string[] {
 	return [truncate(`${head} ${theme.fg("dim", argsSummaryCells(args, budget))}`, content)];
 }
 
-/** Wrapped body rows of the card at the content width. */
-function bodyRows(card: DefaultCard, theme: Theme, content: number): string[] {
+/** Unwrapped logical body lines of the card at the content width. */
+function bodyLines(card: DefaultCard, theme: Theme, content: number): string[] {
 	const rows: string[] = [];
 	const args = argsRecord(card.args);
 	if (!card.expanded && !card.inline && args && visibleArgKeys(args).length > 0) {
@@ -134,7 +134,12 @@ function bodyRows(card: DefaultCard, theme: Theme, content: number): string[] {
 		}
 	}
 	flush();
-	return rows.flatMap(line => (line === "" ? [""] : wrap(line, content)));
+	return rows;
+}
+
+/** Wrapped body rows of the card at the content width. */
+function bodyRows(card: DefaultCard, theme: Theme, content: number): string[] {
+	return bodyLines(card, theme, content).flatMap(line => (line === "" ? [""] : wrap(line, content)));
 }
 
 /** A generic card at `width`: padded by one cell and one row, tinted; its heading is the pad and the (wrapped) title. */
@@ -154,7 +159,7 @@ export function defaultCard(theme: Theme, card: DefaultCard, width: number): Blo
 			: wrapWithSelection(head, content, 1);
 	const rows = [pad, ...wrappedTitle.rows.map(row)];
 	const selection: SelectionRow[] = [DECORATIVE_ROW, ...wrappedTitle.selection];
-	for (const line of bodyRows(card, theme, content)) {
+	for (const line of bodyLines(card, theme, content)) {
 		if (line === "") {
 			rows.push(row(""));
 			selection.push(BLANK_LINE_ROW);

@@ -31,6 +31,7 @@ import {
 	appendSelection,
 	BLANK_LINE_ROW,
 	DECORATIVE_ROW,
+	offsetSelection,
 	offsetSelectionRow,
 	selectableSpanRow,
 	type SelectionRow,
@@ -262,7 +263,7 @@ function imageBlock(cx: PaintContext, image: UiNode): Block {
 	const painted = paintImage(image, inner, label);
 	return {
 		rows: painted.rows.map(row => ` ${row}`),
-		selection: painted.rows.map(() => DECORATIVE_ROW),
+		selection: offsetSelection(selectionRowsOf(painted), 0, 1),
 	};
 }
 
@@ -310,7 +311,7 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 		const key = child.key() ?? "";
 		if (role === "omp.assistant.spoken") {
 			const { spans } = propsOf<{ spans: readonly TspSpan[] }>(child);
-			rows.push(...paddedText(styledText(theme, spans), cx.width));
+			pushBlock(paddedTextBlock(styledText(theme, spans), cx.width));
 		} else if (role === "omp.figure.chart.pending") {
 			// A late chart goes here, not after prose already committed to scrollback.
 			deferredAt = Math.min(deferredAt, rows.length);

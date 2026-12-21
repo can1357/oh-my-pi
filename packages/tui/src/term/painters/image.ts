@@ -14,6 +14,7 @@ import type { UiNode } from "../../node";
 import { type BlobEntry, getBlob } from "../../native/blobs";
 import { truncate } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK, type PaintContext } from "../paint";
+import { DECORATIVE_ROW, defaultSelectionRow, type SelectionRow } from "../selection";
 
 const kBase64 = Symbol("pi-tui.image.base64");
 
@@ -96,13 +97,22 @@ export function pictureRows(
 	);
 }
 
+function imageSelection(drawn: ImageRows | undefined, rows: readonly string[]): SelectionRow[] {
+	if (!drawn) return rows.map(row => defaultSelectionRow(row));
+	if (drawn.state !== "fallback") return rows.map(() => DECORATIVE_ROW);
+	// Fallback shows the visible `[Image: ...]` label on row 0; any trailing rows are reserved image rows.
+	return rows.map((row, index) => (index === 0 ? defaultSelectionRow(row) : DECORATIVE_ROW));
+}
+
 /**
  * The rows of `picture` at the context's size, with `label` (styled) as the
  * text shown when it cannot be drawn.
  */
 export function paintPicture(picture: Picture, cx: PaintContext, label: string): Block {
 	if (cx.height === 0) return EMPTY_BLOCK;
-	return { rows: pictureRows(picture, cx, { label })?.rows ?? [truncate(label, cx.width)] };
+	const drawn = pictureRows(picture, cx, { label });
+	const rows = drawn?.rows ?? [truncate(label, cx.width)];
+	return { rows, selection: imageSelection(drawn, rows) };
 }
 
 /** How image `node` draws at this size, when the terminal can try its blob. */
@@ -113,7 +123,9 @@ export function imageRows(node: UiNode, cx: PaintContext, label: string): ImageR
 /** The rows of image `node` at the context's size (`label`: its fallback text, styled). */
 export function paintImage(node: UiNode, cx: PaintContext, label = imageLabel(node, cx)): Block {
 	if (cx.height === 0) return EMPTY_BLOCK;
-	return { rows: imageRows(node, cx, label)?.rows ?? [truncate(label, cx.width)] };
+	const drawn = imageRows(node, cx, label);
+	const rows = drawn?.rows ?? [truncate(label, cx.width)];
+	return { rows, selection: imageSelection(drawn, rows) };
 }
 
 definePainter("image", (node, cx) => paintImage(node, cx));

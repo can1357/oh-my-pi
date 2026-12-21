@@ -5,8 +5,11 @@ import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { BLANK_LINE_ROW, DECORATIVE_ROW, trimmedEndCol, wrapWithSelection } from "@oh-my-pi/pi-tui/term/selection";
 import { plainTranscriptText, transcriptLine } from "@oh-my-pi/pi-tui/term/transcript-cells";
+import { TranscriptDocument } from "@oh-my-pi/pi-tui/term/transcript-document";
+import { TranscriptPointer } from "@oh-my-pi/pi-tui/term/transcript-pointer";
 import { createTestTerminal, type TestTerminal, type TestTerminalOptions } from "@oh-my-pi/pi-tui/testing/terminal";
 import { SgrState, tokens } from "@oh-my-pi/pi-tui/text/ansi";
+import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { trimTrailingAsciiSpaces, wrapWithBreaks } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { PLAIN_THEME } from "../../src/theme/plain";
@@ -33,6 +36,8 @@ let term: TestTerminal | undefined;
 let copied: string[] = [];
 
 function mountMain(main: () => JSXNode, options: TestTerminalOptions = {}): TestTerminal {
+	term?.dispose();
+	term = undefined;
 	copied = [];
 	term = createTestTerminal(
 		() => ({
@@ -855,14 +860,14 @@ describe("fullscreen logical selection and table cell awareness", () => {
 		click(fooRow, fooCol);
 		click(fooRow, fooCol);
 		click(fooRow, fooCol);
-		expect(copied.at(-1)).toBe("foo superlongword");
+		expect(copied.at(-1)).toBe("foo   superlongword");
 
 		term!.tick(600);
 		const superCol = colOf(textRows[superRow]!, "super");
 		click(superRow, superCol);
 		click(superRow, superCol);
 		click(superRow, superCol);
-		expect(copied.at(-1)).toBe("foo superlongword");
+		expect(copied.at(-1)).toBe("foo   superlongword");
 	});
 
 	it("keeps SgrState and wrapWithBreaks aligned with native wrap across SGR 4:0, SGR 21, open 4:3, SGR 53, and colon RGB", () => {
@@ -1717,7 +1722,7 @@ describe("fullscreen logical selection and table cell awareness", () => {
 		expect(superRow).toBe(3);
 		mouse("press", helloRow, colOf(rows3[helloRow]!, "hello"));
 		mouse("release", superRow, lastColOf(rows3[superRow]!, "superlongwordwit"));
-		expect(copied.at(-1)).toBe("hello superlongwordwit");
+		expect(copied.at(-1)).toBe("hello            superlongwordwit");
 	});
 
 	it("preserves table columns when stepping left/right back across side-by-side wrapped tables", () => {
@@ -1939,7 +1944,7 @@ describe("fullscreen logical selection and table cell awareness", () => {
 		expect(copied.at(-1)).toBe("11111\t2\n33333333\t4");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("11111111\t2\n33333333\t4");
+		expect(copied.at(-1)).toBe("11111111\t2\n33333333\t4\n");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
 		expect(copied.at(-1)).toBe("11111111\t2\n33333333\t4\nA");
@@ -2096,7 +2101,7 @@ describe("fullscreen logical selection and table cell awareness", () => {
 		expect(copied.at(-1)).toBe("11111\t2\nhello");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("11111111\t2\nhello");
+		expect(copied.at(-1)).toBe("11111111\t2\nhello\n");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
 		expect(copied.at(-1)).toBe("11111111\t2\nhello\nA");
@@ -2273,7 +2278,7 @@ describe("fullscreen logical selection and table cell awareness", () => {
 		expect(copied.at(-1)).toBe("2\nworld");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("2\nworld");
+		expect(copied.at(-1)).toBe("2\nworld\n");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
 		expect(copied.at(-1)).toBe("2\nworld\nA");
@@ -2287,7 +2292,7 @@ describe("fullscreen logical selection and table cell awareness", () => {
 		expect(copied.at(-1)).toBe("11111\t2\nworld");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("11111111\t2\nworld");
+		expect(copied.at(-1)).toBe("11111111\t2\nworld\n");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
 		expect(copied.at(-1)).toBe("11111111\t2\nworld\nA");
@@ -2412,7 +2417,7 @@ describe("fullscreen logical selection and table cell awareness", () => {
 		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\nL2\nhello\n11111\t2\nworld");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\nL2\nhello\n11111111\t2\nworld");
+		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\nL2\nhello\n11111111\t2\nworld\n");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
 		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\nL2\nhello\n11111111\t2\nworld\nA");
@@ -2483,7 +2488,7 @@ describe("fullscreen logical selection and table cell awareness", () => {
 		expect(copied.at(-1)).toBe("Before\nA\nC\tD\n11111111\n33333\t4");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("Before\nA\nC\tD\n11111111\n33333333\t4");
+		expect(copied.at(-1)).toBe("Before\nA\nC\tD\n11111111\n33333333\t4\n");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
 		expect(copied.at(-1)).toBe("Before\nA\nC\tD\n11111111\n33333333\t4\nA");
@@ -2521,7 +2526,7 @@ describe("fullscreen logical selection and table cell awareness", () => {
 		expect(copied.at(-1)).toBe("Before\nA\tB\nC\tD\n11111111\t2\n33333333");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("Before\nA\tB\nC\tD\n11111111\t2\n33333333\t4");
+		expect(copied.at(-1)).toBe("Before\nA\tB\nC\tD\n11111111\t2\n33333333\t4\n");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
 		expect(copied.at(-1)).toBe("Before\nA\tB\nC\tD\n11111111\t2\n33333333\t4\nA");
@@ -3110,19 +3115,19 @@ describe("fullscreen logical selection and table cell awareness", () => {
 
 		mouse("press", r1aBefore, colOf(rows1a[r1aBefore]!, "Before"));
 		mouse("release", r1aRow5, lastColOf(rows1a[r1aRow5]!, "2222"));
-		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\nR1\nR2\n11111\n11111\n11\t2222\n2222\nR3");
+		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\nR1\nR2\n11111 11111 11\t2222 2222\nR3");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\nR1\nR2\n11111\n11111\n11\t2222\n2222\t3\nR3\nR4");
+		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\nR1\nR2\n11111 11111 11\t2222 2222\t3\nR3\nR4");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\nR1\nR2\n11111\n11111\n11\t2222\n2222\t3\nR3\nR4\nR");
+		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\nR1\nR2\n11111 11111 11\t2222 2222\t3\nR3\nR4\nR");
 		expect(term!.backend.extendSelection("left")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\nR1\nR2\n11111\n11111\n11\t2222\n2222\t3\nR3\nR4");
+		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\nR1\nR2\n11111 11111 11\t2222 2222\t3\nR3\nR4");
 		expect(term!.backend.extendSelection("left")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\nR1\nR2\n11111\n11111\n11\t2222\n2222\t3");
+		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\nR1\nR2\n11111 11111 11\t2222 2222\t3");
 
 		// 1b. Forward expansion with left sibling L0..L5: with `After` exits via enterAdjacentRow(bottomRow, 1); at doc end falls back to col 2 then bottomRow.
 		mountMain(
@@ -3149,13 +3154,13 @@ describe("fullscreen logical selection and table cell awareness", () => {
 
 		mouse("press", r1bBefore, colOf(rows1b[r1bBefore]!, "Before"));
 		mouse("release", r1bRow5, lastColOf(rows1b[r1bRow5]!, "2222"));
-		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\tC\nL2\nL3\n11111\n11111\n11\t2222\n2222\nL4");
+		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\tC\nL2\nL3\n11111 11111 11\t2222 2222\nL4");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\tC\nL2\nL3\n11111\n11111\n11\t2222\n2222\t3\nL4\nL5");
+		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\tC\nL2\nL3\n11111 11111 11\t2222 2222\t3\nL4\nL5\n");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\tC\nL2\nL3\n11111\n11111\n11\t2222\n2222\t3\nL4\nL5\nA");
+		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\tC\nL2\nL3\n11111 11111 11\t2222 2222\t3\nL4\nL5\nA");
 
 		mountMain(
 			() => (
@@ -3177,16 +3182,16 @@ describe("fullscreen logical selection and table cell awareness", () => {
 		);
 		mouse("press", r1bEndBefore, colOf(rows1bEnd[r1bEndBefore]!, "Before"));
 		mouse("release", r1bEndRow5, lastColOf(rows1bEnd[r1bEndRow5]!, "2222"));
-		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\tC\nL2\nL3\n11111\n11111\n11\t2222\n2222\nL4");
+		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\tC\nL2\nL3\n11111 11111 11\t2222 2222\nL4");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\tC\nL2\nL3\n11111\n11111\n11\t2222\n2222\t3\nL4");
+		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\tC\nL2\nL3\n11111 11111 11\t2222 2222\t3\nL4");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\tC\nL2\nL3\n11111\n11111\n11\t2222\n2222\t3\nL4\nL5");
+		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\tC\nL2\nL3\n11111 11111 11\t2222 2222\t3\nL4\nL5");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\tC\nL2\nL3\n11111\n11111\n11\t2222\n2222\t3\nL4\nL5");
+		expect(copied.at(-1)).toBe("Before\nL0\nL1\nA\tB\tC\nL2\nL3\n11111 11111 11\t2222 2222\t3\nL4\nL5");
 
 		// 1c. Same-table subsequent column with text on current row takes priority over exiting the table.
 		mountMain(
@@ -3222,13 +3227,13 @@ describe("fullscreen logical selection and table cell awareness", () => {
 
 		mouse("press", r1cBefore, colOf(rows1c[r1cBefore]!, "Before"));
 		mouse("release", r1cRow5, lastColOf(rows1c[r1cRow5]!, "2222"));
-		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\tD\nR1\nR2\n11111\n11111\n11\t2222\n2222\nR3");
+		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\tD\nR1\nR2\n11111 11111 11\t2222 2222\nR3");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\tD\nR1\nR2\n11111\n11111\n11\t2222\n2222\t3\t4444\nR3");
+		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\tD\nR1\nR2\n11111 11111 11\t2222 2222\t3\t4444\nR3");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\tD\nR1\nR2\n11111\n11111\n11\t2222\n2222\t3\t4444\n4\nR3");
+		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\tC\tD\nR1\nR2\n11111 11111 11\t2222 2222\t3\t4444 4\nR3");
 
 		// 1d. Reverse symmetric expansion with left sibling L1..L3 and right sibling R1..R3 preserves row 1 (`33333`) in col 2.
 		mountMain(
@@ -3490,7 +3495,7 @@ describe("fullscreen logical selection and table cell awareness", () => {
 		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\nR1\nR2\n11111\t2\nhello");
 		expect(term!.backend.extendSelection("down")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\nR1\nR2\n11111\n11111\n11\t2\nhello");
+		expect(copied.at(-1)).toBe("Before\nR0\nA\tB\nR1\nR2\n11111 11111 11\t2\nhello");
 	});
 
 	it("keeps skippedBoundarySeg across unskipped empty table cells on line-start/line-end at document boundaries", () => {
@@ -3748,13 +3753,13 @@ describe("fullscreen logical selection and table cell awareness", () => {
 
 		mouse("press", r2Row3, colOf(rows2[r2Row3]!, "L3"));
 		mouse("release", r2Row3, lastColOf(rows2[r2Row3]!, "4"));
-		expect(copied.at(-1)).toBe("L3\n11111\t2\n33333\n33333\n33\t4");
+		expect(copied.at(-1)).toBe("L3\n11111\t2\n33333 33333 33\t4");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111111\t2\n33333\n33333\n33\t4");
+		expect(copied.at(-1)).toBe("L3\n11111111\t2\n33333 33333 33\t4");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111111\t2\n33333\n33333\n33\t4");
+		expect(copied.at(-1)).toBe("L3\n11111111\t2\n33333 33333 33\t4");
 
 		// P2-1 Scenario 3: document-end forward with taller left wrapped table (4 rows vs 3 rows).
 		mountMain(
@@ -3780,13 +3785,13 @@ describe("fullscreen logical selection and table cell awareness", () => {
 
 		mouse("press", r3Row3, colOf(rows3[r3Row3]!, "L3"));
 		mouse("release", r3Row4, lastColOf(rows3[r3Row4]!, "2222"));
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11111\n11\t2222\n2222\n33333\t4\nL4");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11111 11\t2222 2222\n33333\t4\nL4");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11111\n11\t2222\n2222\n33333\n33333\n33\t4\nL4");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11111 11\t2222 2222\n33333 33333 33\t4\nL4");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11111\n11\t2222\n2222\n33333\n33333\n33\t4\nL4");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11111 11\t2222 2222\n33333 33333 33\t4\nL4");
 
 		// P2-1 Scenario 4: document-start reverse symmetric side-by-side wrapped tables without truncation or order inversion.
 		mountMain(
@@ -3946,16 +3951,16 @@ describe("fullscreen logical selection and table cell awareness", () => {
 
 		mouse("press", r1Row3, colOf(rows1[r1Row3]!, "L3"));
 		mouse("release", r1Row4, lastColOf(rows1[r1Row4]!, "2222"));
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222\nR3");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222\nR3");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222\t3\nR3\nR4");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222\t3\nR3\nR4");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222\t3\nR3\nR4\nR");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222\t3\nR3\nR4\nR");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222\t3\nR3\nR4\nR5");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222\t3\nR3\nR4\nR5");
 
 		// P2-2 Scenario 2: side-by-side 3-row left table + 2-row right table.
 		mountMain(
@@ -3977,13 +3982,13 @@ describe("fullscreen logical selection and table cell awareness", () => {
 
 		mouse("press", r2Row3, colOf(rows2[r2Row3]!, "L3"));
 		mouse("release", r2Row3, lastColOf(rows2[r2Row3]!, "4"));
-		expect(copied.at(-1)).toBe("L3\n33333\n33333\n33\t4");
+		expect(copied.at(-1)).toBe("L3\n33333 33333 33\t4");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n33333\n33333\n33\t4\n11111111\t2");
+		expect(copied.at(-1)).toBe("L3\n33333 33333 33\t4\n11111111\t2");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n33333\n33333\n33\t4\n11111111\t2");
+		expect(copied.at(-1)).toBe("L3\n33333 33333 33\t4\n11111111\t2");
 
 		// P2-2 Scenario 3: left text column continues onto the wrapped table's continuation row.
 		mountMain(
@@ -4060,16 +4065,16 @@ describe("fullscreen logical selection and table cell awareness", () => {
 
 		mouse("press", r5Row3, colOf(rows5[r5Row3]!, "L3"));
 		mouse("release", r5Row4, lastColOf(rows5[r5Row4]!, "2222"));
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222\t3");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222\t3");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222\t33");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222\t33");
 	});
 
 	it("falls back to earlier/later visual-row same-table columns at document boundaries from anchorOnMixedTableSpan", () => {
@@ -4212,26 +4217,26 @@ describe("fullscreen logical selection and table cell awareness", () => {
 
 		mouse("press", r3Row3, colOf(rows3[r3Row3]!, "L3"));
 		mouse("release", r3Row4, lastColOf(rows3[r3Row4]!, "2222"));
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222\t3");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222\t3");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222\t3");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222\t3");
 		expect(term!.backend.extendSelection("left")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222\t3");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222\t3");
 		expect(term!.backend.extendSelection("left")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222");
 		expect(term!.backend.extendSelection("down")).toBe(true);
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222\t3");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222\t3");
 
 		// Three-column wrapped table at document end with a sibling continuation line `L5`: Shift+Right first reaches column C (`3`), then advances to `L5`.
 		mountMain(
@@ -4254,16 +4259,16 @@ describe("fullscreen logical selection and table cell awareness", () => {
 
 		mouse("press", r3bRow3, colOf(rows3b[r3bRow3]!, "L3"));
 		mouse("release", r3bRow4, lastColOf(rows3b[r3bRow4]!, "2222"));
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222\nL4");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222\nL4");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222\t3\nL4");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222\t3\nL4");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222\t3\nL4\nL5");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222\t3\nL4\nL5");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("L3\n11111\n11111\n11\t2222\n2222\t3\nL4\nL5");
+		expect(copied.at(-1)).toBe("L3\n11111 11111 11\t2222 2222\t3\nL4\nL5");
 
 		// Three-column wrapped table at document start (`insideSpan === true && hasSelectedRowsBeyond === true`, reverse): Shift+Left reaches later-row column 0 and round-trips.
 		mountMain(
@@ -4291,19 +4296,19 @@ describe("fullscreen logical selection and table cell awareness", () => {
 
 		mouse("press", r4Row3, lastColOf(rows4[r4Row3]!, "R3"));
 		mouse("release", r4Row2, colOf(rows4[r4Row2]!, "2222"));
-		expect(copied.at(-1)).toBe("2222\n2222\t33333\n33333\n33\nR3");
+		expect(copied.at(-1)).toBe("2222 2222\t33333 33333 33\nR3");
 		expect(term!.backend.extendSelection("left")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("1\t2222\n2222\t33333\n33333\n33\nR3");
+		expect(copied.at(-1)).toBe("1\t2222 2222\t33333 33333 33\nR3");
 		expect(term!.backend.extendSelection("left")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("1\t2222\n2222\t33333\n33333\n33\nR3");
+		expect(copied.at(-1)).toBe("1\t2222 2222\t33333 33333 33\nR3");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("2222\n2222\t33333\n33333\n33\nR3");
+		expect(copied.at(-1)).toBe("2222 2222\t33333 33333 33\nR3");
 		expect(term!.backend.extendSelection("left")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("1\t2222\n2222\t33333\n33333\n33\nR3");
+		expect(copied.at(-1)).toBe("1\t2222 2222\t33333 33333 33\nR3");
 	});
 
 	it("includes subsequent or preceding logical rows of the anchor table across side-by-side table document boundaries", () => {
@@ -4326,19 +4331,19 @@ describe("fullscreen logical selection and table cell awareness", () => {
 
 		mouse("press", r1Row3, colOf(rows1[r1Row3]!, "x"));
 		mouse("release", r1Row3, lastColOf(rows1[r1Row3]!, "2"));
-		expect(copied.at(-1)).toBe("x\ty\n11111\n11111\n11\t2");
+		expect(copied.at(-1)).toBe("x\ty\n11111 11111 11\t2");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("x\ty\n11111\n11111\n11\t2\nu\tv");
+		expect(copied.at(-1)).toBe("x\ty\n11111 11111 11\t2\nu\tv");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("x\ty\n11111\n11111\n11\t2\nu\tv");
+		expect(copied.at(-1)).toBe("x\ty\n11111 11111 11\t2\nu\tv");
 		expect(term!.backend.extendSelection("left")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("x\ty\n11111\n11111\n11\nu\tv");
+		expect(copied.at(-1)).toBe("x\ty\n11111 11111 11\nu\tv");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("x\ty\n11111\n11111\n11\t2\nu\tv");
+		expect(copied.at(-1)).toBe("x\ty\n11111 11111 11\t2\nu\tv");
 
 		// Reverse document start: anchor table has preceding logical header row (`A | B`) on row 1 within left table's header span [1..3].
 		mountMain(
@@ -4359,18 +4364,315 @@ describe("fullscreen logical selection and table cell awareness", () => {
 
 		mouse("press", r2Row3, lastColOf(rows2[r2Row3]!, "y"));
 		mouse("release", r2Row3, colOf(rows2[r2Row3]!, "1"));
-		expect(copied.at(-1)).toBe("1\t22222\n22222\n22\nx\ty");
+		expect(copied.at(-1)).toBe("1\t22222 22222 22\nx\ty");
 		expect(term!.backend.extendSelection("left")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("1\t22222\n22222\n22\nA\tB\nx\ty");
+		expect(copied.at(-1)).toBe("1\t22222 22222 22\nA\tB\nx\ty");
 		expect(term!.backend.extendSelection("left")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("1\t22222\n22222\n22\nA\tB\nx\ty");
+		expect(copied.at(-1)).toBe("1\t22222 22222 22\nA\tB\nx\ty");
 		expect(term!.backend.extendSelection("right")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("22222\n22222\n22\nA\tB\nx\ty");
+		expect(copied.at(-1)).toBe("22222 22222 22\nA\tB\nx\ty");
 		expect(term!.backend.extendSelection("left")).toBe(true);
 		expect(term!.backend.copySelection()).toBe(true);
-		expect(copied.at(-1)).toBe("1\t22222\n22222\n22\nA\tB\nx\ty");
+		expect(copied.at(-1)).toBe("1\t22222 22222 22\nA\tB\nx\ty");
+	});
+
+	it("preserves a selected hard newline when the caret sits at column 0 of the next nonempty line", () => {
+		mountMain(() => <text>{"A\nB"}</text>, { columns: 20, rows: 6 });
+		const rows = term!.rows();
+		mouse("press", 0, colOf(rows[0]!, "A"));
+		mouse("release", 1, lastColOf(rows[1]!, "B"));
+		expect(copied.at(-1)).toBe("A\nB");
+
+		// Shift+Left once puts the caret at column 0 of row 1 ("B"): the hard break after "A" must remain copied.
+		expect(term!.backend.extendSelection("left")).toBe(true);
+		expect(term!.backend.copySelection()).toBe(true);
+		expect(copied.at(-1)).toBe("A\n");
+
+		// Single-cell table selection with <br>: dragging alpha..beta then Shift+Left back to beta's start keeps "alpha\n".
+		mountMain(() => <md text={"| Col |\n| --- |\n| alpha<br>beta |"} />, { columns: 24, rows: 10 });
+		const tRows = term!.rows();
+		const tPlain = tRows.map(plainTranscriptText);
+		const rAlpha = tPlain.findIndex(line => line.includes("alpha"));
+		const rBeta = tPlain.findIndex(line => line.includes("beta"));
+		expect(rAlpha).toBeGreaterThan(0);
+		expect(rBeta).toBe(rAlpha + 1);
+		mouse("press", rAlpha, colOf(tRows[rAlpha]!, "alpha"));
+		mouse("release", rBeta, lastColOf(tRows[rBeta]!, "beta"));
+		expect(copied.at(-1)).toBe("alpha\nbeta");
+		for (let i = 0; i < 4; i++) expect(term!.backend.extendSelection("left")).toBe(true);
+		expect(term!.backend.copySelection()).toBe(true);
+		expect(copied.at(-1)).toBe("alpha\n");
+	});
+
+	it("preserves exact consumed source whitespace across wrapped literal code lines", () => {
+		mountMain(() => <code wrap text={"x    + y"} />, { columns: 5, rows: 8 });
+		const rows = term!.rows();
+		const plain = rows.map(plainTranscriptText);
+		const rX = plain.findIndex(line => line.includes("x"));
+		const rY = plain.findIndex(line => line.includes("+ y"));
+		expect(rX).toBe(0);
+		expect(rY).toBe(1);
+
+		mouse("press", rX, colOf(rows[rX]!, "x"));
+		mouse("release", rY, lastColOf(rows[rY]!, "+ y"));
+		expect(copied.at(-1)).toBe("x    + y");
+
+		// Also verify fenced code inside Markdown preserves multi-space runs across soft wraps.
+		mountMain(() => <md text={"```ts\nx    + y\n```"} />, { columns: 7, rows: 10 });
+		const mdRows = term!.rows();
+		const mdPlain = mdRows.map(plainTranscriptText);
+		const mX = mdPlain.findIndex(line => line.includes("x"));
+		const mY = mdPlain.findIndex(line => line.includes("+ y"));
+		expect(mX).toBeGreaterThan(0);
+		expect(mY).toBeGreaterThan(mX);
+		mouse("press", mX, colOf(mdRows[mX]!, "x"));
+		mouse("release", mY, lastColOf(mdRows[mY]!, "+ y"));
+		expect(copied.at(-1)).toBe("x    + y");
+	});
+
+	it("preserves explicit blank lines in single-cell copy while keeping TSV rows single-record", () => {
+		mountMain(() => <md text={"| Left | Right |\n| --- | --- |\n| first<br><br>last | solo |"} />, {
+			columns: 36,
+			rows: 12,
+		});
+		const rows = term!.rows();
+		const plain = rows.map(plainTranscriptText);
+		const rFirst = plain.findIndex(line => line.includes("first"));
+		const rLast = plain.findIndex(line => line.includes("last"));
+		expect(rFirst).toBeGreaterThan(0);
+		expect(rLast).toBe(rFirst + 2);
+
+		// Triple-click the left cell: explicit <br><br> blank line is preserved.
+		const colFirst = colOf(rows[rFirst]!, "first");
+		click(rFirst, colFirst);
+		click(rFirst, colFirst);
+		click(rFirst, colFirst);
+		expect(copied.at(-1)).toBe("first\n\nlast");
+
+		// Triple-click the shorter right cell: vertical alignment padding rows emit zero extra newlines.
+		term!.tick(600);
+		const colSolo = colOf(rows[rFirst]!, "solo");
+		click(rFirst, colSolo);
+		click(rFirst, colSolo);
+		click(rFirst, colSolo);
+		expect(copied.at(-1)).toBe("solo");
+
+		// Multi-cell drag across a row with in-cell <br>: serialized into a single TSV record (no raw embedded newline).
+		mountMain(() => <md text={"| A | B |\n| --- | --- |\n| alpha<br>beta | gamma |"} />, {
+			columns: 36,
+			rows: 12,
+		});
+		const rows2 = term!.rows();
+		const plain2 = rows2.map(plainTranscriptText);
+		const rAlpha = plain2.findIndex(line => line.includes("alpha"));
+		expect(rAlpha).toBeGreaterThan(0);
+
+		mouse("press", rAlpha, colOf(rows2[rAlpha]!, "alpha"));
+		mouse("release", rAlpha, lastColOf(rows2[rAlpha]!, "gamma"));
+		const tsv = copied.at(-1)!;
+		expect(tsv).toBe("alpha beta\tgamma");
+		expect(tsv.split("\n")).toHaveLength(1);
+		expect(tsv.split("\t")).toEqual(["alpha beta", "gamma"]);
+	});
+
+	it("clips single-cell and multi-cell highlight scans to the viewport and avoids full-line word scans on first press", () => {
+		// 1. Tall wrapped table cell: highlight-only update() must not touch offscreen rows, while copy() still reads full text.
+		const env = staticEnvironment(PLAIN_THEME);
+		const cellLines = Array.from({ length: 80 }, (_, i) => `row${String(i).padStart(2, "0")}`).join("<br>");
+		const tableSurface = createSurface(() => ({
+			main: [<md text={`| A | B |\n| --- | --- |\n| ${cellLines} | z |`} />],
+		}));
+		try {
+			const node = tableSurface.main()[0]!;
+			const painted = paintNode(env, node, 30);
+			const doc = new TranscriptDocument(
+				() => painted.rows,
+				[{ node, top: 0, lead: 0, index: 0, size: painted.rows.length }],
+				painted.rows.length,
+				() => painted.selection,
+			);
+			let top = 0;
+			let copiedText = "";
+			const pointer = new TranscriptPointer({
+				available: () => true,
+				document: () => doc,
+				scroll: d => {
+					top = Math.max(0, Math.min(doc.rows - 8, top + d));
+				},
+				scrollTo: o => {
+					top = o;
+				},
+				now: () => 0,
+				wheelLines: () => 3,
+				copyOnSelect: () => false,
+				copy: text => {
+					copiedText = text;
+				},
+			});
+			const makeView = (viewTop: number) => ({
+				doc,
+				top: viewTop,
+				width: 30,
+				rows: 8,
+				content: 8,
+				scrollbar: false,
+			});
+			const frame = (viewTop: number): string[] => {
+				const out = Array.from({ length: 8 }, (_, i) => doc.line(viewTop + i));
+				pointer.update(makeView(viewTop), out, PLAIN_THEME);
+				return out;
+			};
+
+			// Select from row00 (top of tall cell) down to row79 (bottom of tall cell) by scrolling.
+			const topRows = frame(0);
+			const r0 = topRows.findIndex(line => plainTranscriptText(line).includes("row00"));
+			expect(r0).toBeGreaterThan(0);
+			pointer.input({ action: "press", button: "left", row: r0, col: colOf(topRows[r0]!, "row00"), mods: [] }, r0);
+			top = doc.rows - 8;
+			const botRows = frame(top);
+			const rBot = botRows.findIndex(line => plainTranscriptText(line).includes("row79"));
+			expect(rBot).toBeGreaterThanOrEqual(0);
+			pointer.capture(
+				{ action: "release", button: "left", row: rBot, col: lastColOf(botRows[rBot]!, "row79"), mods: [] },
+				rBot,
+			);
+
+			// Spy on doc.line during highlight repaint at middle viewport: only the 2 endpoint rows
+			// (for #bounds resolution) and the 8 visible rows may be read — zero offscreen interior rows.
+			const readRows: number[] = [];
+			const origLine = doc.line.bind(doc);
+			doc.line = (r: number) => {
+				readRows.push(r);
+				return origLine(r);
+			};
+			try {
+				const midTop = 30;
+				const midRows = Array.from({ length: 8 }, (_, i) => origLine(midTop + i));
+				pointer.update(makeView(midTop), midRows, PLAIN_THEME);
+				const endpointRows = new Set([r0, top + rBot]);
+				const interiorOffscreen = readRows.filter(r => !endpointRows.has(r) && (r < midTop || r >= midTop + 8));
+				expect(interiorOffscreen).toEqual([]);
+			} finally {
+				doc.line = origLine;
+			}
+
+			// Clipboard copy still collects the full cell across all 80 rows.
+			expect(pointer.copy()).toBe(true);
+			expect(copiedText.startsWith("row00\nrow01\n")).toBe(true);
+			expect(copiedText.endsWith("\nrow78\nrow79")).toBe(true);
+		} finally {
+			tableSurface.dispose();
+		}
+
+		// 2. First press near the tail of a long wrapped line stays on the cell path (no backward logicalChain scan).
+		const longWords = Array.from({ length: 120 }, (_, i) => `tok${i}`).join(" ");
+		const proseSurface = createSurface(() => ({ main: [<text>{longWords}</text>] }));
+		try {
+			const node = proseSurface.main()[0]!;
+			const painted = paintNode(env, node, 20);
+			const doc = new TranscriptDocument(
+				() => painted.rows,
+				[{ node, top: 0, lead: 0, index: 0, size: painted.rows.length }],
+				painted.rows.length,
+				() => painted.selection,
+			);
+			expect(doc.rows).toBeGreaterThan(30);
+			const viewTop = doc.rows - 6;
+			let now = 1000;
+			let copiedText = "";
+			const pointer = new TranscriptPointer({
+				available: () => true,
+				document: () => doc,
+				scroll: () => {},
+				scrollTo: () => {},
+				now: () => now,
+				wheelLines: () => 3,
+				copyOnSelect: () => true,
+				copy: text => {
+					copiedText = text;
+				},
+			});
+			const view = { doc, top: viewTop, width: 20, rows: 6, content: 6, scrollbar: false };
+			const rows = Array.from({ length: 6 }, (_, i) => doc.line(viewTop + i));
+			pointer.update(view, rows, PLAIN_THEME);
+
+			const tailRow = 5;
+			const targetCol = colOf(rows[tailRow]!, "tok119");
+			const readRows: number[] = [];
+			const origLine = doc.line.bind(doc);
+			doc.line = (r: number) => {
+				readRows.push(r);
+				return origLine(r);
+			};
+			try {
+				// First press: must only touch the clicked row, NOT walk earlier wrapped rows.
+				pointer.input({ action: "press", button: "left", row: tailRow, col: targetCol, mods: [] }, tailRow);
+				pointer.capture({ action: "release", button: "left", row: tailRow, col: targetCol, mods: [] }, tailRow);
+				expect(readRows.every(r => r === viewTop + tailRow)).toBe(true);
+			} finally {
+				doc.line = origLine;
+			}
+
+			// Second rapid click within 500ms still resolves the double-click word cleanly.
+			now += 100;
+			pointer.input({ action: "press", button: "left", row: tailRow, col: targetCol, mods: [] }, tailRow);
+			pointer.capture({ action: "release", button: "left", row: tailRow, col: targetCol, mods: [] }, tailRow);
+			expect(copiedText).toBe("tok119");
+		} finally {
+			proseSurface.dispose();
+		}
+	});
+
+	it("clips <row> selection metadata to retained graphemes when padTo drops a wide character", () => {
+		mountMain(
+			() => (
+				<row>
+					<text basis={1}>{"界"}</text>
+					<text basis={2}>{"B"}</text>
+				</row>
+			),
+			{ columns: 10, rows: 4 },
+		);
+		const rows = term!.rows();
+		// Col 0 is layout padding where 2-cell "界" could not fit; col 1 is "B".
+		expect(plainTranscriptText(rows[0]!)).toBe(" B");
+		mouse("press", 0, 0);
+		mouse("drag", 0, colOf(rows[0]!, "B"));
+		expect(inverseText(term!.rows()[0]!)).toBe("B");
+		mouse("release", 0, colOf(rows[0]!, "B"));
+		expect(copied.at(-1)).toBe("B");
+
+		// Partial wide-char truncation: "A界" in 2 cells retains only "A" at col 0; col 1 is padding.
+		mountMain(
+			() => (
+				<row>
+					<text basis={2}>{"A界"}</text>
+					<text basis={2}>{"B"}</text>
+				</row>
+			),
+			{ columns: 10, rows: 4 },
+		);
+		const rows2 = term!.rows();
+		expect(plainTranscriptText(rows2[0]!)).toBe("A B");
+		mouse("press", 0, 1);
+		mouse("drag", 0, colOf(rows2[0]!, "B"));
+		expect(inverseText(term!.rows()[0]!)).toBe("B");
+		mouse("release", 0, colOf(rows2[0]!, "B"));
+		expect(copied.at(-1)).toBe("B");
+	});
+
+	it("handles huge wrapped lines in codeIndent:0 markdown fences and wrapWithBreaks without RangeError", () => {
+		// Exceed typical JS function-argument spread limits (> 130k wrapped rows at width 1).
+		const huge = "a".repeat(140_000);
+		const wrapped = wrapWithBreaks(`header\n${huge}\nfooter`, 1);
+		expect(wrapped.rows.length).toBe(140_000 + "header".length + "footer".length);
+		expect(wrapped.breaks.length).toBe(wrapped.rows.length);
+
+		const md = renderMarkdownFrame(`\`\`\`\n${huge}\n\`\`\``, 1, { theme: PLAIN_THEME, codeIndent: 0 });
+		expect(md.rows.length).toBeGreaterThan(140_000);
+		expect(md.selection?.length).toBe(md.rows.length);
 	});
 });

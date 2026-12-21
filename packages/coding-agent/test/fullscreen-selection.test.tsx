@@ -2,7 +2,9 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { createRoot, createSurface, type JSXNode } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
-import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { type PaintImages, paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { plainTranscriptText, transcriptLine } from "@oh-my-pi/pi-tui/term/transcript-cells";
 import { TranscriptDocument } from "@oh-my-pi/pi-tui/term/transcript-document";
 import { TranscriptPointer } from "@oh-my-pi/pi-tui/term/transcript-pointer";
@@ -17,6 +19,8 @@ let term: TestTerminal | undefined;
 let copied: string[] = [];
 
 function mountMain(main: () => JSXNode, options: TestTerminalOptions = {}): TestTerminal {
+	term?.dispose();
+	term = undefined;
 	copied = [];
 	term = createTestTerminal(
 		() => ({
@@ -268,7 +272,7 @@ describe("coding-agent fullscreen transcript selection styles", () => {
 		expect(copied.at(-1)).toBe(`wrapped default tool output with ${URL} end`);
 	});
 
-	it("preserves and offsets Block.selection through omp.block and real Transcript mounting for bare markdown, margin tools, notices, and assistant blocks", () => {
+	it("preserves and offsets Block.selection through omp.block and real Transcript mounting for bare markdown, margin tools, notices, and assistant thinking blocks", () => {
 		const bareMd = [
 			`Bare paragraph with ${URL} wrapped in block.`,
 			"",
@@ -276,55 +280,6 @@ describe("coding-agent fullscreen transcript selection styles", () => {
 			"| --- | --- |",
 			`| k1 | ${URL} |`,
 		].join("\n");
-
-		// Verify paintBlock directly emits non-undefined selection for bare <md>, margin:true tool, leading-blank notice, and spaceAfter assistant.
-		const env = staticEnvironment(currentTheme());
-		const probeSurface = createSurface(() => ({
-			main: [
-				<col role="omp.block">
-					<md text={bareMd} />
-				</col>,
-				<col role="omp.block">
-					<tool
-						role="omp.tool.bash"
-						name="bash"
-						status="done"
-						title="Bash"
-						term={{ look: "bash", header: true, outcome: "success", result: true, expanded: true }}
-					>
-						<col>
-							<code key="input" text={`echo ${URL}`} />
-							<ansi key="output" text={`bash wrapped output ${URL} end`} />
-						</col>
-					</tool>
-				</col>,
-				<col role="omp.block">
-					<card
-						role="omp.notice.box"
-						term={{
-							severity: "warning",
-							box: { header: `Notice ${URL}`, body: [`See ${URL} carefully.`] },
-						}}
-					/>
-				</col>,
-				<col role="omp.block">
-					<col role="omp.assistant">
-						<section role="omp.thinking" term={{ spaceAfter: true }}>
-							<md text={`Thinking about ${URL} now.`} />
-						</section>
-					</col>
-				</col>,
-			],
-		}));
-		try {
-			for (const node of probeSurface.main()) {
-				const painted = paintNode(env, node, 48);
-				expect(painted.selection).toBeDefined();
-				expect(painted.selection!.length).toBe(painted.rows.length);
-			}
-		} finally {
-			probeSurface.dispose();
-		}
 
 		// Mount all four blocks through a real Transcript instance (which wraps every block in <col role="omp.block">).
 		createRoot(dispose => {
@@ -354,7 +309,16 @@ describe("coding-agent fullscreen transcript selection styles", () => {
 						}}
 					/>
 				));
+				transcript.append(() => (
+					<col role="omp.assistant">
+						<section role="omp.thinking" term={{ spaceAfter: true }}>
+							<md text={`Thinking about ${URL} now.`} />
+						</section>
+					</col>
+				));
 
+				term?.dispose();
+				term = undefined;
 				copied = [];
 				term = createTestTerminal(
 					() => ({
@@ -363,7 +327,7 @@ describe("coding-agent fullscreen transcript selection styles", () => {
 					}),
 					{
 						columns: 52,
-						rows: 34,
+						rows: 42,
 						theme: currentTheme(),
 						separator: transcript.separator,
 						screen: () => "fullscreen",
@@ -411,6 +375,15 @@ describe("coding-agent fullscreen transcript selection styles", () => {
 				mouse("press", noticeStart, 0);
 				mouse("release", noticeEnd, 51);
 				expect(copied.at(-1)).toBe(`See ${URL} carefully.`);
+
+				// 4. Wrapped assistant thinking block inside Transcript / omp.block: selectable and restores soft wraps.
+				const thinkStart = plain.findIndex(line => line.includes("Thinking about"));
+				const thinkEnd = plain.findIndex((line, i) => i >= thinkStart && line.includes("now."));
+				expect(thinkStart).toBeGreaterThan(noticeEnd);
+				expect(thinkEnd).toBeGreaterThan(thinkStart);
+				mouse("press", thinkStart, 0);
+				mouse("release", thinkEnd, 51);
+				expect(copied.at(-1)).toBe(`Thinking about ${URL} now.`);
 			} finally {
 				term?.dispose();
 				term = undefined;
@@ -977,5 +950,335 @@ describe("coding-agent fullscreen transcript selection styles", () => {
 		click(adv2Hello, adv2HelloCol);
 		click(adv2Hello, adv2HelloCol);
 		expect(copied.at(-1)).toBe("⟦concern⟧ hello");
+	});
+
+	it("wraps narrow Markdown Read cards at actual frame inner width without clipping characters", () => {
+		const word = "abcdefghijklmnopqrst";
+		mountMain(
+			() => (
+				<tool
+					role="omp.tool.read"
+					name="read"
+					status="done"
+					title="Read"
+					term={{ look: "read", phase: "markdown", display: "note.md", content: word, expanded: true }}
+				>
+					<md text={word} />
+				</tool>
+			),
+			{ columns: 20, rows: 12 },
+		);
+		const rows = term!.rows();
+		const plain = rows.map(plainTranscriptText);
+		const r1 = plain.findIndex(line => line.includes("abcdefghij"));
+		const r2 = plain.findIndex((line, i) => i > r1 && line.includes("qrst"));
+		expect(r1).toBeGreaterThan(0);
+		expect(r2).toBe(r1 + 1);
+
+		mouse("press", r1, colOf(rows[r1]!, "a"));
+		mouse("release", r2, lastColOf(rows[r2]!, "qrst"));
+		expect(copied.at(-1)).toBe(word);
+	});
+
+	it("keeps [Image: ...] text fallbacks selectable when cx.images has no graphics protocol, and skips real image rows", () => {
+		const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+		const blobId = registerBlob(pngBytes, "image/png");
+
+		const runWithImages = (images: PaintImages, main: () => JSXNode[], width = 50) => {
+			const env = staticEnvironment(currentTheme(), { images });
+			const surface = createSurface(() => ({ main: main() }));
+			const paintedBlocks = surface.main().map(node => ({ node, block: paintNode(env, node, width) }));
+			const byNode = new Map(paintedBlocks.map(item => [item.node, item.block]));
+			let top = 0;
+			const entries = paintedBlocks.map((item, index) => {
+				const entry = { node: item.node, top, lead: 0, index, size: item.block.rows.length };
+				top += item.block.rows.length;
+				return entry;
+			});
+			const doc = new TranscriptDocument(
+				node => byNode.get(node)?.rows ?? [],
+				entries,
+				top,
+				node => byNode.get(node)?.selection,
+			);
+			const out: string[] = [];
+			const pointer = new TranscriptPointer({
+				available: () => true,
+				document: () => doc,
+				scroll: () => {},
+				scrollTo: () => {},
+				now: () => 0,
+				wheelLines: () => 3,
+				copyOnSelect: () => true,
+				copy: text => out.push(text),
+			});
+			const rows = Array.from({ length: top }, (_, i) => doc.line(i));
+			pointer.update({ doc, top: 0, width, rows: top, content: top, scrollbar: false }, rows, currentTheme());
+			const drag = (r1: number, c1: number, r2: number, c2: number): string | undefined => {
+				pointer.input({ action: "press", button: "left", row: r1, col: c1, mods: [] }, r1);
+				pointer.capture({ action: "drag", button: "left", row: r2, col: c2, mods: [] }, r2);
+				pointer.capture({ action: "release", button: "left", row: r2, col: c2, mods: [] }, r2);
+				return out.at(-1);
+			};
+			return { rows, drag, dispose: () => surface.dispose() };
+		};
+
+		// 1. `cx.images` present with no usable graphics protocol (`state: "fallback"` with reserved row):
+		// assistant, user, and tool-result text fallbacks must remain selectable & copyable, while reserved rows stay decorative.
+		const fallbackImages: PaintImages = {
+			cell: () => ({ w: 8, h: 16 }),
+			rasterCell: () => ({ w: 8, h: 16 }),
+			rows: (_source, req) => ({
+				rows: [req.fallback, RESERVED_ROW],
+				columns: req.fallback.length,
+				state: "fallback",
+			}),
+		};
+		const fb = runWithImages(fallbackImages, () => [
+			<col role="omp.assistant">
+				<image blob={blobId} alt="assistant.png" w={100} h={100} term={{ mime: "image/png" }} />
+			</col>,
+			<card role="omp.user" term={{}}>
+				<md text="User prompt" />
+				<col role="omp.user.images">
+					<image blob={blobId} alt="user-shot.png" w={100} h={100} />
+				</col>
+			</card>,
+			<tool
+				role="omp.tool.read"
+				name="read"
+				status="done"
+				title="Read"
+				term={{
+					look: "read",
+					phase: "image",
+					display: "pic.png",
+					content: "100x100 PNG",
+					imageLinks: [{ text: "[Image: pic.png]", blob: blobId }],
+				}}
+			>
+				<image role="omp.tool.image" blob={blobId} alt="pic.png" w={100} h={100} />
+			</tool>,
+		]);
+		try {
+			const fallbackPlain = fb.rows.map(plainTranscriptText);
+			const rAsst = fallbackPlain.findIndex(line => line.includes("[Image: image/png]"));
+			const rUser = fallbackPlain.findIndex(line => line.includes("user-shot.png"));
+			const rTool = fallbackPlain.findIndex(line => line.includes("[Image: pic.png]"));
+			expect(rAsst).toBeGreaterThanOrEqual(0);
+			expect(rUser).toBeGreaterThan(rAsst);
+			expect(rTool).toBeGreaterThan(rUser);
+
+			expect(
+				fb.drag(
+					rAsst,
+					colOf(fb.rows[rAsst]!, "[Image: image/png]"),
+					rAsst,
+					lastColOf(fb.rows[rAsst]!, "[Image: image/png]"),
+				),
+			).toBe("[Image: image/png]");
+			expect(
+				fb.drag(rUser, colOf(fb.rows[rUser]!, "user-shot.png"), rUser, lastColOf(fb.rows[rUser]!, "user-shot.png")),
+			).toBe("user-shot.png");
+			expect(
+				fb.drag(
+					rTool,
+					colOf(fb.rows[rTool]!, "[Image: pic.png]"),
+					rTool,
+					lastColOf(fb.rows[rTool]!, "[Image: pic.png]"),
+				),
+			).toBe("[Image: pic.png]");
+		} finally {
+			fb.dispose();
+		}
+
+		// 2. Active graphics protocol (`state: "image"`): image and reserved rows are decorative and skipped.
+		const activeImages: PaintImages = {
+			cell: () => ({ w: 8, h: 16 }),
+			rasterCell: () => ({ w: 8, h: 16 }),
+			rows: () => ({
+				rows: ["\x1b]1337;File=inline=1:AA==\x07", RESERVED_ROW],
+				columns: 10,
+				state: "image",
+			}),
+		};
+		const active = runWithImages(activeImages, () => [
+			<text>{"Above"}</text>,
+			<col role="omp.assistant">
+				<image key="i0" blob={blobId} alt="assistant.png" w={100} h={100} term={{ mime: "image/png" }} />
+			</col>,
+			<text>{"Below"}</text>,
+		]);
+		try {
+			const imgPlain = active.rows.map(plainTranscriptText);
+			const rAbove = imgPlain.findIndex(line => line.includes("Above"));
+			const rBelow = imgPlain.findIndex(line => line.includes("Below"));
+			expect(rAbove).toBe(0);
+			expect(rBelow).toBeGreaterThan(rAbove + 1);
+			expect(
+				active.drag(rAbove, colOf(active.rows[rAbove]!, "Above"), rBelow, lastColOf(active.rows[rBelow]!, "Below")),
+			).toBe("Above\nBelow");
+		} finally {
+			active.dispose();
+		}
+	});
+
+	it("forwards selection metadata through live and completed Eval cells without borders or wrap newlines", () => {
+		const codeLine = `const endpoint = "${URL}";`;
+		// 1. Live Eval call (`phase: "call"`).
+		mountMain(
+			() => (
+				<tool
+					role="omp.tool.eval"
+					name="eval"
+					status="running"
+					title="Eval"
+					term={{
+						look: "eval",
+						phase: "call",
+						expanded: true,
+						cells: [{ code: codeLine, language: "ts", title: "Live Cell" }],
+					}}
+				/>
+			),
+			{ columns: 42, rows: 14 },
+		);
+		const liveRows = term!.rows();
+		const livePlain = liveRows.map(plainTranscriptText);
+		const lStart = livePlain.findIndex(line => line.includes("const endpoint"));
+		const lEnd = livePlain.findIndex((line, i) => i >= lStart && line.includes('";'));
+		expect(lStart).toBeGreaterThan(0);
+		expect(lEnd).toBeGreaterThan(lStart);
+		mouse("press", lStart, 0);
+		mouse("drag", lEnd, 41);
+		for (let r = lStart; r <= lEnd; r++) {
+			expect(inverseText(term!.rows()[r]!)).not.toMatch(/[│─╭╮╰╯]/);
+		}
+		mouse("release", lEnd, 41);
+		expect(copied.at(-1)).toBe(codeLine);
+
+		// 2. Completed Eval cell (`phase: "cells"`).
+		mountMain(
+			() => (
+				<tool
+					role="omp.tool.eval"
+					name="eval"
+					status="done"
+					title="Eval"
+					term={{
+						look: "eval",
+						phase: "cells",
+						expanded: true,
+						cells: [{ code: codeLine, language: "ts", title: "Done Cell", status: "complete", output: "ok" }],
+					}}
+				/>
+			),
+			{ columns: 42, rows: 16 },
+		);
+		const doneRows = term!.rows();
+		const donePlain = doneRows.map(plainTranscriptText);
+		const dStart = donePlain.findIndex(line => line.includes("const endpoint"));
+		const dEnd = donePlain.findIndex((line, i) => i >= dStart && line.includes('";'));
+		expect(dStart).toBeGreaterThan(0);
+		expect(dEnd).toBeGreaterThan(dStart);
+		mouse("press", dStart, 0);
+		mouse("drag", dEnd, 41);
+		for (let r = dStart; r <= dEnd; r++) {
+			expect(inverseText(term!.rows()[r]!)).not.toMatch(/[│─╭╮╰╯]/);
+		}
+		mouse("release", dEnd, 41);
+		expect(copied.at(-1)).toBe(codeLine);
+	});
+
+	it("preserves logical wrapped source lines and excludes line numbers in live and completed Write previews", () => {
+		const longLine = `const writeTarget = "${URL}/file.ts";`;
+		for (const isCall of [true, false]) {
+			mountMain(
+				() => (
+					<tool
+						role="omp.tool.write"
+						name="write"
+						status={isCall ? "running" : "done"}
+						title="Write"
+						term={{
+							look: "write",
+							path: "src/example.ts",
+							call: isCall,
+							streaming: isCall,
+							expanded: true,
+						}}
+					>
+						<code text={`${longLine}\nconst second = 2;`} />
+					</tool>
+				),
+				{ columns: 40, rows: 14 },
+			);
+			const rows = term!.rows();
+			const plain = rows.map(plainTranscriptText);
+			const rStart = plain.findIndex(line => line.includes("const writeTarget"));
+			const rSecond = plain.findIndex(line => line.includes("const second = 2;"));
+			expect(rStart).toBeGreaterThan(0);
+			expect(rSecond).toBeGreaterThan(rStart + 1);
+
+			mouse("press", rStart, 0);
+			mouse("drag", rSecond, 39);
+			for (let r = rStart; r <= rSecond; r++) {
+				const inv = inverseText(term!.rows()[r]!);
+				expect(inv).not.toMatch(/[│─╭╮╰╯]/);
+				expect(inv).not.toMatch(/^\s*[12]\s/);
+			}
+			mouse("release", rSecond, 39);
+			expect(copied.at(-1)).toBe(`${longLine}\nconst second = 2;`);
+		}
+	});
+
+	it("preserves logical wrapped diff rows and excludes diff gutter and continuation bars in Edit cards", () => {
+		const addedLine = `const editedEndpoint = "${URL}/diff";`;
+		const diff = ` 10|const keep = true;\n-11|const editedEndpoint = "old";\n+11|${addedLine}`;
+		mountMain(
+			() => (
+				<tool
+					role="omp.tool.edit"
+					name="edit"
+					status="done"
+					title="Edit"
+					term={{
+						look: "edit",
+						expanded: true,
+						edit: {
+							cards: [
+								{
+									kind: "card",
+									icon: "edit",
+									title: "Edit",
+									path: "src/app.ts",
+									phase: "success",
+									body: [{ k: "diff", diff, path: "src/app.ts" }],
+								},
+							],
+						},
+					}}
+				/>
+			),
+			{ columns: 40, rows: 16 },
+		);
+		const rows = term!.rows();
+		const plain = rows.map(plainTranscriptText);
+		const rAddedStart = plain.findIndex(
+			line => line.includes("│") && line.includes("editedEndpoint") && !line.includes("old"),
+		);
+		const rAddedEnd = plain.findIndex((line, i) => i > rAddedStart && line.includes('/diff";'));
+		expect(rAddedStart).toBeGreaterThan(0);
+		expect(rAddedEnd).toBeGreaterThan(rAddedStart);
+
+		mouse("press", rAddedStart, 0);
+		mouse("drag", rAddedEnd, 39);
+		for (let r = rAddedStart; r <= rAddedEnd; r++) {
+			const inv = inverseText(term!.rows()[r]!);
+			expect(inv).not.toContain("│");
+			expect(inv).not.toMatch(/^\s*[+-]/);
+		}
+		mouse("release", rAddedEnd, 39);
+		expect(copied.at(-1)).toBe(addedLine);
 	});
 });

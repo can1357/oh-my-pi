@@ -14,12 +14,17 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import {
 	BLANK_LINE_ROW,
+	clipSelectionRow,
 	DECORATIVE_ROW,
+	offsetSelectionRow,
 	selectableSpanRow,
 	type SelectionRow,
+	selectionRowsOf,
+	sliceSelection,
 	trimmedEndCol,
+	wrapWithSelection,
 } from "@oh-my-pi/pi-tui/term/selection";
-import { renderDiff, wrapDiffRow } from "@oh-my-pi/pi-tui/text/diff";
+import { renderDiff, wrapDiffRowWithSelection } from "@oh-my-pi/pi-tui/text/diff";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { shortenHome } from "@oh-my-pi/pi-tui/text/sanitize";
 import { padTo, replaceTabs, truncate, truncateMiddle, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -182,22 +187,34 @@ function trimDiff(
 	};
 }
 
-/** A result's diff rows: whole when expanded, else trimmed to {@link COLLAPSED_LINES} rows with a remainder note. */
-function diffRows(theme: Theme, diff: string, path: string, expanded: boolean, inner: number): string[] {
-	if (expanded) return renderDiff(diff, { theme, path }).flatMap(row => wrapDiffRow(row, inner));
+/** A result's diff block: whole when expanded, else trimmed to {@link COLLAPSED_LINES} rows with a remainder note. */
+function diffBlock(theme: Theme, diff: string, path: string, expanded: boolean, inner: number): Block {
+	const rows: string[] = [];
+	const selection: SelectionRow[] = [];
+	if (expanded) {
+		for (const line of renderDiff(diff, { theme, path })) {
+			const wrapped = wrapDiffRowWithSelection(line, inner);
+			rows.push(...wrapped.rows);
+			selection.push(...wrapped.selection);
+		}
+		return { rows, selection };
+	}
 	const trimmed = trimDiff(diff, COLLAPSED_HUNKS, COLLAPSED_LINES);
 	const rendered = renderDiff(trimmed.text, { theme, path });
-	const rows: string[] = [];
 	let complete = 0;
 	for (const line of rendered) {
-		const wrapped = wrapDiffRow(line, inner);
+		const wrapped = wrapDiffRowWithSelection(line, inner);
 		const room = COLLAPSED_LINES - rows.length;
-		if (wrapped.length <= room) {
-			rows.push(...wrapped);
+		if (wrapped.rows.length <= room) {
+			rows.push(...wrapped.rows);
+			selection.push(...wrapped.selection);
 			complete++;
 			continue;
 		}
-		if (room > 0) rows.push(...wrapped.slice(0, room));
+		if (room > 0) {
+			rows.push(...wrapped.rows.slice(0, room));
+			selection.push(...sliceSelection(wrapped.selection, 0, room));
+		}
 		break;
 	}
 	const hiddenLines = trimmed.hiddenLines + rendered.length - complete;
@@ -207,9 +224,11 @@ function diffRows(theme: Theme, diff: string, path: string, expanded: boolean, i
 			hiddenLines > 0 ? `${hiddenLines} more lines` : undefined,
 		].filter(Boolean);
 		// The old renderer opened its color on the row before, so the note itself reads plain.
-		rows.push(`… (${remainder.join(", ")}) ${expandHint(theme)}`);
+		const wrappedNote = wrapWithSelection(`… (${remainder.join(", ")}) ${expandHint(theme)}`, inner);
+		rows.push(...wrappedNote.rows);
+		selection.push(...wrappedNote.selection);
 	}
-	return rows;
+	return { rows, selection };
 }
 
 // ─── Streamed previews ──────────────────────────────────────────────────────
@@ -240,25 +259,46 @@ function streamTail(diff: string, inner: number, budget: number): { text: string
 	return { text: lines.slice(start).join("\n"), hidden: start > 0 };
 }
 
-function streamRows(theme: Theme, diff: string, path: string, expanded: boolean, inner: number): string[] {
-	if (!diff) return [];
+function streamBlock(theme: Theme, diff: string, path: string, expanded: boolean, inner: number): Block {
+	if (!diff) return { rows: [], selection: [] };
 	const budget = expanded ? PREVIEW_WINDOW_ROWS : Math.min(STREAM_ROWS, PREVIEW_WINDOW_ROWS);
 	const tail = streamTail(diff, inner, budget);
 	const rows = ["", ""];
-	if (tail.hidden) rows.push(theme.fg("dim", "… (content above)"));
-	rows.push(...renderDiff(tail.text, { theme, path }));
-	return rows;
+	const selection: SelectionRow[] = [BLANK_LINE_ROW, BLANK_LINE_ROW];
+	if (tail.hidden) {
+		const wrapped = wrapWithSelection(theme.fg("dim", "… (content above)"), inner);
+		rows.push(...wrapped.rows);
+		selection.push(...wrapped.selection);
+	}
+	for (const line of renderDiff(tail.text, { theme, path })) {
+		const wrapped = wrapDiffRowWithSelection(line, inner);
+		rows.push(...wrapped.rows);
+		selection.push(...wrapped.selection);
+	}
+	return { rows, selection };
 }
 
 /** Replacement text: its first lines, each cut to {@link TEXT_WIDTH} cells, then `… N more lines`; trailing blank lines dropped. */
-function textRows(theme: Theme, text: string): string[] {
+function textBlock(theme: Theme, text: string, inner: number): Block {
 	const lines = sanitizeText(text).split("\n");
 	const rows = ["", ""];
-	for (const line of lines.slice(0, TEXT_LINES))
-		rows.push(theme.fg("toolOutput", truncate(replaceTabs(line), TEXT_WIDTH)));
-	if (lines.length > TEXT_LINES) rows.push(theme.fg("dim", `… ${lines.length - TEXT_LINES} more lines`));
-	while (rows.length > 0 && visibleWidth(rows[rows.length - 1]!) === 0) rows.pop();
-	return rows;
+	const selection: SelectionRow[] = [BLANK_LINE_ROW, BLANK_LINE_ROW];
+	for (const line of lines.slice(0, TEXT_LINES)) {
+		const cut = theme.fg("toolOutput", truncate(replaceTabs(line), TEXT_WIDTH));
+		const wrapped = wrapWithSelection(cut, inner);
+		rows.push(...wrapped.rows);
+		selection.push(...wrapped.selection);
+	}
+	if (lines.length > TEXT_LINES) {
+		const wrapped = wrapWithSelection(theme.fg("dim", `… ${lines.length - TEXT_LINES} more lines`), inner);
+		rows.push(...wrapped.rows);
+		selection.push(...wrapped.selection);
+	}
+	while (rows.length > 0 && visibleWidth(rows[rows.length - 1]!) === 0) {
+		rows.pop();
+		selection.pop();
+	}
+	return { rows, selection };
 }
 
 // ─── Cards ──────────────────────────────────────────────────────────────────
@@ -332,45 +372,89 @@ function headRow(state: PaintState, card: EditCard, width: number): string {
 	return build(Math.max(1, Math.floor((head.pathWidth - overflow) / count))).text;
 }
 
-function partRows(state: PaintState, part: EditBodyPart, inner: number, width: number): string[] {
+function wrapLinesBlock(lines: readonly string[], inner: number): Block {
+	const rows: string[] = [];
+	const selection: SelectionRow[] = [];
+	for (const line of lines) {
+		if (line === "") {
+			rows.push("");
+			selection.push(BLANK_LINE_ROW);
+		} else {
+			const wrapped = wrapWithSelection(line, inner);
+			rows.push(...wrapped.rows);
+			selection.push(...wrapped.selection);
+		}
+	}
+	return { rows, selection };
+}
+
+function partBlock(state: PaintState, part: EditBodyPart, inner: number, width: number): Block {
 	const theme = state.cx.theme;
 	switch (part.k) {
 		case "stream":
-			return streamRows(theme, part.diff, part.path, state.expanded, inner);
+			return streamBlock(theme, part.diff, part.path, state.expanded, inner);
 		case "files": {
 			const rows: string[] = [];
+			const selection: SelectionRow[] = [];
 			for (const file of part.files) {
 				if (!file.diff && !file.error && !file.notice) continue;
 				// The rule's dim color opened on the blank rows before it: the rule itself reads plain.
-				rows.push(...(rows.length === 0 ? ["", ""] : [""]), `── ${headPath(file.path)} ──`);
-				if (file.error) rows.push(theme.fg("error", replaceTabs(file.error)));
-				else if (file.notice) rows.push(theme.fg("dim", replaceTabs(file.notice)));
-				else rows.push(...streamRows(theme, file.diff!, file.path, state.expanded, inner).slice(1));
+				if (rows.length === 0) {
+					rows.push("", "");
+					selection.push(BLANK_LINE_ROW, BLANK_LINE_ROW);
+				} else {
+					rows.push("");
+					selection.push(BLANK_LINE_ROW);
+				}
+				const header = wrapWithSelection(`── ${headPath(file.path)} ──`, inner);
+				rows.push(...header.rows);
+				selection.push(...header.selection);
+				if (file.error) {
+					const wrapped = wrapWithSelection(theme.fg("error", replaceTabs(file.error)), inner);
+					rows.push(...wrapped.rows);
+					selection.push(...wrapped.selection);
+				} else if (file.notice) {
+					const wrapped = wrapWithSelection(theme.fg("dim", replaceTabs(file.notice)), inner);
+					rows.push(...wrapped.rows);
+					selection.push(...wrapped.selection);
+				} else {
+					const stream = streamBlock(theme, file.diff!, file.path, state.expanded, inner);
+					if (stream.rows.length > 1) {
+						rows.push(...stream.rows.slice(1));
+						selection.push(...sliceSelection(selectionRowsOf(stream), 1, stream.rows.length));
+					}
+				}
 			}
-			return rows;
+			return { rows, selection };
 		}
 		case "text":
-			return textRows(theme, part.text);
+			return textBlock(theme, part.text, inner);
 		case "raw":
-			return part.text.split("\n");
+			return wrapLinesBlock(part.text.split("\n"), inner);
 		case "diff":
-			return diffRows(theme, part.diff, part.path, state.expanded, inner);
+			return diffBlock(theme, part.diff, part.path, state.expanded, inner);
 		case "error":
 			// Only the first line takes the error color (the old renderer colored the text before splitting it).
-			return replaceTabs(part.text)
-				.split("\n")
-				.map((line, index) => (index === 0 ? theme.fg("error", line) : line));
+			return wrapLinesBlock(
+				replaceTabs(part.text)
+					.split("\n")
+					.map((line, index) => (index === 0 ? theme.fg("error", line) : line)),
+				inner,
+			);
 		case "patchError":
-			return [theme.fg("error", truncate(replaceTabs(part.text), Math.max(1, width - 2)))];
+			return wrapLinesBlock([theme.fg("error", truncate(replaceTabs(part.text), Math.max(1, width - 2)))], inner);
 		case "note":
-			return [theme.fg("dim", part.text)];
+			return wrapLinesBlock([theme.fg("dim", part.text)], inner);
 		case "diagnostics":
-			return [
-				"",
-				...diagnosticsRows(theme, part.diagnostics, state.expanded, file =>
-					theme.symbols.langIcon(languageFromPath(file)),
-				),
-			];
+			return wrapLinesBlock(
+				[
+					"",
+					...diagnosticsRows(theme, part.diagnostics, state.expanded, file =>
+						theme.symbols.langIcon(languageFromPath(file)),
+					),
+				],
+				inner,
+			);
 	}
 }
 
@@ -395,10 +479,20 @@ function cardBlock(state: PaintState, card: EditCard, width: number): Block {
 		return { rows: [row], selection: [selectableSpanRow(0, trimmedEndCol(row))] };
 	}
 	const inner = Math.max(1, width - 2);
-	const lines: string[] = [];
-	for (const part of card.body) lines.push(...partRows(state, part, inner, width));
+	const bodyRows: string[] = [];
+	const bodySelection: SelectionRow[] = [];
+	for (const part of card.body) {
+		const block = partBlock(state, part, inner, width);
+		bodyRows.push(...block.rows);
+		bodySelection.push(...selectionRowsOf(block));
+	}
 	// A streamed preview's leading blank rows go; a per-file preview keeps its rule's.
-	if (card.body[0]?.k !== "files") while (lines.length > 0 && lines[0]!.trim() === "") lines.shift();
+	if (card.body[0]?.k !== "files") {
+		while (bodyRows.length > 0 && bodyRows[0]!.trim() === "") {
+			bodyRows.shift();
+			bodySelection.shift();
+		}
+	}
 	const border = card.phase === "error" ? "error" : "borderMuted";
 	const box = theme.symbols.box;
 	const v = theme.fg(border, box.vertical);
@@ -412,20 +506,19 @@ function cardBlock(state: PaintState, card: EditCard, width: number): Block {
 	const topLabel = truncate(` ${head} `, Math.max(0, width - topLeadWidth - topRightWidth));
 	const rows = [edge(edgeRow(theme, width, box.topLeft, box.topRight, head, border))];
 	const selection: SelectionRow[] = [selectableSpanRow(topLeadWidth + 1, topLeadWidth + trimmedEndCol(topLabel))];
-	for (const line of lines) {
+	for (let i = 0; i < bodyRows.length; i++) {
+		const line = bodyRows[i]!;
+		const rowSel = bodySelection[i] ?? BLANK_LINE_ROW;
 		if (line === "") {
 			const body = `${v}${padTo("", inner)}${v}`;
 			rows.push(bodyExact ? fillRow(theme, bg, body) : edge(body));
-			selection.push(BLANK_LINE_ROW);
+			selection.push(rowSel.segments.length === 0 ? rowSel : BLANK_LINE_ROW);
 		} else {
-			const wrapped = wrapDiffRow(line, inner);
-			for (let i = 0; i < wrapped.length; i++) {
-				const cut = truncate(wrapped[i]!, inner);
-				const body = `${v}${padTo(cut, inner)}${v}`;
-				rows.push(bodyExact ? fillRow(theme, bg, body) : edge(body));
-				const end = trimmedEndCol(cut);
-				selection.push(end === 0 ? BLANK_LINE_ROW : selectableSpanRow(sideWidth, sideWidth + end));
-			}
+			const cut = visibleWidth(line) > inner ? truncate(line, inner) : line;
+			const body = `${v}${padTo(cut, inner)}${v}`;
+			rows.push(bodyExact ? fillRow(theme, bg, body) : edge(body));
+			const limit = visibleWidth(line) > inner ? visibleWidth(cut) : inner;
+			selection.push(offsetSelectionRow(clipSelectionRow(rowSel, limit), 0, sideWidth));
 		}
 	}
 	const footText = card.footer ? theme.fg("dim", card.footer) : undefined;

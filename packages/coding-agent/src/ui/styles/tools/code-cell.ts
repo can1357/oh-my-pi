@@ -241,11 +241,6 @@ export function codeCellBlock(cx: PaintContext, cell: CodeCell, width: number): 
 	return frameBlock(theme, width, { head: cellHead(cx, cell), sections, ...cellFrame(cell.status) });
 }
 
-/** A framed code cell at `width`. */
-export function codeCellRows(cx: PaintContext, cell: CodeCell, width: number): string[] {
-	return [...codeCellBlock(cx, cell, width).rows];
-}
-
 /** What a Markdown cell shows: pre-painted rows or a full `Block` carrying selection metadata. */
 export type MarkdownCell = Omit<CodeCell, "code" | "language"> & {
 	readonly rendered: readonly string[] | Pick<Block, "rows" | "selection">;
@@ -277,9 +272,4 @@ export function markdownCellBlock(cx: PaintContext, cell: MarkdownCell, width: n
 	const sections: FrameSection[] = [selection ? { block: { rows, selection } } : { lines: rows }];
 	if (output.length > 0) sections.push({ label: theme.fg("toolTitle", "Output"), lines: output });
 	return frameBlock(theme, width, { head: cellHead(cx, cell), sections, ...cellFrame(cell.status) });
-}
-
-/** A framed Markdown cell at `width`: the rendered rows (cut to `contentMaxLines` collapsed) and the output. */
-export function markdownCellRows(cx: PaintContext, cell: MarkdownCell, width: number): string[] {
-	return [...markdownCellBlock(cx, cell, width).rows];
 }

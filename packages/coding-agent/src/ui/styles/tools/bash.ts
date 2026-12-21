@@ -197,10 +197,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 			width,
 			{
 				head: header,
-				sections: [
-					command,
-					...(outputSection ? [outputSection] : []),
-				],
+				sections: [command, ...(outputSection ? [outputSection] : [])],
 				foot: stats.length > 0 ? stats.join(theme.fg("dim", theme.symbols.symbol("sep.dot"))) : undefined,
 				border,
 			},

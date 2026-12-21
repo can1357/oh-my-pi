@@ -6,7 +6,8 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { terminalIdentity } from "@oh-my-pi/pi-tui/driver/session";
-import { type PaintContext, roleOf } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, type PaintContext, roleOf } from "@oh-my-pi/pi-tui/term/paint";
+import { wrapWithSelection } from "@oh-my-pi/pi-tui/term/selection";
 import { hyperlink } from "@oh-my-pi/pi-tui/text/osc";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -192,6 +193,27 @@ export function diagnosticsRows(
 /** The diagnostics report a section node carries for the terminal. */
 export function sectionDiagnostics(node: UiNode): FileDiagnostics | undefined {
 	return (node.props() as { term?: { diagnostics?: FileDiagnostics } }).term?.diagnostics;
+}
+
+/** A numbered row wrapped to `width`, continuation rows indented under the code, excluding the line-number gutter from selection. */
+export function wrapGutterRowBlock(
+	theme: Theme,
+	number: number,
+	gutterWidth: number,
+	code: string,
+	width: number,
+): Block {
+	const gutter = theme.fg("dim", `${String(number).padStart(gutterWidth, " ")} `);
+	const indent = gutterWidth + 1;
+	if (width <= indent) {
+		const wrapped = wrapWithSelection(`${gutter}${code}`, width);
+		return { rows: wrapped.rows, selection: wrapped.selection };
+	}
+	const wrapped = wrapWithSelection(code, width - indent, indent);
+	return {
+		rows: wrapped.rows.map((row, index) => (index === 0 ? `${gutter}${row}` : `${" ".repeat(indent)}${row}`)),
+		selection: wrapped.selection,
+	};
 }
 
 /** A numbered row wrapped to `width`, continuation rows indented under the code. */

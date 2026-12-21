@@ -246,7 +246,13 @@ export function renderTableWithSelection(
 					const startCol = cellStartCol + leftPad;
 					const endCol = Math.min(cellEndCol, startCol + textEnd);
 					const join = line < cell.lines.length - 1 ? (cell.breaks[line] ?? "newline") : "newline";
-					segments.push({ startCol, endCol, join, table });
+					segments.push({
+						startCol,
+						endCol,
+						join,
+						table,
+						...(endCol === startCol ? { blank: true as const } : {}),
+					});
 				}
 				const text = aligned(rawLine ?? "", w, align);
 				return style ? style(text) : text;

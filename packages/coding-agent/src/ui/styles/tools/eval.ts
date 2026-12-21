@@ -13,6 +13,13 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { jsonRows } from "@oh-my-pi/pi-tui/term/painters/json";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
+import {
+	appendSelection,
+	DECORATIVE_ROW,
+	defaultSelectionRow,
+	type SelectionRow,
+	selectionRowsOf,
+} from "@oh-my-pi/pi-tui/term/selection";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -28,7 +35,7 @@ import { type EvalTerm, type EvalTermCell, highlightLanguage } from "../../tools
 import { type StatusInk, statusFace } from "../../tools/eval-status";
 import { styledModelBadge } from "./agent-common";
 import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
-import { codeCellRows } from "./code-cell";
+import { codeCellBlock } from "./code-cell";
 import { bracketed, COLLAPSED_JSON, EXPANDED_JSON, frameInner, PREVIEW_WINDOW_ROWS, toolIcon } from "./frame";
 import { defineToolLook, isExpanded, toolProps } from "./look";
 
@@ -298,33 +305,41 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 				rows: wrap(theme.fg("toolTitle", `\x1b[1m${theme.fg("accent", ">>>")} …\x1b[22m`), width),
 			};
 		const rows: string[] = [];
+		const selection: SelectionRow[] = [];
+		let nextTableId = 0;
 		cells.forEach((cell, i) => {
-			if (i > 0) rows.push("");
-			rows.push(
-				...codeCellRows(
-					cx,
-					{
-						code: cell.code,
-						language: highlightLanguage(cell.language),
-						showLanguage: true,
-						index: i,
-						total: cells.length,
-						...(cell.title !== undefined ? { title: cell.title } : {}),
-						status: props.status === "cancelled" || cx.spinnerInterval === 0 ? "pending" : "running",
-						codeTail: true,
-						codeMaxLines: PREVIEW_WINDOW_ROWS,
-						expanded,
-					},
-					width,
-				),
+			if (i > 0) {
+				rows.push("");
+				selection.push(DECORATIVE_ROW);
+			}
+			const block = codeCellBlock(
+				cx,
+				{
+					code: cell.code,
+					language: highlightLanguage(cell.language),
+					showLanguage: true,
+					index: i,
+					total: cells.length,
+					...(cell.title !== undefined ? { title: cell.title } : {}),
+					status: props.status === "cancelled" || cx.spinnerInterval === 0 ? "pending" : "running",
+					codeTail: true,
+					codeMaxLines: PREVIEW_WINDOW_ROWS,
+					expanded,
+				},
+				width,
 			);
+			const rowOffset = rows.length;
+			rows.push(...block.rows);
+			nextTableId = appendSelection(selection, selectionRowsOf(block), rowOffset, 0, nextTableId);
 		});
-		return { rows };
+		return { rows, selection };
 	}
 	const previewLines = Math.min(term.previewLines ?? 10, PREVIEW_WINDOW_ROWS);
 	const notes = callNotes(theme, term);
 	if (term.phase === "cells") {
 		const rows: string[] = [];
+		const selection: SelectionRow[] = [];
+		let nextTableId = 0;
 		cells.forEach((cell, i) => {
 			const status = statusRows(theme, cell.events ?? [], expanded, cell.elided);
 			const output = cellOutputRows(theme, cell, expanded, previewLines, width);
@@ -335,30 +350,43 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 				if (lines.length > 0) lines.push(theme.fg("dim", "Status"));
 				lines.push(...status);
 			}
-			rows.push(
-				...codeCellRows(
-					cx,
-					{
-						code: cell.code,
-						language: highlightLanguage(cell.language),
-						showLanguage: true,
-						index: i,
-						total: cells.length,
-						...(cell.title !== undefined ? { title: cell.title } : {}),
-						...(cell.status ? { status: cell.status } : {}),
-						...(cell.durationMs !== undefined ? { duration: cell.durationMs } : {}),
-						...(lines.length > 0 ? { output: lines.join("\n"), outputMaxLines: lines.length } : {}),
-						codeTail: true,
-						codeMaxLines: PREVIEW_WINDOW_ROWS,
-						expanded,
-					},
-					width,
-				),
+			const block = codeCellBlock(
+				cx,
+				{
+					code: cell.code,
+					language: highlightLanguage(cell.language),
+					showLanguage: true,
+					index: i,
+					total: cells.length,
+					...(cell.title !== undefined ? { title: cell.title } : {}),
+					...(cell.status ? { status: cell.status } : {}),
+					...(cell.durationMs !== undefined ? { duration: cell.durationMs } : {}),
+					...(lines.length > 0 ? { output: lines.join("\n"), outputMaxLines: lines.length } : {}),
+					codeTail: true,
+					codeMaxLines: PREVIEW_WINDOW_ROWS,
+					expanded,
+				},
+				width,
 			);
-			if (cell.agents && cell.agents.length > 0) rows.push(...agentRows(cx, cell.agents, width));
-			if (i < cells.length - 1) rows.push("");
+			const rowOffset = rows.length;
+			rows.push(...block.rows);
+			nextTableId = appendSelection(selection, selectionRowsOf(block), rowOffset, 0, nextTableId);
+			if (cell.agents && cell.agents.length > 0) {
+				for (const line of agentRows(cx, cell.agents, width)) {
+					rows.push(line);
+					selection.push(defaultSelectionRow(line));
+				}
+			}
+			if (i < cells.length - 1) {
+				rows.push("");
+				selection.push(DECORATIVE_ROW);
+			}
 		});
-		return { rows: [...rows, ...imagePlaceholderRows(node, cx), ...notes] };
+		for (const line of [...imagePlaceholderRows(node, cx), ...notes]) {
+			rows.push(line);
+			selection.push(defaultSelectionRow(line));
+		}
+		return { rows, selection };
 	}
 	const output = withoutDrawnPlaceholders(
 		term.output ?? "",

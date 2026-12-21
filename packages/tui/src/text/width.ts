@@ -371,13 +371,26 @@ export function plainVisibleText(text: string): string {
 	return out;
 }
 
-/** How one wrapped visual row connects to the visual row below it. */
-export type WrapJoin = "none" | "space" | "newline";
+/**
+ * How one wrapped visual row connects to the visual row below it:
+ * - `"none"`: hard cut mid-token (join with `""`)
+ * - `"space"`: soft wrap that consumed one ASCII space (join with `" "`)
+ * - `"newline"`: real line break or end of line (join with `"\n"`)
+ * - any other whitespace string (e.g. `"    "`): exact literal whitespace consumed at a soft wrap
+ */
+export type WrapJoin = "none" | "space" | "newline" | (string & {});
 
 /** Wrapped rows paired with the logical join after each row (`breaks.length === rows.length`). */
 export interface WrappedLines {
 	readonly rows: string[];
 	readonly breaks: WrapJoin[];
+}
+
+function whitespaceJoin(skipped: string): WrapJoin {
+	if (skipped.length === 0) return "none";
+	if (skipped === " ") return "space";
+	if (/^\s+$/.test(skipped)) return skipped;
+	return /\s/.test(skipped) ? "space" : "none";
 }
 
 function advanceWrappedBreak(
@@ -388,18 +401,17 @@ function advanceWrappedBreak(
 	if (nextPlain.length === 0) {
 		let nextPos = pos;
 		while (nextPos < plainLine.length && plainLine[nextPos] === " ") nextPos++;
-		return { join: nextPos > pos ? "space" : "none", nextPos };
+		return { join: whitespaceJoin(plainLine.slice(pos, nextPos)), nextPos };
 	}
 	if (plainLine.startsWith(nextPlain, pos)) return { join: "none", nextPos: pos + nextPlain.length };
 	let nextPos = pos;
 	while (nextPos < plainLine.length && plainLine[nextPos] === " ") nextPos++;
 	if (nextPos > pos && plainLine.startsWith(nextPlain, nextPos)) {
-		return { join: "space", nextPos: nextPos + nextPlain.length };
+		return { join: whitespaceJoin(plainLine.slice(pos, nextPos)), nextPos: nextPos + nextPlain.length };
 	}
 	const found = plainLine.indexOf(nextPlain, pos);
 	if (found >= pos) {
-		const skipped = plainLine.slice(pos, found);
-		return { join: found > pos && /\s/.test(skipped) ? "space" : "none", nextPos: found + nextPlain.length };
+		return { join: whitespaceJoin(plainLine.slice(pos, found)), nextPos: found + nextPlain.length };
 	}
 	return undefined;
 }
@@ -520,7 +532,7 @@ export function wrapWithBreaks(text: string, width: number): WrappedLines {
 			count = Math.min(maxForLine, Math.max(1, probeWrappedLineCount(logicalLine, prefix, width, rows[rowIdx]!)));
 		}
 		const lineRows = rows.slice(rowIdx, rowIdx + count);
-		breaks.push(...breaksForLogicalLine(logicalLine, lineRows));
+		for (const join of breaksForLogicalLine(logicalLine, lineRows)) breaks.push(join);
 		rowIdx += lineRows.length;
 		activeLink = feedWrapState(sgr, activeLink, logicalLine);
 	}

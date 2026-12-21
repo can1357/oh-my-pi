@@ -547,7 +547,11 @@ function sideBySide(cells: readonly (readonly StyledRow[])[], cellWidth: number)
 			const cellText = cellRow?.text ?? "";
 			const isLast = index === cells.length - 1;
 			if (cellRow) {
-				const clipped = isLast ? cellRow.selection : clipSelectionRow(cellRow.selection, cellWidth);
+				const retained =
+					isLast || visibleWidth(cellText) <= cellWidth
+						? cellWidth
+						: visibleWidth(truncate(cellText, cellWidth, "", false));
+				const clipped = isLast ? cellRow.selection : clipSelectionRow(cellRow.selection, retained);
 				if (clipped.blank) hasBlank = true;
 				const shifted = offsetSelectionRow(clipped, 0, colOffset, tableOffsets[index]!);
 				for (const seg of shifted.segments) {
@@ -905,7 +909,8 @@ function renderTree(r: Renderer, list: Tokens.List, prefix: string, width: numbe
 				nextTableId,
 			);
 		}
-		for (const child of children) nextTableId = appendStyledRows(out, renderTree(r, child, under, width, ctx), nextTableId);
+		for (const child of children)
+			nextTableId = appendStyledRows(out, renderTree(r, child, under, width, ctx), nextTableId);
 	});
 	return out;
 }
@@ -1086,9 +1091,11 @@ function renderCode(r: Renderer, token: Tokens.Code, width: number): StyledRow[]
 				}
 			});
 		} else if (line === "") out.push({ text: "", selection: BLANK_LINE_ROW, literal: true });
-		else out.push(...wrapStyledRows(line, r.fullWidth, true));
+		else {
+			for (const row of wrapStyledRows(line, r.fullWidth, true)) out.push(row);
+		}
 	}
-	out.push(...border(framed ? frameBar(options.theme, barWidth) : "```"));
+	for (const row of border(framed ? frameBar(options.theme, barWidth) : "```")) out.push(row);
 	return out;
 }
 

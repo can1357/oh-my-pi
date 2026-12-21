@@ -80,7 +80,7 @@ function previewBlock(cx: PaintContext, preview: ReadTermPreview, width: number)
 				cx,
 				{
 					rendered: preview.text.trim()
-						? renderMarkdownFrame(preview.text, frameInner(width), { theme })
+						? renderMarkdownFrame(preview.text, Math.max(1, frameInner(width)), { theme })
 						: EMPTY_BLOCK,
 					title: head,
 					status,

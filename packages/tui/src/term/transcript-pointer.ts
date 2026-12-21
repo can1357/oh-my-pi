@@ -4,7 +4,7 @@ import { withImageGutter } from "../driver/images/viewport";
 import { coveredCells } from "../driver/output/ansi";
 import type { UiNode } from "../node";
 import type { Theme } from "../theme/contract";
-import type { SelectionJoin } from "./selection";
+import { type SelectionJoin, selectionJoinText } from "./selection";
 import type { SelectionMotion } from "./backend";
 import {
 	plainTranscriptText,
@@ -56,6 +56,7 @@ interface ResolvedSegment {
 	readonly endCol: number;
 	readonly join: SelectionJoin;
 	readonly table?: ResolvedTableCell;
+	readonly blank?: true;
 }
 
 interface ResolvedRow {
@@ -212,6 +213,7 @@ function resolveRow(doc: TranscriptDocument, docRow: number): ResolvedRow | unde
 		startCol: seg.startCol,
 		endCol: seg.endCol,
 		join: seg.join,
+		...(seg.blank ? { blank: true as const } : {}),
 		...(seg.table
 			? {
 					table: {
@@ -264,7 +266,16 @@ function compareResolved(a: ResolvedEndpoint, b: ResolvedEndpoint): number {
 }
 
 function joinString(join: SelectionJoin): string {
-	return join === "none" ? "" : join === "space" ? " " : "\n";
+	return selectionJoinText(join);
+}
+
+/**
+ * Serialize one cell for multi-cell/multi-row TSV output so in-cell hard breaks
+ * or tabs cannot split TSV records or shift columns. Single-cell copy bypasses this
+ * and preserves explicit `\n` breaks.
+ */
+function serializeTsvCell(text: string): string {
+	return text.replace(/[\r\n]+/g, " ").replace(/\t/g, " ");
 }
 
 interface ChainItem {
@@ -272,13 +283,13 @@ interface ChainItem {
 	readonly seg: ResolvedSegment;
 }
 
-/** Walk backwards and forwards across soft wraps (`none` / `space`) within the same block/cell. */
+/** Walk backwards and forwards across soft wraps (`none` / `space` / whitespace) within the same block/cell. */
 function logicalChain(doc: TranscriptDocument, startRow: ResolvedRow, startSeg: ResolvedSegment): ChainItem[] {
-	const items: ChainItem[] = [{ row: startRow, seg: startSeg }];
+	const before: ChainItem[] = [];
 	const table = startSeg.table;
 	const node = startRow.entry.node;
 
-	// Walk backwards while the preceding row soft-wraps into this one.
+	// Walk backwards while the preceding row soft-wraps into this one (collected in linear time).
 	let curDocRow = startRow.docRow;
 	while (curDocRow > 0) {
 		if (table && curDocRow <= table.topRow) break;
@@ -295,9 +306,11 @@ function logicalChain(doc: TranscriptDocument, startRow: ResolvedRow, startSeg: 
 			prevSeg = prev.segments[0];
 		}
 		if (!prevSeg || prevSeg.join === "newline" || prevSeg.endCol <= prevSeg.startCol) break;
-		items.unshift({ row: prev, seg: prevSeg });
+		before.push({ row: prev, seg: prevSeg });
 		curDocRow--;
 	}
+	before.reverse();
+	const items: ChainItem[] = [...before, { row: startRow, seg: startSeg }];
 
 	// Walk forwards while the current row soft-wraps into the next one.
 	let tail = items.at(-1)!;
@@ -556,7 +569,7 @@ function spanAt(view: PointerWindow, pointer: Pointer, unit: Unit, lockCell?: Re
 					clickOffset = utfStart;
 				}
 			}
-			if (i < chain.length - 1 && item.seg.join === "space") logicalText += " ";
+			if (i < chain.length - 1 && item.seg.join !== "newline") logicalText += joinString(item.seg.join);
 		}
 		if (clickOffset !== undefined && mapped.length > 0) {
 			const [firstOffset, afterOffset] = wordAt(logicalText, clickOffset);
@@ -628,22 +641,60 @@ function extractCellSelection(
 	endCol: number,
 	highlights: Map<number, TranscriptColumnRange[]>,
 	needText: boolean,
+	visibleStart?: number,
+	visibleEnd?: number,
+	preserveTrailingBreak = false,
 ): ExtractedCell {
+	let rowStart = Math.max(cell.topRow, startDocRow);
+	let rowEnd = Math.min(cell.bottomRow, endDocRow);
+	if (!needText) {
+		if (visibleStart !== undefined) rowStart = Math.max(rowStart, visibleStart);
+		if (visibleEnd !== undefined) rowEnd = Math.min(rowEnd, visibleEnd);
+	}
+	if (rowStart > rowEnd) return { text: "", matched: false };
+
 	let out = "";
 	let matched = false;
 	let pendingJoin: SelectionJoin | undefined;
-	for (let r = Math.max(cell.topRow, startDocRow); r <= Math.min(cell.bottomRow, endDocRow); r++) {
+	let pendingBlanks = 0;
+	for (let r = rowStart; r <= rowEnd; r++) {
 		const resolved = resolveRow(doc, r);
 		const seg = resolved?.segments.find(s => sameCell(s.table, cell));
-		if (!resolved || !seg || seg.endCol <= seg.startCol) continue;
+		if (!resolved || !seg) continue;
+		if (seg.endCol <= seg.startCol) {
+			if (needText && seg.blank && matched) {
+				pendingBlanks++;
+				pendingJoin ??= seg.join;
+			}
+			continue;
+		}
 		const s = r === startDocRow ? Math.max(seg.startCol, startCol) : seg.startCol;
 		const e = r === endDocRow ? Math.min(seg.endCol, endCol) : seg.endCol;
-		if (e <= s) continue;
+		if (e <= s) {
+			if (
+				preserveTrailingBreak &&
+				needText &&
+				matched &&
+				r === endDocRow &&
+				r > startDocRow &&
+				pendingJoin === "newline"
+			) {
+				out += "\n";
+				if (pendingBlanks > 0) out += "\n".repeat(pendingBlanks);
+				pendingJoin = undefined;
+				pendingBlanks = 0;
+			}
+			continue;
+		}
 		matched = true;
 		addHighlight(highlights, r, s, e);
 		if (needText) {
 			const piece = sliceLineText(transcriptLine(resolved.raw), s, e);
 			if (pendingJoin !== undefined) out += joinString(pendingJoin);
+			if (pendingBlanks > 0) {
+				out += "\n".repeat(pendingBlanks);
+				pendingBlanks = 0;
+			}
 			out += piece;
 			pendingJoin = seg.join;
 		}
@@ -659,6 +710,8 @@ function collectTableRow(
 	highlights: Map<number, TranscriptColumnRange[]>,
 	needText: boolean,
 	pieces: SelectionPiece[],
+	visibleStart?: number,
+	visibleEnd?: number,
 ): void {
 	const extractedCells: { text: string; matched: boolean; trimIfUnmatched: boolean }[] = [];
 	let rowHasBoundary = false;
@@ -728,7 +781,18 @@ function collectTableRow(
 		const trimIfUnmatched = isFirstCell || isLastCell || externallyClipped;
 		if (trimIfUnmatched) rowHasBoundary = true;
 
-		const extracted = extractCellSelection(doc, cell, startDocRow, startCol, endDocRow, endCol, highlights, needText);
+		const extracted = extractCellSelection(
+			doc,
+			cell,
+			startDocRow,
+			startCol,
+			endDocRow,
+			endCol,
+			highlights,
+			needText,
+			visibleStart,
+			visibleEnd,
+		);
 		if (extracted.matched) rowMatched = true;
 		if ((isFirstCell || isLastCell) && !extracted.matched) continue;
 		if (needText) {
@@ -741,7 +805,7 @@ function collectTableRow(
 		while (start < end && extractedCells[start]!.trimIfUnmatched && !extractedCells[start]!.matched) start++;
 		while (end > start && extractedCells[end - 1]!.trimIfUnmatched && !extractedCells[end - 1]!.matched) end--;
 		if (start < end) {
-			const cellTexts = extractedCells.slice(start, end).map(c => c.text);
+			const cellTexts = extractedCells.slice(start, end).map(c => serializeTsvCell(c.text));
 			const prev = pieces.at(-1);
 			if (prev && prev.join !== "newline") {
 				pieces[pieces.length - 1] = { ...prev, join: "newline" };
@@ -779,13 +843,26 @@ function collectNonTableSegments(
 		lastJoin = seg.join;
 		hasSegment = true;
 	}
-	if (needText && hasSegment) {
-		pieces.push({
-			text: rowText,
-			join: row.segments.length > 1 ? "newline" : lastJoin,
-			blank: false,
-			lead: false,
-		});
+	if (needText) {
+		if (hasSegment) {
+			pieces.push({
+				text: rowText,
+				join: row.segments.length > 1 ? "newline" : lastJoin,
+				blank: false,
+				lead: false,
+			});
+		} else if (
+			!last.table &&
+			docRow === last.docRow &&
+			docRow > first.docRow &&
+			pieces.length > 0 &&
+			pieces.at(-1)!.join === "newline" &&
+			row.segments.every(seg => !seg.table) &&
+			segments.some(seg => seg.endCol > seg.startCol && last.col <= seg.startCol)
+		) {
+			// Caret sits at the start of this nonempty row after a hard break: preserve that trailing newline.
+			pieces.push({ text: "", join: "newline", blank: false, lead: false });
+		}
 	}
 }
 
@@ -810,6 +887,9 @@ function collectSelection(
 			last.col,
 			highlights,
 			needText,
+			visibleStart,
+			visibleEnd,
+			true,
 		);
 		return { highlights, text };
 	}
@@ -841,7 +921,7 @@ function collectSelection(
 		if (singleTable) {
 			const targetCells = row.segments.filter(seg => seg.table !== undefined && sameTable(singleTable, seg.table));
 			if (targetCells.length === 0) continue;
-			collectTableRow(doc, targetCells, first, last, highlights, needText, pieces);
+			collectTableRow(doc, targetCells, first, last, highlights, needText, pieces, visibleStart, visibleEnd);
 			docRow = targetCells[0]!.table!.bottomRow;
 			continue;
 		}
@@ -862,7 +942,7 @@ function collectSelection(
 			row.segments.every(seg => seg.table !== undefined && sameTable(firstTable, seg.table));
 		if (isPureSingleTable) {
 			if (markTableRowSeen(firstTable)) {
-				collectTableRow(doc, row.segments, first, last, highlights, needText, pieces);
+				collectTableRow(doc, row.segments, first, last, highlights, needText, pieces, visibleStart, visibleEnd);
 			}
 			continue;
 		}
@@ -894,7 +974,7 @@ function collectSelection(
 					first.docRow < docRow ||
 					(first.docRow === docRow && groupCells.some(c => first.col < c.table!.cellEndCol));
 				if (groupEntersOnDocRow && markTableRowSeen(groupTable)) {
-					collectTableRow(doc, groupCells, first, last, highlights, needText, pieces);
+					collectTableRow(doc, groupCells, first, last, highlights, needText, pieces, visibleStart, visibleEnd);
 				}
 			} else {
 				const groupSegs: ResolvedSegment[] = [seg];
@@ -942,7 +1022,15 @@ export class TranscriptPointer {
 	#unit: Unit = "cell";
 	#active = false;
 	#press?: Pointer;
-	#lastClick?: { word: UnitSpan; time: number; count: number };
+	#lastClick?: {
+		readonly pointer: Pointer;
+		readonly cell: UnitSpan;
+		readonly word?: UnitSpan;
+		readonly time: number;
+		readonly count: number;
+		readonly top: number;
+		readonly width: number;
+	};
 	#grab?: number;
 	#thumbRow = 0;
 	#preferredColumn: number | undefined;
@@ -2090,15 +2178,37 @@ export class TranscriptPointer {
 		}
 		this.#preferredColumn = undefined;
 		const pointer = { row, col: mouse.col };
-		const word = spanAt(view, pointer, "word");
-		if (!word) return;
+		const cell = spanAt(view, pointer, "cell");
+		if (!cell) return;
 		const previous = this.#lastClick;
 		const time = this.host.now();
-		const count =
-			previous && time - previous.time <= 500 && sameSpan(previous.word, word) ? (previous.count % 3) + 1 : 1;
-		this.#lastClick = { word, time, count };
+		let count = 1;
+		let word: UnitSpan | undefined;
+		if (previous && time - previous.time <= 500) {
+			if (sameSpan(previous.cell, cell)) {
+				count = (previous.count % 3) + 1;
+				word = previous.word;
+			} else {
+				const prevWord =
+					previous.word ??
+					(previous.top === view.top && previous.width === view.width
+						? spanAt(view, previous.pointer, "word")
+						: undefined);
+				const curWord = spanAt(view, pointer, "word");
+				if (prevWord && curWord && sameSpan(prevWord, curWord)) {
+					count = (previous.count % 3) + 1;
+					word = curWord;
+				}
+			}
+		}
 		this.#unit = count === 2 ? "word" : count === 3 ? "row" : "cell";
-		this.#origin = this.#focus = this.#unit === "word" ? word : spanAt(view, pointer, this.#unit);
+		if (this.#unit === "word") {
+			word ??= spanAt(view, pointer, "word");
+			if (!word) return;
+		}
+		this.#lastClick = { pointer, cell, word, time, count, top: view.top, width: view.width };
+		this.#origin = this.#focus =
+			this.#unit === "cell" ? cell : this.#unit === "word" ? word! : spanAt(view, pointer, "row");
 		this.#press = pointer;
 		this.#active = count > 1;
 	}

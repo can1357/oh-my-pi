@@ -72,15 +72,15 @@ function withPictures(node: UiNode, cx: PaintContext, block: Block): Block {
 	if (pictures.length === 0) return block;
 	const links = toolProps(node).term?.imageLinks;
 	const rows = [...block.rows];
-	const selection: SelectionRow[] | undefined = block.selection ? [...block.selection] : undefined;
+	let selection: SelectionRow[] | undefined = block.selection ? [...block.selection] : undefined;
 	pictures.forEach((picture, i) => {
 		const text = links?.[i]?.text;
 		const label = text ? cx.theme.fg("toolOutput", text) : imageLabel(picture, cx);
-		const picRows = paintImage(picture, cx, label).rows;
-		rows.push("", ...picRows);
+		const painted = paintImage(picture, cx, label);
+		if (!selection && painted.selection) selection = [...selectionRowsOf(block)];
+		rows.push("", ...painted.rows);
 		if (selection) {
-			selection.push(DECORATIVE_ROW);
-			for (let j = 0; j < picRows.length; j++) selection.push(DECORATIVE_ROW);
+			selection.push(DECORATIVE_ROW, ...selectionRowsOf(painted));
 		}
 	});
 	return { ...block, rows, ...(selection ? { selection } : {}) };

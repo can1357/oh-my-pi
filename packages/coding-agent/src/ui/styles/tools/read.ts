@@ -80,7 +80,7 @@ function paintRead(node: UiNode, cx: PaintContext): Block {
 	const output = warnings.length > 0 ? warnings.join("\n") : undefined;
 	if (phase === "markdown") {
 		const md = node.children().find(child => child.kind === "md");
-		const rendered = md && (term?.content ?? "").trim() ? cx.paint(md, Math.max(20, frameInner(width))) : EMPTY_BLOCK;
+		const rendered = md && (term?.content ?? "").trim() ? cx.paint(md, Math.max(1, frameInner(width))) : EMPTY_BLOCK;
 		return markdownCellBlock(
 			cx,
 			{ title, status: "complete", expanded, rendered, ...(output ? { output } : {}) },
