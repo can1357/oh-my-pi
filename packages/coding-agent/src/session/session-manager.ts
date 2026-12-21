@@ -1,4 +1,4 @@
-import type { SessionModelPreset } from "../config/model-settings";
+import { hasSessionModelPresetEdits, type SessionModelPreset } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
@@ -25,6 +25,7 @@ import {
 	isFsError,
 	isRecord,
 	logger,
+	normalizePathForComparison,
 	pathIsWithin,
 	spillIdOfFileName,
 	stringifyJson,
@@ -44,6 +45,7 @@ import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
+import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
 import { ColdStore, readColdTransiently } from "./cold-store";
 import type { CompactionMethod } from "./compaction";
 import {
@@ -706,8 +708,10 @@ export class SessionEntryIndex {
 	 */
 	#withUserTurn = new Set<string>();
 	#treePositionMemo: { generation: number; position: SessionTreePosition | undefined } | undefined;
-	/** Compactions counted over `branch` (a branch memo) up to `scanned`: an append to the leaf scans one entry. */
-	#compactionMemo: { branch: readonly SessionEntry[]; scanned: number; count: number } | undefined;
+	/** Compactions over `branch` (a branch memo) up to `scanned`: an append to the leaf scans one entry. */
+	#compactionMemo:
+		| { branch: readonly SessionEntry[]; scanned: number; count: number; latest: CompactionEntry | null }
+		| undefined;
 	/** Own assistant prompt-cache counters on `branch` since the latest compaction or reset boundary. */
 	#assistantCacheMemo:
 		| { branch: readonly SessionEntry[]; scanned: number; input: number; cacheRead: number; cacheWrite: number }
@@ -854,15 +858,28 @@ export class SessionEntryIndex {
 		return position;
 	}
 
-	/** Compaction entries on the active branch: how many times its context was compacted. */
-	compactionCount(): number {
+	#compactions(): { count: number; latest: CompactionEntry | null } {
 		const branch = this.branchView();
 		let memo = this.#compactionMemo;
-		if (memo?.branch !== branch) memo = this.#compactionMemo = { branch, scanned: 0, count: 0 };
+		if (memo?.branch !== branch) memo = this.#compactionMemo = { branch, scanned: 0, count: 0, latest: null };
 		for (; memo.scanned < branch.length; memo.scanned++) {
-			if (branch[memo.scanned]!.type === "compaction") memo.count++;
+			const entry = branch[memo.scanned]!;
+			if (entry.type === "compaction") {
+				memo.count++;
+				memo.latest = entry;
+			}
 		}
-		return memo.count;
+		return memo;
+	}
+
+	/** Compaction entries on the active branch: how many times its context was compacted. */
+	compactionCount(): number {
+		return this.#compactions().count;
+	}
+
+	/** The newest compaction entry on the active branch, or null. */
+	latestCompaction(): CompactionEntry | null {
+		return this.#compactions().latest;
 	}
 
 	/**
@@ -1223,12 +1240,18 @@ export class SessionPersistenceIndeterminateError extends AggregateError {
 	readonly recoveryErrors: readonly Error[];
 
 	constructor(operationError: Error, recoveryErrors: readonly Error[]) {
+		// A failed repair of an already indeterminate session names the failure that started it, not the
+		// latched report, which would nest one level deeper on every retry.
+		const cause =
+			operationError instanceof SessionPersistenceIndeterminateError
+				? operationError.operationError
+				: operationError;
 		super(
-			[operationError, ...recoveryErrors],
-			`Session persistence is indeterminate after "${operationError.message}" and authoritative repair failed.`,
+			[cause, ...recoveryErrors],
+			`Session persistence is indeterminate after "${cause.message}" and authoritative repair failed.`,
 		);
 		this.name = "SessionPersistenceIndeterminateError";
-		this.operationError = operationError;
+		this.operationError = cause;
 		this.recoveryErrors = [...recoveryErrors];
 	}
 }
@@ -3268,12 +3291,16 @@ export class SessionManager {
 		// cannot enter. Keep the current cwd so the session stays where the
 		// user already is.
 		const headerCwd = header.cwd ? path.resolve(header.cwd) : undefined;
-		if (headerCwd && headerCwd !== path.resolve(this.#cwd) && (await directoryIsEnterable(headerCwd))) {
+		// A symlink spelling of the runtime cwd (`/tmp/x` vs `/private/tmp/x`) is the same
+		// directory: keep the runtime spelling so later cwd checks still match it (#23311).
+		const movesCwd =
+			headerCwd !== undefined && normalizePathForComparison(headerCwd) !== normalizePathForComparison(this.#cwd);
+		if (headerCwd && movesCwd && (await directoryIsEnterable(headerCwd))) {
 			this.#cwd = headerCwd;
 			this.#sessionDir = path.dirname(resolvedSessionFile);
 			this.#fallbackRuntimeOnly = false;
 			this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
-		} else if (headerCwd && headerCwd !== path.resolve(this.#cwd)) {
+		} else if (movesCwd) {
 			// Header cwd not enterable: keep runtime cwd but mark fallback
 			// so workspace changes stay runtime-only until the transcript
 			// is relocated.
@@ -4790,17 +4817,22 @@ export class SessionManager {
 	}
 
 	/**
-	 * Append the session's model preset (`null`: it left its preset) as a child of the current leaf,
-	 * then advance the leaf.
+	 * Append the session's model preset (`null`: it is on none and holds no edits) as a child of the
+	 * current leaf, then advance the leaf. Edits made on no preset record `preset: null` with them.
 	 */
 	appendModelPreset(preset: SessionModelPreset | null): void {
-		this.#recordEntry({ type: "model_preset", ...this.#freshEntryFields(), ...(preset ?? { preset: null }) });
+		this.#recordEntry({
+			type: "model_preset",
+			...this.#freshEntryFields(),
+			...preset,
+			preset: preset?.preset ?? null,
+		});
 	}
 
 	/**
-	 * The model preset the active branch last recorded: `null` when it left its preset, undefined
-	 * when it never recorded one. A session file can hold anything: malformed entries are skipped,
-	 * malformed role selectors and thinking levels dropped.
+	 * The model preset the active branch last recorded: `null` when it left its preset without edits
+	 * of its own, undefined when it never recorded one. A session file can hold anything: malformed
+	 * entries are skipped, malformed role selectors and thinking levels dropped.
 	 */
 	getModelPreset(): SessionModelPreset | null | undefined {
 		const entry = this.getBranch().findLast(
@@ -4808,8 +4840,7 @@ export class SessionManager {
 				candidate.type === "model_preset" && (candidate.preset === null || typeof candidate.preset === "string"),
 		);
 		if (entry?.type !== "model_preset") return undefined;
-		if (entry.preset === null) return null;
-		const preset: SessionModelPreset = { preset: entry.preset };
+		const preset: SessionModelPreset = entry.preset === null ? {} : { preset: entry.preset };
 		if (isRecord(entry.roles)) {
 			const roles: Record<string, string | null> = {};
 			for (const [role, value] of Object.entries(entry.roles)) {
@@ -4820,6 +4851,7 @@ export class SessionManager {
 		if (cfgDefaultThinkingLevel.accepts(entry.defaultThinkingLevel)) {
 			preset.defaultThinkingLevel = entry.defaultThinkingLevel;
 		}
+		if (preset.preset === undefined && !hasSessionModelPresetEdits(preset)) return null;
 		return preset;
 	}
 
@@ -4961,20 +4993,24 @@ export class SessionManager {
 			this.#cold ??= ColdStore.open(path.dirname(sessionFile)) ?? null;
 			if (!this.#cold) return;
 			const message = entry.message;
+			let stowed = false;
 			switch (message.role) {
 				case "assistant":
-					this.#cold.stow(message, "content");
-					this.#cold.stow(message, "providerPayload");
+					stowed = this.#cold.stow(message, "content");
+					stowed = this.#cold.stow(message, "providerPayload") || stowed;
 					break;
 				case "toolResult":
-					this.#cold.stow(message, "content");
+					stowed = this.#cold.stow(message, "content");
 					// Task results stay: the usage index reads their details on every rebuild.
-					if (message.toolName !== "task") this.#cold.stow(message, "details");
+					if (message.toolName !== "task") stowed = this.#cold.stow(message, "details") || stowed;
 					break;
 				case "user":
-					this.#cold.stow(message, "content");
+					stowed = this.#cold.stow(message, "content");
 					break;
 			}
+			// The journal keeps the message alive as a cache key, and its cached model conversion still
+			// references the payload just moved to disk.
+			if (stowed) invalidateMessageCache(message);
 		}
 	}
 
@@ -5137,6 +5173,11 @@ export class SessionManager {
 		return this.#index.compactionCount();
 	}
 
+	/** The active branch's newest compaction entry (the live object, so in-place updates show), or null. */
+	getLatestCompaction(): CompactionEntry | null {
+		return this.#index.latestCompaction();
+	}
+
 	/** All direct children of an entry. */
 	getChildren(parentId: string): SessionEntry[] {
 		return this.#index.childrenOf(parentId);
@@ -5206,10 +5247,15 @@ export class SessionManager {
 		});
 	}
 
-	/** Prompt blocks for a snapcompact archive, budgeted and resolved as {@link buildSessionContext} attaches them. */
-	snapcompactHistoryBlocks(archive: snapcompact.Archive): (TextContent | ImageContent)[] {
+	/** Prompt blocks for a snapcompact archive, budgeted and resolved as {@link buildSessionContext} attaches them:
+	 *  frames past `maxFrameDataBytes` of base64 (the reading model's {@link snapcompact.frameDataBytesBudget}) are
+	 *  omitted, oldest first. */
+	snapcompactHistoryBlocks(archive: snapcompact.Archive, maxFrameDataBytes: number): (TextContent | ImageContent)[] {
 		const resolveFrameData = (data: string) => this.resolveFrameData(data);
-		return snapcompact.historyBlocks(archive, snapcompactHistoryBlockOptions(archive, { resolveFrameData }));
+		return snapcompact.historyBlocks(
+			archive,
+			snapcompactHistoryBlockOptions(archive, { resolveFrameData, maxFrameDataBytes }),
+		);
 	}
 
 	/** A snapcompact frame's payload, read from the blob store when persistence externalized it. */
@@ -5245,6 +5291,16 @@ export class SessionManager {
 		using _writer = this.#moveWriter.enter();
 		if (this.#header.taskPromptCacheKey === key && this.#header.providerPromptCacheKey === undefined) return;
 		this.#header.taskPromptCacheKey = key;
+		this.#header.providerPromptCacheKey = undefined;
+		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+		this.#rewriteRequired = true;
+		await this.#rewriteAtomically();
+	}
+
+	/** Forget an inherited `providerPromptCacheKey` the live session stopped sending; a different key is kept. */
+	async dropProviderPromptCacheKey(key: string): Promise<void> {
+		using _writer = this.#moveWriter.enter();
+		if (this.#header.providerPromptCacheKey !== key) return;
 		this.#header.providerPromptCacheKey = undefined;
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
 		this.#rewriteRequired = true;
@@ -6138,6 +6194,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			perCallModelIdentity: entry.perCallModelIdentity,
 			perCallThinkingLevel: entry.perCallThinkingLevel,
 			...(entry.taskEffortCeiling ? { taskEffortCeiling: true } : undefined),
+			parentEffortCeiling: entry.parentEffortCeiling,
 			retryFallback: entry.retryFallback,
 			readOnly: entry.readOnly,
 			outputSchema: entry.outputSchema,

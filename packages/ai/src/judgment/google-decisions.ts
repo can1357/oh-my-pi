@@ -22,12 +22,7 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { type Answer, idMap, type Question, tokenUsage } from "./types";
-import { finiteNumber, type JudgmentWire } from "./wire";
-
-/** Wire key of the question at `index` in request order. */
-function questionKey(index: number): string {
-	return `q${index}`;
-}
+import { finiteNumber, type JudgmentWire, questionKey } from "./wire";
 
 function encodeQuestion(id: string, question: Question): Record<string, unknown> {
 	switch (question.type) {

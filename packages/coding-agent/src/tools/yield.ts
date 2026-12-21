@@ -257,22 +257,27 @@ function withSectionVariants(dataSchema: Record<string, unknown>): Record<string
 	return description !== undefined ? { description, anyOf: branches } : { anyOf: branches };
 }
 
-function wrapWorkPoolYieldParameters(items: readonly WorkPoolYieldItem[]): Record<string, unknown> {
-	return {
-		type: "object",
-		additionalProperties: false,
-		description: "submit one workpool item outcome",
-		properties: {
-			key: {
-				enum: items.map(item => item.index),
-				description: "1-based workpool item number",
-			},
-			data: { description: "Self-contained outcome and evidence for this item" },
-			error: { type: "string", description: "Failure reason for this item" },
+/**
+ * A workpool worker's `yield` shape, for its whole life. Batch- and mode-independent on purpose: a
+ * retained worker runs many batches and idles between them, and a schema that changed with either
+ * rewrote the worker's whole conversation to its prompt cache. The batch message lists the valid
+ * numbers; {@link resolveWorkPoolYieldItem} enforces them, and a yield outside a batch is refused.
+ */
+const WORK_POOL_YIELD_PARAMETERS: Record<string, unknown> = {
+	type: "object",
+	additionalProperties: false,
+	description: "submit one workpool item outcome",
+	properties: {
+		key: {
+			type: "integer",
+			minimum: 1,
+			description: "1-based number of an item in the current workpool batch",
 		},
-		required: ["key"],
-	};
-}
+		data: { description: "Self-contained outcome and evidence for this item" },
+		error: { type: "string", description: "Failure reason for this item" },
+	},
+	required: ["key"],
+};
 
 function resolveWorkPoolYieldItem(items: readonly WorkPoolYieldItem[], value: unknown): WorkPoolYieldItem {
 	const item =
@@ -360,6 +365,8 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	#hasIncrementalSections = false;
 	readonly #session: ToolSession;
 	readonly #parameters: TSchema;
+	/** A workpool worker: its `yield` is the pooled shape in and out of a batch (see {@link ToolSession.workPoolWorker}). */
+	readonly #workPoolWorker: boolean;
 	#workPoolBatchKey = "";
 	/**
 	 * Item id → id of the tool call whose accepted yield reserved it, or a private token once the next run
@@ -368,19 +375,19 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	readonly #workPoolReservations = new Map<string, string | symbol>();
 
 	get strict(): boolean {
-		return this.#workPoolItems().length === 0 && this.#schemaStrict;
+		return !this.#workPoolWorker && this.#schemaStrict;
 	}
 
 	get description(): string {
 		return prompt.render(yieldDescription, {
 			hasOutputSchema: this.#validate !== undefined,
-			workPoolItems: this.#workPoolItems().length > 0,
+			workPoolItems: this.#workPoolWorker,
 		});
 	}
 
+	/** One schema in and out of pooled mode; the executor enforces which fields each mode takes. */
 	get parameters(): TSchema {
-		const items = this.#workPoolItems();
-		return items.length > 0 ? wrapWorkPoolYieldParameters(items) : this.#parameters;
+		return this.#workPoolWorker ? WORK_POOL_YIELD_PARAMETERS : this.#parameters;
 	}
 
 	constructor(session: ToolSession) {
@@ -469,6 +476,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		this.#knownSectionLabels = knownSectionLabels;
 		this.#isKnownSection = isKnownSection;
 		this.#parameters = parameters;
+		this.#workPoolWorker = session.workPoolWorker === true;
 	}
 
 	/**
@@ -590,10 +598,12 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		if (!isRecord(params)) throw new Error("yield arguments must be an object");
 		const raw = params;
 		const workPoolItems = this.#workPoolItems();
-		assertSupportedRootFields(
-			workPoolItems.length > 0 ? wrapWorkPoolYieldParameters(workPoolItems) : this.#parameters,
-			raw,
-		);
+		assertSupportedRootFields(this.parameters, raw);
+		if (this.#workPoolWorker && workPoolItems.length === 0) {
+			throw new Error(
+				"No workpool batch is active, so there is no item to submit; nothing was submitted. Wait for the next batch message.",
+			);
+		}
 		let workPoolItemId: string | undefined;
 		let yieldType: string | string[] | undefined;
 		// Strict-mode providers send omitted optionals as `null`; treat it as absent.

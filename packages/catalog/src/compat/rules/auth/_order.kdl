@@ -2,18 +2,18 @@
 // (and does not set `show-in-login-list #false`) must appear here; providers
 // without a login flow sort alphabetically after this list. Keep a group's
 // members together, in menu order.
-login-order "google-ai-ultra" "google" "openai-codex" "openai-codex-device" "anthropic" "anthropic-long-lived" \
+login-order "stencil" "google-ai-ultra" "google" "openai-codex" "openai-codex-device" "anthropic" "anthropic-long-lived" \
 	"zai" "zai-coding-plan" "zhipu-coding-plan" "kimi-code-global" "kimi-code" "moonshot" "openrouter" "github-copilot" \
 	"cursor" "devin" "devin-cli" "devin-windsurf" "antigravity-cli" "xai" "xai-oauth" "kiro" "gitlab-duo" "gitlab-duo-agent" \
 	"alibaba-coding-plan" "alibaba-token-plan" "qwen-portal" "aiand" "abliteration" "arkanecloud" "refuseless" "umans" "sakana" \
 	"sambanova" "minimax-code" "minimax-code-cn" "xiaomi" "xiaomi-token-plan-sgp" "xiaomi-token-plan-ams" "xiaomi-token-plan-cn" \
-	"firepass" "fireworks" "cline-pass" "factory-droid" "commandcode" "charm-hyper" "deepseek" "stepfun" "muse-code" "meta" \
+	"firepass" "fireworks" "cline-pass" "commandcode" "charm-hyper" "deepseek" "stepfun" "muse-code" "meta" \
 	"inception" "cerebras" "chutes" "baseten" "helmcode" "together" "nvidia" "novita" "deepinfra" "huggingface" "perplexity" \
 	"modal" "qianfan" "venice" "siliconflow" "siliconflow-cn" "synthetic" "nanogpt" "wafer-serverless" "coreweave" \
 	"vercel-ai-gateway" "cloudflare-ai-gateway" "cloudflare-workers-ai" "snowflake" "litellm" "bifrost" "kilo" "zenmux" \
-	"opencode-zen" "opencode-go" "yolo-auto" "tavily" "kagi" "exa" "parallel" "typesafe" "liquid" "nace" "ollama" "ollama-cloud" \
-	"lm-studio" "llama.cpp" "vllm" "gmi-cloud" "stencil" "singularityapi-dev" "singularityapi-tech" "coralbricks" "coralbricks-subscription" "modular" \
-	"mistral" "scaleway" "otari" "verda"
+	"opencode-zen" "opencode-go" "yolo-auto" "tavily" "kagi" "exa" "parallel" "typesafe" "liquid" "nace" "subq" "ollama" "ollama-cloud" \
+	"lm-studio" "llama.cpp" "vllm" "gmi-cloud" "singularityapi-dev" "singularityapi-tech" "coralbricks" "coralbricks-subscription" "modular" \
+	"mistral" "scaleway" "otari" "verda" "sarvam"
 
 // One vendor's sign-in methods, regions and plans share a row in the interactive
 // `/login` picker, placed where the first member sits in login-order; opening it
