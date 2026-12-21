@@ -5,14 +5,13 @@
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
 import { $which, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
-import {
-	type ContentBlock,
-	type ClientSideConnection,
-	type PromptResponse,
-	RequestError,
-	type SessionConfigOption,
-	type SessionNotification,
-	type Usage as AgyUsage,
+import type {
+	ContentBlock,
+	ClientSideConnection,
+	PromptResponse,
+	SessionConfigOption,
+	SessionNotification,
+	Usage as AgyUsage,
 } from "@oh-my-pi/pi-utils/acp";
 import type {
 	AntigravityCliCheckpoint,
@@ -28,6 +27,7 @@ import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../
 import {
 	type AgyAcpProcess,
 	FINAL_NOTICE,
+	mapAgyError,
 	quotaNotice,
 	rateLimitError,
 	spawnAgyAcp,
@@ -114,6 +114,8 @@ export interface AgyTransportOptions {
 	geminiDir: string;
 	cwd: string;
 	tools: readonly McpToolDefinition[];
+	/** Resolved agy executable, installed before the setup deadline starts. */
+	binary: string;
 	signal: AbortSignal;
 	onCall: McpCallHandler;
 	onUpdate(notification: SessionNotification): void;
@@ -129,6 +131,13 @@ export type AgyScheduler = (delayMs: number, callback: () => void) => AgyTimer;
 
 /** Dependency seam for deterministic ACP lifecycle tests, not an alternative inference API. */
 export interface AgyHostOptions {
+	/**
+	 * Resolves the agy binary, installing the managed release if needed, before the
+	 * ACP setup deadline starts. The download has its own stall timeout and may
+	 * outlast `startupTimeoutMs`; while it waits, the step's stream tracks it as
+	 * local work so the stream watchdog does not read the silence as a stall.
+	 */
+	resolveBinary?: () => Promise<string>;
 	startTransport?: (options: AgyTransportOptions) => Promise<AgyTransport>;
 	holdLimitMs?: number;
 	cancelTimeoutMs?: number;
@@ -250,6 +259,10 @@ export class AgyHost implements ProviderSessionState {
 	constructor(options: AgyHostOptions = {}, session?: AgyHostSession) {
 		this.#session = session;
 		this.#options = {
+			// A host given an injected transport (tests) owns its own binary; only the
+			// production transport needs the managed install resolved here.
+			resolveBinary:
+				options.resolveBinary ?? (options.startTransport ? async () => "agy" : () => resolveAgyBinary()),
 			startTransport: options.startTransport ?? startTransport,
 			holdLimitMs: options.holdLimitMs ?? HOLD_LIMIT_MS,
 			cancelTimeoutMs: options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS,
@@ -325,13 +338,29 @@ export class AgyHost implements ProviderSessionState {
 			const agy = this.#process;
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
+			const locations = new Map<string, string | undefined>();
+			const locate = (id: string): string | undefined => {
+				if (locations.has(id)) return locations.get(id);
+				const found = locateConversation(this.#geminiDir, id);
+				locations.set(id, found);
+				return found;
+			};
+			const hasConversation = (id: string): boolean => {
+				try {
+					return locate(id) !== undefined;
+				} catch (error) {
+					logger.debug("Antigravity CLI conversation store is unreadable", { error: String(error) });
+					return false;
+				}
+			};
+			const recordedLedger = (id: string): Ledger | undefined => this.#recordedLedger(id)?.ledger;
 			const reattached = !this.#ledger ? this.#reattach(context.messages) : undefined;
-			let plan = planTurn(context.messages, this.#ledger);
+			let plan = planTurn(context.messages, this.#ledger, recordedLedger, hasConversation);
 			if (reattached && plan.kind === "resume") {
 				// A failed prompt may have left its input in the store; a checkpoint at the ledger's end rewinds it exactly.
 				// When this session owns the store in the current account directory and no rows follow the checkpoint,
 				// resuming in place preserves the conversation id (and prompt cache) without a fork.
-				const exact = planTurn(context.messages, undefined);
+				const exact = planTurn(context.messages, undefined, recordedLedger, hasConversation);
 				if (exact.kind === "restore" && exact.replay.length === plan.input.length + (plan.toolResult ? 1 : 0)) {
 					if (
 						reattached.ownerMatches &&
@@ -359,7 +388,7 @@ export class AgyHost implements ProviderSessionState {
 				plan.kind === "resume" &&
 				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending && this.#conversation.loaded))
 			) {
-				plan = planTurn(context.messages, undefined);
+				plan = planTurn(context.messages, undefined, recordedLedger, hasConversation);
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (!this.#process || processMoves || credentialChanged) {
@@ -378,7 +407,7 @@ export class AgyHost implements ProviderSessionState {
 				if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
 			} else if (plan.kind === "restore") {
 				try {
-					const from = locateConversation(this.#geminiDir, plan.conversationId);
+					const from = locate(plan.conversationId);
 					if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
 					const { checkpoint, digest } = plan;
 					loadId = this.#own(forkConversation(from, plan.conversationId, this.#geminiDir, { checkpoint, digest }));
@@ -554,11 +583,21 @@ export class AgyHost implements ProviderSessionState {
 			this.#pending = detached;
 			this.#ledger = ledger;
 		}
+		// Resolve the managed binary before arming the ACP setup deadline: a slow
+		// download refreshes its own stall timer on every chunk and may outlast
+		// `startupTimeoutMs`, which still bounds spawning and initialization.
+		// Tracked as local work so the stream watchdog likewise waits it out,
+		// and raced with the step's interruption so a cancelled request does not
+		// wait for an install that continues in the background.
+		const binary = await step.writer.trackLocalWork(
+			Promise.race([this.#options.resolveBinary(), step.interrupted.promise]),
+		);
 		const token = {};
 		const starting = this.#options.startTransport({
 			geminiDir: this.#geminiDir,
 			cwd,
 			tools,
+			binary,
 			signal: step.controller.signal,
 			onCall: async (name, args, id) => {
 				try {
@@ -650,6 +689,18 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
+	/** The ledger recorded for conversation `id` and the account directory that holds it; undefined when unreadable. */
+	#recordedLedger(id: string): { from: string; ledger: Ledger } | undefined {
+		try {
+			const from = locateConversation(this.#geminiDir, id);
+			const ledger = from ? readLedger(from, id) : undefined;
+			return from && ledger ? { from, ledger } : undefined;
+		} catch (error) {
+			logger.debug("Antigravity CLI conversation ledger is unreadable", { error: String(error) });
+			return undefined;
+		}
+	}
+
 	/**
 	 * Without a live ledger, take up the on-disk conversation the newest step ran in, as its
 	 * recorded ledger describes it; `planTurn` resumes it only while that ledger still holds.
@@ -661,15 +712,9 @@ export class AgyHost implements ProviderSessionState {
 		// Only another live conversation keeps the host. A stopped one yields, such as a fork whose first
 		// step failed before any published step named it.
 		if (!id || (this.#conversation?.loaded && this.#conversation.id !== id)) return undefined;
-		let from: string | undefined;
-		let ledger: Ledger | undefined;
-		try {
-			from = locateConversation(this.#geminiDir, id);
-			ledger = from ? readLedger(from, id) : undefined;
-		} catch (error) {
-			logger.debug("Antigravity CLI conversation is not reattachable", { error: String(error) });
-		}
-		if (!ledger) return undefined;
+		const recorded = this.#recordedLedger(id);
+		if (!recorded) return undefined;
+		const { from, ledger } = recorded;
 		const ownerId = this.#session?.ownerId;
 		const ownerMatches = from === this.#geminiDir && ownerId !== undefined && ledger.ownerSessionId === ownerId;
 		if (this.#conversation?.id !== id) this.#conversation = { id, systemKey: "", loaded: false };
@@ -1186,7 +1231,7 @@ function addUsage(total: AgyUsage, usage: AgyUsage): AgyUsage {
 
 /** Production ACP subprocess. Every resource is closed if spawning or setup throws. */
 async function startTransport(options: AgyTransportOptions): Promise<AgyTransport> {
-	const binary = await resolveAgyBinary();
+	const binary = options.binary;
 	options.signal.throwIfAborted();
 	if (!$which("nc")) throw new Error("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
 	await writeAgentDefinition(options.geminiDir, AGENT_NAME, agentDefinition);
@@ -1313,13 +1358,6 @@ export function describeToolArguments(
 	}
 	const message = `Invalid arguments for tool ${name}: ${problem}. Expected schema: ${boundedSchema}`;
 	return message.length > MAX_DIAGNOSTIC_MESSAGE ? `${message.slice(0, MAX_DIAGNOSTIC_MESSAGE)}...` : message;
-}
-
-function mapAgyError(error: unknown): Error {
-	if (error instanceof RequestError && /not logged in|unauthenticated|authentication required/i.test(error.message)) {
-		return new Error("Antigravity CLI is not signed in. Run /login and choose Antigravity CLI.");
-	}
-	return error instanceof Error ? error : new Error(String(error));
 }
 
 function scheduleTimer(delayMs: number, callback: () => void): AgyTimer {
