@@ -214,6 +214,7 @@ describe("startHost optimistic native start in a Tern pane", () => {
 		const stdin = new Stdin();
 		const surface = createSurface(() => ({ main: <text>stale</text> }));
 		const cancelled = new AbortController();
+		const written: string[] = [];
 		let answering = false;
 		const starting = launch(
 			surface,
@@ -224,6 +225,7 @@ describe("startHost optimistic native start in a Tern pane", () => {
 				signal: cancelled.signal,
 				// Once released, the terminal answers each later probe: handing the terminal back waits on one.
 				write: data => {
+					written.push(data);
 					if (answering && data.includes("\x1b[c")) queueMicrotask(() => stdin.emit("data", Buffer.from(DA1)));
 				},
 			},
@@ -237,6 +239,8 @@ describe("startHost optimistic native start in a Tern pane", () => {
 		stdin.emit("data", Buffer.from(HELLO_REPLY + DA1.repeat(3)));
 		await expect(starting).rejects.toThrow("terminal stopped during startup");
 		surface.dispose();
+		expect(written.join("")).not.toContain("\x1b_tsp;o;");
+		expect(written.join("")).not.toContain("stale");
 		expect(stdin.isRaw).toBe(false);
 		expect([nativeRendering(), nativeTspConnection() === connection]).toEqual([true, true]);
 	});

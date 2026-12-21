@@ -2538,6 +2538,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		const initializing = this.#init(options, signal)
 			.catch(error => {
 				if (!signal.aborted) throw error;
+				// The caller is told of a stop, not of a step that failed for its own reason meanwhile.
+				if (error !== signal.reason && !postmortem.isExpectedCleanupError(error)) {
+					logger.warn("Interactive startup failed after a stop", { error: errorMessage(error) });
+				}
 			})
 			.finally(() => {
 				if (this.#initializing === initializing) this.#initializing = undefined;
@@ -2655,8 +2659,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			try {
 				await this.#startShell(options.clearInitialTerminalHistory === true, signal);
 			} catch (error) {
-				signal.throwIfAborted();
-				this.#ownsStartedUi = false;
+				if (!signal.aborted) this.#ownsStartedUi = false;
 				throw error;
 			}
 			signal.throwIfAborted();
@@ -2727,6 +2730,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				);
 				this.showStatus(chat);
 			},
+			signal,
 		});
 		if (signal.aborted) publisher?.dispose();
 		signal.throwIfAborted();
@@ -2787,7 +2791,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// One-shot restore of the unsent draft; text typed during startup stays after it.
 		try {
 			const draft = await logger.time("InteractiveMode.init:draft", () => this.sessionManager.consumeDraft());
-			if (draft && !signal.aborted) {
+			if (draft) {
 				const { composer } = this;
 				composer.setRichText(
 					[draft, composer.richText()],
@@ -4815,13 +4819,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#pendingPlanModelSwitch = false;
 	}
 
-	/** Apply (or defer) the model/thinking change implied by the resolved plan role; not once `signal` aborted. */
+	/** Apply (or defer) the model/thinking change implied by the resolved plan role. */
 	async #applyPlanModelTransition(
 		currentModel: Model | undefined,
 		resolved: ResolvedModelRoleValue,
 		signal?: AbortSignal,
 	): Promise<void> {
-		if (signal?.aborted) return;
 		const transition = resolvePlanModelTransition(currentModel, resolved, this.session.isStreaming);
 		if (transition.kind !== "apply" || !transition.deferred) this.#clearPendingPlanModelSwitch();
 		if (transition.kind === "thinking") {
@@ -4976,6 +4979,9 @@ export class InteractiveMode implements InteractiveModeContext {
 						: undefined,
 					signal,
 				});
+			} else {
+				// A start stopped inside the entry kept vibe on without reporting it.
+				this.#updateVibeModeStatus();
 			}
 			return;
 		}
@@ -5020,7 +5026,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/**
 	 * Enter plan mode. A startup stopped (`signal`) before the session's switch begins enters nothing. Once the switch
-	 * began, it completes and is journaled for whatever takes the session over, but the mode adds nothing to it.
+	 * began, its tools, model and journal entry complete for whatever takes the session over: a restore of the journaled
+	 * mode does not apply the plan model again. The stopped mode reports none of it.
 	 */
 	async #enterPlanMode(options?: {
 		planFilePath?: string;

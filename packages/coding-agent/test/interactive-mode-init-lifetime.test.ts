@@ -1,4 +1,4 @@
-import { expect, it, onTestFinished, vi } from "bun:test";
+import { expect, it, type Mock, onTestFinished, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -13,11 +13,15 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import { hintUsage } from "@oh-my-pi/pi-coding-agent/utils/usage-counter";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
+import { IpcServer } from "@oh-my-pi/pi-natives";
 import { activeTerminalDriver } from "@oh-my-pi/pi-tui/driver/session";
 import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import * as themeLoader from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { getProjectDir, postmortem, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, logger, postmortem, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { streamSocketEndpoint } from "../src/stream/paths";
+import { STREAM_LOCAL_PROTO } from "../src/stream/protocol";
+import { StreamRedactor } from "../src/stream/redactor";
 import { initTheme, onThemeChange, setTheme } from "../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 import { captureTerminalWrites } from "./helpers/Ucodingagen27";
@@ -358,7 +362,14 @@ it("drops an event that waited on a start the stop ended", async () => {
 	const starting = init();
 	await c.wait(start.entered);
 	const working = vi.spyOn(mode, "ensureWorkingRow");
+	const joined = Promise.withResolvers<void>();
+	const join = mode.init.bind(mode);
+	vi.spyOn(mode, "init").mockImplementation(options => {
+		joined.resolve();
+		return join(options);
+	});
 	const delivered = c.observe(mode.eventController.dispatchSessionEvent({ type: "agent_start" }));
+	await c.wait(joined.promise);
 	mode.stop();
 	start.release();
 	await c.wait(Promise.all([starting, delivered]));
@@ -519,9 +530,18 @@ function holdPlanTools(c: InitCase, session: TestSessionContext["session"]): Hol
 	return tools;
 }
 
-it("adds nothing to a startup plan entry whose tool switch the stop interrupted", async () => {
+/** What the status line's modes come to after every call of the spied `setModes`. */
+function shownModes(setModes: Mock<InteractiveMode["statusLine"]["setModes"]>): object {
+	return Object.assign({}, ...setModes.mock.calls.map(([update]) => update));
+}
+
+it("completes a startup plan entry whose tool switch the stop interrupted, and reports it to the next start", async () => {
 	const c = await startCase();
-	const { mode, session, runner, init } = await createMode(c, () => {}, { "plan.defaultOnStartup": true });
+	const { mode, session, sessionManager, runner, init } = await createMode(c, () => {}, {
+		"plan.defaultOnStartup": true,
+	});
+	// A session that records its model keeps the plan role's across a restore.
+	sessionManager.appendModelChange(`${session.model!.provider}/${session.model!.id}`);
 	const tools = holdPlanTools(c, session);
 	// The plan role keeps the model and sets the effort: the entry then changes only the thinking level.
 	vi.spyOn(session, "resolveRoleModelWithThinking").mockReturnValue({
@@ -539,7 +559,6 @@ it("adds nothing to a startup plan entry whose tool switch the stop interrupted"
 	c.restore(() => Reflect.deleteProperty(session, "isStreaming"));
 	const handler = vi.spyOn(session, "setPlanProposalHandler");
 	const context = vi.spyOn(session, "sendPlanModeContext").mockResolvedValue(undefined);
-	const thinking = vi.spyOn(session, "setThinkingLevel");
 	const modes = vi.spyOn(mode.statusLine, "setModes");
 	const status = vi.spyOn(mode, "showStatus");
 	const emitted = vi.spyOn(runner!, "emit");
@@ -548,12 +567,17 @@ it("adds nothing to a startup plan entry whose tool switch the stop interrupted"
 	streaming = false;
 	expect(handler).not.toHaveBeenCalled();
 	expect(context).not.toHaveBeenCalled();
-	expect(thinking).not.toHaveBeenCalled();
 	expect(modes).not.toHaveBeenCalled();
 	expect(status).not.toHaveBeenCalled();
 	expect(emitted.mock.calls.map(([event]) => event.type)).not.toContain("mode_changed");
-	// The session's own switch completes: plan mode stays recorded for whatever takes the session over.
 	expect(session.getPlanModeState()?.enabled).toBe(true);
+	expect(session.configuredThinkingLevel()).toBe(ThinkingLevel.High);
+	expect(sessionManager.buildSessionContext().mode).toBe("plan");
+
+	await c.wait(init());
+	expect(mode.planModeEnabled).toBe(true);
+	expect(session.configuredThinkingLevel()).toBe(ThinkingLevel.High);
+	expect(shownModes(modes)).toMatchObject({ plan: true });
 });
 
 it("starts no plan tool switch once the stop lands while startup resolves the plan file", async () => {
@@ -597,7 +621,7 @@ it("warns about no plan model a stopped startup failed to load", async () => {
 });
 
 it.each(["plan", "vibe", "goal"] as const)(
-	"restores a recorded %s mode without reporting it once the stop interrupted the restore",
+	"leaves the report of a recorded %s mode to the next start once the stop interrupted its restore",
 	async recorded => {
 		const c = await startCase();
 		const { mode, session, sessionManager, init } = await createMode(c);
@@ -638,18 +662,84 @@ it.each(["plan", "vibe", "goal"] as const)(
 		await c.wait(starting);
 		expect(modes).not.toHaveBeenCalled();
 		expect(status).not.toHaveBeenCalled();
+		// A goal comes back paused: its next turn waits for the user.
+		const restored = {
+			plan: [mode.planModeEnabled, session.getPlanModeState()?.enabled],
+			vibe: [mode.vibeModeEnabled, session.getVibeModeState()?.enabled],
+			goal: [mode.goalModePaused, session.getGoalModeState()?.goal.status === "paused"],
+		};
+		expect(restored[recorded]).toEqual([true, true]);
+		expect(sessionManager.buildSessionContext().mode).toBe(recorded === "goal" ? "goal_paused" : recorded);
+
+		await c.wait(init());
+		const reported = { plan: { plan: true }, vibe: { vibe: true }, goal: { goal: { enabled: false, paused: true } } };
+		expect(shownModes(modes)).toMatchObject(reported[recorded]);
 	},
 );
 
-it("leaves the composer alone when the stop lands while startup reads the saved draft", async () => {
+it("connects no stream publisher once the stop lands while startup loads its redactor", async () => {
+	const c = await startCase();
+	const { mode, sessionManager, init } = await createMode(c);
+	await c.acquire(
+		streamSocketEndpoint(sessionManager.getCwd()).then(endpoint =>
+			IpcServer.listen(endpoint, { framing: "lines" }, peer =>
+				peer.start(
+					() => {
+						peer.send(JSON.stringify({ t: "welcome", proto: STREAM_LOCAL_PROTO, channel: "test", url: "test" }));
+						peer.send(JSON.stringify({ t: "chat", msg: { name: "viewer", text: "late chat" } }));
+					},
+					() => {},
+				),
+			),
+		),
+		server => server.close(),
+	);
+	const redactor = new Hold(c);
+	const load = StreamRedactor.load.bind(StreamRedactor);
+	vi.spyOn(StreamRedactor, "load").mockImplementation(async (...args) => redactor.pass(await load(...args)));
+	const starting = init();
+	await c.wait(redactor.entered);
+	mode.stop();
+	const modes = vi.spyOn(mode.statusLine, "setModes");
+	const status = vi.spyOn(mode, "showStatus");
+	redactor.release();
+	await c.wait(starting);
+	expect(modes).not.toHaveBeenCalled();
+	expect(status).not.toHaveBeenCalled();
+});
+
+it("logs a terminal hand-back that failed in a stopped start", async () => {
+	const c = await startCase();
+	const { mode, term, init } = await createMode(c);
+	const entered = Promise.withResolvers<void>();
+	const startShell = mode.shell.start.bind(mode.shell);
+	vi.spyOn(mode.shell, "start").mockImplementation(options => {
+		const started = startShell(options);
+		entered.resolve();
+		return started;
+	});
+	const warned = vi.spyOn(logger, "warn");
+	const starting = init();
+	await c.wait(entered.promise);
+	vi.spyOn(term.memory.options.sink!, "flush").mockRejectedValue(new Error("the terminal went away"));
+	mode.stop();
+	await c.wait(starting);
+	expect(warned.mock.calls.map(([, fields]) => fields?.error)).toEqual(["the terminal went away"]);
+});
+
+it("keeps the saved draft for the next start when the stop lands while startup reads it", async () => {
 	const c = await startCase();
 	const { mode, sessionManager, init } = await createMode(c);
 	const reading = new Hold(c);
-	vi.spyOn(sessionManager, "consumeDraft").mockImplementation(() => reading.pass("draft of the last run"));
+	// The read deletes the draft: the next start finds none.
+	vi.spyOn(sessionManager, "consumeDraft")
+		.mockResolvedValue(null)
+		.mockImplementationOnce(() => reading.pass("draft of the last run"));
 	const starting = init();
 	await c.wait(reading.entered);
 	mode.stop();
 	reading.release();
 	await c.wait(starting);
-	expect(mode.composer.text()).not.toContain("draft of the last run");
+	await c.wait(init());
+	expect(mode.composer.text()).toBe("draft of the last run");
 });
