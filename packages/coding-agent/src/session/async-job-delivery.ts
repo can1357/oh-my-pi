@@ -16,7 +16,7 @@ import type { AsyncJob, AsyncJobType } from "../async";
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
 import tanResultTemplate from "../prompts/system/tan-result.md" with { type: "text" };
 import type { StructuredSubagentOutput } from "../task/task-details";
-import { escapeHarnessTags } from "./harness-tags";
+import { escapeHarnessTags, harnessTagEscapes } from "./harness-tags";
 import {
 	type CustomMessage,
 	type NormalizedCustomMessagePayload,
@@ -74,7 +74,17 @@ type AsyncResultJobDetails = {
 	meta?: OutputMeta;
 	/** Full structured payload (source/mode/status/data/error), when the job used an output schema. */
 	schema?: StructuredSubagentOutput;
+	/** Where the delivery's text carries this job's output. */
+	output?: AsyncResultOutput;
 };
+
+/** Where an `async-result` message's text (its first text part) carries one job's output, as UTF-16 offsets. */
+export interface AsyncResultOutput {
+	start: number;
+	end: number;
+	/** Offsets in the output of each `&lt;` that escapes a harness tag (`escapeHarnessTags`); absent when none does. */
+	escapes?: number[];
+}
 
 export type AsyncResultDetails = {
 	jobs: AsyncResultJobDetails[];
@@ -211,12 +221,16 @@ export function buildAsyncResultBatchMessage(
 		const headerLabel = command === undefined ? entry.job?.label : commandIdentity(command);
 		const exitCode = entry.job?.latestDetails?.exitCode;
 		const tail = entry.job && unseenTerminalOutput(entry.job, entry.job.ownerId ?? "", manager);
+		const output = tail ? `${entry.result}\n${tail}` : entry.result;
+		const result = escapeHarnessTags(output);
 		return {
 			jobId: entry.jobId,
 			agentUrlId,
 			showAgentUrl: handles === "agent",
 			showHistoryUrl: handles === "history",
-			result: escapeHarnessTags(tail ? `${entry.result}\n${tail}` : entry.result),
+			result,
+			// Escaping lengthens the text, so an unchanged length means nothing was escaped.
+			escapes: result.length === output.length ? undefined : harnessTagEscapes(output),
 			type: entry.job?.type,
 			status: entry.job?.status,
 			agentId: entry.job?.agentId,
@@ -237,26 +251,31 @@ export function buildAsyncResultBatchMessage(
 			schemaValid: structured?.status === "valid",
 		};
 	});
+	const { text, ranges } = prompt.renderTracked(asyncResultTemplate, { multiple: jobs.length > 1, jobs }, jobs);
 	const details: AsyncResultDetails = {
 		meta: { source: { type: "report", value: "background job delivery" } },
-		jobs: jobs.map(job => ({
-			jobId: job.jobId,
-			type: job.type,
-			status: job.status,
-			agentId: job.agentId,
-			label: job.label,
-			...(job.intent ? { intent: job.intent } : {}),
-			...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
-			durationMs: job.durationMs,
-			...(job.holdsRun === false ? { holdsRun: false } : {}),
-			...(job.meta ? { meta: job.meta } : {}),
-			...(job.structured ? { schema: job.structured } : {}),
-		})),
+		jobs: jobs.map((job, index) => {
+			// An agent link or structured-output note ends a job's range after its result.
+			const output =
+				job.showAgentUrl || job.showHistoryUrl || job.schemaStatus
+					? undefined
+					: recordedOutput(text, ranges[index], job.result, job.escapes);
+			return {
+				jobId: job.jobId,
+				type: job.type,
+				status: job.status,
+				agentId: job.agentId,
+				label: job.label,
+				...(job.intent ? { intent: job.intent } : {}),
+				...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
+				durationMs: job.durationMs,
+				...(job.holdsRun === false ? { holdsRun: false } : {}),
+				...(job.meta ? { meta: job.meta } : {}),
+				...(job.structured ? { schema: job.structured } : {}),
+				...(output ? { output } : {}),
+			};
+		}),
 	};
-	const text = prompt.render(asyncResultTemplate, {
-		multiple: jobs.length > 1,
-		jobs,
-	});
 	const images = entries.flatMap(entry => entry.job?.latestDetails?.images ?? []);
 	return {
 		role: "custom",
@@ -267,4 +286,31 @@ export function buildAsyncResultBatchMessage(
 		details,
 		timestamp: Date.now(),
 	};
+}
+
+/**
+ * Where a job's escaped `result` sits in the delivery `text`, found within the one range `rendered`
+ * reports for that job (`prompt.renderTracked`: its first to last non-blank line), which the result
+ * must end: a heading before it that repeats the result is never taken for it. Blank lines at the
+ * result's edges, which rendering drops, are left out; `escapes` ({@link AsyncResultOutput}) follow.
+ * An empty result is an empty range.
+ */
+function recordedOutput(
+	text: string,
+	rendered: readonly prompt.ItemRange[] | undefined,
+	result: string,
+	escapes: readonly number[] | undefined,
+): AsyncResultOutput | undefined {
+	// A blank line is one without a non-whitespace character (`\r` included), as the renderer reads it.
+	const lead = /^(?:[^\S\n]*\n)*/.exec(result)![0].length;
+	const output = result.slice(lead).trimEnd();
+	if (output === "") return { start: 0, end: 0 };
+	if (rendered?.length !== 1) return undefined;
+	const from = rendered[0]!.start;
+	let end = rendered[0]!.end;
+	while (end > from && /\s/.test(text[end - 1]!)) end--;
+	const start = end - output.length;
+	if (start < from || !text.startsWith(output, start)) return undefined;
+	const shifted = escapes?.flatMap(at => (at >= lead && at < lead + output.length ? [at - lead] : []));
+	return { start, end, ...(shifted?.length ? { escapes: shifted } : {}) };
 }

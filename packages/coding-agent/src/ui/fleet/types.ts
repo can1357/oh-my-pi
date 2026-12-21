@@ -65,15 +65,15 @@ export const FLEET_RECEIPT_MESSAGE_TYPE = "fleet-receipt";
 export const FLEET_SENT_MESSAGE_TYPE = "fleet-sent";
 
 /**
- * What a receipt shows (`omp.fleet.receipt`, `ui/fleet/thread.tsx`): a finished background
- * agent's, recorded as a `fleet-receipt` message, or a background job's in its `async-result`
+ * What a receipt shows (`omp.fleet.receipt`, a job's `omp.job.receipt`, `ui/fleet/thread.tsx`): a
+ * finished background agent's, recorded as a `fleet-receipt` message, or a background job's in its `async-result`
  * delivery. A recorded one's `kind` is always `agent` now: `job` receipts are in sessions recorded
  * before, and are not drawn (the job's `async-result` draws its receipt).
  */
 export interface Receipt {
 	/** What its buttons act on: the agent's id, or the job's. */
 	readonly ref: string;
-	/** Show opens an agent's chat, or unfolds a job at its tool card. */
+	/** Show opens an agent's chat; a job's heading unfolds its recorded output instead. */
 	readonly kind: "agent" | "job";
 	readonly name: string;
 	readonly status: "done" | "failed" | "stopped";

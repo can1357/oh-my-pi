@@ -4,16 +4,20 @@
  * - an unfolded agent's children (`omp.agent.tail`, `omp.agent.out`, `omp.agent.acts`),
  *   after its task card row's own;
  * - the thread actions of a job's tool card (`omp.job.acts`: Cancel or Re-run, Fold);
- * - a finished item's receipt (`omp.fleet.receipt`);
+ * - a finished agent's receipt (`omp.fleet.receipt`), and a finished job's (`omp.job.receipt`):
+ *   one heading that discloses the output its delivery recorded;
  * - a draft sent to an addressed agent (`omp.fleet.sent`: "You → UxDialogs: …").
  *
  * Buttons carry `<act>=<ref>`; nothing under them handles the act, so it reaches the
  * transcript's action handler, which routes it to the tray feed or the composer.
  */
-import type { JSXNode } from "@oh-my-pi/pi-tui";
+import type { JSXNode, Reactive } from "@oh-my-pi/pi-tui";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { formatCost } from "../../modes/view-model/overlays/agent-hub-renderer";
+import { PREVIEW_LIMITS } from "../../utils/render-utils";
 import { TRAY_GLYPHS } from "../dock/tray";
+import { RunOutput } from "../tools/run";
+import { cardExpansion } from "../transcript/expansion";
 import type { AgentThread, FleetSentDetails, Receipt } from "./types";
 
 /** A fleet row's button: `act` is `<act>=<ref>`. */
@@ -124,20 +128,63 @@ export function receiptText(details: Receipt): string {
 }
 
 /**
- * A finished background agent's or job's receipt: Show (an agent's chat, a job's tool card) and,
- * once it failed, Retry (Re-run for a job).
+ * A finished background agent's receipt: Show (its chat) and, once it failed, Retry. A finished
+ * job's receipt is one full-width heading that unfolds the output its delivery recorded (a
+ * heading with nothing recorded does not unfold), and Re-run once it failed.
  */
-export function FleetReceipt(props: { readonly details: Receipt }): JSXNode {
+export function FleetReceipt(props: {
+	readonly details: Receipt;
+	/** A job's recorded output; absent when its delivery recorded none. */
+	readonly output?: string;
+	/** The transcript-wide expansion a job's output follows until its heading is toggled (default folded). */
+	readonly expanded?: Reactive<boolean>;
+}): JSXNode {
 	const details = props.details;
 	const meta = receiptMeta(details);
 	const job = details.kind === "job";
-	const buttons: FleetButton[] = [
-		{ key: "show", text: "Show", act: `${job ? "tray.thread" : "tray.open"}=${details.ref}` },
-	];
-	if (details.status === "failed") {
-		const text = job ? "Re-run" : "Retry";
-		buttons.push({ key: "retry", text, act: `tray.retry=${details.ref}`, variant: "primary" });
+	const retry: FleetButton[] =
+		details.status === "failed"
+			? [{ key: "retry", text: job ? "Re-run" : "Retry", act: `tray.retry=${details.ref}`, variant: "primary" }]
+			: [];
+	if (job) {
+		const output = props.output || undefined;
+		const fold = output === undefined ? undefined : cardExpansion(props.expanded ?? false);
+		return (
+			<row
+				role="omp.job.receipt"
+				propRef={details.ref}
+				gap="xs"
+				align="start"
+				aria={receiptText(details).replace("\n", ", ")}
+			>
+				<card
+					key="head"
+					role="omp.job.receipt.head"
+					variant="bare"
+					grow={1}
+					shrink={1}
+					icon={details.status === "done" ? "check" : "x-circle"}
+					{...(details.status === "failed" ? { tone: "error" as const } : {})}
+					head={[
+						{ t: details.name, s: "strong" },
+						{ t: ` ${RECEIPT_VERBS[details.status]}`, s: details.status === "failed" ? "error" : "muted" },
+						...(details.summary ? [{ t: `  ${details.summary}`, s: "dim" }] : []),
+					]}
+					{...(meta ? { meta } : {})}
+					{...(fold ? { collapsible: true, collapsed: () => !fold.expanded(), onToggle: fold.toggle } : {})}
+				>
+					{() =>
+						fold?.expanded() &&
+						output !== undefined && (
+							<RunOutput output={output} role="omp.wait.output" previewLines={PREVIEW_LIMITS.OUTPUT_EXPANDED} />
+						)
+					}
+				</card>
+				<FleetButtons buttons={retry} role="omp.fleet.receipt.acts" />
+			</row>
+		);
 	}
+	const buttons: FleetButton[] = [{ key: "show", text: "Show", act: `tray.open=${details.ref}` }, ...retry];
 	return (
 		<col
 			role="omp.fleet.receipt"
