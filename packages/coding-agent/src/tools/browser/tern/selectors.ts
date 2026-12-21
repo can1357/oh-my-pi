@@ -19,7 +19,7 @@ export type TernSelector =
 	| { engine: "pierce"; query: string }
 	| { engine: TernSemanticEngine; query: string }
 	/** `eN` from the last `ariaSnapshot` in this document. */
-	| { engine: "ariaRef"; ref: string }
+	| { engine: "ariaRef"; ref: string; snapshotId?: string }
 	/** Numeric id from the last `observe()` in this document. */
 	| { engine: "id"; id: number }
 	/** Element marked by the kit's `mark()`. */

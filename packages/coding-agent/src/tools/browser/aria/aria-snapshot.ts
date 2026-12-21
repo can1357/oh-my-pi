@@ -17,6 +17,8 @@ export interface AriaSnapshotOptions extends SnapshotPostProcessOptions {
 	boxes?: boolean;
 	/** Return a revisioned full, unchanged, or delta result. */
 	diff?: boolean;
+	/** Internal identity for a snapshot whose refs will be used after judging it. */
+	snapshotId?: string;
 }
 
 /** Raw snapshot text and resolved link destinations produced in a browser realm. */
@@ -24,6 +26,9 @@ export interface AriaSnapshotPayload {
 	snapshot: string;
 	hrefs: Record<string, string>;
 }
+
+/** Stored in the same realm as the refs, and cleared by every unbound capture. */
+export const ARIA_SNAPSHOT_ID_KEY = "__ompAriaSnapshotId";
 
 /** Runs the CJS bundle in a throwaway module scope; nothing is installed on `window`. */
 const BUNDLE_SCOPE = `var module = { exports: {} };\n${ariaBundle}\n`;
@@ -44,11 +49,20 @@ function buildEvaluator(params: string[], body: string): (...args: unknown[]) =>
 
 // Handles (root) must stay top-level args: Puppeteer only unwraps JSHandles
 // passed positionally to page.evaluate, never ones nested inside an object.
-const evaluateAriaSnapshot = buildEvaluator(["root", "request"], "return module.exports.ariaSnapshot(root, request);");
-const evaluateResolveRef = buildEvaluator(["ref"], "return module.exports.resolveAriaRef(ref);");
+const captureSnapshot = (root: string, request: string) =>
+	`(document[${JSON.stringify(ARIA_SNAPSHOT_ID_KEY)}]=${request}.snapshotId,module.exports.ariaSnapshot(${root},${request}))`;
+const evaluateAriaSnapshot = buildEvaluator(["root", "request"], `return ${captureSnapshot("root", "request")};`);
+const evaluateResolveRef = buildEvaluator(
+	["ref", "snapshotId"],
+	`return snapshotId === undefined || document[${JSON.stringify(ARIA_SNAPSHOT_ID_KEY)}] === snapshotId ? module.exports.resolveAriaRef(ref) : null;`,
+);
 const evaluateAriaHrefs = buildEvaluator(["refs"], `${collectHrefs("refs")} return hrefs;`);
 
-const snapshotRequest = (options: AriaSnapshotOptions) => ({ depth: options.depth, boxes: options.boxes });
+const snapshotRequest = (options: AriaSnapshotOptions) => ({
+	depth: options.depth,
+	boxes: options.boxes,
+	snapshotId: options.snapshotId,
+});
 
 /**
  * Capture a Playwright-format ARIA snapshot of `root` (or the whole document when null) in `ai`
@@ -68,8 +82,16 @@ export async function captureAriaSnapshot(
 }
 
 /** Resolve a `[ref=eN]` id from the latest snapshot to a live `ElementHandle`, or null when stale. */
-export async function resolveAriaRefHandle(page: Page | Frame, ref: string): Promise<ElementHandle | null> {
-	const handle = (await page.evaluateHandle(evaluateResolveRef as never, ref as never)) as JSHandle;
+export async function resolveAriaRefHandle(
+	page: Page | Frame,
+	ref: string,
+	snapshotId?: string,
+): Promise<ElementHandle | null> {
+	const handle = (await page.evaluateHandle(
+		evaluateResolveRef as never,
+		ref as never,
+		snapshotId as never,
+	)) as JSHandle;
 	const element = handle.asElement();
 	if (!element) await handle.dispose().catch(() => undefined);
 	return element as ElementHandle | null;
@@ -170,7 +192,7 @@ export function parseAriaRefSelector(selector: string): string | null {
  */
 function pageSnapshotScript(selector: string | undefined, options: AriaSnapshotOptions, tail: string): string {
 	const sel = selector ? JSON.stringify(selector) : "null";
-	return `(function(){${BUNDLE_SCOPE}var __sel=${sel};var __root=__sel?document.querySelector(__sel):null;if(__sel&&!__root)throw new Error("tab.ariaSnapshot: selector "+__sel+" matched no element");var snapshot=module.exports.ariaSnapshot(__root,${JSON.stringify(snapshotRequest(options))});${tail}})()`;
+	return `(function(){${BUNDLE_SCOPE}var __sel=${sel};var __root=__sel?document.querySelector(__sel):null;if(__sel&&!__root)throw new Error("tab.ariaSnapshot: selector "+__sel+" matched no element");var request=${JSON.stringify(snapshotRequest(options))};var snapshot=${captureSnapshot("__root", "request")};${tail}})()`;
 }
 
 /** Build the cmux page-world expression returning the ARIA snapshot YAML. */
