@@ -13,7 +13,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgLaunchEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as natives from "@oh-my-pi/pi-natives";
-import type { TaggedProcess } from "@oh-my-pi/pi-natives";
+import type { HeldProcess, TaggedProcess } from "@oh-my-pi/pi-natives";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { IsolatedDaemon } from "./fixtures/daemon-harness";
 import { assistantMessage, useSessionHarness } from "./helpers/agent-session-8";
@@ -492,10 +492,14 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 	it("spares a replacement when the shell releases a held PID during the final lookup", async () => {
 		const session = createSession();
 		const original = sentinel(1, 1, "original", false);
-		const replacement = { ...original, command: "replacement", startedAt: original.startedAt + 1 };
+		const replacement = {
+			...original,
+			command: "replacement",
+			startedAt: original.startedAt + 1,
+		} satisfies TaggedProcess;
 		const stable = sentinel(2, 1, "still held", false);
-		const retained = { pid: stable.pid, detached: true };
-		let held = [{ pid: original.pid, detached: false }, retained];
+		const retained = { pid: stable.pid, detached: true } satisfies HeldProcess;
+		let held: HeldProcess[] = [{ pid: original.pid, detached: false }, retained];
 		const shells = vi.spyOn(bashExecutor, "heldShellProcesses").mockImplementation(() => held);
 		vi.spyOn(natives, "listProcessesWithEnvPrefixAsync").mockResolvedValue([]);
 		vi.spyOn(natives, "processInfoAsync")
