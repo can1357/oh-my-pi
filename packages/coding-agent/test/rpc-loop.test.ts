@@ -390,7 +390,8 @@ describe("RpcLoopController", () => {
 		const flag = path.join(os.tmpdir(), `omp-loop-gate-${process.pid}-${Date.now()}`);
 		const { controller, state, sent, begin } = await fakeLoop({ mode: "prompt" });
 		try {
-			await begin(`--until 'sleep 0.3; test -f ${flag}' go`, "go");
+			// The condition runs in bash, where an unquoted Windows path would lose its backslashes.
+			await begin(`--until 'sleep 0.3; test -f ${flag.replaceAll("\\", "/")}' go`, "go");
 			// A host turn starts while the gate's command runs; the gate says "continue".
 			await waitFor(() => state.idleChecks >= 1);
 			state.hasAdmittedSubmission = true;
