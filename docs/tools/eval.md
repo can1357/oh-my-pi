@@ -206,8 +206,10 @@ absent when the server supplies no structured result; OMP does not infer it from
 JSON-looking text. Error results can also carry structured data, so check
 `hasError` before treating a payload as a successful result.
 
-If an MCP error contains only a JSON object or array, `text` preserves the
-original JSON. For direct tool calls, the model still sees the `Error:` prefix.
+For direct `tool.*` calls, if an MCP error contains only a JSON object or array,
+`text` preserves the original JSON with `hasError: true`. The model still sees
+the `Error:` prefix. Namespaced MCP helpers such as `github.search()` throw the
+model-facing error text, including that `Error:` prefix, on failure.
 
 Otherwise, `text` matches what the model sees, including any JSON echo and output
 truncation notices. Truncation does not trim `details.structuredContent`: code
