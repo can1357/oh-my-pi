@@ -123,6 +123,7 @@ import {
 	discoverSessionAuthStorage as discoverAuthStorage,
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
+import type { ExecutableUpdateMonitor } from "./session/auto-restart";
 import { describePendingToolCalls, recordSessionActivation } from "./session/exit-diagnostics";
 import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
@@ -903,6 +904,10 @@ async function runInteractiveMode(
 		throw error;
 	}
 
+	const autoRestart = mode.createAutoRestartMonitor();
+	await autoRestart?.prime();
+	autoRestart?.start();
+
 	const reportErrors = async (run: () => Promise<unknown>): Promise<void> => {
 		try {
 			await run();
@@ -939,9 +944,25 @@ async function runInteractiveMode(
 		await reportErrors(() => submitCliPrompt(cliPromptHost, message, { streamingBehavior: "steer" }));
 	}
 	mode.settleStartupRun();
+	await runInteractiveInputLoop(mode, autoRestart);
+}
 
-	while (true) {
-		await submitInteractiveInput(mode, session, await mode.getUserInput());
+export async function runInteractiveInputLoop(
+	mode: InteractiveMode,
+	autoRestart?: ExecutableUpdateMonitor,
+): Promise<void> {
+	try {
+		while (true) {
+			const input = await mode.getUserInput(autoRestart);
+			if (input.cancelled && autoRestart?.updatePending) {
+				await mode.restart(autoRestart);
+				if (mode.isShuttingDown) return;
+				continue;
+			}
+			await submitInteractiveInput(mode, mode.session, input);
+		}
+	} finally {
+		autoRestart?.stop();
 	}
 }
 
