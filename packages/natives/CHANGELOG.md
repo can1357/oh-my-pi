@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.7] - 2026-12-21
+
 ### Changed
 
 - On macOS, Windows, and X11, the agent cursor is now a pixel arrow that fills on press, stays outlined until release, and leaves a short trail while dragging ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).

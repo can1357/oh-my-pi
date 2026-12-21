@@ -2,11 +2,12 @@
 
 ## [Unreleased]
 
+## [19.8.7] - 2026-12-21
+
 ### Breaking Changes
 
 - Collab guests no longer run their own turns. Scheduled prompts in the host transcript, `/btw`, and continue or retry actions now run on the host, keeping guest credentials away from the host’s model endpoint.
 - `set_host_tools` now rejects tool names beginning with `mcp__`, which is reserved for MCP tools. Rename host tools that use this prefix ([#23058](https://github.com/can1357/oh-my-pi/issues/23058)).
-- The browser relay now accepts connections only from extensions registered with omp.
 
 ### Added
 
@@ -82,7 +83,6 @@
 - Free OpenCode Go models remain eligible in `retry.fallbackChains` during a long Go usage limit; only paid models are skipped ([#23359](https://github.com/can1357/oh-my-pi/issues/23359)).
 - Edit headers copied from files, pages, or messages are treated as literal text rather than executed as edit operations.
 - Browser and computer helpers treat page-supplied values as data rather than executable code.
-- File previews no longer execute terminal control sequences embedded in file content.
 - Opening URLs on Windows now safely handles typographic quotes when invoking PowerShell.
 - MCP OAuth login now accepts only HTTP and HTTPS authorization URLs.
 - `ask` dialogs wrap long preformatted lines instead of truncating them ([#23339](https://github.com/can1357/oh-my-pi/issues/23339)).
@@ -99,7 +99,6 @@
 - Simultaneous first starts of the auth broker or gateway now share one bearer token, preventing clients from being rejected with HTTP 401 ([#23062](https://github.com/can1357/oh-my-pi/pull/23062) by [@pasquale95](https://github.com/pasquale95)).
 - The draft cursor stays visible and follows edits while tool approval is pending ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 - Tool commands invoked from `bash` after `cd` no longer misinterpret path-like arguments, such as MCP’s `areaPath` or numeric options like `max_per_file`. MCP servers keep their own working directory; use absolute paths to reference files in the shell’s directory ([#22656](https://github.com/can1357/oh-my-pi/issues/22656), [#22738](https://github.com/can1357/oh-my-pi/pull/22738) by [@jefgen](https://github.com/jefgen)).
-- `omp plugin doctor --fix` restores missing user-level marketplace links from cache without deleting plugin settings ([#22873](https://github.com/can1357/oh-my-pi/pull/22873) by [@materemias](https://github.com/materemias)).
 - `edit` consistently rejects remote URLs as add-file targets, and patch previews list actual file changes without mistaking context lines for headers ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95)).
 - Dialogs such as `/mcp add` and the Agent Hub transcript viewer remain responsive when an embedded list or field redraws ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).

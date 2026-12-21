@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.7] - 2026-12-21
+
 ### Changed
 
 - The Chrome relay keeps the pointer highlighted while the mouse button is held, fades drag trails and clears them when switching agents, and uses keycaps and arrows to show key presses and scroll directions ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).

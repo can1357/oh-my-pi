@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.7] - 2026-12-21
+
 ### Changed
 
 - Reduced preparation time for Anthropic requests with large, nested tool arguments ([#23037](https://github.com/can1357/oh-my-pi/pull/23037) by [@itskaism](https://github.com/itskaism)).

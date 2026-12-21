@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.7] - 2026-12-21
+
 ### Breaking Changes
 
 - Agents can now start without a model, and `Agent.setModel(undefined)` clears the current model. Callers must handle `undefined` when reading `AgentState.model`, or use `Agent.requireModel()` to get the model or throw a `No model configured` error ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
