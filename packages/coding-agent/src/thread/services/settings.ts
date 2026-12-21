@@ -34,6 +34,7 @@ import { getActiveRules, onActiveRulesChange, type Rule, setActiveRules } from "
 import { type AnySetting, bindEffects, effectsSettings, lookup as lookupSetting } from "../../config/registry";
 import {
 	isSettingsInitialized,
+	type OverlayLayers,
 	Settings,
 	type SettingsMirrorRefresh,
 	type SettingsMirrorState,
@@ -42,8 +43,28 @@ import {
 import type { AgentStorageApi } from "../../session/agent-storage";
 import type { ThreadId } from "../identity";
 import type { WorkerThreadLink } from "../protocol";
-import { RpcClosedError, type RpcMethod, type RpcServe } from "../rpc";
+import { isRpcProxy, RpcClosedError, type RpcMethod, type RpcServe } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
+import type { SessionSettingsSource } from "../session-mirror";
+
+/** Main-side rebuild recipe of `settings` (see {@link SessionSettingsSource}). */
+export function settingsSource(settings: Settings): SessionSettingsSource {
+	const layers: OverlayLayers[] = [];
+	let current: Settings | undefined = settings;
+	while (current && !isRpcProxy(current)) {
+		layers.push(current.overlayLayers());
+		current = current.overlayParent();
+	}
+	layers.reverse();
+	return { base: current ?? null, layers };
+}
+
+/** Rebuild a `Settings` chain on main from a worker-sent {@link SessionSettingsSource}. */
+export function restoreSettings(source: SessionSettingsSource): Settings {
+	let settings = source.base ?? Settings.isolated();
+	for (const layers of source.layers) settings = settings.restoreOverlay(layers);
+	return settings;
+}
 
 /** Worker-side receiver of main-instance states; returns `false` once its mirror was collected. */
 export type SettingsMirrorListener = (state: SettingsMirrorState) => boolean | Promise<boolean>;

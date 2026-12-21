@@ -78,6 +78,15 @@ import { isLightTheme } from "../ui/theme/service";
 /** Settings layer that supplies an effective value; see {@link Settings.getProvenance}. */
 export type SettingProvenance = "env" | "runtime" | "overlay" | "project" | "global" | "default";
 
+/** Configured settings layer (neither environment variable nor schema default). */
+export type ConfiguredSettingLayer = Exclude<SettingProvenance, "env" | "default">;
+
+/** Instance and own layer supplying a configured setting value; see {@link Settings.provenanceSource}. */
+export interface SettingOrigin {
+	readonly owner: Settings;
+	readonly layer: ConfiguredSettingLayer;
+}
+
 /** How each {@link SettingProvenance} reads in messages. */
 export const PROVENANCE_LABELS: Record<SettingProvenance, string> = {
 	env: "environment variable",
@@ -1084,6 +1093,15 @@ export class Settings {
 		return this.#deepMerge(inherited, own);
 	}
 
+	/** Global and `--config` overlay layers across the parent chain, skipping every project and runtime layer. */
+	#hostLayers(): RawSettings {
+		const own = this.#mergeOwnLayers(
+			{ global: this.#global, project: {}, configOverlay: this.#configOverlay, overrides: {} },
+			{ preset: undefined, operator: true },
+		);
+		return this.#parent ? this.#deepMerge(this.#parent.#hostLayers(), own) : own;
+	}
+
 	/**
 	 * Child view: reads fall through to this instance live (a later edit here reaches the
 	 * child and its listeners), while overrides and later writes stay local and non-persistent.
@@ -1318,18 +1336,46 @@ export class Settings {
 	}
 
 	/**
-	 * Layer supplying the effective value of `setting`, in merge precedence order:
-	 * runtime override → config overlay → project → global → (overlay parent) → schema default.
-	 * A value that merges to `null` is unset and reports `"default"`.
+	 * Instance and own layer supplying the configured value of `setting` (ignoring env).
+	 * Returns `undefined` when unset or merged to `null`.
 	 */
-	getProvenance(setting: AnySetting): SettingProvenance {
-		if (!this.isConfigured(setting)) return "default";
+	provenanceSource(setting: AnySetting): SettingOrigin | undefined {
+		if (!this.isConfigured(setting)) return undefined;
 		const segments = setting.segments;
-		if (getByPath(this.#overrides, segments) !== undefined) return "runtime";
-		if (getByPath(this.#configOverlay, segments) !== undefined) return "overlay";
-		if (getByPath(projectLayerForMerge(this.#project), segments) !== undefined) return "project";
-		if (getByPath(this.#global, segments) !== undefined) return "global";
-		return this.#parent?.getProvenance(setting) ?? "default";
+		if (getByPath(this.#overrides, segments) !== undefined) return { owner: this, layer: "runtime" };
+		if (getByPath(this.#configOverlay, segments) !== undefined) return { owner: this, layer: "overlay" };
+		if (getByPath(projectLayerForMerge(this.#project), segments) !== undefined) {
+			return { owner: this, layer: "project" };
+		}
+		if (getByPath(this.#global, segments) !== undefined) return { owner: this, layer: "global" };
+		return this.#parent?.provenanceSource(setting);
+	}
+
+	getProvenance(setting: AnySetting): SettingProvenance {
+		return this.provenanceSource(setting)?.layer ?? "default";
+	}
+
+	/**
+	 * Raw value of `setting` visible to `origin` (or to host layers only when `origin` is
+	 * `undefined`, for environment-supplied credentials). Non-`project` origins skip every
+	 * `project` layer in the chain; layers above `origin.layer` on `origin.owner` and every
+	 * overlay child below `origin.owner` are excluded.
+	 */
+	trustedRawValue(setting: AnySetting, origin: SettingOrigin | undefined): unknown {
+		if (!origin) return configuredValue(this.#hostLayers(), setting, this.#cwd);
+		const { owner, layer } = origin;
+		const layers = owner.#ownLayers();
+		const capped: OwnLayers = {
+			global: layers.global,
+			project: layer === "project" ? layers.project : {},
+			configOverlay: layer === "overlay" || layer === "runtime" ? layers.configOverlay : {},
+			overrides: layer === "runtime" ? layers.overrides : {},
+		};
+		const own = owner.#mergeOwnLayers(capped, { preset: undefined, operator: layer !== "project" });
+		const merged = owner.#parent
+			? owner.#deepMerge(layer === "project" ? owner.#parent.#mergedView() : owner.#parent.#operatorLayers(), own)
+			: own;
+		return configuredValue(merged, setting, owner.#cwd);
 	}
 
 	/**

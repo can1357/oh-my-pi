@@ -1,6 +1,7 @@
 import type { Api, AuthStorage, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import type { ModelRegistry } from "../../../config/model-registry";
+import type { Settings } from "../../../config/settings";
 import type { StructuredQuery } from "../query";
 import type { SearchProviderId, SearchResponse } from "../types";
 
@@ -86,6 +87,13 @@ export interface SearchParams {
 	 * caller's agent session when available; otherwise omit.
 	 */
 	sessionId?: string;
+	/**
+	 * The session's settings. Providers that read settings (toggles, pacing, endpoints, logins)
+	 * MUST read them from here, never from the process-wide singleton, so a host's other
+	 * sessions cannot leak into this search. Omitted by direct callers, which fall back to
+	 * the process-wide instance.
+	 */
+	settings?: Settings;
 }
 
 /** Base class for web search providers. */
@@ -101,8 +109,9 @@ export abstract class SearchProvider {
 	 * Drives role-chain admission: providers that return `false` are skipped.
 	 * Explicit selection uses {@link isExplicitlyAvailable} instead. The model
 	 * is supplied for providers whose authentication depends on its transport.
+	 * `settings` is the session's settings ({@link SearchParams.settings}).
 	 */
-	abstract isAvailable(authStorage: AuthStorage, model?: Model<Api>): Promise<boolean> | boolean;
+	abstract isAvailable(authStorage: AuthStorage, model?: Model<Api>, settings?: Settings): Promise<boolean> | boolean;
 
 	/**
 	 * Returns `true` when this provider should run when the user explicitly
@@ -113,8 +122,12 @@ export abstract class SearchProvider {
 	 *
 	 * Defaults to mirroring {@link isAvailable}.
 	 */
-	isExplicitlyAvailable(authStorage: AuthStorage, model?: Model<Api>): Promise<boolean> | boolean {
-		return this.isAvailable(authStorage, model);
+	isExplicitlyAvailable(
+		authStorage: AuthStorage,
+		model?: Model<Api>,
+		settings?: Settings,
+	): Promise<boolean> | boolean {
+		return this.isAvailable(authStorage, model, settings);
 	}
 
 	/**

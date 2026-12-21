@@ -46,6 +46,7 @@ import type {
 	WireStreamOptions,
 	WorkerFetch,
 } from "./auth-protocol";
+import { restoreSettings, settingsSource } from "./settings";
 import { ignoreSettle } from "./support";
 
 // `fetch` reports network failures as `TypeError`; keep the class across the bridge.
@@ -151,12 +152,13 @@ function generateImageOnMain(generateImage: ProviderImage): MainGenerateImage {
 
 /** Run a provider `webSearch` hook here for a worker, against this thread's `AuthStorage` and `registry`. */
 function webSearchOnMain(webSearch: ProviderSearch, registry: ModelRegistry): MainWebSearch {
-	return ({ fetchOnWorker, ...params }) =>
+	return ({ fetchOnWorker, settingsSource: wireSettings, ...params }) =>
 		webSearch({
 			...params,
 			authStorage: registry.authStorage,
 			modelRegistry: registry,
 			fetch: fetchOnWorker ? fetchThroughWorker(fetchOnWorker) : undefined,
+			settings: wireSettings ? restoreSettings(wireSettings) : undefined,
 		});
 }
 
@@ -305,8 +307,12 @@ function proxyGenerateImage(onMain: MainGenerateImage): ProviderImage {
 
 /** Worker side: a provider `webSearch` hook that runs on main; thread-bound services stay here. */
 function proxyWebSearch(onMain: MainWebSearch): ProviderSearch {
-	return ({ authStorage: _authStorage, modelRegistry: _modelRegistry, fetch, ...params }) => {
-		const wire: WireSearchParams = fetch ? { ...params, fetchOnWorker: workerFetch(fetch) } : params;
+	return ({ authStorage: _authStorage, modelRegistry: _modelRegistry, fetch, settings, ...params }) => {
+		const wire: WireSearchParams = {
+			...params,
+			...(settings ? { settingsSource: settingsSource(settings) } : {}),
+			...(fetch ? { fetchOnWorker: workerFetch(fetch) } : {}),
+		};
 		return onMain(wire);
 	};
 }

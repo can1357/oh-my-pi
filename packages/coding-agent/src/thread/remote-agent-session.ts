@@ -46,7 +46,7 @@ import { getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManagerApi } from "../async";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
-import { Settings } from "../config/settings";
+import type { Settings } from "../config/settings";
 import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
@@ -54,6 +54,7 @@ import type { GoalModeState } from "../goals/state";
 import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot } from "../modes/view-model/overlays/agent-hub-projection";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { restoreSettings } from "./services/settings";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import {
@@ -487,9 +488,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Main-side equivalent of the child's settings: the mirrored main instance under the child's own overlay layers. */
 	get settings(): Settings {
 		if (this.#settings) return this.#settings;
-		const source = this.#view.settings;
-		let settings = source.base ?? Settings.isolated();
-		for (const layers of source.layers) settings = settings.restoreOverlay(layers);
+		const settings = restoreSettings(this.#view.settings);
 		this.#settings = settings;
 		return settings;
 	}

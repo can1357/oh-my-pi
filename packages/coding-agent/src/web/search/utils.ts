@@ -1,3 +1,14 @@
+import { isSettingsInitialized, Settings, settings } from "../../config/settings";
+
+/**
+ * Settings a search reads: the caller's session instance when it names one, else the
+ * process-wide instance, else a fresh in-memory one (schema defaults and environment only)
+ * so one-shot callers that never call `Settings.init()` still search.
+ */
+export function resolveSearchSettings(sessionSettings?: Settings): Settings {
+	return sessionSettings ?? (isSettingsInitialized() ? settings : Settings.isolated());
+}
+
 /** Calculate age in seconds from an ISO date string. Returns undefined on invalid input. */
 export function dateToAgeSeconds(dateStr: string | null | undefined): number | undefined {
 	if (!dateStr) return undefined;

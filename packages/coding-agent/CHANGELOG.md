@@ -135,6 +135,9 @@
 
 - Images dropped to fit a provider's image count or size limit stay dropped for the rest of the session while that model's prompt cache stays warm, so pruning a result or removing an attachment no longer brings an old image back and rewrites the whole cached prompt.
 - Snapcompact no longer switches an already-sent tool result between frames and text when an earlier image is pruned or a new one arrives, so the provider prompt cache stays warm until the session rewrites its prefix anyway
+### Fixed
+
+- Web search now uses the session's own settings for search engines, timeouts and provider options, so a host running several sessions no longer mixes them, and a one-off search works without loading global settings; a SearXNG login is only sent to the server its own settings name ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.5] - 2026-12-20
 

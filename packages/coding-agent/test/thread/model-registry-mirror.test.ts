@@ -9,7 +9,10 @@ import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry, type ProviderConfigInput } from "../../src/config/model-registry";
+import { Settings } from "../../src/config/settings";
 import { authService, prewarmModelRegistryMirror } from "../../src/thread/services/auth";
+import { settingsThreadService } from "../../src/thread/services/settings";
+import { cfgSearxngEndpoint, cfgSearxngLanguage, cfgSearxngToken } from "../../src/web/settings";
 import { type FetchSeen, scriptedFetch } from "../fixtures/model-registry-mirror-fetch";
 import type { MirrorProbe, StreamRecord } from "../fixtures/model-registry-mirror-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -446,5 +449,84 @@ describe("worker model registry mirror", () => {
 		registry.registerProvider(PROVIDER, runtimeConfig({ apiKeys: [], aborted: false }), SOURCE);
 		await flushToMirrors();
 		expect(await probe.providerModels(registry, PROVIDER)).toBe(mainProviderModels(PROVIDER));
+	});
+
+	it("forwards child overlay and worker-local settings to main-side webSearch hooks", async () => {
+		const seen: Array<{
+			endpoint: string | undefined;
+			language: string | undefined;
+			token: string | undefined;
+			tokenOwnerIsParent: boolean;
+		}> = [];
+		const parent = Settings.isolated({
+			"searxng.endpoint": "https://searx-parent.example",
+			"searxng.token": "test-parent-token",
+			"searxng.language": "en",
+		});
+		const withSettings = await startServiceWorker<MirrorProbe>(
+			new URL("../fixtures/model-registry-mirror-worker.ts", import.meta.url),
+			[settingsThreadService, authService],
+		);
+		try {
+			registry.registerProvider(
+				PROVIDER,
+				{
+					...runtimeConfig({ apiKeys: [], aborted: false }),
+					webSearch: async params => {
+						const active = params.settings!;
+						const tokenOrigin = active.provenanceSource(cfgSearxngToken);
+						seen.push({
+							endpoint: cfgSearxngEndpoint.get(active),
+							language: cfgSearxngLanguage.get(active),
+							token: cfgSearxngToken.get(active),
+							tokenOwnerIsParent: tokenOrigin?.owner === parent,
+						});
+						return { provider: "searxng", sources: [], answer: "ok" };
+					},
+				},
+				SOURCE,
+			);
+			await flushToMirrors();
+
+			expect(
+				await withSettings.probe.webSearch(registry, PROVIDER, "runtime-model", parent, [
+					{ "searxng.endpoint": "https://searx-child.example" },
+				]),
+			).toBe("ok");
+			expect(
+				await withSettings.probe.webSearch(registry, PROVIDER, "runtime-model", parent, [
+					{ "searxng.language": "fr" },
+					{ "searxng.endpoint": "https://searx-grandchild.example" },
+				]),
+			).toBe("ok");
+			expect(
+				await withSettings.probe.webSearch(registry, PROVIDER, "runtime-model", null, [
+					{ "searxng.endpoint": "https://searx-local.example" },
+				]),
+			).toBe("ok");
+
+			expect(seen).toEqual([
+				{
+					endpoint: "https://searx-child.example",
+					language: "en",
+					token: "test-parent-token",
+					tokenOwnerIsParent: true,
+				},
+				{
+					endpoint: "https://searx-grandchild.example",
+					language: "fr",
+					token: "test-parent-token",
+					tokenOwnerIsParent: true,
+				},
+				{
+					endpoint: "https://searx-local.example",
+					language: undefined,
+					token: undefined,
+					tokenOwnerIsParent: false,
+				},
+			]);
+		} finally {
+			await withSettings.stop();
+		}
 	});
 });

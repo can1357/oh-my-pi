@@ -3,9 +3,11 @@ import { Type } from "@oh-my-pi/omptype/typebox";
 import { type AgentTool, normalizeTools } from "@oh-my-pi/pi-agent-core";
 import { type Api, type Context, type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../../src/config/model-registry";
+import { Settings } from "../../src/config/settings";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { authService } from "../../src/thread/services/auth";
+import { settingsThreadService } from "../../src/thread/services/settings";
 import { type FetchSeen, scriptedFetch } from "./model-registry-mirror-fetch";
 
 /** What a worker-side stream through a mirrored custom API delivered. */
@@ -52,6 +54,17 @@ export interface MirrorProbe {
 	hydrateCredentialScopedModelCaches(registry: ModelRegistry, providers?: readonly string[]): Promise<void>;
 	/** Register a provider on the mirror itself; returns whether the mirror then serves it. */
 	registerLocally(registry: ModelRegistry, provider: string): Promise<boolean>;
+	/**
+	 * Invoke a provider's main-side `webSearch` hook from this worker, layering each entry in
+	 * `overrideLayers` onto `base` (or onto a worker-local `Settings.isolated()` when `base` is null).
+	 */
+	webSearch(
+		registry: ModelRegistry,
+		provider: string,
+		id: string,
+		base: Settings | null,
+		overrideLayers: Readonly<Record<string, unknown>>[],
+	): Promise<string>;
 }
 
 function isTestGlobals(value: unknown): value is { ready(probe: MirrorProbe): void } {
@@ -161,6 +174,24 @@ const probe: MirrorProbe = {
 		);
 		return registry.find(provider, "worker-local-model") !== undefined;
 	},
+	webSearch: async (registry, provider, id, base, overrideLayers) => {
+		const model = registry.find(provider, id);
+		if (!model) throw new Error(`mirror has no ${provider}/${id}`);
+		const hook = registry.getProviderWebSearch(provider);
+		if (!hook) throw new Error(`mirror has no webSearch hook for ${provider}`);
+		let searchSettings = base ?? Settings.isolated(overrideLayers[0] ?? {});
+		const rest = base ? overrideLayers : overrideLayers.slice(1);
+		for (const overrides of rest) searchSettings = searchSettings.overlay(overrides, { derived: true });
+		const response = await hook({
+			query: "worker-search",
+			systemPrompt: "sys",
+			authStorage: registry.authStorage,
+			model,
+			modelRegistry: registry,
+			settings: searchSettings,
+		});
+		return response.answer ?? "";
+	},
 };
 
 const port = parentPort;
@@ -178,9 +209,13 @@ port.once("message", (init: { sync: MessagePort; counter: SharedArrayBuffer }) =
 		},
 		{ name: "model-registry-mirror-fixture", sync: { port: init.sync, counter: new Int32Array(init.counter) } },
 	);
+	settingsThreadService.installWorker?.(link);
 	authService.installWorker?.(link);
 	link.handle("ping", nonce => nonce);
 	link.handle("boot", async globals => {
+		if (settingsThreadService.name in globals) {
+			await settingsThreadService.boot?.(globals[settingsThreadService.name], link);
+		}
 		await authService.boot?.(globals[authService.name], link);
 		const test = globals.test;
 		if (!isTestGlobals(test)) throw new Error("model registry mirror fixture: missing test globals");

@@ -99,6 +99,7 @@ import type { UsageLimitState } from "../../session/usage-limit";
 import type { SearchParams } from "../../web/search/providers/base";
 import type { SearchResponse } from "../../web/search/types";
 import type { RpcMethod } from "../rpc";
+import type { SessionSettingsSource } from "../session-mirror";
 
 /** Exported-class kind of `AuthStorage`. */
 export const AUTH_STORAGE_KIND = "auth-storage";
@@ -353,8 +354,9 @@ export type MainGenerateImage = (
  * Search parameters as a main-side `webSearch` hook receives them: main
  * supplies its own `AuthStorage` and registry; `fetch` crosses as {@link WorkerFetch}.
  */
-export interface WireSearchParams extends Omit<SearchParams, "authStorage" | "modelRegistry" | "fetch"> {
+export interface WireSearchParams extends Omit<SearchParams, "authStorage" | "modelRegistry" | "fetch" | "settings"> {
 	fetchOnWorker?: WorkerFetch;
+	settingsSource?: SessionSettingsSource;
 }
 
 /** A provider `webSearch` hook run on main for a worker. */
