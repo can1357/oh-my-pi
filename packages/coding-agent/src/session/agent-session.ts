@@ -1277,6 +1277,11 @@ interface RunChain {
 /** The live loop's latest primary model request: see {@link AgentSession} `#modelRequest`. */
 interface ModelRequest {
 	readonly context: readonly AgentMessage[];
+	/**
+	 * The length of `context` when the request was built, where its own input ends: `context` is the loop's live array,
+	 * so at the request's acceptance and its terminal reply the request's own reply sits above that input.
+	 */
+	readonly inputEnd: number;
 	/** The run's signal: an abort settles the request unaccepted. */
 	readonly signal: AbortSignal | undefined;
 	/** The agent's refusal count when the request was built: a refusal since, its run's, settles it unaccepted. */
@@ -1757,9 +1762,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #movedRequestInput = new WeakMap<AgentMessage, readonly AgentMessage[]>();
 	/**
 	 * The own input of a request written before a live branch or tree navigation and not yet accepted, marked at that
-	 * move ({@link #markMovedRequestInput}): its own `message_end` saves save nothing, whatever settles it. One record
-	 * writes it, in the request's order, where the history then stands, and consumes the mark: the request's acceptance
-	 * ({@link #queueMovedInputRecord}) or its terminal reply ({@link #keepMovedRequestInput}), whatever ended it.
+	 * move ({@link #markMovedRequestInput}): its own `message_end` saves save nothing, whatever settles it, and a later
+	 * request that sends it again carries the mark. One record writes it, in the request's order, where the history then
+	 * stands, and consumes the mark: the acceptance of the request carrying it ({@link #queueMovedInputRecord}), its
+	 * terminal reply ({@link #keepMovedRequestInput}), which also clears the mark of input it leaves unrecorded, or a
+	 * later reply of its run ({@link #recordInRunChain}).
 	 */
 	readonly #movedInput = new WeakSet<AgentMessage>();
 	/**
@@ -4467,6 +4474,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.addBeforeModelCallHook((signal, context) => {
 				this.#modelRequest = {
 					context: context.messages,
+					inputEnd: context.messages.length,
 					signal,
 					refusals: this.agent.refusalGeneration,
 					written: undefined,
@@ -6593,14 +6601,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * At the terminal reply (an abort, a provider error, a refusal) of a request the provider never accepted, keeps for
 	 * the reply's save that request's own input the run recorded, in the request's order, when a live branch or tree
-	 * navigation came after the write: the move dropped that input's save, or left it on the branch it moved off, so the
-	 * selected history would hold the reply alone. A refusal of the request's admission then holds that input, as it
-	 * holds a refused prompt no move left. A move that took the request back into the editor keeps it, with the input
-	 * derived for it, out of the history.
+	 * navigation came after that input's write ({@link #inputMoved}): the move dropped that input's save, or left it on
+	 * the branch it moved off, so the selected history would hold the reply alone. A refusal of the request's admission
+	 * then holds that input, as it holds a refused prompt no move left. A move that took the request back into the
+	 * editor keeps it, with the input derived for it, out of the history.
 	 */
 	#keepMovedRequestInput(reply: AssistantMessage, input: readonly AgentMessage[], chain: RunChain): void {
 		const request = this.#modelRequest;
-		if (request?.written === undefined || request.written === this.#historyMoves) return;
+		if (!request || !this.#inputMoved(request)) return;
 		const ended = new Set(input);
 		const moved: AgentMessage[] = [];
 		let handedBack = false;
@@ -6623,11 +6631,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (request?.written === undefined) return;
 		// The previous reply, a copy in the context, and its results end the request's own input; the run's own records
 		// in it (a tool batch's context) stay the chain's to record.
-		for (let at = request.context.length - 1; at >= 0; at--) {
+		for (let at = Math.min(request.inputEnd, request.context.length) - 1; at >= 0; at--) {
 			const message = request.context[at];
 			if (message.role === "assistant" || message.role === "toolResult") break;
 			if (!this.#runChain?.records.includes(message)) this.#movedInput.add(message);
 		}
+	}
+
+	/**
+	 * Whether a live branch or tree navigation came after the write of `request`'s own input: after the request's own
+	 * write, or after the write of an earlier request whose input this one sends again, which that move marked. The
+	 * marks are read on the span {@link #markMovedRequestInput} marks, not on the input that ended: a request can end
+	 * before its own write, or before the events of input that waits for its acceptance.
+	 */
+	#inputMoved(request: ModelRequest): boolean {
+		if (request.written !== undefined && request.written !== this.#historyMoves) return true;
+		for (let at = Math.min(request.inputEnd, request.context.length) - 1; at >= 0; at--) {
+			const message = request.context[at];
+			if (message.role === "assistant" || message.role === "toolResult") return false;
+			if (this.#movedInput.has(message)) return true;
+		}
+		return false;
 	}
 
 	/** Held input a request carries behind its own input ({@link #takeHeldAdditions}, {@link #releaseHeld}). */
@@ -6745,6 +6769,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			for (const at of missing) {
 				const earlier = chain.records[at];
+				this.#movedInput.delete(earlier);
 				if (earlier.role === "custom" || earlier.role === "hookMessage") this.#persistCustomMessage(earlier);
 				else this.#persistSessionMessageIfMissing(earlier);
 				if (sessionEntryIdOf(earlier) === this.sessionManager.getLeafId()) recorded.push(at);
@@ -10873,9 +10898,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const live = LIVE_FRAME in messages;
 		const request = this.#modelRequest;
 		if (!live && request) {
-			// Accepted after a live branch or tree navigation since its write, the request records all its own input, the
-			// input that waited for the acceptance and the input that did not, where the history now stands, in its order.
-			if (request.written !== undefined && request.written !== this.#historyMoves && this.#runChain) {
+			// Accepted after a live branch or tree navigation since the write of its own input, the request records all that
+			// input, the input that waited for the acceptance and the input that did not, where the history now stands, in
+			// its order.
+			if (this.#runChain && this.#inputMoved(request)) {
 				this.#queueMovedInputRecord(request, this.#runChain.endedInput);
 			}
 			// Accepted, the request's input reaches the transcript with its events: no side request reads it from the request.

@@ -26,6 +26,7 @@ import type {
 	ToolCall,
 } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
@@ -6107,18 +6108,19 @@ describe("a live history edit that removes the running prompt", () => {
 
 	/**
 	 * After an answered EARLIER and an answered EXPLICIT, the person's `prompt` runs, and its request plays `turn`, which
-	 * waits at `gate` once the request reached the provider. With `saved`, returns once the session also saved FIRST
-	 * (a keyword's prompt waits for the provider's acceptance, so it has no save to wait for). `earlierReply` is a
-	 * navigation target off EXPLICIT's exchange and FIRST.
+	 * waits at `gate` once the request reached the provider; the request after it plays `then`. With `saved`, returns
+	 * once the session also saved FIRST (a keyword's prompt waits for the provider's acceptance, so it has no save to
+	 * wait for). `earlierReply` is a navigation target off EXPLICIT's exchange and FIRST.
 	 */
 	async function promptBeforeMove(
 		turn: (gate: SetupGate) => Turn,
 		prompt: string,
 		saved: boolean,
 		options: TestSessionOptions = {},
+		then: Turn = answer,
 	) {
 		const gate = hold();
-		const h = startSession([answer, answer, turn(gate), answer], { sessionManager: "persisted", ...options });
+		const h = startSession([answer, answer, turn(gate), then], { sessionManager: "persisted", ...options });
 		await explicit(h.s, EARLIER);
 		const earlierReply = h.s.sessionManager.getLeafId();
 		if (!earlierReply) throw new Error("Expected EARLIER's saved reply");
@@ -6313,6 +6315,95 @@ describe("a live history edit that removes the running prompt", () => {
 
 		const chain = [EARLIER, "reply", FIRST, "reply"];
 		expect(steps(h)).toEqual({ transcript: chain, saved: chain });
+	});
+
+	const HARMONY_MODEL = getBundledModel("openai-codex", "gpt-5.6-sol")!;
+
+	/**
+	 * Waits at `gate` once the request reached the provider, then ends with text that leaks the Harmony protocol and no
+	 * stream start: the loop sends the request again, carrying the input this one wrote.
+	 */
+	const leaksAt =
+		(gate: SetupGate): Turn =>
+		async stream => {
+			await gate.wait();
+			const leak = text("Some prose. analysis to=functions.edit code 大发官网");
+			stream.push({ type: "done", reason: "stop", message: leak });
+		};
+
+	const failRequest = (stream: AssistantMessageEventStream) =>
+		stream.push({
+			type: "error",
+			reason: "error",
+			error: { ...text("Partial answer", "error"), errorMessage: "provider failed the request" },
+		});
+
+	/** How the request a leak sends again ends; `abort` is where the person aborts it. */
+	const RESENT_ENDINGS: Array<{
+		ending: string;
+		resent: (reached: PromiseWithResolvers<void>) => Turn;
+		abort?: "accepted" | "reached";
+	}> = [
+		{ ending: "is aborted after its acceptance", resent: reached => streamUntilAborted(reached), abort: "accepted" },
+		{
+			ending: "fails after its acceptance",
+			resent: () => stream => {
+				stream.push({ type: "start", partial: text("") });
+				failRequest(stream);
+			},
+		},
+		{
+			ending: "is aborted before its acceptance",
+			resent: reached => streamUntilAborted(reached, false),
+			abort: "reached",
+		},
+		{ ending: "fails before its acceptance", resent: () => failRequest },
+		{ ending: "completes", resent: () => answer },
+	];
+
+	// Failure mode: a Harmony leak with no stream start sends the person's request again after a live tree navigation;
+	// the request sent again is aborted or fails, after or before the provider accepts it, and its reply is recorded
+	// where the move left the history without the prompt it answers, which is then saved nowhere on that branch.
+	it.each([
+		...[FIRST, KEYWORD_FIRST].flatMap(prompt =>
+			RESENT_ENDINGS.map(ending => ({
+				...ending,
+				prompt,
+				move: true,
+				name: `${ending.ending} after a tree navigation${prompt === FIRST ? "" : ", a keyword's prompt"}`,
+			})),
+		),
+		{ ...RESENT_ENDINGS[0], prompt: FIRST, move: false, name: `${RESENT_ENDINGS[0].ending} with no move` },
+	])("records the prompt once ahead of its reply when the request a Harmony leak sends again $name", async row => {
+		const reached = Promise.withResolvers<void>();
+		const { h, gate, running, earlierReply } = await promptBeforeMove(
+			leaksAt,
+			row.prompt,
+			row.prompt === FIRST,
+			{ model: HARMONY_MODEL },
+			row.resent(reached),
+		);
+		if (row.move) await h.s.navigateTree(earlierReply, {});
+		const abortable = row.abort === "accepted" ? streamed(h, "accepted") : reached.promise;
+		gate.release();
+		if (row.abort) {
+			await abortable;
+			await h.s.abort();
+		}
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+
+		const chain = [
+			...(row.move ? [EARLIER, "reply"] : [EARLIER, "reply", EXPLICIT, "reply"]),
+			...(row.prompt === FIRST ? [] : ["notice"]),
+			FIRST,
+			"reply",
+		];
+		expect({
+			sends: h.provider.requests.filter(context => sent(context).includes(FIRST)).length,
+			...steps(h),
+		}).toEqual({ sends: 2, transcript: chain, saved: chain });
 	});
 
 	// Failure mode: the prompt the provider accepted after a live tree navigation is recorded at the run's end instead of
@@ -6600,6 +6691,48 @@ describe("a live history edit that removes the running prompt", () => {
 			carried: held.map(value => sent(h.provider.requests[from]).filter(record => record === value).length),
 			saved: held.map(value => steps(h).saved.filter(record => record === value).length),
 		}).toEqual({ carried: [1, 1, 1, 1], saved: [1, 1, 1, 1] });
+	});
+
+	// Failure mode: the cost cap refuses, before its write, the request a Harmony leak sends again after a live tree
+	// navigation; the follow-up and its held input go back on hold still marked by the move, so when the person's next
+	// request carries them their own saves save nothing, and once that request is accepted and then aborted the file
+	// lacks what it sent, holds it out of that request's order, or holds that request's other input twice.
+	it("saves the held input a cost-capped re-send after a move puts back once, in the order the next request sends it", async () => {
+		const gate = hold();
+		const h = startSession([answer, refuse, leaksAt(gate), streamUntilAborted(Promise.withResolvers<void>())], {
+			model: HARMONY_MODEL,
+			sessionManager: "persisted",
+		});
+		await explicit(h.s, EARLIER);
+		const earlierReply = h.s.sessionManager.getLeafId();
+		if (!earlierReply) throw new Error("Expected EARLIER's saved reply");
+		await refusedRun(h);
+		await holdInput(h.s);
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await gate.reached;
+		await h.s.settleInFlightMessagePersistence();
+		await h.s.navigateTree(earlierReply, {});
+		cfgSessionMaxCost.override(h.s.settings, 1);
+		h.s.costGate.record(1.2);
+		gate.release();
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		cfgSessionMaxCost.override(h.s.settings, 100);
+		const from = h.provider.requests.length;
+		const accepted = streamed(h, "accepted");
+		const running = h.s.prompt(NEXT, PERSON);
+		await accepted;
+		await h.s.abort();
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		const carried = [EARLIER, "reply", "reply", NEXT, HELD_NEXT_TURN, "background", HELD_USER_TEXT, EXPLICIT];
+
+		expect({ carried: sent(h.provider.requests[from]), ...steps(h) }).toEqual({
+			carried,
+			transcript: [...carried, "reply"],
+			saved: [...carried, "reply"],
+		});
 	});
 
 	// Failure mode: a new session or a switch aborts the person's request after a live tree navigation while the session
@@ -7104,6 +7237,50 @@ describe("a live history edit that removes the running prompt", () => {
 			saved: chain,
 		});
 	});
+
+	// Failure mode: a live tree navigation lands between the write and the acceptance of the person's follow-up that
+	// carries input a refusal held; the provider accepts it and the reply completes or is aborted, and the follow-up or
+	// a held addition is saved twice, not at all, or out of the order the request sent them.
+	it.each<{ name: string; turn: (gate: SetupGate) => Turn; end: (h: Harness, gate: SetupGate) => Promise<void> }>([
+		{ name: "completes", turn: writtenThenAborted, end: async (_h, gate) => gate.release() },
+		{
+			name: "is aborted",
+			turn: acceptedStreaming("text"),
+			end: async (h, gate) => {
+				const content = streamed(h, "text_delta");
+				gate.release();
+				await content;
+				await h.s.abort();
+			},
+		},
+	])(
+		"saves a follow-up and its held additions accepted after a tree navigation once in order when the reply $name",
+		async row => {
+			const gate = hold();
+			const h = startSession([answer, refuse, row.turn(gate), answer], { sessionManager: "persisted" });
+			await explicit(h.s, EARLIER);
+			const earlierReply = h.s.sessionManager.getLeafId();
+			if (!earlierReply) throw new Error("Expected EARLIER's saved reply");
+			await refusedRun(h);
+			await holdInput(h.s);
+			await h.s.followUp(EXPLICIT, undefined, PERSON);
+			await gate.reached;
+			await h.s.settleInFlightMessagePersistence();
+			await h.s.navigateTree(earlierReply, {});
+			await row.end(h, gate);
+			await h.s.waitForIdle();
+			await h.s.settleInFlightMessagePersistence();
+
+			const carried = [EXPLICIT, HELD_USER_TEXT, HELD_NEXT_TURN, "background"];
+			const own = (records: string[]) => records.filter(record => carried.includes(record));
+			const { transcript, saved } = steps(h);
+			expect({
+				request: own(sent(h.provider.requests[2])),
+				transcript: own(transcript),
+				saved: own(saved),
+			}).toEqual({ request: carried, transcript: carried, saved: carried });
+		},
+	);
 
 	describe("drawn live", () => {
 		/**
