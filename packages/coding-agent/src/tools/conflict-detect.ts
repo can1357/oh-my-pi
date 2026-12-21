@@ -1,4 +1,4 @@
-import type { ConflictBlock, ConflictEntry, ConflictScope } from "./conflict-region";
+import { type ConflictBlock, type ConflictEntry, type ConflictScope, describeKind } from "./conflict-region";
 /**
  * Detect and resolve unresolved git merge conflicts that surface in `read`
  * output.
@@ -21,8 +21,9 @@ import type { ConflictBlock, ConflictEntry, ConflictScope } from "./conflict-reg
 
 import type { ToolSession } from "./index";
 import { getToolConversationState } from "./tool-state";
-import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils";
+import { hasFsCode, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { ToolError } from "./tool-errors";
+import conflictGuidanceTemplate from "../prompts/tools/conflict-guidance.md" with { type: "text" };
 
 const OURS_PREFIX = "<<<<<<<";
 const BASE_PREFIX = "|||||||";
@@ -193,7 +194,7 @@ export class ConflictHistory {
 					this.#entries.delete(existing.id);
 					continue;
 				}
-				const merged: ConflictEntry = { ...input, id: existing.id };
+				const merged: ConflictEntry = { ...existing, ...input, id: existing.id };
 				this.#entries.set(existing.id, merged);
 				return merged;
 			}
@@ -701,7 +702,8 @@ function normalizeTrailingNewline(replacement: string): string {
  * - `@theirs`  → expands to the recorded `theirsLines` (in order).
  * - `@base`    → expands to `baseLines`; throws if no base section was
  *               recorded (i.e. the conflict was 2-way, not diff3).
- * - `@both`    → expands to `oursLines` then `theirsLines`.
+ * - `@both`    → expands to `oursLines` then `theirsLines` (git's `--union`
+ *               meaning: both sides in full, nothing deduplicated).
  *
  * One trailing newline ends the last line rather than adding an empty one.
  * The result keeps lines as a list, not joined text, because the two cases
@@ -738,6 +740,10 @@ export function expandContentTokens(content: string, entry: ConflictEntry): Conf
 				}
 				pushSection(entry.baseLines);
 				break;
+			case "@union":
+				throw new ToolError(
+					`\`@union\` was removed: line-merging the sides can drop a closing line both sides share. Use \`@both\` to keep both sides in full, or write the combined text.`,
+				);
 			case "@both":
 				pushSection(entry.oursLines);
 				pushSection(entry.theirsLines);
@@ -754,7 +760,39 @@ export function expandContentTokens(content: string, entry: ConflictEntry): Conf
 	};
 }
 
+/** How a conflict block's sides relate: both add, or compete for the same lines. */
+export type ConflictClass = "additive" | "competing" | "unknown";
+
+/** Classify a block from its recorded sides: `unknown` without a base section;
+ * `additive` when the base is a subsequence of both sides (both only added
+ * lines); otherwise `competing`. */
+export function classifyConflict(entry: Pick<ConflictBlock, "baseLines" | "oursLines" | "theirsLines">): ConflictClass {
+	const { baseLines } = entry;
+	if (baseLines === undefined) return "unknown";
+	return isSubsequence(baseLines, entry.oursLines) && isSubsequence(baseLines, entry.theirsLines)
+		? "additive"
+		: "competing";
+}
+
+/** Two-pointer exact-line subsequence test. */
+function isSubsequence(needle: readonly string[], haystack: readonly string[]): boolean {
+	let at = 0;
+	for (const line of haystack) {
+		if (at < needle.length && needle[at] === line) at++;
+	}
+	return at === needle.length;
+}
+
 const PREVIEW_SIDE_LINES = 6;
+
+/**
+ * How to inspect and resolve registered blocks, and the `content` shorthand
+ * tokens, as one block of text. `summary` selects the lead sentence of the
+ * `:conflicts` index; everything else is shared with the per-block warning.
+ */
+function conflictGuidance(summary: boolean): string {
+	return prompt.render(conflictGuidanceTemplate, { summary }).trim();
+}
 
 /**
  * Build a compact diff-style footer describing the conflicts registered
@@ -820,23 +858,14 @@ export function formatConflictWarning(
 	if (oursLabel) out.push(`- ours = ${oursLabel}`);
 	if (theirsLabel) out.push(`- theirs = ${theirsLabel}`);
 	if (anyBase) out.push(`- base = ${baseLabel ?? "(no label)"}`);
-	out.push(
-		'NOTICE: Inspect a block by reading `conflict://<N>` (add `/ours` / `/theirs` / `/base` to render a single side). Resolve with `write({ path: "conflict://<N>", content })`, or bulk-resolve every registered conflict with `write({ path: "conflict://*", content })`. Writes replace ONLY the marker block (markers + all sides) — never repeat the lines before/after it; they stay in place.',
-	);
-	out.push(
-		'`content` shorthand: a line that is exactly `@ours` / `@theirs` / `@base` / `@both` expands to that recorded section. `@both` is ours-then-theirs with no separator — only for additive conflicts where each side adds something different; NEVER for competing edits of the same lines (pick a side or write the combined text). Lines that are not a token pass through verbatim, so `"// keep both\\n@ours\\n@theirs"` literally writes the comment, then ours, then theirs.',
-	);
-	out.push(
-		'Per-id bulk: `write({ path: "conflict://*", content: "1: @ours\\n2: @theirs\\n…" })` resolves each listed id with that side in ONE call — the cheapest way through many pick-one conflicts; unlisted ids stay registered.',
-	);
-	out.push(
-		"Resolve each block faithfully: keep one side (`@ours`/`@theirs`), or combine them when both intents apply — never invent content beyond the recorded sides, and never stack both sides of competing edits. Resolve several conflicts in a single turn by issuing multiple `write` calls at once; ids stay valid as earlier blocks are resolved.",
-	);
+	const kind = entries.find(e => e.unmerged && e.unmerged !== "content")?.unmerged;
+	if (kind) out.push(`- kind = ${describeKind(kind)}`);
+	out.push(conflictGuidance(false));
 
 	for (const entry of entries) {
 		const range = entry.startLine === entry.endLine ? `L${entry.startLine}` : `L${entry.startLine}-${entry.endLine}`;
 		out.push("");
-		out.push(`──── #${entry.id}  ${range} ────`);
+		out.push(`──── #${entry.id}  ${range} ────${classSuffix(entry)}`);
 
 		const baseEqualsOurs = entry.baseLines !== undefined && sectionsEqual(entry.baseLines, entry.oursLines);
 		const baseEqualsTheirs = entry.baseLines !== undefined && sectionsEqual(entry.baseLines, entry.theirsLines);
@@ -889,19 +918,16 @@ export function formatConflictSummary(
 	if (oursLabel) lines.push(`- ours = ${oursLabel}`);
 	if (theirsLabel) lines.push(`- theirs = ${theirsLabel}`);
 	if (anyBase) lines.push(`- base = ${baseLabel ?? "(no label)"}`);
-	lines.push(
-		'NOTICE: Bulk-resolve with `write({ path: "conflict://*", content })`, or address a single block with `write({ path: "conflict://<N>", content })`. Inspect a block by reading `conflict://<N>` (add `/ours` / `/theirs` / `/base` for a single side).',
-	);
-	lines.push(
-		'`content` shorthand: `@ours` / `@theirs` / `@base` / `@both` lines expand to the recorded sections; `@both` = ours-then-theirs (additive conflicts only — never for competing edits of the same lines). Per-id bulk: content of `<id>: @side` lines (e.g. "1: @ours\\n2: @theirs") resolves each listed id in one call. Non-token lines pass through verbatim. Writes replace ONLY the marker block — never repeat the surrounding lines. Keep one side or combine faithfully; never invent content beyond the recorded sides.',
-	);
+	const unmerged = entries.find(e => e.unmerged && e.unmerged !== "content")?.unmerged;
+	if (unmerged) lines.push(`- kind = ${describeKind(unmerged)}`);
+	lines.push(conflictGuidance(true));
 	lines.push("");
 	const idWidth = String(entries[entries.length - 1]?.id ?? 1).length;
 	for (const entry of entries) {
 		const range = entry.startLine === entry.endLine ? `L${entry.startLine}` : `L${entry.startLine}-${entry.endLine}`;
 		const idCell = `#${String(entry.id).padStart(idWidth, " ")}`;
 		const kind = entry.baseLines !== undefined ? "  (3-way)" : "";
-		lines.push(`${idCell}  ${range}${kind}`);
+		lines.push(`${idCell}  ${range}${kind}${classSuffix(entry)}`);
 	}
 	return lines.join("\n");
 }
@@ -934,4 +960,10 @@ function appendBody(out: string[], section: readonly string[]): void {
 	for (const line of shown) out.push(line);
 	const hidden = section.length - shown.length;
 	if (hidden > 0) out.push(`… (${hidden} more line${hidden === 1 ? "" : "s"})`);
+}
+
+/** The class suffix a block's header or index row carries, if any. */
+function classSuffix(entry: ConflictEntry): string {
+	const cls = classifyConflict(entry);
+	return cls === "additive" ? "  · additive" : cls === "competing" ? "  · competing" : "";
 }

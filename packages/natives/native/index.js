@@ -393,6 +393,13 @@ export const TranscriptStatsKey = {
 	Day: "day",
 	PerTranscript: "none",
 };
+export const VcsRebasePreviewOutcome = {
+	Clean: "clean",
+	Stop: "stop",
+	UnsupportedMerge: "unsupported-merge",
+	NothingToReplay: "nothing-to-replay",
+	UnbornHead: "unborn-head",
+};
 export const VcsTreeNodeKind = {
 	Blob: "blob",
 	Tree: "tree",

@@ -482,3 +482,263 @@ pub struct ShowResult {
 	/// True when the object was larger than the cap and `bytes` is incomplete.
 	pub truncated: bool,
 }
+
+/// Why the index holds a path above stage 0, from which stages exist (1 base,
+/// 2 ours, 3 theirs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmergedKind {
+	/// All three stages: both sides changed the file.
+	Content,
+	/// Ours and theirs only: both sides added the file.
+	AddAdd,
+	/// Base and theirs: we deleted the file, they changed it.
+	DeletedByUs,
+	/// Base and ours: they deleted the file, we changed it.
+	DeletedByThem,
+	/// Base only: both sides deleted the file.
+	BothDeleted,
+	/// Ours only: we added the file.
+	AddedByUs,
+	/// Theirs only: they added the file.
+	AddedByThem,
+}
+
+impl UnmergedKind {
+	/// Wire name used across the N-API boundary.
+	pub const fn name(self) -> &'static str {
+		match self {
+			Self::Content => "content",
+			Self::AddAdd => "add-add",
+			Self::DeletedByUs => "deleted-by-us",
+			Self::DeletedByThem => "deleted-by-them",
+			Self::BothDeleted => "both-deleted",
+			Self::AddedByUs => "added-by-us",
+			Self::AddedByThem => "added-by-them",
+		}
+	}
+}
+
+/// One stage of an unmerged index entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmergedStage {
+	/// Full hex object id.
+	pub id:   String,
+	/// Octal git mode (`100644`).
+	pub mode: String,
+}
+
+/// One path the index holds above stage 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmergedEntry {
+	/// Worktree-relative path.
+	pub path:   String,
+	/// Which stages exist, and what that means.
+	pub kind:   UnmergedKind,
+	/// Base, ours, theirs.
+	pub stages: [Option<UnmergedStage>; 3],
+}
+
+/// Index-backed view of the operation in progress.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergeState {
+	/// Operation underway, in [`crate::git::GitRepo::operation_kind`]'s
+	/// vocabulary.
+	pub operation:      Option<&'static str>,
+	/// Label of the side checked out (branch name, or a short id).
+	pub ours:           Option<String>,
+	/// Label of the side being applied.
+	pub theirs:         Option<String>,
+	/// Rebase / cherry-pick / am progress.
+	pub applied:        Option<usize>,
+	/// Total commits of a sequenced operation.
+	pub total:          Option<usize>,
+	/// Unmerged paths, sorted by path.
+	pub entries:        Vec<UnmergedEntry>,
+	/// Unresolved paths whose names are not valid UTF-8. A name cannot be
+	/// carried faithfully as a string, so these are never in `entries` (no
+	/// request can address them, and none can reach another path's stages);
+	/// resolve them with git.
+	pub non_utf8_paths: usize,
+}
+
+/// Retention cap for one stage's content read.
+pub const MERGE_STAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// A stage's content, bounded.
+#[derive(Debug, Clone)]
+pub struct MergeStageContent {
+	/// Bytes of the stage blob (or empty for a directory / submodule stage).
+	pub bytes:     Vec<u8>,
+	/// True when the blob was larger than [`MERGE_STAGE_BYTES`].
+	pub truncated: bool,
+	/// True when the content is binary (a NUL in its first 8000 bytes).
+	pub binary:    bool,
+}
+
+/// How to resolve one unmerged path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolveChoice {
+	/// Take stage 2.
+	Ours,
+	/// Take stage 3.
+	Theirs,
+	/// Take stage 1: abandon both sides' changes.
+	Base,
+	/// Take the content git rerere recorded for this conflict, if any.
+	Rerere,
+	/// Remove the path.
+	Delete,
+	/// Take the worktree content as it is.
+	Worktree,
+}
+
+impl ResolveChoice {
+	/// Parse the wire name (`ours`, `theirs`, `base`, `rerere`, `delete`,
+	/// `worktree`).
+	pub fn parse(name: &str) -> Option<Self> {
+		match name {
+			"ours" => Some(Self::Ours),
+			"theirs" => Some(Self::Theirs),
+			"base" => Some(Self::Base),
+			"rerere" => Some(Self::Rerere),
+			"delete" => Some(Self::Delete),
+			"worktree" => Some(Self::Worktree),
+			_ => None,
+		}
+	}
+
+	/// Wire name used across the N-API boundary.
+	pub const fn name(self) -> &'static str {
+		match self {
+			Self::Ours => "ours",
+			Self::Theirs => "theirs",
+			Self::Base => "base",
+			Self::Rerere => "rerere",
+			Self::Delete => "delete",
+			Self::Worktree => "worktree",
+		}
+	}
+
+	/// The stage this choice checks out, if it takes a stage at all.
+	pub const fn stage(self) -> Option<usize> {
+		match self {
+			Self::Ours => Some(1),
+			Self::Theirs => Some(2),
+			Self::Base => Some(0),
+			Self::Rerere | Self::Delete | Self::Worktree => None,
+		}
+	}
+}
+
+/// One path to resolve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolveRequest {
+	/// Worktree-relative path.
+	pub path:   String,
+	/// How to resolve it.
+	pub choice: ResolveChoice,
+}
+
+/// What happened to one requested path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolveStatus {
+	/// Applied and staged.
+	Resolved,
+	/// The path was not unmerged; nothing done.
+	NotUnmerged,
+	/// Unmerged, but the choice does not apply; see the reason.
+	Refused,
+}
+
+impl ResolveStatus {
+	/// Wire name used across the N-API boundary.
+	pub const fn name(self) -> &'static str {
+		match self {
+			Self::Resolved => "resolved",
+			Self::NotUnmerged => "not-unmerged",
+			Self::Refused => "refused",
+		}
+	}
+}
+
+/// Result of one path's resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolveOutcome {
+	pub path:   String,
+	pub status: ResolveStatus,
+	pub reason: Option<String>,
+}
+
+/// Result of a resolution batch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergeResolveReport {
+	pub outcomes:  Vec<ResolveOutcome>,
+	/// Unmerged paths left afterwards.
+	pub remaining: usize,
+}
+
+/// Conflicts a merge would produce, without running it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergePreview {
+	/// True when the merge would apply cleanly.
+	pub clean:   bool,
+	/// Conflicting paths, sorted by path.
+	pub entries: Vec<UnmergedEntry>,
+	/// git's informational messages for conflicts the index stages do not
+	/// describe (rename/delete, modify/delete, file/directory).
+	pub notes:   Vec<String>,
+	/// The tree `git merge-tree` wrote: the merge result when clean, the
+	/// partially merged tree when conflicted. Previews run against a
+	/// quarantined temporary object directory that is deleted before this
+	/// returns, so the id names the would-be tree but no object lands in the
+	/// repository; chain steps through
+	/// [`crate::git::GitRepo::merge_preview_rebase`], not this field.
+	pub tree:    Option<String>,
+}
+
+/// How a rebase preview ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebasePreviewOutcome {
+	/// Every replayed commit applied cleanly.
+	Clean,
+	/// A replayed commit conflicted; `entries`/`notes` describe it.
+	Stop,
+	/// The range contains a merge commit, which a plain rebase drops rather
+	/// than replays; the preview stops before it instead of guessing.
+	UnsupportedMerge,
+	/// HEAD already contains `onto`; nothing would be replayed.
+	NothingToReplay,
+	/// HEAD is unborn, so there is nothing to replay.
+	UnbornHead,
+}
+
+/// What replaying HEAD's commits onto another revision would do, without
+/// touching the checkout or the repository's object store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebasePreview {
+	/// How the replay ended.
+	pub outcome:       RebasePreviewOutcome,
+	/// The revision HEAD would be rebased onto, as passed in.
+	pub onto:          String,
+	/// The merge base of `onto` and HEAD, when they share history.
+	pub base:          Option<String>,
+	/// Commits a rebase would replay, oldest first.
+	pub total:         usize,
+	/// Index (0-based) of the commit the replay stopped at, when it did.
+	pub stop_index:    Option<usize>,
+	/// Full id of the commit the replay stopped at, when it did.
+	pub stop_commit:   Option<String>,
+	/// Subject of the commit the replay stopped at, when it did.
+	pub stop_subject:  Option<String>,
+	/// Conflicting paths when the outcome is [`RebasePreviewOutcome::Stop`].
+	pub entries:       Vec<UnmergedEntry>,
+	/// git's informational messages for the stop, when it conflicted.
+	pub notes:         Vec<String>,
+}
+
+/// A staged file that still holds conflict markers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkerHit {
+	pub path:   String,
+	pub blocks: usize,
+}

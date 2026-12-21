@@ -72,6 +72,20 @@ export const cfgGitChildRepoDiscovery = register({
 	},
 });
 
+/** Whether resolving a conflict block through `conflict://` also stages the file. Off by default: staging stays an explicit decision. */
+export const cfgMergeAutoStage = register({
+	id: "git.merge.autoStage",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Git",
+		label: "Auto-Stage Merge Resolutions",
+		description:
+			"Stage a file automatically when its last conflict block is resolved through conflict:// writes. Off by default, so staging stays explicit (git add, or a merge:// directive).",
+	},
+});
+
 // ────────────────────────────────────────────────────────────────────────
 // Appearance
 // ────────────────────────────────────────────────────────────────────────

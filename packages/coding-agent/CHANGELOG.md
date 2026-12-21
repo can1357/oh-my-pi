@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added native merge-conflict support: `merge://` lists and resolves every unresolved path of an in-progress merge, and `merge://preview/<rev>` previews a merge before running it ([#22402](https://github.com/can1357/oh-my-pi/pull/22402) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.8.7] - 2026-12-21
 
 ### Breaking Changes

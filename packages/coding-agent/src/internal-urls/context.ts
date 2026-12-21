@@ -77,6 +77,7 @@ export function sessionWriteContext(
 ): WriteContext {
 	return {
 		cwd: session.cwd,
+		activeRepoRoot: session.getActiveRepoRoot?.(),
 		signal: options.signal,
 		localProtocolOptions: contextLocalProtocolOptions(session),
 		session,

@@ -4,7 +4,10 @@
  * file line numbers, and splicing replacement content over registered blocks.
  */
 import * as fs from "node:fs/promises";
-import { type ConflictEntry, renderConflictRegion } from "./conflict-region";
+import * as path from "node:path";
+import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { type ConflictEntry, continueCommand, describeOperation, renderConflictRegion } from "./conflict-region";
 import { PREVIEW_LIMITS } from "../utils/render-utils";
 import { ToolError } from "./tool-errors";
 import { stripBom } from "../edit/normalize";
@@ -20,8 +23,10 @@ import {
 	spliceConflict,
 } from "./conflict-detect";
 import type { ToolSession } from "./index";
+import { cfgMergeAutoStage } from "../modes/settings";
 import { formatPathRelativeToCwd } from "./path-utils";
 import { maybeWriteSnapshotHeader, stripWriteContent } from "./write-content";
+import { withRepoLock } from "../utils/repo-lock";
 
 /** Raw `conflict://<N>[/<scope>]` content for the shared read selector pipeline. */
 export interface ConflictRegionRead {
@@ -177,6 +182,8 @@ async function resolveConflict(
 	if (echoTrimmed > 0) {
 		resultText += `\nNote: dropped ${echoTrimmed} content line(s) that duplicated the code adjacent to the conflict region — writes replace only the marker block; surrounding lines stay in place.`;
 	}
+	const staging = await stageResolvedFiles(session, [{ absolutePath, text: newContent }], signal);
+	if (staging) resultText += `\n${staging}`;
 
 	return {
 		content: [{ type: "text", text: resultText }],
@@ -189,7 +196,7 @@ async function resolveConflict(
  * why the resolution did not land (the content reproduces the marker block, or another writer replaced the file
  * between this write and its read-back), or `undefined` once it has.
  */
-async function commitResolution(
+export async function commitResolution(
 	absolutePath: string,
 	before: string,
 	after: string,
@@ -203,6 +210,119 @@ async function commitResolution(
 		return "the file on disk does not hold the resolution after the write; another write replaced it. Re-read the file to re-register its conflicts.";
 	}
 	return undefined;
+}
+
+/**
+ * Stage files whose conflicts a resolution just rewrote, when the checkout is
+ * in a merge operation and `git.merge.autoStage` is on (off by default, so
+ * staging stays explicit). Files that are not unmerged are skipped silently;
+ * files that still hold a conflict block stay unstaged with a note; the rest
+ * are staged through one `mergeResolve(worktree)` call, so resolving a file's
+ * last block is enough to mark the path resolved. With auto-staging off,
+ * resolved files are reported as not staged instead. Returns `""` outside a
+ * git repository or when nothing is unmerged.
+ */
+export async function stageResolvedFiles(
+	session: ToolSession,
+	files: ReadonlyArray<{ absolutePath: string; text: string }>,
+	signal: AbortSignal | undefined,
+): Promise<string> {
+	// Each file is staged in the repository that owns its path — in a child
+	// checkout the session cwd's repository is a different one, and staging
+	// there would miss (or worse, misname) the resolved path.
+	const groups = new Map<
+		string,
+		{ repo: VcsGitRepo; root: string; files: Array<{ absolutePath: string; text: string }> }
+	>();
+	for (const file of files) {
+		const repo = vcs.git(path.dirname(file.absolutePath));
+		if (!repo) continue;
+		const root = repo.info().repoRoot;
+		const group = groups.get(root) ?? { repo, root, files: [] };
+		group.files.push(file);
+		groups.set(root, group);
+	}
+	const allLines: string[] = [];
+	for (const { repo, root, files: groupFiles } of groups.values()) {
+		const state = await repo.mergeState(signal);
+		if (state.entries.length === 0) continue;
+		const unmergedPaths = new Set(state.entries.map(entry => entry.path));
+		const lines: string[] = [];
+		const stageable: Array<{ repoPath: string; absolutePath: string }> = [];
+		for (const file of groupFiles) {
+			const repoPath = path.relative(root, file.absolutePath).split(path.sep).join("/");
+			if (!unmergedPaths.has(repoPath)) continue;
+			const blocks = scanConflictLines(file.text.split("\n"), 1).length;
+			if (blocks > 0) {
+				const display = formatPathRelativeToCwd(file.absolutePath, session.cwd);
+				lines.push(
+					`Left unstaged: ${blocks} conflict block(s) remain in ${display} — read \`${display}:conflicts\``,
+				);
+				continue;
+			}
+			stageable.push({ repoPath, absolutePath: file.absolutePath });
+		}
+		if (stageable.length > 0 && !cfgMergeAutoStage.get(session.settings)) {
+			for (const file of stageable) {
+				const display = formatPathRelativeToCwd(file.absolutePath, session.cwd);
+				lines.push(
+					`Resolved but not staged: ${display} — auto-staging is off (\`git.merge.autoStage\`); stage it explicitly with \`git add ${display}\`.`,
+				);
+			}
+			lines.push(`${state.entries.length} unmerged path(s) left in this ${describeOperation(state.operation)}.`);
+		} else if (stageable.length > 0) {
+			const report = await withRepoLock(
+				root,
+				() =>
+					repo.mergeResolve(
+						stageable.map(file => ({ path: file.repoPath, choice: "worktree" })),
+						signal,
+					),
+				signal,
+			);
+			const absoluteOf = new Map(stageable.map(file => [file.repoPath, file.absolutePath]));
+			for (const outcome of report.outcomes) {
+				if (outcome.status === "refused") {
+					lines.push(`Left unstaged: ${outcome.reason}`);
+				} else if (outcome.status === "resolved") {
+					const absolutePath = absoluteOf.get(outcome.path)!;
+					lines.push(`Staged ${formatPathRelativeToCwd(absolutePath, session.cwd)}.`);
+				}
+			}
+			const totalPaths = (await recordedConflictCount(repo)) ?? state.entries.length;
+			if (report.remaining === 0) {
+				const command = continueCommand(state.operation);
+				lines.push(
+					command
+						? `All ${totalPaths} paths of this ${describeOperation(state.operation)} are resolved — continue with \`${command}\`.`
+						: "All conflicted paths are resolved; no git operation is waiting.",
+				);
+			} else {
+				lines.push(`${report.remaining} unmerged path(s) left in this ${describeOperation(state.operation)}.`);
+			}
+		}
+		allLines.push(...lines);
+	}
+	return allLines.join("\n");
+}
+
+/** Paths git recorded as this merge's conflicts (`# Conflicts:` in
+ * `MERGE_MSG`), when it wrote them: the operation's total, which the index
+ * stops knowing as paths resolve. */
+async function recordedConflictCount(repo: VcsGitRepo): Promise<number | undefined> {
+	try {
+		const lines = (await Bun.file(path.join(repo.info().gitDir, "MERGE_MSG")).text()).split("\n");
+		const at = lines.findIndex(line => line.trim() === "# Conflicts:");
+		if (at === -1) return undefined;
+		let count = 0;
+		for (const line of lines.slice(at + 1)) {
+			if (!line.startsWith("#")) break;
+			if (line.startsWith("#\t") && line.slice(2).trim() !== "") count++;
+		}
+		return count > 0 ? count : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 /** `<id>: @side`, optionally behind a copied `LINE:` display prefix (`40:#4 = @ours`). */
@@ -382,6 +502,7 @@ async function resolveAllConflicts(
 	const succeededFiles: { displayPath: string; count: number; header?: string }[] = [];
 	const failedFiles: { displayPath: string; count: number; error: string }[] = [];
 	let totalResolvedIds = 0;
+	const stagedTexts: Array<{ absolutePath: string; text: string }> = [];
 	let totalEchoTrimmed = 0;
 
 	for (const [absolutePath, fileEntries] of byFile) {
@@ -450,6 +571,7 @@ async function resolveAllConflicts(
 		history.reconcilePath(absolutePath, { blocks: scanConflictLines(text.split("\n"), 1) });
 		const header = maybeWriteSnapshotHeader(session, absolutePath, text);
 		succeededFiles.push({ displayPath: sample.displayPath, count: resolvedEntries.length, header });
+		stagedTexts.push({ absolutePath, text: bom + text });
 		totalResolvedIds += resolvedEntries.length;
 	}
 
@@ -498,8 +620,9 @@ async function resolveAllConflicts(
 	if (stripped && !directives) {
 		summaryLines.push(STRIPPED_NOTE);
 	}
+	const staging = await stageResolvedFiles(session, stagedTexts, signal);
+	if (staging) summaryLines.push(staging);
 	const resultText = summaryLines.join("\n");
-
 	if (failedFiles.length > 0 && succeededFiles.length === 0) {
 		throw new ToolError(resultText);
 	}

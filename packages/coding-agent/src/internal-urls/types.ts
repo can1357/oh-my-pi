@@ -391,6 +391,8 @@ export interface ResolveContext {
 export interface WriteContext {
 	/** Working directory of the calling session. */
 	cwd?: string;
+	/** Session-selected child checkout, as on `ResolveContext`. */
+	activeRepoRoot?: string;
 	/** Caller's abort signal. */
 	signal?: AbortSignal;
 	/** Calling session's `local://` root mapping — see {@link ResolveContext.localProtocolOptions}. */

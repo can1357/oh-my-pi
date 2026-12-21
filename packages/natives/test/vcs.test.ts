@@ -43,6 +43,30 @@ async function hook(root: string, name: string, body: string): Promise<void> {
 	await fs.chmod(file, 0o755);
 }
 
+/**
+ * Leaves `name` (raw bytes, valid UTF-8 or not) unresolved in the index of `root`: stages 1 to 3, each its own
+ * blob. An index can hold a name no worktree file can be called, which is how a checkout comes to have unresolved
+ * paths that are not valid UTF-8.
+ */
+async function unmergeRaw(root: string, name: Uint8Array): Promise<void> {
+	const run = async (input: Uint8Array, ...args: string[]): Promise<string> => {
+		const child = Bun.spawn(["git", ...args], { cwd: root, stdin: input, stdout: "pipe", stderr: "pipe" });
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		if (exitCode !== 0) throw new Error(stderr || stdout);
+		return stdout;
+	};
+	const records: Uint8Array[] = [];
+	for (const [index, side] of ["base", "ours", "theirs"].entries()) {
+		const blob = (await run(Buffer.from(`${side}\n`), "hash-object", "-w", "--stdin")).trim();
+		records.push(Buffer.concat([Buffer.from(`100644 ${blob} ${index + 1}\t`), name, Buffer.from("\n")]));
+	}
+	await run(Buffer.concat(records), "update-index", "--index-info");
+}
+
 describe("in-process VCS bindings", () => {
 	test("detects staged, unstaged, and untracked working-tree changes", async () => {
 		const root = await repository();
@@ -376,5 +400,179 @@ describe("unresolved index commits", () => {
 		);
 		expect(await Bun.file(path.join(root, "hook-ran")).exists()).toBe(true);
 		await expectNothingCommitted(root, head, "tracked.txt");
+	});
+});
+
+describe("merge bindings", () => {
+	/** A conflicted merge with content, add/add, and both modify/delete kinds. */
+	async function conflictedMerge() {
+		const root = await repository({ "shared.txt": "a\nb\nc\n", "gone.txt": "old\n" });
+		await git(root, "checkout", "-q", "-b", "topic");
+		await Bun.write(path.join(root, "shared.txt"), "a\nb-topic\nc\n");
+		await Bun.write(path.join(root, "imports.kt"), "import a.Topic\n");
+		await fs.rm(path.join(root, "gone.txt"));
+		await git(root, "add", "-A");
+		await git(root, "commit", "-qm", "topic");
+		await git(root, "checkout", "-q", "main");
+		await Bun.write(path.join(root, "shared.txt"), "a\nb-main\nc\n");
+		await Bun.write(path.join(root, "imports.kt"), "import a.Base\nimport a.Main\n");
+		await Bun.write(path.join(root, "gone.txt"), "new\n");
+		await git(root, "add", "-A");
+		await git(root, "commit", "-qm", "main");
+		expect((await spawnText(["git", "merge", "topic"], { cwd: root })).exitCode).not.toBe(0);
+		return { root, repo: vcsGitDiscover(root)! };
+	}
+
+	test("mergeState reports kinds, labels, and the operation", async () => {
+		const { root, repo } = await conflictedMerge();
+		const state = await repo.mergeState();
+		expect(state.operation).toBe("merge");
+		expect(state.ours).toBe("main");
+		expect(state.theirs).toBeTruthy();
+		const kinds = new Map(state.entries.map(entry => [entry.path, entry.kind]));
+		expect(kinds.get("shared.txt")).toBe("content");
+		expect(kinds.get("imports.kt")).toBe("add-add");
+		expect(kinds.get("gone.txt")).toBe("deleted-by-them");
+		expect(state.entries.flatMap(entry => entry.stages.filter(Boolean))).toHaveLength(7);
+		const shared = state.entries.find(entry => entry.path === "shared.txt")!;
+		expect(shared.stages.map(stage => stage?.mode)).toEqual(["100644", "100644", "100644"]);
+		for (const stage of shared.stages) expect(stage?.id).toMatch(/^[0-9a-f]{40}$/);
+		expect(await git(root, "rev-parse", "HEAD")).toBeTruthy();
+	});
+
+	test("mergeStageContent reads each side and rejects missing stages", async () => {
+		const { repo } = await conflictedMerge();
+		expect(Buffer.from((await repo.mergeStageContent("shared.txt", 1)).bytes).toString()).toBe("a\nb\nc\n");
+		expect(Buffer.from((await repo.mergeStageContent("shared.txt", 2)).bytes).toString()).toBe("a\nb-main\nc\n");
+		expect(Buffer.from((await repo.mergeStageContent("shared.txt", 3)).bytes).toString()).toBe("a\nb-topic\nc\n");
+		const missing = await failureOf(repo.mergeStageContent("gone.txt", 3));
+		expect(missing).toMatchObject({ code: "Backend" });
+		const badStage = await failureOf(repo.mergeStageContent("shared.txt", 4));
+		expect(badStage).toMatchObject({ code: "Backend" });
+	});
+
+	test("mergeResolve applies every choice and refuses marked worktree content", async () => {
+		const { root, repo } = await conflictedMerge();
+		const refused = await repo.mergeResolve([{ path: "shared.txt", choice: "worktree" }]);
+		expect(refused.outcomes[0]).toMatchObject({ path: "shared.txt", status: "refused" });
+		expect(refused.remaining).toBe(3);
+
+		const report = await repo.mergeResolve([
+			{ path: "shared.txt", choice: "ours" },
+			{ path: "imports.kt", choice: "theirs" },
+			{ path: "gone.txt", choice: "ours" },
+		]);
+		expect(report.outcomes.map(outcome => [outcome.path, outcome.status])).toEqual([
+			["gone.txt", "resolved"],
+			["imports.kt", "resolved"],
+			["shared.txt", "resolved"],
+		]);
+		expect(report.remaining).toBe(0);
+		expect(await Bun.file(path.join(root, "shared.txt")).text()).toBe("a\nb-main\nc\n");
+		expect(await Bun.file(path.join(root, "imports.kt")).text()).toBe("import a.Topic\n");
+		expect(await Bun.file(path.join(root, "gone.txt")).text()).toBe("new\n");
+		expect(await git(root, "diff", "--name-only", "--diff-filter=U")).toBe("");
+	});
+
+	test("mergePreview reports conflicts and clean merges", async () => {
+		const { root, repo } = await conflictedMerge();
+		await git(root, "merge", "--abort");
+		const preview = await repo.mergePreview("topic", null);
+		expect(preview.clean).toBe(false);
+		expect(preview.entries.map(entry => entry.path)).toEqual(["gone.txt", "imports.kt", "shared.txt"]);
+		const explicit = await repo.mergePreview("topic", "main");
+		expect(explicit.entries).toEqual(preview.entries);
+		expect(explicit.clean).toBe(false);
+		await git(root, "checkout", "-q", "-b", "clean");
+		await Bun.write(path.join(root, "other.txt"), "other\n");
+		await git(root, "add", "other.txt");
+		await git(root, "commit", "-qm", "clean");
+		expect((await repo.mergePreview("clean", "main")).clean).toBe(true);
+	});
+
+	test("mergeMarkerHits lists staged files that still hold markers", async () => {
+		const { root, repo } = await conflictedMerge();
+		// Unmerged entries are not stage-0 files yet.
+		expect(await repo.mergeMarkerHits()).toEqual([]);
+		await Bun.write(
+			path.join(root, "imports.kt"),
+			"<<<<<<< HEAD\nimport a.Base\n=======\nimport a.Topic\n>>>>>>> topic\n",
+		);
+		await git(root, "add", "imports.kt");
+		expect(await repo.mergeMarkerHits()).toEqual([{ path: "imports.kt", blocks: 1 }]);
+	});
+
+	test("mergeState counts unresolved paths whose names are not valid UTF-8 apart from its entries", async () => {
+		const { root, repo } = await conflictedMerge();
+		await unmergeRaw(root, Buffer.from("caf\u00E9.txt", "latin1"));
+		const state = await repo.mergeState();
+		expect(state.nonUtf8Paths).toBe(1);
+		expect(state.entries.map(entry => entry.path)).toEqual(["gone.txt", "imports.kt", "shared.txt"]);
+		// The spelling git displays the raw name with reaches nothing, and the path still counts as unresolved.
+		const report = await repo.mergeResolve([{ path: "caf\uFFFD.txt", choice: "ours" }]);
+		expect(report.outcomes).toMatchObject([{ path: "caf\uFFFD.txt", status: "not-unmerged" }]);
+		expect(report.remaining).toBe(4);
+	});
+
+	test("mergeResolve refuses a name that an unaddressable path displays like", async () => {
+		const { root, repo } = await conflictedMerge();
+		// `a` + 0xFF is not valid UTF-8 and displays as `a\uFFFD`, the valid name beside it.
+		await unmergeRaw(root, Buffer.from("a\u00FF", "latin1"));
+		await unmergeRaw(root, Buffer.from("a\uFFFD", "utf8"));
+		const report = await repo.mergeResolve([{ path: "a\uFFFD", choice: "ours" }]);
+		expect(report.outcomes[0]).toMatchObject({ path: "a\uFFFD", status: "refused" });
+		expect(report.outcomes[0]?.reason).toContain("not valid UTF-8");
+		// Neither path's stages were touched.
+		const left = await repo.mergeState();
+		expect(left.entries.map(entry => entry.path)).toContain("a\uFFFD");
+		expect(left.nonUtf8Paths).toBe(1);
+	});
+
+	test("a path's conflict-marker-size sets the width its markers are read at", async () => {
+		const root = await repository({
+			".gitattributes": "wide.txt conflict-marker-size=10\n",
+			"wide.txt": "one\ntwo\nthree\n",
+		});
+		await git(root, "checkout", "-q", "-b", "topic");
+		await Bun.write(path.join(root, "wide.txt"), "one\ntopic\nthree\n");
+		await git(root, "commit", "-qam", "topic");
+		await git(root, "checkout", "-q", "main");
+		await Bun.write(path.join(root, "wide.txt"), "one\nmain\nthree\n");
+		await git(root, "commit", "-qam", "main");
+		expect((await spawnText(["git", "merge", "topic"], { cwd: root })).exitCode).not.toBe(0);
+		const repo = vcsGitDiscover(root)!;
+		// git wrote markers ten characters wide, which a default-width scan does not see.
+		expect(await Bun.file(path.join(root, "wide.txt")).text()).toContain(`${"<".repeat(10)} HEAD`);
+
+		const refused = await repo.mergeResolve([{ path: "wide.txt", choice: "worktree" }]);
+		expect(refused.outcomes[0]).toMatchObject({ path: "wide.txt", status: "refused" });
+		expect(refused.remaining).toBe(1);
+
+		await git(root, "add", "wide.txt");
+		expect(await repo.mergeMarkerHits()).toEqual([{ path: "wide.txt", blocks: 1 }]);
+	});
+
+	test("mergePreview never runs the repository's custom merge drivers", async () => {
+		const root = await repository({ ".gitattributes": "*.txt merge=custom\n", "shared.txt": "a\nb\nc\n" });
+		await git(root, "config", "merge.custom.driver", "touch driver-ran.flag; exit 0");
+		await git(root, "checkout", "-q", "-b", "topic");
+		await Bun.write(path.join(root, "shared.txt"), "a\nb-topic\nc\n");
+		await git(root, "commit", "-qam", "topic");
+		await git(root, "checkout", "-q", "main");
+		await Bun.write(path.join(root, "shared.txt"), "a\nb-main\nc\n");
+		await git(root, "commit", "-qam", "main");
+		const repo = vcsGitDiscover(root)!;
+
+		// git itself runs the driver: the premise of the assertions below.
+		await git(root, "merge-tree", "--write-tree", "HEAD", "topic");
+		const flag = path.join(root, "driver-ran.flag");
+		expect(await Bun.file(flag).exists()).toBe(true);
+		await fs.rm(flag);
+
+		const preview = await repo.mergePreview("topic", null);
+		expect(await Bun.file(flag).exists()).toBe(false);
+		expect(preview.clean).toBe(false);
+		expect(preview.entries.map(entry => entry.path)).toEqual(["shared.txt"]);
+		expect(preview.notes.join("\n")).toContain("custom merge driver(s) custom are configured but were not run");
 	});
 });
