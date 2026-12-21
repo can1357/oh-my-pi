@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- JS `eval` now loads packages added during a live session (including with `%bun add`) without restarting the worker or clearing variables, and resolves transitive bare imports inside workspace packages ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- JS `eval` now loads packages added during a live session (including with `%bun add`) without restarting the worker or clearing variables, and resolves transitive bare imports inside workspace packages ([#23784](https://github.com/can1357/oh-my-pi/pull/23784) by [@eggpeat](https://github.com/eggpeat))
 
 ### Added
 
