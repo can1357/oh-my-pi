@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added Context.dev (`web/context`) as a web search provider via `CONTEXT_DEV_API_KEY` or a stored `context` credential ([#23823](https://github.com/can1357/oh-my-pi/pull/23823) by [@dhruvil-codes](https://github.com/dhruvil-codes)).
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 ### Fixed
 
