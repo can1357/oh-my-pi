@@ -88,7 +88,7 @@ import {
 	formatCodexUsageReportLabel,
 	limitMatchesActiveAccount,
 } from "../../slash-commands/helpers/active-oauth-account";
-import { formatProviderName } from "../view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { formatCompactQuota } from "../../advisor/advisor-config-types";
 import { resolveTernPane, type TernPane } from "../../tools/browser/tern/kind";
 import { TernError, type TernErrorKind, type TernForked, TernSocketClient } from "../../tools/browser/tern/wire";
@@ -298,6 +298,7 @@ export class CommandController {
 		const sheet = this.ctx.shell.overlays.show(() => reportSheetView(content, frame), {
 			focus: root => focus ?? root,
 			mouse: "off",
+			blockUnderlyingFocus: !this.ctx.shell.native(),
 			// Closed from outside the report (the overlay stack was cleared): forget it.
 			onClose: () => {
 				if (this.#report?.sheet !== sheet) return;
@@ -2859,7 +2860,7 @@ export function renderUsageReports(
 
 	for (const { provider, providerReports } of providerEntries) {
 		lines.push("");
-		const providerName = formatProviderName(provider);
+		const providerName = providerDisplayName(provider);
 		const activeAccount = resolveActiveAccount?.(provider);
 
 		const limitGroups = new Map<

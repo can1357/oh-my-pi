@@ -17,6 +17,7 @@ import {
 	effect,
 	type JSXNode,
 	nativeRendering,
+	nativeSupports,
 	type Signal,
 	signal,
 	type UiNode,
@@ -31,12 +32,14 @@ import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { getBlobsDir } from "@oh-my-pi/pi-utils";
 import { BlobStore, terminalBlobFiles } from "../../session/blob-store";
+import { takeHibernationWake } from "../../utils/hibernation-wake";
 import { setTerminalSymbolPreset } from "../../ui/theme/service";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { getKeybindings } from "../../config/keybindings/keybindings";
 import { configuredProviderIcon, PROVIDER_ICON_SIDE, ternLogo } from "../../config/provider-icons";
 import type { ComposerBarItem } from "../../config/status-line-schema";
 import { Composer, ComposerChips } from "../../ui/composer";
+import { editInEditorLive, getTernEditorCommand } from "../../utils/external-editor";
 import {
 	DeferredCommand,
 	DeferredCommandModel,
@@ -318,6 +321,8 @@ export class AppFrame {
 			...(this.#terminal?.clock ? { clock: this.#terminal.clock } : {}),
 			// A fresh screen is an inline concern: the fullscreen session leaves the shell's scrollback alone.
 			...(options.clearHistory && this.screen.peek() === "inline" ? { clear: true } : {}),
+			// Tern shows a woken pane's frozen transcript until the resumed one is drawn (main.ts releases it).
+			...(takeHibernationWake() ? { holdFirstFrame: true } : {}),
 		});
 		// Tern draws omp's icons with its own Nerd Font: a native surface uses those symbols whatever the
 		// setting (startup re-applying it must not undo that), and a fallback to rows hands the setting back.
@@ -401,12 +406,22 @@ export class AppFrame {
 				equals: (a, b) => a?.provider === b?.provider && a?.blob === b?.blob && a?.icon === b?.icon,
 			},
 		);
+		// A paste's pen button edits it in a Tern file block beside this pane, each save updating the chip.
+		const ternEditor = getTernEditorCommand();
 		this.composer.setSlots({
 			context: facts.context,
 			chips: (
 				<ComposerChips
 					composer={this.composer}
 					annotate={() => this.shell.native() && this.shell.host?.feature("annotate") === true}
+					preview={() => this.shell.native()}
+					overlays={this.shell.overlays}
+					supports={nativeSupports}
+					openEditor={
+						ternEditor === undefined
+							? undefined
+							: (text, extension, onSave) => editInEditorLive(ternEditor, text, onSave, { extension })
+					}
 				/>
 			),
 			// The model chip. With `statusLine.compactThinkingLevel` the effort ring stands in for its icon

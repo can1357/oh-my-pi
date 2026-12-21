@@ -825,7 +825,18 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				writeContent,
 				signal,
 				undefined,
-				batchRequest,
+				batchRequest && {
+					...batchRequest,
+					onFormatted: (formattedFrom, formatted) => {
+						if (!before) return;
+						this.session.recordFileChange?.({
+							path: absolutePath,
+							tool: "write",
+							before: formattedFrom,
+							after: formatted,
+						});
+					},
+				},
 				dst => deferred?.begin(dst),
 				async committed => {
 					madeExecutable = await maybeMarkExecutableForShebang(absolutePath, committed);
