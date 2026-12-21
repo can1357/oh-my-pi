@@ -1772,15 +1772,27 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				}
 
 				case "code_actions": {
-					let diagnostics = client.diagnostics.get(uri)?.diagnostics ?? [];
-					// A reconcile dropped the stale diagnostics and pushed a didChange (or
-					// reopened a document closed for idleness); the server re-publishes (or a
-					// pull answers) asynchronously, so read the map now and quick-fix
-					// providers see an empty context.diagnostics.
-					// Wait for diagnostics matching the reconciled document version first.
+					const openVersion = client.openFiles.get(uri)?.version;
+					const cachedDiagnostics = client.diagnostics.get(uri);
+					const hasStaleVersion =
+						cachedDiagnostics !== undefined &&
+						cachedDiagnostics.version !== null &&
+						openVersion !== undefined &&
+						cachedDiagnostics.version < openVersion;
+					const missingDiagnostics =
+						cachedDiagnostics === undefined &&
+						(supportsDocumentDiagnostics(client) || client.publishedDiagnostics.has(uri));
+					let diagnostics = cachedDiagnostics?.diagnostics ?? [];
+					// A reconcile, refresh (such as after apply=true), or reopen drops cached
+					// diagnostics and pushes a didChange (or reopens a document closed for
+					// idleness); the server re-publishes (or a pull answers) asynchronously,
+					// so reading the map now hands quick-fix providers an empty
+					// context.diagnostics. Wait when reconciled, when cached diagnostics are
+					// older than the open document version, or when missing on a pull server
+					// or a URI that has previously published diagnostics.
 					// Non-diagnostic actions (refactors, source actions) still return if the
 					// wait cannot complete, so a diagnostics failure never breaks code_actions.
-					if (reconciledFromDisk) {
+					if (reconciledFromDisk || hasStaleVersion || missingDiagnostics) {
 						try {
 							const reported = await waitForDiagnostics(client, uri, {
 								timeoutMs: Math.min(
@@ -1794,7 +1806,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							diagnostics = reported ?? [];
 						} catch (err) {
 							if (err instanceof ToolAbortError || signal?.aborted) throw err;
-							diagnostics = client.diagnostics.get(uri)?.diagnostics ?? [];
+							diagnostics = hasStaleVersion ? [] : (client.diagnostics.get(uri)?.diagnostics ?? []);
 						}
 					}
 					const requestActions = async (only: string[] | undefined) => {

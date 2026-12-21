@@ -2748,6 +2748,246 @@ describe("lsp regressions", () => {
 		});
 	});
 
+	it("waits for fresh pulled diagnostics immediately after applying a code action", async () => {
+		const lines = Array.from({ length: 42 }, (_, index) => `const line${index + 1} = ${index + 1};`);
+		lines[4] = "const bad5 = 1;";
+		lines[39] = "const bad40 = 1;";
+		const filePath = path.join(cwd, "example.ts");
+		await Bun.write(filePath, `${lines.join("\n")}\n`);
+		const uri = fileToUri(filePath);
+		const line5Diag = diag("fix me", 4);
+		const line40Diag = diag("fix me", 39);
+		let fixedLine5 = false;
+		useServers({ fake: { ...FAKE_TS, isLinter: true } });
+		fakeServer({ codeActionProvider: true, diagnosticProvider: true }, (message, srv) => {
+			if (message.method === "textDocument/didChange") {
+				const params = message.params as { contentChanges: Array<{ text: string }> };
+				fixedLine5 = params.contentChanges[0]?.text.includes("const good5 = 1;") ?? false;
+			} else if (message.method === "textDocument/diagnostic") {
+				srv.reply(message, { kind: "full", items: fixedLine5 ? [line40Diag] : [line5Diag, line40Diag] });
+			} else if (message.method === "textDocument/codeAction") {
+				const params = message.params as {
+					range: { start: { line: number } };
+					context: { diagnostics: Diagnostic[] };
+				};
+				srv.reply(
+					message,
+					params.context.diagnostics
+						.filter(item => item.range.start.line === params.range.start.line)
+						.map(item => {
+							const line = item.range.start.line;
+							return {
+								title: `Fix line ${line + 1}`,
+								kind: "quickfix",
+								edit: {
+									changes: {
+										[uri]: [
+											{
+												range: { start: { line, character: 0 }, end: { line, character: 10 } },
+												newText: line === 4 ? "const good5 = 1;" : "const good40 = 1;",
+											},
+										],
+									},
+								},
+							};
+						}),
+				);
+			} else return false;
+			return true;
+		});
+
+		const first = await runLsp({ action: "code_actions", file: filePath, line: 5 });
+		expect(first).toContain("Fix line 5");
+		expect(first).not.toContain("Fix line 40");
+
+		const applied = await runLsp({ action: "code_actions", file: filePath, line: 5, apply: true });
+		expect(applied).toContain('Applied "Fix line 5"');
+
+		const followUp = await runLsp({ action: "code_actions", file: filePath, line: 40 });
+		expect(followUp).toContain("Fix line 40");
+		expect(followUp).not.toContain("Fix line 5");
+	});
+
+	it("waits past stale pushed diagnostics for the updated version after applying a code action", async () => {
+		const lines = Array.from({ length: 42 }, (_, index) => `const line${index + 1} = ${index + 1};`);
+		lines[4] = "const bad5 = 1;";
+		lines[39] = "const bad40 = 1;";
+		const filePath = path.join(cwd, "example.ts");
+		await Bun.write(filePath, `${lines.join("\n")}\n`);
+		const uri = fileToUri(filePath);
+		const line5Diag = diag("fix-5", 4);
+		const staleLine40Diag = diag("stale-40", 39);
+		const freshLine40Diag = diag("fresh-40", 39);
+		const realSleep = Bun.sleep;
+		let now = Date.now();
+		const scheduled: Array<{ at: number; fn: () => void }> = [];
+		const schedule = (delayMs: number, fn: () => void) => scheduled.push({ at: now + delayMs, fn });
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		vi.spyOn(Bun, "sleep").mockImplementation(((ms: number) => {
+			now += ms;
+			scheduled.sort((a, b) => a.at - b.at);
+			while (scheduled.length > 0 && scheduled[0]!.at <= now) scheduled.shift()!.fn();
+			return realSleep(0);
+		}) as typeof Bun.sleep);
+
+		useServers({ fake: { ...FAKE_TS, isLinter: true } });
+		const server = fakeServer({ codeActionProvider: true }, (message, srv) => {
+			if (message.method === "textDocument/didOpen") {
+				srv.send({
+					method: "textDocument/publishDiagnostics",
+					params: { uri, version: 1, diagnostics: [line5Diag, staleLine40Diag] },
+				});
+			} else if (message.method === "textDocument/didChange") {
+				const params = message.params as { textDocument: { version: number } };
+				if (params.textDocument.version === 2) {
+					// Delayed stale publish for version 1, followed by version 2 past DIAGNOSTICS_SETTLE_MS.
+					schedule(10, () =>
+						srv.send({
+							method: "textDocument/publishDiagnostics",
+							params: { uri, version: 1, diagnostics: [line5Diag, staleLine40Diag] },
+						}),
+					);
+					schedule(350, () =>
+						srv.send({
+							method: "textDocument/publishDiagnostics",
+							params: { uri, version: 2, diagnostics: [freshLine40Diag] },
+						}),
+					);
+				}
+			} else if (message.method === "textDocument/codeAction") {
+				const params = message.params as {
+					range: { start: { line: number } };
+					context: { diagnostics: Diagnostic[] };
+				};
+				srv.reply(
+					message,
+					params.context.diagnostics
+						.filter(item => item.range.start.line === params.range.start.line)
+						.map(item => {
+							const line = item.range.start.line;
+							return {
+								title: `Fix ${item.message}`,
+								kind: "quickfix",
+								edit: {
+									changes: {
+										[uri]: [
+											{
+												range: { start: { line, character: 0 }, end: { line, character: 15 } },
+												newText: "const good5 = 1",
+											},
+										],
+									},
+								},
+							};
+						}),
+				);
+			} else return false;
+			return true;
+		});
+
+		const client = await startClient({ isLinter: true });
+		await lspClient.ensureFileOpen(client, filePath);
+		await server.waitFor("textDocument/didOpen");
+		while (!client.diagnostics.get(uri)) await realSleep(0);
+
+		const applied = await runLsp({ action: "code_actions", file: filePath, line: 5, apply: true });
+		expect(applied).toContain('Applied "Fix fix-5"');
+		expect(await Bun.file(filePath).text()).toContain("const good5 = 1\n");
+
+		const followUp = await runLsp({ action: "code_actions", file: filePath, line: 40 });
+		expect(followUp).toContain("Fix fresh-40");
+		expect(followUp).not.toContain("stale-40");
+		expect(server.messages("textDocument/codeAction").at(-1)?.params).toMatchObject({
+			context: { diagnostics: [{ message: "fresh-40", range: { start: { line: 39 } } }] },
+		});
+	});
+
+	it("waits when cached diagnostics belong to an older document version", async () => {
+		const filePath = path.join(cwd, "example.ts");
+		await Bun.write(filePath, "const a = 1;\n");
+		const uri = fileToUri(filePath);
+		const freshDiag = diag("fresh-v2", 0);
+		const realSleep = Bun.sleep;
+		let now = Date.now();
+		const scheduled: Array<{ at: number; fn: () => void }> = [];
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		vi.spyOn(Bun, "sleep").mockImplementation(((ms: number) => {
+			now += ms;
+			scheduled.sort((a, b) => a.at - b.at);
+			while (scheduled.length > 0 && scheduled[0]!.at <= now) scheduled.shift()!.fn();
+			return realSleep(0);
+		}) as typeof Bun.sleep);
+
+		useServers({ fake: { ...FAKE_TS, isLinter: true } });
+		const server = fakeServer({ codeActionProvider: true }, (message, srv) => {
+			if (message.method === "textDocument/codeAction") {
+				const params = message.params as { context: { diagnostics: Diagnostic[] } };
+				srv.reply(
+					message,
+					params.context.diagnostics.map(item => ({ title: `Fix ${item.message}`, kind: "quickfix" })),
+				);
+			} else return false;
+			return true;
+		});
+
+		const client = await startClient({ isLinter: true });
+		await lspClient.ensureFileOpen(client, filePath);
+		client.openFiles.get(uri)!.version = 2;
+		client.diagnostics.set(uri, { diagnostics: [diag("stale-v1", 0)], version: 1 });
+		client.publishedDiagnostics.set(uri, { diagnostics: [diag("stale-v1", 0)], version: 1 });
+		scheduled.push({
+			at: now + 350,
+			fn: () =>
+				server.send({
+					method: "textDocument/publishDiagnostics",
+					params: { uri, version: 2, diagnostics: [freshDiag] },
+				}),
+		});
+
+		const output = await runLsp({ action: "code_actions", file: filePath, line: 1 });
+		expect(output).toContain("Fix fresh-v2");
+		expect(output).not.toContain("stale-v1");
+	});
+
+	it("does not fall back to older-version cached diagnostics when refreshing fails", async () => {
+		const filePath = path.join(cwd, "example.ts");
+		await Bun.write(filePath, "const a = 1;\n");
+		const uri = fileToUri(filePath);
+		const realSleep = Bun.sleep;
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		vi.spyOn(Bun, "sleep").mockImplementation(((ms: number) => {
+			now += ms;
+			return realSleep(0);
+		}) as typeof Bun.sleep);
+
+		useServers({ fake: { ...FAKE_TS, isLinter: true } });
+		const server = fakeServer({ codeActionProvider: true, diagnosticProvider: true }, (message, srv) => {
+			if (message.method === "textDocument/diagnostic") {
+				srv.send({ id: message.id, error: { code: -32603, message: "diagnostics failed" } });
+			} else if (message.method === "textDocument/codeAction") {
+				const params = message.params as { context: { diagnostics: Diagnostic[] } };
+				srv.reply(
+					message,
+					params.context.diagnostics.map(item => ({ title: `Fix ${item.message}`, kind: "quickfix" })),
+				);
+			} else return false;
+			return true;
+		});
+
+		const client = await startClient({ isLinter: true });
+		await lspClient.ensureFileOpen(client, filePath);
+		client.openFiles.get(uri)!.version = 2;
+		client.diagnostics.set(uri, { diagnostics: [diag("stale-v1", 0)], version: 1 });
+
+		const output = await runLsp({ action: "code_actions", file: filePath, line: 1 });
+		expect(server.messages("textDocument/diagnostic")).toHaveLength(1);
+		expect(output).toBe("No code actions available");
+		expect(server.messages("textDocument/codeAction").at(-1)?.params).toMatchObject({
+			context: { diagnostics: [] },
+		});
+	});
+
 	// LSP §3.16.2: documentChanges run in declared order, so text edits queued before a rename land first.
 	it.each([
 		{

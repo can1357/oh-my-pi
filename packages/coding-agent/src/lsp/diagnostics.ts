@@ -305,12 +305,12 @@ function isProvisionalColdPublish(
 	now: number,
 ): boolean {
 	if (expectedDocumentVersion === undefined) return false;
+	if (published.version !== null && published.version < expectedDocumentVersion) return true;
 	// A document OMP closed and reopened can still receive publishes from before the
-	// close: the empty one that cleared it, or one versioned for its earlier life.
+	// close (such as the empty one that cleared it).
 	const reopenedAt = client.openFiles.get(uri)?.reopenedAt;
 	if (reopenedAt !== undefined && now - reopenedAt < DEFERRED_DIAGNOSTICS_WAIT_TIMEOUT_MS) {
 		if (published.diagnostics.length === 0) return true;
-		if (published.version !== null && published.version < expectedDocumentVersion) return true;
 	}
 	if (published.diagnostics.length > 0) return false;
 	return (
