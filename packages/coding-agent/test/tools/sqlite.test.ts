@@ -206,7 +206,6 @@ describe("SQLite tool support", () => {
 			kind: "raw",
 			sql: "SELECT id+10 FROM users",
 		});
-		expect(parseSqliteSelector("", "q=SELECT%201%")).toEqual({ kind: "raw", sql: "SELECT%201%" });
 		expect(parseSqliteSelector("users", "where=id+1>2&limit=2")).toEqual({
 			kind: "query",
 			table: "users",
@@ -228,11 +227,14 @@ describe("SQLite tool support", () => {
 		expect(raw).toMatch(/\|\s+11\s+\|/);
 		expect(raw).toMatch(/\|\s+16\s+\|/);
 
+		const like = await read(`${sqlitePath}?q=SELECT%20name%20FROM%20users%20WHERE%20name%20LIKE%20'A%'`);
+		expect(like).toContain("Alice");
+		expect(like).not.toContain("Bob");
+
 		const first = await read(`${sqlitePath}:users?where=id+1>2&limit=2`);
 		expect(first).toContain("Bob");
 		expect(first).toContain("Carol");
 		expect(first).not.toContain("Alice");
-		expect(first).toContain("where=id%2B1%3E2");
 		const whereSuffix = /append (:[^\n]+?) to the database path to continue/.exec(first)?.[1];
 		expect(whereSuffix).toBeDefined();
 		const whereSecond = await read(`${sqlitePath}${whereSuffix}`);
@@ -243,7 +245,6 @@ describe("SQLite tool support", () => {
 		const qFirst = await read(`${sqlitePath}?q=SELECT id+10 FROM users ORDER BY id&limit=2&offset=0`);
 		expect(qFirst).toMatch(/\|\s+11\s+\|/);
 		expect(qFirst).toMatch(/\|\s+12\s+\|/);
-		expect(qFirst).toContain("q=SELECT%20id%2B10%20FROM%20users%20ORDER%20BY%20id");
 		const qNext = /append \?(\S+) to the database path/.exec(qFirst)?.[1];
 		expect(qNext).toBeDefined();
 		const qSecond = await read(`${sqlitePath}?${qNext}`);

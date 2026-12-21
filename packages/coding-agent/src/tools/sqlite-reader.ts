@@ -156,46 +156,7 @@ function buildAsciiTable(columns: string[], rows: SqliteRow[]): string {
 	return lines.map(fitLine).join("\n");
 }
 
-/** Decodes one percent-encoded query value, keeping a literal `+` intact; invalid sequences stay verbatim. */
-function decodeSqliteParam(value: string): string {
-	try {
-		return decodeURIComponent(value);
-	} catch {
-		return value;
-	}
-}
-
-interface SqliteSelectorParams {
-	entries: Array<{ key: string; value: string }>;
-	get(name: string): string | null;
-	has(name: string): boolean;
-}
-
-/**
- * Splits a SQLite selector query string into percent-decoded entries. Unlike `URLSearchParams`,
- * a literal `+` is kept as `+` instead of becoming a space, so raw SQL such as `id+10` survives.
- */
-function parseSqliteQueryString(queryString: string): SqliteSelectorParams {
-	const entries: Array<{ key: string; value: string }> = [];
-	for (const segment of queryString.split("&")) {
-		if (!segment) continue;
-		const separator = segment.indexOf("=");
-		const rawKey = separator === -1 ? segment : segment.slice(0, separator);
-		const rawValue = separator === -1 ? "" : segment.slice(separator + 1);
-		entries.push({ key: decodeSqliteParam(rawKey), value: decodeSqliteParam(rawValue) });
-	}
-	return {
-		entries,
-		get(name) {
-			return entries.find(entry => entry.key === name)?.value ?? null;
-		},
-		has(name) {
-			return entries.some(entry => entry.key === name);
-		},
-	};
-}
-
-function parsePage(params: SqliteSelectorParams): { limit: number; offset: number } {
+function parsePage(params: URLSearchParams): { limit: number; offset: number } {
 	const parse = (name: "limit" | "offset", min: number, fallback: number): number => {
 		const value = params.get(name);
 		if (value === null || value.trim().length === 0) return fallback;
@@ -378,7 +339,8 @@ export async function isSqliteFile(absolutePath: string): Promise<boolean> {
 
 export function parseSqliteSelector(subPath: string, queryString: string): SqliteSelector {
 	const normalizedSubPath = subPath.replace(/^:+/, "").trim();
-	const params = parseSqliteQueryString(queryString);
+	// Escape literal `+` so URLSearchParams keeps it instead of form-decoding it to space while preserving percent decoding.
+	const params = new URLSearchParams(queryString.replaceAll("+", "%2B"));
 	const rawQuery = params.get("q");
 
 	if (rawQuery !== null) {
@@ -387,7 +349,7 @@ export function parseSqliteSelector(subPath: string, queryString: string): Sqlit
 				`SQLite ?q= queries run against the whole database; drop ':${normalizedSubPath}' from the path`,
 			);
 		}
-		for (const { key: keyName } of params.entries) {
+		for (const keyName of params.keys()) {
 			if (keyName !== "q" && keyName !== "limit" && keyName !== "offset") {
 				throw new ToolError(`SQLite ?q= queries take only limit and offset; put '${keyName}' into the SQL`);
 			}
@@ -398,8 +360,7 @@ export function parseSqliteSelector(subPath: string, queryString: string): Sqlit
 	}
 
 	if (!normalizedSubPath) {
-		if (params.entries.length > 0)
-			throw new ToolError("SQLite query parameters require a table selector or q=SELECT...");
+		if (params.size > 0) throw new ToolError("SQLite query parameters require a table selector or q=SELECT...");
 		return { kind: "list" };
 	}
 
@@ -409,7 +370,7 @@ export function parseSqliteSelector(subPath: string, queryString: string): Sqlit
 	if (!table) throw new ToolError("SQLite selectors must include a table name");
 
 	if (key) {
-		if (params.entries.length > 0) throw new ToolError("SQLite row lookups cannot be combined with query parameters");
+		if (params.size > 0) throw new ToolError("SQLite row lookups cannot be combined with query parameters");
 		return { kind: "row", table, key };
 	}
 
@@ -417,7 +378,7 @@ export function parseSqliteSelector(subPath: string, queryString: string): Sqlit
 	const order = params.get("order")?.trim() || undefined;
 	// Without effective query parameters, any parameter (even an empty `where=`) is unsupported.
 	const isQuery = params.has("limit") || params.has("offset") || order !== undefined || where !== undefined;
-	for (const { key: keyName } of params.entries) {
+	for (const keyName of params.keys()) {
 		if (!isQuery || !["limit", "offset", "order", "where"].includes(keyName)) {
 			throw new ToolError(`Unsupported SQLite query parameter '${keyName}'`);
 		}
