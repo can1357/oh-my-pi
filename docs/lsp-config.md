@@ -15,9 +15,17 @@ OMP starts from the built-in server definitions, applies config overrides, then 
 1. The current working directory contains at least one of the server's `rootMarkers`.
 2. The server binary is available — checked in supported project-local bin directories first (for example `node_modules/.bin/`, Python virtual environments, Ruby binstubs, and project `bin/` for Go), then `$PATH`. A `command` containing a path separator is used as written and never joined onto a project bin directory. With `lsp.localBinaries: false`, only `$PATH` is searched.
 
-Root-marker detection at startup is cwd-only; it does not search parent directories. Wildcard markers such as `*.cabal` match entries directly inside the cwd and do not recurse. No configuration is required for common setups; see [`defaults.json`](../packages/coding-agent/src/lsp/defaults.json) for the full built-in set.
+Root-marker detection at startup is cwd-only; it does not search parent directories (see [Unsafe session roots](#unsafe-session-roots) for the exception). Wildcard markers such as `*.cabal` match entries directly inside the cwd and do not recurse. No configuration is required for common setups; see [`defaults.json`](../packages/coding-agent/src/lsp/defaults.json) for the full built-in set.
 
 When the server's directory holds a Python virtual environment (`.venv/` or `venv/` with a `pyvenv.cfg`), the server starts with it activated: `VIRTUAL_ENV` points at it and its `bin/` (`Scripts\` on Windows) leads `PATH`. Python servers such as pyright then resolve the project's installed packages without any `venvPath` setting.
+
+### Unsafe session roots
+
+OMP never starts a language server at a filesystem root, a shared temporary directory (the OS temp directory, `TMPDIR`/`TMP`/`TEMP`, `/tmp`, `/var/tmp`), or a home directory without `.git`, including through symlinks. In a session opened in such a directory:
+
+- `lsp` calls that name a file, and diagnostics or formatting on write, use the file's nearest project (the closest directory above it with `.git`, a root marker, or an LSP config file) as the root.
+- A project inside the session directory uses its own LSP config and local binaries as usual. A project outside it gets only user-level servers resolved from `$PATH`, started without the project's Python virtual environment.
+- Workspace-wide actions such as `symbols` or `reload` with `file: "*"`, and most actions on a file in no project, fail with `Refusing LSP workspace root`. `status` still works, `rename_file` still moves such a file without rewriting imports, and file-scoped linters still report diagnostics.
 
 ## Config file locations
 
@@ -54,7 +62,7 @@ For repositories you don't trust to run code as you, set these in your user conf
 
 Servers still open the project's files, and some load project code by design (for example `typescript-language-server` uses the workspace's `node_modules/typescript`).
 
-Config is cached per cwd. After changing LSP files, root markers, or installed binaries, call the `lsp` tool with `action: "reload", file: "*"` (or omit `file`) to reread config and shut down clients whose configuration is no longer current.
+Config is cached per cwd. After changing LSP files, root markers, or installed binaries, call the `lsp` tool with `action: "reload", file: "*"` (or omit `file`) to reread config and shut down clients whose configuration is no longer current. From an [unsafe session root](#unsafe-session-roots), reload a file in the project instead: that rereads the project's config.
 
 ## File shape
 
