@@ -4,7 +4,7 @@
 
 ### Changed
 
-- On Linux x86-64 with glibc, the embedded shell starts most programs faster when tracking file changes in a large host process ([#22226](https://github.com/can1357/oh-my-pi/pull/22226) by [@itskaism](https://github.com/itskaism)).
+- On Linux x86-64 with glibc, the embedded shell starts most programs faster when tracking file changes in a large host process ([#22226](https://github.com/can1357/oh-my-pi/pull/22226) by [@itskaism](https://github.com/itskaism))
 - On macOS, Windows and X11, the agent cursor is now a pixel arrow that fills on press and leaves a short trail during drags. Its rim stays lit until release ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
