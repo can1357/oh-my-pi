@@ -433,6 +433,7 @@ Twenty-five backends. Pin one, or let `auto` walk the chain in order.
 | `jina`       | `JINA_API_KEY`                            |
 | `kagi`       | `KAGI_API_KEY`                            |
 | `tavily`     | `TAVILY_API_KEY`                          |
+| `serpapi`    | `SERPAPI_API_KEY`                         |
 | `firecrawl`  | `FIRECRAWL_API_KEY` (keyless fallback)    |
 | `brave`      | `BRAVE_API_KEY`                           |
 | `kimi`       | `/login kimi-code` or search key          |

@@ -430,6 +430,7 @@ modelRoles:
 | `jina`       | `JINA_API_KEY`                            |
 | `kagi`       | `KAGI_API_KEY`                            |
 | `tavily`     | `TAVILY_API_KEY`                          |
+| `serpapi`    | `SERPAPI_API_KEY`                         |
 | `firecrawl`  | `FIRECRAWL_API_KEY`（可无密钥回退）       |
 | `brave`      | `BRAVE_API_KEY`                           |
 | `kimi`       | `/login kimi-code` 或搜索密钥             |
