@@ -388,6 +388,12 @@ export class ExtensionUiController {
 		const sessionManager = this.ctx.sessionManager;
 		const actions: ExtensionActions = {
 			sendMessage: this.#sendExtensionMessage,
+			tryStartTurn: (message, options) => {
+				if (this.#rejectGuestExtensionTurn()) return Promise.resolve(false);
+				return session.tryStartTurn(message, options, run => {
+					run.catch(error => this.ctx.showError(`Extension turn failed: ${errorMessage(error)}`));
+				});
+			},
 			sendUserMessage: this.#sendExtensionUserMessage,
 			appendEntry: (customType, data) => {
 				sessionManager.appendCustomEntry(customType, data);

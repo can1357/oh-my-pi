@@ -13585,13 +13585,57 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/** Leave the session available to the operator throughout setup. Only the final
+	 * synchronous claim may take ownership; a declined wake has no delivery fallback. */
+	async tryStartTurn(
+		message: CustomMessagePayload,
+		options?: { shouldStart?: () => boolean },
+		onStarted?: (run: Promise<boolean>) => void,
+	): Promise<boolean> {
+		const generation = this.#promptGeneration;
+		const session = this.#sessionGeneration;
+		const sequence = this.#promptSequence;
+		const runEpoch = this.#runEpoch;
+		const available = () =>
+			!this.#isDisposed &&
+			!this.#abortInProgress &&
+			!this.#collabReplica &&
+			!this.isSessionTransitioning &&
+			!this.isBusyForSnapshot &&
+			!this.#agentInitiatedTurnsSuppressed() &&
+			this.#runEpoch === runEpoch &&
+			this.queuedMessageCount === 0 &&
+			this.#promptGeneration === generation &&
+			this.#sessionGeneration === session &&
+			this.#promptSequence === sequence;
+		if (!available() || this.hasAdmittedSubmission) return false;
+		const payload = normalizeCustomMessagePayload(message);
+		if (payload.attribution !== "agent" || payload.excludeFromContext) return false;
+		return this.#admitSubmission(async () => {
+			const prepared: CustomMessage = { ...payload, role: "custom", timestamp: Date.now() };
+			if (this.activeVoiceCall) markDuringLiveCall(prepared);
+			const normalized = await this.#normalizeAgentMessageImages(prepared);
+			if (!available() || !(await this.#runUsageAwarePreflight())) return false;
+			if (!available() || this.#admittedSubmissionCount !== 1) return false;
+			if (options?.shouldStart) {
+				// A synchronous predicate can itself submit input.
+				if (options.shouldStart() !== true || !available() || this.#admittedSubmissionCount !== 1) return false;
+			}
+			const run = this.#promptAgentInitiatedMessage(normalized, { preflighted: true });
+			if (!this.agent.state.isStreaming) return run;
+			if (onStarted) onStarted(run);
+			else run.catch(error => logger.error("Agent-initiated turn failed", { error }));
+			return true;
+		});
+	}
+
 	/** @returns true iff `agent.prompt` was actually invoked. An abort or session-generation
 	 *  change racing the usage-aware preflight can return before dispatch — callers that treat
 	 *  this as proof of agent work (e.g. suppressing a local prompt_result because agent events
 	 *  are expected) must not assume dispatch happened just because this was awaited. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
-		options?: { acceptTerminalEmptyStop?: boolean },
+		options?: { acceptTerminalEmptyStop?: boolean; preflighted?: boolean },
 	): Promise<boolean> {
 		const inFlightEpoch = this.#beginInFlight();
 		const sessionGeneration = this.#sessionGeneration;
@@ -13600,13 +13644,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let turnError: unknown;
 		let observation: TurnObservation | undefined;
 		try {
-			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
+			if (options?.preflighted) {
+				this.#usagePreflightReadyForNextModelCall = true;
+				this.#usagePreflightReadyModel = this.model;
+			} else if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
-			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
+			// The guarded path has already validated agent attribution. No await between its guard and claim.
+			const prepared = options?.preflighted
+				? [message]
+				: await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
 			// watching it: observe it so a consumed parent steer reaches the parent (#21768).

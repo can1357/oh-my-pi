@@ -962,6 +962,35 @@ test("marks triggerTurn extension custom messages as agent work", async () => {
 	expect(sentOptions).toEqual({ triggerTurn: true });
 });
 
+test("a guarded wake belongs to the originating RPC prompt even when setup outlives the command", async () => {
+	const tracker = new RpcExtensionUserMessageTracker();
+	const ready = Promise.withResolvers<void>();
+	const run = Promise.withResolvers<boolean>();
+	const actions = await extensionActions(
+		{
+			async tryStartTurn(_message: unknown, _options: unknown, started: (task: Promise<boolean>) => void) {
+				await ready.promise;
+				started(run.promise);
+				return true;
+			},
+		},
+		{ trackAgentInvokingMessage: task => tracker.trackAgentMessageTask(task) },
+	);
+	let admission: Promise<boolean> | undefined;
+	const scope = tracker.watchPrompt(async () => {
+		admission = actions.tryStartTurn?.(custom);
+	});
+	await scope.prompt;
+	ready.resolve();
+	expect(await admission).toBe(true);
+	const settled = scope.waitForAgentMessageTasks();
+	await flushFrames();
+	expect(scope.hasAgentMessageTask()).toBe(false);
+	run.resolve(true);
+	await settled;
+	expect(scope.hasAgentMessageTask()).toBe(true);
+});
+
 test("a no-turn extension send outside a prompt scope does not leak a rejection", async () => {
 	const tracker = new RpcExtensionUserMessageTracker();
 	const actions = await extensionActions(
