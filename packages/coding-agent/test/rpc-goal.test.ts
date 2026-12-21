@@ -14,6 +14,7 @@ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-
 import { isSessionSettled, type SessionSettleState } from "@oh-my-pi/pi-coding-agent/session/session-settle";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
+import { untilSettled } from "./helpers/rpc-settled";
 import { settleFlags } from "./helpers/settle-session";
 
 function nextMacrotask(): Promise<void> {
@@ -83,18 +84,6 @@ describe("RPC goal command", () => {
 		});
 		await client.start();
 		return client;
-	}
-
-	/** Runs `action`, then waits for the next session_settled frame. */
-	async function untilSettled(rpc: RpcClient, label: string, action: () => Promise<unknown>): Promise<void> {
-		const settled = Promise.withResolvers<void>();
-		const unsubscribe = rpc.onSessionSettled(() => settled.resolve());
-		try {
-			await action();
-			await withTimeout(settled.promise, 15_000, `${label} never settled`);
-		} finally {
-			unsubscribe();
-		}
 	}
 
 	/** Resolves once an event matching `match` arrives; dispose to unsubscribe. */
@@ -547,8 +536,11 @@ describe("RpcGoalController continuation gate", () => {
 	const hostInput = { type: "message_start", message: { role: "user", content: [] } } as unknown as AgentSessionEvent;
 	const C = "goal-continuation";
 
-	/** A session with an active goal; `admit` answers each continuation (default: record and accept). */
-	function fakeSession(admit?: (customType: string) => Promise<boolean>) {
+	/**
+	 * A session with an active goal; `admit` answers each continuation (default: record and accept),
+	 * `blocked` is the controller's continuation gate (an active loop).
+	 */
+	function fakeSession(admit?: (customType: string) => Promise<boolean>, blocked?: () => boolean) {
 		let state: GoalModeState | undefined = goalState("o");
 		const admitted: string[] = [];
 		let idle = Promise.withResolvers<void>();
@@ -662,7 +654,7 @@ describe("RpcGoalController continuation gate", () => {
 			waitForQueueDrain: () => settle.whenQueueDrained(),
 		};
 		let dropped = 0;
-		const controller = new RpcGoalController(session as unknown as RpcGoalSession, () => dropped++);
+		const controller = new RpcGoalController(session as unknown as RpcGoalSession, () => dropped++, blocked);
 		return {
 			session,
 			controller,
@@ -719,6 +711,20 @@ describe("RpcGoalController continuation gate", () => {
 			await controller.handle({ op });
 			expect([has("goal"), has("goaltest_late_tool")]).toEqual([goalTool, true]);
 		}
+	});
+
+	test("an active loop holds goal continuation until it ends", async () => {
+		let loopActive = true;
+		const { controller, admitted, yields } = fakeSession(undefined, () => loopActive);
+		await yields(agentEnd);
+		expect(controller.continuationPending).toBe(false);
+		expect(admitted).toEqual([]);
+
+		// The loop ends after its last yield; no other yield follows.
+		loopActive = false;
+		controller.continuationUnblocked();
+		await yields();
+		expect(admitted).toEqual([C]);
 	});
 
 	test("a continuation decided before the session closes is never admitted after it", async () => {

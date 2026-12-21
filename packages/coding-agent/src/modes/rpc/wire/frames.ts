@@ -143,6 +143,10 @@ export const frameDefs = {
 		"Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins.",
 	),
 	CommandOutputEvent: doc({ type: "'command_output'", text: "string" }, "Output of a builtin slash command."),
+	LoopUpdatedEvent: doc(
+		{ type: "'loop_updated'", loop: "LoopState | null" },
+		"Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`).",
+	),
 	SessionInfoUpdateEvent: doc(
 		{ type: "'session_info_update'", "title?": "string", sessionId: "string" },
 		"A builtin slash command changed the session title.",

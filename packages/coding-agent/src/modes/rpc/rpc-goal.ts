@@ -91,14 +91,17 @@ export class RpcGoalController {
 	 */
 	#changeOverlappedReconcile = false;
 	readonly #onContinuationDropped: (() => void) | undefined;
+	readonly #continuationBlocked: (() => boolean) | undefined;
 
 	/**
 	 * @param onContinuationDropped called when a pending continuation is abandoned
 	 *   (a gate closed while it waited), so settle reporting can re-check.
+	 * @param continuationBlocked true while another driver (an active loop) owns the next turn
 	 */
-	constructor(session: RpcGoalSession, onContinuationDropped?: () => void) {
+	constructor(session: RpcGoalSession, onContinuationDropped?: () => void, continuationBlocked?: () => boolean) {
 		this.#session = session;
 		this.#onContinuationDropped = onContinuationDropped;
+		this.#continuationBlocked = continuationBlocked;
 	}
 
 	/**
@@ -412,6 +415,14 @@ export class RpcGoalController {
 	}
 
 	/**
+	 * The driver that blocked continuation (an active loop) let go: its last yield found continuation blocked, and
+	 * no later yield would ask again.
+	 */
+	continuationUnblocked(): void {
+		this.#scheduleContinuation();
+	}
+
+	/**
 	 * Whether goal continuation is wanted at all, independent of whether the session
 	 * is momentarily busy. Every gate is read from the live session.
 	 */
@@ -419,6 +430,8 @@ export class RpcGoalController {
 		const session = this.#session;
 		if (!cfgGoalContinuationModes.get(session.settings).includes(RPC_GOAL_CONTINUATION_MODE)) return false;
 		if (this.#hostStopped || this.#suppressContinuation || session.isDisposed) return false;
+		// Another driver (an active loop) owns the next turn, as in the TUI.
+		if (this.#continuationBlocked?.()) return false;
 		if (session.getPlanModeState()?.enabled) return false;
 		const state = session.getGoalModeState();
 		if (!state?.enabled || state.goal.status !== "active") return false;
