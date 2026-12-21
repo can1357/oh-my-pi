@@ -171,7 +171,7 @@ describe("stats subscription cost correction", () => {
 
 	// If this regresses, the first open after a release writes its cost repairs one statement per message.
 	it("reprices each zero-cost row of a large store, a batch of rows per statement", async () => {
-		// Pin the rate card: 2/10/0.5 per million input, output and cache-read tokens.
+		// Pin the rate card rather than read the bundled one, whose prices follow upstream catalog refreshes.
 		const tariff = { ...codexModel, cost: { input: 2, output: 10, cacheRead: 0.5, cacheWrite: 0 } };
 		const lookup = spyOn(catalogModels, "getBundledModel").mockReturnValue(tariff);
 		try {
