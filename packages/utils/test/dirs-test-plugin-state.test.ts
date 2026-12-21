@@ -356,7 +356,7 @@ test("resolves the plugin paths", () => {
 
 	// A `bun test` process emits no `exit`, also after a timeout, so the plugin state directory it
 	// made outlives it; the next test process that makes one removes those of stopped processes.
-	// The OS temp dir is shared, so only a directory of the exact generated name goes: not another
+	// The OS temp dir is shared, so only a directory in the generated name form goes: not another
 	// entry with that prefix, not a name the generator cannot make (a zero-padded pid, a UUID that
 	// is not version 4), not a file, and not a link (whose target must survive).
 	it("removes the plugin state directories of stopped test processes and nothing else", async () => {
