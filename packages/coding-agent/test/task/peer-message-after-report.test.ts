@@ -26,8 +26,8 @@ import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agen
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { drive } from "../helpers/fake-clock";
 import { localSession } from "../helpers/local-session";
+import { mockSchedulerWaitWithClock } from "../helpers/mock-scheduler-clock";
 
 setDefaultTimeout(20_000);
 
@@ -318,17 +318,13 @@ it.each([
 		expect(receipt.outcome).toBe("injected");
 		expect(AgentRegistry.global().get(AGENT_ID)?.session?.hasIrcInterrupts()).toBe(notice);
 
-		vi.useFakeTimers();
-		try {
-			report.release();
-			expect(await drive(child.output())).toBe(REPORT);
-			await drive(settle());
-			expect(latestInput(child.mock.calls[1]!.context)).toContain(body);
-			expect(await child.artifactText()).toBe(REPORT);
-			expect(child.deliveries).toEqual([]);
-		} finally {
-			vi.useRealTimers();
-		}
+		mockSchedulerWaitWithClock();
+		report.release();
+		expect(await child.output()).toBe(REPORT);
+		await settle();
+		expect(latestInput(child.mock.calls[1]!.context)).toContain(body);
+		expect(await child.artifactText()).toBe(REPORT);
+		expect(child.deliveries).toEqual([]);
 	},
 );
 

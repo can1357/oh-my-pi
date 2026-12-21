@@ -195,6 +195,15 @@ export class IrcBus implements IrcBusApi {
 		this.#lifecycle = () => lifecycle ?? AgentLifecycleManager.global();
 	}
 
+	#sendMark(message?: IrcMessage): SendMark {
+		return {
+			ts: message?.ts ?? Date.now(),
+			seq: ++this.#sendSeq,
+			at: orderedNow(),
+			excerpt: message ? excerptOf(message.body) : "",
+		};
+	}
+
 	/**
 	 * Fire-and-forget delivery. Never blocks on the recipient generating
 	 * anything: the receipt reports how the message reached the recipient
@@ -211,12 +220,7 @@ export class IrcBus implements IrcBusApi {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
-		const mark: SendMark = {
-			ts: message.ts,
-			seq: ++this.#sendSeq,
-			at: orderedNow(),
-			excerpt: excerptOf(message.body),
-		};
+		const mark = this.#sendMark(message);
 		const receipt = await this.#deliver(message, { localOnly });
 		// A notice asks nothing and answers nothing: it owes no reply and settles no question. It still ends the
 		// recipient's wait, which lastMessageAt reports.
@@ -256,12 +260,7 @@ export class IrcBus implements IrcBusApi {
 
 	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
-		const mark: SendMark = {
-			ts: message.ts,
-			seq: ++this.#sendSeq,
-			at: orderedNow(),
-			excerpt: excerptOf(message.body),
-		};
+		const mark = this.#sendMark(message);
 		this.#enqueue(message);
 		if (message.notice) {
 			this.#record(this.#lastNotice, message.from, message.to, mark);
@@ -290,12 +289,7 @@ export class IrcBus implements IrcBusApi {
 
 	/** Instance half of {@link IrcBus.recordReply}: records the job-carried reply on this bus. */
 	recordReply(from: string, to: string): void {
-		this.#record(this.#lastJobReply, from, to, {
-			ts: Date.now(),
-			seq: ++this.#sendSeq,
-			at: orderedNow(),
-			excerpt: "",
-		});
+		this.#record(this.#lastJobReply, from, to, this.#sendMark());
 	}
 
 	/**

@@ -7,11 +7,12 @@ import { expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { IrcBus, type IrcSend } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
+import { mockSchedulerWaitWithClock } from "../helpers/mock-scheduler-clock";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
 const AGENT_ID = "EarlyIrc";
@@ -47,7 +48,7 @@ it.each([
 		authStorage.keys.setRuntime("mock", "test-key");
 		const modelRegistry = new ModelRegistry(authStorage);
 		const body = notice ? "Build finished." : progress ? "Build started." : IRC_BODY;
-		const message = { from, to: AGENT_ID, body, notice, progress };
+		const message = { from, to: AGENT_ID, body, notice, progress } satisfies IrcSend;
 		const requests: string[] = [];
 		const ircSeen = Promise.withResolvers<void>();
 		const mock = createMockModel({
@@ -97,6 +98,7 @@ it.each([
 			if (!handle) throw new Error(`${AGENT_ID} is not routable during startup`);
 			const session = localSession(handle);
 			if (!parked) await bus.send(message);
+			mockSchedulerWaitWithClock();
 			startup.resolve();
 
 			const result = await running;

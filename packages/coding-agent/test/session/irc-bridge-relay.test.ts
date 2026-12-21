@@ -1,6 +1,7 @@
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -34,13 +35,15 @@ function makeBridge(streaming: boolean) {
 	return { bridge: new IrcBridge(host), woken, steered, observed };
 }
 
-it.each([
+const wakeCases: [Pick<IrcMessage, "wakeRelay" | "notice">, string][] = [
 	// A relay must not promise the peer a relay back that will never come.
 	[{ wakeRelay: true }, "No one replies on your behalf"],
 	[{}, "is delivered to"],
 	// A notice asks nothing back, so its card promises no relay either.
 	[{ notice: true }, "no reply is expected"],
-])("wakes with %p marked and carded accordingly", async (extra, cardText) => {
+];
+
+it.each(wakeCases)("wakes with %p marked and carded accordingly", async (extra, cardText) => {
 	const { bridge, woken } = makeBridge(false);
 	expect(await bridge.deliver({ id: "i", from: "B", to: "A", body: "hi", ts: 1, ...extra })).toBe("woken");
 	const record = woken[0][0] as CustomMessage;
