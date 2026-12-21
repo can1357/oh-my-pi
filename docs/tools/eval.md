@@ -213,23 +213,26 @@ result.
 
 For direct `tool.*` calls, when an error result contains exactly one content block
 and that text block is a single JSON payload (object or array), `text` preserves
-the original JSON with `hasError: true`. Mixed replies keep the `Error:` prefix;
-direct model-facing content always keeps that prefix, and a structured object on
-an error is rendered separately from a non-JSON text block. Namespaced MCP
-helpers such as `github.search()` throw the model-facing error text for
-server-returned tool refusals, including that `Error:` prefix; transport failures
-throw an `MCP failure` diagnostic instead.
+the original JSON with `hasError: true`. Mixed replies keep the `Error:` prefix.
+Direct model-facing content adds that prefix to the first block (tail-only output
+truncation can later discard it), and appends a structured object only when its
+value is not already echoed in the content, including a `{ result: ... }` wrapper.
+Namespaced MCP helpers such as `github.search()` throw the model-facing error text
+for server-returned tool refusals, including that `Error:` prefix; transport
+failures throw an `MCP failure` diagnostic instead.
 
 Otherwise, `text` concatenates the result's text blocks (including rendered
-structured values), while image blocks are returned separately in `images`. Eval
-requests programmatic execution, so model-facing output truncation notices are not
-appended to `text`; spill/truncation metadata remains in `details.meta`. Output
-truncation does not trim `details.structuredContent`: code receives the complete
-server-supplied object even when the model-facing rendering spills. Use
+structured values). Image blocks are surfaced as display output and `images`
+holds a placeholder string such as `(1 image displayed)` instead of base64. Eval
+requests programmatic execution, so the wrapper does not spill large results or
+append model-facing output notices: `details.meta` carries only metadata already
+supplied by the tool, and MCP response metadata is in `details.mcpMeta`.
+Model-facing output truncation can discard the head and its `Error:` prefix, while
+programmatic eval gets the complete result before that truncation. Use
 server-side pagination/bounds for large data and print only the fields needed
-by the model. The object is not validated against the server's output schema or
-treated as trusted. Ordinary tools keep their existing return shapes, including
-bare strings for text-only results without details.
+by the model. `details.structuredContent` is not validated against the server's
+output schema or treated as trusted. Ordinary tools keep their existing return
+shapes, including bare strings for text-only results without details.
 
 ### `completion()`
 
