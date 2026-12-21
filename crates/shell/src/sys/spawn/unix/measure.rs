@@ -44,13 +44,12 @@
 use std::{
 	fs::File,
 	io::{self, Read as _},
-	os::fd::{FromRawFd, OwnedFd},
 	sync::LazyLock,
 };
 
 use bstr::BString;
 
-use super::{Place, Program, Seccomp, Source, State, helper::Helper, launch, reap};
+use super::{Place, Program, Seccomp, Source, State, helper, launch, reap};
 
 /// Bytes of the kernel's 64-bit `struct rusage`, which the helper writes
 /// (step 4). libc's type starts with the same fields; musl appends a
@@ -479,9 +478,9 @@ fn code() -> Option<(&'static [u8], u16)> {
 	// SAFETY: the two symbols delimit the helper's bytes, assembled into one
 	// read-only data section above.
 	let code = unsafe {
-		super::helper::code(&raw const __omp_time_helper, &raw const __omp_time_helper_end)
+		helper::code(&raw const __omp_time_helper, &raw const __omp_time_helper_end)
 	};
-	Some((code, super::helper::MACHINE))
+	Some((code, helper::MACHINE))
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -490,9 +489,9 @@ const fn code() -> Option<(&'static [u8], u16)> {
 }
 
 /// The helper of this process; `None` where it cannot be built.
-static HELPER: LazyLock<Option<Helper>> = LazyLock::new(|| {
+static HELPER: LazyLock<Option<helper::Helper>> = LazyLock::new(|| {
 	let (code, machine) = code()?;
-	Helper::new(c"time", code, machine, &[]).ok()
+	helper::Helper::new(c"time", code, machine, &[]).ok()
 });
 
 /// A measured spawn's pipe from the helper.
@@ -511,17 +510,10 @@ impl Report {
 		if !helper.fits(fds) {
 			return None;
 		}
-		let mut ends = [0; 2];
-		// SAFETY: `ends` is a writable array of two descriptors.
-		if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-			return None;
-		}
-		// SAFETY: a successful pipe2 returned two descriptors we own.
-		let (reader, writer) =
-			unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+		let (reader, writer) = helper::pipe()?;
 		let target = helper.next_target(fds);
 		fds.push((target, Source::Owned(writer)));
-		Some(Self { reader: reader.into(), target })
+		Some(Self { reader, target })
 	}
 
 	/// Spawn `prog` under the helper with `fds` (the write end last, taken

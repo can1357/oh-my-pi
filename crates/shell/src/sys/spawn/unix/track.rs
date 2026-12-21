@@ -38,7 +38,7 @@ use std::cell::Cell;
 use std::{
 	fs::File,
 	io::{self, Read as _},
-	os::fd::{AsRawFd, FromRawFd, OwnedFd},
+	os::fd::AsRawFd,
 	sync::{
 		LazyLock,
 		atomic::{AtomicBool, Ordering},
@@ -332,20 +332,13 @@ impl Track {
 		if !helper.fits(fds) {
 			return None;
 		}
-		let mut ends = [0; 2];
-		// SAFETY: `ends` is a writable array of two descriptors.
-		if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-			return None;
-		}
-		// SAFETY: a successful pipe2 returned two descriptors we own.
-		let (reader, writer) =
-			unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+		let (reader, writer) = super::helper::pipe()?;
 		let sock = helper.next_target(fds);
 		// `seccomp` holds the socket for the whole spawn call.
 		fds.push((sock, Source::Host(seccomp.child_sock().as_raw_fd())));
 		let err = helper.next_target(fds);
 		fds.push((err, Source::Owned(writer)));
-		Some(Self { helper, reader: reader.into(), sock, err })
+		Some(Self { helper, reader, sock, err })
 	}
 
 	/// Spawn `prog` under the helper with `fds` (the two ends last, taken

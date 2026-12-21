@@ -7,7 +7,7 @@
 //! - `fork_exec`: the same with a different umask: the fork + `pre_exec` path.
 //! - `posix_spawn_pumped`: `posix_spawn` with stdout pumped into an engine file
 //!   (pump thread + completion on drain).
-//! - `tracked_<N>GiB` (Linux, where seccomp tracking is available): a spawn
+//! - `tracked_<N>GiB` (64-bit Linux with seccomp tracking): a spawn
 //!   whose file changes are tracked, as every program the bash tool starts,
 //!   while the process holds `N` GiB of written memory, rewritten between
 //!   starts as a live heap is; beside it an untracked start after the same
@@ -25,10 +25,8 @@ mod statistics;
 #[cfg(unix)]
 mod unix {
 	use std::{
-		env,
 		hint::black_box,
-		io, mem,
-		path::{Path, PathBuf},
+		io,
 		process::Command,
 		sync::Arc,
 		task::{Context, Poll, Wake, Waker},
@@ -42,9 +40,8 @@ mod unix {
 			CmdTag, EnvView, ExitStatus, ExtProc, File, FileKind, JobId, OsHandle, PgroupSpec, RunId,
 			SigSet, SpawnSpec, StdioSpec, Vpid,
 		},
-		sys::{NativeSpawner, SpawnChanges, has_seccomp_tracking},
+		sys::NativeSpawner,
 	};
-	use omp_vfs::{ChangeSink, Fs};
 
 	use crate::statistics::quantiles;
 
@@ -124,23 +121,8 @@ mod unix {
 		}
 	}
 
-	/// Wants no change: the spawn is tracked, nothing is recorded.
-	struct Unwanted;
-
-	impl ChangeSink for Unwanted {
-		fn wants(&self, _: &Path) -> bool {
-			false
-		}
-
-		fn changed(&self, _: PathBuf, _: Option<Vec<u8>>, _: Option<Vec<u8>>) {}
-	}
-
 	const WARMUP: usize = 50;
 	const ITERS: usize = 1_000;
-	/// Iterations of a tracked case holding memory: each rewrites all of it.
-	const HELD_WARMUP: usize = 3;
-	const HELD_ITERS: usize = 20;
-	const GIB: usize = 1 << 30;
 
 	fn measure<T>(name: &str, mut run: impl FnMut() -> T) {
 		for _ in 0..WARMUP {
@@ -156,29 +138,54 @@ mod unix {
 		println!("{name}: median {median:?}, p99 {p99:?} over {ITERS} iterations");
 	}
 
-	/// The minor page faults of the calling thread so far.
-	fn thread_faults() -> i64 {
-		// SAFETY: all-zero bytes are a valid `rusage`.
-		let mut usage: libc::rusage = unsafe { mem::zeroed() };
-		// SAFETY: `usage` is a writable `rusage`.
-		unsafe { libc::getrusage(libc::RUSAGE_THREAD, &raw mut usage) };
-		usage.ru_minflt
-	}
-
-	/// Write one byte into every page of `held`, as a live heap does.
-	fn rewrite(held: &mut [Vec<u8>], page: usize, value: u8) {
-		for chunk in held.iter_mut() {
-			for at in (0..chunk.len()).step_by(page) {
-				chunk[at] = value;
-			}
-		}
-		black_box(&*held);
-	}
-
 	/// Tracked spawns of `argv` while the process holds each size of
 	/// `OMP_SPAWN_BENCH_HELD_GIB` in written memory: per start, and the
 	/// faults of rewriting the memory after it.
+	#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 	fn tracked(s: &NativeSpawner, argv: &[BString], env: &EnvView, umask: u32) {
+		use std::{
+			env, mem,
+			path::{Path, PathBuf},
+		};
+
+		use omp_shell::sys::{SpawnChanges, has_seccomp_tracking};
+		use omp_vfs::{ChangeSink, Fs};
+
+		const HELD_WARMUP: usize = 3;
+		const HELD_ITERS: usize = 20;
+		const GIB: usize = 1 << 30;
+
+		struct Unwanted;
+
+		impl ChangeSink for Unwanted {
+			fn wants(&self, _: &Path) -> bool {
+				false
+			}
+
+			fn changed(&self, _: PathBuf, _: Option<Vec<u8>>, _: Option<Vec<u8>>) {}
+		}
+
+		fn thread_faults() -> i64 {
+			// SAFETY: all-zero bytes are a valid `rusage`.
+			let mut usage: libc::rusage = unsafe { mem::zeroed() };
+			// SAFETY: `usage` is a writable `rusage`.
+			assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_THREAD, &raw mut usage) }, 0);
+			usage.ru_minflt
+		}
+
+		fn rewrite(held: &mut [Vec<u8>], page: usize, value: u8) {
+			for chunk in held.iter_mut() {
+				for at in (0..chunk.len()).step_by(page) {
+					chunk[at] = value;
+				}
+			}
+			black_box(&*held);
+		}
+
+		if !has_seccomp_tracking() {
+			println!("tracked: no seccomp tracking here, skipped");
+			return;
+		}
 		let sizes: Vec<usize> = env::var("OMP_SPAWN_BENCH_HELD_GIB")
 			.unwrap_or_else(|_| "0".to_owned())
 			.split(',')
@@ -264,11 +271,8 @@ mod unix {
 			let out = StdioSpec::File(Box::new(Sink));
 			wait(s.spawn(spec(&argv, &env, host, out)).unwrap())
 		});
-		if has_seccomp_tracking() {
-			tracked(&s, &argv, &env, host);
-		} else {
-			println!("tracked: no seccomp tracking here, skipped");
-		}
+		#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+		tracked(&s, &argv, &env, host);
 	}
 }
 

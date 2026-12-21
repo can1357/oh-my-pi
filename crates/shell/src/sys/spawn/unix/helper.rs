@@ -17,6 +17,11 @@ use std::{
 
 use super::Source;
 
+pub(super) fn pipe() -> Option<(File, OwnedFd)> {
+	let (reader, writer) = io::pipe().ok()?;
+	Some((OwnedFd::from(reader).into(), writer.into()))
+}
+
 /// Where the image loads; the code itself is position-independent.
 const BASE: u64 = 0x40_0000;
 /// ELF header and program header sizes (ELF64).

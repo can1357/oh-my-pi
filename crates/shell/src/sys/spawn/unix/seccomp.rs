@@ -787,12 +787,17 @@ mod tests {
 	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
 	use std::{env, hint::black_box, sync::atomic::Ordering};
 	use std::{
-		fs, io, iter, mem,
-		os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _, process::CommandExt as _},
+		fs,
+		io::{self, Write as _},
+		iter, mem,
+		os::{
+			fd::OwnedFd,
+			unix::{ffi::OsStrExt as _, fs::PermissionsExt as _, process::CommandExt as _},
+		},
 		path::{Path, PathBuf},
 		process::{Command, Stdio},
 		sync::{Arc, Mutex},
-		time::{Duration, Instant},
+		thread,
 	};
 
 	use bstr::BString;
@@ -902,7 +907,7 @@ mod tests {
 		/// it exits.
 		fn run(&self, via: Via, program: &str, args: &[&str]) -> ExitStatus {
 			if via == Via::Hook {
-				return self.run_hooked(program, args);
+				return self.run_hooked(program, args, Stdio::null());
 			}
 			let mut p = self.spawn(via, program, args).unwrap();
 			wait(&mut p)
@@ -911,15 +916,15 @@ mod tests {
 		/// Starts `program` with `args` in the directory through the spawner,
 		/// as the shell does.
 		fn spawn(&self, via: Via, program: &str, args: &[&str]) -> io::Result<Box<dyn ExtProc>> {
-			self.spawn_with(via, program, args, Vec::new())
+			self.spawn_with(via, program, args, None, Vec::new())
 		}
 
-		/// [`Self::spawn`] with `extra_fds` (target, what it is).
 		fn spawn_with(
 			&self,
 			via: Via,
 			program: &str,
 			args: &[&str],
+			stdin: Option<io::PipeReader>,
 			extra_fds: Vec<(i32, StdioSpec)>,
 		) -> io::Result<Box<dyn ExtProc>> {
 			let words: Vec<&str> = iter::once(program).chain(args.iter().copied()).collect();
@@ -927,6 +932,10 @@ mod tests {
 			let env = EnvView::default();
 			let mut spec = spec(&argv, &env, NEW);
 			spec.cwd = self.log.root.as_os_str().as_bytes().into();
+			if let Some(reader) = stdin {
+				let file = fs::File::from(OwnedFd::from(reader));
+				spec.stdio[0] = StdioSpec::File(Box::new(StdFile::new(file)));
+			}
 			spec.extra_fds = extra_fds;
 			track::UNAVAILABLE.set(via == Via::Fallback);
 			let spawned = NativeSpawner::default()
@@ -936,13 +945,13 @@ mod tests {
 		}
 
 		/// Runs `program` with `args` in a fork whose hook installs the filter.
-		fn run_hooked(&self, program: &str, args: &[&str]) -> ExitStatus {
+		fn run_hooked(&self, program: &str, args: &[&str], stdin: Stdio) -> ExitStatus {
 			let (setup, channel) = ChildSetup::new().unwrap();
 			let mut command = Command::new(program);
 			command
 				.args(args)
 				.current_dir(&self.log.root)
-				.stdin(Stdio::null())
+				.stdin(stdin)
 				.stdout(Stdio::null())
 				.stderr(Stdio::null());
 			let install = move || {
@@ -1031,14 +1040,24 @@ mod tests {
 			let Some(tracked) = Tracked::new(&[]) else {
 				return;
 			};
-			let started = Instant::now();
-			// The orphaned sleep keeps the filter, and so the supervisor, alive
-			// past the shell's exit.
-			let status = tracked.run(via, "/bin/sh", &["-c", "echo ok > a.txt; (sleep 5 &)"]);
-			let changes = tracked.changes();
-			let elapsed = started.elapsed();
+			let (reader, mut release) = io::pipe().unwrap();
+			let flush = thread::spawn(move || {
+				// Background jobs get null stdin. Keep the filter alive on fd 3 until flush returns.
+				let args = &["-c", "echo ok > a.txt; exec 3<&0; read reply <&3 &"];
+				let status = if via == Via::Hook {
+					tracked.run_hooked("/bin/sh", args, reader.into())
+				} else {
+					let mut p = tracked
+						.spawn_with(via, "/bin/sh", args, Some(reader), Vec::new())
+						.unwrap();
+					wait(&mut p)
+				};
+				(status, tracked.changes())
+			});
+			until("flush with a live grandchild", || flush.is_finished());
+			let (status, changes) = flush.join().unwrap();
+			release.write_all(b"done\n").unwrap();
 			assert_eq!(status, ExitStatus::Exited(0), "{via:?}");
-			assert!(elapsed < Duration::from_secs(2), "{via:?}: flushed after {elapsed:?}");
 			assert_eq!(changes, [change("a.txt", None, Some("ok\n"))], "{via:?}");
 		}
 	}
@@ -1161,17 +1180,20 @@ mod tests {
 			] {
 				assert_eq!(tracked.run(via, "/bin/sh", &["-c", script]), status, "{via:?}: {script}");
 			}
-			let mut p = tracked.spawn(via, "/bin/sleep", &["30"]).unwrap();
+			let (reader, _hold) = io::pipe().unwrap();
+			let mut p = tracked
+				.spawn_with(via, "/bin/cat", &[], Some(reader), Vec::new())
+				.unwrap();
 			let pid = p.pid();
 			let proc_dir = PathBuf::from(format!("/proc/{pid}"));
 			// The exec closes the pipe the spawn waits on just before it
 			// renames the process.
 			until("the program's name", || {
-				fs::read_to_string(proc_dir.join("comm")).is_ok_and(|comm| comm == "sleep\n")
+				fs::read_to_string(proc_dir.join("comm")).is_ok_and(|comm| comm == "cat\n")
 			});
 			assert_eq!(
 				fs::canonicalize(proc_dir.join("exe")).unwrap(),
-				fs::canonicalize("/bin/sleep").unwrap(),
+				fs::canonicalize("/bin/cat").unwrap(),
 				"{via:?}"
 			);
 			assert_eq!(pgid(pid), i32::try_from(pid).unwrap(), "{via:?}: leads its group");
@@ -1218,7 +1240,7 @@ mod tests {
 			let five = fs::File::create(tracked.log.root.join("five.txt")).unwrap();
 			let extra = vec![(5, StdioSpec::File(Box::new(StdFile::new(five))))];
 			let mut p = tracked
-				.spawn_with(via, "/bin/sh", &["-c", SCRIPT], extra)
+				.spawn_with(via, "/bin/sh", &["-c", SCRIPT], None, extra)
 				.unwrap();
 			assert_eq!(wait(&mut p), ExitStatus::Exited(0), "{via:?}");
 			let read = |name: &str| fs::read_to_string(tracked.log.root.join(name)).unwrap();
