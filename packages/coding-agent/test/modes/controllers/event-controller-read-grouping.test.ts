@@ -21,13 +21,13 @@ import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { encodeRawPng } from "@oh-my-pi/pi-utils/png-encode";
 import { TSP_KINDS } from "@oh-my-pi/pi-wire";
 import { initTheme } from "../../../src/ui/theme/service";
 import { followInlineImageLimits } from "../../../src/ui/transcript/messages/image";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 import { nativeShell } from "../../helpers/native-shell";
 import { assistantMessage, feed, zeroUsage } from "../../helpers/tcodingagen17";
-import { encodeRawPng } from "../../../src/utils/png-encode";
 import { blockText } from "../../helpers/transcript-text";
 
 beforeAll(() => initTheme());

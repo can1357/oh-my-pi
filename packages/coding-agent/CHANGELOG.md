@@ -4,6 +4,7 @@
 
 ### Added
 
+- Image and video attachments now show previews in the composer on iTerm2 and SIXEL terminals ([#23167](https://github.com/can1357/oh-my-pi/pull/23167) by [@moonrailgun](https://github.com/moonrailgun))
 - Added `encryptedReasoningTrace` to the `models.yml` compat overrides, so SubQ models served through a custom provider can opt into redacted `rt1` reasoning traces ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
 - In Tern, Switch model on an agent card accepts suffixes such as `:high:fast`. Select several running or queued agents to steer, stop, kill, or switch their models together.
 - Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).

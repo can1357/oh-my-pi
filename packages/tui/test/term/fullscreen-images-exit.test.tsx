@@ -17,9 +17,14 @@ const blue = Array<number>(6).fill(2);
 const pixels = png(stripes([...Array<number>(6).fill(1), ...blue]));
 const shell = "old shell output\r\npartial> ";
 
-async function session(protocol: "kitty" | "sixel" | "iterm", exitTranscript = true, placeholders = false) {
+async function session(
+	protocol: "kitty" | "sixel" | "iterm",
+	exitTranscript = true,
+	placeholders = false,
+	screen: "inline" | "fullscreen" = "fullscreen",
+) {
 	const vt = KittyTerminal.createSync({ columns: 16, rows: 6, scrollback: 100 });
-	vt.write(shell);
+	if (screen === "fullscreen") vt.write(shell);
 	const tail = signal<readonly string[]>([]);
 	const sheet = signal(false);
 	const repeat = signal(false);
@@ -47,7 +52,7 @@ async function session(protocol: "kitty" | "sixel" | "iterm", exitTranscript = t
 				cursor: () => vt.cursor,
 			},
 			host: {
-				screen: () => "fullscreen",
+				screen: () => screen,
 				exitTranscript: () => exitTranscript,
 				separator: () => 0,
 				frameInterval: 0,
@@ -112,6 +117,35 @@ function expectUploadAfterSwitch(bytes: string, change: string): void {
 
 /** Rows of one-row placements `cols` cells wide. */
 const bands = (cols: number, rows: number[]): number[][] => rows.map(row => [row, cols, 1]);
+
+describe("inline transcript images under an overlay", () => {
+	it.each(["iterm", "sixel"] as const)("hides the %s raster and restores the same pixels", async protocol => {
+		await using s = await session(protocol, true, false, "inline");
+		await s.host.driver.images.whenEncoded();
+		await s.next();
+		const raster = protocol === "sixel" ? /\x1bP[\d;]*q[\s\S]*?\x1b\\/ : /\x1b\]1337;File=[^\x07]+\x07/;
+		const before = raster.exec(s.terminal.output.join(""))?.[0];
+		if (!before) throw new Error("Missing transcript image before opening the sheet");
+		// The sheet covers the first two rows. The image draws upward from the fourth row.
+		const covered = await s.next(() => s.sheet.set(true));
+		expect(s.vt.line(0)).toContain("sheet");
+		expect(covered).not.toMatch(raster);
+		expect(await s.next(() => s.sheet.set(false))).toContain(before);
+		expect(s.vt.line(0)).not.toContain("sheet");
+		expect(s.vt.line(4)).toContain("> draft");
+	});
+
+	it("removes only covered Kitty bands and restores them without another upload", async () => {
+		await using s = await session("kitty", true, false, "inline");
+		const visible = () => [...new Set(s.vt.graphicsPlacements().map(p => p.row))].sort();
+		expect(visible()).toEqual([0, 1, 2, 3]);
+		await s.next(() => s.sheet.set(true));
+		expect(s.vt.line(0)).toContain("sheet");
+		expect(visible()).toEqual([2, 3]);
+		expect(await s.next(() => s.sheet.set(false))).not.toContain(UPLOAD);
+		expect(visible()).toEqual([0, 1, 2, 3]);
+	});
+});
 
 describe("fullscreen image frames on a real terminal grid", () => {
 	it("uploads Kitty images into the destination buffer and retires only hidden bands when scrolling, resizing or opening a sheet", async () => {

@@ -10,7 +10,7 @@ import {
 	holdBrowser,
 	releaseBrowser,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
-import { readRgba } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
+import { readRgba } from "@oh-my-pi/pi-utils/image-pixels";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { renderPdfPageInChromium } from "@oh-my-pi/pi-coding-agent/tools/read-pdf";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
