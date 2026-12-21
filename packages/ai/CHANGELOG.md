@@ -2,9 +2,28 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `thinkingTitles` to show short live titles of what Claude is working on instead of thinking summaries.
+- Image generation and editing now work through Stencil with `xai/grok-imagine-image-2.0` and `xai/grok-imagine-image`, with up to five reference images.
+
+### Changed
+
+- Strict tools on Claude Opus 5.6 and Sonnet 5.6 are no longer held to the optional and union parameter limits of earlier models.
+
 ### Fixed
 
 - Fixed lent logins (`registerProvider(name, { credentials })`) disappearing, with `No API key for provider`, while a subagent started or the provider was registered again ([#23698](https://github.com/can1357/oh-my-pi/issues/23698), [#23789](https://github.com/can1357/oh-my-pi/pull/23789) by [@Bensonluo](https://github.com/Bensonluo)).
+- Fixed Gemini Decision judgments through OpenRouter failing with HTTP 422 when a question id has characters such as `/` or `:`, or when images accompany a structured state.
+- Fixed System One judgments a provider declined to answer being reported as malformed responses instead of refusals.
+- Fixed Claude Opus 5.6 and Sonnet 5.6 requests timing out during long thinking.
+- Fixed Claude Opus 5.6 and Sonnet 5.6 on Amazon Bedrock running at medium effort with thinking off.
+
+## [19.8.8] - 2026-12-21
+
+### Fixed
+
+- Claude Opus 5.6 and Sonnet 5.6 replies that end with `schema_enforcement_failed` are now treated as failed and retried instead of being accepted with invalid tool input
 
 ## [19.8.7] - 2026-12-21
 

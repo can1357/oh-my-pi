@@ -49,7 +49,7 @@ const STENCIL_START_TIMEOUT_MS = 30_000;
 /** Cloud relays OpenAI's `session.closed`: one hop more than Codex's sideband. */
 const STENCIL_USAGE_TIMEOUT_MS = 2_000;
 /** How Bun's WebSocket reports an upgrade answered with another status. */
-const UPGRADE_STATUS_PATTERN = /Expected 101 status code: (\d{3})/;
+export const UPGRADE_STATUS_PATTERN = /Expected 101 status code: (\d{3})/;
 const LIVE_ORIGINATOR = "Codex Desktop";
 const LIVE_CALL_ID_PATTERN = /^rtc_[\w-]+$/;
 /** Proxy scope of a custom live endpoint: `PI_PROXY_LIVE`, else `PI_PROXY`, else the standard variables. */
@@ -84,11 +84,35 @@ export async function resolveLiveProvider(choice: LiveProviderChoice, authStorag
 	);
 }
 
+/** `url` with its scheme as a WebSocket's: `ws` for `http`, else `wss`. */
+export function webSocketUrl(url: string): URL {
+	const socket = new URL(url);
+	socket.protocol = socket.protocol === "http:" ? "ws:" : "wss:";
+	return socket;
+}
+
 /** Stencil Cloud's live socket URL: `/v1/live/sessions` on the Cloud origin, as `ws(s)`. */
 export function stencilLiveSessionsUrl(): string {
-	const url = new URL(stencilCloudUrl(STENCIL_LIVE_PATH));
-	url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
-	return url.toString();
+	return webSocketUrl(stencilCloudUrl(STENCIL_LIVE_PATH)).toString();
+}
+
+/**
+ * Headers of a call's socket to Stencil Cloud: the Stencil credential and what attributes the call.
+ *
+ * Fails when no Stencil credential is stored.
+ */
+export async function stencilSocketHeaders(
+	authStorage: AuthStorage,
+	sessionId: string,
+): Promise<Record<string, string>> {
+	const token = await new StencilCredential(authStorage).resolve();
+	if (!token) throw new Error(`${STENCIL_LIVE_LABEL}: ${StencilCredential.missingMessage}`);
+	return {
+		Authorization: `Bearer ${token}`,
+		"User-Agent": USER_AGENT,
+		[STENCIL_CLIENT_HEADER]: CLIENT_IDENTITY,
+		[STENCIL_SESSION_HEADER]: sessionId,
+	};
 }
 
 /** A custom realtime server that replaces Codex for live calls (the `live.endpoint` setting). */
@@ -192,6 +216,21 @@ export interface LiveTransportOptions {
 	 * keeps only the sideband.
 	 */
 	sdpOffer?: string;
+}
+
+/** A running live call as the session controller drives it, whichever way its audio travels. */
+export interface LiveCall {
+	/** SDP answer for a caller-owned peer; undefined for a call without one. */
+	readonly sdpAnswer: string | undefined;
+	/** Voice id the call was opened with; undefined when the account's selected voice is used. */
+	readonly voice: string | undefined;
+	/** Latest billable duration; `final` once no more can follow. */
+	readonly usage: { usage: LiveUsage; final: boolean } | undefined;
+	connect(): Promise<void>;
+	send(message: LiveClientMessage): Promise<void>;
+	setMuted(muted: boolean): Promise<void>;
+	/** Ends the call; `graceful` first asks a server that has one for its final usage. */
+	close(graceful?: boolean): Promise<void>;
 }
 
 /** Extracts the server-assigned `rtc_*` call ID from a signaling Location header. */
@@ -307,7 +346,7 @@ function abortReason(signal: AbortSignal | undefined): Error {
  * WebRTC transport for a live session on Codex or a custom endpoint (Frameless Bidi), or on Stencil Cloud
  * (OpenAI's public dialect, adapted), with a native or caller-owned media peer.
  */
-export class LiveTransport {
+export class LiveTransport implements LiveCall {
 	readonly #options: LiveTransportOptions;
 	/** Prefix of user-facing errors: which server the call talks to. */
 	readonly #label: string;
@@ -467,8 +506,7 @@ export class LiveTransport {
 	 */
 	async #startStencil(offer: string): Promise<string> {
 		this.#voice = this.#options.voice?.trim() || undefined;
-		const token = await new StencilCredential(this.#options.authStorage).resolve();
-		if (!token) throw new Error(`${this.#label}: ${StencilCredential.missingMessage}`);
+		const headers = await stencilSocketHeaders(this.#options.authStorage, this.#options.sessionId);
 		this.#options.signal?.throwIfAborted();
 		const start = buildStencilSessionStart(this.#options.instructions, offer, {
 			voice: this.#voice,
@@ -476,12 +514,7 @@ export class LiveTransport {
 		});
 		const answer = await this.#openSideband({
 			url: stencilLiveSessionsUrl(),
-			headers: {
-				Authorization: `Bearer ${token}`,
-				"User-Agent": USER_AGENT,
-				[STENCIL_CLIENT_HEADER]: CLIENT_IDENTITY,
-				[STENCIL_SESSION_HEADER]: this.#options.sessionId,
-			},
+			headers,
 			proxyScope: STENCIL_PROVIDER,
 			start: JSON.stringify(start),
 		});

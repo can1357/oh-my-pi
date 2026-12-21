@@ -357,6 +357,19 @@ export const cfgThinkingProgressUpdates = register({
 	},
 });
 
+export const cfgThinkingTitles = register({
+	id: "thinkingTitles",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Thinking titles instead of summaries",
+		description:
+			"Show short live titles of what the model is working on instead of thinking summaries (Claude 4 and later on the Anthropic API; beta, rejected for HIPAA-enabled organizations)",
+	},
+});
+
 export const cfgExternalThinking = register({
 	id: "externalThinking",
 	type: "boolean",

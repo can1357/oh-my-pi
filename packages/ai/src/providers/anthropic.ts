@@ -151,6 +151,7 @@ import {
 	type RawMessagePingEvent,
 	type RawMessageStreamEvent,
 	THINKING_BINDING_CONTROLS_BETA,
+	THINKING_DISPLAY_TITLES_BETA,
 	THINKING_DISPLAY_UPDATES_BETA,
 	type ThinkingDisplay,
 	type TextBlockParam,
@@ -646,8 +647,9 @@ export interface AnthropicOptions extends StreamOptions {
 	reasoning?: SimpleStreamOptions["reasoning"];
 	/**
 	 * How thinking content is returned where the transport supports a display option
-	 * (default "summarized"). `"updates"` falls back to `"summarized"` on models
-	 * without progress updates (`compat.supportsThinkingDisplayUpdates`).
+	 * (default "summarized"). `"updates"` and `"titles"` fall back to `"summarized"`
+	 * on models without them (`compat.supportsThinkingDisplayUpdates`,
+	 * `compat.supportsThinkingDisplayTitles`).
 	 */
 	thinkingDisplay?: ThinkingDisplay;
 	interleavedThinking?: boolean;
@@ -747,6 +749,18 @@ function isEmptyContentDelta(event: AnthropicStreamEvent): boolean {
 		default:
 			return false;
 	}
+}
+
+/** Betas gating the `thinking.display` values that need one. */
+const THINKING_DISPLAY_BETAS: Partial<Record<ThinkingDisplay, string>> = {
+	updates: THINKING_DISPLAY_UPDATES_BETA,
+	titles: THINKING_DISPLAY_TITLES_BETA,
+};
+
+/** The beta a request's thinking display needs, if any. */
+function thinkingDisplayBeta(thinking: MessageCreateParams["thinking"]): string | undefined {
+	const display = thinking && "display" in thinking ? thinking.display : undefined;
+	return display && THINKING_DISPLAY_BETAS[display];
 }
 
 /** HTTP status a streamed `error` frame of this type carries, as the HTTP refusal would. */
@@ -991,6 +1005,13 @@ const PROVIDER_MAX_RETRIES = 10;
 
 /** Idle-timeout multiple pings may extend the deadline without progress (#4900). */
 const PING_PROGRESS_MAX_IDLE_MULTIPLIER = 3;
+
+/**
+ * How long empty thinking deltas alone keep a stream alive on a model that sends them as a
+ * heartbeat (`compat.sendsThinkingHeartbeat`). Outlasts a full 128k-token block at 40 tokens/s,
+ * so only a relay repeating stale frames reaches it.
+ */
+const THINKING_HEARTBEAT_MAX_MS = 60 * 60_000;
 
 /** Body drain window after `message_stop`: cancelling earlier makes Bun close the socket instead of pooling it. */
 const ANTHROPIC_POST_STOP_GRACE_MS = 2_500;
@@ -2002,7 +2023,7 @@ const streamAnthropicOnce = (
 					} else if (block.thinkingSignature) {
 						// The signature names the model that actually produced the block.
 						output.upstreamModel ||= servedModelFromAnthropicSignature(block.thinkingSignature);
-						if (isAnthropicNarrationSignature(block.thinkingSignature)) block.narration = true;
+						if (!block.titles && isAnthropicNarrationSignature(block.thinkingSignature)) block.narration = true;
 					}
 					stream.push({ type: "thinking_end", contentIndex, content: block.thinking, partial: output });
 				} else if (block.type === "anthropicServerTool" && block.block.type === "server_tool_use") {
@@ -2128,9 +2149,8 @@ const streamAnthropicOnce = (
 						betas.push(effortBeta);
 					}
 					if (carriesThinkingBinding(params.thinking)) betas.push(THINKING_BINDING_CONTROLS_BETA);
-					if (params.thinking && "display" in params.thinking && params.thinking.display === "updates") {
-						betas.push(THINKING_DISPLAY_UPDATES_BETA);
-					}
+					const displayBeta = thinkingDisplayBeta(params.thinking);
+					if (displayBeta) betas.push(displayBeta);
 					if (carriesSignedCompaction(params)) betas.push(COMPACTION_BETA);
 					if (carriesLegacyCompactionEdit(params)) betas.push(LEGACY_COMPACTION_BETA);
 					for (const beta of betas) {
@@ -2179,9 +2199,8 @@ const streamAnthropicOnce = (
 					if (!vertexRawPredict && carriesThinkingBinding(params.thinking)) {
 						perRequestHeaders = withBeta(THINKING_BINDING_CONTROLS_BETA);
 					}
-					if (params.thinking && "display" in params.thinking && params.thinking.display === "updates") {
-						perRequestHeaders = withBeta(THINKING_DISPLAY_UPDATES_BETA);
-					}
+					const displayBeta = thinkingDisplayBeta(params.thinking);
+					if (displayBeta) perRequestHeaders = withBeta(displayBeta);
 					// Claude Code's fingerprint: deferred tools advertise tool search.
 					if (isOAuthToken && params.tools?.some(tool => tool.defer_loading)) {
 						perRequestHeaders = withBeta(advancedToolUseBeta);
@@ -2357,7 +2376,15 @@ const streamAnthropicOnce = (
 						abortSignal: options?.signal,
 						isProgressItem: item => {
 							const event = item as AnthropicStreamEvent;
-							if (isEmptyContentDelta(event)) return false;
+							if (isEmptyContentDelta(event)) {
+								// Models that withhold a summary until the reasoning ends prove life with these.
+								return (
+									model.compat.sendsThinkingHeartbeat &&
+									event.type === "content_block_delta" &&
+									event.delta.type === "thinking_delta" &&
+									Date.now() - lastNonPingProgressAtMs < THINKING_HEARTBEAT_MAX_MS
+								);
+							}
 							if (event.type === "ping") {
 								if (!sawNonPingEvent) return false;
 								if (pingProgressCapMs === undefined) return true;
@@ -2468,6 +2495,9 @@ const streamAnthropicOnce = (
 									type: "thinking",
 									thinking,
 									thinkingSignature: typeof contentBlock.signature === "string" ? contentBlock.signature : "",
+									...(thinkingDisplayBeta(params.thinking) === THINKING_DISPLAY_TITLES_BETA
+										? { titles: true }
+										: {}),
 									...blockIndex,
 								});
 								stream.push({ type: "thinking_start", contentIndex, partial: output });
@@ -2646,7 +2676,9 @@ const streamAnthropicOnce = (
 										? "Refusal (no details provided)"
 										: rawStopReason === "sensitive"
 											? "Content flagged by safety filters"
-											: `Anthropic stream ended with stop_reason: ${rawStopReason ?? "unknown"}`;
+											: rawStopReason === "schema_enforcement_failed"
+												? "The model's output did not match a strict tool schema (schema_enforcement_failed)"
+												: `Anthropic stream ended with stop_reason: ${rawStopReason ?? "unknown"}`;
 							}
 							const deltaUsage = event.usage;
 							if (deltaUsage) {
@@ -2691,7 +2723,7 @@ const streamAnthropicOnce = (
 					if (output.stopReason === "aborted" || output.stopReason === "error") {
 						const error = new AIError.ProviderResponseError(output.errorMessage ?? "An unknown error occurred", {
 							provider: model.provider,
-							kind: "output",
+							kind: output.stopDetails?.type === "schema_enforcement_failed" ? "schema-mismatch" : "output",
 						});
 						if (capture && output.stopDetails?.type === "refusal") {
 							pendingRefusal = { error, timeline: capture.finish() };
@@ -2995,9 +3027,15 @@ const streamAnthropicOnce = (
 					const isLocalIdleTimeout =
 						streamFailure === idleTimeoutAbortError ||
 						(streamFailure instanceof Error && streamFailure.message === idleTimeoutAbortError.message);
+					// Every schema mismatch is a billed generation: the session's smaller retry cap owns those.
+					const isSchemaMismatch =
+						streamFailure instanceof AIError.ProviderResponseError && streamFailure.kind === "schema-mismatch";
 					const canRetry =
 						(isTransientEnvelopeFailure && !streamedReplayUnsafeContent) ||
-						(!isLocalIdleTimeout && beforeContent && AIError.isProviderRetryableError(streamFailure));
+						(!isLocalIdleTimeout &&
+							!isSchemaMismatch &&
+							beforeContent &&
+							AIError.isProviderRetryableError(streamFailure));
 					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt + 1 >= maxAttempts || !canRetry) {
 						throw streamFailure;
 					}
@@ -4053,7 +4091,10 @@ function planAnthropicThinking(
 ): { thinking: MessageCreateParamsStreaming["thinking"] | undefined; effort: AnthropicOutputEffort | undefined } {
 	const requestedDisplay = options?.thinkingDisplay ?? "summarized";
 	const display =
-		requestedDisplay === "updates" && !model.compat.supportsThinkingDisplayUpdates ? "summarized" : requestedDisplay;
+		(requestedDisplay === "updates" && !model.compat.supportsThinkingDisplayUpdates) ||
+		(requestedDisplay === "titles" && !model.compat.supportsThinkingDisplayTitles)
+			? "summarized"
+			: requestedDisplay;
 	const disabledThinking = model.compat.disabledThinking;
 	if (
 		options?.thinkingEnabled === false &&
@@ -4064,6 +4105,7 @@ function planAnthropicThinking(
 			return { thinking: { type: "between_tools" }, effort: undefined };
 		}
 		if (disabledThinking === "omit") return { thinking: undefined, effort: undefined };
+		if (disabledThinking === "low-effort") return { thinking: undefined, effort: "low" };
 		if (disabledThinking === "adaptive") {
 			return {
 				thinking: { type: "adaptive", ...(model.thinking?.supportsDisplay ? { display } : {}) },
@@ -4180,6 +4222,7 @@ function buildParams(
 					supportsEagerToolInputStreaming,
 					model.compat.escapeBuiltinToolNames,
 					useUmansGatewayWebSearch,
+					model.compat.uncappedStrictSchemas ? ANTHROPIC_UNCAPPED_STRICT_LIMITS : ANTHROPIC_STRICT_LIMITS,
 				)
 			: isOAuthToken
 				? []
@@ -4973,9 +5016,16 @@ const ANTHROPIC_TOOL_SCHEMA_STRING_FORMATS = new Set([
 ]);
 // Not `bash`: strict decoding fixes property order, dropping optional keys declared earlier.
 const ANTHROPIC_STRICT_TOOL_ALLOWLIST = new Set(["python", "edit", "find", "yield"]);
-const MAX_ANTHROPIC_STRICT_TOOLS = 20;
-const MAX_ANTHROPIC_STRICT_OPTIONAL_PARAMETERS = 24;
-const MAX_ANTHROPIC_STRICT_UNION_PARAMETERS = 16;
+/** Per-request limits across all strict tool schemas. */
+type AnthropicStrictLimits = { tools: number; optionalParameters: number; unionParameters: number };
+/** Claude 5.5 and earlier. */
+const ANTHROPIC_STRICT_LIMITS: AnthropicStrictLimits = { tools: 20, optionalParameters: 24, unionParameters: 16 };
+/** Later models (`compat.uncappedStrictSchemas`) limit only the tool count. */
+const ANTHROPIC_UNCAPPED_STRICT_LIMITS: AnthropicStrictLimits = {
+	tools: 256,
+	optionalParameters: Number.POSITIVE_INFINITY,
+	unionParameters: Number.POSITIVE_INFINITY,
+};
 // Buffered input (`eager_input_streaming: false`): eager `yield` input arrived as invalid JSON.
 const ANTHROPIC_BUFFERED_INPUT_TOOLS = new Set(["yield"]);
 const SCHEMA_DEFS_KEYS = ["$defs", "definitions"] as const;
@@ -5316,6 +5366,7 @@ function convertTools(
 	supportsEagerToolInputStreaming: boolean,
 	escapeBuiltinToolNames: boolean,
 	useUmansGatewayWebSearch: boolean,
+	strictLimits: AnthropicStrictLimits,
 ): AnthropicWireTool[] {
 	const plans = tools.map(tool => {
 		const jsonSchema = toolWireSchema(tool);
@@ -5331,7 +5382,7 @@ function convertTools(
 	if (!NO_STRICT && !disableStrictTools) {
 		let strictToolCount = 0;
 		const budget = { optionalCount: 0, unionCount: 0 };
-		for (let index = 0; index < tools.length && strictToolCount < MAX_ANTHROPIC_STRICT_TOOLS; index++) {
+		for (let index = 0; index < tools.length && strictToolCount < strictLimits.tools; index++) {
 			const tool = tools[index];
 			if (
 				!ANTHROPIC_STRICT_TOOL_ALLOWLIST.has(tool.name) ||
@@ -5341,8 +5392,8 @@ function convertTools(
 				continue;
 			}
 			const toolBudget: AnthropicStrictBudget = {
-				optionalRemaining: MAX_ANTHROPIC_STRICT_OPTIONAL_PARAMETERS - budget.optionalCount,
-				unionRemaining: MAX_ANTHROPIC_STRICT_UNION_PARAMETERS - budget.unionCount,
+				optionalRemaining: strictLimits.optionalParameters - budget.optionalCount,
+				unionRemaining: strictLimits.unionParameters - budget.unionCount,
 				optionalCount: 0,
 				unionCount: 0,
 			};
@@ -5373,6 +5424,8 @@ const ANTHROPIC_STOP_REASONS: Record<string, StopReason> = {
 	model_context_window_exceeded: "length",
 	tool_use: "toolUse",
 	refusal: "error",
+	// The output never matched a strict schema: nothing in the response may run or be kept.
+	schema_enforcement_failed: "error",
 	// A pause ends the turn without discarding its partial reply.
 	pause_turn: "stop",
 	// The server's generation time limit cut the reply: valid content, truncated.
