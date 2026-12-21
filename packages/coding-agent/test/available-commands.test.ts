@@ -10,7 +10,7 @@ const custom = (name: string, description: string, path?: string, source = "proj
 async function build(
 	session: Record<string, unknown>,
 	fileCommands: FileCommand[] = [],
-	hostFeatures = { plan: true, loop: true },
+	hostFeatures = { plan: true, loop: true, goal: true },
 ) {
 	const loaded: FileCommand[][] = [];
 	const commands = await buildAvailableSlashCommands(
@@ -117,7 +117,7 @@ describe("buildAvailableSlashCommands", () => {
 		const loopFile = [{ name: "loop", description: "My loop note", content: "body", source: "test" }];
 		expect((await build({}, loopFile)).byName.loop.source).toBe("builtin");
 		// The host cannot run /loop, yet dispatch still resolves the builtin, so the file command is not offered.
-		const { byName } = await build({}, loopFile, { plan: true, loop: false });
+		const { byName } = await build({}, loopFile, { plan: true, loop: false, goal: true });
 		expect(byName.loop).toBeUndefined();
 		expect(byName.plan.source).toBe("builtin");
 	});

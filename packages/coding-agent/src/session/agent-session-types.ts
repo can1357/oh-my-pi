@@ -531,6 +531,11 @@ export interface PromptOptions {
 	richText?: readonly RichTextPart[];
 	/** Original submission time when the host has already displayed the prompt. */
 	submittedAt?: number;
+	/**
+	 * What the user typed when the caller already rewrote it (e.g. a builtin `/goal` that returned its
+	 * objective). Queued-message removal and promotion match it (default: `text`).
+	 */
+	typedText?: string;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/**

@@ -1263,3 +1263,14 @@ describe("/plan in text-mode hosts", () => {
 		expect(output[0]).toContain("not available");
 	});
 });
+
+describe("/goal in text-mode hosts", () => {
+	it.each(["/goal ship it", "/guided-goal ship it"])(
+		"reports %s as unavailable where the host has no goal controller",
+		async text => {
+			const { runtime, output } = createRuntime();
+			expect(await run(text, runtime)).toEqual(FAILED);
+			expect(output[0]).toContain("not available");
+		},
+	);
+});
