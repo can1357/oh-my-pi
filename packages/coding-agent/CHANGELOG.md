@@ -36,6 +36,7 @@
 
 ### Fixed
 
+- On Windows, cancelling or timing out a queued Python eval cell while another cell is running now cancels only the queued cell instead of interrupting the active cell or killing the shared Python kernel and its retained state ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - Turning off Tern's Agents tray or Pinned Agents now hides existing cards immediately ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
 - Show, Retry, Stop and Open in agent receipts and threads, and agent mentions, keep working with Tern's Agents tray or Pinned Agents off ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
 - Pinned agents' live previews and model badges now follow changes to the session's settings ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).

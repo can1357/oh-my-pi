@@ -25,6 +25,7 @@ import { registerOnBoard } from "../../daemon/client";
 import {
 	BaseKernel,
 	getRemainingTimeMs,
+	isTimeoutReason,
 	type KernelExecuteOptions,
 	type KernelExecuteResult,
 	type KernelStartOptions,
@@ -261,6 +262,8 @@ export class PythonKernel extends BaseKernel {
 	#uses = 0;
 	/** Cells submitted via {@link execute} that have not settled; see {@link invokeTool} for why Windows needs it. */
 	#runningCells = 0;
+	#windowsActive = false;
+	#windowsQueue: Array<() => void> = [];
 	#interruptEvent: WindowsInterruptEvent | null = null;
 
 	/** @param pythonPath Interpreter executable this kernel runs on; reported as the runtime in eval state. */
@@ -297,9 +300,107 @@ export class PythonKernel extends BaseKernel {
 		this.#uses++;
 		this.#runningCells++;
 		try {
+			if (process.platform === "win32") {
+				return await this.#executeWindowsSerialized(code, options);
+			}
 			return await super.execute(code, options);
 		} finally {
 			this.#runningCells--;
+		}
+	}
+
+	#releaseWindowsTurn(): void {
+		const next = this.#windowsQueue.shift();
+		if (next) next();
+		else this.#windowsActive = false;
+	}
+
+	/**
+	 * Serialize cell execution on the host on Windows, where `_serve_windows` reads stdin only between cells and
+	 * `interrupt()` signals a process-wide event: holding queued cells here lets an aborted or timed-out waiter
+	 * settle immediately without signalling the active cell or arming `BaseKernel`'s escalation kill.
+	 */
+	async #executeWindowsSerialized(code: string, options?: KernelExecuteOptions): Promise<KernelExecuteResult> {
+		if (!this.isAlive()) {
+			return await super.execute(code, options);
+		}
+		const startedAt = Date.now();
+		const cancelledResult = (timedOut: boolean): KernelExecuteResult => ({
+			status: "ok",
+			cancelled: true,
+			timedOut,
+			stdinRequested: false,
+			kernelKilled: false,
+		});
+		if (this.#windowsActive) {
+			if (options?.signal?.aborted) {
+				return cancelledResult(isTimeoutReason(options.signal.reason));
+			}
+			const turn = Promise.withResolvers<KernelExecuteResult | "ready">();
+			let settled = false;
+			let timedOut = false;
+			const wake = () => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				turn.resolve("ready");
+			};
+			const settleCancelled = () => {
+				if (settled) return;
+				settled = true;
+				const idx = this.#windowsQueue.indexOf(wake);
+				if (idx >= 0) this.#windowsQueue.splice(idx, 1);
+				cleanup();
+				turn.resolve(cancelledResult(timedOut));
+			};
+			const onAbort = () => {
+				timedOut = timedOut || isTimeoutReason(options?.signal?.reason);
+				settleCancelled();
+			};
+			const timeoutMs = options?.timeoutMs;
+			const timeoutId =
+				typeof timeoutMs === "number" && timeoutMs > 0
+					? setTimeout(() => {
+							timedOut = true;
+							settleCancelled();
+						}, timeoutMs)
+					: undefined;
+			const cleanup = () => {
+				clearTimeout(timeoutId);
+				options?.signal?.removeEventListener("abort", onAbort);
+			};
+			options?.signal?.addEventListener("abort", onAbort, { once: true });
+			this.#windowsQueue.push(wake);
+			const result = await turn.promise;
+			if (result !== "ready") {
+				return result;
+			}
+		} else {
+			this.#windowsActive = true;
+		}
+		try {
+			if (!this.isAlive()) {
+				return {
+					status: "error",
+					cancelled: true,
+					timedOut: Boolean(options?.signal?.aborted && isTimeoutReason(options.signal.reason)),
+					stdinRequested: false,
+					kernelKilled: true,
+				};
+			}
+			if (options?.signal?.aborted) {
+				return cancelledResult(isTimeoutReason(options.signal.reason));
+			}
+			const timeoutMs = options?.timeoutMs;
+			const hasPositiveTimeout = typeof timeoutMs === "number" && timeoutMs > 0;
+			const remainingTimeoutMs = hasPositiveTimeout ? Math.max(0, timeoutMs - (Date.now() - startedAt)) : timeoutMs;
+			if (hasPositiveTimeout && remainingTimeoutMs === 0) {
+				return cancelledResult(true);
+			}
+			const nextOptions = remainingTimeoutMs === timeoutMs ? options : { ...options, timeoutMs: remainingTimeoutMs };
+			return await super.execute(code, nextOptions);
+		} finally {
+			this.#releaseWindowsTurn();
 		}
 	}
 
