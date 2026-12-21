@@ -78,6 +78,20 @@ provider "stencil" {
 			limits context=1048576
 			supports-tools #true
 		}
+		model "anthropic/claude-opus-5-6" name="Claude Opus 5.6" api="anthropic-messages" base-url="https://cloud.stencil.so" {
+			reasoning #true
+			input "text" "image"
+			cost input=4 output=20 cache-read=0.2 cache-write=5
+			limits context=1000000 max-tokens=128000
+			supports-tools #true
+		}
+		model "anthropic/claude-sonnet-5-6" name="Claude Sonnet 5.6" api="anthropic-messages" base-url="https://cloud.stencil.so" {
+			reasoning #true
+			input "text" "image"
+			cost input=2 output=10 cache-read=0.1 cache-write=2.5
+			limits context=1000000 max-tokens=128000
+			supports-tools #true
+		}
 		model "anthropic/claude-opus-5-5" name="Claude Opus 5.5" api="anthropic-messages" base-url="https://cloud.stencil.so" {
 			reasoning #true
 			input "text" "image"
