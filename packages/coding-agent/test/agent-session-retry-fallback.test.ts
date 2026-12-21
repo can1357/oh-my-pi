@@ -3908,6 +3908,25 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model && session.effectiveServiceTier(session.model)).toBeUndefined();
 	});
 
+	it("gains image input on discovery when a pinned context window hides every other change", async () => {
+		const model = catalogModel({
+			provider: "anthropic",
+			id: "claude-test-vision",
+			api: "anthropic-messages",
+			baseUrl: "https://api.anthropic.com/v1",
+			contextWindow: 500_000,
+			input: ["text"],
+		});
+		const { promise: discovered, resolve: settleDiscovery } = Promise.withResolvers<void>();
+		vi.spyOn(h.registry, "awaitInitialBackgroundRefresh").mockReturnValue(discovered);
+		vi.spyOn(h.registry, "find").mockReturnValue({ ...model, input: ["text", "image"] });
+		const { session } = h.fallback({ model, session: { rebindModelAfterDiscovery: true } });
+		const changed = nextSessionEvent(session, "model_changed");
+		settleDiscovery();
+		await changed;
+		expect(session.model?.input).toEqual(["text", "image"]);
+	});
+
 	it("keeps an upstream pin when the post-discovery rebind refreshes the window", async () => {
 		const routedModel = (contextWindow: number, upstream?: string) =>
 			catalogModel({
