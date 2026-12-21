@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { TextContent } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import { executeBash, heldShellProcesses } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as sessionProcessesModule from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import { BASH_SESSION_ENV, bashSessionTag } from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -101,7 +101,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 	/** Runs `script` as a bash tool call of the session would: on its shell, tagged with its id. */
 	async function runTagged(script: string): Promise<void> {
 		const sessionId = sessionManager.getSessionId();
-		const result = await executeBash(script, {
+		const result = await bashExecutor.executeBash(script, {
 			cwd: harness.cwd,
 			sessionKey: sessionId,
 			env: { [BASH_SESSION_ENV]: bashSessionTag(sessionId) },
@@ -113,7 +113,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 	/** What the tracker sees: env-tagged processes plus the externals the session's shells hold. */
 	function sessionProcesses() {
 		const sessionId = sessionManager.getSessionId();
-		const held = heldShellProcesses(sessionId).map(proc => proc.pid);
+		const held = bashExecutor.heldShellProcesses(sessionId).map(proc => proc.pid);
 		const tag = bashSessionTag(sessionId);
 		const tagged = natives.listProcessesWithEnvPrefix(BASH_SESSION_ENV, tag).filter(proc => proc.envValue === tag);
 		return [...tagged, ...natives.processInfo(held)];
@@ -489,6 +489,33 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		);
 	});
 
+	it("spares a replacement when the shell releases a held PID during the final lookup", async () => {
+		const session = createSession();
+		const original = sentinel(1, 1, "original", false);
+		const replacement = { ...original, command: "replacement", startedAt: original.startedAt + 1 };
+		const stable = sentinel(2, 1, "still held", false);
+		const retained = { pid: stable.pid, detached: true };
+		let held = [{ pid: original.pid, detached: false }, retained];
+		const shells = vi.spyOn(bashExecutor, "heldShellProcesses").mockImplementation(() => held);
+		vi.spyOn(natives, "listProcessesWithEnvPrefixAsync").mockResolvedValue([]);
+		vi.spyOn(natives, "processInfoAsync")
+			.mockResolvedValueOnce([original, stable])
+			.mockImplementation(async () => {
+				held = [retained];
+				return [replacement, stable];
+			});
+		const kill = vi.spyOn(natives, "killProcessFamily").mockReturnValue(0);
+		try {
+			await session.dispose();
+			expect(kill).toHaveBeenCalledTimes(1);
+			expect(kill).toHaveBeenCalledWith([
+				expect.objectContaining({ pid: stable.pid, startedAt: stable.startedAt, kind: "nohup" }),
+			]);
+		} finally {
+			shells.mockRestore();
+		}
+	});
+
 	it("excludes a job's new wrapper published by the event loop during the final scan", async () => {
 		const jobs = new AsyncJobManager({});
 		const session = createSession({ asyncJobManager: jobs });
@@ -669,8 +696,11 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			return [wrapper];
 		});
 		try {
-			const roots = await sessionProcessesModule.listLeftoverProcesses(session.sessionId, [], [], () =>
-				published ? [nextPid++, wrapper.pid] : [nextPid++],
+			const roots = await sessionProcessesModule.listLeftoverProcesses(
+				session.sessionId,
+				() => [],
+				[],
+				() => (published ? [nextPid++, wrapper.pid] : [nextPid++]),
 			);
 			expect(batches).toBe(2);
 			expect(roots).toEqual([]);

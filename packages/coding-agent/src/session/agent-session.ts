@@ -15896,7 +15896,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		if (hasWriter()) refuseWriter();
 		const leftovers = await untilAborted(signal, () =>
-			listLeftoverProcesses(this.sessionId, heldShellProcesses(this.sessionId), [], () => []),
+			listLeftoverProcesses(this.sessionId, heldShellProcesses, [], () => []),
 		);
 		// A sibling can cancel the freeze or a writer can start while the process table is being read.
 		if (!ready() || leftovers.length || hasWriter()) refuseWriter();

@@ -122,7 +122,7 @@ export class LeftoverProcessTracker {
 	/** Leave processes alone if the registry is unavailable or ownership keeps changing. */
 	async #listRoots(sessionId: string): Promise<LeftoverProcess[] | undefined> {
 		const sampleJobs = () => this.#runningJobPids();
-		const leftovers = await listLeftoverProcesses(sessionId, heldShellProcesses(sessionId), sampleJobs(), sampleJobs);
+		const leftovers = await listLeftoverProcesses(sessionId, heldShellProcesses, sampleJobs(), sampleJobs);
 		if (leftovers.length === 0) return leftovers;
 
 		const signal = AbortSignal.timeout(SERVICE_LIST_TIMEOUT_MS);
@@ -136,7 +136,7 @@ export class LeftoverProcessTracker {
 		// answers. Allow one more ancestry walk for late exclusions, not an unbounded retry.
 		for (let pass = 0; pass < 2; pass++) {
 			trackJobs();
-			const roots = await listLeftoverProcesses(sessionId, heldShellProcesses(sessionId), excluded, trackJobs);
+			const roots = await listLeftoverProcesses(sessionId, heldShellProcesses, excluded, trackJobs);
 			if (roots.length === 0) return roots;
 			const scanned = excluded.size;
 			for (const pid of await listRegisteredServicePids(signal)) excluded.add(pid);

@@ -1,5 +1,9 @@
 import { expect, it } from "bun:test";
-import { killLeftoverProcesses, ownedTagged } from "@oh-my-pi/pi-coding-agent/exec/session-processes";
+import {
+	killLeftoverProcesses,
+	type LeftoverProcess,
+	ownedTagged,
+} from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import { processInfo, type TaggedProcess } from "@oh-my-pi/pi-natives";
 
 function proc(pid: number, startedAt: number, envValue?: string): TaggedProcess {
@@ -26,7 +30,7 @@ it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 		const child = Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], { stdin: "pipe" });
 		try {
 			const [live] = processInfo([child.pid]);
-			const root = { ...live, kind: "&" as const };
+			const root = { ...live, kind: "&" } satisfies LeftoverProcess;
 			expect(killLeftoverProcesses([{ ...root, startedAt: live.startedAt - 1 }])).toBe(0);
 			expect(killLeftoverProcesses([root])).toBe(1);
 			await child.exited;

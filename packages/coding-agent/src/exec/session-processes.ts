@@ -44,7 +44,7 @@ export interface LeftoverProcess {
 
 /**
  * Leftover roots of the processes tagged with `sessionId` that this omp process owns
- * ({@link ownedTagged}) plus `held` (externals the session's
+ * ({@link ownedTagged}) plus `getHeld(sessionId)` (externals the session's
  * shells hold: macOS hides the env of platform binaries, so the tag scan misses
  * `/bin/sleep 9 &`), minus the roots holding one of `excludedPids` (running bash calls,
  * service units) or a process that detached itself in their tree. A held process the shell's
@@ -55,17 +55,25 @@ export interface LeftoverProcess {
  */
 export async function listLeftoverProcesses(
 	sessionId: string,
-	held: readonly HeldProcess[],
+	getHeld: (sessionId: string) => readonly HeldProcess[],
 	excludedPids: Iterable<number>,
 	excludedAfterScan: () => Iterable<number>,
 ): Promise<LeftoverProcess[]> {
 	if (!sessionId) return [];
 	const tagged = await listProcessesWithEnvPrefixAsync(BASH_SESSION_ENV, `${sessionId}@`);
 	const procs = tagged.length > 0 ? await ownedTagged(sessionId, tagged) : tagged;
+	let held = getHeld(sessionId);
 	if (held.length > 0) {
-		const seen = new Set(procs.map(proc => proc.pid));
-		const unseen = held.filter(proc => !seen.has(proc.pid)).map(proc => proc.pid);
-		if (unseen.length > 0) procs.push(...(await processInfoAsync(unseen)));
+		const unseen = new Set(held.map(proc => proc.pid));
+		for (const proc of procs) unseen.delete(proc.pid);
+		if (unseen.size > 0) {
+			const externals = await processInfoAsync([...unseen]);
+			// A shell keeps its children unreaped while held. Once released, the lookup
+			// may describe a different process that reused the PID.
+			held = getHeld(sessionId);
+			const stillHeld = new Set(held.map(proc => proc.pid));
+			for (const proc of externals) if (stillHeld.has(proc.pid)) procs.push(proc);
+		}
 	}
 	if (procs.length === 0) return [];
 	const detached = new Set(held.filter(proc => proc.detached).map(proc => proc.pid));
