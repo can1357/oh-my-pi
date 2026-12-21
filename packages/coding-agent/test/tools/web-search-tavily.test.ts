@@ -38,6 +38,8 @@ it("sends recency without a topic and maps Tavily's answer, request ID, and resu
 		include_raw_content: false,
 	});
 	expect(requests[0].body).not.toHaveProperty("topic");
+	// A filtered search that returned results is not retried without its filter.
+	expect(requests).toHaveLength(1);
 	expect(response).toMatchObject({
 		provider: "tavily",
 		answer: "Summary",
@@ -48,6 +50,24 @@ it("sends recency without a topic and maps Tavily's answer, request ID, and resu
 			{ title: second.url, url: second.url, snippet: second.content },
 		],
 	});
+});
+
+it("asks for fast depth without a Tavily answer in fast mode and keeps a filtered hit to one request", async () => {
+	const requests: SearchRequest[] = [];
+	const response = await searchTavily(
+		{
+			...params("latest ai news"),
+			numSearchResults: 2,
+			recency: "week",
+			fetch: captureJson(requests, () => Response.json({ request_id: "req-2", results: [first] })),
+		},
+		"fast",
+	);
+	expect(requests).toHaveLength(1);
+	expect(requests[0].body).toMatchObject({ search_depth: "fast", time_range: "week", max_results: 2 });
+	expect(requests[0].body).not.toHaveProperty("include_answer");
+	expect(response.answer).toBeUndefined();
+	expect(response.sources).toEqual([expect.objectContaining({ url: first.url })]);
 });
 
 it("retries an empty filtered response without time_range and returns the fallback results", async () => {
