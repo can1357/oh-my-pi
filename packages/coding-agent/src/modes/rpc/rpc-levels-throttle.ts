@@ -1,8 +1,8 @@
 /** Minimum spacing between `live_levels` and `dictation_levels` frames. */
 export const RPC_LEVELS_INTERVAL_MS = 100;
 
-/** Sends the latest queued level at most once per interval; intermediate values are dropped. */
-export class RpcLevelsThrottle<T> {
+/** Sends the latest queued level at most once per interval; intermediate values are dropped. `undefined` marks "nothing queued". */
+export class RpcLevelsThrottle<T extends number | object> {
 	readonly #intervalMs: number;
 	readonly #send: (value: T) => void;
 	#pending: T | undefined;
