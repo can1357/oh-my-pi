@@ -159,6 +159,8 @@ export interface ModelCacheWriteStats {
 	skippedWrites: number;
 	/** Provider ids of the most recent payload writes (bounded). */
 	recentPayloadProviders: readonly string[];
+	/** Rows waiting for the shared writer now, for example behind another connection's write lock. */
+	queuedWrites: number;
 }
 
 const writeStats = { payloadWrites: 0, payloadBytes: 0, refreshWrites: 0, skippedWrites: 0 };
@@ -167,7 +169,7 @@ const RECENT_PAYLOAD_PROVIDERS_MAX = 64;
 
 /** Snapshot of this process's model-cache write counters. */
 export function getModelCacheWriteStats(): ModelCacheWriteStats {
-	return { ...writeStats, recentPayloadProviders: [...recentPayloadProviders] };
+	return { ...writeStats, recentPayloadProviders: [...recentPayloadProviders], queuedWrites: writeQueue.length };
 }
 
 /** Main-thread time one event-loop turn may spend in sliced model-refresh work. */

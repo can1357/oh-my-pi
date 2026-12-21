@@ -718,8 +718,9 @@ this list:
 - The endpoint is asked again 30 minutes after each online refresh, and the cached list is fresh for
   30 minutes. A running session keeps the address, headers, wire id and output ceiling its model
   had when it started: a later list applies when a model is next picked from the picker or with
-  `/model`, at a context-window setting change, or at a restart. A `--models` cycle keeps the
-  rows it resolved at startup, as before. The one exception is the startup refinement (#10488):
+  `/model`, at a context-window setting change, or at a restart. A `--models` cycle keeps the rows
+  the CLI resolved at startup, including its one re-resolution when startup discovery lands; a later
+  list does not change them. The one exception is the startup refinement (#10488):
   when the session starts before the first list lands, that first list re-describes its model once.
 - Changing the provider's `baseUrl` or key, at runtime or in models.yml, drops the old endpoint's
   list at once; a discovery still in flight for the old endpoint sends no further request, and
@@ -767,7 +768,8 @@ providers:
 ```
 
 An extension that registers the entry at another address, or supplies its models, stops this list;
-one that registers only a key keeps it, and the list asks the entry's address with that key.
+one that registers only a key keeps it, and the list asks the entry's address with that key. The
+list carries only the entry's own `headers`, never headers an extension registers for it.
 Entries that declare `models` or `discovery` keep their own rules.
 
 ### A built-in provider at a LiteLLM gateway

@@ -356,6 +356,12 @@ function endpointAddress(baseUrl: string): string {
 }
 
 /**
+ * The built-in providers that, at another endpoint, keep only their own model families. Every other
+ * provider offers what its manager lists, as before.
+ */
+const FAMILY_FILTERED_PROVIDERS: ReadonlySet<string> = new Set(["anthropic", "openai", "google"]);
+
+/**
  * `next`'s configured headers over `base`'s, by name whatever its case. Values stay as configured (a
  * `!command` with a line continuation included): they are resolved when a request is sent, and never
  * pass through `Headers`, which rejects a raw value such a command's output would not contain.
@@ -4752,17 +4758,9 @@ export class ModelRegistry {
 		);
 		const fetchDynamicModels = async (): Promise<readonly ModelSpec<Api>[] | null> => {
 			try {
-				// A vendor entry's list carries its own headers and those a registration at its address set,
-				// merged as a built-in provider's list headers are (`#headersForAddress`).
-				const resolvedHeaders =
-					providerConfig.vendorProtocol !== undefined && providerConfig.baseUrl !== undefined
-						? Object.fromEntries(
-								await this.#headersForAddress(providerId, endpointAddress(providerConfig.baseUrl), {
-									baseUrl: providerConfig.baseUrl,
-									headers: providerConfig.headers,
-								}),
-							)
-						: await resolveConfigHeaders(providerConfig.headers);
+				// A vendor entry's list carries only the entry's own configured headers, as before: a
+				// registration's headers are bound to no address there, so they never reach it.
+				const resolvedHeaders = await resolveConfigHeaders(providerConfig.headers);
 				const requestConfig = { ...providerConfig, headers: resolvedHeaders };
 				// The manager caches what the endpoint said; `modelOverrides` apply to the
 				// rows it returns, so a removed override leaves nothing behind in the cache.
@@ -5153,10 +5151,11 @@ export class ModelRegistry {
 		// A redirected built-in caches under the endpoint-scoped id the startup read names
 		// (`#resolveStartupModelCacheProviderId`), whether its rows come from a dynamic fetch
 		// or only from the shared catalog. Managers with an explicit namespace (aggregators and
-		// local servers) keep their own. A redirected vendor that lists the endpoint's models
-		// keeps only its own model classes and ids in no known class, by the endpoint test the
-		// roster uses (`isVendorEndpoint`). A provider whose manager lists no models there
-		// (Bedrock's regional hosts) keeps what it lists.
+		// local servers) keep their own. At another endpoint, `anthropic`, `openai` and `google`
+		// keep only their own model classes, by the endpoint test the roster uses
+		// (`isVendorEndpoint`); an endpoint whose list is the provider's roster
+		// (`#takesRosterFromEndpoint`) also keeps an id in no known class. Every other provider
+		// keeps what its manager lists, as before (an Ollama Cloud proxy's private tags).
 		const ownsCacheScope =
 			providerBaseUrl !== undefined &&
 			managerOptions.cacheProviderId === undefined &&
@@ -5165,6 +5164,7 @@ export class ModelRegistry {
 		const endpointUrl = providerBaseUrl !== undefined ? URL.parse(providerBaseUrl) : null;
 		const filtersFamilies =
 			ownsCacheScope &&
+			FAMILY_FILTERED_PROVIDERS.has(descriptor.providerId) &&
 			fetchVendorModels !== undefined &&
 			descriptor.listsEndpointModels !== false &&
 			endpointUrl !== null &&
@@ -5181,15 +5181,15 @@ export class ModelRegistry {
 							const models = await fetchVendorModels(signal);
 							if (!models) return null;
 							// An id of another vendor's family is never offered, also where the endpoint's
-							// list is the roster; an id in no known family is kept, as before (a private
-							// alias such as `team-coder:latest`). Ownership and class read the id with the
-							// provider's own prefix stripped (`openai/gpt-4o-mini` is OpenAI's); the row keeps
-							// the id the endpoint listed, and sends it.
+							// list is the roster. Ownership and class read the id with the provider's own
+							// prefix stripped (`openai/gpt-4o-mini` is OpenAI's); the row keeps the id the
+							// endpoint listed, and sends it.
 							return models.filter(model => {
 								const localId = providerLocalId(descriptor.providerId, model.id);
 								return (
 									providerOwnsModelId(descriptor.providerId, localId) ||
-									classifyModel(descriptor.providerId, localId, { lenient: true }).class === "unknown"
+									(redirected &&
+										classifyModel(descriptor.providerId, localId, { lenient: true }).class === "unknown")
 								);
 							});
 						},
@@ -5285,19 +5285,13 @@ export class ModelRegistry {
 
 	/**
 	 * The configured headers of every layer whose address is `address` (compared as configured, path
-	 * included, so `/team-a/v1` and `/team-b/v1` on one host are two addresses): the file layer's (the
-	 * models.yml override, or a vendor entry's own `file`) when it names that address, the runtime
-	 * registrations' when they do, and both when both do. Registrations that set no address of their
-	 * own add their headers to the file layer's, as before. A later layer's value wins over an earlier
-	 * one's whatever the name's case.
+	 * included, so `/team-a/v1` and `/team-b/v1` on one host are two addresses): the models.yml
+	 * override's when it names that address, the runtime registrations' when they do, and both when
+	 * both do. Registrations that set no address of their own add their headers to the override's, as
+	 * before. A later layer's value wins over an earlier one's whatever the name's case.
 	 */
-	async #headersForAddress(
-		providerId: string,
-		address: string,
-		file: { baseUrl?: string; headers?: Record<string, string> } | undefined = this.#providerOverrides.get(
-			providerId,
-		),
-	): Promise<Headers> {
+	async #headersForAddress(providerId: string, address: string): Promise<Headers> {
+		const file = this.#providerOverrides.get(providerId);
 		const at = (candidate: string | undefined): boolean =>
 			candidate !== undefined && endpointAddress(candidate) === address;
 		const recorded = this.#runtimeAddressHeaders.get(providerId);

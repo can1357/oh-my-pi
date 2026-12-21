@@ -2698,8 +2698,9 @@ export interface ProviderConfig extends Pick<
 	 * alongside the live catalog. A returned row keeps its own `baseUrl`, unless this
 	 * registration's `baseUrl` or a models.yml `baseUrl` covers its API; a row without one takes
 	 * this registration's `baseUrl`, which its cache stores with it, or, when the registration sets
-	 * none, a models.yml `baseUrl` that covers the row's API, at each read. A row with neither is
-	 * offered with no root: its transport then resolves its own endpoint, or refuses the request.
+	 * none, the provider's effective URL for the row's API at each read (an earlier registration's,
+	 * else a models.yml `baseUrl` that covers it). A row with neither is offered with no root: its
+	 * transport then resolves its own endpoint, or refuses the request.
 	 */
 	fetchDynamicModels?: (apiKey: string | undefined) => Promise<readonly ProviderModelConfig[]>;
 }
