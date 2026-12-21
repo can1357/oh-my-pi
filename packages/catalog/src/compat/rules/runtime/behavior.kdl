@@ -561,6 +561,7 @@ behavior {
 		// Subscription logins last, so no API-key provider's turn moves: an
 		// Antigravity CLI login generates through agy's own image tool.
 		model "antigravity-cli/gemini-nano-banana-3"
+		model "stencil/xai/grok-imagine-image-2.0"
 	}
 	role-defaults "web" {
 		model "web/parallel"

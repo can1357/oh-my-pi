@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the Grok Imagine Image 2.0 and Grok Imagine Image models to the Stencil provider.
+
 ### Fixed
 
 - Refused Claude Sonnet 5.6 requests can now also use fallback credit when retried on Claude Sonnet 5.

@@ -191,6 +191,22 @@ provider "stencil" {
 			limits context=32000 max-tokens=28800
 			supports-tools #false
 		}
+		// `/v1/images/*` entries are hidden from the roster. Cloud bills them per
+		// image by quality and resolution, which ModelCost cannot represent.
+		model "xai/grok-imagine-image-2.0" name="Grok Imagine Image 2.0" api="openai-images" {
+			reasoning #false
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "xai/grok-imagine-image" name="Grok Imagine Image" api="openai-images" {
+			reasoning #false
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
 	}
 
 	// GPT reasoning summaries come back sparse under `"auto"` (GPT-6.3 Astra at
@@ -199,6 +215,12 @@ provider "stencil" {
 	// (529 chars over 12.8k). Cloud forwards `reasoning.summary` unchanged.
 	on-api "openai-responses" {
 		reasoning-summary-default "detailed"
+	}
+
+	// Cloud forwards only function tools on Responses, so the openai class's
+	// hosted `image_generation` grant returns no image here.
+	models "openai/*" {
+		hosted-image #false
 	}
 
 	// SGLang serves Glimmer on Chat Completions. The template accepts exactly
@@ -219,6 +241,10 @@ provider "stencil" {
 		}
 		reasoning-content-field "reasoning_content"
 		max-tokens-field "max_tokens"
+	}
+
+	models "xai/grok-imagine-image-2.0" "xai/grok-imagine-image" {
+		kind "image"
 	}
 
 	models "jev-*" {
