@@ -60,7 +60,7 @@ describe("context-file prompt refresh", () => {
 
 		await Bun.write(kit.dir.join("AGENTS.md"), UPDATED_CONTEXT);
 
-		expect(await session.foldHead()).toBe(true);
+		expect(await session.foldHead()).toBe("folded");
 		expect(prompt(session)).toContain(UPDATED_CONTEXT);
 		expect(prompt(session)).not.toContain(INITIAL_CONTEXT);
 	});

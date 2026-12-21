@@ -1,6 +1,6 @@
 {
 	"name": "@oh-my-pi/pi-utils",
-	"version": "19.8.10",
+	"version": "19.8.15",
 	"description": "Shared utilities for pi packages",
 	"keywords": [
 		"cli",
@@ -21,6 +21,7 @@
 	},
 	"files": [
 		"src",
+		"types",
 		"README.md",
 		"CHANGELOG.md"
 	],
@@ -33,6 +34,43 @@
 			"import": "./src/index.ts"
 		},
 		"./ar": "./src/ar/index.ts",
+		"./bun": {
+			"bun": {
+				"types": "./src/bun/index.ts",
+				"import": "./src/bun/index.bun.ts"
+			},
+			"types": "./src/bun/index.ts",
+			"import": "./src/bun/index.ts"
+		},
+		"./bun/polyfill": {
+			"bun": {
+				"types": "./src/bun/polyfill.ts",
+				"import": "./src/bun/polyfill.bun.ts"
+			},
+			"types": "./src/bun/polyfill.ts",
+			"import": "./src/bun/polyfill.ts"
+		},
+		"./bun/global": "./types/bun-global.d.ts",
+		"./bun/bundler": {
+			"types": "./src/bun/shims/bundler.ts",
+			"import": "./src/bun/shims/bundler.ts"
+		},
+		"./bun/shims/bun": {
+			"types": "./src/bun/shims/bun.ts",
+			"import": "./src/bun/shims/bun.ts"
+		},
+		"./bun/shims/sqlite": {
+			"types": "./src/bun/shims/sqlite.ts",
+			"import": "./src/bun/shims/sqlite.ts"
+		},
+		"./bun/shims/ffi": {
+			"types": "./src/bun/shims/ffi.ts",
+			"import": "./src/bun/shims/ffi.ts"
+		},
+		"./bun/shims/jsc": {
+			"types": "./src/bun/shims/jsc.ts",
+			"import": "./src/bun/shims/jsc.ts"
+		},
 		"./*": {
 			"types": "./src/*.ts",
 			"import": "./src/*.ts"

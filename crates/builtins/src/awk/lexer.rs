@@ -529,10 +529,18 @@ impl<'a> Lexer<'a> {
 				chars.push(b'=');
 			},
 		}
-		while self.ch != b'/' {
+		let mut unclosed = "didn't find end slash in regex";
+		loop {
 			let mut c = self.ch;
+			if c == b'/' {
+				// As in gawk, a slash inside a bracket expression is one of its members.
+				if !super::regex::ends_in_bracket(&chars) {
+					break;
+				}
+				unclosed = "unterminated [ in regex";
+			}
 			if c == 0 {
-				return self.illegal("didn't find end slash in regex");
+				return self.illegal(unclosed);
 			}
 			if c == b'\r' || c == b'\n' {
 				return self.illegal("can't have newline in regex");

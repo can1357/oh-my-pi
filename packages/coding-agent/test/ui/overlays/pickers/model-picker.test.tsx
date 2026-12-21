@@ -4,9 +4,6 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
-import type { KeyId } from "../../../../src/config/keybindings/key-id";
-import type { ModelPickerOptions, ResolvedRoleModel } from "../../../../src/modes/view-model/overlays/model-picker";
-import type { ConfiguredThinkingLevel } from "../../../../src/utils/render-utils";
 import { ModelPicker, type ModelPickerRegistry } from "../../../../src/ui/overlays/pickers/model-picker";
 import { mountOverlay } from "../../../helpers/overlay-terminal";
 import { model, MODELS, source } from "./model-fixtures";
@@ -20,6 +17,34 @@ function registry(models: Model[], refresh: () => Promise<boolean>): ModelPicker
 		onCatalogLanded: () => () => {},
 	};
 }
+
+test("agent picker resolves an effort alias to the served max tier", () => {
+	const aliased = getBundledModel("refuseless", "deepseek-v4.1-flash-fast")!;
+	const picked: unknown[] = [];
+	const catalogue = registry([aliased], async () => false);
+	const settings = source({}, []);
+	const term = mountOverlay(() => (
+		<ModelPicker
+			source={settings}
+			registry={catalogue}
+			scopedModels={[{ model: aliased }]}
+			options={{ agentTargets: 2 }}
+			callbacks={{
+				onPick: (_model, selector, meta) => picked.push([selector, meta]),
+				onCancel: () => {},
+			}}
+		/>
+	));
+	try {
+		term.type("deepseek-v4.1-flash-fast:xhigh");
+		term.press("enter");
+		expect(picked).toEqual([
+			["refuseless/deepseek-v4.1-flash-fast", { thinkingLevel: Effort.Max }],
+		]);
+	} finally {
+		term.dispose();
+	}
+});
 
 test("agent picker keeps suffix queries searchable and applies both modifiers with literal-id precedence", () => {
 	const opus = getBundledModel("anthropic", "claude-opus-4-5")!;
@@ -66,8 +91,3 @@ test("agent picker keeps suffix queries searchable and applies both modifiers wi
 	}
 });
 
-const quickRoles: ResolvedRoleModel[] = [
-	{ role: "default", model: MODELS[2]!, explicitThinkingLevel: false },
-	{ role: "smol", model: MODELS[5]!, explicitThinkingLevel: true, thinkingLevel: "low" as ConfiguredThinkingLevel },
-	{ role: "slow", model: MODELS[1]!, explicitThinkingLevel: false },
-];

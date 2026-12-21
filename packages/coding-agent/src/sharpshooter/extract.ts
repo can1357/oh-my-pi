@@ -172,11 +172,11 @@ export async function resolveSharpshooterModel(
 ): Promise<Model | undefined> {
 	const offline = cfgOffline.get(settings);
 	if (offline && !provider) return undefined;
-	const models = offline
-		? modelRegistry.getAll().filter(model => model.provider === provider)
-		: modelRegistry.getAll();
 	const selector = cfgSharpshooterModel.get(settings);
 	if (selector) {
+		const models = offline
+			? modelRegistry.getProviderModels(provider!, "chat").filter(model => model.provider === provider)
+			: modelRegistry.getAll();
 		const resolved = resolveModelRoleValue(selector, models, {
 			settings,
 			matchPreferences: getModelMatchPreferences(settings),
@@ -268,6 +268,7 @@ async function runSharpshooterExtraction(
 					maxTokens: 2048,
 					reasoning: clampThinkingLevelForModel(model, Effort.Low),
 					toolChoice: "required",
+					oneOff: true,
 				},
 			);
 		},

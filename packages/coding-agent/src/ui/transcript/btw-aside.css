@@ -12,16 +12,28 @@
 	border-left-color: var(--tc);
 }
 
-/* A /btw note's head takes clicks, and Tern fits such a row to its content: span the answer, so its tools line up. */
+/* The head takes clicks, and Tern fits such a row to its content: span the answer, so its tools line up. */
 .sf-row[data-role="omp.btw.aside.head"] {
 	align-self: stretch;
+	gap: 6px;
+}
+/* The chevron, status and tools stay on the first line of a question that wraps. */
+[data-role="omp.btw.aside.head"] > [data-role="omp.btw.aside.note"] {
+	align-self: flex-start;
+}
+[data-role="omp.btw.aside.head"] > .sf-icon {
+	display: grid;
+	place-items: center;
+	align-self: flex-start;
+	height: 1lh;
 }
 
 /* The tools sit at the end of the head, whatever the question's length, and show while the pointer is on the answer. */
 .sf-row[data-role="omp.btw.aside.tools"] {
 	flex: none;
 	gap: 4px;
-	height: 20px;
+	align-self: flex-start;
+	height: 1lh;
 	margin-left: auto;
 	opacity: 0;
 	transition: opacity 0.1s var(--ease) 0.3s;
@@ -61,12 +73,59 @@
 	transition-duration: 0s;
 }
 
-/* So is the minimized line's chevron, until the pointer is on the line. */
+/* Collapsed aside / /btw note: a thin single-line marker in the transcript. */
+[data-role="omp.btw.aside"]:has(> [data-role="omp.btw.aside.folded"]) {
+	border-left-width: 1px;
+	/* The rail is 1px thinner: the text keeps the open card's left edge. */
+	padding-left: 13px;
+	opacity: 0.78;
+	transition: opacity 0.15s var(--ease);
+}
+[data-role="omp.btw.aside"]:has(> [data-role="omp.btw.aside.folded"]):hover {
+	opacity: 1;
+}
+/* Like the head, it takes clicks: span the transcript, so a long line ends in an ellipsis instead of running past it. */
+.sf-row[data-role="omp.btw.aside.folded"] {
+	align-self: stretch;
+	gap: 6px;
+	font-size: 0.9em;
+	line-height: 1.25;
+}
+/* So is the chevron, open or folded, until the pointer is on its line. */
+[data-role="omp.btw.aside.head"] > .sf-icon,
 [data-role="omp.btw.aside.folded"] > .sf-icon {
 	color: var(--t3);
 	transition: color 0.15s var(--ease);
 }
+[data-role="omp.btw.aside.head"] > .sf-icon .ico,
+[data-role="omp.btw.aside.folded"] > .sf-icon .ico {
+	width: 12px;
+	height: 12px;
+}
+[data-role="omp.btw.aside.head"]:hover > .sf-icon,
 [data-role="omp.btw.aside.folded"]:hover > .sf-icon {
 	color: var(--t1);
 	transition-duration: 0s;
+}
+
+/* Drafted steer block (`omp.btw.inject`): only a line above and a line below. */
+[data-role="omp.btw.inject"] {
+	align-self: stretch;
+	border-top: 1px solid color-mix(in srgb, var(--tc, var(--accent)) 35%, transparent);
+	border-bottom: 1px solid color-mix(in srgb, var(--tc, var(--accent)) 35%, transparent);
+	padding: 6px 0;
+	margin: 2px 0;
+}
+
+/* Clickable steer offer action inside a drafted `<inject>` block. */
+[data-role="omp.btw.inject.action"] {
+	cursor: pointer;
+	width: fit-content;
+	padding: 2px 6px;
+	margin-left: -6px;
+	border-radius: 3px;
+	transition: background-color 0.15s var(--ease);
+}
+[data-role="omp.btw.inject.action"]:hover {
+	background: var(--fill-2);
 }

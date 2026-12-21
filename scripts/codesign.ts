@@ -3,22 +3,24 @@
  * Code signing with a key held in Google Cloud KMS: Authenticode signatures for Windows PE files (.exe, .dll,
  * .node, Tern's .com launcher, …) and detached CMS signatures for anything else (checksum manifests), without
  * Java or signtool. Files are hashed, the PKCS #7 SignedData assembled, timestamped (RFC 3161) and embedded in
- * the PE certificate table here; KMS only signs the SHA-256 of each signature's signed attributes.
+ * the PE certificate table here; the key only signs the SHA-256 of each signature's signed attributes.
  *
- * Nothing is written until the result checks out: the certificate (valid now, for code signing), KMS's signature
+ * Nothing is written until the result checks out: the certificate (valid now, for code signing), the key's signature
  * against it, the timestamp token's signature and chain to a root in Bun's store, and for PE files the
  * Authenticode digest of the image as written. Each output replaces its file atomically.
  *
  * Library:
  * ```ts
- * const signer = new CodeSigner({ keyVersion, certificates: await readCertificates("chain.pem"), accessToken });
+ * const signDigest = kmsDigestSigner(keyVersion, gcloudAccessToken);
+ * const signer = new CodeSigner({ certificates: await readCertificates("chain.pem"), signDigest });
  * await signer.signFiles(["dist/app.exe"], { outputDir: "signed" });
  * await signer.signDetached(["SHA256SUMS.txt"]); // writes SHA256SUMS.txt.p7s
  * ```
  *
  * CLI, signing as Stencil Labs, Inc. (`STENCIL`: `codesign-chain.pem` beside this file and its KMS key). Under
- * GitHub Actions it signs as `codesign-ci`, reached with the job's OIDC token through workload identity
- * federation (the job needs `permissions: id-token: write`); elsewhere as gcloud's active account:
+ * GitHub Actions it asks Stencil's `codesign` service, which signs only when a maintainer GPG-signed the commit the
+ * job runs at (the job needs that commit checked out and `permissions: id-token: write`); elsewhere it uses KMS as
+ * gcloud's active account:
  * ```sh
  * bun scripts/codesign.ts sign [--program-name NAME] [--output-dir DIR] FILE...
  * bun scripts/codesign.ts sign-detached [--output-dir DIR] FILE...
@@ -33,13 +35,14 @@ import { parseArgs } from "node:util";
 /** SSL.com's public RFC 3161 timestamp authority. */
 export const DEFAULT_TSA_URL = "http://ts.ssl.com";
 
+/** Signs a SHA-256 digest with a private key: RSA PKCS #1 v1.5 or ECDSA. */
+export type DigestSigner = (digest: Buffer) => Promise<Buffer>;
+
 export interface CodeSignerOptions {
-	/** KMS key version that signs, `projects/…/cryptoKeyVersions/N`: RSA PKCS #1 v1.5 or ECDSA over SHA-256. */
-	keyVersion: string;
-	/** DER certificates of that key, signer first, as every signature embeds them. */
+	/** DER certificates of the signing key, signer first, as every signature embeds them. */
 	certificates: Buffer[];
-	/** OAuth access token allowed to sign with the key; requested once, at the first signature. */
-	accessToken: () => Promise<string>;
+	/** Signs with that key. */
+	signDigest: DigestSigner;
 	/** Defaults to `DEFAULT_TSA_URL`. */
 	tsaUrl?: string;
 }
@@ -54,7 +57,7 @@ export interface AuthenticodeOptions extends SignOptions {
 	programName?: string;
 }
 
-/** An HTTP API (GitHub's OIDC token service, Google STS, IAM Credentials, Cloud KMS) answered HTTP `status`. */
+/** An HTTP API (GitHub's OIDC token service, Google STS, IAM Credentials, `codesign`, Cloud KMS) answered HTTP `status`. */
 export class ApiError extends Error {
 	override name = "ApiError";
 	constructor(
@@ -65,21 +68,18 @@ export class ApiError extends Error {
 	}
 }
 
-/** Signs with one Cloud KMS key version as the holder of its certificate. */
+/** Signs files as the holder of a certificate. */
 export class CodeSigner {
-	readonly #keyVersion: string;
 	readonly #certificate: X509Certificate;
 	readonly #signer: Signer;
-	readonly #accessToken: () => Promise<string>;
-	#token?: Promise<string>;
+	readonly #signDigest: DigestSigner;
 
 	/** @throws when the signing certificate is not valid now or not for code signing. */
-	constructor({ keyVersion, certificates, accessToken, tsaUrl = DEFAULT_TSA_URL }: CodeSignerOptions) {
+	constructor({ certificates, signDigest, tsaUrl = DEFAULT_TSA_URL }: CodeSignerOptions) {
 		if (!certificates.length) throw new Error("no signing certificate");
-		this.#keyVersion = keyVersion;
 		this.#certificate = checkSigningCertificate(certificates[0]);
 		this.#signer = { certificates, signAlgo: signatureAlgorithm(this.#certificate), tsaUrl };
-		this.#accessToken = accessToken;
+		this.#signDigest = signDigest;
 	}
 
 	/**
@@ -104,7 +104,7 @@ export class CodeSigner {
 	async signMessage(message: Buffer): Promise<Buffer> {
 		const signature = await this.#signDigest(sha256(message));
 		if (!verify("sha256", message, this.#certificate.publicKey, signature)) {
-			throw new Error(`the signature ${this.#keyVersion} made does not verify with the certificate's key`);
+			throw new Error("the signature does not verify with the certificate's key");
 		}
 		return signature;
 	}
@@ -127,9 +127,7 @@ export class CodeSigner {
 				const { signedAttributes, finish } = prepare(file, bytes);
 				const signature = await this.#signDigest(sha256(signedAttributes));
 				if (!verify("sha256", signedAttributes, this.#certificate.publicKey, signature)) {
-					throw new Error(
-						`the signature ${this.#keyVersion} made for ${file} does not verify with the certificate's key`,
-					);
+					throw new Error(`the signature for ${file} does not verify with the certificate's key`);
 				}
 				return finish(signature, this.#signer);
 			}),
@@ -147,16 +145,64 @@ export class CodeSigner {
 			}),
 		);
 	}
+}
 
-	/** KMS's signature over a SHA-256 `digest` (`cryptoKeyVersions.asymmetricSign`). */
-	async #signDigest(digest: Buffer): Promise<Buffer> {
-		this.#token ??= this.#accessToken().then(secret);
-		const token = await this.#token;
-		const url = `https://cloudkms.googleapis.com/v1/${this.#keyVersion}:asymmetricSign`;
+/**
+ * Signs with the Cloud KMS key version `keyVersion` (`projects/…/cryptoKeyVersions/N`), as the account of
+ * `accessToken`, which is requested once, at the first signature.
+ */
+export function kmsDigestSigner(keyVersion: string, accessToken: () => Promise<string>): DigestSigner {
+	const url = `https://cloudkms.googleapis.com/v1/${keyVersion}:asymmetricSign`;
+	let requested: Promise<string> | undefined;
+	return async digest => {
+		requested ??= accessToken();
+		const token = await requested;
 		const body = { digest: { sha256: digest.toString("base64") } };
 		const reply = await retryTransient(() => request(url, { body, token }));
 		return Buffer.from(need(reply, ["signature"], isString), "base64");
-	}
+	};
+}
+
+/** Where a GitHub Actions job has digests signed, and the Google identity that may ask. */
+export interface CodesignService {
+	/** Origin of the `codesign` service, also the audience of both tokens it is sent. */
+	url: string;
+	/** `projects/N/locations/global/workloadIdentityPools/POOL/providers/ID`. */
+	workloadIdentityProvider: string;
+	/** Service account allowed to call the service. */
+	serviceAccount: string;
+}
+
+/**
+ * Signs through the `codesign` service for the running GitHub Actions job. The service holds the key and signs only
+ * for a release workflow at a commit a maintainer GPG-signed, so it is sent the job's OIDC token and that commit.
+ */
+export function codesignDigestSigner(service: CodesignService): DigestSigner {
+	let requested: Promise<{ token: string; run: { token: string; commit: string } }> | undefined;
+	return async digest => {
+		requested ??= (async () => {
+			const [token, run, commit] = await Promise.all([
+				serviceAccountIdToken(service),
+				githubOidcToken(service.url),
+				headCommitObject(),
+			]);
+			return { token, run: { token: run, commit: commit.toString("base64") } };
+		})();
+		const { token, run } = await requested;
+		const body = { ...run, digest: digest.toString("base64") };
+		const reply = await retryTransient(() => request(`${service.url}/sign`, { body, token }));
+		return Buffer.from(need(reply, ["signature"], isString), "base64");
+	};
+}
+
+/** The raw object of the commit this job runs at, its GPG signature included. */
+async function headCommitObject(): Promise<Buffer> {
+	const result = await Bun.$`git cat-file commit ${process.env.GITHUB_SHA ?? ""}`
+		.cwd(import.meta.dir)
+		.quiet()
+		.nothrow();
+	if (result.exitCode !== 0) throw new Error(`git cat-file commit failed: ${result.stderr.toString().trim()}`);
+	return result.stdout;
 }
 
 /** DER certificates of a PEM file, in file order. @throws when it holds none. */
@@ -171,18 +217,26 @@ export async function readCertificates(file: string): Promise<Buffer[]> {
 const CLOUD_PLATFORM = "https://www.googleapis.com/auth/cloud-platform";
 
 /**
- * A 10-minute access token of `serviceAccount` for the running GitHub Actions job: the job's OIDC token, exchanged
- * at Google STS through the workload identity pool provider `provider` (`projects/N/locations/global/
- * workloadIdentityPools/POOL/providers/ID`), then for the service account's own token.
- * @throws when the job lacks `permissions: id-token: write`, or Google refuses either exchange.
+ * The running GitHub Actions job's OIDC token for `audience`.
+ * @throws when the job lacks `permissions: id-token: write`.
  */
-export async function githubActionsAccessToken(provider: string, serviceAccount: string): Promise<string> {
+async function githubOidcToken(audience: string): Promise<string> {
 	const { ACTIONS_ID_TOKEN_REQUEST_URL: url, ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken } = process.env;
 	if (!url || !requestToken) throw new Error("no GitHub OIDC token: the job needs `permissions: id-token: write`");
-	const audience = `//iam.googleapis.com/${provider}`;
-	const oidc = await retryTransient(() =>
+	const reply = await retryTransient(() =>
 		request(`${url}&audience=${encodeURIComponent(audience)}`, { token: secret(requestToken) }),
 	);
+	return secret(need(reply, ["value"], isString));
+}
+
+/**
+ * The Google ID token `service` admits: the job's OIDC token, exchanged at Google STS through the workload identity
+ * provider, then for one of the service account.
+ * @throws when Google refuses either exchange, as the provider does for any run outside its attribute condition.
+ */
+async function serviceAccountIdToken(service: CodesignService): Promise<string> {
+	const audience = `//iam.googleapis.com/${service.workloadIdentityProvider}`;
+	const subjectToken = await githubOidcToken(audience);
 	const sts = await retryTransient(() =>
 		request("https://sts.googleapis.com/v1/token", {
 			body: {
@@ -191,21 +245,18 @@ export async function githubActionsAccessToken(provider: string, serviceAccount:
 				scope: CLOUD_PLATFORM,
 				requestedTokenType: "urn:ietf:params:oauth:token-type:access_token",
 				subjectTokenType: "urn:ietf:params:oauth:token-type:jwt",
-				subjectToken: secret(need(oidc, ["value"], isString)),
+				subjectToken,
 			},
 		}),
 	);
 	const federated = secret(need(sts, ["access_token"], isString));
 	const account = await retryTransient(() =>
 		request(
-			`https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${serviceAccount}:generateAccessToken`,
-			{
-				body: { scope: [CLOUD_PLATFORM], lifetime: "600s" },
-				token: federated,
-			},
+			`https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${service.serviceAccount}:generateIdToken`,
+			{ body: { audience: service.url, includeEmail: true }, token: federated },
 		),
 	);
-	return secret(need(account, ["accessToken"], isString));
+	return secret(need(account, ["token"], isString));
 }
 
 /** Access token of gcloud's active account. @throws when gcloud is missing or needs `gcloud auth login`. */
@@ -741,35 +792,38 @@ class Asn1 {
 // ── CLI ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * Stencil Labs, Inc.'s code signing certificate chain and its key (Cloud KMS, HSM, RSA 3072), plus the workload
- * identity provider and service account GitHub Actions signs through. The provider's attribute condition admits
- * can1357/oh-my-pi's `ci.yml` on main or `v*` tags run by can1357 or H4vC, and the release-tag workflows of
- * stencil-hq/tern, abkit, and ovnfs run by can1357; any other run gets STS's "rejected by the attribute condition".
- * Replace the chain at renewal; a new key also needs a new `keyVersion`.
+ * Stencil Labs, Inc.'s code signing certificate chain and its key (Cloud KMS, HSM, RSA 3072), plus the `codesign`
+ * service GitHub Actions signs through (stencil-hq/platform, `apps/codesign`), which pins the maintainers' GPG keys.
+ * The provider's attribute condition admits can1357/oh-my-pi's `ci.yml` on main or `v*` tags run by can1357 or H4vC,
+ * and the release-tag workflows of stencil-hq/tern, abkit, and ovnfs run by can1357; any other run gets STS's
+ * "rejected by the attribute condition", and a run at a commit no maintainer signed gets the service's HTTP 403.
+ * Replace the chain at renewal; a new key also needs a new `keyVersion`, here and in the service.
  */
 const STENCIL = {
 	chain: path.join(import.meta.dir, "codesign-chain.pem"),
 	keyVersion:
 		"projects/stencil-base/locations/us/keyRings/codesign/cryptoKeys/stencil-labs-authenticode/cryptoKeyVersions/1",
-	workloadIdentityProvider:
-		"projects/841329421224/locations/global/workloadIdentityPools/github/providers/github-actions",
-	serviceAccount: "codesign-ci@stencil-base.iam.gserviceaccount.com",
+	service: {
+		url: "https://codesign-841329421224.us-central1.run.app",
+		workloadIdentityProvider:
+			"projects/841329421224/locations/global/workloadIdentityPools/github/providers/github-actions",
+		serviceAccount: "codesign-ci@stencil-base.iam.gserviceaccount.com",
+	},
 };
 
 const USAGE = `usage: codesign.ts sign [--program-name NAME] [--output-dir DIR] FILE...
        codesign.ts sign-detached [--output-dir DIR] FILE...
-Signs as Stencil Labs, Inc. through Cloud KMS: under GitHub Actions with the job's OIDC token (the job needs
-\`permissions: id-token: write\`), elsewhere as gcloud's active account.`;
+Signs as Stencil Labs, Inc.: under GitHub Actions through the codesign service, for commits a maintainer GPG-signed
+(the job needs \`permissions: id-token: write\`), elsewhere with Cloud KMS as gcloud's active account.`;
 
-/** A {@link CodeSigner} for Stencil Labs, Inc.: GitHub Actions' OIDC token under Actions, else gcloud's account. */
+/** A {@link CodeSigner} for Stencil Labs, Inc.: the `codesign` service under GitHub Actions, else gcloud's account. */
 export async function stencilSigner(): Promise<CodeSigner> {
 	return new CodeSigner({
-		keyVersion: STENCIL.keyVersion,
 		certificates: await readCertificates(STENCIL.chain),
-		accessToken: () =>
+		signDigest:
 			process.env.GITHUB_ACTIONS === "true"
-				? githubActionsAccessToken(STENCIL.workloadIdentityProvider, STENCIL.serviceAccount)
-				: gcloudAccessToken(),
+				? codesignDigestSigner(STENCIL.service)
+				: kmsDigestSigner(STENCIL.keyVersion, gcloudAccessToken),
 	});
 }
 
