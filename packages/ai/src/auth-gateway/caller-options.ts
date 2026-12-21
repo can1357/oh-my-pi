@@ -47,6 +47,7 @@ const OPTION_TIERS = {
 	// A session that learned to leave other models' reasoning out of Claude
 	// requests must keep doing so through the gateway.
 	omitDemotedReasoning: "client",
+	textVerbosity: "client",
 
 	// Attribution.
 	headers: "gateway",
@@ -112,7 +113,6 @@ const OPTION_TIERS = {
 	fallbackCreditRedemption: "server",
 	anthropicSlowMode: "server",
 	fallbacks: "server",
-	textVerbosity: "server",
 	// Writes request bodies to the gateway host's disk.
 	dumpRefusals: "server",
 	// Lets text the model writes run as a tool call: the host's decision, never a caller's.

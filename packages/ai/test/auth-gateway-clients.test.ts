@@ -5,6 +5,7 @@ import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { THINKING_BINDING_CONTROLS_BETA } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type { Api, FetchImpl, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -215,6 +216,21 @@ describe("auth-gateway scoped clients", () => {
 		// The caller's binding-controls beta still shapes its response.
 		expect(scoped.frames[0]).toMatchObject({ type: "message_start", message: { input_transformations: [] } });
 		expect(scoped.frames).toEqual(unscoped.frames);
+	});
+
+	it.each([
+		{ caller: "scoped", token: CI_TOKEN, textVerbosity: "low" },
+		{ caller: "ordinary", token: GATEWAY_TOKEN, textVerbosity: "high" },
+	] as const)("forwards pi-native textVerbosity for a $caller caller", async ({ token, textVerbosity }) => {
+		const granted = createMockModel({ provider: "mock", id: "granted", handler: { content: ["ok"] } });
+		const { url } = await boot([granted], [CI_CLIENT]);
+		const result = await streamPiNative(
+			{ ...granted, baseUrl: url },
+			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			{ apiKey: token, textVerbosity },
+		).result();
+		expect(result.stopReason).toBe("stop");
+		expect(granted.calls[0]?.options?.textVerbosity).toBe(textVerbosity);
 	});
 
 	it("keeps a scoped caller's model options on /v1/pi/stream and drops its attribution and billing options", async () => {

@@ -110,7 +110,10 @@ The server accepts this `SimpleStreamOptions` subset:
 `thinkingBudgets`, `toolChoice`, `serviceTier`, `guardrailIdentifier`,
 `guardrailVersion`, `guardrailTrace`, `requestMetadata`, `kimiApiFormat`,
 `syntheticApiFormat`, `preferWebsockets`, `openrouterVariant`, `loopGuard`,
-`acceptEmptyResponse`, and `anthropicCompaction`.
+`acceptEmptyResponse`, `anthropicCompaction`, and `textVerbosity`.
+
+Pi-native clients send `textVerbosity` for both ordinary and scoped gateway
+tokens. The gateway forwards it to the provider in either case.
 
 Unknown, `null`, and `undefined` option values are silently dropped by the
 server. The client additionally strips runtime/server-owned fields:
