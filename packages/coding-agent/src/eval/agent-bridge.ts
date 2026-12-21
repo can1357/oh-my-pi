@@ -2,6 +2,7 @@
  * Host-side handler for the eval `agent()` helper.
  */
 import { type } from "@oh-my-pi/omptype";
+import type { AsyncJobManagerApi } from "../async";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
@@ -21,10 +22,129 @@ import type { NestedRepoPatch } from "../task/task-details";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import { assertEvalSpawnBudget } from "./budget-bridge";
+import type { EvalHandleSnapshot } from "./handle-bridge";
 import type { JsStatusEvent } from "./js/shared/types";
 
 /** Synthetic bridge name reserved for the `agent()` helper across both runtimes. */
 export const EVAL_AGENT_BRIDGE_NAME = "__agent__";
+
+/** Process-local state retained for one eval agent handle. */
+export interface AgentHandleEntry {
+	ownerId: string;
+	manager: WeakRef<AsyncJobManagerApi>;
+	settled: boolean;
+	snapshot?: EvalHandleSnapshot;
+	evictionTimer?: NodeJS.Timeout;
+}
+
+const AGENT_HANDLE_RETENTION_MS = 30 * 60 * 1000;
+const agentHandles = new Map<string, Map<string, AgentHandleEntry>>();
+
+function deleteAgentHandleEntry(ownerId: string, id: string, entry: AgentHandleEntry): void {
+	const ownerEntries = agentHandles.get(ownerId);
+	if (ownerEntries?.get(id) !== entry) return;
+	clearTimeout(entry.evictionTimer);
+	ownerEntries.delete(id);
+	if (ownerEntries.size === 0) agentHandles.delete(ownerId);
+}
+
+function armAgentHandleEviction(ownerId: string, id: string, entry: AgentHandleEntry): void {
+	clearTimeout(entry.evictionTimer);
+	const timer = setTimeout(() => {
+		deleteAgentHandleEntry(ownerId, id, entry);
+	}, AGENT_HANDLE_RETENTION_MS);
+	timer.unref?.();
+	entry.evictionTimer = timer;
+}
+
+function createAgentHandleEntry(ownerId: string, id: string, manager: AsyncJobManagerApi): AgentHandleEntry {
+	let ownerEntries = agentHandles.get(ownerId);
+	if (!ownerEntries) {
+		ownerEntries = new Map();
+		agentHandles.set(ownerId, ownerEntries);
+	}
+	const existing = ownerEntries.get(id);
+	if (existing) clearTimeout(existing.evictionTimer);
+	const entry: AgentHandleEntry = {
+		ownerId,
+		manager: new WeakRef(manager),
+		settled: false,
+	};
+	ownerEntries.set(id, entry);
+	return entry;
+}
+
+function settleAgentHandleEntry(
+	ownerId: string,
+	id: string,
+	entry: AgentHandleEntry,
+	snapshot: EvalHandleSnapshot,
+): void {
+	if (agentHandles.get(ownerId)?.get(id) !== entry) return;
+	entry.snapshot = snapshot;
+	entry.settled = true;
+	armAgentHandleEviction(ownerId, id, entry);
+}
+
+/** Resolve a retained settled agent handle snapshot for an owner and job manager. */
+export function getAgentHandleSnapshot(
+	ownerId: string,
+	id: string,
+	manager: AsyncJobManagerApi,
+): EvalHandleSnapshot | undefined {
+	const ownerEntries = agentHandles.get(ownerId);
+	const entry = ownerEntries?.get(id);
+	if (!entry) return undefined;
+	const entryManager = entry.manager.deref();
+	if (!entryManager) {
+		deleteAgentHandleEntry(ownerId, id, entry);
+		return undefined;
+	}
+	if (entryManager !== manager || !entry.settled || !entry.snapshot) return undefined;
+	return entry.snapshot;
+}
+
+/** Refresh an existing retained agent handle snapshot from a settled job observation. */
+export function updateAgentHandleSnapshot(
+	ownerId: string,
+	id: string,
+	manager: AsyncJobManagerApi,
+	snapshot: EvalHandleSnapshot,
+): void {
+	const entry = agentHandles.get(ownerId)?.get(id);
+	if (!entry || entry.manager.deref() !== manager) return;
+	const changed =
+		!entry.settled ||
+		entry.snapshot?.status !== snapshot.status ||
+		entry.snapshot?.text !== snapshot.text ||
+		entry.snapshot?.error !== snapshot.error ||
+		entry.snapshot?.data !== snapshot.data;
+	entry.snapshot = { ...snapshot };
+	entry.settled = true;
+	if (changed || !entry.evictionTimer) {
+		armAgentHandleEviction(ownerId, id, entry);
+	}
+}
+
+/** Remove every retained agent handle owned by an agent session. */
+export function releaseAgentHandles(ownerId: string, manager?: AsyncJobManagerApi): void {
+	const ownerEntries = agentHandles.get(ownerId);
+	if (!ownerEntries) return;
+	if (!manager) {
+		for (const entry of ownerEntries.values()) {
+			clearTimeout(entry.evictionTimer);
+		}
+		agentHandles.delete(ownerId);
+		return;
+	}
+	for (const [id, entry] of ownerEntries) {
+		const entryManager = entry.manager.deref();
+		if (entryManager && entryManager !== manager) continue;
+		clearTimeout(entry.evictionTimer);
+		ownerEntries.delete(id);
+	}
+	if (ownerEntries.size === 0) agentHandles.delete(ownerId);
+}
 
 const agentArgsSchema = type({
 	prompt: "string>0",
@@ -212,45 +332,89 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		}
 		const id = await reserveStructuredSubagentId(options.session, { label: parsed.label });
 		const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
-		manager.register(
-			"task",
-			id,
-			async ({ signal, reportProgress, markRunning }) => {
-				markRunning();
-				let latestProgress: AgentProgress | undefined;
-				try {
-					const execution = await runStructuredSubagent({
-						session: options.session,
-						invocationKind: "eval",
-						assignment: parsed.prompt,
-						...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
-						...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
-						...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
-						...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
-						identity: { id, label: parsed.label },
-						...(isolation ? { isolation } : {}),
-						...(customTools ? { customTools } : {}),
-						retainArtifacts: true,
-						keepAlive: true,
-						signal,
-						onProgress: progress => {
-							latestProgress = progress;
-							void reportProgress(`Running agent ${progress.id}...`, { progress: [progress] });
-						},
-					});
-					const result = await buildEvalAgentResult(execution);
-					await reportProgress(result.text, {
-						progress: latestProgress ? [latestProgress] : [],
-						evalResult: result,
-					});
-					return result.text;
-				} catch (error) {
-					if (error instanceof StructuredSubagentError) throw new ToolError(error.message);
-					throw error;
-				}
-			},
-			{ id, agentId: id, ownerId },
-		);
+		const handleEntry = createAgentHandleEntry(ownerId, id, manager);
+		try {
+			manager.register(
+				"task",
+				id,
+				async ({ signal, reportProgress, markRunning }) => {
+					markRunning();
+					let latestProgress: AgentProgress | undefined;
+					try {
+						const execution = await runStructuredSubagent({
+							session: options.session,
+							invocationKind: "eval",
+							assignment: parsed.prompt,
+							...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
+							...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
+							...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
+							...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
+							identity: { id, label: parsed.label },
+							...(isolation ? { isolation } : {}),
+							...(customTools ? { customTools } : {}),
+							retainArtifacts: true,
+							keepAlive: true,
+							signal,
+							onProgress: progress => {
+								latestProgress = progress;
+								void reportProgress(`Running agent ${progress.id}...`, { progress: [progress] });
+							},
+						});
+						const result = await buildEvalAgentResult(execution);
+						await reportProgress(result.text, {
+							progress: latestProgress ? [latestProgress] : [],
+							evalResult: result,
+						});
+						settleAgentHandleEntry(
+							ownerId,
+							id,
+							handleEntry,
+							signal.aborted
+								? {
+										kind: "agent",
+										id,
+										status: "cancelled",
+										error: result.text || "Agent cancelled",
+									}
+								: {
+										kind: "agent",
+										id,
+										status: "completed",
+										text: result.text,
+										...(Object.hasOwn(result, "data") ? { data: result.data } : {}),
+									},
+						);
+						return result.text;
+					} catch (error) {
+						const normalized = error instanceof StructuredSubagentError ? new ToolError(error.message) : error;
+						const errorText = normalized instanceof Error ? normalized.message : String(normalized);
+						settleAgentHandleEntry(
+							ownerId,
+							id,
+							handleEntry,
+							signal.aborted
+								? {
+										kind: "agent",
+										id,
+										status: "cancelled",
+										error: errorText || "Agent cancelled",
+									}
+								: {
+										kind: "agent",
+										id,
+										status: "failed",
+										error: errorText || "Agent failed",
+									},
+						);
+						throw normalized;
+					}
+				},
+				{ id, agentId: id, ownerId },
+			);
+		} catch (error) {
+			deleteAgentHandleEntry(ownerId, id, handleEntry);
+			throw error;
+		}
 		return { id, agent: policy.agentName };
 	} catch (error) {
 		if (error instanceof StructuredSubagentError) throw new ToolError(error.message);
