@@ -208,6 +208,8 @@ export type MentionPopupTerm = {
 	readonly maxLines: number;
 	/** Leading glyph of each row by picker item id, styled in the row's color. */
 	readonly glyphs?: Readonly<Record<string, TspSpan>>;
+	/** Key hint shown after the level steps (defaults to `⇧←/→`). */
+	readonly levelHint?: string;
 };
 
 function isPickerGroup(entry: string | TspPickerGroup): entry is TspPickerGroup {
@@ -271,14 +273,51 @@ function paintMentionScopes(scopes: readonly TspPickerScope[], active: string | 
 	return truncate(`${head}${strip}${tail}`, cx.width, "");
 }
 
-function renderLevelFooter(cx: PaintContext, level: TspPickerLevel, width: number): string {
-	const steps = level.steps
-		.map(step =>
-			step.id === level.value ? cx.theme.fg("accent", `[${step.label}]`) : cx.theme.fg("muted", step.label),
-		)
-		.join(" ");
-	const line = `  ${cx.theme.fg("muted", `${level.label}:`)} ${steps}  ${cx.theme.fg("dim", "⇧←/→")}`;
-	return truncate(line, width, "");
+function renderLevelFooter(cx: PaintContext, level: TspPickerLevel, width: number, hint = "⇧←/→"): string {
+	const styled = level.steps.map(step =>
+		step.id === level.value ? cx.theme.fg("accent", `[${step.label}]`) : cx.theme.fg("muted", step.label),
+	);
+	const plainSteps = level.steps.map(step => (step.id === level.value ? `[${step.label}]` : step.label));
+	const prefix = `  ${cx.theme.fg("muted", `${level.label}:`)} `;
+	const allSteps = styled.join(" ");
+	const full = `${prefix}${allSteps}${hint ? `  ${cx.theme.fg("dim", hint)}` : ""}`;
+	if (visibleWidth(full) <= width) return full;
+
+	const withoutHint = `${prefix}${allSteps}`;
+	if (visibleWidth(withoutHint) <= width) return withoutHint;
+
+	const activeIdx = Math.max(
+		0,
+		level.steps.findIndex(step => step.id === level.value),
+	);
+	const room = width - visibleWidth(prefix);
+	const renderWindow = (lo: number, hi: number): { text: string; width: number } => {
+		const parts: string[] = [];
+		let w = 0;
+		const push = (text: string, plainWidth: number) => {
+			if (parts.length > 0) w += 1;
+			parts.push(text);
+			w += plainWidth;
+		};
+		if (lo > 0) push(cx.theme.fg("dim", "…"), 1);
+		for (let i = lo; i <= hi; i++) push(styled[i]!, visibleWidth(plainSteps[i]!));
+		if (hi < styled.length - 1) push(cx.theme.fg("dim", "…"), 1);
+		return { text: parts.join(" "), width: w };
+	};
+	let lo = activeIdx;
+	let hi = activeIdx;
+	let window = renderWindow(lo, hi);
+	if (window.width > room) return truncate(styled[activeIdx] ?? "", width, "");
+	for (let step = 1; lo > 0 || hi < styled.length - 1; step++) {
+		const nextLo = Math.max(0, activeIdx - step);
+		const nextHi = Math.min(styled.length - 1, activeIdx + step);
+		const grown = renderWindow(nextLo, nextHi);
+		if (grown.width > room) break;
+		lo = nextLo;
+		hi = nextHi;
+		window = grown;
+	}
+	return truncate(`${prefix}${window.text}`, width, "");
 }
 
 function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
@@ -427,7 +466,7 @@ function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
 	}
 
 	if (level) {
-		rows.push(renderLevelFooter(cx, level, cx.width));
+		rows.push(renderLevelFooter(cx, level, cx.width, term.levelHint));
 	}
 
 	return { rows };

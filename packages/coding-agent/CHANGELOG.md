@@ -12,6 +12,7 @@
 - Markdown files in `~/.omp/agent/model-instructions/` or `.omp/model-instructions/` add their text to the system prompt only for models matching the globs in their frontmatter, at a named section (for example the end of Tool Policy › General), without forking the whole prompt ([#23546](https://github.com/can1357/oh-my-pi/pull/23546) by [@wolfiesch](https://github.com/wolfiesch))
 - Connect Sarvam Token Factory models with `/login sarvam` or `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam))
 - Desktop and Chrome relay cursors now show the acting agent's colors. Choose a light or dark arrow with `tools.agentCursorStyle` ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
+- The inline `^` model selector now always shows a thinking-level bar defaulting to `auto` for models with controllable thinking efforts. On those rows (including `/model ^c`), `Tab`/`Shift+Tab` now cycle supported levels instead of accepting (`Enter` accepts; non-thinking rows still accept on `Tab`) ([#23744](https://github.com/can1357/oh-my-pi/pull/23744) by [@Unravl](https://github.com/Unravl)).
 
 ### Changed
 
