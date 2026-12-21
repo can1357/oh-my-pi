@@ -83,6 +83,8 @@ const EXECUTABLE_NOTICE = "[Notice: Made executable via chmod +x]";
 const STRIPPED_NOTE = "Note: auto-stripped hashline display prefixes from content before writing.";
 const REFORMATTED_NOTE =
 	"Note: the file on disk was reformatted on write and differs from what was sent (LSP format-on-write or the editor's format-on-save); read it again before anchoring further edits on it.";
+const CHANGED_ON_DISK_NOTE =
+	"Note: the file on disk changed after write and differs from what was sent; read it again before anchoring further edits on it.";
 const URI_LIKE_WRITE_PATH_RE = /^([a-z][a-z0-9+.-]*):\/{1,2}(.*)$/i;
 /** Bytes read per step while looking for a first line break past the binary sniff window. */
 const LINE_BREAK_SCAN_BYTES = 64 * 1024;
@@ -774,10 +776,14 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				finalContent: string,
 				bytes: number,
 				madeExecutable: boolean,
-				conventionNote?: string,
-				diagnostics?: WriteToolDetails["diagnostics"],
-				reformatted = false,
+				options: {
+					conventionNote?: string;
+					diagnostics?: WriteToolDetails["diagnostics"];
+					reformatted?: boolean;
+					changedOnDisk?: boolean;
+				} = {},
 			): AgentToolResult<WriteToolDetails> => {
+				const { conventionNote, diagnostics, reformatted = false, changedOnDisk = false } = options;
 				if (before) {
 					this.session.recordFileChange?.({
 						path: absolutePath,
@@ -791,7 +797,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					`Successfully wrote ${bytes} bytes to ${displayPath}`,
 					stripped ? STRIPPED_NOTE : undefined,
 					conventionNote,
-					reformatted ? REFORMATTED_NOTE : undefined,
+					reformatted ? REFORMATTED_NOTE : changedOnDisk ? CHANGED_ON_DISK_NOTE : undefined,
 					madeExecutable ? EXECUTABLE_NOTICE : undefined,
 				];
 				return {
@@ -817,14 +823,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				const madeExecutable = await maybeMarkExecutableForShebang(absolutePath, bridgeWrite.text);
 				const bridgeBytes =
 					bridgeWrite.text === cleanContent ? cleanBytes : Buffer.byteLength(bridgeWrite.text, "utf8");
-				return fileResult(
-					bridgeWrite.text,
-					bridgeBytes,
-					madeExecutable,
-					undefined,
-					undefined,
-					bridgeWrite.driftedFromRequest,
-				);
+				return fileResult(bridgeWrite.text, bridgeBytes, madeExecutable, {
+					reformatted: bridgeWrite.driftedFromRequest,
+				});
 			}
 
 			const { writethrough, deferred } = this.#lspWritethrough();
@@ -861,14 +862,14 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			// A non-final batch entry returns before the batch's formatter runs: claim nothing yet.
 			const conventionNote =
 				batchRequest?.flush === false ? undefined : textFileConventionNote(applied, finalContent);
-			return fileResult(
-				finalContent,
-				finalBytes,
-				madeExecutable,
+			const changedOnWrite = batchRequest?.flush !== false && finalContent !== writeContent;
+			const reformatted = changedOnWrite && Boolean(result.formatted);
+			return fileResult(finalContent, finalBytes, madeExecutable, {
 				conventionNote,
-				result.diagnostics,
-				batchRequest?.flush !== false && finalContent !== writeContent,
-			);
+				diagnostics: result.diagnostics,
+				reformatted,
+				changedOnDisk: changedOnWrite && !reformatted,
+			});
 		});
 	}
 }
