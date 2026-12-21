@@ -230,9 +230,8 @@ export async function resolveFrame(
 		element = await untilAborted(signal, () => page.$(selector));
 		if (element) {
 			const frame = await untilAborted(signal, () => element!.contentFrame());
-			// A selector that finds an element holding no frame leaves the string to the lookups below, and so does one
-			// finding the root element (whose frame is the main frame) when it holds a `*`, which is CSS as well as a glob.
-			if (frame && !(selectorOrNameOrUrl.includes("*") && frame === page.mainFrame())) return frame;
+			// The document root can match a URL fragment like "html", but it owns no child frame.
+			if (frame && frame !== page.mainFrame()) return frame;
 		}
 	} catch (error) {
 		throwIfAborted(signal);
