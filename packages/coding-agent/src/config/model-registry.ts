@@ -4805,7 +4805,12 @@ export class ModelRegistry {
 			fetchDynamicModels,
 			// An inferred entry's row is named by its address and configured key: a list fetched with a
 			// runtime key (`--api-key`) is that key's and is never stored there.
-			shouldWriteCache: () => pass.onRoute() && !(providerConfig.vendorProtocol && runtimeKeyList),
+			// Nothing is ever stored under the `:runtime-key` name, also when the runtime key is removed after
+			// the pass chose that name and the list then asks with the configured key.
+			shouldWriteCache: () =>
+				pass.onRoute() &&
+				!(providerConfig.vendorProtocol && runtimeKeyList) &&
+				cacheProviderId === configuredCacheProviderId,
 		});
 		let result: ModelResolutionResult<Api>;
 		try {
