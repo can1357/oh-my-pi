@@ -8,7 +8,16 @@ import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/l
 import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
-import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
+import {
+	claimLease,
+	type LeaseHandle,
+	localLeaseBinding,
+	localLeaseHeld,
+	localLeaseUnconfirmed,
+	probeSessionLeases,
+	sessionLeaseFileVerified,
+	updateSessionOwner,
+} from "./lease-client";
 export {
 	isSessionLeaseHeld,
 	probeSessionLeases,
@@ -96,6 +105,12 @@ export interface SessionStorageWriter {
 export interface SessionStorageWriteOptions {
 	/** Current UTF-8 byte length, or `null` when the target must not exist. */
 	expectedSize?: number | null;
+	/**
+	 * Checked synchronously immediately before the staged body becomes visible
+	 * at the target path. Returning false abandons the write and leaves the
+	 * target untouched.
+	 */
+	commitGuard?: () => boolean;
 }
 
 /**
@@ -156,12 +171,10 @@ export class SessionLockError extends Error {
  * Optional guards applied by {@link SessionStorage.writeTextAtomic}. The
  * backend MUST check `expectedSize` and call `commitGuard()` synchronously
  * immediately before it makes the staged content visible at `path`. Failed
- * preconditions leave the target untouched. Backends MUST NOT yield between
- * the checks and publishing the write.
+ * preconditions leave the target untouched. Atomic backends MUST NOT yield
+ * between checks and publishing the write.
  */
-export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
-	commitGuard?: () => boolean;
-}
+export type WriteTextAtomicOptions = SessionStorageWriteOptions;
 
 export interface SessionStorage {
 	/**
@@ -264,6 +277,15 @@ export interface SessionStorage {
 		sessionPath: string,
 		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
 	): (() => void) | null;
+	/**
+	 * Whether this realm still holds `sessionId`'s claim at `sessionPath` (see
+	 * `claimSession`), re-enrolling a lost lease when a daemon is reachable;
+	 * `false` when enrollment fails or when an offline lease's journal names
+	 * another session. When confirmation is required, a lost connection or an
+	 * unanswered claim requires confirmation from the original daemon endpoint.
+	 * A local claim made without a daemon still counts.
+	 */
+	hasSessionClaim?(sessionId: string, sessionPath: string, options?: { requireConfirmed?: boolean }): boolean;
 	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
 	updateSessionOwner?(
 		sessionId: string,
@@ -768,6 +790,7 @@ export class FileSessionStorage implements SessionStorage {
 		// locked re-check below can only fail, so a staged temp would be written
 		// only to be discarded. Session sizes reach hundreds of MB, so a
 		// contested publish must not pay a full-body write on every attempt.
+		if (options?.commitGuard && !options.commitGuard()) return;
 		this.#assertExpectedSize(target, options?.expectedSize);
 		const tempPath = sessionStagingPath(target);
 		try {
@@ -776,23 +799,26 @@ export class FileSessionStorage implements SessionStorage {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
-		// The freshness check through the final rename runs under the
-		// cross-process publish lock: no cooperating writer can slip an
-		// append between the size check and the rename.
+		this.#commitStaged(tempPath, target, options);
+	}
+
+	#commitStaged(tempPath: string, target: string, options: SessionStorageWriteOptions | undefined): void {
 		try {
 			this.#withPublishLock(target, () => {
+				if (options?.commitGuard && !options.commitGuard()) return;
 				this.#assertExpectedSize(target, options?.expectedSize);
 				try {
 					this.renameSync(tempPath, target);
 				} catch (err) {
 					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
+					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
 				}
 			});
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
+		this.#discardTemp(tempPath, target);
 	}
 
 	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
@@ -922,24 +948,7 @@ export class FileSessionStorage implements SessionStorage {
 			this.#discardTemp(tempPath, target);
 			return;
 		}
-		try {
-			// The publish lock spans the freshness check through the rename (and
-			// its EPERM fallback): a cooperating appender or rewrite cannot
-			// interleave, and appenders re-open a replaced path before writing.
-			this.#withPublishLock(target, () => {
-				this.#assertExpectedSize(target, options?.expectedSize);
-				try {
-					this.renameSync(tempPath, target);
-					return;
-				} catch (err) {
-					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
-				}
-			});
-		} catch (err) {
-			this.#discardTemp(tempPath, target);
-			throw toError(err);
-		}
+		this.#commitStaged(tempPath, target, options);
 	}
 
 	/**
@@ -1112,6 +1121,19 @@ export class FileSessionStorage implements SessionStorage {
 		return lease?.release ?? null;
 	}
 
+	hasSessionClaim(sessionId: string, sessionPath: string, options?: { requireConfirmed?: boolean }): boolean {
+		const profile = this.profile ?? getSessionsDir();
+		const key = `session:${sessionId}`;
+		const binding = localLeaseBinding(profile, key);
+		if (binding === "lost") return false;
+		if (options?.requireConfirmed && binding === "offline" && localLeaseUnconfirmed(profile, key)) return false;
+		if (binding === "live") return true;
+		const onDisk = readSessionHeaderIdSync(sessionPath);
+		const matches = onDisk === undefined || onDisk === sessionId;
+		if (matches && binding === "enrolled") sessionLeaseFileVerified(profile, key, sessionPath);
+		return matches;
+	}
+
 	updateSessionOwner(
 		sessionId: string,
 		sessionPath: string,
@@ -1125,13 +1147,17 @@ export class FileSessionStorage implements SessionStorage {
 		});
 	}
 
-	/** A session claimed by this realm is not owned elsewhere. */
+	/** A session this realm still claims is not owned elsewhere until its replacement is confirmed. */
 	isSessionOwnedElsewhere(sessionPath: string): boolean {
 		const sessionId = readSessionHeaderIdSync(sessionPath);
+		if (sessionId === undefined) return false;
 		const profile = this.profile ?? getSessionsDir();
-		if (sessionId === undefined || localLeaseHeld(profile, `session:${sessionId}`)) return false;
-		const { held, unknown } = probeSessionLeases([sessionId], profile);
-		return held.length !== 0 || unknown.length !== 0;
+		const key = `session:${sessionId}`;
+		if (!localLeaseHeld(profile, key)) {
+			const { held, unknown } = probeSessionLeases([sessionId], profile);
+			return held.length !== 0 || unknown.length !== 0;
+		}
+		return localLeaseBinding(profile, key) === "lost";
 	}
 
 	/**

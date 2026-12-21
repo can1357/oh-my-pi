@@ -144,7 +144,11 @@ export function writeFileAtomicallySync(filePath: string, content: string, mode:
  * The source remains authoritative while the copy is staged. Publication and
  * source removal are synchronous so in-process writers cannot land between them.
  */
-export async function moveFileAcrossDevices(source: string, destination: string): Promise<void> {
+export async function moveFileAcrossDevices(
+	source: string,
+	destination: string,
+	options?: { commitGuard?: () => boolean; published?: () => void },
+): Promise<void> {
 	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
 	try {
 		for (;;) {
@@ -152,6 +156,8 @@ export async function moveFileAcrossDevices(source: string, destination: string)
 			await fs.promises.copyFile(source, staging);
 			const after = fs.statSync(source, { bigint: true });
 			if (before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs) continue;
+			if (options?.commitGuard && !options.commitGuard())
+				throw new Error("Cross-device move abandoned before publication");
 			// Flush the completed copy before making it discoverable. Neither the
 			// temporary copy nor an existing destination is ever a live write target.
 			const fd = fs.openSync(staging, "r+");
@@ -167,13 +173,16 @@ export async function moveFileAcrossDevices(source: string, destination: string)
 				fs.unlinkSync(destination);
 				throw error;
 			}
+			options?.published?.();
 			return;
 		}
 	} finally {
-		await fs.promises.unlink(staging).catch(error => {
+		try {
+			fs.unlinkSync(staging);
+		} catch (error) {
 			if (!isEnoent(error))
 				logger.warn("Failed to remove staged move copy", { staging, error: toError(error).message });
-		});
+		}
 	}
 }
 

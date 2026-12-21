@@ -67,6 +67,7 @@
 
 ### Fixed
 
+- Sessions keep saving in a linked continuation after losing their daemon lease or when another writer takes the journal, leaving the original file untouched ([#23348](https://github.com/can1357/oh-my-pi/pull/23348) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
 - Passing a URL from `browser.targets()` back as `target` now adopts that tab, not an earlier-listed tab whose longer URL contains it (e.g. `/docs/1` picked `/docs/10`) ([#23563](https://github.com/can1357/oh-my-pi/issues/23563)).
 - Bash and other streamed tool output no longer reorders text when a multi-byte character lands on the edge of the retained head window ([#23559](https://github.com/can1357/oh-my-pi/issues/23559))
 - `read` on a SQLite database now shows INTEGER values beyond 2^53 (e.g. 64-bit IDs) exactly instead of rounding adjacent IDs to the same number ([#23556](https://github.com/can1357/oh-my-pi/issues/23556))
