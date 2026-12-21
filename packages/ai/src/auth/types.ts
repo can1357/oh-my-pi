@@ -219,9 +219,6 @@ export type CompletionProbeCredential =
 			email?: string;
 			enterpriseUrl?: string;
 			apiEndpoint?: string;
-			orgId?: string;
-			region?: string;
-			inferenceRegion?: "global" | "eu" | "us";
 	  };
 
 /**
@@ -569,9 +566,6 @@ export interface OAuthRequestIdentity {
 	 * Claude `device_id` follow the account actually serving the request.
 	 */
 	accountId?: string;
-	orgId?: string;
-	region?: string;
-	inferenceRegion?: "global" | "eu" | "us";
 }
 
 /**
@@ -593,8 +587,6 @@ export interface OAuthAccess {
 	/** Organization/workspace the credential is scoped to (Anthropic/ChatGPT multi-subscription). */
 	orgId?: string;
 	orgName?: string;
-	region?: string;
-	inferenceRegion?: "global" | "eu" | "us";
 }
 
 /**
@@ -1405,6 +1397,16 @@ export interface SessionsApi {
 	sticky?(provider: string, sessionId: string | undefined): SessionCredential | undefined;
 }
 
+/** Request context for {@link UsageApi.ingestHeaders}. */
+export interface UsageHeaderIngestOptions {
+	/** Session whose sticky OAuth credential receives the headers when `credentialId` is absent. */
+	sessionId?: string;
+	baseUrl?: string;
+	responseStatus?: number;
+	/** Stored credential row that signed the request (`ProviderResponseMetadata.credentialId`). */
+	credentialId?: number;
+}
+
 /** Usage reporting, observation, and provider configuration. */
 export interface UsageApi {
 	/** Fetch usage reports for configured providers, optionally restricted to one provider. */
@@ -1415,12 +1417,12 @@ export interface UsageApi {
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
 	}): Promise<UsageReport[] | null>;
-	/** Ingest provider usage limits from response headers. */
-	ingestHeaders(
-		provider: Provider,
-		headers: Record<string, string>,
-		options?: { sessionId?: string; baseUrl?: string; responseStatus?: number },
-	): boolean;
+	/**
+	 * Ingest provider usage limits from response headers into the report of the
+	 * credential that signed the request; without a `credentialId`, the
+	 * session's sticky OAuth credential.
+	 */
+	ingestHeaders(provider: Provider, headers: Record<string, string>, options?: UsageHeaderIngestOptions): boolean;
 	/**
 	 * Discard cached usage reports before a user-requested refresh. The next
 	 * read probes upstream serially per provider; a failure reports no fresh
@@ -1592,10 +1594,9 @@ export interface LimitsApi {
 	 * credential (fast mode not enabled, out of usage credits, fast-mode rate
 	 * limit). Until the block expires, tier-preferring selection treats that
 	 * credential as not offering the tier, so requests move to one that does or
-	 * run at standard speed; ordinary selection is unaffected. Resolves `false`
-	 * when the named stored row is gone or the refusal was already on record —
-	 * selection could not keep the tier away from this credential, so the
-	 * caller drops the tier itself.
+	 * run at standard speed; ordinary selection is unaffected. Returns `true`
+	 * if the refusal is now on record, including when another request already
+	 * recorded it; `false` if the tier cannot be recorded for this credential.
 	 */
 	markServiceTierUnavailable(provider: string, options: MarkServiceTierUnavailableOptions): Promise<boolean>;
 	/**

@@ -465,8 +465,8 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	/**
-	 * Id of this manager: owner of its handshake-era units (one server process per manager, kept across
-	 * re-attaches) and issuer of its tool grants.
+	 * Id of this manager: owner of its handshake-era remote units (one server session per manager, kept
+	 * across re-attaches) and issuer of its tool grants.
 	 */
 	readonly #owner = Bun.randomUUIDv7();
 	#connections = new Map<string, HostedMCPConnection>();
@@ -2118,8 +2118,8 @@ export class MCPManager implements MCPManagerApi {
 	 *   and tool-call retry paths MUST NOT set it: a modern upstream is shared
 	 *   with other sessions.
 	 * @param options.staleSession - The server lost the protocol session it
-	 *   held for this manager. A handshake-era upstream, which no other manager
-	 *   uses, is restarted so the retry starts a new session.
+	 *   held for this manager. A handshake-era upstream is restarted so the
+	 *   retry starts a new session.
 	 */
 	async reconnectServer(
 		name: string,
