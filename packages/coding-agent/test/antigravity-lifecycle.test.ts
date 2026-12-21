@@ -190,31 +190,34 @@ test.each(["settings", "explicit thinking", "explicit scope", "disabled", "exclu
 	},
 );
 
-test("a static Antigravity extension keeps its own transport and request hooks", async () => {
-	await using tree = await sessionTree();
-	const model = {
-		...getTestModel("openai"),
-		provider: native.provider,
-		baseUrl: "https://example.invalid/v1",
-		id: "external-chat",
-	};
-	const session = await tree.open({
-		model,
-		extensions: [
-			pi =>
-				pi.registerProvider(model.provider, {
-					api: model.api,
-					baseUrl: model.baseUrl,
-					apiKey: "test-key",
-					models: catalog.parseAgyModelList(`${model.id}\tTest model`),
-				}),
-		],
-	});
-	ensureBuiltinProvider(tree.registry, model.provider);
-	expect(tree.registry.find(model.provider, model.id)?.api).toBe(model.api);
-	expect(tree.registry.getDiscoveryProviderId(model.provider)).toBeUndefined();
-	expect(requestHooks(session)).toHaveLength(0);
-});
+test.each(["https://example.invalid/v1", "local://agy-cli"])(
+	"a static Antigravity extension at %s keeps its own transport and request hooks",
+	async baseUrl => {
+		await using tree = await sessionTree();
+		const model = {
+			...getTestModel("openai"),
+			provider: native.provider,
+			baseUrl,
+			id: "external-chat",
+		};
+		const session = await tree.open({
+			model,
+			extensions: [
+				pi =>
+					pi.registerProvider(model.provider, {
+						api: model.api,
+						baseUrl: model.baseUrl,
+						apiKey: "test-key",
+						models: catalog.parseAgyModelList(`${model.id}\tTest model`),
+					}),
+			],
+		});
+		ensureBuiltinProvider(tree.registry, model.provider);
+		expect(tree.registry.find(model.provider, model.id)?.api).toBe(model.api);
+		expect(tree.registry.getDiscoveryProviderId(model.provider)).toBeUndefined();
+		expect(requestHooks(session)).toHaveLength(0);
+	},
+);
 
 test("a dynamic extension's local chat model is not rebound to an absent built-in transport", async () => {
 	await using tree = await sessionTree();

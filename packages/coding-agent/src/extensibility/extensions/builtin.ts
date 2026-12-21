@@ -45,8 +45,7 @@ export async function registerCliProviders(
 
 /** The registry can be shared by a session, its children and the login picker. */
 export function ensureBuiltinProvider(registry: ModelRegistry, providerId: string): void {
-	if (providerId !== provider || registry.getDiscoveryProviderId(provider)) return;
-	if (registry.hasProvider(provider) && registry.getProviderBaseUrl(provider) !== "local://agy-cli") return;
+	if (providerId !== provider || registry.getDiscoveryProviderId(provider) || registry.hasProvider(provider)) return;
 	registerAntigravityProvider({
 		registerProvider: (name, config) => registry.registerProvider(name, config, builtinProviderSource),
 	});
