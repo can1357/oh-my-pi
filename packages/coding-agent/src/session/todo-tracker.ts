@@ -5,6 +5,7 @@ import type { Settings } from "../config/settings";
 import eagerTaskPrompt from "../prompts/system/eager-task.md" with { type: "text" };
 import eagerTodoPrompt from "../prompts/system/eager-todo.md" with { type: "text" };
 import midRunTodoNudgePrompt from "../prompts/system/mid-run-todo-nudge.md" with { type: "text" };
+import todoCompletionReminderPrompt from "../prompts/system/todo-completion-reminder.md" with { type: "text" };
 import { toolWireName } from "../tools/builtin-names";
 import { getLatestTodoPhasesFromEntries, isTodoPhase } from "../tools/todo";
 import { type TodoItem, type TodoPhase } from "../tools/details/todo";
@@ -116,6 +117,8 @@ export class TodoTracker {
 	#phases: TodoPhase[] = [];
 	#reminderCount = 0;
 	#reminderAwaitingProgress = false;
+	/** Open set named by the last completion reminder; survives {@link resetCycle} so a new prompt does not repeat it. */
+	#remindedOpenKey: string | undefined;
 	#mutationsSinceLastTouch = 0;
 	#midRunNudgeCount = 0;
 	#goalPaused = false;
@@ -293,6 +296,7 @@ export class TodoTracker {
 		if (phases.length === 0) {
 			this.#reminderCount = 0;
 			this.#reminderAwaitingProgress = false;
+			this.#remindedOpenKey = undefined;
 			return false;
 		}
 		const incompleteByPhase = phases
@@ -310,6 +314,7 @@ export class TodoTracker {
 		if (incomplete.length === 0) {
 			this.#reminderCount = 0;
 			this.#reminderAwaitingProgress = false;
+			this.#remindedOpenKey = undefined;
 			return false;
 		}
 		if (isAwaitingUserAnswer(message)) {
@@ -324,16 +329,30 @@ export class TodoTracker {
 			});
 			return false;
 		}
-		this.#reminderCount++;
 		const todoList = incompleteByPhase
 			.map(phase => `- ${phase.name}\n${phase.tasks.map(task => `  - ${task.content}`).join("\n")}`)
 			.join("\n");
-		const reminder =
-			`<system-reminder>\n` +
-			`You stopped with ${incomplete.length} incomplete todo item(s):\n${todoList}\n\n` +
-			`Please continue working on these tasks or mark them complete if finished.\n` +
-			`(Reminder ${this.#reminderCount}/${remindersMax})\n` +
-			`</system-reminder>`;
+		// Identity of the open set; status is part of it, so starting a task changes it.
+		const openKey = incompleteByPhase
+			.map(phase => `${phase.name}\n${phase.tasks.map(task => `${task.status}:${task.content}`).join("\n")}`)
+			.join("\n\n");
+		// A new prompt resets the cycle. Re-sending the reminder the agent already
+		// answered in an earlier cycle only makes it restate its blocker; stay silent
+		// until the open set changes.
+		if (this.#reminderCount === 0 && openKey === this.#remindedOpenKey) {
+			logger.debug("Todo completion: open set unchanged since an earlier cycle's reminder; staying silent", {
+				incomplete: incomplete.length,
+			});
+			return false;
+		}
+		this.#reminderCount++;
+		this.#remindedOpenKey = openKey;
+		const reminder = prompt.render(todoCompletionReminderPrompt, {
+			incompleteCount: incomplete.length,
+			todoList,
+			attempt: this.#reminderCount,
+			max: remindersMax,
+		});
 		logger.debug("Todo completion: sending reminder", {
 			incomplete: incomplete.length,
 			attempt: this.#reminderCount,
