@@ -11,6 +11,10 @@
 
 - Built-in `sed` makes fewer allocations for substitutions such as `sed -E 's/[0-9]+/#/g'` on UTF-8 text ([#23039](https://github.com/can1357/oh-my-pi/pull/23039) by [@itskaism](https://github.com/itskaism)).
 
+### Changed
+
+- `diffLines` and `structuredPatchHunks` allocate less memory when files start with many unchanged lines ([#23012](https://github.com/can1357/oh-my-pi/pull/23012) by [@itskaism](https://github.com/itskaism)).
+
 ### Fixed
 
 - Fixed live voice calls hanging on macOS, and ignoring cancel, while the microphone permission prompt is unanswered ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
