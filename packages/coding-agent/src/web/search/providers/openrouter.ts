@@ -2,6 +2,8 @@ import { type Api, type AuthStorage, getOpenRouterHeaders, type Model, withAuth 
 import { mergeHeaders } from "@oh-my-pi/pi-ai/providers/anthropic-headers";
 import type { SearchCitation, SearchResponse, SearchSource, SearchUsage } from "../types";
 import { asRecord } from "@oh-my-pi/pi-utils";
+import { settings } from "../../../config/settings";
+import { cfgOpenRouterWebEngine } from "../../settings";
 import { SearchProviderError } from "../../../web/search/types";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
@@ -172,7 +174,13 @@ function parseResponse(response: OpenRouterResponse, modelId: string): SearchRes
 }
 
 /** Execute OpenRouter chat-completions grounding with the web plugin. */
-export async function searchOpenRouterGrounded(params: SearchParams): Promise<SearchResponse> {
+/** Web plugin engine; `auto` sends none and lets OpenRouter choose. */
+export type OpenRouterWebEngine = "auto" | "native" | "exa" | "parallel" | "firecrawl" | "perplexity";
+
+export async function searchOpenRouterGrounded(
+	params: SearchParams,
+	engine: OpenRouterWebEngine = "auto",
+): Promise<SearchResponse> {
 	const numSearchResults = params.numSearchResults ?? DEFAULT_NUM_RESULTS;
 	const config = params.model.compatConfig;
 	const routing = config && "openRouterRouting" in config ? config.openRouterRouting : undefined;
@@ -196,7 +204,7 @@ export async function searchOpenRouterGrounded(params: SearchParams): Promise<Se
 					}),
 					body: JSON.stringify({
 						model: params.model.id,
-						plugins: [{ id: "web", max_results: numSearchResults }],
+						plugins: [{ id: "web", ...(engine === "auto" ? {} : { engine }), max_results: numSearchResults }],
 						messages: [{ role: "user", content: params.query }],
 						provider: extraBody?.provider ?? routing,
 					}),
@@ -247,6 +255,6 @@ export class OpenRouterGroundedProvider extends SearchProvider {
 	}
 
 	search(params: SearchParams): Promise<SearchResponse> {
-		return searchOpenRouterGrounded(params);
+		return searchOpenRouterGrounded(params, cfgOpenRouterWebEngine.get(settings));
 	}
 }

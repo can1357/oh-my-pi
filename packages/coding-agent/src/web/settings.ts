@@ -99,3 +99,33 @@ export const cfgSearxngEngines = register({ id: "searxng.engines", type: "string
 export const cfgSearxngLanguage = register({ id: "searxng.language", type: "string", default: undefined });
 
 export const cfgSearxngSafesearch = register({ id: "searxng.safesearch", type: "number", default: undefined });
+
+// OpenRouter grounded search
+export const cfgOpenRouterWebEngine = register({
+	id: "openrouter.webEngine",
+	type: "enum",
+	values: ["auto", "native", "exa", "parallel", "firecrawl", "perplexity"] as const,
+	default: "auto",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "OpenRouter Web Engine",
+		description: "Search engine of OpenRouter's web plugin for grounded search",
+		options: [
+			{
+				value: "auto",
+				label: "Auto",
+				description: "OpenRouter's choice: the model's native search where it has one, else Exa",
+			},
+			{
+				value: "native",
+				label: "Native",
+				description: "The model provider's own search; none for models without it",
+			},
+			{ value: "exa", label: "Exa", description: "Exa search" },
+			{ value: "parallel", label: "Parallel", description: "Parallel search" },
+			{ value: "firecrawl", label: "Firecrawl", description: "Firecrawl search" },
+			{ value: "perplexity", label: "Perplexity", description: "Perplexity search" },
+		],
+	},
+});

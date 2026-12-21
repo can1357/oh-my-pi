@@ -3,7 +3,10 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { searchOpenRouterGrounded } from "@oh-my-pi/pi-coding-agent/web/search/providers/openrouter";
+import {
+	type OpenRouterWebEngine,
+	searchOpenRouterGrounded,
+} from "@oh-my-pi/pi-coding-agent/web/search/providers/openrouter";
 import { APP_NAME, APP_URL } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
@@ -14,7 +17,12 @@ afterEach(() => {
 	for (const storage of storages.splice(0)) storage.close();
 });
 
-function search(fetch: FetchImpl, compat?: OpenAICompat, headers?: Record<string, string>) {
+function search(
+	fetch: FetchImpl,
+	compat?: OpenAICompat,
+	headers?: Record<string, string>,
+	engine?: OpenRouterWebEngine,
+) {
 	const authStorage = createInMemoryAuthStorage();
 	storages.push(authStorage);
 	authStorage.keys.setRuntime("openrouter", KEY);
@@ -33,15 +41,18 @@ function search(fetch: FetchImpl, compat?: OpenAICompat, headers?: Record<string
 		contextWindow: 128_000,
 		maxTokens: 16_384,
 	});
-	return searchOpenRouterGrounded({
-		query: "ground this answer",
-		systemPrompt: "Use web search.",
-		numSearchResults: 7,
-		authStorage,
-		modelRegistry,
-		model,
-		fetch,
-	});
+	return searchOpenRouterGrounded(
+		{
+			query: "ground this answer",
+			systemPrompt: "Use web search.",
+			numSearchResults: 7,
+			authStorage,
+			modelRegistry,
+			model,
+			fetch,
+		},
+		engine,
+	);
 }
 
 describe("OpenRouter grounded search", () => {
@@ -74,6 +85,26 @@ describe("OpenRouter grounded search", () => {
 		});
 		expect(result.sources).toEqual([{ ...source, snippet: evidence }]);
 		expect(result.citations).toEqual([{ ...source, citedText: evidence }]);
+	});
+
+	it("names the configured web engine and sends none on auto", async () => {
+		const plugins: unknown[] = [];
+		const reply: FetchImpl = async (_, init) => {
+			plugins.push(JSON.parse(String(init?.body)).plugins);
+			return Response.json({
+				choices: [
+					{
+						message: {
+							content: "ok",
+							annotations: [{ type: "url_citation", url_citation: { url: "https://example.com/a" } }],
+						},
+					},
+				],
+			});
+		};
+		await search(reply, undefined, undefined, "parallel");
+		await search(reply, undefined, undefined, "auto");
+		expect(plugins).toEqual([[{ id: "web", engine: "parallel", max_results: 7 }], [{ id: "web", max_results: 7 }]]);
 	});
 
 	it("forwards provider routing unless extraBody replaces it with explicit restrictions", async () => {
