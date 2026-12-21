@@ -2,6 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import { buildModel } from "./build";
 import { collapseBuiltVariants } from "./compat/collapse";
+import { isRosterManagedModel } from "./compat/providers";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
 import { type CacheEntry, forEachInSlices, readCacheForHeaderRestore, writeModelCacheAsync } from "./model-cache";
 import {
@@ -11,7 +12,7 @@ import {
 	isBundledModelSlice,
 } from "./models";
 import { TimeBasedCostShape } from "./pricing";
-import { type Api, type Model, modelKind, type ModelSpec, type Provider } from "./types";
+import { type Api, type Model, type ModelCost, modelKind, type ModelSpec, type Provider } from "./types";
 import { isRecord } from "./utils";
 
 /** Cache age after which a discovered roster is stale, unless a manager sets `cacheTtlMs`. */
@@ -705,7 +706,7 @@ function retainModelIds<TApi extends Api>(
 ): Model<TApi>[] {
 	if (models.length === 0) return [];
 	const retainedIds = new Set(retainedModels.map(model => model.id));
-	return models.filter(model => modelKind(model) !== "chat" || retainedIds.has(model.id));
+	return models.filter(model => retainedIds.has(model.id) || !isRosterManagedModel(model));
 }
 
 const MODEL_CACHE_FINGERPRINT_VERSION = `merge-v5:${VERSION}`;
@@ -776,8 +777,6 @@ function mergeDynamicModel<TApi extends Api>(
 		: liveReasoning === true || fallbackReasoning === true
 			? true
 			: (liveReasoning ?? fallbackReasoning);
-	const longContextCost = dynamicModel.cost.longContext ?? existingModel.cost.longContext;
-	const timeBasedCost = dynamicModel.cost.timeBased ?? existingModel.cost.timeBased;
 	const existingHeaders = existingModel.resolveHeaders ?? existingModel.headers;
 	const dynamicHeaders = dynamicModel.resolveHeaders ?? dynamicModel.headers;
 	let resolveHeaders = dynamicModel.resolveHeaders ?? existingModel.resolveHeaders;
@@ -821,14 +820,11 @@ function mergeDynamicModel<TApi extends Api>(
 		// carried over, it would erase that evidence (see `resolveModelPolicy`).
 		thinking: thinking?.unverified ? undefined : thinking,
 		input: mergedInput,
-		cost: {
-			input: preferDiscoveryCost(dynamicModel.cost.input, existingModel.cost.input, authority.cost),
-			output: preferDiscoveryCost(dynamicModel.cost.output, existingModel.cost.output, authority.cost),
-			cacheRead: preferDiscoveryCost(dynamicModel.cost.cacheRead, existingModel.cost.cacheRead, authority.cost),
-			cacheWrite: preferDiscoveryCost(dynamicModel.cost.cacheWrite, existingModel.cost.cacheWrite, authority.cost),
-			...(longContextCost ? { longContext: longContextCost } : {}),
-			...(timeBasedCost ? { timeBased: timeBasedCost } : {}),
-		},
+		// Explicitly free rows must not inherit any part of a paid fallback card.
+		cost:
+			dynamicModel.pricingStatus === "free"
+				? dynamicModel.cost
+				: mergeDiscoveryCost(dynamicModel.cost, existingModel.cost, authority.cost),
 		contextWindow: preferDiscoveryLimit(dynamicModel.contextWindow, existingModel.contextWindow),
 		maxTokens: preferDiscoveryLimit(dynamicModel.maxTokens, existingModel.maxTokens),
 		headers: resolveHeaders
@@ -840,6 +836,19 @@ function mergeDynamicModel<TApi extends Api>(
 		compat,
 		contextPromotionTarget: dynamicModel.contextPromotionTarget ?? existingModel.contextPromotionTarget,
 	} as ModelSpec<TApi>);
+}
+
+function mergeDiscoveryCost(live: ModelCost, fallback: ModelCost, zeroIsPrice: boolean): ModelCost {
+	const longContext = live.longContext ?? fallback.longContext;
+	const timeBased = live.timeBased ?? fallback.timeBased;
+	return {
+		input: preferDiscoveryCost(live.input, fallback.input, zeroIsPrice),
+		output: preferDiscoveryCost(live.output, fallback.output, zeroIsPrice),
+		cacheRead: preferDiscoveryCost(live.cacheRead, fallback.cacheRead, zeroIsPrice),
+		cacheWrite: preferDiscoveryCost(live.cacheWrite, fallback.cacheWrite, zeroIsPrice),
+		...(longContext && { longContext }),
+		...(timeBased && { timeBased }),
+	};
 }
 
 /**
