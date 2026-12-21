@@ -196,4 +196,31 @@ test("resolves the plugin paths", () => {
 		expect(result.xdgDataHome).toBe(xdgDataHome);
 		expect(result.paths.filter(candidate => pathIsWithin(home, candidate))).toEqual([]);
 	}, 30_000);
+
+	// Bun refuses a hook registration inside a `test.concurrent` body, so a process whose first
+	// import of pi-utils runs there must still know the runner runs it. The child imports inside
+	// the concurrent test on purpose: a static import would load the module while collecting.
+	it("resolves no plugin path inside the developer's home when pi-utils first loads in a concurrent test", async () => {
+		const home = path.join(scratch, "developer-home");
+		fs.mkdirSync(path.join(home, ".omp", "plugins"), { recursive: true });
+		const result = await runChildTest<{ lockfile: string }>(
+			scratch,
+			home,
+			`import { test } from "bun:test";
+
+const imported = Promise.withResolvers<void>();
+
+test.concurrent("imports pi-utils", async () => {
+	const { getPluginsLockfile } = await import(${JSON.stringify(utilsUrl)});
+	console.log("RESULT " + JSON.stringify({ lockfile: getPluginsLockfile() }));
+	imported.resolve();
+});
+
+test.concurrent("runs beside it until the import is done", async () => {
+	await imported.promise;
+});
+`,
+		);
+		expect(pathIsWithin(home, result.lockfile)).toBe(false);
+	}, 30_000);
 });

@@ -14,8 +14,9 @@ export function isBunTestRuntime(): boolean {
  * `isBunTestRuntime()` cannot tell: `bun test` runs a file named on its command line whatever the
  * name, and keeps a `NODE_ENV` the caller set. `Bun.jest` is the hook API `bun:test` exports,
  * reached through the global so a bundler need not resolve `bun:test`. The hook does nothing.
- * Read when this module loads, in the runner's collection phase, so a test body that outlives
- * its test still sees the answer.
+ * Read when this module loads, so a test body that outlives its test still sees the answer. That
+ * load can run inside a `test.concurrent` body, where the runner refuses the hook with its own
+ * error ("It cannot be called inside a concurrent test"): that refusal answers yes too.
  */
 const BUN_TEST_RUNNER = ((): boolean => {
 	try {
@@ -27,8 +28,8 @@ const BUN_TEST_RUNNER = ((): boolean => {
 		}
 		hooks.afterAll(() => {});
 		return true;
-	} catch {
-		return false;
+	} catch (error) {
+		return error instanceof Error && error.message.includes("inside a concurrent test");
 	}
 })();
 
