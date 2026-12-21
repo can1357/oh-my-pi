@@ -11417,7 +11417,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
-		const typedText = text;
+		const typedText = options?.typedText ?? text;
 		// Model-bound admission: the prompt's own turn or a queue. Local commands get only `onPromptAdmitted`.
 		const reachedAgent = options?.onPromptReachedAgent;
 		const onPromptReachedAdmitted = reachedAgent

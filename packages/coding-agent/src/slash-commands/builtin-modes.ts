@@ -45,7 +45,13 @@ import { parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
 import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./builtin-completions";
-import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
+import type {
+	GoalCommandResult,
+	SlashCommandResult,
+	SlashCommandRuntime,
+	SlashCommandSpec,
+	TuiSlashCommandRuntime,
+} from "./types";
 import { cfgComputerEnabled, cfgRatchetEnabled } from "../tools/settings";
 import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
 import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings";
@@ -455,6 +461,18 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const state = runtime.ctx.session.getGoalModeState();
 			return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
 		},
+		// Hosts with a goal controller (RPC) own the goal; the handler reports and forwards the first turn's prompt.
+		handle: async (command, runtime) => {
+			if (!runtime.runGoalCommand) return usage("Goal mode is not available in this mode.", runtime);
+			let result: GoalCommandResult;
+			try {
+				result = await runtime.runGoalCommand(command.args);
+			} catch (error) {
+				return usage(errorMessage(error), runtime);
+			}
+			if (result.message) await runtime.output(result.message);
+			if (result.prompt) return { prompt: result.prompt };
+		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGoalModeCommand(prompt, input)),
 	},
 	{
@@ -463,6 +481,15 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Have the agent interview you in chat, then set up goal mode",
 		inlineHint: "[rough objective]",
 		allowArgs: true,
+		// The host exposes the goal tool; the kickoff then runs as the prompt, as `/ratchet` does.
+		handle: async (command, runtime) => {
+			if (!runtime.startGuidedGoal) return usage("Goal mode is not available in this mode.", runtime);
+			try {
+				return { prompt: await runtime.startGuidedGoal(command.args) };
+			} catch (error) {
+				return usage(errorMessage(error), runtime);
+			}
+		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGuidedGoalCommand(prompt, input)),
 	},
 	{

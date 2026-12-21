@@ -2337,155 +2337,180 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	): Promise<OrderedInputOutcome> =>
 		inputGate.enqueue(async () => {
 			const sessionId = session.sessionId;
+			// A pinned provider session id survives a branch; the transcript id does not.
+			const transcriptId = session.sessionManager.getSessionId();
 			const isCurrent = async () =>
 				(await isCurrentInput(command)) && !shutdownState.requested && session.sessionId === sessionId;
 			if (!(await isCurrent())) return "cancelled";
 			let text = command.message;
 			let images = command.images;
-			// The client's user is attending: peers this instance is talking to get a fresh wake budget.
-			if (text.trim() || images?.length) agentMesh()?.noteUserInput();
-			const runner = session.extensionRunner;
-			if (runner?.hasHandlers("input")) {
-				const result = await runner.emitInput(text, images, "rpc");
-				if (!(await isCurrent())) return "cancelled";
-				if (result.handled) return "local";
-				if (result.text !== undefined) text = result.text;
-				if (result.images !== undefined) images = result.images;
-			}
-			if (!(await isCurrent())) return "cancelled";
-			if (!text.trim() && !images?.length) return "local";
-			if (command.type === "steer") {
-				await session.steer(text, images);
-				return "admitted";
-			}
-			if (command.type === "follow_up") {
-				await session.followUp(text, images);
-				return "admitted";
-			}
-			if (command.type === "prompt") {
-				if (!ticket) return "cancelled";
-				const promptTicket = ticket;
-				const { streamingBehavior } = command;
-				// Runs `text` as a skill when it is one; nothing when it is not and the submission is still current.
-				const dispatchSkill = async (): Promise<OrderedInputOutcome | undefined> => {
-					const skillResult = await dispatchRpcSkillPrompt({
-						ticket: promptTicket,
-						session,
-						message: text,
-						streamingBehavior,
-						results: promptResults,
-						onError: onPromptError(command.id, "prompt"),
-						extensionUserMessageTracker,
-						images,
-						isCurrent,
-						loopCapture: (skillText, start) => loopController.capture(skillText, start),
-					});
-					if (skillResult === "cancelled") return "cancelled";
-					if (skillResult) return "admitted";
-					return (await isCurrent()) ? undefined : "cancelled";
-				};
-				const skillOutcome = await dispatchSkill();
-				if (skillOutcome) return skillOutcome;
-				let builtinPrompt = false;
-				const builtinAbort = new AbortController();
-				builtinCommandAborts.add(builtinAbort);
-				let backgroundedBuiltin = false;
-				// A builtin can change the session (`/session delete`): its outcome, and the prompt_result
-				// it leads to, come before session_settled. Released before a returned prompt is dispatched.
-				const releaseSettle = settleWatcher.hold();
-				try {
-					const builtinResult = await executeAcpBuiltinSlashCommand(text, {
-						session,
-						sessionManager: session.sessionManager,
-						settings: session.settings,
-						cwd: session.sessionManager.getCwd(),
-						output: commandOutput => output({ type: "command_output", text: commandOutput }),
-						refreshCommands: emitAvailableCommandsUpdate,
-						reloadPlugins: reloadPluginState,
-						mcpManager: options.mcpManager,
-						reconnectMcpServer: options.mcpManager
-							? async (mcpName, selected) => {
-									const manager = options.mcpManager!;
-									const state = await reconnectMcpManagerServer(manager, mcpName, selected);
-									if (state) {
-										// RPC mode wires no tools-changed callback; refresh the
-										// session binding so later prompts see the recovered tools.
-										await session.refreshMCPTools(manager.getTools());
-									}
-									return state;
-								}
-							: undefined,
-						signal: builtinAbort.signal,
-						// `--no-ui` hosts show no dialogs, so they cannot approve a plan.
-						setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
-						runLoopCommand: args =>
-							loopController.command(args, { queued: command.streamingBehavior !== undefined }),
-						runCommandInBackground: task => {
-							backgroundedBuiltin = true;
-							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
-						},
-						notifyTitleChanged: async () => {
-							output({
-								type: "session_info_update",
-								title: session.sessionName,
-								sessionId: session.sessionManager.getSessionId(),
-							});
-						},
-						notifyConfigChanged: async () => {
-							output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
-						},
-					});
-					if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
+			// The slash invocation a builtin rewrote into its prompt; queued-message matching keeps using it.
+			let typedText: string | undefined;
+			// Set when `/goal` holds goal continuation back for the first turn this prompt carries; released once
+			// that prompt is admitted or fails, or when no prompt follows.
+			let releaseGoalFirstTurn: (() => void) | undefined;
+			try {
+				// The client's user is attending: peers this instance is talking to get a fresh wake budget.
+				if (text.trim() || images?.length) agentMesh()?.noteUserInput();
+				const runner = session.extensionRunner;
+				if (runner?.hasHandlers("input")) {
+					const result = await runner.emitInput(text, images, "rpc");
 					if (!(await isCurrent())) return "cancelled";
-					if (builtinResult !== false) {
-						if (!("prompt" in builtinResult)) {
-							if (builtinResult.agentInvoked === true && ticket) {
-								void session.waitForIdle().then(
-									() => promptResults.settle(ticket),
-									(idleError: unknown) =>
-										promptResults.fail(
-											ticket,
-											idleError instanceof Error ? idleError.message : String(idleError),
-										),
-								);
-								return "builtin-agent";
-							}
-							return "local";
-						}
-						text = builtinResult.prompt;
-						builtinPrompt = true;
-					}
-				} finally {
-					releaseSettle();
+					if (result.handled) return "local";
+					if (result.text !== undefined) text = result.text;
+					if (result.images !== undefined) images = result.images;
 				}
-				// The prompt a builtin hands back (`/loop 2 /skill:x`) can itself be a skill.
-				if (builtinPrompt) {
-					const outcome = await dispatchSkill();
-					if (outcome) return outcome;
+				if (!(await isCurrent())) return "cancelled";
+				if (!text.trim() && !images?.length) return "local";
+				if (command.type === "steer") {
+					await session.steer(text, images);
+					return "admitted";
 				}
-			}
-			if (!(await isCurrent()) || !ticket) return "cancelled";
-			await watchAndReportPromptResult({
-				ticket,
-				// A loop waiting for its prompt takes this one only once it reaches the agent:
-				// a prompt an extension or custom command handles locally is never repeated.
-				startPrompt: onPromptAdmitted =>
-					loopController.capture(text, (onPromptReachedAgent, giveBack) =>
-						session.prompt(text, {
+				if (command.type === "follow_up") {
+					await session.followUp(text, images);
+					return "admitted";
+				}
+				if (command.type === "prompt") {
+					if (!ticket) return "cancelled";
+					const promptTicket = ticket;
+					const { streamingBehavior } = command;
+					// Runs `text` as a skill when it is one; nothing when it is not and the submission is still current.
+					const dispatchSkill = async (): Promise<OrderedInputOutcome | undefined> => {
+						const skillResult = await dispatchRpcSkillPrompt({
+							ticket: promptTicket,
+							session,
+							message: text,
+							streamingBehavior,
+							results: promptResults,
+							onError: onPromptError(command.id, "prompt"),
+							extensionUserMessageTracker,
 							images,
-							...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
-							onPromptAdmitted,
-							onPromptReachedAgent,
-							// A queued prompt the host takes back is no longer the loop prompt.
-							onPromptQueued: queued => promptResults.queued(ticket, queued, giveBack),
-							throwOnDrop: true,
-						}),
-					),
-				results: promptResults,
-				onError: onPromptError(command.id, command.type),
-				extensionUserMessageTracker,
-			});
-			return "admitted";
+							isCurrent,
+							loopCapture: (skillText, start) => loopController.capture(skillText, start),
+						});
+						if (skillResult === "cancelled") return "cancelled";
+						if (skillResult) return "admitted";
+						return (await isCurrent()) ? undefined : "cancelled";
+					};
+					const skillOutcome = await dispatchSkill();
+					if (skillOutcome) return skillOutcome;
+					const builtinAbort = new AbortController();
+					builtinCommandAborts.add(builtinAbort);
+					let backgroundedBuiltin = false;
+					// A builtin can change the session (`/session delete`): its outcome, and the prompt_result
+					// it leads to, come before session_settled. Released before a returned prompt is dispatched.
+					const releaseSettle = settleWatcher.hold();
+					try {
+						const builtinResult = await executeAcpBuiltinSlashCommand(text, {
+							session,
+							sessionManager: session.sessionManager,
+							settings: session.settings,
+							cwd: session.sessionManager.getCwd(),
+							output: commandOutput => output({ type: "command_output", text: commandOutput }),
+							refreshCommands: emitAvailableCommandsUpdate,
+							reloadPlugins: reloadPluginState,
+							mcpManager: options.mcpManager,
+							reconnectMcpServer: options.mcpManager
+								? async (mcpName, selected) => {
+										const manager = options.mcpManager!;
+										const state = await reconnectMcpManagerServer(manager, mcpName, selected);
+										if (state) {
+											// RPC mode wires no tools-changed callback; refresh the
+											// session binding so later prompts see the recovered tools.
+											await session.refreshMCPTools(manager.getTools());
+										}
+										return state;
+									}
+								: undefined,
+							signal: builtinAbort.signal,
+							// `--no-ui` hosts show no dialogs, so they cannot approve a plan.
+							setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
+							// Only a prompt sent with a streamingBehavior can be queued behind a running turn.
+							runLoopCommand: args =>
+								loopController.command(args, { queued: command.streamingBehavior !== undefined }),
+							runGoalCommand: args =>
+								goalController.runCommand(args, {
+									queued: command.streamingBehavior !== undefined,
+									onFirstTurnReserved: release => {
+										releaseGoalFirstTurn = release;
+									},
+								}),
+							startGuidedGoal: initial =>
+								goalController.startGuided(initial, { queued: command.streamingBehavior !== undefined }),
+							runCommandInBackground: task => {
+								backgroundedBuiltin = true;
+								shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
+							},
+							notifyTitleChanged: async () => {
+								output({
+									type: "session_info_update",
+									title: session.sessionName,
+									sessionId: session.sessionManager.getSessionId(),
+								});
+							},
+							notifyConfigChanged: async () => {
+								output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
+							},
+						});
+						if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
+						if (!(await isCurrent())) return "cancelled";
+						if (builtinResult !== false) {
+							if (!("prompt" in builtinResult)) {
+								if (builtinResult.agentInvoked === true && ticket) {
+									void session.waitForIdle().then(
+										() => promptResults.settle(ticket),
+										(idleError: unknown) =>
+											promptResults.fail(
+												ticket,
+												idleError instanceof Error ? idleError.message : String(idleError),
+											),
+									);
+									return "builtin-agent";
+								}
+								return "local";
+							}
+							typedText = text;
+							text = builtinResult.prompt;
+						}
+					} finally {
+						releaseSettle();
+					}
+					// The prompt a builtin hands back (`/loop 2 /skill:x`) can itself be a skill.
+					if (typedText !== undefined) {
+						// A builtin that changed the transcript reported above; its prompt never lands in another one.
+						if (session.sessionManager.getSessionId() !== transcriptId) return "cancelled";
+						const outcome = await dispatchSkill();
+						if (outcome) return outcome;
+					}
+				}
+				if (!(await isCurrent()) || session.sessionManager.getSessionId() !== transcriptId || !ticket) {
+					return "cancelled";
+				}
+				await watchAndReportPromptResult({
+					ticket,
+					// A loop waiting for its prompt takes this one only once it reaches the agent:
+					// a prompt an extension or custom command handles locally is never repeated.
+					startPrompt: onPromptAdmitted =>
+						loopController.capture(text, (onPromptReachedAgent, giveBack) =>
+							session.prompt(text, {
+								images,
+								typedText,
+								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
+								onPromptAdmitted,
+								onPromptReachedAgent,
+								// A queued prompt the host takes back is no longer the loop prompt.
+								onPromptQueued: queued => promptResults.queued(ticket, queued, giveBack),
+								throwOnDrop: true,
+							}),
+						),
+					results: promptResults,
+					onError: onPromptError(command.id, command.type),
+					extensionUserMessageTracker,
+				});
+				return "admitted";
+			} finally {
+				releaseGoalFirstTurn?.();
+			}
 		});
 	// Abort controllers for builtin commands whose work outlives the prompt
 	// response (e.g. the `/mcp reauth` browser wait, dispatched through

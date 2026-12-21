@@ -45,6 +45,21 @@ function goalState(objective: string, status: "active" | "paused" = "active", id
 
 const toolsOf = (state: RpcSessionState) => state.dumpTools?.map(tool => tool.name) ?? [];
 
+/** The text of every user message in the transcript, in order. */
+async function userTexts(rpc: RpcClient): Promise<string[]> {
+	const texts: string[] = [];
+	for (const message of await rpc.getMessages()) {
+		if (message.role !== "user") continue;
+		const { content } = message;
+		texts.push(
+			typeof content === "string"
+				? content
+				: content.map(block => (block.type === "text" ? block.text : "")).join(""),
+		);
+	}
+	return texts;
+}
+
 describe("RPC goal command", () => {
 	let client: RpcClient | undefined;
 	let directory: string | undefined;
@@ -489,6 +504,131 @@ describe("RPC goal command", () => {
 		expect(results).toEqual([false]);
 	}, 30_000);
 
+	test("/goal and /guided-goal are listed over RPC", async () => {
+		const rpc = await start({ continuation: false });
+		const names = (await rpc.getAvailableCommands()).map(command => command.name);
+		expect(names).toContain("goal");
+		expect(names).toContain("guided-goal");
+	}, 30_000);
+
+	test("/goal <objective> runs the objective as the first turn; subcommands manage the goal", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		const toolsBefore = toolsOf(await rpc.getState());
+		await untilSettled(rpc, "/goal first turn", () => rpc.prompt("/goal ship it"));
+		let state = await rpc.getState();
+		expect(state.goal?.goal).toMatchObject({ objective: "ship it", status: "active" });
+		expect(toolsOf(state)).toContain("goal");
+		expect(await userTexts(rpc)).toEqual(["ship it"]);
+		expect(await continuationCount(rpc)).toBe(0);
+
+		// Budget changes apply to the active goal; an invalid budget leaves it as it is.
+		await rpc.prompt("/goal budget 5000");
+		expect((await rpc.getState()).goal?.goal.tokenBudget).toBe(5000);
+		await rpc.prompt("/goal budget off");
+		expect((await rpc.getState()).goal?.goal.tokenBudget).toBeUndefined();
+		await rpc.prompt("/goal budget 0");
+		expect((await rpc.getState()).goal?.goal.tokenBudget).toBeUndefined();
+
+		// `set` replaces the active goal and runs the new objective once.
+		await untilSettled(rpc, "/goal set", () => rpc.prompt("/goal set new thing"));
+		expect((await rpc.getState()).goal?.goal).toMatchObject({ objective: "new thing", status: "active" });
+		expect(await userTexts(rpc)).toEqual(["ship it", "new thing"]);
+
+		// A paused goal gives back its tool and refuses a new objective until resumed.
+		await rpc.prompt("/goal pause");
+		state = await rpc.getState();
+		expect(state.goal?.goal.status).toBe("paused");
+		expect(toolsOf(state)).toEqual(toolsBefore);
+		await rpc.prompt("/goal other");
+		expect((await rpc.getState()).goal?.goal).toMatchObject({ objective: "new thing", status: "paused" });
+		expect(await userTexts(rpc)).toEqual(["ship it", "new thing"]);
+
+		await rpc.prompt("/goal resume");
+		expect((await rpc.getState()).goal?.goal.status).toBe("active");
+		await rpc.prompt("/goal drop");
+		state = await rpc.getState();
+		expect(state.goal).toBeNull();
+		expect(toolsOf(state)).toEqual(toolsBefore);
+	}, 30_000);
+
+	test("with rpc continuation opted in, /goal <objective> runs one prompt turn, then continues until complete", async () => {
+		const rpc = await start({ continuation: true });
+		await untilSettled(rpc, "/goal to completion", () => rpc.prompt("/goal finish the task"));
+		expect((await rpc.getState()).goal).toBeNull();
+		expect(await userTexts(rpc)).toEqual(["finish the task"]);
+		expect(await continuationCount(rpc)).toBe(1);
+	}, 30_000);
+
+	test("/guided-goal sends the interview kickoff and exposes the goal tool without creating a goal", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		await untilSettled(rpc, "/guided-goal kickoff", () => rpc.prompt("/guided-goal tighten tests"));
+		const state = await rpc.getState();
+		expect(state.goal).toBeNull();
+		expect(toolsOf(state)).toContain("goal");
+		const [kickoff] = await userTexts(rpc);
+		expect(kickoff).toContain("<rough-goal>");
+		expect(kickoff).toContain("tighten tests");
+
+		// The tool belongs to the interview's session.
+		await rpc.newSession();
+		expect(toolsOf(await rpc.getState())).not.toContain("goal");
+	}, 30_000);
+
+	test("a goal set by hand after /guided-goal gives back the interview's tool when dropped", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		const toolsBefore = toolsOf(await rpc.getState());
+		await untilSettled(rpc, "/guided-goal kickoff", () => rpc.prompt("/guided-goal tighten tests"));
+		await untilSettled(rpc, "/goal first turn", () => rpc.prompt("/goal tighten tests"));
+		expect(toolsOf(await rpc.getState())).toContain("goal");
+		await rpc.prompt("/goal drop");
+		const state = await rpc.getState();
+		expect(state.goal).toBeNull();
+		expect(toolsOf(state)).toEqual(toolsBefore);
+	}, 30_000);
+
+	test("a busy session refuses /goal and /guided-goal without a streamingBehavior, and queues them with one", async () => {
+		const rpc = await start({ continuation: false, script: "slow" });
+		using stalled = nextEvent(rpc, event => event.type === "message_end" && event.message?.role === "user");
+		await rpc.prompt("first, stalls");
+		await withTimeout(stalled.promise, 10_000, "First run's model call never started");
+
+		// Refused before any goal change: no goal, no goal tool.
+		await rpc.prompt("/goal ship it");
+		await rpc.prompt("/guided-goal ship it");
+		let state = await rpc.getState();
+		expect(state.goal).toBeNull();
+		expect(toolsOf(state)).not.toContain("goal");
+
+		// Queued behind the running turn, the objective runs once as the next turn.
+		await rpc.prompt("/goal ship it", undefined, "followUp");
+		expect((await rpc.getState()).goal?.goal).toMatchObject({ objective: "ship it", status: "active" });
+		await untilSettled(rpc, "Queued goal turn", () => rpc.promptAndWait("/goaltest-release"));
+		state = await rpc.getState();
+		expect(state.goal?.goal.objective).toBe("ship it");
+		expect(await userTexts(rpc)).toEqual(["first, stalls", "ship it"]);
+	}, 30_000);
+
+	test("a queued /goal is removed by the invocation the client sent", async () => {
+		const rpc = await start({ continuation: false, script: "slow" });
+		using stalled = nextEvent(rpc, event => event.type === "message_end" && event.message?.role === "user");
+		await rpc.prompt("first, stalls");
+		await withTimeout(stalled.promise, 10_000, "First run's model call never started");
+		await rpc.prompt("/goal ship it", undefined, "followUp");
+		expect((await rpc.removeQueuedMessage("/goal ship it", "followUp")).removed).toBe(true);
+		await untilSettled(rpc, "Stalled turn", () => rpc.promptAndWait("/goaltest-release"));
+		expect(await userTexts(rpc)).toEqual(["first, stalls"]);
+	}, 30_000);
+
+	test("plan mode refuses /goal and /guided-goal", async () => {
+		const rpc = await start({ continuation: false, plan: true });
+		await rpc.prompt("/goal ship it");
+		await rpc.prompt("/guided-goal ship it");
+		const state = await rpc.getState();
+		expect(state.goal).toBeNull();
+		expect(state.messageCount).toBe(0);
+		expect(toolsOf(state)).not.toContain("goal");
+	}, 30_000);
+
 	test("/plan switches plan mode over RPC and refuses while a goal is set", async () => {
 		const rpc = await start({ continuation: false });
 		expect((await rpc.getAvailableCommands()).map(command => command.name)).toContain("plan");
@@ -547,7 +687,7 @@ describe("RpcGoalController continuation gate", () => {
 		idle.resolve();
 		const journal: string[] = [];
 		let tools = ["read"];
-		let journaledGoal = false;
+		let journaledGoal: false | "goal" | "goal_paused" = false;
 		let resumed = Promise.withResolvers<void>();
 		resumed.resolve();
 		let threadResumes = 0;
@@ -563,7 +703,12 @@ describe("RpcGoalController continuation gate", () => {
 				getSessionId: () => transcript.id,
 				buildSessionContext: () =>
 					journaledGoal
-						? { mode: "goal_paused", modeData: { goal: goalState("journaled", "paused", "j1").goal } }
+						? {
+								mode: journaledGoal,
+								modeData: {
+									goal: goalState("journaled", journaledGoal === "goal" ? "active" : "paused", "j1").goal,
+								},
+							}
 						: { mode: "none" },
 				appendModeChange: (mode: string) => journal.push(`${transcript.id}:mode:${mode}`),
 				appendCustomEntry: (type: string) => journal.push(`${transcript.id}:${type}`),
@@ -623,8 +768,15 @@ describe("RpcGoalController continuation gate", () => {
 					await resumed.promise;
 					return state;
 				},
-				createGoal: async ({ objective }: { objective: string }) => goalState(objective, "active", "g2"),
-				resumeGoal: async () => goalState(state!.goal.objective),
+				// Like GoalRuntime, these install the new state in the session themselves.
+				createGoal: async ({ objective }: { objective: string }) => {
+					state = goalState(objective, "active", "g2");
+					return state;
+				},
+				resumeGoal: async () => {
+					state = goalState(state!.goal.objective);
+					return state;
+				},
 				pauseGoal: async () => {
 					if (state) state = goalState(state.goal.objective, "paused");
 				},
@@ -666,8 +818,9 @@ describe("RpcGoalController continuation gate", () => {
 			threadResumes: () => threadResumes,
 			/** `preserveActiveGoal` of each `onThreadResumed` call, in order. */
 			preservedActive,
-			journalGoal: () => {
-				journaledGoal = true;
+			/** The transcript journals a goal: paused unless `mode` is "goal". */
+			journalGoal: (mode: "goal" | "goal_paused" = "goal_paused") => {
+				journaledGoal = mode;
 			},
 			holdResume: () => {
 				resumed = Promise.withResolvers<void>();
@@ -725,6 +878,407 @@ describe("RpcGoalController continuation gate", () => {
 		controller.continuationUnblocked();
 		await yields();
 		expect(admitted).toEqual([C]);
+	});
+
+	test("/goal set voids a continuation still waiting from the replaced goal's turn", async () => {
+		const { session, controller, admitted, hold, release } = fakeSession();
+		hold();
+		controller.observe(agentEnd);
+		expect(controller.continuationPending).toBe(true);
+		// The runtime's goal_updated handlers can let the waiting continuation run mid-replace.
+		Object.assign(session.goalRuntime, {
+			replaceGoal: async ({ objective }: { objective: string }) => {
+				release();
+				await nextMacrotask();
+				const state = goalState(objective, "active", "g3");
+				session.setGoalModeState(state);
+				return state;
+			},
+		});
+		expect(await controller.runCommand("set new objective", { queued: false })).toEqual({
+			prompt: "new objective",
+		});
+		await nextMacrotask();
+		expect(admitted).toEqual([]);
+		expect(controller.continuationPending).toBe(false);
+	});
+
+	test("a turn that ends while /goal sets up the goal schedules no continuation ahead of the first turn", async () => {
+		const { session, controller, admitted } = fakeSession();
+		session.setGoalModeState(undefined);
+		// As in the runtime, the new goal is active as soon as it is created; the tool change is held.
+		const toolChange = Promise.withResolvers<void>();
+		Object.assign(session.goalRuntime, {
+			createGoal: async ({ objective }: { objective: string }) => {
+				const state = goalState(objective, "active", "g2");
+				session.setGoalModeState(state);
+				return state;
+			},
+		});
+		Object.assign(session, { setActiveToolsByName: () => toolChange.promise });
+		let release: (() => void) | undefined;
+		const result = controller.runCommand("ship it", {
+			queued: true,
+			onFirstTurnReserved: next => {
+				release = next;
+			},
+		});
+		await nextMacrotask();
+		// The running turn ends mid-setup.
+		controller.observe(agentEnd);
+		toolChange.resolve();
+		expect(await result).toEqual({ prompt: "ship it" });
+		await nextMacrotask();
+		expect(admitted).toEqual([]);
+		expect(controller.continuationPending).toBe(false);
+
+		// Admission of the first turn lifts the hold without starting a turn; that turn's end continues the goal.
+		release?.();
+		await nextMacrotask();
+		expect(admitted).toEqual([]);
+		controller.observe(agentEnd);
+		await nextMacrotask();
+		expect(admitted).toEqual([C]);
+	});
+
+	test("a released first-turn hold leaves later goal commands free to continue", async () => {
+		const { session, controller, admitted } = fakeSession();
+		session.setGoalModeState(undefined);
+		let release: (() => void) | undefined;
+		await controller.runCommand("ship it", {
+			queued: false,
+			onFirstTurnReserved: next => {
+				release = next;
+			},
+		});
+		// The first turn's prompt failed before admission: the host releases the hold, and nothing runs.
+		release?.();
+		release?.();
+		await nextMacrotask();
+		expect(admitted).toEqual([]);
+		await controller.handle({ op: "pause" });
+		await controller.handle({ op: "resume" });
+		await nextMacrotask();
+		expect(admitted).toEqual([C]);
+	});
+
+	test("a goal still exiting refuses /goal <objective>, /goal set and /guided-goal without changing anything", async () => {
+		const { session, controller } = fakeSession();
+		// The goal completed during the running turn; its exit runs at that turn's agent_end.
+		const exiting: GoalModeState = {
+			enabled: false,
+			mode: "exiting",
+			goal: { ...goalState("old").goal, status: "complete" },
+		};
+		session.setGoalModeState(exiting);
+		Object.assign(session.goalRuntime, {
+			createGoal: () => {
+				throw new Error("createGoal must not run");
+			},
+		});
+		const tools = session.getEnabledToolNames();
+		for (const start of [
+			() => controller.runCommand("new", { queued: true }),
+			() => controller.runCommand("set new", { queued: true }),
+			() => controller.startGuided("new", { queued: true }),
+		]) {
+			await expect(start()).rejects.toThrow("The previous goal is still finishing");
+		}
+		expect(session.getGoalModeState()).toBe(exiting);
+		expect(session.getEnabledToolNames()).toEqual(tools);
+		// Reading the goal is still allowed.
+		expect((await controller.runCommand("show")).message).toContain("old");
+	});
+
+	test("a host abort during /goal setup keeps the goal paused and continuation stopped", async () => {
+		const { session, controller, admitted } = fakeSession();
+		session.setGoalModeState(undefined);
+		const toolChange = Promise.withResolvers<void>();
+		Object.assign(session, { setActiveToolsByName: () => toolChange.promise });
+		const result = controller.runCommand("ship it", { queued: false });
+		await nextMacrotask();
+		// Mid-setup the host aborts, and the runtime pauses the goal.
+		controller.stopForHostAbort();
+		await session.goalRuntime.pauseGoal();
+		const paused = session.getGoalModeState();
+		toolChange.resolve();
+		await result;
+		expect(session.getGoalModeState()).toBe(paused);
+		expect(paused?.goal.status).toBe("paused");
+
+		// A later turn end starts nothing.
+		controller.observe(agentEnd);
+		await nextMacrotask();
+		expect(admitted).toEqual([]);
+		expect(controller.continuationPending).toBe(false);
+	});
+
+	test("goal setup keeps usage that lands while it awaits", async () => {
+		const { session, controller } = fakeSession();
+		session.setGoalModeState(undefined);
+		const toolChange = Promise.withResolvers<void>();
+		Object.assign(session, { setActiveToolsByName: () => toolChange.promise });
+		const result = controller.runCommand("ship it", { queued: false });
+		await nextMacrotask();
+		const updated = { ...session.getGoalModeState()!, goal: { ...session.getGoalModeState()!.goal, tokensUsed: 42 } };
+		session.setGoalModeState(updated);
+		toolChange.resolve();
+		await result;
+		expect(session.getGoalModeState()).toBe(updated);
+	});
+
+	/** Hold the next tool change until the returned resolver runs; later changes apply at once. */
+	function holdNextToolChange(session: { setActiveToolsByName: (names: string[]) => Promise<void> }): () => void {
+		const apply = session.setActiveToolsByName;
+		const gate = Promise.withResolvers<void>();
+		let held = false;
+		Object.assign(session, {
+			setActiveToolsByName: async (names: string[]) => {
+				if (!held) {
+					held = true;
+					await gate.promise;
+				}
+				await apply(names);
+			},
+		});
+		return gate.resolve;
+	}
+
+	test("a branch landing while /goal enables the tool takes back the tool when the branch has no goal", async () => {
+		const { session, controller, transcript, tools } = fakeSession();
+		session.setGoalModeState(undefined);
+		const releaseToolChange = holdNextToolChange(session);
+		const result = controller.runCommand("ship it", { queued: false });
+		await nextMacrotask();
+		await controller.beginSessionChange();
+		transcript.id = "t2";
+		await controller.endSessionChange();
+		releaseToolChange();
+		await expect(result).rejects.toThrow("The session changed");
+		expect(session.getGoalModeState()).toBeUndefined();
+		expect(tools()).toEqual(["read"]);
+	});
+
+	test("a branch landing while /goal enables the tool leaves the tool to the branch's own goal", async () => {
+		const { session, controller, transcript, tools, journalGoal } = fakeSession();
+		session.setGoalModeState(undefined);
+		const releaseToolChange = holdNextToolChange(session);
+		const result = controller.runCommand("ship it", { queued: false });
+		await nextMacrotask();
+		await controller.beginSessionChange();
+		transcript.id = "t2";
+		journalGoal("goal");
+		await controller.endSessionChange();
+		releaseToolChange();
+		await expect(result).rejects.toThrow("The session changed");
+		expect(session.getGoalModeState()?.goal.objective).toBe("journaled");
+		expect(tools()).toContain("goal");
+		// Goal mode still owns the tool: ending the branch's goal gives it back.
+		await controller.handle({ op: "drop" });
+		expect(tools()).toEqual(["read"]);
+	});
+
+	test("a branch landing while /goal pause reaches the extensions keeps the branch's goal tool and continuation", async () => {
+		const { session, controller, transcript, tools, admitted, journalGoal } = fakeSession();
+		session.setGoalModeState(undefined);
+		await controller.runCommand("ship it", { queued: false });
+		expect(tools()).toContain("goal");
+		// pauseGoal saves the paused state, then awaits its goal_updated handlers.
+		const handlers = Promise.withResolvers<void>();
+		Object.assign(session.goalRuntime, {
+			pauseGoal: async () => {
+				session.setGoalModeState(goalState("ship it", "paused"));
+				await handlers.promise;
+			},
+		});
+		const result = controller.runCommand("pause", { queued: false });
+		await nextMacrotask();
+		await controller.beginSessionChange();
+		transcript.id = "t2";
+		journalGoal("goal");
+		await controller.endSessionChange();
+		await nextMacrotask();
+		expect(admitted).toEqual([C]);
+		handlers.resolve();
+		expect((await result).message).toBe("Goal paused.");
+		expect(tools()).toContain("goal");
+		expect(session.getGoalModeState()?.goal.objective).toBe("journaled");
+	});
+
+	test("a branch waits for the /goal pause exit, so its restored goal still owns the goal tool", async () => {
+		const { session, controller, transcript, tools, journalGoal } = fakeSession();
+		session.setGoalModeState(undefined);
+		await controller.runCommand("ship it", { queued: false });
+		// The pause exit waits behind an outstanding tool change.
+		const releaseToolChange = holdNextToolChange(session);
+		const pausing = controller.runCommand("pause", { queued: false });
+		await nextMacrotask();
+		let changeStarted = false;
+		const change = controller.beginSessionChange().then(() => {
+			changeStarted = true;
+		});
+		await nextMacrotask();
+		expect(changeStarted).toBe(false);
+		releaseToolChange();
+		await change;
+		expect((await pausing).message).toBe("Goal paused.");
+		transcript.id = "t2";
+		journalGoal("goal");
+		await controller.endSessionChange();
+		expect(tools()).toContain("goal");
+		// Goal mode owns the re-enabled tool: dropping the branch's goal gives it back.
+		await controller.handle({ op: "drop" });
+		expect(tools()).toEqual(["read"]);
+	});
+
+	test("a structured drop landing while /goal enables the tool takes the tool back", async () => {
+		const { session, controller, tools } = fakeSession();
+		session.setGoalModeState(undefined);
+		const releaseToolChange = holdNextToolChange(session);
+		const result = controller.runCommand("ship it", { queued: false });
+		await nextMacrotask();
+		await controller.handle({ op: "drop" });
+		releaseToolChange();
+		await expect(result).rejects.toThrow("The goal was dropped");
+		expect(session.getGoalModeState()).toBeUndefined();
+		expect(tools()).toEqual(["read"]);
+	});
+
+	test("/goal set returns no objective once the session changed during the replacement", async () => {
+		const { session, controller, transcript } = fakeSession();
+		Object.assign(session.goalRuntime, {
+			replaceGoal: async () => {
+				// A branch lands while the replacement's goal_updated handlers run, after its last check.
+				transcript.id = "t2";
+				return session.getGoalModeState();
+			},
+		});
+		await expect(controller.runCommand("set new", { queued: false })).rejects.toThrow("The session changed");
+	});
+
+	test("a branch landing while /goal creates the goal never touches the tools", async () => {
+		const { session, controller, transcript, tools } = fakeSession();
+		session.setGoalModeState(undefined);
+		// createGoal installs the state, then awaits its goal_updated handlers.
+		const handlers = Promise.withResolvers<void>();
+		Object.assign(session.goalRuntime, {
+			createGoal: async ({ objective }: { objective: string }) => {
+				const state = goalState(objective, "active", "g2");
+				session.setGoalModeState(state);
+				await handlers.promise;
+				return state;
+			},
+		});
+		const result = controller.runCommand("ship it", { queued: false });
+		await nextMacrotask();
+		await controller.beginSessionChange();
+		transcript.id = "t2";
+		await controller.endSessionChange();
+		// From here on, any tool change comes from the stale setup.
+		const toolChanges: string[][] = [];
+		Object.assign(session, {
+			setActiveToolsByName: async (names: string[]) => {
+				toolChanges.push(names);
+			},
+		});
+		handlers.resolve();
+		await expect(result).rejects.toThrow("The session changed");
+		expect(toolChanges).toEqual([]);
+		expect(tools()).toEqual(["read"]);
+		expect(session.getGoalModeState()).toBeUndefined();
+	});
+
+	test("an abort while /goal waits for the previous goal's exit creates no goal", async () => {
+		const { session, controller, tools } = fakeSession();
+		session.setGoalModeState(undefined);
+		await controller.runCommand("first", { queued: false });
+		expect(tools()).toContain("goal");
+		// Dropping the first goal queues its exit, which is held while it gives back the tool.
+		const releaseToolChange = holdNextToolChange(session);
+		const dropping = controller.handle({ op: "drop" });
+		await nextMacrotask();
+		const result = controller.runCommand("second", { queued: false });
+		await nextMacrotask();
+		controller.stopForHostAbort();
+		releaseToolChange();
+		await dropping;
+		await expect(result).rejects.toThrow("The goal command was aborted.");
+		expect(session.getGoalModeState()).toBeUndefined();
+		expect(tools()).toEqual(["read"]);
+	});
+
+	test("a branch or abort landing while /guided-goal enables the tool takes the tool back", async () => {
+		for (const [supersede, error] of [
+			[
+				async (f: { controller: RpcGoalController; transcript: { id: string } }) => {
+					await f.controller.beginSessionChange();
+					f.transcript.id = "t2";
+					await f.controller.endSessionChange();
+				},
+				"The session changed",
+			],
+			[
+				async (f: { controller: RpcGoalController; transcript: { id: string } }) => f.controller.stopForHostAbort(),
+				"aborted",
+			],
+		] as const) {
+			const f = fakeSession();
+			f.session.setGoalModeState(undefined);
+			const releaseToolChange = holdNextToolChange(f.session);
+			const kickoff = f.controller.startGuided("tighten tests", { queued: false });
+			await nextMacrotask();
+			await supersede(f);
+			releaseToolChange();
+			await expect(kickoff).rejects.toThrow(error);
+			expect(f.tools()).toEqual(["read"]);
+		}
+	});
+
+	test("/goal budget leaves continuation alone once the session changed during its update", async () => {
+		const { session, controller, transcript, admitted } = fakeSession();
+		// Continuation is stopped in the transcript the branch lands in.
+		controller.stopForHostAbort();
+		Object.assign(session.goalRuntime, {
+			onBudgetMutated: async () => {
+				// A branch lands while goal_updated handlers run; no budget-limit steer is due.
+				transcript.id = "t2";
+				return session.getGoalModeState();
+			},
+		});
+		expect((await controller.runCommand("budget 500")).message).toBe("Goal budget set to 500.");
+		await nextMacrotask();
+		expect(admitted).toEqual([]);
+		expect(controller.continuationPending).toBe(false);
+	});
+
+	test("a /goal set hold from the old transcript does not block the goal a branch restores", async () => {
+		const { session, controller, transcript, admitted, journalGoal } = fakeSession();
+		const flush = Promise.withResolvers<void>();
+		Object.assign(session.goalRuntime, {
+			replaceGoal: async ({ assertCurrent }: { assertCurrent: () => void }) => {
+				// The usage flush awaits a goal_updated handler.
+				await flush.promise;
+				assertCurrent();
+				throw new Error("replaceGoal must not write after a branch");
+			},
+		});
+		let release: (() => void) | undefined;
+		const result = controller.runCommand("set new", {
+			queued: false,
+			onFirstTurnReserved: next => {
+				release = next;
+			},
+		});
+		await nextMacrotask();
+		await controller.beginSessionChange();
+		transcript.id = "t2";
+		journalGoal("goal");
+		await controller.endSessionChange();
+		await nextMacrotask();
+		expect(admitted).toEqual([C]);
+		flush.resolve();
+		await expect(result).rejects.toThrow("The session changed");
+		release?.();
 	});
 
 	test("a continuation decided before the session closes is never admitted after it", async () => {
