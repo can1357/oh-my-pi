@@ -59,6 +59,7 @@ import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
 import { formatModelStringWithRouting, resolveExactModelIdentity } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
+import { cfgAcpAsyncJobTurns } from "./settings";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
 	type ExtensionFormDialogResult,
@@ -1077,6 +1078,7 @@ export class AcpAgent implements Agent {
 	#disposePromise: Promise<void> | undefined;
 	#cleanupRegistered = false;
 	#clientCapabilities: ClientCapabilities | undefined;
+	#asyncJobTurns = false;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
 
@@ -1093,6 +1095,19 @@ export class AcpAgent implements Agent {
 	async initialize(params: InitializeRequest): Promise<InitializeResponse> {
 		this.#registerConnectionCleanup();
 		this.#clientCapabilities = params.clientCapabilities;
+		const settings = await Settings.current;
+		const vendor = params.clientCapabilities?._meta?.jetbrains as
+			| { air?: { version?: number; capabilities?: unknown } }
+			| undefined;
+		const air = vendor?.air;
+		this.#asyncJobTurns =
+			settings !== null &&
+			cfgAcpAsyncJobTurns.get(settings.grantAuthority()) === true &&
+			typeof air?.version === "number" &&
+			Number.isInteger(air.version) &&
+			air.version >= 1 &&
+			Array.isArray(air.capabilities) &&
+			air.capabilities.includes("asyncTasks");
 		const authMethods: AuthMethod[] = [
 			{
 				id: "agent",
@@ -1139,6 +1154,7 @@ export class AcpAgent implements Agent {
 			// agent-shell gate `_session/steering` on it.
 			_meta: {
 				steering: { supported: true },
+				...(this.#asyncJobTurns ? { jetbrains: { air: { version: 1, capabilities: ["asyncTasks"] } } } : {}),
 			},
 		};
 	}
@@ -1317,15 +1333,8 @@ export class AcpAgent implements Agent {
 	}
 
 	#beginAsyncJobTurn(record: ManagedSessionRecord): ((error: unknown) => void) | undefined {
-		// AIR conveys the lifecycle. A separate opt-in is required to spend a model turn.
-		const meta = this.#clientCapabilities?._meta;
-		const vendor = meta?.jetbrains as { air?: { version?: number; capabilities?: unknown } } | undefined;
-		const air = vendor?.air;
 		if (
-			meta?.["omp/asyncJobTurns"] !== true ||
-			air?.version !== 1 ||
-			!Array.isArray(air.capabilities) ||
-			!air.capabilities.includes("asyncTasks") ||
+			!this.#asyncJobTurns ||
 			!record.lifetimeUpdatesReady ||
 			this.#connection.signal.aborted ||
 			record.closedError ||

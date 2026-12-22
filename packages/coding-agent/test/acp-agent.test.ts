@@ -494,6 +494,7 @@ function rejection(promise: Promise<unknown>): Promise<unknown> {
 type SetToolUIContextSpy = (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 
 interface HarnessOptions {
+	asyncJobTurns?: boolean;
 	elicitationHandler?: (req: CreateElicitationRequest) => Promise<CreateElicitationResponse>;
 	clientCapabilities?: ClientCapabilities;
 	/** Runs before a notification is recorded, so a test can delay one delivery. */
@@ -508,6 +509,7 @@ interface HarnessOptions {
 }
 
 interface AgentHarness {
+	initializeMeta?: unknown;
 	agent: AcpAgent;
 	updates: SessionNotification[];
 	extNotifications: Array<{ method: string; params: Record<string, unknown> }>;
@@ -585,7 +587,11 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 	const cwdB = path.join(root, "cwd-b");
 	for (const dir of [agentDir, cwdA, cwdB]) await fs.promises.mkdir(dir, { recursive: true });
 	setAgentDir(agentDir);
-	await Settings.init({ agentDir, inMemory: true });
+	await Settings.init({
+		agentDir,
+		inMemory: true,
+		overrides: { "acp.asyncJobTurns": options.asyncJobTurns ?? false },
+	});
 
 	const updates: SessionNotification[] = [];
 	const extNotifications: AgentHarness["extNotifications"] = [];
@@ -641,11 +647,12 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 	const agent = new AcpAgent(connection, factory, initialSession as unknown as AgentSession);
 	const clientCapabilities =
 		options.clientCapabilities ?? (options.elicitationHandler ? { elicitation: { form: {} } } : undefined);
-	if (clientCapabilities) {
-		await agent.initialize({ protocolVersion: 1, clientCapabilities } as InitializeRequest);
-	}
+	const initialized = clientCapabilities
+		? await agent.initialize({ protocolVersion: 1, clientCapabilities } as InitializeRequest)
+		: undefined;
 
 	const harness: AgentHarness = {
+		initializeMeta: initialized?._meta,
 		agent,
 		updates,
 		extNotifications,
@@ -3236,22 +3243,40 @@ describe("ACP agent", () => {
 		}
 	});
 
-	it("requires both explicit async job turns and AIR support", async () => {
+	it("does not let a client authorize extra model calls", async () => {
 		const jetbrains = { air: { version: 1, capabilities: ["asyncTasks"] } };
-		for (const _meta of [{ jetbrains }, { "omp/asyncJobTurns": true }]) {
-			const { session } = await openSession({ clientCapabilities: { _meta } });
+		const { harness, session } = await openSession({
+			clientCapabilities: { _meta: { jetbrains, "omp/asyncJobTurns": true } },
+		});
+		expect(harness.initializeMeta).toEqual({ steering: { supported: true } });
+		expect(session.clientBridge?.beginAsyncJobTurn?.()).toBeUndefined();
+	});
+
+	it("requires an AIR version and asyncTasks even with operator permission", async () => {
+		for (const air of [
+			undefined,
+			{ version: 0, capabilities: ["asyncTasks"] },
+			{ version: 1.5, capabilities: ["asyncTasks"] },
+			{ version: 1, capabilities: [] },
+			{ version: 1, capabilities: "asyncTasks" },
+		]) {
+			const { harness, session } = await openSession({
+				asyncJobTurns: true,
+				clientCapabilities: { _meta: { jetbrains: { air } } },
+			});
+			expect(harness.initializeMeta).toEqual({ steering: { supported: true } });
 			expect(session.clientBridge?.beginAsyncJobTurn?.()).toBeUndefined();
 		}
 	});
 
 	it("brackets a late job in one autonomous AIR turn and releases the prompt slot", async () => {
 		const { harness, sessionId, session } = await openSession({
-			clientCapabilities: {
-				_meta: {
-					"omp/asyncJobTurns": true,
-					jetbrains: { air: { version: 1, capabilities: ["asyncTasks"] } },
-				},
-			},
+			asyncJobTurns: true,
+			clientCapabilities: { _meta: { jetbrains: { air: { version: 2, capabilities: ["asyncTasks"] } } } },
+		});
+		expect(harness.initializeMeta).toEqual({
+			steering: { supported: true },
+			jetbrains: { air: { version: 1, capabilities: ["asyncTasks"] } },
 		});
 		await promptText(harness, sessionId, "first");
 		harness.updates.length = 0;
