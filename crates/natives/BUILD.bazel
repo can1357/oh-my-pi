@@ -295,12 +295,6 @@ rust_test(
 rust_test(
     name = "pi_natives_test",
     crate = ":pi_natives",
-    # The agent cursor art the generator wrote, which `desktop::cursor::art` checks.
-    compile_data = [
-        "//:packages/browser-relay/extension/overlay/cursor-art.generated.json",
-        "//:packages/browser-relay/test/fixtures/cursor-trail.generated.json",
-        "//:packages/coding-agent/src/tools/cursor-palettes.generated.json",
-    ],
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True) + [

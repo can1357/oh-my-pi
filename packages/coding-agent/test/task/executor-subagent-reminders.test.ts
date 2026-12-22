@@ -621,6 +621,20 @@ describe("runSubprocess", () => {
 		if (expected.aborted) expect(result.error).toBeUndefined();
 	});
 
+	// A provider may end a turn aborted without an errorMessage; nobody cancelled, so the caller is not blamed.
+	it.each([
+		["missing", undefined, undefined],
+		["blank", "   ", undefined],
+		["missing, with a live caller signal", undefined, new AbortController().signal],
+	] as const)(
+		"reports an internal abort with a %s errorMessage as having no cause",
+		async (_, errorMessage, signal) => {
+			const session = createMockSession(ctx => stop(ctx, assistant("", { stopReason: "aborted", errorMessage })));
+			const { result } = await run(session, signal ? { signal } : {});
+			expect(result).toMatchObject({ exitCode: 1, aborted: true, abortReason: "Aborted with no reported cause" });
+		},
+	);
+
 	it("reuses the parent registry and its authStorage without refreshing; forwards no absent telemetry", async () => {
 		const authStorage = { sentinel: "registry-storage" } as unknown as AuthStorage;
 		const registry = modelRegistry({ authStorage });
