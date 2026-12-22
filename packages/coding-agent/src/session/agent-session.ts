@@ -1677,6 +1677,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Sanctioned moves of one model's prefix ({@link cacheModelKey}): its head folds and provider latches. */
 	readonly #modelPrefixEpochs = new Map<string, number>();
 	readonly #prefixEpochGuard = new PrefixEpochGuard();
+	/** Maps an epoch-guard-wrapped `onPayload` back to the caller's original hook so forks can re-wrap as `"fork"`. */
+	readonly #prefixEpochGuardUpstream = new WeakMap<
+		NonNullable<SimpleStreamOptions["onPayload"]>,
+		SimpleStreamOptions["onPayload"]
+	>();
 	/** OpenAI Responses/Codex `textVerbosity` pinned per `(modelKey, sentFormEpoch)` so mid-epoch toggles hold until the next sanctioned fold. */
 	readonly #pinnedTextVerbosity = new Map<string, { epoch: number; verbosity: "low" | "medium" | "high" }>();
 	/** {@link cacheModelKey} of the model whose request captured the head and awaits its reply, which writes that head to the cache. */
@@ -7779,9 +7784,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A copy: `/clear` truncates the live array in place, which an alias would follow.
 		const armMessages = this.messages.slice();
 		const armRevision = historyRevision(armMessages, armMessages.length);
+		const warmingOnPayload =
+			options.onPayload && this.#prefixEpochGuardUpstream.has(options.onPayload)
+				? this.#wrapPrefixEpochGuard(model, this.#prefixEpochGuardUpstream.get(options.onPayload), "fork")
+				: options.onPayload;
 		const warmingOptions: SimpleStreamOptions = {
 			...options,
 			cursorRole: "fork",
+			onPayload: warmingOnPayload,
 			cacheRetention: options.cacheRetention ?? configuredCacheRetention(this.settings),
 		};
 		const armShape = this.#promptCacheShape(model);
@@ -17321,25 +17331,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			omitDemotedReasoning: policy.omitDemotedReasoning || options.omitDemotedReasoning,
 		};
 		const parent = prepared.parentSessionId;
-		const isMain = parent === undefined || parent === prepared.sessionId;
+		const isMain = options.cursorRole !== "fork" && (parent === undefined || parent === prepared.sessionId);
 		const role = isMain ? "main" : "fork";
 		prepared.cursorRole = role;
 		if (isOpenAIWireApi(model.api)) {
-			const upstreamOnPayload = prepared.onPayload;
-			prepared.onPayload = async (payload, requestModel, signal) => {
-				const replacement = upstreamOnPayload ? await upstreamOnPayload(payload, requestModel, signal) : undefined;
-				const effective = replacement ?? payload;
-				const targetModel = requestModel ?? model;
-				if (isOpenAIWireApi(targetModel.api) && effective !== null && typeof effective === "object") {
-					this.#prefixEpochGuard.observe({
-						modelKey: cacheModelKey(targetModel.provider, targetModel.id),
-						epoch: this.sentFormEpochFor(targetModel),
-						body: effective as Record<string, unknown>,
-						role,
-					});
-				}
-				return replacement;
-			};
+			prepared.onPayload = this.#wrapPrefixEpochGuard(model, prepared.onPayload, role);
 		}
 		const persistent = this.#persistentThinking;
 		if (!persistent) return { context, options: prepared };
@@ -17349,6 +17345,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: persistent.replaySideTurn(context, context.messages.findIndex(isSideRequestStart), model, parent),
 			options: prepared,
 		};
+	}
+
+	#wrapPrefixEpochGuard(
+		model: Model,
+		upstreamOnPayload: SimpleStreamOptions["onPayload"],
+		role: "main" | "fork",
+	): NonNullable<SimpleStreamOptions["onPayload"]> {
+		const wrapped: NonNullable<SimpleStreamOptions["onPayload"]> = async (payload, requestModel, signal) => {
+			const replacement = upstreamOnPayload ? await upstreamOnPayload(payload, requestModel, signal) : undefined;
+			const effective = replacement ?? payload;
+			const targetModel = requestModel ?? model;
+			if (isOpenAIWireApi(targetModel.api) && effective !== null && typeof effective === "object") {
+				this.#prefixEpochGuard.observe({
+					modelKey: cacheModelKey(targetModel.provider, targetModel.id),
+					epoch: this.sentFormEpochFor(targetModel),
+					body: effective as Record<string, unknown>,
+					role,
+				});
+			}
+			return replacement;
+		};
+		this.#prefixEpochGuardUpstream.set(wrapped, upstreamOnPayload);
+		return wrapped;
 	}
 
 	/** Persistent-mode controls the main turns send; a clone of this conversation starts from them. */

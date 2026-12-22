@@ -854,6 +854,9 @@ const streamOpenAIResponsesOnce = (
 						sessionId: normalizeOpenAIPromptCacheKey(options?.sessionId),
 					}
 				: undefined;
+			const isSameSessionFork =
+				options?.cursorRole === "fork" &&
+				(options.parentSessionId === undefined || options.parentSessionId === options.sessionId);
 			if (attemptContext.mode === "websocket") {
 				const endpoint = new URL(requestUrl);
 				const scope = transportScope ?? { url: endpoint.href, modelId: model.id, sessionId: undefined };
@@ -867,18 +870,13 @@ const streamOpenAIResponsesOnce = (
 						headers,
 						proxy: getProxyForUrl(model.provider, endpoint),
 						connectTimeoutMs: Math.min(30_000, requestTimeoutMs ?? 30_000),
-						role: routingSessionId !== undefined ? "main" : "fork",
+						role: routingSessionId !== undefined && !isSameSessionFork ? "main" : "fork",
 					});
 				}
 			}
 			const recordsLiveRoot = routingSessionId !== undefined && options?.cursorRole === "main";
 			let useWebSocket = attemptContext.mode === "websocket";
 			const closeCountAtStart = providerSessionState?.closeCount;
-			if (!useWebSocket && recordsLiveRoot && transportScope && model.provider !== "stencil") {
-				transportSessions ??= new OpenAIResponsesTransportSessions();
-				providerSessionState!.transports = transportSessions;
-				transportSessions.recordActiveTransport(transportScope, "sse");
-			}
 			const strictToolsScope = getOpenAIStrictToolsScope(model, baseUrl);
 			const promptCacheBreakpointPolicy =
 				resolveCacheRetention(options?.cacheRetention) !== "none" && options?.promptCache?.mode === "explicit"
@@ -915,12 +913,7 @@ const streamOpenAIResponsesOnce = (
 				return fallbackKey;
 			};
 			let pendingLiveRoot: Readonly<Record<string, unknown>> | undefined;
-			const applyPayloadReplacement = async (requestParams: OpenAIResponsesSamplingParams) => {
-				const replacementPayload = await options?.onPayload?.(requestParams, model);
-				const payload =
-					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
-				applyReasoningEffortFallbackForRequest(payload);
-				if (model.provider === "stencil") stripStencilBodySpeed(payload);
+			const capturePendingLiveRoot = (payload: OpenAIResponsesSamplingParams): void => {
 				pendingLiveRoot = undefined;
 				if (recordsLiveRoot && transportScope && model.provider !== "stencil") {
 					const bodyRecord = payload as unknown as Record<string, unknown>;
@@ -930,6 +923,14 @@ const streamOpenAIResponsesOnce = (
 						pendingLiveRoot = Object.freeze(root);
 					}
 				}
+			};
+			const applyPayloadReplacement = async (requestParams: OpenAIResponsesSamplingParams) => {
+				const replacementPayload = await options?.onPayload?.(requestParams, model);
+				const payload =
+					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
+				applyReasoningEffortFallbackForRequest(payload);
+				if (model.provider === "stencil") stripStencilBodySpeed(payload);
+				capturePendingLiveRoot(payload);
 				return payload;
 			};
 			// Rebuilt with each request so the table reflects the tools that
@@ -971,9 +972,6 @@ const streamOpenAIResponsesOnce = (
 				const freshHandshake = !connection.isOpen();
 				try {
 					await connection.connect(requestSignal);
-					if (recordsLiveRoot) {
-						webSocketLease.recordActiveTransport("websocket");
-					}
 					if (freshHandshake && connection.handshakeHeaders) {
 						await options?.onResponse?.(
 							{
@@ -1000,9 +998,6 @@ const streamOpenAIResponsesOnce = (
 						// failure or timeout may be a blip, so only repeated ones stick.
 						if (upgrade?.status !== undefined) webSocketLease.markSseOnly();
 						else webSocketLease.recordConnectFailure();
-						if (recordsLiveRoot) {
-							webSocketLease.recordActiveTransport("sse");
-						}
 						attemptContext.mode = "sse";
 						useWebSocket = false;
 						if (providerSessionState && routingSessionId) {
@@ -1210,6 +1205,7 @@ const streamOpenAIResponsesOnce = (
 								requestReasoningEffortFallbacks.set(activeReasoningEffortFallbackKey, reasoningEffortFallback);
 								applyOpenAIReasoningEffortFallback(chained.params, reasoningEffortFallback);
 								applyOpenAIReasoningEffortFallback(activeParams, reasoningEffortFallback);
+								capturePendingLiveRoot(chained.params);
 								activeRawRequestDump.body = chained.params;
 								pendingReasoningEffortFallback = {
 									key: activeReasoningEffortFallbackKey,
@@ -1670,18 +1666,16 @@ const streamOpenAIResponsesOnce = (
 				chainState.lastResponseId = undefined;
 				chainState.lastResponseItems = undefined;
 			}
-			// Commit liveRoot only once the server accepted the turn so a failed or
-			// aborted attempt never overwrites the prior accepted prefix root.
-			if (pendingLiveRoot && transportScope) {
+			// Commit activeTransport and liveRoot only once the server accepted the turn so
+			// a failed or aborted attempt never overwrites the prior accepted lineage.
+			if (recordsLiveRoot && transportScope && model.provider !== "stencil") {
+				const acceptedTransport = attemptContext.mode === "websocket" ? "websocket" : "sse";
 				if (webSocketLease) {
-					webSocketLease.recordActiveTransport(
-						attemptContext.mode === "websocket" ? "websocket" : "sse",
-						pendingLiveRoot,
-					);
+					webSocketLease.recordActiveTransport(acceptedTransport, pendingLiveRoot);
 				} else if (providerSessionState && providerSessionState.closeCount === closeCountAtStart) {
 					transportSessions ??= new OpenAIResponsesTransportSessions();
 					providerSessionState.transports = transportSessions;
-					transportSessions.recordActiveTransport(transportScope, "sse", pendingLiveRoot);
+					transportSessions.recordActiveTransport(transportScope, acceptedTransport, pendingLiveRoot);
 				}
 			}
 		} catch (error) {

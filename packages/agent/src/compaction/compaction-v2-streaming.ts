@@ -170,9 +170,12 @@ function compactionInputHasBinaryMedia(input: unknown): boolean {
 		if (item === null || typeof item !== "object") continue;
 		const record = item as Record<string, unknown>;
 		const type = record.type;
-		if (type === "input_image" || type === "input_file") return true;
+		if (type === "input_image" || type === "input_file" || type === "computer_screenshot") return true;
 		if (Array.isArray(record.content) && compactionInputHasBinaryMedia(record.content)) return true;
 		if (Array.isArray(record.output) && compactionInputHasBinaryMedia(record.output)) return true;
+		if (record.output !== null && typeof record.output === "object" && !Array.isArray(record.output)) {
+			if (compactionInputHasBinaryMedia([record.output])) return true;
+		}
 	}
 	return false;
 }
