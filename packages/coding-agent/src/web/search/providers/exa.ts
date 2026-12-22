@@ -168,14 +168,6 @@ function parseMetadataField(header: string, label: string): string | null | unde
 	return value === "N/A" ? null : value;
 }
 
-/** Body of a result: `Highlights:` in the current public MCP format, `Text:` in the older one. */
-function parseTextField(section: string): string | null | undefined {
-	const match = section.match(/(?:^|\n)(?:Highlights|Text):\s*([\s\S]*)$/);
-	if (!match) return undefined;
-	const value = match[1].trim();
-	return value.length > 0 ? value : null;
-}
-
 function parseExaMcpTextPayload(payload: unknown): ExaSearchResponse | null {
 	const root = asRecord(payload);
 	if (!root) return null;
@@ -201,14 +193,15 @@ function parseExaMcpTextPayload(payload: unknown): ExaSearchResponse | null {
 
 	const results: ExaSearchResult[] = [];
 	for (const section of sections) {
-		// Metadata lines precede the body; page text inside the body must not be read as metadata.
-		const bodyStart = section.search(/(?:^|\n)(?:Highlights|Text):/);
-		const header = bodyStart === -1 ? section : section.slice(0, bodyStart);
+		// The body is `Highlights:` in the current public MCP format, `Text:` in the older one. Metadata
+		// lines precede it; page text inside it must not be read as metadata.
+		const body = /\n(?:Highlights|Text):\s*([\s\S]*)$/.exec(section);
+		const header = body ? section.slice(0, body.index) : section;
 		const title = parseOptionalField(header, "Title");
 		const url = parseOptionalField(header, "URL");
 		const author = parseMetadataField(header, "Author");
 		const publishedDate = parseMetadataField(header, "Published Date") ?? parseMetadataField(header, "Published");
-		const text = parseTextField(section);
+		const text = body?.[1].trim();
 
 		if (!title && !url && !text) continue;
 
@@ -217,7 +210,7 @@ function parseExaMcpTextPayload(payload: unknown): ExaSearchResponse | null {
 			url: url ?? undefined,
 			author: author ?? undefined,
 			publishedDate: publishedDate ?? undefined,
-			text: text ?? undefined,
+			text: text || undefined,
 		});
 	}
 
