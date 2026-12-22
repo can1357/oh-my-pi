@@ -341,8 +341,14 @@ export function shouldSendServiceTier(
 		return serviceTier === "flex" || serviceTier === "priority";
 	}
 	// Vertex realizes only priority (via header); flex has no documented control.
-	if (provider === "google-vertex" || provider === "fireworks" || provider === "fireworks-nexus") {
+	if (provider === "google-vertex" || provider === "fireworks") {
 		return serviceTier === "priority";
+	}
+	// Nexus discovery lists the models that have a Priority lane.
+	if (provider === "fireworks-nexus") {
+		return (
+			serviceTier === "priority" && typeof target === "object" && target.serviceTiers?.includes("priority") === true
+		);
 	}
 	return false;
 }

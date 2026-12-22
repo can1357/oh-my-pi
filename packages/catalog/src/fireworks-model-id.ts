@@ -3,8 +3,10 @@ const FIREPASS_WIRE_PREFIX = "accounts/fireworks/routers/";
 const VERSION_SEPARATOR_PATTERN = /(?<=\d)p(?=\d)/g;
 const VERSION_DOT_PATTERN = /(?<=\d)\.(?=\d)/g;
 
+/** Public id of a Fireworks wire id, whether a `models/` resource or a `routers/` serving lane. */
 export function toFireworksPublicModelId(modelId: string): string {
-	const stripped = modelId.startsWith(FIREWORKS_WIRE_PREFIX) ? modelId.slice(FIREWORKS_WIRE_PREFIX.length) : modelId;
+	const prefix = modelId.startsWith(FIREPASS_WIRE_PREFIX) ? FIREPASS_WIRE_PREFIX : FIREWORKS_WIRE_PREFIX;
+	const stripped = modelId.startsWith(prefix) ? modelId.slice(prefix.length) : modelId;
 	return stripped.replace(VERSION_SEPARATOR_PATTERN, ".");
 }
 
@@ -42,31 +44,4 @@ export function isFireworksFastModelId(modelId: string): boolean {
 /** Strip the Fast suffix to recover the base (Standard-tier) model id. */
 export function toFireworksBaseModelId(modelId: string): string {
 	return modelId.endsWith(FIREWORKS_FAST_SUFFIX) ? modelId.slice(0, -FIREWORKS_FAST_SUFFIX.length) : modelId;
-}
-
-const FIREWORKS_NEXUS_SERVING_SUFFIXES = ["-ultrafast", "-fast", "-flex", "-us"] as const;
-
-/**
- * Convert a Fireworks Nexus wire identifier (`accounts/fireworks/models/kimi-k3p1-pro`,
- * `accounts/fireworks/routers/kimi-k3p1-pro-ultrafast`, or `auto`) into a clean
- * public catalog id (`kimi-k3.1-pro`, `kimi-k3.1-pro-ultrafast`, `auto`).
- */
-export function toFireworksNexusPublicModelId(wireId: string): string {
-	let stripped = wireId;
-	if (stripped.startsWith(FIREWORKS_WIRE_PREFIX)) {
-		stripped = stripped.slice(FIREWORKS_WIRE_PREFIX.length);
-	} else if (stripped.startsWith(FIREPASS_WIRE_PREFIX)) {
-		stripped = stripped.slice(FIREPASS_WIRE_PREFIX.length);
-	}
-	return stripped.replace(VERSION_SEPARATOR_PATTERN, ".");
-}
-
-/** Strip a Fireworks Nexus serving-path suffix (`-ultrafast`, `-fast`, `-flex`, `-us`) to recover the base public id. */
-export function stripFireworksNexusServingSuffix(publicId: string): string {
-	for (const suffix of FIREWORKS_NEXUS_SERVING_SUFFIXES) {
-		if (publicId.endsWith(suffix) && publicId.length > suffix.length) {
-			return publicId.slice(0, -suffix.length);
-		}
-	}
-	return publicId;
 }

@@ -122,21 +122,17 @@ export function resolveRoleModelCycle(
  * `tiers`. Fireworks models take the Priority serving path only when the
  * Providers › Fireworks Tier setting is `"priority"` (and never for `-fast`
  * variants, whose Fast serving path is mutually exclusive with Priority).
- * Fireworks Nexus models gate on the discovered `serviceTiers` list so only
- * rows whose plan exposes a Priority lane send `service_tier: "priority"`.
+ * The same setting covers Fireworks Nexus models that have a Priority lane.
  */
 export function serviceTierForModel(
 	settings: Settings,
 	model: Model,
 	tiers: ServiceTierByFamily,
 ): ServiceTier | undefined {
-	if (model.provider === "fireworks") {
-		return cfgProvidersFireworksTier.get(settings) === "priority" && !isFireworksFastModelId(model.id)
-			? "priority"
-			: undefined;
-	}
-	if (model.provider === "fireworks-nexus") {
-		return cfgProvidersFireworksTier.get(settings) === "priority" && model.serviceTiers?.includes("priority")
+	if (model.provider === "fireworks" || model.provider === "fireworks-nexus") {
+		return cfgProvidersFireworksTier.get(settings) === "priority" &&
+			!isFireworksFastModelId(model.id) &&
+			shouldSendServiceTier("priority", model)
 			? "priority"
 			: undefined;
 	}

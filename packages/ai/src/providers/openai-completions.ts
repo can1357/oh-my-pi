@@ -2,7 +2,6 @@ import { resolveModelPolicy, resolveOpenAISamplingParameters } from "@oh-my-pi/p
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { toFireworksNexusPublicModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
@@ -48,6 +47,7 @@ import type {
 	ToolChoice,
 	ToolResultMessage,
 } from "../types";
+import { parseServiceTier } from "../types";
 import {
 	normalizeSystemPrompts,
 	normalizeToolCallId,
@@ -1498,15 +1498,6 @@ const streamOpenAICompletionsOnce = (
 					output.timestamp,
 					parseFireworksCachedPromptTokens(responseHeaders),
 				);
-				if (model.provider === "fireworks-nexus" && activeRequestParams?.service_tier === "priority") {
-					if (servedServiceTier !== "default" && servedServiceTier !== "standard") {
-						output.serviceTier = "priority";
-						const multiplier = model.serviceTierCost?.priority;
-						if (multiplier !== undefined && Number.isFinite(multiplier) && multiplier > 0 && multiplier !== 1) {
-							scaleUsageCost(output.usage, multiplier);
-						}
-					}
-				}
 				if (copilotAiu) output.usage.aiu = copilotAiu;
 				sawUsagePayload = true;
 				awaitTrailingUsageDetails = !hasPositiveCacheReadTokenField(rawUsage);
@@ -1604,20 +1595,10 @@ const streamOpenAICompletionsOnce = (
 						typeof upstreamProvider === "string" && upstreamProvider.length > 0 ? upstreamProvider : undefined;
 				}
 
-				if (typeof chunk.service_tier === "string" && chunk.service_tier.length > 0) {
-					servedServiceTier = chunk.service_tier;
-				}
-
-				if (model.compat.modelRouter && !output.upstreamModel) {
-					const requestedWireModel = activeRequestParams?.model ?? model.requestModelId ?? model.id;
-					const servedModel =
-						typeof chunk.model === "string" && chunk.model.length > 0 && chunk.model !== requestedWireModel
-							? chunk.model
-							: responseHeaders?.get("x-firerouter-served-model")?.trim() || undefined;
-					if (servedModel && servedModel !== requestedWireModel) {
-						output.upstreamModel =
-							model.provider === "fireworks-nexus" ? toFireworksNexusPublicModelId(servedModel) : servedModel;
-					}
+				servedServiceTier = chunk.service_tier ?? servedServiceTier;
+				// A router answers with the id of the model it picked.
+				if (model.compat.modelRouter && chunk.model && chunk.model !== activeRequestParams?.model) {
+					output.upstreamModel ??= chunk.model;
 				}
 
 				if (chunk.usage) {
@@ -1975,6 +1956,14 @@ const streamOpenAICompletionsOnce = (
 					!awaitingCopilotUsage()
 				)
 					break;
+			}
+
+			// Usage and the tier echo can arrive in either order, so the label and the price settle together here.
+			if (model.provider === "fireworks-nexus" && activeRequestParams?.service_tier === "priority") {
+				output.serviceTier = servedServiceTier ? parseServiceTier(servedServiceTier) : "priority";
+				if (output.serviceTier === "priority") {
+					scaleUsageCost(output.usage, model.serviceTierCost?.priority ?? 1);
+				}
 			}
 
 			if (streamMarkupHealing) {

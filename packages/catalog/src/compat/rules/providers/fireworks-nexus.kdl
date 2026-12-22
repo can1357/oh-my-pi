@@ -26,15 +26,14 @@ provider "fireworks-nexus" priority=-1 {
 		}
 	}
 
-	// `auto` routes per turn on the Fireworks gateway and reports the actual
-	// served model in `chunk.model` and `x-firerouter-served-model`.
+	// Routes per turn; the response `model` names the model that served it
+	// (https://docs.fireworks.ai/nexus/auto#check-which-model-served-a-turn).
 	models "auto" {
 		model-router #true
 	}
 
-	// Shared Fireworks inference gateway wire/thinking compat (mirrors `providers/fireworks.kdl`,
-	// omitting `wire-model-id-mode` because `requestModelId` carries each lane's wire id and
-	// omitting `class "unknown"` thinking fabrication so unreported non-reasoning rows stay neutral).
+	// The same gateway as `providers/fireworks.kdl`, so the same wire rules for
+	// the models that list carries today.
 	thinking-effort-map {
 		minimal "none"
 	}
@@ -44,19 +43,11 @@ provider "fireworks-nexus" priority=-1 {
 		thinking-format "openai"
 	}
 	class "kimi" {
-		family "k2" {
-			max-tokens-fallback 32768
-			max-tokens-ceiling 32768
-		}
 		family "k2.5" {
 			max-tokens-fallback 32768
 			max-tokens-ceiling 32768
 		}
 		family "k2.6" {
-			max-tokens-fallback 32768
-			max-tokens-ceiling 32768
-		}
-		family "k2-thinking" {
 			max-tokens-fallback 32768
 			max-tokens-ceiling 32768
 		}
@@ -72,16 +63,6 @@ provider "fireworks-nexus" priority=-1 {
 	}
 	models "glm-5.2*" {
 		thinking-efforts "minimal" "low" "medium" "high" "max"
-	}
-	// `classes/glm.kdl` pins the GLM-5.3 low/high/max ladder on exact suffixes
-	// (`-fast`, `-flash`, …) but omits Nexus's `-flex`, `-ultrafast`, and `-us` lanes.
-	models "glm-5.3-flex" "glm-5.3-us" "glm-5.3-flash-flex" "glm-5.3-flash-ultrafast" "glm-5.3-flash-us" {
-		thinking-default-level "max"
-		thinking-efforts "low" "high" "max"
-		thinking-requires-effort #true
-	}
-	models "qwen3-coder-480b-a35b-instruct" {
-		thinking-format "openai"
 	}
 	models "qwen3.6-plus" {
 		supports-developer-role #false

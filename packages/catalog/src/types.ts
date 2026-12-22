@@ -692,7 +692,7 @@ export interface OpenAICompat {
 	clampOutputToModelMax?: boolean;
 	/** Strip image inputs before encoding (text-only serving of a multimodal id). */
 	stripImageInput?: boolean;
-	/** Whether this model is a server-side router whose streamed `chunk.model` names the served upstream model. Default: false. */
+	/** Server-side router: the response `model` names the model that served the turn. Default: false. */
 	modelRouter?: boolean;
 }
 

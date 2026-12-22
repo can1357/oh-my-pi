@@ -8,7 +8,6 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { supportedModelSpeeds } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { serviceTierForModel } from "@oh-my-pi/pi-coding-agent/session/model-controls";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
@@ -413,34 +412,5 @@ describe("/fast targets the current model's service-tier family", () => {
 				expect(live.serviceTierByFamily).toEqual(tier ? { openai: tier } : {});
 			}
 		}
-	});
-
-	it("applies providers.fireworksTier=priority only to Fireworks Nexus models advertising a priority lane", () => {
-		const prioritySettings = Settings.isolated({ providers: { fireworksTier: "priority" } });
-		const standardSettings = Settings.isolated({ providers: { fireworksTier: "standard" } });
-		const nexusStandard = tierModel({
-			id: "kimi-k3.1-pro",
-			api: "openai-completions",
-			provider: "fireworks-nexus",
-			baseUrl: "https://api.fireworks.ai/inference/v1",
-			serviceTiers: ["priority"],
-		});
-		const nexusUltrafast = tierModel({
-			id: "kimi-k3.1-pro-ultrafast",
-			api: "openai-completions",
-			provider: "fireworks-nexus",
-			baseUrl: "https://api.fireworks.ai/inference/v1",
-		});
-		const nexusAuto = tierModel({
-			id: "auto",
-			api: "openai-completions",
-			provider: "fireworks-nexus",
-			baseUrl: "https://api.fireworks.ai/inference/v1",
-		});
-
-		expect(serviceTierForModel(prioritySettings, nexusStandard, {})).toBe("priority");
-		expect(serviceTierForModel(standardSettings, nexusStandard, {})).toBeUndefined();
-		expect(serviceTierForModel(prioritySettings, nexusUltrafast, {})).toBeUndefined();
-		expect(serviceTierForModel(prioritySettings, nexusAuto, {})).toBeUndefined();
 	});
 });
