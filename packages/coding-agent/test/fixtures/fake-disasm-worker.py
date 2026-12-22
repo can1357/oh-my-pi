@@ -10,7 +10,8 @@ Requests run one at a time on the main thread so SIGINT interrupts the running o
 observable step is appended as one JSON line to `$FAKE_DISASM_JOURNAL`:
   start / open / save / close {save} / recv {id, method, tag} (reader thread, on arrival) /
   done {id, tag} / interrupted {id, tag}
-`exec` params: `sleep` (seconds), `tag`. Without a daemon connection for `$FAKE_DISASM_ORPHAN_S`
+`exec` params: `sleep` (seconds), `tag`. `open` journals `opening`, then takes `$FAKE_DISASM_OPEN_S`
+(default 0) seconds, like an initial auto-analysis. Without a daemon connection for `$FAKE_DISASM_ORPHAN_S`
 (default 60) seconds the worker exits, so a test that dies early never leaks it for long.
 """
 
@@ -26,6 +27,7 @@ import time
 TOKEN = os.environ.pop("OMP_DISASM_WORKER_TOKEN", "")
 JOURNAL = os.environ.get("FAKE_DISASM_JOURNAL", "")
 ORPHAN_S = float(os.environ.get("FAKE_DISASM_ORPHAN_S", "60"))
+OPEN_S = float(os.environ.get("FAKE_DISASM_OPEN_S", "0"))
 
 journal_lock = threading.Lock()
 conn_lock = threading.Lock()
@@ -151,6 +153,8 @@ def handle(frame):
     method = frame.get("method")
     params = frame.get("params") or {}
     if method == "open":
+        record("opening")
+        time.sleep(OPEN_S)
         state["opened"] = True
         state["idb"] = params.get("path", "")
         record("open", path=state["idb"])
