@@ -77,6 +77,7 @@ export type RelayRpcRequest =
 	/** `active: false` opens the tab without selecting it; absent keeps Chrome's default (selected). */
 	| { op: "createTab"; url: string; active?: boolean }
 	| { op: "removeTab"; tabId: number }
+	/** Select the tab in its window, leaving the window's and the app's focus alone. */
 	| { op: "activateTab"; tabId: number }
 	| { op: "activateLoadedTab"; tabId: number }
 	/**
@@ -111,9 +112,29 @@ export const CANCELLED_RELEASE_POINT = -7919;
 /** What a relay `overlay` RPC asks of a tab's page overlay. */
 export type OverlayAction = "mount" | "unmount" | "hide" | "show";
 
-/** Acknowledged root-session input for the overlay to draw; `x`/`y` are viewport CSS pixels as sent to `Input.dispatchMouseEvent`. */
-export type OverlayInput =
-	| { kind: "move" | "release" | "wheel"; x: number; y: number }
+/**
+ * How the overlay draws the arrow of the agent that sent an input: `dark` for the dark face, and `palette` an index
+ * into the agent cursor art the native addon exports (0 is Main's Pass).
+ */
+export interface OverlayAppearance {
+	dark: boolean;
+	palette: number;
+}
+
+/** Main's light arrow: what the relay draws for a client that never named an appearance. */
+export const MAIN_OVERLAY_APPEARANCE: OverlayAppearance = { dark: false, palette: 0 };
+
+/**
+ * Acknowledged root-session input for the overlay to draw; `x`/`y` are viewport CSS pixels as sent to
+ * `Input.dispatchMouseEvent`, and a move's `buttons` is the pressed-buttons mask it was sent with, if any.
+ * `driver` identifies the connection across relay bridges, `slot` the caller on it (omitted for Main), and
+ * `appearance` how the caller's arrow looks. Older relays omit all three. A cancellation ends that driver's hold
+ * without drawing the off-page release.
+ */
+export type OverlayInput = { driver?: string; slot?: number; appearance?: OverlayAppearance } & (
+	| { kind: "cancel"; driver: string }
+	| { kind: "move"; x: number; y: number; buttons?: number }
+	| { kind: "release" | "wheel"; x: number; y: number }
 	| {
 			kind: "press";
 			x: number;
@@ -121,7 +142,8 @@ export type OverlayInput =
 			button: "left" | "middle" | "right" | "back" | "forward" | "none";
 			clickCount: number;
 	  }
-	| { kind: "key" };
+	| { kind: "key" }
+);
 
 /** Side-panel requests the extension forwards to the relay ({@link PANEL_PROTOCOL_VERSION}). */
 export type PanelCall =
@@ -195,6 +217,8 @@ export type RelayToExtMessage =
 	| { t: "reload" }
 	/** Acknowledged input for a tab whose overlay is mounted; fire-and-forget, never delays the driver. */
 	| { t: "input"; tabId: number; input: OverlayInput }
+	/** Separate tag so older extensions ignore cancellation instead of drawing an unknown kind at an invalid point. */
+	| { t: "cancelInput"; tabId: number; driver: string }
 	/** The relay's answer to an extension `call`. */
 	| ({ t: "callResult" } & RequestResult);
 

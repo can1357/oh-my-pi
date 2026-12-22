@@ -22,6 +22,7 @@ import {
 	liveDevicePickerItems,
 	liveRouteChange,
 } from "@oh-my-pi/pi-coding-agent/live/routes";
+import { liveModelPickerItems } from "@oh-my-pi/pi-coding-agent/live/models";
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
@@ -63,6 +64,28 @@ describe("default live route", () => {
 			label: LAPTOP.label,
 		});
 		expect(defaultLiveRoute({ endpoints: [LAPTOP, DESKTOP] }, HEADLESS, {})).toEqual({ kind: "host" });
+	});
+});
+
+describe("live voice model picker", () => {
+	const offered = (route: LiveRoute, accounts: { codex: boolean; stencil: boolean }) =>
+		liveModelPickerItems(route, accounts).map(item => [item.id, item.disabled === undefined]);
+
+	test("offers what the accounts and the route allow", () => {
+		expect(offered({ kind: "host" }, { codex: true, stencil: true })).toEqual([
+			["gpt-live-1.1-codex", true],
+			["openai/gpt-live-1.1", true],
+			["xai/grok-voice-3.0", true],
+		]);
+		expect(offered({ kind: "host" }, { codex: false, stencil: false })).toEqual([
+			["openai/gpt-live-1.1", false],
+			["xai/grok-voice-3.0", false],
+		]);
+		const onLaptop: LiveRoute = { kind: "remote", endpoint: LAPTOP.id, label: LAPTOP.label };
+		expect(offered(onLaptop, { codex: false, stencil: true })).toEqual([
+			["openai/gpt-live-1.1", true],
+			["xai/grok-voice-3.0", false],
+		]);
 	});
 });
 
@@ -320,7 +343,7 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 	let terminal: Error | undefined;
 	const controller = new LiveSessionController({
 		session: {
-			modelRegistry: { authStorage: {} },
+			modelRegistry: { authStorage: { credentials: { hasOAuth: () => true } } },
 			model: { provider: "openai-codex" },
 			settings: Settings.isolated({}),
 			sessionId: "s1",
@@ -426,6 +449,27 @@ describe("live media routes", () => {
 			["session.context.append", "speakable"],
 			["session.close", undefined],
 		]);
+	});
+
+	test("a voice model switch continues the conversation on the model's own service", async () => {
+		const call = await startRoutedCall(HOST);
+		await call.controller.switchRoute({ kind: "host" });
+		call.transports[1]?.event({ type: "turn.done", turn: { role: "user", transcript: "Check the build." } });
+		await call.controller.switchModel("openai/gpt-live-1.1");
+		expect(call.transports.map(({ options }) => options.provider)).toEqual(["codex", "codex", "stencil"]);
+		expect(call.transports[2]?.options.initialItems?.map(item => item.content[0].text)).toEqual(["Check the build."]);
+		expect(call.controller.route).toEqual({ kind: "host" });
+		await call.controller.stop();
+	});
+
+	test("a call on a remote viewer refuses Grok Voice and goes on", async () => {
+		const call = await startRoutedCall(HOST);
+		await expect(call.controller.switchModel("xai/grok-voice-3.0")).rejects.toThrow("live.model");
+		expect(call.controller.voiceModel).toBe("gpt-live-1.1-codex");
+		expect(call.transports).toHaveLength(1);
+		expect(call.closed).toEqual([]);
+		expect(call.terminal()).toBeUndefined();
+		await call.controller.stop();
 	});
 
 	test("a remote viewer's media ending moves the call to the host", async () => {

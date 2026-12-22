@@ -27,6 +27,7 @@ import type {
 } from "../usage";
 import { githubApiBaseUrlFor } from "../usage/github-copilot";
 import { DEFAULT_USAGE_PROVIDERS } from "../usage/registry";
+import { wrapFetchForProxy } from "../utils/proxy";
 import { raceSignal } from "./abort";
 import type { SessionAffinity } from "./affinity";
 import type { CredentialBlocks } from "./blocks";
@@ -46,7 +47,7 @@ import { mergeRefreshedOrganizationScope, oauthRefreshSkewMs } from "./refresh";
 import type { OAuthRefresher } from "./refresh";
 import { USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
 import type { AuthCredentialStore } from "./store";
-import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi } from "./types";
+import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi, UsageHeaderIngestOptions } from "./types";
 import {
 	blockUsageReports,
 	dedupeUsageReports,
@@ -77,8 +78,6 @@ export function buildRefreshableOauthCredential(credential: UsageCredential): OA
 		apiEndpoint: credential.apiEndpoint,
 		kiroProfileArn: credential.kiroProfileArn,
 		region: credential.region,
-		inferenceRegion: credential.inferenceRegion,
-		activeOrganizationId: credential.activeOrganizationId,
 	};
 }
 
@@ -113,6 +112,13 @@ async function settledWithoutIo<T>(pending: Promise<T>, fallback: () => T): Prom
 	const settled = await Promise.race([pending.then(value => ({ value })), tick.promise]);
 	clearImmediate(immediate);
 	return settled ? settled.value : fallback();
+}
+
+/** Request scope for a known usage read, with a bounded wait when routing depends on fresh metadata. */
+export interface KnownUsageOptions {
+	baseUrl?: string;
+	signal?: AbortSignal;
+	waitForRefresh?: boolean;
 }
 
 /** Dependencies for usage fetching and cache coordination; supplied by AuthStorage. */
@@ -294,8 +300,6 @@ export class UsageService implements UsageApi {
 			orgId: next.orgId,
 			orgName: next.orgName,
 			region: next.region,
-			inferenceRegion: next.inferenceRegion,
-			activeOrganizationId: next.activeOrganizationId,
 		});
 	}
 
@@ -343,7 +347,7 @@ export class UsageService implements UsageApi {
 			const signal = AbortSignal.timeout(this.requestTimeoutMs);
 			const { tokenBasedBilling } = await discoverGitHubCopilotAccount(
 				apiKey.accessToken,
-				this.fetch,
+				wrapFetchForProxy(this.fetch, provider),
 				signal,
 				githubApiBaseUrlFor(apiKey.enterpriseUrl),
 			);
@@ -443,7 +447,13 @@ export class UsageService implements UsageApi {
 				this.#deps.cache.reportKey(request),
 			)?.value;
 			const report = await providerImpl.fetchUsage(params, {
-				fetch: this.fetch,
+				fetch: wrapFetchForProxy(this.fetch, params.provider),
+				history: sinceMs => {
+					const accountKey = usageCacheIdentity(request.credential);
+					return this.history({ provider: request.provider, sinceMs }).filter(
+						entry => entry.accountKey === accountKey,
+					);
+				},
 				logger: this.logger,
 				onRateLimit: retryAfter => this.#recordRateLimit(request, retryAfter),
 				...(previousReport ? { previousReport } : {}),
@@ -545,7 +555,7 @@ export class UsageService implements UsageApi {
 			cached.expiresAt > now &&
 			(interval === null ||
 				cached.expiresAt - now <= Math.max(interval, floor) ||
-				(floor > 0 && cached.value && now - cached.value.fetchedAt < floor))
+				(cached.refreshNotBefore ?? 0) > now)
 		) {
 			return cached.value;
 		}
@@ -596,9 +606,13 @@ export class UsageService implements UsageApi {
 				// before the interval, so refresh times decorrelate within a few cycles
 				// and a poller on that interval always finds the report stale.
 				const ttlMs = this.#refreshIntervalMs ?? USAGE_REPORT_TTL_MS;
+				const hint = report.metadata?.pollAfterMs;
+				const pollFloor = typeof hint === "number" && Number.isFinite(hint) ? Math.max(floor, hint) : floor;
+				const completedAt = Date.now();
 				this.#deps.cache.set(cacheKey, {
 					value: report,
-					expiresAt: Date.now() + Math.max(floor, ttlMs * (1 - Math.random() * 0.25)),
+					expiresAt: completedAt + Math.max(pollFloor, ttlMs * (1 - Math.random() * 0.25)),
+					refreshNotBefore: pollFloor > 0 ? completedAt + pollFloor : undefined,
 				});
 				this.#recordUsageHistory(request, report);
 				return report;
@@ -729,15 +743,11 @@ export class UsageService implements UsageApi {
 	}
 
 	/** Merge rate-limit headers into the latest account report. */
-	ingestHeaders(
-		provider: Provider,
-		headers: Record<string, string>,
-		options?: { sessionId?: string; baseUrl?: string; responseStatus?: number },
-	): boolean {
+	ingestHeaders(provider: Provider, headers: Record<string, string>, options?: UsageHeaderIngestOptions): boolean {
 		const parseHeaders = this.providerFor(provider)?.parseRateLimitHeaders;
 		if (!parseHeaders) return false;
 
-		const credential = this.#deps.affinity.activeOAuth(provider, options?.sessionId);
+		const credential = this.#signingOAuth(provider, options);
 		if (!credential) return false;
 
 		const cacheKey = this.#deps.cache.reportKey(oauthUsageRequest(provider, credential, options?.baseUrl));
@@ -806,9 +816,20 @@ export class UsageService implements UsageApi {
 		// rows such as extra usage stay current; headers only refresh window rows
 		// between fetches. A newly minted header-only report is durable but stale.
 		const expiresAt = Math.max(priorEntry?.expiresAt ?? now - 1, now - 1);
-		this.#deps.cache.set(cacheKey, { value: merged, expiresAt });
+		this.#deps.cache.set(cacheKey, { value: merged, expiresAt, refreshNotBefore: priorEntry?.refreshNotBefore });
 		this.#usageHeaderIngestAt.set(cacheKey, now);
 		return true;
+	}
+
+	/**
+	 * The OAuth credential whose headers a response carries: the row that signed
+	 * the request when known, else the session's sticky credential. The sticky
+	 * pin can move while a request is in flight, so a known row never falls back.
+	 */
+	#signingOAuth(provider: Provider, options: UsageHeaderIngestOptions | undefined): OAuthCredential | undefined {
+		if (options?.credentialId === undefined) return this.#deps.affinity.activeOAuth(provider, options?.sessionId);
+		const credential = this.#deps.pool.entries(provider).find(entry => entry.id === options.credentialId)?.credential;
+		return credential?.type === "oauth" ? credential : undefined;
 	}
 
 	/** Collect resolved account requests, restricted to runtime providers when the store owns aggregate reports. */
@@ -1008,13 +1029,13 @@ export class UsageService implements UsageApi {
 	 * that needs no I/O (a fresh cache entry, an in-process provider); otherwise
 	 * the last known report, while the fetch finishes in the background to serve
 	 * later reads and heal stale blocks. Credential selection and model usage
-	 * health read usage through this, so a slow or unreachable usage source never
-	 * delays a request.
+	 * health read usage through this. Only callers opting into `waitForRefresh`
+	 * wait for I/O, up to the usage timeout.
 	 */
 	async known(
 		provider: Provider,
 		credential: AuthCredential,
-		options?: { baseUrl?: string },
+		options?: KnownUsageOptions,
 	): Promise<UsageReport | null> {
 		if (providerPauseReason(provider) !== undefined) return null;
 		let lastKnown: () => UsageReport | null;
@@ -1029,13 +1050,23 @@ export class UsageService implements UsageApi {
 			lastKnown = () => this.#deps.cache.lastGood(cacheKey);
 			refresh = this.#fetchUsageCached(request, { timeoutMs: this.requestTimeoutMs, background: true });
 		}
-		const report = await settledWithoutIo(
-			refresh.catch(error => {
-				logger.debug("Background usage refresh failed", { provider, error: String(error) });
-				return lastKnown();
-			}),
-			lastKnown,
-		);
+		const pending = refresh.catch(error => {
+			logger.debug("Background usage refresh failed", { provider, error: String(error) });
+			return lastKnown();
+		});
+		let report: UsageReport | null;
+		if (options?.waitForRefresh) {
+			const deadline = AbortSignal.timeout(this.requestTimeoutMs);
+			const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+			try {
+				report = await raceSignal(pending, signal, "usage lookup aborted");
+			} catch (error) {
+				if (!deadline.aborted || options.signal?.aborted) throw error;
+				report = lastKnown();
+			}
+		} else {
+			report = await settledWithoutIo(pending, lastKnown);
+		}
 		if (!report) return null;
 		const nowMs = Date.now();
 		const limits = report.limits.filter(limit => isCurrentUsageLimit(report, limit, nowMs));

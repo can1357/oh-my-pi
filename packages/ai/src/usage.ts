@@ -6,7 +6,7 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import type { FetchImpl, Provider, ServiceTier } from "./types";
-export type UsageUnit = "percent" | "tokens" | "requests" | "credits" | "usd" | "minutes" | "bytes" | "unknown";
+export type UsageUnit = "percent" | "tokens" | "requests" | "credits" | "usd" | "kwh" | "minutes" | "bytes" | "unknown";
 
 export type UsageStatus = "ok" | "warning" | "exhausted" | "unknown";
 
@@ -314,7 +314,7 @@ export interface ClientUsageSummary {
 // ─── Zod schemas (wire-shape validation for the broker `/v1/usage` endpoint) ─
 
 export const usageUnitSchema = type(
-	"'percent' | 'tokens' | 'requests' | 'credits' | 'usd' | 'minutes' | 'bytes' | 'unknown'",
+	"'percent' | 'tokens' | 'requests' | 'credits' | 'usd' | 'kwh' | 'minutes' | 'bytes' | 'unknown'",
 );
 export const usageStatusSchema = type("'ok' | 'warning' | 'exhausted' | 'unknown'");
 
@@ -392,6 +392,7 @@ export const usageReportSchema = type({
 	limits: usageLimitSchema.array(),
 	"resetCredits?": usageResetCreditsSchema,
 	"notes?": "string[]",
+	// A provider can include `pollAfterMs` in metadata to extend its minimum refresh interval.
 	"metadata?": { "[string]": "unknown" },
 	// `raw` is provider-specific and may be anything; the broker strips it before
 	// sending the report over the wire, so accept-but-ignore here.
@@ -421,8 +422,6 @@ export interface UsageCredential {
 	enterpriseUrl?: string;
 	/** Account residency used for region-aware provider routing. */
 	region?: string;
-	inferenceRegion?: "global" | "eu" | "us";
-	activeOrganizationId?: string;
 	metadata?: Record<string, unknown>;
 	apiEndpoint?: string;
 	/** Kiro profile ARN the login routes by (see OAuthCredentials.kiroProfileArn). */
@@ -442,6 +441,8 @@ export interface UsageFetchParams {
 /** Shared runtime utilities for fetchers. */
 export interface UsageFetchContext {
 	fetch: FetchImpl;
+	/** This credential's recorded limits since `sinceMs`, oldest first. */
+	history?: (sinceMs: number) => UsageHistoryEntry[];
 	logger?: UsageLogger;
 	retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 	/** Report an endpoint-wide 429 and the server's `Retry-After`, so every account on the endpoint backs off. */

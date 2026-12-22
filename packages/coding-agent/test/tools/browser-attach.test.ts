@@ -1143,6 +1143,11 @@ describe("pickElectronTargetId relay path", () => {
 		relayTab("PAGE_1", "First", "https://x.test/PAGE_2"),
 		relayTab("PAGE_2", "Second", "about:blank"),
 	];
+	// PAGE_1's URL is a prefix of PAGE_10's, which is listed first.
+	const URL_PREFIX = [
+		relayTab("PAGE_10", "B", "https://x.test/docs/10"),
+		relayTab("PAGE_1", "A", "https://x.test/docs/1", { active: true }),
+	];
 	const BLANKS = [relayTab("PAGE_1", "", "about:blank"), relayTab("PAGE_2", "", "about:blank")];
 	const EXAMPLE = relayTab("PAGE_AVAILABLE", "Example", "https://example.com/");
 
@@ -1168,6 +1173,22 @@ describe("pickElectronTargetId relay path", () => {
 			matcher: "PAGE_2",
 			picked: "PAGE_2",
 			untouched: ["PAGE_1"],
+		},
+		// #23563: the URL `browser.targets()` lists for a tab adopted the first tab whose URL contained it.
+		{
+			name: "adopts the tab a full URL names before an earlier tab whose URL contains it",
+			entries: URL_PREFIX,
+			matcher: "https://x.test/docs/1",
+			picked: "PAGE_1",
+			untouched: ["PAGE_10"],
+		},
+		{
+			name: "direct: adopts the tab a full URL names before an earlier tab whose URL contains it",
+			direct: true,
+			targets: URL_PREFIX,
+			matcher: "https://x.test/docs/1",
+			picked: "PAGE_1",
+			untouched: ["PAGE_10"],
 		},
 		{ name: "skips an active service worker page", entries: SW_TABS, picked: "PAGE_B", untouched: ["PAGE_A"] },
 		{
