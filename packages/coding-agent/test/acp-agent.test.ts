@@ -2624,6 +2624,155 @@ describe("ACP agent", () => {
 		expect((await followUpPromise).stopReason).toBe("end_turn");
 	});
 
+	describe("bash display terminals", () => {
+		type Meta = Record<string, { terminal_id: string; data?: string; exit_code?: number | null } | undefined>;
+		const metaOf = (update: SessionUpdate) => (update._meta ?? {}) as Meta;
+		const DISPLAY = { _meta: { terminal_output: true } };
+		const start = (toolCallId: string) =>
+			({ type: "tool_execution_start", toolCallId, toolName: "bash", args: { command: "build" } }) as const;
+		const finish = (toolCallId: string, result: unknown, isError = false) =>
+			({ type: "tool_execution_end", toolCallId, toolName: "bash", result, isError }) as const;
+		const textResult = (text: string, details: Record<string, unknown> = {}) => ({
+			content: [{ type: "text", text }],
+			details,
+		});
+
+		/** Runs one prompt whose agent work is `work`, and returns the bash call's updates in wire order. */
+		async function runTurn(
+			clientCapabilities: ClientCapabilities,
+			work: (session: FakeAgentSession, open: () => ((chunk: string) => void) | undefined) => void,
+		) {
+			const { harness, sessionId, session } = await openSession({ clientCapabilities });
+			const finishTurn = holdPromptStreaming(session);
+			const heldPrompt = session.prompt;
+			const worked = Promise.withResolvers<void>();
+			session.prompt = async text => {
+				work(session, () => session.clientBridge?.openToolOutput?.("tc-1"));
+				worked.resolve();
+				return heldPrompt(text);
+			};
+			const prompt = promptText(harness, sessionId, "go");
+			await worked.promise;
+			finishTurn();
+			await prompt;
+			return toolUpdates(
+				harness.updates.map(n => n.update),
+				"tc-1",
+			);
+		}
+
+		it("creates the terminal on the tool_call, streams each chunk once, then reports the exit code", async () => {
+			const updates = await runTurn(DISPLAY, (session, open) => {
+				// The run can print before the start event was handled; that output must not be lost.
+				const write = open()!;
+				write("early\n");
+				session.emit(start("tc-1"));
+				write("la");
+				write("te\n");
+				session.emit(finish("tc-1", textResult("early\nlate\n[exit code 3]", { exitCode: 3 }), true));
+				write("after exit\n");
+			});
+
+			expect(updates[0]!.sessionUpdate).toBe("tool_call");
+			const terminalId = metaOf(updates[0]!).terminal_info!.terminal_id;
+			expect(updates[0]!.content).toEqual([{ type: "terminal", terminalId }]);
+			expect(updates.flatMap(update => metaOf(update).terminal_output?.data ?? [])).toEqual(["early\n", "late\n"]);
+			const last = updates.at(-1)!;
+			expect(last).toMatchObject({ status: "failed", content: [{ type: "terminal", terminalId }] });
+			expect(metaOf(last).terminal_exit).toMatchObject({ terminal_id: terminalId, exit_code: 3 });
+		});
+
+		it("keeps color across split chunks but never forwards sequences that reach past the card", async () => {
+			const updates = await runTurn(DISPLAY, (session, open) => {
+				session.emit(start("tc-1"));
+				const write = open()!;
+				for (const chunk of [
+					"\x1b[3",
+					"2mgreen\x1b[0m\r\x1b[K",
+					"\x1b]52;c;c2Vj",
+					"cmV0\x07",
+					"\x1b]0;title\x1b",
+					"\\\x1b[?1049h\x1b[6n\x07ok\n",
+				]) {
+					write(chunk);
+				}
+				session.emit(finish("tc-1", textResult("green\nok")));
+			});
+			const output = updates.map(update => metaOf(update).terminal_output?.data ?? "").join("");
+			expect(output).toBe("\x1b[32mgreen\x1b[0m\r\x1b[Kok\n");
+		});
+
+		it("does not repeat the output in progress updates the terminal already covers", async () => {
+			const updates = await runTurn(DISPLAY, (session, open) => {
+				session.emit(start("tc-1"));
+				open()!("line\n");
+				session.emit({
+					type: "tool_execution_update",
+					toolCallId: "tc-1",
+					toolName: "bash",
+					args: { command: "build" },
+					partialResult: textResult("line"),
+				});
+				session.emit(finish("tc-1", textResult("line")));
+			});
+			const progress = updates.find(update => "status" in update && update.status === "in_progress");
+			expect(progress).toBeDefined();
+			expect(progress).not.toHaveProperty("rawOutput");
+			expect(updates.at(-1)).toMatchObject({ status: "completed", rawOutput: textResult("line") });
+		});
+
+		it("bounds one update when a command floods, and says that output was skipped", async () => {
+			const updates = await runTurn(DISPLAY, (session, open) => {
+				session.emit(start("tc-1"));
+				const write = open()!;
+				for (let i = 0; i < 50_000; i++) write(`\x1b[31mline ${i}\x1b[0m\n`);
+				session.emit(finish("tc-1", textResult("tail")));
+			});
+			const output = updates.flatMap(update => metaOf(update).terminal_output?.data ?? []);
+			expect(Math.max(...output.map(data => data.length))).toBeLessThan(70_000);
+			expect(output.join("")).toContain("output skipped");
+			expect(output.join("")).toEndWith("\x1b[31mline 49999\x1b[0m\n");
+		});
+
+		it("shows the result text when nothing was streamed", async () => {
+			const updates = await runTurn(DISPLAY, session => {
+				session.emit(start("tc-1"));
+				session.emit(finish("tc-1", textResult("token=[redacted]")));
+			});
+			expect(metaOf(updates.at(-1)!).terminal_output?.data).toBe("token=[redacted]");
+			expect(metaOf(updates.at(-1)!).terminal_exit?.exit_code).toBe(0);
+		});
+
+		it("keeps a backgrounded command's terminal live and ends it with the turn", async () => {
+			const updates = await runTurn(DISPLAY, (session, open) => {
+				session.emit(start("tc-1"));
+				const write = open()!;
+				write("one\n");
+				session.emit(
+					finish("tc-1", textResult("one", { async: { state: "running", jobId: "bash_1", type: "bash" } })),
+				);
+				write("two\n");
+			});
+			const output = updates.flatMap(update => metaOf(update).terminal_output?.data ?? []);
+			expect(output[0]).toBe("one\n");
+			expect(output[1]).toContain("bash_1");
+			expect(output[2]).toBe("two\n");
+			const exits = updates.filter(update => metaOf(update).terminal_exit);
+			expect(exits).toEqual([updates.at(-1)!]);
+			expect(metaOf(exits[0]!).terminal_exit?.exit_code).toBeNull();
+		});
+
+		it("sends plain text to a client that only offers to run terminals itself", async () => {
+			const updates = await runTurn({ terminal: true }, (session, open) => {
+				session.emit(start("tc-1"));
+				expect(open()).toBeUndefined();
+				session.emit(finish("tc-1", textResult("done")));
+			});
+			expect(updates.every(update => !metaOf(update).terminal_info && !metaOf(update).terminal_exit)).toBe(true);
+			expect(updates.at(-1)!.content).toContainEqual({ type: "content", content: { type: "text", text: "done" } });
+		});
+	});
+
 	it("does not re-open backgrounded tool calls on in_progress update and clears openToolCallIds across turns", async () => {
 		const { harness, sessionId, session } = await openSession();
 		const finishTurn1 = holdPromptStreaming(session);

@@ -1197,6 +1197,39 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(available).toContain("ollama-cloud/gpt-oss:120b");
 	});
 
+	test("discovers local and cloud ollama decision models as judges over System One", async () => {
+		// The configured `/v1` base URL must not leak into the judge's route.
+		writeRawModelsJson({ ollama: provider(`${OLLAMA}/v1`, "ollama", { api: "openai-responses" }) });
+		authStorage.keys.setRuntime("ollama-cloud", "cloud-test-key");
+		const show: Route = call => ({
+			capabilities: String(call.body?.model).startsWith("clef") ? ["decision", "vision"] : ["completion"],
+		});
+		const registry = newRegistry(
+			routes({
+				...ollamaRoutes(["clef-flash:latest", "phi4-mini"], OLLAMA, show),
+				...ollamaRoutes(["clef-2:35b-a3b", "gpt-oss:120b"], "https://ollama.com", show),
+			}),
+		);
+		await registry.refresh();
+
+		expect(registry.find("ollama", "phi4-mini")?.api).toBe("openai-responses");
+		expect(registry.find("ollama-cloud", "gpt-oss:120b")?.api).toBe("ollama-chat");
+		for (const [providerId, id, root] of [
+			["ollama", "clef-flash:latest", OLLAMA],
+			["ollama-cloud", "clef-2:35b-a3b", "https://ollama.com"],
+		] as const) {
+			const judgeModel = registry.find(providerId, id);
+			expect(judgeModel).toMatchObject({ api: "ollama-systemone", kind: "judge", input: ["text", "image"] });
+			const judgeFetch = routes({ "*": { model: id, answers: { urgent: { type: "noul", noul: 0.9 } }, usage: {} } });
+			const { answers } = await createNativeJudge(judgeModel!, { apiKey: "test-key", fetch: judgeFetch }).judge({
+				state: "I was charged twice.",
+				questions: { urgent: { type: "noul", instructions: "Does this need attention today?" } },
+			});
+			expect(judgeFetch.calls.map(call => call.url)).toEqual([`${root}/v1/systemone`]);
+			expect(answers.urgent).toEqual({ type: "noul", noul: 0.9 });
+		}
+	});
+
 	test("discovers configured ollama models at runtime and treats auth:none providers as available", async () => {
 		writeRawModelsJson({ ollama: provider(`${OLLAMA}/v1`, "ollama") });
 		const fetch = routes({
