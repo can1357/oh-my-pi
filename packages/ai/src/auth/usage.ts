@@ -27,6 +27,7 @@ import type {
 } from "../usage";
 import { githubApiBaseUrlFor } from "../usage/github-copilot";
 import { DEFAULT_USAGE_PROVIDERS } from "../usage/registry";
+import { wrapFetchForProxy } from "../utils/proxy";
 import { raceSignal } from "./abort";
 import type { SessionAffinity } from "./affinity";
 import type { CredentialBlocks } from "./blocks";
@@ -46,7 +47,7 @@ import { mergeRefreshedOrganizationScope, oauthRefreshSkewMs } from "./refresh";
 import type { OAuthRefresher } from "./refresh";
 import { USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
 import type { AuthCredentialStore } from "./store";
-import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi } from "./types";
+import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi, UsageHeaderIngestOptions } from "./types";
 import {
 	blockUsageReports,
 	dedupeUsageReports,
@@ -364,7 +365,7 @@ export class UsageService implements UsageApi {
 			const signal = AbortSignal.timeout(this.requestTimeoutMs);
 			const { tokenBasedBilling } = await discoverGitHubCopilotAccount(
 				apiKey.accessToken,
-				this.fetch,
+				wrapFetchForProxy(this.fetch, provider),
 				signal,
 				githubApiBaseUrlFor(apiKey.enterpriseUrl),
 			);
@@ -464,7 +465,13 @@ export class UsageService implements UsageApi {
 				this.#deps.cache.reportKey(request),
 			)?.value;
 			const report = await providerImpl.fetchUsage(params, {
-				fetch: this.fetch,
+				fetch: wrapFetchForProxy(this.fetch, params.provider),
+				history: sinceMs => {
+					const accountKey = usageCacheIdentity(request.credential);
+					return this.history({ provider: request.provider, sinceMs }).filter(
+						entry => entry.accountKey === accountKey,
+					);
+				},
 				logger: this.logger,
 				onRateLimit: retryAfter => this.#recordRateLimit(request, retryAfter),
 				...(previousReport ? { previousReport } : {}),
@@ -756,15 +763,11 @@ export class UsageService implements UsageApi {
 	}
 
 	/** Merge rate-limit headers into the latest account report. */
-	ingestHeaders(
-		provider: Provider,
-		headers: Record<string, string>,
-		options?: { sessionId?: string; baseUrl?: string; responseStatus?: number },
-	): boolean {
+	ingestHeaders(provider: Provider, headers: Record<string, string>, options?: UsageHeaderIngestOptions): boolean {
 		const parseHeaders = this.providerFor(provider)?.parseRateLimitHeaders;
 		if (!parseHeaders) return false;
 
-		const credential = this.#deps.affinity.activeOAuth(provider, options?.sessionId);
+		const credential = this.#signingOAuth(provider, options);
 		if (!credential) return false;
 
 		const cacheKey = this.#deps.cache.reportKey(oauthUsageRequest(provider, credential, options?.baseUrl));
@@ -847,6 +850,17 @@ export class UsageService implements UsageApi {
 		this.#deps.cache.set(cacheKey, { value: merged, expiresAt, refreshNotBefore: priorEntry?.refreshNotBefore });
 		this.#usageHeaderIngestAt.set(cacheKey, now);
 		return true;
+	}
+
+	/**
+	 * The OAuth credential whose headers a response carries: the row that signed
+	 * the request when known, else the session's sticky credential. The sticky
+	 * pin can move while a request is in flight, so a known row never falls back.
+	 */
+	#signingOAuth(provider: Provider, options: UsageHeaderIngestOptions | undefined): OAuthCredential | undefined {
+		if (options?.credentialId === undefined) return this.#deps.affinity.activeOAuth(provider, options?.sessionId);
+		const credential = this.#deps.pool.entries(provider).find(entry => entry.id === options.credentialId)?.credential;
+		return credential?.type === "oauth" ? credential : undefined;
 	}
 
 	/** Collect resolved account requests, restricted to runtime providers when the store owns aggregate reports. */

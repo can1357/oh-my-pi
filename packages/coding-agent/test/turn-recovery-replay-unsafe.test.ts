@@ -1614,6 +1614,18 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			"malformed-function-call-retry",
 		],
 		[
+			"schema enforcement failure after text",
+			() =>
+				msg([TEXT], {
+					errorMessage: "The model's output did not match a strict tool schema (schema_enforcement_failed)",
+					errorId: AIError.create(AIError.Flag.ProviderFinishError),
+					stopDetails: { type: "schema_enforcement_failed" },
+				}),
+			(r, m) => r.handleMalformedFunctionCallStop(m),
+			"did not match that tool's input schema",
+			"malformed-function-call-retry",
+		],
+		[
 			"committed-text stream stall",
 			stalledTextTurn,
 			(r, m) => r.handleCommittedTextStreamStall(m),

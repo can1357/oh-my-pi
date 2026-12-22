@@ -191,10 +191,12 @@ fn check_window_source(expected: &DesktopWindow) -> CoreResult<(u32, CGRect)> {
 	// SAFETY: Documented immutable Quartz array of window dictionaries owned
 	// by this snapshot.
 	let snapshot = unsafe { CFRetained::cast_unchecked::<CFArray<WindowDictionary>>(snapshot) };
+	let cursors = crate::desktop::cursor::capture_exclusions();
 	// SAFETY: The snapshot stays alive and unmutated through the loop.
 	for d in unsafe { snapshot.iter_unchecked() } {
 		// SAFETY: Public CoreGraphics keys live for the process lifetime.
-		if window_number(d, unsafe { kCGWindowNumber }) == Some(i64::from(id)) {
+		let number = window_number(d, unsafe { kCGWindowNumber });
+		if number == Some(i64::from(id)) {
 			// SAFETY: Public CoreGraphics key, process-lived.
 			if window_number(d, unsafe { kCGWindowOwnerPID }) != Some(i64::from(owner))
 				|| !shared(d, true)
@@ -206,6 +208,14 @@ fn check_window_source(expected: &DesktopWindow) -> CoreResult<(u32, CGRect)> {
 				));
 			}
 			return Ok((id, rect));
+		}
+		// Our transparent drag panel can span a small target. Its bounds
+		// aren't a cover and the exact-window sample never includes it.
+		if cursors
+			.iter()
+			.any(|&cursor| number == Some(i64::from(cursor)))
+		{
+			continue;
 		}
 		// Missing opacity on a foreign window counts as opaque, not as
 		// permission to look behind it.
