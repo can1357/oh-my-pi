@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `omp update` now updates through mise under the tool name your mise config uses (such as the `oh-my-pi` shorthand) instead of overwriting the binary ([#23624](https://github.com/can1357/oh-my-pi/pull/23624) by [@a-glapinski](https://github.com/a-glapinski)).
+- On POSIX (macOS and Linux), Python eval `wait()` and `await wait()` no longer block the kernel, so other cells on the same kernel can run while a handle wait is in progress; Windows still runs requests one at a time ([#23778](https://github.com/can1357/oh-my-pi/pull/23778) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.10] - 2026-12-22
 
 ### Added
@@ -26,8 +31,6 @@
 - Zed and other ACP editors now show one line when a background job finishes, instead of the full notice written for the model
 - In Tern, mid-turn asides no longer show a "/btw answer ready" message when they finish.
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
-- `omp update` now updates through mise under the tool name your mise config uses (such as the `oh-my-pi` shorthand) instead of overwriting the binary ([#23624](https://github.com/can1357/oh-my-pi/pull/23624) by [@a-glapinski](https://github.com/a-glapinski)).
-- On POSIX (macOS and Linux), Python eval `wait()` and `await wait()` no longer block the kernel, so other cells on the same kernel can run while a handle wait is in progress; Windows still runs requests one at a time ([#23778](https://github.com/can1357/oh-my-pi/pull/23778) by [@eggpeat](https://github.com/eggpeat)).
 - Opening a folder that came with its own `.git` (an unpacked archive, a shared drive) no longer runs commands set in that repository's git config ([#23864](https://github.com/can1357/oh-my-pi/issues/23864)).
 - Ollama and Ollama Cloud decision models such as Clef now work as the `judge` role without a `models.yml` entry, instead of failing with HTTP 400 and falling back to the next judge ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
 - `omp usage reset` and `/usage reset` take `<provider>/<credential id>:<credit id>` to spend exactly that saved reset, refuse a bare target when the account holds resets that clear different limits, show per-reset rows in the `/usage reset` picker, name the expiring grant in the expiry banner, and hold wider automatic Claude restores when a narrower grant is banked ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix)).
