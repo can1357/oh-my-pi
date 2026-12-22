@@ -125,6 +125,19 @@ describe("streamSimple resolver auth retry", () => {
 		unregisterCustomApis(SOURCE_ID);
 	});
 
+	it("streams a successful response once when its onServed observer throws", async () => {
+		const attempts = provider(() => "ok");
+		const { result, thrown } = await run(({ error }) => ({
+			apiKey: error === undefined ? "key-one" : "key-two",
+			onServed: () => {
+				throw authError();
+			},
+		}));
+		expect(keysOf(attempts)).toEqual(["key-one"]);
+		expect(thrown).toBeUndefined();
+		expect(result?.content).toEqual([{ type: "text", text: "ok" }]);
+	});
+
 	it("surfaces an exact Anthropic model 404 after text without replaying partial output", async () => {
 		const target = { ...model, provider: "anthropic", id: "claude-mythos-5-2" };
 		const body = { type: "error", error: { type: "not_found_error", message: `model: ${target.id}` } };

@@ -2,7 +2,12 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { generateImage } from "../../images";
 import { validateImageInput } from "../../images/shared";
 import * as imagesServer from "../../providers/images-server";
-import { type AuthGatewayRouteOptions, buildGatewayApiKeyResolver, recordGatewayUsage } from "../dispatch";
+import {
+	type AuthGatewayRouteOptions,
+	buildGatewayApiKeyResolver,
+	recordGatewayUsage,
+	trackServedCredential,
+} from "../dispatch";
 import { codedErrorResponse, gatewayResponseHeaders, json, mirrorRequestAbort, resolveClientIdentity } from "../http";
 import { abortedResponse, gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
 
@@ -75,9 +80,19 @@ async function handleImages(
 		apiKey,
 	});
 
+	const served = trackServedCredential(bootOpts);
 	try {
 		const result = await generateImage(model, parsed.request, {
-			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "images", peer),
+			apiKey: buildGatewayApiKeyResolver(
+				bootOpts,
+				model,
+				sessionId,
+				apiKey,
+				controller.signal,
+				"images",
+				peer,
+				served,
+			),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
 		});
@@ -86,7 +101,12 @@ async function handleImages(
 		return json(
 			200,
 			imagesServer.encodeResponse(result, parsed.modelId),
-			gatewayResponseHeaders(model, { requestId, costUsd: result.usage.cost.total, startedAt }),
+			gatewayResponseHeaders(model, {
+				requestId,
+				costUsd: result.usage.cost.total,
+				startedAt,
+				credentialId: served?.credentialId,
+			}),
 		);
 	} catch (error) {
 		return gatewayFailureResponse(error, controller.signal, "image generation", "images", peer);

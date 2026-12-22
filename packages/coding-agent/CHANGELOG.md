@@ -5,6 +5,7 @@
 ### Added
 
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
+- `omp auth-gateway serve --expose-credential-id` adds an `x-omp-credential-id` header naming the stored credential that served an inference response, or a stream's first output. It is off by default because every client can then see which account answered ([#23871](https://github.com/can1357/oh-my-pi/pull/23871) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Changed
 

@@ -1,4 +1,4 @@
-import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
+import { extractHttpStatusFromError, logger } from "@oh-my-pi/pi-utils";
 import type {
 	CredentialRotation,
 	LimitsApi,
@@ -77,9 +77,29 @@ export interface ResolvedApiKey {
 	 * without the tier instead of provoking a rejection.
 	 */
 	serviceTierUnavailable?: boolean;
+	/**
+	 * Called once when a request sent with this bearer answered: it returned a
+	 * response, or its stream produced the first non-empty output or completed.
+	 * A stream may still fail after that. An error thrown here is logged and
+	 * otherwise ignored: it neither fails nor retries the answered request.
+	 */
+	onServed?: () => void;
 }
 
 export type ApiKeyResolution = string | ResolvedApiKey | undefined;
+
+/** Run {@link ResolvedApiKey.onServed}, keeping its errors away from the retry drivers' classification. */
+export function reportServed(resolved: ApiKeyResolution): void {
+	if (typeof resolved !== "object" || !resolved.onServed) return;
+	try {
+		resolved.onServed();
+	} catch (error) {
+		logger.warn("onServed observer threw", {
+			credentialId: resolved.credentialId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
 
 export type ApiKeyResolver = (ctx: ApiKeyResolveContext) => Promise<ApiKeyResolution> | ApiKeyResolution;
 
@@ -428,9 +448,18 @@ export async function withAuth<T>(
 
 	const resolver = key;
 	const signal = opts?.signal;
+	let resolved: ApiKeyResolution;
+	const onResolved = (next: ApiKeyResolution): void => {
+		resolved = next;
+	};
+	const attemptResolved = async (bearer: string): Promise<T> => {
+		const result = await attempt(bearer);
+		reportServed(resolved);
+		return result;
+	};
 	let initialKey: string | undefined;
 	try {
-		initialKey = await resolveApiKeyOnce(resolver, signal);
+		initialKey = await resolveApiKeyOnce(resolver, signal, onResolved);
 	} catch (error) {
 		// A resolver that deliberately reports a missing key keeps that type.
 		if (error instanceof AIError.MissingApiKeyError) throw error;
@@ -447,7 +476,7 @@ export async function withAuth<T>(
 	let lastError: unknown;
 	let reportedError: unknown;
 	try {
-		return await attempt(initialKey);
+		return await attemptResolved(initialKey);
 	} catch (error) {
 		if (!isAuthError(error)) throw error;
 		lastError = error;
@@ -455,10 +484,10 @@ export async function withAuth<T>(
 	}
 
 	while (true) {
-		const nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal);
+		const nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal, onResolved);
 		if (nextKey === undefined) break;
 		try {
-			return await attempt(nextKey);
+			return await attemptResolved(nextKey);
 		} catch (error) {
 			if (!isAuthError(error)) throw error;
 			lastError = error;
