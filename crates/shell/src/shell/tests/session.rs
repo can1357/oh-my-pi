@@ -1764,12 +1764,8 @@ async fn quoted_heredoc_in_chain_runs_via_single_path() {
 	assert!(!output.contains("unterminated"));
 }
 
-/// Regression for #23554: an EXIT trap set at the start of a `;` / `&&` chain
-/// must run after the whole chain, as in bash. The segmented minimizer runner
-/// executes each segment as its own run, and the shell fires the EXIT trap at
-/// the end of every run, so the trap used to fire right after the `trap`
-/// segment and print `EXIT` before `start`. Chains that set a trap, directly
-/// or through `command` / `builtin`, now run whole via the single path.
+/// Regression for #23554: an EXIT trap set in a chain, directly or through
+/// `command` / `builtin`, runs after the whole chain, not after its segment.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn exit_trap_in_chain_runs_after_the_chain() {

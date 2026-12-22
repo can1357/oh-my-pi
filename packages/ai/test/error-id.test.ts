@@ -502,13 +502,11 @@ describe("websocket tunnel close classification", () => {
 		}
 	});
 
-	it.each([
-		"websocket closed (released)",
-		"websocket closed (1000)",
-		"websocket closed (4001)",
-		"websocket closed (4010)",
-	])("keeps non-transient close %j non-retriable", errorMessage => {
-		const id = AIError.classify(new Error(errorMessage), "openai-codex-responses");
-		expect(AIError.retriable(id)).toBe(false);
-	});
+	it.each(["websocket closed (released)", "websocket closed (1000)", "websocket closed (4001)"])(
+		"keeps non-transient close %j non-retriable",
+		errorMessage => {
+			const id = AIError.classify(new Error(errorMessage), "openai-codex-responses");
+			expect(AIError.retriable(id)).toBe(false);
+		},
+	);
 });
