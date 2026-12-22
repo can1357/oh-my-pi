@@ -340,7 +340,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		const registeredJob = manager.getJob(id);
 		if (registeredJob) {
 			const { entries, entry } = createAgentHandleEntry(ownerId, id, manager, registeredJob);
-			void registeredJob.promise.then(() => {
+			void registeredJob.promise.finally(() => {
 				if (!captureAgentHandleSnapshot(entries, id, entry, manager.getJob(id) ?? registeredJob)) {
 					deleteAgentHandleEntry(entries, id, entry);
 				}
