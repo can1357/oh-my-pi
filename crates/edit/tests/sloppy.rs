@@ -129,6 +129,20 @@ async fn no_match_correction_resends_verbatim() {
 }
 
 #[tokio::test]
+async fn a_missed_find_does_not_suggest_replacing_an_unrelated_unicode_border() {
+	let workspace = Workspace::new(EditMode::Sloppy);
+	workspace.write("a.txt", "┌──────┐\n");
+	let input = "@@:open a.txt\n@@:find\n新規作成\n@@:rep\n保存\n";
+	let message = workspace
+		.apply_json(&json!({ "input": input }), &DiskWriter::default())
+		.await
+		.expect_err("the label is missing")
+		.to_string();
+	assert!(message.contains("did not match"), "{message}");
+	assert!(!message.contains("@@:open a.txt"), "{message}");
+}
+
+#[tokio::test]
 async fn a_failed_fragment_echoes_copied_headers_defused() {
 	let workspace = Workspace::new(EditMode::Sloppy);
 	workspace.write("a.txt", "setup step 2\n");
