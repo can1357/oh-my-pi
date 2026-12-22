@@ -48,6 +48,7 @@ import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { cancelAgentRegistration } from "../async/job-control";
 import { AGENT_KILL_LABEL } from "../session/messages";
 import { callerTranscriptStorage, hasResolvableTranscript } from "../internal-urls/registry-helpers";
+import { applyCatalogDescriptionBudget } from "./catalog-budget";
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
@@ -73,6 +74,7 @@ import { appendToolResult, createTaskWidgetInputs } from "./widget-inputs";
 import {
 	cfgTaskAgentModelOverrides,
 	cfgTaskBatch,
+	cfgTaskAgentCatalogDescriptionBudgetChars,
 	cfgTaskDisabledAgents,
 	cfgTaskEnableEffort,
 	cfgTaskIsolationApply,
@@ -149,6 +151,7 @@ interface TaskDescriptionOptions {
 	isolationEnabled: boolean;
 	applyIsolatedChanges: boolean;
 	disabledAgents: string[];
+	agentCatalogDescriptionBudgetChars: number;
 	batchEnabled: boolean;
 	effortEnabled: boolean;
 	perCallModelEnabled: boolean;
@@ -203,8 +206,9 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		};
 	});
 	const scoutAvailable = isScoutSpawnable(options.disabledAgents, options.parentSpawns);
+	const budgetedAgents = applyCatalogDescriptionBudget(renderedAgents, options.agentCatalogDescriptionBudgetChars);
 	return prompt.render(taskDescriptionTemplate, {
-		agents: renderedAgents,
+		agents: budgetedAgents,
 		scoutAvailable,
 		spawningDisabled,
 		defaultAgent: spawnPolicy.defaultAgent,
@@ -217,8 +221,8 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		evalToolsEnabled: options.evalToolsEnabled,
 		structured: options.structured,
 		steps: options.steps,
-		hasBlockingAgents: renderedAgents.some(agent => agent.blocking),
-		hasStructuredAgents: renderedAgents.some(agent => agent.structured),
+		hasBlockingAgents: budgetedAgents.some(agent => agent.blocking),
+		hasStructuredAgents: budgetedAgents.some(agent => agent.structured),
 		hasModelMentions: options.sessionAgents.length > 0,
 		ircEnabled: options.ircEnabled,
 		asyncGuidance: options.asyncGuidance,
@@ -954,6 +958,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			isolationEnabled: !planMode && isolationEnabled,
 			applyIsolatedChanges: cfgTaskIsolationApply.get(this.session.settings),
 			disabledAgents,
+			agentCatalogDescriptionBudgetChars: cfgTaskAgentCatalogDescriptionBudgetChars.get(this.session.settings),
 			batchEnabled: this.#isBatchEnabled(),
 			effortEnabled: cfgTaskEnableEffort.get(this.session.settings),
 			perCallModelEnabled: perCallModel,
