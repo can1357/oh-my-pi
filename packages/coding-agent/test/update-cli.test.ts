@@ -394,8 +394,9 @@ describe("update-cli package manager commands", () => {
 				},
 			],
 		});
-		// Newer than the 30-day rule below, while 1.0.0 is older, so only the override reaches 2.0.0.
-		const latest = release("v2.0.0", new Date().toISOString());
+		// A week old: past mise's own default release age, inside the 30-day rule below. So only the
+		// tool entry hides 2.0.0, and only the override reaches it.
+		const latest = release("v2.0.0", new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString());
 		const releases = [latest, release("v1.0.0", "2020-01-01T00:00:00Z")];
 		using server = serveJson(pathname =>
 			pathname.endsWith("/releases/latest") ? latest : pathname.endsWith("/releases") ? releases : undefined,
