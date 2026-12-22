@@ -7,6 +7,7 @@
 - `/guided-goal`, `/goal`, a resumed goal and RPC goal mode make the `goal` tool callable right away, even mid-conversation on a model whose prompt cache is warm; before, it was enabled but not declared until the next context refresh, so the interview could not finish with `goal create` ([#23504](https://github.com/can1357/oh-my-pi/issues/23504))
 - Spotlight no longer rewrites `read`, `bash`, or `eval` results that a program consumes through Eval or a shell tool command, so those calls receive their full output ([#23491](https://github.com/can1357/oh-my-pi/pull/23491) by [@eggpeat](https://github.com/eggpeat)).
 - `lsp` `code_actions` sends only the diagnostics on the requested line, so applying a quick fix changes that line instead of an earlier one with the same fix title ([#23576](https://github.com/can1357/oh-my-pi/pull/23576) by [@eggpeat](https://github.com/eggpeat))
+- Retrying across fallback chains that point at each other now ends the turn with an error instead of switching models forever ([#23537](https://github.com/can1357/oh-my-pi/pull/23537) by [@eggpeat](https://github.com/eggpeat)).
 ### Added
 
 - Added the "Thinking titles instead of summaries" setting (`thinkingTitles`), which shows what Claude is working on in the thinking block and the working line while it thinks.
