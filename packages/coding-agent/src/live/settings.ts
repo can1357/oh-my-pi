@@ -3,6 +3,7 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { register, type ScopeLike } from "../config/registry";
+import { LIVE_VOICE_MODELS } from "./models";
 import { STENCIL_LIVE_MODEL } from "./public-protocol";
 import type { HostDeviceChoice } from "./routes";
 import { STENCIL_VOICE_MODEL } from "./voice-protocol";
@@ -52,10 +53,14 @@ export const cfgLiveModel = register({
 		label: "Live Model",
 		description: "Voice model of live calls on Stencil Cloud; Codex and a custom live endpoint use their own",
 		options: [
-			{ value: STENCIL_LIVE_MODEL, label: "GPT-Live 1.1", description: "Speaks and listens at once" },
+			{
+				value: STENCIL_LIVE_MODEL,
+				label: LIVE_VOICE_MODELS[STENCIL_LIVE_MODEL].label,
+				description: LIVE_VOICE_MODELS[STENCIL_LIVE_MODEL].manner,
+			},
 			{
 				value: STENCIL_VOICE_MODEL,
-				label: "Grok Voice 3.0",
+				label: LIVE_VOICE_MODELS[STENCIL_VOICE_MODEL].label,
 				description: "Takes turns; uses this machine's microphone and speaker, never a remote viewer's",
 			},
 		],
