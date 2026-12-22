@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed hashline boundary checks to name a single parse-valid placement and apply with a warning when neither placement parses ([#23792](https://github.com/can1357/oh-my-pi/pull/23792) by [@eggpeat](https://github.com/eggpeat))
+- Fixed live voice calls hanging on macOS, and ignoring cancel, while the microphone permission prompt is unanswered ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
+- Fixed a live voice call hung up while another microphone open was pending starting capture once that open finished.
+- Fixed the macOS agent cursor appearing over your other windows when the agent works in a window behind them ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
@@ -19,10 +26,6 @@
 
 ### Fixed
 
-- Fixed hashline boundary checks to name a single parse-valid placement and apply with a warning when neither placement parses ([#23792](https://github.com/can1357/oh-my-pi/pull/23792) by [@eggpeat](https://github.com/eggpeat))
-- Fixed live voice calls hanging on macOS, and ignoring cancel, while the microphone permission prompt is unanswered ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
-- Fixed a live voice call hung up while another microphone open was pending starting capture once that open finished.
-- Fixed the macOS agent cursor appearing over your other windows when the agent works in a window behind them ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
 - On macOS, live voice calls no longer hang while waiting for microphone permission. You can cancel while the prompt is open, and recording won’t start after the call ends ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
 - On macOS, the agent cursor no longer appears over foreground windows when the agent is working in a window behind them ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
 - The macOS shell now matches Bash by using only the lowest eight bits of external command exit codes. For example, an exit code of 256 is treated as success ([#23430](https://github.com/can1357/oh-my-pi/pull/23430) by [@will-bogusz](https://github.com/will-bogusz)).
