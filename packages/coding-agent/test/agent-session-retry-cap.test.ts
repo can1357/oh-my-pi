@@ -961,6 +961,32 @@ describe("AgentSession retry delay cap", () => {
 		});
 	});
 
+	it("keeps a free OpenCode Go chain entry under a long Go usage limit", async () => {
+		// Go's usage limit caps the subscription models only; its free models keep answering (issue #23359).
+		const goFree = "opencode-go/subq-savant-1.4-free";
+		await authStorage.credentials.set("opencode-go", apiKeys(["opencode-go-key"]));
+		const { session, requested, events } = await run({
+			model: GO_FLASH,
+			pool: true,
+			replies: [
+				{ throw: "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=197039000" },
+				{ content: ["recovered on free Go model"] },
+			],
+			settings: {
+				"retry.maxDelayMs": 300_000,
+				"retry.maxRetries": 3,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { default: [GO_PRO, goFree] },
+			},
+		});
+
+		expect(requested).toEqual([GO_FLASH, goFree]);
+		expect(events("retry_fallback_applied")).toEqual([
+			applied(GO_FLASH, goFree, "default", "429 Weekly usage limit reached"),
+		]);
+		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered on free Go model" });
+	});
+
 	it.each([
 		{ maxRetries: 2, nextModel: GO_FLASH },
 		{ maxRetries: 0, nextModel: GPT55 },
@@ -1608,6 +1634,43 @@ describe("AgentSession retry delay cap", () => {
 		expect(events("auto_retry_start")).toHaveLength(1);
 		expect(events("auto_retry_end")).toContainEqual(expect.objectContaining({ success: true, attempt: 1 }));
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "Recovered after transport error" });
+	});
+
+	it("discards a turn that failed schema enforcement and resends it at most three times", async () => {
+		const executedIds: string[] = [];
+		const contexts: string[] = [];
+		const { requested, events } = await run({
+			tools: [
+				{
+					name: "write",
+					label: "Count writes",
+					description: "Records invocations without writing files",
+					parameters: type({ "path?": "string" }),
+					execute: async id => {
+						executedIds.push(id);
+						return { content: [{ type: "text", text: "Counted write" }] };
+					},
+				},
+			],
+			settings: { "retry.baseDelayMs": 5, "retry.maxDelayMs": 5_000, "retry.maxRetries": 10 },
+			replies: ({ model, context }) => {
+				contexts.push(JSON.stringify(context.messages));
+				return scriptedStream(
+					model,
+					[{ type: "toolCall", id: "call-schema", name: "write", arguments: { path: "a.txt" } }],
+					{
+						errorMessage: "The model's output did not match a strict tool schema (schema_enforcement_failed)",
+						errorId: AIError.create(AIError.Flag.ProviderFinishError),
+						stopDetails: { type: "schema_enforcement_failed" },
+					},
+				);
+			},
+		});
+
+		expect(executedIds).toEqual([]);
+		expect(requested).toHaveLength(4);
+		expect(contexts.filter(context => context.includes("call-schema"))).toEqual([]);
+		expect(events("auto_retry_end")).toContainEqual(expect.objectContaining({ success: false }));
 	});
 
 	const STALL = "Provider stream stalled while waiting for the next event";

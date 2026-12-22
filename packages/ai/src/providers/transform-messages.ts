@@ -1363,9 +1363,12 @@ export function transformMessages<TApi extends Api>(
 						if (staleSignature && signingAnthropicInvolved && sanitized.thinkingSignature) {
 							sanitized = { ...sanitized, thinkingSignature: undefined };
 						}
-						// Drop blocks with neither a signature anchor nor any text —
-						// nothing for the next turn to replay.
-						if (!sanitized.thinkingSignature && (!sanitized.thinking || sanitized.thinking.trim() === "")) {
+						// Drop blocks with neither a signature anchor nor any reasoning
+						// text (titles only describe it) — nothing for the next turn to replay.
+						if (
+							!sanitized.thinkingSignature &&
+							(sanitized.titles || !sanitized.thinking || sanitized.thinking.trim() === "")
+						) {
 							return [];
 						}
 						// Same-model Anthropic replay to a signature-enforcing endpoint
@@ -1397,9 +1400,9 @@ export function transformMessages<TApi extends Api>(
 					// (the encoder needs them for native replay; an OpenAI encrypted
 					// reasoning blob has empty text but a load-bearing signature).
 					if (isSameModel && sanitized.thinkingSignature) return sanitized;
-					// Nothing left for the next turn to replay: drop empty/no-anchor
-					// thinking blocks before the cross-model paths.
-					if (!sanitized.thinking || sanitized.thinking.trim() === "") return [];
+					// Nothing left for the next turn to replay: drop empty, title-only
+					// and no-anchor thinking blocks before the cross-model paths.
+					if (sanitized.titles || !sanitized.thinking || sanitized.thinking.trim() === "") return [];
 					if (isSameModel) return sanitized;
 					// Claude's reasoning from a non-Anthropic wire (e.g. `cursor-agent` or
 					// Bedrock Converse) carries no signature an Anthropic-messages or

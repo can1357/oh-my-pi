@@ -86,6 +86,7 @@ import type { SlashCommandHostFeature } from "../../slash-commands/types";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
 import { isDictationAvailable } from "../../stt/stt-controller";
+import { canTurnThinkingOff } from "../../thinking/levels";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
 import { selectRpcEntries } from "./rpc-compat";
@@ -3174,11 +3175,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "get_available_thinking_levels": {
 				// Pi-compatible discovery: the selectable levels for the live model,
-				// including `off` (which `set_thinking_level` accepts but the
-				// effort-only helper excludes). OMP-only `auto`/`inherit` are
+				// including `off` where the model can stop thinking (the
+				// effort-only helper excludes it). OMP-only `auto`/`inherit` are
 				// intentionally omitted — that selector stays an OMP dialect.
 				return success(id, "get_available_thinking_levels", {
-					levels: [ThinkingLevel.Off, ...session.getAvailableThinkingLevels()],
+					levels: canTurnThinkingOff(session.model)
+						? [ThinkingLevel.Off, ...session.getAvailableThinkingLevels()]
+						: [...session.getAvailableThinkingLevels()],
 				});
 			}
 
