@@ -24,28 +24,27 @@ The capability validator only requires `name` and `path`; individual providers i
 
 ### Directory layout
 
-For conventional provider roots (native/Claude/Codex/Agents/plugins), skills are discovered as **one level under `skills/`**:
+The `native` and `agents` providers scan these roots recursively by default.
 
-- `<skills-root>/<skill-name>/SKILL.md`
+- Project directories in the ancestor search path under `.omp/skills`, `.agent/skills` and `.agents/skills`
+- User directories at `~/.omp/agent/skills`, `~/.agent/skills` and `~/.agents/skills`
 
-Nested patterns like `<skills-root>/group/<skill>/SKILL.md` are not discovered recursively. The Claude-plugin provider also accepts manifest-declared skill directories containing `SKILL.md` directly, in addition to their immediate children. Agent Plugins packages use only the fixed `skills/<name>/SKILL.md` layout; registry-installed Skillshare packages have a root `SKILL.md`.
-
-For `skills.customDirectories`, scanning uses the same non-recursive layout (`*/SKILL.md`).
+A skill can contain other skills. In this example, both `team` and `deploy` are available.
 
 ```text
-Provider-discovered layout (non-recursive under skills/):
-
-<root>/skills/
-  ├─ postgres/
-  │   └─ SKILL.md      ✅ discovered
-  ├─ pdf/
-  │   └─ SKILL.md      ✅ discovered
+.omp/skills/
   └─ team/
+      ├─ SKILL.md
       └─ internal/
-          └─ SKILL.md  ❌ not discovered by provider loaders
-
-Custom-directory scanning is also non-recursive, so nested paths are ignored unless you point `customDirectories` at that nested parent.
+          └─ deploy/
+              └─ SKILL.md
 ```
+
+Each scan starts below the root and visits up to six levels, 2,000 directories including the root, and 20,000 entries. It skips hidden directories and `node_modules`. A directory symlink can provide its own skill, but the scan does not follow its children.
+
+If a limit cuts the scan short, discovery reports a warning. A directory that exceeds the remaining entry budget contributes no children. The scan still checks `SKILL.md` for that directory and its already listed siblings. Within a root, the shallowest copy of a name takes precedence. A direct `deploy/SKILL.md` therefore keeps `/skill:deploy` even if `archive/old-deploy/SKILL.md` declares the same name.
+
+Managed skills, third-party providers, plugins and `skills.customDirectories` keep their one-level layout (`<skills-root>/<skill-name>/SKILL.md`). The Claude-plugin provider also accepts manifest-declared directories containing `SKILL.md` directly. Agent Plugins packages use the fixed `skills/<name>/SKILL.md` layout. Registry-installed Skillshare packages have a root `SKILL.md`.
 
 ### `SKILL.md` frontmatter
 
@@ -271,5 +270,5 @@ MCP-advertised skills:
 - Put each skill in its own directory: `<skills-root>/<skill-name>/SKILL.md`
 - Always include explicit `name` and `description` frontmatter
 - Keep referenced assets under the same skill directory and access with `skill://<name>/...`
-- For nested taxonomy (`team/domain/skill`), point `skills.customDirectories` to the nested parent directory; scanning itself remains non-recursive
+- For a custom directory with `team/domain/skill/SKILL.md`, point `skills.customDirectories` to `team/domain`
 - On a name collision, the higher-precedence skill keeps the bare name; identical copies collapse, and differing copies remain reachable under a namespace.

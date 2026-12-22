@@ -18,7 +18,13 @@ import {
 	tryParseJson,
 } from "@oh-my-pi/pi-utils";
 import type { ContextFile } from "../capability/context-file";
-import { invalidate as invalidateFsCache, readDirEntries, readFile } from "../capability/fs";
+import {
+	createFileReader,
+	invalidate as invalidateFsCache,
+	readDirEntries,
+	readFile,
+	refreshDirEntries,
+} from "../capability/fs";
 import {
 	MAIN_AGENT_RULE_NAME,
 	parseRuleAgents,
@@ -403,11 +409,27 @@ async function globIf(
 	}
 }
 
+const DEFAULT_RECURSIVE_SKILL_SCAN_LIMITS = {
+	maxDepth: 6,
+	maxDirectories: 2_000,
+	maxEntries: 20_000,
+};
+
+export type SkillScanLimits = typeof DEFAULT_RECURSIVE_SKILL_SCAN_LIMITS;
+
 export interface ScanSkillsFromDirOptions {
 	dir: string;
 	providerId: string;
 	level: "user" | "project";
 	requireDescription?: boolean;
+	/**
+	 * When true, descend through ordinary subdirectories and load every `SKILL.md`.
+	 * Directory symlinks remain leaf candidates so recursive discovery cannot loop.
+	 * Default `false` preserves providers whose skill layout is specified as flat.
+	 */
+	recursive?: boolean;
+	/** Traversal limits applied only when `recursive` is true. */
+	limits?: Partial<SkillScanLimits>;
 	/**
 	 * When true, treat a `SKILL.md` sitting directly under `dir` as a single skill in addition to
 	 * scanning `<dir>/<name>/SKILL.md` children. Matches the Claude plugin manifest convention
@@ -449,18 +471,10 @@ export async function scanSkillsFromDir(
 	const warnings: string[] = [];
 	const { dir, level, providerId, requireDescription = false } = options;
 
-	let entries: fs.Dirent[];
-	try {
-		entries = await fs.promises.readdir(dir, { withFileTypes: true });
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-			warnings.push(`Failed to read skills directory: ${dir} (${String(error)})`);
-		}
-		return { items, warnings };
-	}
+	const readManifest = createFileReader();
 	const loadSkill = async (skillPath: string) => {
 		try {
-			const content = await readFile(skillPath);
+			const content = await readManifest(skillPath);
 			if (!content) return;
 			const { frontmatter, body } = parseFrontmatter(content, { source: skillPath });
 			if (frontmatter.enabled === false) {
@@ -492,24 +506,60 @@ export async function scanSkillsFromDir(
 	};
 
 	const work: Promise<void>[] = [];
-	if (options.includeSelf) {
-		const selfSkillPath = path.join(dir, "SKILL.md");
-		if (fs.existsSync(selfSkillPath)) {
-			work.push(loadSkill(selfSkillPath));
+	const limits = options.recursive ? { ...DEFAULT_RECURSIVE_SKILL_SCAN_LIMITS, ...options.limits } : undefined;
+	const directories = [{ path: dir, depth: 0 }];
+	const truncationReasons = new Set<string>();
+	let remaining = limits?.maxEntries;
+
+	if (options.includeSelf) work.push(loadSkill(path.join(dir, "SKILL.md")));
+	for (const current of directories) {
+		let entries: fs.Dirent[] | null;
+		try {
+			entries = await refreshDirEntries(current.path, remaining);
+		} catch (error) {
+			if (!isEnoent(error)) {
+				warnings.push(`Failed to read skills directory: ${current.path} (${String(error)})`);
+			}
+			continue;
 		}
-	}
-	for (const entry of entries) {
-		if (entry.name.startsWith(".")) continue;
-		if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-		const skillPath = path.join(dir, entry.name, "SKILL.md");
-		if (fs.existsSync(skillPath)) {
-			work.push(loadSkill(skillPath));
+		if (entries === null) {
+			truncationReasons.add(`maximum entry count ${limits?.maxEntries} reached`);
+			break;
+		}
+		if (remaining !== undefined) remaining -= entries.length;
+
+		for (const entry of entries) {
+			if (entry.name.startsWith(".") || (limits && entry.name === "node_modules")) continue;
+			if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+			if (limits && current.depth >= limits.maxDepth) {
+				truncationReasons.add(`maximum depth ${limits.maxDepth} reached`);
+				continue;
+			}
+			const childDir = path.join(current.path, entry.name);
+			if (limits && entry.isDirectory()) {
+				if (directories.length >= limits.maxDirectories) {
+					truncationReasons.add(`maximum directory count ${limits.maxDirectories} reached`);
+					continue;
+				}
+				directories.push({ path: childDir, depth: current.depth + 1 });
+			}
+			// Probe every admitted child before an oversized subtree can stop enumeration.
+			work.push(loadSkill(path.join(childDir, "SKILL.md")));
 		}
 	}
 	await Promise.all(work);
+	for (const reason of truncationReasons) {
+		warnings.push(`Skill discovery truncated at ${dir}: ${reason}`);
+	}
 
-	// Deterministic ordering: async file reads complete nondeterministically, so sort after loading.
-	items.sort((a, b) => compareSkillOrder(a.name, a.path, b.name, b.path));
+	// The first copy keeps the bare command name. Prefer shallower skills within this root.
+	items.sort((a, b) => {
+		if (limits && a.name === b.name) {
+			const depth = calculateDepth(a.path, b.path, path.sep);
+			if (depth !== 0) return depth;
+		}
+		return compareSkillOrder(a.name, a.path, b.name, b.path);
+	});
 
 	return { items, warnings };
 }
