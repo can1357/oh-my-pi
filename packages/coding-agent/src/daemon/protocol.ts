@@ -41,13 +41,15 @@ export const DAEMON_IDLE_EXIT_GRACE_MS = 3_000;
 export const DAEMON_IDLE_EXIT_GRACE_ENV = "OMP_DAEMON_IDLE_GRACE_MS";
 
 /**
- * Milliseconds from env var `name`, parsed as a base-10 `parseInt` prefix: `5s` reads as `5`,
- * `2.5` as `2`. A value of `0` is honored, so a grace set to `0` exits at once; negative,
- * non-numeric, and unset values use `fallback`.
+ * Milliseconds from env var `name`, parsed as a JavaScript number: `1e6` reads as `1000000`,
+ * `2.5` as `2.5`. A value of `0` is honored, so a grace set to `0` exits at once; blank,
+ * negative, non-finite, non-numeric, and unset values use `fallback`.
  */
 export function graceMsFromEnv(name: string, fallback: number): number {
-	const graceMs = parseInt(process.env[name] ?? "", 10);
-	return Number.isInteger(graceMs) && graceMs >= 0 ? graceMs : fallback;
+	const raw = process.env[name]?.trim();
+	if (!raw) return fallback;
+	const graceMs = Number(raw);
+	return Number.isFinite(graceMs) && graceMs >= 0 ? (graceMs === 0 ? 0 : graceMs) : fallback;
 }
 
 export type DaemonSignal = "SIGINT" | "SIGTERM" | "SIGHUP" | "SIGQUIT" | "SIGKILL";

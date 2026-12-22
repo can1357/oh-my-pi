@@ -6,7 +6,16 @@
  */
 import * as fs from "node:fs/promises";
 import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
-import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName, withTimeout } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	isEnoent,
+	isRecord,
+	logger,
+	MAX_TIMER_DELAY_MS,
+	postmortem,
+	setProcessName,
+	withTimeout,
+} from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
 import { processStartTime } from "./children";
 import { liveHandover } from "./launch";
@@ -51,8 +60,6 @@ const LISTEN_OPTIONS = { framing: "lines", maxFrameBytes: MAX_FRAME_BYTES } as c
 const LOCK_HANDOVER_TIMEOUT_MS = 10_000;
 /** Minimum idle wait for a fresh daemon before its first client connects, so the spawner still dialling can land. */
 const STARTUP_IDLE_GRACE_MS = 3_000;
-/** Longest single `setTimeout` delay: Node overflows larger values to ~1 ms, so chunk longer waits. */
-const IDLE_TIMER_CHUNK_MS = 2 ** 31 - 1;
 /** How long a replacement lets queued replies (the `upgrade` answer among them) reach their clients. */
 const REPLACE_DRAIN_MS = 1_000;
 /**
@@ -187,8 +194,6 @@ class Daemon {
 	readonly #units: UnitTable;
 	readonly #idleExitGraceMs: number;
 	readonly #startupIdleGraceMs: number;
-	/** Milliseconds left on the current idle wait, so a reconnect re-arms the full grace. */
-	#idleRemainingMs = 0;
 	readonly #startedAt = Date.now();
 	/** A client has connected since startup; until one does, the startup wait below applies. */
 	#servedClient = false;
@@ -280,7 +285,6 @@ class Daemon {
 	}
 
 	#accept(connection: IpcConnection): void {
-		this.#servedClient = true;
 		const state = new DaemonConnection(connection);
 		this.#connections.add(state);
 		clearTimeout(this.#idleTimer);
@@ -311,6 +315,7 @@ class Daemon {
 				if (hello.token !== this.#token) throw new Error("Daemon authentication failed");
 				if (this.#closing) throw new Error("Daemon is shutting down");
 				state.hello = hello;
+				this.#servedClient = true;
 				state.client = {
 					connectionId: state.client.connectionId,
 					pid: hello.client.pid,
@@ -536,27 +541,17 @@ class Daemon {
 	}
 
 	/** Arm (or re-arm) the idle timer for the time left on the current wait. */
-	#armIdleTimer(): void {
-		const remaining = this.#idleRemainingMs;
-		if (remaining <= 0 || this.#closing || this.#keepsDaemonAlive()) {
-			if (
-				remaining <= 0 &&
-				!this.#closing &&
-				!this.#keepsDaemonAlive() &&
-				!(this.#touch && !this.#touch.stopIfIdle())
-			) {
-				void this.shutdown();
-			}
+	#armIdleTimer(remainingMs: number): void {
+		if (this.#closing || this.#keepsDaemonAlive()) return;
+		if (remainingMs <= 0) {
+			if (!this.#touch || this.#touch.stopIfIdle()) void this.shutdown();
 			return;
 		}
-		this.#idleTimer = setTimeout(
-			() => {
-				this.#idleTimer = undefined;
-				this.#idleRemainingMs -= Math.min(remaining, IDLE_TIMER_CHUNK_MS);
-				this.#armIdleTimer();
-			},
-			Math.min(remaining, IDLE_TIMER_CHUNK_MS),
-		);
+		const delay = Math.min(remainingMs, MAX_TIMER_DELAY_MS);
+		this.#idleTimer = setTimeout(() => {
+			this.#idleTimer = undefined;
+			this.#armIdleTimer(remainingMs - delay);
+		}, delay);
 	}
 
 	#keepsDaemonAlive(): boolean {
@@ -571,11 +566,9 @@ class Daemon {
 			return;
 		}
 		if (this.#idleTimer) return;
-		// setTimeout caps its delay at 2^31 - 1 ms and overflows a larger grace to ~1 ms; wait in
-		// chunks so a grace above that limit still waits. The remaining time is kept on the
-		// instance so a reconnect that clears the timer can be re-armed for the full grace.
-		this.#idleRemainingMs = this.#servedClient ? this.#idleExitGraceMs : this.#startupIdleGraceMs;
-		this.#armIdleTimer();
+		// setTimeout overflows delays above MAX_TIMER_DELAY_MS to ~1 ms; wait in chunks so a
+		// longer grace still waits out its full duration.
+		this.#armIdleTimer(this.#servedClient ? this.#idleExitGraceMs : this.#startupIdleGraceMs);
 	}
 }
 

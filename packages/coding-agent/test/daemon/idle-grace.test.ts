@@ -28,21 +28,24 @@ async function startDaemon(env: Record<string, string>): Promise<{ daemon: TestD
 }
 
 describe("daemon idle grace from env", () => {
-	it("parses OMP_DAEMON_IDLE_GRACE_MS as a base-10 prefix, honoring 0 and falling back on negative or non-numeric values", () => {
+	it("parses OMP_DAEMON_IDLE_GRACE_MS as a JavaScript number, honoring 0 and falling back on blank, negative, non-finite, or non-numeric values", () => {
 		const saved = process.env[DAEMON_IDLE_EXIT_GRACE_ENV];
 		try {
 			for (const [value, expected] of [
 				["0", 0],
+				["-0", 0],
 				["1", 1],
 				["3000", 3000],
-				["2.5", 2],
-				["5s", 5],
+				["2.5", 2.5],
+				["0.5", 0.5],
+				["1e6", 1_000_000],
+				["0x1000", 4096],
 				[" 250 ", 250],
 			] as const) {
 				process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = value;
 				expect(graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DEFAULT_GRACE_MS)).toBe(expected);
 			}
-			for (const value of ["-1", "abc", "", "   ", "Infinity", "NaN"]) {
+			for (const value of ["-1", "5s", "abc", "", "   ", "Infinity", "-Infinity", "NaN"]) {
 				process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = value;
 				expect(graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DEFAULT_GRACE_MS)).toBe(DEFAULT_GRACE_MS);
 			}
@@ -98,5 +101,21 @@ describe("daemon idle grace from env", () => {
 		await conn.close();
 		await Bun.sleep(1_000);
 		expect(d.running).toBe(true);
+	}, 30_000);
+
+	it("keeps the startup wait when an unauthenticated socket closes before sending hello with a 0 grace", async () => {
+		const started = await TestDaemon.startRaw({ env: { [DAEMON_IDLE_EXIT_GRACE_ENV]: "0" } });
+		daemon = started.daemon;
+		started.raw.destroy();
+		await Bun.sleep(1_000);
+		expect(daemon.running).toBe(true);
+		const conn = await daemon.connect();
+		await conn.close();
+		await until(
+			() => (daemon?.running ? undefined : true),
+			"daemon to exit after authenticated client closes",
+			2_000,
+		);
+		expect(daemon.running).toBe(false);
 	}, 30_000);
 });
