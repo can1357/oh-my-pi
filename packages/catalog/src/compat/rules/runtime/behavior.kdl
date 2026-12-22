@@ -107,6 +107,16 @@ behavior {
 		fallback "spark" substring="-spark"
 		fallback "chat" substring="gpt-"
 	}
+	// Devin's daily and weekly quota windows do not meter SWE-2.1, SWE-2 and
+	// SWE-2 Flash in Devin Desktop and CLI on Pro, Max and Teams plans, with
+	// no end date (https://docs.devin.ai/desktop/models, updated 2026-12-08).
+	// SWE-2.1 Ultrafast is metered and the docs do not list SWE-2 Fast as free,
+	// so no substring fallback: the logical ids and raw effort uids are exact.
+	quota-tiers provider="devin" {
+		tier "swe-free" "swe-2" "swe-2-medium" "swe-2-high" "swe-2-max" \
+			"swe-2-1" "swe-2-1-low" "swe-2-1-medium" "swe-2-1-high" "swe-2-1-xhigh" "swe-2-1-max" \
+			"swe-2-flash" "swe-2-flash-medium" "swe-2-flash-high" "swe-2-flash-max"
+	}
 	// Subscription eligibility for model-aware Codex credential routing.
 	// GPT-6.1 Terra launched for Plus, Pro, Enterprise, and Edu, not Free/Go
 	// (https://openai.com/index/introducing-gpt-6-1-terra/, 2026-10-26); so did
@@ -490,13 +500,15 @@ behavior {
 		model "gemini-3.5-flash"
 		model "gemini-3-5-flash"
 		model "openai-codex/gpt-5.3-codex-spark"
+		model "openai-codex/gpt-6-luna"
+		model "gpt-6-luna"
 		model "gpt-5.3-codex-spark"
 		model "5.3-spark"
 		model "spark"
 		model "zai/glm-5.3-flash"
 		model "glm-5.3-flash"
-		model "gemini-3.1-flash-lite"
-		model "gemini-3-1-flash-lite"
+		model "gemini-3.5-flash-lite"
+		model "gemini-3-5-flash-lite"
 		model "flash-lite"
 		model "cerebras/gpt-oss-120b"
 		model "gpt-oss-120b"
@@ -510,8 +522,6 @@ behavior {
 		model "haiku"
 		model "openai-codex/gpt-5.6-luna"
 		model "gpt-5.6-luna"
-		model "openai-codex/gpt-5.4-mini"
-		model "gpt-5.4-mini"
 		model "-mini"
 		// Google routes plan users' background work to Flash-Lite, which draws the
 		// shared monthly allowance slowest; last, so no existing default moves.
@@ -519,8 +529,14 @@ behavior {
 	}
 	role-defaults "slow" {
 		model "stencil/openai/gpt-6.3-astra"
-		model "openai-codex/gpt-5.6-sol"
-		model "gpt-5.6-sol"
+		model "openai-codex/gpt-6.3-astra"
+		model "openai-codex/gpt-6.2-sol"
+		model "gpt-6.2-sol"
+		model "anthropic/claude-opus-5-6"
+		model "claude-opus-5-6"
+		model "claude-opus-5.6"
+		model "opus-5-6"
+		model "opus-5.6"
 		model "anthropic/claude-fable-5-2"
 		model "claude-fable-5-2"
 		model "claude-fable-5.2"
@@ -534,6 +550,9 @@ behavior {
 		model "anthropic/claude-fable-5"
 		model "claude-fable-5"
 		model "fable-5"
+		model "kimi-code/k3.1-pro"
+		model "kimi-k3.1-pro"
+		model "moonshotai/kimi-k3.1-pro"
 		model "kimi-code/k3"
 		model "kimi-k3"
 		model "moonshotai/kimi-k3"
@@ -542,22 +561,31 @@ behavior {
 		model "glm-5.4"
 		model "zai/glm-5.3"
 		model "glm-5.3"
-		model "anthropic/claude-opus-5-6"
-		model "claude-opus-5-6"
-		model "claude-opus-5.6"
-		model "opus-5-6"
-		model "opus-5.6"
 		model "anthropic/claude-opus-5-5"
 		model "claude-opus-5-5"
 		model "opus-5-5"
 		model "anthropic/claude-opus-5"
 		model "claude-opus-5"
 		model "opus-5"
+		model "gpt-5.6-sol"
 		model "gpt-5.5"
 		model "claude-opus-4-8"
 		model "claude-opus-4.8"
 		model "opus-4-8"
 		model "opus-4.8"
+	}
+	// Tried before the `slow` chain, which the coding agent appends. The advisor
+	// reviews the main model, so it prefers Fable to Opus 5.6, Anthropic's default.
+	role-defaults "advisor" {
+		model "stencil/openai/gpt-6.3-astra"
+		model "openai-codex/gpt-6.3-astra"
+		model "openai-codex/gpt-6.2-sol"
+		model "gpt-6.2-sol"
+		model "anthropic/claude-fable-5-2"
+		model "claude-fable-5-2"
+		model "claude-fable-5.2"
+		model "fable-5.2"
+		model "fable-5-2"
 	}
 	role-defaults "image" {
 		model "openai/gpt-image-2"
