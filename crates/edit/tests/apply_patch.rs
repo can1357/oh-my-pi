@@ -6,7 +6,7 @@ use std::{
 };
 
 use omp_edit::{
-	EditMode, ModeEngine,
+	EditMode, ModeEngine, PathRoots,
 	modes::apply_patch::{ApplyPatchEngine, parse_apply_patch, parse_apply_patch_streaming},
 };
 
@@ -243,14 +243,25 @@ fn a_move_destination_gets_the_added_lines_of_its_own_hunk() {
 	assert_eq!(inspection.entries, [("a.txt".into(), "new".into()), ("b.txt".into(), "new".into())]);
 }
 
-/// Inspects `operations` as one complete envelope.
-fn inspect_operations(operations: &[&str]) -> omp_edit::Inspection {
+/// Inspects `operations` as one complete envelope whose paths resolve against
+/// `cwd`; the home directory is its parent.
+fn inspect_operations_in(cwd: &Path, operations: &[&str]) -> omp_edit::Inspection {
 	let engine = ApplyPatchEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
-	engine.inspect(&omp_edit::stream_json::ArgSnapshot {
+	let args = omp_edit::stream_json::ArgSnapshot {
 		input: Some(format!("*** Begin Patch\n{}\n*** End Patch", operations.join("\n"))),
 		complete: true,
 		..Default::default()
-	})
+	};
+	engine.inspect_in(&args, PathRoots { cwd, home_dir: cwd.parent().unwrap() })
+}
+
+/// [`inspect_operations_in`] a `work` directory holding `a.txt`.
+fn inspect_operations(operations: &[&str]) -> omp_edit::Inspection {
+	let root = tempfile::tempdir().unwrap();
+	let cwd = root.path().join("work");
+	std::fs::create_dir(&cwd).unwrap();
+	std::fs::write(cwd.join("a.txt"), "old\n").unwrap();
+	inspect_operations_in(&cwd, operations)
 }
 
 fn value_of<'a>(values: &'a [(String, String)], path: &str) -> Option<&'a str> {
@@ -271,9 +282,8 @@ fn a_move_destination_carries_what_earlier_operations_put_in_its_source() {
 		// Other spellings of the same source file.
 		("*** Update File: ./a.txt\n@@\n-old\n+carried", Some("carried")),
 		("*** Update File: src/../a.txt\n@@\n-old\n+carried", Some("carried")),
-		("*** Update File: /work/a.txt\n@@\n-old\n+carried", Some("carried")),
-		("*** Update File: file:///work/a.txt\n@@\n-old\n+carried", Some("carried")),
 		("*** Update File: ../work/a.txt\n@@\n-old\n+carried", Some("carried")),
+		("*** Update File: ~/work/a.txt\n@@\n-old\n+carried", Some("carried")),
 	] {
 		let inspection = inspect_operations(&[earlier, moved, later]);
 		assert_eq!(
@@ -313,20 +323,50 @@ fn a_move_destination_leaves_out_text_its_source_no_longer_holds() {
 	);
 }
 
+/// The digest of `b.txt` after `edited` is edited and `source` moved to it,
+/// where `cwd` holds `files`. `{cwd}` stands for the working directory.
+fn digest_moved_from(files: &[&str], edited: &str, source: &str) -> Option<String> {
+	let cwd = tempfile::tempdir().unwrap();
+	for file in files {
+		let path = cwd.path().join(file);
+		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+		std::fs::write(path, "old\n").unwrap();
+	}
+	let [edited, source] =
+		[edited, source].map(|path| path.replace("{cwd}", cwd.path().to_str().unwrap()));
+	let edit = format!("*** Update File: {edited}\n@@\n-old\n+carried");
+	let moved = format!("*** Update File: {source}\n*** Move to: b.txt");
+	let inspection = inspect_operations_in(cwd.path(), &[&edit, &moved]);
+	value_of(&inspection.entries, "b.txt").map(str::to_owned)
+}
+
 #[test]
 fn a_move_carries_text_written_under_another_path_that_can_name_its_source() {
-	for (source, spelling) in [
-		("/home/u/work/a.txt", "../work/a.txt"),
-		("/home/u/work/a.txt", "~/work/a.txt"),
-		("/home/u/work/a.txt", "a.txt"),
+	for (file, spelling) in [
+		("a.txt", "{cwd}/a.txt"),
+		("a.txt", "file://{cwd}/a.txt"),
 		// A missing path is recovered to the one file whose path ends with it.
 		("src/a.txt", "a.txt"),
-		("a.txt", "src/a.txt"),
+		("deep/src/a.txt", "src/a.txt"),
+		#[cfg(not(windows))]
+		("src/a.txt", "src\\a.txt"),
+		#[cfg(not(windows))]
+		("deep/src/a.txt", "src\\a.txt"),
 	] {
-		let earlier = format!("*** Update File: {spelling}\n@@\n-old\n+carried");
-		let moved = format!("*** Update File: {source}\n*** Move to: b.txt");
-		let inspection = inspect_operations(&[&earlier, &moved]);
-		assert_eq!(value_of(&inspection.entries, "b.txt"), Some("carried"), "{spelling}");
+		for (edited, source) in [(spelling, file), (file, spelling)] {
+			let digest = digest_moved_from(&[file], edited, source);
+			assert_eq!(digest.as_deref(), Some("carried"), "{edited} moved as {source}");
+		}
+	}
+	// Neither spelling is on disk; both can be recovered to one file.
+	let digest = digest_moved_from(&["deep/src/a.txt"], "a.txt", "src/a.txt");
+	assert_eq!(digest.as_deref(), Some("carried"));
+}
+
+#[test]
+fn a_move_leaves_out_another_existing_file_whose_path_ends_the_same() {
+	for (edited, source) in [("test/a.txt", "a.txt"), ("a.txt", "test/a.txt")] {
+		assert_eq!(digest_moved_from(&["a.txt", "test/a.txt"], edited, source), None, "{edited}");
 	}
 }
 

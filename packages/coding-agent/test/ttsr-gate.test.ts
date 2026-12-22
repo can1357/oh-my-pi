@@ -1,5 +1,5 @@
 import { type } from "@oh-my-pi/omptype";
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -88,11 +88,12 @@ async function gateAtDeadline(coordinator: TtsrCoordinator, call: GatedCall): Pr
 	return Promise.race([gated, nextTurn()]);
 }
 
+function editTool(mode: "apply_patch" | "hashline", cwd: string): AgentTool {
+	return new EditTool({ cwd, settings: Settings.isolated() } as unknown as ToolSession, mode) as AgentTool;
+}
+
 function applyPatchTool(): AgentTool {
-	return new EditTool(
-		{ cwd: "/work", settings: Settings.isolated() } as unknown as ToolSession,
-		"apply_patch",
-	) as AgentTool;
+	return editTool("apply_patch", "/work");
 }
 
 /** An apply_patch call adding a line to `src/a.ts`, then the given envelope sections. */
@@ -113,7 +114,7 @@ function guardOver(coordinator: TtsrCoordinator, settings: Settings, stops: stri
 			stops.push(reason);
 		},
 		gate: (call, signal) => coordinator.gateToolCall(call, signal),
-		isBuiltInTool: () => true,
+		askConsents: () => [],
 		sessionId: () => "session-1",
 	});
 }
@@ -628,6 +629,72 @@ describe("TTSR gate rules", () => {
 			expect(verdict).toEqual({ covered: true });
 		},
 	);
+
+	describe("on a file moved into its globs", () => {
+		let cwd: string;
+
+		beforeEach(async () => {
+			cwd = await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-move-"));
+			await Bun.write(path.join(cwd, "src/a.ts"), "old\n");
+			await Bun.write(path.join(cwd, "a.ts"), "clean\n");
+		});
+
+		afterEach(() => fs.rm(cwd, { recursive: true, force: true }));
+
+		const gateMove = (mode: "apply_patch" | "hashline", rows: string[]) => {
+			const edit = editTool(mode, cwd);
+			const rule = judgedRule("no-drop", {
+				gate: "before",
+				question: "Does this drop everything?",
+				scope: ["tool:edit"],
+				globs: ["src/guarded.ts"],
+				condition: ["dropAll"],
+			});
+			const { coordinator } = setup([rule], contentJudge("dropAll"), Settings.isolated(), [edit]);
+			return coordinator.gateToolCall({ tool: edit, args: { input: rows.join("\n") }, toolCallId: "call-1" });
+		};
+		const patchMoving = (edited: string, source: string) => [
+			"*** Begin Patch",
+			`*** Update File: ${edited}`,
+			"@@",
+			"-old",
+			"+dropAll();",
+			`*** Update File: ${source}`,
+			"*** Move to: src/guarded.ts",
+			"*** End Patch",
+		];
+
+		it("[gate-36] judges a hashline move with edits made under the source's other spelling", async () => {
+			const spellings = [path.join(cwd, "src/a.ts"), "src/a.ts"];
+			for (const [edited, source] of [spellings, spellings.toReversed()]) {
+				const { refusal } = await gateMove("hashline", [
+					`[${edited}#ABCD]`,
+					"PUT 1.=1:",
+					"+dropAll();",
+					`[${source}#ABCD]`,
+					"MV src/guarded.ts",
+				]);
+				expect(refusal).toContain("no-drop guidance");
+			}
+		});
+
+		it.skipIf(process.platform === "win32")(
+			"[gate-37] judges an apply_patch move with edits made to its backslash spelling",
+			async () => {
+				for (const [edited, source] of [
+					["src/a.ts", "src\\a.ts"],
+					["src\\a.ts", "src/a.ts"],
+				]) {
+					const { refusal } = await gateMove("apply_patch", patchMoving(edited, source));
+					expect(refusal).toContain("no-drop guidance");
+				}
+			},
+		);
+
+		it("[gate-38] keeps the edits of another existing file out of a move's destination", async () => {
+			expect(await gateMove("apply_patch", patchMoving("src/a.ts", "a.ts"))).toEqual({ covered: false });
+		});
+	});
 
 	it("[gate-20] leaves a call too long for the judge to read in full to onJudgeError", async () => {
 		const { judge } = fakeJudge({ [DELETES]: 0.05 });

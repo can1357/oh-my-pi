@@ -18,7 +18,7 @@ use crate::{
 	error::{EditError, Rejection},
 	files::{FileRead, FileSource},
 	notebook::notebook_to_editable_text,
-	path_policy::{PathPolicy, may_name_same_file, unrooted_key},
+	path_policy::{NamedFile, PathPolicy, PathRoots, canonical_key},
 	scan::{keyword, space},
 	store::EditStore,
 	stream_json::{ArgSnapshot, EditEntry},
@@ -643,86 +643,135 @@ fn section_move_destination(section: &str) -> Option<&str> {
 		.strip_prefix(MOVE_TO_MARKER)
 }
 
-/// What the operations read so far put into each path that still holds it, in
+/// What the operations read so far put into each file that still holds it, in
 /// patch order: a move carries its source's text to the destination, and text
 /// written to the source path afterwards stays out.
-#[derive(Default)]
-struct LiveText<'a>(Vec<(PathBuf, Cow<'a, str>)>);
+struct LiveText<'a> {
+	roots: Option<PathRoots<'a>>,
+	/// Canonical working directory; empty without `roots`.
+	cwd:   PathBuf,
+	texts: Vec<(NamedFile, Cow<'a, str>)>,
+}
 
 impl<'a> LiveText<'a> {
-	fn write(&mut self, path: &str, text: Cow<'a, str>) {
-		self.0.push((unrooted_key(path), text));
+	fn new(roots: Option<PathRoots<'a>>) -> Self {
+		let cwd = roots.map_or_default(|roots| canonical_key(roots.cwd));
+		Self { roots, cwd, texts: Vec::new() }
+	}
+
+	/// The file an operation on `path` reads. One an earlier operation created
+	/// is not on disk yet, but not missing either.
+	fn existing(&self, path: &str) -> NamedFile {
+		let mut file = NamedFile::new(path, self.roots);
+		if self
+			.texts
+			.iter()
+			.any(|(known, _)| known.recovery.is_none() && known.key == file.key)
+		{
+			file.recovery = None;
+		}
+		file
+	}
+
+	/// Records `text` in the file at `path`, which `op` creates or edits.
+	fn write(&mut self, path: &str, op: Operation, text: Cow<'a, str>) {
+		let file = if op == Operation::Create {
+			NamedFile { recovery: None, ..NamedFile::new(path, self.roots) }
+		} else {
+			self.existing(path)
+		};
+		self.texts.push((file, text));
 	}
 
 	fn delete(&mut self, path: &str) {
-		let deleted = unrooted_key(path);
-		self.0.retain(|(key, _)| *key != deleted);
+		let deleted = self.existing(path);
+		self.texts.retain(|(file, _)| file.key != deleted.key);
 	}
 
-	/// Moves `from` to `to` and returns the text the destination receives. A
-	/// spelling that only may name `from` is carried too, but stays where it is.
+	/// Moves `from` to `to` and returns the text the destination receives. Text
+	/// a missing path only may have put into `from` is carried too, but stays
+	/// where it is.
 	fn rename(&mut self, from: &str, to: &str) -> String {
-		let source = unrooted_key(from);
-		let mut carried = String::new();
-		for (_, text) in self
-			.0
+		let source = self.existing(from);
+		let carried = self
+			.texts
 			.iter()
-			.filter(|(key, _)| may_name_same_file(key, &source))
-		{
-			if !carried.is_empty() {
-				carried.push('\n');
-			}
-			carried.push_str(text);
-		}
-		self.0.retain(|(key, _)| *key != source);
-		if !carried.is_empty() {
-			self.write(to, Cow::Owned(carried.clone()));
-		}
+			.filter(|(file, text)| !text.is_empty() && file.may_be(&source, &self.cwd))
+			.map(|(_, text)| text.as_ref())
+			.collect::<Vec<_>>()
+			.join("\n");
+		self.texts.retain(|(file, _)| file.key != source.key);
+		self.write(to, Operation::Create, Cow::Owned(carried.clone()));
 		carried
 	}
 }
 
-fn inspect_entries(input: &str) -> Inspection {
+fn inspect_entries(input: &str, roots: Option<PathRoots<'_>>) -> Inspection {
 	let paths = envelope_paths(input).map(str::to_owned).collect::<Vec<_>>();
 	let body_end = envelope_body_end(input);
 	let headers = section_headers(input, body_end);
 	let mut sections = Vec::new();
-	let mut moved_sections = Vec::new();
-	let mut live = LiveText::default();
-	for (index, (path, start)) in headers.iter().enumerate() {
-		let end = headers.get(index + 1).map_or(body_end, |(_, next)| *next);
-		let text = super::section_text(&input[*start..end]);
-		super::push_section(&mut sections, path, text);
-		if text.starts_with(DELETE_FILE_MARKER) {
-			live.delete(path);
-			continue;
-		}
-		live.write(path, Cow::Borrowed(text));
-		if let Some(destination) = section_move_destination(text) {
-			moved_sections.push((destination, live.rename(path, destination)));
-		}
-	}
-	for (destination, text) in moved_sections {
-		super::push_section(&mut sections, destination, &text);
-	}
+	let texts = headers
+		.iter()
+		.enumerate()
+		.map(|(index, (path, start))| {
+			let end = headers.get(index + 1).map_or(body_end, |(_, next)| *next);
+			let text = super::section_text(&input[*start..end]);
+			super::push_section(&mut sections, path, text);
+			(path, text)
+		})
+		.collect::<Vec<_>>();
 	let entries = parse_apply_patch(input)
 		.or_else(|_| parse_apply_patch_streaming(input))
 		.unwrap_or_default();
-	let mut digests = Vec::<(String, String)>::new();
-	let mut live = LiveText::default();
-	let mut file_ops = Vec::new();
-	for entry in entries {
-		if let Some(diff) = &entry.diff {
-			let added = super::added_lines(diff.split('\n')).unwrap_or_default();
-			if !added.is_empty() {
-				super::push_section(&mut digests, &entry.path, &added);
-				live.write(&entry.path, Cow::Owned(added));
+	// Only a move reads what the other operations wrote.
+	if texts
+		.iter()
+		.any(|(_, text)| section_move_destination(text).is_some())
+	{
+		let mut live = LiveText::new(roots);
+		for (path, text) in texts {
+			if text.starts_with(DELETE_FILE_MARKER) {
+				live.delete(path);
+				continue;
+			}
+			let op = if text.starts_with(ADD_FILE_MARKER) {
+				Operation::Create
+			} else {
+				Operation::Update
+			};
+			live.write(path, op, Cow::Borrowed(text));
+			if let Some(destination) = section_move_destination(text) {
+				super::push_section(&mut sections, destination, &live.rename(path, destination));
 			}
 		}
+	}
+	let mut live = entries
+		.iter()
+		.any(|entry| entry.rename.is_some())
+		.then(|| LiveText::new(roots));
+	let mut digests = Vec::<(String, String)>::new();
+	let mut file_ops = Vec::new();
+	for entry in entries {
 		if entry.op == Operation::Delete {
-			live.delete(&entry.path);
-			file_ops.push(FileOpIntent::Delete { path: entry.path.clone() });
+			if let Some(live) = &mut live {
+				live.delete(&entry.path);
+			}
+			file_ops.push(FileOpIntent::Delete { path: entry.path });
+			continue;
 		}
+		let added = entry
+			.diff
+			.as_ref()
+			.and_then(|diff| super::added_lines(diff.split('\n')))
+			.unwrap_or_default();
+		if !added.is_empty() {
+			super::push_section(&mut digests, &entry.path, &added);
+		}
+		let Some(live) = &mut live else {
+			continue;
+		};
+		live.write(&entry.path, entry.op, Cow::Owned(added));
 		if let Some(rename) = entry.rename {
 			let carried = live.rename(&entry.path, &rename);
 			if !carried.is_empty() {
@@ -810,10 +859,11 @@ impl ModeEngine for ApplyPatchEngine {
 	}
 
 	fn inspect(&self, args: &ArgSnapshot) -> Inspection {
-		let Some(input) = args.input.as_deref() else {
-			return Inspection::default();
-		};
-		inspect_entries(input)
+		inspect_entries(args.input.as_deref().unwrap_or_default(), None)
+	}
+
+	fn inspect_in(&self, args: &ArgSnapshot, roots: PathRoots<'_>) -> Inspection {
+		inspect_entries(args.input.as_deref().unwrap_or_default(), Some(roots))
 	}
 }
 
@@ -840,6 +890,7 @@ mod tests {
 		let inspected = inspect_entries(
 			"*** Begin Patch\n*** Update File: a.ts\n@@\n *** Add File: phantom.ts\n-old\n+new\n*** \
 			 Add File: b.ts\n+hello\n*** End Patch",
+			None,
 		);
 		assert_eq!(inspected.paths, ["a.ts", "b.ts"]);
 	}
@@ -849,6 +900,7 @@ mod tests {
 		let inspected = inspect_entries(
 			"<<EOF\n*** Begin Patch\n  *** Add File: a.ts\n+hello\n  *** Update File: \
 			 b.ts\n@@\n-old\n+new\n*** End Patch\nEOF",
+			None,
 		);
 		assert_eq!(inspected.paths, ["a.ts", "b.ts"]);
 	}

@@ -992,7 +992,10 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		if (cached?.mode === this.mode) return cached.inspection;
 		let inspection: EditInspection;
 		try {
-			inspection = editInspect(this.mode, JSON.stringify(args ?? {}));
+			inspection = editInspect(this.mode, JSON.stringify(args ?? {}), {
+				cwd: this.session.cwd,
+				homeDir: os.homedir(),
+			});
 		} catch {
 			inspection = { paths: [], entries: [], fileOps: [], sections: [] };
 		}

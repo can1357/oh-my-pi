@@ -1,6 +1,6 @@
 //! The five edit-mode engines.
 
-use crate::engine::{EditMode, FileOpIntent, ModeEngine};
+use crate::engine::{EditMode, ModeEngine};
 
 pub mod apply_patch;
 pub mod hashline;
@@ -70,23 +70,4 @@ pub(crate) fn push_section(sections: &mut Vec<(String, String)>, path: &str, tex
 /// spaces belong to the last row (a removed Markdown hard break, say) and stay.
 pub(crate) fn section_text(span: &str) -> &str {
 	span.trim_start().trim_end_matches(['\n', '\r'])
-}
-
-/// Gives each move destination its source's merged per-path value (section
-/// text or added-line digest). Only for payloads that merge every section of
-/// a path before the move applies, so the destination receives all of them.
-pub(crate) fn pair_move_destinations(
-	values: &mut Vec<(String, String)>,
-	file_ops: &[FileOpIntent],
-) {
-	for op in file_ops {
-		if let FileOpIntent::Move { from, to } = op
-			&& let Some(text) = values
-				.iter()
-				.find(|(path, _)| path == from)
-				.map(|(_, text)| text.clone())
-		{
-			push_section(values, to, &text);
-		}
-	}
 }

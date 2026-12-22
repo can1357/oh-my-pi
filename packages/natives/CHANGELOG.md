@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `sections` to `editInspect()` results: each touched file's part of a multi-file edit payload, so pre-execution rules can judge one file at a time ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+- Added `sections` to `editInspect()` results: each touched file's part of a multi-file edit payload, so pre-execution rules can judge one file at a time. With the new optional `roots` argument, paths resolve as in an edit session ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.9] - 2026-12-22
 

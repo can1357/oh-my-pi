@@ -8,7 +8,10 @@
 
 use std::path::PathBuf;
 
-use crate::{error::EditError, files::FileSource, store::EditStore, stream_json::ArgSnapshot};
+use crate::{
+	error::EditError, files::FileSource, path_policy::PathRoots, store::EditStore,
+	stream_json::ArgSnapshot,
+};
 
 /// The edit variants the tool exposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -288,6 +291,15 @@ pub trait ModeEngine: Send + Sync {
 		store: &EditStore,
 	) -> Result<Vec<StagedFile>, EditError>;
 
-	/// Static projection of the payload (no file reads).
+	/// Static projection of the payload (no filesystem access): paths are
+	/// compared as authored.
 	fn inspect(&self, args: &ArgSnapshot) -> Inspection;
+
+	/// [`Self::inspect`] with paths resolved the way [`Self::stage`] resolves
+	/// them, so a move destination also gets the text written to its source
+	/// under another spelling. Reads no file content; a payload that moves
+	/// files has its paths looked up on disk.
+	fn inspect_in(&self, args: &ArgSnapshot, _roots: PathRoots<'_>) -> Inspection {
+		self.inspect(args)
+	}
 }

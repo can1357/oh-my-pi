@@ -3040,10 +3040,14 @@ export interface EditFilePreview {
 export declare function editGrammar(mode: string): string | null
 
 /**
- * Inspect `argsJson` (the JSON-serialized, possibly partial tool args)
- * without touching the filesystem.
+ * Inspect `argsJson` (the JSON-serialized, possibly partial tool args).
+ *
+ * With `roots`, paths resolve the way an edit session resolves them, so a move
+ * destination also gets what the payload writes to its source under another
+ * spelling; that looks up the paths of a payload that moves files on disk.
+ * Without `roots` nothing touches the filesystem.
  */
-export declare function editInspect(mode: string, argsJson: string): EditInspection
+export declare function editInspect(mode: string, argsJson: string, roots?: EditInspectRoots | undefined | null): EditInspection
 
 /**
  * Static projection of a payload: target paths, per-file digests, delete/move
@@ -3054,6 +3058,12 @@ export interface EditInspection {
   entries: Array<EditMatcherEntry>
   fileOps: Array<EditFileOpIntent>
   sections: Array<EditMatcherSection>
+}
+
+/** The directories an inspected payload's paths resolve against. */
+export interface EditInspectRoots {
+  cwd: string
+  homeDir: string
 }
 
 /** `(path, added-lines digest)` for stream matchers. */

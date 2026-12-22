@@ -44,7 +44,7 @@ use omp_edit::{
 	EditError, EditMode, EditResult, Location, PathPolicy, Resolved, Session, UrlAnswer,
 	diff_string::{BlockContextSource, LineDiff, generate_diff_string},
 	modes::{hashline, sloppy},
-	path_policy::{RecoveryGlob, canonical_key},
+	path_policy::{PathRoots, RecoveryGlob, canonical_key},
 	session::{ApplyRequest, EditWriter, PreviewBatch, SessionConfig, WriteRequest, WriteResponse},
 	store,
 	stream_json::snapshot_from_text,
@@ -944,14 +944,35 @@ pub struct EditInspection {
 	pub sections: Vec<EditMatcherSection>,
 }
 
-/// Inspect `argsJson` (the JSON-serialized, possibly partial tool args)
-/// without touching the filesystem.
+/// The directories an inspected payload's paths resolve against.
+#[napi(object)]
+pub struct EditInspectRoots {
+	pub cwd:      String,
+	pub home_dir: String,
+}
+
+/// Inspect `argsJson` (the JSON-serialized, possibly partial tool args).
+///
+/// With `roots`, paths resolve the way an edit session resolves them, so a move
+/// destination also gets what the payload writes to its source under another
+/// spelling; that looks up the paths of a payload that moves files on disk.
+/// Without `roots` nothing touches the filesystem.
 #[napi]
-pub fn edit_inspect(mode: String, args_json: String) -> Result<EditInspection> {
+pub fn edit_inspect(
+	mode: String,
+	args_json: String,
+	roots: Option<EditInspectRoots>,
+) -> Result<EditInspection> {
 	let mode = parse_mode(&mode)?;
 	let snapshot = snapshot_from_text(&args_json, false, true);
 	let engine = omp_edit::modes::engine_for(mode, true, 0.95, false, 0);
-	let inspection = engine.inspect(&snapshot);
+	let inspection = match &roots {
+		Some(roots) => engine.inspect_in(&snapshot, PathRoots {
+			cwd:      Path::new(&roots.cwd),
+			home_dir: Path::new(&roots.home_dir),
+		}),
+		None => engine.inspect(&snapshot),
+	};
 	Ok(EditInspection {
 		paths:    inspection.paths,
 		entries:  inspection
