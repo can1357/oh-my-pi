@@ -545,6 +545,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				cancelPreflight();
 				throw new Error(`Tool "${this.tool.name}" requires approval, but ${context.approvalUnavailable}.`);
 			}
+			const approvalSession = this.runner.sessionId;
+			const approvalCwd = this.runner.cwd;
 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
 			if (
 				scheduledCall?.id === toolCallId &&
@@ -657,6 +659,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			if (answer === "deny") {
 				cancelPreflight();
 				throw new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`);
+			}
+			if (approvalSession !== this.runner.sessionId || approvalCwd !== this.runner.cwd) {
+				cancelPreflight();
+				throw new Error("Session or working directory changed while awaiting tool approval");
 			}
 			if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
 			if (typeof answer === "object" && approvalGrants) {

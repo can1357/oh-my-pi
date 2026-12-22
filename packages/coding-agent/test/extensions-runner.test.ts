@@ -1698,6 +1698,29 @@ describe("ExtensionRunner", () => {
 			expect(select).toHaveBeenCalledTimes(1);
 		});
 
+		for (const change of ["session", "working directory"]) {
+			it(`discards a pending session grant after a change of ${change}`, async () => {
+				const runner = bareRunner();
+				const executed: unknown[] = [];
+				const tool = promptTool(executed);
+				const run = (id: string) =>
+					wrap(tool, runner).execute(id, { command: "echo test" }, undefined, undefined, toolContext());
+				let prompts = 0;
+				selectWith(runner, async (_title: string, options: string[]) => {
+					if (++prompts > 1) return "Approve";
+					if (change === "session") await sessionManager.newSession();
+					else await sessionManager.moveTo(tempDir.path());
+					return options[1];
+				});
+
+				await expect(run("pending")).rejects.toThrow("changed while awaiting tool approval");
+				expect(executed).toEqual([]);
+				await run("retry");
+				expect(prompts).toBe(2);
+				expect(executed).toEqual([{ command: "echo test" }]);
+			});
+		}
+
 		it("approving for this session skips later mode prompts of that tool and tier, until the session changes", async () => {
 			const runner = bareRunner();
 			const select = vi.fn(async (_title: string, options: string[]) => options[1]);
