@@ -6,6 +6,7 @@
 
 - `/login fireworks-nexus` signs in to a Fireworks Nexus plan, and `omp usage` shows its 5-hour and monthly limits ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 - `startAuthGateway` accepts `exposeCredentialId` to name the stored credential that served an inference response (on a stream, its first output) in `x-omp-credential-id`; off by default ([#23871](https://github.com/can1357/oh-my-pi/pull/23871) by [@Xytronix](https://github.com/Xytronix)).
+- Added the `ollama-systemone` judgment API for decision models on Ollama and Ollama Cloud, with image support ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
 
 ## [19.8.9] - 2026-12-22
 
