@@ -17,10 +17,13 @@ import {
 	parseIsolationBackend,
 	type WorktreeBaseline,
 } from "@oh-my-pi/pi-coding-agent/task/worktree";
+import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { readRetainedMountBackend } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
+import { nativeWorkspace, runIsolatedSubprocess } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { executorOptions, taskResult } from "../helpers/Ucodingagen10";
 
 const tempDirs: string[] = [];
 const isWindows = process.platform === "win32";
@@ -250,6 +253,24 @@ describe("worktree isolation helpers", () => {
 			});
 		});
 
+		// Two omp processes can run the same agent id on one repo at once.
+		it("gives each isolation of the same repo and id its own workspace", async () => {
+			await withRcopyIsolation(async () => {
+				const first = await ensureIsolation(repo, "SameId");
+				await writeFiles(first.mergedDir, { "work.txt": "first\n" });
+				const second = await ensureIsolation(repo, "SameId");
+				await writeFiles(second.mergedDir, { "work.txt": "second\n" });
+
+				expect(second.mergedDir).not.toBe(first.mergedDir);
+				expect(await fs.readFile(path.join(first.mergedDir, "work.txt"), "utf8")).toBe("first\n");
+
+				await cleanupIsolation(first);
+				expect(await Bun.file(path.join(first.mergedDir, "work.txt")).exists()).toBe(false);
+				expect(await fs.readFile(path.join(second.mergedDir, "work.txt"), "utf8")).toBe("second\n");
+				await cleanupIsolation(second);
+			});
+		});
+
 		describe("after rewinding the shared fixture", () => {
 			beforeEach(async () => {
 				await Promise.all([runGit(repo, ["reset", "-q", "--hard", initialSha]), runGit(repo, ["stash", "clear"])]);
@@ -316,7 +337,8 @@ describe("worktree isolation helpers", () => {
 					// Task branches stay behind in the shared fixture; their names are unique per test.
 					const taskId = `older-parent-${agentCommits}`;
 					const branchName = `omp/task/${taskId}`;
-					expect((await commitToBranch(iso, baseline, taskId, "older parent"))?.branchName).toBe(branchName);
+					const committed = await commitToBranch(iso, baseline, taskId, branchName, "older parent");
+					expect(committed?.branchName).toBe(branchName);
 					expect(await runGit(repo, ["diff", "--name-status", baselineSha, branchName])).toBe(expected);
 					if (agentCommits) expect(await runGit(repo, ["show", `${branchName}:merged.txt`])).toBe("agent edit");
 				},
@@ -595,7 +617,13 @@ describe("detachGitDir", () => {
 				await runGit(root, ["add", "packages/module"]);
 				expect((await captureDeltaPatch(root, baseline)).rootPatch).toContain(moduleCommit);
 				if (backend === "rcopy") {
-					const committed = await commitToBranch(root, baseline, "recursive-submodule-pin", "submodule pin");
+					const committed = await commitToBranch(
+						root,
+						baseline,
+						"recursive-submodule-pin",
+						"omp/task/recursive-submodule-pin",
+						"submodule pin",
+					);
 					branchName = committed?.branchName ?? "";
 					expect(branchName).not.toBe("");
 				}
@@ -779,8 +807,8 @@ describe("commitToBranch preserves agent commits", () => {
 
 	type AiMessage = (diff: string) => Promise<string | null>;
 	async function commitTask(baseline: WorktreeBaseline, taskId: string, aiMessage?: AiMessage): Promise<string> {
-		const result = await commitToBranch(isolation, baseline, taskId, undefined, aiMessage);
 		const branch = `omp/task/${taskId}`;
+		const result = await commitToBranch(isolation, baseline, taskId, branch, undefined, aiMessage);
 		expect(result?.branchName).toBe(branch);
 		expect(result?.baseSha).toBe(baseline.root.headCommit);
 		return branch;
@@ -809,7 +837,41 @@ describe("commitToBranch preserves agent commits", () => {
 	});
 
 	it("returns null when nothing changed in isolation", async () => {
-		expect(await commitToBranch(isolation, await captureBaseline(parent), "empty", undefined)).toBeNull();
+		const baseline = await captureBaseline(parent);
+		expect(await commitToBranch(isolation, baseline, "empty", "omp/task/empty", undefined)).toBeNull();
+	});
+
+	it("keeps the branch of each run when two runs share an agent id", async () => {
+		await withRcopyIsolation(async () => {
+			const artifactsDir = await tmp("same-id-artifacts");
+			const id = "SameIdBranch";
+			const succeeded = taskResult(id, "task", { output: "done", durationMs: 1, requests: 0 });
+			const run = async (content: string) => {
+				vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+					await writeFiles(options.worktree ?? "", { "work.txt": content });
+					return succeeded;
+				});
+				const result = await runIsolatedSubprocess({
+					baseOptions: executorOptions(id, { cwd: parent, keepAlive: false }),
+					context: { repoRoot: parent },
+					openWorkspace: nativeWorkspace(undefined),
+					agentId: id,
+					mergeMode: "branch",
+					artifactsDir,
+					buildFailureResult: error => ({ ...succeeded, exitCode: 1, error: String(error) }),
+				});
+				expect(result.error).toBeUndefined();
+				return result.branchName ?? "";
+			};
+
+			const first = await run("first\n");
+			const second = await run("second\n");
+
+			const branches = await runGit(parent, ["for-each-ref", "--format=%(refname:short)", "refs/heads/omp/task"]);
+			expect(branches.split("\n").sort()).toEqual([first, second].sort());
+			expect(await runGit(parent, ["show", `${first}:work.txt`])).toBe("first");
+			expect(await runGit(parent, ["show", `${second}:work.txt`])).toBe("second");
+		});
 	});
 
 	// #3842: merged commits keep the agent's exact messages, not an AI summary.
@@ -913,7 +975,7 @@ describe("commitToBranch preserves agent commits", () => {
 		const baseline = await captureIsolationBaseline(isolation, parent);
 
 		await fs.writeFile(path.join(isolation, ".beads.gate.lock"), "pid 3\n");
-		const result = await commitToBranch(isolation, baseline, "modified-lock", undefined);
+		const result = await commitToBranch(isolation, baseline, "modified-lock", "omp/task/modified-lock", undefined);
 
 		expect(result?.rootPatch ?? "").toContain("+pid 3");
 		expect(result?.branchName).toBe("omp/task/modified-lock");

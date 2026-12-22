@@ -20,8 +20,7 @@
  * Each workspace keeps a record of its checkout ({@link OVNFS_CHECKOUT_FILE}) in the
  * run's task-isolation dir, beside the owner marker, so `omp worktree clear`
  * removes the checkouts of runs that crashed ({@link releaseOvnfsCheckout}).
- * The record stays until removal is confirmed: a failed removal keeps it, and
- * reusing the slot moves it aside instead of deleting it.
+ * The record stays until removal is confirmed: a failed removal keeps it.
  *
  * The checkouts record the session that spawned the run (`ovnfs ls` SESSION).
  *
@@ -40,7 +39,7 @@ import { type CheckoutRecord, OVNFS_CHECKOUT_FILE, releaseOvnfsCheckout } from "
 import type { IsolationWorkspace, OpenWorkspace, RetainedWorkspace, WorkspaceStart } from "./isolation-runner";
 import { vacateIsolationSlot } from "./isolation-runner";
 import { writeIsolationOwner } from "./isolation-ownership";
-import { captureIsolationBaseline, taskIsolationBaseDir, type WorktreeBaseline } from "./worktree";
+import { captureIsolationBaseline, createTaskIsolationDir, type WorktreeBaseline } from "./worktree";
 
 /** The part of ovnfs's `diff` reply used here. */
 interface DiffReply {
@@ -151,7 +150,7 @@ class OvnfsWorkspace implements IsolationWorkspace {
 		}
 	}
 
-	/** The checkout stays where it is; its record leaves the deterministic slot so a later run with this id keeps it. */
+	/** The checkout stays where it is; its record moves to a `.retained-*` dir like a native workspace kept for recovery. */
 	async retain(): Promise<RetainedWorkspace> {
 		this.baseDir = (await vacateIsolationSlot(this.baseDir)) ?? this.baseDir;
 		return { dir: this.dir, sidecarOk: true };
@@ -183,66 +182,20 @@ async function startingCapture(
 }
 
 /**
- * Create task-isolation dir `baseDir` and report true, or report false when it
- * already exists (a previous run's slot, to release and empty first). One
- * `mkdir` in the usual case, where no run used the slot before.
- */
-async function claimFreeSlot(baseDir: string): Promise<boolean> {
-	try {
-		await fs.mkdir(baseDir);
-		return true;
-	} catch (err) {
-		const code = (err as NodeJS.ErrnoException).code;
-		if (code === "EEXIST") return false;
-		if (code !== "ENOENT") throw err;
-	}
-	// The isolation root itself is missing.
-	await fs.mkdir(path.dirname(baseDir), { recursive: true });
-	return claimFreeSlot(baseDir);
-}
-
-/**
  * Workspaces that are ovnfs checkouts of the repository, opened through the ovnfs
  * executable `command` for runs that session `session` spawns. Failures say
  * what is wrong with ovnfs; there is no silent fallback to native isolation.
  */
 export function ovnfsWorkspace(command: string, session?: string): OpenWorkspace {
 	return async (repoRoot, agentId) => {
-		const baseDir = taskIsolationBaseDir(repoRoot, agentId);
-		if (!(await claimFreeSlot(baseDir))) {
-			// A dead run with this id may still record a checkout. Reusing the slot
-			// deletes that record, so a removal that fails has to move the record
-			// and its owner marker aside first — or leave them and refuse the slot.
-			try {
-				await releaseOvnfsCheckout(baseDir);
-			} catch (err) {
-				const message = err instanceof Error ? err.message : String(err);
-				const preserved = await vacateIsolationSlot(baseDir);
-				if (!preserved) {
-					logger.warn("releasing a stale ovnfs checkout failed", {
-						dir: baseDir,
-						error: message,
-					});
-					throw new Error(
-						`ovnfs isolation failed: could not release the previous checkout (${message}); its record was kept for \`omp worktree clear\` (set isolation.backend to a native backend to bypass ovnfs)`,
-					);
-				}
-				logger.warn("moved a stale ovnfs checkout record aside after removal failed", {
-					dir: baseDir,
-					preserved,
-					error: message,
-				});
-			}
-			await fs.rm(baseDir, { recursive: true, force: true });
-			await fs.mkdir(baseDir, { recursive: true });
-		}
-		await writeIsolationOwner(baseDir, agentId);
+		const baseDir = await createTaskIsolationDir(repoRoot, agentId);
 		const checkout = checkoutName(agentId);
 		// The record is written once the daemon is reachable and before `new`
 		// returns, so a crash or a lost reply still names the checkout. It is
 		// deleted only after removal is confirmed.
 		let recorded = false;
 		try {
+			await writeIsolationOwner(baseDir, agentId);
 			await startDaemon(command);
 			const record: CheckoutRecord = { command, checkout };
 			await Bun.write(path.join(baseDir, OVNFS_CHECKOUT_FILE), JSON.stringify(record));

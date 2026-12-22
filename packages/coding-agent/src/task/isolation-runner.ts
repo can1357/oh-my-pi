@@ -140,6 +140,15 @@ async function rescueTaskBranch(repoRoot: string, branchName: string, baseSha: s
 	return undefined;
 }
 
+/**
+ * Name of the branch one isolated run commits to. The token keeps runs with the
+ * same agent id, possibly in another omp process, off each other's branch, so
+ * call it once per run.
+ */
+export function taskBranchName(agentId: string): string {
+	return `omp/task/${agentId}-${crypto.randomUUID().slice(0, 8)}`;
+}
+
 /** Resolved repo shared by every isolated spawn in a single call. */
 export interface IsolationContext {
 	repoRoot: string;
@@ -207,7 +216,7 @@ export interface IsolatedRunOptions {
 	context: IsolationContext;
 	/** Materialises the run's workspace: {@link nativeWorkspace} or `ovnfsWorkspace` (`./ovnfs`). */
 	openWorkspace: OpenWorkspace;
-	/** Stable id used as the isolation worktree namespace and as the branch suffix. */
+	/** Stable id the run's artifacts and registry record are kept under; also part of its {@link taskBranchName}. */
 	agentId: string;
 	/** Merge mode driving how changes are captured ("branch" commits, "patch" diffs). */
 	mergeMode: "patch" | "branch";
@@ -346,16 +355,14 @@ async function trackChanges(workspace: IsolationWorkspace, repoRoot: string): Pr
 }
 
 /**
- * Move a retained isolation workspace out of its deterministic
- * (`repoRoot` + agent id) slot into a globally unique sibling, so a later
- * isolated run with the same id cannot wipe it: `ensureIsolation`
- * unconditionally removes the deterministic base dir before writing its
- * owner marker. The owner marker, `m` mount, and backend sidecar move along,
- * so `omp worktree clear` still classifies and reclaims the workspace with
- * native teardown. Backends needing it (mounts, Btrfs subvolumes) record the
- * sidecar BEFORE the move so it travels atomically — a crash between rename
- * and a later write would leave a mounted workspace with a dead owner and
- * no metadata, and cleanup would traverse the live mount.
+ * Move a retained isolation workspace to a `.retained-*` sibling, so its path
+ * tells work kept for recovery apart from a crashed run's leftover. The owner
+ * marker, `m` mount, and backend sidecar move along, so `omp worktree clear`
+ * still classifies and reclaims the workspace with native teardown. Backends
+ * needing it (mounts, Btrfs subvolumes) record the sidecar BEFORE the move so
+ * it travels atomically — a crash between rename and a later write would leave
+ * a mounted workspace with a dead owner and no metadata, and cleanup would
+ * traverse the live mount.
  */
 export interface RetainedWorkspace {
 	/** Workspace path to report (unique sibling on success, original dir when the move fails). */
@@ -389,14 +396,14 @@ export async function retainIsolationWorkspace(
 }
 
 /**
- * Move a task-isolation base dir out of its deterministic slot into a unique
- * sibling and return the sibling, or `undefined` when the move keeps failing
- * (the workspace then stays where it is).
+ * Move a task-isolation base dir to a unique `.retained-*` sibling and return
+ * the sibling, or `undefined` when the move keeps failing (the workspace then
+ * stays where it is).
  */
 export async function vacateIsolationSlot(baseDir: string): Promise<string | undefined> {
 	const retainedBase = `${baseDir}.retained-${Date.now().toString(36)}-${Math.floor(Math.random() * 2 ** 32).toString(16)}`;
 	// A valid move can still fail transiently (Windows AV/indexer locks);
-	// retry briefly before conceding the deterministic slot.
+	// retry briefly before leaving the workspace in place.
 	for (let attempt = 0; attempt < 3; attempt++) {
 		try {
 			await fs.rename(baseDir, retainedBase);
@@ -476,7 +483,7 @@ function renderIsolationError(context: IsolationErrorContext): string {
 /**
  * Run a subagent inside an isolation worktree and capture its changes.
  *
- * Branch mode: on success, commits the diff onto `omp/task/${agentId}` and
+ * Branch mode: on success, commits the diff onto the run's {@link taskBranchName} and
  * returns `branchName` + `nestedPatches` (+ `nestedPatchPaths`). On commit
  * failure the still-live isolation diff is written to
  * `${artifactsDir}/${agentId}.patch`, the task branch is kept when it already
@@ -500,6 +507,8 @@ function renderIsolationError(context: IsolationErrorContext): string {
  * sibling and its path is named in the resulting error.
  */
 export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<SingleResult> {
+	/** Shared by the run-end commit and a kept-alive agent's release commit. */
+	const branchName = taskBranchName(opts.agentId);
 	let changes: RunChanges | undefined;
 	/** Fingerprint of the delta already handed to the caller at run end; release only re-captures on change. */
 	let handedOff: bigint | number | undefined;
@@ -563,6 +572,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					workspace.dir,
 					await changes.baseline(),
 					opts.agentId,
+					branchName,
 					opts.description,
 					undefined,
 					capture.delta,
@@ -588,8 +598,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		return releasePromise;
 	};
 	try {
-		// The workspace slot is keyed by the id, and an agent holding the id owns the
-		// checkout there: the id must be free before the workspace opens. The launch
+		// The run's artifacts and registry record are keyed by the id, and an agent holding
+		// the id owns those: the id must be free before the workspace opens. The launch
 		// reserves the id in main's registry, in one step with checking that no other
 		// launch on any thread holds it, then asks whether the id is free while it
 		// holds that reservation.
@@ -638,6 +648,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					isolationDir,
 					baseline,
 					opts.agentId,
+					branchName,
 					opts.description,
 					opts.buildCommitMessage?.(),
 					await runChanges.delta(),
@@ -645,7 +656,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			} catch (mergeErr) {
 				// Agent succeeded but the branch commit failed. `commitToBranch`
 				// is not atomic: the clean-baseline path fetches the agent's
-				// commits into the parent ODB and creates `omp/task/<id>` before
+				// commits into the parent ODB and creates the task branch before
 				// it commits the leftover working-tree delta, so a throw from
 				// that trailing step leaves behind a branch that already holds
 				// every commit the agent made. The isolation worktree — the only
@@ -654,7 +665,6 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 				// recoverable merge conflict into permanent loss of committed
 				// work (#8868). Delete only when nothing is at stake. Without a
 				// baseline no branch was started.
-				const branchName = `omp/task/${opts.agentId}`;
 				const rescueBranch = baseline
 					? await rescueTaskBranch(opts.context.repoRoot, branchName, baseline.root.headCommit)
 					: undefined;
