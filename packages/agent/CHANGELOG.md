@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep an earlier successful read in context when rereading the same range returns only an end-of-file notice ([#23834](https://github.com/can1357/oh-my-pi/issues/23834), [#23852](https://github.com/can1357/oh-my-pi/pull/23852) by [@softsock](https://github.com/softsock)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Fixed

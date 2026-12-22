@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Rereading a range after a file shrinks no longer makes the original lines unavailable for comparison ([#23834](https://github.com/can1357/oh-my-pi/issues/23834), [#23852](https://github.com/can1357/oh-my-pi/pull/23852) by [@softsock](https://github.com/softsock)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
