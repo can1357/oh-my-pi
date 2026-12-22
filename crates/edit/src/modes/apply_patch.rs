@@ -773,20 +773,20 @@ mod tests {
 
 	#[test]
 	fn inspect_paths_skip_update_context_rows() {
-		let (paths, ..) = inspect_entries(
+		let inspected = inspect_entries(
 			"*** Begin Patch\n*** Update File: a.ts\n@@\n *** Add File: phantom.ts\n-old\n+new\n*** \
 			 Add File: b.ts\n+hello\n*** End Patch",
 		);
-		assert_eq!(paths, ["a.ts", "b.ts"]);
+		assert_eq!(inspected.paths, ["a.ts", "b.ts"]);
 	}
 
 	#[test]
 	fn inspect_paths_accept_indented_entry_headers() {
-		let (paths, ..) = inspect_entries(
+		let inspected = inspect_entries(
 			"<<EOF\n*** Begin Patch\n  *** Add File: a.ts\n+hello\n  *** Update File: \
 			 b.ts\n@@\n-old\n+new\n*** End Patch\nEOF",
 		);
-		assert_eq!(paths, ["a.ts", "b.ts"]);
+		assert_eq!(inspected.paths, ["a.ts", "b.ts"]);
 	}
 
 	#[test]
