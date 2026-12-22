@@ -2,7 +2,7 @@
 //! `sloppy`: Levenshtein similarity, whole-block fuzzy search,
 //! line-sequence placement, and context-line placement.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, cell::LazyCell, collections::HashMap};
 
 use xutf::{Text, UnitSet, Utf8};
 
@@ -153,17 +153,16 @@ fn collect_indexed_matches(
 	matches
 }
 
-fn sequence_result(
-	matches: &IndexedMatches,
+fn partial_sequence_result(
+	matches: IndexedMatches,
 	confidence: f64,
 	strategy: SequenceMatchStrategy,
-	ambiguous: bool,
 ) -> Option<SequenceSearchResult> {
 	Some(SequenceSearchResult {
 		index: Some(matches.first_match?),
 		confidence,
-		match_count: ambiguous.then_some(matches.match_count),
-		match_indices: ambiguous.then(|| matches.match_indices.clone()),
+		match_count: Some(matches.match_count),
+		match_indices: Some(matches.match_indices),
 		strategy: Some(strategy),
 	})
 }
@@ -826,61 +825,53 @@ fn strip_comment_prefix(line: &str) -> &str {
 	js_trim_start(without)
 }
 
-fn run_sequence_passes(
+fn strict_sequence_match(
 	lines: &[&str],
 	pattern: &[&str],
 	from: usize,
 	to: usize,
-	allow_fuzzy: bool,
-	lines_normalized: &[String],
-	pattern_normalized: &[String],
 ) -> Option<SequenceSearchResult> {
-	let exact =
-		collect_indexed_matches(from, to, |index| matches_at(lines, pattern, index, |a, b| a == b));
-	if let Some(result) = sequence_result(&exact, 1.0, SequenceMatchStrategy::Exact, false) {
-		return Some(result);
-	}
-	let trailing = collect_indexed_matches(from, to, |index| {
-		matches_at(lines, pattern, index, |a, b| js_trim_end(a) == js_trim_end(b))
-	});
-	if let Some(result) =
-		sequence_result(&trailing, 0.99, SequenceMatchStrategy::TrimTrailing, false)
-	{
-		return Some(result);
-	}
-	let trimmed = collect_indexed_matches(from, to, |index| {
-		matches_at(lines, pattern, index, |a, b| js_trim(a) == js_trim(b))
-	});
-	if let Some(result) = sequence_result(&trimmed, 0.98, SequenceMatchStrategy::Trim, false) {
-		return Some(result);
-	}
-	let comments = collect_indexed_matches(from, to, |index| {
-		matches_at(lines, pattern, index, |a, b| strip_comment_prefix(a) == strip_comment_prefix(b))
-	});
-	if let Some(result) =
-		sequence_result(&comments, 0.975, SequenceMatchStrategy::CommentPrefix, false)
-	{
-		return Some(result);
-	}
-	let unicode = collect_indexed_matches(from, to, |index| {
-		matches_at(lines, pattern, index, |a, b| normalize_unicode(a) == normalize_unicode(b))
-	});
-	if let Some(result) = sequence_result(&unicode, 0.97, SequenceMatchStrategy::Unicode, false) {
-		return Some(result);
-	}
-	if !allow_fuzzy {
-		return None;
-	}
-	let prefix = collect_indexed_matches(from, to, |index| {
-		matches_at(lines_normalized, pattern_normalized, index, |a, b| norm_starts_with(a, b))
-	});
-	if let Some(result) = sequence_result(&prefix, 0.965, SequenceMatchStrategy::Prefix, true) {
-		return Some(result);
-	}
-	let substring = collect_indexed_matches(from, to, |index| {
-		matches_at(lines_normalized, pattern_normalized, index, |a, b| norm_includes(a, b))
-	});
-	sequence_result(&substring, 0.94, SequenceMatchStrategy::Substring, true)
+	let first = |compare: fn(&str, &str) -> bool, confidence, strategy| {
+		let index =
+			(from..=to).find(|&index| matches_at(lines, pattern, index, |a, b| compare(a, b)))?;
+		Some(SequenceSearchResult {
+			index: Some(index),
+			confidence,
+			match_count: None,
+			match_indices: None,
+			strategy: Some(strategy),
+		})
+	};
+	first(|a, b| a == b, 1.0, SequenceMatchStrategy::Exact)
+		.or_else(|| {
+			first(|a, b| js_trim_end(a) == js_trim_end(b), 0.99, SequenceMatchStrategy::TrimTrailing)
+		})
+		.or_else(|| first(|a, b| js_trim(a) == js_trim(b), 0.98, SequenceMatchStrategy::Trim))
+		.or_else(|| {
+			first(
+				|a, b| strip_comment_prefix(a) == strip_comment_prefix(b),
+				0.975,
+				SequenceMatchStrategy::CommentPrefix,
+			)
+		})
+		.or_else(|| {
+			if pattern
+				.iter()
+				.chain(lines.get(from..)?)
+				.all(|line| line.is_ascii())
+			{
+				return None;
+			}
+			first(
+				|a, b| normalize_unicode(a) == normalize_unicode(b),
+				0.97,
+				SequenceMatchStrategy::Unicode,
+			)
+		})
+}
+
+fn normalize_sequence(lines: &[&str]) -> Vec<String> {
+	lines.iter().map(|line| normalize_for_fuzzy(line)).collect()
 }
 
 /// Locate `pattern` lines through the exact-to-character fallback ladder.
@@ -905,38 +896,37 @@ pub fn seek_sequence(
 	}
 	let max_start = lines.len() - pattern.len();
 	let search_start = if eof { max_start } else { start };
-	let lines_normalized: Vec<String> = lines.iter().map(|line| normalize_for_fuzzy(line)).collect();
-	let pattern_normalized: Vec<String> = pattern
-		.iter()
-		.map(|line| normalize_for_fuzzy(line))
-		.collect();
-	if let Some(result) = run_sequence_passes(
-		lines,
-		pattern,
-		search_start,
-		max_start,
-		allow_fuzzy,
-		&lines_normalized,
-		&pattern_normalized,
-	) {
+	let normalized = LazyCell::new(|| (normalize_sequence(lines), normalize_sequence(pattern)));
+	let run_passes = |from| {
+		let strict = strict_sequence_match(lines, pattern, from, max_start);
+		if strict.is_some() || !allow_fuzzy {
+			return strict;
+		}
+		let (lines, pattern) = &*normalized;
+		let prefix = collect_indexed_matches(from, max_start, |index| {
+			matches_at(lines, pattern, index, |a, b| norm_starts_with(a, b))
+		});
+		if let Some(result) = partial_sequence_result(prefix, 0.965, SequenceMatchStrategy::Prefix) {
+			return Some(result);
+		}
+		let substring = collect_indexed_matches(from, max_start, |index| {
+			matches_at(lines, pattern, index, |a, b| norm_includes(a, b))
+		});
+		partial_sequence_result(substring, 0.94, SequenceMatchStrategy::Substring)
+	};
+	if let Some(result) = run_passes(search_start) {
 		return result;
 	}
 	if eof
 		&& search_start > start
-		&& let Some(result) = run_sequence_passes(
-			lines,
-			pattern,
-			start,
-			max_start,
-			allow_fuzzy,
-			&lines_normalized,
-			&pattern_normalized,
-		) {
+		&& let Some(result) = run_passes(start)
+	{
 		return result;
 	}
 	if !allow_fuzzy {
 		return no_sequence_match(0.0, None);
 	}
+	let (lines_normalized, pattern_normalized) = &*normalized;
 
 	let mut best_score = 0.0;
 	let mut second_best_score = 0.0;
@@ -948,7 +938,7 @@ pub fn seek_sequence(
 			return;
 		}
 		for index in from..=to {
-			let score = fuzzy_score_at(&lines_normalized, &pattern_normalized, index, fuzzy_bail);
+			let score = fuzzy_score_at(lines_normalized, pattern_normalized, index, fuzzy_bail);
 			if score >= SEQUENCE_FUZZY_THRESHOLD {
 				fuzzy_matches.first_match.get_or_insert(index);
 				fuzzy_matches.match_count += 1;
@@ -1030,11 +1020,8 @@ pub fn find_closest_sequence_match(
 	}
 	let max_start = lines.len() - pattern.len();
 	let search_start = if eof { max_start } else { start };
-	let lines_normalized: Vec<String> = lines.iter().map(|line| normalize_for_fuzzy(line)).collect();
-	let pattern_normalized: Vec<String> = pattern
-		.iter()
-		.map(|line| normalize_for_fuzzy(line))
-		.collect();
+	let lines_normalized = normalize_sequence(lines);
+	let pattern_normalized = normalize_sequence(pattern);
 	let mut best_index = None;
 	let mut best_score = 0.0;
 	if search_start <= max_start {
@@ -1406,6 +1393,48 @@ pub fn replace_text(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn eof_partial_match_precedes_an_earlier_exact_match_only_when_fuzzy() {
+		let lines = ["return total", "return   total + tax;"];
+		let pattern = ["return total"];
+		let partial = seek_sequence(&lines, &pattern, 0, true, true);
+		assert_eq!(partial.strategy, Some(SequenceMatchStrategy::Prefix));
+		assert_eq!(partial.index, Some(1));
+		assert_eq!(partial.match_indices, Some(vec![1]));
+
+		let strict = seek_sequence(&lines, &pattern, 0, true, false);
+		assert_eq!(strict.strategy, Some(SequenceMatchStrategy::Exact));
+		assert_eq!(strict.index, Some(0));
+	}
+
+	#[test]
+	fn eof_retry_keeps_partial_matches_in_the_requested_range() {
+		let lines = ["return total", "return total + tax", "return\ttotal + fee", "end"];
+		let result = seek_sequence(&lines, &["return total"], 1, true, true);
+		assert_eq!(result.strategy, Some(SequenceMatchStrategy::Prefix));
+		assert_eq!(result.index, Some(1));
+		assert_eq!(result.match_count, Some(2));
+		assert_eq!(result.match_indices, Some(vec![1, 2]));
+	}
+
+	#[test]
+	fn unicode_in_the_pattern_can_match_an_ascii_hunk_without_fuzzy_matching() {
+		let result = seek_sequence(&["  value != 1", "end"], &["value ≠ 1", "end"], 0, false, false);
+		assert_eq!(result.index, Some(0));
+		assert_eq!(result.strategy, Some(SequenceMatchStrategy::Unicode));
+	}
+
+	#[test]
+	fn strict_sequence_uses_the_first_hit_of_the_strongest_pass() {
+		let lines = ["  let x", "let x", "let x"];
+		let result = seek_sequence(&lines, &["let x"], 0, false, true);
+		assert_eq!(result.strategy, Some(SequenceMatchStrategy::Exact));
+		assert_eq!(result.index, Some(1));
+		assert_eq!(result.match_count, None);
+		assert_eq!(result.match_indices, None);
+		assert_eq!(seek_sequence(&lines, &["let x"], 2, false, true).index, Some(2));
+	}
 
 	#[test]
 	fn fast_distances_match_reference_across_block_boundaries() {

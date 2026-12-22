@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Patch edits find exact and whitespace-only hunk matches faster on large files ([#23025](https://github.com/can1357/oh-my-pi/pull/23025) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
