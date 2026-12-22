@@ -12,7 +12,12 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../../src/async";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
-import { type EvalAgentBridgeOptions, type EvalAgentResult, runEvalAgent } from "../../src/eval/agent-bridge";
+import {
+	type EvalAgentBridgeOptions,
+	type EvalAgentResult,
+	releaseAgentHandles,
+	runEvalAgent,
+} from "../../src/eval/agent-bridge";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../../src/eval/bridge-timeout";
 import { runEvalCancel, runEvalStatus, runEvalWait } from "../../src/eval/handle-bridge";
 import { IdleTimeout } from "../../src/eval/idle-timeout";
@@ -870,6 +875,113 @@ describe("agent() through eval runtimes", () => {
 			].join("\n"),
 		);
 		expect(output).toEqual({ raised: "boom", values: ["ok", "boom"] });
+	});
+
+	it.each([
+		{
+			lang: "js" as const,
+			code: [
+				'const bad = await agent("bad");',
+				'const slow = await agent("slow");',
+				"while (!(await bad.done())) await Bun.sleep(5);",
+				"let timeoutName;",
+				"try {",
+				"    await wait([bad, slow], { timeout: 0.05 });",
+				"} catch (error) {",
+				"    timeoutName = error.name;",
+				"}",
+				"await Bun.sleep(50);",
+				"let waitError;",
+				"try {",
+				"    await wait([bad]);",
+				"} catch (error) {",
+				"    waitError = error.message;",
+				"}",
+				"const collected = await wait([bad], { raiseErrors: false });",
+				"let handleError;",
+				"try {",
+				"    await bad.wait();",
+				"} catch (error) {",
+				"    handleError = error.message;",
+				"}",
+				"return JSON.stringify({ badId: bad.id, timeoutName, waitError, collectedError: collected[0].message, handleError });",
+			].join("\n"),
+		},
+		{
+			lang: "py" as const,
+			code: [
+				"import json, time",
+				'bad = agent("bad")',
+				'slow = agent("slow")',
+				"while not bad.done():",
+				"    time.sleep(0.005)",
+				"try:",
+				"    wait([bad, slow], timeout=0.05)",
+				"except TimeoutError as error:",
+				"    timeout_name = type(error).__name__",
+				"time.sleep(0.05)",
+				"try:",
+				"    wait([bad])",
+				"except Exception as error:",
+				"    wait_error = str(error)",
+				"collected = wait([bad], raise_errors=False)",
+				"try:",
+				"    bad.wait()",
+				"except Exception as error:",
+				"    handle_error = str(error)",
+				'print(json.dumps({"badId": bad.id, "timeoutName": timeout_name, "waitError": wait_error, "collectedError": str(collected[0]), "handleError": handle_error}))',
+			].join("\n"),
+		},
+	])("preserves a settled failure across a timeout and eviction in $lang", async ({ lang, code }) => {
+		const env = evalEnv();
+		const manager = new AsyncJobManager({ retentionMs: 5_000, consumedResultEvictionMs: 0 });
+		jobManagers.add(manager);
+		env.session.asyncJobManager = manager;
+		env.session.getAgentId = () => "Main";
+		const consumedIds: string[] = [];
+		const origConsume = manager.consumeJobResults.bind(manager);
+		vi.spyOn(manager, "consumeJobResults").mockImplementation(ids => {
+			consumedIds.push(...ids);
+			const count = origConsume(ids);
+			releaseAgentHandles("Main", manager);
+			return count;
+		});
+		const slowGate = Promise.withResolvers<void>();
+		mockAgents();
+		spyRun(async options => {
+			if (options.assignment === "bad") {
+				return singleResult(options, { exitCode: 1, output: "", stderr: "boom", error: "boom" });
+			}
+			const onAbort = () => slowGate.resolve();
+			if (options.signal?.aborted) onAbort();
+			else options.signal?.addEventListener("abort", onAbort, { once: true });
+			try {
+				await slowGate.promise;
+			} finally {
+				options.signal?.removeEventListener("abort", onAbort);
+			}
+			return singleResult(options, { output: "slow-done" });
+		});
+		try {
+			const output = (await runCell(lang, code, env)) as
+				| { badId: string; timeoutName: string; waitError: string; collectedError: string; handleError: string }
+				| undefined;
+			if (!output) return;
+			expect(output).toEqual({
+				badId: output.badId,
+				timeoutName: "TimeoutError",
+				waitError: "boom",
+				collectedError: "boom",
+				handleError: "boom",
+			});
+			expect(consumedIds).toContain(output.badId);
+			expect(manager.getJob(output.badId)).toBeUndefined();
+			expect(() => runEvalStatus({ item: { kind: "agent", id: output.badId } }, { session: env.session })).toThrow(
+				"unknown agent handle",
+			);
+		} finally {
+			slowGate.resolve();
+		}
 	});
 
 	it("streams the latest enriched agent progress through onStatus before the cell finishes", async () => {

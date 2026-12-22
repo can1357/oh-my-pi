@@ -269,6 +269,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			this.id = id;
 			this._schema = schema;
 			this._result = HANDLE_UNSET;
+			this._error = HANDLE_UNSET;
 		}
 
 		async status() {
@@ -283,6 +284,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 		}
 
 		async wait(opts, ...rest) {
+			if (this._error !== HANDLE_UNSET) throw this._error;
 			if (this._result !== HANDLE_UNSET) return this._result;
 			const options = optionsArg("AgentHandle.wait", opts, rest, ["timeout"], "{ timeout }");
 			return (await wait([this], options))[0];
@@ -391,16 +393,28 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 	}
 
 	const resolveHandleSnapshot = (handle, snapshot) => {
-		const status = snapshot?.status ?? "failed";
+		const isObject = snapshot !== null && typeof snapshot === "object";
+		const rawStatus = isObject ? snapshot.status : undefined;
+		const status = rawStatus ?? "failed";
 		if (status === "running") throw timeoutError(`${handle.kind} handle ${handle.id} is still running`);
 		if (status === "failed" || status === "cancelled") {
-			throw new Error(snapshot?.error || `${handle.kind} handle ${handle.id} failed`);
+			const error = new Error((isObject && snapshot.error) || `${handle.kind} handle ${handle.id} failed`);
+			if ((rawStatus === "failed" || rawStatus === "cancelled") && !snapshot.unresolved) {
+				handle._error = error;
+			}
+			throw error;
 		}
-		const value = hasOwn(snapshot ?? {}, "data")
-			? snapshot.data
-			: handle._schema !== undefined
-				? JSON.parse(snapshot?.text ?? "")
-				: (snapshot?.text ?? "");
+		let value;
+		try {
+			value = hasOwn(snapshot, "data")
+				? snapshot.data
+				: handle._schema !== undefined
+					? JSON.parse(snapshot.text ?? "")
+					: (snapshot.text ?? "");
+		} catch (error) {
+			handle._error = error instanceof Error ? error : new Error(String(error));
+			throw handle._error;
+		}
 		handle._result = value;
 		return value;
 	};
@@ -426,11 +440,13 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 		const pendingIndexes = [];
 		for (let index = 0; index < items.length; index++) {
 			const handle = items[index];
-			if (handle._result === HANDLE_UNSET) {
+			if (handle._error !== HANDLE_UNSET) {
+				results[index] = handle._error;
+			} else if (handle._result !== HANDLE_UNSET) {
+				results[index] = handle._result;
+			} else {
 				pending.push({ kind: handle.kind, id: handle.id });
 				pendingIndexes.push(index);
-			} else {
-				results[index] = handle._result;
 			}
 		}
 		if (pending.length > 0) {

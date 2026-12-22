@@ -170,18 +170,25 @@ describe("python prelude", () => {
 		expect(output).toBe("TimeoutError completion handle completion-1 is still running\n");
 	});
 
-	it("caches settled sibling results before raising TimeoutError for a running handle", async () => {
+	it("caches settled sibling results and failures before raising TimeoutError for a running handle", async () => {
 		let nextAgent = 0;
 		let waitCalls = 0;
 		const { output } = await withBridge(
 			[
 				'slow = agent("slow")',
 				'fast = agent("fast")',
+				'failed = agent("failed")',
+				'cancelled = agent("cancelled")',
 				"try:",
-				"    wait([slow, fast], timeout=0.05)",
+				"    wait([slow, fast, failed, cancelled], timeout=0.05)",
 				"except TimeoutError as error:",
 				"    print('timed_out', type(error).__name__)",
-				"print('cached', wait([fast]))",
+				"cached = wait([fast, failed, cancelled], raise_errors=False)",
+				"print('cached', cached[0], type(cached[1]).__name__, str(cached[1]), type(cached[2]).__name__, str(cached[2]))",
+				"try:",
+				"    failed.wait()",
+				"except Exception as error:",
+				"    print('single', type(error).__name__, str(error))",
 			].join("\n"),
 			request => {
 				if (request.name === "__agent__") return { id: `agent-${++nextAgent}`, agent: "task" };
@@ -191,14 +198,52 @@ describe("python prelude", () => {
 						items: [
 							{ kind: "agent", id: "agent-1", status: "running" },
 							{ kind: "agent", id: "agent-2", status: "completed", text: "fast-done" },
+							{ kind: "agent", id: "agent-3", status: "failed", error: "boom" },
+							{ kind: "agent", id: "agent-4", status: "cancelled", error: "stopped" },
 						],
 					};
 				}
 				throw new Error(`unexpected bridge call: ${request.name}`);
 			},
 		);
-		expect(output).toBe("timed_out TimeoutError\ncached ['fast-done']\n");
+		expect(output).toBe(
+			"timed_out TimeoutError\ncached fast-done RuntimeError boom RuntimeError stopped\nsingle RuntimeError boom\n",
+		);
 		expect(waitCalls).toBe(1);
+	});
+
+	it("does not cache synthetic unresolved handle errors", async () => {
+		let waitCalls = 0;
+		const { output } = await withBridge(
+			[
+				'handle = agent("flaky")',
+				"first = wait([handle], raise_errors=False)",
+				"second = wait([handle])",
+				"print(str(first[0]), second)",
+			].join("\n"),
+			request => {
+				if (request.name === "__agent__") return { id: "a-1", agent: "task" };
+				if (request.name === "__wait__") {
+					waitCalls++;
+					return waitCalls === 1
+						? {
+								items: [
+									{
+										kind: "agent",
+										id: "a-1",
+										status: "failed",
+										error: "unknown agent handle a-1",
+										unresolved: true,
+									},
+								],
+							}
+						: { items: [{ kind: "agent", id: "a-1", status: "completed", text: "recovered" }] };
+				}
+				throw new Error(`unexpected bridge call: ${request.name}`);
+			},
+		);
+		expect(output).toBe("unknown agent handle a-1 ['recovered']\n");
+		expect(waitCalls).toBe(2);
 	});
 
 	it("forwards raiseErrors: false and keeps per-handle failure snapshots alongside sibling results", async () => {

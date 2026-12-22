@@ -31,6 +31,8 @@ export interface EvalHandleSnapshot extends EvalHandleRef {
 	text?: string;
 	data?: unknown;
 	error?: string;
+	/** True when the handle could not be resolved for this caller (missing, evicted, or foreign-owned). */
+	unresolved?: boolean;
 	/** Completion fallback attempts; only on `__status__` snapshots. */
 	attempts?: CompletionAttempt[];
 }
@@ -264,7 +266,7 @@ export async function runEvalWait(
 		} catch (error) {
 			if (raiseErrors || !(error instanceof ToolError)) throw error;
 			resolved.push(undefined);
-			unresolvedSnapshots.set(index, { ...item, status: "failed", error: error.message });
+			unresolvedSnapshots.set(index, { ...item, status: "failed", error: error.message, unresolved: true });
 		}
 	}
 	const liveHandles = resolved.filter((handle): handle is ResolvedHandle => handle !== undefined);
