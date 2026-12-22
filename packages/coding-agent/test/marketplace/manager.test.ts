@@ -9,11 +9,15 @@ import { getEnabledPlugins } from "@oh-my-pi/pi-coding-agent/extensibility/plugi
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/manager";
 import {
 	getCachedPluginPath,
+	getProjectRegistriesIndexPath,
 	type InstalledPluginEntry,
 	MarketplaceManager,
 	readInstalledPluginsRegistry,
 	readMarketplacesRegistry,
+	readProjectRegistriesIndex,
+	writeInstalledPluginsRegistry,
 	writeMarketplacesRegistry,
+	writeProjectRegistriesIndex,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
@@ -47,6 +51,18 @@ function setField(json: Json, key: string, value: unknown): void {
 /** Case-exact directory lookup (existsSync is case-insensitive on macOS). */
 function hasExactEntry(dirPath: string, entry: string): boolean {
 	return fs.readdirSync(dirPath).includes(entry);
+}
+
+function tempVolumeFoldsCase(): boolean {
+	const probe = fs.mkdtempSync(path.join(os.tmpdir(), "omp-runtime-case-probe-"));
+	try {
+		const alternate = path.join(path.dirname(probe), path.basename(probe).toUpperCase());
+		const stat = fs.statSync(probe, { bigint: true });
+		const other = fs.statSync(alternate, { bigint: true, throwIfNoEntry: false });
+		return other !== undefined && stat.ino === other.ino && stat.dev === other.dev;
+	} finally {
+		fs.rmdirSync(probe);
+	}
 }
 
 /** Marketplace at `root`; entries default to `./plugins/<name>` at 1.0.0, `files` are relative to `root`. */
@@ -284,6 +300,7 @@ describe("MarketplaceManager", () => {
 			version: "1.0.0",
 			enabledFeatures: null,
 			enabled: true,
+			marketplaceId: HELLO,
 		});
 		expect(await installedIds()).toEqual([HELLO]);
 
@@ -497,7 +514,14 @@ describe("MarketplaceManager", () => {
 			expect(await lockKeys(dir)).toEqual(["widget"]);
 		}
 		const updated = await lock();
-		expect(updated.plugins).toEqual({ widget: { version: "1.0.0", enabledFeatures: ["alpha"], enabled: false } });
+		expect(updated.plugins).toEqual({
+			widget: {
+				version: "1.0.0",
+				enabledFeatures: ["alpha"],
+				enabled: false,
+				marketplaceId: "widget@rename-market",
+			},
+		});
 		expect(updated.settings).toEqual({ widget: { theme: "dark" } });
 		expect(await installedIds()).toEqual(["widget@rename-market", "widget@rename-market"]);
 	});
@@ -575,10 +599,310 @@ describe("MarketplaceManager", () => {
 			version: "1.0.0",
 			enabledFeatures: null,
 			enabled: true,
+			marketplaceId: HELLO,
 		});
 		// User-scope runtime tree stays untouched.
 		expect(fs.existsSync(path.join(userPlugins, "node_modules", "hello-plugin"))).toBe(false);
 		expect(fs.existsSync(path.join(userPlugins, "omp-plugins.lock.json"))).toBe(false);
+	});
+
+	describe("project marketplace operations across profiles", () => {
+		async function fixture(legacy = false) {
+			const project = path.join(root, "shared-project");
+			const projectPlugins = path.join(project, ".omp", "plugins");
+			const registry = path.join(projectPlugins, "installed_plugins.json");
+			const firstHome = path.join(root, "profile-first");
+			const secondHome = path.join(root, "profile-second");
+			const firstPlugins = piUtils.getPluginsDir(firstHome);
+			const secondPlugins = piUtils.getPluginsDir(secondHome);
+			const firstCache = path.join(firstPlugins, "cache", "plugins");
+			const secondCache = path.join(secondPlugins, "cache", "plugins");
+			const first = createManager(firstPlugins, registry);
+			const second = createManager(secondPlugins, registry);
+			const marker = "profile-copy.txt";
+			const sentinel = path.join(secondCache, "independent-cache", marker);
+			put(sentinel, "independent cache bytes");
+			await fsp.mkdir(path.join(project, ".git"), { recursive: true });
+			for (const profile of [first, second]) {
+				const catalog = await profile.addMarketplace(mkt);
+				expect(catalog).toMatchObject({ name: "test-marketplace", sourceType: "local" });
+			}
+			put(helloFile(marker), "first profile physical bytes");
+			const installed = await first.installPlugin("hello-plugin", "test-marketplace", { scope: "project" });
+			expect(path.dirname(installed.installPath)).toBe(firstCache);
+			expect(path.dirname(installed.installPath)).not.toBe(secondCache);
+			const link = path.join(projectPlugins, "node_modules", "hello-plugin");
+			expect(await fsp.realpath(link)).toBe(await fsp.realpath(installed.installPath));
+			const registration = async () => (await readInstalledPluginsRegistry(registry)).plugins[HELLO];
+			expect(await registration()).toEqual([installed]);
+			for (const plugins of [firstPlugins, secondPlugins]) {
+				expect((await readInstalledPluginsRegistry(path.join(plugins, "installed_plugins.json"))).plugins).toEqual(
+					{},
+				);
+			}
+
+			const features = ["project-feature"];
+			const settings = { theme: "shared project" };
+			const lockPath = path.join(projectPlugins, "omp-plugins.lock.json");
+			await editJson(lockPath, config => {
+				const state = (config.plugins as Record<string, Json>)["hello-plugin"];
+				state.enabledFeatures = features;
+				if (legacy) delete state.marketplaceId;
+				(config.settings as Json)["hello-plugin"] = settings;
+			});
+			const oldState = (await lock(projectPlugins)).plugins["hello-plugin"];
+			if (legacy) expect(oldState).not.toHaveProperty("marketplaceId");
+			else expect(oldState.marketplaceId).toBe(HELLO);
+			const enabled = async () => {
+				const cwd = await fsp.mkdtemp(path.join(project, "reader-"));
+				return await Promise.all(
+					(await getEnabledPlugins(cwd, { home: secondHome })).map(async plugin => ({
+						name: plugin.name,
+						scope: plugin.scope,
+						version: plugin.version,
+						path: await fsp.realpath(plugin.path),
+						enabledFeatures: plugin.enabledFeatures,
+					})),
+				);
+			};
+			const selected = async (target: string, name = "hello-plugin", version = "1.0.0") => [
+				{ name, scope: "project" as const, version, path: await fsp.realpath(target), enabledFeatures: features },
+			];
+			expect(await enabled()).toEqual(await selected(installed.installPath));
+			return {
+				second,
+				secondPlugins,
+				projectPlugins,
+				registration,
+				installed,
+				link,
+				lockPath,
+				secondCache,
+				sentinel,
+				marker,
+				features,
+				settings,
+				enabled,
+				selected,
+			};
+		}
+
+		it.each([
+			["force reinstalls a same-name owned alias", "hello-plugin", "1.0.0", false],
+			["upgrades and detaches the old alias on rename", "hello-profile-next", "2.0.0", false],
+			["force reinstalls a registered legacy alias", "hello-plugin", "1.0.0", true],
+		] as const)("%s from the second profile", async (_scenario, name, version, legacy) => {
+			const f = await fixture(legacy);
+			put(helloFile(f.marker), "second profile physical bytes");
+			await setPluginJsonVersion(version);
+			await editJson(helloFile("package.json"), pkg => {
+				pkg.name = name;
+				pkg.version = version;
+			});
+			const replacement =
+				version === "1.0.0"
+					? await f.second.installPlugin("hello-plugin", "test-marketplace", { force: true, scope: "project" })
+					: await f.second.upgradePlugin(HELLO, "project");
+
+			expect(replacement).toMatchObject({ scope: "project", version });
+			expect(path.dirname(replacement.installPath)).toBe(f.secondCache);
+			expect(await f.registration()).toEqual([replacement]);
+			expect(await fsp.realpath(path.join(f.projectPlugins, "node_modules", name))).toBe(
+				await fsp.realpath(replacement.installPath),
+			);
+			if (name !== "hello-plugin") expect(await fsp.readdir(path.dirname(f.link))).not.toContain("hello-plugin");
+			expect(await lock(f.projectPlugins)).toEqual({
+				plugins: { [name]: { version, enabled: true, enabledFeatures: f.features, marketplaceId: HELLO } },
+				settings: { [name]: f.settings },
+			});
+			expect(await f.enabled()).toEqual(await f.selected(replacement.installPath, name, version));
+			expect(await Bun.file(path.join(replacement.installPath, f.marker)).text()).toBe(
+				"second profile physical bytes",
+			);
+			expect(await Bun.file(path.join(f.installed.installPath, f.marker)).text()).toBe(
+				"first profile physical bytes",
+			);
+			expect(await Bun.file(f.sentinel).text()).toBe("independent cache bytes");
+		});
+
+		it("disables and re-enables the registered project alias from the second profile", async () => {
+			const f = await fixture();
+			const target = await fsp.readlink(f.link);
+			await f.second.setPluginEnabled(HELLO, false, "project");
+			expect(await f.registration()).toEqual([{ ...f.installed, enabled: false }]);
+			expect(await fsp.readlink(f.link)).toBe(target);
+			expect((await lock(f.projectPlugins)).plugins["hello-plugin"]).toMatchObject({
+				enabled: false,
+				enabledFeatures: f.features,
+				marketplaceId: HELLO,
+			});
+			expect(await f.enabled()).toEqual([]);
+
+			await f.second.setPluginEnabled(HELLO, true, "project");
+			expect(await f.registration()).toEqual([{ ...f.installed, enabled: true }]);
+			expect(await fsp.readlink(f.link)).toBe(target);
+			const after = await lock(f.projectPlugins);
+			expect(after.plugins["hello-plugin"]).toMatchObject({
+				enabled: true,
+				enabledFeatures: f.features,
+				marketplaceId: HELLO,
+			});
+			expect(after.settings["hello-plugin"]).toEqual(f.settings);
+			expect(await f.enabled()).toEqual(await f.selected(f.installed.installPath));
+			expect(await Bun.file(path.join(f.installed.installPath, f.marker)).text()).toBe(
+				"first profile physical bytes",
+			);
+		});
+
+		it("uninstalls the registered project alias from the second profile without deleting the first profile copy", async () => {
+			const f = await fixture();
+			await f.second.uninstallPlugin(HELLO, "project");
+			expect(await f.registration()).toBeUndefined();
+			expect(await fsp.readdir(path.dirname(f.link))).not.toContain("hello-plugin");
+			expect(await lock(f.projectPlugins)).toEqual({ plugins: {}, settings: {} });
+			expect(await f.enabled()).toEqual([]);
+			expect(await Bun.file(path.join(f.installed.installPath, f.marker)).text()).toBe(
+				"first profile physical bytes",
+			);
+			expect(await Bun.file(f.sentinel).text()).toBe("independent cache bytes");
+		});
+
+		it.each([
+			["explicit local ownership", null, false],
+			["a different marketplace owner", "other-plugin@other-marketplace", false],
+			["an unregistered lookalike target", HELLO, true],
+		] as const)("does not claim a shared project alias with %s", async (_scenario, owner, lookalike) => {
+			const f = await fixture();
+			let target = f.installed.installPath;
+			if (lookalike) {
+				target = path.join(root, "external", path.basename(target));
+				await fsp.cp(f.installed.installPath, target, { recursive: true });
+				await fsp.unlink(f.link);
+				await fsp.symlink(target, f.link, process.platform === "win32" ? "junction" : "dir");
+			}
+			await editJson(f.lockPath, config => {
+				(config.plugins as Record<string, Json>)["hello-plugin"].marketplaceId = owner;
+			});
+			const lockBefore = await fsp.readFile(f.lockPath, "utf8");
+			const linkBefore = await fsp.readlink(f.link);
+			expect(await fsp.realpath(f.link)).toBe(await fsp.realpath(target));
+			expect(await f.registration()).toEqual([f.installed]);
+			expect(await f.enabled()).toEqual(await f.selected(target));
+			await expect(
+				f.second.installPlugin("hello-plugin", "test-marketplace", { force: true, scope: "project" }),
+			).rejects.toThrow(/conflicts with installed package/);
+			expect(await f.registration()).toEqual([f.installed]);
+			expect(await fsp.readFile(f.lockPath, "utf8")).toBe(lockBefore);
+
+			await f.second.setPluginEnabled(HELLO, false, "project");
+			expect(await f.registration()).toEqual([{ ...f.installed, enabled: false }]);
+			expect(await fsp.readFile(f.lockPath, "utf8")).toBe(lockBefore);
+			expect(await f.enabled()).toEqual(await f.selected(target));
+			await f.second.uninstallPlugin(HELLO, "project");
+			expect(await f.registration()).toBeUndefined();
+			expect(await fsp.readFile(f.lockPath, "utf8")).toBe(lockBefore);
+			expect(await fsp.readlink(f.link)).toBe(linkBefore);
+			expect(await f.enabled()).toEqual(await f.selected(target));
+			expect(await Bun.file(path.join(target, f.marker)).text()).toBe("first profile physical bytes");
+			expect(await Bun.file(path.join(f.installed.installPath, f.marker)).text()).toBe(
+				"first profile physical bytes",
+			);
+			expect(await Bun.file(f.sentinel).text()).toBe("independent cache bytes");
+		});
+
+		describe.skipIf(process.platform !== "win32")("Windows cross-profile junction retry", () => {
+			it.each(["before", "after"] as const)(
+				"retries a project reinstall interrupted %s replacing the junction and before publishing the registry",
+				async arm => {
+					const f = await fixture();
+					const registry = path.join(f.projectPlugins, "installed_plugins.json");
+					const registryBefore = await fsp.readFile(registry, "utf8");
+					const lockBefore = await fsp.readFile(f.lockPath, "utf8");
+					const oldTarget = await fsp.realpath(f.link);
+					const oldJunction = await fsp.readlink(f.link);
+					expect((await fsp.lstat(f.link)).isSymbolicLink()).toBe(true);
+					expect(path.isAbsolute(oldJunction)).toBe(true);
+					expect(oldTarget).toBe(await fsp.realpath(f.installed.installPath));
+					put(helloFile(f.marker), "second profile physical bytes");
+
+					const interruption = new Error(`stopped ${arm} replacing the project junction`);
+					const rm = fsp.rm;
+					const symlink = fsp.symlink;
+					let reached = false;
+					const stopBefore = spyOn(fsp, "rm").mockImplementation(async (file, options) => {
+						if (arm === "before" && file === f.link) {
+							reached = true;
+							throw interruption;
+						}
+						await rm(file, options);
+					});
+					const stopAfter = spyOn(fsp, "symlink").mockImplementation(async (target, file, type) => {
+						await symlink(target, file, type);
+						if (arm === "after" && file === f.link) {
+							expect(type).toBe("junction");
+							reached = true;
+							throw interruption;
+						}
+					});
+					try {
+						await expect(
+							f.second.installPlugin("hello-plugin", "test-marketplace", { force: true, scope: "project" }),
+						).rejects.toThrow(interruption.message);
+					} finally {
+						stopAfter.mockRestore();
+						stopBefore.mockRestore();
+					}
+
+					expect(reached).toBe(true);
+					expect(await fsp.readFile(registry, "utf8")).toBe(registryBefore);
+					expect(await f.registration()).toEqual([f.installed]);
+					expect(await fsp.readFile(f.lockPath, "utf8")).toBe(lockBefore);
+					const prepared = getCachedPluginPath(
+						f.secondCache,
+						"test-marketplace",
+						"hello-plugin",
+						f.installed.version,
+					);
+					expect(await Bun.file(path.join(prepared, f.marker)).text()).toBe("second profile physical bytes");
+					expect((await fsp.lstat(f.link)).isSymbolicLink()).toBe(true);
+					if (arm === "before") expect(await fsp.readlink(f.link)).toBe(oldJunction);
+					const interruptedTarget = arm === "before" ? f.installed.installPath : prepared;
+					expect(await fsp.realpath(f.link)).toBe(await fsp.realpath(interruptedTarget));
+					expect(await f.enabled()).toEqual(await f.selected(interruptedTarget));
+
+					const retry = createManager(f.secondPlugins, registry);
+					const replacement = await retry.installPlugin("hello-plugin", "test-marketplace", {
+						force: true,
+						scope: "project",
+					});
+					expect(path.dirname(replacement.installPath)).toBe(f.secondCache);
+					expect(await f.registration()).toEqual([replacement]);
+					expect(await fsp.readdir(path.dirname(f.link))).toEqual(["hello-plugin"]);
+					expect((await fsp.lstat(f.link)).isSymbolicLink()).toBe(true);
+					expect(await fsp.realpath(f.link)).toBe(await fsp.realpath(replacement.installPath));
+					expect(await lock(f.projectPlugins)).toEqual({
+						plugins: {
+							"hello-plugin": {
+								version: f.installed.version,
+								enabled: true,
+								enabledFeatures: f.features,
+								marketplaceId: HELLO,
+							},
+						},
+						settings: { "hello-plugin": f.settings },
+					});
+					expect(await f.enabled()).toEqual(await f.selected(replacement.installPath));
+					expect(await Bun.file(path.join(f.installed.installPath, f.marker)).text()).toBe(
+						"first profile physical bytes",
+					);
+					expect(await Bun.file(path.join(prepared, f.marker)).text()).toBe("second profile physical bytes");
+					expect(await Bun.file(path.join(replacement.installPath, f.marker)).text()).toBe(
+						"second profile physical bytes",
+					);
+					expect(await Bun.file(f.sentinel).text()).toBe("independent cache bytes");
+				},
+			);
+		});
 	});
 
 	it("hides legacy marketplace entries that pre-date the scope field from PluginManager", async () => {
@@ -778,14 +1102,16 @@ describe("MarketplaceManager", () => {
 		expect((await pluginManager.doctor()).filter(check => /csharp|ruby/.test(check.name))).toEqual([]);
 	});
 
-	it("reinstall requires force, and force keeps the install path and enabled state", async () => {
+	it("reinstall requires force; forcing preserves the old copy and the disabled state", async () => {
 		const [first] = await installHelloIn("user");
 		await expect(installHello()).rejects.toThrow(/already installed/);
 		await manager.setPluginEnabled(HELLO, false);
 
 		const second = await installHello({ force: true });
-		expect(second.installPath).toBe(first.installPath);
-		expect(fs.existsSync(second.installPath)).toBe(true);
+		expect(second.installPath).not.toBe(first.installPath);
+		expect(fs.existsSync(first.installPath)).toBe(true);
+		expect(realLink("hello-plugin")).toBe(fs.realpathSync(second.installPath));
+		expect(await registered("user")).toEqual([second]);
 		expect((await lock()).plugins["hello-plugin"].enabled).toBe(false);
 		expect(await installedIds()).toEqual([HELLO]);
 	});
@@ -847,6 +1173,485 @@ describe("MarketplaceManager", () => {
 		await manager.uninstallPlugin(HELLO, "project");
 		expect(fs.existsSync(projectEntry.installPath)).toBe(false);
 	});
+
+	it("keeps an interrupted shared reinstall's live runtime copy and converges on retry", async () => {
+		const [, old] = await installHelloIn("user", "project");
+		await editJson(helloFile("package.json"), pkg => {
+			pkg.name = "renamed-hello";
+		});
+		const userRegistry = path.join(root, "installed_plugins.json");
+		const rename = fsp.rename;
+		const stop = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
+			if (to === userRegistry) throw new Error("interrupted before user registry publication");
+			await rename(from, to);
+		});
+		try {
+			await expect(installHello({ scope: "project", force: true })).rejects.toThrow(
+				"interrupted before user registry publication",
+			);
+		} finally {
+			stop.mockRestore();
+		}
+
+		const project = (await registered("project"))![0];
+		expect(project.installPath).not.toBe(old.installPath);
+		expect((await registered("user"))?.[0].installPath).toBe(old.installPath);
+		expect(realLink("renamed-hello")).toBe(fs.realpathSync(project.installPath));
+		await manager.uninstallPlugin(HELLO, "project");
+		expect(await registered("project")).toBeUndefined();
+		expect(realLink("renamed-hello")).toBe(fs.realpathSync(project.installPath));
+
+		const final = await installHello({ scope: "user", force: true });
+		expect((await registered("user"))?.[0].installPath).toBe(final.installPath);
+		expect(realLink("renamed-hello")).toBe(fs.realpathSync(final.installPath));
+		expect(await lockKeys()).toEqual(["renamed-hello"]);
+		expect(linked("hello-plugin")).toBe(false);
+		expect(fs.existsSync(old.installPath)).toBe(true);
+	});
+
+	describe.skipIf(process.platform === "win32")("marketplace runtime alias recovery", () => {
+		it.each(["user", "project"] as const)("uninstalls a new runtime alias before activation (%s)", async scope => {
+			await installHelloIn("user", "project");
+			const otherScope = scope === "user" ? "project" : "user";
+			const other = await registered(otherScope);
+			const dir = scope === "project" ? path.join(root, "project") : root;
+			const beta = path.join(dir, "node_modules", "renamed-hello");
+			await editJson(helloFile("package.json"), pkg => {
+				pkg.name = "renamed-hello";
+			});
+
+			const rename = fsp.rename;
+			const stop = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
+				await rename(from, to);
+				if (to === beta) throw new Error("interrupted after new runtime link");
+			});
+			try {
+				await expect(installHello({ scope, force: true })).rejects.toThrow("interrupted after new runtime link");
+			} finally {
+				stop.mockRestore();
+			}
+			expect(await Bun.file(path.join(beta, "package.json")).json()).toMatchObject({ name: "renamed-hello" });
+			expect(await lockKeys(dir)).toEqual(["hello-plugin", "renamed-hello"]);
+			const { plugins } = await lock(dir);
+			expect(plugins["hello-plugin"]).toMatchObject({ marketplaceId: HELLO, enabled: true });
+			expect(plugins["renamed-hello"]).toMatchObject({ marketplaceId: HELLO, enabled: false });
+
+			await manager.uninstallPlugin(HELLO, scope);
+			expect(await registered(scope)).toBeUndefined();
+			expect(await registered(otherScope)).toEqual(other);
+			expect(await lockKeys(dir)).toEqual([]);
+			expect(await fsp.readdir(path.dirname(beta))).not.toContain("renamed-hello");
+			await installHello({ scope });
+			expect(await lockKeys(dir)).toEqual(["renamed-hello"]);
+		});
+
+		it.each(["reinstall", "upgrade", "uninstall"] as const)(
+			"keeps a local link to a retired marketplace generation on %s",
+			async operation => {
+				await installHelloIn("user");
+				const retained = await installHello({ force: true });
+				await editJson(helloFile("package.json"), pkg => {
+					pkg.name = "renamed-hello";
+				});
+				const active = await installHello({ force: true });
+				expect(retained.installPath).not.toBe(active.installPath);
+
+				await pluginManagerAt(root).link(retained.installPath);
+				const settings = { keep: "local" };
+				await editJson(path.join(root, "omp-plugins.lock.json"), current => {
+					(current.settings as Json)["hello-plugin"] = settings;
+				});
+				const retainedReal = fs.realpathSync(retained.installPath);
+				expect(realLink("hello-plugin")).toBe(retainedReal);
+
+				if (operation === "uninstall") {
+					await manager.uninstallPlugin(HELLO);
+					expect(await registered("user")).toBeUndefined();
+				} else {
+					if (operation === "upgrade") await setPluginJsonVersion("2.0.0");
+					const installed = await installHello({ force: true });
+					expect(await registered("user")).toEqual([installed]);
+				}
+
+				expect(linked("hello-plugin")).toBe(true);
+				expect(realLink("hello-plugin")).toBe(retainedReal);
+				expect((await lock()).settings["hello-plugin"]).toEqual(settings);
+			},
+		);
+
+		it("clears the previous runtime key when reinstall is interrupted after unlinking it", async () => {
+			await installHelloIn("user");
+			await editJson(helloFile("package.json"), pkg => {
+				pkg.name = "renamed-hello";
+			});
+			const alpha = path.join(root, "node_modules", "hello-plugin");
+			const rm = fsp.rm;
+			const stop = spyOn(fsp, "rm").mockImplementation(async (file, options) => {
+				await rm(file, options);
+				if (file === alpha) throw new Error("interrupted after old runtime unlink");
+			});
+			try {
+				await expect(installHello({ force: true })).rejects.toThrow("interrupted after old runtime unlink");
+			} finally {
+				stop.mockRestore();
+			}
+			expect(linked("hello-plugin")).toBe(false);
+			expect(linked("renamed-hello")).toBe(true);
+
+			const final = await installHello({ force: true });
+			expect(await registered("user")).toEqual([final]);
+			expect(await lockKeys()).toEqual(["renamed-hello"]);
+
+			const other = namedMarketplace(path.join(root, "other"), "other-market", "other-plugin", "hello-plugin");
+			await manager.addMarketplace(other);
+			const later = await manager.installPlugin("other-plugin", "other-market");
+			expect(realLink("hello-plugin")).toBe(fs.realpathSync(later.installPath));
+		});
+	});
+
+	describe.skipIf(process.platform === "win32")("marketplace runtime handoff", () => {
+		async function installInReaderHome() {
+			const home = path.join(root, "reader-home");
+			const plugins = path.join(home, ".omp", "plugins");
+			const readerManager = createManager(plugins);
+			await readerManager.addMarketplace(mkt);
+			const installed = await readerManager.installPlugin("hello-plugin", "test-marketplace");
+			return { home, plugins, readerManager, installed };
+		}
+
+		it("uninstalls the same-name runtime after an interrupted version upgrade", async () => {
+			const { home, plugins, readerManager, installed } = await installInReaderHome();
+			await setPluginJsonVersion("2.0.0");
+			await setVersion(helloFile("package.json"), "2.0.0");
+			const registry = path.join(plugins, "installed_plugins.json");
+			const rename = fsp.rename;
+			const stop = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
+				if (to === registry) throw new Error("interrupted before the upgraded registry");
+				await rename(from, to);
+			});
+			try {
+				await expect(readerManager.upgradePlugin(HELLO)).rejects.toThrow(
+					"interrupted before the upgraded registry",
+				);
+			} finally {
+				stop.mockRestore();
+			}
+			expect((await readInstalledPluginsRegistry(registry)).plugins[HELLO]).toEqual([installed]);
+			const beforeCwd = path.join(root, "before-uninstall");
+			await fsp.mkdir(beforeCwd);
+			const before = await getEnabledPlugins(beforeCwd, { home });
+			expect(before.map(entry => [entry.name, entry.version])).toEqual([["hello-plugin", "2.0.0"]]);
+
+			await readerManager.uninstallPlugin(HELLO);
+			expect((await readInstalledPluginsRegistry(registry)).plugins[HELLO]).toBeUndefined();
+			const afterCwd = path.join(root, "after-uninstall");
+			await fsp.mkdir(afterCwd);
+			expect(await getEnabledPlugins(afterCwd, { home })).toEqual([]);
+			expect(await fsp.readdir(path.join(plugins, "node_modules"))).not.toContain("hello-plugin");
+			expect((await readerManager.installPlugin("hello-plugin", "test-marketplace")).version).toBe("2.0.0");
+		});
+
+		it("loads only the selected runtime name before and after activation on rename", async () => {
+			const { home, plugins, readerManager, installed } = await installInReaderHome();
+			await editJson(helloFile("package.json"), pkg => {
+				pkg.name = "renamed-hello";
+			});
+			const lockPath = path.join(plugins, "omp-plugins.lock.json");
+			const settings = { theme: "dark" };
+			const beforeCwd = path.join(root, "reservation-reader");
+			await fsp.mkdir(beforeCwd);
+			const oldLink = path.join(plugins, "node_modules", "hello-plugin");
+			const newLink = path.join(plugins, "node_modules", "renamed-hello");
+			await editJson(lockPath, current => {
+				(current.plugins as Record<string, Json>)["hello-plugin"].enabledFeatures = ["alpha"];
+				current.settings = { "hello-plugin": settings };
+			});
+
+			// Observe both real atomic lock renames. Stop after activation, before detaching the old link.
+			let sawReservation = false;
+			const rename = fs.promises.rename;
+			const stop = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+				await rename(from, to);
+				if (to !== lockPath) return;
+				const { plugins: runtime } = await lock(plugins);
+				if (runtime["renamed-hello"]?.enabled === true) {
+					throw new Error("interrupted after runtime activation");
+				}
+				expect(sawReservation).toBe(false);
+				expect(runtime["hello-plugin"]).toMatchObject({ marketplaceId: HELLO, enabled: true });
+				expect(runtime["renamed-hello"]).toMatchObject({ marketplaceId: HELLO, enabled: false });
+				expect(fs.realpathSync(oldLink)).toBe(fs.realpathSync(installed.installPath));
+				expect(fs.existsSync(newLink)).toBe(false);
+				const prior = await getEnabledPlugins(beforeCwd, { home });
+				expect(prior.map(entry => entry.name)).toEqual(["hello-plugin"]);
+				expect(prior[0]?.enabledFeatures).toEqual(["alpha"]);
+				sawReservation = true;
+			});
+			try {
+				const replacement = readerManager.installPlugin("hello-plugin", "test-marketplace", { force: true });
+				await expect(replacement).rejects.toThrow("interrupted after runtime activation");
+			} finally {
+				stop.mockRestore();
+			}
+			expect(fs.realpathSync(oldLink)).toBe(fs.realpathSync(installed.installPath));
+			expect(fs.realpathSync(newLink)).not.toBe(fs.realpathSync(oldLink));
+			expect(sawReservation).toBe(true);
+			const configured = await lock(plugins);
+			expect(configured.plugins["hello-plugin"]).toMatchObject({ marketplaceId: HELLO, enabled: false });
+			expect(configured.plugins["renamed-hello"]).toMatchObject({ marketplaceId: HELLO, enabled: true });
+
+			const enabled = await getEnabledPlugins(root, { home });
+			expect(enabled.map(entry => entry.name).sort()).toEqual(["renamed-hello"]);
+			expect(enabled[0]?.enabledFeatures).toEqual(["alpha"]);
+			expect(configured.settings["renamed-hello"]).toEqual(settings);
+		});
+
+		it.each(["enable", "disable then enable"] as const)(
+			"keeps only the selected marketplace runtime alias when asked to %s after an interrupted rename",
+			async operation => {
+				const { home, plugins, readerManager, installed } = await installInReaderHome();
+				const registry = path.join(plugins, "installed_plugins.json");
+				const lockPath = path.join(plugins, "omp-plugins.lock.json");
+				const oldLink = path.join(plugins, "node_modules", "hello-plugin");
+				const newLink = path.join(plugins, "node_modules", "renamed-hello");
+				await editJson(helloFile("package.json"), pkg => {
+					pkg.name = "renamed-hello";
+				});
+				const rename = fs.promises.rename;
+				const stop = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+					await rename(from, to);
+					if (to === lockPath && (await lock(plugins)).plugins["renamed-hello"]?.enabled === true) {
+						throw new Error("interrupted after selecting renamed-hello");
+					}
+				});
+				try {
+					await expect(
+						readerManager.installPlugin("hello-plugin", "test-marketplace", { force: true }),
+					).rejects.toThrow("interrupted after selecting renamed-hello");
+				} finally {
+					stop.mockRestore();
+				}
+				expect((await readInstalledPluginsRegistry(registry)).plugins[HELLO]).toEqual([installed]);
+				expect(await fsp.realpath(oldLink)).toBe(await fsp.realpath(installed.installPath));
+				expect(await fsp.realpath(newLink)).not.toBe(await fsp.realpath(oldLink));
+				const interrupted = await lock(plugins);
+				expect(interrupted.plugins["hello-plugin"]).toMatchObject({ enabled: false, marketplaceId: HELLO });
+				expect(interrupted.plugins["renamed-hello"]).toMatchObject({ enabled: true, marketplaceId: HELLO });
+				const activeNames = async () => {
+					const cwd = await fsp.mkdtemp(path.join(root, "toggle-reader-"));
+					return (await getEnabledPlugins(cwd, { home })).map(plugin => plugin.name);
+				};
+				expect(await activeNames()).toEqual(["renamed-hello"]);
+
+				if (operation === "disable then enable") {
+					await readerManager.setPluginEnabled(HELLO, false);
+					const disabled = await lock(plugins);
+					expect(disabled.plugins["hello-plugin"]?.enabled ?? false).toBe(false);
+					expect(disabled.plugins["renamed-hello"]).toMatchObject({ enabled: false, marketplaceId: HELLO });
+					expect((await readInstalledPluginsRegistry(registry)).plugins[HELLO]?.[0]?.enabled).toBe(false);
+					expect(await activeNames()).toEqual([]);
+				}
+
+				const restarted = createManager(plugins);
+				await restarted.setPluginEnabled(HELLO, true);
+				expect((await readInstalledPluginsRegistry(registry)).plugins[HELLO]?.[0]?.enabled).toBe(true);
+				const after = await lock(plugins);
+				expect(after.plugins["hello-plugin"]?.enabled ?? false).toBe(false);
+				expect(after.plugins["renamed-hello"]).toMatchObject({ enabled: true, marketplaceId: HELLO });
+				expect(await activeNames()).toEqual(["renamed-hello"]);
+			},
+		);
+	});
+
+	it.skipIf(process.platform !== "win32")(
+		"keeps the Windows junction retryable when its registry write fails",
+		async () => {
+			const [installed] = await installHelloIn("user");
+			const junction = path.join(root, "node_modules", "hello-plugin");
+			const registry = path.join(root, "installed_plugins.json");
+			expect(path.isAbsolute(await fsp.readlink(junction))).toBe(true);
+			const originalTarget = fs.realpathSync(installed.installPath);
+			const rename = fsp.rename;
+			const stop = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
+				if (to === registry) throw new Error("cannot publish updated registry");
+				await rename(from, to);
+			});
+			try {
+				await expect(installHello({ force: true })).rejects.toThrow("cannot publish updated registry");
+			} finally {
+				stop.mockRestore();
+			}
+			expect(await registered("user")).toEqual([installed]);
+			expect(fs.realpathSync(junction)).toBe(originalTarget);
+
+			const replacement = await installHello({ force: true });
+			expect(replacement.installPath).not.toBe(installed.installPath);
+			expect(await registered("user")).toEqual([replacement]);
+			expect(fs.realpathSync(junction)).toBe(fs.realpathSync(replacement.installPath));
+		},
+	);
+
+	it.skipIf(process.platform !== "win32")(
+		"preserves a deliberate Windows local relink to a retained marketplace copy",
+		async () => {
+			const [prior] = await installHelloIn("user");
+			const current = await installHello({ force: true });
+			const installed = fs.realpathSync(current.installPath);
+			const retained = fs.realpathSync(prior.installPath);
+			expect(installed).not.toBe(retained);
+
+			const localManager = pluginManagerAt(root);
+			await localManager.link(prior.installPath);
+			const runtimePath = path.join(root, "node_modules", "hello-plugin");
+			expect((await fsp.lstat(runtimePath)).isSymbolicLink()).toBe(true);
+			expect(path.isAbsolute(await fsp.readlink(runtimePath))).toBe(true);
+			expect(fs.realpathSync(runtimePath)).toBe(retained);
+			expect((await registered("user"))?.[0].installPath).toBe(current.installPath);
+			const settings = { theme: "local" };
+			await editJson(path.join(root, "omp-plugins.lock.json"), config => {
+				(config.settings as Json)["hello-plugin"] = settings;
+			});
+
+			await manager.uninstallPlugin(HELLO);
+			expect(await registered("user")).toBeUndefined();
+			expect(await fsp.readdir(path.dirname(runtimePath))).toContain("hello-plugin");
+			expect(fs.realpathSync(runtimePath)).toBe(retained);
+			expect((await lock()).settings["hello-plugin"]).toEqual(settings);
+			expect(await localManager.list()).toContainEqual(
+				expect.objectContaining({ name: "hello-plugin", enabled: true }),
+			);
+		},
+	);
+
+	it.skipIf(!tempVolumeFoldsCase())("preserves a case-only local relink to a retained marketplace copy", async () => {
+		const [prior] = await installHelloIn("user");
+		const retained = await fsp.realpath(prior.installPath);
+		await editJson(helloFile("package.json"), pkg => {
+			pkg.name = "Hello-Plugin";
+		});
+		const current = await installHello({ force: true });
+		const installed = await fsp.realpath(current.installPath);
+		expect(installed).not.toBe(retained);
+		const lower = path.join(root, "node_modules", "hello-plugin");
+		const upper = path.join(root, "node_modules", "Hello-Plugin");
+		expect(await fsp.realpath(upper)).toBe(installed);
+		expect((await lock()).plugins["Hello-Plugin"]).toMatchObject({ enabled: true, marketplaceId: HELLO });
+
+		const localManager = pluginManagerAt(root);
+		await localManager.link(prior.installPath);
+		const [a, b] = await Promise.all([fsp.lstat(lower, { bigint: true }), fsp.lstat(upper, { bigint: true })]);
+		expect(a.isSymbolicLink()).toBe(true);
+		expect(b.isSymbolicLink()).toBe(true);
+		expect([a.dev, a.ino]).toEqual([b.dev, b.ino]);
+		expect(await fsp.realpath(lower)).toBe(retained);
+		expect(await fsp.realpath(upper)).toBe(retained);
+		expect((await lock()).plugins["hello-plugin"]).toMatchObject({ enabled: true, marketplaceId: null });
+		expect(await registered("user")).toEqual([current]);
+		const settings = { theme: "local" };
+		await editJson(path.join(root, "omp-plugins.lock.json"), config => {
+			(config.settings as Json)["hello-plugin"] = settings;
+		});
+
+		await manager.uninstallPlugin(HELLO);
+		expect(await registered("user")).toBeUndefined();
+		expect(await fsp.realpath(lower)).toBe(retained);
+		expect((await lock()).plugins["hello-plugin"]).toMatchObject({ enabled: true, marketplaceId: null });
+		expect((await lock()).settings["hello-plugin"]).toEqual(settings);
+		expect(await localManager.list()).toContainEqual(
+			expect.objectContaining({ name: "hello-plugin", enabled: true }),
+		);
+	});
+
+	it.skipIf(process.platform !== "win32")(
+		"retries a Windows case-only rename after registry publication stops before the junction switch",
+		async () => {
+			await editJson(helloFile("package.json"), pkg => {
+				pkg.name = "Hello-Plugin";
+			});
+			const [prior] = await installHelloIn("user");
+			const registry = path.join(root, "installed_plugins.json");
+			const oldJunction = path.join(root, "node_modules", "Hello-Plugin");
+			const oldTarget = fs.realpathSync(prior.installPath);
+			expect((await fsp.lstat(oldJunction)).isSymbolicLink()).toBe(true);
+			expect(path.isAbsolute(await fsp.readlink(oldJunction))).toBe(true);
+			await editJson(helloFile("package.json"), pkg => {
+				pkg.name = "hello-plugin";
+			});
+
+			const rename = fsp.rename;
+			const stop = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
+				await rename(from, to);
+				if (to === registry) throw new Error("stopped after registry publication");
+			});
+			try {
+				await expect(installHello({ force: true })).rejects.toThrow("stopped after registry publication");
+			} finally {
+				stop.mockRestore();
+			}
+
+			const published = (await registered("user"))?.[0];
+			if (!published) throw new Error("Expected the registry to name a complete replacement");
+			expect(published.installPath).not.toBe(prior.installPath);
+			expect(await Bun.file(path.join(published.installPath, "package.json")).json()).toMatchObject({
+				name: "hello-plugin",
+			});
+			expect(fs.realpathSync(oldJunction)).toBe(oldTarget);
+			expect(await lockKeys()).toEqual(["Hello-Plugin", "hello-plugin"]);
+			const reserved = await lock();
+			expect(reserved.plugins["Hello-Plugin"]).toMatchObject({ enabled: true, marketplaceId: HELLO });
+			expect(reserved.plugins["hello-plugin"]).toMatchObject({ enabled: false, marketplaceId: HELLO });
+
+			const retry = await installHello({ force: true });
+			expect(await registered("user")).toEqual([retry]);
+			expect(await lockKeys()).toEqual(["hello-plugin"]);
+			expect(fs.realpathSync(path.join(root, "node_modules", "hello-plugin"))).toBe(
+				fs.realpathSync(retry.installPath),
+			);
+			expect(linked("Hello-Plugin")).toBe(false);
+		},
+	);
+
+	it.skipIf(process.platform !== "linux")(
+		"loads a legacy runtime lock without ownership and leaves its unrelated local link intact",
+		async () => {
+			const home = path.join(root, "legacy-home");
+			const plugins = path.join(home, ".omp", "plugins");
+			const legacyManager = createManager(plugins);
+			await legacyManager.addMarketplace(mkt);
+			const retained = await legacyManager.installPlugin("hello-plugin", "test-marketplace");
+			await editJson(helloFile("package.json"), pkg => {
+				pkg.name = "renamed-hello";
+			});
+			const active = await legacyManager.installPlugin("hello-plugin", "test-marketplace", { force: true });
+
+			// A pre-field local link has no marketplace registration and uses an ordinary absolute target.
+			const legacyLink = path.join(plugins, "node_modules", "hello-plugin");
+			await fsp.symlink(retained.installPath, legacyLink, "dir");
+			const features = ["legacy"];
+			const settings = { theme: "local" };
+			put(path.join(plugins, "omp-plugins.lock.json"), {
+				plugins: {
+					"hello-plugin": { version: retained.version, enabled: true, enabledFeatures: features },
+					"renamed-hello": { version: active.version, enabled: true, enabledFeatures: null },
+				},
+				settings: { "hello-plugin": settings },
+			});
+
+			const before = await getEnabledPlugins(root, { home });
+			expect(before.map(plugin => plugin.name).sort()).toEqual(["hello-plugin", "renamed-hello"]);
+			expect(before.find(plugin => plugin.name === "hello-plugin")?.enabledFeatures).toEqual(features);
+			expect(await fsp.readlink(legacyLink)).toBe(retained.installPath);
+
+			await legacyManager.uninstallPlugin(HELLO);
+			const freshCwd = path.join(root, "after-legacy-uninstall");
+			await fsp.mkdir(freshCwd);
+			const after = await getEnabledPlugins(freshCwd, { home });
+			expect(after.map(plugin => plugin.name)).toEqual(["hello-plugin"]);
+			expect(after[0]?.enabledFeatures).toEqual(features);
+			expect(await fsp.realpath(legacyLink)).toBe(await fsp.realpath(retained.installPath));
+			expect((await lock(plugins)).settings["hello-plugin"]).toEqual(settings);
+		},
+	);
 
 	// ── Updates ───────────────────────────────────────────────────────────
 
@@ -940,6 +1745,143 @@ describe("MarketplaceManager", () => {
 			["project", "2.0.0"],
 			["user", "2.0.0"],
 		]);
+		for (const entry of entries) {
+			expect(await registered(entry.scope)).toEqual([entry]);
+		}
+	});
+
+	it.each<[string, string, string]>([
+		["shared same-version copy", "1.0.0", "1.0.0"],
+		["distinct older versions", "2.0.0", "3.0.0"],
+	])("publishes one cache copy across both scopes from %s", async (_setup, projectVersion, upgradeVersion) => {
+		const marker = "scope-marker.txt";
+		put(helloFile(marker), "original user bytes");
+		await installHelloIn("user");
+		const distinctOlder = projectVersion !== "1.0.0";
+		if (distinctOlder) {
+			await setPluginJsonVersion(projectVersion);
+			await setVersion(helloFile("package.json"), projectVersion);
+			put(helloFile(marker), "original project bytes");
+		}
+		await installHello({ scope: "project" });
+		await manager.setPluginEnabled(HELLO, false, "user");
+
+		const user = (await registered("user"))?.[0];
+		const project = (await registered("project"))?.[0];
+		if (!user || !project) throw new Error("Expected separate scope registrations before upgrading");
+		expect([user.version, project.version]).toEqual(["1.0.0", projectVersion]);
+		expect(user.installPath === project.installPath).toBe(!distinctOlder);
+		const priorCopies = [
+			{ entry: user, text: "original user bytes" },
+			{ entry: project, text: distinctOlder ? "original project bytes" : "original user bytes" },
+		];
+		for (const { entry, text } of priorCopies) {
+			expect(await Bun.file(path.join(entry.installPath, marker)).text()).toBe(text);
+		}
+
+		if (distinctOlder) {
+			// Other projects still select each older version. A cross-version upgrade
+			// may normally retire the old copies if there is no such reference.
+			const indexPath = getProjectRegistriesIndexPath(path.join(root, "installed_plugins.json"));
+			const indexed = await readProjectRegistriesIndex(indexPath);
+			for (const { entry } of priorCopies) {
+				const registryPath = path.join(root, `observer-${entry.scope}`, "installed_plugins.json");
+				await writeInstalledPluginsRegistry(registryPath, {
+					version: 2,
+					plugins: { [HELLO]: [{ ...entry, scope: "project", enabled: true }] },
+				});
+				indexed.push(registryPath);
+			}
+			await writeProjectRegistriesIndex(indexPath, indexed);
+		}
+
+		const settings = [
+			{ scope: "user", dir: root, enabled: false, features: ["user-feature"], values: { source: "user" } },
+			{
+				scope: "project",
+				dir: path.join(root, "project"),
+				enabled: true,
+				features: ["project-feature"],
+				values: { source: "project" },
+			},
+		] as const;
+		for (const { dir, features, values } of settings) {
+			await editJson(path.join(dir, "omp-plugins.lock.json"), config => {
+				(config.plugins as Record<string, Json>)["hello-plugin"].enabledFeatures = features;
+				(config.settings as Json)["hello-plugin"] = values;
+			});
+		}
+
+		const cache = path.join(root, "cache", "plugins");
+		const before = new Set(await fsp.readdir(cache));
+		await setPluginJsonVersion(upgradeVersion);
+		await setVersion(helloFile("package.json"), upgradeVersion);
+		put(helloFile(marker), "shared replacement bytes");
+		const upgraded = await manager.upgradePluginAcrossScopes(HELLO);
+		expect(upgraded.map(entry => [entry.scope, entry.version]).sort()).toEqual([
+			["project", upgradeVersion],
+			["user", upgradeVersion],
+		]);
+		const [selected] = upgraded;
+		expect(upgraded.map(entry => entry.installPath)).toEqual([selected.installPath, selected.installPath]);
+		for (const { scope, dir, enabled, features, values } of settings) {
+			const entry = upgraded.find(entry => entry.scope === scope);
+			if (!entry) throw new Error(`Missing upgrade result for ${scope}`);
+			expect(await registered(scope)).toEqual([entry]);
+			expect(entry.enabled !== false).toBe(enabled);
+			expect(await fsp.realpath(path.join(dir, "node_modules", "hello-plugin"))).toBe(
+				await fsp.realpath(selected.installPath),
+			);
+			const runtime = await lock(dir);
+			expect(runtime.plugins["hello-plugin"]).toEqual({
+				version: upgradeVersion,
+				enabled,
+				enabledFeatures: features,
+				marketplaceId: HELLO,
+			});
+			expect(runtime.settings["hello-plugin"]).toEqual(values);
+		}
+		for (const { entry, text } of priorCopies) {
+			expect(await Bun.file(path.join(entry.installPath, marker)).text()).toBe(text);
+		}
+		expect(await Bun.file(path.join(selected.installPath, marker)).text()).toBe("shared replacement bytes");
+		expect(await Bun.file(path.join(selected.installPath, "package.json")).json()).toMatchObject({
+			name: "hello-plugin",
+			version: upgradeVersion,
+		});
+		const published = await fsp.readdir(cache, { withFileTypes: true });
+		expect(
+			published.filter(entry => entry.isDirectory() && !before.has(entry.name)).map(entry => entry.name),
+		).toEqual([path.basename(selected.installPath)]);
+	});
+
+	it("installing a new scope at a shared version preserves the existing scope configuration", async () => {
+		const [original] = await installHelloIn("user");
+		await manager.setPluginEnabled(HELLO, false, "user");
+		const userSettings = { theme: "existing user" };
+		await editJson(path.join(root, "omp-plugins.lock.json"), config => {
+			(config.plugins as Record<string, Json>)["hello-plugin"].enabledFeatures = ["user-feature"];
+			(config.settings as Json)["hello-plugin"] = userSettings;
+		});
+		expect(await registered("user")).toEqual([{ ...original, enabled: false }]);
+		expect(await registered("project")).toBeUndefined();
+
+		const project = await installHello({ scope: "project" });
+		expect(await registered("user")).toEqual([{ ...original, enabled: false, installPath: project.installPath }]);
+		expect(await registered("project")).toEqual([project]);
+		expect(await fsp.realpath(path.join(root, "node_modules", "hello-plugin"))).toBe(
+			await fsp.realpath(project.installPath),
+		);
+		expect((await lock()).plugins["hello-plugin"]).toMatchObject({
+			enabled: false,
+			enabledFeatures: ["user-feature"],
+		});
+		expect((await lock()).settings["hello-plugin"]).toEqual(userSettings);
+		expect((await lock(path.join(root, "project"))).plugins["hello-plugin"]).toMatchObject({
+			enabled: true,
+			enabledFeatures: null,
+		});
+		expect(await Bun.file(path.join(original.installPath, "package.json")).exists()).toBe(true);
 	});
 
 	it("refreshStaleMarketplaces reaps abandoned clones and re-fetches only marketplaces older than 24 hours", async () => {

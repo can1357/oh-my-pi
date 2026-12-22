@@ -20,12 +20,15 @@ import { getConfigDirPaths } from "../../config";
 import { registerPluginCacheInvalidator, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { findExtensionDirectoryIndex, resolveExtensionDirectory } from "../extensions/directory-resolution";
 import { installLegacyPiSpecifierShim } from "./legacy-pi-compat";
+import { readInstalledPluginsRegistry } from "./marketplace/registry";
+import { parsePluginId } from "./marketplace/types";
 import { normalizePluginRuntimeConfig } from "./runtime-config";
 import type { InstalledPlugin, PluginManifest, PluginRuntimeConfig, ProjectPluginOverrides } from "./types";
 
 /** Installed plugin plus the root scope that supplied its runtime metadata. */
 export interface ScopedInstalledPlugin extends InstalledPlugin {
 	scope: "user" | "project";
+	marketplaceId?: string;
 }
 
 installLegacyPiSpecifierShim();
@@ -104,6 +107,54 @@ function isUnreadableRoot(err: unknown): err is FsError {
 	return isEacces(err) || hasFsCode(err, "EPERM") || (process.platform === "win32" && hasFsCode(err, "EUNKNOWN"));
 }
 
+/** Match unmarked runtime links to marked owners in the other scope, for discovery only. */
+async function matchLegacyMarketplaceOwners(
+	candidates: readonly ScopedInstalledPlugin[],
+	registryPath: string,
+	scope: ScopedInstalledPlugin["scope"],
+	migratedOwners: ReadonlySet<string>,
+): Promise<void> {
+	if (candidates.length === 0 || migratedOwners.size === 0) return;
+	const owners = new Map<string, string | null>();
+	try {
+		const registry = await readInstalledPluginsRegistry(registryPath);
+		for (const id of migratedOwners) {
+			const entries = registry.plugins[id];
+			if (!Array.isArray(entries)) continue;
+			for (const entry of entries) {
+				if (
+					entry?.scope !== scope ||
+					entry.enabled === false ||
+					typeof entry.installPath !== "string" ||
+					!path.isAbsolute(entry.installPath)
+				) {
+					continue;
+				}
+				try {
+					const target = await fs.promises.realpath(entry.installPath);
+					const previous = owners.get(target);
+					owners.set(target, previous === undefined || previous === id ? id : null);
+				} catch (err) {
+					if (!isEnoent(err) && !isUnreadableRoot(err)) throw err;
+				}
+			}
+		}
+	} catch (err) {
+		logger.warn("plugins: cannot match legacy marketplace installs", { path: registryPath, error: String(err) });
+		return;
+	}
+	if (owners.size === 0) return;
+	for (const plugin of candidates) {
+		try {
+			if (!(await fs.promises.lstat(plugin.path)).isSymbolicLink()) continue;
+			const owner = owners.get(await fs.promises.realpath(plugin.path));
+			if (typeof owner === "string") plugin.marketplaceId = owner;
+		} catch (err) {
+			if (!isEnoent(err) && !isUnreadableRoot(err)) throw err;
+		}
+	}
+}
+
 /**
  * Per-root enumeration of plugins from `<root>/node_modules`,
  * `<root>/package.json#dependencies`, and `<root>/omp-plugins.lock.json#plugins`.
@@ -114,6 +165,7 @@ async function collectPluginsAtRoot(
 	root: string,
 	projectOverrides: ProjectPluginOverrides,
 	scope: ScopedInstalledPlugin["scope"],
+	legacy?: ScopedInstalledPlugin[],
 ): Promise<ScopedInstalledPlugin[]> {
 	const nodeModulesPath = path.join(root, "node_modules");
 	if (!fs.existsSync(nodeModulesPath)) return [];
@@ -225,7 +277,8 @@ async function collectPluginsAtRoot(
 
 		// Resolve enabled features (project overrides take precedence)
 		const enabledFeatures = projectOverrides.features?.[name] ?? runtimeState?.enabledFeatures ?? null;
-		plugins.push({
+		const owner = runtimeState?.marketplaceId;
+		const plugin: ScopedInstalledPlugin = {
 			name,
 			version: pluginPkg.version,
 			path: path.join(nodeModulesPath, name),
@@ -233,7 +286,10 @@ async function collectPluginsAtRoot(
 			manifest,
 			enabledFeatures,
 			enabled: true,
-		});
+			...(typeof owner === "string" && parsePluginId(owner) !== null ? { marketplaceId: owner } : {}),
+		};
+		plugins.push(plugin);
+		if (owner === undefined) legacy?.push(plugin);
 	}
 
 	return plugins;
@@ -276,23 +332,46 @@ async function loadEnabledPlugins(cwd: string, home?: string): Promise<ScopedIns
 	const projectOverrides = await loadProjectOverrides(cwd);
 
 	const userRoot = getPluginsDir(home);
-	const userPlugins = await collectPluginsAtRoot(userRoot, projectOverrides, "user");
-
-	let projectPlugins: ScopedInstalledPlugin[] = [];
 	const projectRegistryPath = await resolveActiveProjectRegistryPath(cwd);
-	if (projectRegistryPath) {
-		const projectRoot = path.dirname(projectRegistryPath);
-		if (normalizePathForComparison(projectRoot) !== normalizePathForComparison(userRoot)) {
-			projectPlugins = await collectPluginsAtRoot(projectRoot, projectOverrides, "project");
-		}
+	const projectRoot = projectRegistryPath ? path.dirname(projectRegistryPath) : undefined;
+	if (
+		projectRegistryPath === null ||
+		projectRoot === undefined ||
+		normalizePathForComparison(projectRoot) === normalizePathForComparison(userRoot)
+	) {
+		return collectPluginsAtRoot(userRoot, projectOverrides, "user");
 	}
+
+	const legacyUser: ScopedInstalledPlugin[] = [];
+	const legacyProject: ScopedInstalledPlugin[] = [];
+	const userPlugins = await collectPluginsAtRoot(userRoot, projectOverrides, "user", legacyUser);
+	const projectPlugins = await collectPluginsAtRoot(projectRoot, projectOverrides, "project", legacyProject);
 
 	if (projectPlugins.length === 0) return userPlugins;
 	if (userPlugins.length === 0) return projectPlugins;
 
-	// Project entries shadow user entries with the same package name.
+	// Take both sets from explicit ownership before matching any unmarked entry.
+	const userOwners = new Set<string>();
+	const projectOwners = new Set<string>();
+	for (const { marketplaceId } of userPlugins) {
+		if (marketplaceId !== undefined) userOwners.add(marketplaceId);
+	}
+	for (const { marketplaceId } of projectPlugins) {
+		if (marketplaceId !== undefined) projectOwners.add(marketplaceId);
+	}
+	await matchLegacyMarketplaceOwners(legacyUser, path.join(userRoot, "installed_plugins.json"), "user", projectOwners);
+	await matchLegacyMarketplaceOwners(legacyProject, projectRegistryPath, "project", userOwners);
+	for (const { marketplaceId } of legacyProject) {
+		if (marketplaceId !== undefined) projectOwners.add(marketplaceId);
+	}
+
+	// Project entries shadow the same package name or the same marketplace install.
 	const merged = new Map<string, ScopedInstalledPlugin>();
-	for (const plugin of userPlugins) merged.set(plugin.name, plugin);
+	for (const plugin of userPlugins) {
+		if (plugin.marketplaceId === undefined || !projectOwners.has(plugin.marketplaceId)) {
+			merged.set(plugin.name, plugin);
+		}
+	}
 	for (const plugin of projectPlugins) merged.set(plugin.name, plugin);
 	return Array.from(merged.values());
 }

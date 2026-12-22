@@ -17,7 +17,7 @@ import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../
 import { loadExtensions } from "../extensions/loader";
 import { runBunCli } from "./bun-cli";
 import { refreshBunGitCache } from "./bun-git-cache";
-import { linkPluginDirectory } from "./directory-link";
+import { linkPluginDirectory, samePluginDirectoryLink } from "./directory-link";
 import { type GitSource, parseGitUrl } from "./git-url";
 import { resolvePluginManifestEntries } from "./loader";
 import { DEPENDENCY_INSTALL_ARGS, readDeclaredDependencies } from "./marketplace/cache";
@@ -725,6 +725,7 @@ export class PluginManager {
 				version: pkg.version,
 				enabledFeatures,
 				enabled,
+				marketplaceId: null,
 			};
 			await this.#saveRuntimeConfig();
 
@@ -942,6 +943,29 @@ export class PluginManager {
 			await fs.promises.mkdir(scopeDir, { recursive: true });
 		}
 
+		// Record local ownership before replacing a link that might have belonged to a marketplace.
+		const config = await this.#ensureConfigLoaded();
+		// A case-folding volume can expose the same physical link under an older marketplace key.
+		const key = pkg.name.toLowerCase();
+		for (const [name, state] of Object.entries(config.plugins)) {
+			if (
+				name !== pkg.name &&
+				name.toLowerCase() === key &&
+				typeof state.marketplaceId === "string" &&
+				(await samePluginDirectoryLink(linkPath, path.join(getPluginsNodeModules(), name)))
+			) {
+				delete config.plugins[name];
+				delete config.settings[name];
+			}
+		}
+		config.plugins[pkg.name] = {
+			version: pkg.version,
+			enabledFeatures: null,
+			enabled: true,
+			marketplaceId: null,
+		};
+		await this.#saveRuntimeConfig();
+
 		// Whatever is there — a stale link, or a real directory from a git install.
 		await fs.promises.rm(linkPath, { recursive: true, force: true });
 
@@ -949,15 +973,6 @@ export class PluginManager {
 
 		const manifest: PluginManifest = pkg.omp || pkg.pi || { version: pkg.version };
 		manifest.version = pkg.version;
-
-		// Add to runtime config
-		const config = await this.#ensureConfigLoaded();
-		config.plugins[pkg.name] = {
-			version: pkg.version,
-			enabledFeatures: null,
-			enabled: true,
-		};
-		await this.#saveRuntimeConfig();
 
 		return {
 			name: pkg.name,

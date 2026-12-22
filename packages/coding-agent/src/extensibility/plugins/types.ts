@@ -132,6 +132,8 @@ export interface PluginRuntimeState {
 	enabledFeatures: string[] | null;
 	/** Whether the plugin is enabled */
 	enabled: boolean;
+	/** Marketplace plugin ID; null for local/npm, absent in legacy locks. */
+	marketplaceId?: string | null;
 }
 
 /**
