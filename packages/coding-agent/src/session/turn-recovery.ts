@@ -2905,12 +2905,6 @@ export class TurnRecovery {
 			wrapAround?: boolean;
 			/** This hop is a classifier-refusal walk, which visits each model at most once per turn. */
 			refusalWalk?: boolean;
-			/**
-			 * A classifier-refusal consult: only a candidate the refusal's fallback
-			 * credit can redeem may take the hop. The refusal's content judgment
-			 * replays identically on any other route, so a paid switch is never made.
-			 */
-			refusalCreditOnly?: boolean;
 			/** The retry policy retries the failed model if this hop does not switch. */
 			sameModelRetryAvailable?: boolean;
 		},
@@ -3857,7 +3851,14 @@ export class TurnRecovery {
 			// other refusal ends the turn and hands the refusal back to the agent,
 			// which can change what it asks for.
 			//
-{"path": "conflict://1", "content": "@ours"}
+			// The budget was also what terminated the walk: `retryFallbackChainKeys`
+			// consults the current model's own chain as well as the pinned one, so chains
+			// that name each other alternate rather than loop in place, and every hop used
+			// to spend an attempt. The walk is bounded here instead — a refusal visits any
+			// one model at most once per turn, so A -> B -> A terminates whatever the
+			// chains say. Outside refusals `#fallbackWalkTried` bounds the same walk at
+			// the hop itself, so an expired cooldown cannot route back to a failed model
+			// once its switch has reset the retry budget.
 			const refusalWalkKey = this.#refusalWalkKey(currentSelector);
 			const refusalWalkRepeats = classifierRefusal && this.#refusalWalkTried.has(refusalWalkKey);
 			if (
