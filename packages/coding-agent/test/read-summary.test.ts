@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import * as readSummary from "@oh-my-pi/pi-coding-agent/tools/read-summary";
+import * as grammars from "@oh-my-pi/pi-coding-agent/utils/grammars";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { fileToolSession } from "./helpers/Ucodingagen24";
 
@@ -21,6 +22,7 @@ export function beta(): number {
 const markdown = `# Heading\n\nIntro.\n\n\`\`\`ts\n${ts}\`\`\`\n\nMore prose.\n`;
 const pythonBody = "def build():\n    a = 1\n    b = 2\n    c = a + b\n    return c\n";
 const bashBody = "build() {\n  echo one\n  echo two\n  echo three\n  echo four\n}\n";
+const nodeBody = "function build() {\n  const a = 1;\n  return a + 2;\n}\n";
 
 describe("read summary", () => {
 	let temp: TempDir;
@@ -92,11 +94,9 @@ describe("read summary", () => {
 	it.each([
 		["#!/bin/bash", bashBody, "echo three"],
 		["#!/usr/bin/env python3", pythonBody, "c = a + b"],
-		[
-			"#!/usr/bin/env -S node --no-warnings",
-			"function build() {\n  const a = 1;\n  return a + 2;\n}\n",
-			"const a = 1;",
-		],
+		["#!/usr/bin/env -S node --no-warnings", nodeBody, "const a = 1;"],
+		['#!/usr/bin/env -S "node" --no-warnings', nodeBody, "const a = 1;"],
+		["#!/usr/bin/env -Snode --no-warnings", nodeBody, "const a = 1;"],
 	])("summarizes an extensionless script starting with %s", async (header, body, hidden) => {
 		await Bun.write(temp.join("build"), `${header}\n${body}`);
 		const { text, details } = await read("build");
@@ -119,8 +119,21 @@ describe("read summary", () => {
 		expect(text).not.toContain("echo three");
 	});
 
+	it("keeps Makefile verbatim when its Wasm grammar is unavailable despite a Python shebang", async () => {
+		await Bun.write(temp.join("Makefile"), `#!/usr/bin/env python3\n${pythonBody}`);
+		const ensure = spyOn(grammars, "ensureGrammar").mockResolvedValue(false);
+		try {
+			const { text, details } = await read("Makefile");
+			expect(details?.summary).toBeUndefined();
+			expect(text).toContain("c = a + b");
+		} finally {
+			ensure.mockRestore();
+		}
+	});
+
 	it.each([
 		["build", "#!/usr/bin/unknown python3"],
+		["build", '#!/usr/bin/env -S "/usr/bin/python3'],
 		["build", "#!/usr/bin/env -S PYTHON=/usr/bin/python3 other"],
 		["build.sh", "#!/usr/bin/env python3"],
 		["profile", "#!/usr/bin/env python3"],

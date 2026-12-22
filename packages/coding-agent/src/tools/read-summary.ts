@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { parseCodeStatus, type SummaryResult, summarizeCodeAsync, wasmGrammarFor } from "@oh-my-pi/pi-natives";
+import { type SummaryResult, summarizeCodeAsync, wasmGrammarFor } from "@oh-my-pi/pi-natives";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { isMarkdownPath } from "../utils/lang-from-path";
 import type { ToolSession } from "../sdk";
@@ -28,20 +28,46 @@ export function isProseSummaryPath(filePath: string): boolean {
 	return isMarkdownPath(filePath) || path.extname(filePath).toLowerCase() === ".txt";
 }
 
+// Built-in extensionless names from crates/ast/src/language/mod.rs. Wasm names
+// are available through wasmGrammarFor even before the grammar is installed.
+const SHELL_PROFILES = new Set([
+	"zshrc",
+	"zshenv",
+	"zprofile",
+	"zlogin",
+	"zlogout",
+	"zsh_aliases",
+	"bashrc",
+	"bash_profile",
+	"bash_login",
+	"bash_logout",
+	"bash_aliases",
+	"profile",
+	"kshrc",
+	"mkshrc",
+	"shrc",
+]);
+
 /** Recognize direct interpreters and the simple env and env -S forms without evaluating arguments. */
 function shebangLanguage(filePath: string, code: string): string | undefined {
 	if (!code.startsWith("#!") || path.extname(filePath)) return undefined;
-	// Native path inference also knows Makefile (Wasm) and shell profiles (built in).
-	// Probe a blank line so syntax errors in the body can't override a known filename.
-	if (wasmGrammarFor({ path: filePath }) || parseCodeStatus({ path: filePath, code: "\n" }).parsed) return undefined;
+	const stem = path.basename(filePath.trimEnd()).replace(/^\./, "");
+	if (SHELL_PROFILES.has(stem) || wasmGrammarFor({ path: filePath })) return undefined;
 
 	const [line] = code.split(/[\r\n]/, 1);
 	const [command, arg, splitArg] = line
 		.slice(2)
 		.trim()
 		.split(/[ \t]+/, 3);
-	const interpreter = path.posix.basename(command) === "env" ? (arg === "-S" ? splitArg : arg) : command;
-	if (!interpreter || interpreter.startsWith("-") || interpreter.includes("=")) return undefined;
+	let interpreter = command;
+	if (path.posix.basename(command) === "env") {
+		interpreter = arg;
+		if (arg?.startsWith("-S")) {
+			const word = arg.slice(2) || splitArg;
+			interpreter = word?.replace(/^(["'])(.+)\1$/, "$2");
+		}
+	}
+	if (!interpreter || interpreter.startsWith("-") || /[='"$\\]/.test(interpreter)) return undefined;
 	const name = path.posix.basename(interpreter);
 	if (/^python(?:[23](?:\.\d+)?)?$/.test(name)) return "python";
 	if (name === "node" || name === "nodejs") return "javascript";
