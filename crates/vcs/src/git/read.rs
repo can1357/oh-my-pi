@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
 	GitRepo,
 	filter::WorktreeFilter,
-	open::{load_index_or_empty, status_with_fresh_index},
+	open::{load_index_or_empty, passive_status},
 };
 use crate::{
 	error::{Error, Result},
@@ -297,6 +297,9 @@ impl GitRepo {
 	/// refuses under its `safe.directory` ownership check, which gitoxide opens
 	/// with `Trust::Full` regardless — fall back to the in-process walk (never
 	/// for reftable repos, which are unreadable in-process).
+	///
+	/// Neither path runs a program the repository's config names; see
+	/// [`passive`](super::passive).
 	pub fn status_porcelain(&self, options: &StatusOptions) -> Result<String> {
 		self.status_porcelain_capped(options, super::cli::OUTPUT_LIMIT_BYTES)
 	}
@@ -314,11 +317,19 @@ impl GitRepo {
 		if options.nul_terminated {
 			args.push("-z".to_owned());
 		}
-		if !options.pathspecs.is_empty() {
-			args.push("--".to_owned());
-			args.extend(options.pathspecs.iter().cloned());
-		}
-		match cli_text_owned_capped(self.root(), &args, super::cli::COMMAND_TIMEOUT, limit) {
+		let output = self.status_guard().and_then(|guard| {
+			if guard.ignore_submodules {
+				args.push("--ignore-submodules=dirty".to_owned());
+			}
+			if !options.pathspecs.is_empty() {
+				args.push("--".to_owned());
+				args.extend(options.pathspecs.iter().cloned());
+			}
+			Ok(super::cli::run_status(self.root(), &args, &guard.overrides, limit)?
+				.into_checked(&args)?
+				.stdout)
+		});
+		match output {
 			Err(err) if !self.is_reftable() && super::cli::prefers_in_process(&err) => {
 				self.status_porcelain_gix(options)
 			},
@@ -328,15 +339,16 @@ impl GitRepo {
 
 	/// In-process porcelain rendering via gitoxide; fallback for hosts
 	/// without a git binary. Must stay byte-identical to `git status
-	/// --porcelain` — the oracle test compares both against the real CLI.
-	fn status_porcelain_gix(&self, options: &StatusOptions) -> Result<String> {
-		let repo = self.gix()?;
+	/// --porcelain` — the oracle test compares both against the real CLI —
+	/// except that changes inside a submodule's checkout are not reported.
+	pub(super) fn status_porcelain_gix(&self, options: &StatusOptions) -> Result<String> {
+		let repo = self.gix_passive()?;
 		let untracked = match options.untracked {
 			UntrackedMode::No => gix::status::UntrackedFiles::None,
 			UntrackedMode::Normal => gix::status::UntrackedFiles::Collapsed,
 			UntrackedMode::All => gix::status::UntrackedFiles::Files,
 		};
-		let platform = status_with_fresh_index(&repo, "git status")?.untracked_files(untracked);
+		let platform = passive_status(&repo, "git status")?.untracked_files(untracked);
 		let iter = platform
 			.into_iter(options.pathspecs.iter().map(|path| path.as_bytes().into()))
 			.map_err(|err| Error::backend("git status", err))?;
@@ -1113,9 +1125,9 @@ impl GitRepo {
 			out.dedup();
 			return Ok(out);
 		}
-		let repo = self.gix()?;
-		let mut platform = status_with_fresh_index(&repo, "git ls-files")?
-			.untracked_files(gix::status::UntrackedFiles::Files);
+		let repo = self.gix_passive()?;
+		let mut platform =
+			passive_status(&repo, "git ls-files")?.untracked_files(gix::status::UntrackedFiles::Files);
 		if !exclude_standard {
 			platform = platform.dirwalk_options(|opts| {
 				opts.emit_ignored(Some(gix::dir::walk::EmissionMode::Matching))
