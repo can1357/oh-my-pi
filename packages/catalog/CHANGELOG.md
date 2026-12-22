@@ -6,6 +6,10 @@
 
 - Added the `side-turn-cache` compatibility axis (`"always"`, `"turn-end"`, or `"never"`) to declare whether forked side turns share the live conversation's prompt cache, defaulting `antigravity-acp` to `"turn-end"` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932)).
 
+### Fixed
+
+- Preserved Devin priority-lane availability through the auth gateway's `/v1/pi/models`, so gateway-served Devin models can use `/fast` again ([#23846](https://github.com/can1357/oh-my-pi/pull/23846) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.10] - 2026-12-22
 
 ### Added
@@ -13,11 +17,6 @@
 - Added the `fireworks-nexus` provider: the `auto` router plus the open models and serving lanes your Nexus plan includes ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 - Added Kimi K3.2 Flash support on Kimi Code (`k3.2-flash`) and the Moonshot API (`kimi-k3.2-flash`): official list pricing ($0.30/$1.20 per MTok, $0.006 cache read, $0.30 5m cache write), a 131K output cap, canonical score aliasing, and K3's reasoning and wire contract ([#23890](https://github.com/can1357/oh-my-pi/pull/23890) by [@eggpeat](https://github.com/eggpeat)).
 
-### Fixed
-
-- Preserved Devin priority-lane availability through the auth gateway's `/v1/pi/models`, so gateway-served Devin models can use `/fast` again ([#23846](https://github.com/can1357/oh-my-pi/pull/23846) by [@eggpeat](https://github.com/eggpeat)).
-- Ollama Cloud and local Ollama decision models such as `clef-2:35b-a3b` are now listed as judge models instead of chat models ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
-- Devin's quota tiers list SWE-2.1, SWE-2 and SWE-2 Flash as the pool Pro, Max and Teams plans do not meter ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix)).
 ### Changed
 
 - The `slow` and `advisor` roles now default to GPT-6.3 Astra on Codex logins, and to GPT-6.2 Sol instead of GPT-5.6 Sol elsewhere. Both try Kimi K3.1 Pro before K3.
