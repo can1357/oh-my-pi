@@ -4376,8 +4376,13 @@ export class ModelRegistry {
 			authoritativeProviders.add(provider);
 		}
 
-		const replacedProviderSet = new Set(replacedConfiguredProviders);
+		// A runtime key's list adds models without replacing the configured key's cached rows.
+		const replacedProviderSet = new Set<string>();
+		for (const provider of replacedConfiguredProviders) {
+			if (!additiveProviders.has(provider)) replacedProviderSet.add(provider);
+		}
 		for (const provider of builtInDiscovery.replaceRuntimeProviders) {
+			if (additiveProviders.has(provider)) continue;
 			replacedProviderSet.add(provider);
 			this.#replacedCacheProviders.add(provider);
 			this.#cachedStandardModelsByProvider.delete(provider);
@@ -4658,10 +4663,9 @@ export class ModelRegistry {
 		);
 		const startKey = this.#configuredApiKey(providerConfig.provider);
 		const providerId = providerConfig.provider;
-		// The pass asks the address and key it started with. It is registered before the auth preflight,
-		// so a reload or registration that moves the entry during that await aborts it
-		// (`#abortMovedConfiguredPasses`); once moved, it sends nothing more (a later page, a retry, a
-		// request whose key is read after the move) and its cache write, queued or not, stores nothing.
+		// The pass registers its address and key before the auth preflight. If either changes,
+		// #abortMovedConfiguredPasses aborts the pass, including its fetch and pending cache write.
+		// Aborting does not undo a request already sent or a cache write already committed.
 		const pass = {
 			onRoute: () =>
 				this.#discoverableProviders.some(p => p.provider === providerId && p.baseUrl === providerConfig.baseUrl) &&
@@ -4744,8 +4748,8 @@ export class ModelRegistry {
 		const discoveryContext = this.#discoveryContext(providerId, () => {
 			runtimeKeyList = true;
 		});
-		// A vendor-protocol entry's list follows its redirects through the credential boundary. Each request
-		// first checks that the entry is still on its route: one the entry left sends nothing.
+		// A vendor-protocol entry checks its route before each list request. Redirect hops
+		// share that request's abort signal and carry no headers to another origin.
 		const routed = this.#sendForOwner(
 			providerConfig.vendorProtocol ? withCredentialBoundary(discoveryContext.fetch) : discoveryContext.fetch,
 			pass.route.signal,
@@ -4817,7 +4821,8 @@ export class ModelRegistry {
 		try {
 			result = await manager.refresh(skipLocalProbe ? "offline" : effectiveStrategy, pass.route.signal);
 		} catch (error) {
-			// The entry moved while the pass ran: it lands nothing (`#runtimeDiscoveryLanding`).
+			// An aborted pass returns no models. Landing checks that the entry is still active,
+			// but does not recheck a key-only registration made after this pass returns.
 			if (pass.route.signal.aborted) return { models: [], replaceRuntimeModels: false };
 			throw error;
 		} finally {
@@ -5132,9 +5137,8 @@ export class ModelRegistry {
 	): ModelManagerOptions<Api> {
 		const providerBaseUrl = this.#descriptorBaseUrl(descriptor.providerId);
 		const redirected = this.#takesRosterFromEndpoint(descriptor.providerId);
-		// Every list request, later pages and retries included, is the current owner's: once the provider
-		// moves to another endpoint, key or gateway, nothing more is sent to the old one, and the headers or
-		// key a request reads after the move never reach it.
+		// Check the owner before each list request (including pages and retries). An owner
+		// change aborts the transport but cannot undo a request it already sent.
 		const owner = this.#ownerSignal(descriptor.providerId, generation);
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
@@ -5223,7 +5227,7 @@ export class ModelRegistry {
 		const withModelsDev: ModelManagerOptions<Api> = {
 			...managerOptions,
 			...(modelsDev && { modelsDev }),
-			// A pass the provider's owner moved past while it waited writes no row: its answer is the old owner's.
+			// Skip starting a cache write if the provider has changed owners.
 			shouldWriteCache: () =>
 				!owner.aborted &&
 				(this.#endpointGenerations.get(descriptor.providerId) ?? 0) === generation &&
@@ -5236,23 +5240,22 @@ export class ModelRegistry {
 		// (the one startup reads), and what it says about a listed model replaces the
 		// catalog's. Every built-in manager that lists models records each row's
 		// description there (`"described"`), so a field the endpoint omits keeps the
-		// catalog's value, the shared catalog's included; the rows of any other
-		// manager replace the catalog's outright. A runtime key's list prunes nothing
-		// and sets no roster: its rows land beside the catalog's. Its manager reads a
-		// namespace nothing writes, so a fresh row the configured key stored never
-		// stands in for asking the endpoint with the runtime key.
+		// catalog's value, the shared catalog's included; other managers replace the catalog's rows.
+		// The manager projects every successful list to its listed IDs, including for a runtime
+		// key: bundled and shared catalog data can enrich those rows but cannot replace rows
+		// the runtime key did not list. The registry adds those rows without giving them roster
+		// authority. The runtime-key manager reads a namespace nothing writes.
 		const cacheProviderId = this.#resolveStartupModelCacheProviderId(descriptor.providerId);
 		const options: ModelManagerOptions<Api> = {
 			...withModelsDev,
 			cacheProviderId: runtimeKeyList ? `${cacheProviderId}:runtime-key` : cacheProviderId,
 			dynamicModelsAuthoritative:
-				!runtimeKeyList &&
-				(withModelsDev.dynamicModelsAuthoritative || withModelsDev.fetchDynamicModels !== undefined),
+				withModelsDev.dynamicModelsAuthoritative || withModelsDev.fetchDynamicModels !== undefined,
 			dynamicInputAuthoritative: withModelsDev.dynamicInputAuthoritative === "described" ? "described" : true,
 			dynamicReasoningAuthoritative:
 				withModelsDev.dynamicReasoningAuthoritative === "described" ? "described" : true,
 			retainedRowsAuthoritative: true,
-			dynamicKindsAuthoritative: !runtimeKeyList,
+			dynamicKindsAuthoritative: true,
 			cacheTtlMs: ENDPOINT_ROSTER_CACHE_TTL_MS,
 		};
 		// Its rows land beside the provider's running rows (`#discoverWithModelManager`).
@@ -5528,11 +5531,11 @@ export class ModelRegistry {
 
 	/**
 	 * A built-in provider's discovery with its gateway's list request (`fetchGatewayModelList`)
-	 * in place of its own; caching, merging and authority stay the built-in manager's, which also
-	 * stores nothing for a pass whose owner changed (`#createDescriptorModelManagerOptions`). The
-	 * request resolves the provider's configured key reference itself, so a runtime, stored or
-	 * other cascade credential never reaches it, and the key it sends is the one its cache row
-	 * names.
+	 * in place of its own; caching, merging and authority stay with the built-in manager.
+	 * The manager checks ownership before starting a cache write and passes the owner's
+	 * abort signal to the writer. A change of owner cannot undo a committed write.
+	 * The request resolves the provider's configured key reference itself, so a runtime,
+	 * stored or other cascade credential never reaches it. The cache row uses that same reference.
 	 */
 	#withGatewayModelList(
 		options: ModelManagerOptions<Api>,
@@ -5634,11 +5637,14 @@ export class ModelRegistry {
 				...(failure !== undefined ? { error: failure } : {}),
 			};
 			this.#providerDiscoveryStates.set(options.providerId, state);
+			const runtimeKeyList = this.#runtimeKeyManagerOptions.has(options);
+			// A fallback is not the runtime key's list. Keep the rows and descriptions already offered.
+			if (runtimeKeyList && result.source !== "provider") return nothing;
 			const authoritativeProviders = new Set<string>();
 			// A redirected endpoint that did not answer keeps offering the roster it last listed.
 			const listed =
 				!result.stale || (result.retainedRoster === true && this.#takesRosterFromEndpoint(options.providerId));
-			if (options.dynamicModelsAuthoritative && listed) {
+			if (!runtimeKeyList && options.dynamicModelsAuthoritative && listed) {
 				authoritativeProviders.add(options.providerId);
 			}
 			const replaceRuntimeProviders = new Set<string>();
@@ -5654,10 +5660,7 @@ export class ModelRegistry {
 					fresh: startupModelCacheFresh(state, options),
 				});
 			}
-			// A runtime key's list removes none of the provider's running rows (`#runtimeDiscoveryLanding`).
-			const additiveProviders = new Set<string>(
-				this.#runtimeKeyManagerOptions.has(options) && result.source === "provider" ? [options.providerId] : [],
-			);
+			const additiveProviders = new Set<string>(runtimeKeyList ? [options.providerId] : []);
 			return { models, authoritativeProviders, replaceRuntimeProviders, additiveProviders };
 		} catch (error) {
 			// A pass the owner's move aborted is no failure of the new owner's.
@@ -7247,8 +7250,8 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Aborts each configured discovery pass whose entry left the address or key it started with: its
-	 * requests still to send and its cache write are dropped.
+	 * Aborts each configured discovery pass whose entry left the address or key it started with.
+	 * The abort stops later list requests and cancels a cache write still waiting to commit.
 	 */
 	#abortMovedConfiguredPasses(): void {
 		for (const pass of this.#configuredPasses) {
@@ -7257,8 +7260,8 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Aborts once `providerId`'s roster owner moves past `generation` (`#supersedeMovedDiscovery`): every
-	 * request and cache write of a pass for that owner takes it, so none is sent or stored after the move.
+	 * Aborts once `providerId`'s roster owner moves past `generation` (`#supersedeMovedDiscovery`).
+	 * The pass shares the signal with its requests and cache writer.
 	 */
 	#ownerSignal(providerId: string, generation: number): AbortSignal {
 		if ((this.#endpointGenerations.get(providerId) ?? 0) !== generation) {

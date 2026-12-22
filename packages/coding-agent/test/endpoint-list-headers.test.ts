@@ -510,7 +510,7 @@ test("google scoped to its native API: a judge the relay lists keeps the judge's
 });
 
 /** A vendor-protocol entry's list: answers `rows(key)` for the request's bearer, and records each key asked. */
-function keyedList(rows: (key: string | null) => Array<{ id: string }>) {
+function keyedList(rows: (key: string | null) => Array<{ id: string; context_length?: number }> | null) {
 	const keys: Array<string | null> = [];
 	const fetch: FetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
 		const url = new URL(input instanceof Request ? input.url : String(input));
@@ -518,7 +518,8 @@ function keyedList(rows: (key: string | null) => Array<{ id: string }>) {
 		const authorization = new Headers(init?.headers).get("authorization");
 		const key = authorization?.startsWith("Bearer ") ? authorization.slice("Bearer ".length) : authorization;
 		keys.push(key);
-		return Response.json({ object: "list", data: rows(key) });
+		const data = rows(key);
+		return data === null ? new Response("", { status: 503 }) : Response.json({ object: "list", data });
 	}) as FetchImpl;
 	return { fetch, keys };
 }
@@ -581,6 +582,38 @@ test("built-in at another endpoint under a runtime key: a fresh row the configur
 	await restarted.refreshProvider("openai", "online-if-uncached");
 	expect(wire.keys).toEqual([KEY_A, "key-runtime"]);
 	expect(restarted.find("openai", "gpt-review-runtime-only")).toBeDefined();
+});
+
+test.each([
+	{ provider: "route-review", config: { api: "openai-completions", baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A } },
+	{ provider: "openai", config: { baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A } },
+])(
+	"runtime-key list for $provider keeps the configured key's cached rows after restart",
+	async ({ provider, config }) => {
+		const wire = keyedList(key => [{ id: key === "key-runtime" ? "gpt-team-b" : "gpt-team-a" }]);
+		const modelsPath = writeModels({ [provider]: config });
+		await registry(modelsPath, wire.fetch).refreshProvider(provider, "online");
+		auth.keys.setRuntime(provider, "key-runtime");
+		const restarted = registry(modelsPath, wire.fetch);
+		// The first row came from the configured key's cache, not from this registry's runtime layer.
+		expect(offeredBy(restarted, provider)).toContain("gpt-team-a");
+		await restarted.refreshProvider(provider, "online-if-uncached");
+		expect(wire.keys).toEqual([KEY_A, "key-runtime"]);
+		expect(offeredBy(restarted, provider)).toEqual(expect.arrayContaining(["gpt-team-a", "gpt-team-b"]));
+	},
+);
+
+test("an empty built-in runtime-key list keeps cached model descriptions", async () => {
+	const wire = keyedList(key => (key === "key-runtime" ? [] : [{ id: "gpt-4o", context_length: 200_000 }]));
+	const modelsPath = writeModels({ openai: { baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A } });
+	await registry(modelsPath, wire.fetch).refreshProvider("openai", "online");
+	auth.keys.setRuntime("openai", "key-runtime");
+	const restarted = registry(modelsPath, wire.fetch);
+	expect(getBundledModel("openai", "gpt-4o")?.contextWindow).not.toBe(200_000);
+	expect(restarted.find("openai", "gpt-4o")?.contextWindow).toBe(200_000);
+	await restarted.refreshProvider("openai", "online-if-uncached");
+	expect(wire.keys).toEqual([KEY_A, "key-runtime"]);
+	expect(restarted.find("openai", "gpt-4o")?.contextWindow).toBe(200_000);
 });
 
 test("B2b-latest: the latest registration's header wins at one address, also when it spells the address with a slash", async () => {
@@ -716,6 +749,27 @@ test("built-in at another endpoint under a runtime key: its list removes none of
 	await models.refreshProvider("openai", "online");
 	expect(wire.keys.at(-1)).toBe("key-runtime");
 	expect(offeredBy(models, "openai")).toEqual(expect.arrayContaining(["gpt-team-a", "gpt-team-b"]));
+});
+
+test("a failed built-in runtime-key refresh keeps the last list's rows and descriptions", async () => {
+	let available = true;
+	const wire = keyedList(() => (available ? [{ id: "gpt-team-b" }, { id: "gpt-4o", context_length: 200_000 }] : null));
+	const models = registry(writeModels({ openai: { baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A } }), wire.fetch);
+	auth.keys.setRuntime("openai", "key-runtime");
+	const listed = () => ({
+		offersRuntimeOnlyRow: offeredBy(models, "openai").includes("gpt-team-b"),
+		catalogModelContextWindow: models.find("openai", "gpt-4o")?.contextWindow,
+	});
+	const expected = { offersRuntimeOnlyRow: true, catalogModelContextWindow: 200_000 };
+	expect(getBundledModel("openai", "gpt-4o")?.contextWindow).not.toBe(expected.catalogModelContextWindow);
+	await models.refreshProvider("openai", "online");
+	expect(listed()).toEqual(expected);
+	const firstPassRequests = wire.keys.length;
+	available = false;
+	await models.refreshProvider("openai", "online");
+	expect(wire.keys.length).toBeGreaterThan(firstPassRequests);
+	expect(wire.keys.at(-1)).toBe("key-runtime");
+	expect(listed()).toEqual(expected);
 });
 
 test("vendor entry under a runtime key: a failed refresh replays none of the configured key's rows", async () => {

@@ -713,8 +713,10 @@ this list:
 - The cache row is named by the configured key reference. Without one (a key from `/login` or the
   environment), every login at that endpoint shares one row, so a key whose endpoint lists other
   models sees the shared list until a refresh asks the endpoint. A runtime key (`--api-key`,
-  `keys.setRuntime`) is sent with the list request, and its list is used for the session but never
-  stored in the configured key's row.
+  `keys.setRuntime`) is sent with the list request. Its list adds to the models already offered,
+  including models restored from the configured key's cache. omp does not store the runtime
+  key's list. If the pass gets no endpoint list, including when offline, it keeps the existing
+  models and their descriptions. It does not add models found only on models.dev by that pass.
 - The endpoint is asked again 30 minutes after each online refresh, and the cached list is fresh for
   30 minutes. A running session keeps the address, headers, wire id and output ceiling its model
   had when it started: a later list applies when a model is next picked from the picker or with
@@ -722,11 +724,12 @@ this list:
   the CLI resolved at startup, including its one re-resolution when startup discovery lands; a later
   list does not change them. The one exception is the startup refinement (#10488):
   when the session starts before the first list lands, that first list re-describes its model once.
-- Changing the provider's `baseUrl` or key, at runtime or in models.yml, drops the old endpoint's
-  list at once; a discovery still in flight for the old endpoint sends no further request, and
-  neither lands nor stores its list. The catalog is offered until the new endpoint answers. A
-  session already running keeps the address and headers its model was picked with until its next
-  model pick or a restart; its next request takes the provider's current key.
+- Changing the provider's `baseUrl` or configured key, at runtime or in models.yml, drops the
+  old endpoint's list and cancels its discovery. Cancellation stops new list requests and
+  pending cache writes. It cannot undo a request already sent or a cache write already committed.
+  The catalog is offered until the new endpoint answers. A running session keeps the address
+  and headers its model was picked with until its next model pick or a restart; its next request
+  takes the provider's current key.
 
 A provider is at another endpoint when the origin of its `baseUrl` (scheme, host and port) is
 not that of its vendor's default discovery address, bundled models or `endpoint-hosts`. Nothing
@@ -770,6 +773,7 @@ providers:
 An extension that registers the entry at another address, or supplies its models, stops this list;
 one that registers only a key keeps it, and the list asks the entry's address with that key. The
 list carries only the entry's own `headers`, never headers an extension registers for it.
+The runtime-key rules above also apply to this entry.
 Entries that declare `models` or `discovery` keep their own rules.
 
 ### A built-in provider at a LiteLLM gateway
