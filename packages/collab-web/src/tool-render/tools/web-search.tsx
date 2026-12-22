@@ -124,7 +124,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 
 	let providerInfo = model && provider ? `${model} @ ${provider}` : (model ?? provider ?? "");
 	if (providerInfo && route) {
-		providerInfo += ` (${ROUTE_LABELS[route] ?? route})`;
+		providerInfo += ` (${Object.hasOwn(ROUTE_LABELS, route) ? ROUTE_LABELS[route] : route})`;
 	} else if (providerInfo && authMode) {
 		providerInfo += ` (${authMode === "oauth" ? "OAuth" : authMode === "api_key" ? "API" : authMode})`;
 	}

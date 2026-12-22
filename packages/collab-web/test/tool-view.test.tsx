@@ -214,7 +214,7 @@ it("shows timed-out ask answers, matching option notes and an explicit empty ans
 it("shows the route that served a search, and the auth mode only when no route is recorded", () => {
 	for (const [response, provider] of [
 		[{ provider: "parallel", route: "public-mcp" }, "parallel (Public MCP)"],
-		[{ provider: "parallel", route: "eu-proxy" }, "parallel (eu-proxy)"],
+		[{ provider: "parallel", route: "constructor" }, "parallel (constructor)"],
 		[{ provider: "openai", authMode: "api_key" }, "openai (API)"],
 		[{ provider: "parallel" }, "parallel"],
 	] as const) {

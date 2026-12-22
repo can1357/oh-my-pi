@@ -34,7 +34,7 @@ function searchCard(
 
 for (const [name, response, providerLine] of [
 	["a labeled route", { provider: "parallel", route: "stencil" }, "Parallel (Stencil Cloud)"],
-	["a route without a label", { provider: "parallel", route: "eu-proxy" }, "Parallel (eu-proxy)"],
+	["a route without a label", { provider: "parallel", route: "constructor" }, "Parallel (constructor)"],
 	["only an auth mode", { provider: "openai", authMode: "api_key" }, "OpenAI (API)"],
 ] as const) {
 	test(`the provider names how a search with ${name} was served`, () => {

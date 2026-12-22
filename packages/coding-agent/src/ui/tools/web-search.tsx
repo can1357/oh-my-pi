@@ -210,9 +210,8 @@ export const webSearchPresenter: ToolPresenter<WebSearchArgs, WebSearchDetails> 
 		}
 		const sources = response.sources ?? [];
 		const usage = usageText(response.usage);
-		const route = response.route
-			? (ROUTE_LABELS[response.route] ?? flatText(sanitizeText(response.route)))
-			: undefined;
+		const routeId = response.route ? flatText(sanitizeText(response.route)) : undefined;
+		const route = routeId && Object.hasOwn(ROUTE_LABELS, routeId) ? ROUTE_LABELS[routeId] : routeId;
 		const auth = response.authMode ? AUTH_MODES[response.authMode] : undefined;
 		const via = route ?? auth;
 		const reached = via ? `${provider} (${via})` : provider;
