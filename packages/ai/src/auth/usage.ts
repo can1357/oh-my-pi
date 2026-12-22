@@ -1269,6 +1269,7 @@ export class UsageService implements UsageApi {
 				this.#usageReportsInFlight.set(overrideKey, shared);
 			}
 			const fetched = await raceSignal(shared, options?.signal, "usage fetch aborted");
+			if (fetched === null) options?.onStoreFetchFailed?.();
 			const reports =
 				fetched && options?.provider !== undefined
 					? fetched.filter(report => report.provider === options.provider)
