@@ -924,6 +924,29 @@ describe("openai-codex streaming", () => {
 		expect(calls.get("apply_patch")?.arguments).toEqual({ input: patchInput });
 	});
 
+	it("keeps an interior closer but drops a split trailing closer from streamed custom input", async () => {
+		const edit = { type: "custom_tool_call", id: "ctc_edit", call_id: "call_edit", name: "edit", input: "" };
+		const tool: Tool = {
+			name: edit.name,
+			description: "",
+			parameters: type({ input: "string" }),
+			customFormat: { syntax: "lark", definition: "start: /.+/s // End Patch is optional on the wire" },
+		};
+		const deltas = ["@@:open a.ts\n*** End Patch", "\nmore\n*** End", " Patch\n"];
+		const { result } = await runCodexSseEvents(
+			[
+				itemAdded(edit),
+				...deltas.map(delta => ({ type: "response.custom_tool_call_input.delta", item_id: edit.id, delta })),
+				itemDone(edit),
+				completed(),
+			],
+			{ ...createCodexTestContext(), tools: [tool] },
+		);
+		expect(toolCallsByName(result.content).get(edit.name)?.arguments).toEqual({
+			input: "@@:open a.ts\n*** End Patch\nmore\n",
+		});
+	});
+
 	it("routes fully keyless deltas/done to the latest open item via currentEntry", async () => {
 		// Legacy/proxy stream: no item id and no output_index anywhere.
 		const taskArgs = '{"tasks":[{"assignment":"keyless"}]}';
@@ -1386,6 +1409,14 @@ describe("openai-codex streaming", () => {
 			"proxied Python HTTP/1.1 interruption",
 			{ type: "response.failed", response: { error: { type: "api_error", message: INCOMPLETE_CHUNKED_READ } } },
 		],
+		[
+			"gateway upstream truncation",
+			{
+				type: "error",
+				code: "upstream_stream_truncated",
+				message: "upstream stream ended before a completion event; this turn may be incomplete",
+			},
+		],
 	])("completeSimple retries transient %s SSE events before surfacing an error", async (_label, errorEvent) => {
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const fetchMock = captureFetch((_request, index) =>
@@ -1440,6 +1471,34 @@ describe("openai-codex streaming", () => {
 			expect(eventTypes).toContain(deliveredType);
 			expect(eventTypes.at(-1)).toBe("error");
 			expect(result.errorMessage).toContain("incomplete chunked read");
+		},
+	);
+
+	it.each([
+		["whitespace text", "text_delta", codexResponseEvents({ text: " " }).slice(0, 3)],
+		[
+			"thinking",
+			"thinking_delta",
+			[
+				itemAdded({ type: "reasoning", id: "rs_partial", summary: [] }),
+				{ type: "response.reasoning_summary_text.delta", item_id: "rs_partial", summary_index: 0, delta: "think" },
+			],
+		],
+	] as const)(
+		"hands a gateway truncation after delivered %s to the session retry without replaying it",
+		async (_label, deliveredType, events) => {
+			const { result, emitted, requests } = await runCodexSseEvents([
+				...events,
+				{
+					type: "error",
+					code: "upstream_stream_truncated",
+					message: "upstream stream ended before a completion event",
+				},
+			]);
+			expect(requests).toHaveLength(1);
+			expect(emitted.filter(event => event.type === deliveredType)).toHaveLength(1);
+			expect(result.stopReason).toBe("error");
+			expect(AIError.retriable(result.errorId)).toBe(true);
 		},
 	);
 
