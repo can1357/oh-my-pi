@@ -46,6 +46,7 @@ import {
 } from "./conversation-store";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
+	exceedsReplayTextLimit,
 	inputBlocks,
 	type Ledger,
 	lateToolResultPrompt,
@@ -53,6 +54,7 @@ import {
 	ledgerEntries,
 	planTurn,
 	replayPrompt,
+	ReplayTextLimitError,
 	toolResultDelivery,
 	transcriptDigest,
 } from "./reconcile";
@@ -182,6 +184,8 @@ interface PendingCall {
 	call: ToolCall;
 	/** Meaningful once the call is the host's parked call; queued siblings stay `parked`. */
 	state: "parked" | "cancelling" | "detached";
+	/** A rejected step's configuration still applies when projecting its compacted retry. */
+	requestMoved?: boolean;
 	settle(output: McpToolOutput): void;
 	/** Armed when agy issued the call, since agy's MCP deadline runs from then. */
 	expiry: AgyTimer;
@@ -287,6 +291,20 @@ export class AgyHost implements ProviderSessionState {
 		return digests;
 	}
 
+	#resumableLedger(): Ledger | undefined {
+		if (!this.#conversation) return undefined;
+		// A reloaded conversation can take a late result without an in-process parked call.
+		if (this.#conversation.loaded && this.#ledger?.pendingToolCallId !== undefined && !this.#pending)
+			return undefined;
+		if (this.#pending?.requestMoved && this.#pending.state !== "detached") return undefined;
+		return this.#ledger;
+	}
+
+	/** Check a compacted retry against the retained conversation without starting or forking it. */
+	exceedsReplayTextLimit(messages: readonly Message[], model: Model): boolean {
+		return exceedsReplayTextLimit(messages, model, this.#resumableLedger());
+	}
+
 	/** Emit one assistant step, parking at a tool call or finishing at the ACP turn end. */
 	async step(model: Model, context: Context, options: AgyStepOptions, writer: StepWriter): Promise<void> {
 		if (this.#step) throw new Error("Antigravity CLI is already running a request for this session");
@@ -321,7 +339,14 @@ export class AgyHost implements ProviderSessionState {
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
 			const reattached = !this.#ledger && this.#reattach(context.messages);
-			let plan = planTurn(context.messages, this.#ledger);
+			if (this.#pending) {
+				this.#pending.requestMoved =
+					processMoves ||
+					this.#conversation?.systemKey !== systemKey ||
+					this.#conversation.model !== model.id ||
+					this.#conversation.requestedEffort !== options.reasoning;
+			}
+			let plan = planTurn(context.messages, this.#resumableLedger());
 			if (reattached && plan.kind === "resume") {
 				// A failed prompt may have left its input in the store; a checkpoint at the ledger's end rewinds it exactly.
 				const exact = planTurn(context.messages, undefined);
@@ -329,19 +354,22 @@ export class AgyHost implements ProviderSessionState {
 					plan = exact;
 				}
 			}
-			const parkedTurnMoves =
-				this.#pending?.state !== "detached" &&
-				this.#pending !== undefined &&
-				(processMoves ||
-					this.#conversation?.systemKey !== systemKey ||
-					this.#conversation.model !== model.id ||
-					this.#conversation.requestedEffort !== options.reasoning);
-			// A loaded conversation owes a tool result only to its parked call; a reloaded one takes it late.
-			if (
-				plan.kind === "resume" &&
-				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending && this.#conversation.loaded))
-			) {
-				plan = planTurn(context.messages, undefined);
+			// A refused replay must not turn a speculative disk ledger into a live resume on the next attempt.
+			if (reattached && plan.kind !== "resume") this.#ledger = undefined;
+			// Validate before abandoning a parked turn or replacing its live conversation.
+			let replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay, model);
+			let loadId: string | undefined;
+			if (plan.kind === "restore") {
+				try {
+					const from = locateConversation(this.#geminiDir, plan.conversationId);
+					if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
+					const { checkpoint, digest } = plan;
+					loadId = this.#own(forkConversation(from, plan.conversationId, this.#geminiDir, { checkpoint, digest }));
+				} catch {
+					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
+					plan = { kind: "fresh", replay: context.messages };
+					replay = replayPrompt(plan.replay, model);
+				}
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (!this.#process || processMoves || credentialChanged) {
@@ -353,21 +381,10 @@ export class AgyHost implements ProviderSessionState {
 				}
 				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 			}
-			let loadId: string | undefined;
 			if (plan.kind === "resume") {
 				const conversation = this.#conversation;
 				if (!conversation) throw new Error("Antigravity CLI conversation was lost");
 				if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
-			} else if (plan.kind === "restore") {
-				try {
-					const from = locateConversation(this.#geminiDir, plan.conversationId);
-					if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
-					const { checkpoint, digest } = plan;
-					loadId = this.#own(forkConversation(from, plan.conversationId, this.#geminiDir, { checkpoint, digest }));
-				} catch {
-					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
-					plan = { kind: "fresh", replay: [...context.messages] };
-				}
 			}
 			if (loadId) {
 				try {
@@ -376,11 +393,12 @@ export class AgyHost implements ProviderSessionState {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
 					this.#stopProcess();
+					this.#ledger = undefined;
+					plan = { kind: "fresh", replay: context.messages };
+					replay = replayPrompt(plan.replay, model);
 					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
-					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
-			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(
@@ -432,7 +450,13 @@ export class AgyHost implements ProviderSessionState {
 			}
 			await step.done.promise;
 		} catch (error) {
-			this.#fail(error);
+			if (error instanceof ReplayTextLimitError) {
+				writer.output.errorClassificationMessage = error.compactable
+					? ReplayTextLimitError.classification
+					: ReplayTextLimitError.irreducible;
+			} else {
+				this.#fail(error);
+			}
 			throw step.aborted ? new Error("Request was aborted") : mapAgyError(error);
 		} finally {
 			options.signal?.removeEventListener("abort", onAbort);

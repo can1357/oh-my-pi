@@ -3849,6 +3849,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			replaceMessagesFromSessionContext: messages => this.replaceMessagesFromSessionContext(messages),
 			// The rewritten history carries no snapshot yet, so always build one.
 			evalStateContextMessage: () => this.#buildEvalStateContextMessage([]),
+			convertMessagesToLlm: (messages, signal, model) => this.convertMessagesToLlm(messages, signal, model),
 			convertToLlmForSideRequest: (messages, reader, options) =>
 				this.#providerBoundary.convertToLlmForSideRequest(messages, reader, options),
 			imageDescriptionModel: reader => this.#providerBoundary.imageDescriptionModel(reader),

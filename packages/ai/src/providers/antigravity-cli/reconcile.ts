@@ -1,4 +1,5 @@
 /** Maps omp's per-step transcript onto one stateful agy turn. */
+import { resolveReplayByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
@@ -7,13 +8,16 @@ import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../
 import type {
 	AntigravityCliCheckpoint,
 	AntigravityCliPayload,
+	AssistantMessage,
 	DeveloperMessage,
 	ImageContent,
 	Message,
+	Model,
 	ToolResultMessage,
 	UserContentBlock,
 	UserMessage,
 } from "../../types";
+import { isInbandToolResult } from "../../utils/block-symbols";
 import { flattenFallbackMediaBlocks } from "../vision-guard";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
@@ -24,8 +28,40 @@ import transcriptTemplate from "./transcript.md" with { type: "text" };
 
 type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
 
-// agy 1.5.25 has truncated replay at 152,227 characters. Budget bytes and leave room for framing.
-const REPLAY_TEXT_LIMIT = 150_000;
+const TEXT_BLOCK_FRAMING_BYTES = 2;
+
+function replayTextBytes(block: ContentBlock): number {
+	return block.type === "text" ? Buffer.byteLength(block.text, "utf8") + TEXT_BLOCK_FRAMING_BYTES : 0;
+}
+
+/** A local refusal, before ACP receives a prompt. Only older history can be compacted. */
+export class ReplayTextLimitError extends Error {
+	static readonly classification = "Antigravity CLI conversation replay";
+	static readonly irreducible = "Antigravity CLI conversation replay: live input";
+
+	constructor(
+		bytes: number,
+		limit: number,
+		readonly compactable: boolean,
+	) {
+		const remedy = compactable
+			? "Compact older history or start a new session"
+			: "Shorten the current request or tool output";
+		super(
+			`${ReplayTextLimitError.classification} is ${bytes} bytes, above the ${limit}-byte limit. ${remedy}; the prompt was not sent.`,
+		);
+	}
+
+	static isRejection(message: AssistantMessage): boolean {
+		return (
+			message.api === "antigravity-acp" &&
+			message.errorStatus === undefined &&
+			(message.errorClassificationMessage === ReplayTextLimitError.classification ||
+				message.errorClassificationMessage === ReplayTextLimitError.irreducible) &&
+			AIError.isContextOverflow(message)
+		);
+	}
+}
 
 /** What the live conversation received for one transcript message. */
 export interface LedgerEntry {
@@ -59,6 +95,13 @@ export type TurnPlan =
 
 /** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
+	return reusableTurn(messages, ledger) ?? { kind: "fresh", replay: [...messages] };
+}
+
+function reusableTurn(
+	messages: readonly Message[],
+	ledger: Ledger | undefined,
+): Exclude<TurnPlan, { kind: "fresh" }> | undefined {
 	if (
 		ledger &&
 		messages.length > ledger.entries.length &&
@@ -94,7 +137,7 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		latest = payload;
 		replayStart = hashed;
 	}
-	if (!latest?.checkpoint) return { kind: "fresh", replay: [...messages] };
+	if (!latest?.checkpoint) return undefined;
 	return {
 		kind: "restore",
 		conversationId: latest.conversationId,
@@ -177,61 +220,103 @@ function holds(entry: LedgerEntry, message: Message): boolean {
  * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
  * Reject oversized replay instead of letting agy silently truncate its tail.
  */
-export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
-	let split = replay.length;
-	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
+export function replayPrompt(replay: readonly Message[], model: Model): ContentBlock[] {
 	const blocks: ContentBlock[] = [];
+	const { bytes, inputBytes } = measureReplay(replay, blocks);
+	const limit = resolveReplayByteLimit(model);
+	if (limit !== undefined && bytes > limit) {
+		// Summary callers can shrink even a single input. Main turns must keep the live request intact.
+		throw AIError.attach(
+			new ReplayTextLimitError(bytes, limit, inputBytes <= limit),
+			AIError.create(AIError.Flag.ContextOverflow),
+		);
+	}
+	return blocks;
+}
+
+/** A live resume sends input directly. Only fresh and restored turns go through replayPrompt. */
+export function exceedsReplayTextLimit(messages: readonly Message[], model: Model, ledger?: Ledger): boolean {
+	const limit = resolveReplayByteLimit(model);
+	if (limit === undefined) return false;
+	const plan = reusableTurn(messages, ledger);
+	return plan?.kind !== "resume" && measureReplay(plan?.replay ?? messages).bytes > limit;
+}
+
+function measureReplay(replay: readonly Message[], blocks?: ContentBlock[]): { bytes: number; inputBytes: number } {
+	let split = replay.length;
+	let hasToolTail = false;
+	// In-band results travel as direct input, but still need the call and request in the checkpoint.
+	while (split > 0 && isInputMessage(replay[split - 1]!)) {
+		split--;
+		hasToolTail ||= isInbandToolResult(replay[split]);
+	}
+	hasToolTail ||= replay[split - 1]?.role === "toolResult";
+	let bytes = 0;
+	let inputBytes = 0;
+	function append(block: ContentBlock): void {
+		blocks?.push(block);
+		const size = replayTextBytes(block);
+		bytes += size;
+		inputBytes += size;
+	}
 	if (split > 0) {
-		blocks.push({ type: "text", text: prompt.render(transcriptTemplate, {}) });
-		for (const message of replay.slice(0, split)) {
+		append({ type: "text", text: prompt.render(transcriptTemplate, {}) });
+		const checkpointBytes = bytes;
+		let requestBytes = 0;
+		for (let index = 0; index < split; index++) {
+			const message = replay[index]!;
+			// A new tool round replaces the previous exchange, not the request that started it.
+			if (hasToolTail && message.role === "assistant") {
+				// A call can end with "stop". In-band encoding replaces the call with text but marks its result.
+				const toolRound =
+					message.stopReason === "toolUse" ||
+					isInbandToolResult(replay[index + 1]) ||
+					message.content.some(part => part.type === "toolCall");
+				if (!toolRound) requestBytes = 0;
+				inputBytes = checkpointBytes + requestBytes;
+			}
+			const start = bytes;
 			const tag = message.role === "toolResult" ? "tool_result" : message.role;
 			const attrs =
 				message.role === "toolResult"
 					? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
 					: "";
-			blocks.push({ type: "text", text: `<${tag}${attrs}>` });
-			if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
+			append({ type: "text", text: `<${tag}${attrs}>` });
+			if (typeof message.content === "string") append({ type: "text", text: message.content });
 			else
 				for (const part of message.content) {
 					switch (part.type) {
 						case "text":
-							blocks.push({ type: "text", text: part.text });
+							append({ type: "text", text: part.text });
 							break;
 						case "image":
-							blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+							append({ type: "image", data: part.data, mimeType: part.mimeType });
 							break;
 						case "thinking":
-							blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
+							append({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
 							break;
 						case "toolCall":
-							blocks.push({
+							append({
 								type: "text",
 								text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
 							});
 							break;
 					}
 				}
-			blocks.push({ type: "text", text: `</${tag}>` });
+			append({ type: "text", text: `</${tag}>` });
+			if (hasToolTail && isInputMessage(message) && !isInbandToolResult(message)) requestBytes += bytes - start;
 		}
-		blocks.push({ type: "text", text: "</conversation-checkpoint>" });
-		if (split === replay.length) blocks.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
+		append({ type: "text", text: "</conversation-checkpoint>" });
+		if (split === replay.length) append({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
 	}
-	for (const message of replay.slice(split)) {
-		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
+	if (!hasToolTail) inputBytes = 0;
+	for (let index = split; index < replay.length; index++) {
+		const message = replay[index]!;
+		if (isInputMessage(message)) {
+			for (const block of inputBlocks(message)) append(block);
+		}
 	}
-	let bytes = 0;
-	for (const block of blocks) {
-		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
-	}
-	if (bytes > REPLAY_TEXT_LIMIT) {
-		throw AIError.attach(
-			new Error(
-				`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-			),
-			AIError.create(AIError.Flag.ContextOverflow),
-		);
-	}
-	return blocks;
+	return { bytes, inputBytes };
 }
 
 /** Supply the actual delayed result only after agy's old prompt has confirmed cancellation. */

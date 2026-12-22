@@ -9,6 +9,7 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 } from "../types";
+import { type InbandToolResultCarrier, kInbandToolResult } from "../utils/block-symbols";
 import { breakRenderedEncoderTokens, defuseInbandMessages } from "../utils/tool-markup-defuse";
 import { getDialectDefinition } from "./factory";
 import type { Dialect, DialectDefinition, DialectToolResult, InbandTool } from "./types";
@@ -63,7 +64,10 @@ function encodeAssistantMessage(
 	return { ...message, content: [{ type: "text", text }] };
 }
 
-function encodeToolResults(results: readonly ToolResultMessage[], definition: DialectDefinition): Message {
+function encodeToolResults(
+	results: readonly ToolResultMessage[],
+	definition: DialectDefinition,
+): Message & InbandToolResultCarrier {
 	const dialectResults: DialectToolResult[] = [];
 	const images: ImageContent[] = [];
 	for (let index = 0; index < results.length; index++) {
@@ -85,5 +89,5 @@ function encodeToolResults(results: readonly ToolResultMessage[], definition: Di
 		{ type: "text", text: definition.renderToolResults(dialectResults) },
 		...images,
 	];
-	return { role: "user", content, timestamp: results[0]?.timestamp ?? Date.now() };
+	return { role: "user", content, timestamp: results[0]?.timestamp ?? Date.now(), [kInbandToolResult]: true };
 }

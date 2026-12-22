@@ -3,6 +3,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	resolveImageCountBudget,
 	resolveInlineImageByteBudget,
+	resolveReplayByteLimit,
 	resolveRequestBodyByteLimit,
 } from "@oh-my-pi/pi-catalog/compat/request-size";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
@@ -31,6 +32,14 @@ function budgets(provider: string, api: Api, baseUrl: string, id: string) {
 }
 const anthropic = (id: string, baseUrl = ANTHROPIC_API) => budgets("anthropic", "anthropic-messages", baseUrl, id);
 const codex = (baseUrl = CODEX_BASE_URL) => budgets("openai-codex", "openai-codex-responses", baseUrl, "gpt-6.1-sol");
+
+test("replay budgeting follows the ACP transport, not the model name or provider alias", () => {
+	const budget = (api: Api, provider: string) =>
+		resolveReplayByteLimit(buildModel(spec(api, provider, "claude-opus-5-5")));
+	expect(budget("antigravity-acp", "antigravity-cli")).toBe(150_000);
+	expect(budget("antigravity-acp", "custom")).toBe(150_000);
+	expect(budget("anthropic-messages", "anthropic")).toBeUndefined();
+});
 
 describe("image-count-budget", () => {
 	test.each([
