@@ -349,19 +349,22 @@ export interface LspRoot {
  * Preserve ordinary session roots. From an unsafe cwd, a concrete file can
  * instead select its nearest project without searching descendants or siblings.
  * A project outside that cwd is only touched, not opened, so it supplies neither
- * server definitions nor executables.
+ * server definitions nor executables. A target about to be `moved` is served by the
+ * project above it, even when it is a directory with a root marker of its own: a
+ * server rooted there would not see the files elsewhere that import from it.
  */
 export async function resolveLspRoot(
 	cwd: string,
 	targetPath?: string,
 	sessionPolicy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY,
+	moved = false,
 ): Promise<LspRoot> {
 	if (!isUnsafeLspRoot(cwd)) return { root: path.resolve(cwd), policy: sessionPolicy };
 	if (targetPath === undefined) throw new UnsafeLspRootError(cwd);
 	const target = path.resolve(cwd, targetPath);
 	const policy = isInside(target, cwd) ? sessionPolicy : OUTSIDE_PROJECT_SOURCE_POLICY;
 	// A target that is missing or cannot be inspected is treated as a file.
-	const stat = await fs.promises.stat(target).catch(() => undefined);
+	const stat = moved ? undefined : await fs.promises.stat(target).catch(() => undefined);
 	const start = stat?.isDirectory() ? target : path.dirname(target);
 	const targetMarkers = getServersForFile(loadConfigCandidates(start, policy), target).flatMap(([, config]) =>
 		config.disabled ? [] : config.rootMarkers.filter(marker => marker !== "."),

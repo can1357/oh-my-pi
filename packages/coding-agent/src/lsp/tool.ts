@@ -477,9 +477,15 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				: undefined;
 		let lspRoot: LspRoot;
 		try {
-			lspRoot = await resolveLspRoot(this.session.cwd, targetPath, sessionPolicy);
+			lspRoot = await resolveLspRoot(this.session.cwd, targetPath, sessionPolicy, action === "rename_file");
 		} catch (error) {
 			if (!(error instanceof UnsafeLspRootError)) throw error;
+			if (action === "reload") {
+				// There is no server to reload, but the unsafe cwd's own config supplies the
+				// file-scoped linters: the next call rereads it.
+				configCache.delete(this.session.cwd);
+				throw error;
+			}
 			// Independent linters do not initialize or index an LSP workspace, and a file in no
 			// project can still be renamed: the unsafe cwd's config holds no server to ask.
 			const fallback = getConfig(this.session.cwd, sessionPolicy);
@@ -916,7 +922,6 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// language servers and hit the wall-clock timeout. A server only has
 			// something useful to say about a rename if it understands one of the
 			// affected file extensions.
-			const allLspServers = getLspServers(config);
 			const relevantNames = new Set<string>();
 			const collectRelevant = (filePath: string) => {
 				for (const [name] of getLspServersForFile(config, filePath)) {
@@ -929,7 +934,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				collectRelevant(uriToFile(pair.oldUri));
 				collectRelevant(uriToFile(pair.newUri));
 			}
-			const servers = allLspServers.filter(([name]) => relevantNames.has(name));
+			// Read after the lookups above: they activate servers whose root marker is in a nested directory.
+			const servers = getLspServers(config).filter(([name]) => relevantNames.has(name));
 			const respondingServers = new Set<string>();
 			const perServerEdits: Array<{ serverName: string; edit: WorkspaceEdit }> = [];
 			const serverNotes: string[] = [];
@@ -1900,7 +1906,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 								(await sendRequest(client, "codeAction/resolve", actionItem, signal)) as CodeAction,
 							applyWorkspaceEdit: edit => {
 								answer = edit;
-								return applyWorkspaceEditWithLsp(edit, workspaceRoot, signal);
+								return applyWorkspaceEditWithLsp(edit, workspaceRoot, signal, this.session.cwd);
 							},
 							executeCommand: async commandItem => {
 								await sendRequest(
@@ -2022,7 +2028,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						answer = result;
 						const shouldApply = apply !== false;
 						if (shouldApply) {
-							const applied = await applyWorkspaceEditWithLsp(result, workspaceRoot, signal);
+							const applied = await applyWorkspaceEditWithLsp(result, workspaceRoot, signal, this.session.cwd);
 							output = `Applied rename:\n${applied.map(a => `  ${a}`).join("\n")}`;
 							// Whatever still names the old symbol was not renamed.
 							const leftover = symbolName
