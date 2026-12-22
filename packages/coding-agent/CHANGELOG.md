@@ -8,6 +8,8 @@
 ### Fixed
 
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
+- `omp update` now updates through mise under the tool name your mise config uses (such as the `oh-my-pi` shorthand) instead of overwriting the binary ([#23624](https://github.com/can1357/oh-my-pi/pull/23624) by [@a-glapinski](https://github.com/a-glapinski)).
+- On POSIX (macOS and Linux), Python eval `wait()` and `await wait()` no longer block the kernel, so other cells on the same kernel can run while a handle wait is in progress; Windows still runs requests one at a time ([#23778](https://github.com/can1357/oh-my-pi/pull/23778) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.9] - 2026-12-22
 
@@ -86,10 +88,8 @@
 
 ### Fixed
 
-- `omp update` now updates through mise under the tool name your mise config uses (such as the `oh-my-pi` shorthand) instead of overwriting the binary ([#23624](https://github.com/can1357/oh-my-pi/pull/23624) by [@a-glapinski](https://github.com/a-glapinski)).
 ### Fixed
 
-- On POSIX (macOS and Linux), Python eval `wait()` and `await wait()` no longer block the kernel, so other cells on the same kernel can run while a handle wait is in progress; Windows still runs requests one at a time ([#23778](https://github.com/can1357/oh-my-pi/pull/23778) by [@eggpeat](https://github.com/eggpeat)).
 - Eval `commit` writes portable symlink targets on Windows, preserves symlinks checked out as plain files with `core.symlinks=false`, and keeps executable bits unchanged on text-only edits with `core.fileMode=false` ([#22893](https://github.com/can1357/oh-my-pi/issues/22893), [#22923](https://github.com/can1357/oh-my-pi/issues/22923)).
 - When redrawing a snapcompact archive for another model, omp includes as many frames as that model’s request budget allows instead of stopping at 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias)).
 - Fixed Bun 1.5 startup failures involving the legacy Pi compatibility module or extensions that import `@oh-my-pi/pi-natives` in npm installations ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
