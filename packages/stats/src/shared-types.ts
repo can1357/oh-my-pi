@@ -25,7 +25,12 @@ export interface AggregatedStats {
 	totalCacheReadTokens: number;
 	/** Total cache write tokens */
 	totalCacheWriteTokens: number;
-	/** Percentage of prompt input tokens served from cache (0-1). */
+	/**
+	 * Cache reads ÷ (uncached input + cache reads) (0-1). Cache writes are excluded,
+	 * so this is not the share of all prompt tokens served from cache; use
+	 * {@link totalCacheWriteTokens} to derive that. The status line's `cache_hit`
+	 * segment includes writes and reads lower when there are any.
+	 */
 	cacheRate: number;
 	/**
 	 * Prompt-input cost saved relative to billing the same tokens uncached
