@@ -115,11 +115,7 @@ provider "alibaba-token-plan" {
 	// `/models` rows carry no modality metadata, so ID-only discovery cannot
 	// declare it. Keyed on family/revision so the dated snapshot
 	// (`deepseek-v4.1-flash-1017`) matches too; V4.0 ids stay text-only until verified.
-	// The published V4.1 Flash deployment contract (1M context / 384K output —
-	// the same values the runtime model-limits table pins for the exact ids)
-	// holds across the revision line, so the limits pin keys on family/revision
-	// with it: dated snapshots (`-1017`, `-1214`, …) materialize their window on
-	// the day they appear instead of waiting for an exact-id table entry.
+	// The documented limits (1M context, 384K output) hold across the revision line too.
 	class "deepseek" {
 		family "flash" {
 			revision ">=4.1 <4.2" {

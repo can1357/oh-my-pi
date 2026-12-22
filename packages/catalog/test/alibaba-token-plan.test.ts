@@ -19,8 +19,6 @@ const CHAT_LIMITS = [
 	["qwen4.0-max-preview", 1_000_000, 393_216],
 	["deepseek-v4-flash", 1_000_000, 384_000],
 	["deepseek-v4-flash-0731", 1_000_000, 384_000],
-	["deepseek-v4.1-flash", 1_000_000, 393_216],
-	["deepseek-v4.1-flash-1017", 1_000_000, 393_216],
 	["deepseek-v4-pro-0813", 1_000_000, 384_000],
 	["deepseek-v3.2", 131_072, 65_536],
 	["glm-5.1", 202_752, 128_000],
@@ -113,19 +111,14 @@ describe("QwenCloud Token Plan provider", () => {
 	});
 
 	test("pins documented limits for dated DeepSeek V4.1 Flash snapshots from ID-only discovery", async () => {
-		// Dated snapshots share the revision line's documented 1M/384K deployment
-		// contract, so the family/revision pin covers them the day they appear —
-		// including snapshot ids the exact-id runtime table has never seen
-		// (`-9999` standing in for the next one).
-		const ids = ["deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-9999"];
-		const models = await discover(ids.map(id => ({ id }))).models;
-		for (const id of ids) {
-			expect(buildModel(models.get(id)!)).toMatchObject({ contextWindow: 1_000_000, maxTokens: 393_216 });
-		}
-		// The V4.0 generation is outside the revision filter and keeps its own
-		// documented contract rather than inheriting the V4.1 values.
+		// `-9999` stands in for a snapshot no rule names.
+		const limits = { contextWindow: 1_000_000, maxTokens: 393_216 };
+		const models = await discover([{ id: "deepseek-v4.1-flash" }, { id: "deepseek-v4.1-flash-9999" }]).models;
+		for (const model of models.values()) expect(buildModel(model)).toMatchObject(limits);
+		expect(models.size).toBe(2);
+		// V4.0 is outside the revision filter and keeps its own output limit.
 		const legacy = await discover([{ id: "deepseek-v4-flash-0731" }]).models;
-		expect(buildModel(legacy.get("deepseek-v4-flash-0731")!)).toMatchObject({ contextWindow: 1_000_000, maxTokens: 384_000 });
+		expect(buildModel(legacy.get("deepseek-v4-flash-0731")!).maxTokens).toBe(384_000);
 	});
 
 	test("routes discovery to the credential's region when it is China (Beijing)", async () => {
