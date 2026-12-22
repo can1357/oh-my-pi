@@ -186,6 +186,39 @@ describe("ratchet gate", () => {
 		expect(gate.reasons[0]).toContain(`${ungraded}#0: missing exact`);
 	});
 
+	it("reruns a completely missing reference guardrail before enforcing the sample floor", async () => {
+		const harness = await ready({ hold: ["exact"] });
+		await harness.writeRows(
+			"baseline",
+			() => 0.2,
+			() => ({ grade: { quality: 0.2, exact: true } }),
+		);
+		await harness.gate("baseline");
+		await harness.writeRows("v1", () => 0.9);
+		const gate = await harness.gate("v1", "new grader");
+		expect(gate.decision).toBe("rerun");
+		expect(gate.reasons[0]).toContain("missing exact");
+	});
+
+	it("still requires numeric measurements on truncated rows without requiring grades", async () => {
+		const harness = await ready({ hold: ["latency_s"] });
+		const slot = harness.split.test_ids[0]!;
+		await harness.writeRows(
+			"baseline",
+			() => 0.2,
+			() => ({ latency_s: 1 }),
+		);
+		await harness.gate("baseline");
+		await harness.writeRows(
+			"v1",
+			() => 0.9,
+			id => (id === slot ? { status: "truncated" } : { latency_s: 1 }),
+		);
+		const gate = await harness.gate("v1", "faster prompt");
+		expect(gate.decision).toBe("rerun");
+		expect(gate.reasons[0]).toContain(`${slot}#0: missing latency_s;`);
+	});
+
 	it("supports a sparse guardrail defined on only some cases when both variants cover the same slots", async () => {
 		const harness = await ready({ hold: ["exact"] });
 		const sparseCase = harness.split.test_ids[0]!;

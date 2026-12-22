@@ -555,14 +555,13 @@ function rowCost(state: RatchetState, lookup: PriceLookup, row: ResultRow, unpri
 	return total;
 }
 
-function rowMetrics(row: ResultRow, cost: number | undefined): Map<string, number> {
+function rowMetrics(row: ResultRow, cost: number | undefined, includeGrade = true): Map<string, number> {
 	const metrics = new Map<string, number>();
-	const truncated = row.status === "truncated";
 	for (const [key, value] of Object.entries(row)) {
 		if (key === "rep" || key === "cost_usd") continue;
 		if (typeof value === "number" && Number.isFinite(value)) metrics.set(key, value);
 	}
-	if (!truncated) {
+	if (includeGrade && row.status !== "truncated") {
 		const grade = row.grade;
 		if (typeof grade === "boolean") metrics.set("score", grade ? 1 : 0);
 		else if (typeof grade === "number" && Number.isFinite(grade)) metrics.set("score", grade);
@@ -720,10 +719,9 @@ function missingRequiredMetrics(
 	const referenceBySlot = new Map(referenceRows.map(row => [`${row.prompt_id}#${row.rep}`, row]));
 	const missing: string[] = [];
 	rows.forEach((row, index) => {
-		if (row.status === "truncated") return;
 		const reference = referenceBySlot.get(`${row.prompt_id}#${row.rep}`);
 		if (!reference) return;
-		const expected = rowMetrics(reference, undefined);
+		const expected = rowMetrics(reference, undefined, row.status !== "truncated");
 		const metrics = rowMetrics(row, costs[index]);
 		const absent = required.filter(metric => expected.has(metric) && !metrics.has(metric));
 		if (absent.length > 0) missing.push(`${row.prompt_id}#${row.rep}: missing ${absent.join(", ")}`);
@@ -815,22 +813,24 @@ export async function gateVariant(
 		train[metric] = summarize(means, state.train_ids, metric);
 		test[metric] = summarize(means, state.test_ids, metric);
 	}
-	if (train[goal.target]!.n === 0 && test[goal.target]!.n === 0) {
-		throw new RatchetError(
-			`No row carries the target metric "${goal.target}". Targets are grade-dict keys, "score" for a bool/number grade, "cost_usd", or a numeric row field.`,
-		);
-	}
 	const truncated = scored.filter(row => row.status === "truncated").length;
 	if (truncated > 0) warnings.push(`${truncated} truncated rows excluded from quality means`);
 	if (data.errors.length > 0) warnings.push(`${data.errors.length} infra error rows recorded in errors.jsonl`);
 	// A guardrail with no measurement would read as "flat" and pass silently.
 	const measured = (summary: SplitSummary | undefined) => summary !== undefined && summary.n >= 2;
-	const unmeasured = goal.hold.filter(metric => !measured(train[metric]) || !measured(test[metric]));
-	if (unmeasured.length > 0) {
-		throw new RatchetError(
-			`Guardrail ${unmeasured.join(", ")} has fewer than 2 measured cases on train or test in ${variant}${unpriced.size > 0 ? " (unpriced models; add plan(prices=…))" : ""}; the gate cannot hold a guardrail it cannot measure`,
-		);
-	}
+	const requireMeasurements = () => {
+		if (train[goal.target]!.n === 0 && test[goal.target]!.n === 0) {
+			throw new RatchetError(
+				`No row carries the target metric "${goal.target}". Targets are grade-dict keys, "score" for a bool/number grade, "cost_usd", or a numeric row field.`,
+			);
+		}
+		const unmeasured = goal.hold.filter(metric => !measured(train[metric]) || !measured(test[metric]));
+		if (unmeasured.length > 0) {
+			throw new RatchetError(
+				`Guardrail ${unmeasured.join(", ")} has fewer than 2 measured cases on train or test in ${variant}${unpriced.size > 0 ? " (unpriced models; add plan(prices=…))" : ""}; the gate cannot hold a guardrail it cannot measure`,
+			);
+		}
+	};
 
 	const last = state.rounds.at(-1);
 	const rerun = last?.variant === variant && last.decision === "rerun";
@@ -840,6 +840,7 @@ export async function gateVariant(
 	let decision: RoundDecision;
 
 	if (variant === "baseline") {
+		requireMeasurements();
 		decision = "baseline";
 		const target = test[goal.target]!;
 		if (target.half !== null) reasons.push(`test noise floor on ${goal.target}: ±${target.half.toFixed(3)}`);
@@ -877,6 +878,7 @@ export async function gateVariant(
 				`missing required metrics on ${missingMetrics.length}/${scored.length} rows: ${shown}${missingMetrics.length > 10 ? "; …" : ""}; re-grade those slots, then gate ${variant} again`,
 			);
 		} else {
+			requireMeasurements();
 			const referenceMeans = caseMeans(
 				referenceRows,
 				referenceRows.map(row => rowCost(state, lookup, row, new Set())),
