@@ -1114,23 +1114,25 @@ export function transformMessages<TApi extends Api>(
 	const latestSurvivingAssistantIndex = getLatestSurvivingAssistantIndex(messages, model, declaredToolNames);
 	const invalidBoundThinkingAssistantIndexes = new Set<number>();
 	if (model.thinking?.prefixBinding) {
-		let latestRewriteAt: number | undefined;
+		let latestRewriteAt = Number.NEGATIVE_INFINITY;
 		for (let index = 0; index < messages.length; index++) {
 			const message = messages[index]!;
-			if (message.role === "user" && message.historyRewriteAt !== undefined) {
-				latestRewriteAt =
-					latestRewriteAt === undefined
-						? message.historyRewriteAt
-						: Math.max(latestRewriteAt, message.historyRewriteAt);
-			} else if (message.role === "toolResult" && message.prunedAt !== undefined) {
-				latestRewriteAt =
-					latestRewriteAt === undefined ? message.prunedAt : Math.max(latestRewriteAt, message.prunedAt);
-			} else if (
-				message.role === "assistant" &&
-				latestRewriteAt !== undefined &&
-				message.timestamp <= latestRewriteAt
-			) {
+			// A shake can rewrite an assistant's text or tool calls without changing
+			// the prefix of the thinking that leads that same turn.
+			if (message.role === "assistant" && message.timestamp <= latestRewriteAt) {
 				invalidBoundThinkingAssistantIndexes.add(index);
+			}
+			if (message.role === "user" && message.historyRewriteAt !== undefined) {
+				latestRewriteAt = Math.max(latestRewriteAt, message.historyRewriteAt);
+			} else if (message.role === "toolResult") {
+				latestRewriteAt = Math.max(
+					latestRewriteAt,
+					message.prunedAt ?? -Infinity,
+					message.compactedAt ?? -Infinity,
+				);
+			}
+			if (message.shakeRewriteAt !== undefined) {
+				latestRewriteAt = Math.max(latestRewriteAt, message.shakeRewriteAt);
 			}
 		}
 	}

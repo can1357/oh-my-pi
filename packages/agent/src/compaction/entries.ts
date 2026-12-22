@@ -1,4 +1,4 @@
-import type { ImageContent, MessageAttribution, ServiceTierByFamily, TextContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Message, MessageAttribution, ServiceTierByFamily, TextContent } from "@oh-my-pi/pi-ai";
 import type { AgentMessage } from "../types";
 
 export interface SessionEntryBase {
@@ -63,7 +63,7 @@ export interface BranchSummaryEntry<T = unknown> extends SessionEntryBase {
 	fromExtension?: boolean;
 }
 
-export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
+export interface CustomMessageEntry<T = unknown> extends SessionEntryBase, Pick<Message, "shakeRewriteAt"> {
 	type: "custom_message";
 	customType: string;
 	content: string | (TextContent | ImageContent)[];

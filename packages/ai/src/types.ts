@@ -1994,7 +1994,10 @@ export interface ToolResultMessage<TDetails = unknown> {
 	timestamp: number; // Unix timestamp in milliseconds
 }
 
-export type Message = UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage;
+export type Message = (UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage) & {
+	/** When shake rewrote this part of the prefix for subsequent turns. */
+	shakeRewriteAt?: number;
+};
 
 /** Yield every image block of the messages that can carry images (user, developer, tool result), in order. */
 export function* messageImageBlocks(messages: readonly Message[]): Generator<ImageContent> {

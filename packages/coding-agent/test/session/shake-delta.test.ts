@@ -1,4 +1,9 @@
 import { expect, it } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { convertToLlm, INTERRUPTED_THINKING_MESSAGE_TYPE } from "../../src/session/messages";
+import { buildBranchContext } from "../../src/session/session-context";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { BlobStore } from "../../src/session/blob-store";
 import { prepareEntryForPersistence, TRUNCATION_NOTICE } from "../../src/session/session-persistence";
@@ -377,4 +382,188 @@ it("collapses paired exchanges together and never collapses a result without its
 	}
 	expect(projectShakeBranch([...results, mark])[0]).toBe(results[0]);
 	expect(assistant.message).toMatchObject({ content: [{ type: "text", text: "answer" }, { id: "1" }, { id: "2" }] });
+});
+
+const prefixBoundModel = buildModel({
+	id: "claude-opus-5-6",
+	name: "Opus",
+	provider: "litellm",
+	api: "openai-completions",
+	baseUrl: "http://localhost:4000/v1",
+	reasoning: true,
+	input: ["text", "image"],
+	contextWindow: 1_000_000,
+	maxTokens: 64_000,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+});
+
+it.each([
+	"elide",
+	"compact",
+	"collapse",
+	"block",
+	"prose",
+	"custom block",
+	"thinking",
+	"images",
+	"suppressNote",
+	"hiddenNote",
+])("respects the LiteLLM thinking prefix after %s and journal reload", kind => {
+	// An unclassified gateway can be configured for prefix binding and still
+	// accept continuity quotes, unlike the classified Claude model.
+	const model = kind === "suppressNote" ? { ...prefixBoundModel, id: "gateway-model" } : prefixBoundModel;
+	const entry = (id: string, parentId: string | null, message: AgentMessage): SessionMessageEntry => ({
+		type: "message",
+		id,
+		parentId,
+		timestamp,
+		message,
+	});
+	const turn = (id: string, parentId: string, at: number) =>
+		entry(id, parentId, {
+			...assistantMsg("Unused"),
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			timestamp: at,
+			stopReason: "toolUse",
+			content: [
+				{ type: "thinking", thinking: "Read a file.", thinkingSignature: `sig-${id}` },
+				{ type: "text", text: "Earlier explanation" },
+				{ type: "toolCall", id, name: "read", arguments: { path: "README.md" } },
+			],
+		});
+	const result = (id: string, at: number) =>
+		entry(`result-${id}`, id, {
+			role: "toolResult",
+			toolCallId: id,
+			toolName: "read",
+			timestamp: at,
+			isError: false,
+			content: [{ type: "text", text: "original result" }],
+		});
+	const user = entry("user", null, { role: "user", timestamp: 1, content: "Go." });
+	const first = turn("first", user.id, 2);
+	const firstResult = result(first.id, 3);
+	const image = { type: "image" as const, data: "aW1hZ2U=", mimeType: "image/png" };
+	const text = "follow-up payload";
+	const middle = entry("middle", firstResult.id, {
+		role: "user",
+		timestamp: 4,
+		content: kind === "images" ? [{ type: "text", text }, image] : text,
+	});
+	const custom: Extract<SessionEntry, { type: "custom_message" }> = {
+		type: "custom_message",
+		id: "custom",
+		parentId: middle.id,
+		timestamp,
+		customType: "test-context",
+		content: text,
+		display: false,
+	};
+	const interrupted = entry("interrupted", custom.id, { ...assistantMsg("Partial reply"), timestamp: 5 });
+	const note = {
+		...custom,
+		id: "note",
+		parentId: interrupted.id,
+		customType: INTERRUPTED_THINKING_MESSAGE_TYPE,
+		content: "Continuity quote",
+	};
+	const stale = turn("stale", note.id, 6);
+	const staleResult = result(stale.id, 7);
+	const fresh = turn("fresh", "shake", 101);
+	const freshResult = result(fresh.id, 102);
+
+	let delta: ShakeDelta;
+	const tool = {
+		...base,
+		entry: firstResult,
+		toolCallId: first.id,
+		toolName: "read",
+		isError: false,
+		useless: false,
+		superseded: false,
+		originalText: "original result",
+		toolArgsSummary: "",
+	};
+	switch (kind) {
+		case "collapse":
+			delta = shakePlanDelta([
+				{
+					...plan(
+						{
+							...tool,
+							kind: "toolExchange",
+							assistantEntry: first,
+							assistantEntryIndex: 1,
+							callTokens: 20,
+							resultTokens: 100,
+						},
+						"trimmed",
+					),
+					level: "collapse",
+				},
+			]);
+			break;
+		case "elide":
+		case "compact":
+			delta = shakePlanDelta([{ ...plan({ ...tool, kind: "toolResult" }, "trimmed"), level: kind }]);
+			break;
+		case "block":
+		case "custom block":
+		case "prose": {
+			const prose = kind === "prose";
+			const originalText = prose ? "Earlier explanation" : text;
+			const target = prose ? first : kind === "block" ? middle : custom;
+			delta = shakePlanDelta([
+				plan(
+					{
+						...base,
+						kind: prose ? "prose" : "block",
+						entry: target,
+						blockIndex: prose ? 1 : -1,
+						start: 0,
+						end: originalText.length,
+						originalText,
+					},
+					"trimmed",
+				),
+			]);
+			break;
+		}
+		case "thinking":
+		case "images":
+		case "suppressNote":
+		case "hiddenNote":
+			delta = {
+				at: 100,
+				ops: [
+					kind === "thinking"
+						? { kind, entryId: first.id }
+						: kind === "images"
+							? { kind, entryId: middle.id }
+							: { kind: "suppressNote", entryId: note.id },
+				],
+			};
+			break;
+		default:
+			throw new Error(`Unknown shake edit: ${kind}`);
+	}
+	const history = [user, first, firstResult, middle, custom, interrupted, note, stale, staleResult];
+	const onWire = (path: SessionEntry[]) => {
+		const messages = convertToLlm(buildBranchContext(path).messages, model);
+		return JSON.stringify(convertMessages(model, { messages }, model.compat));
+	};
+	const signatures = (wire: string) => Array.from(wire.matchAll(/"signature":"([^"]+)"/g), match => match[1]);
+	const before = onWire([...history, fresh, freshResult]);
+	expect(signatures(before)).toEqual(["sig-first", "sig-stale", "sig-fresh"]);
+	const raw = [...history, event("shake", staleResult.id, { ...delta, at: 100 }), fresh, freshResult];
+	const after = onWire(projectShakeBranch(JSON.parse(JSON.stringify(raw))));
+	const retained =
+		kind === "thinking" ? ["sig-fresh"] : kind === "hiddenNote" ? signatures(before) : ["sig-first", "sig-fresh"];
+	expect(signatures(after)).toEqual(retained);
+	if (kind === "suppressNote") {
+		expect(before).toContain("Continuity quote");
+		expect(after).not.toContain("Continuity quote");
+	}
 });

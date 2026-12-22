@@ -250,6 +250,7 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 					content,
 					attribution: message.attribution,
 					timestamp: message.timestamp,
+					...(message.shakeRewriteAt !== undefined && { shakeRewriteAt: message.shakeRewriteAt }),
 				};
 			}
 			case "branchSummary":
