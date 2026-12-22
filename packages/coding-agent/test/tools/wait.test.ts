@@ -1205,7 +1205,10 @@ describe("wait", () => {
 			},
 		);
 
-		test("a long first reply wait drops to 5s once another agent waits on the caller", async () => {
+		test.each([
+			[2_000, 3_000, "5.0s"],
+			[120_000, 0, "2m"],
+		] as const)("shortens a reply wait when a waiter arrives after %dms", async (before, remaining, duration) => {
 			const { registry } = registerParentAndChild();
 			await ask();
 			vi.useFakeTimers();
@@ -1215,7 +1218,7 @@ describe("wait", () => {
 				settled = true;
 			});
 			await flushMicrotasks();
-			vi.advanceTimersByTime(2_000);
+			vi.advanceTimersByTime(before);
 			await flushMicrotasks();
 			expect(settled).toBe(false);
 			registry.register({
@@ -1228,13 +1231,18 @@ describe("wait", () => {
 			});
 			const release = registry.awaits.hold("Grandchild", ["Child"], { interruptible: true, message: true });
 			await flushMicrotasks();
-			vi.advanceTimersByTime(2_999);
-			await flushMicrotasks();
-			expect(settled).toBe(false);
+			if (remaining) {
+				vi.advanceTimersByTime(remaining - 1);
+				await flushMicrotasks();
+				expect(settled).toBe(false);
+			}
 			vi.advanceTimersByTime(1);
 			await flushMicrotasks();
 			expect(settled).toBe(true);
-			expect((await waiting).useless).toBe(true);
+			const result = await waiting;
+			expect(result.useless).toBe(true);
+			expect(report(result)).toContain(`No reply within ${duration}`);
+			expect(report(result)).toContain("`Grandchild` is waiting on you");
 			release();
 		});
 

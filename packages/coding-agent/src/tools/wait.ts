@@ -651,6 +651,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			const waitingSince = performance.now();
 			const fire = () => {
 				elapsedMs = performance.now() - waitingSince;
+				if (span.untilWaiter === false) span.ms = elapsedMs;
 				timedOut();
 			};
 			timer = setTimeout(fire, span.ms);
@@ -660,7 +661,6 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				const shortenForWaiter = () => {
 					if (!span.untilWaiter || !hasWaiters(messaging)) return;
 					span.untilWaiter = false;
-					span.ms = WAIT_SHORT_MS;
 					span.kind = "short";
 					clearTimeout(timer);
 					timer = setTimeout(fire, Math.max(0, WAIT_SHORT_MS - (performance.now() - waitingSince)));
@@ -794,7 +794,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				if (wake === "timeout" && span && (result.useless || result.details?.hasNewOutput)) {
 					// The report is one text block (`buildJobResult`); the timeout line joins it.
 					const report = result.content.find(block => block.type === "text")?.text ?? "";
-					const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning);
+					const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning, span);
 					const watchedOnly =
 						this.session.backgroundLifecycle !== "interactive" && liveJobs.every(job => job.holdsRun === false);
 					const text = `${report}\n\n${elapsedReport("No job finished", span, this.#endTurn, blocking, watchedOnly)}`;
@@ -820,7 +820,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				return woke;
 			}
 			if (wake === "timeout" && span) {
-				const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning);
+				const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning, span);
 				const text = replyWait
 					? elapsedReport(
 							parentOnly ? `No message from \`${asked[0]}\`` : "No reply",
@@ -894,7 +894,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	}
 
 	/**
-	 * Agents blocked on an `endTurn` caller that nothing wakes once its turn
+	 * Name waiters on a shortened reply wait even for a subagent. Otherwise report
+	 * agents blocked on an `endTurn` caller that nothing wakes once its turn
 	 * ends (see `stalledWaiters`): no job of its own that can settle without it
 	 * (a subagent's job whose subagent waits on it cannot), no live service, and
 	 * no other wake of its session. Empty for any other caller, or when
@@ -904,7 +905,15 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		messaging: WaitMessaging | undefined,
 		jobs: readonly AsyncJob[],
 		serviceRunning: boolean,
+		span: IdleSpan,
 	): string[] {
+		if (messaging && span.untilWaiter === false) {
+			try {
+				return messaging.registry.awaits.waitersOn(messaging.senderId).map(entry => entry.waiter);
+			} catch (error) {
+				skipLateRead(error, "Waiter report");
+			}
+		}
 		if (!this.#endTurn || !messaging || serviceRunning) return [];
 		const { registry, senderId } = messaging;
 		if (jobs.some(job => !job.agentId || !registry.awaits.blocksOn(job.agentId, senderId, 0))) return [];
