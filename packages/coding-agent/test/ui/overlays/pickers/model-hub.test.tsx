@@ -66,6 +66,7 @@ const registry: ModelHubRegistry = {
 	getProviderDiscoveryState: () => undefined,
 	find: (provider, id) => models.find(model => model.provider === provider && model.id === id),
 	refreshIfStale: async () => false,
+	onCatalogLanded: () => () => {},
 	refreshProvider: async () => {},
 };
 
