@@ -59,6 +59,7 @@ use crate::{
 		PlaybackStream, PlaybackWriter, open_capture,
 	},
 	dump::{SampleSource, SampleTap, WavDump, sample_channel},
+	input_mute::{InputMuteRegistration, MuteSwitch},
 	processing::PROCESSING_SAMPLE_RATE,
 };
 
@@ -124,12 +125,15 @@ enum InputCommand {
 /// functions).
 pub struct LiveCallbacks {
 	/// One `oai-events` data-channel text payload.
-	pub event:   Box<dyn Fn(String) + Send + Sync>,
+	pub event:        Box<dyn Fn(String) + Send + Sync>,
 	/// Microphone (after processing) and speaker RMS in `[0, 1]`, one report
 	/// per 50 ms level window.
-	pub levels:  Box<dyn Fn(f64, f64) + Send + Sync>,
+	pub levels:       Box<dyn Fn(f64, f64) + Send + Sync>,
 	/// Terminal transport failure; reported at most once per peer.
-	pub failure: Box<dyn Fn(String) + Send + Sync>,
+	pub failure:      Box<dyn Fn(String) + Send + Sync>,
+	/// Microphone mute changed by a hardware control (such as an `AirPods` stem
+	/// press); reports the new state.
+	pub mute_changed: Box<dyn Fn(bool) + Send + Sync>,
 }
 
 /// Snapshot of one call's audio pipeline from [`LivePeerCore::stats`].
@@ -395,6 +399,7 @@ struct LiveResources {
 	data_channel_task: JoinHandle<()>,
 	playback:          PlaybackStream,
 	microphone:        CaptureStream,
+	_input_mute:       InputMuteRegistration,
 	mic_thread:        MicThread,
 	dumps:             Vec<WavDump>,
 }
@@ -454,7 +459,7 @@ pub struct LivePeerCore {
 	signal_tx:        watch::Sender<PeerSignal>,
 	started:          AtomicBool,
 	closing:          AtomicBool,
-	muted:            Arc<AtomicBool>,
+	mute:             MuteSwitch,
 	failure_reported: AtomicBool,
 	stats:            Arc<LiveStatsShared>,
 	options:          LiveOptions,
@@ -470,7 +475,7 @@ impl LivePeerCore {
 			signal_tx,
 			started: AtomicBool::new(false),
 			closing: AtomicBool::new(false),
-			muted: Arc::new(AtomicBool::new(false)),
+			mute: MuteSwitch::new(),
 			failure_reported: AtomicBool::new(false),
 			stats: Arc::new(LiveStatsShared {
 				target: DepthTarget::new(
@@ -572,6 +577,15 @@ impl LivePeerCore {
 			},
 		);
 		let (microphone, capture_source) = self.await_microphone(opening).await?;
+		let input_mute = crate::input_mute::register({
+			let core = Arc::downgrade(self);
+			move |muted| {
+				core
+					.upgrade()
+					.is_some_and(|core| core.handle_input_mute_gesture(muted))
+			}
+		});
+		self.mute.sync_system();
 
 		let dumps = self
 			.options
@@ -593,7 +607,7 @@ impl LivePeerCore {
 			taps:    speaker_taps,
 			device:  self.options.output_device.clone(),
 		})?;
-		let pipeline = MicPipeline::new(self.options.processing, Arc::clone(&self.muted), mic_dumps)?;
+		let pipeline = MicPipeline::new(self.options.processing, self.mute.shared(), mic_dumps)?;
 		let playback_tx = playback.writer()?;
 		let _ = self.stats.playback.set(playback.state());
 		let mut media_engine = MediaEngine::default();
@@ -727,6 +741,7 @@ impl LivePeerCore {
 			data_channel_task,
 			playback,
 			microphone,
+			_input_mute: input_mute,
 			mic_thread,
 			dumps: dump_writers,
 		};
@@ -814,8 +829,16 @@ impl LivePeerCore {
 
 	/// Send silence instead of the microphone while `muted`; capture and
 	/// echo cancellation keep running so unmuting needs no re-adaptation.
+	/// Keeps the OS application input-mute state in sync with OMP's state.
 	pub fn set_muted(&self, muted: bool) {
-		self.muted.store(muted, Ordering::Release);
+		self.mute.set(muted);
+	}
+
+	fn handle_input_mute_gesture(&self, muted: bool) -> bool {
+		self
+			.mute
+			.apply_gesture(muted, |muted| (self.callbacks.mute_changed)(muted));
+		true
 	}
 
 	/// Whether close has begun; lets the adapter's `Drop` skip spawning a
@@ -1409,12 +1432,43 @@ mod tests {
 		assert!(peer.stats.playback.get().is_none(), "playback must not start before the microphone");
 	}
 
+	#[test]
+	fn hardware_mute_gestures_sync_state_and_dedupe() {
+		let changes = Arc::new(Mutex::new(Vec::new()));
+		let seen = Arc::clone(&changes);
+		let peer = Arc::new(LivePeerCore::new(
+			LiveCallbacks {
+				event:        Box::new(|_| {}),
+				levels:       Box::new(|_, _| {}),
+				failure:      Box::new(|_| {}),
+				mute_changed: Box::new(move |muted| seen.lock().push(muted)),
+			},
+			LiveOptions::default(),
+		));
+
+		assert!(peer.handle_input_mute_gesture(true));
+		assert!(peer.handle_input_mute_gesture(true));
+		assert!(peer.mute.shared().load(Ordering::Acquire));
+		assert_eq!(*changes.lock(), vec![true], "duplicate gesture is one change");
+
+		assert!(peer.handle_input_mute_gesture(false));
+		assert!(peer.handle_input_mute_gesture(false));
+		assert!(!peer.mute.shared().load(Ordering::Acquire));
+		assert_eq!(*changes.lock(), vec![true, false]);
+
+		peer.set_muted(true);
+		assert!(peer.mute.shared().load(Ordering::Acquire));
+		assert!(peer.handle_input_mute_gesture(true));
+		assert_eq!(*changes.lock(), vec![true, false], "OMP-owned mute emits no event");
+	}
+
 	fn idle_peer() -> Arc<LivePeerCore> {
 		Arc::new(LivePeerCore::new(
 			LiveCallbacks {
-				event:   Box::new(|_| {}),
-				levels:  Box::new(|_, _| {}),
-				failure: Box::new(|_| {}),
+				event:        Box::new(|_| {}),
+				levels:       Box::new(|_, _| {}),
+				failure:      Box::new(|_| {}),
+				mute_changed: Box::new(|_| {}),
 			},
 			LiveOptions::default(),
 		))

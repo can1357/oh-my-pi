@@ -177,6 +177,8 @@ export interface LiveTransportCallbacks {
 	onEvent(event: LiveServerEvent): void;
 	/** The native peer's microphone (after processing) and speaker RMS levels in [0, 1]. */
 	onLevels(input: number, output: number): void;
+	/** A microphone mute change made by a hardware control (such as an AirPods stem press). */
+	onMute?(muted: boolean): void;
 }
 
 /** The native peer's devices and microphone processing (all processing on unless turned off). */
@@ -477,6 +479,13 @@ export class LiveTransport implements LiveCall {
 				}
 			},
 			(error, message) => this.#reportFailure(error?.message ?? message),
+			(error, muted) => {
+				if (error) {
+					this.#reportFailure(error.message);
+				} else {
+					this.#handleHardwareMute(muted);
+				}
+			},
 			// Diagnostic WAV dumps (decoded + rendered speaker audio, raw + processed microphone) per call.
 			{ ...this.#options.hostAudio, audioDumpDir: $env.PI_LIVE_AUDIO_DUMP || undefined },
 		);
@@ -862,6 +871,14 @@ export class LiveTransport implements LiveCall {
 		const clamp = (level: number): number => (Number.isFinite(level) ? Math.min(1, Math.max(0, level)) : 0);
 		try {
 			this.#options.callbacks.onLevels(clamp(input), clamp(output));
+		} catch {}
+	}
+
+	#handleHardwareMute(muted: boolean): void {
+		if (this.#state !== "connecting" && this.#state !== "connected") return;
+		this.#muted = muted;
+		try {
+			this.#options.callbacks.onMute?.(muted);
 		} catch {}
 	}
 

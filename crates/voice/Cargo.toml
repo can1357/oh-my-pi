@@ -21,6 +21,27 @@ sonora.workspace = true
 tokio.workspace = true
 webrtc.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# `AVAudioApplication` reports Bluetooth accessory mute gestures (AirPods
+# stem press configured for mute) to the process doing the audio I/O.
+block2 = "=0.6.2"
+objc2 = "=0.6.5"
+objc2-avf-audio = { version = "=0.3.2", default-features = false, features = [
+   "std",
+   "AVAudioApplication",
+   "block2",
+] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+   "std",
+   "NSDictionary",
+   "NSNotification",
+   "NSObject",
+   "NSOperation",
+   "NSString",
+   "NSValue",
+   "block2",
+] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # dlopen/dlsym for the PulseAudio and ALSA backends: no link-time dependency
 # on libpulse/libasound, so the prebuilt addon loads on systems without them.

@@ -650,8 +650,9 @@ export declare class LiveSocketAudio {
    * (48 kHz mono) of the processed microphone at a time, silence while
    * muted; `onLevels` reports as in `LiveWebRtcPeer`; `onFailure` fires at
    * most once, when the audio broke and only `close` is left to do.
+   * `onMute` reports a microphone mute change from a hardware gesture.
    */
-  constructor(onPacket: (error: Error | null, packet: Buffer) => void, onLevels: (error: Error | null, levels: LiveLevels) => void, onFailure: (error: Error | null, message: string) => void, options?: LiveSocketAudioOptions | undefined | null)
+  constructor(onPacket: (error: Error | null, packet: Buffer) => void, onLevels: (error: Error | null, levels: LiveLevels) => void, onFailure: (error: Error | null, message: string) => void, onMute: (error: Error | null, muted: boolean) => void, options?: LiveSocketAudioOptions | undefined | null)
   /**
    * Open the microphone, then the speaker. Waits while the OS asks for
    * microphone permission; `close` cancels that wait. Rejects when a
@@ -674,7 +675,8 @@ export declare class LiveSocketAudio {
   get queuedMs(): number
   /**
    * Send silence instead of the microphone while `muted`; capture and
-   * echo cancellation keep running.
+   * echo cancellation keep running. Hardware mute gestures (`AirPods` stem
+   * press) update the same state and report through `onMute`.
    */
   setMuted(muted: boolean): void
   /**
@@ -690,10 +692,11 @@ export declare class LiveSocketAudio {
  */
 export declare class LiveWebRtcPeer {
   /**
-   * Create an idle peer and register its event, levels, and failure
-   * callbacks, plus devices, microphone processing, and diagnostics.
+   * Create an idle peer and register its event, levels, failure, and
+   * hardware mute callbacks, plus devices, microphone processing, and
+   * diagnostics.
    */
-  constructor(onEvent: (error: Error | null, payload: string) => void, onLevels: (error: Error | null, levels: LiveLevels) => void, onFailure: (error: Error | null, message: string) => void, options?: LiveWebRtcPeerOptions | undefined | null)
+  constructor(onEvent: (error: Error | null, payload: string) => void, onLevels: (error: Error | null, levels: LiveLevels) => void, onFailure: (error: Error | null, message: string) => void, onMute: (error: Error | null, muted: boolean) => void, options?: LiveWebRtcPeerOptions | undefined | null)
   /** Start the native media peer and return its SDP offer. */
   createOffer(): Promise<string>
   /** Apply the remote SDP answer returned by Codex signaling. */
@@ -702,7 +705,8 @@ export declare class LiveWebRtcPeer {
   waitForOpen(timeoutMs?: number | undefined | null): Promise<void>
   /**
    * Send silence instead of the microphone while `muted`; capture and
-   * echo cancellation keep running.
+   * echo cancellation keep running. Hardware mute gestures (`AirPods` stem
+   * press) update the same state and report through `onMute`.
    */
   setMuted(muted: boolean): void
   /**

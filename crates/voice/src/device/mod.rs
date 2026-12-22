@@ -210,6 +210,7 @@ impl CaptureDevice {
 		if let Some(id) = device {
 			require_device(DeviceKind::Input, id)?;
 		}
+		crate::input_mute::prepare_capture();
 		Ok(Self { inner: imp::Device::start_capture(config, device, sink)? })
 	}
 

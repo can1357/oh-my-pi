@@ -21,6 +21,7 @@ use omp_voice::live::{
 type StringCallback = ThreadsafeFunction<String, UnknownReturnValue>;
 type LevelsCallback = ThreadsafeFunction<LiveLevels, UnknownReturnValue>;
 type PacketCallback = ThreadsafeFunction<Buffer, UnknownReturnValue>;
+type BooleanCallback = ThreadsafeFunction<bool, UnknownReturnValue>;
 
 /// Processing stages from optional per-stage switches; unset keeps the
 /// default.
@@ -290,8 +291,9 @@ pub struct LiveWebRtcPeer {
 
 #[napi]
 impl LiveWebRtcPeer {
-	/// Create an idle peer and register its event, levels, and failure
-	/// callbacks, plus devices, microphone processing, and diagnostics.
+	/// Create an idle peer and register its event, levels, failure, and
+	/// hardware mute callbacks, plus devices, microphone processing, and
+	/// diagnostics.
 	#[napi(constructor)]
 	pub fn new(
 		#[napi(ts_arg_type = "(error: Error | null, payload: string) => void")]
@@ -300,6 +302,8 @@ impl LiveWebRtcPeer {
 		on_levels: LevelsCallback,
 		#[napi(ts_arg_type = "(error: Error | null, message: string) => void")]
 		on_failure: StringCallback,
+		#[napi(ts_arg_type = "(error: Error | null, muted: boolean) => void")]
+		on_mute: BooleanCallback,
 		options: Option<LiveWebRtcPeerOptions>,
 	) -> Self {
 		let options = options.map_or_else(LiveOptions::default, |options| LiveOptions {
@@ -315,17 +319,20 @@ impl LiveWebRtcPeer {
 		Self {
 			inner: Arc::new(LivePeerCore::new(
 				LiveCallbacks {
-					event:   Box::new(move |payload| {
+					event:        Box::new(move |payload| {
 						on_event.call(Ok(payload), ThreadsafeFunctionCallMode::NonBlocking);
 					}),
-					levels:  Box::new(move |input, output| {
+					levels:       Box::new(move |input, output| {
 						on_levels.call(
 							Ok(LiveLevels { input, output }),
 							ThreadsafeFunctionCallMode::NonBlocking,
 						);
 					}),
-					failure: Box::new(move |message| {
+					failure:      Box::new(move |message| {
 						on_failure.call(Ok(message), ThreadsafeFunctionCallMode::NonBlocking);
+					}),
+					mute_changed: Box::new(move |muted| {
+						on_mute.call(Ok(muted), ThreadsafeFunctionCallMode::NonBlocking);
 					}),
 				},
 				options,
@@ -362,7 +369,8 @@ impl LiveWebRtcPeer {
 	}
 
 	/// Send silence instead of the microphone while `muted`; capture and
-	/// echo cancellation keep running.
+	/// echo cancellation keep running. Hardware mute gestures (`AirPods` stem
+	/// press) update the same state and report through `onMute`.
 	#[napi]
 	pub fn set_muted(&self, muted: bool) {
 		self.inner.set_muted(muted);
@@ -432,6 +440,7 @@ impl LiveSocketAudio {
 	/// (48 kHz mono) of the processed microphone at a time, silence while
 	/// muted; `onLevels` reports as in `LiveWebRtcPeer`; `onFailure` fires at
 	/// most once, when the audio broke and only `close` is left to do.
+	/// `onMute` reports a microphone mute change from a hardware gesture.
 	#[napi(constructor)]
 	pub fn new(
 		#[napi(ts_arg_type = "(error: Error | null, packet: Buffer) => void")]
@@ -440,6 +449,8 @@ impl LiveSocketAudio {
 		on_levels: LevelsCallback,
 		#[napi(ts_arg_type = "(error: Error | null, message: string) => void")]
 		on_failure: StringCallback,
+		#[napi(ts_arg_type = "(error: Error | null, muted: boolean) => void")]
+		on_mute: BooleanCallback,
 		options: Option<LiveSocketAudioOptions>,
 	) -> Self {
 		let options =
@@ -455,17 +466,20 @@ impl LiveSocketAudio {
 		Self {
 			inner: Arc::new(SocketAudioCore::new(
 				SocketAudioCallbacks {
-					packet:  Box::new(move |packet| {
+					packet:       Box::new(move |packet| {
 						on_packet.call(Ok(Buffer::from(packet)), ThreadsafeFunctionCallMode::NonBlocking);
 					}),
-					levels:  Box::new(move |input, output| {
+					levels:       Box::new(move |input, output| {
 						on_levels.call(
 							Ok(LiveLevels { input, output }),
 							ThreadsafeFunctionCallMode::NonBlocking,
 						);
 					}),
-					failure: Box::new(move |message| {
+					failure:      Box::new(move |message| {
 						on_failure.call(Ok(message), ThreadsafeFunctionCallMode::NonBlocking);
+					}),
+					mute_changed: Box::new(move |muted| {
+						on_mute.call(Ok(muted), ThreadsafeFunctionCallMode::NonBlocking);
 					}),
 				},
 				options,
@@ -504,7 +518,8 @@ impl LiveSocketAudio {
 	}
 
 	/// Send silence instead of the microphone while `muted`; capture and
-	/// echo cancellation keep running.
+	/// echo cancellation keep running. Hardware mute gestures (`AirPods` stem
+	/// press) update the same state and report through `onMute`.
 	#[napi]
 	pub fn set_muted(&self, muted: bool) {
 		self.inner.set_muted(muted);

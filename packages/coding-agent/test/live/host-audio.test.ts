@@ -13,7 +13,13 @@ test("a host-route call hands the native peer the configured devices and microph
 	const peerSpy = vi.spyOn(natives, "LiveWebRtcPeer") as unknown as {
 		mockImplementation(implementation: (...args: unknown[]) => object): void;
 	};
-	peerSpy.mockImplementation(function (_onEvent: unknown, _onLevels: unknown, _onFailure: unknown, options: unknown) {
+	peerSpy.mockImplementation(function (
+		_onEvent: unknown,
+		_onLevels: unknown,
+		_onFailure: unknown,
+		_onMute: unknown,
+		options: unknown,
+	) {
 		peerOptions.push(options);
 		return { createOffer: async () => "v=0 offer", close: async () => {}, stats: () => ({}), setMuted: () => {} };
 	});

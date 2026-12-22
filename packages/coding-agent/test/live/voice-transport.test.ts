@@ -35,12 +35,21 @@ function stubAudio() {
 		muted: [] as boolean[],
 		played: [] as number[][],
 		speak: (_packet: Uint8Array): void => {},
+		emitMute: (_muted: boolean): void => {},
 	};
 	const spy = vi.spyOn(natives, "LiveSocketAudio") as unknown as {
-		mockImplementation(implementation: (onPacket: (error: null, packet: Uint8Array) => void) => object): void;
+		mockImplementation(
+			implementation: (
+				onPacket: (error: null, packet: Uint8Array) => void,
+				onLevels: unknown,
+				onFailure: unknown,
+				onMute: (error: null, muted: boolean) => void,
+			) => object,
+		): void;
 	};
-	spy.mockImplementation(function (onPacket) {
+	spy.mockImplementation(function (onPacket, _onLevels, _onFailure, onMute) {
 		audio.speak = packet => onPacket(null, packet);
+		audio.emitMute = muted => onMute(null, muted);
 		return {
 			open: async () => {
 				audio.opened += 1;
@@ -193,7 +202,7 @@ describe("voice transport on Stencil Cloud", () => {
 });
 
 /** A controller on Stencil Cloud with `live.model` set to Grok Voice. */
-function voiceController(route?: LiveRoute) {
+function voiceController(route?: LiveRoute, onPhase?: (phase: string) => void) {
 	const session = {
 		modelRegistry: { authStorage: {} },
 		model: { provider: "stencil" },
@@ -213,7 +222,12 @@ function voiceController(route?: LiveRoute) {
 		remoteAudio: {
 			state: () => ({ endpoints: [{ id: "phone", label: "Phone" }], active: "phone" }),
 		} as unknown as LiveSessionControllerOptions["remoteAudio"],
-		callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: () => {} },
+		callbacks: {
+			onPhase: phase => onPhase?.(phase),
+			onLevels: () => {},
+			onTranscript: () => {},
+			onTerminal: () => {},
+		},
 	});
 }
 
@@ -276,5 +290,27 @@ describe("live.model on Grok Voice", () => {
 		stubAudio();
 		const controller = voiceController({ kind: "remote", endpoint: "phone", label: "Phone" });
 		await expect(controller.start()).rejects.toThrow("live.model");
+	});
+
+	test("a hardware mute gesture updates controller state, phase, and callbacks", async () => {
+		const audio = stubAudio();
+		const cloud = voiceCloud();
+		const phases: string[] = [];
+		const controller = voiceController(undefined, phase => phases.push(phase));
+		try {
+			await controller.start();
+			expect(controller.muted).toBe(false);
+			audio.emitMute(true);
+			expect(controller.muted).toBe(true);
+			expect(controller.phase).toBe("muted");
+			expect(phases.at(-1)).toBe("muted");
+			audio.emitMute(false);
+			expect(controller.muted).toBe(false);
+			expect(controller.phase).toBe("listening");
+			expect(phases.at(-1)).toBe("listening");
+		} finally {
+			await controller.stop();
+			await cloud.server.stop(true);
+		}
 	});
 });

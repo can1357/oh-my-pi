@@ -60,6 +60,13 @@ export class VoiceTransport implements LiveCall {
 				if (!error && this.#state === "connected") options.callbacks.onLevels(levels.input, levels.output);
 			},
 			(error, message) => this.#reportFailure(error?.message ?? message),
+			(error, muted) => {
+				if (error) {
+					this.#reportFailure(error.message);
+				} else {
+					this.#handleHardwareMute(muted);
+				}
+			},
 			options.hostAudio,
 		);
 		this.#adapter = new VoiceCallAdapter({
@@ -169,6 +176,13 @@ export class VoiceTransport implements LiveCall {
 
 	#send(event: string): void {
 		if (this.#socket?.readyState === WebSocket.OPEN) this.#socket.send(event);
+	}
+
+	#handleHardwareMute(muted: boolean): void {
+		if (this.#state !== "connecting" && this.#state !== "connected") return;
+		try {
+			this.#options.callbacks.onMute?.(muted);
+		} catch {}
 	}
 
 	#sendAudio(packet: Uint8Array): void {

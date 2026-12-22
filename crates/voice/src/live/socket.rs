@@ -28,6 +28,7 @@ use crate::{
 		PlaybackWriter, open_capture,
 	},
 	dump::sample_channel,
+	input_mute::{InputMuteRegistration, MuteSwitch},
 	processing::PROCESSING_SAMPLE_RATE,
 };
 
@@ -42,12 +43,15 @@ pub type PacketCallback = dyn Fn(&[u8]) + Send + Sync;
 /// must not block.
 pub struct SocketAudioCallbacks {
 	/// One 20 ms Opus packet (48 kHz mono) of the processed microphone.
-	pub packet:  Box<PacketCallback>,
+	pub packet:       Box<PacketCallback>,
 	/// Microphone (after processing) and speaker RMS in `[0, 1]`, one report
 	/// per 50 ms level window.
-	pub levels:  Box<dyn Fn(f64, f64) + Send + Sync>,
+	pub levels:       Box<dyn Fn(f64, f64) + Send + Sync>,
 	/// Terminal audio failure; reported at most once.
-	pub failure: Box<dyn Fn(String) + Send + Sync>,
+	pub failure:      Box<dyn Fn(String) + Send + Sync>,
+	/// Microphone mute changed by a hardware control (such as an `AirPods` stem
+	/// press); reports the new state.
+	pub mute_changed: Box<dyn Fn(bool) + Send + Sync>,
 }
 
 /// Optional behavior for a [`SocketAudioCore`].
@@ -73,14 +77,15 @@ pub struct SocketAudioCore {
 	/// Present while the speaker runs.
 	speaker:          Mutex<Option<SpeakerQueue>>,
 	closing:          watch::Sender<bool>,
-	muted:            Arc<AtomicBool>,
+	mute:             MuteSwitch,
 	failure_reported: AtomicBool,
 }
 
 struct SocketDevices {
-	microphone: CaptureStream,
-	playback:   PlaybackStream,
-	mic_thread: MicThread,
+	microphone:  CaptureStream,
+	_input_mute: InputMuteRegistration,
+	playback:    PlaybackStream,
+	mic_thread:  MicThread,
 }
 
 impl SocketAudioCore {
@@ -92,7 +97,7 @@ impl SocketAudioCore {
 			devices: tokio::sync::Mutex::new(None),
 			speaker: Mutex::new(None),
 			closing: watch::Sender::new(false),
-			muted: Arc::new(AtomicBool::new(false)),
+			mute: MuteSwitch::new(),
 			failure_reported: AtomicBool::new(false),
 		}
 	}
@@ -141,6 +146,15 @@ impl SocketAudioCore {
 			},
 		};
 
+		let input_mute = crate::input_mute::register({
+			let core = Arc::downgrade(self);
+			move |muted| {
+				core
+					.upgrade()
+					.is_some_and(|core| core.handle_input_mute_gesture(muted))
+			}
+		});
+		self.mute.sync_system();
 		let (reference_tap, reference) = sample_channel(Arc::default());
 		let playback = PlaybackStream::start_with(OUTPUT_SAMPLE_RATE, PlaybackOptions {
 			reserve: JitterReserve::Fixed { ms: SPEAKER_RESERVE_MS },
@@ -151,7 +165,7 @@ impl SocketAudioCore {
 		let worker = MicWorker {
 			pipeline: MicPipeline::new(
 				self.options.processing,
-				Arc::clone(&self.muted),
+				self.mute.shared(),
 				MicDumps::default(),
 			)?,
 			capture,
@@ -176,7 +190,7 @@ impl SocketAudioCore {
 				core.report_failure("The live speaker stopped".to_owned());
 			}
 		});
-		*devices = Some(SocketDevices { microphone, playback, mic_thread });
+		*devices = Some(SocketDevices { microphone, _input_mute: input_mute, playback, mic_thread });
 		Ok(())
 	}
 
@@ -215,8 +229,16 @@ impl SocketAudioCore {
 
 	/// Send silence instead of the microphone while `muted`; capture and
 	/// echo cancellation keep running so unmuting needs no re-adaptation.
+	/// Keeps the OS application input-mute state in sync with OMP's state.
 	pub fn set_muted(&self, muted: bool) {
-		self.muted.store(muted, Ordering::Release);
+		self.mute.set(muted);
+	}
+
+	fn handle_input_mute_gesture(&self, muted: bool) -> bool {
+		self
+			.mute
+			.apply_gesture(muted, |muted| (self.callbacks.mute_changed)(muted));
+		true
 	}
 
 	/// Stop the microphone and the speaker and release both devices. An
@@ -348,12 +370,42 @@ mod tests {
 		(audio, renderer)
 	}
 
+	#[test]
+	fn hardware_mute_gestures_sync_state_and_dedupe() {
+		let changes = Arc::new(Mutex::new(Vec::new()));
+		let seen = Arc::clone(&changes);
+		let audio = SocketAudioCore::new(
+			SocketAudioCallbacks {
+				packet:       Box::new(|_| {}),
+				levels:       Box::new(|_, _| {}),
+				failure:      Box::new(|error| panic!("unexpected failure: {error}")),
+				mute_changed: Box::new(move |muted| seen.lock().push(muted)),
+			},
+			SocketAudioOptions::default(),
+		);
+
+		assert!(audio.handle_input_mute_gesture(true));
+		assert!(audio.handle_input_mute_gesture(true));
+		assert!(audio.mute.shared().load(Ordering::Acquire));
+		assert_eq!(*changes.lock(), vec![true], "duplicate gesture is one change");
+
+		assert!(audio.handle_input_mute_gesture(false));
+		assert!(audio.handle_input_mute_gesture(false));
+		assert!(!audio.mute.shared().load(Ordering::Acquire));
+		assert_eq!(*changes.lock(), vec![true, false]);
+
+		audio.set_muted(true);
+		assert!(audio.mute.shared().load(Ordering::Acquire));
+		assert!(audio.handle_input_mute_gesture(true));
+		assert_eq!(*changes.lock(), vec![true, false], "OMP-owned mute emits no event");
+	}
 	fn idle_audio() -> SocketAudioCore {
 		SocketAudioCore::new(
 			SocketAudioCallbacks {
-				packet:  Box::new(|_| {}),
-				levels:  Box::new(|_, _| {}),
-				failure: Box::new(|error| panic!("unexpected failure: {error}")),
+				packet:       Box::new(|_| {}),
+				levels:       Box::new(|_, _| {}),
+				failure:      Box::new(|error| panic!("unexpected failure: {error}")),
+				mute_changed: Box::new(|_| {}),
 			},
 			SocketAudioOptions::default(),
 		)

@@ -26,6 +26,7 @@
 pub mod audio;
 pub mod device;
 pub mod dump;
+mod input_mute;
 pub mod live;
 pub mod loopback;
 pub mod processing;

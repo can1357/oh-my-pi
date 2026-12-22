@@ -611,6 +611,10 @@ export class LiveSessionController {
 					this.#guardEvent(() => {
 						if (this.#transport === transport) this.#handleLevels(input, output);
 					}),
+				onMute: muted =>
+					this.#guardEvent(() => {
+						if (this.#transport === transport) this.#handleNativeMute(muted);
+					}),
 			},
 		};
 		const transport: LiveCall = this.#socketAudio
@@ -692,6 +696,18 @@ export class LiveSessionController {
 				: { inputDevice: route.inputDevice ?? "default", outputDevice: route.outputDevice ?? "default" }),
 		});
 		this.#callbacks.onRoute?.(route);
+	}
+
+	/** Applies a mute change from the native audio layer (such as an AirPods stem press); native already applied it. */
+	#handleNativeMute(muted: boolean): void {
+		if (this.#stopped || this.#muted === muted) return;
+		this.#muted = muted;
+		if (this.#muted && this.#sdpOffer === undefined) {
+			this.#inputLevel = 0;
+			this.#emitLevels();
+		}
+		this.#refreshAudioPhase();
+		this.#noteActivity();
 	}
 
 	/** Microphone (after processing) and speaker levels from the native peer or the remote viewer. */

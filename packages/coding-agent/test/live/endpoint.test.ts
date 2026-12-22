@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
+import * as natives from "@oh-my-pi/pi-natives";
 import { OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
@@ -232,6 +233,53 @@ describe("live transport on a custom endpoint", () => {
 		}
 	});
 
+	test("reports hardware mute gestures from the native peer", async () => {
+		const local = realtimeServer();
+		let emitMute: ((muted: boolean) => void) | undefined;
+		const setMuted: boolean[] = [];
+		// bun types a class export's spy implementation as `never`; a plain constructible function suffices.
+		const peerSpy = vi.spyOn(natives, "LiveWebRtcPeer") as unknown as {
+			mockImplementation(
+				implementation: (
+					onEvent: unknown,
+					onLevels: unknown,
+					onFailure: unknown,
+					onMute: (error: null, muted: boolean) => void,
+				) => object,
+			): void;
+		};
+		peerSpy.mockImplementation(function (_onEvent, _onLevels, _onFailure, onMute) {
+			emitMute = muted => onMute(null, muted);
+			return {
+				createOffer: async () => "v=0 offer",
+				acceptAnswer: async () => {},
+				waitForOpen: async () => {},
+				setMuted: (muted: boolean) => void setMuted.push(muted),
+				stats: () => ({}),
+				close: async () => {},
+			};
+		});
+		const mutes: boolean[] = [];
+		const transport = new LiveTransport({
+			authStorage: noCodexLogin,
+			endpoint: { baseUrl: `http://127.0.0.1:${local.server.port}/v1/`, apiKey: "local-key" },
+			sessionId: "s1",
+			instructions: "Be brief.",
+			voice: "marin",
+			callbacks: { ...callbacks, onMute: muted => mutes.push(muted) },
+		});
+		try {
+			await transport.connect();
+			expect(setMuted).toEqual([false]);
+			emitMute?.(true);
+			expect(mutes).toEqual([true]);
+			await transport.setMuted(false);
+			expect(setMuted).toEqual([false, false]);
+		} finally {
+			await transport.close();
+			local.server.stop(true);
+		}
+	});
 	test("refuses a redirect to another origin without sending it the key", async () => {
 		const elsewhere = realtimeServer();
 		const redirecting = Bun.serve({
