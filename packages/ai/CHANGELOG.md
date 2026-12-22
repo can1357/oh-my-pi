@@ -6,6 +6,10 @@
 
 - `/login fireworks-nexus` signs in to a Fireworks Nexus plan, and `omp usage` shows its 5-hour and monthly limits ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 
+### Fixed
+
+- The Responses refused-reasoning retry also recognizes "encrypted reasoning was created for a different account or model", the 400 a gateway in front of Bedrock Mantle serves for a blob issued under the same live model. The turn retries once without the refused blobs ([#12612](https://github.com/can1357/oh-my-pi/pull/12612) by [@nick-maderight](https://github.com/nick-maderight)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
@@ -28,10 +32,6 @@
 - Removing a Claude account during credential selection no longer transfers its quota block or Fast-mode refusal to a healthy account. Fast requests also check other accounts if the only confirmed Fast-capable account becomes blocked during a usage check ([#23578](https://github.com/can1357/oh-my-pi/pull/23578) by [@eggpeat](https://github.com/eggpeat)).
 - Fixed MCP tool calls being rejected when schema rules in `pattern` or `patternProperties` use Unicode escapes such as `\p{L}` ([#23838](https://github.com/can1357/oh-my-pi/issues/23838)).
 - Neuralwatt usage reports now show daily free energy and its 14-day history, subscription energy, API credits, and the current month's metered cost ([#23831](https://github.com/can1357/oh-my-pi/pull/23831) by [@dany-on-demand](https://github.com/dany-on-demand)).
-- Fixed Gemini Decision judgments through OpenRouter failing with HTTP 422 when a question id has characters such as `/` or `:`, or when images accompany a structured state.
-- Fixed System One judgments a provider declined to answer being reported as malformed responses instead of refusals.
-- Fixed Claude Opus 5.6 and Sonnet 5.6 requests timing out during long thinking.
-- The Responses refused-reasoning retry also recognizes "encrypted reasoning was created for a different account or model", the 400 a gateway in front of Bedrock Mantle serves for a blob issued under the same live model. The turn retries once without the refused blobs ([#12612](https://github.com/can1357/oh-my-pi/pull/12612) by [@nick-maderight](https://github.com/nick-maderight))
 
 ## [19.8.8] - 2026-12-21
 

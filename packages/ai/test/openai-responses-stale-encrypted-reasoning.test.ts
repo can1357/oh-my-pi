@@ -139,6 +139,32 @@ describe("Responses replay of refused encrypted reasoning", () => {
 		expect(blobs(inputs[1])).toEqual([]);
 	});
 
+	test("drops a blob stored only in a thinkingSignature on the same-model retry", async () => {
+		// A rehydrated session may carry the reasoning item only inside a
+		// thinking block's signature. The provider payload is absent here.
+		const signature = JSON.stringify({
+			type: "reasoning",
+			id: "rs_dead_sig",
+			summary: [],
+			encrypted_content: "dead-blob-sig",
+		});
+		const history: Context = {
+			messages: [
+				{ role: "user", content: "list files", timestamp: 1 },
+				assistantMessage(model, [
+					{ type: "thinking", thinking: "considering", thinkingSignature: signature },
+					{ type: "text", text: "Found README.md." },
+				], { stopReason: "stop", timestamp: 2 }),
+				{ role: "user", content: "summarize it", timestamp: 5 },
+			],
+		};
+		const { result, inputs } = await run(history, mantleRefusal, recovered);
+		expect(result.stopReason).toBe("stop");
+		expect(inputs).toHaveLength(2);
+		expect(blobs(inputs[0])).toEqual(["dead-blob-sig"]);
+		expect(blobs(inputs[1])).toEqual([]);
+	});
+
 	test("recovers an in-stream refusal only while no output has streamed", async () => {
 		const inStreamRefusal = { type: "error", code: "invalid_request_error", message: META_REFUSAL, param: null };
 
