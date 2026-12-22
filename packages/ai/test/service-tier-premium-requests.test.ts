@@ -131,6 +131,13 @@ it.each([
 	["Google", "google", ["flex", "priority"], ["scale", "ultrafast"]],
 	["Vertex", "google-vertex", ["priority"], ["flex"]],
 	["Fireworks", { ...fireworksOpenAI, serviceTiers: ["ultrafast"] }, ["priority"], ["flex", "ultrafast"]],
+	["Nexus: no lane", { ...fireworksOpenAI, provider: "fireworks-nexus" }, [], ["priority"]],
+	[
+		"Nexus: priority lane",
+		{ ...fireworksOpenAI, provider: "fireworks-nexus", serviceTiers: ["priority"] },
+		["priority"],
+		["flex", "ultrafast"],
+	],
 	["Anthropic", "anthropic", [], ["priority"]],
 	["Codex: discovery absent", codex, ["priority"], ["ultrafast", "auto"]],
 	["Codex: empty list", unreported, ["priority"], ["ultrafast"]],
