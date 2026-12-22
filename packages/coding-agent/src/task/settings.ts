@@ -359,7 +359,7 @@ export const cfgTaskSpeculativeLaunch = register({
 		group: "Subagents",
 		label: "Speculative Task Launch",
 		description:
-			"Start each batch subagent as soon as its tasks[] item finishes streaming instead of waiting for the whole task call. Launched agents are aborted if the finished call fails validation, is blocked, or its arguments change. Requires auto-allowed task approval and no extension tool lifecycle handlers.",
+			"Start each batch subagent as soon as its tasks[] item finishes streaming instead of waiting for the whole task call. Launched agents are aborted if the finished call fails validation, is blocked, or its arguments change. Requires auto-allowed task approval, the tool guard off, no active `gate: before` rule, and no extension tool lifecycle handlers.",
 	},
 });
 
