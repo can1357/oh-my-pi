@@ -8,7 +8,7 @@
 ### Fixed
 
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
-- On Linux and macOS, marketplace plugins remain available to new sessions when a same-version reinstall is interrupted.
+- On Linux and macOS, marketplace plugins remain available to new sessions when a same-version reinstall is interrupted ([#23862](https://github.com/can1357/oh-my-pi/pull/23862) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.8.9] - 2026-12-22
 
