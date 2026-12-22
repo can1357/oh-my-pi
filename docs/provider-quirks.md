@@ -184,6 +184,9 @@ The Anthropic provider (`packages/ai/src/providers/anthropic.ts`) implements the
 - **Paused replies**: `pause_turn` ends the current turn; `max_tokens` and `server_timeout` return a truncated reply. omp keeps the partial output without sending a continuation request. This is separate from continuing a message thread when the user sends another prompt.
 - **Cache keepalive** (`anthropic-cache-keepalive.ts`, `providers.anthropic.cacheKeepalive`, on by default): with a session id and the 1h OAuth cache, agent-loop requests add `cache-keepalive-2026-09-03`. A response with `anthropic-cache-keepalive: active` arms a sender that `POST`s `/v1/messages/cache_touch {request_id}` every 30 s while the session saw activity (requests, typing via `noteClaudeCacheActivity`) within the hour; records lapse about 5 minutes after their last renewal. 400/403 disables it for the process, three straight failures for an hour. The cache warmer reads the live record (`claudeCacheKeepaliveHeldUntil`): the entry counts as warm until the record would lapse, and the warmer holds its own refreshes off until a minute before then.
 - **Progress-update display**: `thinkingProgressUpdates` sends `thinking.display: "updates"` with `thinking-display-updates-2026-08-18` on models KDL marks `supports-thinking-display-updates` (Fable 5+, Mythos 5.1+, Opus 5.5, Sonnet 5.5); elsewhere `"summarized"`. `hideThinkingSummary` wins.
+- **Thinking titles**: `thinkingTitles` sends `thinking.display: "titles"` with `thinking-display-titles-2026-12-01` on models KDL marks `supports-thinking-display-titles` (Claude 4+ on the Anthropic API and Cloudflare AI Gateway); elsewhere `"summarized"`. It wins over `thinkingProgressUpdates`; `hideThinkingSummary` wins over both.
+- **Silent thinking**: Claude 5.6 returns each summary only after its reasoning ends and sends empty `thinking_delta` events meanwhile. Models KDL marks `sends-thinking-heartbeat` count those as stream progress for up to an hour.
+- **Schema enforcement failures**: Claude 5.6 can end a strict-tool response with `schema_enforcement_failed`. The turn becomes an error, runs no tools, and is discarded and resent at most three times. If its text was already shown, the turn stays and a reminder asks for the calls again, under the same cap.
 - **System-Prompt Injection**: `buildAnthropicSystemBlocks` (`packages/ai/src/providers/anthropic.ts`) automatically prepends `claudeCodeSystemInstruction` ("You are Claude Code, Anthropic's official CLI for Claude.") as `system[0]` for OAuth credentials. Mid-conversation system messages in turn history are enabled for Opus 4.8+ / Sonnet 5+ via `mid-conversation-system-2026-04-07`.
 - **Thinking Signatures & Redacted Thinking**: Replaying modified or unsigned thinking blocks causes Anthropic API errors (`invalid signature in thinking block`). `convertAnthropicMessages` converts `ThinkingContent` and `RedactedThinkingContent` (`type: "redacted_thinking"`, `data`). `maybeAddReplayUnsignedThinkingHint` attaches recovery hints on signature errors, while `unwrapAnthropicThinkingEnvelope` strips legacy `<thinking>` XML wrappers.
 - **Tool Use Replay & Prefixes**: `encodeAnthropicToolName` / `decodeAnthropicToolName` (`packages/ai/src/providers/anthropic.ts`) prefixes custom tool names with `_` (`claudeToolPrefix`) when using OAuth to prevent collisions with built-in tools (`web_search`, `code_execution`, `text_editor`, `computer`). Server-executed web searches and tool searches (`AnthropicServerToolHistoryBlockParam` in `anthropic-wire.ts`) are detected via `isAnthropicServerToolHistoryBlock` for turn replay. Empty tool errors are filled by `ensureErrorToolResultWireContent`.
@@ -208,7 +211,7 @@ The Anthropic provider (`packages/ai/src/providers/anthropic.ts`) implements the
 
 ### Catalog model handling
 
-- **Provider entry (`anthropic`)**: `packages/catalog/src/compat/rules/providers/anthropic.kdl` declares default model `claude-opus-5-5`. Environment keys: `ANTHROPIC_API_KEY`.
+- **Provider entry (`anthropic`)**: `packages/catalog/src/compat/rules/providers/anthropic.kdl` declares default model `claude-opus-5-6`. Environment keys: `ANTHROPIC_API_KEY`.
 - **Authored seeds**: `claude-sonnet-5`, `claude-sonnet-5-5`, `claude-fable-5`, `claude-mythos-5`, `claude-fable-5-1`, `claude-mythos-5-1`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows.
 - **Pricing & Multipliers**: `COPILOT_PREMIUM_MULTIPLIERS` in `packages/catalog/scripts/generate-models.ts` assigns premium multipliers for GitHub Copilot Anthropic models (e.g. `claude-opus-4.6`: 3x, `claude-haiku-4.5`: 0.33x) during model catalog generation.
 
@@ -557,7 +560,7 @@ Cursor's integration in `packages/ai` operates over an HTTP/2 Connect RPC transp
 
 ### Catalog model handling
 
-- **Provider entry (`cursor`)**: `packages/catalog/src/compat/rules/providers/cursor.kdl` declares default model `claude-opus-5-high`. Environment keys: `CURSOR_ACCESS_TOKEN`. The `discovery` block's `CURSOR_API_KEY` is read only by `packages/catalog/scripts/generate-models.ts` when regenerating the bundled catalog, never at runtime.
+- **Provider entry (`cursor`)**: `packages/catalog/src/compat/rules/providers/cursor.kdl` declares default model `claude-opus-5-6`. Environment keys: `CURSOR_ACCESS_TOKEN`. The `discovery` block's `CURSOR_API_KEY` is read only by `packages/catalog/scripts/generate-models.ts` when regenerating the bundled catalog, never at runtime.
 - **Cache Provider ID (`packages/catalog/src/provider-models/cache-provider-id.ts`)**:
    - Returns `"cursor:max-mode-v3"` to ensure context window cache invalidation.
 - **Model Discovery (`packages/catalog/src/discovery/cursor.ts`)**:
@@ -1238,7 +1241,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/kilo
 
 ### Catalog model handling
 
-- **Provider entry (`kilo`)**: `packages/catalog/src/compat/rules/providers/kilo.kdl` declares default model `anthropic/claude-opus-5`. Environment keys: `KILO_API_KEY`.
+- **Provider entry (`kilo`)**: `packages/catalog/src/compat/rules/providers/kilo.kdl` declares default model `anthropic/claude-opus-5.6`. Environment keys: `KILO_API_KEY`.
 - **Model Manager & Wire Descriptor**: `kiloModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts` maps `providerId: "kilo"` to base URL `https://api.kilo.ai/api/gateway` and delegates dynamic model discovery to `fetchOpenAICompatibleModels`. Associated with `openAiCompletionsDescriptor("kilo", "kilo", "https://api.kilo.ai/api/gateway")`.
 
 ## Kimi Code (`kimi-code`, `kimi-code-global`)
@@ -1291,7 +1294,7 @@ LiteLLM is an open-source AI proxy and gateway that unifies access to multiple L
 
 ### Catalog model handling
 
-- **Provider entry (`litellm`)**: `packages/catalog/src/compat/rules/providers/litellm.kdl` declares default model `claude-opus-5-5`. Environment keys: `LITELLM_API_KEY`.
+- **Provider entry (`litellm`)**: `packages/catalog/src/compat/rules/providers/litellm.kdl` declares default model `claude-opus-5-6`. Environment keys: `LITELLM_API_KEY`.
 - **Rich management endpoint discovery (`packages/catalog/src/provider-models/openai-compat.ts`)**: `fetchLiteLLMRichModels` probes `/model_group/info`, `/v2/model/info`, `/model/info`, and `/v1/model/info`. It filters sentinel placeholder IDs (`all-team-models`, `all-proxy-models`, `no-default-models`) and known task-specific modes (`audio_speech`, `audio_transcription`, `batch`, `embedding`, `guardrail`, `image_edit`, `image_generation`, `moderation`, `ocr`, `rerank`, `search`, `vector_store`, `video_generation`), while retaining null, missing, malformed, and unknown modes. It parses context limits (`max_input_tokens`), output limits (`max_output_tokens`), `supports_vision`, `supports_reasoning`, `supported_openai_params` (mapping `reasoning_effort`), and per-token pricing (`input_cost_per_token`, `output_cost_per_token`, cache read/write costs mapped to $/million tokens).
 - **Fallback discovery & display names (`packages/catalog/src/provider-models/openai-compat.ts`)**: If rich endpoints fail, discovery falls back to `/v1/models` (`fetchOpenAICompatibleModels`), applies the same mode filtering, and resolves specs against `models.dev` references. Strips reseller multiplier suffixes (e.g., `(1.5x usage)`) from display names.
 - **Compatibility overrides (`packages/catalog/src/provider-models/openai-compat.ts`)**: Hardcodes `compat.supportsStore: false` and `compat.supportsDeveloperRole: false` for all resolved models.
@@ -1717,12 +1720,12 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/open
 
 ### Catalog model handling
 
-- **Provider entry (`opencode-zen`)**: `packages/catalog/src/compat/rules/providers/opencode-zen.kdl` declares default model `claude-opus-5`. Environment keys: `OPENCODE_API_KEY`.
+- **Provider entry (`opencode-zen`)**: `packages/catalog/src/compat/rules/providers/opencode-zen.kdl` declares default model `claude-opus-5-6`. Environment keys: `OPENCODE_API_KEY`.
 - **Discovery replacement**: Successful authoritative discovery replaces fallback provider rows rather than retaining retired seed models.
 - **Dynamic Discovery & Base URL Normalization**: `opencodeZenModelManagerOptions` invokes `openCodeModelManagerOptions("opencode-zen", config)`, fetching dynamic OpenAI-compatible models from `https://opencode.ai/inference/v1/models` (`discoveryBaseUrl`). Models are mapped to positive `contextWindow` (`context_length`) and `maxTokens` (`max_completion_tokens`), with base URLs normalized per API type (`openCodeBaseUrlForApi` / `normalizeOpenCodeBasePath`).
 - **Zen vs Go Differences**:
    - **Base URL Root**: Console uses base path `https://opencode.ai/inference` (completions at `/inference/v1`), whereas OpenCode Go (`opencode-go`) targets `https://opencode.ai/inference/go` (completions at `/inference/go/v1`).
-   - **Default Models**: Zen defaults to `claude-opus-5`; Go defaults to `kimi-k2.7-code`.
+   - **Default Models**: Zen defaults to `claude-opus-5-6`; Go defaults to `kimi-k2.7-code`.
    - **API Resolution Overrides**: Zen (`OPENCODE_ZEN_API_RESOLUTION`) overrides `"minimax-m3"` and `"minimax-m3-free"` to `"openai-completions"`. Go (`OPENCODE_GO_API_RESOLUTION`) overrides `"minimax-m2.7"`, `"minimax-m3"`, `"minimax-m3-free"`, `"qwen3.5-plus"`, and `"qwen3.6-plus"` to `"openai-completions"` to prevent gateway 404s or XML markup leaks (#887, #1617).
    - **Model Aliasing**: Zen includes the `big-pickle` alias (DeepSeek reasoning), which is uniquely detected through the reviewed taxonomy override for DeepSeek compat policy application.
 
@@ -2467,7 +2470,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 
 ### Catalog model handling
 
-- **Provider entry (`commandcode`)**: `packages/catalog/src/compat/rules/providers/commandcode.kdl` declares default model `claude-sonnet-5`. Environment keys: `COMMAND_CODE_API_KEY`, `COMMANDCODE_API_KEY`. Model management permits unauthenticated access.
+- **Provider entry (`commandcode`)**: `packages/catalog/src/compat/rules/providers/commandcode.kdl` declares default model `claude-sonnet-5-6`. Environment keys: `COMMAND_CODE_API_KEY`, `COMMANDCODE_API_KEY`. Model management permits unauthenticated access.
 - **Discovery replacement**: Successful authoritative discovery replaces fallback provider rows rather than retaining retired seed models.
 - **Authored seeds**: `typesafe/jev`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows.
 - Runtime manager: `commandCodeModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
@@ -2589,6 +2592,30 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 - **Modalities**: image input follows Scaleway's model table: DeepSeek V4.1 Flash, Qwen 3.8/3.6/3.5, Gemma 4, Mistral Medium 3.5, and Mistral Small 3.2 take images; GLM, DeepSeek V4 Flash 0731, Qwen3 235B Instruct, and Llama 3.3 are text-only.
 - Runtime manager: `scalewayModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
 
+## Sarvam (`sarvam`)
+
+### Special casings
+- Chat uses `openai-completions` at `https://api.sarvam.ai/v2` (Sarvam Token Factory). `/v2/models` is public and lists Provisioned Throughput rows (`access: "provisioned"`, which need a dedicated deployment) and non-chat rows (`type: "decision"`, `"embedding"`) beside the serverless chat models; discovery keeps only `type: "chat"` rows with `access: "standard"`. The kept roster is authoritative (`dynamic-models-authoritative`), and each row's `modalities.input` is authoritative for image input. The authored seed in `packages/catalog/src/compat/rules/providers/sarvam.kdl` (`bundle="always" precedence="seed"`) carries names, prices and limits, since `/v2/models` publishes no prices or output caps.
+- `sarvam-105b-conversations` is excluded in `runtime/behavior.kdl`: a voice-agent variant with a 32K window and reasoning always off, too small for a coding session's system prompt and tools.
+- Model ids drop the dash or dot from their version (`glm5.3`, `deepseekv4.1-flash-1017`, `deepseekv4.1-flash-1214`, `qwen38-27b`, `gemma4`). Taxonomy overrides classify them as GLM 5.3 (Flash), DeepSeek V4.1 Flash, Qwen 3.8 and Gemma 4; without them `qwen38-27b` reads as Qwen revision 38 and the DeepSeek ids stay unclassified.
+- Reasoning traces come back on `reasoning_content`; Qwen 3.8 streams them on `reasoning` instead (its non-streaming replies carry both). Assistant tool-call turns replay without their reasoning, and usage reports cached prompt tokens in `prompt_tokens_details.cached_tokens`.
+- Prices are INR rates converted at ₹94 per USD, the rate Sarvam's pricing page uses for its USD view; `sarvam-105b`, `deepseekv4.1-flash-1017` (standard) and `deepseekv4.1-flash-1214` are at introductory rates through 31 Dec 2026. Sarvam bills no cache writes. Every model takes a 32,768-token `max_completion_tokens`, the bundled output cap, except `sarvam-105b` at 16,384: its tokenizer counts about 1.76x the chars/4 estimate, so a 32K reserve lets a large file read overflow its 128K window.
+- The cache namespace follows the configured endpoint only: the roster does not vary by key, but a proxy publishes its own.
+- `gemma4` carries the conversation id in `x-session-affinity` (KDL `session-header`), so a session's turns route together and reuse cached prompt context. `prompt_cache_key` is not sent to any Sarvam model.
+
+### Auth & usage
+- Login kind `api-key` is declared in `packages/catalog/src/compat/rules/auth/sarvam.kdl`. Environment key: `SARVAM_API_KEY`. `/v2/models` answers 200 with any key or none, so login validates with a one-token `sarvam-105b` chat completion; a bad key gets 403 `invalid_api_key_error` (verified 2026-12-15).
+
+### Catalog model handling
+- **Provider entry (`sarvam`)**: default model `sarvam-105b`.
+- **Thinking controls** (verified live on Chat Completions, 2026-12-15):
+  - `sarvam-105b`: low/medium/high; off sends `reasoning_effort: "none"`.
+  - `glm5.3`, `glm5.3-flash`: low/high/max only (minimal, medium, xhigh and `none` return 400). Reasoning cannot be disabled, so off sends the lowest tier.
+  - `deepseekv4.1-flash-1017`, its `-interactive` lane and `deepseekv4.1-flash-1214`: the Flash lineage's low/high/max; off sends `none`.
+  - `qwen38-27b`: Sarvam rejects Qwen's native `enable_thinking` with 400, so the `qwen` class uses `reasoning_effort` (`thinking-format "openai"`). The model thinks by default, `none` turns it off, and the other efforts do not change the thinking, so the ladder is a single `high` tier.
+  - `gemma4`: reasons only when an effort is set (low/high/max); `none` keeps it off. `/v2/models` publishes no `reasoning` block for it, so `thinking-upgrade-neutral` keeps a bare discovered row reasoning-capable.
+- Runtime manager: `sarvamModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
+
 ## SingularityAPI (`singularityapi-dev`)
 
 ### Special casings
@@ -2626,6 +2653,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 ### Special casings
 
 - Savant chat models use `openai-completions` at `https://api.subq.ai/v1`. The host fixes temperature at 1, always reasons, returns its trace on `message.reasoning`, and takes `reasoning_effort` values `low`, `high`, and `max` (`minimal`/`medium`/`xhigh` are aliases). Sampling controls and forced tool choice are off.
+- The reasoning trace is an encrypted `rt1.<version>.<base64>` payload, and `subq.kdl` sets `encrypted-reasoning-trace` (`encryptedReasoningTrace` in compat): a reasoning run (one field's reasoning up to the answer, a tool call, or the stream's end) is a trace only when its whole text matches, as in SubQ's own SDK. Traces are held out of thinking text, stored as redacted thinking, and replayed on the reasoning field, one per turn.
 - Snap decision models use `subq-systemone` at `POST https://api.subq.ai/v1/systemone`: the System One body with top-level images as `{ mediaType, base64 }` objects. Snap 1.3 and later take 16 images and 256 questions; the retired ids it routes keep 4 images and 128 questions.
 
 ### Auth & usage
