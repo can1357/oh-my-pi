@@ -975,6 +975,7 @@ compaction:
 ```
 
 - An exact `provider/model-id` key wins; otherwise the longest matching `*`-terminated prefix applies. A bare `*` matches every model, so it applies only when no other key does. `*` is only allowed at the end, and every other key needs a `provider/` part.
+- For a cap that keeps `thresholdPercent` on smaller windows, use a token base: with `thresholdPercent: 80`, `"*": 625000` compacts a 200K model at 160K and a 1M model at 500K. An `f` value replaces the percentage: `"*": "f500000"` compacts the 200K model at 170K, its window less the reserve. Without `thresholdPercent`, a large base also lifts the default 690K ceiling: `"*": 900000` moves a 1M model from 690K to 765K.
 - Entry values are parsed like `task.agentCompactionThresholdOverrides` below (`null` clears a lower-layer entry), plus the `"fN"` fixed form; an agent entry's token count is always the exact trigger, and the `f` prefix is not accepted there.
 - The trigger follows the active model: switching models, context promotion, and advisors each use their own model's entry.
 - A `task.agentCompactionThresholdOverrides` entry outranks model entries for that agent, including entries added while it runs.

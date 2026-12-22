@@ -83,7 +83,7 @@ export function validateAgentCompactionThresholdOverrides(value: unknown): Recor
 }
 
 /** The `compaction.modelThresholds` key that matches every model. */
-export const CATCH_ALL_MODEL_KEY = "*";
+const CATCH_ALL_MODEL_KEY = "*";
 
 function checkModelThresholdKey(key: string): string | undefined {
 	if (key === CATCH_ALL_MODEL_KEY) return undefined;
@@ -145,6 +145,20 @@ export function matchModelCompactionThreshold(
 		if (!best || key.length > best.key.length) best = { key, threshold: thresholds[key] };
 	}
 	return best;
+}
+
+/**
+ * Whether the entry governing a model opts it into its extended window, given
+ * its `standardWindow`. A base entry stands in for the window, so it needs a
+ * larger one once it exceeds `standardWindow`; a fixed trigger (`"f90000"`)
+ * needs room above it, so it does at `standardWindow` already. Percentage
+ * entries scale with the window and never opt in. Neither does the catch-all
+ * `*`: it limits every model and names none.
+ */
+export function opensExtendedWindow(match: ModelCompactionThresholdMatch, standardWindow: number): boolean {
+	const { thresholdTokens, fixed } = match.threshold;
+	if (match.key === CATCH_ALL_MODEL_KEY || thresholdTokens <= 0) return false;
+	return fixed ? thresholdTokens >= standardWindow : thresholdTokens > standardWindow;
 }
 
 const appliedThresholds = new WeakMap<object, Map<string, { threshold: CompactionThresholdPair; applied: object }>>();

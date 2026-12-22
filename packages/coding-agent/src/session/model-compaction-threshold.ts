@@ -5,10 +5,11 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	applyCompactionThresholdPair,
 	applyModelCompactionThreshold,
-	CATCH_ALL_MODEL_KEY,
 	type CompactionThresholdPair,
 	formatCompactionPointInput,
 	matchModelCompactionThreshold,
+	type ModelCompactionThresholdMatch,
+	opensExtendedWindow,
 	parseCompactionPointInput,
 	parseModelCompactionEntry,
 } from "../config/compaction-threshold";
@@ -127,26 +128,20 @@ function planModelCompactionEntry(
 	tiers: ContextWindowTiers | undefined,
 ): ModelCompactionEntryPlan {
 	const configured = cfgCompaction.get(settings);
-	let threshold: CompactionThresholdPair | undefined;
-	let catchAll = false;
+	const key = `${model.provider}/${model.id}`;
+	let match: ModelCompactionThresholdMatch | undefined;
 	if (entry !== undefined) {
-		threshold = parseModelCompactionEntry(entry);
+		const entered = parseModelCompactionEntry(entry);
+		match = entered && { key, threshold: entered };
 	} else if (cfgCompactionModelThresholdsEnabled.get(settings)) {
-		const { [`${model.provider}/${model.id}`]: _removed, ...others } = cfgCompactionModelThresholds.get(settings);
-		const match = matchModelCompactionThreshold(others, model);
-		threshold = match?.threshold;
-		catchAll = match?.key === CATCH_ALL_MODEL_KEY;
+		const { [key]: _removed, ...others } = cfgCompactionModelThresholds.get(settings);
+		match = matchModelCompactionThreshold(others, model);
 	}
+	const threshold = match?.threshold;
 	const applied = threshold ? applyCompactionThresholdPair(configured, threshold) : configured;
 	const tokens = threshold && threshold.thresholdTokens > 0 ? threshold.thresholdTokens : undefined;
 	const fixed = threshold?.fixed === true;
-	// A base stands in for the window, so it needs a window at least that large;
-	// a fixed trigger needs room above it. The catch-all `*` never opens one.
-	const opensExtended =
-		!catchAll &&
-		tiers !== undefined &&
-		tokens !== undefined &&
-		(fixed ? tokens >= tiers.standard : tokens > tiers.standard);
+	const opensExtended = tiers !== undefined && match !== undefined && opensExtendedWindow(match, tiers.standard);
 	const window = tiers
 		? opensExtended || cfgExtendedContext.get(settings)
 			? tiers.extended
