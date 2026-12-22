@@ -1287,11 +1287,33 @@ export function failChatSpan(
 	span.end();
 }
 
+/**
+ * Redact path-like model ids before they reach telemetry export (PR #18670
+ * review, 2026-11-28): local servers echo checkpoint paths (e.g.
+ * `/home/alice/models/Qwen2.5-Coder-32B-Instruct.gguf`) as the served model,
+ * and a collector has no claim on the username or the filesystem layout. The
+ * checkpoint name is the useful half, so keep it and drop every directory
+ * component. Detection data stays verbatim everywhere else - this is the
+ * export boundary only.
+ */
+function telemetrySafeModelId(id: string): string {
+	// Path-shaped only: absolute, home-relative, or explicitly relative. Catalog
+	// ids that legitimately contain a slash ("group/fast", "anthropic/claude-
+	// sonnet-4.5") are never touched; a checkpoint echo ("/home/alice/models/
+	// Qwen2.5-Coder-32B.gguf") always is.
+	if (!id.startsWith("/") && !id.startsWith("~") && !id.startsWith("./") && !id.startsWith("../")) return id;
+	const slash = id.lastIndexOf("/");
+	return id.slice(slash + 1) || "<redacted-path>";
+}
+
 function applyChatResponseAttributes(span: Span, message: AssistantMessage, requestedModelId?: string): void {
 	// A provider that promoted `model` to a served fallback has named the serving model;
 	// `upstreamModel` can still hold the declined primary's signed id.
 	const promoted = requestedModelId !== undefined && message.model !== requestedModelId;
-	span.setAttribute(GenAIAttr.ResponseModel, promoted ? message.model : (message.upstreamModel ?? message.model));
+	span.setAttribute(
+		GenAIAttr.ResponseModel,
+		telemetrySafeModelId(promoted ? message.model : (message.upstreamModel ?? message.model)),
+	);
 	if (message.responseId) span.setAttribute(GenAIAttr.ResponseId, message.responseId);
 	if (message.upstreamProvider) {
 		span.setAttribute(OmpGenAIAttr.ResponseUpstreamProvider, message.upstreamProvider);
@@ -1692,7 +1714,7 @@ export async function recordManualChatTelemetry(
 	if (!span) return undefined;
 	if (options.span && options.attributes) span.setAttributes(options.attributes);
 	if (options.stepNumber != null) span.setAttribute(OmpGenAIAttr.AgentStepNumber, options.stepNumber);
-	span.setAttribute(GenAIAttr.ResponseModel, options.responseModel ?? options.model.name);
+	span.setAttribute(GenAIAttr.ResponseModel, telemetrySafeModelId(options.responseModel ?? options.model.name));
 	if (options.responseId) span.setAttribute(GenAIAttr.ResponseId, options.responseId);
 	const finishReason = mapStopReason(options.finishReason);
 	if (finishReason) span.setAttribute(GenAIAttr.ResponseFinishReasons, [finishReason]);
@@ -1797,7 +1819,7 @@ export async function recordJudgmentTelemetry(
 	});
 	if (!span) return;
 	const model = options.responseModel ?? options.model;
-	span.setAttribute(GenAIAttr.ResponseModel, model);
+	span.setAttribute(GenAIAttr.ResponseModel, telemetrySafeModelId(model));
 	const finishReason = mapStopReason(options.stopReason);
 	if (finishReason) span.setAttribute(GenAIAttr.ResponseFinishReasons, [finishReason]);
 	applyUsageAttributes(span, options.usage);

@@ -226,6 +226,22 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(unreported?.attributes[GenAIAttr.ResponseModel]).toBe("group/fast");
 	});
 
+	it("redacts path-like served-model echoes before telemetry export", async () => {
+		// A local server echoing a checkpoint path must not disclose the account
+		// name or the filesystem layout (PR #18670 review, 2026-11-28): the
+		// checkpoint name is kept, every directory component is dropped.
+		const model = { id: "group/fast", provider: "magpie" };
+		const served = (
+			await run(
+				[{ content: ["ok"], upstreamModel: "/home/alice/models/Qwen2.5-Coder-32B-Instruct.gguf" }],
+				{},
+				{ model },
+			)
+		).chat;
+		expect(served?.attributes[GenAIAttr.RequestModel]).toBe("group/fast");
+		expect(served?.attributes[GenAIAttr.ResponseModel]).toBe("Qwen2.5-Coder-32B-Instruct.gguf");
+	});
+
 	it("reports a promoted fallback model over a declined primary's upstream model", async () => {
 		// A server-side fallback promotes `model` to the fallback that served the turn, while
 		// `upstreamModel` still holds the id the declined primary's signed thinking named.
