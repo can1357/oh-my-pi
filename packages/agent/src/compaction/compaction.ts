@@ -16,6 +16,7 @@ import {
 	type FetchImpl,
 	type Message,
 	type MessageAttribution,
+	messageImageBlocks,
 	type Model,
 	type OneshotRetryOptions,
 	type ProviderPayload,
@@ -27,21 +28,29 @@ import {
 	withAuth,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import {
+	planTurn,
+	ReplayTextLimitError,
+	replayPrompt,
+	summaryReplayByteBudget,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { isSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { defuseToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { resolveReplayByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
-import { isRecord, logger, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt, truncateUtf8Bytes, withLoopPhase } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { countContextOverrun } from "../output-budget";
 import { isExcludedFromContext } from "../message-context";
@@ -95,6 +104,7 @@ import compactionShortSummaryPrompt from "./prompts/compaction-short-summary.md"
 import compactionSummaryPrompt from "./prompts/compaction-summary.md" with { type: "text" };
 import compactionTurnPrefixPrompt from "./prompts/compaction-turn-prefix.md" with { type: "text" };
 import compactionUpdateSummaryPrompt from "./prompts/compaction-update-summary.md" with { type: "text" };
+import compactionWindowUpdatePrompt from "./prompts/compaction-window-update.md" with { type: "text" };
 import handoffDocumentPrompt from "./prompts/handoff-document.md" with { type: "text" };
 import snapcompactArchiveContextPrompt from "./prompts/snapcompact-archive-context.md" with { type: "text" };
 
@@ -956,6 +966,56 @@ function clampConversationToBudget(text: string, budgetTokens: number, tokens: n
 	return `${text.slice(0, keep)}\n\n[... ${text.length - keep} more characters truncated]`;
 }
 
+const MIN_HISTORY_BYTES = 1024;
+const TRUNCATION_MARKER = "\n\n[... truncated]";
+const TRUNCATION_BYTES = Buffer.byteLength(TRUNCATION_MARKER);
+const CONVERSATION_OPEN = "<conversation>\n";
+const CONVERSATION_CLOSE = "\n</conversation>\n\n";
+
+function clampReplayText(text: string, bytes: number): string {
+	if (Buffer.byteLength(text) <= bytes) return text;
+	if (bytes < TRUNCATION_BYTES) throw new Error("Not enough room for summary input");
+	return truncateUtf8Bytes(text, bytes - TRUNCATION_BYTES, "head").text + TRUNCATION_MARKER;
+}
+
+/** Size the rendered frame before packing messages, including the escaped answer from the last window. */
+function summaryFrame(
+	instructions: (updating: boolean) => string,
+	previous: string | undefined,
+	byteBudget: number | undefined,
+) {
+	let summary = previous && escapeSummaryBoundaryTags(previous);
+	let before = CONVERSATION_CLOSE;
+	let after = instructions(!!summary);
+	let bytes = Infinity;
+	if (summary) {
+		before += "<previous-summary>\n";
+		after = "\n</previous-summary>\n\n" + after;
+	}
+	if (byteBudget !== undefined) {
+		bytes = byteBudget - Buffer.byteLength(CONVERSATION_OPEN + before + after);
+		if (summary) {
+			const room = bytes - MIN_HISTORY_BYTES;
+			const carry = room >= TRUNCATION_BYTES ? clampReplayText(summary, room) : summary;
+			const carryBytes = Buffer.byteLength(carry);
+			// A marker alone carries no information. Drop the wrapper and its update instructions too.
+			if (carryBytes > room || (carry === TRUNCATION_MARKER && carry !== summary)) {
+				summary = undefined;
+				before = CONVERSATION_CLOSE;
+				after = instructions(false);
+				bytes = byteBudget - Buffer.byteLength(CONVERSATION_OPEN + before + after);
+			} else {
+				summary = carry;
+				bytes -= carryBytes;
+			}
+		}
+		if (bytes < MIN_HISTORY_BYTES) {
+			throw new Error("Shorten the compaction instructions to leave room for history");
+		}
+	}
+	return { summary, suffix: before + (summary ?? "") + after, bytes };
+}
+
 export async function generateSummary(
 	currentMessages: AgentMessage[],
 	model: Model,
@@ -971,6 +1031,39 @@ export async function generateSummary(
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(currentMessages);
+	const byteBudget = options?.remoteEndpoint ? undefined : summaryReplayByteBudget(model);
+	const override =
+		options?.promptOverride && byteBudget !== undefined ? windowInstructions(options.promptOverride) : undefined;
+	return summarizeWindows(
+		llmMessages,
+		model,
+		maxTokens,
+		signal,
+		previousSummary,
+		byteBudget,
+		updating => {
+			let base =
+				override?.(updating) ||
+				options?.promptOverride ||
+				(updating ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT);
+			if (customInstructions) base += `\n\nAdditional focus: ${customInstructions}`;
+			return formatAdditionalContext(options?.extraContext) + base;
+		},
+		promptText => summarizeConversationWindow(promptText, model, maxTokens, apiKey, signal, options),
+	);
+}
+
+async function summarizeWindows(
+	llmMessages: Message[],
+	model: Model,
+	maxTokens: number,
+	signal: AbortSignal | undefined,
+	previousSummary: string | undefined,
+	byteBudget: number | undefined,
+	instructions: (updating: boolean) => string,
+	complete: (promptText: string, messages: Message[]) => Promise<string>,
+): Promise<string> {
+	const bounded = byteBudget !== undefined;
 	const dialect = preferredDialect(model.id);
 	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
 	const tokenizer = new Tokenizer(model);
@@ -979,31 +1072,48 @@ export async function generateSummary(
 	const catalogBudget = summaryInputBudgetTokens(model, maxTokens);
 	let inputBudget = catalogBudget;
 	let messageTokens: number[] | undefined;
-	function nextWindow(budgetTokens: number) {
+	let messageBytes: number[] | undefined;
+	function nextWindow(budgetTokens: number, budgetBytes: number) {
+		function checkBudget(text: string) {
+			if (bounded) {
+				const bytes = Buffer.byteLength(text);
+				if (bytes > budgetBytes || bytes <= budgetTokens) {
+					return { fits: bytes <= budgetBytes, tokens: bytes, exact: false };
+				}
+			}
+			return tokenizer.checkTokenBudget(text, budgetTokens);
+		}
 		// Most histories fit without a per-message sizing pass.
 		if (start === 0 && inputBudget === catalogBudget) {
 			const text = serializeConversationForSummary(llmMessages, dialect, dropThinking);
-			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
-			if (budget.fits || llmMessages.length <= 1) return { text, budget, end: llmMessages.length };
+			const budget = checkBudget(text);
+			if (budget.fits || llmMessages.length <= 1)
+				return { text, budget, messages: llmMessages, end: llmMessages.length };
 		}
-		messageTokens ??= [];
+		// A byte is an upper bound on tokens. Count both only when the token window is tighter.
+		const tokenSizes = budgetTokens < budgetBytes ? (messageTokens ??= []) : undefined;
+		const byteSizes = bounded ? (messageBytes ??= []) : undefined;
 		let tokens = 0;
+		let bytes = 0;
 		let end = start;
 		while (end < llmMessages.length) {
-			const count = (messageTokens[end] ??= tokenizer.countTokens(
-				serializeConversationForSummary([llmMessages[end]], dialect, dropThinking),
-				"strict",
-			));
-			if (end > start && tokens + count > budgetTokens) break;
-			tokens += count;
+			if ((tokenSizes && tokenSizes[end] === undefined) || (byteSizes && byteSizes[end] === undefined)) {
+				const text = serializeConversationForSummary([llmMessages[end]], dialect, dropThinking);
+				if (byteSizes) byteSizes[end] = Buffer.byteLength(text);
+				if (tokenSizes) tokenSizes[end] = tokenizer.countTokens(text, "strict");
+			}
+			if (byteSizes) bytes += byteSizes[end]!;
+			if (tokenSizes) tokens += tokenSizes[end]!;
+			if (end > start && (bytes > budgetBytes || tokens > budgetTokens)) break;
 			end++;
 		}
 		// Separators can make the packed conversation larger than the sum of
 		// its parts. Split at a message boundary rather than discard its tail.
 		for (;;) {
-			const text = serializeConversationForSummary(llmMessages.slice(start, end), dialect, dropThinking);
-			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
-			if (budget.fits || end <= start + 1) return { text, budget, end };
+			const messages = llmMessages.slice(start, end);
+			const text = serializeConversationForSummary(messages, dialect, dropThinking);
+			const budget = checkBudget(text);
+			if (budget.fits || end <= start + 1) return { text, budget, messages, end };
 			end--;
 		}
 	}
@@ -1012,21 +1122,23 @@ export async function generateSummary(
 		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
 		// The previous call's actual output is input to this one. Pack only
 		// this window, not the remaining windows against a hypothetical cap.
-		const escapedSummary = carriedSummary && escapeSummaryBoundaryTags(carriedSummary);
-		const carriedTokens = escapedSummary ? tokenizer.countTokens(escapedSummary, "strict") : 0;
+		const frame = summaryFrame(instructions, carriedSummary, byteBudget);
+		const carriedTokens = frame.summary ? tokenizer.countTokens(frame.summary, "strict") : 0;
 		const budgetTokens = Math.max(1, inputBudget - carriedTokens);
-		const { text, budget, end } = nextWindow(budgetTokens);
+		const { text, budget, messages, end } = nextWindow(budgetTokens, frame.bytes);
+		let conversation = text;
+		if (!budget.fits) {
+			if (bounded) {
+				conversation = clampReplayText(text, frame.bytes);
+				if (budgetTokens < frame.bytes && !tokenizer.checkTokenBudget(conversation, budgetTokens).fits) {
+					conversation = clampReplayText(text, budgetTokens);
+				}
+			} else {
+				conversation = clampConversationToBudget(text, budgetTokens, budget.tokens);
+			}
+		}
 		try {
-			carriedSummary = await summarizeConversationWindow(
-				budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens),
-				escapedSummary,
-				model,
-				maxTokens,
-				apiKey,
-				signal,
-				customInstructions,
-				options,
-			);
+			carriedSummary = await complete(CONVERSATION_OPEN + conversation + frame.suffix, messages);
 		} catch (error) {
 			// The catalog window can overstate what the provider actually accepts:
 			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
@@ -1038,14 +1150,17 @@ export async function generateSummary(
 			// cap must not spend a call per level of an imaginary ladder. The cheap
 			// fit path never counted this window, so pay for the exact size here —
 			// one tokenization is nothing against the provider round trip already lost.
-			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
-			const sent = Math.min(budgetTokens, sentTokens);
+			const id = AIError.classify(error);
 			if (
-				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
-				sent <= minSummaryInputTokens(model)
+				!AIError.is(id, AIError.Flag.ContextOverflow) ||
+				(bounded && (AIError.status(error) === 413 || AIError.is(id, AIError.Flag.PayloadRejected)))
 			) {
 				throw error;
 			}
+			const sentTokens =
+				budget.exact && conversation === text ? budget.tokens : tokenizer.countTokens(conversation, "strict");
+			const sent = Math.min(budgetTokens, sentTokens);
+			if (sent <= minSummaryInputTokens(model)) throw error;
 			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
 			continue;
 		}
@@ -1118,32 +1233,13 @@ function completeSummaryPrompt(
 
 /** One summarization call over a single conversation window. */
 async function summarizeConversationWindow(
-	conversationText: string,
-	escapedPreviousSummary: string | undefined,
+	promptText: string,
 	model: Model,
 	maxTokens: number,
 	apiKey: ApiKey,
 	signal: AbortSignal | undefined,
-	customInstructions: string | undefined,
 	options: SummaryOptions | undefined,
 ): Promise<string> {
-	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = escapedPreviousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (options?.promptOverride) {
-		basePrompt = options.promptOverride;
-	}
-	if (customInstructions) {
-		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
-	}
-
-	// Build the prompt with conversation wrapped in tags
-	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (escapedPreviousSummary) {
-		promptText += `<previous-summary>\n${escapedPreviousSummary}\n</previous-summary>\n\n`;
-	}
-	promptText += formatAdditionalContext(options?.extraContext);
-	promptText += basePrompt;
-
 	if (options?.remoteEndpoint) {
 		return requestRemoteSummary(options.remoteEndpoint, promptText, model, maxTokens, apiKey, signal, options);
 	}
@@ -1158,17 +1254,16 @@ async function summarizeConversationWindow(
 		"compaction_summary",
 	);
 
-	// Providers report cancellation as a resolved message with partial output.
-	// It is no summary, and the next window would start on the same aborted signal.
+	return summaryText(response, "Summarization failed", signal);
+}
+
+function summaryText(response: AssistantMessage, failure: string, signal: AbortSignal | undefined): string {
+	// A cancelled request can resolve with partial text. Never carry it into the next window.
 	if (response.stopReason === "aborted") {
 		throw new AIError.AbortError("Summarization aborted", { cause: signal?.reason });
 	}
-	if (response.stopReason === "error") {
-		throw createSummarizationError("Summarization failed", response);
-	}
-	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Summarization failed"));
-	}
+	if (response.stopReason === "error") throw createSummarizationError(failure, response);
+	if (response.stopReason === "length") throw new Error(incompleteOutputError(failure));
 
 	return joinTextContent(response.content);
 }
@@ -1236,12 +1331,19 @@ export interface HandoffFromContextOptions {
 	conversationShaped?: boolean;
 }
 
+function windowInstructions(instructions: string) {
+	return (updating: boolean) =>
+		updating ? prompt.render(compactionWindowUpdatePrompt, { instructions }) : instructions;
+}
+
+const HANDOFF_FAILURE = "Handoff generation failed";
+
 /**
  * Run the handoff oneshot against a fully-built provider {@link Context}.
  *
  * The caller assembles `context` exactly like a live agent turn — same system
  * prompt, normalized tools, transformed + obfuscated message history, with the
- * trailing handoff-prompt message already appended — and supplies
+ * handoff prompt marked before any context hooks append notes — and supplies
  * `streamOptions` that mirror the live turn's cache routing. That keeps the
  * cache-preserving context construction in the host (which owns the transform
  * pipeline) while this function centralizes the handoff request contract:
@@ -1254,6 +1356,53 @@ export async function generateHandoffFromContext(
 	model: Model,
 	options: HandoffFromContextOptions,
 ): Promise<string> {
+	const signal = options.streamOptions.signal;
+	if (resolveReplayByteLimit(model) === undefined) {
+		return summaryText(await requestHandoff(context, model, options), HANDOFF_FAILURE, signal);
+	}
+
+	// A matching checkpoint may still fail to fork or load. In that case the
+	// host encodes the entire transcript, not just the tail measured here.
+	const plan = planTurn(context.messages, undefined);
+	try {
+		replayPrompt(plan.kind === "restore" ? plan.replay : context.messages, model);
+		const response = await requestHandoff(context, model, options);
+		if (plan.kind !== "restore" || response.stopReason !== "error" || !ReplayTextLimitError.isRejection(response)) {
+			return summaryText(response, HANDOFF_FAILURE, signal);
+		}
+	} catch (error) {
+		if (!(error instanceof ReplayTextLimitError)) throw error;
+	}
+
+	// Direct callers append the prompt last. Session hooks can add notes after the marked prompt.
+	const marked = context.messages.findIndex(isSideRequestStart);
+	const index = marked === -1 ? context.messages.length - 1 : marked;
+	const handoff = context.messages[index];
+	if (handoff?.role !== "user") throw new Error("Missing handoff instructions");
+	const notes = context.messages.slice(index + 1);
+	const instructions = typeof handoff.content === "string" ? handoff.content : joinTextContent(handoff.content);
+	const images = Array.from(messageImageBlocks([handoff]));
+	return summarizeWindows(
+		context.messages.slice(0, index),
+		model,
+		MAX_SUMMARY_TOKENS,
+		signal,
+		undefined,
+		summaryReplayByteBudget(model, notes),
+		windowInstructions(instructions),
+		async (text, messages) => {
+			const content = [{ type: "text" as const, text }, ...messageImageBlocks(messages), ...images];
+			const request = { ...context, messages: [{ ...handoff, content }, ...notes] };
+			return summaryText(await requestHandoff(request, model, options), HANDOFF_FAILURE, signal);
+		},
+	);
+}
+
+async function requestHandoff(
+	context: Context,
+	model: Model,
+	options: HandoffFromContextOptions,
+): Promise<AssistantMessage> {
 	const overrun = countContextOverrun(context, model, new Tokenizer(model));
 	if (overrun !== undefined) {
 		throw new Error(
@@ -1286,14 +1435,7 @@ export async function generateHandoffFromContext(
 		);
 	}
 
-	if (response.stopReason === "error") {
-		throw createSummarizationError("Handoff generation failed", response);
-	}
-	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Handoff generation failed"));
-	}
-
-	return joinTextContent(response.content);
+	return response;
 }
 
 export async function generateHandoff(
@@ -1355,15 +1497,15 @@ async function generateShortSummary(
 		resolveCatalogPolicy(model).classifierCotExtraction === true,
 	);
 
-	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (historySummary) {
-		promptText += `<previous-summary>\n${escapeSummaryBoundaryTags(historySummary)}\n</previous-summary>\n\n`;
-	}
-	promptText += formatAdditionalContext(options?.extraContext);
-	promptText += SHORT_SUMMARY_PROMPT;
-
 	let outcome: ShortSummaryOutcome;
 	try {
+		const frame = summaryFrame(
+			() => formatAdditionalContext(options?.extraContext) + SHORT_SUMMARY_PROMPT,
+			historySummary,
+			options?.remoteEndpoint ? undefined : summaryReplayByteBudget(model),
+		);
+		const text = frame.bytes === Infinity ? conversationText : clampReplayText(conversationText, frame.bytes);
+		const promptText = CONVERSATION_OPEN + text + frame.suffix;
 		if (options?.remoteEndpoint) {
 			const text = await requestRemoteSummary(
 				options.remoteEndpoint,
@@ -2674,12 +2816,43 @@ async function generateTurnPrefixSummary(
 	const maxTokens = Math.min(Math.floor(0.5 * reserveTokens), MAX_SUMMARY_TOKENS); // Smaller budget for turn prefix
 
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
+	const instructions = formatAdditionalContext(options?.extraContext) + TURN_PREFIX_SUMMARIZATION_PROMPT;
+	const byteBudget = summaryReplayByteBudget(model);
+	if (byteBudget !== undefined) {
+		return summarizeWindows(
+			llmMessages,
+			model,
+			maxTokens,
+			signal,
+			undefined,
+			byteBudget,
+			windowInstructions(instructions),
+			text => completeTurnPrefix(text, model, maxTokens, apiKey, signal, options),
+		);
+	}
 	const conversationText = serializeConversationForSummary(
 		llmMessages,
 		preferredDialect(model.id),
 		resolveCatalogPolicy(model).classifierCotExtraction === true,
 	);
-	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+	return completeTurnPrefix(
+		CONVERSATION_OPEN + conversationText + CONVERSATION_CLOSE + instructions,
+		model,
+		maxTokens,
+		apiKey,
+		signal,
+		options,
+	);
+}
+
+async function completeTurnPrefix(
+	promptText: string,
+	model: Model,
+	maxTokens: number,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	options: SummaryOptions | undefined,
+): Promise<string> {
 	const response = await completeSummaryPrompt(
 		promptText,
 		model,
@@ -2690,12 +2863,5 @@ async function generateTurnPrefixSummary(
 		"compaction_turn_prefix",
 	);
 
-	if (response.stopReason === "error") {
-		throw createSummarizationError("Turn prefix summarization failed", response);
-	}
-	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
-	}
-
-	return joinTextContent(response.content);
+	return summaryText(response, "Turn prefix summarization failed", signal);
 }

@@ -1,4 +1,5 @@
 /** Maps omp's per-step transcript onto one stateful agy turn. */
+import { resolveReplayByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
@@ -7,9 +8,11 @@ import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../
 import type {
 	AntigravityCliCheckpoint,
 	AntigravityCliPayload,
+	AssistantMessage,
 	DeveloperMessage,
 	ImageContent,
 	Message,
+	Model,
 	ToolResultMessage,
 	UserContentBlock,
 	UserMessage,
@@ -24,8 +27,44 @@ import transcriptTemplate from "./transcript.md" with { type: "text" };
 
 type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
 
-// agy 1.5.25 has truncated replay at 152,227 characters. Budget bytes and leave room for framing.
-const REPLAY_TEXT_LIMIT = 150_000;
+const TEXT_BLOCK_FRAMING_BYTES = 2;
+
+function replayTextBytes(block: ContentBlock): number {
+	return block.type === "text" ? Buffer.byteLength(block.text, "utf8") + TEXT_BLOCK_FRAMING_BYTES : 0;
+}
+
+/** Reserve one text block for the summary and the original framing of any following context notes. */
+export function summaryReplayByteBudget(model: Model, notes?: readonly Message[]): number | undefined {
+	const limit = resolveReplayByteLimit(model);
+	if (limit === undefined) return undefined;
+	let budget = limit - TEXT_BLOCK_FRAMING_BYTES;
+	if (notes) {
+		for (const note of notes) {
+			if (!isInputMessage(note)) throw new Error("Expected a user or developer note after handoff instructions");
+			for (const block of inputBlocks(note)) budget -= replayTextBytes(block);
+		}
+	}
+	return budget;
+}
+
+export class ReplayTextLimitError extends Error {
+	static readonly classification = "Antigravity CLI conversation replay";
+
+	constructor(bytes: number, limit: number) {
+		super(
+			`${ReplayTextLimitError.classification} is ${bytes} bytes, above the ${limit}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+		);
+	}
+
+	static isRejection(message: AssistantMessage): boolean {
+		return (
+			message.api === "antigravity-acp" &&
+			message.errorStatus === undefined &&
+			message.errorClassificationMessage === ReplayTextLimitError.classification &&
+			AIError.isContextOverflow(message)
+		);
+	}
+}
 
 /** What the live conversation received for one transcript message. */
 export interface LedgerEntry {
@@ -177,7 +216,7 @@ function holds(entry: LedgerEntry, message: Message): boolean {
  * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
  * Reject oversized replay instead of letting agy silently truncate its tail.
  */
-export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
+export function replayPrompt(replay: readonly Message[], model: Model): ContentBlock[] {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
 	const blocks: ContentBlock[] = [];
@@ -219,17 +258,13 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	for (const message of replay.slice(split)) {
 		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
 	}
-	let bytes = 0;
-	for (const block of blocks) {
-		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
-	}
-	if (bytes > REPLAY_TEXT_LIMIT) {
-		throw AIError.attach(
-			new Error(
-				`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-			),
-			AIError.create(AIError.Flag.ContextOverflow),
-		);
+	const limit = resolveReplayByteLimit(model);
+	if (limit !== undefined) {
+		let bytes = 0;
+		for (const block of blocks) bytes += replayTextBytes(block);
+		if (bytes > limit) {
+			throw AIError.attach(new ReplayTextLimitError(bytes, limit), AIError.create(AIError.Flag.ContextOverflow));
+		}
 	}
 	return blocks;
 }

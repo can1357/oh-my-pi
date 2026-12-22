@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
-import { formatBytes, materializeString, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatBytes, materializeString, sanitizeText, truncateUtf8Bytes } from "@oh-my-pi/pi-utils";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel-passthrough";
 import { formatRawOutputNotice } from "./output-meta-format";
 import type { ToolSession } from "./registry";
@@ -245,89 +245,12 @@ function lastLines(text: string, maxLines: number): string {
 	return text.slice(pos + 1);
 }
 
-/** Zero-copy view of a Uint8Array as a Buffer (copies only if already a Buffer). */
-function asBuffer(data: Uint8Array): Buffer {
-	return Buffer.isBuffer(data) ? (data as Buffer) : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-}
-
-/** Advance past UTF-8 continuation bytes (10xxxxxx) to a leading byte. */
-function findUtf8BoundaryForward(buf: Buffer, pos: number): number {
-	let i = Math.max(0, pos);
-	while (i < buf.length && (buf[i] & 0xc0) === 0x80) i++;
-	return i;
-}
-
-/** Retreat past UTF-8 continuation bytes to land on a leading byte. */
-function findUtf8BoundaryBackward(buf: Buffer, cut: number): number {
-	let i = Math.min(buf.length, Math.max(0, cut));
-	// If the cut is at end-of-buffer, it's already a valid boundary.
-	if (i >= buf.length) return buf.length;
-	while (i > 0 && (buf[i] & 0xc0) === 0x80) i--;
-	return i;
-}
-
-// =============================================================================
-// Byte-level truncation (windowed encoding)
-// =============================================================================
-
-function truncateBytesWindowed(
-	data: string | Uint8Array,
-	maxBytesRaw: number,
-	mode: "head" | "tail",
-): ByteTruncationResult {
-	const maxBytes = maxBytesRaw;
-	if (maxBytes === 0) return { text: "", bytes: 0 };
-
-	// --------------------------
-	// String path (windowed)
-	// --------------------------
-	if (typeof data === "string") {
-		// Fast non-truncation check only when it *might* fit.
-		if (data.length <= maxBytes) {
-			const len = Buffer.byteLength(data, "utf-8");
-			if (len <= maxBytes) return { text: data, bytes: len };
-			// else: multibyte-heavy string; fall through to truncation using full string as window.
-		}
-
-		const window =
-			mode === "head"
-				? data.substring(0, Math.min(data.length, maxBytes))
-				: data.substring(Math.max(0, data.length - maxBytes));
-
-		// All-ASCII window: one byte per char, so it is exactly `maxBytes` bytes on a boundary.
-		const windowBytes = Buffer.byteLength(window, "utf-8");
-		if (windowBytes === window.length) return { text: window, bytes: windowBytes };
-
-		return sliceUtf8Window(Buffer.from(window, "utf-8"), maxBytes, mode);
-	}
-
-	// --------------------------
-	// Uint8Array / Buffer path
-	// --------------------------
-	const buf = asBuffer(data);
-	if (buf.length <= maxBytes) return { text: buf.toString("utf-8"), bytes: buf.length };
-	return sliceUtf8Window(buf, maxBytes, mode);
-}
-
-/** The first (`head`) or last (`tail`) at most `maxBytes` of `buf`, cut on a UTF-8 character boundary. */
-function sliceUtf8Window(buf: Buffer, maxBytes: number, mode: "head" | "tail"): ByteTruncationResult {
-	if (mode === "head") {
-		const end = findUtf8BoundaryBackward(buf, maxBytes);
-		if (end <= 0) return { text: "", bytes: 0 };
-		const slice = buf.subarray(0, end);
-		return { text: slice.toString("utf-8"), bytes: slice.length };
-	}
-	const start = findUtf8BoundaryForward(buf, Math.max(0, buf.length - maxBytes));
-	const slice = buf.subarray(start);
-	return { text: slice.toString("utf-8"), bytes: slice.length };
-}
-
 /**
  * Truncate a string/buffer to fit within a byte limit, keeping the tail.
  * Handles multi-byte UTF-8 boundaries correctly.
  */
 export function truncateTailBytes(data: string | Uint8Array, maxBytes: number): ByteTruncationResult {
-	return truncateBytesWindowed(data, maxBytes, "tail");
+	return truncateUtf8Bytes(data, maxBytes, "tail");
 }
 
 /**
@@ -335,7 +258,7 @@ export function truncateTailBytes(data: string | Uint8Array, maxBytes: number): 
  * Handles multi-byte UTF-8 boundaries correctly.
  */
 export function truncateHeadBytes(data: string | Uint8Array, maxBytes: number): ByteTruncationResult {
-	return truncateBytesWindowed(data, maxBytes, "head");
+	return truncateUtf8Bytes(data, maxBytes, "head");
 }
 
 // =============================================================================

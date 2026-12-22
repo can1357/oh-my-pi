@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `truncateUtf8Bytes` to keep the start or end of text within a byte limit without splitting a Unicode character ([#22689](https://github.com/can1357/oh-my-pi/pull/22689) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

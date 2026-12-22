@@ -4,11 +4,12 @@ import {
 	ledgerEntries,
 	planTurn,
 	replayPrompt,
+	summaryReplayByteBudget,
 	toolResultDelivery,
 	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
-import { assistantMessage, toolResultMessage } from "./helpers/uai2";
+import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
 function user(content: string | (TextContent | ImageContent)[]): UserMessage {
 	return { role: "user", content, timestamp: 0 };
@@ -349,8 +350,10 @@ describe("antigravity-cli toolResultDelivery", () => {
 });
 
 describe("antigravity-cli replayPrompt", () => {
+	const model = testModel("antigravity-acp", "antigravity-cli", "agy-test");
+
 	it("resumes the running turn when a mid-turn transcript ends in a tool result", () => {
-		const blocks = replayPrompt(turn().slice(0, 3));
+		const blocks = replayPrompt(turn().slice(0, 3), model);
 		const last = blocks.at(-1);
 
 		expect(blocks).toContainEqual({ type: "text", text: "check foo" });
@@ -359,7 +362,7 @@ describe("antigravity-cli replayPrompt", () => {
 	});
 
 	it("sends trailing input after the checkpoint without a resume instruction", () => {
-		const blocks = replayPrompt([...turn(), user("commit and push the changes")]);
+		const blocks = replayPrompt([...turn(), user("commit and push the changes")], model);
 
 		expect(blocks.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
 		expect(blocks.at(-1)).toEqual({ type: "text", text: "commit and push the changes" });
@@ -368,7 +371,7 @@ describe("antigravity-cli replayPrompt", () => {
 	it("classifies an oversized replay as a context overflow", async () => {
 		const error = (() => {
 			try {
-				replayPrompt([user("x".repeat(150_001))]);
+				replayPrompt([user("x".repeat(summaryReplayByteBudget(model)! + 1))], model);
 			} catch (error) {
 				return error;
 			}
