@@ -6,12 +6,18 @@
  * scraping the title.
  *
  * A report replaces the terminal's record whole, so each one carries `app` and
- * the full status. omp only writes the root record; teardown and opting out
- * send `state=clear` so no stale record outlives the session.
+ * the full status. The root record is the agent's run, with what it is doing as
+ * `msg` while `working`; each background job is a `working` child record under
+ * `jobs/`. Teardown and opting out send `state=clear` so no stale record
+ * outlives the session.
  */
 import { truncateLineBytes } from "../tools/streaming-output";
 import { APP_NAME, isTerminalHeadless, sanitizeText } from "@oh-my-pi/pi-utils";
-import { setTerminalTitleState, type TerminalTitleState } from "./title-generator";
+import {
+	setTerminalTitleState,
+	setTerminalTitleStateShownByTerminal,
+	type TerminalTitleState,
+} from "./title-generator";
 import { type Accessor, signal } from "@oh-my-pi/pi-tui";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 
@@ -49,6 +55,32 @@ const ST = "\x1b\\";
 const CLEAR_REPORT = `${OSC_7501}state=clear${ST}`;
 /** The protocol's decoded `msg` limit; its base64 form stays within the 2732-byte encoded limit. */
 const MSG_MAX_BYTES = 2048;
+/** The protocol's decoded `title` limit (256 bytes encoded). */
+const TITLE_MAX_BYTES = 192;
+/** Parent id of the background job records; `state=clear:id=jobs` removes all of them. */
+const JOBS_ID = "jobs";
+/** One id segment: the protocol ignores a report whose id has anything else. */
+const ID_SEGMENT = /^[A-Za-z0-9_.+-]{1,32}$/;
+/**
+ * Job records reported at most. Terminals keep at least 64 records, and past
+ * their cap they drop the least recently updated one, which could be the root.
+ */
+const MAX_JOB_RECORDS = 32;
+
+/**
+ * What the run is doing while `working`, as the root record's `msg`. A function
+ * is read at each report, so a label that names live work (the background jobs
+ * a paused run waits on) is current whenever the record is written.
+ */
+export type RunActivity = string | (() => string | undefined);
+
+/** A background job shown as a `working` child record: `id` is the job's id, `title` what it runs. */
+export interface ProgramStatusJob {
+	readonly id: string;
+	readonly title: string;
+	/** Percent complete, when the job knows it. */
+	readonly progress?: number;
+}
 
 const runtime: {
 	/** The event flow's status, set by {@link setRunStatus}. */
@@ -64,6 +96,12 @@ const runtime: {
 	disposed: boolean;
 	/** The report the terminal holds, so a repeated status writes nothing. */
 	reported: string | undefined;
+	/** What the `working` run is doing; dropped whenever the run leaves `working`. */
+	activity: RunActivity | undefined;
+	/** The background jobs to show, from {@link setProgramStatusJobs}. */
+	jobs: readonly ProgramStatusJob[];
+	/** The job records the terminal holds, by record id, so an unchanged job writes nothing. */
+	reportedJobs: Map<string, string>;
 	/** The `working` status a command-line prompt holds from startup until its run reports. */
 	startup: RunFlowStatus | undefined;
 } = {
@@ -73,6 +111,9 @@ const runtime: {
 	supported: false,
 	disposed: false,
 	reported: undefined,
+	activity: undefined,
+	jobs: [],
+	reportedJobs: new Map(),
 	startup: undefined,
 };
 
@@ -88,23 +129,47 @@ function titleState(status: RunStatus): TerminalTitleState {
 }
 
 /**
- * Base64 of `text` as one line of control-free UTF-8 within the `msg` limit, or
+ * Base64 of `text` as one line of control-free UTF-8 within `maxBytes`, or
  * undefined when nothing printable remains. A terminal discards the whole
  * report when decoded text holds a control character.
  */
-function encodeMsg(text: string | undefined): string | undefined {
+function encodeText(text: string | undefined, maxBytes: number): string | undefined {
 	if (!text) return undefined;
 	const line = sanitizeText(text).replace(/\s+/g, " ").trim();
 	if (!line) return undefined;
-	return Buffer.from(truncateLineBytes(line, MSG_MAX_BYTES).text).toString("base64");
+	return Buffer.from(truncateLineBytes(line, maxBytes).text).toString("base64");
+}
+
+function rootMsg(status: RunStatus): string | undefined {
+	if (status.state === "working") {
+		const activity = runtime.activity;
+		return typeof activity === "function" ? activity() : activity;
+	}
+	return status.state === "blocked" || status.state === "error" ? status.msg : undefined;
 }
 
 function formatReport(status: RunStatus): string {
 	let body = `state=${status.state}`;
 	if (status.state === "blocked") body += `:kind=${status.kind}`;
 	body += `:app=${APP_NAME}`;
-	const msg = encodeMsg(status.state === "blocked" || status.state === "error" ? status.msg : undefined);
+	const msg = encodeText(rootMsg(status), MSG_MAX_BYTES);
 	if (msg) body += `:msg=${msg}`;
+	return `${OSC_7501}${body}${ST}`;
+}
+
+/** A job id as one valid id segment; an id the grammar rejects gets a stable hashed form. */
+function jobSegment(id: string): string {
+	if (ID_SEGMENT.test(id)) return id;
+	const prefix = id.replace(/[^A-Za-z0-9_.+-]/g, "-").slice(0, 22);
+	return `${prefix}.${Bun.hash(id).toString(36).slice(0, 9)}`;
+}
+
+function formatJobReport(job: ProgramStatusJob): string {
+	let body = `state=working:id=${JOBS_ID}/${jobSegment(job.id)}:app=${APP_NAME}`;
+	const progress = job.progress === undefined ? undefined : Math.round(job.progress);
+	if (progress !== undefined && progress >= 0 && progress <= 100) body += `:progress=${progress}`;
+	const title = encodeText(job.title, TITLE_MAX_BYTES);
+	if (title) body += `:title=${title}`;
 	return `${OSC_7501}${body}${ST}`;
 }
 
@@ -112,9 +177,27 @@ function report(): void {
 	if (runtime.disposed || !runtime.enabled) return;
 	if (!process.stdout.isTTY || isTerminalHeadless()) return;
 	const next = formatReport(shownStatus());
-	if (next === runtime.reported) return;
-	writeTerminalSequence(next);
-	runtime.reported = next;
+	if (next !== runtime.reported) {
+		writeTerminalSequence(next);
+		runtime.reported = next;
+	}
+	reportJobs();
+}
+
+/** Write the job records that changed and clear the ones whose job ended. */
+function reportJobs(): void {
+	const next = new Map<string, string>();
+	for (const job of runtime.jobs) {
+		if (next.size === MAX_JOB_RECORDS) break;
+		next.set(`${JOBS_ID}/${jobSegment(job.id)}`, formatJobReport(job));
+	}
+	for (const id of runtime.reportedJobs.keys()) {
+		if (!next.has(id)) writeTerminalSequence(`${OSC_7501}state=clear:id=${id}${ST}`);
+	}
+	for (const [id, sequence] of next) {
+		if (runtime.reportedJobs.get(id) !== sequence) writeTerminalSequence(sequence);
+	}
+	runtime.reportedJobs = next;
 }
 
 function publish(): void {
@@ -124,8 +207,9 @@ function publish(): void {
 }
 
 function clear(): void {
-	if (runtime.reported === undefined) return;
+	if (runtime.reported === undefined && runtime.reportedJobs.size === 0) return;
 	runtime.reported = undefined;
+	runtime.reportedJobs = new Map();
 	writeTerminalSequence(CLEAR_REPORT);
 }
 
@@ -141,8 +225,9 @@ export const promptZonesEnabled: Accessor<boolean> = () => promptZones();
 
 function syncPromptZones(): void {
 	const { state } = shownStatus();
-	const hasDroppableRecord =
-		runtime.reported !== undefined && runtime.supported && (state === "working" || state === "blocked");
+	const rootDroppable = runtime.reported !== undefined && (state === "working" || state === "blocked");
+	// Job records are `working` too, and outlive a root that went back to the prompt.
+	const hasDroppableRecord = runtime.supported && (rootDroppable || runtime.reportedJobs.size > 0);
 	promptZones.set(!hasDroppableRecord);
 }
 
@@ -153,7 +238,30 @@ function syncPromptZones(): void {
  */
 export function setRunStatus(status: RunFlowStatus): void {
 	runtime.status = status;
+	if (status.state !== "working") runtime.activity = undefined;
 	publish();
+}
+
+/**
+ * Say what the `working` run is doing (`undefined`: nothing in particular). It
+ * shows as the root record's `msg` while the run works and no dialog holds it,
+ * and is dropped when the run leaves `working`.
+ */
+export function setRunActivity(activity: RunActivity | undefined): void {
+	if (runtime.status.state !== "working") return;
+	runtime.activity = activity;
+	report();
+}
+
+/**
+ * Show the background jobs still running as `working` child records, so a
+ * terminal lists them beside the run; a job missing from `jobs` is cleared. A
+ * function activity re-reads here too, since the jobs it names may have moved.
+ */
+export function setProgramStatusJobs(jobs: readonly ProgramStatusJob[]): void {
+	runtime.jobs = jobs;
+	report();
+	syncPromptZones();
 }
 
 /**
@@ -196,12 +304,19 @@ export function setProgramStatusEnabled(enabled: boolean): void {
 	if (enabled) report();
 	else clear();
 	syncPromptZones();
+	syncTitleState();
 }
 
-/** Update prompt-zone rendering when the terminal's OSC 7501 probe resolves. */
+/** Update prompt-zone rendering and the title's run-state separator when the terminal's OSC 7501 probe resolves. */
 export function setProgramStatusSupported(supported: boolean): void {
 	runtime.supported = supported;
 	syncPromptZones();
+	syncTitleState();
+}
+
+/** A confirmed receiver of omp's record shows the run state, so the title leaves it out. */
+function syncTitleState(): void {
+	setTerminalTitleStateShownByTerminal(runtime.supported && runtime.enabled && !runtime.disposed);
 }
 
 /**
@@ -211,8 +326,8 @@ export function setProgramStatusSupported(supported: boolean): void {
  */
 export function resendProgramStatus(): void {
 	const { state } = shownStatus();
-	if (state === "done" || state === "error") return;
-	runtime.reported = undefined;
+	if (state !== "done" && state !== "error") runtime.reported = undefined;
+	runtime.reportedJobs = new Map();
 	report();
 }
 
@@ -231,6 +346,8 @@ export function initProgramStatus(options?: { startupRun?: boolean }): void {
 	runtime.dialogs.length = 0;
 	runtime.startup = undefined;
 	runtime.supported = false;
+	runtime.jobs = [];
+	syncTitleState();
 	if (options?.startupRun) {
 		runtime.startup = { state: "working" };
 		runtime.status = runtime.startup;

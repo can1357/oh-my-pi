@@ -712,7 +712,7 @@ function writeTerminalTitle(title: string, recomposeStaticOnFailure = false): vo
 							terminalTitleRuntime.label,
 							terminalTitleRuntime.state,
 							terminalTitleRuntime.frame,
-							terminalTitleRuntime.enabled,
+							titleShowsState(),
 							process.platform,
 							terminalTitleRuntime.style,
 							$env as NodeJS.ProcessEnv,
@@ -748,8 +748,7 @@ export function setSessionTerminalTitle(sessionName: string | undefined, cwd?: s
 	// explicit terminal-ownership path, releases the latch.
 	const hadOverride = terminalTitleRuntime.extensionOverride !== undefined;
 	terminalTitleRuntime.extensionOverride = undefined;
-	if (hadOverride && terminalTitleRuntime.state === "working" && terminalTitleRuntime.enabled)
-		startTerminalTitleSpinner();
+	if (hadOverride && terminalTitleRuntime.state === "working" && titleShowsState()) startTerminalTitleSpinner();
 	terminalTitleRuntime.sessionName = sanitizeTerminalTitlePart(sessionName);
 	terminalTitleRuntime.label = terminalTitleRuntime.sessionName ?? getFallbackTerminalTitle(cwd);
 	emitTerminalTitle();
@@ -857,7 +856,7 @@ export function setExtensionTerminalTitle(title: string): void {
 	// so the stored override is the value that will actually render.
 	terminalTitleRuntime.extensionOverride = sanitizeTerminalTitlePart(title);
 	if (terminalTitleRuntime.extensionOverride !== undefined) stopTerminalTitleSpinner();
-	else if (terminalTitleRuntime.state === "working" && terminalTitleRuntime.enabled) startTerminalTitleSpinner();
+	else if (terminalTitleRuntime.state === "working" && titleShowsState()) startTerminalTitleSpinner();
 	emitTerminalTitle();
 }
 
@@ -904,7 +903,10 @@ const terminalTitleRuntime: {
 	unwatchNative: (() => void) | undefined;
 	state: TerminalTitleState;
 	frame: number;
+	/** `tui.titleState`. */
 	enabled: boolean;
+	/** Set by {@link setTerminalTitleStateShownByTerminal}. */
+	stateShownByTerminal: boolean;
 	style: TerminalTitleSpinnerStyle;
 	/** The `tui.titlePrefix` marker put before the composed title; empty for none. */
 	prefix: string;
@@ -946,6 +948,7 @@ const terminalTitleRuntime: {
 	state: "idle",
 	frame: 0,
 	enabled: true,
+	stateShownByTerminal: false,
 	style: "centered",
 	prefix: "",
 	intervalMs: DEFAULT_TITLE_SPINNER_INTERVAL_MS,
@@ -957,6 +960,11 @@ const terminalTitleRuntime: {
 	initialWindowsConsoleTitle: undefined,
 	nativeTitleRestored: false,
 };
+
+/** Whether the title's separator shows the run state: `tui.titleState` on, and the terminal not showing it instead. */
+function titleShowsState(): boolean {
+	return terminalTitleRuntime.enabled && !terminalTitleRuntime.stateShownByTerminal;
+}
 
 /**
  * Compose the terminal title from the `π` brand, a state-carrying separator, and
@@ -1029,7 +1037,7 @@ function emitTerminalTitle(): void {
 						terminalTitleRuntime.label,
 						terminalTitleRuntime.state,
 						terminalTitleRuntime.frame,
-						terminalTitleRuntime.enabled,
+						titleShowsState(),
 						process.platform,
 						terminalTitleRuntime.style,
 						$env as NodeJS.ProcessEnv,
@@ -1044,7 +1052,7 @@ function emitTerminalTitle(): void {
 		!native &&
 		terminalTitleRuntime.extensionOverride === undefined &&
 		terminalTitleRuntime.state === "working" &&
-		terminalTitleRuntime.enabled &&
+		titleShowsState() &&
 		terminalTitleRuntime.intervalMs !== SPINNER_INTERVAL_STATIC &&
 		!isStaticTitleHost();
 	writeTerminalTitle(next, recomposeStaticOnFailure);
@@ -1084,7 +1092,7 @@ function startTerminalTitleSpinner(): void {
  */
 export function setTerminalTitleState(state: TerminalTitleState): void {
 	terminalTitleRuntime.state = state;
-	if (state === "working" && terminalTitleRuntime.enabled) startTerminalTitleSpinner();
+	if (state === "working" && titleShowsState()) startTerminalTitleSpinner();
 	else stopTerminalTitleSpinner();
 	emitTerminalTitle();
 }
@@ -1103,7 +1111,23 @@ export function setTerminalTitleHandoff(on: boolean): void {
 /** Enable/disable the run-state separator (driven by the `tui.titleState` setting). */
 export function setTerminalTitleStateEnabled(enabled: boolean): void {
 	terminalTitleRuntime.enabled = enabled;
-	if (enabled && terminalTitleRuntime.state === "working") startTerminalTitleSpinner();
+	syncTitleSeparator();
+}
+
+/**
+ * The terminal confirmed it shows the run state itself (an OSC 7501 receiver
+ * holding omp's record), or stopped doing so. While it does, the title drops
+ * the run-state separator and its spinner, as with `tui.titleState` off: the
+ * state would show twice, and every spinner frame rewrites the tab's label.
+ */
+export function setTerminalTitleStateShownByTerminal(shown: boolean): void {
+	if (terminalTitleRuntime.stateShownByTerminal === shown) return;
+	terminalTitleRuntime.stateShownByTerminal = shown;
+	syncTitleSeparator();
+}
+
+function syncTitleSeparator(): void {
+	if (terminalTitleRuntime.state === "working" && titleShowsState()) startTerminalTitleSpinner();
 	else stopTerminalTitleSpinner();
 	emitTerminalTitle();
 }
@@ -1135,7 +1159,7 @@ export function setTerminalTitleSpinnerStyle(style: string | undefined): void {
 	if (next === terminalTitleRuntime.style) return;
 	terminalTitleRuntime.style = next;
 	terminalTitleRuntime.frame = 0;
-	if (terminalTitleRuntime.state === "working" && terminalTitleRuntime.enabled) {
+	if (terminalTitleRuntime.state === "working" && titleShowsState()) {
 		stopTerminalTitleSpinner();
 		startTerminalTitleSpinner();
 	}
@@ -1152,7 +1176,7 @@ export function setTerminalTitleSpinnerInterval(intervalMs: number): void {
 	if (intervalMs === terminalTitleRuntime.intervalMs) return;
 	terminalTitleRuntime.intervalMs = intervalMs;
 	terminalTitleRuntime.frame = 0;
-	if (terminalTitleRuntime.state === "working" && terminalTitleRuntime.enabled) {
+	if (terminalTitleRuntime.state === "working" && titleShowsState()) {
 		stopTerminalTitleSpinner();
 		startTerminalTitleSpinner();
 	}
@@ -1189,7 +1213,7 @@ export function initTerminalTitleState(): void {
 	// session last emitted: the dedupe cache must not swallow the first write.
 	// Releasing the latch alone would leave a stopped timer behind a `working`
 	// state — a frozen spinner frame. Mirror the enable path and re-arm.
-	if (terminalTitleRuntime.state === "working" && terminalTitleRuntime.enabled) startTerminalTitleSpinner();
+	if (terminalTitleRuntime.state === "working" && titleShowsState()) startTerminalTitleSpinner();
 	// A TSP terminal takes the plain native title while it renders; the
 	// classic `π > label` (and its spinner) comes back when it stops.
 	terminalTitleRuntime.unwatchNative ??= createRoot(dispose => {
@@ -1200,8 +1224,7 @@ export function initTerminalTitleState(): void {
 			previous = native;
 			untrack(() => {
 				if (native) stopTerminalTitleSpinner();
-				else if (terminalTitleRuntime.state === "working" && terminalTitleRuntime.enabled)
-					startTerminalTitleSpinner();
+				else if (terminalTitleRuntime.state === "working" && titleShowsState()) startTerminalTitleSpinner();
 				emitTerminalTitle();
 			});
 		});

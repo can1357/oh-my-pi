@@ -1,5 +1,7 @@
 /** The run status `EventController` publishes (title separator + OSC 7501): the main session's run, what a settled turn leaves behind. */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { cfgTerminalShowProgress } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
@@ -7,7 +9,16 @@ import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages
 import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
-import { AGENT_START, agentEnd, assistantMessage, sessionEvents, useControllerEnv } from "../../helpers/ucodingagen14";
+import {
+	AGENT_START,
+	agentEnd,
+	assistantMessage,
+	messageUpdate,
+	sessionEvents,
+	toolEnd,
+	toolStart,
+	useControllerEnv,
+} from "../../helpers/ucodingagen14";
 
 useControllerEnv();
 beforeEach(() => {
@@ -18,7 +29,9 @@ const assistant = (stopReason: "stop" | "error" | "aborted", errorMessage?: stri
 	assistantMessage(undefined, { stopReason, errorMessage });
 
 /** A controller subscribed to a main session whose events `emit` delivers; `runActive` is the session's open run. */
-function subscribedController(options: { focused?: boolean; voiceCall?: symbol } = {}) {
+function subscribedController(
+	options: { focused?: boolean; voiceCall?: symbol; getToolByName?: (name: string) => AgentTool | undefined } = {},
+) {
 	const events = sessionEvents();
 	const state = { runActive: false };
 	const ctx = createInteractiveModeContext({
@@ -29,6 +42,7 @@ function subscribedController(options: { focused?: boolean; voiceCall?: symbol }
 				return state.runActive;
 			},
 			activeVoiceCall: options.voiceCall,
+			getToolByName: options.getToolByName ?? (() => undefined),
 		},
 		viewSession: options.focused ? { isCompacting: false, getLastAssistantMessage: () => undefined } : undefined,
 	});
@@ -184,6 +198,109 @@ describe("EventController run status at turn end", () => {
 		await controller.handleEvent(AGENT_START);
 		controller.retargetView(ctx.session, false);
 		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
+	});
+});
+
+describe("EventController run activity (the working record's msg)", () => {
+	const RESULT = { content: [] };
+	const lspParameters = type({ action: "string" });
+	const lspTool: AgentTool<typeof lspParameters> = {
+		name: "lsp",
+		label: "LSP",
+		description: "Language server queries",
+		parameters: lspParameters,
+		intent: args => `Querying ${args.action}`,
+		execute: async () => RESULT,
+	};
+	/** What the record would say after each activity change, a live label read as the terminal gets it. */
+	const shown = (activity: Mock<typeof runStatus.setRunActivity>) =>
+		activity.mock.calls.map(([value]) => (typeof value === "function" ? value() : value));
+
+	it("names the newest running call, keeps it past the call's end, and drops it when a reply ends the work", () => {
+		vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const activity = vi.spyOn(runStatus, "setRunActivity").mockImplementation(() => {});
+		const { emit } = subscribedController({ getToolByName: name => (name === "lsp" ? lspTool : undefined) });
+
+		emit(AGENT_START);
+		emit(toolStart("read-1", "read", {}, "Reading the config."));
+		emit(toolStart("bash-1", "bash", {}, "Running the tests: bun test"));
+		emit(toolEnd("bash-1", "bash", RESULT));
+		emit(toolEnd("read-1", "read", RESULT));
+		// A tool without a stated intent is named by its own intent function.
+		emit(toolStart("lsp-1", "lsp", { action: "references" }));
+		emit(toolEnd("lsp-1", "lsp", RESULT));
+		emit({ type: "message_end", message: assistant("stop") });
+
+		expect(shown(activity)).toEqual([
+			undefined,
+			"Reading the config",
+			"Running the tests",
+			"Reading the config",
+			"Querying references",
+			undefined,
+		]);
+	});
+
+	it("names main's newest thinking title until a call replaces it, and keeps it when an older call ends", () => {
+		vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const activity = vi.spyOn(runStatus, "setRunActivity").mockImplementation(() => {});
+		const { ctx, emit } = subscribedController({ focused: true });
+		ctx.unsubscribe?.();
+		const thinking = (text: string, titles?: boolean) =>
+			messageUpdate(assistantMessage([{ type: "thinking", thinking: text, titles }]));
+
+		emit(AGENT_START);
+		emit(thinking("Private reasoning"));
+		emit(thinking("Reading the config.\n", true));
+		emit(toolStart("bash-1", "bash", {}, "Running the tests"));
+		emit(toolStart("read-1", "read", {}, "Reading the log"));
+		emit(thinking("Checking the log.\nComparing the two loaders.\n", true));
+		emit(toolEnd("read-1", "read", RESULT));
+		emit(toolEnd("bash-1", "bash", RESULT));
+		emit({ type: "message_end", message: assistant("stop") });
+
+		expect(shown(activity)).toEqual([
+			undefined,
+			"Reading the config",
+			"Running the tests",
+			"Reading the log",
+			"Comparing the two loaders",
+			undefined,
+		]);
+	});
+
+	it("names the advisor review over the last intent while the run waits on it, then the intent again", () => {
+		vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const activity = vi.spyOn(runStatus, "setRunActivity").mockImplementation(() => {});
+		const { emit } = subscribedController();
+
+		emit(AGENT_START);
+		emit(toolStart("edit-1", "edit", {}, "Fixing the parser"));
+		emit({ type: "advisor_catchup_start", advisors: ["Reviewer"] });
+		emit({ type: "advisor_catchup_end" });
+		emit(agentEnd([assistant("stop")]));
+
+		expect(shown(activity)).toEqual([
+			undefined,
+			"Fixing the parser",
+			"Waiting for review by advisor Reviewer",
+			"Fixing the parser",
+			undefined,
+		]);
+	});
+
+	it("follows the main session's calls, not a focused subagent's", async () => {
+		vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const activity = vi.spyOn(runStatus, "setRunActivity").mockImplementation(() => {});
+		const { ctx, controller, emit } = subscribedController({ focused: true });
+		ctx.unsubscribe?.();
+
+		emit(AGENT_START);
+		emit(toolStart("main-1", "bash", {}, "Building the binary"));
+		await controller.handleEvent(AGENT_START);
+		await controller.handleEvent(toolStart("sub-1", "read", {}, "Reading the subagent's notes"));
+
+		expect(shown(activity).at(-1)).toBe("Building the binary");
 	});
 });
 
