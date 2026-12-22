@@ -5,7 +5,7 @@
 ### Added
 
 - Added the `fireworks-nexus` provider: the `auto` router plus the open models and serving lanes your Nexus plan includes ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
-- Added Kimi K3.2 Flash support on Kimi Code (`k3.2-flash`) and the Moonshot API (`kimi-k3.2-flash`): official list pricing ($0.30/$1.20 per MTok, $0.006 cache read, $0.30 5m cache write), a 131K output cap, canonical score aliasing, and K3's reasoning and wire contract.
+- Added Kimi K3.2 Flash support on Kimi Code (`k3.2-flash`) and the Moonshot API (`kimi-k3.2-flash`): official list pricing ($0.30/$1.20 per MTok, $0.006 cache read, $0.30 5m cache write), a 131K output cap, canonical score aliasing, and K3's reasoning and wire contract ([#23890](https://github.com/can1357/oh-my-pi/pull/23890) by [@eggpeat](https://github.com/eggpeat)).
 
 ### Fixed
 

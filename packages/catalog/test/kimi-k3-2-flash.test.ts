@@ -1,6 +1,7 @@
 import { expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { carriesReasoning } from "@oh-my-pi/pi-catalog/compat/reasoning-carry";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	kimiCodeModelManagerOptions,
 	modelsDevCatalogFallback,
@@ -37,19 +38,20 @@ it.each(["kimi-code", "kimi-code-global", "moonshot"] as const)(
 		const spec = specs?.find(model => model.id === `${prefix}${flash}`);
 		if (!spec) throw new Error(`Missing ${provider}/${prefix}${flash}`);
 		const model = buildModel(spec);
-		expect(model.cost).toMatchObject(cost);
-		expect(model.identity).toMatchObject({ class: "kimi", family: "k3", revision: "3.2.0" });
+		expect(model).toMatchObject({
+			maxTokens: 131_072,
+			cost,
+			identity: { class: "kimi", family: "k3", revision: "3.2.0" },
+			thinking: { defaultLevel: Effort.High },
+			compat: {
+				nativeKimiK3Reasoning: true,
+				clampOutputToModelMax: true,
+				streamIdleTimeoutMs: 300_000,
+				streamRevision: "possible",
+			},
+		});
 		if (provider !== "moonshot") {
-			expect(model).toMatchObject({
-				maxTokens: 131_072,
-				identity: { logicalId: "kimi-k3.2-flash" },
-				compat: {
-					nativeKimiK3Reasoning: true,
-					clampOutputToModelMax: true,
-					streamIdleTimeoutMs: 300_000,
-					streamRevision: "possible",
-				},
-			});
+			expect(model.identity).toMatchObject({ logicalId: "kimi-k3.2-flash" });
 		}
 	},
 );
