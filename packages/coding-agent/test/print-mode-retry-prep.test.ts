@@ -6,6 +6,7 @@
  * - `/stats` stays undispatched (its dashboard server cannot outlive a one-shot run).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
@@ -113,6 +114,42 @@ describe("print-mode dropped prompts", () => {
 
 		expect({ calls, notSent: notSent() }).toEqual({
 			calls: 1,
+			notSent: [`Error: prompt not sent: ${SESSION_DISPOSED_DROP_REASON}`],
+		});
+	});
+
+	// Failure mode: `omp -p A` whose prompt waits for a busy agent while the session starts shutting down (a signal)
+	// drops A, and stderr says only that A was dropped, not that the session is shutting down.
+	it("prints the shutdown reason for a prompt dispose ended while its claim waited for a busy agent", async () => {
+		let calls = 0;
+		const test = createTestSession({
+			agent: {
+				streamFn: () => {
+					calls++;
+					const stream = new AssistantMessageEventStream();
+					queueMicrotask(() => stream.push({ type: "done", reason: "stop", message: assistantText("Answer") }));
+					return stream;
+				},
+			},
+		});
+		const agent = test.session.agent;
+		let waiting = false;
+		vi.spyOn(agent, "prompt").mockImplementationOnce(() => {
+			waiting = true;
+			return Promise.reject(new AgentBusyError());
+		});
+		const idle = agent.waitForIdle.bind(agent);
+		vi.spyOn(agent, "waitForIdle").mockImplementation(async () => {
+			if (waiting) {
+				waiting = false;
+				test.session.beginDispose();
+			}
+			await idle();
+		});
+		await runPrintMode(test.session, { mode: "text", messages: ["A"] });
+
+		expect({ calls, notSent: notSent() }).toEqual({
+			calls: 0,
 			notSent: [`Error: prompt not sent: ${SESSION_DISPOSED_DROP_REASON}`],
 		});
 	});

@@ -307,11 +307,12 @@ Once disposal begins, the session starts nothing: no run, no model call, and no 
 
 - `prompt()` and `promptCustomMessage()` hand the prompt back through `setPromptDropped` with a reason, and resolve as a dropped prompt does (`true`), or reject with `PromptDroppedError` under `throwOnDrop`.
 - `steer()` and `followUp()` hand the text back through `setPromptDropped` and queue nothing.
+- `joinActiveTurn()` resolves `false`, so the caller keeps its content.
 - `resume()`, `sendUserMessage()`, and `sendCustomMessage()` (every `deliverAs`) reject with `PromptDroppedError`.
 - `retry()` resolves `false`.
 - `runEphemeralTurn()`, `compact()`, `navigateTree()` with `summarize`, and `branchFromBtw()` reject with `Session is disposed.`
 
-A prompt that entered before disposal and is still in its setup ends there, as an abort ends it, and the run in flight makes no further model call. Disposal does not erase an accepted refusal.
+A prompt that entered before disposal and is still in its setup, or still waiting to start its run, ends there and is handed back through `setPromptDropped` with the same reason, and the run in flight makes no further model call. Disposal does not erase an accepted refusal.
 
 ```ts
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent";

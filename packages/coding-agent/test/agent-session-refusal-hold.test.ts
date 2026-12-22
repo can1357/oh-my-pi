@@ -4647,7 +4647,8 @@ describe("held input form", () => {
 		h.s.sessionManager.getEntries().filter(entry => JSON.stringify(entry).includes(value)).length;
 
 	// Failure mode: a prompt entered before dispose is still in its command step when dispose begins, and resumes as a
-	// new owner: its run calls the model and saves into the disposed session, though dispose ends what came before it.
+	// new owner: its setup runs extension hooks on the closing session, and its run calls the model and saves into it,
+	// though dispose ends what came before it; or it ends without telling the person the session is shutting down.
 	it.each([
 		{ kind: "explicit", entry: PERSON },
 		{ kind: "own", entry: { hostTurn: true } },
@@ -4669,7 +4670,14 @@ describe("held input form", () => {
 				},
 			},
 		};
-		const { h } = await commandSession([answer, answer], [], { config: { customCommands: [gated] } });
+		let setupHooks = 0;
+		const { h } = await commandSession([answer, answer], [], { config: { customCommands: [gated] } }, pi => {
+			pi.on("before_agent_start", async () => {
+				setupHooks++;
+			});
+		});
+		const reasons: string[] = [];
+		h.s.setPromptDropped(prompt => reasons.push(prompt.reason ?? "none"));
 		const from = h.provider.requests.length;
 		const prompting = settledAs(h.s.prompt("/gated go", { ...entry, throwOnDrop: true }));
 		await entered.promise;
@@ -4678,11 +4686,13 @@ describe("held input form", () => {
 		const outcome = await prompting;
 		await h.s.waitForIdle();
 
-		expect({ outcome, calls: h.provider.requests.length - from, saved: savedHolding(h, FIRST) }).toEqual({
-			outcome: "dropped",
-			calls: 0,
-			saved: 0,
-		});
+		expect({
+			outcome,
+			reasons,
+			setupHooks,
+			calls: h.provider.requests.length - from,
+			saved: savedHolding(h, FIRST),
+		}).toEqual({ outcome: "dropped", reasons: [SESSION_DISPOSED_DROP_REASON], setupHooks: 0, calls: 0, saved: 0 });
 	});
 
 	// Failure mode: a run queues a next-turn message that triggers a turn, and the run ends while dispose awaits an
@@ -4884,8 +4894,8 @@ describe("held input form", () => {
 		setup?: (h: Harness) => Promise<unknown>;
 		enter: (h: Harness) => unknown;
 		outcome: unknown;
-		/** The reasons the entry hands its input back with ({@link AgentSession.setPromptDropped}). */
-		handedBack?: Array<string | undefined>;
+		/** The reasons the entry hands its input back with ({@link AgentSession.setPromptDropped}), `"none"` for none given. */
+		handedBack?: string[];
 	}>([
 		{
 			name: "promptCustomMessage",
@@ -4963,8 +4973,8 @@ describe("held input form", () => {
 		const from = h.provider.requests.length;
 		const sideFrom = h.provider.sideRequests.length;
 		h.s.beginDispose();
-		const handedBack: Array<string | undefined> = [];
-		h.s.setPromptDropped(prompt => handedBack.push(prompt.reason));
+		const handedBack: string[] = [];
+		h.s.setPromptDropped(prompt => handedBack.push(prompt.reason ?? "none"));
 		const outcome = await outcomeOf(() => row.enter(h));
 		await h.s.waitForIdle();
 
@@ -5107,6 +5117,334 @@ describe("held input form", () => {
 			calls: 0,
 			saved: 0,
 		});
+	});
+
+	const LATE_INPUT = "Input sent while dispose begins";
+
+	interface LiveRun {
+		h: Harness;
+		proceed: PromiseWithResolvers<void>;
+		running: Promise<unknown>;
+		/** Provider requests sent before the input under test. */
+		from: number;
+	}
+
+	/** The person's run, whose first call streams until `proceed`; the session registers the `held-extension` command. */
+	async function liveRun(): Promise<LiveRun> {
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const { h } = await commandSession([streamThen(streaming, proceed.promise, stop), answer], [], {}, pi => {
+			pi.registerCommand("held-extension", { handler: async () => {} });
+		});
+		const running = h.s.prompt(EARLIER, PERSON);
+		await streaming.promise;
+		return { h, proceed, running, from: h.provider.requests.length };
+	}
+
+	/** Ends the run and returns what became of `value`: queued on the agent before the end, sent, saved. */
+	async function fateOf(run: LiveRun, value: string) {
+		const queued = run.h.agent.peekSteeringQueue().length + run.h.agent.peekFollowUpQueue().length;
+		run.proceed.resolve();
+		await run.running.catch(() => undefined);
+		await run.h.s.waitForIdle();
+		return {
+			queued,
+			sent: requestsCarrying(run.h.provider.requests.slice(run.from), value),
+			saved: savedHolding(run.h, value),
+		};
+	}
+
+	// Failure mode: a steer joined to the client's live run once dispose began is queued and reported injected: the
+	// gate stops the run's next call, but that call's input, the steer, is saved, and nothing is sent.
+	it.each([
+		{ name: "after beginDispose", text: LATE_INPUT, sameTick: false },
+		{ name: "in the tick beginDispose runs in", text: LATE_INPUT, sameTick: true },
+		{ name: "naming an extension command after beginDispose", text: "/held-extension now", sameTick: false },
+	])("refuses a steer joined to the live run $name, so the caller keeps it", async row => {
+		const run = await liveRun();
+		if (!row.sameTick) run.h.s.beginDispose();
+		const joining = run.h.s.joinActiveTurn(row.text);
+		if (row.sameTick) run.h.s.beginDispose();
+		const joined = await joining.catch((error: unknown) => String(error));
+
+		expect({ joined, ...(await fateOf(run, row.text)) }).toEqual({ joined: false, queued: 0, sent: 0, saved: 0 });
+	});
+
+	// Failure mode: input sent before dispose whose preparation spans its start is queued after dispose cleared the
+	// queues: the live run takes it at its next call, which the gate stops, and saves it, though nothing is sent.
+	it.each<{ name: string; send: (h: Harness) => Promise<unknown>; outcome: string }>([
+		{ name: "a steer", send: h => h.s.steer(LATE_INPUT, undefined, PERSON), outcome: "resolved" },
+		{
+			name: "a synthetic follow-up",
+			send: h => h.s.followUp(LATE_INPUT, undefined, { synthetic: true }),
+			outcome: "resolved",
+		},
+		{
+			name: "a custom prompt",
+			send: h =>
+				h.s.promptCustomMessage(
+					{ customType: "late-custom", content: LATE_INPUT, display: true },
+					{ streamingBehavior: "steer", throwOnDrop: true },
+				),
+			outcome: "dropped",
+		},
+		{
+			name: "a custom message",
+			send: h =>
+				h.s.sendCustomMessage(
+					{ customType: "late-custom", content: LATE_INPUT, display: true },
+					{ deliverAs: "steer" },
+				),
+			outcome: "resolved",
+		},
+	])("drops $name whose preparation spans the start of dispose", async row => {
+		const run = await liveRun();
+		const sending = row.send(run.h);
+		run.h.s.beginDispose();
+		const outcome = await sending.then(
+			() => "resolved",
+			(error: unknown) => (error instanceof PromptDroppedError ? "dropped" : String(error)),
+		);
+
+		expect({ outcome, ...(await fateOf(run, LATE_INPUT)) }).toEqual({
+			outcome: row.outcome,
+			queued: 0,
+			sent: 0,
+			saved: 0,
+		});
+	});
+
+	// Failure mode: an extension's message that asks for a turn is sent while the session is idle, and dispose begins
+	// while a usage-aware fallback is decided: the committed fallback ends the check without reading the disposal, and
+	// the turn starts on the closing session, whose gate stops its call while the message is saved.
+	it("starts no turn for a custom message whose usage check commits a fallback after dispose began", async () => {
+		const WAKE = "Notice an extension sent to start a turn while dispose begins";
+		const h = startSession([answer, answer]);
+		await explicit(h.s, EARLIER);
+		const reached = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(async () => {
+			reached.resolve();
+			await proceed.promise;
+			return true;
+		});
+		const prompted = vi.spyOn(h.agent, "prompt");
+		const from = h.provider.requests.length;
+		const sending = h.s.sendCustomMessage(
+			{ customType: "probe-wake", content: WAKE, display: true },
+			{ triggerTurn: true },
+		);
+		await reached.promise;
+		h.s.beginDispose();
+		proceed.resolve();
+		await sending;
+		await h.s.waitForIdle();
+
+		expect({
+			prompted: prompted.mock.calls.length,
+			calls: h.provider.requests.length - from,
+			saved: savedHolding(h, WAKE),
+		}).toEqual({ prompted: 0, calls: 0, saved: 0 });
+	});
+
+	// Failure mode: a peer's message wakes the idle session just before dispose begins; the wake's turn starts once the
+	// work-pool transition it joins settles, after dispose began, so a run starts on the closing session instead of the
+	// message being kept as dispose keeps a peer message still pending.
+	it("keeps a peer message whose wake would start its turn after dispose began, starting no run", async () => {
+		const h = startSession([answer, answer]);
+		await explicit(h.s, EARLIER);
+		const settled = h.s.whenWorkPoolYieldSettled.bind(h.s);
+		vi.spyOn(h.s, "whenWorkPoolYieldSettled").mockImplementationOnce(() => {
+			h.s.beginDispose();
+			return settled();
+		});
+		const prompted = vi.spyOn(h.agent, "prompt");
+		const from = h.provider.requests.length;
+		await h.s.deliverIrcMessage(peerMessage("peer-wake-at-dispose"));
+		await h.s.waitForIdle();
+
+		expect({
+			prompted: prompted.mock.calls.length,
+			calls: h.provider.requests.length - from,
+			saved: savedHolding(h, PEER_MESSAGE),
+		}).toEqual({ prompted: 0, calls: 0, saved: 1 });
+	});
+
+	// Failure mode: a prompt whose claim lost to a busy agent waits for it, and dispose or an abort lands meanwhile: the
+	// claim after the wait starts a run all the same, so the prompt is saved on a session that sends nothing, or sent
+	// past the abort, instead of coming back to the person, with the disposal reason when dispose ended it.
+	it.each<{ name: string; supersede: (h: Harness) => unknown; reason: string }>([
+		{ name: "dispose begins", supersede: h => h.s.beginDispose(), reason: SESSION_DISPOSED_DROP_REASON },
+		{ name: "an abort lands", supersede: h => void h.s.abort(), reason: "none" },
+	])("hands back a prompt whose claim waits for a busy agent while $name", async row => {
+		const h = startSession([answer, answer, answer]);
+		await explicit(h.s, EARLIER);
+		const dropped: Array<{ text: string; reason: string }> = [];
+		h.s.setPromptDropped(prompt => dropped.push({ text: prompt.text, reason: prompt.reason ?? "none" }));
+		let waiting = false;
+		vi.spyOn(h.agent, "prompt").mockImplementationOnce(() => {
+			waiting = true;
+			return Promise.reject(new AgentBusyError());
+		});
+		const idle = h.agent.waitForIdle.bind(h.agent);
+		vi.spyOn(h.agent, "waitForIdle").mockImplementation(async () => {
+			if (waiting) {
+				waiting = false;
+				row.supersede(h);
+			}
+			await idle();
+		});
+		const from = h.provider.requests.length;
+		const outcome = await settledAs(h.s.prompt(FIRST, { ...PERSON, throwOnDrop: true }));
+		await h.s.waitForIdle();
+
+		expect({ outcome, dropped, calls: h.provider.requests.length - from, saved: savedHolding(h, FIRST) }).toEqual({
+			outcome: "dropped",
+			dropped: [{ text: FIRST, reason: row.reason }],
+			calls: 0,
+			saved: 0,
+		});
+	});
+
+	// Failure mode: dispose begins while the prompt's dispatch waits (a named secret's authorization, image preparation):
+	// the prompt comes back to the person without saying the session is shutting down.
+	it.each<{ name: string; hold: (h: Harness, reached: () => void, gate: Promise<void>) => void; images?: true }>([
+		{
+			name: "authorizes a named secret",
+			hold: (h, reached, gate) => {
+				vi.spyOn(h.s, "activateNamedSecret").mockImplementationOnce(async () => {
+					reached();
+					await gate;
+					return undefined;
+				});
+			},
+		},
+		{
+			name: "prepares an image",
+			hold: (_h, reached, gate) => {
+				const normalize = imageLoading.normalizeModelContextImages;
+				vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(async (images, options) => {
+					reached();
+					await gate;
+					return normalize(images, options);
+				});
+			},
+			images: true,
+		},
+	])("hands back a prompt whose dispatch $name while dispose begins, naming the shutdown", async row => {
+		const h = startSession([answer, answer], { settings: { "secrets.enabled": "on" } });
+		await explicit(h.s, EARLIER);
+		const reasons: string[] = [];
+		h.s.setPromptDropped(prompt => reasons.push(prompt.reason ?? "none"));
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		row.hold(h, reached.resolve, gate.promise);
+		const from = h.provider.requests.length;
+		const prompting = settledAs(
+			h.s.prompt(FIRST, {
+				...PERSON,
+				throwOnDrop: true,
+				...(row.images ? { images: [PNG] } : { richText: [`${FIRST} `, { type: "secret", id: "deploy_token" }] }),
+			}),
+		);
+		await reached.promise;
+		h.s.beginDispose();
+		gate.resolve();
+		const outcome = await prompting;
+		await h.s.waitForIdle();
+
+		expect({ outcome, reasons, calls: h.provider.requests.length - from, saved: savedHolding(h, FIRST) }).toEqual({
+			outcome: "dropped",
+			reasons: [SESSION_DISPOSED_DROP_REASON],
+			calls: 0,
+			saved: 0,
+		});
+	});
+
+	// Failure mode: a side turn started just before dispose begins sends its side request once its preparation ends,
+	// after dispose began, though a session that is shutting down starts no side request.
+	it("refuses a side turn whose preparation spans the start of dispose", async () => {
+		const h = startSession([answer, answer]);
+		await explicit(h.s, EARLIER);
+		const sideFrom = h.provider.sideRequests.length;
+		const asking = h.s.runEphemeralTurn({ promptText: SIDE_QUESTION, tools: false, origin: "outside" });
+		h.s.beginDispose();
+		const outcome = await asking.then(
+			() => "answered",
+			(error: unknown) => String(error),
+		);
+
+		expect({ outcome, sideCalls: h.provider.sideRequests.length - sideFrom }).toEqual({
+			outcome: `Error: ${SESSION_DISPOSED_ERROR}`,
+			sideCalls: 0,
+		});
+	});
+
+	// Failure mode: a side turn entered after dispose began still prepares its memory request, which can repair the
+	// published memory or record a refusal on the closing session, before it is refused.
+	it("prepares no memory request for a side turn entered after beginDispose", async () => {
+		const h = startSession([answer, answer]);
+		await explicit(h.s, EARLIER);
+		const prepared = vi.spyOn(SessionMemory.prototype, "prepareMemoryRequest");
+		h.s.beginDispose();
+		const outcome = await h.s.runEphemeralTurn({ promptText: SIDE_QUESTION, tools: false, origin: "outside" }).then(
+			() => "answered",
+			(error: unknown) => String(error),
+		);
+
+		expect({ outcome, prepared: prepared.mock.calls.length }).toEqual({
+			outcome: `Error: ${SESSION_DISPOSED_ERROR}`,
+			prepared: 0,
+		});
+	});
+
+	// Failure mode: a tree navigation with a summary is still in its session_before_tree hook when dispose begins: its
+	// summary request goes out after dispose began, and the navigation moves the closing session's tree.
+	it("refuses a summarized tree navigation whose hook spans the start of dispose", async () => {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const { h } = await commandSession([answer, answer], [], {}, pi => {
+			pi.on("session_before_tree", async () => {
+				entered.resolve();
+				await gate.promise;
+			});
+		});
+		await explicit(h.s, EARLIER);
+		const leaf = h.s.sessionManager.getLeafId();
+		const sideFrom = h.provider.sideRequests.length;
+		const navigating = h.s.navigateTree(userEntryId(h.s, EARLIER), { summarize: true });
+		await entered.promise;
+		h.s.beginDispose();
+		gate.resolve();
+		const outcome = await navigating.then(
+			() => "navigated",
+			(error: unknown) => String(error),
+		);
+
+		expect({
+			outcome,
+			sideCalls: h.provider.sideRequests.length - sideFrom,
+			leafKept: h.s.sessionManager.getLeafId() === leaf,
+		}).toEqual({ outcome: `Error: ${SESSION_DISPOSED_ERROR}`, sideCalls: 0, leafKept: true });
+	});
+
+	// Failure mode: a summarized tree navigation entered after dispose began still runs the extensions'
+	// session_before_tree hooks on the closing session before it is refused.
+	it("runs no tree hook for a summarized tree navigation entered after beginDispose", async () => {
+		let treeHooks = 0;
+		const { h } = await commandSession([answer, answer], [], {}, pi => {
+			pi.on("session_before_tree", async () => {
+				treeHooks++;
+			});
+		});
+		await explicit(h.s, EARLIER);
+		h.s.beginDispose();
+		const outcome = await h.s.navigateTree(userEntryId(h.s, EARLIER), { summarize: true }).then(
+			() => "navigated",
+			(error: unknown) => String(error),
+		);
+
+		expect({ outcome, treeHooks }).toEqual({ outcome: `Error: ${SESSION_DISPOSED_ERROR}`, treeHooks: 0 });
 	});
 });
 

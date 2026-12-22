@@ -1163,6 +1163,14 @@ class ClaimHeldError extends Error {
 	}
 }
 
+/** A claim after dispose began or an abort superseded its prompt: the prompt ends as either ends it in setup. */
+class ClaimSupersededError extends Error {
+	constructor() {
+		super("Dispose or an abort superseded this prompt before its claim");
+		this.name = "ClaimSupersededError";
+	}
+}
+
 /**
  * Marks a held next-turn message or background delivery a request carries as an addition: the agent records it only
  * once that request is accepted. The agent reads the same registered symbol; no exported type names it.
@@ -2850,6 +2858,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the transition before building the turn from a consistent contract.
 		void this.whenWorkPoolYieldSettled()
 			.then(() => {
+				// Dispose began after the wake started: its records are kept without a turn, as dispose keeps pending ones.
+				if (this.#isDisposed) {
+					this.#recordWithoutTurn(records);
+					return;
+				}
 				// Synchronous ownership check, atomic with the dispatch below:
 				// agent.prompt() claims streaming with no await in between, and the
 				// yield contract above mutates synchronously, so no install can
@@ -13537,7 +13550,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			{ images: options?.images, audios: options?.audios },
 		);
 		if (this.#promptGeneration !== preflightGeneration) {
-			this.#reportDroppedPrompt(typedText, options, followUps);
+			this.#reportDroppedPrompt(
+				typedText,
+				options,
+				followUps,
+				this.#isDisposed ? SESSION_DISPOSED_DROP_REASON : undefined,
+			);
 			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
@@ -13645,7 +13663,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// generation-race checks further down.
 		if (this.#promptGeneration !== preflightGeneration) {
 			outcome.sessionClaimed = false;
-			this.#reportDroppedPrompt(typedText, options, followUps);
+			this.#reportDroppedPrompt(
+				typedText,
+				options,
+				followUps,
+				this.#isDisposed ? SESSION_DISPOSED_DROP_REASON : undefined,
+			);
 			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
@@ -13774,11 +13797,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome.sessionClaimed = dispatchResult === true;
 		if (dispatchResult !== true) {
 			const refusal = dispatchResult === false ? undefined : dispatchResult;
-			// An abort (Esc) or a prompt-generation change superseded turn setup, or the cost cap refused it: the
-			// prompt never reached the agent or the session file. Hand it back to the
+			// An abort (Esc), a prompt-generation change or dispose superseded turn setup or the claim after it, or the
+			// cost cap refused it: the prompt never reached the agent or the session file. Hand it back to the
 			// host so the user can edit/resubmit instead of losing it (tree/branch
 			// can't offer a message that was never persisted).
-			this.#reportDroppedPrompt(typedText, options, followUps, refusal?.message);
+			const reason = refusal?.message ?? (this.#isDisposed ? SESSION_DISPOSED_DROP_REASON : undefined);
+			this.#reportDroppedPrompt(typedText, options, followUps, reason);
 			if (options?.throwOnDrop) throw new PromptDroppedError(refusal);
 		}
 		return true;
@@ -14904,9 +14928,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						options?.followUpBatch?.release();
 					},
 					prompt => {
-						// Every claim, a re-claim after a busy wait included, checks the hold right before it: a refusal
-						// accepted during setup or the wait stops an automatic start, and input without authority queued
-						// meanwhile stays out of a run that only carries its own input.
+						// Every claim, a re-claim after a busy wait included, checks right before it: dispose or an abort during
+						// the wait ends the prompt as it ends its setup, a refusal accepted during setup or the wait stops an
+						// automatic start, and input without authority queued meanwhile stays out of a run that only carries its
+						// own input.
+						if (this.#isDisposed || this.#promptGeneration !== generation) {
+							return Promise.reject(new ClaimSupersededError());
+						}
 						if (this.#refusalHolds(options.authority)) return Promise.reject(new ClaimHeldError());
 						if (options.authority !== "explicit" || this.agent.state.isStreaming) {
 							const busy = this.agent.state.isStreaming;
@@ -14941,9 +14969,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 				await run;
 			} catch (error) {
-				if (!(error instanceof ClaimHeldError)) throw error;
+				const superseded = error instanceof ClaimSupersededError;
+				if (!superseded && !(error instanceof ClaimHeldError)) throw error;
 				if (planReferenceMessage) this.#planReferenceSent = false;
-				return "held";
+				return superseded ? false : "held";
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
 				// A notice no request of this prompt recorded (refused, aborted, or its claim never took the agent) goes back.
@@ -15316,6 +15345,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// enqueues as a user-role message) and place the developer message
 		// directly on the follow-up queue.
 		const normalizedImages = await this.#normalizeImagesForModel(images);
+		if (this.#isDisposed) return;
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text: expand(text) }];
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
@@ -15360,13 +15390,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * this admission does not, because it only ever targets a live run.
 	 *
 	 * @returns `true` when the message was admitted onto the live run's queue;
-	 *   `false` when no run was live at (or survived) admission.
+	 *   `false` when no run was live at (or survived) admission, or the session's disposal began.
 	 */
 	async joinActiveTurn(
 		text: string,
 		images?: ImageContent[],
 		options?: { queue?: "steering" | "followUp"; origin?: InputOrigin },
 	): Promise<boolean> {
+		if (this.#isDisposed) return false;
 		const authority = this.#entryAuthority("prompt", options);
 		const entryGeneration = this.#hold.stamp();
 		// Liveness first: an idle session hands the content back
@@ -15566,6 +15597,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			content.push(...options.audios);
 		}
 		if (
+			// Dispose cleared the queues at its start: input prepared across it goes as that clear took what was queued.
+			this.#isDisposed ||
 			(mode !== "aside" && this.#sessionGeneration !== sessionGeneration) ||
 			(options?.promptGeneration !== undefined && this.#promptGeneration !== options.promptGeneration)
 		) {
@@ -16198,6 +16231,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#workPoolYieldItems.length === 0
 					? this.#startTurnObservation(prepared.length > 1 ? prepared : [message])
 					: undefined;
+			if (this.#isDisposed) return false;
 			// The claim checks the hold again right before it: a refusal accepted during setup stops an automatic turn,
 			// and input without authority queued meanwhile stays out of a run that only carries its own input.
 			if (this.#refusalHolds(authority)) {
@@ -16330,6 +16364,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const normalizedAppMessage = preprocessed
 			? { ...appMessage, content: preprocessed.content }
 			: await this.#normalizeAgentMessageImages(appMessage);
+		if (this.#isDisposed) return false;
 		const group = [...prependMessages, normalizedAppMessage];
 		if (authority) for (const queued of group) this.#authorizedInput.add(queued);
 		if (deliverAs === "aside") {
@@ -16555,6 +16590,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
+		if (this.#isDisposed) return false;
 		if (normalizedAppMessage.excludeFromContext) {
 			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
 			// buy a provider call on unchanged context. Mid-run (prompt setup included) it is queued like
@@ -20132,6 +20168,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		assertNotHeld();
 		const assertEphemeralTurnReady = () => {
 			args.signal?.throwIfAborted();
+			if (this.#isDisposed) throw new Error(SESSION_DISPOSED_ERROR);
 			// The side request must use the exact model snapshot captured above.
 			// `modelsAreEqual` intentionally compares only provider/id, while a
 			// replacement with that same identity can still change routing and wire
@@ -21635,6 +21672,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		// The session_before_tree hook can span the start of dispose: a closing session sends no summary request.
+		if (options.summarize && this.#isDisposed) throw new Error(SESSION_DISPOSED_ERROR);
 		// Run default summarizer if needed
 		let summaryText: string | undefined;
 		let summaryDetails: unknown;
