@@ -705,6 +705,7 @@ async function probeOneModel(
 			oauthIdentity,
 			maxTokens: 32,
 			signal: attemptSignal,
+			oneOff: true,
 		},
 	);
 	const latencyMs = Date.now() - start;

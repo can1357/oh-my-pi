@@ -1951,7 +1951,11 @@ export async function instrumentedCompleteSimple<TApi extends Api>(
 				// Clear first so a previous attempt's `retry-after` can never be
 				// reused for a later failure that arrived without headers.
 				capturedHeaders = undefined;
-				const message = await complete(model, ctx, { ...options, onResponse: captureOnResponse });
+				const message = await complete(model, ctx, {
+					...options,
+					oneOff: options.oneOff ?? true,
+					onResponse: captureOnResponse,
+				});
 				onAttempt?.(message);
 				return message;
 			};

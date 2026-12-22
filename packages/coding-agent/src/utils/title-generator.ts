@@ -467,6 +467,7 @@ async function generateTitleOnlineWithModels(
 							temperature: 0,
 							metadata,
 							signal,
+							oneOff: true,
 						},
 					);
 					// Every attempt that reached the provider was billed, failures included,

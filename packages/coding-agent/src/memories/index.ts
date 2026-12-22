@@ -1335,6 +1335,7 @@ async function completeMemoryPrompt(
 					// OpenAI chat-completions owns its transient retries in the HTTP
 					// transport; never restart that budget at the provider/oneshot layers.
 					maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
+					oneOff: true,
 				},
 			);
 		},

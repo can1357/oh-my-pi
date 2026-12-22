@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
+import { completeSimple } from "@oh-my-pi/pi-ai";
 import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import * as agyBinary from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
 import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
@@ -19,6 +20,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
+import * as builtins from "@oh-my-pi/pi-ai/providers/register-builtins";
 import type {
 	AssistantMessage,
 	Context,
@@ -313,6 +315,98 @@ describe("implicit host retention", () => {
 		await waitForIdleTimer(setTimeoutSpy, 1, "Completed host idle timer was not armed");
 		vi.advanceTimersByTime(60 * 60_000);
 		await fake.exited;
+	});
+
+	it("mints a session id uniformly and disposes one-off hosts and their files even with an explicit sessionId", async () => {
+		const ordinaryState = await fixture();
+		const oneOffMintedState = await fixture();
+		const oneOffExplicitState = await fixture();
+		let root = ordinaryState.dir;
+		mockImplicitHosts(() => root, ordinaryState.host, oneOffMintedState.host, oneOffExplicitState.host);
+		vi.useFakeTimers();
+		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+		const streamSpy = vi.spyOn(builtins, "streamAntigravityCli");
+		const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+		const waitForDispose = async (disposeSpy: { mock: { results: { value: unknown }[] } }) => {
+			for (let i = 0; i < 1000; i++) {
+				if (disposeSpy.mock.results.length > 0) {
+					await disposeSpy.mock.results[0]?.value;
+					return;
+				}
+				await Promise.resolve();
+			}
+			throw new Error("Expected AgyHost.dispose() to be called");
+		};
+
+		const ordinaryCall = completeSimple(model, { messages: [user("hello")] }, { apiKey: "test-token" });
+		const ordinaryFake = await ordinaryState.started.next();
+		const ordinaryPrompt = await ordinaryFake.prompts.next();
+		const ordinaryStore = conversationStorePath(ordinaryState.dir, ordinaryFake.currentId);
+		await Bun.write(ordinaryStore, "ordinary conversation");
+		ordinaryFake.text("answer");
+		ordinaryPrompt.response.resolve({ stopReason: "end_turn" });
+		expect((await ordinaryCall).stopReason).toBe("stop");
+		const ordinaryOptions = streamSpy.mock.calls[0]?.[2];
+		expect(ordinaryOptions?.sessionId).toMatch(uuidPattern);
+		expect(ordinaryOptions?.oneOff).toBeUndefined();
+		await waitForIdleTimer(setTimeoutSpy, 1, "Ordinary host idle timer was not armed");
+		expect(ordinaryFake.closed).toBe(false);
+		expect(await Bun.file(ordinaryStore).exists()).toBe(true);
+
+		root = oneOffMintedState.dir;
+		const mintedDispose = vi.spyOn(oneOffMintedState.host, "dispose");
+		const mintedCall = completeSimple(
+			model,
+			{ messages: [user("summarize")] },
+			{ apiKey: "test-token", oneOff: true },
+		);
+		const mintedFake = await oneOffMintedState.started.next();
+		const mintedPrompt = await mintedFake.prompts.next();
+		const mintedStore = conversationStorePath(oneOffMintedState.dir, mintedFake.currentId);
+		const mintedArtifacts = [
+			mintedStore,
+			`${mintedStore}.checkpoints`,
+			path.join(oneOffMintedState.dir, "antigravity-cli", "brain", mintedFake.currentId, "artifact"),
+			path.join(oneOffMintedState.dir, "antigravity-cli", "annotations", `${mintedFake.currentId}.pbtxt`),
+		];
+		for (const artifact of mintedArtifacts) await Bun.write(artifact, "one-off artifact");
+		mintedFake.text("summary");
+		mintedPrompt.response.resolve({ stopReason: "end_turn" });
+		expect((await mintedCall).stopReason).toBe("stop");
+		const mintedOptions = streamSpy.mock.calls[1]?.[2];
+		expect(mintedOptions?.sessionId).toMatch(uuidPattern);
+		expect(mintedOptions?.oneOff).toBe(true);
+		await waitForDispose(mintedDispose);
+		expect(mintedFake.closed).toBe(true);
+		for (const artifact of mintedArtifacts) expect(await Bun.file(artifact).exists()).toBe(false);
+
+		root = oneOffExplicitState.dir;
+		const explicitDispose = vi.spyOn(oneOffExplicitState.host, "dispose");
+		const explicitCall = completeSimple(
+			model,
+			{ messages: [user("title")] },
+			{ apiKey: "test-token", sessionId: ordinaryOptions!.sessionId, oneOff: true },
+		);
+		const explicitFake = await oneOffExplicitState.started.next();
+		const explicitPrompt = await explicitFake.prompts.next();
+		const explicitStore = conversationStorePath(oneOffExplicitState.dir, explicitFake.currentId);
+		await Bun.write(explicitStore, "explicit-session one-off");
+		explicitFake.text("session title");
+		explicitPrompt.response.resolve({ stopReason: "end_turn" });
+		expect((await explicitCall).stopReason).toBe("stop");
+		const explicitOptions = streamSpy.mock.calls[2]?.[2];
+		expect(explicitOptions?.sessionId).toBe(ordinaryOptions?.sessionId);
+		expect(explicitOptions?.oneOff).toBe(true);
+		await waitForDispose(explicitDispose);
+		expect(explicitFake.closed).toBe(true);
+		expect(await Bun.file(explicitStore).exists()).toBe(false);
+		expect(setTimeoutSpy.mock.calls.filter(call => call[1] === IDLE_MS)).toHaveLength(1);
+
+		expect(ordinaryFake.closed).toBe(false);
+		expect(await Bun.file(ordinaryStore).exists()).toBe(true);
+		vi.advanceTimersByTime(60 * 60_000);
+		await ordinaryFake.exited;
+		expect(await Bun.file(ordinaryStore).exists()).toBe(true);
 	});
 });
 
