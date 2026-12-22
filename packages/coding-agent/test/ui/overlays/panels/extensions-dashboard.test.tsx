@@ -1,4 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
+import { expect, it } from "bun:test";
 import { signal, type UiEvent } from "@oh-my-pi/pi-tui";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { ExtensionDashboardRuntime } from "../../../../src/extensibility/inventory/extension-dashboard";
@@ -17,7 +18,8 @@ import {
 	ExtensionListView,
 } from "../../../../src/ui/overlays/panels/extensions-dashboard";
 import { ExtensionDashboardModel } from "../../../../src/ui/overlays/panels/extensions-dashboard-model";
-import { type Driver, type Mounted, panelSuite } from "./harness";
+import { listRows } from "../../../../src/ui/styles/panels/extensions";
+import { type Driver, keyFromRaw, type Mounted, panelSuite } from "./harness";
 
 // ─── Fixtures (the corpus builder's inventory) ──────────────────────────────
 
@@ -414,6 +416,72 @@ function runtime(all: () => Extension[]): ExtensionDashboardRuntime {
 		mcpSource: mcpSource(),
 	};
 }
+
+async function searchDashboard() {
+	const ids = ["skill:alpha", "skill:beta", "rule:dirty", "slash-command:deploy"];
+	const inventory = extensions().filter(ext => ids.includes(ext.id));
+	const env = corpusEnvironment("dark");
+	const model = await ExtensionDashboardModel.create({
+		runtime: runtime(() => inventory),
+		terminal: { theme: env.theme, size: () => ({ columns: 120, rows: 30 }) },
+	});
+	return {
+		model,
+		press(raw: string) {
+			for (const char of raw) {
+				const key = keyFromRaw(char);
+				model.key(key.id, key.text);
+			}
+		},
+		listText: () =>
+			listRows(model.list, 60, env.theme())
+				.map(line => Bun.stripANSI(line).trim())
+				.join("\n"),
+	};
+}
+
+it.each(["before", "after"])("restores ALL when search is cleared %s the toggle reload", async timing => {
+	const { model, press, listText } = await searchDashboard();
+	try {
+		press("alpha");
+		expect(listText()).not.toContain("béta");
+		press(" ");
+		// The fixture's async load is already resolved, so its reload runs by the next microtask.
+		if (timing === "after") await Promise.resolve();
+		expect(model.list.selectedSwitch()).toEqual({ on: false });
+		expect(listText()).not.toContain("béta");
+
+		press("\x7f".repeat(5));
+		const text = listText();
+		expect(text).toStartWith("Search:\n");
+		expect(text).toContain("Skills (2)");
+		expect(text).toContain("alpha");
+		expect(text).toContain("béta");
+		expect(text).toContain("dirty");
+	} finally {
+		model.dispose();
+	}
+});
+
+it("restores the provider's master switch and items after tabbing with an active search", async () => {
+	const { model, press, listText } = await searchDashboard();
+	try {
+		press("deploy\t");
+		expect(listText()).toMatch(/\n[^\n]*\bdeploy\b/);
+		expect(listText()).not.toContain("béta");
+		expect(listText()).not.toContain("Master Switch");
+
+		press("\x7f".repeat(6));
+		const text = listText();
+		expect(text).toStartWith("Search:\n");
+		expect(text).toContain("Enable Claude Code");
+		expect(text).toContain("deploy");
+		expect(text).toContain("béta");
+		expect(text).not.toContain("alpha");
+	} finally {
+		model.dispose();
+	}
+});
 
 function mountDashboard(caseName: string, widths: readonly number[]): Mounted {
 	// The recording drew every case on a 30-row terminal.
