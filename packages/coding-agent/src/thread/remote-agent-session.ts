@@ -245,7 +245,7 @@ function emptyViewState(): SessionViewState {
 		queuedMessages: { steering: [], followUp: [], liveSteered: 0 },
 		restorableQueue: { steering: [], followUp: [] },
 		ephemeralMaxTokensPreservesRequest: false,
-		settings: { base: null, layers: [] },
+		settings: { base: null, root: null, layers: [] },
 		activeToolExecutionUpdates: [],
 	};
 }

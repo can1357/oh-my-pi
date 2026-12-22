@@ -56,7 +56,8 @@ export interface MirrorProbe {
 	registerLocally(registry: ModelRegistry, provider: string): Promise<boolean>;
 	/**
 	 * Invoke a provider's main-side `webSearch` hook from this worker, layering each entry in
-	 * `overrideLayers` onto `base` (or onto a worker-local `Settings.isolated()` when `base` is null).
+	 * `overrideLayers` onto `base` (or, when `base` is null, onto a worker-local root: one loaded
+	 * from `localFiles` when given, else `Settings.isolated()` of the first entry).
 	 */
 	webSearch(
 		registry: ModelRegistry,
@@ -64,6 +65,7 @@ export interface MirrorProbe {
 		id: string,
 		base: Settings | null,
 		overrideLayers: Readonly<Record<string, unknown>>[],
+		localFiles?: { cwd: string; agentDir: string; configFiles: string[] },
 	): Promise<string>;
 }
 
@@ -174,13 +176,14 @@ const probe: MirrorProbe = {
 		);
 		return registry.find(provider, "worker-local-model") !== undefined;
 	},
-	webSearch: async (registry, provider, id, base, overrideLayers) => {
+	webSearch: async (registry, provider, id, base, overrideLayers, localFiles) => {
 		const model = registry.find(provider, id);
 		if (!model) throw new Error(`mirror has no ${provider}/${id}`);
 		const hook = registry.getProviderWebSearch(provider);
 		if (!hook) throw new Error(`mirror has no webSearch hook for ${provider}`);
-		let searchSettings = base ?? Settings.isolated(overrideLayers[0] ?? {});
-		const rest = base ? overrideLayers : overrideLayers.slice(1);
+		const localRoot = !base && localFiles ? await Settings.loadReadOnly(localFiles) : undefined;
+		let searchSettings = base ?? localRoot ?? Settings.isolated(overrideLayers[0] ?? {});
+		const rest = base || localRoot ? overrideLayers : overrideLayers.slice(1);
 		for (const overrides of rest) searchSettings = searchSettings.overlay(overrides, { derived: true });
 		const response = await hook({
 			query: "worker-search",

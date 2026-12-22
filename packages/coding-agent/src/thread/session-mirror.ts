@@ -32,7 +32,7 @@ import type { PendingWake } from "../session/owner-wake";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
-import type { OverlayLayers, Settings } from "../config/settings";
+import type { OverlayLayers, Settings, SettingsMirrorState } from "../config/settings";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
@@ -311,12 +311,14 @@ export type SessionEntriesDelta =
 
 /**
  * Where a worker session's settings come from: the main instance its worker
- * chain mirrors (null when the chain's root is a worker-local instance) and the
- * own layers of every worker-local overlay below it, outermost first. Main
- * rebuilds an equivalent with `restoreOverlay`.
+ * chain mirrors (null when the chain's root is a worker-local instance), the
+ * full state of such a worker-local root, and the own layers of every
+ * worker-local overlay below it, outermost first. Main rebuilds an equivalent
+ * with `Settings.detached` and `restoreOverlay`.
  */
 export interface SessionSettingsSource {
 	readonly base: Settings | null;
+	readonly root: SettingsMirrorState | null;
 	readonly layers: OverlayLayers[];
 }
 

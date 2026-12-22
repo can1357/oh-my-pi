@@ -158,7 +158,7 @@ function webSearchOnMain(webSearch: ProviderSearch, registry: ModelRegistry): Ma
 			authStorage: registry.authStorage,
 			modelRegistry: registry,
 			fetch: fetchOnWorker ? fetchThroughWorker(fetchOnWorker) : undefined,
-			settings: wireSettings ? restoreSettings(wireSettings) : undefined,
+			settings: wireSettings ? restoreSettings(wireSettings, { listen: false }) : undefined,
 		});
 }
 

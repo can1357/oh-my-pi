@@ -200,8 +200,8 @@ function fallbackNotes(failed: readonly SearchFailureDetail[], served: { label: 
 /** How long an engine that answered HTTP 429 is skipped by the automatic chain. */
 const RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000;
 /**
- * Engines (`provider/id`) that answered HTTP 429, with when the automatic chain may
- * try them again. A keyless engine's free tier (Parallel, Exa) rate-limits for minutes,
+ * Engines (`provider/id`, plus the server of a self-hosted backend) that answered HTTP 429,
+ * with when the automatic chain may try them again. A keyless engine's free tier (Parallel, Exa) rate-limits for minutes,
  * so retrying it on every call only adds the 429's latency before the fallback answers.
  */
 const rateLimitedUntil = new Map<string, number>();
@@ -402,20 +402,7 @@ async function executeSearch(
 		let provider: SearchProvider | undefined;
 		const candidateMeta = { id: candidate.model.id, label: candidate.model.name };
 		lastProvider = candidateMeta;
-		const engineKey = `${candidate.model.provider}/${candidate.model.id}`;
-		const cooldownEnds = rateLimitedUntil.get(engineKey);
-		// Only a one-shot CLI selector retries an engine inside its rate-limit cooldown.
-		if (cooldownEnds !== undefined && selector === undefined) {
-			if (cooldownEnds > Date.now()) {
-				const minutes = RATE_LIMIT_COOLDOWN_MS / 60_000;
-				failures.push({
-					provider: candidateMeta,
-					error: new Error(`skipped: rate-limited (429) within the last ${minutes} minutes`),
-				});
-				continue;
-			}
-			rateLimitedUntil.delete(engineKey);
-		}
+		let engineKey = `${candidate.model.provider}/${candidate.model.id}`;
 		try {
 			const model = candidate.model;
 			if (isHostedPlaceholder(model)) {
@@ -428,6 +415,22 @@ async function executeSearch(
 				provider = await getGroundedSearchProvider(model.webSearch);
 			} else {
 				throw new Error(`Model ${model.provider}/${model.id} does not support web search`);
+			}
+			// A self-hosted backend cools down per server, so another session's server stays in the chain.
+			const backend = provider.cooldownScope?.(activeSettings);
+			if (backend) engineKey = `${engineKey}\n${backend}`;
+			const cooldownEnds = rateLimitedUntil.get(engineKey);
+			// Only a one-shot CLI selector retries an engine inside its rate-limit cooldown.
+			if (cooldownEnds !== undefined && selector === undefined) {
+				if (cooldownEnds > Date.now()) {
+					const minutes = RATE_LIMIT_COOLDOWN_MS / 60_000;
+					failures.push({
+						provider: candidateMeta,
+						error: new Error(`skipped: rate-limited (429) within the last ${minutes} minutes`),
+					});
+					continue;
+				}
+				rateLimitedUntil.delete(engineKey);
 			}
 			if (!keylessAllowed && (await provider.isKeyless(authStorage, model))) {
 				keylessSkipped = true;

@@ -50,19 +50,27 @@ import type { SessionSettingsSource } from "../session-mirror";
 /** Main-side rebuild recipe of `settings` (see {@link SessionSettingsSource}). */
 export function settingsSource(settings: Settings): SessionSettingsSource {
 	const layers: OverlayLayers[] = [];
-	let current: Settings | undefined = settings;
-	while (current && !isRpcProxy(current)) {
+	let current = settings;
+	while (!isRpcProxy(current)) {
+		const parent = current.overlayParent();
+		if (!parent) {
+			layers.reverse();
+			return { base: null, root: current.mirrorState(), layers };
+		}
 		layers.push(current.overlayLayers());
-		current = current.overlayParent();
+		current = parent;
 	}
 	layers.reverse();
-	return { base: current ?? null, layers };
+	return { base: current, root: null, layers };
 }
 
-/** Rebuild a `Settings` chain on main from a worker-sent {@link SessionSettingsSource}. */
-export function restoreSettings(source: SessionSettingsSource): Settings {
-	let settings = source.base ?? Settings.isolated();
-	for (const layers of source.layers) settings = settings.restoreOverlay(layers);
+/**
+ * Rebuild a `Settings` chain on main from a worker-sent {@link SessionSettingsSource}.
+ * `listen: false` builds a request-local chain that subscribes nothing on the main base.
+ */
+export function restoreSettings(source: SessionSettingsSource, options: { listen?: boolean } = {}): Settings {
+	let settings = source.base ?? (source.root ? Settings.detached(source.root) : Settings.isolated());
+	for (const layers of source.layers) settings = settings.restoreOverlay(layers, options);
 	return settings;
 }
 

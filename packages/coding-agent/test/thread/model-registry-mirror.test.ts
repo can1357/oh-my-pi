@@ -467,6 +467,14 @@ describe("worker model registry mirror", () => {
 			new URL("../fixtures/model-registry-mirror-worker.ts", import.meta.url),
 			[settingsThreadService, authService],
 		);
+		const localRoot = path.join(os.tmpdir(), `omp-mirror-search-settings-${Snowflake.next()}`);
+		const localCwd = path.join(localRoot, "project");
+		const localAgentDir = path.join(localRoot, "agent");
+		const localConfig = path.join(localRoot, "overlay.yml");
+		fs.mkdirSync(path.join(localCwd, ".omp"), { recursive: true });
+		fs.mkdirSync(localAgentDir, { recursive: true });
+		fs.writeFileSync(path.join(localCwd, ".omp", "config.yml"), "searxng:\n  language: de\n");
+		fs.writeFileSync(localConfig, "searxng:\n  endpoint: https://searx-file.example\n");
 		try {
 			registry.registerProvider(
 				PROVIDER,
@@ -504,6 +512,16 @@ describe("worker model registry mirror", () => {
 					{ "searxng.endpoint": "https://searx-local.example" },
 				]),
 			).toBe("ok");
+			expect(
+				await withSettings.probe.webSearch(
+					registry,
+					PROVIDER,
+					"runtime-model",
+					null,
+					[{ "searxng.token": "test-local-token" }],
+					{ cwd: localCwd, agentDir: localAgentDir, configFiles: [localConfig] },
+				),
+			).toBe("ok");
 
 			expect(seen).toEqual([
 				{
@@ -524,9 +542,16 @@ describe("worker model registry mirror", () => {
 					token: undefined,
 					tokenOwnerIsParent: false,
 				},
+				{
+					endpoint: "https://searx-file.example",
+					language: "de",
+					token: "test-local-token",
+					tokenOwnerIsParent: false,
+				},
 			]);
 		} finally {
 			await withSettings.stop();
+			removeSyncWithRetries(localRoot);
 		}
 	});
 });

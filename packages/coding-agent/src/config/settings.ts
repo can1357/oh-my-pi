@@ -85,6 +85,11 @@ export type ConfiguredSettingLayer = Exclude<SettingProvenance, "env" | "default
 export interface SettingOrigin {
 	readonly owner: Settings;
 	readonly layer: ConfiguredSettingLayer;
+	/**
+	 * For an `overlay` origin: index of the last `--config` file supplying the value, or `-1` when
+	 * no tracked file does (a kept last-good value).
+	 */
+	readonly overlayFile?: number;
 }
 
 /** How each {@link SettingProvenance} reads in messages. */
@@ -203,6 +208,8 @@ type ConfigOverlayReadResult = {
 	shellPathSource: string | undefined;
 	/** Ordered inputs retained only when an overlay can be the main config. */
 	writableSources?: readonly ConfigOverlaySource[];
+	/** Each `--config` file's own layer, in merge order (the main config's position holds the live global layer). */
+	files: RawSettings[];
 };
 
 export interface SettingsOptions {
@@ -373,6 +380,7 @@ export interface SettingsMirrorState {
 	readonly global: RawSettings;
 	readonly project: RawSettings;
 	readonly configOverlay: RawSettings;
+	readonly configOverlayFiles: readonly RawSettings[];
 	readonly overrides: RawSettings;
 	readonly derived: boolean;
 	readonly projectShellPathSource: string | undefined;
@@ -868,6 +876,8 @@ export class Settings {
 	#quarantinedYamlTargets = new Map<string, string>();
 	/** Extra config.yml-style overlays passed by CLI */
 	#configOverlay: RawSettings = {};
+	/** Each `--config` file's own layer behind {@link #configOverlay}, in merge order. */
+	#configOverlayFiles: RawSettings[] = [];
 	#writableOverlaySources?: readonly ConfigOverlaySource[];
 	/** Project settings file that most recently supplied shellPath. */
 	#projectShellPathSource: string | undefined;
@@ -1063,6 +1073,17 @@ export class Settings {
 	}
 
 	/**
+	 * In-memory, non-persistent instance holding `state`'s own layers and scope (from
+	 * {@link mirrorState}), with no main instance behind it: rebuilds another thread's
+	 * file-backed root without touching its files.
+	 */
+	static detached(state: SettingsMirrorState): Settings {
+		const instance = new Settings({ inMemory: true, cwd: state.cwd, agentDir: state.agentDir });
+		instance.#adoptState(state);
+		return instance;
+	}
+
+	/**
 	 * The operator or SDK host's authority for model grants: a read-only view of the global,
 	 * `--config` and runtime layers (an overlay's own over its parent's) without any project layer,
 	 * because repository settings files are writable by the agent. Only subagent-derived overlays
@@ -1111,12 +1132,7 @@ export class Settings {
 	 * @throws Error when `overrides` names an unknown setting or a value its definition rejects.
 	 */
 	overlay(overrides: Readonly<Record<string, unknown>> = {}, options: { derived?: boolean } = {}): Settings {
-		const child = new Settings({ inMemory: true, cwd: this.#cwd, agentDir: this.#agentDir, overrides });
-		child.#storage = this.#storage;
-		child.#parent = this;
-		child.#derived = options.derived ?? false;
-		inheritWarnings(child, this);
-		child.#rebuildMerged();
+		const child = this.#unlistenedChild(overrides, options.derived ?? false);
 		// The parent holds only a weak reference, so a discarded child is collected without an
 		// explicit dispose; its listener unsubscribes on the next parent change.
 		const ref = new WeakRef(child);
@@ -1132,6 +1148,17 @@ export class Settings {
 		return child;
 	}
 
+	/** {@link overlay} child not subscribed to this instance's changes; its reads still re-merge after parent edits. */
+	#unlistenedChild(overrides: Readonly<Record<string, unknown>>, derived: boolean): Settings {
+		const child = new Settings({ inMemory: true, cwd: this.#cwd, agentDir: this.#agentDir, overrides });
+		child.#storage = this.#storage;
+		child.#parent = this;
+		child.#derived = derived;
+		inheritWarnings(child, this);
+		child.#rebuildMerged();
+		return child;
+	}
+
 	/**
 	 * Deep copy of this {@link overlay}'s own layers (its `set` and `override` writes). Passing it to
 	 * {@link restoreOverlay} on the same parent rebuilds an equivalent child, so a holder can keep
@@ -1141,9 +1168,16 @@ export class Settings {
 		return structuredClone({ global: this.#global, overrides: this.#overrides, derived: this.#derived });
 	}
 
-	/** {@link overlay} of this instance whose own layers are `layers` (from {@link overlayLayers}). */
-	restoreOverlay(layers: OverlayLayers): Settings {
-		const child = this.overlay({}, { derived: layers.derived });
+	/**
+	 * {@link overlay} of this instance whose own layers are `layers` (from {@link overlayLayers}).
+	 * `listen: false` builds a request-local child that adds no change listener here: its
+	 * reads stay current, but its own change listeners never fire for parent edits.
+	 */
+	restoreOverlay(layers: OverlayLayers, options: { listen?: boolean } = {}): Settings {
+		const child =
+			options.listen === false
+				? this.#unlistenedChild({}, layers.derived)
+				: this.overlay({}, { derived: layers.derived });
 		child.#global = structuredClone(layers.global);
 		child.#overrides = structuredClone(layers.overrides);
 		child.#rebuildMerged();
@@ -1241,6 +1275,7 @@ export class Settings {
 			global: structuredClone(this.#global),
 			project: structuredClone(this.#project),
 			configOverlay: structuredClone(this.#configOverlay),
+			configOverlayFiles: structuredClone(this.#configOverlayFiles),
 			overrides: structuredClone(this.#overrides),
 			derived: this.#derived,
 			projectShellPathSource: this.#projectShellPathSource,
@@ -1261,19 +1296,25 @@ export class Settings {
 		if (state.generation <= this.#mirrorGeneration) return;
 		const previous = this.#mirrorGeneration < 0 ? undefined : this.#snapshot();
 		this.#mirrorGeneration = state.generation;
+		this.#adoptState(state);
+		if (previous) this.#fireChangesSince(previous);
+	}
+
+	/** Replaces own layers and scope with `state`'s and rebuilds the merged view. */
+	#adoptState(state: SettingsMirrorState): void {
 		this.#cwd = state.cwd;
 		this.#agentDir = state.agentDir;
 		this.#configFiles = [...state.configFiles];
 		this.#global = structuredClone(state.global);
 		this.#project = structuredClone(state.project);
 		this.#configOverlay = structuredClone(state.configOverlay);
+		this.#configOverlayFiles = structuredClone([...state.configOverlayFiles]);
 		this.#overrides = structuredClone(state.overrides);
 		this.#derived = state.derived;
 		this.#projectShellPathSource = state.projectShellPathSource;
 		this.#overlayShellPathSource = state.overlayShellPathSource;
 		this.#sessionModelPreset = state.sessionModelPreset;
 		this.#rebuildMerged();
-		if (previous) this.#fireChangesSince(previous);
 	}
 
 	/**
@@ -1343,7 +1384,10 @@ export class Settings {
 		if (!this.isConfigured(setting)) return undefined;
 		const segments = setting.segments;
 		if (getByPath(this.#overrides, segments) !== undefined) return { owner: this, layer: "runtime" };
-		if (getByPath(this.#configOverlay, segments) !== undefined) return { owner: this, layer: "overlay" };
+		if (getByPath(this.#configOverlay, segments) !== undefined) {
+			const overlayFile = this.#configOverlayFiles.findLastIndex(file => getByPath(file, segments) !== undefined);
+			return { owner: this, layer: "overlay", overlayFile };
+		}
 		if (getByPath(projectLayerForMerge(this.#project), segments) !== undefined) {
 			return { owner: this, layer: "project" };
 		}
@@ -1359,16 +1403,24 @@ export class Settings {
 	 * Raw value of `setting` visible to `origin` (or to host layers only when `origin` is
 	 * `undefined`, for environment-supplied credentials). Non-`project` origins skip every
 	 * `project` layer in the chain; layers above `origin.layer` on `origin.owner` and every
-	 * overlay child below `origin.owner` are excluded.
+	 * overlay child below `origin.owner` are excluded. An `overlay` origin sees only the
+	 * `--config` files up to the one that supplied its value.
 	 */
 	trustedRawValue(setting: AnySetting, origin: SettingOrigin | undefined): unknown {
 		if (!origin) return configuredValue(this.#hostLayers(), setting, this.#cwd);
 		const { owner, layer } = origin;
 		const layers = owner.#ownLayers();
+		let configOverlay: RawSettings = {};
+		if (layer === "runtime") {
+			configOverlay = layers.configOverlay;
+		} else if (layer === "overlay") {
+			const files = owner.#configOverlayFiles.slice(0, (origin.overlayFile ?? -1) + 1);
+			for (const file of files) configOverlay = owner.#deepMerge(configOverlay, file, { arrays: "combine" });
+		}
 		const capped: OwnLayers = {
 			global: layers.global,
 			project: layer === "project" ? layers.project : {},
-			configOverlay: layer === "overlay" || layer === "runtime" ? layers.configOverlay : {},
+			configOverlay,
 			overrides: layer === "runtime" ? layers.overrides : {},
 		};
 		const own = owner.#mergeOwnLayers(capped, { preset: undefined, operator: layer !== "project" });
@@ -1853,6 +1905,7 @@ export class Settings {
 		}
 		cloned.#global = structuredClone(this.#global);
 		cloned.#configOverlay = structuredClone(this.#configOverlay);
+		cloned.#configOverlayFiles = structuredClone(this.#configOverlayFiles);
 		cloned.#writableOverlaySources = this.#writableOverlaySources;
 		// A soft-pinned default yields to a value the clone's own scope configures.
 		cloned.#softPins = new Set(this.#softPins);
@@ -1977,6 +2030,7 @@ export class Settings {
 					commit: () => {
 						this.#overlayShellPathSource = overlay.shellPathSource;
 						this.#writableOverlaySources = overlay.writableSources;
+						this.#configOverlayFiles = overlay.files;
 					},
 				});
 			}
@@ -3336,14 +3390,16 @@ export class Settings {
 		let writableSources: readonly ConfigOverlaySource[] | undefined;
 		let shellPathSource: string | undefined;
 		let settings: RawSettings = {};
+		const files: RawSettings[] = [];
 		for (const source of sources) {
 			const writable = source.path === writablePath;
 			if (writable) writableSources = sources;
 			const overlay = writable ? global : source.settings;
+			files.push(overlay);
 			settings = this.#deepMerge(settings, overlay, { arrays: "combine" });
 			if (Object.hasOwn(overlay, "shellPath")) shellPathSource = source.path;
 		}
-		return { settings, shellPathSource, writableSources };
+		return { settings, shellPathSource, writableSources, files };
 	}
 
 	#writableConfigOverlay(global: RawSettings, source?: string): ConfigOverlayReadResult | undefined {
@@ -3358,6 +3414,7 @@ export class Settings {
 		const overlay = this.#writableConfigOverlay(this.#global);
 		if (!overlay) return;
 		this.#configOverlay = overlay.settings;
+		this.#configOverlayFiles = overlay.files;
 		this.#overlayShellPathSource = overlay.shellPathSource;
 	}
 
@@ -3365,6 +3422,7 @@ export class Settings {
 		const result = this.#mergeConfigOverlays(await this.#readConfigOverlays(), this.#global);
 		this.#overlayShellPathSource = result.shellPathSource;
 		this.#writableOverlaySources = result.writableSources;
+		this.#configOverlayFiles = result.files;
 		return result.settings;
 	}
 
@@ -4751,7 +4809,10 @@ export class Settings {
 		const previous = this.#snapshot();
 		this.#global = saved;
 		this.#configOverlay = layers.configOverlay;
-		if (overlay) this.#overlayShellPathSource = overlay.shellPathSource;
+		if (overlay) {
+			this.#overlayShellPathSource = overlay.shellPathSource;
+			this.#configOverlayFiles = overlay.files;
+		}
 		this.#rebuildMerged();
 		this.#fireChangesSince(previous);
 	}

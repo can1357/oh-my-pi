@@ -7,19 +7,23 @@ import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSearchQuery, webSearchCustomTool } from "@oh-my-pi/pi-coding-agent/web/search";
+import { ExaProvider } from "@oh-my-pi/pi-coding-agent/web/search/providers/exa";
 import { cfgSearxngEndpoint, cfgSearxngToken } from "@oh-my-pi/pi-coding-agent/web/settings";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
-import { recordingFetch } from "../../helpers/Ucodingagen4";
+import { type RecordedRequest, recordingFetch } from "../../helpers/Ucodingagen4";
 
-const ENV_KEYS = ["SEARXNG_ENDPOINT", "SEARXNG_TOKEN"] as const;
+const ENV_KEYS = ["SEARXNG_ENDPOINT", "SEARXNG_TOKEN", "SEARXNG_BASIC_USERNAME", "SEARXNG_BASIC_PASSWORD"] as const;
 const HOST_SERVER = "https://searx-host.example";
 const SESSION_SERVER = "https://searx-session.example";
+const HOST_TOKEN = "test-host-token";
 const ONE_RESULT = { results: [{ title: "r", url: "https://example.com/r" }] };
 
 let authStorage: AuthStorage;
 let tempDirs: string[] = [];
 let savedPiConfigFiles: string | undefined;
+let savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string>> = {};
 
 function makeTempDir(): string {
 	const dir = path.join(os.tmpdir(), `omp-web-search-settings-${Snowflake.next()}`);
@@ -28,7 +32,12 @@ function makeTempDir(): string {
 	return dir;
 }
 
-async function loadLayeredSettings(files: { global?: string; project?: string; overlay?: string }): Promise<Settings> {
+async function loadLayeredSettings(files: {
+	global?: string;
+	project?: string;
+	overlay?: string;
+	overlays?: string[];
+}): Promise<Settings> {
 	const root = makeTempDir();
 	const agentDir = path.join(root, "agent");
 	const cwd = path.join(root, "project");
@@ -39,12 +48,12 @@ async function loadLayeredSettings(files: { global?: string; project?: string; o
 		fs.mkdirSync(path.join(cwd, ".omp"), { recursive: true });
 		fs.writeFileSync(path.join(cwd, ".omp", "config.yml"), files.project);
 	}
-	const configFiles: string[] = [];
-	if (files.overlay !== undefined) {
-		const overlayPath = path.join(root, "overlay.yml");
-		fs.writeFileSync(overlayPath, files.overlay);
-		configFiles.push(overlayPath);
-	}
+	const overlays = files.overlay !== undefined ? [files.overlay] : (files.overlays ?? []);
+	const configFiles = overlays.map((overlay, index) => {
+		const overlayPath = path.join(root, `overlay-${index}.yml`);
+		fs.writeFileSync(overlayPath, overlay);
+		return overlayPath;
+	});
 	return Settings.loadIsolated({ cwd, agentDir, configFiles });
 }
 
@@ -53,22 +62,31 @@ beforeEach(() => {
 	tempDirs = [];
 	savedPiConfigFiles = process.env.PI_CONFIG_FILES;
 	delete process.env.PI_CONFIG_FILES;
+	savedEnv = {};
+	for (const key of ENV_KEYS) {
+		savedEnv[key] = process.env[key];
+		delete process.env[key];
+	}
 });
 
 afterEach(() => {
 	vi.restoreAllMocks();
 	resetSettingsForTest();
 	authStorage.close();
-	for (const key of ENV_KEYS) delete process.env[key];
+	for (const key of ENV_KEYS) {
+		const saved = savedEnv[key];
+		if (saved === undefined) delete process.env[key];
+		else process.env[key] = saved;
+	}
 	if (savedPiConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
 	else process.env.PI_CONFIG_FILES = savedPiConfigFiles;
 	for (const dir of tempDirs) removeSyncWithRetries(dir);
 	tempDirs = [];
 });
 
-/** Answer every search from the fixture and record the requests the providers make. */
-function recordSearches() {
-	const { fetch, requests } = recordingFetch(() => ONE_RESULT);
+/** Answer every search from the fixture (or `respond`'s answer) and record the requests the providers make. */
+function recordSearches(respond: (url: URL) => unknown = () => ONE_RESULT) {
+	const { fetch, requests } = recordingFetch(respond);
 	vi.spyOn(globalThis, "fetch").mockImplementation(fetch as typeof globalThis.fetch);
 	return requests;
 }
@@ -82,7 +100,7 @@ async function hostSettings(token?: string): Promise<Settings> {
 }
 
 /** Servers the search contacted, by origin. */
-function contacted(requests: ReturnType<typeof recordSearches>): string[] {
+function contacted(requests: RecordedRequest[]): string[] {
 	return requests.map(request => request.url.origin);
 }
 
@@ -139,11 +157,16 @@ describe("web search session settings", () => {
 		const host = await hostSettings("test-host-token");
 		const session = sessionSettings(host, { "searxng.token": "test-session-token" });
 		const requests = recordSearches();
-		const result = await webSearchCustomTool.execute("call-1", { query: "anything" }, undefined, {
+		const ctx: CustomToolContext = {
 			modelRegistry: new ModelRegistry(authStorage, undefined, { settings: session }),
-			sessionManager: { getSessionId: () => "session-1" },
+			sessionManager: SessionManager.inMemory(makeTempDir()),
+			model: undefined,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
 			settings: session,
-		} as unknown as CustomToolContext);
+		};
+		const result = await webSearchCustomTool.execute("call-1", { query: "anything" }, undefined, ctx);
 		expect(contacted(requests)).toEqual([SESSION_SERVER]);
 		expect(requests[0]!.headers.get("Authorization")).toBe("Bearer test-session-token");
 		expect(result.details?.response.sources).toHaveLength(1);
@@ -223,6 +246,62 @@ describe("web search session settings", () => {
 		expect(contacted(requests)).toEqual([HOST_SERVER]);
 		expect(requests[0]!.headers.get("Authorization")).toBe("Bearer ovr");
 		expect(result.details.response.sources).toHaveLength(1);
+	});
+
+	it("withholds a --config login from the server a later --config file names", async () => {
+		const settings = await loadLayeredSettings({
+			global: "modelRoles:\n  web: web/searxng\n",
+			overlays: [
+				`searxng:\n  endpoint: ${HOST_SERVER}\n  token: ${HOST_TOKEN}\n`,
+				`searxng:\n  endpoint: ${SESSION_SERVER}\n`,
+			],
+		});
+		const requests = recordSearches();
+		const result = await runSearchQuery({ query: "anything" }, { authStorage, settings });
+		expect(contacted(requests)).not.toContain(SESSION_SERVER);
+		expect(contacted(requests)).not.toContain(HOST_SERVER);
+		expect(result.details.failures?.find(failure => failure.provider === "searxng")?.reason).toMatch(
+			/searxng\.token/,
+		);
+	});
+
+	it("sends an approved login to the path-mounted server it was approved for", async () => {
+		const mounted = `${HOST_SERVER}/searx`;
+		const host = Settings.isolated({ "searxng.endpoint": mounted, "searxng.token": HOST_TOKEN });
+		const child = host.overlay({
+			"searxng.endpoint": `${mounted} `,
+			"searxng.engines": "ddg",
+			modelRoles: { web: "web/searxng" },
+		});
+		const requests = recordSearches();
+		const result = await runSearchQuery({ query: "anything" }, { authStorage, settings: child });
+		expect(requests.map(request => `${request.url.origin}${request.url.pathname}`)).toEqual([
+			`${mounted}/config`,
+			`${mounted}/search`,
+		]);
+		for (const request of requests) expect(request.headers.get("Authorization")).toBe(`Bearer ${HOST_TOKEN}`);
+		expect(result.details.response.sources).toHaveLength(1);
+	});
+
+	it("keeps another session's SearXNG server in the chain after one server answers 429", async () => {
+		const busyServer = "https://searx-busy.example";
+		const requests = recordSearches(url =>
+			url.origin === busyServer ? new Response("slow down", { status: 429 }) : ONE_RESULT,
+		);
+		const busy = Settings.isolated({ "searxng.endpoint": busyServer, modelRoles: { web: "web/searxng" } });
+		await runSearchQuery({ query: "anything" }, { authStorage, settings: busy });
+		expect(contacted(requests)).toContain(busyServer);
+
+		requests.length = 0;
+		const other = Settings.isolated({ "searxng.endpoint": SESSION_SERVER, modelRoles: { web: "web/searxng" } });
+		const result = await runSearchQuery({ query: "anything" }, { authStorage, settings: other });
+		expect(contacted(requests)).toContain(SESSION_SERVER);
+		expect(result.details.response.provider).toBe("searxng");
+	});
+
+	it("reads Exa's enabled toggle from the session over the global settings", async () => {
+		const host = await Settings.init({ inMemory: true, overrides: { "exa.enabled": true } });
+		expect(new ExaProvider().isAvailable(authStorage, undefined, host.overlay({ "exa.enabled": false }))).toBe(false);
 	});
 
 	it("sends a project's own login to the project's server", async () => {

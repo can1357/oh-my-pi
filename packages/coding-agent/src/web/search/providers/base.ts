@@ -114,6 +114,13 @@ export abstract class SearchProvider {
 	abstract isAvailable(authStorage: AuthStorage, model?: Model<Api>, settings?: Settings): Promise<boolean> | boolean;
 
 	/**
+	 * Backend this provider contacts under `settings` when it differs per session (a
+	 * self-hosted server), so an HTTP 429 cools down only that backend. Empty for a
+	 * provider with one fixed backend (or when omitted).
+	 */
+	cooldownScope?(settings: Settings): string;
+
+	/**
 	 * Returns `true` when this provider should run when the user explicitly
 	 * selects it, even if {@link isAvailable} would reject it for the auto
 	 * chain. Providers with an unauthenticated fallback kept out of the auto
