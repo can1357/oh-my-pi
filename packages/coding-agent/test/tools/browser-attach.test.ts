@@ -613,14 +613,18 @@ describe("pickElectronTarget", () => {
 			using cdp = serveJson();
 			const launcher = root.join("bin", "google-chrome-stable");
 			const wrapper = root.join("opt", "google-chrome");
-			const profile = `--user-data-dir=${root.join("profile")}`;
+			const profileDir = root.join("profile");
+			const profile = `--user-data-dir=${profileDir}`;
 			const browser = await copyBun(root.join("opt", "chrome"));
 			await Bun.write(wrapper, '#!/bin/bash\nHERE="$(dirname "$0")"\nexec -a "$0" "$HERE/chrome" "$@"\n');
-			await Bun.write(launcher, `#!/bin/bash\nexec ${wrapper} $CHROME_USER_FLAGS "$@"\n`);
+			await Bun.write(launcher, `#!/bin/bash\nexec "${wrapper}" $CHROME_USER_FLAGS "$@"\n`);
 			await fs.chmod(wrapper, 0o755);
 			await fs.chmod(launcher, 0o755);
 			await using child = await spawnReady(launcher, [profile, `--remote-debugging-port=${cdp.port}`]);
 			expect(await fs.readlink(`/proc/${child.pid}/exe`)).toBe(await fs.realpath(browser));
+			// The browser holds the profile: missing the chain reports it as held by another browser.
+			await fs.mkdir(profileDir);
+			await fs.symlink(`${os.hostname()}-${child.pid}`, path.join(profileDir, "SingletonLock"));
 			expect(await findReusableCdp(launcher, { appArgs: [profile] })).toEqual({
 				cdpUrl: `http://127.0.0.1:${cdp.port}`,
 				pid: child.pid,
@@ -636,10 +640,32 @@ describe("pickElectronTarget", () => {
 			const launcher = root.join("bin", "google-chrome-stable");
 			const helper = await copyBun(root.join("opt", "launch-helper"));
 			const profile = `--user-data-dir=${root.join("profile")}`;
-			await Bun.write(launcher, `#!/bin/bash\nexec ${helper} "$@"\n`);
+			await Bun.write(launcher, `#!/bin/bash\nexec "${helper}" "$@"\n`);
 			await fs.chmod(launcher, 0o755);
-			await using _child = await spawnReady(launcher, [profile, `--remote-debugging-port=${cdp.port}`]);
+			await using child = await spawnReady(launcher, [profile, `--remote-debugging-port=${cdp.port}`]);
+			expect(await fs.readlink(`/proc/${child.pid}/exe`)).toBe(await fs.realpath(helper));
 			expect(await findReusableCdp(launcher, { appArgs: [profile] })).toBeNull();
+		},
+	);
+
+	test.skipIf(process.platform !== "linux")(
+		"keeps the launcher's browser when a later exec is a fallback",
+		async () => {
+			await using root = await TempDir.create("omp-browser-fallback-");
+			using cdp = serveJson();
+			const wrapper = root.join("google-chrome");
+			const profile = `--user-data-dir=${root.join("profile")}`;
+			const browser = await copyBun(root.join("chrome"));
+			await Bun.write(
+				wrapper,
+				'#!/bin/bash\nHERE="$(dirname "$0")"\nif [ -z "$USE_FLATPAK" ]; then\n\texec $HERE/chrome;\nfi\nexec /usr/bin/flatpak run com.google.Chrome "$@"\n',
+			);
+			await fs.chmod(wrapper, 0o755);
+			await using child = await spawnReady(browser, [profile, `--remote-debugging-port=${cdp.port}`]);
+			expect(await findReusableCdp(wrapper, { appArgs: [profile] })).toEqual({
+				cdpUrl: `http://127.0.0.1:${cdp.port}`,
+				pid: child.pid,
+			});
 		},
 	);
 
