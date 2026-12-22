@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { TextContent } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import { executeBash, heldShellProcesses } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as sessionProcessesModule from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import { BASH_SESSION_ENV, bashSessionTag } from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -13,8 +13,11 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgLaunchEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as natives from "@oh-my-pi/pi-natives";
-import type { TaggedProcess } from "@oh-my-pi/pi-natives";
+import type { HeldProcess, TaggedProcess } from "@oh-my-pi/pi-natives";
+import { withTimeout } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 import { assistantMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { fileToolSession } from "./helpers/Ucodingagen26";
 
 function alive(pid: number): boolean {
 	try {
@@ -98,7 +101,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 	/** Runs `script` as a bash tool call of the session would: on its shell, tagged with its id. */
 	async function runTagged(script: string): Promise<void> {
 		const sessionId = sessionManager.getSessionId();
-		const result = await executeBash(script, {
+		const result = await bashExecutor.executeBash(script, {
 			cwd: harness.cwd,
 			sessionKey: sessionId,
 			env: { [BASH_SESSION_ENV]: bashSessionTag(sessionId) },
@@ -110,7 +113,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 	/** What the tracker sees: env-tagged processes plus the externals the session's shells hold. */
 	function sessionProcesses() {
 		const sessionId = sessionManager.getSessionId();
-		const held = heldShellProcesses(sessionId).map(proc => proc.pid);
+		const held = bashExecutor.heldShellProcesses(sessionId).map(proc => proc.pid);
 		const tag = bashSessionTag(sessionId);
 		const tagged = natives.listProcessesWithEnvPrefix(BASH_SESSION_ENV, tag).filter(proc => proc.envValue === tag);
 		return [...tagged, ...natives.processInfo(held)];
@@ -235,6 +238,46 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect([alive(sub), alive(subChild)]).toEqual([true, true]);
 	});
 
+	it.serial(
+		"spares a service adopted during the final scan but reaps the other leftover",
+		async () => {
+			const listServices = services.listRegisteredServicePids;
+			const session = createSession();
+			await using _daemon = await IsolatedDaemon.running();
+			vi.spyOn(services, "listRegisteredServicePids").mockImplementation(listServices);
+			const adopter = fileToolSession(harness.cwd, { getSessionId: () => "adopter" });
+			const spawn = () => Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], { stdin: "pipe" });
+			const service = spawn();
+			const leftover = spawn();
+			try {
+				const envValue = bashSessionTag(session.sessionId);
+				const table = natives.processInfo([service.pid, leftover.pid]).map(proc => ({ ...proc, envValue }));
+				let adopted: number[] = [];
+				vi.spyOn(natives, "listProcessesWithEnvPrefixAsync")
+					.mockResolvedValue(table)
+					.mockResolvedValueOnce(table)
+					.mockImplementationOnce(async () => {
+						const { unit } = await services.adoptService(adopter, "web", service.pid);
+						adopted = unit.pids;
+						return table;
+					});
+				const kill = vi.spyOn(natives, "killProcessFamily");
+				await session.dispose();
+				expect(adopted).toEqual([service.pid]);
+				expect(kill).toHaveBeenCalledTimes(1);
+				expect(kill).toHaveBeenCalledWith([expect.objectContaining({ pid: leftover.pid })]);
+				await withTimeout(leftover.exited, 1000, "unregistered leftover still running");
+				expect(leftover.signalCode).toBe("SIGKILL");
+				expect(alive(service.pid)).toBe(true);
+			} finally {
+				service.stdin.end();
+				leftover.stdin.end();
+				await Promise.all([service.exited, leftover.exited]);
+			}
+		},
+		15_000,
+	);
+
 	it("rechecks registrations on /new before reaping the outgoing session's leftovers", async () => {
 		const session = createSession();
 		await runTagged("nohup /bin/sleep 311 >/dev/null 2>&1 & /bin/sleep 312 >/dev/null 2>&1 &");
@@ -317,8 +360,8 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		alsoRestore: Array<{ mockRestore(): void }> = [],
 	): Promise<void> {
 		const spies = [
-			vi.spyOn(natives, "listProcessesWithEnvPrefix").mockImplementation(scan),
-			vi.spyOn(natives, "processInfo").mockImplementation(lookup),
+			vi.spyOn(natives, "listProcessesWithEnvPrefixAsync").mockImplementation(async () => scan()),
+			vi.spyOn(natives, "processInfoAsync").mockImplementation(async pids => lookup(pids)),
 			...alsoRestore,
 		];
 		try {
@@ -384,7 +427,6 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			async () => {
 				const [reminder, ...rest] = await stopTurn(session);
 				expect(rest).toEqual([]);
-				expect(listing).toHaveBeenCalledTimes(1);
 				expect(reminder).toContain(`pid ${leftover.pid} (&,`);
 				expect(reminder).not.toContain(`pid ${replacement.pid}`);
 				expect(reminder).not.toContain(`pid ${old.pid}`);
@@ -445,6 +487,295 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 				expect(reminder).not.toContain(`pid ${child.pid}`);
 			},
 		);
+	});
+
+	it("spares a replacement when the shell releases a held PID during the final lookup", async () => {
+		const session = createSession();
+		const original = sentinel(1, 1, "original", false);
+		const replacement = {
+			...original,
+			command: "replacement",
+			startedAt: original.startedAt + 1,
+		} satisfies TaggedProcess;
+		const stable = sentinel(2, 1, "still held", false);
+		const retained = { pid: stable.pid, detached: true } satisfies HeldProcess;
+		let held: HeldProcess[] = [{ pid: original.pid, detached: false }, retained];
+		const shells = vi.spyOn(bashExecutor, "heldShellProcesses").mockImplementation(() => held);
+		vi.spyOn(natives, "listProcessesWithEnvPrefixAsync").mockResolvedValue([]);
+		vi.spyOn(natives, "processInfoAsync")
+			.mockResolvedValueOnce([original, stable])
+			.mockImplementation(async () => {
+				held = [retained];
+				return [replacement, stable];
+			});
+		const kill = vi.spyOn(natives, "killProcessFamily").mockReturnValue(0);
+		try {
+			await session.dispose();
+			expect(kill).toHaveBeenCalledTimes(1);
+			expect(kill).toHaveBeenCalledWith([
+				expect.objectContaining({ pid: stable.pid, startedAt: stable.startedAt, kind: "nohup" }),
+			]);
+		} finally {
+			shells.mockRestore();
+		}
+	});
+
+	it("excludes a job's new wrapper published by the event loop during the final scan", async () => {
+		const jobs = new AsyncJobManager({});
+		const session = createSession({ asyncJobManager: jobs });
+		const wrapper = sentinel(1, 1, "env -i wrapper", false);
+		const child = sentinel(2, wrapper.pid, "sleep 20");
+		const leftover = sentinel(3, 1, "sleep 306");
+		let jobPids: number[] = [];
+		const endJob = registerJob(jobs, () => jobPids);
+		let registered = false;
+		const listing = vi.spyOn(services, "listRegisteredServicePids").mockImplementation(async () => {
+			registered = true;
+			return [];
+		});
+		await withStubbedTable(
+			jobs,
+			endJob,
+			session,
+			() => {
+				if (!registered) return [leftover];
+				queueMicrotask(() => {
+					jobPids = [wrapper.pid];
+				});
+				return [child, leftover];
+			},
+			pids => (pids.includes(wrapper.pid) ? [wrapper] : []),
+			async () => {
+				const [reminder] = await stopTurn(session);
+				expect(reminder).toContain(`pid ${leftover.pid} (`);
+				expect(reminder).not.toContain(`pid ${child.pid} (`);
+			},
+			[listing],
+		);
+	});
+
+	it("protects both sides of a job's tree when its PIDs appear during ancestry lookup", async () => {
+		const jobs = new AsyncJobManager({});
+		const session = createSession({ asyncJobManager: jobs });
+		const wrapper = sentinel(1, 1, "env -i wrapper", false);
+		const child = sentinel(2, wrapper.pid, "sleep 20");
+		const parent = sentinel(3, 1, "parent");
+		const intermediate = sentinel(4, parent.pid, "sh", false);
+		const external = sentinel(5, intermediate.pid, "watcher", false);
+		const leftover = sentinel(6, 1, "sleep 306");
+		const service = sentinel(7, 1, "service", false);
+		let jobPids: number[] = [];
+		const endJob = registerJob(jobs, () => jobPids);
+		const listing = vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([service.pid]);
+		await withStubbedTable(
+			jobs,
+			endJob,
+			session,
+			() => [child, parent, leftover],
+			pids => {
+				if (pids.includes(service.pid)) {
+					queueMicrotask(() => {
+						jobPids = [wrapper.pid, external.pid];
+					});
+				}
+				return [wrapper, intermediate, external, service].filter(proc => pids.includes(proc.pid));
+			},
+			async () => {
+				const [reminder] = await stopTurn(session);
+				expect(reminder).toContain(`pid ${leftover.pid} (`);
+				expect(reminder).not.toContain(`pid ${child.pid} (`);
+				expect(reminder).not.toContain(`pid ${parent.pid} (`);
+			},
+			[listing],
+		);
+	});
+
+	it("protects a service's tagged parent and a job's tagged child on the final registry read", async () => {
+		const jobs = new AsyncJobManager({});
+		const session = createSession({ asyncJobManager: jobs });
+		const parent = sentinel(1, 1, "parent");
+		const service = sentinel(2, parent.pid, "web", false);
+		const wrapper = sentinel(3, 1, "wrapper", false);
+		const child = sentinel(4, wrapper.pid, "child");
+		const leftover = sentinel(5, 1, "unmanaged");
+		let jobPids: number[] = [];
+		const endJob = registerJob(jobs, () => jobPids);
+		const listing = vi
+			.spyOn(services, "listRegisteredServicePids")
+			.mockResolvedValueOnce([])
+			.mockImplementation(async () => {
+				jobPids = [wrapper.pid];
+				return [service.pid];
+			});
+		await withStubbedTable(
+			jobs,
+			endJob,
+			session,
+			() => [parent, child, leftover],
+			pids => [wrapper, service].filter(proc => pids.includes(proc.pid)),
+			async () => {
+				const [reminder] = await stopTurn(session);
+				expect(reminder).toContain(`pid ${leftover.pid} (`);
+				expect(reminder).not.toContain(`pid ${parent.pid} (`);
+				expect(reminder).not.toContain(`pid ${child.pid} (`);
+			},
+			[listing],
+		);
+	});
+
+	it("leaves families alone if new services appear on both registry rechecks", async () => {
+		const session = createSession();
+		const first = sentinel(1, 1, "first");
+		const second = sentinel(2, 1, "second");
+		vi.spyOn(natives, "listProcessesWithEnvPrefixAsync").mockResolvedValue([first, second]);
+		vi.spyOn(natives, "processInfoAsync").mockResolvedValue([]);
+		const listing = vi
+			.spyOn(services, "listRegisteredServicePids")
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([first.pid])
+			.mockResolvedValue([first.pid, second.pid]);
+		const kill = vi.spyOn(natives, "killProcessFamily").mockReturnValue(0);
+		await session.dispose();
+		expect(listing).toHaveBeenCalledTimes(3);
+		expect(kill).not.toHaveBeenCalled();
+	});
+
+	it.each(["untraced", "tagged"])("reaps only safe families when the second late job PID is %s", async kind => {
+		const jobs = new AsyncJobManager({});
+		const session = createSession({ asyncJobManager: jobs });
+		const service = sentinel(1, 1, "service", false);
+		const firstParent = sentinel(2, 1, "first parent");
+		const first = sentinel(3, firstParent.pid, "first job", false);
+		const parent = sentinel(4, 1, "second parent");
+		const intermediate = sentinel(5, parent.pid, "sh", false);
+		const external = sentinel(6, intermediate.pid, "second job", false);
+		const leftover = sentinel(7, 1, "unmanaged");
+		const jobPids: number[] = [];
+		const endJob = registerJob(jobs, () => jobPids);
+		const listing = vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([service.pid]);
+		const kill = vi.spyOn(natives, "killProcessFamily").mockReturnValue(0);
+		let batches = 0;
+		await withStubbedTable(
+			jobs,
+			endJob,
+			session,
+			() => [firstParent, parent, leftover],
+			pids => {
+				batches++;
+				if (pids.includes(service.pid)) jobPids.push(first.pid);
+				if (pids.includes(first.pid)) jobPids.push(kind === "untraced" ? external.pid : parent.pid);
+				return [service, first, intermediate, external].filter(proc => pids.includes(proc.pid));
+			},
+			async () => {
+				await session.dispose();
+				expect(jobPids).toHaveLength(2);
+				expect(batches).toBe(2);
+				if (kind === "untraced") {
+					expect(kill).not.toHaveBeenCalled();
+				} else {
+					expect(kill).toHaveBeenCalledTimes(1);
+					expect(kill).toHaveBeenCalledWith([expect.objectContaining({ pid: leftover.pid })]);
+				}
+			},
+			[listing, kill],
+		);
+	});
+
+	it("discards the scan after one late ancestry walk under continuous job PID turnover", async () => {
+		const session = createSession();
+		const wrapper = sentinel(1, 1, "env -i wrapper", false);
+		const child = sentinel(2, wrapper.pid, "sleep 20");
+		const leftover = sentinel(3, 1, "sleep 306");
+		const listing = vi.spyOn(natives, "listProcessesWithEnvPrefixAsync").mockResolvedValue([child, leftover]);
+		let nextPid = leftover.pid + 1;
+		let published = false;
+		let batches = 0;
+		const lookup = vi.spyOn(natives, "processInfoAsync").mockImplementation(async pids => {
+			// One level of parents and at most one batch for new job roots. Fail before a runaway scan.
+			expect(++batches).toBeLessThanOrEqual(2);
+			if (!pids.includes(wrapper.pid)) return [];
+			queueMicrotask(() => {
+				published = true;
+			});
+			return [wrapper];
+		});
+		try {
+			const roots = await sessionProcessesModule.listLeftoverProcesses(
+				session.sessionId,
+				() => [],
+				[],
+				() => (published ? [nextPid++, wrapper.pid] : [nextPid++]),
+			);
+			expect(batches).toBe(2);
+			expect(roots).toEqual([]);
+		} finally {
+			lookup.mockRestore();
+			listing.mockRestore();
+			await session.dispose();
+		}
+	});
+
+	it("cancels a project move without waiting for a pending native scan", async () => {
+		const session = createSession();
+		const cancel = new AbortController();
+		const scan = Promise.withResolvers<TaggedProcess[]>();
+		const listing = vi.spyOn(natives, "listProcessesWithEnvPrefixAsync").mockReturnValueOnce(scan.promise);
+		session.holdProjectMoveInput();
+		try {
+			const move = session.awaitProjectMoveSafePoint(cancel.signal);
+			expect(listing).toHaveBeenCalled();
+			cancel.abort();
+			await expect(withTimeout(move, 1000, "move still waiting for scan")).rejects.toMatchObject({
+				name: "AbortError",
+			});
+		} finally {
+			scan.resolve([sentinel(1, 1, "sleep 306")]);
+			listing.mockRestore();
+			session.releaseProjectMoveInput();
+			await session.dispose();
+		}
+	});
+
+	it("reports cancellation before interpreting a completed scan with leftovers", async () => {
+		const session = createSession();
+		const cancel = new AbortController();
+		vi.spyOn(sessionProcessesModule, "listLeftoverProcesses").mockResolvedValueOnce([
+			{ pid: 42, startedAt: 1000, command: "sleep 306", kind: "&" },
+		]);
+		session.holdProjectMoveInput();
+		try {
+			const move = session.awaitProjectMoveSafePoint(cancel.signal);
+			queueMicrotask(() => cancel.abort());
+			await expect(move).rejects.toMatchObject({ name: "AbortError" });
+		} finally {
+			session.releaseProjectMoveInput();
+			await session.dispose();
+		}
+	});
+
+	it.each(["cancelled", "writer started"])("keeps project jobs unfrozen if %s during the scan", async change => {
+		const jobs = new AsyncJobManager({});
+		const session = createSession({ asyncJobManager: jobs });
+		const freeze = vi.spyOn(jobs, "freezeProjectJobs");
+		const cancel = new AbortController();
+		const writer = Promise.withResolvers<void>();
+		session.holdProjectMoveInput();
+		try {
+			const move = session.awaitProjectMoveSafePoint(cancel.signal);
+			if (change === "cancelled") {
+				cancel.abort();
+				await expect(move).rejects.toMatchObject({ name: "AbortError" });
+			} else {
+				session.trackPostPromptTaskForTests(writer.promise);
+				await expect(move).rejects.toThrow("independent writer");
+			}
+			expect(freeze).not.toHaveBeenCalled();
+		} finally {
+			writer.resolve();
+			session.releaseProjectMoveInput();
+			await session.dispose();
+			await jobs.dispose();
+		}
 	});
 
 	it("does not remind subagents", async () => {

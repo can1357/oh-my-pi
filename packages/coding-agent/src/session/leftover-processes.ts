@@ -119,34 +119,31 @@ export class LeftoverProcessTracker {
 		}
 	}
 
-	/** Leftover roots; undefined when the service registry cannot be read. */
+	/** Leave processes alone if the registry is unavailable or ownership keeps changing. */
 	async #listRoots(sessionId: string): Promise<LeftoverProcess[] | undefined> {
-		const leftovers = this.#listOutsideJobs(sessionId, []);
+		const sampleJobs = () => this.#runningJobPids();
+		const leftovers = await listLeftoverProcesses(sessionId, heldShellProcesses, sampleJobs(), sampleJobs);
 		if (leftovers.length === 0) return leftovers;
-		// Services started by the bash tool carry the tag too: only consult the daemon when
-		// there is something to exclude them from.
-		let servicePids: number[];
-		try {
-			servicePids = await listRegisteredServicePids(AbortSignal.timeout(SERVICE_LIST_TIMEOUT_MS));
-		} catch (error) {
-			logger.warn("Leftover processes: service list failed; leaving processes alone", { error: String(error) });
-			return undefined;
-		}
-		return this.#listOutsideJobs(sessionId, servicePids);
-	}
 
-	/**
-	 * Leftover roots outside `excludedPids` and the running jobs' processes. A running job keeps starting externals (a
-	 * watcher loop's `sleep`), so its pids are read right before the scan and again once the process table is read,
-	 * both before roots are chosen: one it started in between, or under a wrapper it started then, is left out too.
-	 */
-	#listOutsideJobs(sessionId: string, excludedPids: readonly number[]): LeftoverProcess[] {
-		return listLeftoverProcesses(
-			sessionId,
-			heldShellProcesses(sessionId),
-			[...excludedPids, ...this.#runningJobPids()],
-			() => this.#runningJobPids(),
-		);
+		const signal = AbortSignal.timeout(SERVICE_LIST_TIMEOUT_MS);
+		const excluded = new Set(await listRegisteredServicePids(signal));
+		const trackJobs = () => {
+			const pids = sampleJobs();
+			for (const pid of pids) excluded.add(pid);
+			return pids;
+		};
+		// Adoption can finish during any native lookup, and a job can start while the daemon
+		// answers. Allow one more ancestry walk for late exclusions, not an unbounded retry.
+		for (let pass = 0; pass < 2; pass++) {
+			trackJobs();
+			const roots = await listLeftoverProcesses(sessionId, heldShellProcesses, excluded, trackJobs);
+			if (roots.length === 0) return roots;
+			const scanned = excluded.size;
+			for (const pid of await listRegisteredServicePids(signal)) excluded.add(pid);
+			trackJobs();
+			if (excluded.size === scanned) return roots;
+		}
+		return undefined;
 	}
 
 	/** Live pids of the session's running async jobs (bash jobs, in their in-process shells). */
