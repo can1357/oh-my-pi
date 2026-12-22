@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed an EXIT trap set at the start of a `;` / `&&` command list running before the rest of the list when shell output minimization is on ([#23554](https://github.com/can1357/oh-my-pi/issues/23554), [#23741](https://github.com/can1357/oh-my-pi/pull/23741) by [@woustachemaxd](https://github.com/woustachemaxd)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
