@@ -324,7 +324,7 @@ fn a_move_destination_leaves_out_text_its_source_no_longer_holds() {
 }
 
 /// The digest of `b.txt` after `edited` is edited and `source` moved to it,
-/// where `cwd` holds `files`. `{cwd}` stands for the working directory.
+/// where `cwd` holds `files`. `$CWD` stands for the working directory.
 fn digest_moved_from(files: &[&str], edited: &str, source: &str) -> Option<String> {
 	let cwd = tempfile::tempdir().unwrap();
 	for file in files {
@@ -333,7 +333,7 @@ fn digest_moved_from(files: &[&str], edited: &str, source: &str) -> Option<Strin
 		std::fs::write(path, "old\n").unwrap();
 	}
 	let [edited, source] =
-		[edited, source].map(|path| path.replace("{cwd}", cwd.path().to_str().unwrap()));
+		[edited, source].map(|path| path.replace("$CWD", cwd.path().to_str().unwrap()));
 	let edit = format!("*** Update File: {edited}\n@@\n-old\n+carried");
 	let moved = format!("*** Update File: {source}\n*** Move to: b.txt");
 	let inspection = inspect_operations_in(cwd.path(), &[&edit, &moved]);
@@ -343,8 +343,8 @@ fn digest_moved_from(files: &[&str], edited: &str, source: &str) -> Option<Strin
 #[test]
 fn a_move_carries_text_written_under_another_path_that_can_name_its_source() {
 	for (file, spelling) in [
-		("a.txt", "{cwd}/a.txt"),
-		("a.txt", "file://{cwd}/a.txt"),
+		("a.txt", "$CWD/a.txt"),
+		("a.txt", "file://$CWD/a.txt"),
 		// A missing path is recovered to the one file whose path ends with it.
 		("src/a.txt", "a.txt"),
 		("deep/src/a.txt", "src/a.txt"),
