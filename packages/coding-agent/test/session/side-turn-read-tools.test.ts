@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, StreamFn } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Context, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type CursorExecResolvedCarrier, kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -202,6 +202,25 @@ describe("side turns with read tools", () => {
 		await session.runEphemeralTurn({ promptText: "Q", readTools: { names: ["grep"] } });
 		expect(create).not.toHaveBeenCalled();
 		expect(contexts).toHaveLength(1);
+	});
+
+	it("stops at the tool guard's refusal limit without stopping the session's run", async () => {
+		const { factory } = sideSlate(async (_id, _args, _signal, _onUpdate, context) => {
+			context?.refusalRun?.stop("The run stopped.");
+			throw new Error("refused");
+		});
+		const again = { content: [call("c", "read", { path: "a" })], stopReason: "toolUse" as const };
+		const { contexts, sideStreamFn } = scripted([again, { content: [{ type: "text", text: "Done" }] }]);
+		const { session } = harness.create({
+			config: { sideStreamFn, sideTools: factory, sideGetToolContext: () => ({}) as AgentToolContext },
+		});
+		const abort = vi.spyOn(session, "abort");
+
+		await expect(session.runEphemeralTurn({ promptText: "Q", readTools: { names: ["read"] } })).rejects.toThrow(
+			"The run stopped.",
+		);
+		expect(contexts).toHaveLength(1);
+		expect(abort).not.toHaveBeenCalled();
 	});
 
 	it("hands tools their arguments without the harness intent `i`, unless their schema declares it", async () => {

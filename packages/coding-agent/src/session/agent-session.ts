@@ -234,6 +234,7 @@ import { extensionEventFromSessionEvent } from "../extensibility/extensions/life
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
 import { createNoOpUIContext } from "../extensibility/extensions/noop-ui-context";
+import type { RefusalRun } from "../extensibility/extensions/runner";
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { renderSkillDescriptions } from "../extensibility/skill-descriptions";
@@ -3544,7 +3545,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				settings: this.settings,
 				cwd: () => this.sessionManager.getCwd(),
 				messages: () => this.agent.state.messages,
-				sessionId: () => this.sessionManager.getSessionId(),
 				judge: () => {
 					const judge = resolveJudge({
 						settings: this.settings,
@@ -17545,6 +17545,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// inference and queueing output nobody reads. Abort the request ourselves when
 		// we stop consuming it, without touching the caller's signal.
 		const streamAbort = new AbortController();
+		// The tool guard counts this turn's refusals on the turn, and stops only it.
+		const refusalRun: RefusalRun = { stop: reason => streamAbort.abort(new Error(reason)) };
 		const sideSessionId = args.conversationKey
 			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
 			: `${cacheSessionId}:side:${Snowflake.next()}`;
@@ -17659,7 +17661,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const results = await Promise.all(
 					calls.map((call, index) =>
 						round < toolRounds
-							? this.#runSideTool(call, sideTools, model, streamAbort, args.signal, {
+							? this.#runSideTool(call, sideTools, model, streamAbort, refusalRun, args.signal, {
 									batchId: batch.batchId,
 									index,
 									total: batch.total,
@@ -17669,6 +17671,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					),
 				);
 				roundMessages.push(roundMessage, ...results);
+				streamAbort.signal.throwIfAborted();
 				assertEphemeralTurnReady();
 				context = obfuscateProviderContext(this.#obfuscator, {
 					...sideContext,
@@ -17711,6 +17714,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		tools: ReadonlyMap<string, AgentTool>,
 		model: Model,
 		abort: AbortController,
+		refusalRun: RefusalRun,
 		callerSignal: AbortSignal | undefined,
 		toolCall: ToolCallContext,
 	): Promise<ToolResultMessage> {
@@ -17730,7 +17734,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// The caller's cancel (Esc on a /btw answer) stops a running call too, not only the next round.
 				callerSignal ? AbortSignal.any([callerSignal, abort.signal]) : abort.signal,
 				undefined,
-				context && { ...context, abort: () => abort.abort(), toolNames: [...tools.keys()] },
+				context && { ...context, abort: () => abort.abort(), refusalRun, toolNames: [...tools.keys()] },
 			);
 			const readsImages = model.input.includes("image");
 			return {
