@@ -5,9 +5,11 @@
 ### Fixed
 
 - Fixed shell commands like `grep omp local://out.txt` skipping URL rewriting when `omp` appears as an argument or option value instead of the invoked program ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat))
+## [19.8.9] - 2026-12-22
+
 ### Added
 
-- Added `LiveSocketAudio`: the microphone (echo cancellation, noise suppression, auto gain) and speaker of a live voice call whose Opus packets the host sends and receives over its own socket.
+- Added `LiveSocketAudio` for live voice calls. It captures microphone audio with echo cancellation, noise suppression, and automatic gain control, and plays incoming audio. The host app sends and receives Opus packets over its own socket.
 
 ## [19.8.7] - 2026-12-21
 
