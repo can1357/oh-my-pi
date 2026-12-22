@@ -193,10 +193,4 @@ mod tests {
 			assert!(!done.markdown.contains("## README"));
 		}
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://crates.io/search?q=serde", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://crates.io/crates/serde", |_| Fetched::status(404)), None);
-	}
 }

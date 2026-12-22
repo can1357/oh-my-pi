@@ -170,6 +170,23 @@ describe("imageGenTool catalog routing", () => {
 		expect(requests.map(req => req.url)).toEqual(["https://openrouter.example/v1/images"]);
 	});
 
+	it("reaches Stencil's image model by default, after any other image provider", async () => {
+		// Cloud runs no hosted image tool, so a Stencil GPT session must not carry the request itself.
+		const session = catalogModel("stencil", "openai/gpt-6.3-astra", "openai-responses", "chat");
+		const stencil = [
+			session,
+			catalogModel("stencil", "xai/grok-imagine-image", "openai-images"),
+			catalogModel("stencil", "xai/grok-imagine-image-2.0", "openai-images"),
+		];
+		const alone = imageClient({ models: stencil, activeModel: session });
+		expect((await alone.run()).details).toMatchObject({ provider: "stencil", model: "xai/grok-imagine-image-2.0" });
+		expect(alone.requests.map(req => req.url)).toEqual(["https://stencil.example/v1/images/generations"]);
+
+		const flux = catalogModel("deepinfra", "black-forest-labs/FLUX-2-pro", "openai-images");
+		const both = imageClient({ models: [...stencil, flux], activeModel: session });
+		expect((await both.run()).details?.provider).toBe("deepinfra");
+	});
+
 	it("tries the session model's image swap before the default chain", async () => {
 		const openai = catalogModel("openai", "gpt-image-2", "openai-responses");
 		const { run, requests } = imageClient({ models: [openai, xai, active], activeModel: active });
