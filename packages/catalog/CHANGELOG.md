@@ -36,6 +36,10 @@
 - Refused Claude Sonnet 5.6 requests can now use fallback credit when retried on Claude Sonnet 5.
 - Corrected the catalog price for Claude Opus 5.6 on Cursor, which was incorrectly listed as $0.
 - Fixed image input support for Claude Opus 5.6 and Sonnet 5.6 on Kilo.
+- Refused Claude Sonnet 5.6 requests can now also use fallback credit when retried on Claude Sonnet 5.
+- Fixed Claude Opus 5.6 on Cursor being priced at $0.
+- Fixed Claude Opus 5.6 and Sonnet 5.6 on Kilo not accepting images.
+- Fixed auto-compaction never running, and images not being sent, on a Claude model newer than your omp version ([#23844](https://github.com/can1357/oh-my-pi/pull/23844) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.8] - 2026-12-21
 
