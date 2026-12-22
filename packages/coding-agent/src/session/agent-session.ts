@@ -115,6 +115,7 @@ import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
+import { canCacheMidTurnSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -14787,7 +14788,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#titleGenerationInFlightFor === sessionId) return false;
 		input.tried = true;
 		this.#deferredTitle = { sessionId, declined: false, replied: false, words: 0 };
-		if (this.#cardsAutoTitles() && this.model !== undefined) this.#forkTitle(input);
+		if (this.#cardsAutoTitles() && this.model !== undefined && canCacheMidTurnSideTurn(this.model))
+			this.#forkTitle(input);
 		else this.#titleWithTitleModel(input);
 		return true;
 	}

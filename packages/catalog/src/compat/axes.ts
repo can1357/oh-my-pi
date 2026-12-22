@@ -663,6 +663,19 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"prompt-cache-persistent": { key: "promptCachePersistent", set: "catalog", shape: "scalar", values: [true, false] },
 	/**
+	 * When a forked `:side:` turn shares the live conversation's prompt cache.
+	 * "always" (default): both mid-turn and turn-end forks hit the parent's cache.
+	 * "turn-end": only forks taken after a completed turn hit cache; mid-turn forks go cold.
+	 * "never": every forked `:side:` session misses the parent's prompt cache.
+	 * Read through `compat/side-turn-cache.ts`.
+	 */
+	"side-turn-cache": {
+		key: "sideTurnCache",
+		set: "catalog",
+		shape: "scalar",
+		values: ["always", "turn-end", "never"],
+	},
+	/**
 	 * How the provider's endpoint refreshes a prompt-cache entry without a real
 	 * reply. "prewarm": a `max_tokens: 0` request reads the prompt, refreshes
 	 * the cache, and bills no output (first-party endpoint only). "replay":
