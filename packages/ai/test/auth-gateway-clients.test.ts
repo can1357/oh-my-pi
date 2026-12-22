@@ -31,7 +31,11 @@ const oauthAccount = (suffix: string) => ({
 });
 
 /** A `granted` model on `api` whose upstream answers `body` and records each request's headers and JSON body. */
-function grantedUpstream(api: "openai-completions" | "anthropic-messages", body: string) {
+function grantedUpstream(
+	api: "openai-completions" | "anthropic-messages",
+	body: string,
+	compat?: { supportsSafeguards: boolean },
+) {
 	const received: Headers[] = [];
 	const bodies: Array<Record<string, unknown>> = [];
 	const fetchImpl: FetchImpl = async (_input, init) => {
@@ -50,6 +54,7 @@ function grantedUpstream(api: "openai-completions" | "anthropic-messages", body:
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 8192,
 		maxTokens: 128,
+		compat,
 	});
 	return { received, bodies, fetchImpl, model };
 }
@@ -227,7 +232,9 @@ describe("auth-gateway scoped clients", () => {
 			if (event.type === "message_delta") event.delta = { ...event.delta, safeguard_results: verdicts };
 			return `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
 		});
-		const { received, bodies, fetchImpl, model } = grantedUpstream("anthropic-messages", frames.join(""));
+		const { received, bodies, fetchImpl, model } = grantedUpstream("anthropic-messages", frames.join(""), {
+			supportsSafeguards: true,
+		});
 		await boot([model], [CI_CLIENT], { fetch: fetchImpl });
 		const safeguards = [{ type: "dangerous_tool_use", classifier_context: { v: 1, permission_mode: "auto" } }];
 		const reviewBeta = "dangerous-tool-use-2026-09-03";

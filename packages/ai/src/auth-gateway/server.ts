@@ -263,7 +263,7 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 	if (options.anthropicPrefixMismatchBehavior !== undefined) {
 		opts.anthropicPrefixMismatchBehavior = options.anthropicPrefixMismatchBehavior;
 	}
-	// Only an Anthropic Messages upstream runs the review; any other model ignores the field.
+	// The provider drops it for an endpoint that does not run the review (`compat.supportsSafeguards`).
 	if (options.anthropicSafeguards !== undefined && model.api === "anthropic-messages") {
 		opts.anthropicSafeguards = options.anthropicSafeguards;
 	}
@@ -391,10 +391,12 @@ function failedTurnResponse(wire: GatewayTurnWire, message: AssistantMessage, pe
 		peer,
 	});
 	if (message.stopReason === "aborted") return wire.errorResponse(499, "request_aborted", errorMessage);
-	// An upstream 400 refuses the request the client wrote, and the client can act
-	// on it only as a 400; the text alone does not always give the status away.
-	if (message.errorStatus === 400) return wire.errorResponse(400, "invalid_request_error", errorMessage);
 	const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
+	// An upstream 400 whose text says nothing more specific (an exhausted account
+	// does: 429) refuses the request the client wrote, not a failed upstream.
+	if (classified.status === 502 && message.errorStatus === 400) {
+		return wire.errorResponse(400, "invalid_request_error", errorMessage);
+	}
 	return wire.errorResponse(classified.status, classified.type, errorMessage);
 }
 

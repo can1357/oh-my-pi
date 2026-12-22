@@ -732,9 +732,10 @@ export interface StreamOptions {
 	anthropicCompaction?: AnthropicCompactionRequest;
 	/**
 	 * Ask Anthropic to review the turn's tool calls; the verdicts arrive as
-	 * {@link AssistantMessage.safeguardResults}. Such a request sends tool names
-	 * without the OAuth wire prefix, so the review judges the caller's own
-	 * names. Anthropic Messages only; other providers ignore it.
+	 * {@link AssistantMessage.safeguardResults}. From such a request on, the
+	 * session sends tool names without the OAuth wire prefix, so the review
+	 * judges the caller's own names. Ignored by an endpoint without the review
+	 * (`compat.supportsSafeguards`).
 	 */
 	anthropicSafeguards?: AnthropicSafeguards;
 	/** Attribute Anthropic Messages requests to this user profile (`anthropic-user-profile-id`). */

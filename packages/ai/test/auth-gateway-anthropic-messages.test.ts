@@ -740,27 +740,33 @@ describe("anthropic-messages safeguards through the gateway", () => {
 			await using gw = await gateway(reviewedToolCall);
 			const headers = { "anthropic-beta": CALLER_BETAS };
 
-			const reviewed = await gw.post("/v1/messages", { ...TURN, stream, safeguards: SAFEGUARDS }, headers);
-			expect(reviewed.status).toBe(200);
-			expect(await answerOf(reviewed, stream)).toMatchObject({
-				toolUse: { type: "tool_use", id: "toolu_up1", name: "Bash" },
-				verdicts: VERDICTS,
-			});
-			// The same turn without the field: the caller's beta alone asks for nothing.
-			const plain = await gw.post("/v1/messages", { ...TURN, stream }, headers);
-			expect(await answerOf(plain, stream)).toEqual({
-				toolUse: expect.objectContaining({ id: "toolu_up1", name: "Bash" }),
-				verdicts: undefined,
-			});
+			// A session turns the review on after its first request, then off again.
+			const session = { ...TURN, stream, metadata: { user_id: JSON.stringify({ session_id: "review-session" }) } };
+			const answers = [];
+			for (const review of [{}, { safeguards: SAFEGUARDS }, {}]) {
+				const response = await gw.post("/v1/messages", { ...session, ...review }, headers);
+				expect(response.status).toBe(200);
+				answers.push(await answerOf(response, stream));
+			}
+			// The caller reads its own tool name every time; its beta alone asks for no review.
+			const toolUse = expect.objectContaining({ type: "tool_use", id: "toolu_up1", name: "Bash" });
+			expect(answers).toEqual([
+				{ toolUse, verdicts: undefined },
+				{ toolUse, verdicts: VERDICTS },
+				{ toolUse, verdicts: undefined },
+			]);
 
-			const [reviewedCall, plainCall] = gw.calls;
+			const [plainCall, reviewedCall, laterCall] = gw.calls;
 			expect(bodyOf(reviewedCall).safeguards).toEqual(SAFEGUARDS);
 			expect(betasOf(reviewedCall)).toContain(REVIEW_BETA);
 			expect(betasOf(reviewedCall)).not.toContain("caller-only-2026-01-01");
-			expect("safeguards" in bodyOf(plainCall)).toBe(false);
-			expect(betasOf(plainCall)).not.toContain(REVIEW_BETA);
+			for (const call of [plainCall, laterCall]) {
+				expect("safeguards" in bodyOf(call)).toBe(false);
+				expect(betasOf(call)).not.toContain(REVIEW_BETA);
+			}
 			// The review judges the names and ids on the wire: the caller's, not the
-			// subscription path's renamed ones. It does not run on a thread either.
+			// subscription path's renamed ones. It does not run on a thread either. The
+			// request after it keeps the names, or the prompt cache would miss.
 			const sent = gw.calls.map(call => ({
 				tool: bodyOf(call).tools[0].name,
 				replayed: bodyOf(call).messages.flatMap(message =>
@@ -769,19 +775,20 @@ describe("anthropic-messages safeguards through the gateway", () => {
 				toolsUsedHeader: call.headers.get("x-claude-code-sandy-plover"),
 				thread: bodyOf(call).thread,
 			}));
+			const bare = {
+				tool: "Bash",
+				replayed: [{ id: "toolu_prev1", name: "Bash" }],
+				toolsUsedHeader: '[{"name":"Bash"}]',
+			};
 			expect(sent).toMatchObject([
-				{
-					tool: "Bash",
-					replayed: [{ id: "toolu_prev1", name: "Bash" }],
-					toolsUsedHeader: '[{"name":"Bash"}]',
-					thread: undefined,
-				},
 				{
 					tool: "_Bash",
 					replayed: [{ id: "toolu_prev1", name: "_Bash" }],
 					toolsUsedHeader: '[{"name":"_Bash"}]',
 					thread: { type: "create" },
 				},
+				{ ...bare, thread: undefined },
+				{ ...bare, thread: { type: "create" } },
 			]);
 		},
 	);
@@ -843,6 +850,58 @@ describe("anthropic-messages safeguards through the gateway", () => {
 			received += decoder.decode(chunk.value, { stream: true });
 		}
 		expect(received).toContain(`"safeguard_results":${JSON.stringify(VERDICTS)}`);
+	});
+
+	it("keeps the review from an Anthropic-compatible host that is not known to run it", async () => {
+		const elsewhere = buildModel({
+			id: "claude-opus-4-7",
+			name: "claude-opus-4-7",
+			api: "anthropic-messages",
+			provider: "github-copilot",
+			baseUrl: "https://api.githubcopilot.com",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 64,
+		});
+		const token = JSON.stringify({ token: "ghc_test" });
+		await using gw = await startGateway({
+			models: [elsewhere],
+			keys: { "github-copilot": token },
+			upstream: reviewedToolCall,
+		});
+		const response = await gw.post(
+			"/v1/messages",
+			{ ...TURN, stream: false, safeguards: SAFEGUARDS },
+			{ "anthropic-beta": REVIEW_BETA },
+		);
+		expect(response.status).toBe(200);
+		expect(gw.calls).toHaveLength(1);
+		expect("safeguards" in bodyOf(gw.calls[0])).toBe(false);
+		// The gateway token's own headers pass through; the gateway adds no beta of its own for the field.
+		expect(await answerOf(response, false)).toMatchObject({ toolUse: { name: "Bash" }, verdicts: undefined });
+	});
+
+	it("reports an exhausted account as 429 although upstream words it as a 400", async () => {
+		await using gw = await gateway(() =>
+			Response.json(
+				{
+					type: "error",
+					error: { type: "invalid_request_error", message: "You have reached your specified API usage limits." },
+				},
+				{ status: 400 },
+			),
+		);
+		for (const review of [{}, { safeguards: SAFEGUARDS }]) {
+			const response = await gw.post(
+				"/v1/messages",
+				{ ...TURN, stream: false, ...review },
+				{ "anthropic-beta": REVIEW_BETA },
+			);
+			expect(response.status).toBe(429);
+			expect(await response.json()).toMatchObject({ error: { type: "rate_limit_error" } });
+		}
 	});
 
 	it("refuses safeguards sent without the beta instead of forwarding half the pair", async () => {

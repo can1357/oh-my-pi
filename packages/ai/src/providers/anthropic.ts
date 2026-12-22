@@ -366,6 +366,8 @@ type AnthropicProviderSessionState = ProviderSessionState & { [K in (typeof LEAR
 	 * images already sent capped never grow back (the first re-encode is reported as the `image-cap` latch).
 	 */
 	manyImageCapEngaged: boolean;
+	/** Whether a request asked for the tool-call review: tool names then stay unprefixed for the session. */
+	bareToolNames: boolean;
 };
 
 function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
@@ -377,6 +379,7 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 		rejectedBetas: new Set(),
 		keepaliveSessions: new Map(),
 		manyImageCapEngaged: false,
+		bareToolNames: false,
 		releaseSession: sessionId => {
 			state.threads.delete(sessionId);
 			state.keepaliveSessions.delete(sessionId);
@@ -392,6 +395,7 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 			for (const [sessionId, requestId] of state.keepaliveSessions) stopClaudeCacheKeepalive(sessionId, requestId);
 			state.keepaliveSessions.clear();
 			state.manyImageCapEngaged = false;
+			state.bareToolNames = false;
 		},
 	} as AnthropicProviderSessionState;
 	for (const flag of LEARNED_FLAGS) state[flag] = false;
@@ -457,6 +461,7 @@ function getAnthropicProviderSessionState(
 		existing.rejectedBetas ??= new Set();
 		existing.keepaliveSessions ??= new Map();
 		existing.manyImageCapEngaged ??= false;
+		existing.bareToolNames ??= false;
 	} else {
 		store.set(key, state);
 	}
@@ -1605,7 +1610,13 @@ const streamAnthropicOnce = (
 			const vertexRawPredict = isVertexRawPredictUrl(baseUrl);
 			// The review goes out only where this call builds both the body and its
 			// `anthropic-beta` header, so the field and its beta cannot part.
-			const safeguards = transport || options?.client || vertexRawPredict ? undefined : options?.anthropicSafeguards;
+			const safeguards =
+				!transport &&
+				!options?.client &&
+				!vertexRawPredict &&
+				(model.compat.supportsSafeguards ?? isOfficialAnthropicApiUrl(baseUrl))
+					? options?.anthropicSafeguards
+					: undefined;
 			const supportsEagerToolInputStreaming = resolveEagerToolInputStreamingSupport(model, baseUrl);
 			// A caller-owned client decides its endpoint itself; a transport exists only to compact.
 			const compactionSupported =
@@ -1619,6 +1630,12 @@ const streamAnthropicOnce = (
 				baseUrl,
 				model.id,
 			);
+			// The review judges the tool names on the wire and the caller reads its verdicts
+			// against its own, so a reviewed request sends them without the OAuth prefix. The
+			// session then keeps that form: a later request without the review would otherwise
+			// rename every tool and replayed call, and lose the prompt cache and bound thinking.
+			if (safeguards && providerSessionState) providerSessionState.bareToolNames = true;
+			const bareToolNames = safeguards !== undefined || (providerSessionState?.bareToolNames ?? false);
 			let disableStrictTools =
 				(providerSessionState?.strictToolsDisabled ?? false) || (model.compat?.disableStrictTools ?? false);
 			let dropFastMode = providerSessionState?.fastModeDisabled ?? false;
@@ -1808,7 +1825,7 @@ const streamAnthropicOnce = (
 					? resolveClaudeCodeTurn(context.messages, {
 							agentRequest: !!context.tools?.length || options?.thinkingEnabled === true,
 							sessionId: options?.sessionId,
-							unprefixedToolNames: safeguards !== undefined,
+							unprefixedToolNames: bareToolNames,
 						})
 					: undefined;
 				// Claude Code keeps only subscriber 1-hour caches alive, per session.
@@ -1912,6 +1929,7 @@ const streamAnthropicOnce = (
 					effectiveBaseUrl: baseUrl,
 					claudeCodeTurn: isOAuthToken ? claudeCodeTurn : undefined,
 					safeguards,
+					bareToolNames,
 				});
 				let nextParams = built.params;
 				const offFields = transport?.forceThinkingOffFields;
@@ -2561,9 +2579,8 @@ const streamAnthropicOnce = (
 								const contentIndex = openBlock(event.index, "toolCall", {
 									type: "toolCall",
 									id: contentBlock.id,
-									// A reviewed request sent the caller's names unprefixed.
 									name:
-										(isOAuthToken && !safeguards) || model.compat.escapeBuiltinToolNames
+										(isOAuthToken && !bareToolNames) || model.compat.escapeBuiltinToolNames
 											? stripClaudeToolPrefix(contentBlock.name)
 											: contentBlock.name,
 									arguments: contentBlock.input ?? {},
@@ -4081,6 +4098,8 @@ type AnthropicParamBuildOptions = {
 	claudeCodeTurn?: ClaudeCodeTurn;
 	/** The review this request asks for; the client's headers carry its beta. */
 	safeguards?: AnthropicSafeguards;
+	/** Send tool names as the caller wrote them, without the OAuth prefix. */
+	bareToolNames: boolean;
 };
 
 /** Whether a turn opens with reasoning (`fallback` is transparent); `undefined` for no or malformed lead. */
@@ -4218,10 +4237,9 @@ function buildParams(
 		effectiveBaseUrl,
 		claudeCodeTurn,
 		safeguards,
+		bareToolNames,
 	} = buildOptions;
-	// The review judges the tool names on the wire and the caller reads its verdicts
-	// against its own, so a reviewed request sends them without the OAuth prefix.
-	const prefixToolNames = isOAuthToken && safeguards === undefined;
+	const prefixToolNames = isOAuthToken && !bareToolNames;
 	// A session-learned unsigned-thinking demotion, without mutating the shared model.
 	const effectiveModel =
 		forceDemoteUnsignedThinking && model.compat.replayUnsignedThinking

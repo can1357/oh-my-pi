@@ -141,6 +141,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"supportsContextManagement?": "boolean",
 		"supportsNoneToolChoice?": "boolean",
 		"supportsEagerToolInputStreaming?": "boolean",
+		"supportsSafeguards?": "boolean",
 		"allowAnthropicHeaderOverrides?": "boolean",
 		"requiresToolResultId?": "boolean",
 		"replayUnsignedThinking?": "boolean",
