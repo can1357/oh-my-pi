@@ -1,6 +1,12 @@
 import { setImmediate } from "node:timers/promises";
-import { describe, expect, it } from "bun:test";
-import { type AssistantMessage, type AssistantMessageEvent, type TextContent, type ToolCall } from "@oh-my-pi/pi-ai";
+import { describe, expect, it, spyOn } from "bun:test";
+import {
+	type AssistantMessage,
+	type AssistantMessageEvent,
+	type TextContent,
+	type ThinkingContent,
+	type ToolCall,
+} from "@oh-my-pi/pi-ai";
 import { parseStreamingJson } from "@oh-my-pi/pi-utils";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
@@ -11,10 +17,15 @@ import {
 	kCursorExecResolved,
 	setStreamingPartialJson,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import * as reasoningSource from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { builtinCredentialSecretEntries } from "@oh-my-pi/pi-coding-agent/secrets";
 import { deobfuscateToolArguments } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
-import { obfuscateProviderError, obfuscateProviderStream } from "@oh-my-pi/pi-coding-agent/secrets/provider-stream";
+import {
+	maskAssistantMessage,
+	obfuscateProviderError,
+	obfuscateProviderStream,
+} from "@oh-my-pi/pi-coding-agent/secrets/provider-stream";
 import { CostCapError } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 
 const LITERAL = 'synthetic-stream-"credential"';
@@ -443,6 +454,63 @@ describe("provider secret stream", () => {
 		expect(result.content.slice(0, 2)).toEqual([thinking, encrypted]);
 		expect(result.providerPayload).toEqual(raw.providerPayload);
 		expect(result).toMatchObject({ ttft: 17, usage: { output: 13 } });
+	});
+
+	it("does not reparse settled reasoning signatures for every subsequent text delta", async () => {
+		const { raw, obfuscator, inner, stream } = fixture();
+		const signatures = Array.from({ length: 4 }, (_, i) =>
+			JSON.stringify({ type: "reasoning", id: `rs_${i}`, summary: [], encrypted_content: `cipher-${i}` }),
+		);
+		const readable = JSON.stringify({
+			reasoningDetails: [{ type: "reasoning.text", text: LITERAL }],
+			field: "reasoning",
+		});
+		const spy = spyOn(reasoningSource, "parseReasoningDetailsSignature");
+		try {
+			inner.push({ type: "start", partial: raw });
+			for (const signature of [...signatures, readable]) {
+				const index = raw.content.push({ type: "thinking", thinking: "", thinkingSignature: signature }) - 1;
+				inner.push({ type: "thinking_start", contentIndex: index, partial: snapshot(raw) });
+				inner.push({ type: "thinking_end", contentIndex: index, content: "", partial: snapshot(raw) });
+			}
+			const text = `${"visible output ".repeat(20)}${LITERAL}`;
+			pushBlockDeltas(inner, raw, "text", text, 16);
+			inner.push({ type: "done", reason: "stop", message: raw });
+
+			const events = await collect(stream);
+			const result = await stream.result();
+			expect(JSON.stringify(events)).not.toContain(JSON.stringify(LITERAL).slice(1, -1));
+			expect(result.content.at(-1)).toMatchObject({ type: "text", text: obfuscator.obfuscate(text) });
+			expect(
+				result.content.filter(block => block.type === "thinking").map(block => block.thinkingSignature),
+			).toEqual([...signatures, "reasoning"]);
+			// Prove the spy observes the projector even if opaque signatures need no parsing.
+			expect(spy).toHaveBeenCalledWith(readable);
+			// Allow a parse for each streamed block and another for its distinct final copy.
+			const parses = spy.mock.calls.filter(([value]) => value !== undefined && signatures.includes(value));
+			expect(parses.length).toBeLessThanOrEqual(signatures.length * 2);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("rechecks a replaced signature and redacts its details when a secret is registered later", () => {
+		const { raw, obfuscator } = fixture();
+		const block: ThinkingContent = { type: "thinking", thinking: "", thinkingSignature: '{"encrypted_content":"x"}' };
+		raw.content.push(block);
+		maskAssistantMessage(obfuscator, raw);
+
+		const late = "synthetic-late-credential";
+		// Escape the key so a raw substring check would miss the reasoningDetails that JSON parsing reveals.
+		const signature = JSON.stringify({
+			reasoningDetails: [{ type: "reasoning.text", text: late }],
+			field: "reasoning",
+		}).replace("reasoningDetails", "reasoning\\u0044etails");
+		block.thinkingSignature = signature;
+		expect(maskAssistantMessage(obfuscator, raw).content[0]).toMatchObject({ thinkingSignature: signature });
+		obfuscator.registerNamedSecret("late", late);
+		expect(maskAssistantMessage(obfuscator, raw).content[0]).toMatchObject({ thinkingSignature: "reasoning" });
+		expect(block.thinkingSignature).toBe(signature);
 	});
 
 	it("projects result-only completion and rejected transports without leaking the failure cause", async () => {
