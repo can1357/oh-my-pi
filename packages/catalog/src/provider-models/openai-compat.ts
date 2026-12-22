@@ -6378,3 +6378,54 @@ export function sarvamModelManagerOptions(config?: SimpleProviderConfig): ModelM
 		},
 	});
 }
+
+// ---------------------------------------------------------------------------
+// Sidehop
+// ---------------------------------------------------------------------------
+
+/**
+ * Sidehop rows carry `context_length`, a flat `pricing` object in USD per
+ * million tokens (`input`, `output`), `capabilities.tool_calls`, and the
+ * `endpoint` the model is served on. Absent fields keep the mapped default.
+ */
+function mapSidehopModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+	reference: ModelSpec<"openai-completions"> | undefined,
+): ModelSpec<"openai-completions"> {
+	const model = mapWithBundledReference(entry, defaults, reference);
+	const pricing = isRecord(entry.pricing) ? entry.pricing : {};
+	const capabilities = isRecord(entry.capabilities) ? entry.capabilities : {};
+	return {
+		...model,
+		...(typeof capabilities.tool_calls === "boolean" ? { supportsTools: capabilities.tool_calls } : {}),
+		cost: {
+			input: toPositiveNumber(pricing.input, model.cost.input),
+			output: toPositiveNumber(pricing.output, model.cost.output),
+			cacheRead: model.cost.cacheRead,
+			cacheWrite: 0,
+		},
+	};
+}
+
+/**
+ * Sidehop model manager: OpenAI-compatible chat completions at
+ * `api.sidehop.com/v1`. `/v1/models` is public and identical for every key;
+ * it also lists non-chat rows (the `jev` decisions model is served on
+ * `/v1/decisions`), so only rows served on `/v1/chat/completions` are kept,
+ * and rows that omit `endpoint` are kept too.
+ */
+export function sidehopModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "sidehop",
+		defaultBaseUrl: "https://api.sidehop.com/v1",
+		config,
+		requireApiKey: true,
+		// Must live on the manager options, not only the KDL descriptor:
+		// `createModelManager()` prunes the bundled slice from this flag.
+		dynamicModelsAuthoritative: true,
+		filterModel: entry => entry.endpoint === undefined || entry.endpoint === "/v1/chat/completions",
+		mapModel: mapSidehopModel,
+	});
+}

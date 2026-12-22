@@ -1,0 +1,11 @@
+auth "sidehop" {
+	name "Sidehop"
+	login "api-key" {
+		auth-url "https://sidehop.com/dashboard/keys/"
+		instructions "Create or copy your API key from the Sidehop dashboard"
+		prompt "Paste your Sidehop API key" placeholder="sk-sidehop-..."
+		// Validate against inference, not /models: Sidehop's models endpoint is
+		// public and accepts any bearer, while chat rejects a wrong key with 401.
+		validate "chat-completions" label="Sidehop" base-url="https://api.sidehop.com/v1" model="gpt-oss-20b"
+	}
+}

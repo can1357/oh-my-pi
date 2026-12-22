@@ -1,0 +1,15 @@
+// Sidehop (sidehop.com): an OpenAI-compatible inference API at
+// api.sidehop.com/v1 serving open-weight chat models (DeepSeek, Kimi, GLM,
+// Qwen, MiniMax, Gemma, gpt-oss) and uncensored/abliterated variants.
+// Every key can call every listed model, so `/v1/models` is the whole roster.
+// Docs: https://sidehop.com/docs/  Pricing: https://sidehop.com/pricing/
+
+provider "sidehop" {
+	default-model "glm-5.3"
+	env "SIDEHOP_API_KEY"
+	dynamic-models-authoritative #true
+	// Sidehop rows carry their own context window, prices, and tool support;
+	// same-id rows from other hosts describe different deployments.
+	skip-cross-provider-reference-fills #true
+	discovery label="Sidehop"
+}

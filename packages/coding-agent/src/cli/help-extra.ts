@@ -64,6 +64,7 @@ export function getExtraHelpText(): string {
   OTARI_BASE_URL             - Otari API root (EU or self-hosted, e.g. https://host/api/v1)
   VERDA_INFERENCE_API_KEY    - Verda Inference models
   SARVAM_API_KEY             - Sarvam Token Factory models
+  SIDEHOP_API_KEY            - Sidehop models (open-weight and uncensored)
 
   ${chalk.dim("# Cloud Providers")}
   AWS_PROFILE                - AWS Bedrock (or AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY)
