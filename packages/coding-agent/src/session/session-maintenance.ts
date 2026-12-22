@@ -3170,6 +3170,7 @@ export class SessionMaintenance {
 					loadExtraContext: compactionPrep.loadMemoryContext,
 					remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 					codexCompaction,
+					isolateCompactionTransport: true,
 				},
 				candidates,
 				onAttempt,
