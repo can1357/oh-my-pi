@@ -1,4 +1,4 @@
-import { describe, expect, it, jest } from "bun:test";
+import { describe, expect, it, jest, setSystemTime } from "bun:test";
 import { createHash } from "node:crypto";
 import { BROWSER_PAGE_PROTOCOL_TIMEOUT_MS } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { closeRelayTarget } from "@oh-my-pi/pi-coding-agent/tools/browser/orphan-registry";
@@ -2284,6 +2284,55 @@ describe("RelayBridge downloads", () => {
 		await arm(bridge, nextConn, 1);
 		expect(received(next)).toEqual(["11:complete"]);
 		expect(received(detached)).toEqual(["11:complete"]);
+	});
+
+	it("delivers the end of a download Chrome resumed after an interruption, and no late change after it", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [worker, workerConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, workerConn, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(5), tabId: 1 });
+		await fromExt(bridge, ext, { t: "download", download: item(5, { state: "interrupted", bytesReceived: 4 }) });
+		// The extension reads the item after Chrome reports the resume. A short resume has completed by then.
+		await fromExt(bridge, ext, { t: "download", download: { ...done(5), bytesReceived: 8 } });
+		await fromExt(bridge, ext, { t: "download", download: { ...done(5), bytesReceived: 8, fileSize: 8 } });
+		expect(received(worker)).toEqual(["5:in_progress", "5:interrupted", "5:complete"]);
+	});
+
+	it("keeps the resumed end of a download whose interruption an armed worker took for the next worker", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [, armedConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, armedConn, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(6), tabId: 1 });
+		await fromExt(bridge, ext, { t: "download", download: item(6, { state: "interrupted", bytesReceived: 4 }) });
+		await arm(bridge, armedConn, 1, { armed: false });
+		await fromExt(bridge, ext, { t: "download", download: done(6) });
+		const [next, nextConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, nextConn, 1);
+		expect(received(next)).toEqual(["6:complete"]);
+	});
+
+	it("keeps only where a download stands for the next worker, never a running state before its end", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [idle, idleConn] = await driveTab(bridge, ext, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(7), tabId: 1 });
+		await fromExt(bridge, ext, { t: "download", download: item(7, { state: "interrupted", bytesReceived: 4 }) });
+		// A running state handed over after the interruption would read as Chrome resuming the download.
+		await arm(bridge, idleConn, 1);
+		expect(received(idle)).toEqual(["7:in_progress", "7:interrupted", "7:interrupted"]);
+	});
+
+	it("hands no download kept past the hold to a worker that arms the tab later", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		await driveTab(bridge, ext, 1);
+		await fromExt(bridge, ext, { t: "download", download: done(8), tabId: 1 });
+		setSystemTime(new Date(Date.now() + 6 * 60_000));
+		try {
+			const [next, nextConn] = await driveTab(bridge, ext, 1);
+			await arm(bridge, nextConn, 1);
+			expect(received(next)).toEqual([]);
+		} finally {
+			setSystemTime();
+		}
 	});
 
 	it("keeps a late change to a download an armed worker took from the next worker", async () => {
