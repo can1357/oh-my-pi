@@ -1164,11 +1164,15 @@ export class Agent {
 	 * `systemPrompt` defaults to the live agent prompt so the side request hits the
 	 * same cached prefix as the main loop. A caller that must pin a different prompt
 	 * passes it explicitly, and gives up that prefix.
+	 *
+	 * `targetModel` is the model the request goes to when that is not the active one, as when compaction runs on its own
+	 * model: the provider transform then fits media to that model's limits.
 	 */
 	buildSideRequestContext(
 		llmMessages: Message[],
 		systemPrompt: string[] = this.#state.systemPrompt,
 		signal?: AbortSignal,
+		targetModel?: Model,
 	): Promise<Context> {
 		return this.#buildRequestContext(llmMessages, systemPrompt, signal, "side");
 	}
@@ -1209,10 +1213,11 @@ export class Agent {
 		let context: Context = { systemPrompt, messages, tools };
 		// Attach sent definitions before the transform so a request-size clamp in it measures them.
 		context = this.#sentToolDefinitions.withInactiveTools(context, standby);
-		if (this.#transformProviderContext) context = await this.#transformProviderContext(context, model, signal);
-		if (purpose === "side") return this.#sentToolDefinitions.withInactiveTools(context, context.inactiveTools);
-		if (!ownedDialect || !context.tools?.length) return context;
-		return { messages: encodeInbandToolHistory(context.messages, ownedDialect, context.tools, model) };
+		if (this.#transformProviderContext) {
+			context = await this.#transformProviderContext(context, targetModel ?? model, signal);
+		}
+		context = this.#sentToolDefinitions.withInactiveTools(context, context.inactiveTools);
+		return context;
 	}
 
 	subscribe(fn: (e: AgentEvent) => void): () => void {
