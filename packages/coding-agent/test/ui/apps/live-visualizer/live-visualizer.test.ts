@@ -13,6 +13,7 @@ test("the live visualizer shows ASCII key names for mute and end", () => {
 			onStop: () => {},
 			onToggleMute: () => {},
 			onPickDevice: () => {},
+			onPickModel: () => {},
 		});
 	const rows = paintAppRows(view, env, 100);
 	expect(rows.find(row => row.includes("mute"))).toContain("Space mute · Esc end");
@@ -28,6 +29,7 @@ test("native device icons open the corresponding picker and track the selected d
 			onStop: () => {},
 			onToggleMute: () => {},
 			onPickDevice: kind => void picked.push(kind),
+			onPickModel: () => void picked.push("model"),
 		}),
 	);
 	for (const { key, icon, aria } of [
@@ -41,6 +43,12 @@ test("native device icons open the corresponding picker and track the selected d
 		ui.click("button", key);
 	}
 	expect(picked).toEqual(["input", "output"]);
+	// Nothing to pick until the call has a voice model (never on a custom endpoint).
+	expect(() => ui.node("button", "model")).toThrow();
+	model.setVoiceModel("Grok Voice 3.0");
+	expect(ui.node("button", "model").p.text).toBe("Grok Voice 3.0");
+	ui.click("button", "model");
+	expect(picked.at(-1)).toBe("model");
 	model.setDevices({ input: "Desk Mic", output: "Headphones" });
 	expect(ui.node("button", "mic").p.title).toContain("Desk Mic");
 	expect(ui.node("button", "speaker").p.title).toContain("Headphones");
@@ -55,7 +63,14 @@ appSuite({
 		const noop = () => {};
 		return {
 			view: () =>
-				LiveVisualizer({ model, onStop: noop, onToggleMute: noop, onPickDevice: noop, stopKeys: ["ctrl+l"] }),
+				LiveVisualizer({
+					model,
+					onStop: noop,
+					onToggleMute: noop,
+					onPickDevice: noop,
+					onPickModel: noop,
+					stopKeys: ["ctrl+l"],
+				}),
 			steps: {
 				"phase listening": () => model.setPhase("listening"),
 				"input level 0.4": () => model.setInputLevel(0.4),

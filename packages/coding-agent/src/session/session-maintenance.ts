@@ -2982,16 +2982,19 @@ export class SessionMaintenance {
 			// Speculative compaction failures are non-fatal: every consumer checks the live model, and a false hit
 			// only moves this cycle to the next configured method. Errors with no
 			// HTTP status classify by message text, so an unrecognised transient
-			// failure costs the same single early fallback.
+			// failure costs the same single early fallback. A native failure the
+			// provider transport already retried spent its retry budget, as in the
+			// blocking pass (#21885), so a transient cause does not keep it either.
 			// Native failures arrive wrapped in NativeCompactionError. Endpoint failures
 			// arrive unwrapped.
 			if (
 				method === "remote" &&
 				model &&
 				!controller.signal.aborted &&
-				!AIError.retriable(
-					AIError.classify(error instanceof NativeCompactionError ? error.cause : error, model.api),
-				)
+				((error instanceof NativeCompactionError && error.transportRetried) ||
+					!AIError.retriable(
+						AIError.classify(error instanceof NativeCompactionError ? error.cause : error, model.api),
+					))
 			) {
 				this.#failedRemoteSpeculation = remoteKey;
 			}
