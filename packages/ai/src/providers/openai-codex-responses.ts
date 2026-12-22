@@ -4215,7 +4215,8 @@ async function getOrCreateCodexWebSocketConnection(
 		if (!state.connection.matchesAuth(headerRecord)) {
 			state.connection.close("token-refresh");
 			resetCodexWebSocketAppendState(state);
-		} else if (!state.connection.isBusy() && !state.connection.matchesRoute(headerRecord, state.canAppend === true)) {
+		} else if (!state.connection.matchesRoute(headerRecord, state.canAppend === true)) {
+			if (state.connection.isReserved()) throw new CodexWebSocketBusyError("websocket reserved for another route");
 			state.connection.close("routing-change");
 			resetCodexWebSocketAppendState(state);
 		} else if (state.connection.isHealthyForReuse()) {

@@ -172,6 +172,31 @@ describe("provider prompt-cache key session affinity", () => {
 		expect(handshakes).toHaveLength(4);
 		expect(handshakes.at(-1)?.get("session-id")).toBe(root);
 		expect(handshakes.at(-1)?.get("x-client-request-id")).toBe(reopened.getSessionId());
+		await resumed.dispose();
+
+		const pinned = await kit.start({
+			model: undefined,
+			sessionManager: await SessionManager.open(file, cwd, undefined, options),
+			providerSessionId: "pinned",
+			getApiKey: () => token,
+		});
+		await pinned.prompt("Pinned fork");
+		expect(handshakes).toHaveLength(5);
+		expect(handshakes.at(-1)?.get("session-id")).toBe("pinned");
+		expect(handshakes.at(-1)?.get("x-client-request-id")).toBe("pinned");
+		expect(requests.at(-1)?.prompt_cache_key).toBe(root);
+		await pinned.dispose();
+
+		const memory = SessionManager.inMemory(cwd);
+		const ephemeral = await kit.start({ model, sessionManager: memory, getApiKey: () => token });
+		const parent = ephemeral.sessionId;
+		await ephemeral.prompt("In memory");
+		expect(await ephemeral.fork(memory.getLeafId()!)).toBe(true);
+		await ephemeral.prompt("Continue in memory");
+		expect(ephemeral.sessionId).not.toBe(parent);
+		expect(handshakes.at(-1)?.get("session-id")).toBe(parent);
+		expect(handshakes.at(-1)?.get("x-client-request-id")).toBe(ephemeral.sessionId);
+		expect(requests.at(-1)?.prompt_cache_key).toBe(parent);
 	});
 
 	it("initializes a full fork with child request lineage and parent prompt-cache affinity", async () => {

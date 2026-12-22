@@ -8530,11 +8530,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** A terminal split explicitly pins the same key an in-place fork inherits from its header.
 	 * An unrelated caller-supplied prompt key must not become a Codex session header. */
 	forkCacheAffinitySessionId(model: Model): string | undefined {
-		if (model.api !== "openai-codex-responses") return undefined;
-		const header = this.sessionManager.getHeader();
-		return header?.parentSession && header.providerPromptCacheKey === this.agent.promptCacheKey
-			? header.providerPromptCacheKey
-			: undefined;
+		if (model.api !== "openai-codex-responses" || this.#providerSessionId !== undefined) return undefined;
+		const inheritedKey = this.sessionManager.getHeader()?.providerPromptCacheKey;
+		return inheritedKey === this.agent.promptCacheKey ? inheritedKey : undefined;
 	}
 
 	/** What the inherited prompt-cache key depends on: the routed model and the configured thinking selection. */

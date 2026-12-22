@@ -3306,6 +3306,25 @@ describe("openai-codex streaming", () => {
 		expect(JSON.stringify(ws.requests[1]?.input)).toContain("Answer 1");
 	});
 
+	it("sends a competing turn over SSE when the reserved socket belongs to another cache route", async () => {
+		const ws = installScriptedWebSocket();
+		const fetch = captureFetch(() => sseResponse(createStatefulCodexSse("Independent", "resp_independent")));
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("child", { fetch, cacheAffinitySessionId: "parent" });
+		const first = await runCodex(model, createCodexTestContext("First"), {
+			...options,
+			onPayload: async () => {
+				await runCodex(model, createCodexTestContext("Independent"), { ...options, cacheRetention: "none" });
+				return undefined;
+			},
+		});
+		expect(first.stopReason).toBe("stop");
+		expect(fetch.requests[0]?.headers.get("session-id")).toBe("child");
+		expect(ws.headers(0)?.["session-id"]).toBe("parent");
+		expect(ws.requests).toHaveLength(1);
+		expect(JSON.stringify(ws.requests[0]?.input)).toContain("First");
+	});
+
 	it("replaces a prewarmed websocket when the first turn changes routing hint and skips late prewarm on a busy socket", async () => {
 		const ws = installClosingWebSocket({ holdReply: true });
 		const model = createCodexTestModel(CHATGPT_BACKEND);
