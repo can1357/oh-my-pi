@@ -722,7 +722,7 @@ import { AutoParallelCoordinator } from "./auto-parallel";
 import { LeftoverProcessTracker } from "./leftover-processes";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE, TodoTracker, type TodoTrackerHost } from "./todo-tracker";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "./ttsr-coordinator";
-import { isOpenAIWireApi, PrefixEpochGuard } from "./prefix-epoch-guard";
+import { isGuardedWireApi, PrefixEpochGuard } from "./prefix-epoch-guard";
 
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/settings";
 import { cfgDisasmBackend } from "../disasm/active";
@@ -17334,7 +17334,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const isMain = options.cursorRole !== "fork" && (parent === undefined || parent === prepared.sessionId);
 		const role = isMain ? "main" : "fork";
 		prepared.cursorRole = role;
-		if (isOpenAIWireApi(model.api)) {
+		if (isGuardedWireApi(model.api)) {
 			prepared.onPayload = this.#wrapPrefixEpochGuard(model, prepared.onPayload, role);
 		}
 		const persistent = this.#persistentThinking;
@@ -17356,8 +17356,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const replacement = upstreamOnPayload ? await upstreamOnPayload(payload, requestModel, signal) : undefined;
 			const effective = replacement ?? payload;
 			const targetModel = requestModel ?? model;
-			if (isOpenAIWireApi(targetModel.api) && effective !== null && typeof effective === "object") {
+			if (isGuardedWireApi(targetModel.api) && effective !== null && typeof effective === "object") {
 				this.#prefixEpochGuard.observe({
+					api: targetModel.api,
 					modelKey: cacheModelKey(targetModel.provider, targetModel.id),
 					epoch: this.sentFormEpochFor(targetModel),
 					body: effective as Record<string, unknown>,
