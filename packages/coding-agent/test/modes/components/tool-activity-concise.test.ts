@@ -7,6 +7,7 @@ import type { ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings"
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { activityClock } from "../../../src/ui/overlays/pickers/agent-hub-model";
 import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
@@ -47,6 +48,7 @@ const text = (ctx: InteractiveModeContext) => renderTranscript(ctx).join("\n");
 const rowsWith = (ctx: InteractiveModeContext, needle: string) =>
 	renderTranscript(ctx).filter(row => row.includes(needle));
 const glyph = (status: "running" | "success" | "error") => currentTheme().symbols.symbol(`status.${status}`);
+const spinnerFrames = () => currentTheme().symbols.spinnerFrames;
 
 async function send(controller: EventController, event: unknown): Promise<void> {
 	await controller.handleEvent(event as AgentSessionEvent);
@@ -111,7 +113,7 @@ describe("concise tool activity", () => {
 		const running = rowsWith(ctx, "Listing files");
 		expect(running).toHaveLength(1);
 		expect(running[0]).toMatch(/^\d\d:\d\d:\d\d /);
-		expect(running[0]).toContain(`${glyph("running")} bash Listing files`);
+		expect(running[0]).toContain(`${spinnerFrames()[0]} bash Listing files`);
 		expect(running[0]).toMatch(/ 0s$/);
 
 		await end(controller, listCall, LIST_OUTPUT);
@@ -129,6 +131,32 @@ describe("concise tool activity", () => {
 		const settled = text(ctx);
 		for (const hidden of [LIST_OUTPUT, FILE_CONTENT, HEREDOC_BODY, "bun test", "3 pass"])
 			expect(settled).not.toContain(hidden);
+	});
+
+	it("spins the running glyph with the terminal clock, and keeps it still when spinners are off", async () => {
+		const { ctx, controller } = await streamed(listCall, readCall);
+		await start(controller, listCall);
+		await start(controller, readCall);
+		const marks = (spinnerInterval: number) => {
+			const term = createTestTerminal(() => ({ main: ctx.shell.transcript.nodes }), {
+				columns: 120,
+				spinnerInterval,
+			});
+			const shown = () => term.screen().flatMap(row => / (\S+) (?:bash|read) /.exec(row)?.[1] ?? []);
+			const before = shown();
+			term.tick(80);
+			const after = shown();
+			term.dispose();
+			return [before, after];
+		};
+
+		const [first, second] = spinnerFrames();
+		expect(marks(80)).toEqual([
+			[first, first],
+			[second, second],
+		]);
+		const still = [glyph("running"), glyph("running")];
+		expect(marks(0)).toEqual([still, still]);
 	});
 
 	it("opens every call's full card with Ctrl+O and folds back to rows", async () => {
