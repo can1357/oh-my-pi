@@ -410,7 +410,7 @@ export class ChildProcess<In extends InMask = InMask> {
 	/**
 	 * Hard-kill what a detached command left running, once the command itself
 	 * has exited (`proc.exited`). POSIX reaches the command's process group: a
-	 * descendant that moved to its own session survives. Call it right after the
+	 * descendant in a process group or session of its own survives. Call it right after the
 	 * exit, while the group's id cannot plausibly name another group.
 	 */
 	killRemaining(): void {
