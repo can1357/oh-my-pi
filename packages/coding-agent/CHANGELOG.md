@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Reading a PowerPoint deck now shows speaker notes under the slide they belong to.
+- Reading a PowerPoint deck now shows speaker notes under the slide they belong to ([#23856](https://github.com/can1357/oh-my-pi/pull/23856) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.9] - 2026-12-22
 
