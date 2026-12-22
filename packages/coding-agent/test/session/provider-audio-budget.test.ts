@@ -4,11 +4,14 @@ import type {
 	AudioContent,
 	Context,
 	Message,
+	Model,
 	ToolResultMessage,
 	UserMessage,
 	VideoReadMediaWireOutput,
 } from "@oh-my-pi/pi-ai";
 import { emptyUsage } from "@oh-my-pi/pi-ai/images/shared";
+import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { resolveDecodedAudioBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { clampProviderContextAudio } from "@oh-my-pi/pi-coding-agent/session/provider-audio-budget";
@@ -183,24 +186,7 @@ describe("clampProviderContextAudio", () => {
 		]);
 	});
 
-	it("removes a dropped user recording from the message's native replay payload", () => {
-		const attached: UserMessage = {
-			role: "user",
-			content: [{ type: "text", text: "listen to this" }, clip("take", 1000)],
-			providerPayload: { type: "openaiResponsesHistory", provider: "anthropic", items: [] },
-			timestamp: 0,
-		};
-
-		const [user] = clampProviderContextAudio({ messages: [attached, readResult("newest", 400)] }, CODEX_ASTRA)
-			.messages as [UserMessage];
-
-		expect(texts({ messages: [user] })).toEqual([
-			"listen to this|[audio omitted: provider audio limit; 1000s; source: runtime/take.wav]",
-		]);
-		expect(user.providerPayload).toBeUndefined();
-	});
-
-	it("counts and drops audio that replays from stored native history", () => {
+	it("drops audio that replays from stored native history from the serialized request", async () => {
 		// Replacement history from an older compaction replays in place of the summary's content.
 		const summary: UserMessage = {
 			role: "user",
@@ -222,21 +208,18 @@ describe("clampProviderContextAudio", () => {
 			timestamp: 0,
 		};
 
-		const [clamped] = clampProviderContextAudio({ messages: [summary, readResult("newest", 400)] }, CODEX_ASTRA)
-			.messages as [UserMessage];
+		const context = clampProviderContextAudio({ messages: [summary, readResult("newest", 400)] }, CODEX_ASTRA);
+		const { input } = await buildTransformedCodexRequestBody(
+			CODEX_ASTRA as Model<"openai-codex-responses">,
+			context,
+			{},
+		);
 
-		expect(clamped.providerPayload).toEqual({
-			type: "openaiResponsesHistory",
-			provider: CODEX_ASTRA.provider,
-			items: [
-				{
-					role: "user",
-					content: [
-						{ type: "input_text", text: "old take" },
-						{ type: "input_text", text: "[audio omitted: provider audio limit; 1000s]" },
-					],
-				},
-				{ type: "compaction", encrypted_content: "enc" },
+		expect(input?.[0]).toMatchObject({
+			role: "user",
+			content: [
+				{ type: "input_text", text: "old take" },
+				{ type: "input_text", text: "[audio omitted: provider audio limit; 1000s]" },
 			],
 		});
 	});
@@ -299,6 +282,28 @@ describe("clampProviderContextAudio", () => {
 					: [],
 			);
 
+		/** The start of an M4A as the read writes it: `ftyp`, then a movie header giving `seconds`. */
+		const m4aUrl = (seconds: number) => {
+			const header = Buffer.alloc(32 + 8 + 108);
+			header.writeUInt32BE(32, 0);
+			header.write("ftypM4A ", 4, "latin1");
+			header.writeUInt32BE(116, 32);
+			header.write("moov", 36, "latin1");
+			header.writeUInt32BE(108, 40);
+			header.write("mvhd", 44, "latin1");
+			header.writeUInt32BE(1000, 60);
+			header.writeUInt32BE(seconds * 1000, 64);
+			return `data:audio/mp4;base64,${header.toString("base64")}`;
+		};
+		const m4aResult = (id: string, audioUrl: string): ToolResultMessage => ({
+			...videoResult(id, 1, true),
+			providerMetadata: {
+				type: "video_read",
+				execution: "client",
+				output: { frames, audio: { start_seconds: 0, audio_url: audioUrl } },
+			},
+		});
+
 		it("drops a soundtrack by its own length, keeping frames or naming the range a soundtrack-only read covered", () => {
 			expect(outputs(clampProviderContextAudio({ messages: session() }, OPENAI_ASTRA))).toEqual([
 				{ frames },
@@ -306,20 +311,41 @@ describe("clampProviderContextAudio", () => {
 			]);
 		});
 
-		it("charges a compressed soundtrack its requested range, past the 20-minute recording limit", () => {
-			// A 30-minute slice goes out as M4A: no header length, and no per-recording cap on video reads.
-			const m4a: ToolResultMessage = {
-				...videoResult("v1", 1, true),
-				providerMetadata: {
-					type: "video_read",
-					execution: "client",
-					output: { frames, audio: { start_seconds: 0, audio_url: "data:audio/mp4;base64,AAAAIGZ0eXBNNEEg" } },
-				},
-			};
+		it("tells the model why a read's frames came without their soundtrack", () => {
+			const input = buildResponsesInput({
+				model: OPENAI_ASTRA,
+				context: clampProviderContextAudio({ messages: session() }, OPENAI_ASTRA),
+				strictResponsesPairing: true,
+				supportsImageDetailOriginal: false,
+			});
+			const read = input.findIndex(item => "call_id" in item && item.type === "video_read_call_output");
 
-			const clamped = clampProviderContextAudio({ messages: [videoCall("v1", 1800), m4a] }, OPENAI_ASTRA);
+			expect(input[read]).toMatchObject({ output: { frames } });
+			expect(input[read + 1]).toMatchObject({
+				role: "user",
+				content: [
+					{ type: "input_text", text: "[audio omitted: provider audio limit; 700s; source: video talk 0s–800s]" },
+				],
+			});
+		});
 
-			expect(outputs(clamped)).toEqual([{ frames }]);
+		it("keeps a compressed soundtrack that ends with the video, however long a range was asked for", () => {
+			const context: Context = { messages: [videoCall("v1", 1800), m4aResult("v1", m4aUrl(1000))] };
+			expect(clampProviderContextAudio(context, OPENAI_ASTRA)).toBe(context);
+		});
+
+		it("drops a compressed soundtrack too long to ever send", () => {
+			const context: Context = { messages: [videoCall("v1", 1800), m4aResult("v1", m4aUrl(1800))] };
+			expect(outputs(clampProviderContextAudio(context, OPENAI_ASTRA))).toEqual([{ frames }]);
+		});
+
+		it("charges a soundtrack of unknown length its requested range without calling it too long to send", () => {
+			const unknown = m4aResult("v1", "data:audio/mp4;base64,AAAAIGZ0eXBNNEEg");
+			const alone: Context = { messages: [videoCall("v1", 1800), unknown] };
+			expect(clampProviderContextAudio(alone, OPENAI_ASTRA)).toBe(alone);
+
+			const older: Context = { messages: [...alone.messages, readResult("newest", 60)] };
+			expect(outputs(clampProviderContextAudio(older, OPENAI_ASTRA))).toEqual([{ frames }]);
 		});
 
 		it("leaves soundtracks to the text summary on a model without native video reads", () => {

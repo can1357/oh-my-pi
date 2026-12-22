@@ -259,6 +259,23 @@ export function readWavLayout(bytes: Uint8Array): WavLayout | undefined {
 	return layout;
 }
 
+/**
+ * Length of an MP4/M4A from the movie header (`mvhd`) in its leading `bytes`, or undefined when they are not MP4, hold
+ * no movie header (it can trail the media) or leave the length open, as fragmented files do.
+ */
+export function readMp4DurationSeconds(bytes: Uint8Array): number | undefined {
+	const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	if (buffer.toString("latin1", 4, 8) !== "ftyp") return undefined;
+	const box = buffer.indexOf("mvhd", 8, "latin1");
+	if (box < 0 || box + 36 > buffer.byteLength) return undefined;
+	// Version 1 widens the two timestamps before the timescale, and the duration after it, to 64 bits.
+	const wide = buffer[box + 4] === 1;
+	const timescale = buffer.readUInt32BE(box + (wide ? 24 : 16));
+	const duration = wide ? Number(buffer.readBigUInt64BE(box + 28)) : buffer.readUInt32BE(box + 20);
+	const open = !wide && duration === 0xffffffff;
+	return timescale > 0 && duration > 0 && !open ? duration / timescale : undefined;
+}
+
 /** Fast in-process PCM16 WAV peak extraction without spawning ffmpeg. */
 function extractWavPcm16Waveform(bytes: Uint8Array, bins: number): number[] | undefined {
 	const layout = readWavLayout(bytes);

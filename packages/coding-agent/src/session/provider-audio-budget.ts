@@ -2,18 +2,48 @@ import type { Context, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
 import { modelSupportsVideoRead } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { type DecodedDataUri, decodeDataUri } from "@oh-my-pi/pi-ai/providers/openai-data-uri";
 import { getOpenAIResponsesHistoryItems } from "@oh-my-pi/pi-ai/utils";
-import { type AudioOmissionReason, formatAudioOmission } from "@oh-my-pi/pi-ai/utils/audio-omission";
 import { isUnresolvedBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { resolveDecodedAudioBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { MAX_AUDIO_DURATION_SEC, readWavLayout } from "../utils/audio";
+import { MAX_AUDIO_DURATION_SEC, readMp4DurationSeconds, readWavLayout } from "../utils/audio";
 import { DEFAULT_EVICTION_STEP_PERCENT, steppedExcess } from "./provider-image-budget";
 
 /** Sample rate the Responses wire assumes for headerless `audio/pcm` without one (`convertResponsesInputAudio`). */
 const DEFAULT_PCM_SAMPLE_RATE = 16_000;
 
-/** Base64 characters decoded to find a WAV's `fmt ` chunk: 3 KiB, past the `LIST`/`bext` chunks exporters lead with. */
-const WAV_HEADER_BASE64_CHARS = 4096;
+/**
+ * Base64 characters decoded to find a WAV's `fmt ` chunk or an M4A's movie header: 3 KiB, past the `LIST`/`bext`
+ * chunks exporters lead with.
+ */
+const HEADER_BASE64_CHARS = 4096;
+
+/**
+ * Why a recording left the context a request sends:
+ * - `limit`: older audio pushed the request past the model's decoded-audio budget.
+ * - `oversize`: the recording alone exceeds that budget.
+ */
+type AudioOmissionReason = "limit" | "oversize";
+
+const OMISSION_REASON_TEXT: Record<AudioOmissionReason, string> = {
+	limit: "provider audio limit",
+	oversize: "recording exceeds the provider audio limit",
+};
+
+/**
+ * The note that stands in for one recording dropped from a request. It names only that recording, so notes already
+ * sent stay byte-identical as more recordings are dropped, and its source path lets the model read it again.
+ */
+function formatAudioOmission(
+	reason: AudioOmissionReason,
+	{ durationSeconds, sourcePath }: { durationSeconds?: number; sourcePath?: string },
+): string {
+	let text = `[audio omitted: ${OMISSION_REASON_TEXT[reason]}`;
+	if (durationSeconds !== undefined && Number.isFinite(durationSeconds) && durationSeconds > 0) {
+		text += `; ${durationSeconds >= 1 ? `${Math.round(durationSeconds)}s` : "<1s"}`;
+	}
+	if (sourcePath) text += `; source: ${sourcePath}`;
+	return `${text}]`;
+}
 
 /** Where a recording sits in the message the request sends. */
 type RecordingSite =
@@ -37,10 +67,10 @@ interface Recording {
 }
 
 /**
- * Seconds of audio in a payload without a probed duration. Headerless PCM gives it by its sample rate and a WAV by its
- * `fmt ` byte rate, whatever its MIME label. Any other encoding (no ffprobe) is charged {@link MAX_AUDIO_DURATION_SEC},
- * the longest recording `read` attaches and OpenAI accepts: its size bounds nothing, since a low bitrate decodes to far
- * more than any fixed ratio assumes.
+ * Seconds of audio in a payload without a probed duration. Headerless PCM gives it by its sample rate, a WAV by its
+ * `fmt ` byte rate and an M4A by its movie header, whatever its MIME label. Any other encoding (no ffprobe) is charged
+ * {@link MAX_AUDIO_DURATION_SEC}, the longest recording `read` attaches and OpenAI accepts: its size bounds nothing,
+ * since a low bitrate decodes to far more than any fixed ratio assumes.
  */
 function payloadSeconds(
 	base64: string,
@@ -51,13 +81,16 @@ function payloadSeconds(
 	if (mimeType.split(";")[0]!.trim().toLowerCase() === "audio/pcm") {
 		return { seconds: bytes / (2 * (pcmSampleRate ?? DEFAULT_PCM_SAMPLE_RATE)), estimated: false };
 	}
-	const wav = readWavLayout(Buffer.from(base64.slice(0, WAV_HEADER_BASE64_CHARS), "base64"));
+	const header = Buffer.from(base64.slice(0, HEADER_BASE64_CHARS), "base64");
+	const wav = readWavLayout(header);
 	if (wav && wav.byteRate > 0) {
 		// A streamed or unfinalised WAV declares no data size; decoders read it to the end.
 		const available = wav.dataOffset < 0 ? bytes : bytes - wav.dataOffset;
 		const dataBytes = wav.dataSize > 0 ? Math.min(wav.dataSize, available) : available;
 		return { seconds: Math.max(0, dataBytes) / wav.byteRate, estimated: false };
 	}
+	const mp4Seconds = readMp4DurationSeconds(header);
+	if (mp4Seconds !== undefined) return { seconds: mp4Seconds, estimated: false };
 	return { seconds: MAX_AUDIO_DURATION_SEC, estimated: true };
 }
 
@@ -74,16 +107,15 @@ function videoReadCall(id: unknown, video: unknown, start: unknown, end: unknown
 }
 
 /**
- * Length of a `video_read` soundtrack: exact from its own WAV header; for a compressed one (long slices go out as M4A),
- * the requested range, which the read clamps to the video's end. That range is an upper bound with no 20-minute cap,
- * so it may be judged too long to send.
+ * Length of a `video_read` soundtrack: exact from its own header, else the requested range. The read clamps that range
+ * to the video's end, so it only bounds the length and never makes the soundtrack too long to send.
  */
 function soundtrackSeconds(
 	audio: DecodedDataUri,
 	call: VideoReadCall | undefined,
 ): { seconds: number; estimated: boolean } {
 	const length = payloadSeconds(audio.data, audio.mimeType, undefined);
-	return length.estimated && call ? { seconds: call.seconds, estimated: false } : length;
+	return length.estimated && call ? { seconds: call.seconds, estimated: true } : length;
 }
 
 /** Every recording `context` sends, oldest first, charged at `bytesPerSecond`. */
@@ -234,27 +266,41 @@ function chooseEvictions(
 function rewriteMessage(message: Message, notes: ReadonlyArray<[RecordingSite, string]>): Message {
 	if (message.role === "assistant") return message;
 	if (message.role !== "toolResult" && message.providerPayload?.type === "openaiResponsesHistory") {
-		const items = [...message.providerPayload.items];
-		let replayed = false;
+		const items: Array<Record<string, unknown>> = [];
+		const replayNotes = new Map<number, Array<[RecordingSite, string]>>();
 		for (const [site, text] of notes) {
-			const item = site.kind === "replay" || site.kind === "replaySoundtrack" ? items[site.itemIndex] : undefined;
-			if (!item) continue;
-			replayed = true;
-			if (site.kind === "replaySoundtrack") {
-				const output = item.output;
-				// A read may return frames alone; one that returned only audio says why it has none.
-				const kept =
-					isRecord(output) && Array.isArray(output.frames) && output.frames.length > 0
-						? { frames: output.frames }
-						: text;
-				items[site.itemIndex] = { ...item, output: kept };
-			} else if (site.kind === "replay" && Array.isArray(item.content)) {
-				const content = [...item.content];
-				content[site.partIndex] = { type: "input_text", text };
-				items[site.itemIndex] = { ...item, content };
-			}
+			if (site.kind !== "replay" && site.kind !== "replaySoundtrack") continue;
+			const itemNotes = replayNotes.get(site.itemIndex);
+			if (itemNotes) itemNotes.push([site, text]);
+			else replayNotes.set(site.itemIndex, [[site, text]]);
 		}
-		if (replayed) return { ...message, providerPayload: { ...message.providerPayload, items } };
+		for (let itemIndex = 0; itemIndex < message.providerPayload.items.length; itemIndex++) {
+			const item = message.providerPayload.items[itemIndex]!;
+			const itemNotes = replayNotes.get(itemIndex);
+			if (!itemNotes) {
+				items.push(item);
+				continue;
+			}
+			const content = Array.isArray(item.content) ? [...item.content] : undefined;
+			for (const [site, text] of itemNotes) {
+				if (site.kind === "replay" && content) {
+					content[site.partIndex] = { type: "input_text", text };
+				} else if (site.kind === "replaySoundtrack") {
+					const frames = isRecord(item.output) && Array.isArray(item.output.frames) ? item.output.frames : [];
+					if (frames.length === 0) {
+						items.push({ ...item, output: text });
+					} else {
+						// The output has no field for text, so the note follows it as a message.
+						items.push(
+							{ ...item, output: { frames } },
+							{ type: "message", role: "user", content: [{ type: "input_text", text }] },
+						);
+					}
+				}
+			}
+			if (content) items.push({ ...item, content });
+		}
+		if (replayNotes.size > 0) return { ...message, providerPayload: { ...message.providerPayload, items } };
 	}
 	const blockNotes = new Map<number, string>();
 	let soundtrackNote: string | undefined;
@@ -273,9 +319,12 @@ function rewriteMessage(message: Message, notes: ReadonlyArray<[RecordingSite, s
 				return { ...message, content };
 			}
 			const output = message.providerMetadata.output;
-			// A read may return frames alone; one that returned only audio says why it has none.
-			const kept = typeof output === "object" && output.frames?.length ? { frames: output.frames } : soundtrackNote;
-			return { ...message, content, providerMetadata: { ...message.providerMetadata, output: kept } };
+			// Frames stay, with the note sent after them; a read that returned only audio says why it has none.
+			const kept =
+				typeof output === "object" && output.frames?.length
+					? { output: { frames: output.frames }, note: soundtrackNote }
+					: { output: soundtrackNote };
+			return { ...message, content, providerMetadata: { ...message.providerMetadata, ...kept } };
 		}
 		// The dropped audio must not return through a native replay of the original message.
 		case "user":
