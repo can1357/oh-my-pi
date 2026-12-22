@@ -615,7 +615,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 			workPoolItemId = item.id;
 			const owner = this.#workPoolReservations.get(item.id);
 			if (owner !== undefined) {
-				// A bridge can run one call twice; the repeat's error must not release what the first run reserved.
+				// A bridge can run one call twice; while the first run is in its hook, the repeat's error must not release its key.
 				if (owner === toolCallId) this.retireReservationOwners(toolCallId);
 				throw new Error(`workpool item ${item.index} was already submitted`);
 			}

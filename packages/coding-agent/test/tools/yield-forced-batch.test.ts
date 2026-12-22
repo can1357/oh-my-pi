@@ -329,6 +329,43 @@ describe("workpool yields under the forced last reminder", () => {
 		},
 	);
 
+	it("keeps a key reserved when its bridged call is sent again while the first is still in its hook", async () => {
+		const reserved = Promise.withResolvers<void>();
+		const hook = Promise.withResolvers<void>();
+		class HoldFirst extends YieldTool {
+			override async execute(...args: Parameters<YieldTool["execute"]>) {
+				const result = await super.execute(...args);
+				reserved.resolve();
+				await hook.promise;
+				return result;
+			}
+		}
+		const owner: { session?: AgentSession } = {};
+		const yieldTool = new HoldFirst(toolSession(owner, 2));
+		const { session } = harness.create({ tools: [yieldTool], agent: { getToolContext: toolContext } });
+		owner.session = session;
+		const handlers = new CursorExecHandlers({
+			cwd: harness.cwd,
+			tools: new Map([["yield", yieldTool]]),
+			emitEvent: event => session.agent.emitExternalEvent(event),
+		});
+		const send = (toolCallId: string) =>
+			handlers.mcp({
+				name: "yield",
+				toolName: "yield",
+				providerIdentifier: "pi-agent",
+				toolCallId,
+				args: { key: 1, data: "one" },
+				rawArgs: {},
+			});
+		const first = send("a");
+		await reserved.promise;
+		expect((await send("a")).isError).toBe(true);
+		hook.resolve();
+		expect((await first).isError).toBe(false);
+		expect((await send("b")).isError).toBe(true);
+	});
+
 	function toolContext(toolCall?: ToolCallContext): AgentToolContext {
 		return {
 			sessionManager: SessionManager.inMemory(harness.cwd),
