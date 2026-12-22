@@ -420,6 +420,7 @@ behavior {
 		limits "k3-256k" max-tokens=131072
 		limits "k3.1-pro" max-tokens=131072
 		limits "k3.1-pro-highspeed" max-tokens=131072
+		limits "k3.2-flash" max-tokens=131072
 		limits "kimi-for-coding" max-tokens=32768
 		limits "kimi-for-coding-highspeed" max-tokens=32768
 	}
@@ -429,6 +430,7 @@ behavior {
 		limits "k3-256k" max-tokens=131072
 		limits "k3.1-pro" max-tokens=131072
 		limits "k3.1-pro-highspeed" max-tokens=131072
+		limits "k3.2-flash" max-tokens=131072
 		limits "kimi-for-coding" max-tokens=32768
 		limits "kimi-for-coding-highspeed" max-tokens=32768
 	}
