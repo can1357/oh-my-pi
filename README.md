@@ -430,6 +430,7 @@ Twenty-five backends. Pin one, or let `auto` walk the chain in order.
 | `tinyfish`   | `TINYFISH_API_KEY`                        |
 | `keenable`   | `KEENABLE_API_KEY` (keyless fallback)     |
 | `sofya`      | `SOFYA_API_KEY`                           |
+| `context`    | `CONTEXT_DEV_API_KEY`                     |
 | `jina`       | `JINA_API_KEY`                            |
 | `kagi`       | `KAGI_API_KEY`                            |
 | `tavily`     | `TAVILY_API_KEY`                          |

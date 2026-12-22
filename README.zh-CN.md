@@ -427,6 +427,7 @@ modelRoles:
 | `tinyfish`   | `TINYFISH_API_KEY`                        |
 | `keenable`   | `KEENABLE_API_KEY`（可无密钥回退）        |
 | `sofya`      | `SOFYA_API_KEY`                           |
+| `context`    | `CONTEXT_DEV_API_KEY`                     |
 | `jina`       | `JINA_API_KEY`                            |
 | `kagi`       | `KAGI_API_KEY`                            |
 | `tavily`     | `TAVILY_API_KEY`                          |
