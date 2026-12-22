@@ -4,7 +4,8 @@
  * drawn like the agent's own output behind an accent rail. A muted head line carries the message; the answer
  * follows as Markdown (never the `<inject>` markup), then the request it passed to the agent and where that
  * stands. Main's transcript does not show that request again. Its rail is the accent color, the success color
- * once a request it passed reached main.
+ * once a request it passed reached main. Folded, it is one line, plus the request when main got one: that line is
+ * then the only place the transcript shows it.
  *
  * Terminal look: `omp.btw.aside` (`src/ui/styles/messages/btw-aside.ts`); Tern: `btw-aside.css`.
  */
@@ -29,6 +30,12 @@ export interface BtwAsideProps {
 	readonly turn: Accessor<Pick<BtwHistoryTurn, "question" | "answer" | "status" | "error">>;
 	readonly delivery: Accessor<BtwAsideDelivery | undefined>;
 	readonly handBack: Accessor<BtwAsideHandBack | undefined>;
+	readonly folded: Accessor<boolean>;
+	/** The key that folds or opens this card, as shown; empty when it acts on another card or is unbound. */
+	readonly foldKey: Accessor<string>;
+	/** Whether the surface takes clicks on icons (Tern); a terminal shows the key instead. */
+	readonly native: Accessor<boolean>;
+	readonly toggle: () => void;
 }
 
 const HAND_BACK_NOTE: Readonly<Record<BtwAsideHandBack, string>> = {
@@ -84,24 +91,96 @@ export function BtwAside(props: BtwAsideProps): JSXNode {
 	// Its rail turns `success` once the request it passed reached main.
 	const passed = (): boolean => props.delivery() === "sent" && answerParts(props.turn().answer).request !== undefined;
 	return (
-		<col role="omp.btw.aside" tone={() => (passed() ? "success" : undefined)} gap="sm">
+		<col
+			role="omp.btw.aside"
+			tone={() => (passed() ? "success" : undefined)}
+			gap="sm"
+			onAction={action => {
+				if (action === "aside-toggle") props.toggle();
+			}}
+		>
 			{() => {
 				const turn = props.turn();
 				const { prose, request } = answerParts(turn.answer);
 				const running = turn.status === "running";
 				const handBack = props.handBack();
 				const delivery = request === undefined ? undefined : props.delivery();
+				const note: TspSpan | undefined = handBack
+					? { s: "dim", t: HAND_BACK_NOTE[handBack] }
+					: delivery
+						? DELIVERY_NOTE[delivery]
+						: undefined;
+				const requestLine = request !== undefined && (
+					<text
+						key="request"
+						role="omp.btw.aside.request"
+						wrap="word"
+						spans={[
+							{ s: "accent", t: "→ " },
+							{ s: "muted", t: sanitizeDisplayText(request) },
+						]}
+					/>
+				);
+				const label = `${currentTheme().symbols.symbol("btw.aside")} aside`.trimStart();
+				const native = props.native();
+				const foldKey = props.foldKey();
+				const hint = (verb: string): JSXNode =>
+					!native &&
+					foldKey !== "" && <text key="hint" shrink={0} spans={[{ s: "dim", t: `${foldKey} ${verb}` }]} />;
+				if (props.folded()) {
+					const sent = delivery === "sent" && !handBack;
+					const status: TspSpan | undefined =
+						note ?? (turn.status === "error" ? { s: "error", t: "Failed" } : undefined);
+					return [
+						<row
+							key="folded"
+							role="omp.btw.aside.folded"
+							gap="sm"
+							align="center"
+							title={native ? `Show this aside${foldKey && `  ${foldKey}`}` : undefined}
+							actions={{ click: "aside-toggle" }}
+						>
+							{native && <icon key="chev" name="chev-r" shrink={0} />}
+							<text
+								key="question"
+								role="omp.btw.aside.question"
+								lines={1}
+								truncate="end"
+								spans={[
+									{ s: "accent", t: label },
+									{ s: "muted", t: `  ${sanitizeDisplayText(turn.question).replace(/\s+/g, " ").trim()}` },
+								]}
+							/>
+							{running && <spinner key="spinner" />}
+							{status && !sent && <text key="note" role="omp.btw.aside.note" shrink={0} spans={[status]} />}
+							{hint("expand")}
+						</row>,
+						sent && requestLine,
+					];
+				}
 				const out: JSXNode[] = [
 					<row key="head" role="omp.btw.aside.head" gap="sm" align="center">
 						<text
 							role="omp.btw.aside.question"
 							wrap="word"
 							spans={[
-								{ s: "accent", t: `${currentTheme().symbols.symbol("btw.aside")} aside`.trimStart() },
+								{ s: "accent", t: label },
 								{ s: "muted", t: `  ${sanitizeDisplayText(turn.question)}` },
 							]}
 						/>
 						{running && <spinner key="spinner" />}
+						{native && (
+							<row key="tools" role="omp.btw.aside.tools" align="center" gap="xs">
+								<icon
+									key="fold"
+									role="omp.btw.aside.tool"
+									name="minus"
+									title={`Minimize${foldKey && `  ${foldKey}`}`}
+									actions={{ click: "aside-toggle" }}
+								/>
+							</row>
+						)}
+						{hint("minimize")}
 					</row>,
 				];
 				if (prose)
@@ -113,18 +192,7 @@ export function BtwAside(props: BtwAsideProps): JSXNode {
 							stream={running ? true : undefined}
 						/>,
 					);
-				if (request !== undefined)
-					out.push(
-						<text
-							key="request"
-							role="omp.btw.aside.request"
-							wrap="word"
-							spans={[
-								{ s: "accent", t: "→ " },
-								{ s: "muted", t: sanitizeDisplayText(request) },
-							]}
-						/>,
-					);
+				if (requestLine) out.push(requestLine);
 				if (turn.status === "error" && turn.error)
 					out.push(
 						<text
@@ -134,11 +202,6 @@ export function BtwAside(props: BtwAsideProps): JSXNode {
 							spans={[{ s: "error", t: sanitizeDisplayText(turn.error) }]}
 						/>,
 					);
-				const note = handBack
-					? { s: "dim", t: HAND_BACK_NOTE[handBack] }
-					: delivery
-						? DELIVERY_NOTE[delivery]
-						: undefined;
 				if (note) out.push(<text key="note" role="omp.btw.aside.note" spans={[note]} />);
 				return out;
 			}}
