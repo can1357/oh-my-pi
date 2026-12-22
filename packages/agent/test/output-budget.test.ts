@@ -106,8 +106,7 @@ describe("fitOutputTokensToContextWindow", () => {
 				maxTokens: 524_288,
 			});
 			const context: Context = { messages: [reported(536_717, 1)] };
-			const requested =
-				fitOutputTokensToContextWindow(ember, context, undefined, tokenizer).maxTokens ?? ember.maxTokens;
+			const requested = fitOutputTokensToContextWindow(ember, context, undefined, tokenizer).maxTokens ?? 524_288;
 			expect(536_849 + requested).toBeLessThanOrEqual(1_048_576);
 		},
 	);
