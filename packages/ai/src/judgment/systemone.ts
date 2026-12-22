@@ -28,6 +28,10 @@
  *   go in a top-level array of base64 data URLs. Drex also rejects any text
  *   holding a base64 media data URL, so each one in `state`, `instructions` or
  *   `criteria` is replaced by a description (see {@link describeMediaDataUrls}).
+ * - `ollama-systemone`: local Ollama and Ollama Cloud at
+ *   `POST {baseUrl}/v1/systemone`. The same body; images are a top-level array
+ *   of bare base64 strings, as Ollama does not accept data URLs. Box questions
+ *   are not part of the API.
  * - `subq-systemone`: SubQ Snap at `POST {baseUrl}/v1/systemone`. The same
  *   typed body as System One; images are top-level `{ mediaType, base64 }`
  *   objects rather than assets, data URLs, or `image_url` parts. Box questions
@@ -120,12 +124,17 @@ interface SystemOneImageAsset {
 	data_base64: string;
 }
 
+/** The image's bytes as padded standard base64, which strict decoders require. */
+function canonicalBase64(image: ImageContent): string {
+	return Buffer.from(image.data, "base64").toString("base64");
+}
+
 function encodeSystemOneImage(image: ImageContent): SystemOneImageAsset {
 	const mimeType = image.mimeType.toLowerCase();
 	return {
 		type: "image",
 		format: mimeType === "image/png" ? "png" : "jpeg",
-		data_base64: Buffer.from(image.data, "base64").toString("base64"),
+		data_base64: canonicalBase64(image),
 	};
 }
 
@@ -186,13 +195,36 @@ export const typesafeWire: JudgmentWire = {
 	},
 };
 
-/** Question ids every OpenRouter decision model takes; some (Gemini Decision) reject any other. */
+/** Question ids every OpenRouter decision model and Ollama Cloud take; some (Gemini Decision) reject any other. */
 const PORTABLE_QUESTION_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** Whether `questions` travel under their positions because an id of theirs is not portable. Ids never reach the model. */
 function needsQuestionKeys(questions: Questions): boolean {
 	for (const id in questions) if (!PORTABLE_QUESTION_ID.test(id)) return true;
 	return false;
+}
+
+/** {@link wireQuestions} under ids the server takes: the caller's, or positions when one is not portable. */
+function portableQuestions(questions: Questions): Record<string, WireQuestion> {
+	const wire = wireQuestions(questions);
+	if (!needsQuestionKeys(questions)) return wire;
+	const keyed: Record<string, WireQuestion> = {};
+	let index = 0;
+	for (const id in wire) keyed[questionKey(index++)] = wire[id];
+	return keyed;
+}
+
+/** Decodes the response to a {@link portableQuestions} request back under the caller's ids. */
+function decodePortable(payload: unknown, request: JudgmentRequest): DecodedJudgment | undefined {
+	const decoded = decodeSystemOne(payload);
+	if (!decoded || !needsQuestionKeys(request.questions)) return decoded;
+	const answers: Record<string, unknown> = idMap();
+	let index = 0;
+	for (const id in request.questions) {
+		const answer = decoded.answers[questionKey(index++)];
+		if (answer !== undefined) answers[id] = answer;
+	}
+	return { ...decoded, answers, refused: refusedQuestions(answers) };
 }
 
 /**
@@ -214,24 +246,9 @@ export const openrouterDecisionsWire: JudgmentWire = {
 		}));
 		let state = request.state;
 		if (imageParts.length) state = Array.isArray(state) ? [...state, ...imageParts] : [state, ...imageParts];
-		const questions = wireQuestions(request.questions);
-		if (!needsQuestionKeys(request.questions)) return { state, model, questions };
-		const keyed: Record<string, WireQuestion> = {};
-		let index = 0;
-		for (const id in questions) keyed[questionKey(index++)] = questions[id];
-		return { state, model, questions: keyed };
+		return { state, model, questions: portableQuestions(request.questions) };
 	},
-	decode(payload, request) {
-		const decoded = decodeSystemOne(payload);
-		if (!decoded || !needsQuestionKeys(request.questions)) return decoded;
-		const answers: Record<string, unknown> = idMap();
-		let index = 0;
-		for (const id in request.questions) {
-			const answer = decoded.answers[questionKey(index++)];
-			if (answer !== undefined) answers[id] = answer;
-		}
-		return { ...decoded, answers, refused: refusedQuestions(answers) };
-	},
+	decode: decodePortable,
 };
 
 /** Stencil Cloud's System One route: the OpenRouter Decisions dialect posted to `/v1/systemone`. */
@@ -336,6 +353,30 @@ export const naceWire: JudgmentWire = {
 			},
 			model,
 		),
+};
+
+/**
+ * Decision models on a local Ollama server or Ollama Cloud (`clef`, `nimble`).
+ * https://docs.ollama.com/api/systemone
+ */
+export const ollamaWire: JudgmentWire = {
+	// A provider base URL override may name the OpenAI-compatible `/v1` or native `/api` root;
+	// System One sits at the server root's `/v1`.
+	target: (baseUrl, _model, key) => ({ url: `${baseUrl.replace(/\/(?:v1|api)$/, "")}/v1/systemone`, token: key }),
+	decode: decodePortable,
+	// The server takes 32 MiB per request including base64 and JSON. Ollama Cloud's tighter bounds are
+	// `judgment-image-input` rules.
+	images: {
+		mimeTypes: ["image/png", "image/jpeg", "image/webp"],
+		maxTotalBytes: 23 * 1024 * 1024,
+	},
+	ignoresImageDetail: true,
+	encode: (request, model) => ({
+		state: request.state,
+		model,
+		questions: portableQuestions(request.questions),
+		...(request.images?.length ? { images: request.images.map(canonicalBase64) } : {}),
+	}),
 };
 
 /**
