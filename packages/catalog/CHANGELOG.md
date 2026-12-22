@@ -11,6 +11,9 @@
 
 - Ollama Cloud and local Ollama decision models such as `clef-2:35b-a3b` are now listed as judge models instead of chat models ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
 - Devin's quota tiers list SWE-2.1, SWE-2 and SWE-2 Flash as the pool Pro, Max and Teams plans do not meter ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix)).
+- New dated DeepSeek V4.1 Flash snapshots on Alibaba Token Plan now get their 1M context window and 384K output limit, so auto-compaction works on them ([#23593](https://github.com/can1357/oh-my-pi/pull/23593) by [@niteshmanav](https://github.com/niteshmanav)).
+- Fixed GitHub Copilot `mai-code-2-flash` failing with HTTP 400 on MCP routing hints and other requests that set a temperature ([#23876](https://github.com/can1357/oh-my-pi/issues/23876)).
+- Fixed auto-compaction never running, and images not being sent, on a Claude model newer than your omp version ([#23844](https://github.com/can1357/oh-my-pi/pull/23844) by [@will-bogusz](https://github.com/will-bogusz))
 ### Changed
 
 - The `slow` and `advisor` roles now default to GPT-6.3 Astra on Codex logins, and to GPT-6.2 Sol instead of GPT-5.6 Sol elsewhere. Both try Kimi K3.1 Pro before K3.
