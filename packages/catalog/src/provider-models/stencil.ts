@@ -3,7 +3,7 @@ import { providerBaseUrl, seedModels } from "../compat/providers";
 import { fetchOpenAICompatibleModels, type OpenAICompatibleModelRecord } from "../discovery/openai-compatible";
 import type { ModelManagerOptions } from "../model-manager";
 import { getBundledModels } from "../models";
-import type { Api, Model, ModelSpec } from "../types";
+import type { Api, Model, ModelSpec, RemoteCompactionConfig } from "../types";
 import { normalizeStencilCloudOrigin, STENCIL_PROVIDER, stencilModelBaseUrl } from "../wire/stencil-cloud";
 import { createReferenceResolver, toModelSpec } from "./bundled-references";
 import { resolveModelCacheProviderId } from "./cache-provider-id";
@@ -33,9 +33,24 @@ function listPriceCost(entry: OpenAICompatibleModelRecord): ModelSpec<Api>["cost
 }
 
 /**
+ * Cloud's `compaction` capability as the row's provider-native compaction: a Messages row declares Cloud's
+ * endpoint for Anthropic's on-demand beta, a Responses row takes both OpenAI lanes (`compaction_trigger`
+ * streams and `/v1/responses/compact`). Any other row is explicitly off, so a roster that drops the
+ * capability revokes it: discovery merges keep the fields a fresh row omits.
+ */
+function remoteCompactionFor(api: Api, capabilities: readonly unknown[]): RemoteCompactionConfig {
+	if (capabilities.includes("compaction")) {
+		if (api === "anthropic-messages") return { api: "anthropic-messages", enabled: true };
+		if (api === "openai-responses") return { enabled: true, v2StreamingEnabled: true };
+	}
+	return { enabled: false };
+}
+
+/**
  * One `GET /v1/models` row on the wire `api-routes provider="stencil"` assigns it. Cloud reports the
- * name, context window, capabilities and list price (`pricing-status "included"` strikes it through);
- * the output budget and thinking ladder come from the vendor's bundled row for the same bare id.
+ * name, context window, capabilities (`compaction`: see {@link remoteCompactionFor}) and pool tier.
+ * Only pass rows show a struck-through list price; the output budget and thinking ladder come from the
+ * vendor's bundled row for the same bare id.
  * Rows Cloud does not stream (Spotlight's ranker) or marks unavailable are skipped.
  */
 export function mapStencilModel(
@@ -48,6 +63,7 @@ export function mapStencilModel(
 	const api = apiRouteFor(STENCIL_PROVIDER, defaults.id)?.api ?? "openai-completions";
 	const reference = bundledReferences(defaults.id.slice(defaults.id.indexOf("/") + 1));
 	const reasoning = capabilities.includes("reasoning");
+	const free = entry.poolTier === "free";
 	const contextWindow =
 		(typeof entry.contextWindow === "number" && entry.contextWindow > 0 ? entry.contextWindow : null) ??
 		reference?.contextWindow ??
@@ -64,7 +80,9 @@ export function mapStencilModel(
 		...defaults,
 		name: typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : defaults.name,
 		api,
-		cost: listPriceCost(entry) ?? defaults.cost,
+		// An absent or zero list price does not mean the row is outside the pass.
+		pricingStatus: free ? "free" : "included",
+		cost: free ? defaults.cost : (listPriceCost(entry) ?? defaults.cost),
 		baseUrl: stencilModelBaseUrl(api, origin),
 		reasoning,
 		...(reasoning && reference?.thinking && { thinking: reference.thinking }),
@@ -77,10 +95,11 @@ export function mapStencilModel(
 		],
 		contextWindow,
 		maxTokens,
+		remoteCompaction: remoteCompactionFor(api, capabilities),
 	};
 }
 
-/** Stencil Cloud (omp pass): the `/v1/models` roster plus the authored `/v1/systemone` judges, on one origin. */
+/** Stencil Cloud: the `/v1/models` roster, the image models, and `/v1/systemone` judges for pass accounts. */
 export function stencilModelManagerOptions(config?: ModelManagerConfig): ModelManagerOptions<Api> {
 	const origin = normalizeStencilCloudOrigin(config?.baseUrl);
 	return {
@@ -101,10 +120,15 @@ export function stencilModelManagerOptions(config?: ModelManagerConfig): ModelMa
 				fetch: config?.fetch,
 				mapModel: (entry, defaults) => mapStencilModel(entry, defaults, origin),
 			});
-			if (discovered === null) return null;
-			// /v1/models is authoritative for chat only, not for System One.
+			// An empty roster stays empty, so the manager retries it soon instead of caching it as complete.
+			if (!discovered?.length) return discovered;
+			// Chat discovery lists neither System One nor the image models. System One requires a pass; images
+			// also run on credits, which the roster doesn't reveal, so Cloud decides per request.
+			const hasPass = discovered.some(model => model.pricingStatus === "included");
 			for (const seed of seedModels(STENCIL_PROVIDER)) {
-				if (seed.api === "stencil-systemone") discovered.push({ ...seed, baseUrl: origin });
+				if (seed.api === "openai-images" || (hasPass && seed.api === "stencil-systemone")) {
+					discovered.push({ ...seed, baseUrl: stencilModelBaseUrl(seed.api, origin) });
+				}
 			}
 			return discovered;
 		},

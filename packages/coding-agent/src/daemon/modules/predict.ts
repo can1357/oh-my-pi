@@ -306,10 +306,7 @@ class PredictUnit implements ModuleUnit {
 		const pending = [...this.#engines.values()];
 		this.#engines.clear();
 		try {
-			await Promise.all([
-				...pending.map(engine => engine.then(retireEngine, () => undefined)),
-				...this.#retiring,
-			]);
+			await Promise.all([...pending.map(engine => engine.then(retireEngine, () => undefined)), ...this.#retiring]);
 		} finally {
 			this.#resolveExited({ reason });
 		}
