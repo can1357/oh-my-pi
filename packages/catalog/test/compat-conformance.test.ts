@@ -24,6 +24,7 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"singularityapi-tech",
 	"otari",
 	"arkanecloud",
+	"neuralwatt",
 	"bifrost",
 	"modal",
 	// Stencil Cloud's account-authenticated omp pass roster; its judges are `bundle="never"` seeds.
