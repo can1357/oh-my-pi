@@ -19,6 +19,7 @@ import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { disposeKernelSessionsByOwner } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -343,6 +344,18 @@ describe("ExtensionRunner", () => {
 
 		await movable.moveTo(dirB);
 		expect([runner.cwd, runner.createContext().cwd]).toEqual([dirB, dirB]);
+	});
+
+	it("reports the current approval mode without requiring a tool prompt", async () => {
+		const settings = Settings.isolated({ "tools.approvalMode": "write" });
+		const { runner } = await setup({}, { settings });
+		const ctx = runner.createContext();
+		const command = runner.createCommandContext();
+		expect(ctx.currentApprovalMode?.()).toBe("write");
+		cfgToolsApprovalMode.override(settings, "always-ask");
+		expect(ctx.currentApprovalMode?.()).toBe("always-ask");
+		expect(command.currentApprovalMode?.()).toBe("always-ask");
+		expect(bareRunner().createContext().currentApprovalMode?.()).toBeUndefined();
 	});
 
 	it("exposes the initialized host mode to extension contexts", () => {
