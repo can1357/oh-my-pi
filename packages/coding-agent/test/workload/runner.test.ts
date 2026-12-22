@@ -53,6 +53,21 @@ afterEach(() => {
 	for (const storage of authStorages.splice(0)) storage.close();
 });
 
+function testModel(provider: string, id: string): Model<Api> {
+	return buildModel({
+		id,
+		name: id,
+		api: "openai-completions",
+		provider,
+		baseUrl: "http://127.0.0.1:8080/v1",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 4096,
+		maxTokens: 1024,
+	} as ModelSpec<Api>) as Model<Api>;
+}
+
 /**
  * Stub the session bootstrap a `prompt` step needs so the spawn path can be
  * driven without credentials: every spawn goes through the mocked
@@ -61,19 +76,8 @@ afterEach(() => {
 async function stubSpawnEnvironment(
 	execution: (request: StructuredSubagentRequest) => StructuredSubagentResult,
 	overrides: Record<string, unknown> = {},
+	models: Model<Api>[] = [testModel("openrouter", "z-ai/workload-test-model")],
 ) {
-	const model = buildModel({
-		id: "z-ai/workload-test-model",
-		name: "Workload Test Model",
-		api: "openai-completions",
-		provider: "openrouter",
-		baseUrl: "http://127.0.0.1:8080/v1",
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 4096,
-		maxTokens: 1024,
-	} as ModelSpec<Api>) as Model<Api>;
 	const sessionManager = {
 		setSessionName: async () => {},
 		appendCustomEntry: () => {},
@@ -92,10 +96,10 @@ async function stubSpawnEnvironment(
 	vi.spyOn(Settings, "init").mockResolvedValue(settings);
 	const discoverAuth = vi.spyOn(sdk, "discoverAuthStorage").mockResolvedValue(authStorage);
 	vi.spyOn(ModelRegistry.prototype, "refresh").mockResolvedValue(undefined);
-	vi.spyOn(ModelRegistry.prototype, "getAvailable").mockReturnValue([model]);
+	vi.spyOn(ModelRegistry.prototype, "getAvailable").mockReturnValue(models);
 	vi.spyOn(SessionManager, "create").mockReturnValue(sessionManager);
 	const spy = vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => execution(request));
-	return { spawns: () => spy.mock.calls.length, discoverAuth, settings };
+	return { spawns: () => spy.mock.calls.length, spy, authStorage, discoverAuth, settings };
 }
 
 function subagentResult(overrides: { error?: string } = {}): StructuredSubagentResult {
@@ -338,7 +342,7 @@ steps:
 		expect(result.steps.find(step => step.id === "gate")?.status).toBe("skipped");
 	});
 
-	it("spawns with the configured role's routing pin, thinking level, settings-scoped auth and shared LSP", async () => {
+	it("spawns with the configured role's routing pin, settings-scoped auth and shared LSP", async () => {
 		const sessions: { selector?: string; sharedLsp: boolean }[] = [];
 		const { discoverAuth, settings } = await stubSpawnEnvironment(
 			request => {
@@ -349,7 +353,7 @@ steps:
 		);
 		const result = await run(`name: boot\nsteps:\n  - id: ask\n    prompt: "do work"\n`);
 		expect(result.status).toBe("ok");
-		expect(sessions).toEqual([{ selector: "openrouter/z-ai/workload-test-model@cerebras:high", sharedLsp: true }]);
+		expect(sessions).toEqual([{ selector: "openrouter/z-ai/workload-test-model@cerebras", sharedLsp: true }]);
 		expect(discoverAuth.mock.calls[0]?.[1]?.settings).toBe(settings);
 		// The run's hold must not outlive it.
 		expect(isSharedLspEnabled()).toBe(false);
@@ -361,6 +365,82 @@ steps:
 		});
 		await expect(run(`name: nomodel\nsteps:\n  - id: ask\n    prompt: "do work"\n`)).rejects.toThrow(/No model/);
 		expect(spawns()).toBe(0);
+	});
+
+	it("inherits a model only from the enabledModels allow-list", async () => {
+		const models = [testModel("anthropic", "claude-sonnet-4-5"), testModel("openai", "gpt-5.4")];
+		const yaml = `name: scoped\nsteps:\n  - id: ask\n    prompt: "do work"\n`;
+		const selectors: (string | undefined)[] = [];
+		const record = (request: StructuredSubagentRequest) => {
+			selectors.push(request.session.getActiveModelString?.());
+			return subagentResult();
+		};
+		await stubSpawnEnvironment(record, {}, models);
+		await run(yaml);
+		await stubSpawnEnvironment(record, { enabledModels: ["openai/gpt-5.4"] }, models);
+		await run(yaml);
+		// The first run shows that the allow-list, not the default pick, chose the second model.
+		expect(selectors).toEqual(["anthropic/claude-sonnet-4-5", "openai/gpt-5.4"]);
+	});
+
+	it.each<[string, Record<string, unknown>]>([
+		["the allow-list matches nothing", { enabledModels: ["openai/no-such-model"] }],
+		[
+			"the configured role is outside the allow-list",
+			{ enabledModels: ["openai/gpt-5.4"], modelRoles: { default: "anthropic/claude-sonnet-4-5" } },
+		],
+	])("refuses to run when %s", async (_case, overrides) => {
+		const { spawns } = await stubSpawnEnvironment(() => subagentResult(), overrides, [
+			testModel("anthropic", "claude-sonnet-4-5"),
+			testModel("openai", "gpt-5.4"),
+		]);
+		await expect(run(`name: excluded\nsteps:\n  - id: ask\n    prompt: "do work"\n`)).rejects.toThrow(/No model/);
+		expect(spawns()).toBe(0);
+	});
+
+	it("uses the configured role's thinking level only for an agent that inherits the model and sets no level", async () => {
+		const { spy, authStorage } = await stubSpawnEnvironment(
+			() => subagentResult(),
+			{ modelRoles: { default: "openai/gpt-5.4:high" } },
+			[testModel("openai", "gpt-5.4"), testModel("openai", "gpt-5.4-mini")],
+		);
+		authStorage.keys.setRuntime("openai", "test-key");
+		// Drive the real spawn path up to the child's session, where its level is final.
+		spy.mockRestore();
+		const children: Record<string, string> = {};
+		vi.spyOn(sdk, "createAgentSession").mockImplementation(async (options = {}) => {
+			children[options.agentDisplayName ?? "?"] = `${options.model?.id}:${options.thinkingLevel}`;
+			throw new Error("child captured");
+		});
+		const cwd = await tempCwd();
+		const agent = (name: string, frontmatter = "") =>
+			Bun.write(
+				path.join(cwd, ".omp", "agents", `${name}.md`),
+				`---\nname: ${name}\ndescription: Test agent\n${frontmatter}---\nCheck.\n`,
+			);
+		await Promise.all([
+			agent("leveled", "thinking-level: low\n"),
+			agent("plain"),
+			agent("own-model", "model: openai/gpt-5.4-mini\n"),
+		]);
+		await run(
+			`
+name: levels
+defaults: { on_failure: continue }
+steps:
+  - { id: a, agent: leveled, prompt: "do work" }
+  - { id: b, agent: task, prompt: "do work" }
+  - { id: c, agent: plain, prompt: "do work" }
+  - { id: d, agent: own-model, prompt: "do work" }
+`,
+			{ cwd },
+		);
+		expect(children).toEqual({
+			leveled: "gpt-5.4:low",
+			task: "gpt-5.4:auto",
+			plain: "gpt-5.4:high",
+			"own-model": "gpt-5.4-mini:undefined",
+		});
 	});
 
 	it("gives every spawn in a wave its own index, however wide a fan-out is", async () => {

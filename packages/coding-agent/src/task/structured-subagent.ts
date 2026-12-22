@@ -8,7 +8,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
-import { shortenPath } from "../utils/render-utils";
+import { type ConfiguredThinkingLevel, shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	resolveAgentModelSelection,
@@ -211,6 +211,8 @@ export interface EffectiveSubagentPolicy {
 	modelOverride?: string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** The session's `inheritedThinkingLevel`, when this run inherits its model; ranks below the agent's own level. */
+	inheritedThinkingLevel?: ConfiguredThinkingLevel;
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
 	modelRoute?: string;
 	/** The agent's tagged tier, else its exact-name `task.agentServiceTierOverrides` entry; applied after model resolution. */
@@ -603,8 +605,12 @@ export async function resolveEffectiveSubagentPolicy(
 	// from different sources: the expansion below discards the alias, and the
 	// child's inherited retry-fallback chain is keyed off the role. A per-call
 	// model is already one exact selector and stays literal, never a role alias.
-	const { patterns: modelOverride, role: modelRole } = perCallModelGrants
-		? { patterns: [(perCallSelector as string).trim()], role: undefined }
+	const {
+		patterns: modelOverride,
+		role: modelRole,
+		inherited: inheritsModel,
+	} = perCallModelGrants
+		? { patterns: [(perCallSelector as string).trim()], role: undefined, inherited: undefined }
 		: resolveAgentModelSelection(modelResolution);
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
@@ -621,6 +627,7 @@ export async function resolveEffectiveSubagentPolicy(
 		effectiveAgent,
 		modelOverride,
 		modelRole,
+		inheritedThinkingLevel: inheritsModel ? request.session.inheritedThinkingLevel : undefined,
 		serviceTierOverride,
 		compactionThresholdOverride,
 		cacheRetentionOverride,
@@ -680,7 +687,12 @@ async function applySpawnHook(
 	if (spawnResult?.model === undefined) return policy;
 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
 	if (replacement.length === 0) return policy;
-	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
+	return {
+		...policy,
+		modelOverride: replacement,
+		inheritedThinkingLevel: undefined,
+		modelRoute: spawnResult.note,
+	};
 }
 
 /** Reserve a session-global agent id only after preflight has succeeded. */
@@ -837,7 +849,7 @@ function buildExecutorOptions(
 			policy.perCallModelGrants === undefined &&
 			policy.modelOverride?.length === 1 &&
 			policy.modelOverride[0] === policy.taggedModel,
-		thinkingLevel: policy.effectiveAgent.thinkingLevel,
+		thinkingLevel: policy.effectiveAgent.thinkingLevel ?? policy.inheritedThinkingLevel,
 		effort: policy.effort,
 		solutionSpace: request.solutionSpace?.trim() || undefined,
 		...(policy.schema.source === "none"

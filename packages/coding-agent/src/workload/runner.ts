@@ -10,18 +10,18 @@
  * from the same `createHeadlessSession` bootstrap as `omp cleanse`.
  */
 import * as path from "node:path";
-import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { getProjectDir, logger, ptree } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	formatModelStringWithRouting,
+	getModelMatchPreferences,
 	pickDefaultAvailableModel,
+	resolveAllowedModels,
 	resolveRoleSelection,
 } from "../config/model-resolver";
 import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
-import { formatModelSelectorValue } from "../config/model-selector";
 import type { Settings } from "../config/settings";
-import { createHeadlessSession, type HeadlessSession } from "../task/headless-session";
+import { createHeadlessSession, type HeadlessSession, type InheritedModel } from "../task/headless-session";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import { runStructuredSubagent, StructuredSubagentError } from "../task/structured-subagent";
 import type { ToolSession } from "../tools";
@@ -88,25 +88,22 @@ export type WorkloadRunEvent =
  * The model a step inherits when neither it nor its agent names one: the
  * configured chat roles in order, or the startup default when none is set. A
  * configured role that matches nothing is an error, not a reason to run the
- * workload on some other model.
+ * workload on some other model. Only models `enabledModels` allows are considered.
  */
-function resolveInheritedModel(
-	modelRegistry: ModelRegistry,
-	settings: Settings,
-): { model: Model<Api>; selector: string } {
-	const available = modelRegistry.getAvailable();
-	const role = resolveRoleSelection(CHAT_MODEL_ROLE_IDS, settings, available);
+async function resolveInheritedModel(modelRegistry: ModelRegistry, settings: Settings): Promise<InheritedModel> {
+	const allowed = await resolveAllowedModels(modelRegistry, settings, getModelMatchPreferences(settings));
+	const role = resolveRoleSelection(CHAT_MODEL_ROLE_IDS, settings, allowed);
 	const model =
 		role?.model ??
 		(CHAT_MODEL_ROLE_IDS.some(id => settings.getModelRole(id))
 			? undefined
-			: pickDefaultAvailableModel(available, provider => modelRegistry.hasConcreteAuth(provider)));
+			: pickDefaultAvailableModel(allowed, provider => modelRegistry.hasConcreteAuth(provider)));
 	if (!model) {
 		throw new Error(
-			"No model with usable credentials. Run `omp models` to check discovery, or `omp login` to add a provider.",
+			"No model is usable. Run `omp models` to check discovery or `omp login` to add a provider, and check `enabledModels` and `modelRoles` in your settings.",
 		);
 	}
-	return { model, selector: formatModelSelectorValue(formatModelStringWithRouting(model), role?.thinkingLevel) };
+	return { model, selector: formatModelStringWithRouting(model), thinkingLevel: role?.thinkingLevel };
 }
 
 /**

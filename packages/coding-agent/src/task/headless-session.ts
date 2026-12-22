@@ -8,6 +8,16 @@ import { discoverAuthStorage } from "../sdk";
 import { SessionManager } from "../session/session-manager";
 import type { ToolSession } from "../tools";
 import { EventBus } from "../utils/event-bus";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+
+/** The model spawns inherit when neither the request nor the agent names one. */
+export interface InheritedModel {
+	model: Model<Api>;
+	/** Active selector; a `:level` suffix here overrides the agent's own level. */
+	selector: string;
+	/** Level for a spawn that inherits this model when its agent sets none. */
+	thinkingLevel?: ConfiguredThinkingLevel;
+}
 
 export interface HeadlessSessionOptions {
 	cwd: string;
@@ -19,7 +29,7 @@ export interface HeadlessSessionOptions {
 	/** Agents this session may spawn, as `ToolSession.getSessionSpawns` reports them. */
 	spawns: string;
 	/** Pick the model spawns inherit; throws when none is usable. */
-	resolveModel(modelRegistry: ModelRegistry, settings: Settings): { model: Model<Api>; selector: string };
+	resolveModel(modelRegistry: ModelRegistry, settings: Settings): InheritedModel | Promise<InheritedModel>;
 }
 
 /** Persisted parent session that only dispatches subagents and never prompts a model itself. */
@@ -40,7 +50,7 @@ export async function createHeadlessSession(options: HeadlessSessionOptions): Pr
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	const modelRegistry = new ModelRegistry(authStorage);
 	await modelRegistry.refresh();
-	const { model, selector } = options.resolveModel(modelRegistry, settings);
+	const { model, selector, thinkingLevel } = await options.resolveModel(modelRegistry, settings);
 	const sessionManager = SessionManager.create(cwd);
 	await sessionManager.setSessionName(options.title, "auto");
 	sessionManager.appendCustomEntry(options.entryType, options.entryData(model));
@@ -64,6 +74,7 @@ export async function createHeadlessSession(options: HeadlessSessionOptions): Pr
 		getModelString: () => selector,
 		getActiveModelString: () => selector,
 		getActiveModel: () => model,
+		inheritedThinkingLevel: thinkingLevel,
 		sessionManager,
 		settings,
 		authStorage,
