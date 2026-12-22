@@ -5,7 +5,7 @@
 ### Added
 
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
-- `web_search` cards and `omp q` now show which route served a Parallel search: `Direct API` (your Parallel key), `Stencil Cloud`, or `Public MCP`.
+- `web_search` cards and `omp q` now show which route served a Parallel search: `Direct API` (your Parallel key), `Stencil Cloud`, or `Public MCP` ([#23860](https://github.com/can1357/oh-my-pi/pull/23860) by [@br411](https://github.com/br411)).
 ### Fixed
 
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
