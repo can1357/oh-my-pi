@@ -65,7 +65,8 @@ behavior {
 	// controls; matching them by bare model id contaminates unrelated proxy
 	// models (a LiteLLM proxy serving `glm-5.3-flash`), so its rows are barred
 	// from seeding cross-provider bare-id enrichment references (#10932).
-	reference-isolated-providers "cline-pass"
+	// Fireworks Nexus's `auto` is a router; another gateway's `auto` is not it.
+	reference-isolated-providers "cline-pass" "fireworks-nexus"
 
 	// Discovered Responses/Codex models receive these additional operations.
 	model-operations provider="openai" {
@@ -193,6 +194,9 @@ behavior {
 	// Control-plane resource ids are not accepted by the inference API.
 	exclude-models provider="fireworks" prefix="accounts/fireworks/"
 	exclude-models provider="firepass" prefix="accounts/fireworks/"
+	// Rune 26B-A4B is a System One decision model (0 output tokens) that rejects
+	// /chat/completions with 400 `unsupported_endpoint`.
+	exclude-models provider="fireworks-nexus" exact="rune"
 	// Text-chat transports cannot serve Xiaomi's audio-only models.
 	exclude-models provider="xiaomi" substring="-tts" substring="-asr"
 	exclude-models provider="xiaomi-token-plan-ams" substring="-tts" substring="-asr"
