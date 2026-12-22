@@ -486,14 +486,6 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 	const active = currentEmbeddingModel().trim();
 	if (active === "") return;
 
-	// Re-embed in bounded batches so a corpus-wide rebuild never issues one giant
-	// embedding request; each batch is its own tracked background task.
-	const rebuild = (items: readonly EmbedItem[]): void => {
-		for (let offset = 0; offset < items.length; offset += EMBED_REBUILD_BATCH) {
-			scheduleEmbedding(beam, items.slice(offset, offset + EMBED_REBUILD_BATCH));
-		}
-	};
-
 	// Stop at the first row whose stamped model differs from the active one
 	// (NULL/unstamped counts as a mismatch via `IS NOT`).
 	const mismatch = beam.db.query("SELECT 1 FROM memory_embeddings WHERE model IS NOT ? LIMIT 1").get(active);
@@ -621,7 +613,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 			: unembedded.filter(row => refusals.get(row.memoryId) !== embeddedTextDigest(row.content));
 	if (missing.length === 0) return;
 	logger.info("mnemopi: resuming interrupted embedding rebuild", { to: active, count: missing.length });
-	rebuild(missing);
+	scheduleEmbedding(beam, missing, { commitBatchSize: EMBED_REBUILD_BATCH });
 }
 
 /**

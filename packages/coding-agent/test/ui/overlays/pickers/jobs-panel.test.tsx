@@ -10,7 +10,6 @@ import {
 	type JobsPanelSnapshot,
 	type JobsPanelSource,
 } from "../../../../src/ui/overlays/pickers/jobs-panel";
-import type { JobWidgetView } from "../../../../src/tools/details/job-widget";
 import type { ShellStream } from "../../../../src/tools/shell-steps";
 import { keyFromRaw, nodeAtKeypath } from "../harness";
 

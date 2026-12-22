@@ -83,6 +83,48 @@ describe("reconcileEmbeddingModel on store open", () => {
 		expect(binaryVector(db)).toBeNull();
 	});
 
+	it("keeps a completed resume batch when the next batch times out and retries only missing memories", async () => {
+		using db = new Database(":memory:");
+		initBeam(db);
+		for (let i = 0; i < 129; i++) seedWorking(db, `memory ${i}`, `memory ${i}`);
+
+		const releaseFirst = Promise.withResolvers<void>();
+		let submitted = 0;
+		let workerTimedOut = false;
+		const timedOut: string[] = [];
+		const provider = async function* (texts: readonly string[]) {
+			if (++submitted === 1) {
+				await releaseFirst.promise;
+				if (!workerTimedOut) {
+					yield* embed(texts);
+					return;
+				}
+			} else if (storedEmbeddings(db).length === 0) {
+				// Requests competing on a busy worker all fail together.
+				workerTimedOut = true;
+			}
+			timedOut.push(...texts);
+			throw new Error("embedding worker request timed out");
+		};
+		{
+			using memory = open(db, NEW_MODEL, provider);
+			const drained = memory.flushExtractions();
+			releaseFirst.resolve();
+			await drained;
+		}
+		expect(storedEmbeddings(db)).toHaveLength(128);
+		expect(timedOut).toHaveLength(1);
+
+		const retried: string[] = [];
+		using reopened = open(db, NEW_MODEL, async function* (texts) {
+			retried.push(...texts);
+			yield* embed(texts);
+		});
+		await reopened.flushExtractions();
+		expect(retried).toEqual(timedOut);
+		expect(storedEmbeddings(db)).toHaveLength(129);
+	});
+
 	it("preserves updated embeddings and skips deleted memories when a rebuild commits", async () => {
 		using db = seedDb(OLD_MODEL);
 		seedWorking(db, "wm-deleted", "delete during rebuild");
