@@ -77,6 +77,12 @@ export interface OpenAIStreamRequestInit {
 	fetch?: FetchImpl;
 	/** Override the default transport attempt budget for this request. */
 	maxAttempts?: number;
+	/**
+	 * Longest server-stated wait (`Retry-After`/quota hint) the transport sleeps
+	 * out; a longer one surfaces the response at once so session retry and
+	 * model fallback run. `<= 0` disables the cap. Default `60_000`.
+	 */
+	maxRetryDelayMs?: number;
 	/** Optional caller-specific gate composed with shared transport retry exclusions. */
 	shouldRetryResponse?: (response: Response, bodyText: string) => boolean | Promise<boolean>;
 	/**
@@ -116,6 +122,10 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			signal: init.signal,
 			fetch: init.fetch,
 			maxAttempts: init.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+			maxDelayMs:
+				init.maxRetryDelayMs === undefined || init.maxRetryDelayMs > 0
+					? init.maxRetryDelayMs
+					: Number.POSITIVE_INFINITY,
 			onRetry: init.onRetry,
 			// A server/gateway `x-should-retry: false` verdict is terminal, as it was
 			// under the removed SDK client. A proxy concurrency-admission 429

@@ -483,6 +483,36 @@ export interface GoalResult {
 	state: GoalModeState | null;
 }
 
+/** A loop bounded by a count of automatic iterations. */
+export interface LoopIterationsLimit {
+	kind: "iterations";
+	initial: number;
+	remaining: number;
+}
+
+/** A loop bounded by time; `deadlineMs` is epoch milliseconds. */
+export interface LoopDurationLimit {
+	kind: "duration";
+	durationMs: number;
+	deadlineMs: number;
+}
+
+/** A loop's budget, discriminated by `kind`: iterations left, or a deadline. */
+export type LoopLimit = LoopIterationsLimit | LoopDurationLimit;
+
+/** `--while`/`--until` gate: `until` continues while the command fails, otherwise while it succeeds. */
+export interface LoopCondition {
+	command: string;
+	until: boolean;
+}
+
+/** Loop mode: `waiting` for its first prompt, `running` its prompt, or `paused` until the next host prompt. */
+export interface LoopState {
+	state: "waiting" | "running" | "paused";
+	limit?: LoopLimit;
+	condition?: LoopCondition;
+}
+
 /** Where `/slow` lives: persisted config shared by every session, or this session's flex tier. */
 export type SlowModeScope = "session" | "global";
 
@@ -581,6 +611,8 @@ export interface SessionState {
 	contextUsage?: ContextUsage;
 	/** Current goal mode; null when the session has no goal. */
 	goal?: GoalModeState | null;
+	/** Loop mode; null when off. `/loop` switches it. */
+	loop?: LoopState | null;
 }
 
 export interface PublishedShellJob {
@@ -1416,6 +1448,12 @@ export interface CommandOutputEvent {
 	text: string;
 }
 
+/** Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`). */
+export interface LoopUpdatedEvent {
+	type: "loop_updated";
+	loop: LoopState | null;
+}
+
 /** A builtin slash command changed the session title. */
 export interface SessionInfoUpdateEvent {
 	type: "session_info_update";
@@ -1750,7 +1788,7 @@ export interface HostUriSchemeDefinition {
 }
 
 /** Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`. */
-export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent;
+export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent;
 
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
 export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;
