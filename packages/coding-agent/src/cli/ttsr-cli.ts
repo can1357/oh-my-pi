@@ -105,7 +105,9 @@ interface RuleMatchDetail {
 	skippedAst?: string;
 	/** Judged-rule question; the CLI never calls the judge, so it cannot trigger here. */
 	question?: string;
-	/** `before` for a gate: its question is judged on each in-scope tool call before the call runs. */
+	/** Gate probe; the CLI never runs it, so it cannot trigger here. */
+	command?: string;
+	/** `before` for a gate: its question or command decides each in-scope tool call before the call runs. */
 	gate?: Rule["gate"];
 	/** What a judge failure does to the call or output. */
 	onJudgeError?: Rule["onJudgeError"];
@@ -273,6 +275,7 @@ async function evaluate(
 			matched: { regex, ast },
 			defined: { regex: rule.condition ?? [], ast: rule.astCondition ?? [] },
 			question: rule.question,
+			command: rule.command,
 			gate: rule.gate,
 			onJudgeError: rule.onJudgeError,
 			agents: rule.agents,
@@ -341,7 +344,8 @@ async function readIsolatedRule(rulePath: string): Promise<Rule> {
 	}
 	const content = await file.text();
 	const name = path.basename(resolved).replace(/\.(md|mdc)$/, "");
-	return buildRuleFromMarkdown(name, content, resolved, createSourceMeta("ttsr-cli", resolved, "project"), {
+	// The user named this file, so it loads as their own: a project-level rule may not have a `command`.
+	return buildRuleFromMarkdown(name, content, resolved, createSourceMeta("ttsr-cli", resolved, "user"), {
 		ruleName: name,
 	});
 }
@@ -496,10 +500,14 @@ function renderRuleDetail(detail: RuleMatchDetail, hit: boolean): void {
 	if (detail.skippedAst) {
 		condParts.push(chalk.dim(`astCondition: ${detail.skippedAst}`));
 	}
-	if (detail.question) {
+	if (detail.command) {
+		condParts.push(chalk.dim(`command (run before each call, not tested): ${detail.command}`));
+	} else if (detail.question) {
 		const when = detail.gate === "before" ? "judged before each call runs" : "judged at runtime";
 		condParts.push(chalk.dim(`question (${when}, not tested): ${detail.question}`));
-		if (detail.onJudgeError) condParts.push(chalk.dim(`onJudgeError: ${detail.onJudgeError}`));
+	}
+	if ((detail.command || detail.question) && detail.onJudgeError) {
+		condParts.push(chalk.dim(`onJudgeError: ${detail.onJudgeError}`));
 	}
 	const condLabel = condParts.length > 0 ? condParts.join("  ") : chalk.dim("no active conditions");
 	const provider = detail.sourceProvider ? chalk.dim(` [${detail.sourceProvider}]`) : "";

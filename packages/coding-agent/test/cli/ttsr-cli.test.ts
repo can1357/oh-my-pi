@@ -178,6 +178,26 @@ it("omp ttsr shows a rule's gate and onJudgeError in the listing and in test det
 	}
 });
 
+it("omp ttsr test loads a command gate rule and shows its command without running it", async () => {
+	const dir = uniqueDir("command-rule");
+	const ran = path.join(dir, "ran");
+	const rule = path.join(dir, "no-rm.md");
+	await Bun.write(
+		rule,
+		`---\ncondition: rm\\s\ncommand: touch ${ran}\ngate: before\nonJudgeError: block\nscope: tool:bash\n---\nNever delete.`,
+	);
+	const test: TtsrTestArgs = { rule, snippet: "rm -rf x", source: "tool", tool: "bash", verbose: true };
+
+	const report = await runJson({ action: "test", test });
+	expect(report.triggered).toHaveLength(0);
+	expect(report.notTriggered[0]).toMatchObject({ gate: "before", command: `touch ${ran}`, onJudgeError: "block" });
+
+	const text = await run({ action: "test", test });
+	expect(text).toContain(`touch ${ran}`);
+	expect(text).toContain("onJudgeError: block");
+	expect(fs.existsSync(ran)).toBe(false);
+});
+
 describe("omp ttsr scan", () => {
 	let originalCwd: string;
 	beforeEach(() => {
