@@ -746,7 +746,7 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(ids(provider)).toEqual(["new-owner-model"]);
 	});
 
-	for (const change of ["removed", "handed to another source"] as const) {
+	for (const change of ["removed", "handed to another source", "registered again with another baseUrl"] as const) {
 		test(`an extension's discoverModels result is dropped once its provider is ${change}`, async () => {
 			const provider = "groq";
 			await authStorage.credentials.set(provider, { type: "api_key", key: "groq-key" });
@@ -768,7 +768,9 @@ describe("ModelRegistry runtime provider registration", () => {
 			const refresh = registry.refreshProvider(provider, "online");
 			await started.promise;
 			if (change === "removed") registry.clearSourceRegistrations("ext://old-owner");
-			else register(provider, { discoverModels: async () => null }, "ext://new-owner");
+			else if (change === "handed to another source")
+				register(provider, { discoverModels: async () => null }, "ext://new-owner");
+			else register(provider, { baseUrl: runtimeUrl, discoverModels: async () => null }, "ext://old-owner");
 			release.resolve();
 			await refresh;
 			expect(registry.find(provider, "old-hook-model")).toBeUndefined();
@@ -894,6 +896,40 @@ describe("ModelRegistry runtime provider registration", () => {
 			],
 		);
 		expect(ids(provider)).toEqual([]);
+	});
+
+	test("a source registered again with another api drops the discovery its old registration had in flight", async () => {
+		const provider = "changed-api-provider";
+		const old = heldFetch([spec("old-api-model", { headers: { "x-model": "secret" } }), spec("old-api-plain")]);
+		register(provider, runtime({ fetchDynamicModels: old.fetchDynamicModels }));
+		const refresh = registry.refreshRuntimeProviders("online");
+		await old.started;
+		const fetchNew = vi.fn(async () => [spec("new-api-model")]);
+		const registrations = [
+			{
+				name: provider,
+				config: runtime({
+					baseUrl: "https://moved.example.com/v1",
+					api: "anthropic-messages",
+					fetchDynamicModels: fetchNew,
+				}),
+				sourceId: "ext://runtime",
+			},
+		];
+		await registry.replaceSourceRegistrations(["ext://runtime"], registrations);
+		old.release();
+		await refresh;
+		expect(ids(provider)).toEqual([]);
+		expect(registry.getProviderDiscoveryState(provider)?.status).not.toBe("ok");
+
+		// Neither the live rows nor the cache hand the old registration's models to a later session.
+		await registry.replaceSourceRegistrations(["ext://runtime"], registrations);
+		expect(ids(provider)).toEqual([]);
+		await registry.refreshRuntimeProviders();
+		expect(fetchNew).toHaveBeenCalledTimes(1);
+		expect(getProviderModels(registry, provider).map(({ id, api }) => ({ id, api }))).toEqual([
+			{ id: "new-api-model", api: "anthropic-messages" },
+		]);
 	});
 
 	test("failed source preparation rejects its caller without rejecting catalog waiters", async () => {
