@@ -88,6 +88,16 @@ describe("fitOutputTokensToContextWindow", () => {
 		expect(fitOutputTokensToContextWindow(model, context, requested, tokenizer).maxTokens).toBe(expected);
 	});
 
+	// api.meta.ai answers 400 when input plus requested output passes the window by a
+	// single token, and its count ran up to 79 tokens above the fitted estimate.
+	test.each(["meta", "muse-code"] as const)("reserves extra headway for Muse Ember on %s", provider => {
+		const ember = getBundledModel(provider, "muse-ember-1.1");
+		const context: Context = { messages: [reported(600_000, 1)] };
+		expect(fitOutputTokensToContextWindow(ember, context, undefined, tokenizer).maxTokens).toBe(
+			1_048_576 - 600_000 - 4_096,
+		);
+	});
+
 	test("counts system prompt, active and retired tool definitions, not just messages", () => {
 		const tool = (description: string) => ({ name: "t", description, parameters: {} as never });
 		const context: Context = {
