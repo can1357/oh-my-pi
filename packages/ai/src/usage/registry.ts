@@ -13,6 +13,7 @@ import { kimiGlobalUsageProvider, kimiRankingStrategy, kimiUsageProvider } from 
 import { kiroRankingStrategy, kiroUsageProvider } from "./kiro";
 import { museCodeUsageProvider } from "./muse-code";
 import { minimaxCodeUsageProvider } from "./minimax-code";
+import { neuralwattUsageProvider } from "./neuralwatt";
 import { ollamaCloudUsageProvider, ollamaUsageProvider } from "./ollama";
 import { codexRankingStrategy, openaiCodexUsageProvider } from "./openai-codex";
 import { opencodeGoRankingStrategy, opencodeGoUsageProvider } from "./opencode-go";
@@ -34,6 +35,7 @@ export const DEFAULT_USAGE_PROVIDERS: readonly UsageProvider[] = [
 	kimiGlobalUsageProvider,
 	minimaxCodeUsageProvider,
 	museCodeUsageProvider,
+	neuralwattUsageProvider,
 	ollamaUsageProvider,
 	ollamaCloudUsageProvider,
 	claudeUsageProvider,

@@ -729,7 +729,7 @@ Cancellation stops the host from waiting but cannot stop extension code or undo 
 - `input`
 - `before_agent_start`
 - `before_provider_request` — receives `{ payload }`; return the replacement payload itself (not `{ payload }`). Handlers chain. Provider transports must invoke `onPayload`; `devin-agent` does not.
-- `after_provider_response` — notification before response-body consumption: `{ status, headers, requestId?, metadata? }`. Provider request/response handlers receive the model used for that request in `ctx.model`.
+- `after_provider_response` — notification before response-body consumption: `{ status, headers, requestId?, metadata?, credentialId? }`. When known, `credentialId` identifies the stored credential that signed the request. Provider request/response handlers receive the model used for that request in `ctx.model`.
 - `context` — receives conversation messages and may return `{ messages }`; replacements chain without rewriting persisted history
 - `agent_start` / `agent_end` — agent loop lifecycle notification; `agent_end` remains notification-only.
   For extensions, `agent_end.messages` contains the active session context at the loop's end, not just

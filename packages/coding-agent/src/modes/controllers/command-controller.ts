@@ -3045,7 +3045,8 @@ export function renderUsageReports(
 				group,
 				sortedLimits,
 				sortedReports,
-				amountText: formatAggregateAmount(sortedLimits),
+				amountText:
+					(sortedLimits.length === 1 && formatAllowance(sortedLimits[0]!)) || formatAggregateAmount(sortedLimits),
 			};
 		});
 

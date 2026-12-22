@@ -6073,6 +6073,72 @@ function mapArkaneCloudModel(
 	};
 }
 
+function mapNeuralwattModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+): ModelSpec<"openai-completions"> | null {
+	const architecture = isRecord(entry.architecture) ? entry.architecture : {};
+	const outputs = architecture.output_modalities;
+	if (Array.isArray(outputs) && !outputs.includes("text")) return null;
+	const metadata = isRecord(entry.metadata) ? entry.metadata : {};
+	const limits = isRecord(metadata.limits) ? metadata.limits : {};
+	const pricing = isRecord(metadata.pricing) ? metadata.pricing : {};
+	const capabilities = isRecord(metadata.capabilities) ? metadata.capabilities : {};
+	const controls = isRecord(metadata.reasoning) ? metadata.reasoning : {};
+	const reasoning = capabilities.reasoning === true;
+	const efforts = controls.supported_efforts;
+	const canDisable = Array.isArray(efforts) && efforts.includes("none");
+	const thinking = reasoning ? toAdvertisedEffortThinking(efforts, controls.default_effort, false) : undefined;
+	// Published both ways so an identity default cannot override the row.
+	if (thinking) thinking.requiresEffort = !canDisable;
+	const contextWindow = toPositiveNumber(limits.max_context_length, toPositiveNumber(entry.max_model_len, null));
+	const inputCost = toPositiveNumber(pricing.input_per_million, 0);
+	return {
+		...defaults,
+		name: toModelName(metadata.display_name, defaults.name),
+		reasoning,
+		...(thinking && { thinking }),
+		...(reasoning && {
+			compat: thinking
+				? { reasoningDisableMode: canDisable ? "none-effort" : "lowest-effort" }
+				: { supportsReasoningEffort: false, reasoningDisableMode: "omit" },
+		}),
+		input: toInputCapabilities(architecture.input_modalities),
+		...(capabilities.tools === false && { supportsTools: false }),
+		cost: {
+			input: inputCost,
+			output: toPositiveNumber(pricing.output_per_million, 0),
+			// Without a published cache rate, cached tokens bill as ordinary input.
+			cacheRead: toNumber(pricing.cached_input_per_million) ?? inputCost,
+			cacheWrite: 0,
+		},
+		contextWindow,
+		// A null output cap means only the context window bounds the reply.
+		maxTokens: toPositiveNumber(limits.max_output_tokens, contextWindow),
+	};
+}
+
+/** Neuralwatt: `/v1/models` is the whole per-key catalog; decision models (no text output) are dropped. */
+export function neuralwattModelManagerOptions(config?: ModelManagerConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
+	const baseUrl = (config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("neuralwatt")!).replace(/\/+$/, "");
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "neuralwatt",
+		baseUrl,
+		apiKey,
+		config,
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		cacheProviderId: resolveModelCacheProviderId("neuralwatt", { apiKey, baseUrl }),
+		dynamicCostAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		dynamicModelsAuthoritative: true,
+		mapModel: mapNeuralwattModel,
+	});
+}
+
 /** ArkaneCloud: `/api/v2/models` is the whole per-key catalog; only `type: "text"` rows are kept. */
 export function arkaneCloudModelManagerOptions(config?: ModelManagerConfig): ModelManagerOptions<"openai-completions"> {
 	const apiKey = config?.apiKey;
