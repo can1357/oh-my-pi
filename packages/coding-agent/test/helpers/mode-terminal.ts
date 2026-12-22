@@ -54,7 +54,7 @@ export interface ModeTerminal {
 	/** A mouse event at a viewport cell (0-based). */
 	mouse(event: MouseEventSpec): void;
 	resize(columns: number, rows: number): void;
-	/** Resolves once the renderer has stopped writing for a short real-time window. */
+	/** Resolves once the renderer owes no frame and has stopped writing for a short real-time window. */
 	settle(): Promise<void>;
 	/** Resolves once `ready` holds for the viewport rows (polled as frames arrive); throws with the screen after `timeoutMs`. */
 	waitFor(ready: (screen: string[]) => boolean, timeoutMs?: number): Promise<void>;
@@ -109,6 +109,9 @@ export function createModeTerminal(options: ModeTerminalOptions = {}): ModeTermi
 			let stableSince = Bun.nanoseconds() / 1e6;
 			for (let round = 0; round < 200; round++) {
 				await Bun.sleep(5);
+				// A change's frame waits on a timer for up to 1000 / tui.maxFps ms: present it, so quiet output
+				// means no frame is owed.
+				frame.shell.host?.presentNow();
 				const now = Bun.nanoseconds() / 1e6;
 				if (memory.bytes() !== bytes) {
 					bytes = memory.bytes();
