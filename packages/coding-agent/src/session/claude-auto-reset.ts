@@ -1,5 +1,5 @@
 import {
-	groupResetCreditsByClears,
+	isSpendableResetCredit,
 	type OAuthAccountSummary,
 	type ResetCreditAccountStatus,
 	type ResetCreditTarget,
@@ -555,14 +555,13 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
 			const beyond = claudeResetClearsBeyond(snapshot.credit, blockers);
 			const narrower =
 				beyond.length > 0
-					? groupResetCreditsByClears(snapshot.credits, input.nowMs)
-							.flat()
-							.find(
-								credit =>
-									credit.id !== snapshot.credit.id &&
-									blockers.every(id => credit.clears?.includes(id)) &&
-									claudeResetClearsBeyond(credit, blockers).length === 0,
-							)
+					? snapshot.credits.find(
+							credit =>
+								credit.id !== snapshot.credit.id &&
+								isSpendableResetCredit(credit, input.nowMs) &&
+								blockers.every(id => credit.clears?.includes(id)) &&
+								claudeResetClearsBeyond(credit, blockers).length === 0,
+						)
 					: undefined;
 			if (narrower) {
 				held.push({

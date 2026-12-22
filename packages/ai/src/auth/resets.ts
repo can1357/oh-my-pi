@@ -231,11 +231,6 @@ export class ResetCredits implements ResetsApi {
 			if (creditId && creditId !== list.nextCreditId) {
 				return { ...identity, ok: false, code: "offer_changed", creditId };
 			}
-			// Grants that clear different limits are different resets: spending
-			// whichever the server offers next must be the caller's explicit choice.
-			if (!creditId && groupResetCreditsByClears(list.credits).length > 1) {
-				return { ...identity, ok: false, code: "credit_choice_required" };
-			}
 			if (!list.eligible || !selected || !selected.usable || (list.redeemableCount ?? 0) < 1) {
 				return {
 					...identity,
@@ -243,6 +238,11 @@ export class ResetCredits implements ResetsApi {
 					code: list.availableCount > 0 ? "ineligible" : "no_credit",
 					reason: list.reason,
 				};
+			}
+			// Grants that clear different limits are different resets: spending
+			// whichever the server offers next must be the caller's explicit choice.
+			if (!creditId && groupResetCreditsByClears(list.credits).length > 1) {
+				return { ...identity, ok: false, code: "credit_choice_required" };
 			}
 			creditId = selected.id;
 			let pending = this.#pendingClaudeResets.get(accountKey);
