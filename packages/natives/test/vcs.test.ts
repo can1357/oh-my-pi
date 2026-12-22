@@ -437,23 +437,16 @@ describe("commitCreate message isolation", () => {
 		);
 		const repo = vcsGitDiscover(root)!;
 		const ran = path.join(gitDir, "hook-ran");
-		const hookRuns = async (): Promise<string[]> => {
-			try {
-				return (await Bun.file(ran).text()).split("\n").filter(line => line.length > 0);
-			} catch {
-				return [];
-			}
-		};
 
 		const first = repo.commitCreate("first subject\n", { allowEmpty: true });
 		first.catch(() => {});
 		let second: Promise<string> | undefined;
 		try {
 			const deadline = Date.now() + 10_000;
-			let runs = await hookRuns();
+			let runs = await readLines(ran);
 			while (!runs.includes("post-commit") && Date.now() < deadline) {
 				await Bun.sleep(25);
-				runs = await hookRuns();
+				runs = await readLines(ran);
 			}
 			expect(runs).toContain("post-commit");
 			// commit-msg has returned, so the next commit must be able to run its
@@ -463,7 +456,7 @@ describe("commitCreate message isolation", () => {
 			const secondDeadline = Date.now() + 10_000;
 			while (runs.filter(line => line === "commit-msg").length < 2 && Date.now() < secondDeadline) {
 				await Bun.sleep(25);
-				runs = await hookRuns();
+				runs = await readLines(ran);
 			}
 			expect(runs.filter(line => line === "commit-msg")).toHaveLength(2);
 		} finally {
