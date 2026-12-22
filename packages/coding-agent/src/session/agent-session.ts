@@ -17120,7 +17120,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Delivers an IRC message into this recipient session. */
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
 		// The sender's context is active here; the delivery is the recipient's work.
-		return this.#inLogContext(() => this.#irc.deliver(msg));
+		return this.#inLogContext(() => this.#irc.deliver(msg, this.#ircAwaitingAssignment));
 	}
 
 	/** Recognizes parent IRC steering at message consumption, without promoting queued requests. */

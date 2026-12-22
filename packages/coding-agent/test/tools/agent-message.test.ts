@@ -109,6 +109,37 @@ describe("write agent:// messaging", () => {
 		);
 	});
 
+	it("sends ?notice as a notice that owes no reply and answers no question", async () => {
+		registerPeer("Scout");
+		registerPeer("Watcher");
+		const bus = IrcBus.global();
+		await new WriteTool(makeSession({ senderId: "Scout" })).execute("ask", {
+			path: "agent://Watcher",
+			content: "tell me when the build ends",
+		});
+		const watcher = new WriteTool(makeSession({ senderId: "Watcher" }));
+		await watcher.execute("notice", { path: "agent://Scout?notice", content: "build finished" });
+		expect(received.get("Scout")).toMatchObject([{ from: "Watcher", body: "build finished", notice: true }]);
+		// The watcher's `wait` does not block on the notice, and the scout still waits for its answer.
+		expect(bus.unansweredSends("Watcher", 0)).toEqual([]);
+		expect(bus.unansweredSends("Scout", 0).map(send => send.to)).toEqual(["Watcher"]);
+		// A notice ends a wait the scout is in, as any direct message does; its question stays open for the next one.
+		const waiting = bus.wait("Scout", { directOnly: true, repliesFrom: ["Watcher"] }, 5_000);
+		await watcher.execute("notice", { path: "agent://Scout?notice", content: "tests passed" });
+		expect(await waiting).toMatchObject({ from: "Watcher", body: "tests passed", notice: true });
+		expect(bus.unansweredSends("Scout", 0).map(send => send.to)).toEqual(["Watcher"]);
+		await expect(
+			watcher.execute("refused", { path: "agent://Scout?notice&progress", content: "build finished" }),
+		).rejects.toThrow("both ?progress and ?notice");
+		await expect(
+			new WriteTool(makeSession()).execute("refused", { path: "agent://all?notice", content: "build finished" }),
+		).rejects.toThrow("drop ?notice");
+		await expect(
+			watcher.execute("refused", { path: `agent://${process.pid + 1}/Scout?notice`, content: "build finished" }),
+		).rejects.toThrow("only agents of this instance");
+		expect(received.get("Scout")).toHaveLength(1);
+	});
+
 	it("refuses a subagent's broadcast without waking anyone, while its direct messages still go through", async () => {
 		registerPeer("Sender");
 		registerPeer("Sibling", "idle");
@@ -148,6 +179,13 @@ describe("write agent:// messaging", () => {
 			expect(result.isError).toBeFalsy();
 			expect(IrcBus.global().unansweredSends("Main", 0)).toMatchObject([{ to: "Queued" }]);
 			expect(IrcBus.global().take("Queued")).toMatchObject({ from: "Main", to: "Queued", body: "use v2" });
+			// A held notice reaches the agent the same way, but owes no reply.
+			IrcBus.resetGlobalForTests();
+			await new WriteTool(session).execute("notice", { path: "agent://Queued?notice", content: "build finished" });
+			expect(IrcBus.global().unansweredSends("Main", 0)).toEqual([]);
+			expect(IrcBus.global().take("Queued")).toMatchObject({ body: "build finished", notice: true });
+			// It still ends a wait of the agent's, as a delivered notice does.
+			expect(IrcBus.global().lastMessageAt("Main", "Queued")).toBeNumber();
 		} finally {
 			start.resolve("done");
 			await manager.dispose();

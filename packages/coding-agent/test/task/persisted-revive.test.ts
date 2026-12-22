@@ -1158,6 +1158,19 @@ describe("persisted subagent revival", () => {
 			expect(delivered).toHaveLength(0);
 		});
 
+		it("never relays a wake turn woken by a notice", async () => {
+			// A notice asks nothing: the woken agent's turn output is not an answer the sender waits for.
+			const { handle } = await reviveRegistered();
+			const delivered: IrcMessage[] = [];
+			registerAgent("Peer", { session: capturingPeer(delivered) });
+			const record: CustomMessage = {
+				...wakeRecord("Peer"),
+				details: { id: "irc-44", from: "Peer", message: "watcher: build finished", notice: true },
+			};
+			await runWake(handle, () => handle.setLastAssistant("Noted the build."), { record });
+			expect(delivered).toHaveLength(0);
+		});
+
 		it("reports the failure even after the agent sent a progress ping to the waker", async () => {
 			// A progress ping is not an answer, so a failed wake turn must still tell the waker it died.
 			const { ref, handle } = await reviveRegistered();

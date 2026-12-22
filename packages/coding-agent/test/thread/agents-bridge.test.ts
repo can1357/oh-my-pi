@@ -326,18 +326,28 @@ describe("agent bridging across subagent workers", () => {
 		expect(remote.thinkingLevel).toBe(ThinkingLevel.Off);
 	}, 20_000);
 
-	it("delivers an IRC message from main into a worker-homed session", async () => {
+	it("delivers a question to a worker-homed session and carries its notice back without settling the question", async () => {
 		const { probe } = await startWorker();
+		const registry = AgentRegistry.global();
+		registry.register({ id: "Main", displayName: "Main", kind: "main", session: await mainSession("Main") });
 		await probe.open("W1", {});
 		const remote = mirrorOf(liveRef("W1").session);
 
-		const receipt = await IrcBus.global().send({ from: "Main", to: "W1", body: "ping from main" });
+		const bus = IrcBus.global();
+		const receipt = await bus.send({ from: "Main", to: "W1", body: "is the build done?" });
 		expect(["injected", "woken"]).toContain(receipt.outcome);
 		await waitFor(async () => (await probe.localCustomTypes("W1")).includes("irc:incoming"));
 		await waitFor(() =>
 			remote.messages.some(message => message.role === "custom" && message.customType === "irc:incoming"),
 		);
-	});
+
+		const waiting = bus.wait("Main", { directOnly: true }, 0);
+		expect(await probe.notice("W1", "Main", "watcher: build ended")).toContain("Delivered to Main");
+		expect(await waiting).toMatchObject({ from: "W1", body: "watcher: build ended", notice: true });
+		expect(bus.unansweredSends("W1", 0)).toEqual([]);
+		expect(bus.unansweredSends("Main", 0).map(send => send.to)).toEqual(["W1"]);
+		expect(bus.lastMessageAt("W1", "Main")).toBeNumber();
+	}, 20_000);
 
 	it("routes messages for a session-less agent to a worker's bus receiver, and drops it with the worker", async () => {
 		const { worker, probe } = await startWorker();
