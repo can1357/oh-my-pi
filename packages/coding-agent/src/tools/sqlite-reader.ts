@@ -364,7 +364,8 @@ export async function isSqliteFile(absolutePath: string): Promise<boolean> {
 
 export function parseSqliteSelector(subPath: string, queryString: string): SqliteSelector {
 	const normalizedSubPath = subPath.replace(/^:+/, "").trim();
-	const params = new URLSearchParams(queryString);
+	// Escape literal `+` so URLSearchParams keeps it instead of form-decoding it to space while preserving percent decoding.
+	const params = new URLSearchParams(queryString.replaceAll("+", "%2B"));
 	const rawQuery = params.get("q");
 
 	if (rawQuery !== null) {
@@ -705,9 +706,13 @@ export function renderTable(
 	const nextOffset = meta.offset + rows.length;
 	const remaining = formatRemainingRows(meta.totalCount, nextOffset);
 	if (remaining === null) return table;
-	const params = new URLSearchParams({ limit: String(meta.limit), offset: String(nextOffset) });
-	if (meta.where !== undefined) params.set("where", meta.where);
-	if (meta.order !== undefined) params.set("order", meta.order);
+	const pairs: Array<[string, string]> = [
+		["limit", String(meta.limit)],
+		["offset", String(nextOffset)],
+	];
+	if (meta.where !== undefined) pairs.push(["where", meta.where]);
+	if (meta.order !== undefined) pairs.push(["order", meta.order]);
+	const params = pairs.map(([key, value]) => `${key}=${encodeURIComponent(value)}`).join("&");
 	// Keep the full selector usable even when an encoded filter exceeds the table's width.
 	return `${table}\n${replaceTabs(`[${remaining}; append :${meta.table}?${params} to the database path to continue]`)}`;
 }
