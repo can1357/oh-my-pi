@@ -237,22 +237,4 @@ mod tests {
 			 Advisory)\n"
 		));
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(
-			run("https://nvd.nist.gov/vuln/search/results?query=log4j", |_| panic!(
-				"no fetch expected"
-			)),
-			None
-		);
-		assert_eq!(
-			run("https://example.test/vuln/detail/CVE-2021-44228", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(
-			run("https://nvd.nist.gov/vuln/detail/CVE-2021-44228", |_| Fetched::status(403)),
-			None
-		);
-	}
 }

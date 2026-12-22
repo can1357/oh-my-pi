@@ -65,7 +65,7 @@ export function stubTool(name: string, execute?: AgentTool["execute"]): AgentToo
  * used by AgentSession test suites.
  */
 export function createAssistantMessage(text: string): AssistantMessage {
-	return assistantMessage(text, { model: "mock", usage: ZERO_USAGE });
+	return assistantMessage(text, { model: "mock", usage: structuredClone(ZERO_USAGE) });
 }
 
 /**
