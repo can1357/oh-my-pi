@@ -242,7 +242,11 @@ function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
  * share one `devin` knob whatever lineage they serve.
  */
 export function serviceTierFamily(model: ServiceTierModel): ServiceTierFamily | undefined {
-	if (model.api === "devin-agent") return model.priorityLane ? "devin" : undefined;
+	if (model.api === "devin-agent") {
+		return model.priorityLane !== undefined || model.serviceTiers?.includes("priority") === true
+			? "devin"
+			: undefined;
+	}
 	const provider = model.provider;
 	if (provider === "openrouter") {
 		if (model.identity.class === "anthropic") return "anthropic";
@@ -399,7 +403,9 @@ export function realizesPriorityServiceTier(
 		return anthropicSendsFastMode(model.provider, model.compat, serviceTier) && !anthropicForcesFastMode(model);
 	}
 	if (model.provider === "anthropic") return true;
-	if (model.api === "devin-agent") return model.priorityLane !== undefined;
+	if (model.api === "devin-agent") {
+		return model.priorityLane !== undefined || model.serviceTiers?.includes("priority") === true;
+	}
 	if (model.provider === "openrouter") {
 		const family = serviceTierFamily(model);
 		return family === "openai" || family === "google";
