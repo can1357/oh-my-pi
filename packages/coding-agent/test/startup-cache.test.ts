@@ -9,7 +9,7 @@ import { StartupCache } from "../src/modes/interactive/startup-cache";
 import { predictedStatusLine, type StatusPrediction } from "../src/modes/interactive/status-prediction";
 import { effectiveStatusSettings, segmentView } from "../src/ui/status/segments";
 import { createModeTerminal } from "./helpers/mode-terminal";
-import { useModeHarness } from "./helpers/ucodingagen28";
+import { useModeHarness } from "./helpers/tcodingagen19";
 
 const prediction: StatusPrediction = {
 	settings: { preset: "custom", leftSegments: ["pi", "model"], rightSegments: ["context_pct"] },
@@ -83,14 +83,18 @@ describe("startup cache status prediction", () => {
 });
 
 describe("interactive mode status prediction", () => {
-	const h = useModeHarness("pi-status-prediction-", 24, {
-		"statusLine.segmentOptions": { model: { showProvider: true } },
+	const h = useModeHarness({
+		terminal: { columns: 120, rows: 24 },
+		settingsOverrides: {
+			"git.enabled": false,
+			"statusLine.segmentOptions": { model: { showProvider: true } },
+		},
 	});
 	afterEach(() => vi.restoreAllMocks());
 
 	/** Run init()'s deferred startup pass, which writes the prediction, against a temporary cache. */
 	async function predictOnStartup(): Promise<StartupCache> {
-		const cache = StartupCache.open(h.dir.join("composer.db"));
+		const cache = StartupCache.open(h.tempDir.join("composer.db"));
 		vi.spyOn(startupCache, "sharedStartupCache").mockReturnValue(cache);
 		// The pass ends with the model-connection prewarm.
 		const startupRan = Promise.withResolvers<void>();
@@ -110,12 +114,12 @@ describe("interactive mode status prediction", () => {
 		const cache = await predictOnStartup();
 		const predicted = cache.read(getProjectDir()).status!;
 		// The other project's first frame shares a global default.
-		const elsewhere = cache.read(h.dir.join("never-ran")).status;
+		const elsewhere = cache.read(h.tempDir.join("never-ran")).status;
 		cache.close();
 		// The live session runs claude-sonnet-4-5 (a `--model` launch, a temporary switch, a focused agent).
 		expect(predicted.facts.model?.id).toBe("claude-opus-4-5");
 		expect(elsewhere).toEqual(predicted);
-		const bar = predictedStatusLine(predicted, h.dir.path());
+		const bar = predictedStatusLine(predicted, h.dir);
 		const label = segmentView("model", bar.facts(), effectiveStatusSettings(bar.settings()))
 			?.spans.map(part => part.t)
 			.join("");
@@ -127,7 +131,7 @@ describe("interactive mode status prediction", () => {
 		h.session.settings.setProjectModelRole("default", "anthropic/claude-opus-4-5");
 		const cache = await predictOnStartup();
 		const own = cache.read(getProjectDir()).status;
-		const elsewhere = cache.read(h.dir.join("never-ran")).status;
+		const elsewhere = cache.read(h.tempDir.join("never-ran")).status;
 		cache.close();
 		expect(own?.facts.model?.id).toBe("claude-opus-4-5");
 		expect(elsewhere).toBeUndefined();
