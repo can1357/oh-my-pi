@@ -5364,6 +5364,37 @@ describe("held input form", () => {
 		});
 	});
 
+	// Failure mode: dispose begins while a prompt's setup waits for MCP discovery: the setup still asks the closing
+	// session's memory for its publication, which can repair and republish it.
+	it("hands back a prompt whose setup waits for MCP discovery while dispose begins, publishing nothing", async () => {
+		const h = startSession([answer, answer]);
+		await explicit(h.s, EARLIER);
+		const reasons: string[] = [];
+		h.s.setPromptDropped(prompt => reasons.push(prompt.reason ?? "none"));
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		h.s.setPendingMCPDiscovery(async () => {
+			reached.resolve();
+			await gate.promise;
+		});
+		const published = vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory");
+		const from = h.provider.requests.length;
+		const prompting = settledAs(h.s.prompt(FIRST, { ...PERSON, throwOnDrop: true }));
+		await reached.promise;
+		h.s.beginDispose();
+		gate.resolve();
+		const outcome = await prompting;
+		await h.s.waitForIdle();
+
+		expect({
+			outcome,
+			reasons,
+			published: published.mock.calls.length,
+			calls: h.provider.requests.length - from,
+			saved: savedHolding(h, FIRST),
+		}).toEqual({ outcome: "dropped", reasons: [SESSION_DISPOSED_DROP_REASON], published: 0, calls: 0, saved: 0 });
+	});
+
 	// Failure mode: a side turn started just before dispose begins sends its side request once its preparation ends,
 	// after dispose began, though a session that is shutting down starts no side request.
 	it("refuses a side turn whose preparation spans the start of dispose", async () => {
@@ -5595,6 +5626,50 @@ describe("held input form", () => {
 			leafKept: true,
 			saved: 0,
 		});
+	});
+
+	// Failure mode: a summarized tree navigation's summary request is in flight when dispose begins or the person cancels
+	// it with abortBranchSummary(), and its provider completes it normally (its reply had already arrived): the navigation
+	// writes the summary into the tree. The request's usage entry, which becomes the leaf under the old one, is the
+	// request's spend; for dispose, the accepted limit for a request that started before it.
+	it.each<{ name: string; stop: (h: Harness) => void }>([
+		{ name: "dispose began", stop: h => h.s.beginDispose() },
+		{ name: "it was cancelled with abortBranchSummary()", stop: h => h.s.abortBranchSummary() },
+	])("ends a summarized tree navigation whose summary request completes after $name, writing nothing", async row => {
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let summaries = 0;
+		const h = startSession([answer, answer], {
+			config: {
+				sideStreamFn: (model, context) => {
+					summaries++;
+					const stream = new AssistantMessageEventStream();
+					reached.resolve();
+					void gate.promise.then(() => answer(stream, { model, context }));
+					return stream;
+				},
+			},
+		});
+		await explicit(h.s, EARLIER);
+		await explicit(h.s, FIRST);
+		const branch = () =>
+			h.s.sessionManager.getBranch().flatMap(entry => (entry.type === "model_usage" ? [] : [entry.id]));
+		const [kept, entries] = [branch(), h.s.sessionManager.getEntries().length];
+		const navigating = h.s.navigateTree(userEntryId(h.s, EARLIER), { summarize: true });
+		await reached.promise;
+		row.stop(h);
+		gate.resolve();
+		const result = await navigating.catch((error: unknown) => String(error));
+
+		expect({
+			result,
+			summaries,
+			branch: branch(),
+			saved: h.s.sessionManager
+				.getEntries()
+				.slice(entries)
+				.map(entry => entry.type),
+		}).toEqual({ result: { cancelled: true, aborted: true }, summaries: 1, branch: kept, saved: ["model_usage"] });
 	});
 
 	// Failure mode: a description request that started before dispose writes its usage into the closed session after

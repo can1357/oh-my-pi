@@ -14439,6 +14439,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const refuseMemory = (error: unknown): void => {
 			if (isCurrent()) memoryRefusal.refuse(error);
 		};
+		// The extension and MCP waits above can span dispose, an abort or a supersede: a stale setup asks memory nothing.
+		if (!isCurrent()) return cancelled;
 		for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
 			try {
 				await this.#memory.ensurePublishedMemory(signal, "installed", refuseMemory);
@@ -21731,7 +21733,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				},
 			});
 			this.#branchSummaryAbortController = undefined;
-			if (result.aborted) {
+			// A provider can complete the request after the signal aborted: the navigation ends all the same.
+			if (result.aborted || summarySignal.aborted) {
 				return { cancelled: true, aborted: true };
 			}
 			if (result.error) {
