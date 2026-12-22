@@ -1,6 +1,6 @@
 /*
- * A mid-turn /btw answer in Tern (`omp.btw.aside`): the agent's own output face behind a 2px accent rail, so it
- * reads as a reply that is not the agent's turn.
+ * A side answer in Tern (`omp.btw.aside`: a mid-turn aside or a /btw note): the agent's own output face behind a
+ * 2px accent rail, so it reads as a reply that is not the agent's turn.
  */
 [data-role="omp.btw.aside"] {
 	border-left: 2px solid var(--accent);
@@ -10,4 +10,10 @@
 /* What it passed reached main: the rail takes the node's tone (`success`). */
 [data-role="omp.btw.aside"][data-tone] {
 	border-left-color: var(--tc);
+}
+
+/* A /btw note's tools sit at the end of its head, whatever the question's length. */
+[data-role="omp.btw.aside.tools"] {
+	flex: none;
+	margin-left: auto;
 }
