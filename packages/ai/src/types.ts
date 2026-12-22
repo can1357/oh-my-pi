@@ -655,6 +655,12 @@ export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 
 export interface StreamOptions {
 	/**
+	 * Receives an opaque metadata-only prompt-cache handle exposed by the provider for this real reply.
+	 * The callback is private transport state: adapters must never place the handle in AssistantMessage,
+	 * events, diagnostics, or serialized request state.
+	 */
+	onCacheHandle?: (handle: string, request: StreamOptions) => void;
+	/**
 	 * Whether a tool call the model writes as text runs, for models the
 	 * catalog gives a text-call grammar. On unless `false`. Not sound: a call
 	 * the model meant cannot always be told from call syntax it repeats out of

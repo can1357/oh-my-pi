@@ -26,6 +26,7 @@ import {
 	resolveBridgeCompactionThreshold,
 	resolvePromptCacheTier,
 } from "../src/session/cache-warmer";
+import { promptCacheStatus } from "../src/session/prompt-cache-status";
 
 const SHORT_DELAY_MS = 4.5 * 60_000; // 90% of the 300s short tier
 const LONG_DELAY_MS = 54 * 60_000; // 90% of the 3600s long tier
@@ -875,6 +876,244 @@ describe("cache warmer lifecycle", () => {
 		]);
 		expect(h.warmer.status.state).toBe("scheduled");
 		h.warmer.cancel();
+	});
+
+	test("metadata touch uses the provider callback without a stream, usage, TTL fallback, or handle leakage", async () => {
+		const intervalMs = 42_000;
+		const calls: Array<{ model: Model; handle: string; apiKey: string | undefined; headers: unknown }> = [];
+		const h = harness({
+			getCacheTouch: () => ({
+				intervalMs,
+				touch: async (model, handle, options) => {
+					calls.push({
+						model,
+						handle,
+						apiKey: options.apiKey,
+						headers: options.headers,
+					});
+					return "touched";
+				},
+			}),
+		});
+		const model = makeModel<"openai-completions">({
+			id: "tensorfold-lru",
+			api: "openai-completions",
+			provider: "tensorfold",
+			baseUrl: "https://tensorfold.invalid/v1",
+			promptCache: undefined,
+		});
+		const options: SimpleStreamOptions = { apiKey: "tf-key", headers: { Authorization: "Bearer tf-key" } };
+		start(h, options, model);
+		expect(options.onCacheHandle).toBeFunction();
+		options.onCacheHandle!("opaque-handle-secret", {
+			apiKey: "tf-key",
+			headers: { Authorization: "Bearer tf-key" },
+		});
+		h.warmer.onResponse(replyFrom(model, makeMessage(makeUsage({}), "stop")));
+		expect(h.warmer.confirmedEntry).toMatchObject({ model, touchedAt: expect.any(Number) });
+		expect(h.warmer.confirmedEntry?.ttlMs).toBeUndefined();
+		expect(JSON.stringify(h.warmer.confirmedEntry)).not.toContain("opaque-handle-secret");
+		expect(h.replays).toHaveLength(0);
+		expect(h.warmed).toHaveLength(0);
+
+		await advance(intervalMs);
+		expect(calls).toEqual([
+			{ model, handle: "opaque-handle-secret", apiKey: "tf-key", headers: { Authorization: "Bearer tf-key" } },
+		]);
+		expect(h.replays).toHaveLength(0);
+		expect(h.refreshes).toEqual([
+			{ type: "start", phase: "streaming", method: "touch", provider: "tensorfold", model: "tensorfold-lru" },
+			{
+				type: "end",
+				phase: "streaming",
+				method: "touch",
+				provider: "tensorfold",
+				model: "tensorfold-lru",
+				outcome: "hit",
+			},
+		]);
+		expect(JSON.stringify(h.refreshes)).not.toContain("opaque-handle-secret");
+		expect(JSON.stringify(h.refreshes)).not.toContain("tf-key");
+		expect(h.refreshes.every(event => !("usage" in event))).toBe(true);
+		expect(h.warmer.status).toMatchObject({ state: "scheduled", decision: { method: "touch" } });
+		expect(h.warmer.status.nextWarmAt).toBe(Date.now() + intervalMs);
+		h.warmer.cancel();
+	});
+
+	test("metadata touch stops conservatively without a durable handle or on miss and error", async () => {
+		const intervalMs = 30_000;
+		const model = makeModel<"openai-completions">({
+			id: "tensorfold-lru",
+			api: "openai-completions",
+			provider: "tensorfold",
+			baseUrl: "https://tensorfold.invalid/v1",
+			promptCache: undefined,
+		});
+		const missingHandle = harness({ getCacheTouch: () => ({ intervalMs, touch: async () => "touched" }) });
+		start(missingHandle, {}, model);
+		missingHandle.warmer.onResponse(replyFrom(model, makeMessage(makeUsage({}), "stop")));
+		expect(missingHandle.warmer.status).toEqual({ state: "inactive", reason: "response had no cache handle" });
+		expect(missingHandle.replays).toHaveLength(0);
+
+		for (const [result, outcome, reason] of [
+			[async () => "missing" as const, "miss", "cache handle missing"],
+			[async () => Promise.reject(new Error("boom")), "error", "cache touch failed"],
+		] as const) {
+			const h = harness({ getCacheTouch: () => ({ intervalMs, touch: result }) });
+			const options: SimpleStreamOptions = {};
+			start(h, options, model);
+			options.onCacheHandle!("opaque-handle", { apiKey: "tf-key" });
+			h.warmer.onResponse(replyFrom(model, makeMessage(makeUsage({}), "stop")));
+			await advance(intervalMs);
+			expect(h.refreshes.at(-1)).toMatchObject({ type: "end", method: "touch", outcome });
+			expect(h.warmer.status).toEqual({ state: "inactive", reason });
+			expect(h.replays).toHaveLength(0);
+		}
+	});
+
+	test("cancelling metadata touch aborts the provider callback and reports aborted", async () => {
+		const intervalMs = 25_000;
+		let aborted = false;
+		const h = harness({
+			getCacheTouch: () => ({
+				intervalMs,
+				touch: (_model, _handle, _options, signal) => {
+					const pending = Promise.withResolvers<"touched" | "missing">();
+					signal.addEventListener(
+						"abort",
+						() => {
+							aborted = true;
+							pending.reject(new Error("aborted"));
+						},
+						{ once: true },
+					);
+					return pending.promise;
+				},
+			}),
+		});
+		const model = makeModel<"openai-completions">({
+			id: "tensorfold-lru",
+			api: "openai-completions",
+			provider: "tensorfold",
+			baseUrl: "https://tensorfold.invalid/v1",
+			promptCache: undefined,
+		});
+		const options: SimpleStreamOptions = {};
+		start(h, options, model);
+		options.onCacheHandle!("opaque-handle", { apiKey: "tf-key" });
+		h.warmer.onResponse(replyFrom(model, makeMessage(makeUsage({}), "stop")));
+		await advance(intervalMs);
+		h.warmer.cancel();
+		await drain();
+		expect(aborted).toBe(true);
+		expect(h.refreshes.at(-1)).toMatchObject({
+			type: "end",
+			method: "touch",
+			outcome: "aborted",
+			warmingStopReason: "inactive",
+		});
+		expect(h.replays).toHaveLength(0);
+	});
+
+	test("metadata touch waits for the real reply before scheduling and keeps warming after a slow reply", async () => {
+		const intervalMs = 10_000;
+		const calls: string[] = [];
+		const h = harness({
+			getCacheTouch: () => ({
+				intervalMs,
+				touch: async (_model, handle) => {
+					calls.push(handle);
+					return "touched";
+				},
+			}),
+		});
+		const model = makeModel<"openai-completions">({
+			id: "tensorfold-lru",
+			api: "openai-completions",
+			provider: "tensorfold",
+			baseUrl: "https://tensorfold.invalid/v1",
+			promptCache: undefined,
+		});
+		const options: SimpleStreamOptions = {};
+		start(h, options, model);
+		await advance(intervalMs * 3);
+		expect(calls).toEqual([]);
+		expect(h.warmer.status).toMatchObject({ state: "scheduled", decision: { method: "touch" } });
+		options.onCacheHandle!("late-handle", { apiKey: "tf-key" });
+		h.warmer.onResponse(replyFrom(model, makeMessage(makeUsage({}), "stop")));
+		await advance(intervalMs);
+		expect(calls).toEqual(["late-handle"]);
+		h.warmer.cancel();
+	});
+
+	test("a touch miss marks the confirmed entry cold and stops warming", async () => {
+		const intervalMs = 30_000;
+		const h = harness({ getCacheTouch: () => ({ intervalMs, touch: async () => "missing" }) });
+		const model = makeModel<"openai-completions">({
+			id: "tensorfold-lru",
+			api: "openai-completions",
+			provider: "tensorfold",
+			baseUrl: "https://tensorfold.invalid/v1",
+			promptCache: undefined,
+		});
+		const options: SimpleStreamOptions = {};
+		start(h, options, model);
+		options.onCacheHandle!("opaque-handle", { apiKey: "tf-key" });
+		h.warmer.onResponse(replyFrom(model, makeMessage(makeUsage({}), "stop")));
+		await advance(intervalMs);
+		const entry = h.warmer.confirmedEntry!;
+		expect(entry.refreshMissed).toBe(true);
+		expect(
+			promptCacheStatus(
+				{
+					model: entry.model,
+					tier: entry.tier,
+					touchedAt: entry.touchedAt,
+					ttlMs: entry.ttlMs,
+					keptAliveUntil: entry.keptAliveUntil,
+					promptTokens: entry.promptTokens,
+					refreshMissed: entry.refreshMissed,
+					inferred: false,
+				},
+				{ nowMs: Date.now(), warming: h.warmer.status, nextTokens: 0 },
+			),
+		).toMatchObject({ state: "cold", reason: { kind: "refresh-missed" } });
+	});
+
+	test("an extension stop override vetoes a metadata touch", async () => {
+		const intervalMs = 30_000;
+		const calls: string[] = [];
+		const decisions: unknown[] = [];
+		const h = harness({
+			getCacheTouch: () => ({
+				intervalMs,
+				touch: async (_model, handle) => {
+					calls.push(handle);
+					return "touched";
+				},
+			}),
+			decide: async event => {
+				decisions.push(event);
+				return "stop";
+			},
+		});
+		const model = makeModel<"openai-completions">({
+			id: "tensorfold-lru",
+			api: "openai-completions",
+			provider: "tensorfold",
+			baseUrl: "https://tensorfold.invalid/v1",
+			promptCache: undefined,
+		});
+		const options: SimpleStreamOptions = {};
+		start(h, options, model);
+		options.onCacheHandle!("opaque-handle", { apiKey: "tf-key" });
+		h.warmer.onResponse(replyFrom(model, makeMessage(makeUsage({}), "stop")));
+		await advance(intervalMs);
+		expect(decisions).toEqual([
+			expect.objectContaining({ type: "cache_warming_decision", method: "touch", action: "warm" }),
+		]);
+		expect(calls).toEqual([]);
+		expect(h.warmer.status).toMatchObject({ state: "inactive", reason: "stopped by extension" });
 	});
 });
 

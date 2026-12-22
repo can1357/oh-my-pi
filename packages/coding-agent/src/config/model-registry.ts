@@ -6114,10 +6114,11 @@ export class ModelRegistry {
 			});
 		}
 
-		if (config.stream || config.generateImage) {
+		if (config.stream || config.generateImage || config.cacheTouch) {
 			const hooks: ProviderHooks = { ...getProviderHooks(providerName) };
 			if (config.stream) hooks.stream = config.stream;
 			if (config.generateImage) hooks.generateImage = config.generateImage;
+			if (config.cacheTouch) hooks.cacheTouch = config.cacheTouch;
 			setProviderHooks(providerName, hooks);
 		}
 		if (config.webSearch) this.#runtimeWebSearches.set(providerName, config.webSearch);
@@ -6711,6 +6712,11 @@ export interface ProviderConfigInput {
 		request: ImageGenerationRequest,
 		options: ImageGenerationOptions,
 	): Promise<ImageGenerationResult>;
+	/**
+	 * Metadata-only prompt-cache touch. Uses the exact request options that produced the handle;
+	 * implementations must use their captured credential and must not generate a model reply.
+	 */
+	cacheTouch?: NonNullable<ProviderHooks["cacheTouch"]>;
 	/**
 	 * Fetches a built-in provider's model roster in place of its own discovery request, for every
 	 * signed-in account (or the configured key as one account). Resolves `null` to keep the cached

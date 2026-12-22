@@ -12,7 +12,7 @@ export const eventDefs = {
 	AutoCompactionReason: "'threshold' | 'overflow' | 'idle' | 'incomplete'",
 	AutoCompactionAction: "'context-full' | 'remote' | 'handoff' | 'shake' | 'spotlight' | 'smolscan' | 'snapcompact'",
 	CacheWarmingPhase: "'streaming' | 'idle'",
-	CacheWarmingMethod: "'prewarm' | 'replay'",
+	CacheWarmingMethod: "'prewarm' | 'replay' | 'touch'",
 	CacheWarmingOutcome: "'hit' | 'miss' | 'error' | 'aborted'",
 	NotifyType: "'info' | 'warning' | 'error'",
 

@@ -2644,16 +2644,17 @@ export interface ExtensionAPI {
 /**
  * Configuration for registering a provider via pi.registerProvider().
  *
- * `stream`, `generateImage`, `webSearch`, `discoverModels`, and `rules` take
- * over a built-in provider without redefining its models: they replace its
- * request adapter, image generation, grounded web search request, and roster
- * fetch, and set KDL rule directives for its models. `credentials` lends its
- * pool OAuth logins kept fresh elsewhere, beside the stored ones. Removed again
- * when the extension unloads.
+ * `stream`, `generateImage`, `webSearch`, `discoverModels`, `cacheTouch`, and
+ * `rules` take over a built-in provider without redefining its models: they
+ * replace its request adapter, image generation, grounded web search request,
+ * metadata-only prompt-cache touch, and roster fetch, and set KDL rule
+ * directives for its models. `credentials` lends its pool OAuth logins kept
+ * fresh elsewhere, beside the stored ones. Removed again when the extension
+ * unloads.
  */
 export interface ProviderConfig extends Pick<
 	ProviderConfigInput,
-	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "credentials"
+	"stream" | "generateImage" | "webSearch" | "discoverModels" | "cacheTouch" | "rules" | "credentials"
 > {
 	/** Base URL for the API endpoint. Required when defining models. */
 	baseUrl?: string;

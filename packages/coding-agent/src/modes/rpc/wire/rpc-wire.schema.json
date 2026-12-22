@@ -4229,7 +4229,8 @@
 		"CacheWarmingMethod": {
 			"enum": [
 				"prewarm",
-				"replay"
+				"replay",
+				"touch"
 			],
 			"type": "string"
 		},

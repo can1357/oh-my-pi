@@ -1683,6 +1683,7 @@ function mapOptionsForApi<TApi extends Api>(
 		maxInFlightRequests: options?.maxInFlightRequests,
 		beforeDispatch: options?.beforeDispatch,
 		onPayload: options?.onPayload,
+		onCacheHandle: options?.onCacheHandle,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,
 		onProviderRetry: options?.onProviderRetry,

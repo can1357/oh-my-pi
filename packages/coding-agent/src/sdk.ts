@@ -5738,6 +5738,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						stream: (model, context, streamOptions) => conversationStreamFn(model, context, streamOptions),
 						getPromptTokens: () => session.lastPromptTokens(),
 						getMode: () => capCacheWarmingMode(cfgProvidersCacheWarming.get(settings), cacheWarmingCap),
+						getCacheTouch: model => getProviderHooks(model.provider)?.cacheTouch,
 						decide: event => extensionRunner.emitCacheWarmingDecision(event),
 						bridge: {
 							strategy: () => cfgProvidersCacheWarmingStrategy.get(settings),
@@ -5839,6 +5840,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				mainRequestProvider = streamModel.provider;
 				// The transcript's connection line follows the request from here to its reply's message_end.
 				const request = session.requests.begin(streamModel);
+				// Arm before creating the stream so its options receive the warmer's private handle sink.
+				session.startCacheWarming(streamModel, requestContext, merged);
 				const send = () =>
 					conversationStreamFn(streamModel, requestContext, {
 						...merged,
@@ -5869,11 +5872,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						if (error instanceof CostCapError) session.reportCostCapRefusal(error.refusal);
 					});
 				}
-				// Every request through this streamFn is this session's own main
-				// loop (side-channel, advisor, and maintenance requests use
-				// dedicated wrappers), so it owns the warmer. The replay omits the
-				// one-shot fallback-credit redemption.
-				session.startCacheWarming(streamModel, requestContext, merged);
 				return stream;
 			},
 			cursorExecHandlers,
