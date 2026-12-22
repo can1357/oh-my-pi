@@ -636,6 +636,55 @@ export declare class LineMatcher {
 }
 
 /**
+ * Microphone and speaker of a live call whose Opus packets travel over the
+ * host's own socket.
+ *
+ * The microphone is processed as in `LiveWebRtcPeer` (echo cancellation,
+ * noise suppression, auto gain); received packets may arrive faster than
+ * real time and queue ahead of the speaker.
+ */
+export declare class LiveSocketAudio {
+  /**
+   * Create idle call audio and register its callbacks, plus devices and
+   * microphone processing. `onPacket` receives one 20 ms Opus packet
+   * (48 kHz mono) of the processed microphone at a time, silence while
+   * muted; `onLevels` reports as in `LiveWebRtcPeer`; `onFailure` fires at
+   * most once, when the audio broke and only `close` is left to do.
+   */
+  constructor(onPacket: (error: Error | null, packet: Buffer) => void, onLevels: (error: Error | null, levels: LiveLevels) => void, onFailure: (error: Error | null, message: string) => void, options?: LiveSocketAudioOptions | undefined | null)
+  /**
+   * Open the microphone, then the speaker. Waits while the OS asks for
+   * microphone permission; `close` cancels that wait. Rejects when a
+   * device cannot be opened, when already open, and after `close`.
+   */
+  open(): Promise<void>
+  /**
+   * Decode one mono Opus packet of any duration and queue it for the
+   * speaker. A malformed packet is skipped; packets before `open` resolves
+   * and after `close` are ignored.
+   */
+  play(packet: Uint8Array): void
+  /**
+   * Drop everything queued and not yet played, so the speaker goes quiet,
+   * and return how many ms were dropped. The next packet starts a new
+   * stream with a fresh decoder.
+   */
+  clear(): number
+  /** Audio queued and not yet played, in ms. */
+  get queuedMs(): number
+  /**
+   * Send silence instead of the microphone while `muted`; capture and
+   * echo cancellation keep running.
+   */
+  setMuted(muted: boolean): void
+  /**
+   * Stop and release the microphone and the speaker. Idempotent, and safe
+   * before and during `open`, which then rejects.
+   */
+  close(): Promise<void>
+}
+
+/**
  * WebRTC peer that captures and processes the microphone itself (echo
  * cancellation, noise suppression, auto gain) and renders remote Opus audio.
  */
@@ -4164,6 +4213,29 @@ export interface LiveOpusModeHistogram {
   hybrid: number
   /** CELT-only packets (configs 16–31). */
   celt: number
+}
+
+/** Optional `LiveSocketAudio` behavior. */
+export interface LiveSocketAudioOptions {
+  /**
+   * Speaker id from `listAudioDevices().outputs`; unset plays to the
+   * system default. An unknown id fails `open` with an error naming it.
+   */
+  outputDeviceId?: string
+  /**
+   * Microphone id from `listAudioDevices().inputs`; unset captures from
+   * the system default. An unknown id fails `open` with an error naming it.
+   */
+  inputDeviceId?: string
+  /** Cancel the speaker's echo in the microphone (AEC3). Default true. */
+  echoCancellation?: boolean
+  /** Suppress stationary background noise. Default true. */
+  noiseSuppression?: boolean
+  /**
+   * Adapt the microphone's digital gain toward a speech target (AGC2).
+   * Default true.
+   */
+  autoGain?: boolean
 }
 
 /** Optional `LiveWebRtcPeer` behavior. */
