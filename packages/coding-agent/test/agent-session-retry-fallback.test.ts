@@ -3396,6 +3396,151 @@ describe("AgentSession retry fallback", () => {
 			expect((branchTodoEdits[0] as { data?: { phases?: unknown[] } }).data?.phases).toHaveLength(1);
 		});
 
+		it("re-journals model preset edits accepted during a cancelled restore's synchronization", async () => {
+			const primaryModel = bundled("anthropic/claude-sonnet-4-5");
+			const fallbackModel = bundled("openai/gpt-4o-mini");
+
+			const requestedModels: string[] = [];
+			const agent = createFallbackAgent(primaryModel, requestedModels, {
+				firstError: "usage limit exceeded retry-after-ms=60000",
+			});
+
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.fallbackChains": {
+					default: [`${fallbackModel.provider}/${fallbackModel.id}`],
+				},
+				"retry.fallbackRevertPolicy": "cooldown-expiry",
+			});
+			settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+			const sessionManager = SessionManager.inMemory();
+			session = new AgentSession({ agent, sessionManager, settings, modelRegistry });
+			const now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+
+			await session.prompt("First prompt triggers fallback");
+			await session.waitForIdle();
+			expect(session.model?.id).toBe(fallbackModel.id);
+
+			vi.spyOn(authStorage.health, "model").mockResolvedValue({ state: "healthy", accounts: [] });
+
+			// Hook the restore's ephemeral journal write: the preset edit appends its
+			// `model_preset` entry as a child below the doomed restore subtree's
+			// thinking entry, and cancellation lands while the restore's
+			// synchronization awaits are still pending.
+			const sessionManagerAny = sessionManager as unknown as {
+				appendModelChange: (model: string, role: string) => string;
+			};
+			const originalAppend = sessionManagerAny.appendModelChange.bind(sessionManager);
+			let seeded = false;
+			vi.spyOn(sessionManagerAny, "appendModelChange").mockImplementation((model, role) => {
+				const id = originalAppend(model, role);
+				if (!seeded) return id;
+				seeded = false;
+				// One microtask later the restore has already written its saved thinking
+				// level and is inside its head reconciliation await, so the preset edit
+				// is journaled BELOW that thinking entry — the shape the pre-fix discard
+				// dropped, because it reparents only direct metadata children.
+				queueMicrotask(() => {
+					session?.abort();
+					sessionManager.appendModelPreset({ preset: "code" });
+				});
+				return id;
+			});
+
+			seeded = true;
+			await session.prompt("Second prompt starts a cancelled restore");
+			await session.waitForIdle();
+
+			// The cancelled restore put the fallback back.
+			expect(session.model?.id).toBe(fallbackModel.id);
+			// The user's preset edit survived the rollback on the active branch; the
+			// pre-fix discard moved it off-branch and a resume reloaded the old preset.
+			expect(sessionManager.getModelPreset()).toEqual({ preset: "code" });
+			const branchIds = new Set(sessionManager.getBranch().map(entry => entry.id));
+			const branchPresets = sessionManager
+				.getEntries()
+				.filter(
+					entry =>
+						entry.type === "model_preset" &&
+						branchIds.has(entry.id) &&
+						(entry as { preset?: string | null }).preset === "code",
+				);
+			expect(branchPresets).toHaveLength(1);
+		});
+
+		it("keeps an effort selection that lands during the restore's head reconciliation over the saved level", async () => {
+			const primaryModel = bundled("anthropic/claude-sonnet-4-5");
+			const fallbackModel = bundled("openai/gpt-4o-mini");
+
+			const requestedModels: string[] = [];
+			const agent = createFallbackAgent(primaryModel, requestedModels, {
+				firstError: "usage limit exceeded retry-after-ms=60000",
+			});
+
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.fallbackChains": {
+					default: [`${fallbackModel.provider}/${fallbackModel.id}`],
+				},
+				"retry.fallbackRevertPolicy": "cooldown-expiry",
+			});
+			settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+			const sessionManager = SessionManager.inMemory();
+			session = new AgentSession({ agent, sessionManager, settings, modelRegistry });
+			const now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+
+			await session.prompt("First prompt triggers fallback");
+			await session.waitForIdle();
+			expect(session.model?.id).toBe(fallbackModel.id);
+
+			vi.spyOn(authStorage.health, "model").mockResolvedValue({ state: "healthy", accounts: [] });
+
+			const before = session.configuredThinkingLevel();
+			const newer = (before === Effort.High ? Effort.Low : Effort.High) as ConfiguredThinkingLevel;
+			// Hook the restore's ephemeral journal write and defer the user's
+			// selection by one microtask: the restore writes its saved level and
+			// enters its head reconciliation await before the selection lands, so the
+			// selection's entry is the newest one inside the doomed subtree while the
+			// pre-swap `effortOnlyBump` snapshot is already stale.
+			const sessionManagerAny = sessionManager as unknown as {
+				appendModelChange: (model: string, role: string) => string;
+			};
+			const originalAppend = sessionManagerAny.appendModelChange.bind(sessionManager);
+			let seeded = false;
+			vi.spyOn(sessionManagerAny, "appendModelChange").mockImplementation((model, role) => {
+				const id = originalAppend(model, role);
+				if (!seeded) return id;
+				seeded = false;
+				queueMicrotask(() => {
+					session?.abort();
+					session?.setThinkingLevel(newer);
+				});
+				return id;
+			});
+
+			seeded = true;
+			await session.prompt("Second prompt starts a cancelled restore");
+			await session.waitForIdle();
+
+			// The cancelled restore put the fallback back.
+			expect(session.model?.id).toBe(fallbackModel.id);
+			// The user's selection survives the rollback live and on the surviving
+			// branch; the pre-fix stale `effortOnlyBump` snapshot wrote the saved
+			// fallback level over it (live and journaled), so a resume restored the
+			// primary at the fallback's effort instead of the user's newer choice.
+			expect(session.configuredThinkingLevel()).toBe(newer);
+			const branchIds = new Set(sessionManager.getBranch().map(entry => entry.id));
+			const branchLevels = sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "thinking_level_change" && branchIds.has(entry.id));
+			const last = branchLevels.at(-1) as { thinkingLevel?: string } | undefined;
+			expect(String(last?.thinkingLevel)).toBe(newer);
+		});
+
 		it.each(["usage", "credential"] as const)(
 			"cancels retry-candidate %s probes without switching or persisting a fallback",
 			async phase => {

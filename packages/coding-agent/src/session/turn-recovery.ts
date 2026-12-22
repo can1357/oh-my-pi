@@ -35,6 +35,7 @@ import {
 	minimumSupportedEffort,
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
+import type { SessionModelPreset } from "../config/model-settings";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
@@ -450,6 +451,82 @@ function preservedTodoEditsAreStale(sessionManager: SessionManager, preserved: C
  * surviving branch or a resume restores the cancelled transaction's saved
  * level over it.
  */
+/**
+ * Rebuild the journaled value for a preserved `model_preset` entry: its preset
+ * name plus any role / default-thinking-level edits it carried, so a
+ * re-journal replays the full accepted choice instead of only the preset name.
+ * Returns `null` for an edit recorded on no preset with no accompanying edits.
+ */
+function restoredPresetValue(entry: SessionEntry): SessionModelPreset | null {
+	const presetEntry = entry as Extract<SessionEntry, { type: "model_preset" }>;
+	const restored: SessionModelPreset = {};
+	if (presetEntry.preset !== null) restored.preset = presetEntry.preset;
+	if (presetEntry.roles !== undefined) restored.roles = presetEntry.roles;
+	if (presetEntry.defaultThinkingLevel !== undefined) restored.defaultThinkingLevel = presetEntry.defaultThinkingLevel;
+	return Object.keys(restored).length === 0 ? null : restored;
+}
+
+/**
+ * Newest `model_preset` inside the doomed entry's subtree, if any. A preset
+ * edit (`editSessionModelRole()` or an SDK `setModelPreset()`) landing while a
+ * rollback's synchronization awaited is journaled below that subtree's thinking
+ * entry, and `discardEntryDurably()` reparents only direct metadata children,
+ * so the entry would fall off the active branch and a resume would restore the
+ * pre-rollback preset, losing the user's accepted preset or role edit.
+ */
+function newestSubtreeModelPreset(sessionManager: SessionManager, entryId: string): SessionEntry | undefined {
+	if (typeof sessionManager.getEntries !== "function" || typeof sessionManager.getEntry !== "function") {
+		return undefined;
+	}
+	const root = sessionManager.getEntry(entryId);
+	if (!root) return undefined;
+	// Descendants of `entryId` via the parent chain, in journal order.
+	const descendantIds = new Set([entryId]);
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const entry of sessionManager.getEntries()) {
+			if (!descendantIds.has(entry.id) && entry.parentId != null && descendantIds.has(entry.parentId)) {
+				descendantIds.add(entry.id);
+				grew = true;
+			}
+		}
+	}
+	let newest: SessionEntry | undefined;
+	for (const entry of sessionManager.getEntries()) {
+		if (entry.id !== entryId && descendantIds.has(entry.id) && entry.type === "model_preset") {
+			newest = entry;
+		}
+	}
+	return newest;
+}
+
+/**
+ * Whether any `model_preset` entry already survived the discard after the
+ * newest preserved one: a preset edit landing while `discardEntryDurably()`
+ * awaited appends its own surviving entry, so replaying the preserved snapshot
+ * over it would restore the older preset on resume. Journal order is the
+ * comparison surface, and the preserved entry is excluded by object identity
+ * because it lived in the discarded subtree.
+ */
+function rejournalledPresetIsStale(sessionManager: SessionManager, preserved: SessionEntry): boolean {
+	// `discardEntryDurably()` reparents direct metadata children, so a preserved
+	// entry appended at the subtree's leaf can survive the discard on the active
+	// branch; re-journaling it again would duplicate the choice. A survived entry
+	// already owns the journal, so treat it as stale (no re-journal needed).
+	if (typeof (sessionManager as unknown as { getBranch?: () => SessionEntry[] }).getBranch === "function") {
+		if (sessionManager.getBranch().some(entry => entry.id === preserved.id)) return true;
+	}
+	if (typeof sessionManager.getEntries !== "function") return false;
+	const entries = sessionManager.getEntries();
+	const preservedIndex = entries.indexOf(preserved);
+	const startIndex = preservedIndex === -1 ? 0 : preservedIndex + 1;
+	for (let i = startIndex; i < entries.length; i++) {
+		if (entries[i] !== preserved && entries[i].type === "model_preset") return true;
+	}
+	return false;
+}
+
 function newestSubtreeThinkingLevel(
 	sessionManager: SessionManager,
 	entryId: string,
@@ -3201,6 +3278,11 @@ export class TurnRecovery {
 				// this subtree; capture them so they can be re-journaled after the
 				// discard instead of falling off the active branch.
 				const preservedTodoEdits = subtreeUserTodoEdits(this.#host.sessionManager, appendedModelChangeId);
+				// A preset edit (`editSessionModelRole()` or an SDK `setModelPreset()`) accepted
+				// while the rollback's synchronization awaited is journaled below the hop's
+				// thinking entry in this subtree; capture it so it can be re-journaled on the
+				// surviving branch after the discard instead of falling off the active branch.
+				const preservedPreset = newestSubtreeModelPreset(this.#host.sessionManager, appendedModelChangeId);
 				// Durably discard the cancelled fallback `model_change`: moving only the
 				// in-memory leaf is lost on reload, because the loader selects the last
 				// physical journal entry and would resurrect the cancelled selection.
@@ -3229,6 +3311,14 @@ export class TurnRecovery {
 					for (const edit of preservedTodoEdits) {
 						this.#host.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, edit.data);
 					}
+				}
+				// Re-journal the preserved preset choice on the surviving branch (live
+				// state already holds it; this only keeps replay faithful) — unless a
+				// newer preset entry already survived the discard: a preset edit landing
+				// while the discard awaited owns the journal, and replaying the preserved
+				// snapshot over it would restore the older preset on resume.
+				if (preservedPreset && !rejournalledPresetIsStale(this.#host.sessionManager, preservedPreset)) {
+					this.#host.sessionManager.appendModelPreset(restoredPresetValue(preservedPreset));
 				}
 				// The durable discard awaited: a manual `setModel()` landing in that
 				// window advances `#fallbackGeneration` and installs the user's model.
@@ -3760,7 +3850,13 @@ export class TurnRecovery {
 			// continue precisely so that selection survives, so capture it and
 			// re-journal it after the discard instead of writing this transaction's
 			// saved fallback level over it (live and journaled).
-			const preservedUserLevel = effortOnlyBump
+			// The preservation predicate must use the CURRENT effort-selection epoch,
+			// not the pre-synchronization `effortOnlyBump` snapshot: a selection
+			// landing while `reconcileHead()` awaited advances `#effortOnlyGeneration`
+			// after `effortOnlyBump` was computed, and gating on the stale snapshot
+			// would write this transaction's saved fallback level over the user's
+			// newer choice (live and journaled).
+			const preservedUserLevel = stillEffortOnly
 				? newestSubtreeThinkingLevel(this.#host.sessionManager, primaryChangeEntryId)
 				: undefined;
 			if (!preservedUserLevel) this.#host.setThinkingLevel(currentThinkingLevel);
@@ -3773,6 +3869,11 @@ export class TurnRecovery {
 			// synchronization live inside this subtree; capture them for
 			// re-journaling on the surviving branch after the discard.
 			const preservedTodoEdits = subtreeUserTodoEdits(this.#host.sessionManager, primaryChangeEntryId);
+			// A preset edit accepted while the rollback's synchronization awaited is
+			// journaled below the thinking entry in this subtree; capture it so it can
+			// be re-journaled on the surviving branch after the discard instead of
+			// falling off the active branch.
+			const preservedPreset = newestSubtreeModelPreset(this.#host.sessionManager, primaryChangeEntryId);
 			// Durably discard the restore attempt's journal entries (the primary's
 			// ordinary `model_change`, the thinking-level writes under it, and the
 			// them on the branch cleared `preFallbackThinking` in
@@ -3806,6 +3907,14 @@ export class TurnRecovery {
 				for (const edit of preservedTodoEdits) {
 					this.#host.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, edit.data);
 				}
+			}
+			// Re-journal the preserved preset choice on the surviving branch (live
+			// state already holds it; this only keeps replay faithful) — unless a
+			// newer preset entry already survived the discard: a preset edit landing
+			// while the discard awaited owns the journal, and replaying the preserved
+			// snapshot over it would restore the older preset on resume.
+			if (preservedPreset && !rejournalledPresetIsStale(this.#host.sessionManager, preservedPreset)) {
+				this.#host.sessionManager.appendModelPreset(restoredPresetValue(preservedPreset));
 			}
 			// Re-journal the user's newer effort selection captured before the
 			// discard: its entry lived inside the removed subtree, and the saved

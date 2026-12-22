@@ -525,6 +525,81 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(emittedEvents).toEqual([]);
 		});
 
+		it("re-journals a preset edit stranded below the doomed hop's thinking entry", async () => {
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!fallback) throw new Error("Expected bundled fallback model");
+			let activeModel = model;
+			const fallbackApplied = Promise.withResolvers<void>();
+			const releaseSync = Promise.withResolvers<void>();
+			const modelChanges: string[] = [];
+			const discardedEntry = { value: null as string | null };
+			const thinkingChanges: unknown[] = [];
+			const presetRejournals: unknown[] = [];
+			const host = createHost(model);
+			host.model = () => activeModel;
+			// A minimal journal whose entries chain the way the real one does: the
+			// hop's `model_change`, its `thinking_level_change` below it, and a preset
+			// edit below THAT — deep enough that `discardEntryDurably()`'s direct
+			// metadata-child reparenting cannot reach it.
+			const entries: Array<Record<string, unknown>> = [];
+			host.sessionManager = {
+				appendModelChange: (selector: string) => {
+					modelChanges.push(selector);
+					return `model-change-${modelChanges.length}`;
+				},
+				getLeafId: () => (modelChanges.length > 0 ? "think-1" : "leaf-before-append"),
+				getEntries: () => entries as never,
+				getEntry: (id: string) => entries.find(entry => entry.id === id) as never,
+				appendModelPreset: (preset: unknown) => {
+					presetRejournals.push(preset);
+				},
+				discardEntryDurably: async (id: string) => {
+					discardedEntry.value = id;
+				},
+				getSessionId: () => "replay-unsafe-session",
+			} as never;
+			host.setThinkingLevel = level => thinkingChanges.push(level);
+			host.setModelWithProviderSessionReset = async nextModel => {
+				activeModel = nextModel;
+				if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
+					fallbackApplied.resolve();
+				}
+			};
+			host.reconcileHead = async () => {
+				// The hop's model_change is already journaled; the accepted preset edit
+				// lands under its thinking entry while the synchronization awaits.
+				entries.push({ id: "model-change-1", type: "model_change", parentId: null });
+				entries.push({ id: "think-1", type: "thinking_level_change", parentId: "model-change-1" });
+				entries.push({ id: "preset-1", type: "model_preset", parentId: "think-1", preset: "code" });
+				await releaseSync.promise;
+			};
+			host.emitSessionEvent = async () => {};
+			const recovery = new TurnRecovery(host);
+			const controller = new AbortController();
+			const applying = recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${fallback.provider}/${fallback.id}`,
+					provider: fallback.provider,
+					id: fallback.id,
+					thinkingLevel: undefined,
+				},
+				`${model.provider}/${model.id}`,
+				{ pinFallback: true, apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
+			);
+
+			await fallbackApplied.promise;
+			controller.abort();
+			releaseSync.resolve();
+			await applying;
+
+			// The doomed subtree was discarded.
+			expect(discardedEntry.value).toBe("model-change-1");
+			// The stranded preset edit was re-journaled on the surviving branch; the
+			// pre-fix discard dropped it and a resume restored the pre-rollback preset.
+			expect(presetRejournals).toEqual([{ preset: "code" }]);
+		});
+
 		it("lands the effort restore on the doomed branch when a later fallback hop is cancelled", async () => {
 			const firstHop = getBundledModel("openai", "gpt-4o-mini");
 			if (!firstHop) throw new Error("Expected bundled fallback model");
@@ -856,7 +931,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			const modelChanges: string[] = [];
 			const discardedEntry = { value: null as string | null };
 			const thinkingChanges: unknown[] = [];
-			let promptRebuilds = 0;
+			const promptRebuilds = 0;
 			const host = createHost(model);
 			host.model = () => activeModel;
 			host.configuredThinkingLevel = () => Effort.High;

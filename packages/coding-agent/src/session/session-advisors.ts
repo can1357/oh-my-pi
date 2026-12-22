@@ -2295,7 +2295,12 @@ export class SessionAdvisors {
 			}
 			return;
 		}
-			await this.#host.isRetryFallbackSelectorSuppressed(originalSelector, signal, advisor.providerSessionId) || advisor.retryFallback !== fallback || advisor.runtime.disposed) return;
+		if (
+			(await this.#host.isRetryFallbackSelectorSuppressed(originalSelector, signal, advisor.providerSessionId)) ||
+			advisor.retryFallback !== fallback ||
+			advisor.runtime.disposed
+		)
+			return;
 		const resolvedPrimary = resolveModelOverride(
 			[originalSelector.raw],
 			this.#host.modelRegistry,
