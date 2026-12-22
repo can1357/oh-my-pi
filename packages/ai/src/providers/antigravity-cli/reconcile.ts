@@ -8,6 +8,7 @@ import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../
 import type {
 	AntigravityCliCheckpoint,
 	AntigravityCliPayload,
+	AssistantMessage,
 	DeveloperMessage,
 	ImageContent,
 	Message,

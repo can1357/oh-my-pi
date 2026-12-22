@@ -2,12 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `truncateUtf8Bytes` to keep the start or end of text within a byte limit without splitting a Unicode character ([#22689](https://github.com/can1357/oh-my-pi/pull/22689) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.8.7] - 2026-12-21
 
 ### Added
 
-- Added `truncateUtf8Bytes` to keep the start or end of text within a byte limit without splitting a Unicode character ([#22689](https://github.com/can1357/oh-my-pi/pull/22689) by [@itskaism](https://github.com/itskaism))
-- `prompt.blocks(source)` lists the `{% block %}` and `{% slot %}` anchor names a template declares
 - Added `prompt.blocks(source)` to list the names of all `{% block %}` and `{% slot %}` anchors declared in a template.
 
 ## [19.8.3] - 2026-12-19

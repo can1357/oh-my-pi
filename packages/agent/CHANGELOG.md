@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Long Antigravity CLI conversations can compact and hand off in smaller windows even when a saved checkpoint is unavailable ([#22689](https://github.com/can1357/oh-my-pi/pull/22689) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Fixed
@@ -25,10 +29,6 @@
 ### Fixed
 
 - Fixed an OpenAI prompt cache miss during remote compaction when conversation history quoted reasoning tags or edit headers.
-
-### Fixed
-
-- Long Antigravity CLI conversations can compact and hand off in smaller windows even when a saved checkpoint is unavailable ([#22689](https://github.com/can1357/oh-my-pi/pull/22689) by [@itskaism](https://github.com/itskaism))
 
 ## [19.8.5] - 2026-12-20
 
