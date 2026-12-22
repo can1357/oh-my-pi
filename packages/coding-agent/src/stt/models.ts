@@ -160,6 +160,27 @@ export const STT_MODELS = [
 		sizeHint: "~800 MB",
 	},
 	{
+		key: "gigaam-v4-ru-en",
+		engine: "sherpa",
+		mode: "offline",
+		repo: "csukuangfj/sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28",
+		modelType: "nemo_transducer",
+		files: {
+			encoder: "encoder.int8.onnx",
+			decoder: "decoder.onnx",
+			joiner: "joiner.onnx",
+			tokens: "tokens.txt",
+		},
+		externalData: [],
+		revision: "963201ca6ea635f0c37efa8b1d1ab62f9b47cdb1",
+		maxInputSeconds: 30,
+		englishOnly: false,
+		label: "GigaAM v4 (Russian and English)",
+		description:
+			"GigaAM v4, Russian and English only. Punctuated, cased output; about a third of the download of GigaAM Multilingual v2.",
+		sizeHint: "~250 MB",
+	},
+	{
 		key: "nemotron-streaming-en-0.6b",
 		engine: "sherpa",
 		mode: "online",
@@ -199,6 +220,7 @@ export const STT_MODEL_VALUES = [
 	"fluid-speech-pro",
 	"parakeet-tdt-0.6b-v2",
 	"gigaam-multilingual-v2",
+	"gigaam-v4-ru-en",
 	"nemotron-streaming-en-0.6b",
 ] as const satisfies readonly SttModelKey[];
 
