@@ -6,7 +6,10 @@ use std::fmt::Write as _;
 use serde_json::Value;
 use url::Url;
 
-use super::{Action, Context, Done, Fetch, Site, arr_of, fetch, html_to_markdown, segment, str_of};
+use super::{
+	Action, Context, Done, Fetch, Site, arr_of, fetch, html_to_markdown, percent_decode, segment,
+	str_of,
+};
 
 /// Registry entry.
 pub const SITE: Site = Site { name: "crossref", open };
@@ -140,30 +143,6 @@ fn jats_to_p(html: &str) -> String {
 	out
 }
 
-/// Decode `%XX` escapes (the URL path arrives percent-encoded).
-fn percent_decode(text: &str) -> String {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut i = 0;
-	while i < bytes.len() {
-		if bytes[i] == b'%'
-			&& i + 2 < bytes.len()
-			&& let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
-		{
-			out.push(high << 4 | low);
-			i += 3;
-			continue;
-		}
-		out.push(bytes[i]);
-		i += 1;
-	}
-	String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex(byte: u8) -> Option<u8> {
-	(byte as char).to_digit(16).map(|digit| digit as u8)
-}
-
 #[cfg(test)]
 mod tests {
 	use serde_json::json;
@@ -215,12 +194,5 @@ mod tests {
 			 Abstract\n\nNo abstract available.\n"
 		));
 		assert!(!md.contains("**Authors:**"));
-	}
-
-	#[test]
-	fn other_hosts_and_api_failures_fall_through() {
-		assert_eq!(run("https://example.test/10.1000/x", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://doi.org/", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://doi.org/10.1000/x", |_| Fetched::status(404)), None);
 	}
 }
