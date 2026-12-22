@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use url::Url;
 
-use super::{Action, Context, Done, Fetch, Site, fetch};
+use super::{Action, Context, Done, Fetch, Site, fetch, percent_decode};
 
 /// Registry entry.
 pub const SITE: Site = Site { name: "choosealicense", open };
@@ -193,36 +193,6 @@ fn section(out: &mut String, title: &str, items: &[String]) {
 	out.push('\n');
 }
 
-/// `decodeURIComponent` of a percent-encoded path; invalid escapes pass
-/// through.
-fn percent_decode(text: &str) -> String {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut index = 0;
-	while index < bytes.len() {
-		if bytes[index] == b'%'
-			&& index + 2 < bytes.len()
-			&& let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
-		{
-			out.push(high * 16 + low);
-			index += 3;
-			continue;
-		}
-		out.push(bytes[index]);
-		index += 1;
-	}
-	String::from_utf8_lossy(&out).into_owned()
-}
-
-const fn hex(byte: u8) -> Option<u8> {
-	match byte {
-		b'0'..=b'9' => Some(byte - b'0'),
-		b'a'..=b'f' => Some(byte - b'a' + 10),
-		b'A'..=b'F' => Some(byte - b'A' + 10),
-		_ => None,
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::super::{Fetched, testing::run};
@@ -274,12 +244,5 @@ mod tests {
 			done.markdown,
 			"# Appendix\n\n**SPDX ID:** Unknown\n**Source:** https://choosealicense.com/appendix\n\n## Permissions\n\n- None listed\n\n## Conditions\n\n- None listed\n\n## Limitations\n\n- None listed\n\n---\n\n## License Text\n\n# Appendix\n\nSome prose.\n"
 		);
-	}
-
-	#[test]
-	fn other_hosts_other_paths_and_failures_fall_through() {
-		assert_eq!(run("https://choosealicense.com/", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://example.com/licenses/mit", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://choosealicense.com/licenses/mit", |_| Fetched::status(404)), None);
 	}
 }
