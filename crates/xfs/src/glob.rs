@@ -715,7 +715,7 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread")]
 	async fn provider_url_trees_list_raw_relative_paths() {
-		let (_mem, vfs) = crate::testing::MemFs::with_files(&[
+		let (_mem, vfs) = omp_vfs::testing::MemFs::with_files(&[
 			("mem://root/dir/a.rs", "fn a() {}\n"),
 			("mem://root/dir/a%20b.rs", "fn ab() {}\n"),
 			("mem://root/dir/sub/b.rs", "fn b() {}\n"),

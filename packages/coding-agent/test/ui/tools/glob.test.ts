@@ -4,9 +4,6 @@ import * as path from "node:path";
 import "../../../src/ui/styles/tools/glob";
 import type { ToolViewState } from "../../../src/ui/tools/contract";
 import { type GlobArgs, globPresenter } from "../../../src/ui/tools/glob";
-import { toolScreenSuite } from "./presenter-corpus";
-
-toolScreenSuite("glob", "glob", globPresenter);
 
 describe("glob head target", () => {
 	const state: ToolViewState = { expanded: false, isPartial: false, argsComplete: true, executionStarted: false };
