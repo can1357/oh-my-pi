@@ -2,6 +2,55 @@
 
 ## [Unreleased]
 
+## [19.8.10] - 2026-12-22
+
+### Added
+
+- Added the `fireworks-nexus` provider: the `auto` router plus the open models and serving lanes your Nexus plan includes ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
+- Added Kimi K3.2 Flash support on Kimi Code (`k3.2-flash`) and the Moonshot API (`kimi-k3.2-flash`): official list pricing ($0.30/$1.20 per MTok, $0.006 cache read, $0.30 5m cache write), a 131K output cap, canonical score aliasing, and K3's reasoning and wire contract ([#23890](https://github.com/can1357/oh-my-pi/pull/23890) by [@eggpeat](https://github.com/eggpeat)).
+
+### Changed
+
+- The `slow` and `advisor` roles now default to GPT-6.3 Astra on Codex logins, and to GPT-6.2 Sol instead of GPT-5.6 Sol elsewhere. Both try Kimi K3.1 Pro before K3.
+- The `slow` role now tries Claude Opus 5.6 before Fable 5.2. `advisor` still prefers Fable 5.2, so on Claude-only logins it reviews with a different model than the default Opus 5.6.
+- The `smol` role now uses GPT-6 Luna instead of GPT-5.3 Codex Spark on OpenAI API keys and instead of GPT-5.6 Luna on Codex, and tries Gemini 3.5 Flash-Lite instead of 3.1 Flash-Lite.
+
+### Fixed
+
+- Ollama Cloud and local Ollama decision models such as `clef-2:35b-a3b` are now listed as judge models instead of chat models ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
+- Long Muse requests through Meta and Muse Code no longer hit spurious context-overflow errors and compaction: omp now leaves enough room below the context window when it lowers the requested output ([#23895](https://github.com/can1357/oh-my-pi/pull/23895) by [@iliaal](https://github.com/iliaal)).
+- Devin's quota tiers list SWE-2.1, SWE-2 and SWE-2 Flash as the pool Pro, Max and Teams plans do not meter ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix)).
+- New dated DeepSeek V4.1 Flash snapshots on Alibaba Token Plan now get their 1M context window and 384K output limit, so auto-compaction works on them ([#23593](https://github.com/can1357/oh-my-pi/pull/23593) by [@niteshmanav](https://github.com/niteshmanav)).
+- Fixed GitHub Copilot `mai-code-2-flash` failing with HTTP 400 on MCP routing hints and other requests that set a temperature ([#23876](https://github.com/can1357/oh-my-pi/issues/23876)).
+- Fixed auto-compaction never running, and images not being sent, on a Claude model newer than your omp version ([#23844](https://github.com/can1357/oh-my-pi/pull/23844) by [@will-bogusz](https://github.com/will-bogusz))
+- Devin's quota tiers list SWE-2.1, SWE-2 and SWE-2 Flash as the pool Pro, Max and Teams plans do not meter ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix))
+
+## [19.8.9] - 2026-12-22
+
+### Added
+
+- Added Grok Imagine Image 2.0 and Grok Imagine Image to the Stencil provider, and Gemini Decision 2 to Stencil Cloud as a judge model for up to 1,000 questions per request.
+- Added Claude Opus 5.6 to the bundled catalog for OpenCode Console, and Claude Opus 5.6 and Sonnet 5.6 for Command Code.
+- Added `decoded-audio-byte-budget` and `decoded-audio-bytes-per-second` compatibility settings for per-request decoded audio limits. OpenAI Responses models declare a 60 MiB limit at 48,000 bytes per second ([#23115](https://github.com/can1357/oh-my-pi/pull/23115) by [@YupiG123](https://github.com/YupiG123), [#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
+- Added Neuralwatt provider support, with model availability, pricing, and reasoning effort options based on your API key ([#23831](https://github.com/can1357/oh-my-pi/pull/23831) by [@dany-on-demand](https://github.com/dany-on-demand)).
+
+### Changed
+
+- Claude Opus 5.6 is now the default on Anthropic, Cursor, Kilo, Vercel AI Gateway, OpenCode Console, LiteLLM, and Bifrost. Command Code now defaults to Claude Sonnet 5.6, and the `slow` role tries Opus 5.6 before Opus 5.5.
+
+### Fixed
+
+- Refused Claude Sonnet 5.6 requests can now use fallback credit when retried on Claude Sonnet 5.
+- Corrected the catalog price for Claude Opus 5.6 on Cursor, which was incorrectly listed as $0.
+- Fixed image input support for Claude Opus 5.6 and Sonnet 5.6 on Kilo.
+
+## [19.8.8] - 2026-12-21
+
+### Fixed
+
+- Refused Claude Opus 5.6 and Sonnet 5.6 requests can now use Anthropic's fallback credit when retried on a permitted model
+- Claude Opus 5.6 and Sonnet 5.6 are now marked as unable to turn thinking off
+
 ## [19.8.7] - 2026-12-21
 
 ### Added
@@ -2978,37 +3027,4 @@
 
 - Excluded zero-cost `xai-oauth` subscription entries from the model reference indexes (`buildModelReferenceIndex`, `createReferenceResolver`), so their zero pricing and context-window-sized `maxTokens` cannot outrank paid/public Grok references when resolving custom-provider model identities.
 
-## [15.10.11] - 2026-06-10
-
-### Added
-
-- Added `hostMatchesUrl`, `modelMatchesHost`, and endpoint-shape helpers in the new `hosts` module for consistent provider/baseUrl matching
-- `buildModel(spec)` (`build.ts`) is now the single Model constructor: it materializes the fully-resolved compat record and canonical thinking metadata exactly once (compat first, thinking derived from identity + resolved compat), so `Model.compat` is a required, complete `CompatOf<TApi>` (`ResolvedOpenAICompat`/`ResolvedOpenAIResponsesCompat`/`ResolvedAnthropicCompat`) and request-path code reads fields with zero URL parsing and zero per-request allocation. Sparse user/config overrides live on the new `ModelSpec<TApi>` input shape and survive on `Model.compatConfig` for introspection.
-- Added `ResolvedAnthropicCompat.supportsSamplingParams` (Opus 4.7+/Fable/Mythos reject `temperature`/`top_p`/`top_k` with a 400), baked at build time from model identity so the request path stops re-parsing model ids.
-- Compat detection gained model-time flags so handlers stop sniffing baseUrl: completions `supportsReasoningParams`, `alwaysSendMaxTokens`, `isOpenRouterHost`, `isVercelGatewayHost`, `streamIdleTimeoutMs`, and a precomputed `whenThinking` alternate view (OpenCode `reasoning_content` gating, #1071/#1484); responses `strictResponsesPairing`, `supportsLongPromptCacheRetention`, `supportsReasoningEffort`; anthropic `officialEndpoint`, `requiresToolResultId`, `replayUnsignedThinking`.
-- New `@oh-my-pi/pi-catalog` package: the model catalog extracted from `@oh-my-pi/pi-ai`. Owns the bundled `models.json` and its generation pipeline (`scripts/generate-models.ts`), the core model data types (`Model`, `Api`, `ThinkingConfig`, `Effort`, `Usage`, compat interfaces), thinking metadata enrichment and generated policies (`model-thinking.ts`), the SQLite model cache and model manager, per-provider discovery factories (`provider-models/`), the discovery protocol clients (`discovery/`), and the new `CATALOG_PROVIDERS` table — the single source of truth for provider ids, default models, and discovery wiring (`KnownProvider`, `PROVIDER_DESCRIPTORS`, and `DEFAULT_MODEL_PER_PROVIDER` are derived from it).
-- New `identity/` module centralizing model-identity concerns that were previously duplicated across packages: structured taxonomy classification and revisions, proxy/reseller reference lookup (`identity/reference.ts`), bracket-affix and id-segment helpers (`identity/id.ts`), and provider priority ordering (`identity/priority.ts`).
-- Memoized bundled-reference accessors (`getBundledCanonicalReferenceData` / `getBundledModelReferenceIndex` in `identity/bundled.ts`): one lazy walk of the bundled catalog feeds both canonical equivalence and proxy-reference lookup, so consumers no longer hand-roll the glue.
-- `identity/selection.ts`: pure canonical-variant selection (`resolveCanonicalVariant`, `buildCanonicalModelOrder`, `CanonicalVariantPreferences`) extracted from the coding-agent registry — provider rank, then exact-id match, variant source, id length, and candidate order.
-
-### Changed
-
-- Changed OpenAI compatibility detection to use shared host classifiers (`modelMatchesHost`/`hostMatchesUrl`) with normalized matching instead of raw URL substring checks
-- Changed `hostMatchesUrl`/`modelMatchesHost` usage in compatibility detection to reduce mismatches across case variants and provider alias hosts
-- Provider catalog entries now carry the runtime API-key env fallback as an ordered `envVars` list; `catalogDiscovery.envVars` became an optional generation-time override (only `cursor` and `vercel-ai-gateway` differ) and `PROVIDER_DESCRIPTORS` materializes the resolved list for `generate-models.ts`.
-- `Model`'s api parameter now defaults to `Api` instead of `any` (`Model<TApi extends Api = Api>`), so bare `Model` no longer behaves as `Model<any>` at call sites.
-- `ThinkingConfig` is now explicit and total: an ordered `efforts` array replaces the `minLevel`/`maxLevel`/`levels` range encoding, and the wire facts are baked alongside it — `effortMap` (anthropic-adaptive 4-tier vs 5-tier scale, shared with the OpenRouter completions remap) and `supportsDisplay` (adaptive `display` field support). Explicit spec thinking owns the capability surface (`mode`/`efforts`/`defaultLevel`) and wins over inference; missing wire facts are backfilled from identity so configs never need to know Anthropic's tier tables. Reasoning models that reject the wire effort param (`compat.supportsReasoningEffort: false` on openai-responses*) are encoded as `thinking: undefined` ("thinks, no control surface") instead of the removed `modelOmitsReasoningEffort` special case. `models.json` was re-baked in the new vocabulary behind a 3196-model behavioral parity gate, and the model cache schema bumped to v4 to invalidate old-shape rows.
-- `mapEffortToGoogleThinkingLevel(effort)` is now a static map (model parameter dropped — validation stays at the `requireSupportedEffort` call sites), and `mapEffortToAnthropicAdaptiveEffort` reads the baked `thinking.effortMap` instead of re-classifying the model id per request.
-- Generator-only policy code moved out of the runtime bundle into `scripts/generated-policies.ts`: `applyGeneratedModelPolicies` (now policy fixups + thinking re-bake via the shared deriver), `linkOpenAIPromotionTargets`, the Copilot context-window table, minimax/opencode-go compat fixups, and `CLOUDFLARE_FALLBACK_MODEL`. Anthropic generation checks moved to structured class, family, and revision facts for build-time use by the compat/thinking derivers only.
-
-### Fixed
-
-- Fixed Anthropic official-endpoint detection to require strict HTTPS hostname matching so non-official or lookalike URLs are no longer treated as official Anthropic hosts
-- Fixed Ollama Cloud dynamic discovery so same-id matches from other providers no longer supply context-window or max-output-token limits for discovered models.
-- Wired `@oh-my-pi/pi-catalog` into the release publish package list, tarball install smoke test, and root `bun generate-models` script.
-- Fixed adaptive-display classification only matching dash-form version ids: dotted ids (`claude-opus-4.7`) now classify through the structured taxonomy, so six bundled dotted Opus 4.7/4.8 entries (github-copilot, vercel-ai-gateway, zenmux) regain adaptive `display` support; bare dated ids (`claude-opus-4-20250514` = Opus 4.0) stay excluded.
-- Fixed the OpenRouter anthropic adaptive-effort map misclassifying bare dated Opus ids (`claude-opus-4-20250514` parsed as version 4.20 → wrongly adaptive); the map now derives from the shared classifier and the shared 4-/5-tier tables.
-
-### Removed
-
-- Removed the runtime enrichment layer: `enrichModelThinking` (and its non-enumerable memo-slot cache), `refreshModelThinking`, `modelOmitsReasoningEffort`, and the `model-thinking` re-exports of generator-only policies. Thinking metadata is resolved exactly once inside `buildModel`; runtime helpers (`getSupportedEfforts`, `clampThinkingLevelForModel`, `requireSupportedEffort`, the effort mappers) are pure field reads.
+Older entries are archived in [packages/catalog/CHANGELOG.md@c6b1b7d9e186](https://github.com/can1357/oh-my-pi/blob/c6b1b7d9e186c4f32fd7a5062eaef76f57588aa4/packages/catalog/CHANGELOG.md).

@@ -1,0 +1,1 @@
+Hands the user's request to the coding agent, which reads and edits the repository, runs commands and tests, and investigates problems. Returns at once; the agent's answer arrives later as its own message.
