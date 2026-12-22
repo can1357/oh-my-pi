@@ -47,6 +47,7 @@ import type {
 	ToolChoice,
 	ToolResultMessage,
 } from "../types";
+import { parseServiceTier } from "../types";
 import {
 	normalizeSystemPrompts,
 	normalizeToolCallId,
@@ -153,6 +154,7 @@ import {
 	resolveOpenAICompletionsOutputClamp,
 	resolveOpenAIOutputTokenParam,
 	resolveOpenAIRequestSetup,
+	scaleUsageCost,
 	shouldDropAutoToolChoiceForReasoning,
 	shouldRetryWithoutStrictTools,
 	withOpenAIPromptCacheBreakpoint,
@@ -1070,6 +1072,7 @@ const streamOpenAICompletionsOnce = (
 						body: params,
 						signal: requestSignal,
 						maxAttempts: options?.maxHttpAttempts,
+						maxRetryDelayMs: options?.maxRetryDelayMs,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
@@ -1486,6 +1489,7 @@ const streamOpenAICompletionsOnce = (
 				!copilotAiu &&
 				output.stopReason !== "error" &&
 				output.stopReason !== "aborted";
+			let servedServiceTier: string | undefined;
 			const applyUsagePayload = (rawUsage: object): void => {
 				output.usage = parseChunkUsage(
 					rawUsage,
@@ -1589,6 +1593,12 @@ const streamOpenAICompletionsOnce = (
 					const upstreamProvider = (chunk as ProviderAttributedChatCompletionChunk).provider;
 					output.upstreamProvider =
 						typeof upstreamProvider === "string" && upstreamProvider.length > 0 ? upstreamProvider : undefined;
+				}
+
+				servedServiceTier = chunk.service_tier ?? servedServiceTier;
+				// A router answers with the id of the model it picked.
+				if (model.compat.modelRouter && chunk.model && chunk.model !== activeRequestParams?.model) {
+					output.upstreamModel ??= chunk.model;
 				}
 
 				if (chunk.usage) {
@@ -1946,6 +1956,14 @@ const streamOpenAICompletionsOnce = (
 					!awaitingCopilotUsage()
 				)
 					break;
+			}
+
+			// Usage and the tier echo can arrive in either order, so the label and the price settle together here.
+			if (model.provider === "fireworks-nexus" && activeRequestParams?.service_tier === "priority") {
+				output.serviceTier = servedServiceTier ? parseServiceTier(servedServiceTier) : "priority";
+				if (output.serviceTier === "priority") {
+					scaleUsageCost(output.usage, model.serviceTierCost?.priority ?? 1);
+				}
 			}
 
 			if (streamMarkupHealing) {
@@ -2924,16 +2942,19 @@ export function convertMessages(
 			// Filter out empty thinking blocks to avoid API validation errors
 			const nonEmptyThinkingBlocks = thinkingBlocks.filter(b => b.thinking && b.thinking.trim().length > 0);
 			if (compat.mistralReasoningContentParts && nonEmptyThinkingBlocks.length > 0) {
-				// Mistral Medium 3.5 reads thinking from ordered content parts,
-				// not a top-level reasoning_content field. Preserve boundaries
-				// across mixed thinking/text and tool-call assistant turns.
-				const parts: Array<ChatCompletionContentPartText | ChatCompletionMistralThinkingPart> = [];
-				for (const block of msg.content) {
-					if (block.type === "thinking" && block.thinking.trim()) {
-						parts.push({ type: "thinking", thinking: [{ type: "text", text: block.thinking.toWellFormed() }] });
-					} else if (block.type === "text" && block.text.trim()) {
-						parts.push({ type: "text", text: block.text.toWellFormed() });
-					}
+				// Mistral reads thinking from content parts, not a top-level
+				// reasoning_content field, and rejects more than one leading
+				// ThinkChunk (400). Fold every thinking block (e.g. a loop-guard cut
+				// plus its continuation) into one leading chunk, one TextChunk per
+				// block, then the text parts in order.
+				const parts: Array<ChatCompletionContentPartText | ChatCompletionMistralThinkingPart> = [
+					{
+						type: "thinking",
+						thinking: nonEmptyThinkingBlocks.map(b => ({ type: "text", text: b.thinking.toWellFormed() })),
+					},
+				];
+				for (const block of nonEmptyTextBlocks) {
+					parts.push({ type: "text", text: block.text.toWellFormed() });
 				}
 				assistantMsg.content = parts;
 			} else if (nonEmptyThinkingBlocks.length > 0) {

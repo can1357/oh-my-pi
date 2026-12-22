@@ -37,6 +37,7 @@ import {
 	type AsideMessage,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
+	extractIntent,
 	type QueuedMessagePreparation,
 	type QueuedMessageQueue,
 	resolveTelemetry,
@@ -201,6 +202,7 @@ import { combine, type SettingsScope } from "../config/registry";
 import { type Settings, withActiveSettings } from "../config/settings";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { RequestMonitor } from "./request-trace";
+import { releaseAgentHandles } from "../eval/agent-bridge";
 import { releaseCompletionHandles } from "../eval/completion-bridge";
 import { releaseJudgmentBatches } from "../eval/judgment-batch-bridge";
 import { type MentionablePrelude, mentionedPrelude, switchPrelude } from "../eval/mentionable-preludes";
@@ -1670,9 +1672,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#prefixEpoch = 0;
 	/** Sanctioned moves of one model's prefix ({@link cacheModelKey}): its head folds and provider latches. */
 	readonly #modelPrefixEpochs = new Map<string, number>();
-	/** {@link cacheModelKey} of the model a dispatched request awaits a reply from: its cache is being written. */
+	/** {@link cacheModelKey} of the model whose request captured the head and awaits its reply, which writes that head to the cache. */
 	#replyPendingFor: string | undefined;
-	/** Whether a request of this session has settled; until then a startup change (tools, MCP servers) may fold. */
+	/** Whether a request of this session has settled; until then a startup change (tools, MCP servers) may fold into a transcript without replies. */
 	#replySettled = false;
 	/** {@link #persistedHeadFor}'s last answer, valid while the branch view is the same object of the same length (held weakly: it holds the transcript). */
 	#persistedHeadMemo:
@@ -3540,13 +3542,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#tools.noteHeadInFlight();
 			this.#inFlightFold = this.#unpersistedHead;
 			this.#recordModelCallSystemPrompt(prompt);
+			// Set here, not at dispatch: transforms and credentials may take a while, and this request
+			// caches the head it captured whatever changes meanwhile.
+			const model = this.agent.state.model;
+			this.#replyPendingFor = model ? cacheModelKey(model.provider, model.id) : undefined;
 		});
 		// Past the before-model-call gate, cancellation and transform: the captured head goes out.
 		this.agent.setOnModelCallDispatch(() => {
 			this.#persistFoldedHead();
 			this.#tools.markHeadSent();
-			const model = this.agent.state.model;
-			this.#replyPendingFor = model ? cacheModelKey(model.provider, model.id) : undefined;
 		});
 		this.#secrets =
 			config.secrets ??
@@ -3879,7 +3883,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				) {
 					prefixLength++;
 				}
-				const live = await this.agent.buildSideRequestContext(whole, undefined, signal);
+				const live = await this.agent.buildSideRequestContext(whole, undefined, signal, model);
 				// Date/cwd reminder controls are the only messages the transforms
 				// insert: count past them, and leave out any at the cut, so the kept
 				// turns follow the summarized range directly.
@@ -4621,10 +4625,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#runActive) this.#closeRun();
 		this.#asyncJobManager?.tailCursors.forgetReader(this.#agentId ?? "");
 		if (!this.#agentId) return;
+		const manager = this.#asyncJobManager;
+		if (manager) releaseAgentHandles(this.#agentId, manager);
 		releaseCompletionHandles(this.#agentId);
 		releaseJudgmentBatches(this.#agentId);
 		WorkPoolRegistry.global().releaseOwner(this.#agentId);
-		const manager = this.#asyncJobManager;
 		manager?.closeOwnerJobs(this.#agentId, this.backgroundLifecycle, reason);
 		manager?.evictCompletedJobs({ ownerId: this.#agentId });
 		// Invalidate this owner's in-flight/drained deliveries and open notify
@@ -6252,11 +6257,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (event.type === "agent_end") {
 			this.requests.release();
-			if (this.#replyPendingFor !== undefined) {
-				this.#replyPendingFor = undefined;
-				this.#replySettled = true;
-			}
 			// A model call the run captured but never sent leaves its head and fold as they were.
+			this.#replyPendingFor = undefined;
 			this.#tools.clearHeadInFlight();
 			this.#inFlightFold = undefined;
 		}
@@ -7482,8 +7484,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#scheduleRunCheck();
 	}
 
+	/**
+	 * Opens a run unless one is open or the session is disposed: dispose abandons the open run
+	 * ({@link beginDispose}), and {@link #checkRun} never ends a disposed session's run, so the
+	 * `agent_end` of a loop the dispose cut off must not reopen it (#23596).
+	 */
 	#openRun(): void {
-		if (this.#runActive) return;
+		if (this.#runActive || this.#isDisposed) return;
 		this.#runActive = true;
 		this.#runEnded = Promise.withResolvers<void>();
 		this.#emitRunState("running");
@@ -8055,12 +8062,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether a dispatched request to `modelKey`'s model still awaits its reply, which writes the cache
-	 * under the head it sent. Not before the session's first request settled: tools and MCP servers
-	 * arriving at startup may still fold into the next request.
+	 * Whether a request to `modelKey`'s model still awaits its reply, which writes the cache under the
+	 * head it captured. Not during the first request of a transcript without replies: tools and
+	 * MCP servers arriving at startup may still fold into the next request, which rewrites little more
+	 * than the head. A resumed transcript's first request writes its whole history, so it counts.
 	 */
 	#promptCacheBeingWritten(modelKey: string): boolean {
-		if (!this.#replySettled || this.#replyPendingFor === undefined) return false;
+		if (this.#replyPendingFor === undefined) return false;
+		if (!this.#replySettled && !this.agent.state.messages.some(message => message.role === "assistant")) return false;
 		const [provider = "", modelId = ""] = modelKey.split("\u0000");
 		return this.#replyPendingFor === cacheModelKey(provider, modelId);
 	}
@@ -17663,7 +17672,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const context = this.#sideToolContext?.(toolCall);
 			const result = await tool.execute(
 				call.id,
-				validateToolCall([tool], call),
+				// The side context declares main's tools, `i` included: a harness intent, not an argument.
+				validateToolCall([tool], { ...call, arguments: extractIntent(call.arguments, tool).strippedArgs }),
 				// The caller's cancel (Esc on a /btw answer) stops a running call too, not only the next round.
 				callerSignal ? AbortSignal.any([callerSignal, abort.signal]) : abort.signal,
 				undefined,

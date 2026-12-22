@@ -156,6 +156,8 @@ impl PlaybackState {
 #[derive(Clone)]
 pub struct PlaybackWriter {
 	tx:    flume::Sender<Vec<f32>>,
+	/// The renderer's end of the queue, for [`clear`](Self::clear).
+	queue: flume::Receiver<Vec<f32>>,
 	state: Arc<PlaybackState>,
 }
 
@@ -170,11 +172,24 @@ impl PlaybackWriter {
 		}
 		let queued = self.state.queued.fetch_add(samples.len(), Ordering::AcqRel) + samples.len();
 		self.state.max_queued.fetch_max(queued, Ordering::Relaxed);
-		if self.tx.send(samples.to_vec()).is_err() {
-			self.state.queued.fetch_sub(samples.len(), Ordering::AcqRel);
-			return Err("Native audio playback is closed".to_owned());
-		}
+		// Cannot fail while `queue` is alive; a renderer that is gone marked
+		// the state stopped.
+		let _ = self.tx.send(samples.to_vec());
 		Ok(())
+	}
+
+	/// Samples written and not yet taken by the renderer.
+	pub fn queued_samples(&self) -> usize {
+		self.state.queued.load(Ordering::Acquire)
+	}
+
+	/// Drop everything the renderer has not taken yet and return how many
+	/// samples that was. The speaker finishes the chunk it is playing, then
+	/// fades out; taps see exactly that.
+	pub fn clear(&self) -> usize {
+		let dropped = self.queue.drain().map(|chunk| chunk.len()).sum();
+		self.state.queued.fetch_sub(dropped, Ordering::AcqRel);
+		dropped
 	}
 }
 
@@ -324,17 +339,9 @@ impl PlaybackStream {
 	/// optional tap of the rendered output.
 	pub fn start_with(sample_rate: u32, options: PlaybackOptions) -> VoiceResult<Self> {
 		let sample_rate = audio_sample_rate(sample_rate)?;
-		let state = Arc::new(PlaybackState::new());
-		let (tx, rx) = flume::unbounded::<Vec<f32>>();
 		let config = DeviceConfig { sample_rate, period_ms: PLAYBACK_PERIOD_MS };
-		let mut renderer = Renderer::new(
-			rx,
-			Arc::clone(&state),
-			(playback_drain_periods(config) as usize) + PLAYBACK_DRAIN_MARGIN_CALLBACKS,
-			Reserve::new(options.reserve, sample_rate),
-			sample_rate as usize * PLAYBACK_FADE_MS / 1000,
-			options.taps,
-		);
+		let (writer, mut renderer) = playback_queue(config, options.reserve, options.taps);
+		let state = Arc::clone(&writer.state);
 		let device = PlaybackDevice::start(
 			config,
 			options.device.as_deref(),
@@ -347,7 +354,7 @@ impl PlaybackStream {
 
 		Ok(Self {
 			device: Some(device),
-			writer: Some(PlaybackWriter { tx, state: Arc::clone(&state) }),
+			writer: Some(writer),
 			latency_ms: playback_drain_periods(config) * PLAYBACK_PERIOD_MS,
 			state,
 		})
@@ -413,6 +420,26 @@ fn audio_sample_rate(sample_rate: u32) -> VoiceResult<u32> {
 	Ok(sample_rate)
 }
 
+/// Both ends of a playback queue, not yet attached to a device.
+pub(crate) fn playback_queue(
+	config: DeviceConfig,
+	reserve: JitterReserve,
+	taps: Vec<SampleTap>,
+) -> (PlaybackWriter, Renderer) {
+	let state = Arc::new(PlaybackState::new());
+	let (tx, rx) = flume::unbounded();
+	let writer = PlaybackWriter { tx, queue: rx.clone(), state: Arc::clone(&state) };
+	let renderer = Renderer::new(
+		rx,
+		state,
+		(playback_drain_periods(config) as usize) + PLAYBACK_DRAIN_MARGIN_CALLBACKS,
+		Reserve::new(reserve, config.sample_rate),
+		config.sample_rate as usize * PLAYBACK_FADE_MS / 1000,
+		taps,
+	);
+	(writer, renderer)
+}
+
 /// Render-thread side of a [`PlaybackStream`]: moves queued chunks into
 /// device buffers, holds back the jitter reserve, ramps the edges of every
 /// gap, and detects drain.
@@ -420,7 +447,7 @@ fn audio_sample_rate(sample_rate: u32) -> VoiceResult<u32> {
 /// Travels inside the device fill callback; dropping it (worker exit on
 /// device loss, stop) marks the stream stopped so `wait_for_drain` waiters
 /// wake instead of outliving the render path.
-struct Renderer {
+pub(crate) struct Renderer {
 	rx:                  flume::Receiver<Vec<f32>>,
 	state:               Arc<PlaybackState>,
 	current:             Vec<f32>,
@@ -560,7 +587,7 @@ impl Renderer {
 	}
 
 	/// Fill one device buffer, fading to silence when the queue runs dry.
-	fn fill(&mut self, output: &mut [f32]) {
+	pub(crate) fn fill(&mut self, output: &mut [f32]) {
 		output.fill(0.0);
 		if output.is_empty() || self.state.stopped.load(Ordering::Acquire) {
 			return;
@@ -917,7 +944,7 @@ mod tests {
 	fn renderer(drain_callbacks: usize, reserve: usize, fade: usize) -> (PlaybackWriter, Renderer) {
 		let state = Arc::new(PlaybackState::new());
 		let (tx, rx) = flume::unbounded();
-		let writer = PlaybackWriter { tx, state: Arc::clone(&state) };
+		let writer = PlaybackWriter { tx, queue: rx.clone(), state: Arc::clone(&state) };
 		(writer, Renderer::new(rx, state, drain_callbacks, Reserve::Fixed(reserve), fade, Vec::new()))
 	}
 
@@ -931,7 +958,7 @@ mod tests {
 	fn target_renderer(target_ms: usize) -> (PlaybackWriter, Renderer, DepthTarget) {
 		let state = Arc::new(PlaybackState::new());
 		let (tx, rx) = flume::unbounded();
-		let writer = PlaybackWriter { tx, state: Arc::clone(&state) };
+		let writer = PlaybackWriter { tx, queue: rx.clone(), state: Arc::clone(&state) };
 		let target = DepthTarget::new(48 * target_ms);
 		let reserve = Reserve::new(JitterReserve::Target(target.clone()), 48_000);
 		(writer, Renderer::new(rx, state, LOCAL_DRAIN_CALLBACKS, reserve, 0, Vec::new()), target)
