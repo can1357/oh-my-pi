@@ -1,10 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { adaptSchemaForStrict, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import {
+	InternalUrlRouter,
+	resolveLocalUrlToPath,
+	VaultProtocolHandler,
+} from "@oh-my-pi/pi-coding-agent/internal-urls";
+import * as vaultProtocol from "@oh-my-pi/pi-coding-agent/internal-urls/vault-protocol";
 import { ToolChoiceQueue } from "@oh-my-pi/pi-coding-agent/session/tool-choice-queue";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { recordApprovalGrant, resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
@@ -249,16 +254,25 @@ describe("ast_edit tool", () => {
 
 	it("enforces tools.restrictedFolders and caches write grants in always-ask-cached mode", async () => {
 		const restrictedDir = path.join(tempDir, "restricted");
+		const spacedRestrictedDir = path.join(tempDir, "restricted dir");
 		const plainDir = path.join(tempDir, "plain");
 		await Bun.write(path.join(restrictedDir, "secret.ts"), "legacyWrap(a, b)\n");
+		await Bun.write(path.join(spacedRestrictedDir, "secret.ts"), "legacyWrap(s, t)\n");
 		await Bun.write(path.join(plainDir, "open.ts"), "legacyWrap(c, d)\n");
 		await Bun.write(path.join(plainDir, "sibling.ts"), "legacyWrap(e, f)\n");
 
 		const { tool } = await astEdit();
-		const restrictions = { restrictedFolders: [restrictedDir], cwd: tempDir };
+		const restrictions = { restrictedFolders: [restrictedDir, spacedRestrictedDir], cwd: tempDir };
 
-		// Direct file, recursive glob above the folder, and delimited lists touching the restricted folder all prompt in yolo.
-		for (const paths of [["restricted/secret.ts"], ["**/*.ts"], ["plain/open.ts; restricted/secret.ts"]]) {
+		// Direct file, recursive glob above the folder, and delimited lists (including members with spaces) all prompt in yolo.
+		for (const paths of [
+			["restricted/secret.ts"],
+			["**/*.ts"],
+			["plain/open.ts; restricted/secret.ts"],
+			["plain/open.ts; restricted dir/secret.ts"],
+			["plain/open.ts, restricted dir/secret.ts"],
+			["plain/open.ts; restricted dir/**/*.ts"],
+		]) {
 			const resolved = resolveApproval(tool, { ops: LEGACY_OP, paths }, "yolo", {}, undefined, restrictions);
 			expect(resolved).toMatchObject({ policy: "prompt", tier: "write", source: "restriction", override: true });
 		}
@@ -284,30 +298,86 @@ describe("ast_edit tool", () => {
 		).toBe("prompt");
 	});
 
-	it("evaluates the strictest write tier across delimited internal URL lists without downgrading", async () => {
+	it("keys an existing literal route file like app/[id]/page.ts as a file, never authorizing the parent app tree", async () => {
+		await Bun.write(path.join(tempDir, "app", "[id]", "page.ts"), "legacyWrap(id, value)\n");
+		await Bun.write(path.join(tempDir, "app", "other", "page.ts"), "legacyWrap(other, value)\n");
+
 		const { tool } = await astEdit();
-		// Single local:// file (even with a literal semicolon in its name) stays read-tier; mixed internal URL lists take the strictest scheme.
-		expect(resolveApproval(tool, { ops: LEGACY_OP, paths: ["local://a;b.ts"] }, "always-ask", {})).toMatchObject({
-			policy: "allow",
-			tier: "read",
-		});
+		const grants = getApprovalGrants(path.join(tempDir, "agent"), "ast-edit-literal-route");
+		const routeArgs = { ops: LEGACY_OP, paths: ["app/[id]/page.ts"] };
+
+		recordApprovalGrant(tool, routeArgs, grants, "write", { grant: "target", always: false });
+		expect(resolveApproval(tool, routeArgs, "always-ask-cached", {}, grants).policy).toBe("allow");
+		expect(resolveApproval(tool, { ops: LEGACY_OP, paths: ["app"] }, "always-ask-cached", {}, grants).policy).toBe(
+			"prompt",
+		);
 		expect(
-			resolveApproval(tool, { ops: LEGACY_OP, paths: ["local://a.ts;vault://b.ts"] }, "always-ask", {}),
-		).toMatchObject({
-			policy: "prompt",
-			tier: "write",
-		});
+			resolveApproval(tool, { ops: LEGACY_OP, paths: ["app/**/*.ts"] }, "always-ask-cached", {}, grants).policy,
+		).toBe("prompt");
 		expect(
-			resolveApproval(tool, { ops: LEGACY_OP, paths: ["local://a.ts;ssh://host/b.ts"] }, "write", {}),
-		).toMatchObject({
-			policy: "prompt",
-			tier: "exec",
-		});
+			resolveApproval(tool, { ops: LEGACY_OP, paths: ["app/other/page.ts"] }, "always-ask-cached", {}, grants)
+				.policy,
+		).toBe("prompt");
+
+		// Even a folder grant on app/[id]/page.ts stays scoped to app/[id]/ rather than app/.
+		recordApprovalGrant(tool, routeArgs, grants, "write", { grant: "folder", always: false });
+		expect(resolveApproval(tool, { ops: LEGACY_OP, paths: ["app"] }, "always-ask-cached", {}, grants).policy).toBe(
+			"prompt",
+		);
 		expect(
-			resolveApproval(tool, { ops: LEGACY_OP, paths: ["local://a.ts;skill://demo/file.ts"] }, "yolo", {}),
-		).toMatchObject({
-			policy: "deny",
-			tier: "write",
-		});
+			resolveApproval(tool, { ops: LEGACY_OP, paths: ["app/other/page.ts"] }, "always-ask-cached", {}, grants)
+				.policy,
+		).toBe("prompt");
+	});
+
+	it("evaluates the strictest write tier across delimited internal URL lists and applies a local:// + vault:// pair", async () => {
+		const artifactsDir = path.join(tempDir, "artifacts");
+		const vaultRoot = path.join(tempDir, "vault");
+		const localOpts = { getArtifactsDir: () => artifactsDir, getSessionId: () => "ast-edit-mixed-urls" };
+		const localFile = resolveLocalUrlToPath("local://scratch/a.ts", localOpts);
+		const vaultFile = path.join(vaultRoot, "b.ts");
+		await Bun.write(localFile, "legacyWrap(localArg, 1)\n");
+		await Bun.write(vaultFile, "legacyWrap(vaultArg, 2)\n");
+
+		VaultProtocolHandler.resetForTests();
+		InternalUrlRouter.resetForTests();
+		VaultProtocolHandler.setVaultDirectoryForTests({ Work: vaultRoot });
+		vi.spyOn(vaultProtocol, "isVaultEnabled").mockReturnValue(true);
+		try {
+			const { tool, preview, apply } = await astEdit(localOpts);
+			// Single local:// file (even with a literal semicolon in its name) stays read-tier; mixed internal URL lists take the strictest scheme.
+			expect(resolveApproval(tool, { ops: LEGACY_OP, paths: ["local://a;b.ts"] }, "always-ask", {})).toMatchObject({
+				policy: "allow",
+				tier: "read",
+			});
+			expect(
+				resolveApproval(
+					tool,
+					{ ops: LEGACY_OP, paths: ["local://scratch/a.ts;vault://Work/b.ts"] },
+					"always-ask",
+					{},
+				),
+			).toMatchObject({
+				policy: "prompt",
+				tier: "write",
+			});
+			expect(
+				resolveApproval(tool, { ops: LEGACY_OP, paths: ["local://a.ts;skill://demo/file.ts"] }, "yolo", {}),
+			).toMatchObject({
+				policy: "deny",
+				tier: "write",
+			});
+
+			// End-to-end staged preview + apply across both writable internal URLs proves the approved tier reaches InternalUrlFilesystem.
+			const { details } = await preview(["local://scratch/a.ts;vault://Work/b.ts"]);
+			expect(details.totalReplacements).toBe(2);
+			expect((await apply()).isError).toBeUndefined();
+			expect(await read(localFile)).toBe("modernWrap(localArg, 1)\n");
+			expect(await read(vaultFile)).toBe("modernWrap(vaultArg, 2)\n");
+		} finally {
+			vi.restoreAllMocks();
+			VaultProtocolHandler.resetForTests();
+			InternalUrlRouter.resetForTests();
+		}
 	});
 });

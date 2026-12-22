@@ -1,4 +1,6 @@
+import * as fs from "node:fs";
 import type { AstEditToolDetails } from "./details/ast-edit";
+import { isReadableUrlPath } from "./details/read";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { type } from "@oh-my-pi/omptype";
 import type {
@@ -11,7 +13,7 @@ import type {
 import type { ToolExample } from "@oh-my-pi/pi-ai";
 import { type AstReplaceChange, type AstReplaceFileChange, astEdit, type ShellFilesystem } from "@oh-my-pi/pi-natives";
 
-import { $envpos, isRecord, prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import { $envpos, hasFsCode, isEnoent, isRecord, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { getEditStore } from "../edit/store";
 import { normalizeToLF } from "../edit/normalize";
 import { InternalUrlRouter, type ResolveContext, sessionResolveContext } from "../internal-urls";
@@ -24,6 +26,8 @@ import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { missingGrammarsNote, rerunWithGrammars } from "../utils/grammars";
 import type { ToolSession } from ".";
 import { resolveToolTier, strictestApproval, truncateForPrompt } from "./approval";
+import { approvalDirectoryKey } from "./approval-cache";
+import { approvalTargetKey, approvalTreeSearchKey, isApprovalPublicUrl } from "./approval-targets";
 import { parseReadUrlTarget } from "./fetch";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import { createFileRecorder, formatResultPath, resultSnapshotPath } from "./file-recorder";
@@ -31,11 +35,13 @@ import { formatGroupedFiles } from "./grouped-file-output";
 
 import {
 	expandDelimitedPathEntries,
+	hasGlobPathChars,
 	isInternalUrlPath,
 	normalizePathLikeInput,
 	parseSearchPath,
 	relativeSearchResultPath,
 	resolveTargetResultPath,
+	resolveToCwd,
 	resolveToolSearchScope,
 } from "./path-utils";
 import {
@@ -47,7 +53,7 @@ import {
 import { formatCount } from "@oh-my-pi/pi-utils";
 import { enforcePlanModeWrite } from "./plan-mode-guard";
 import { PREVIEW_PENDING_NOTICE, queueResolveHandler } from "./resolve";
-import { approvalRootCandidates, searchApprovalCacheTargets } from "./search-approval-targets";
+import { approvalRootCandidates } from "./search-approval-targets";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
@@ -197,6 +203,103 @@ function writeTierTargetsForEntry(entry: string): string[] {
 	return targets;
 }
 
+function tryStatSync(absolutePath: string): fs.Stats | "missing" | "ambiguous" {
+	try {
+		return fs.statSync(absolutePath);
+	} catch (err) {
+		return isEnoent(err) || hasFsCode(err, "ENAMETOOLONG") ? "missing" : "ambiguous";
+	}
+}
+
+function astEditPartResolvesSync(entry: string, cwd: string): boolean {
+	if (isInternalUrlPath(entry)) return true;
+	const { basePath } = parseSearchPath(entry);
+	return tryStatSync(resolveToCwd(basePath, cwd)) !== "missing";
+}
+
+function trySplitAstEditEntrySync(
+	entry: string,
+	cwd: string,
+	mode: "semicolon" | "comma" | "whitespace" | "mixed",
+	requirement: "all" | "some" | "none",
+): string[] | null {
+	const rawParts = splitTopLevelDelimitedPath(entry, mode);
+	if (rawParts.length < 2) return null;
+	const parts = rawParts.map(normalizePathLikeInput).filter(part => part.length > 0);
+	if (parts.length === 0) return null;
+	if (parts.length < 2 && rawParts.length === parts.length) return null;
+	if (
+		(mode === "whitespace" || mode === "mixed") &&
+		parts.some(part => hasGlobPathChars(part) && !/[/\\]/.test(part) && !/^[*?[{]/.test(part))
+	) {
+		return null;
+	}
+	if (requirement === "all" && !parts.every(part => astEditPartResolvesSync(part, cwd))) return null;
+	if (requirement === "some" && !parts.some(part => astEditPartResolvesSync(part, cwd))) return null;
+	return parts;
+}
+
+/** Sync mirror of `expandDelimitedPathEntries` for `approvalCacheTargets`, preserving spaces inside `;`/`,` members. */
+function expandAstEditApprovalEntries(entries: readonly string[], cwd: string): string[] {
+	const expanded: string[] = [];
+	for (const rawEntry of entries) {
+		const entry = normalizePathLikeInput(rawEntry);
+		if (entry.length === 0) continue;
+		if (isInternalUrlPath(entry)) {
+			const parts = trySplitAstEditEntrySync(entry, cwd, "semicolon", "none");
+			if (parts && parts.length > 1 && parts.every(isInternalUrlPath)) expanded.push(...parts);
+			else expanded.push(entry);
+			continue;
+		}
+		if (tryStatSync(resolveToCwd(entry, cwd)) !== "missing") {
+			expanded.push(entry);
+			continue;
+		}
+		if (!hasGlobPathChars(entry) && astEditPartResolvesSync(entry, cwd)) {
+			expanded.push(entry);
+			continue;
+		}
+		const split =
+			trySplitAstEditEntrySync(entry, cwd, "semicolon", "none") ??
+			trySplitAstEditEntrySync(entry, cwd, "comma", "some") ??
+			trySplitAstEditEntrySync(entry, cwd, "whitespace", "all") ??
+			trySplitAstEditEntrySync(entry, cwd, "mixed", "all");
+		if (split) expanded.push(...split);
+		else expanded.push(entry);
+	}
+	return expanded;
+}
+
+/** Approval cache key for one expanded `ast_edit` member, preferring an existing literal entry over glob splitting. */
+function astEditApprovalKey(entry: string, cwd: string): string | undefined {
+	const normalized = normalizePathLikeInput(entry);
+	if (normalized.length === 0) return undefined;
+	if (isReadableUrlPath(normalized)) {
+		return isApprovalPublicUrl(normalized) ? undefined : approvalTargetKey(cwd, normalized);
+	}
+	const router = InternalUrlRouter.instance();
+	if (router.canHandle(router.normalize(normalized))) return approvalTargetKey(cwd, normalized);
+	// Match `parseSearchPathPreferringLiteral`: an existing literal path (e.g. `app/[id]/page.ts`)
+	// keys that file directly instead of collapsing to a recursive tree key on `app`.
+	const literalAbsolute = resolveToCwd(normalized, cwd);
+	const literalStat = tryStatSync(literalAbsolute);
+	if (literalStat !== "missing") {
+		if (literalStat === "ambiguous") return approvalTargetKey(cwd, normalized);
+		return literalStat.isDirectory()
+			? approvalTreeSearchKey(approvalDirectoryKey(literalAbsolute))
+			: approvalTargetKey(cwd, normalized);
+	}
+	const basePath = normalizePathLikeInput(parseSearchPath(normalized).basePath);
+	if (basePath.length === 0) return undefined;
+	const baseAbsolute = resolveToCwd(basePath, cwd);
+	const baseStat = tryStatSync(baseAbsolute);
+	if (baseStat === "missing") return undefined;
+	if (baseStat === "ambiguous") return approvalTargetKey(cwd, basePath);
+	return baseStat.isDirectory()
+		? approvalTreeSearchKey(approvalDirectoryKey(baseAbsolute))
+		: approvalTargetKey(cwd, basePath);
+}
+
 type AstEditSchemaInfer = typeof astEditSchema.infer;
 
 export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolDetails> {
@@ -224,7 +327,12 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 		if (!Array.isArray(paths) || paths.length === 0 || paths.some(entry => typeof entry !== "string")) {
 			return undefined;
 		}
-		return searchApprovalCacheTargets(paths, this.session.cwd, entry => parseSearchPath(entry).basePath);
+		const keys = new Set<string>();
+		for (const member of expandAstEditApprovalEntries(paths, this.session.cwd)) {
+			const key = astEditApprovalKey(member, this.session.cwd);
+			if (key !== undefined) keys.add(key);
+		}
+		return keys.size > 0 ? [...keys] : undefined;
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const params = args as Partial<AstEditSchemaInfer>;
