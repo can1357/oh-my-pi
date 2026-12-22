@@ -806,6 +806,50 @@ describe("resolveModelOverrideWithAuthFallback exact candidates", () => {
 		expect(resolved.model).toBe(later);
 	});
 
+	test.each([
+		{ name: "a later candidate with a working key", patterns: ["anthropic/claude-sonnet-4-5", "openai/gpt-4o"] },
+		{ name: "its own model when it is the only one", patterns: ["anthropic/claude-sonnet-4-5"] },
+	])("runs a candidate whose host key resolver fails on $name", async ({ patterns }) => {
+		const [primary, later] = mockModels;
+		const brokerDown = async (): Promise<string> => {
+			throw new Error("broker 503");
+		};
+		const resolved = await resolveModelOverrideWithAuthFallback(
+			[...patterns],
+			undefined,
+			{ getAvailable: () => [primary, later], getApiKey: async () => "registry-key" },
+			undefined,
+			"spawn-id",
+			{ exactOnly: true, getApiKey: model => (model === later ? "host-key" : brokerDown) },
+		);
+		expect(resolved.model).toBe(patterns.length > 1 ? later : primary);
+	});
+
+	test("stops the walk when the spawn is canceled while a host key resolver runs", async () => {
+		const [primary, later] = mockModels;
+		const controller = new AbortController();
+		const laterKey = vi.fn(() => "host-key");
+		const canceled = async (): Promise<string> => {
+			controller.abort();
+			throw new Error("request aborted");
+		};
+		await expect(
+			resolveModelOverrideWithAuthFallback(
+				["anthropic/claude-sonnet-4-5", "openai/gpt-4o"],
+				undefined,
+				{ getAvailable: () => [primary, later], getApiKey: async () => "registry-key" },
+				undefined,
+				"spawn-id",
+				{
+					exactOnly: true,
+					getApiKey: model => (model === later ? laterKey() : canceled),
+					signal: controller.signal,
+				},
+			),
+		).rejects.toThrow();
+		expect(laterKey).not.toHaveBeenCalled();
+	});
+
 	test("skips a candidate the child's account pool refuses even when the host callback has a key for it", async () => {
 		await withCredentialStore(liveOAuth, async (registry, auth) => {
 			const [primary, later] = mockModels;

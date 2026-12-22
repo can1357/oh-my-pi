@@ -2129,17 +2129,28 @@ export async function resolveModelOverrideWithAuthFallback(
 	const keyFor = async (model: Model<Api>): Promise<string | undefined> => {
 		signal?.throwIfAborted();
 		if (!options?.exactOnly) return modelRegistry.getApiKey(model, sessionId, { signal });
+		let key: string | undefined;
 		try {
-			const key = await modelRegistry.getApiKey(model, sessionId, { signal });
-			if (!key || !options.getApiKey) return key;
-			signal?.throwIfAborted();
-			return await resolveApiKeyOnce(await options.getApiKey(model), signal);
+			key = await modelRegistry.getApiKey(model, sessionId, { signal });
 		} catch (error) {
 			// A pool-restricted session throws when none of its accounts can serve a provider, and a failed
 			// OAuth refresh may be transient. Either way a later candidate may serve; when none does, the
 			// selection stays put so the session's own error handling and retries apply.
 			if (error instanceof MissingApiKeyError || error instanceof OAuthRefreshUnavailableError) return undefined;
 			throw error;
+		}
+		if (!key || !options.getApiKey) return key;
+		signal?.throwIfAborted();
+		try {
+			return await resolveApiKeyOnce(await options.getApiKey(model), signal);
+		} catch (error) {
+			signal?.throwIfAborted();
+			// A host's key source fails in ways only the host can classify, so any failure counts as transient here.
+			logger.warn("Host API key lookup failed for a per-call model candidate", {
+				model: formatModelStringWithRouting(model),
+				error: String(error),
+			});
+			return undefined;
 		}
 	};
 	const primaryKey = await keyFor(primary.model);
