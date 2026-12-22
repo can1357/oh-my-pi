@@ -983,6 +983,8 @@ export class TurnRecovery {
 			this.#streamStallContinueCount = 0;
 			return false;
 		}
+		// A refusal is the model's decision, not a dropped stream: continuing asks the same model again.
+		if (this.isClassifierRefusal(message)) return false;
 		if (!this.autoRetryEnabled || this.#host.abortInProgress() || this.#host.isDisposed()) return false;
 		if (this.#host.textOutput() === "buffered") return false;
 		let hasText = false;

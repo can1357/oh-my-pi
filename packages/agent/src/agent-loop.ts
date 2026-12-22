@@ -76,6 +76,7 @@ import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { isExcludedFromContext } from "./message-context";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
+import { isProviderRefusalMessage } from "./replay-policy";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
 import {
@@ -3388,6 +3389,8 @@ function retainCompletedToolCalls(
 		return keep;
 	});
 	if (!droppedIncompleteToolCall) return message;
+	// Hosts recognize a refusal by its stop details; it stays a refusal without the unfinished call.
+	if (isProviderRefusalMessage(message)) return { ...message, content };
 	return {
 		...message,
 		content,

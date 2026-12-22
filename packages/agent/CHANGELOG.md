@@ -33,6 +33,7 @@
 - Interrupting a paused `wait` tool no longer hangs the agent; a request refused while paused still cannot start the tool ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - A failing listener no longer skips later listeners, and unprintable tool-result callback failures are reported safely ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - A short summary refused or failed with an unprintable value is skipped instead of failing the compaction ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- A provider refusal whose stream also left a tool call unfinished keeps its refusal stop details instead of being marked as an interrupted stream, so hosts still handle it as a refusal ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.5] - 2026-12-20
 

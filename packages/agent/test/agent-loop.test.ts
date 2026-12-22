@@ -719,7 +719,7 @@ describe("agentLoop with AgentMessage", () => {
 			expect(toolResults(messages).map(result => result.toolCallId)).toEqual(["tool-complete"]);
 		});
 
-		it("does not recover a wrapped refusal after dropping an incomplete sibling", async () => {
+		it("does not recover a refusal after dropping an incomplete sibling, keeping its stop details", async () => {
 			const executed: string[] = [];
 			const streamFn = interruptedSecondCall("provider refused output", {
 				type: "refusal",
@@ -734,11 +734,7 @@ describe("agentLoop with AgentMessage", () => {
 			expect(errorTurn.content.flatMap(block => (block.type === "toolCall" ? [block.id] : []))).toEqual([
 				"tool-complete",
 			]);
-			expect(errorTurn.stopDetails).toEqual({
-				type: "stream_interrupted_after_content",
-				category: "refusal",
-				explanation: "Unexpected end of JSON input",
-			});
+			expect(errorTurn.stopDetails).toEqual({ type: "refusal", explanation: "Unexpected end of JSON input" });
 		});
 
 		it.each([
