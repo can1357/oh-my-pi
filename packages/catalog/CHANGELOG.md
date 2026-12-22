@@ -60,6 +60,9 @@
 ### Fixed
 
 - Devin's quota tiers list SWE-2.1, SWE-2 and SWE-2 Flash as the pool Pro, Max and Teams plans do not meter ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix))
+### Fixed
+
+- Alibaba Token Plan discovery no longer materializes unseen dated DeepSeek V4.1 Flash snapshots (such as `deepseek-v4.1-flash-1214`) with a null context window — a state that rendered the status line as `<tokens>/?` and kept auto-compaction from ever firing. The documented 1M context / 384K output contract is now pinned on the model family and revision line, so future dated snapshots are covered the day they appear instead of waiting for an exact-id table entry.
 
 ## [19.8.6] - 2026-12-20
 

@@ -112,6 +112,22 @@ describe("QwenCloud Token Plan provider", () => {
 		expect(models.size).toBe(2);
 	});
 
+	test("pins documented limits for dated DeepSeek V4.1 Flash snapshots from ID-only discovery", async () => {
+		// Dated snapshots share the revision line's documented 1M/384K deployment
+		// contract, so the family/revision pin covers them the day they appear —
+		// including snapshot ids the exact-id runtime table has never seen
+		// (`-9999` standing in for the next one).
+		const ids = ["deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-9999"];
+		const models = await discover(ids.map(id => ({ id }))).models;
+		for (const id of ids) {
+			expect(buildModel(models.get(id)!)).toMatchObject({ contextWindow: 1_000_000, maxTokens: 393_216 });
+		}
+		// The V4.0 generation is outside the revision filter and keeps its own
+		// documented contract rather than inheriting the V4.1 values.
+		const legacy = await discover([{ id: "deepseek-v4-flash-0731" }]).models;
+		expect(buildModel(legacy.get("deepseek-v4-flash-0731")!)).toMatchObject({ contextWindow: 1_000_000, maxTokens: 384_000 });
+	});
+
 	test("routes discovery to the credential's region when it is China (Beijing)", async () => {
 		const beijing = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
 		const run = discover([{ id: "qwen3.7-plus" }], serializeAlibabaTokenPlanCredential("sk-sp-beijing", "", beijing));
