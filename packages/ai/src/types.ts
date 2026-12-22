@@ -621,6 +621,18 @@ export interface AnthropicCompactionRequest {
 	filesDueBefore?: number;
 }
 
+/**
+ * Anthropic's server-side review of a turn's tool calls (Claude Code auto
+ * mode): the request `safeguards` field and the `anthropic-beta` value that
+ * gates it. One never goes out without the other.
+ */
+export interface AnthropicSafeguards {
+	/** The request's `safeguards` value, sent as given. */
+	value: unknown;
+	/** The `anthropic-beta` value the field rides with. */
+	beta: string;
+}
+
 /** OpenAI's GPT-5.6+ explicit prompt-cache controls. */
 export interface OpenAIPromptCacheOptions {
 	/** `explicit` disables OpenAI's automatic latest-message breakpoint. */
@@ -718,6 +730,13 @@ export interface StreamOptions {
 	 * Ignored by providers and endpoints without on-demand compaction support.
 	 */
 	anthropicCompaction?: AnthropicCompactionRequest;
+	/**
+	 * Ask Anthropic to review the turn's tool calls; the verdicts arrive as
+	 * {@link AssistantMessage.safeguardResults}. Such a request sends tool names
+	 * without the OAuth wire prefix, so the review judges the caller's own
+	 * names. Anthropic Messages only; other providers ignore it.
+	 */
+	anthropicSafeguards?: AnthropicSafeguards;
 	/** Attribute Anthropic Messages requests to this user profile (`anthropic-user-profile-id`). */
 	userProfileId?: string;
 	/**
@@ -1919,6 +1938,11 @@ export interface AssistantMessage {
 	disabledFeatures?: string[];
 	/** Provider-reported input rewrites such as dropped bound-thinking blocks. */
 	inputTransformations?: ProviderInputTransformation[];
+	/**
+	 * Anthropic's `safeguard_results` for this turn, as received. Only a
+	 * request that carried {@link StreamOptions.anthropicSafeguards} has one.
+	 */
+	safeguardResults?: unknown;
 	/**
 	 * Controls an Anthropic request declared, recorded on its response so later
 	 * requests over the same transcript replay a byte-identical prefix.

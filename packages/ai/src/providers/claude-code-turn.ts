@@ -61,9 +61,14 @@ const MESSAGE_ID_PATTERN = /^msg_[A-Za-z0-9_]{1,64}$/;
  */
 export function resolveClaudeCodeTurn(
 	messages: readonly Message[],
-	options: { agentRequest: boolean; sessionId?: string },
+	options: {
+		agentRequest: boolean;
+		sessionId?: string;
+		/** The request sends tool names as the conversation holds them, without the wire prefix. */
+		unprefixedToolNames?: boolean;
+	},
 ): ClaudeCodeTurn {
-	const toolsUsed = toolsUsedHeader(messages);
+	const toolsUsed = toolsUsedHeader(messages, options.unprefixedToolNames !== true);
 	if (!options.agentRequest) return { requestClass: "auxiliary", toolsUsed };
 
 	let promptIndex = 0;
@@ -146,7 +151,7 @@ function promptUuid(sessionId: string, timestamp: number, turnIndex: number): st
 	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
-function toolsUsedHeader(messages: readonly Message[]): string {
+function toolsUsedHeader(messages: readonly Message[], prefixed: boolean): string {
 	const seen = new Set<string>();
 	const entries: string[] = [];
 	let bytes = 2;
@@ -154,7 +159,7 @@ function toolsUsedHeader(messages: readonly Message[]): string {
 		if (message.role !== "assistant") continue;
 		for (const block of message.content) {
 			if (block.type !== "toolCall") continue;
-			const name = applyClaudeToolPrefix(block.name);
+			const name = prefixed ? applyClaudeToolPrefix(block.name) : block.name;
 			if (seen.has(name) || Buffer.byteLength(name) > TOOLS_USED_MAX_NAME_BYTES) continue;
 			const entry = JSON.stringify({ name });
 			const entryBytes = Buffer.byteLength(entry) + (entries.length > 0 ? 1 : 0);

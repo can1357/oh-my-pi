@@ -10,7 +10,17 @@ import type { AssistantMessage, Model, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { type CursorExecResolvedCarrier, kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { assistant, eventsFor, readSse, type SseFrame, streamOf, usage } from "./helpers/tai7";
+import { withOfficialAnthropicEndpoint } from "./helpers";
+import {
+	assistant,
+	eventsFor,
+	readSse,
+	type SseFrame,
+	startGateway,
+	streamOf,
+	type UpstreamCall,
+	usage,
+} from "./helpers/tai7";
 
 const HI = [{ role: "user", content: "hi" }];
 const parse = (body: Record<string, unknown>) => parseRequest({ model: "m", max_tokens: 8, messages: HI, ...body });
@@ -619,5 +629,271 @@ describe("anthropic-messages encodeStream", () => {
 		const deltas = dataOf(sse, "content_block_delta");
 		expect(deltas.filter(data => data.index === 0).map(data => data.delta)).toEqual([...reasoning]);
 		expect(deltas.find(data => data.index === 1)?.delta).toEqual({ type: "text_delta", text: "answer" });
+	});
+});
+
+/**
+ * Claude Code's auto mode asks Anthropic to review each turn's tool calls: the
+ * request carries `safeguards` with an `anthropic-beta` value, and the answer
+ * carries `safeguard_results` keyed by `tool_use` id. A gateway that drops
+ * either half, renames a tool or an id, or hides a refusal leaves the client
+ * with no verdict to act on.
+ */
+describe("anthropic-messages safeguards through the gateway", () => {
+	withOfficialAnthropicEndpoint();
+
+	const REVIEW_BETA = "dangerous-tool-use-2026-09-03";
+	const CALLER_BETAS = `caller-only-2026-01-01, ${REVIEW_BETA},interleaved-thinking-2025-05-14`;
+	// An entry and fields this gateway has never heard of must survive too.
+	const SAFEGUARDS = [
+		{
+			type: "dangerous_tool_use",
+			classifier_context: { v: 1, permission_mode: "auto", prior_turn_context: [{ tool_use_ids: ["toolu_prev1"] }] },
+		},
+		{ type: "check_from_the_future", anything: [null, { nested: true }] },
+	];
+	const VERDICTS = [
+		{
+			type: "dangerous_tool_use",
+			status: { type: "available", tool_uses: { toolu_up1: { type: "evaluated", outcome: "not_flagged" } } },
+			added_later: { n: 1 },
+		},
+	];
+	const TURN = {
+		model: "claude-opus-4-7",
+		max_tokens: 64,
+		tools: [{ name: "Bash", description: "Run a command", input_schema: { type: "object", properties: {} } }],
+		messages: [
+			{ role: "user", content: "where am I, and what is here?" },
+			{
+				role: "assistant",
+				content: [{ type: "tool_use", id: "toolu_prev1", name: "Bash", input: { command: "pwd" } }],
+			},
+			{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_prev1", content: "/work" }] },
+		],
+	};
+	const MODEL = buildModel({
+		id: "claude-opus-4-7",
+		name: "claude-opus-4-7",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		baseUrl: "https://api.anthropic.com",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 64,
+	});
+
+	interface UpstreamBody {
+		safeguards?: unknown;
+		thread?: unknown;
+		tools: Array<{ name: string }>;
+		messages: Array<{ content: Array<{ type: string; id?: string; name?: string }> | string }>;
+	}
+	const bodyOf = (call: UpstreamCall) => call.json as UpstreamBody;
+	const betasOf = (call: UpstreamCall) => (call.headers.get("anthropic-beta") ?? "").split(",");
+	/** Upstream calls the one declared tool under the name the request gave it, and reviews the call. */
+	function reviewedToolCall(call: UpstreamCall): Response {
+		const events = [
+			{ type: "message_start", message: { id: "msg_up", usage: { input_tokens: 3, output_tokens: 0 } } },
+			{
+				type: "content_block_start",
+				index: 0,
+				content_block: { type: "tool_use", id: "toolu_up1", name: bodyOf(call).tools[0].name, input: {} },
+			},
+			{
+				type: "content_block_delta",
+				index: 0,
+				delta: { type: "input_json_delta", partial_json: '{"command":"ls"}' },
+			},
+			{ type: "content_block_stop", index: 0 },
+			{
+				type: "message_delta",
+				delta: { stop_reason: "tool_use", stop_sequence: null, safeguard_results: VERDICTS },
+				usage: { output_tokens: 4 },
+			},
+			{ type: "message_stop" },
+		];
+		return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+			headers: { "Content-Type": "text/event-stream" },
+		});
+	}
+	// A subscription credential: the path that renames every tool it sends.
+	const gateway = (upstream: (call: UpstreamCall) => Response) =>
+		startGateway({ models: [MODEL], keys: { anthropic: "sk-ant-oat01-gateway-test" }, upstream });
+	/** The answer's one `tool_use` block and its `safeguard_results`, from either encoding. */
+	async function answerOf(response: Response, stream: boolean) {
+		if (!stream) {
+			const message = (await response.json()) as { content: unknown[]; safeguard_results?: unknown };
+			return { toolUse: message.content[0], verdicts: message.safeguard_results };
+		}
+		const frames = await readSse(response.body!);
+		const toolUse = frames.find(frame => frame.event === "content_block_start")?.data.content_block;
+		const stop = frames.find(frame => frame.event === "message_delta")?.data.delta as { safeguard_results?: unknown };
+		return { toolUse, verdicts: stop.safeguard_results };
+	}
+
+	it.each([{ stream: true }, { stream: false }])(
+		"sends safeguards with the caller's beta for it and returns the verdicts under upstream's ids (stream: $stream)",
+		async ({ stream }) => {
+			await using gw = await gateway(reviewedToolCall);
+			const headers = { "anthropic-beta": CALLER_BETAS };
+
+			const reviewed = await gw.post("/v1/messages", { ...TURN, stream, safeguards: SAFEGUARDS }, headers);
+			expect(reviewed.status).toBe(200);
+			expect(await answerOf(reviewed, stream)).toMatchObject({
+				toolUse: { type: "tool_use", id: "toolu_up1", name: "Bash" },
+				verdicts: VERDICTS,
+			});
+			// The same turn without the field: the caller's beta alone asks for nothing.
+			const plain = await gw.post("/v1/messages", { ...TURN, stream }, headers);
+			expect(await answerOf(plain, stream)).toEqual({
+				toolUse: expect.objectContaining({ id: "toolu_up1", name: "Bash" }),
+				verdicts: undefined,
+			});
+
+			const [reviewedCall, plainCall] = gw.calls;
+			expect(bodyOf(reviewedCall).safeguards).toEqual(SAFEGUARDS);
+			expect(betasOf(reviewedCall)).toContain(REVIEW_BETA);
+			expect(betasOf(reviewedCall)).not.toContain("caller-only-2026-01-01");
+			expect("safeguards" in bodyOf(plainCall)).toBe(false);
+			expect(betasOf(plainCall)).not.toContain(REVIEW_BETA);
+			// The review judges the names and ids on the wire: the caller's, not the
+			// subscription path's renamed ones. It does not run on a thread either.
+			const sent = gw.calls.map(call => ({
+				tool: bodyOf(call).tools[0].name,
+				replayed: bodyOf(call).messages.flatMap(message =>
+					typeof message.content === "string" ? [] : message.content.filter(block => block.type === "tool_use"),
+				),
+				toolsUsedHeader: call.headers.get("x-claude-code-sandy-plover"),
+				thread: bodyOf(call).thread,
+			}));
+			expect(sent).toMatchObject([
+				{
+					tool: "Bash",
+					replayed: [{ id: "toolu_prev1", name: "Bash" }],
+					toolsUsedHeader: '[{"name":"Bash"}]',
+					thread: undefined,
+				},
+				{
+					tool: "_Bash",
+					replayed: [{ id: "toolu_prev1", name: "_Bash" }],
+					toolsUsedHeader: '[{"name":"_Bash"}]',
+					thread: { type: "create" },
+				},
+			]);
+		},
+	);
+
+	it("streams a reviewed turn from the moment upstream accepts it, not once the turn is over", async () => {
+		const upstreamMayFinish = Promise.withResolvers<void>();
+		const encoder = new TextEncoder();
+		const frame = (event: { type: string; [field: string]: unknown }) =>
+			encoder.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+		await using gw = await gateway(
+			() =>
+				new Response(
+					new ReadableStream<Uint8Array>({
+						async start(controller) {
+							controller.enqueue(
+								frame({ type: "message_start", message: { id: "msg_up", usage: { input_tokens: 3 } } }),
+							);
+							controller.enqueue(
+								frame({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+							);
+							controller.enqueue(
+								frame({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "early" } }),
+							);
+							await upstreamMayFinish.promise;
+							controller.enqueue(frame({ type: "content_block_stop", index: 0 }));
+							controller.enqueue(
+								frame({
+									type: "message_delta",
+									delta: { stop_reason: "end_turn", stop_sequence: null, safeguard_results: VERDICTS },
+									usage: { output_tokens: 1 },
+								}),
+							);
+							controller.enqueue(frame({ type: "message_stop" }));
+							controller.close();
+						},
+					}),
+					{ headers: { "Content-Type": "text/event-stream" } },
+				),
+		);
+		// A gateway that held the answer until the turn ended would never resolve this.
+		const response = await gw.post(
+			"/v1/messages",
+			{ ...TURN, stream: true, safeguards: SAFEGUARDS },
+			{ "anthropic-beta": REVIEW_BETA },
+		);
+		const reader = response.body!.getReader();
+		const decoder = new TextDecoder();
+		let received = "";
+		while (!received.includes('"text":"early"')) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			received += decoder.decode(value, { stream: true });
+		}
+		expect(received).toContain('"text":"early"');
+		expect(received).not.toContain("message_delta");
+
+		upstreamMayFinish.resolve();
+		for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+			received += decoder.decode(chunk.value, { stream: true });
+		}
+		expect(received).toContain(`"safeguard_results":${JSON.stringify(VERDICTS)}`);
+	});
+
+	it("refuses safeguards sent without the beta instead of forwarding half the pair", async () => {
+		await using gw = await gateway(reviewedToolCall);
+		const response = await gw.post(
+			"/v1/messages",
+			{ ...TURN, safeguards: SAFEGUARDS },
+			{ "anthropic-beta": "caller-only-2026-01-01" },
+		);
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({
+			type: "error",
+			error: { type: "invalid_request_error", message: expect.stringContaining("safeguards") },
+		});
+		expect(gw.calls).toHaveLength(0);
+	});
+
+	it.each([
+		{
+			refused: "the beta",
+			wording: `Unexpected value(s) \`${REVIEW_BETA}\` for the \`anthropic-beta\` header. Please consult our documentation at platform.claude.com/docs or try again without the header.`,
+		},
+		{ refused: "the field", wording: "safeguards: Extra inputs are not permitted" },
+	])("answers upstream's 400 for $refused in upstream's words, never an unreviewed turn", async ({ wording }) => {
+		await using gw = await gateway(
+			() =>
+				new Response(
+					JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: wording } }),
+					{
+						status: 400,
+						headers: { "Content-Type": "application/json" },
+					},
+				),
+		);
+		for (const stream of [true, false]) {
+			const response = await gw.post(
+				"/v1/messages",
+				{ ...TURN, stream, safeguards: SAFEGUARDS },
+				{ "anthropic-beta": REVIEW_BETA },
+			);
+			expect(response.status).toBe(400);
+			const body = (await response.json()) as { type: string; error: { type: string; message: string } };
+			expect(body).toMatchObject({ type: "error", error: { type: "invalid_request_error" } });
+			expect(body.error.message).toContain(wording);
+		}
+		// One request per turn, each with the whole pair: no retry without the beta, and no memory of the refusal.
+		expect(
+			gw.calls.map(call => ({ safeguards: bodyOf(call).safeguards, beta: betasOf(call).includes(REVIEW_BETA) })),
+		).toEqual([
+			{ safeguards: SAFEGUARDS, beta: true },
+			{ safeguards: SAFEGUARDS, beta: true },
+		]);
 	});
 });

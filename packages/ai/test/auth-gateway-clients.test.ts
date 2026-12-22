@@ -7,6 +7,7 @@ import { THINKING_BINDING_CONTROLS_BETA } from "@oh-my-pi/pi-ai/providers/anthro
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type { Api, FetchImpl, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { anthropicChunks, completionsChunks } from "./helpers/sse-capture";
 import { type Gateway, startGateway } from "./helpers/tai7";
@@ -29,11 +30,13 @@ const oauthAccount = (suffix: string) => ({
 	email: `${suffix}@example.com`,
 });
 
-/** A `granted` model on `api` whose upstream answers `body` and records each request's headers. */
+/** A `granted` model on `api` whose upstream answers `body` and records each request's headers and JSON body. */
 function grantedUpstream(api: "openai-completions" | "anthropic-messages", body: string) {
 	const received: Headers[] = [];
+	const bodies: Array<Record<string, unknown>> = [];
 	const fetchImpl: FetchImpl = async (_input, init) => {
 		received.push(new Headers(init?.headers));
+		bodies.push(JSON.parse(requestBodyText(init) ?? "{}") as Record<string, unknown>);
 		return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
 	};
 	const model = buildModel({
@@ -48,7 +51,7 @@ function grantedUpstream(api: "openai-completions" | "anthropic-messages", body:
 		contextWindow: 8192,
 		maxTokens: 128,
 	});
-	return { received, fetchImpl, model };
+	return { received, bodies, fetchImpl, model };
 }
 
 describe("auth-gateway scoped clients", () => {
@@ -215,6 +218,39 @@ describe("auth-gateway scoped clients", () => {
 		// The caller's binding-controls beta still shapes its response.
 		expect(scoped.frames[0]).toMatchObject({ type: "message_start", message: { input_transformations: [] } });
 		expect(scoped.frames).toEqual(unscoped.frames);
+	});
+
+	it("sends a scoped caller's safeguards upstream with the one beta that gates them and returns the verdicts", async () => {
+		const verdicts = [{ type: "dangerous_tool_use", status: { type: "available", tool_uses: {} } }];
+		const frames = anthropicChunks("ok").map(chunk => {
+			const event = JSON.parse(chunk) as { type: string; delta?: Record<string, unknown> };
+			if (event.type === "message_delta") event.delta = { ...event.delta, safeguard_results: verdicts };
+			return `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+		});
+		const { received, bodies, fetchImpl, model } = grantedUpstream("anthropic-messages", frames.join(""));
+		await boot([model], [CI_CLIENT], { fetch: fetchImpl });
+		const safeguards = [{ type: "dangerous_tool_use", classifier_context: { v: 1, permission_mode: "auto" } }];
+		const reviewBeta = "dangerous-tool-use-2026-09-03";
+
+		const response = await send(
+			CI_TOKEN,
+			"/v1/messages",
+			{ model: "mock/granted", max_tokens: 128, messages: [{ role: "user", content: "hi" }], safeguards },
+			{
+				"anthropic-beta": `${THINKING_BINDING_CONTROLS_BETA},${reviewBeta}`,
+				"anthropic-user-profile-id": "caller-profile",
+			},
+		);
+
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({ safeguard_results: verdicts });
+		expect(bodies).toMatchObject([{ safeguards }]);
+		// The review rides its own channel: nothing else the scoped caller put in its headers follows it.
+		const betas = received[0].get("anthropic-beta")?.split(",");
+		expect(betas).toContain(reviewBeta);
+		expect(betas).not.toContain(THINKING_BINDING_CONTROLS_BETA);
+		expect(received[0].get("anthropic-user-profile-id")).toBeNull();
+		expect(received[0].get("authorization")).toBe("Bearer access-b");
 	});
 
 	it("keeps a scoped caller's model options on /v1/pi/stream and drops its attribution and billing options", async () => {

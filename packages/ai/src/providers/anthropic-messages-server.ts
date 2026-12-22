@@ -30,7 +30,7 @@ import {
 	type AnthropicUserContentBlock,
 	anthropicMessagesRequestSchema,
 } from "./anthropic-messages-server-schema";
-import { isAnthropicServerToolHistoryBlock, THINKING_BINDING_CONTROLS_BETA } from "./anthropic-wire";
+import { isAnthropicServerToolHistoryBlock, safeguardsBeta, THINKING_BINDING_CONTROLS_BETA } from "./anthropic-wire";
 
 /**
  * Anthropic Messages API (https://docs.anthropic.com/en/api/messages) ↔ pi-ai
@@ -481,6 +481,19 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 		const userProfileId = headers.get("anthropic-user-profile-id");
 		if (userProfileId) options.userProfileId = userProfileId;
 	}
+	// `safeguards` and the `anthropic-beta` value that gates it travel as a
+	// pair, apart from `options.headers`: any caller may ask for the review,
+	// and no other beta of the caller rides along. Upstream refuses the field
+	// without its beta, so the gateway does too rather than answer unreviewed.
+	if (data.safeguards !== undefined) {
+		const beta = safeguardsBeta(headers?.get("anthropic-beta") ?? undefined);
+		if (beta === undefined) {
+			throw new AIError.ValidationError(
+				"anthropic-messages: safeguards: the field requires its `anthropic-beta` value (dangerous-tool-use-YYYY-MM-DD) on the same request",
+			);
+		}
+		options.anthropicSafeguards = { value: data.safeguards, beta };
+	}
 
 	return {
 		modelId: data.model,
@@ -651,6 +664,7 @@ export function encodeResponse(message: AssistantMessage, requestedModelId: stri
 		// `null` for now (Anthropic schema allows it).
 		stop_sequence: null,
 		...(message.inputTransformations ? { input_transformations: message.inputTransformations } : {}),
+		...(message.safeguardResults !== undefined ? { safeguard_results: message.safeguardResults } : {}),
 		usage: encodeUsage(message),
 	};
 }
@@ -964,6 +978,9 @@ export function encodeStream(
 										// `tool_use` either.
 										stop_reason: mapStopReasonOut(ev.reason, ev.message.content.some(isClientToolUse)),
 										stop_sequence: null,
+										...(ev.message.safeguardResults !== undefined
+											? { safeguard_results: ev.message.safeguardResults }
+											: {}),
 									},
 									...(bindingControlsRequested
 										? { input_transformations: ev.message.inputTransformations ?? [] }
