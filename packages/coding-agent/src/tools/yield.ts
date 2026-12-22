@@ -369,8 +369,8 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	readonly #workPoolWorker: boolean;
 	#workPoolBatchKey = "";
 	/**
-	 * Item id → id of the tool call whose accepted yield reserved it, or a private token once the next run
-	 * starts (see {@link retireReservationOwners}). Cleared when the batch is replaced.
+	 * Item id → id of the tool call whose accepted yield reserved it, or a private token once no
+	 * call may release it any more (see {@link retireReservationOwners}). Cleared when the batch is replaced.
 	 */
 	readonly #workPoolReservations = new Map<string, string | symbol>();
 
@@ -578,13 +578,14 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	}
 
 	/**
-	 * Called when a run starts. Provider call ids are unique within one run only, while reservations outlive
-	 * it: re-key every reservation to a private token so a call of the new run that reuses an earlier id
-	 * cannot release what the earlier call reserved.
+	 * Re-key reservations to a private token, so no later call under the same id can release them: those of
+	 * `toolCallId` once its result is final and accepted (a bridge can run one call twice), and all of them
+	 * when a run starts, since provider call ids are unique within one run only while reservations outlive it.
 	 */
-	retireReservationOwners(): void {
+	retireReservationOwners(toolCallId?: string): void {
 		for (const [itemId, owner] of this.#workPoolReservations) {
-			if (typeof owner === "string") this.#workPoolReservations.set(itemId, Symbol(owner));
+			if (typeof owner === "string" && (toolCallId === undefined || owner === toolCallId))
+				this.#workPoolReservations.set(itemId, Symbol(owner));
 		}
 	}
 
@@ -612,7 +613,10 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		if (workPoolItems.length > 0) {
 			const item = resolveWorkPoolYieldItem(workPoolItems, raw.key);
 			workPoolItemId = item.id;
-			if (this.#workPoolReservations.has(item.id)) {
+			const owner = this.#workPoolReservations.get(item.id);
+			if (owner !== undefined) {
+				// A bridge can run one call twice; the repeat's error must not release what the first run reserved.
+				if (owner === toolCallId) this.retireReservationOwners(toolCallId);
 				throw new Error(`workpool item ${item.index} was already submitted`);
 			}
 			if (data !== undefined && errorMessage !== undefined) {
@@ -863,10 +867,10 @@ export function releaseRejectedYield(tool: AgentTool | undefined, toolCallId: st
 		tool.releaseRejected(toolCallId);
 }
 
-/** Retire the reservation owners of finished runs, through either a native tool or an `ExtensionToolWrapper` proxy. */
-export function retireYieldReservationOwners(tool: AgentTool | undefined): void {
+/** Retire the reservation owner `toolCallId`, or every owner, through either a native tool or an `ExtensionToolWrapper` proxy. */
+export function retireYieldReservationOwners(tool: AgentTool | undefined, toolCallId?: string): void {
 	if (tool && "retireReservationOwners" in tool && typeof tool.retireReservationOwners === "function")
-		tool.retireReservationOwners();
+		tool.retireReservationOwners(toolCallId);
 }
 
 interface TurnStateResettable {

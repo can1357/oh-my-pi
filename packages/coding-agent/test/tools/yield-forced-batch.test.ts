@@ -292,6 +292,43 @@ describe("workpool yields under the forced last reminder", () => {
 		expect((await send("b")).isError).toBe(false);
 	});
 
+	it.each([
+		["by the tool", false],
+		["before it reaches the tool", true],
+	])(
+		"keeps an accepted key reserved when a bridged call sent again under the same id is refused %s",
+		async (_where, blocked) => {
+			class BlockRepeat extends YieldTool {
+				#runs = 0;
+				override async execute(...args: Parameters<YieldTool["execute"]>) {
+					if (blocked && args[0] === "a" && ++this.#runs === 2) throw new Error("blocked by a tool_call hook");
+					return super.execute(...args);
+				}
+			}
+			const owner: { session?: AgentSession } = {};
+			const yieldTool = new BlockRepeat(toolSession(owner, 2));
+			const { session } = harness.create({ tools: [yieldTool], agent: { getToolContext: toolContext } });
+			owner.session = session;
+			const handlers = new CursorExecHandlers({
+				cwd: harness.cwd,
+				tools: new Map([["yield", yieldTool]]),
+				emitEvent: event => session.agent.emitExternalEvent(event),
+			});
+			const send = (toolCallId: string, key: number) =>
+				handlers.mcp({
+					name: "yield",
+					toolName: "yield",
+					providerIdentifier: "pi-agent",
+					toolCallId,
+					args: { key, data: "one" },
+					rawArgs: {},
+				});
+			expect((await send("a", 1)).isError).toBe(false);
+			expect((await send("a", 1)).isError).toBe(true);
+			expect((await send("b", 1)).isError).toBe(true);
+		},
+	);
+
 	function toolContext(toolCall?: ToolCallContext): AgentToolContext {
 		return {
 			sessionManager: SessionManager.inMemory(harness.cwd),

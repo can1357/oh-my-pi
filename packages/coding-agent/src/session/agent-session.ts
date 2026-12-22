@@ -5658,8 +5658,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// Bridged calls (Cursor) never reach `afterToolCall`; their end event carries the final `isError`.
 		// The release is idempotent per call, so running it here and in `afterToolCall` is harmless.
-		if (event.type === "tool_execution_end" && event.toolName === "yield" && event.isError) {
-			releaseRejectedYield(this.getToolByName("yield"), event.toolCallId);
+		if (event.type === "tool_execution_end" && event.toolName === "yield") {
+			const tool = this.getToolByName("yield");
+			if (event.isError) releaseRejectedYield(tool, event.toolCallId);
+			else retireYieldReservationOwners(tool, event.toolCallId);
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
