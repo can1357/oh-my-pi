@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { anthropicModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 
@@ -36,13 +37,14 @@ it("fills the limits and image input no catalog has yet from /v1/models", async 
 	const unlisted = "claude-test-unlisted-1";
 	const partial = "claude-test-partial-1";
 	const textOnly = "claude-test-text-1";
+	const ruled = "claude-fable-5-9";
 	const fetch: FetchImpl = async input => {
 		if (String(input) !== `${baseUrl}/v1/models`)
 			return Response.json({
 				anthropic: { models: { [partial]: { tool_call: true, limit: { context: 600_000 } } } },
 			});
 		return Response.json({
-			data: [bundled, unlisted, partial, textOnly].map(id => ({
+			data: [bundled, unlisted, partial, textOnly, ruled].map(id => ({
 				type: "model",
 				id,
 				display_name: id,
@@ -58,6 +60,8 @@ it("fills the limits and image input no catalog has yet from /v1/models", async 
 	expect(models?.find(model => model.id === textOnly)).toMatchObject({ ...reported, input: ["text"] });
 	// models.dev lists this one without modalities or an output limit.
 	expect(models?.find(model => model.id === partial)).toMatchObject({ ...reported, contextWindow: 600_000 });
-	// Bundled limits outrank the endpoint's.
-	expect(models?.find(model => model.id === bundled)).toMatchObject({ contextWindow: 1_000_000, maxTokens: 128_000 });
+	// Limits omp states itself, in a bundled row or a rule, outrank the endpoint's.
+	const own = { contextWindow: 1_000_000, maxTokens: 128_000 };
+	expect(models?.find(model => model.id === bundled)).toMatchObject(own);
+	expect(buildModel(models!.find(model => model.id === ruled)!)).toMatchObject(own);
 });
