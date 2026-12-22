@@ -8,6 +8,7 @@ import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../
 import type {
 	AntigravityCliCheckpoint,
 	AntigravityCliPayload,
+	AssistantMessage,
 	DeveloperMessage,
 	ImageContent,
 	Message,
@@ -136,7 +137,7 @@ function reusableTurn(
 		latest = payload;
 		replayStart = hashed;
 	}
-	if (!latest?.checkpoint) return { kind: "fresh", replay: [...messages] };
+	if (!latest?.checkpoint) return undefined;
 	return {
 		kind: "restore",
 		conversationId: latest.conversationId,

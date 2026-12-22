@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- Antigravity CLI skips compaction when the current input alone is too large and pauses retries that still exceed the replay limit ([#22615](https://github.com/can1357/oh-my-pi/pull/22615) by [@itskaism](https://github.com/itskaism)).
 - In Tern, mid-turn asides no longer show a "/btw answer ready" message when they finish.
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
 - Opening a folder that came with its own `.git` (an unpacked archive, a shared drive) no longer runs commands set in that repository's git config ([#23864](https://github.com/can1357/oh-my-pi/issues/23864)).
@@ -62,8 +63,6 @@
 
 ### Fixed
 
-- `omp update` now updates through mise under the tool name your mise config uses (such as the `oh-my-pi` shorthand) instead of overwriting the binary ([#23624](https://github.com/can1357/oh-my-pi/pull/23624) by [@a-glapinski](https://github.com/a-glapinski)).
-- Antigravity CLI skips compaction when the current input alone is too large and pauses retries that still exceed the replay limit ([#22615](https://github.com/can1357/oh-my-pi/pull/22615) by [@itskaism](https://github.com/itskaism)).
 - Models that cannot turn thinking off no longer offer Off as a thinking level; choosing it applies their lowest effort
 
 ## [19.8.7] - 2026-12-21

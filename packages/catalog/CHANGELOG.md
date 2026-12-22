@@ -4,8 +4,7 @@
 
 ### Added
 
-- `resolveReplayByteLimit()` reports the Antigravity CLI replay limit for built-in and custom providers ([#22615](https://github.com/can1357/oh-my-pi/pull/22615) by [@itskaism](https://github.com/itskaism))
-- Added Sarvam Token Factory as a built-in provider with Sarvam 105B and seven serverless open-weight chat models. Sign in with `/login sarvam` or set `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam))
+- `resolveReplayByteLimit()` reports the Antigravity CLI replay limit for built-in and custom providers ([#22615](https://github.com/can1357/oh-my-pi/pull/22615) by [@itskaism](https://github.com/itskaism)).
 - Added the `fireworks-nexus` provider: the `auto` router plus the open models and serving lanes your Nexus plan includes ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 
 ### Fixed

@@ -1174,7 +1174,7 @@ export class Agent {
 		signal?: AbortSignal,
 		targetModel?: Model,
 	): Promise<Context> {
-		return this.#buildRequestContext(llmMessages, systemPrompt, signal, "side");
+		return this.#buildRequestContext(llmMessages, systemPrompt, signal, "side", targetModel);
 	}
 
 	/**
@@ -1191,6 +1191,7 @@ export class Agent {
 		systemPrompt: string[],
 		signal: AbortSignal | undefined,
 		purpose: "side" | "replay",
+		targetModel?: Model,
 	): Promise<Context> {
 		const model = this.#state.model;
 		if (!model) throw new Error("No active model on agent");
@@ -1216,8 +1217,9 @@ export class Agent {
 		if (this.#transformProviderContext) {
 			context = await this.#transformProviderContext(context, targetModel ?? model, signal);
 		}
-		context = this.#sentToolDefinitions.withInactiveTools(context, context.inactiveTools);
-		return context;
+		if (purpose === "side") return this.#sentToolDefinitions.withInactiveTools(context, context.inactiveTools);
+		if (!ownedDialect || !context.tools?.length) return context;
+		return { messages: encodeInbandToolHistory(context.messages, ownedDialect, context.tools, model) };
 	}
 
 	subscribe(fn: (e: AgentEvent) => void): () => void {
