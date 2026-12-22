@@ -15,6 +15,7 @@ import {
 	GenAIOperation,
 	OpenAIAttr,
 	OmpGenAIAttr,
+	SemconvAttr,
 	recordHandoff,
 	recordManualChatTelemetry,
 	resolveTelemetry,
@@ -179,6 +180,25 @@ describe("agent-loop OTEL instrumentation", () => {
 			[GenAIAttr.UsageReasoningOutputTokens]: 11,
 		});
 		expect(chat?.attributes[GenAIAttr.RequestChoiceCount]).toBeUndefined();
+	});
+
+	it("stamps the configured user on every span", async () => {
+		const { chat } = await run(toolTurns("echo"), { telemetry: { userId: "u-1" } }, { tools: [tool("echo")] });
+		const others = ["invoke_agent", "execute_tool echo"].map(name => spansByName(name)[0]!);
+		for (const span of [chat!, ...others]) expect(span.attributes[SemconvAttr.UserId], span.name).toBe("u-1");
+	});
+
+	it("keeps one session.id across a trace while each loop keeps its own conversation", async () => {
+		const telemetry = { sessionId: "root-session" };
+		await run(toolTurns("echo"), { sessionId: "child-conv", telemetry }, { tools: [tool("echo")] });
+		for (const span of exporter.getFinishedSpans()) {
+			expect(span.attributes[SemconvAttr.SessionId], span.name).toBe("root-session");
+		}
+		expect(spansByName("invoke_agent")[0]!.attributes[GenAIAttr.ConversationId]).toBe("child-conv");
+
+		exporter.reset();
+		await run([{ content: ["ok"] }], { sessionId: "solo-conv", telemetry: {} });
+		expect(spansByName("invoke_agent")[0]!.attributes[SemconvAttr.SessionId]).toBe("solo-conv");
 	});
 
 	it("normalizes provider and service-tier attributes to OTEL keys", async () => {
@@ -376,6 +396,35 @@ describe("agent-loop OTEL instrumentation", () => {
 		});
 		// Providers that surface no headers leave the event's headers unset.
 		expect(events[0]?.headers).toBeUndefined();
+	});
+
+	it("labels Stencil cost and usage by the served tier, not the requested maximum", async () => {
+		const { events, onChatUsage } = collectUsage();
+		const priced: CostEstimatorContext["serviceTier"][] = [];
+		for (const served of ["priority", "default", undefined] as const) {
+			await run(
+				[{ content: ["ok"] }],
+				{
+					serviceTier: "ultrafast",
+					telemetry: {
+						onChatUsage,
+						costEstimator: input => {
+							priced.push(input.serviceTier);
+							return { usd: 0 };
+						},
+					},
+				},
+				{
+					model: { id: "openai/gpt-6.2-sol", provider: "stencil" },
+					stream: relay(event => {
+						if (event.type === "done") event.message.serviceTier = served;
+						return event;
+					}),
+				},
+			);
+		}
+		expect(priced).toEqual(["priority", "default", undefined]);
+		expect(events.map(event => event.serviceTier)).toEqual(priced);
 	});
 
 	it("gives costEstimator the request's computed cost and the requested model's registry ids", async () => {

@@ -175,7 +175,10 @@ export interface ToolCallPreflight {
 export interface ToolGuardCall {
 	toolCallId: string;
 	tool: AgentTool;
+	/** The arguments that run, secrets restored: for local checks. */
 	args: unknown;
+	/** What the guard's judge may be shown of `args`, with configured secrets masked; `args` when unset. */
+	judgmentArgs?: unknown;
 	tier: ToolTier;
 	/** The user approved this call in a prompt. */
 	prompted?: boolean;

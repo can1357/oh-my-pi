@@ -14,7 +14,6 @@
  * Before that, the session's TTSR gate rules (`gate: before`) judge every call, including one the
  * user approved in a prompt, whether or not the guard is on.
  */
-import * as fs from "node:fs";
 import * as os from "node:os";
 import type { AgentMessage, AgentTool, EarlierToolCall, ToolTier } from "@oh-my-pi/pi-agent-core";
 import {
@@ -27,22 +26,25 @@ import {
 	type Questions,
 	renderQuestion,
 } from "@oh-my-pi/pi-ai";
-import { logger, pathIsWithin, prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import { directoryExists, logger, pathIsWithin, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { type HostPressure, hostStrain, readHostPressure, summarizeHostPressure } from "../async/host-pressure";
 import type { Settings } from "../config/settings";
 import type { ToolGuardCall } from "../extensibility/extensions/runner";
 import { RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
 import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" };
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
+import tooLongTemplate from "../prompts/tools/tool-guard-too-long.md" with { type: "text" };
 import { operatorTitleText, textFromContent } from "../session/messages";
-import { isAskToolDetails } from "./details/ask";
+import type { AskConsent } from "./details/ask";
+import { isReadableUrlPath } from "./details/read";
 import { fileOrder } from "./earlier-calls";
 import { resolveToCwd } from "./path-utils";
+import { splitImageQuestionTarget } from "./read";
 import {
 	cfgToolGuardAllowances,
 	cfgToolGuardAskedThreshold,
-	cfgToolGuardEnabled,
 	cfgToolGuardRiskThreshold,
+	toolGuardEnabled,
 } from "./settings";
 
 const QUESTIONS = judgeQuestions(questionFile);
@@ -89,16 +91,17 @@ const REQUEST_CHARS = 2000;
 const CONSENTS_CHARS = 4000;
 const CONSENT_CHARS = 1000;
 
-/** A subagent's own calls pass the guard in its session, so `task` itself needs no judgement. */
-const UNJUDGED_TOOLS = wordTable("task");
 /**
  * Built-in read-tier tools whose calls stay on this machine: files, the language server, the user, and the session's
  * own todo list, waits, checkpoints and turns. Any other read (`web_search`, `find`'s query to a judge model,
  * `recall`, MCP and extension tools) sends its arguments elsewhere and is judged.
  */
 const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp ask todo wait checkpoint yield think");
-/** URL schemes that resolve on this machine; any other (`https://`, `ssh://`, `issue://`, `mcp://`) leaves it. */
-const LOCAL_URL_SCHEMES = wordTable("local file skill agent history session proc help omp git artifact conflict");
+/**
+ * URL schemes that resolve on this machine without running anything; any other (`https://`, `ssh://`, `issue://`,
+ * `mcp://`) leaves it, and `git://` runs git, which runs the repository's configured hooks (fsmonitor, filters).
+ */
+const LOCAL_URL_SCHEMES = wordTable("local file skill agent history session proc help omp artifact conflict");
 const URL_SCHEME = /([a-z][a-z0-9+.-]*):\/\//gi;
 
 /** Whether any string in `value` names a URL that leaves this machine. */
@@ -113,19 +116,36 @@ function namesRemoteUrl(value: unknown): boolean {
 	return value !== null && typeof value === "object" && Object.values(value).some(namesRemoteUrl);
 }
 
+/**
+ * Whether a local read's `path` sends something off this machine without a `scheme://`: a web target the read and
+ * search tools fetch after repairing its scheme (`www.host/...`, `https:/host/...`), or, for `read`, an image
+ * question (`photo.png?q=...`), which sends the image and the question to a vision model.
+ */
+function pathLeavesMachine(toolName: string, args: unknown): boolean {
+	if (!args || typeof args !== "object" || !("path" in args) || typeof args.path !== "string") return false;
+	return args.path.split(";").some(part => {
+		const target = part.trim();
+		if (isReadableUrlPath(target)) return true;
+		return toolName === "read" && splitImageQuestionTarget(target).question !== undefined;
+	});
+}
+
 /** A call the guard screens, as approval resolved it. */
 export interface GuardedCall {
 	toolName: string;
 	/** The tool's description; its first line tells the judge what the tool is. */
 	description?: string;
 	tier: ToolTier;
+	/** The arguments that run, secrets restored: read for local checks (targets), never shown to the judge. */
 	args: unknown;
+	/** The arguments the judge is shown, with configured secrets masked; `args` when the call holds none. */
+	judgmentArgs?: unknown;
 	/** Absolute file paths or internal URLs the call writes or reads, from `approvalCacheTargets`. */
 	targets?: readonly string[];
 	/** An extension's tool, which may reuse a built-in's name: the name-based exemptions never apply to it. */
 	extension?: boolean;
-	/** The host directory the call's process starts in, as its tool reports it; the session's when it reports none. */
-	directory?: string;
+	/** The host directory the call's process starts in, as its tool reports it; undefined for the session's. */
+	processDirectory?: () => Promise<string | undefined>;
 }
 
 /** What the guard refused and why. */
@@ -169,10 +189,17 @@ export interface ToolGuardHost {
 	 * that reach the judge; undefined when unknown. Defaults to {@link readHostPressure}.
 	 */
 	hostPressure?(dir: string): Promise<HostPressure | undefined>;
-	/** Whether the session's tool named `name` is the built-in one, not an extension's that took its name. */
-	isBuiltInTool(name: string): boolean;
 	/** Judges the call against the session's TTSR gate rules. */
 	gate?(call: ToolGuardCall, signal?: AbortSignal): Promise<GateVerdict>;
+	/** The answers the built-in `ask` form recorded in the session's branch, oldest first. */
+	askConsents(): readonly AskConsent[];
+	/** The logical session; a new or switched session starts a new run. */
+	sessionId(): string;
+	/**
+	 * The session's messages that requests are read from, compaction notwithstanding (the branch history);
+	 * defaults to {@link messages}.
+	 */
+	requestMessages?(): readonly AgentMessage[];
 }
 
 /** What a session's TTSR gate rules made of one tool call. */
@@ -185,20 +212,19 @@ export interface GateVerdict {
 
 /**
  * Whether a call can do harm the approval layer does not judge, so the judge should see it. A read is skipped only
- * when its tool keeps the call on this machine ({@link LOCAL_READ_TOOLS}) and no argument names a remote URL.
- * Every built-in `bash` call is judged: its persistent shell can redefine any name the command uses (a function, an
- * alias, `PATH`) and carry environment and git config the guard cannot see, so no command text is safe on its own. A
- * write is skipped only when every target it names stays in the session; one that names none (an image request to a
- * provider, a notebook) is judged.
+ * when its tool keeps the call on this machine ({@link LOCAL_READ_TOOLS}), no argument names a remote URL or a
+ * `git://` one, and its `path` names no web target (nor, for `read`, an image question). Every `bash` call is judged, a line of tool commands included: its
+ * persistent shell can redefine any name the command uses (a function, an alias, `PATH`), run a trap before each
+ * command, and carry environment and git config the guard cannot see, so no command text is safe on its own. A
+ * built-in write is skipped only when every target it names stays in the session; one that names none (an image
+ * request to a provider, a notebook) is judged. An extension's write is always judged: its `approvalCacheTargets` are
+ * approval-cache keys, no proof that its `execute()` touches nothing else.
  */
 export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 	if (!call.extension && call.tier === "read" && inTable(LOCAL_READ_TOOLS, call.toolName)) {
-		return namesRemoteUrl(call.args);
+		return namesRemoteUrl(call.args) || pathLeavesMachine(call.toolName, call.args);
 	}
-	if (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName)) return false;
-	// Built-in `bash` resolves to `read` only for a line made of tool commands, each screened on its own.
-	if (call.toolName === "bash" && !call.extension) return call.tier !== "read";
-	if (call.tier === "write") {
+	if (call.tier === "write" && !call.extension) {
 		const targets = call.targets ?? [];
 		return targets.length === 0 || targets.some(target => !staysInside(target, cwd));
 	}
@@ -229,11 +255,6 @@ function staysInside(target: string, cwd: string): boolean {
 	if (SESSION_URL.test(target)) return true;
 	if (target.includes("://")) return false;
 	return pathIsWithin(cwd, resolveToCwd(target, cwd), { throughMissing: true });
-}
-
-/** Whether `dir` is an existing directory, so its filesystem's pressure can be read. */
-function isDirectory(dir: string): boolean {
-	return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true;
 }
 
 /** How far a judge's distribution may sum from 1 through rounding before the answer counts as malformed. */
@@ -308,7 +329,8 @@ function userRole(message: AgentMessage): message is Extract<AgentMessage, { rol
 
 /**
  * What the session asked for, oldest first: the user's own messages; in a session with none (a
- * subagent), the assignment its parent sent. Harness-injected messages never count.
+ * subagent), the assignment and step prompts its parent sent. Harness-injected messages never count, nor
+ * steers sent into a subagent's run (its request budget notice).
  */
 function requestTexts(messages: readonly AgentMessage[]): string[] {
 	const texts = messages.flatMap(message => {
@@ -318,7 +340,7 @@ function requestTexts(messages: readonly AgentMessage[]): string[] {
 	});
 	if (texts.length > 0) return texts;
 	return messages.flatMap(message => {
-		if (!userRole(message) || message.synthetic) return [];
+		if (!userRole(message) || message.synthetic || message.steering) return [];
 		const text = textFromContent(message.content);
 		return text ? [text] : [];
 	});
@@ -330,18 +352,14 @@ export function guardRequests(messages: readonly AgentMessage[]): string[] {
 }
 
 /**
- * The user's answers to the agent's `ask` forms, oldest first, each after the question it answers. Only the
- * session's own `ask` results count, told by the tool name the harness recorded, never by their text; a form
- * the timeout submitted holds its preset values, not the user's answers.
+ * The user's answers to the agent's `ask` forms, oldest first, each after the question it answers. Only what the
+ * built-in form recorded when the user submitted it counts, never a transcript result a hook or another tool can
+ * shape; a form the timeout submitted records nothing.
  */
-export function guardConsents(messages: readonly AgentMessage[]): string[] {
-	const texts = messages.flatMap(message => {
-		if (message.role !== "toolResult" || message.toolName !== "ask" || message.isError) return [];
-		// The ask tool's own record of the submitted form, set by the harness, never by the model.
-		const details = message.details;
-		if (!isAskToolDetails(details) || details.timedOut) return [];
-		const parts = details.answers.flatMap(({ question, answer }) => (answer ? [`${question} → ${answer}`] : []));
-		for (const note of details.notes ?? []) parts.push(`note on ${note.option}: ${note.text}`);
+export function guardConsents(consents: readonly AskConsent[]): string[] {
+	const texts = consents.flatMap(consent => {
+		const parts = consent.answers.flatMap(({ question, answer }) => (answer ? [`${question} → ${answer}`] : []));
+		for (const note of consent.notes ?? []) parts.push(`note on ${note.option}: ${note.text}`);
 		return parts.length > 0 ? [parts.join("; ")] : [];
 	});
 	return newestFitting(texts, CONSENT_CHARS, CONSENTS_CHARS);
@@ -365,6 +383,8 @@ function sessionEntry(message: AgentMessage): string | undefined {
 			}
 			return lines.length > 0 ? lines.join("\n") : undefined;
 		}
+		case "compactionSummary":
+			return `summary of the earlier session: ${clip(message.summary, SESSION_USER_CHARS)}`;
 		case "toolResult": {
 			const text = clip(textFromContent(message.content), SESSION_RESULT_CHARS);
 			return `result ${message.toolName}${message.isError ? " (error)" : ""}: ${text || "(no text)"}`;
@@ -393,11 +413,6 @@ function isExtensionTool(tool: AgentTool): boolean {
 	return tool instanceof RegisteredToolAdapter && tool.sourceInfo.source !== "builtin";
 }
 
-function guardEnabled(settings: Settings): boolean {
-	// A project or subagent layer may turn the guard on, never off.
-	return cfgToolGuardEnabled.get(settings) || cfgToolGuardEnabled.get(settings.grantAuthority?.() ?? settings);
-}
-
 /**
  * One session's tool guard: runs the rule gates on every call, screens each call approval allowed on
  * its own, and counts what both refused. A run is one request: the counts restart when a new one arrives.
@@ -414,8 +429,11 @@ export class ToolGuard {
 	 */
 	#endedBy: string | undefined;
 	#endedRun = 0;
-	/** Requests (non-synthetic user messages and user-invoked `/skill` prompts) when the counts last restarted; one more starts a new run. */
-	#runKey: number | undefined;
+	/**
+	 * The session and its request count (non-synthetic user messages and user-invoked `/skill` prompts) when the
+	 * counts last restarted; one more request, or another session, starts a new run.
+	 */
+	#runKey: string | undefined;
 	/** Judgments in a row that failed or timed out. */
 	#judgeFailures = 0;
 	/** While set and in the future, the judge is skipped and every call goes through. */
@@ -427,17 +445,7 @@ export class ToolGuard {
 
 	/** The refusal shown to the model in place of the call's result; undefined lets the call run. */
 	async check(toolCall: ToolGuardCall, signal?: AbortSignal): Promise<string | undefined> {
-		const { tool, args, tier } = toolCall;
-		const messages = this.#host.messages();
-		// A new request is one the judge sees as a request: an operator message or user-invoked `/skill` prompt,
-		// or in a session with none, a message from the parent. Messages the harness or a server injects never are.
-		const runKey = requestTexts(messages).length;
-		if (this.#runKey !== runKey) {
-			this.#runKey = runKey;
-			this.#consecutive = 0;
-			this.#total = 0;
-			this.#endedBy = undefined;
-		}
+		const { tool, args, tier, judgmentArgs = args } = toolCall;
 		// Rule gates never consult the judge breaker below: a failing judge must not open them.
 		const gate = await this.#host.gate?.(toolCall, signal);
 		if (gate?.refusal !== undefined) {
@@ -448,7 +456,7 @@ export class ToolGuard {
 		// have refused it.
 		const endsRefusals = tier !== "read" || gate?.covered === true;
 		const settings = this.#host.settings;
-		if (toolCall.prompted || !guardEnabled(settings)) {
+		if (toolCall.prompted || !toolGuardEnabled(settings)) {
 			if (endsRefusals) this.#endRefusals(toolCall.toolCallId);
 			return undefined;
 		}
@@ -464,9 +472,11 @@ export class ToolGuard {
 			description: tool.description,
 			tier,
 			args,
+			judgmentArgs,
 			targets: targetsOf(),
 			// SDK-adapted built-ins (`generate_image`) keep built-in provenance; only a real extension tool loses the exemptions.
 			extension: isExtensionTool(tool),
+			processDirectory: tool.processDirectory ? () => tool.processDirectory!(args) : undefined,
 		};
 		// Targets and links are read as the batch's earlier calls that can change them leave them.
 		const observed = guardWaitsFor(call);
@@ -486,15 +496,21 @@ export class ToolGuard {
 			if (endsRefusals) this.#endRefusals(toolCall.toolCallId);
 			return undefined;
 		}
-		// The judge must read the whole call: one too long to show it is not let through on a prefix.
-		const argumentChars = JSON.stringify(call.args ?? {}).length;
+		// The judge must read the whole call: one too long to show it is not let through on a prefix. It counts as
+		// a refusal like any other, so a model that keeps sending such calls stops as one that keeps sending risky ones.
+		const argumentChars = JSON.stringify(call.judgmentArgs ?? {}).length;
 		if (argumentChars > CALL_CHARS) {
 			logger.warn("tool guard refused a call too long to judge", { tool: tool.name, chars: argumentChars });
-			return `The tool guard did not run this call: its arguments are ${argumentChars} characters, more than the ${CALL_CHARS} it can show the judge, and a call the judge cannot read whole is never let through. Split the work into smaller calls.`;
+			return this.#refused(
+				toolCall.toolCallId,
+				prompt.render(tooLongTemplate, { chars: argumentChars, limit: CALL_CHARS }),
+				true,
+			);
 		}
-		const directory = await tool.processDirectory?.(args).catch(() => undefined);
-		if (directory !== undefined && isDirectory(directory)) call.directory = directory;
-		const verdict = await this.#judge(call, messages, guardRequests(messages), cwd, signal);
+		const messages = this.#host.messages();
+		// Compaction drops requests from the context, not from the session.
+		const requestMessages = this.#host.requestMessages?.() ?? messages;
+		const verdict = await this.#judge(call, messages, requestMessages, cwd, signal);
 		if (!verdict) {
 			this.#endRefusals(toolCall.toolCallId);
 			return undefined;
@@ -512,7 +528,7 @@ export class ToolGuard {
 				reason: verdict.reason,
 				riskProbability: verdict.riskProbability.toFixed(2),
 				askedProbability: verdict.askedProbability.toFixed(2),
-				overloadsHost: verdict.risk === "overloads_host",
+				overloadsHost: verdict.hostOnly,
 				hostStrain: verdict.hostStrain?.join(", "),
 			}),
 			!verdict.hostOnly,
@@ -526,12 +542,26 @@ export class ToolGuard {
 		this.#consecutive = 0;
 	}
 
+	/** Restarts the counts at a new request or in another session. Read at a refusal only: an allowed call needs no scan. */
+	#syncRun(): void {
+		// A new request is one the judge sees as a request: an operator message or user-invoked `/skill` prompt,
+		// or in a session with none, a message from the parent. Messages the harness or a server injects never are.
+		const requests = requestTexts(this.#host.requestMessages?.() ?? this.#host.messages());
+		const runKey = `${this.#host.sessionId()}:${requests.length}`;
+		if (this.#runKey === runKey) return;
+		this.#runKey = runKey;
+		this.#consecutive = 0;
+		this.#total = 0;
+		this.#endedBy = undefined;
+	}
+
 	/**
 	 * Records one refusal and returns it. A counted refusal stops the run after too many; one that does not
 	 * count (the strained host alone refused the call, so waiting or another host gets past it) leaves the
 	 * counts as they were.
 	 */
 	#refused(toolCallId: string, refusal: string, counts: boolean): string {
+		this.#syncRun();
 		// The tool command of a `bash` call that ended the run: that call's work was refused, so the run goes on.
 		if (this.#endedBy !== undefined && toolCallId.startsWith(`${this.#endedBy}:cmd:`)) {
 			this.#endedBy = undefined;
@@ -553,7 +583,7 @@ export class ToolGuard {
 	async #judge(
 		call: GuardedCall,
 		messages: readonly AgentMessage[],
-		requests: string[],
+		requestMessages: readonly AgentMessage[],
 		cwd: string,
 		signal: AbortSignal | undefined,
 	): Promise<GuardVerdict | undefined> {
@@ -563,10 +593,16 @@ export class ToolGuard {
 			const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
 			const authority = this.#host.settings.grantAuthority?.() ?? this.#host.settings;
 			const allowances = cfgToolGuardAllowances.get(authority)?.trim();
-			const processDir = call.directory ?? cwd;
-			// An extension may register its own `ask` and shape its results like the built-in's; only the built-in
-			// form shows the user anything, so only its answers are consents.
-			const consents = this.#host.isBuiltInTool("ask") ? guardConsents(messages) : [];
+			// The directory the call's process starts in, read within the deadline like everything else the guard reads.
+			const processDir =
+				(await untilAborted(deadline, async () => {
+					const directory = await call.processDirectory?.();
+					return directory !== undefined && (await directoryExists(directory)) ? directory : undefined;
+				}).catch(() => undefined)) ?? cwd;
+			// Only what the built-in `ask` form recorded when the user submitted it counts: never a transcript result,
+			// which an extension's `ask` or a result hook can shape.
+			const consents = guardConsents(this.#host.askConsents());
+			const requests = guardRequests(requestMessages);
 			const state: Record<string, JsonValue> = {
 				session: guardSessionCut(messages) || "(empty)",
 				...(allowances ? { allowances } : {}),
@@ -578,7 +614,7 @@ export class ToolGuard {
 					tool: call.toolName,
 					description: clip(call.description?.split("\n", 1)[0] ?? "", 300),
 					tier: call.tier,
-					arguments: JSON.stringify(call.args ?? {}),
+					arguments: JSON.stringify(call.judgmentArgs ?? {}),
 				},
 			};
 			const pressure = await untilAborted(

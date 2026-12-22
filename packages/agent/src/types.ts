@@ -22,6 +22,14 @@ import type {
 	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
+
+/** The request an assistant message answers, for a hook that turns something the model wrote into an action. */
+export interface AssistantMessageRequest {
+	/** The model that wrote the message. */
+	readonly model: Model;
+	/** The in-band dialect the request was rewritten into, if any. */
+	readonly dialect?: Dialect;
+}
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
 import type { SentToolDefinitions } from "./sent-tool-definitions";
@@ -705,9 +713,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * Used for inline macro expansion: rewriting `@[[runtime.name(args)]]` tokens
 	 * to host-computed values before anything downstream consumes the message.
 	 * Runs at most once per assistant message; must not throw (a throw would abort
-	 * the turn).
+	 * the turn). `request` is the request the message answers.
 	 */
-	transformAssistantMessage?: (message: AssistantMessage, signal?: AbortSignal) => Promise<void> | void;
+	transformAssistantMessage?: (
+		message: AssistantMessage,
+		signal: AbortSignal | undefined,
+		request: AssistantMessageRequest,
+	) => Promise<void> | void;
 
 	/**
 	 * Declares that {@link transformAssistantMessage} never rewrites or removes a
@@ -1000,7 +1012,7 @@ export type AgentMessage = Message | CustomAgentMessages[keyof CustomAgentMessag
  */
 export interface AgentState {
 	systemPrompt: string[];
-	model: Model;
+	model: Model | undefined;
 	thinkingLevel?: Effort;
 	disableReasoning?: boolean;
 	tools: AgentTool<any>[];

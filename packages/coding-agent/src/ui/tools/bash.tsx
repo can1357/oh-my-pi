@@ -2,7 +2,9 @@
 /**
  * Shell calls (`bash`, and shell-like tools built with {@link shellPresenter}):
  * one run box with the command line (`cd <dir> && NAME="…" command`), the
- * output's tail and a foot with the state and run time.
+ * output's tail and a foot with the state and run time. A `bash` run whose job
+ * writes a pipe or redirected file the jobs sheet would follow shows that
+ * stream's tail under its name instead of its own output (`BashRenderContext.fleet`).
  *
  * Terminal look: `bash` (`src/ui/styles/tools/bash.ts`), fed by {@link BashTerm}.
  */
@@ -19,6 +21,7 @@ import {
 	formatExitCodeNotice,
 	formatWallTimeNotice,
 } from "../../tools/details/bash";
+import type { FleetView } from "../fleet/types";
 import { resultText } from "./default";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { registerToolPresenter } from "./registry";
@@ -33,7 +36,9 @@ import {
 	RunInput,
 	RUN_INPUT_PREVIEW_LINES,
 	RunOutput,
+	RunSource,
 	type RunState,
+	runSourceLabel,
 	shellLineText,
 	stripRawOutputNotice,
 } from "./run";
@@ -65,6 +70,8 @@ export interface BashDetails {
 		readonly pid?: number;
 	};
 	readonly async?: { readonly state: "running" | "completed" | "failed" | "cancelled"; readonly jobId: string };
+	/** The job a live run is while the call still waits on it (`async` names it once backgrounded). */
+	readonly job?: string;
 }
 
 /** The transcript's shell viewport context (`state.renderContext`). */
@@ -79,6 +86,8 @@ export interface BashRenderContext {
 	readonly resolveToolCommandMounted?: ToolCommandResolver;
 	/** True when the card is sealed or settled historical replay; false when parked live. */
 	readonly frozen?: boolean;
+	/** The session's fleet: the run's job, whose pipe or redirected file can stand in for its own output. */
+	readonly fleet?: FleetView;
 }
 
 /** Characters that make a command line more than one simple command (outside single quotes). */
@@ -142,6 +151,8 @@ export interface BashTerm {
 	readonly previewLines?: number;
 	/** The whole call was one tool command, whose card stands for the output. */
 	readonly sole?: boolean;
+	/** The pipe or redirected file the output section shows instead of the run's own output (its label). */
+	readonly source?: string;
 }
 
 /** How a shell-like tool's args map to a command line. */
@@ -514,7 +525,12 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const live = state.isPartial && !state.cancelled;
 			const raw = context?.output ?? resultText(result);
 			const stripped = stripNotices(raw, details);
-			const output = stripped.text.trimEnd();
+			// The job's pipe or redirected file, when the jobs sheet would follow it over the run's own output.
+			const jobId = details?.async?.jobId ?? details?.job;
+			const run = jobId === undefined ? undefined : context?.fleet?.job(jobId);
+			const followed =
+				run?.source === undefined ? undefined : { label: runSourceLabel(run.source), output: run.output };
+			const output = (followed?.output ?? stripped.text).trimEnd();
 			const expanded = context?.expanded ?? state.expanded;
 			const showingFull = expanded && context?.isFullOutput === true;
 			const cmd = line(args);
@@ -568,6 +584,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 						<RunInput source={cmd.text} role="omp.tool.bash.command" lang="bash" wrap />
 					)}
 					{commandNodes}
+					{followed && <RunSource label={followed.label} role="omp.tool.bash.source" />}
 					{!sole && output.trim().length > 0 && (
 						<RunOutput output={output} role="omp.tool.bash.output" previewLines={previewLines} />
 					)}
@@ -611,6 +628,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 					...(warning ? { warning } : {}),
 					previewLines,
 					...(sole ? { sole } : {}),
+					...(followed ? { source: followed.label } : {}),
 				} satisfies BashTerm,
 			};
 		},

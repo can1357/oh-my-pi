@@ -700,7 +700,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				{
 					toolCallId,
 					tool: this.tool,
+					// Targets are checked on the private arguments that run; the harm judge is shown only the
+					// observable ones, configured secrets masked.
 					args: resolvedArgs,
+					judgmentArgs: observableArgs,
 					tier: resolved.tier,
 					prompted,
 					name: calledName,
