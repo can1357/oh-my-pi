@@ -9302,8 +9302,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			const current = this.model;
 			// Skip if the user switched models mid-stream, or the runtime window
-			// matches what the session already holds.
-			if (!current || !modelsAreEqual(current, refreshed) || refreshed.contextWindow === current.contextWindow) {
+			// and input modalities match what the session already holds.
+			if (!current || !modelsAreEqual(current, refreshed)) return;
+			if (refreshed.contextWindow === current.contextWindow && refreshed.input.join() === current.input.join()) {
 				return;
 			}
 			this.agent.setModel(refreshed);

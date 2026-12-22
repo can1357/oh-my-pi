@@ -3927,6 +3927,30 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model?.input).toEqual(["text", "image"]);
 	});
 
+	it("gains image input when a local model's first response reveals it at an unchanged window", async () => {
+		const model = catalogModel({
+			provider: "llama.cpp",
+			id: "local-vision",
+			api: "openai-completions",
+			baseUrl: "http://127.0.0.1:8080/v1",
+			contextWindow: 32_000,
+			input: ["text"],
+		});
+		vi.spyOn(h.registry, "hasLazyRuntimeMetadata").mockReturnValue(true);
+		vi.spyOn(h.registry, "refreshSelectedModelMetadata").mockResolvedValue({ ...model, input: ["text", "image"] });
+		const { session } = h.fallback({
+			model,
+			session: {
+				sideStreamFn: async (requested, _context, options) => {
+					await options?.onResponse?.({ status: 200, headers: {} }, requested);
+					return gatedTextStream(requested, Promise.resolve(), "ok");
+				},
+			},
+		});
+		await session.runEphemeralTurn({ promptText: "Question?" });
+		expect(session.model?.input).toEqual(["text", "image"]);
+	});
+
 	it("keeps an upstream pin when the post-discovery rebind refreshes the window", async () => {
 		const routedModel = (contextWindow: number, upstream?: string) =>
 			catalogModel({
