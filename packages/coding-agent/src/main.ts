@@ -2559,6 +2559,7 @@ export async function runRootCommand(
 			modelRegistry,
 			settings: settingsInstance,
 			enableLsp: sessionOptions.enableLsp ?? true,
+			enableMCP: sessionOptions.enableMCP,
 			eventBus,
 			subagentEventBus,
 		};
