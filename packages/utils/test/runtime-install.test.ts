@@ -256,7 +256,10 @@ test("terminates a running install's tree when the process quits", async () => {
 	const script = [
 		'const fs = require("node:fs");',
 		'const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "inherit", stderr: "inherit" });',
-		`fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+		// The host quits as soon as pidFile exists. Publish it only after the PID is fully written.
+		`const pidFile = ${JSON.stringify(pidFile)};`,
+		'fs.writeFileSync(pidFile + ".tmp", String(child.pid));',
+		'fs.renameSync(pidFile + ".tmp", pidFile);',
 		"setInterval(() => {}, 1000);",
 	].join("\n");
 	// The host starts the run, then quits mid-run the way Ctrl-C does once the detached child cannot see it.
@@ -273,6 +276,7 @@ test("terminates a running install's tree when the process quits", async () => {
 	await waitForReadyFile(pidFile, child);
 	expect(await child.exited).toBe(0);
 	const childPid = Number(await Bun.file(pidFile).text());
+	expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
 	expect(() => process.kill(childPid, 0)).toThrow();
 });
 

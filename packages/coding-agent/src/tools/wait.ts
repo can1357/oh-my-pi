@@ -17,7 +17,15 @@ import waitIdleForkTemplate from "../prompts/tools/wait-idle-fork.md" with { typ
 import type { ToolSession } from ".";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { collectElapsedTails, type ElapsedTails, tailCursors } from "../async/wait-output";
-import { buildJobResult, describeEvictedJob, settledJobIds, snapshotJobs, undeliveredJobs } from "../async/job-control";
+import {
+	buildJobResult,
+	describeEvictedJob,
+	leftWave,
+	settledJobIds,
+	snapshotJobs,
+	undeliveredJobs,
+	waveHeld,
+} from "../async/job-control";
 import {
 	hasLiveOwnedService,
 	listServicesTolerant,
@@ -309,6 +317,100 @@ export function hasWaitTool(session: ToolSession): boolean {
 }
 
 /**
+ * Whether `job` still holds a wait: it runs, or it is a shell child whose cancellation has not finished.
+ * Native cancellation requests TERM first; the unit's actual exit and final output arrive later.
+ */
+function stillRunning(job: AsyncJob): boolean {
+	return (
+		job.status === "running" ||
+		(job.origin === "shellChild" && job.status === "cancelled" && job.endTime === undefined)
+	);
+}
+
+/**
+ * The running jobs among `jobs` plus the settled `wake: "all"` members their wave still holds (see {@link waveHeld}):
+ * a wait watches those too, so their release cannot push them while it reports them.
+ */
+function waitedJobs(jobs: readonly AsyncJob[]): AsyncJob[] {
+	const now = Date.now();
+	return jobs.filter(job => stillRunning(job) || waveHeld(job, now));
+}
+
+/**
+ * The jobs `ownerId` owns that a wait can wait on: all but the one running the call that issued it
+ * (`caller`, the issuing call's `parentToolCallId`: a backgrounded eval cell's bridged `wait`, a command's
+ * `wait` tool command). That job settles only once the wait returns, and watching it would suppress its
+ * delivery, so it would stop holding its owner's run while it still runs.
+ */
+function waitableJobs(
+	manager: AsyncJobManagerApi,
+	ownerId: string | undefined,
+	caller: string | undefined,
+): AsyncJob[] {
+	const jobs = manager.getAllJobs({ ownerId });
+	return caller === undefined ? jobs : jobs.filter(job => job.toolCallId !== caller);
+}
+
+/** One promise per running job; a wave member's settles once it leaves its wave (see {@link leftWave}). */
+function settleLegs(jobs: readonly AsyncJob[]): Promise<void>[] {
+	return jobs.filter(stillRunning).map(job =>
+		(job.deliveryGroup === undefined ? job.promise : leftWave(job)).then(
+			() => {},
+			() => {},
+		),
+	);
+}
+
+/** Settles when the first member among `jobs` that its wave holds is released; never when none is held. */
+function holdLeg(jobs: readonly AsyncJob[]): { promise: Promise<void>; clear(): void } {
+	const now = Date.now();
+	const release = Math.min(...jobs.filter(job => waveHeld(job, now)).map(job => job.waveHeldUntil!));
+	const { promise, resolve } = Promise.withResolvers<void>();
+	if (!Number.isFinite(release)) return { promise, clear: () => {} };
+	const timer = setTimeout(resolve, release - now);
+	timer.unref();
+	return { promise, clear: () => clearTimeout(timer) };
+}
+
+/**
+ * Settles once the jobs `read` returns have something to report: a job outside a wave settles, or a wave releases
+ * a member (its hold window ends, or none of its siblings runs). A member its wave holds is not news yet, so a wait
+ * keeps blocking through the window as the manager does, each sibling that settles restarting it. A job whose row
+ * is gone once it settled counts as reportable. Never settles while nothing runs or is held; `signal` ends the
+ * watch once the caller stopped listening.
+ */
+async function nextReport(read: () => readonly AsyncJob[], signal: AbortSignal): Promise<void> {
+	const stopped = Promise.withResolvers<boolean>();
+	const onAbort = () => stopped.resolve(true);
+	signal.addEventListener("abort", onAbort, { once: true });
+	try {
+		for (let rows = waitedJobs(read()); rows.length > 0 && !signal.aborted; rows = waitedJobs(read())) {
+			const running = new Set(rows.filter(stillRunning).map(job => job.id));
+			const hold = holdLeg(rows);
+			try {
+				const released = await Promise.race([
+					...settleLegs(rows).map(leg => leg.then(() => false)),
+					hold.promise.then(() => true),
+					stopped.promise,
+				]);
+				if (released) return;
+			} finally {
+				hold.clear();
+			}
+			const now = Date.now();
+			const current = new Map(read().map(job => [job.id, job]));
+			for (const id of running) {
+				const job = current.get(id);
+				if (!job || (!stillRunning(job) && !waveHeld(job, now))) return;
+			}
+		}
+		await stopped.promise;
+	} finally {
+		signal.removeEventListener("abort", onAbort);
+	}
+}
+
+/**
  * Swallow a sync read main did not answer in time, from a check a timer or listener runs while a
  * wait blocks. On a worker every job row and registry read is a sync call to main; thrown from there,
  * the timeout is an uncaught error that ends the worker and fails every agent homed on it.
@@ -413,6 +515,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// was not handed over by this call (#16052).
 		const callStartedAt = Date.now();
 		const manager = this.session.asyncJobManager;
+		const caller = context?.parentToolCallId;
 		const settledAtEntry = manager ? settledJobIds(manager, senderId) : undefined;
 
 		const handOff = messaging && handOffMail(messaging);
@@ -445,14 +548,14 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					refreshed = true;
 				},
 			);
-			// A job that settles while the daemon is still being reached ends the wait without it (#16303).
-			const settled = (manager?.getRunningJobs({ ownerId: senderId }) ?? []).map(job =>
-				job.promise.then(
-					() => {},
-					() => {},
-				),
-			);
-			await awaitRefresh(Promise.race([refresh, ...settled]));
+			// A result that lands while the daemon is still being reached ends the wait without it (#16303).
+			const reportAbort = new AbortController();
+			const settled = manager ? [nextReport(() => waitableJobs(manager, senderId, caller), reportAbort.signal)] : [];
+			try {
+				await awaitRefresh(Promise.race([refresh, ...settled]));
+			} finally {
+				reportAbort.abort();
+			}
 			if (!refreshed) pendingRefresh = refresh;
 			const handOff = messaging && handOffMail(messaging);
 			if (handOff) {
@@ -460,23 +563,21 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				return interruptedResult();
 			}
 		}
-		// Native cancellation requests TERM first; the unit's actual exit and final output arrive later.
-		const jobs =
-			manager
-				?.getAllJobs({ ownerId: senderId })
-				.filter(
-					job =>
-						job.status === "running" ||
-						(job.origin === "shellChild" && job.status === "cancelled" && job.endTime === undefined),
-				) ?? [];
+		const waited = manager ? waitedJobs(waitableJobs(manager, senderId, caller)) : [];
+		const jobs = waited.filter(stillRunning);
+		// Taken now: in-process rows are live objects, so a job settling mid-wait would read as held by the end.
+		const heldAtEntry = new Set(waited.filter(job => !stillRunning(job)).map(job => job.id));
 		// An accepted completion whose delivery has not reached the transcript
 		// yet (queued, parked on the yield queue, or skipped while an earlier
 		// wait watched it) is exactly what this wait is for: return it now.
 		const undelivered = manager ? undeliveredJobs(manager, senderId) : [];
 		if (manager && undelivered.length > 0) {
-			return buildJobResult(this.session, manager, "wait", [...undelivered, ...jobs], [], [], {
+			// Every member of a waited wave, held ones too: a wave that closes during these reads is reported whole.
+			return buildJobResult(this.session, manager, "wait", [...undelivered, ...waited], [], [], {
 				startedAtMs: callStartedAt,
 				settledAtEntry,
+				heldAtEntry,
+				holdOpenWaves: true,
 			});
 		}
 		// Nothing settled to return: service state decides what is left to wait for.
@@ -494,15 +595,17 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				details: { op: "wait", jobs: snapshotJobs(this.session, jobs) },
 			};
 		}
-		if (jobs.length === 0 && !serviceRunning) {
+		if (waited.length === 0 && !serviceRunning) {
 			const replies: PendingReplies = messaging
 				? pendingReplies(messaging)
 				: { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
 			if (replies.from.length === 0) {
-				// An idle poll, not a failure: flagged so the loop guard keeps counting
-				// across it, unless an interrupt (news for the model) landed meanwhile,
-				// the text names an agent asked that can no longer answer, or an agent
-				// waited on is stalled (only the caller's message wakes it).
+				// An idle poll, not a failure: `useless` lets compaction elide it and
+				// `noop` feeds the loop guard's empty-poll streak, so repeated empty
+				// polls trip it despite the wait exemption, unless an interrupt (news
+				// for the model) landed meanwhile, the text names an agent asked that
+				// can no longer answer, or an agent waited on is stalled (only the
+				// caller's message wakes it).
 				const askedStuck = [
 					...replies.blocked.map(({ id }) => id),
 					...replies.onUser,
@@ -524,12 +627,13 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 						},
 					],
 					details: { op: "wait", jobs: [] },
-					...(news ? {} : { useless: true }),
+					...(news ? {} : { useless: true, noop: true }),
 				};
 			}
 		}
 		return this.#blockUntilWake({
 			jobs,
+			waited,
 			manager,
 			messaging,
 			serviceRunning,
@@ -538,6 +642,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			onUpdate,
 			startedAtMs: callStartedAt,
 			settledAtEntry,
+			heldAtEntry,
 		});
 	}
 
@@ -547,6 +652,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	 */
 	async #blockUntilWake(args: {
 		jobs: AsyncJob[];
+		/** See {@link waitedJobs}; `jobs` are its running ones. */
+		waited: AsyncJob[];
 		manager: AsyncJobManagerApi | undefined;
 		messaging: WaitMessaging | undefined;
 		serviceRunning: boolean;
@@ -557,19 +664,34 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		startedAtMs: number;
 		/** Jobs already settled when this call started; see {@link JobResultOptions.settledAtEntry}. */
 		settledAtEntry: ReadonlySet<string> | undefined;
+		/** Settled wave members `waited` held when the block began; see {@link JobResultOptions.heldAtEntry}. */
+		heldAtEntry: ReadonlySet<string>;
 	}): Promise<AgentToolResult<CoordinationDetails>> {
-		const { jobs, manager, messaging, serviceRunning, idle, signal, onUpdate, startedAtMs, settledAtEntry } = args;
+		const {
+			jobs,
+			waited,
+			manager,
+			messaging,
+			serviceRunning,
+			idle,
+			signal,
+			onUpdate,
+			startedAtMs,
+			settledAtEntry,
+			heldAtEntry,
+		} = args;
 		const streak = idle && Date.now() - idle.endedAt < WAIT_LADDER_RESET_MS ? idle : undefined;
-		const watchedIds = jobs.map(job => job.id);
+		// Watching a whole wave keeps its release from pushing a member while this wait reports it.
+		const watchedIds = waited.map(job => job.id);
 		const reader = this.session.getAgentId?.() ?? undefined;
 		const watchedJobs = () =>
-			jobs.flatMap(watched => {
+			waited.flatMap(watched => {
 				const current = manager?.getJob(watched.id);
 				return current && current.generation === watched.generation && current.ownerId === reader ? [current] : [];
 			});
 		manager?.watchJobs(watchedIds);
-		const replyWait = messaging !== undefined && jobs.length === 0 && !serviceRunning;
-		const span = this.#idleSpan(replyWait, streak, jobs);
+		const replyWait = messaging !== undefined && waited.length === 0 && !serviceRunning;
+		const span = this.#idleSpan(replyWait, streak, waited);
 		const serviceAbort = new AbortController();
 		const serviceLeg = serviceRunning ? waitForOwnedServiceCompletion(this.session, serviceAbort.signal) : undefined;
 		const initialReplies = replyWait ? pendingReplies(messaging) : undefined;
@@ -577,6 +699,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// Only the parent can end this wait, and the caller asked it nothing.
 		const parentOnly = asked.length === 1 && asked[0] === initialReplies?.parent;
 		const busAbort = new AbortController();
+		// Ends the job watch (see nextReport) once the wait settles.
+		const reportAbort = new AbortController();
 		// Only `busAbort` can reject this leg, and it fires once the wait has settled.
 		// Without a session to hand it to, a message the leg took would be lost.
 		const busLeg = messaging?.registry.get(messaging.senderId)?.session
@@ -702,14 +826,16 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				...(span ? [timeout.then(() => "timeout" as const)] : []),
 				abort.promise.then(() => "abort" as const),
 			];
-			const jobLegs = jobs.map(job => job.promise.then(() => "job" as const));
+			// A member its wave holds is not news yet: the wait wakes once something is reportable.
+			const jobLegs =
+				waited.length > 0 ? [nextReport(watchedJobs, reportAbort.signal).then(() => "job" as const)] : [];
 			wake = await Promise.race([...jobLegs, ...otherLegs]);
 			if (wake === "job" && watchedJobs().some(job => job.status === "running")) {
 				const settle = Promise.withResolvers<void>();
 				const settleTimer = setTimeout(settle.resolve, WAIT_SETTLE_WINDOW_MS);
 				try {
 					wake = await Promise.race([
-						Promise.all(jobs.map(job => job.promise)).then(() => "job" as const),
+						Promise.all(settleLegs(waited)).then(() => "job" as const),
 						settle.promise.then(() => "job" as const),
 						...otherLegs,
 					]);
@@ -717,7 +843,11 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					clearTimeout(settleTimer);
 				}
 			}
-			const candidates = wake === "timeout" && manager ? watchedJobs() : [];
+			const watched = wake === "timeout" && manager ? watchedJobs() : [];
+			// A member its wave still holds is not news yet: the elapsed report reads the rest.
+			const candidates = watched.filter(
+				job => job.deliveryGroup === undefined || job.status === "running" || !waveHeld(job),
+			);
 			if (manager && candidates.length && candidates.every(job => job.status === "running")) {
 				const tailAbort = new AbortController();
 				const reading = collectElapsedTails(tailCursors(manager), reader ?? "", candidates, Date.now(), {
@@ -754,6 +884,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			clearTimeout(progressTimer);
 			busAbort.abort();
 			serviceAbort.abort();
+			reportAbort.abort();
 			for (const unsubscribe of unsubscribers) unsubscribe();
 			releaseHold?.();
 			signal?.removeEventListener("abort", onAbort);
@@ -776,16 +907,22 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				if (signal.reason === TOOL_INTERRUPT_ABORT_REASON) return interruptedResult();
 				throwIfAborted(signal);
 			}
-			if (manager && jobs.length > 0) {
-				const liveJobs = watchedJobs();
-				const result = buildJobResult(this.session, manager, "wait", liveJobs, [], [], {
+			if (manager && waited.length > 0) {
+				// Fresh rows: a worker's job rows are snapshots whose status stays what it was when read. `waited` holds
+				// every member of the waves it covers, so the report can tell which of them are still open.
+				const current = watchedJobs();
+				const result = buildJobResult(this.session, manager, "wait", current, [], [], {
 					startedAtMs,
 					settledAtEntry,
+					heldAtEntry,
+					holdOpenWaves: true,
 					elapsedTails:
 						wake === "timeout" && elapsedTails
 							? new Map(elapsedTails.jobs.map(row => [row.jobId, row]))
 							: undefined,
 				});
+				const reported = new Set(result.details?.jobs?.map(job => job.id));
+				const liveJobs = current.filter(job => reported.has(job.id));
 				if (wake === "timeout" && span && (result.useless || result.details?.hasNewOutput)) {
 					// The report is one text block (`buildJobResult`); the timeout line joins it.
 					const report = result.content.find(block => block.type === "text")?.text ?? "";
@@ -827,7 +964,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				// A wait that ran out with nothing to report is an idle poll.
 				const result: AgentToolResult<CoordinationDetails> = {
 					content: [{ type: "text", text }],
-					details: { op: "wait", jobs: [] },
+					details: { op: "wait", jobs: [], expired: true },
 					useless: true,
 				};
 				return this.#elapsed(result, span, elapsedMs, streak);

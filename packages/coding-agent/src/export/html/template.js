@@ -476,6 +476,10 @@
         return div.innerHTML;
       }
 
+      function escapeDoubleQuotedAttribute(value) {
+        return value.replace(/[&"]/g, char => char === '&' ? '&amp;' : '&quot;');
+      }
+
       function canonicalizeMessage(text) {
         if (!text) return '';
         const trimmed = text.trim();
@@ -1132,6 +1136,29 @@
         </button>`;
       }
 
+      function renderMessageContent(content) {
+        let images = '';
+        let text = content;
+        if (Array.isArray(content)) {
+          const textBlocks = [];
+          for (const block of content) {
+            if (block.type === 'image') {
+              const src = escapeDoubleQuotedAttribute(`data:${block.mimeType};base64,${block.data}`);
+              images += `<img src="${src}" class="message-image" />`;
+            } else if (block.type === 'text') {
+              textBlocks.push(block.text);
+            }
+          }
+          text = textBlocks.join('\n');
+        }
+
+        let html = images ? `<div class="message-images">${images}</div>` : '';
+        if (text.trim()) {
+          html += `<div class="markdown-content">${safeMarkedParse(text)}</div>`;
+        }
+        return html;
+      }
+
       function renderEntry(entry, sctx) {
         const ts = formatTimestamp(entry.timestamp);
         const tsHtml = ts ? `<div class="message-timestamp">${ts}</div>` : '';
@@ -1143,27 +1170,7 @@
           const msg = entry.message;
 
           if (msg.role === 'user') {
-            let html = `<div class="user-message" id="${entryId}">${copyBtnHtml}${tsHtml}`;
-            const content = msg.content;
-
-            if (Array.isArray(content)) {
-              const images = content.filter(c => c.type === 'image');
-              if (images.length > 0) {
-                html += '<div class="message-images">';
-                for (const img of images) {
-                  html += `<img src="data:${img.mimeType};base64,${img.data}" class="message-image" />`;
-                }
-                html += '</div>';
-              }
-            }
-
-            const text = typeof content === 'string' ? content : 
-              content.filter(c => c.type === 'text').map(c => c.text).join('\n');
-            if (text.trim()) {
-              html += `<div class="markdown-content">${safeMarkedParse(text)}</div>`;
-            }
-            html += '</div>';
-            return html;
+            return `<div class="user-message" id="${entryId}">${copyBtnHtml}${tsHtml}${renderMessageContent(msg.content)}</div>`;
           }
 
           if (msg.role === 'developer') {
@@ -1284,7 +1291,7 @@
         if (entry.type === 'custom_message' && entry.display) {
           return `<div class="hook-message" id="${entryId}">${tsHtml}
             <div class="hook-type">[${escapeHtml(action || entry.customType)}]</div>
-            <div class="markdown-content">${safeMarkedParse(typeof entry.content === 'string' ? entry.content : JSON.stringify(entry.content))}</div>
+            ${renderMessageContent(entry.content)}
           </div>`;
         }
 

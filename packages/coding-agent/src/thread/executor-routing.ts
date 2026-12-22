@@ -207,21 +207,28 @@ export async function runFollowUpTurnOnHome(
 
 /**
  * Main thread: cold-revive the agent of `spec` where `pool` places it, like a fresh spawn: in a
- * worker (returning its mirror) or through `reviveHere` on this thread.
+ * worker (returning its mirror) or through `reviveHere` on this thread. Once `wait` aborts (the
+ * caller stopped waiting), the revive no longer counts on its worker, so it keeps nothing alive.
  */
 export async function revivePersistedPlaced(
 	pool: SubagentWorkerPool,
 	spec: PersistedReviveSpec,
 	expected: AgentRef,
 	reviveHere: (spec: PersistedReviveSpec, expected: AgentRef) => Promise<AgentSessionHandle>,
+	wait?: AbortSignal,
 ): Promise<AgentSessionHandle> {
 	if (customSessionStorage(spec.sessionStorage)) return reviveHere(spec, expected);
 	const placement = await pool.acquire();
+	if (placement.worker && wait) {
+		if (wait.aborted) placement.release();
+		else wait.addEventListener("abort", placement.release, { once: true });
+	}
 	try {
 		if (!placement.worker) return await reviveHere(spec, expected);
 		return await placement.worker.link.call("revivePersisted", { ...spec, sessionStorage: undefined }, expected);
 	} finally {
 		// A worker-homed revived session's open mirror retains its worker from here on.
+		wait?.removeEventListener("abort", placement.release);
 		placement.release();
 	}
 }

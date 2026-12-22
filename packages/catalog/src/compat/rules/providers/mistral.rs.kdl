@@ -7,6 +7,8 @@ provider "mistral.rs" {
 		// `owned_by: "local"` is generic; mistral.rs's own system-info route corroborates it.
 		detect owned-by="local" get="/v1/system/info"
 	}
+	// Model load and prompt prefill stream nothing for minutes: no first-event deadline.
+	stream-first-event-timeout-ms 0
 	on-api "openai-completions" {
 		sampling-parameters "temperature" "top_p" "top_k"
 		// Top-level `reasoning_effort` drives thinking (off/low/medium/high/xhigh,

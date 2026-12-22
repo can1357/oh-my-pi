@@ -3,7 +3,10 @@
 use std::fmt::Write as _;
 
 use super::git;
-use crate::minimizer::{MinimizerCtx, MinimizerOutput, primitives};
+use crate::{
+	ascii::starts_with_ignore_case,
+	minimizer::{MinimizerCtx, MinimizerOutput, primitives},
+};
 
 const GT_SUBCOMMANDS: &[&str] = &[
 	"log", "submit", "sync", "restack", "create", "branch", "diff", "show", "add", "push", "pull",
@@ -205,9 +208,8 @@ fn dense_restack_summary(input: &str, exit_code: i32) -> Option<String> {
 /// Extract the branch name from a `Deleted branch <name>` / `deleted branch
 /// <name>` line.
 fn deleted_branch_name(line: &str) -> Option<String> {
-	let lower = line.to_ascii_lowercase();
 	let marker = "deleted branch ";
-	let pos = lower.find(marker)?;
+	let pos = primitives::with_ascii_lowercase(line, |lower| lower.find(marker))?;
 	let rest = line[pos + marker.len()..].trim_start();
 	let name = rest
 		.split_whitespace()
@@ -221,12 +223,13 @@ fn deleted_branch_name(line: &str) -> Option<String> {
 }
 
 fn is_error_line(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("error")
-		|| lower.starts_with("fatal")
-		|| lower.starts_with("conflict")
-		|| lower.contains("failed to")
-		|| lower.contains("merge conflict")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.starts_with("error")
+			|| lower.starts_with("fatal")
+			|| lower.starts_with("conflict")
+			|| lower.contains("failed to")
+			|| lower.contains("merge conflict")
+	})
 }
 
 fn is_graph_node(line: &str) -> bool {
@@ -250,29 +253,27 @@ fn remove_email_fragments(line: &str) -> String {
 }
 
 fn is_progress_noise(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("enumerating objects:")
-		|| lower.starts_with("counting objects:")
-		|| lower.starts_with("compressing objects:")
-		|| lower.starts_with("writing objects:")
-		|| lower.starts_with("remote: counting objects:")
-		|| lower.starts_with("remote: compressing objects:")
-		|| lower.starts_with("remote: total")
-		|| lower.starts_with("resolving deltas:")
-		|| lower.starts_with("delta compression")
-		|| lower.starts_with("total ")
+	starts_with_ignore_case(line, "enumerating objects:")
+		|| starts_with_ignore_case(line, "counting objects:")
+		|| starts_with_ignore_case(line, "compressing objects:")
+		|| starts_with_ignore_case(line, "writing objects:")
+		|| starts_with_ignore_case(line, "remote: counting objects:")
+		|| starts_with_ignore_case(line, "remote: compressing objects:")
+		|| starts_with_ignore_case(line, "remote: total")
+		|| starts_with_ignore_case(line, "resolving deltas:")
+		|| starts_with_ignore_case(line, "delta compression")
+		|| starts_with_ignore_case(line, "total ")
 }
 
 fn is_low_value_status(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("pushing to remote")
-		|| lower.starts_with("syncing with remote")
-		|| lower.starts_with("creating new branch")
-		|| lower.starts_with("restacking branches")
-		|| lower.starts_with("checking out from ")
-		|| lower.starts_with("tracking branch set up")
-		|| lower.starts_with("creating pull request for ")
-		|| lower.starts_with("updating pull request for ")
+	starts_with_ignore_case(line, "pushing to remote")
+		|| starts_with_ignore_case(line, "syncing with remote")
+		|| starts_with_ignore_case(line, "creating new branch")
+		|| starts_with_ignore_case(line, "restacking branches")
+		|| starts_with_ignore_case(line, "checking out from ")
+		|| starts_with_ignore_case(line, "tracking branch set up")
+		|| starts_with_ignore_case(line, "creating pull request for ")
+		|| starts_with_ignore_case(line, "updating pull request for ")
 }
 
 #[cfg(test)]
