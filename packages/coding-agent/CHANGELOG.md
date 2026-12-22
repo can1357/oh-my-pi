@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Held system prompt and tool changes now also apply when an extension's `context` hook removes an already-sent message or puts it back, not only when it edits one ([#23936](https://github.com/can1357/oh-my-pi/issues/23936)).
+
 ## [19.8.10] - 2026-12-22
 
 ### Added
