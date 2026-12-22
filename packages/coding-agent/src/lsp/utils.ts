@@ -119,11 +119,11 @@ export function codeActionDiagnostics(
 	target: { line: number; character?: number } | undefined,
 ): Diagnostic[] {
 	if (!target) return [...diagnostics];
-	return diagnostics.filter(diagnostic =>
-		target.character === undefined
-			? rangeTouchesLine(diagnostic.range, target.line)
-			: positionInRange({ line: target.line, character: target.character }, diagnostic.range),
-	);
+	if (target.character === undefined) {
+		return diagnostics.filter(diagnostic => rangeTouchesLine(diagnostic.range, target.line));
+	}
+	const position: Position = { line: target.line, character: target.character };
+	return diagnostics.filter(diagnostic => positionInRange(position, diagnostic.range));
 }
 
 /**
