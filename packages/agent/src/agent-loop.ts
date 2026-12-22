@@ -1745,7 +1745,8 @@ async function runLoopBody(
 								// approve the call that is actually sent.
 								preparedProviderCall = await prepareProviderCall(currentContext, config, signal);
 								preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
-								let regate = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
+								let regate =
+									(await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
 								if (config.beforeModelCall && signal?.aborted) regate = { stop: true };
 								if (regate?.stop) {
 									if (regate.reason) {

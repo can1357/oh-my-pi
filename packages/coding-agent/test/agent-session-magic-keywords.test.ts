@@ -150,9 +150,9 @@ describe("AgentSession magic keyword settings", () => {
 			},
 			{ streamingBehavior: "steer" },
 		);
-		const queued = session.agent.peekSteeringQueue().map(message =>
-			message.role === "custom" ? message.customType : message.role,
-		);
+		const queued = session.agent
+			.peekSteeringQueue()
+			.map(message => (message.role === "custom" ? message.customType : message.role));
 		expect(queued).toEqual(["orchestrate-notice", COLLAB_PROMPT_MESSAGE_TYPE]);
 	});
 

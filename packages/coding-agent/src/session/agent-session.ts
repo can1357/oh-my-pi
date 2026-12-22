@@ -11988,7 +11988,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queue === "followUp" && userMessages.some(message => this.#isUserTask(message))
 				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal)
 				: this.#prepareAgentStart(first, promptText, preparationImages, generation, signal, "queued");
-		return this.#prepareQueuedAutoThinking(preparation, messages, promptText, thinkingText.join("\n\n"), generation, signal, queue);
+		return this.#prepareQueuedAutoThinking(
+			preparation,
+			messages,
+			promptText,
+			thinkingText.join("\n\n"),
+			generation,
+			signal,
+			queue,
+		);
 	};
 
 	async #prepareQueuedAutoThinking(
@@ -12017,7 +12025,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		const prepared = await preparation;
-		const forceUltrathink = this.#magicKeywordEnabled("ultrathink") && containsMagicKeyword(thinkingText, "ultrathink");
+		const forceUltrathink =
+			this.#magicKeywordEnabled("ultrathink") && containsMagicKeyword(thinkingText, "ultrathink");
 		const commitThinking = thinkingText
 			? await this.#models.prepareAutoThinkingLevel(
 					thinkingText,
