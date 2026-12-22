@@ -47,12 +47,14 @@ export interface SyncEndGateHost {
 	armed(): boolean;
 	/** The session's transcript identity: a held reply never lands in, or shows on, a transcript that replaced its own. */
 	generation(): number;
-	/** Deliver held events to every listener, in order, as if they had just happened. */
-	replay(events: readonly AgentEvent[]): void;
+	/** Deliver one held event to every listener, in order, as if it had just happened. */
+	deliver(event: AgentEvent): void;
+	/** Queue a persistence commit for `message` in emission order. */
+	queuePersist(message: AssistantMessage, commit: () => void): Promise<void>;
 	/** Save the reply as the normal assistant message. */
-	persist(message: AssistantMessage, generation: number): void;
+	persist(message: AssistantMessage): void;
 	/** Save the reply as a `replaced_draft` entry. */
-	persistDraft(message: AssistantMessage, generation: number): void;
+	persistDraft(message: AssistantMessage): void;
 }
 
 /**
@@ -131,6 +133,41 @@ export class SyncEndGate {
 	}
 
 	/**
+	 * `messages` as listeners have seen them: without a reply still held for review.
+	 * A replaced draft stays: it is model context, folded only in transcripts.
+	 */
+	visibleMessages(messages: AgentMessage[]): AgentMessage[] {
+		const held = this.#held?.reply?.message;
+		return held ? messages.filter(message => message !== held) : messages;
+	}
+
+	/** Most recent visible assistant message, stepping past a held reply listeners have not seen. */
+	visibleLastAssistant(
+		last: AssistantMessage | undefined,
+		messages: readonly AgentMessage[],
+	): AssistantMessage | undefined {
+		if (!last || !this.holds(last)) return last;
+		return messages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant" && message !== last,
+		);
+	}
+
+	/**
+	 * Route one agent event on arrival: a loop end shows anything still held first,
+	 * then returns whether this event itself is held back from listeners and persistence.
+	 */
+	interceptEvent(event: AgentEvent): boolean {
+		if (event.type === "agent_end") this.end();
+		return this.hold(event);
+	}
+
+	/** End the run and return the `agent_end` event with replaced drafts omitted from its messages. */
+	finishRunEvent<T extends { messages: AgentMessage[] }>(event: T): T {
+		const shown = this.endRun(event.messages);
+		return shown === event.messages ? event : { ...event, messages: shown };
+	}
+
+	/**
 	 * Route one agent event, synchronously, before anything derived from it runs.
 	 * True holds the event. A release replays what was held before returning false,
 	 * so the caller's event follows it in order.
@@ -195,8 +232,11 @@ export class SyncEndGate {
 		this.#held = undefined;
 		this.setPhase(this.#revising ? "revising" : undefined);
 		if (held.generation !== this.#host.generation()) return;
-		if (held.reply) this.#host.persist(held.reply.message, held.generation);
-		this.#host.replay(held.events);
+		if (held.reply) {
+			const message = held.reply.message;
+			this.#commitPersist(message, held.generation, () => this.#host.persist(message), "held reply");
+		}
+		for (const event of held.events) this.#host.deliver(event);
 	}
 
 	/**
@@ -209,7 +249,8 @@ export class SyncEndGate {
 		if (!held || !reply) return;
 		this.#held = undefined;
 		const key = sessionMessagePersistenceKey(reply.message);
-		this.#host.persistDraft(reply.message, held.generation);
+		const draft = reply.message;
+		this.#commitPersist(draft, held.generation, () => this.#host.persistDraft(draft), "replaced draft");
 		this.#revising = {
 			draft: reply.message,
 			key,
@@ -253,7 +294,9 @@ export class SyncEndGate {
 		this.setPhase(this.#held ? this.#phase : undefined);
 		if (revising.rewritten) return;
 		if (revising.key !== undefined) this.#replacedKeys.delete(revising.key);
-		if (revising.generation === this.#host.generation()) this.#host.replay(revising.events);
+		if (revising.generation === this.#host.generation()) {
+			for (const event of revising.events) this.#host.deliver(event);
+		}
 	}
 
 	/** `messages` as listeners see them: without a draft replaced in this run. */
@@ -288,6 +331,15 @@ export class SyncEndGate {
 	subscribe(listener: (update: SyncEndUpdate) => void): () => void {
 		this.#listeners.add(listener);
 		return () => this.#listeners.delete(listener);
+	}
+
+	#commitPersist(message: AssistantMessage, generation: number, commit: () => void, label: string): void {
+		this.#host
+			.queuePersist(message, () => {
+				// Never write into a transcript that replaced this one.
+				if (this.#host.generation() === generation) commit();
+			})
+			.catch(err => logger.warn(`${label} persistence failed`, { err: String(err) }));
 	}
 
 	#notify(update: SyncEndUpdate): void {

@@ -1710,30 +1710,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#fallbackExtensionTimers: ManagedTimers | undefined = undefined;
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
-	/** `advisor.syncEnd`: holds a possibly-final reply from every listener until its review decides. */
 	readonly #syncEnd = new SyncEndGate({
 		armed: () => this.#advisors.syncEndArmed(),
-		// The transcript identity, not the prompt generation: an interrupt (which bumps the latter)
-		// shows the held reply as written, and it must still reach the journal.
 		generation: () => this.#sessionGeneration,
-		replay: events => {
-			for (const event of events) {
-				this.#noteTitleEvent(event);
-				this.#emit(event);
-				this.#queueExtensionEvent(event);
-			}
+		deliver: event => {
+			this.#noteTitleEvent(event);
+			this.#emit(event);
+			this.#queueExtensionEvent(event);
 		},
-		persist: (message, generation) => {
-			this.#queuePersistence(message, () => {
-				// Never write into a transcript that replaced this one.
-				if (this.#sessionGeneration === generation) this.#persistMessageEnd(message, this.#promptGeneration);
-			}).catch(err => logger.warn("held reply persistence failed", { err: String(err) }));
-		},
-		persistDraft: (message, generation) => {
-			this.#queuePersistence(message, () => {
-				if (this.#sessionGeneration === generation) this.sessionManager.appendReplacedDraft(message);
-			}).catch(err => logger.warn("replaced draft persistence failed", { err: String(err) }));
-		},
+		queuePersist: (message, commit) => this.#queueMessageEndPersistence(message, this.#promptGeneration, commit),
+		persist: message => this.#persistMessageEnd(message, this.#promptGeneration),
+		persistDraft: message => this.sessionManager.appendReplacedDraft(message),
 	});
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
 	/** {@link #branchMessagesByKey}'s index of `branch` up to `scanned`, valid for one body revision. */
@@ -3795,10 +3782,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			hasQueuedUserInput: () =>
 				this.agent.peekSteeringQueue().some(isUserAuthoredQueuedMessage) ||
 				this.agent.peekFollowUpQueue().some(isUserAuthoredQueuedMessage),
-			heldReply: () => this.#syncEnd.heldReply,
-			revealHeldReply: () => this.#syncEnd.reveal(),
-			replaceHeldReply: () => this.#syncEnd.replace(),
-			setSyncEndPhase: phase => this.#syncEnd.setPhase(phase),
+			syncEnd: this.#syncEnd,
 			getJudge: (purpose, settingsOverride) => this.#extensionRunner?.getJudge(purpose, settingsOverride),
 		};
 		const sharedTransformProviderContext = config.transformProviderContext;
@@ -5591,11 +5575,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get runToolCallIds(): ReadonlySet<string> {
 		return this.#runToolCallIds;
 	}
-
-	/** Timestamp (identity) of the draft `advisor.syncEnd` replaced and is rewriting now (see `buildTranscriptSessionContext`). */
-	get revisingDraftTimestamp(): number | undefined {
-		return this.#syncEnd.revisingDraft?.timestamp;
-	}
 	/**
 	 * Terminal failure whose turn was pruned from history at settle: a classifier
 	 * refusal (#3591) or an abandoned length-stop recovery. Retained until the next
@@ -5737,12 +5716,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	};
 
 	/** Commit messages in emission order without waiting for notification listeners. */
-	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
-		return this.#queuePersistence(message, () => this.#persistMessageEnd(message, promptGeneration));
-	}
-
-	/** Run `commit` for `message` in emission order; {@link #waitForSessionMessagePersistence} awaits it by key. */
-	#queuePersistence(message: AgentMessage, commit: () => void): Promise<void> {
+	#queueMessageEndPersistence(
+		message: AgentMessage,
+		promptGeneration: number,
+		commit: () => void = () => this.#persistMessageEnd(message, promptGeneration),
+	): Promise<void> {
 		const key = sessionMessagePersistenceKey(message);
 		const pending = this.#messageEndPersistenceTail.then(commit).finally(() => {
 			if (key !== undefined && this.#pendingMessageEndPersistence.get(key) === pending) {
@@ -6336,10 +6314,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const eventPromptGeneration = this.#promptGeneration;
 		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
 		const loopEpoch = this.#runEpoch;
-		// `advisor.syncEnd`: before anything derived from it runs, a possibly-final reply's events
-		// wait for its review. The run's end shows anything still held.
-		if (event.type === "agent_end") this.#syncEnd.end();
-		const heldBySyncEnd = this.#syncEnd.hold(event);
+		const heldBySyncEnd = this.#syncEnd.interceptEvent(event);
 		let interruptedThinkingMessage: CustomMessage<InterruptedThinkingDetails> | undefined;
 		try {
 			interruptedThinkingMessage = this.#trackAgentEvent(event, eventPromptGeneration, heldBySyncEnd);
@@ -7619,13 +7594,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const end = this.#loopEnd;
-		// `advisor.syncEnd`: a rewrite that never completed shows its draft before the run ends,
-		// and a draft that stays replaced is left out of the run's end.
-		const shownMessages = this.#syncEnd.endRun(end.event.messages);
+		const endEvent = this.#syncEnd.finishRunEvent(end.event);
 		this.#closeRun();
-		void this.#emitSessionEvent(
-			shownMessages === end.event.messages ? end.event : { ...end.event, messages: shownMessages },
-		).catch(error => logger.warn("agent_end session event emission failed", { error: String(error) }));
+		void this.#emitSessionEvent(endEvent).catch(error =>
+			logger.warn("agent_end session event emission failed", { error: String(error) }),
+		);
 		// A subscriber may queue input from `agent_end` itself (a collab guest's steer racing
 		// the settle): nothing polls the queue any more, so it starts the next run.
 		this.#drainStrandedQueuedMessages();
@@ -9607,22 +9580,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the refusal error rather than the previous turn — or nothing.
 	 */
 	getLastAssistantMessage(): AssistantMessage | undefined {
-		const last = this.#prunedTerminalFailure ?? this.#findLastAssistantMessage();
-		// A reply held for `advisor.syncEnd` review is not shown yet.
-		if (!last || !this.#syncEnd.holds(last)) return last;
-		return this.agent.state.messages.findLast(
-			(message): message is AssistantMessage => message.role === "assistant" && message !== last,
+		return this.#syncEnd.visibleLastAssistant(
+			this.#prunedTerminalFailure ?? this.#findLastAssistantMessage(),
+			this.agent.state.messages,
 		);
 	}
 
-	/** The `advisor.syncEnd` working-row phase; undefined when no reply is held or rewritten. */
+	get revisingDraftTimestamp(): number | undefined {
+		return this.#syncEnd.revisingDraft?.timestamp;
+	}
+
 	get syncEndPhase(): SyncEndPhase | undefined {
 		return this.#syncEnd.phase;
 	}
 
-	/** Follow `advisor.syncEnd` changes: the working-row phase, and the draft a rewrite replaced. Not a session event: no wire carries it. */
 	onSyncEnd(listener: (update: SyncEndUpdate) => void): () => void {
 		return this.#syncEnd.subscribe(listener);
+	}
+
+	get shownMessages(): AgentMessage[] {
+		return this.#syncEnd.visibleMessages(this.agent.state.messages);
+	}
+
+	get shownStreamMessage(): AgentMessage | null {
+		return this.#syncEnd.holding ? null : this.agent.state.streamMessage;
 	}
 
 	/**
@@ -10264,20 +10245,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** All messages including custom types like BashExecutionMessage */
 	get messages(): AgentMessage[] {
 		return this.agent.state.messages;
-	}
-
-	/**
-	 * {@link messages} as listeners have seen them: without a reply `advisor.syncEnd` still
-	 * holds for review. A replaced draft stays: it is model context, folded only in transcripts.
-	 */
-	get shownMessages(): AgentMessage[] {
-		const held = this.#syncEnd.heldReply?.message;
-		return held ? this.agent.state.messages.filter(message => message !== held) : this.agent.state.messages;
-	}
-
-	/** The streaming assistant message as listeners have seen it: none while `advisor.syncEnd` holds it. */
-	get shownStreamMessage(): AgentMessage | null {
-		return this.#syncEnd.holding ? null : this.agent.state.streamMessage;
 	}
 
 	/** Latest image attachments addressable by tools as `Image #N` or `attachment://N`. */
@@ -15381,9 +15348,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.abort(options?.reason, { detachTools: options?.detachTools });
 			await Promise.all([postPromptDrain, computerControlRevocation]);
 			await this.agent.waitForIdle();
-			// The loop stopped: a reply `advisor.syncEnd` still holds shows as written and is saved,
-			// before any transition replaces the transcript. A detached session's loop end never
-			// reached the gate, and a review the abort cut short may not have settled it.
 			this.#syncEnd.end();
 			this.#persistToolResultsEndedWhileDisconnected();
 			// agent_end maintenance can enqueue a retry after the first cancellation.
@@ -17805,9 +17769,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Build a message snapshot for an ephemeral side-channel turn. Includes the
 	 * in-flight streaming assistant reply, detached side history, and the current
 	 * prompt after the no-tools reminder. A keyed conversation can cache its
-	 * replayable side history. A reply `advisor.syncEnd` holds is left out, streaming
-	 * or under review: a side reply the user reads (`/btw`, an extension's) must not
-	 * quote a reply the user has not seen and its review may replace.
+	 * replayable side history.
 	 */
 	#buildEphemeralSnapshot(
 		promptText: string,
