@@ -298,6 +298,7 @@ export class CommandController {
 		const sheet = this.ctx.shell.overlays.show(() => reportSheetView(content, frame), {
 			focus: root => focus ?? root,
 			mouse: "off",
+			blockUnderlyingFocus: !this.ctx.shell.native(),
 			// Closed from outside the report (the overlay stack was cleared): forget it.
 			onClose: () => {
 				if (this.#report?.sheet !== sheet) return;
@@ -2709,14 +2710,16 @@ function resolveAggregateStatus(limits: UsageLimit[]): AggregateDisplayStatus {
 	return "exhausted";
 }
 
-function formatAggregateAmount(limits: UsageLimit[]): string {
+function formatAggregateAmount(limits: UsageLimit[], uiTheme: Theme): string {
 	const fractions = limits
 		.map(limit => resolveUsedFraction(limit))
 		.filter((value): value is number => value !== undefined);
 	if (fractions.length === limits.length && fractions.length > 0) {
-		const sum = fractions.reduce((total, value) => total + value, 0);
-		const avgRemaining = Math.max(0, ((limits.length - sum) / limits.length) * 100);
-		return `${formatNumber(avgRemaining)}% free`;
+		const avgUsed = fractions.reduce((total, value) => total + value, 0) / limits.length;
+		// Clamped per account: one past its limit takes nothing from what the others have left.
+		const avgFree = fractions.reduce((total, value) => total + Math.max(0, 1 - value), 0) / limits.length;
+		if (avgFree === 0 && avgUsed > 1) return uiTheme.fg("error", `${formatNumber(avgUsed * 100)}% used`);
+		return `${formatNumber(avgFree * 100)}% free`;
 	}
 
 	const amounts = limits
@@ -3044,7 +3047,9 @@ export function renderUsageReports(
 				group,
 				sortedLimits,
 				sortedReports,
-				amountText: formatAggregateAmount(sortedLimits),
+				amountText:
+					(sortedLimits.length === 1 && formatAllowance(sortedLimits[0]!)) ||
+					formatAggregateAmount(sortedLimits, uiTheme),
 			};
 		});
 

@@ -238,14 +238,15 @@ fn finish_filtered(input: &str, out: String, exit_code: i32, success_message: &s
 }
 
 fn is_important(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("error")
-		|| lower.contains("failed")
-		|| lower.contains("failure")
-		|| lower.contains("warning")
-		|| lower.contains("undefined reference")
-		|| lower.contains("build stopped")
-		|| lower.contains("fatal")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("error")
+			|| lower.contains("failed")
+			|| lower.contains("failure")
+			|| lower.contains("warning")
+			|| lower.contains("undefined reference")
+			|| lower.contains("build stopped")
+			|| lower.contains("fatal")
+	})
 }
 
 #[cfg(test)]
