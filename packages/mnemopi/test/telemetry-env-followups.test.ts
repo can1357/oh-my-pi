@@ -1,6 +1,6 @@
 import { expect, it } from "bun:test";
 import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
-import { closing } from "./helpers/Umnemopi2";
+import { owned as closing } from "./helpers/Umnemopi1";
 
 it("serializes numeric linear recall contributions on working and fallback episodic hits", async () => {
 	using beam = closing(new BeamMemory({ sessionId: "s1", dbPath: ":memory:" }));
