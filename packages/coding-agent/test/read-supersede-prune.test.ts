@@ -114,7 +114,9 @@ describe("real read results through the supersede pass", () => {
 		expect(original.content.some(block => block.type === "text" && block.text.includes("row 80"))).toBe(true);
 		await Bun.write(file, "row 1\nrow 2");
 		const notice = await reader.execute("notice", { path: selector });
-		expect(notice.content.some(block => block.type === "text" && block.text.includes("beyond end of file"))).toBe(true);
+		expect(notice.content.some(block => block.type === "text" && block.text.includes("beyond end of file"))).toBe(
+			true,
+		);
 
 		const entries = [...readEntries("original", selector, original), ...readEntries("notice", selector, notice)];
 		const result = pruneSupersededToolResults(entries, new Tokenizer(), {
