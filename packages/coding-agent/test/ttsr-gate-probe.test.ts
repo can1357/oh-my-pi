@@ -7,6 +7,7 @@ import type { ToolCall } from "@oh-my-pi/pi-ai";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
+import { Process } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { assistant, fakeJudge, judgedRule, setup } from "./helpers/ttsr-judged-rules";
 
@@ -199,6 +200,49 @@ describe("TTSR gate command probes", () => {
 		expect(await coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-1" })).toEqual({ covered: true });
 		expect(fs.existsSync(path.join(dir, "ran"))).toBe(true);
 	});
+
+	it.skipIf(process.platform === "win32").each([
+		["detached from its output", "sleep 8 >/dev/null 2>&1 & echo $! > pid;"],
+		["holding its output open", "sleep 8 & echo $! > pid;"],
+	])("[probe-11] takes the verdict from the command's own exit with a background child %s", async (_name, leave) => {
+		const settings = Settings.isolated({ "ttsr.gateTimeoutMs": 3_000 });
+		const refusing = probeSetup([probeRule("no-rm", `${leave} exit 1`)], settings);
+		const allowing = probeSetup([probeRule("no-rm", `${leave} exit 0`, { onJudgeError: "block" })], settings);
+		const childGone = async () => {
+			const child = Process.fromPid(Number(fs.readFileSync(path.join(dir, "pid"), "utf8")));
+			return child === null || (await child.waitForExit({ timeoutMs: 1_000 }));
+		};
+
+		const refused = await refusing.coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-1" });
+		expect(refused.refusal).toContain("no-rm guidance");
+		expect(await childGone()).toBe(true);
+
+		const allowed = await allowing.coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-2" });
+		expect(allowed).toEqual({ covered: true });
+		expect(await childGone()).toBe(true);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"[probe-12] leaves a shell that cannot be spawned to onJudgeError",
+		async () => {
+			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const shellPath = path.join(dir, "not-executable");
+			fs.writeFileSync(shellPath, "#!/bin/sh\nexit 0\n", { mode: 0o644 });
+			const settings = Settings.isolated({ shellPath });
+			const allowing = probeSetup([probeRule("no-rm", "exit 0")], settings);
+			const blocking = probeSetup([probeRule("no-rm", "exit 0", { onJudgeError: "block" })], settings);
+
+			expect(await allowing.coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-1" })).toEqual({
+				covered: true,
+			});
+			expect(warn).toHaveBeenCalledWith(
+				expect.stringContaining("probe failed to run"),
+				expect.objectContaining({ rule: "no-rm" }),
+			);
+			const { refusal } = await blocking.coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-2" });
+			expect(refusal).toContain("no-rm guidance");
+		},
+	);
 
 	it("[probe-10] runs the probe through the operator's configured shell", async () => {
 		const shell = path.join(dir, "probe-shell");

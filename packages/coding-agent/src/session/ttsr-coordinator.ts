@@ -130,26 +130,33 @@ async function runGateProbe(
 	try {
 		// Operator layers only, like the gate's wait: a project cannot pick the shell that runs the probe.
 		const { shell, args, env } = (settings.grantAuthority?.() ?? settings).getShellConfig();
-		const result = await ptree.exec([shell, ...args, command], {
+		// No subreaper: it reports the exit only once every descendant is gone, and a shell it cannot spawn
+		// as an exit of its own. The shell's exit is the verdict, whatever it leaves running.
+		const child = ptree.spawn([shell, ...args, command], {
 			cwd,
 			env,
-			input,
+			stdin: Buffer.from(input),
 			signal,
-			allowNonZero: true,
-			allowAbort: true,
 			detached: true,
-			subreaper: process.platform === "linux",
 		});
-		if (result.exitError?.aborted) {
+		// Drains both pipes; a background process that kept them open can outlast the shell's exit.
+		const finished = child.wait({ allowNonZero: true, allowAbort: true });
+		const exitCode = await child.proc.exited;
+		if (signal.aborted) {
+			// Settles once the process tree is gone.
+			await finished;
 			logger.warn("TTSR gate probe did not finish; onJudgeError decides", { rule: rule.name });
 			return "failed";
 		}
-		if (result.exitCode === 0) return "allow";
-		logger.debug("TTSR gate probe refused the call", {
-			rule: rule.name,
-			exitCode: result.exitCode,
-			stderr: result.stderr.slice(-2_000),
-		});
+		child.killRemaining();
+		if (exitCode === 0) return "allow";
+		void finished.then(({ stderr }) =>
+			logger.debug("TTSR gate probe refused the call", {
+				rule: rule.name,
+				exitCode,
+				stderr: stderr.slice(-2_000),
+			}),
+		);
 		return "refuse";
 	} catch (error) {
 		logger.warn("TTSR gate probe failed to run; onJudgeError decides", {
