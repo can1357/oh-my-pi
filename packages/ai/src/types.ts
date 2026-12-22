@@ -409,9 +409,7 @@ export function realizesPriorityServiceTier(
 		return anthropicSendsFastMode(model.provider, model.compat, serviceTier) && !anthropicForcesFastMode(model);
 	}
 	if (model.provider === "anthropic") return true;
-	if (model.api === "devin-agent") {
-		return model.priorityLane !== undefined || model.serviceTiers?.includes("priority") === true;
-	}
+	if (model.api === "devin-agent") return serviceTierFamily(model) === "devin";
 	if (model.provider === "openrouter") {
 		const family = serviceTierFamily(model);
 		return family === "openai" || family === "google";
