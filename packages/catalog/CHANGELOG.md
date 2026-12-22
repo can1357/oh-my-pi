@@ -4,7 +4,7 @@
 
 ### Changed
 
-- `/login neuralwatt` now opens the Neuralwatt API key page before asking for a key.
+- `/login neuralwatt` now opens the Neuralwatt API key page before asking for a key ([#23930](https://github.com/can1357/oh-my-pi/pull/23930) by [@thmtz](https://github.com/thmtz)).
 
 ## [19.8.10] - 2026-12-22
 
