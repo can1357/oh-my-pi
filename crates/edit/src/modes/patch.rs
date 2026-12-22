@@ -10,7 +10,7 @@ use crate::{
 	},
 	engine::{
 		EditMode, FileOp, FileOpIntent, HeaderKind, Inspection, ModeEngine, PreviewFile, Resolved,
-		StagedFile,
+		StagedFile, resolve_each,
 	},
 	error::{EditError, Rejection},
 	files::{FileRead, FileSource, persist_new},
@@ -1940,6 +1940,32 @@ impl ModeEngine for PatchEngine {
 			}
 			staged
 		}])
+	}
+
+	fn resolve_targets(
+		&self,
+		args: &ArgSnapshot,
+		files: &mut dyn FileSource,
+		_store: &EditStore,
+	) -> Vec<(String, Resolved)> {
+		let Some(path) = args.path.as_ref() else {
+			return Vec::new();
+		};
+		// As in `stage`, the first operation decides whether the file must exist.
+		let Some(first) = args
+			.edits
+			.iter()
+			.find(|entry| entry.closed || args.complete)
+		else {
+			return Vec::new();
+		};
+		let Ok(op) = Operation::parse(first.op.as_deref()) else {
+			return Vec::new();
+		};
+		let mut targets = resolve_each(vec![path.clone()], op != Operation::Create, files);
+		let renames = args.edits.iter().filter_map(|entry| entry.rename.clone());
+		targets.extend(resolve_each(renames.collect(), false, files));
+		targets
 	}
 
 	fn inspect(&self, args: &ArgSnapshot) -> Inspection {

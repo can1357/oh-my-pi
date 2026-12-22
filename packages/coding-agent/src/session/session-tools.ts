@@ -848,7 +848,7 @@ export class SessionTools {
 		if (this.#toolCommands && this.#toolCommands.tools !== this.#toolRegistry) {
 			throw new Error("tool command state must reference the canonical session tool map");
 		}
-		if (this.#toolCommands) this.#toolCommands.decorateExecution = tool => this.#wrapToolForAcpPermission(tool);
+		if (this.#toolCommands) this.#toolCommands.decorateExecution = tool => this.#decorateToolCommand(tool);
 		this.#setActiveToolNames = options.setActiveToolNames;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
@@ -1459,6 +1459,12 @@ export class SessionTools {
 		const wrapped = wrapToolWithMetaNotice(tool);
 		const extensionRunner = this.#host.extensionRunner();
 		return extensionRunner ? new ExtensionToolWrapper(wrapped, extensionRunner) : wrapped;
+	}
+
+	/** The shell builds special commands (`resolve`) itself, so they get here the wrapper the registry's tools already have. */
+	#decorateToolCommand<T extends AgentTool>(tool: T): T {
+		const raw = SPECIAL_TOOL_NAMES.has(tool.name) && !(tool instanceof ExtensionToolWrapper);
+		return this.#wrapToolForAcpPermission(raw ? (this.#wrapRuntimeTool(tool) as T) : tool);
 	}
 
 	/** Installs and activates the ephemeral vibe tool set. */
@@ -3217,7 +3223,7 @@ export class SessionTools {
 			const toolCommandChanged = delta.toolCommands !== this.#toolCommands;
 			if (toolCommandChanged) {
 				this.#toolCommands = delta.toolCommands;
-				if (delta.toolCommands) delta.toolCommands.decorateExecution = tool => this.#wrapToolForAcpPermission(tool);
+				if (delta.toolCommands) delta.toolCommands.decorateExecution = tool => this.#decorateToolCommand(tool);
 			}
 			const hasDelta = toolCommandChanged || delta.added.length > 0 || delta.removed.length > 0;
 			if (!refreshPrompt && !hasDelta) return;

@@ -5,7 +5,9 @@
 mod common;
 
 use common::{DiskWriter, Workspace};
-use omp_edit::{ApplyRequest, EditError, EditMode, FileOp, UrlAnswer, session::PreviewBatch};
+use omp_edit::{
+	ApplyRequest, EditError, EditMode, FileOp, UrlAnswer, engine::Resolved, session::PreviewBatch,
+};
 
 const SOURCE: &str = "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n";
 
@@ -751,4 +753,147 @@ async fn result_text_uses_compact_preview_and_header() {
 	assert!(outcome.files[0].diff.contains("+2|TWO"), "{}", outcome.files[0].diff);
 	assert_eq!(outcome.files[0].old_text.as_deref(), Some("one\ntwo\nthree\n"));
 	assert_eq!(outcome.files[0].new_text.as_deref(), Some("one\nTWO\nthree\n"));
+}
+
+#[tokio::test]
+async fn settled_patch_edits_the_file_it_moved_from_an_internal_url() {
+	let mut ws = Workspace::new(EditMode::ApplyPatch);
+	ws.config.policy.url_schemes = vec!["local".into()];
+	ws.write("deep/notes.md", "one\ntwo\n");
+	let sandbox = tempfile::tempdir().expect("sandbox");
+	let backing = sandbox.path().join("notes.md");
+	std::fs::write(&backing, "one\ntwo\n").unwrap();
+	let input = "*** Begin Patch\n*** Update File: local://notes.md\n*** Move to: \
+	             notes.md\n@@\n-one\n+ONE\n*** Update File: notes.md\n@@\n-two\n+TWO\n*** End Patch";
+	let session_of = || {
+		let mut session = ws.session();
+		session.set_args_json(&serde_json::json!({ "input": input }).to_string());
+		session.finish();
+		session
+	};
+	// The host's search would find the other notes.md.
+	let mut lookup = session_of();
+	lookup.targets();
+	for authored in lookup.take_recovery_misses() {
+		let display = format!("deep/{authored}");
+		let location = ws.cwd().join(&display).into();
+		lookup.provide_recovery(authored, Some(Resolved { location, display }));
+	}
+	let settled = lookup.targets();
+
+	let mut session = session_of();
+	session.settle_targets(settled);
+	for url in session.begin_apply_url_targets() {
+		session
+			.provide(url, UrlAnswer::Backed { path: backing.clone(), plan_writable: false });
+	}
+	assert!(session.apply_recovery_misses().is_empty());
+	session
+		.apply(ApplyRequest::default(), &DiskWriter::default())
+		.await
+		.expect("the patch itself creates notes.md");
+
+	assert_eq!(ws.read("notes.md").as_deref(), Some("ONE\nTWO\n"));
+	assert_eq!(ws.read("deep/notes.md").as_deref(), Some("one\ntwo\n"));
+	assert!(!backing.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settled_edit_does_not_follow_a_link_retargeted_since() {
+	use std::os::unix::fs::symlink;
+
+	let update = "@@\n-one\n+two";
+	for (mode, args) in [
+		(
+			EditMode::Replace,
+			serde_json::json!({ "path": "link/a.txt", "old_string": "one", "new_string": "two" }),
+		),
+		(
+			EditMode::Patch,
+			serde_json::json!({ "path": "plain.txt", "edits": [{ "rename": "link/new.txt", "diff": update }] }),
+		),
+		(
+			EditMode::ApplyPatch,
+			serde_json::json!({ "input": format!(
+				"*** Begin Patch\n*** Update File: plain.txt\n*** Move to: link/new.txt\n{update}\n*** End Patch"
+			) }),
+		),
+		(
+			EditMode::Hashline,
+			serde_json::json!({ "input": "[plain.txt#TAG]\nPUT 1.=1:\n+two\nMV link/new.txt" }),
+		),
+	] {
+		for retarget in [false, true] {
+			let ws = Workspace::new(mode);
+			for file in ["plain.txt", "judged/a.txt", "other/a.txt"] {
+				ws.write(file, "one\n");
+			}
+			let link = ws.cwd().join("link");
+			symlink(ws.cwd().join("judged"), &link).unwrap();
+			let tag = ws.snapshot("plain.txt", "one\n", None);
+			let session_of = || {
+				let mut session = ws.session();
+				session.set_args_json(&args.to_string().replace("#TAG]", &format!("#{tag}]")));
+				session.finish();
+				session
+			};
+			let settled = session_of().targets();
+			if retarget {
+				std::fs::remove_file(&link).unwrap();
+				symlink(ws.cwd().join("other"), &link).unwrap();
+			}
+			let mut session = session_of();
+			session.settle_targets(settled);
+			let writer = DiskWriter::default();
+			let result = session.apply(ApplyRequest::default(), &writer).await;
+			if retarget {
+				let error = result.expect_err("the link leads to a file that was not settled on");
+				assert!(error.to_string().contains("which was not checked"), "{mode:?}: {error}");
+				assert!(writer.requests.lock().is_empty(), "{mode:?}");
+			} else {
+				result.unwrap_or_else(|error| panic!("{mode:?}: {error}"));
+			}
+		}
+	}
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settled_edit_does_not_create_the_new_destination_of_a_dangling_link() {
+	use std::os::unix::fs::symlink;
+
+	let args = serde_json::json!({
+		"input": "*** Begin Patch\n*** Add File: link.ts\n+new\n*** End Patch"
+	});
+	for (first, then, applies) in [
+		("src/x.ts", "src/x.ts", true),
+		("src/x.ts", "src/y.ts", false),
+		("src/x.ts", "link.ts", false),
+	] {
+		let ws = Workspace::new(EditMode::ApplyPatch);
+		let link = ws.cwd().join("link.ts");
+		ws.write("src/kept.ts", "");
+		let session_of = || {
+			let mut session = ws.session();
+			session.set_args_json(&args.to_string());
+			session.finish();
+			session
+		};
+		symlink(first, &link).unwrap();
+		let settled = session_of().targets();
+		assert_eq!(
+			settled[0].file.as_ref().unwrap().canonical,
+			ws.cwd().join(first).into(),
+			"a dangling link is reported with the file it would create"
+		);
+		std::fs::remove_file(&link).unwrap();
+		symlink(then, &link).unwrap();
+		let mut session = session_of();
+		session.settle_targets(settled);
+		let writer = DiskWriter::default();
+		let result = session.apply(ApplyRequest::default(), &writer).await;
+		assert_eq!(!writer.requests.lock().is_empty(), applies, "{then}");
+		assert_eq!(result.is_ok(), applies, "{then}");
+	}
 }

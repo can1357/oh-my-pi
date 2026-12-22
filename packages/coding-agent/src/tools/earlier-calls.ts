@@ -14,6 +14,7 @@
 import * as path from "node:path";
 import type { AgentToolContext, EarlierToolCall, ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import { effectWaitsFor, type ToolEffect } from "@oh-my-pi/pi-ai";
+import type { EditTarget } from "@oh-my-pi/pi-natives";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import { getLspBatchRequest, LSP_BATCH_TOOLS } from "../lsp/batch";
 
@@ -43,6 +44,19 @@ export interface FileTouchingTool {
 
 function isFileTouching(tool: unknown): tool is FileTouchingTool {
 	return typeof (tool as Partial<FileTouchingTool> | undefined)?.touchedFiles === "function";
+}
+
+/** A {@link FileTouchingTool} whose calls can write another file than the one they name, found by looking at the disk. */
+export interface TargetFindingTool extends FileTouchingTool {
+	/**
+	 * The file the call would write now for each path it names. A guard that judged these files hands them back as the
+	 * call's `judgedTargets`, and the call then writes no other file.
+	 */
+	findTargets(args: unknown): Promise<EditTarget[]>;
+}
+
+export function findsTargets(tool: unknown): tool is TargetFindingTool {
+	return typeof (tool as Partial<TargetFindingTool> | undefined)?.findTargets === "function";
 }
 
 /**

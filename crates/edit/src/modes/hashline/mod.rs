@@ -18,14 +18,17 @@ pub mod syntax;
 pub mod tokenizer;
 pub mod types;
 
+use std::path::Path;
+
 use self::{
-	input::{Patch, SplitOptions},
+	input::{Patch, SplitOptions, normalize_hashline_path},
 	types::FileOp,
 };
 use crate::{
-	engine::{EditMode, FileOpIntent, Inspection, ModeEngine, PreviewFile, StagedFile},
+	engine::{EditMode, FileOpIntent, Inspection, ModeEngine, PreviewFile, Resolved, StagedFile},
 	error::EditError,
 	files::FileSource,
+	path_policy::PathRoots,
 	store::EditStore,
 	stream_json::ArgSnapshot,
 };
@@ -86,11 +89,73 @@ impl ModeEngine for HashlineEngine {
 	}
 
 	fn inspect(&self, args: &ArgSnapshot) -> Inspection {
-		inspect_input(args.input.as_deref().unwrap_or_default())
+		inspect_input(args.input.as_deref().unwrap_or_default(), None)
+	}
+
+	fn inspect_in(&self, args: &ArgSnapshot, roots: PathRoots<'_>) -> Inspection {
+		inspect_input(args.input.as_deref().unwrap_or_default(), Some(roots.cwd))
+	}
+
+	fn resolve_targets(
+		&self,
+		args: &ArgSnapshot,
+		files: &mut dyn FileSource,
+		store: &EditStore,
+	) -> Vec<(String, Resolved)> {
+		let input = args.input.as_deref().unwrap_or_default();
+		let Ok(patch) =
+			Patch::parse(input, &SplitOptions { cwd: Some(&files.policy().cwd), path: None })
+		else {
+			return Vec::new();
+		};
+		patch
+			.sections
+			.iter()
+			.flat_map(|section| {
+				let source = files
+					.resolve(&section.path, false)
+					.and_then(|initial| {
+						let recovered = patcher::recover_target(section, &initial, files, store)?;
+						Ok(recovered.map_or(initial, |(_, resolved)| resolved))
+					})
+					.map(|resolved| (section.path.clone(), resolved));
+				let destination = match section.file_op() {
+					Ok(Some(FileOp::Move { dest })) => {
+						files.resolve(dest, false).ok().map(|to| (dest.clone(), to))
+					},
+					_ => None,
+				};
+				source.ok().into_iter().chain(destination)
+			})
+			.collect()
 	}
 }
 
-fn inspect_input(input: &str) -> Inspection {
+/// Gives each move destination every value (section text or added-line digest)
+/// of its source. Staging merges the sections whose paths are equal once
+/// shortened against `cwd` before the move applies, so all of them move.
+fn pair_move_destinations(
+	values: &mut Vec<(String, String)>,
+	file_ops: &[FileOpIntent],
+	cwd: Option<&Path>,
+) {
+	for op in file_ops {
+		let FileOpIntent::Move { from, to } = op else {
+			continue;
+		};
+		let moved = values
+			.iter()
+			.filter(|(path, _)| normalize_hashline_path(path, cwd) == *from)
+			.map(|(_, text)| text.as_str())
+			.collect::<Vec<_>>()
+			.join("\n");
+		if !moved.is_empty() {
+			super::push_section(values, to, &moved);
+		}
+	}
+}
+
+fn inspect_input(input: &str, cwd: Option<&Path>) -> Inspection {
 	let (headers, patch_end) = input::header_spans(input);
 	let paths = headers.iter().map(|(path, ..)| path.clone()).collect();
 	let mut entries = Vec::<(String, String)>::new();
@@ -99,20 +164,14 @@ fn inspect_input(input: &str) -> Inspection {
 		let body_end = headers
 			.get(index + 1)
 			.map_or(patch_end, |(_, start, _)| *start);
-		super::push_section(&mut sections, path, input[*start..body_end].trim());
+		super::push_section(&mut sections, path, super::section_text(&input[*start..body_end]));
 		let digest = super::added_lines(input[*body_start..body_end].lines()).unwrap_or_default();
-		if digest.is_empty() {
-			continue;
-		}
-		if let Some((_, existing)) = entries.iter_mut().find(|(candidate, _)| candidate == path) {
-			existing.push('\n');
-			existing.push_str(&digest);
-		} else {
-			entries.push((path.clone(), digest));
+		if !digest.is_empty() {
+			super::push_section(&mut entries, path, &digest);
 		}
 	}
 	let mut file_ops = Vec::new();
-	if let Ok(patch) = Patch::parse(input, &SplitOptions { cwd: None, path: None }) {
+	if let Ok(patch) = Patch::parse(input, &SplitOptions { cwd, path: None }) {
 		for section in patch.sections {
 			if let Ok(Some(op)) = section.file_op() {
 				match op {
@@ -123,7 +182,8 @@ fn inspect_input(input: &str) -> Inspection {
 			}
 		}
 	}
-	super::pair_move_destinations(&mut sections, &file_ops);
+	pair_move_destinations(&mut sections, &file_ops, cwd);
+	pair_move_destinations(&mut entries, &file_ops, cwd);
 	Inspection { paths, entries, file_ops, sections }
 }
 
@@ -133,8 +193,10 @@ mod tests {
 
 	#[test]
 	fn inspect_extracts_paths_and_added_lines_from_partial_input() {
-		let inspected =
-			inspect_input("[*** Update File: src/a.ts#ABCD]\nPUT 1.=1:\n+new\n[src/b.ts]\nCUT 2.=2");
+		let inspected = inspect_input(
+			"[*** Update File: src/a.ts#ABCD]\nPUT 1.=1:\n+new\n[src/b.ts]\nCUT 2.=2",
+			None,
+		);
 		assert_eq!(inspected.paths, ["src/a.ts", "src/b.ts"]);
 		assert_eq!(inspected.entries, [("src/a.ts".into(), "new".into())]);
 		assert_eq!(inspected.sections, [
@@ -146,9 +208,58 @@ mod tests {
 	#[test]
 	fn an_indented_bracket_row_stays_in_its_file_section() {
 		let input = "[settings.toml#ABCD]\nPUT 3.=3:\n+[server]\n  [server.auth]\n+token = \"x\"";
-		let inspected = inspect_input(input);
+		let inspected = inspect_input(input, None);
 		assert_eq!(inspected.paths, ["settings.toml"]);
 		assert_eq!(inspected.entries, [("settings.toml".into(), "[server]\ntoken = \"x\"".into())]);
 		assert_eq!(inspected.sections, [("settings.toml".into(), input.into())]);
+	}
+
+	#[test]
+	fn a_move_destination_gets_the_moved_sections_added_lines() {
+		let inspected = inspect_input("[a.txt#ABCD]\nPUT 1.=1:\n+new\nMV b.txt", None);
+		assert_eq!(inspected.entries, [
+			("a.txt".into(), "new".into()),
+			("b.txt".into(), "new".into()),
+		]);
+	}
+
+	#[test]
+	fn a_later_section_of_a_moved_path_edits_the_moved_file() {
+		// Same-path sections merge before parsing, so the move carries every
+		// `[a.txt]` section to `b.txt`; the destination judges all of them.
+		let first = "[a.txt#ABCD]\nMV b.txt";
+		let second = "[a.txt#ABCD]\nPUT <1:\n+fresh";
+		let inspected = inspect_input(&format!("{first}\n{second}"), None);
+		let merged = format!("{first}\n{second}");
+		assert_eq!(inspected.sections, [("a.txt".into(), merged.clone()), ("b.txt".into(), merged)]);
+	}
+
+	#[test]
+	fn a_move_carries_sections_that_spell_its_source_differently() {
+		let cwd = std::path::Path::new("/work");
+		for (edited, moved) in [("/work/a.txt", "a.txt"), ("a.txt", "/work/a.txt")] {
+			let edit = format!("[{edited}#ABCD]\nPUT 1.=1:\n+new");
+			let mv = format!("[{moved}#ABCD]\nMV b.txt");
+			let inspected = inspect_input(&format!("{edit}\n{mv}"), Some(cwd));
+			assert_eq!(inspected.paths, [edited, moved]);
+			assert_eq!(inspected.sections.last(), Some(&("b.txt".into(), format!("{edit}\n{mv}"))));
+			assert_eq!(inspected.entries.last(), Some(&("b.txt".into(), "new".into())));
+		}
+		let sibling = "[/other/a.txt#ABCD]\nPUT 1.=1:\n+new\n[a.txt#ABCD]\nMV b.txt";
+		let inspected = inspect_input(sibling, Some(cwd));
+		assert_eq!(
+			inspected.sections.last(),
+			Some(&("b.txt".into(), "[a.txt#ABCD]\nMV b.txt".into()))
+		);
+	}
+
+	#[test]
+	fn a_sections_last_row_keeps_its_trailing_spaces() {
+		let inspected =
+			inspect_input("[notes.md#ABCD]\nPUT 2.=2:\n+line  \n[b.md]\nCUT 1.=1\n", None);
+		assert_eq!(inspected.sections, [
+			("notes.md".into(), "[notes.md#ABCD]\nPUT 2.=2:\n+line  ".into()),
+			("b.md".into(), "[b.md]\nCUT 1.=1".into()),
+		]);
 	}
 }

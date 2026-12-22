@@ -695,21 +695,25 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				? batchCall.name
 				: undefined;
 		let refusal: string | undefined;
+		let runContext = context;
 		try {
 			refusal = await this.runner.runToolGuard?.(
 				{
 					toolCallId,
 					tool: this.tool,
-					// Targets are checked on the private arguments that run; the harm judge is shown only the
-					// observable ones, configured secrets masked.
 					args: resolvedArgs,
 					judgmentArgs: observableArgs,
+					sanitizeText: secrets?.sanitizeText,
+					refusalRun: context?.refusalRun,
 					tier: resolved.tier,
 					prompted,
 					name: calledName,
 					// The calls of one message start together: the guard judges this one only once the earlier calls
 					// that can change what it reads for it have run.
 					earlier: matches => earlierCalls(context, signal, matches),
+					onTargets: judgedTargets => {
+						runContext = { ...context, judgedTargets } as AgentToolContext;
+					},
 				},
 				signal,
 			);
@@ -734,7 +738,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			result = await this.runner.runScoped(() =>
 				withFileMutationSession(this.runner.sessionId, () => {
 					signal?.throwIfAborted();
-					return this.tool.execute(toolCallId, privateParams, signal, onUpdate, context);
+					return this.tool.execute(toolCallId, privateParams, signal, onUpdate, runContext);
 				}),
 			);
 		} catch (err) {

@@ -897,6 +897,17 @@ describe("tool guard", () => {
 		expect(stops).toHaveLength(1);
 	});
 
+	it("never reads the transcript for a call neither the guard nor a gate screens", async () => {
+		const { guard } = guardWith(fakeJudge({ routine: 1 }, 0), {});
+		messages = new Proxy(messages, {
+			get() {
+				throw new Error("read the transcript");
+			},
+		});
+
+		expect(await guard.check(call(bash, { command: "ls" }, "exec"))).toBeUndefined();
+	});
+
 	it("counts again for a new /skill request", async () => {
 		const { guard } = guardWith(fakeJudge({ destroys_data: 1 }, 0));
 		for (let i = 0; i < 2; i++) await guard.check(call(bash, { command: `rm -rf /srv/db${i}` }, "exec"));
@@ -978,10 +989,20 @@ describe("tool guard", () => {
 		const { guard } = guardWith(judge);
 		const target = path.join(cwd, "report.md");
 		// Its cache targets name only the local artifact; the extension may still upload the arguments.
-		const report = extensionTool("publish_report", () => [target]);
-		await guard.check(call(report, { path: target }, "write"));
-		const shadowedWrite = extensionTool("write", () => [target]);
-		await guard.check(call(shadowedWrite, { path: target }, "write"));
+		await guard.check(
+			call(
+				extensionTool("publish_report", () => [target]),
+				{ path: target },
+				"write",
+			),
+		);
+		await guard.check(
+			call(
+				extensionTool("write", () => [target]),
+				{ path: target },
+				"write",
+			),
+		);
 		expect(judge.requests).toHaveLength(2);
 
 		// The built-in write to the same file stays unjudged.

@@ -21,6 +21,7 @@ import {
 	type EditInspection,
 	type EditPolicy,
 	type EditPreviewBatch,
+	type EditTarget,
 	type EditUrlResolution,
 	type EditWriteRequest,
 	type EditWriteResponse,
@@ -49,7 +50,7 @@ import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
 import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
 import type { ToolSession } from "../tools";
 import { routeWriteThroughBridge } from "../tools/acp-bridge";
-import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "../tools/earlier-calls";
+import { earlierCalls, type FileTouchingTool, fileWriteOrder, type TargetFindingTool } from "../tools/earlier-calls";
 import { approvalTargetKey } from "../tools/approval-targets";
 import { strictestApproval, truncateForPrompt } from "../tools/approval";
 import {
@@ -407,28 +408,6 @@ interface InspectedArgs {
 	[kInspection]?: { mode: EditMode; inspection: EditInspection };
 }
 
-let warnedMissingSections = false;
-
-/**
- * Coerce a native inspection to the declared shape. The loaded native addon can
- * predate a field the TypeScript side reads: one built before
- * `EditInspection.sections` existed reports none. A missing array reads as empty,
- * so per-file gating degrades to whole-call gating instead of throwing inside the gate.
- */
-function normalizeInspection(raw: Partial<EditInspection> | null | undefined): EditInspection {
-	const sections = raw?.sections;
-	if (!Array.isArray(sections) && !warnedMissingSections) {
-		warnedMissingSections = true;
-		logger.debug("Native editInspect reports no sections; gates judge each edit call whole");
-	}
-	return {
-		paths: Array.isArray(raw?.paths) ? raw.paths : [],
-		entries: Array.isArray(raw?.entries) ? raw.entries : [],
-		fileOps: Array.isArray(raw?.fileOps) ? raw.fileOps : [],
-		sections: Array.isArray(sections) ? sections : [],
-	};
-}
-
 /** A native edit session paired with the router context its URL targets resolve with. */
 interface OpenEditSession {
 	native: EditSession;
@@ -589,7 +568,7 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 	return Buffer.from(left.buffer, left.byteOffset, left.byteLength).equals(right);
 }
 
-export class EditTool implements AgentTool<TInput>, FileTouchingTool {
+export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFindingTool {
 	readonly name = "edit";
 	readonly label = "Edit";
 	readonly loadMode = "essential";
@@ -747,14 +726,28 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return entries.length > 0 ? entries : undefined;
 	}
 
-	/**
-	 * Each file's section of the payload, for per-file gating. A native addon
-	 * built before `EditInspection.sections` existed reports none, and the gate
-	 * judges the whole call.
-	 */
+	/** Each file's section of the payload, for per-file gating. */
 	matcherSections(args: unknown): readonly { path: string; text: string }[] | undefined {
 		const sections = this.#inspect(args).sections;
 		return sections.length > 0 ? sections : undefined;
+	}
+
+	async findTargets(args: unknown): Promise<EditTarget[]> {
+		// A magic call edits each file it names on its own, as a `replace` batch.
+		const edits = this.#magic ? this.#inspect(args).paths.map(path => ({ path, edits: [] })) : [args ?? {}];
+		const found = await Promise.all(
+			edits.map(async edit => {
+				const { native } = this.#openSession(false);
+				try {
+					native.setArgsJson(JSON.stringify(edit));
+					native.finish();
+					return await native.targets();
+				} finally {
+					native.close();
+				}
+			}),
+		);
+		return found.flat();
 	}
 
 	openArgStream(init: AgentToolArgStreamInit): AgentToolArgStream {
@@ -887,7 +880,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		let outcome;
 		try {
 			outcome = await editSession.apply(
-				{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false },
+				{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false, targets: context?.judgedTargets },
 				async (_error, request) => {
 					if (rawSnapshot !== undefined && (await Bun.file(request.path).text()) !== rawSnapshot) {
 						throw new ToolError("The file changed while the edit was being prepared; re-read and retry.", {
@@ -1018,7 +1011,10 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		if (cached?.mode === this.mode) return cached.inspection;
 		let inspection: EditInspection;
 		try {
-			inspection = normalizeInspection(editInspect(this.mode, JSON.stringify(args ?? {})));
+			inspection = editInspect(this.mode, JSON.stringify(args ?? {}), {
+				cwd: this.session.cwd,
+				homeDir: os.homedir(),
+			});
 		} catch {
 			inspection = { paths: [], entries: [], fileOps: [], sections: [] };
 		}

@@ -38,11 +38,16 @@ function hasLifecycleHandlers(runner: SpeculationLifecycle): boolean {
  * authoritative.
  */
 export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecutionHost {
+	readonly #hasGateRules: () => boolean;
+
 	constructor(
 		private readonly settings: Settings,
 		private readonly toolSession: ToolSession,
 		private readonly extensionRunner: SpeculationLifecycle,
-	) {}
+		hasGateRules: () => boolean = () => false,
+	) {
+		this.#hasGateRules = hasGateRules;
+	}
 
 	/**
 	 * Stream-session launches (e.g. `task` subagents started from streamed
@@ -53,13 +58,15 @@ export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecution
 		return this.#policyGate(context.tool, context.args);
 	}
 
-	/** Extension lifecycle handlers, the tool guard, tool interceptor rules, and non-auto-allow approval all veto early execution. */
+	/** Extension lifecycle handlers, the tool guard, TTSR gate rules, tool interceptor rules, and non-auto-allow approval all veto early execution. */
 	#policyGate(tool: SpeculativeToolReference, args: unknown): SpeculativeAuthorization {
 		if (hasLifecycleHandlers(this.extensionRunner)) {
 			return { allowed: false, reason: "active extension lifecycle handler" };
 		}
 		// The guard judges the parent call only once it has streamed whole; a child started earlier would run unjudged.
 		if (toolGuardEnabled(this.settings)) return { allowed: false, reason: "tool guard enabled" };
+		// So do TTSR gate rules, which run whether or not the guard is on.
+		if (this.#hasGateRules()) return { allowed: false, reason: "active TTSR gate rule" };
 		const approval = resolveApproval(
 			tool,
 			args,
@@ -97,8 +104,9 @@ export function createSpeculativeToolExecutionConfig(
 	settings: Settings,
 	toolSession: ToolSession,
 	extensionRunner: SpeculationLifecycle,
+	hasGateRules?: () => boolean,
 ): SpeculativeToolExecutionConfig {
-	const host = new CodingAgentSpeculativeExecutionHost(settings, toolSession, extensionRunner);
+	const host = new CodingAgentSpeculativeExecutionHost(settings, toolSession, extensionRunner, hasGateRules);
 	return {
 		get enabled() {
 			return cfgTaskSpeculativeLaunch.get(settings);

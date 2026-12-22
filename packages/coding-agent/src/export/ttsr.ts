@@ -72,8 +72,14 @@ export interface JudgedCandidate {
 	question: string;
 }
 
-/** A gate rule eligible for one tool call: asked its `question`, or probed by its `command`. */
-export type GateCandidate = JudgedCandidate | { rule: Rule; command: string };
+/** A gate rule that covers one tool call, unless its `astCondition` turns out not to match: asked its `question`, or probed by its `command`. */
+export type GateCandidate = (JudgedCandidate | { rule: Rule; command: string }) & {
+	/**
+	 * Set while only the rule's `astCondition` can tell whether it covers the call. Never rejects, but
+	 * can take minutes to settle when the language's grammar is downloaded first.
+	 */
+	astMatch?: Promise<boolean>;
+};
 
 /** Yes-probability at or above which a judged rule counts as violated. */
 export const JUDGED_RULE_THRESHOLD = 0.7;
@@ -1086,6 +1092,17 @@ export class TtsrManager {
 		return this.#settings.enabled && this.#hasJudgedGateRules;
 	}
 
+	/** Whether a gate rule is scoped to a tool of any of `names` (lowercase), path globs aside. */
+	gatesTool(names: readonly string[]): boolean {
+		if (!this.hasGateRules()) return false;
+		for (const { gate, scope } of this.#rules.values()) {
+			if (!gate) continue;
+			if (scope.allowAnyTool) return true;
+			if (scope.toolScopes.some(({ toolName }) => !toolName || names.includes(toolName))) return true;
+		}
+		return false;
+	}
+
 	/**
 	 * Judged rules to ask about one completed output: in scope, inside the rule's
 	 * path globs, past the repeat gate, and — when the rule also declares
@@ -1118,11 +1135,7 @@ export class TtsrManager {
 	 * prefilter. No repeat gate: a refused call retried unchanged is gated again.
 	 * Tool scopes match `context.toolName` or any of `toolAliases` (lowercase).
 	 */
-	async gateCandidates(
-		content: string,
-		context: TtsrMatchContext,
-		toolAliases?: readonly string[],
-	): Promise<GateCandidate[]> {
+	gateCandidates(content: string, context: TtsrMatchContext, toolAliases?: readonly string[]): GateCandidate[] {
 		if (!this.hasGateRules()) {
 			return [];
 		}
@@ -1130,20 +1143,22 @@ export class TtsrManager {
 		for (const entry of this.#rules.values()) {
 			if (
 				!entry.gate ||
-				(!entry.question && !entry.command) ||
 				!this.#matchesScope(entry, context, toolAliases) ||
-				!this.#matchesGlobalPaths(entry, context) ||
-				!(await this.#passesPrefilter(entry, content, context))
+				!this.#matchesGlobalPaths(entry, context)
 			) {
 				continue;
 			}
-			if (entry.command) candidates.push({ rule: entry.rule, command: entry.command });
-			else if (entry.question) candidates.push({ rule: entry.rule, question: entry.question });
+			const passes = this.#passesPrefilter(entry, content, context);
+			if (passes === false) continue;
+			const astMatch = passes === true ? undefined : passes;
+			if (entry.command) candidates.push({ rule: entry.rule, command: entry.command, astMatch });
+			else if (entry.question) candidates.push({ rule: entry.rule, question: entry.question, astMatch });
 		}
 		return candidates;
 	}
 
-	async #passesPrefilter(entry: TtsrEntry, content: string, context: TtsrMatchContext): Promise<boolean> {
+	/** Whether `content` passes the entry's prefilter; a promise when only its `astCondition` can tell. */
+	#passesPrefilter(entry: TtsrEntry, content: string, context: TtsrMatchContext): boolean | Promise<boolean> {
 		if (entry.conditions.length === 0 && entry.astConditions.length === 0) {
 			return true;
 		}
@@ -1156,9 +1171,8 @@ export class TtsrManager {
 			return true;
 		}
 		const lang = context.source === "tool" ? this.#deriveLang(context.filePaths) : undefined;
-		return lang !== undefined && entry.astConditions.length > 0
-			? this.#astConditionsMatch(entry.astConditions, content, lang)
-			: false;
+		if (lang === undefined || entry.astConditions.length === 0) return false;
+		return this.#astConditionsMatch(entry.astConditions, content, lang);
 	}
 
 	/**

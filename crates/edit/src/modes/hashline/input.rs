@@ -313,7 +313,7 @@ fn unquote(path: &str) -> &str {
 		.or_else(|| path.strip_circumfix('\'', '\''))
 		.unwrap_or(path)
 }
-fn normalize_hashline_path(raw: &str, cwd: Option<&Path>) -> String {
+pub(super) fn normalize_hashline_path(raw: &str, cwd: Option<&Path>) -> String {
 	let cleaned = strip_apply_patch_path_noise(unquote(raw.trim()));
 	let path = Path::new(cleaned);
 	let Some(cwd) = cwd else {

@@ -172,14 +172,8 @@ impl PathPolicy {
 		Address::Refused(unknown_uri_target(display, None))
 	}
 
-	/// Resolve a filesystem path (never a URL) against `cwd` and `home_dir`,
-	/// lexically normalized so the path written is the path plan mode judged.
 	fn resolve_path(&self, display: &str) -> PathBuf {
-		let expanded = expand_path(display, &self.home_dir);
-		if expanded.chars().all(|c| c == '/') {
-			return self.cwd.clone();
-		}
-		lexical_absolute(Path::new(&expanded), &self.cwd)
+		PathRoots { cwd: &self.cwd, home_dir: &self.home_dir }.resolve(display)
 	}
 
 	/// Enforce plan-mode write restrictions: renames and deletes are refused;
@@ -348,6 +342,84 @@ fn physical_path(path: &Path) -> Option<PathBuf> {
 		}
 		tail.push(existing.file_name()?);
 		existing = existing.parent()?;
+	}
+}
+
+/// Where a write to `path` lands, symlinks followed, also ones whose
+/// destination does not exist yet. `None` when it cannot be told (a link loop,
+/// an unreadable entry).
+pub(crate) fn write_destination(path: &Path) -> Option<PathBuf> {
+	// As many links as Linux follows in one lookup.
+	const MAX_LINKS: usize = 40;
+	let mut path = Cow::Borrowed(path);
+	for _ in 0..MAX_LINKS {
+		if let Some(real) = physical_path(&path) {
+			return Some(real);
+		}
+		let link = path
+			.ancestors()
+			.find(|entry| std::fs::symlink_metadata(entry).is_ok())?;
+		let parent = std::fs::canonicalize(link.parent()?).ok()?;
+		let target = parent.join(std::fs::read_link(link).ok()?);
+		let tail = path.strip_prefix(link).ok()?;
+		path = Cow::Owned(lexical_normalize(&target.join(tail)));
+	}
+	None
+}
+
+/// The directories authored paths resolve against.
+#[derive(Debug, Clone, Copy)]
+pub struct PathRoots<'a> {
+	pub cwd:      &'a Path,
+	pub home_dir: &'a Path,
+}
+
+impl PathRoots<'_> {
+	/// Resolve a filesystem path (never a URL), lexically normalized so the
+	/// path written is the path plan mode judged.
+	fn resolve(&self, display: &str) -> PathBuf {
+		let expanded = expand_path(display, self.home_dir);
+		if expanded.chars().all(|c| c == '/') {
+			return self.cwd.to_path_buf();
+		}
+		lexical_absolute(Path::new(&expanded), self.cwd)
+	}
+}
+
+/// The file an authored path names, found the way staging finds it.
+pub(crate) struct NamedFile {
+	/// Equal for every spelling of one file.
+	pub key:      PathBuf,
+	/// Set for a missing path, which staging recovers to the one file below
+	/// `cwd` whose path ends with it.
+	pub recovery: Option<RecoveryGlob>,
+}
+
+impl NamedFile {
+	/// Without `roots`, paths are only normalized and never missing.
+	pub fn new(authored: &str, roots: Option<PathRoots<'_>>) -> Self {
+		let authored = unwrap_hashline_header_path(authored);
+		let Some(roots) = roots else {
+			return Self { key: lexical_normalize(Path::new(authored)), recovery: None };
+		};
+		let path = roots.resolve(authored);
+		let recovery = if path.exists() {
+			None
+		} else {
+			RecoveryGlob::new(authored)
+		};
+		Self { key: canonical_key(&path), recovery }
+	}
+
+	/// Whether both can name one file; `cwd` is a [`canonical_key`].
+	pub fn may_be(&self, other: &Self, cwd: &Path) -> bool {
+		let recovers = |missing: &Self, file: &Self| {
+			missing
+				.recovery
+				.as_ref()
+				.is_some_and(|glob| glob.recovers_to(&file.key, cwd))
+		};
+		self.key == other.key || recovers(self, other) || recovers(other, self)
 	}
 }
 
@@ -556,6 +628,18 @@ impl RecoveryGlob {
 	/// component `name`) is a candidate recovery.
 	pub fn matches(&self, path: &[u8], name: &[u8], file_type: FileType) -> bool {
 		matches!(file_type, FileType::File | FileType::Dir) && self.0.is_match_base(path, name)
+	}
+
+	/// Whether the walk below `cwd` could recover the path to the file at
+	/// `key` (both [`canonical_key`]s). A `key` that is missing too can keep
+	/// `\` separators, which recovery reads as `/`.
+	fn recovers_to(&self, key: &Path, cwd: &Path) -> bool {
+		let Ok(relative) = key.strip_prefix(cwd) else {
+			return false;
+		};
+		let path = relative.to_string_lossy().replace('\\', "/");
+		let name = path.rsplit('/').next().unwrap_or_default();
+		self.matches(path.as_bytes(), name.as_bytes(), FileType::File)
 	}
 }
 

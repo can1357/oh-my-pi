@@ -6,7 +6,7 @@ use std::{
 };
 
 use omp_edit::{
-	EditMode, ModeEngine,
+	EditMode, ModeEngine, PathRoots,
 	modes::apply_patch::{ApplyPatchEngine, parse_apply_patch, parse_apply_patch_streaming},
 };
 
@@ -164,7 +164,7 @@ fn matcher_paths_entries_and_file_ops_follow_the_envelope() {
 	};
 	let inspection = engine.inspect(&args);
 	assert_eq!(inspection.paths, ["a.txt", "c.txt"]);
-	assert_eq!(inspection.entries, [("a.txt".into(), "new".into())]);
+	assert_eq!(inspection.entries, [("a.txt".into(), "new".into()), ("b.txt".into(), "new".into())]);
 	assert_eq!(inspection.file_ops.len(), 2);
 	let moved = "*** Update File: a.txt\n*** Move to: b.txt\n@@\n-old\n+new";
 	assert_eq!(inspection.sections, [
@@ -208,6 +208,201 @@ fn indented_header_text_inside_an_update_hunk_stays_in_its_section() {
 	};
 	let inspection = engine.inspect(&args);
 	assert_eq!(inspection.sections, [("secrets.env".into(), body.into())]);
+}
+
+#[test]
+fn a_path_recreated_after_its_move_keeps_its_create_out_of_the_destination() {
+	let engine = ApplyPatchEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
+	let moved = "*** Update File: a.txt\n*** Move to: b.txt\n@@\n-old\n+new";
+	let created = "*** Add File: a.txt\n+fresh";
+	let args = omp_edit::stream_json::ArgSnapshot {
+		input: Some(format!("*** Begin Patch\n{moved}\n{created}\n*** End Patch")),
+		complete: true,
+		..Default::default()
+	};
+	let inspection = engine.inspect(&args);
+	assert_eq!(inspection.sections, [
+		("a.txt".into(), format!("{moved}\n{created}")),
+		("b.txt".into(), moved.into()),
+	]);
+}
+
+#[test]
+fn a_move_destination_gets_the_added_lines_of_its_own_hunk() {
+	let engine = ApplyPatchEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
+	let args = omp_edit::stream_json::ArgSnapshot {
+		input: Some(
+			"*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-old\n+new\n*** Add \
+			 File: a.txt\n+fresh\n*** End Patch"
+				.into(),
+		),
+		complete: true,
+		..Default::default()
+	};
+	let inspection = engine.inspect(&args);
+	assert_eq!(inspection.entries, [("a.txt".into(), "new".into()), ("b.txt".into(), "new".into())]);
+}
+
+/// Inspects `operations` as one complete envelope whose paths resolve against
+/// `cwd`; the home directory is its parent.
+fn inspect_operations_in(cwd: &Path, operations: &[&str]) -> omp_edit::Inspection {
+	let engine = ApplyPatchEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
+	let args = omp_edit::stream_json::ArgSnapshot {
+		input: Some(format!("*** Begin Patch\n{}\n*** End Patch", operations.join("\n"))),
+		complete: true,
+		..Default::default()
+	};
+	engine.inspect_in(&args, PathRoots { cwd, home_dir: cwd.parent().unwrap() })
+}
+
+/// [`inspect_operations_in`] a `work` directory holding `a.txt`.
+fn inspect_operations(operations: &[&str]) -> omp_edit::Inspection {
+	let root = tempfile::tempdir().unwrap();
+	let cwd = root.path().join("work");
+	std::fs::create_dir(&cwd).unwrap();
+	std::fs::write(cwd.join("a.txt"), "old\n").unwrap();
+	inspect_operations_in(&cwd, operations)
+}
+
+fn value_of<'a>(values: &'a [(String, String)], path: &str) -> Option<&'a str> {
+	values
+		.iter()
+		.find(|(candidate, _)| candidate == path)
+		.map(|(_, text)| text.as_str())
+}
+
+#[test]
+fn a_move_destination_carries_what_earlier_operations_put_in_its_source() {
+	let moved = "*** Update File: a.txt\n*** Move to: b.txt";
+	let later = "*** Add File: a.txt\n+later";
+	// The digest is that of the earlier operation: a created file has none.
+	for (earlier, digest) in [
+		("*** Update File: a.txt\n@@\n-old\n+carried", Some("carried")),
+		("*** Add File: a.txt\n+carried", None),
+		// Other spellings of the same source file.
+		("*** Update File: ./a.txt\n@@\n-old\n+carried", Some("carried")),
+		("*** Update File: src/../a.txt\n@@\n-old\n+carried", Some("carried")),
+		("*** Update File: ../work/a.txt\n@@\n-old\n+carried", Some("carried")),
+		("*** Update File: ~/work/a.txt\n@@\n-old\n+carried", Some("carried")),
+	] {
+		let inspection = inspect_operations(&[earlier, moved, later]);
+		assert_eq!(
+			value_of(&inspection.sections, "b.txt"),
+			Some(format!("{earlier}\n{moved}").as_str())
+		);
+		assert_eq!(value_of(&inspection.entries, "b.txt"), digest, "{earlier}");
+	}
+}
+
+#[test]
+fn chained_moves_carry_the_text_to_the_last_destination() {
+	let edited = "*** Update File: a.txt\n@@\n-old\n+carried";
+	let first = "*** Update File: a.txt\n*** Move to: b.txt";
+	let second = "*** Update File: b.txt\n*** Move to: c.txt\n@@\n-x\n+own";
+	let inspection = inspect_operations(&[edited, first, second]);
+	assert_eq!(
+		value_of(&inspection.sections, "c.txt"),
+		Some(format!("{edited}\n{first}\n{second}").as_str())
+	);
+	assert_eq!(value_of(&inspection.entries, "c.txt"), Some("carried\nown"));
+}
+
+#[test]
+fn a_move_destination_leaves_out_text_its_source_no_longer_holds() {
+	let moved = "*** Update File: a.txt\n*** Move to: b.txt";
+	let inspection = inspect_operations(&[
+		"*** Add File: a.txt\n+dropped",
+		"*** Delete File: a.txt",
+		"*** Add File: a.txt\n+kept",
+		"*** Add File: src/other.txt\n+sibling",
+		moved,
+	]);
+	assert_eq!(
+		value_of(&inspection.sections, "b.txt"),
+		Some(format!("*** Add File: a.txt\n+kept\n{moved}").as_str())
+	);
+}
+
+/// The digest of `b.txt` after `edited` is edited and `source` moved to it,
+/// where `cwd` holds `files`. `$CWD` stands for the working directory.
+fn digest_moved_from(files: &[&str], edited: &str, source: &str) -> Option<String> {
+	let cwd = tempfile::tempdir().unwrap();
+	for file in files {
+		let path = cwd.path().join(file);
+		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+		std::fs::write(path, "old\n").unwrap();
+	}
+	let [edited, source] =
+		[edited, source].map(|path| path.replace("$CWD", cwd.path().to_str().unwrap()));
+	let edit = format!("*** Update File: {edited}\n@@\n-old\n+carried");
+	let moved = format!("*** Update File: {source}\n*** Move to: b.txt");
+	let inspection = inspect_operations_in(cwd.path(), &[&edit, &moved]);
+	value_of(&inspection.entries, "b.txt").map(str::to_owned)
+}
+
+#[test]
+fn a_move_carries_text_written_under_another_path_that_can_name_its_source() {
+	for (file, spelling) in [
+		("a.txt", "$CWD/a.txt"),
+		("a.txt", "file://$CWD/a.txt"),
+		// A missing path is recovered to the one file whose path ends with it.
+		("src/a.txt", "a.txt"),
+		("deep/src/a.txt", "src/a.txt"),
+		#[cfg(not(windows))]
+		("src/a.txt", "src\\a.txt"),
+		#[cfg(not(windows))]
+		("deep/src/a.txt", "src\\a.txt"),
+	] {
+		for (edited, source) in [(spelling, file), (file, spelling)] {
+			let digest = digest_moved_from(&[file], edited, source);
+			assert_eq!(digest.as_deref(), Some("carried"), "{edited} moved as {source}");
+		}
+	}
+	// Neither spelling is on disk; both can be recovered to one file.
+	let digest = digest_moved_from(&["deep/src/a.txt"], "a.txt", "src/a.txt");
+	assert_eq!(digest.as_deref(), Some("carried"));
+}
+
+#[test]
+fn a_move_leaves_out_another_existing_file_whose_path_ends_the_same() {
+	for (edited, source) in [("test/a.txt", "a.txt"), ("a.txt", "test/a.txt")] {
+		assert_eq!(digest_moved_from(&["a.txt", "test/a.txt"], edited, source), None, "{edited}");
+	}
+}
+
+#[test]
+fn a_crlf_heredoc_keeps_its_envelope_markers_out_of_the_last_section() {
+	let engine = ApplyPatchEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
+	let input =
+		"<<EOF\r\n*** Begin Patch\r\n*** Add File: a.txt\r\n+hello\r\n*** End Patch\r\nEOF\r\n";
+	assert_eq!(parse_apply_patch(input).unwrap()[0].path, "a.txt");
+	let args = omp_edit::stream_json::ArgSnapshot {
+		input: Some(input.into()),
+		complete: true,
+		..Default::default()
+	};
+	let inspection = engine.inspect(&args);
+	assert_eq!(inspection.sections, [("a.txt".into(), "*** Add File: a.txt\r\n+hello".into())]);
+}
+
+#[test]
+fn a_sections_last_row_keeps_its_trailing_spaces() {
+	let engine = ApplyPatchEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
+	let notes = "*** Update File: notes.md\n@@\n first\n-line  ";
+	let readme = "*** Update File: README.md\n@@\n-hard break  ";
+	let input = format!("*** Begin Patch\n{notes}\n{readme}\n*** End Patch");
+	let parsed = parse_apply_patch(&input).unwrap();
+	assert_eq!(parsed[1].diff.as_deref(), Some("@@\n-hard break  "));
+	let args = omp_edit::stream_json::ArgSnapshot {
+		input: Some(input),
+		complete: true,
+		..Default::default()
+	};
+	let inspection = engine.inspect(&args);
+	assert_eq!(inspection.sections, [
+		("notes.md".into(), notes.into()),
+		("README.md".into(), readme.into()),
+	]);
 }
 
 #[tokio::test]
