@@ -1341,10 +1341,10 @@ function shouldInheritDefaultBeforePriority(role: ModelRole): boolean {
 }
 
 /**
- * Roles that have no catalog default chain (`roleDefaultModels()`) reuse another role's
- * list. The advisor — a second-opinion reviewer — uses a configured `slow`
- * role before that list, but never inherits the primary's model when `slow`
- * is unset, so it stays a distinct strong model out of the box. The `tiny`
+ * Roles that follow another role's catalog default chain (`roleDefaultModels()`), after
+ * their own if they have one. The advisor — a second-opinion reviewer — uses a configured
+ * `slow` role before either list, but never inherits the primary's model when `slow` is
+ * unset; its own chain favors models other than the provider's default. The `tiny`
  * role — the override for online title/classifier tasks — resolves through
  * `smol` so it picks the same configured, inherited, or built-in fast model.
  * The `memory` role first reuses a configured/effective `tiny` role, then the
@@ -1375,12 +1375,13 @@ function hasOwnKey<T extends object>(value: T, key: PropertyKey): key is keyof T
 	return Object.hasOwn(value, key);
 }
 
-/** Built-in priority patterns for a role, following {@link ROLE_PRIORITY_ALIAS}. */
+/** Built-in priority patterns for a role: its own chain, then the one it follows in {@link ROLE_PRIORITY_ALIAS}. */
 export function rolePriorityDefaults(role: string): string[] {
-	const alias = hasOwnKey(ROLE_PRIORITY_ALIAS, role) ? ROLE_PRIORITY_ALIAS[role] : undefined;
-	const key = alias ?? role;
 	const defaults = roleDefaultModels();
-	return hasOwnKey(defaults, key) ? normalizeModelPatternList([...defaults[key]]) : [];
+	const alias = hasOwnKey(ROLE_PRIORITY_ALIAS, role) ? ROLE_PRIORITY_ALIAS[role] : undefined;
+	const own = hasOwnKey(defaults, role) ? defaults[role] : [];
+	const followed = alias !== undefined && hasOwnKey(defaults, alias) ? defaults[alias] : [];
+	return normalizeModelPatternList([...new Set([...own, ...followed])]);
 }
 
 /** Resolve aliases inside a configured pattern list without leaking cycles to model matching. */

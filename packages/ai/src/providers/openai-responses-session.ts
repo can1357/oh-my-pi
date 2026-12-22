@@ -250,6 +250,8 @@ export class OpenAIResponsesTransportSessions {
 		proxy?: string;
 		connectTimeoutMs: number;
 		retainConnection: boolean;
+		/** Open an ephemeral socket without evicting any idle cached socket on `scope`. */
+		isolated?: boolean;
 	}): StandardResponsesWebSocketLease {
 		const key = this.#key(args.scope);
 		let entry = key ? this.#sessions.get(key) : undefined;
@@ -264,7 +266,7 @@ export class OpenAIResponsesTransportSessions {
 			};
 			this.#sessions.set(key, entry);
 		}
-		let cached = entry?.connection;
+		let cached = args.isolated ? undefined : entry?.connection;
 		if (cached && !cached.busy) {
 			clearTimeout(cached.timer);
 			const previousHeaders = cached.session.headers;
@@ -278,7 +280,8 @@ export class OpenAIResponsesTransportSessions {
 				cached = undefined;
 			}
 		}
-		const retained = entry !== undefined && args.retainConnection && !entry.sseOnly && !cached?.busy;
+		const retained =
+			!args.isolated && entry !== undefined && args.retainConnection && !entry.sseOnly && !cached?.busy;
 		const leased =
 			cached && retained
 				? cached

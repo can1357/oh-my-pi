@@ -369,6 +369,55 @@ test("assistant Markdown masks placeholders in prose and inline code in both ren
 	expect(rows).not.toContain("never-shown-secret-value");
 });
 
+test.each(["answer", "tool call", "finalization"] as const)(
+	"Tern shows only live progress for hidden thinking until %s",
+	async end => {
+		await using ui = await nativeShell();
+		const thought: Content = { type: "thinking", thinking: "Private reasoning" };
+		const message = signal(assistant([thought], 10));
+		const hideThinking = signal(true);
+		const finalized = signal(false);
+		let now = 0;
+		ui.shell.transcript.append(() => (
+			<AssistantMessageBlock
+				model={{ message, transient: true, finalized, hideThinking, thinkingRate: 12.5, now: () => now }}
+			/>
+		));
+		const reply = ui.surface().main.find(node => node.p.role === "omp.assistant")!;
+		const parts = () => ui.children(ui.get(reply.id));
+		expect(parts()).toMatchObject([{ k: "row", p: { role: "omp.thinking.live" } }]);
+		now = 1500;
+		const codeOnly = "```ts\nconst privateReasoning = true;\n```";
+		const reasoning: Content[] = [thought, { type: "thinking", thinking: codeOnly }];
+		message.set(assistant(reasoning, 20));
+		const progress = parts();
+		expect(progress).toMatchObject([{ k: "row", p: { role: "omp.thinking.live" } }]);
+		expect(ui.children(progress[0]!)).toMatchObject([
+			{ k: "spinner" },
+			{ k: "text", p: { spans: [{ t: "Thinking…" }] } },
+			{ k: "elapsed", p: { age: 1500, format: "short" } },
+			{ k: "rate", p: { value: 12.5, unit: "tok/s" } },
+		]);
+		const tree = JSON.stringify(ui.tree(reply.id));
+		expect(tree).not.toContain(thought.thinking);
+		expect(tree).not.toContain("privateReasoning");
+
+		if (end === "answer") {
+			hideThinking.set(false);
+			expect(ui.node("md", "body").p.text).toContain(thought.thinking);
+			hideThinking.set(true);
+			expect(parts()).toMatchObject([{ k: "row", p: { role: "omp.thinking.live" } }]);
+			message.set(assistant([...reasoning, { type: "text", text: "Visible answer" }], 25));
+			expect(parts().map(node => node.p.text)).toEqual(["Visible answer"]);
+		} else {
+			if (end === "tool call")
+				message.set(assistant([...reasoning, { type: "toolCall", id: "call_1", name: "read", arguments: {} }], 25));
+			else finalized.set(true);
+			expect(parts()).toEqual([]);
+		}
+	},
+);
+
 test("Tern appends consecutive reasoning summaries to one live timeline and settles their combined time", async () => {
 	await using ui = await nativeShell();
 	const first: Content = { type: "thinking", thinking: "**Designing the server**\n\n<!-- -->", itemId: "rs_1" };
