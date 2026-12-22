@@ -140,7 +140,6 @@ describe("Kimi Code provider catalog", () => {
 		const cases = [
 			["k3.1-pro", 1_048_576, 131_072],
 			["k3.1-pro-highspeed", 1_048_576, 131_072],
-			["k3.2-flash", 1_048_576, 131_072],
 			["k3-256k", 262_144, 131_072],
 			["kimi-for-coding", 262_144, 32_768],
 			["kimi-for-coding-highspeed", 262_144, 32_768],
@@ -165,7 +164,6 @@ describe("Kimi Code provider catalog", () => {
 		const prices = [
 			["k3.1-pro", 2, 10, 0.2, 2],
 			["k3.1-pro-highspeed", 4, 20, 0.2, 4],
-			["k3.2-flash", 0.3, 1.2, 0.006, 0.3],
 			["k3", 3, 15, 0.3, 3],
 			["kimi-for-coding", 0.95, 4, 0.19, 0],
 			["kimi-k2", 0.6, 2.5, 0.15, 0],

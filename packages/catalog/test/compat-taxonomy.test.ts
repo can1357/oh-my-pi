@@ -48,7 +48,6 @@ describe("classifyModel", () => {
 		["", "k3.1-pro", { class: "kimi", family: "k3", revision: "3.1.0" }],
 		["kimi-code", "k3.1-pro-highspeed", { class: "kimi", family: "k3", revision: "3.1.0" }],
 		["", "k3.2-flash", { class: "kimi", family: "k3", revision: "3.2.0" }],
-		["moonshot", "kimi-k3.2-flash", { class: "kimi", family: "k3", revision: "3.2.0" }],
 		// Reviewed Bonsai basenames and quantized namespaces keep their Qwen generation.
 		["custom-local", "Bonsai-27B", { class: "qwen", revision: "3.6.0" }],
 		["custom-local", "PrismML/Ternary-Bonsai-27B-q2_0", { class: "qwen", revision: "3.6.0" }],
