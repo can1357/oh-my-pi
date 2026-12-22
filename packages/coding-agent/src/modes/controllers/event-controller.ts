@@ -274,6 +274,12 @@ function workingIntentLabel(intent: unknown): string | undefined {
 	return typeof intent === "string" ? normalizeIntent(toolIntentLabel(intent)) : undefined;
 }
 
+/** The newest of a titles block's lines ({@link ThinkingContent.titles}), as working-line text. */
+function latestThinkingTitle(thinking: string): string | undefined {
+	const titles = thinking.trimEnd();
+	return normalizeIntent(titles.slice(titles.lastIndexOf("\n") + 1));
+}
+
 /** Ids per kind the awaiting working row lists before collapsing the rest to `+N`. */
 const ASYNC_WAIT_LISTED_IDS = 3;
 
@@ -537,10 +543,12 @@ export class EventController {
 	readonly #mainToolIntents = new Map<string, string>();
 	/**
 	 * What the main run is doing, for the program status `msg`: the newest
-	 * executing call's intent, kept after the call ends until another call
-	 * replaces it or a reply without tool calls ends that work, as the working row does.
+	 * executing call's intent or thinking title, kept until another replaces it
+	 * or a reply without tool calls ends that work, as the working row does.
 	 */
 	#mainIntent: string | undefined;
+	/** The call {@link #mainIntent} names, `undefined` for a thinking title. */
+	#mainIntentCallId: string | undefined;
 	/** What the paused main run waits on, which the program status names over {@link #mainIntent}. */
 	#mainWait: RunActivity | undefined;
 	// Coalescing window for `message_update` events at the subscription boundary.
@@ -1319,17 +1327,23 @@ export class EventController {
 				if (intent === undefined) return;
 				this.#mainToolIntents.delete(event.toolCallId);
 				this.#mainToolIntents.set(event.toolCallId, intent);
-				this.#mainIntent = intent;
-				this.#publishMainActivity();
+				this.#setMainIntent(event.toolCallId, intent);
 				return;
 			}
 			case "tool_execution_end": {
-				if (!this.#mainToolIntents.delete(event.toolCallId)) return;
-				let newest: string | undefined;
-				for (const intent of this.#mainToolIntents.values()) newest = intent;
-				if (newest === undefined) return;
-				this.#mainIntent = newest;
-				this.#publishMainActivity();
+				if (!this.#mainToolIntents.delete(event.toolCallId) || this.#mainIntentCallId !== event.toolCallId) return;
+				let newest: [id: string, intent: string] | undefined;
+				for (const entry of this.#mainToolIntents) newest = entry;
+				if (newest !== undefined) this.#setMainIntent(...newest);
+				return;
+			}
+			case "message_update": {
+				if (event.message.role !== "assistant") return;
+				// Blocks stream in order, so only the last one can carry a new title.
+				const block = event.message.content.at(-1);
+				if (block?.type !== "thinking" || !block.titles) return;
+				const title = latestThinkingTitle(block.thinking);
+				if (title !== undefined) this.#setMainIntent(undefined, title);
 				return;
 			}
 			case "message_end": {
@@ -1337,8 +1351,7 @@ export class EventController {
 				if (message.role !== "assistant" || message.stopReason === "aborted" || message.stopReason === "error")
 					return;
 				if (this.#mainToolIntents.size > 0 || message.content.some(block => block.type === "toolCall")) return;
-				this.#mainIntent = undefined;
-				this.#publishMainActivity();
+				this.#setMainIntent(undefined, undefined);
 				return;
 			}
 			case "agent_pause": {
@@ -1408,12 +1421,20 @@ export class EventController {
 		}
 	}
 
+	#setMainIntent(toolCallId: string | undefined, intent: string | undefined): void {
+		this.#mainIntentCallId = toolCallId;
+		if (intent === this.#mainIntent) return;
+		this.#mainIntent = intent;
+		this.#publishMainActivity();
+	}
+
 	#publishMainActivity(): void {
 		setRunActivity(this.#mainWait ?? this.#mainIntent);
 	}
 
 	#resetMainActivity(): void {
 		this.#mainToolIntents.clear();
+		this.#mainIntentCallId = undefined;
 		this.#mainIntent = undefined;
 		this.#mainWait = undefined;
 		this.#publishMainActivity();
@@ -2715,8 +2736,7 @@ export class EventController {
 			for (let index = blocks.length - 1; index >= 0; index--) {
 				const block = blocks[index];
 				if (block?.type === "thinking" && block.titles) {
-					const titles = block.thinking.trimEnd();
-					const title = normalizeIntent(titles.slice(titles.lastIndexOf("\n") + 1));
+					const title = latestThinkingTitle(block.thinking);
 					if (!title) continue;
 					this.#setWorkingToolIntent(undefined, title);
 					break;
