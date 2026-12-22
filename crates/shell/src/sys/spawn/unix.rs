@@ -1637,7 +1637,9 @@ fn wait_exit(pid: i32, tracker: &Tracker) -> ExitStatus {
 			// SAFETY: waitid filled `info` for a CLD_* event.
 			let status = unsafe { info.si_status() };
 			match info.si_code {
-				libc::CLD_EXITED => return ExitStatus::Exited(status),
+				// macOS waitid can report more than the low byte that bash
+				// gets from waitpid's WEXITSTATUS.
+				libc::CLD_EXITED => return ExitStatus::Exited(status & 0xff),
 				libc::CLD_KILLED | libc::CLD_DUMPED => return signaled(status),
 				_ => {
 					// SAFETY: as above; without WEXITED this never reaps.
