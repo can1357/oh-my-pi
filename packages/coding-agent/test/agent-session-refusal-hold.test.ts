@@ -19,6 +19,7 @@ import {
 import type {
 	AssistantMessage,
 	Context,
+	completeSimple,
 	ImageContent,
 	LiveSteerClaim,
 	Model,
@@ -52,6 +53,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import * as preciseStopClassifier from "@oh-my-pi/pi-coding-agent/session/precise-stop-classifier";
 import type { AdvisorToolFactory } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
@@ -66,6 +68,7 @@ import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-comm
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
+import { ImageDescriptions } from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import { getPreservedArchive } from "@oh-my-pi/snapcompact";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { createModeTerminal } from "./helpers/mode-terminal";
@@ -5445,6 +5448,290 @@ describe("held input form", () => {
 		);
 
 		expect({ outcome, treeHooks }).toEqual({ outcome: `Error: ${SESSION_DISPOSED_ERROR}`, treeHooks: 0 });
+	});
+
+	/** Holds the session's next API key lookup until `gate` resolves; `reached` fires when it starts. */
+	function holdKeyLookup(h: Harness) {
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const getApiKey = h.modelRegistry.getApiKey.bind(h.modelRegistry);
+		vi.spyOn(h.modelRegistry, "getApiKey").mockImplementationOnce(async (model, sessionId) => {
+			reached.resolve();
+			await gate.promise;
+			return getApiKey(model, sessionId);
+		});
+		return { reached: reached.promise, release: gate.resolve };
+	}
+
+	/**
+	 * A session on a text-only model whose branch after EARLIER holds an image: a summary of that branch needs the image
+	 * described first. `vision` counts the description requests; with `hold`, the first one waits for `hold.gate`.
+	 * `descriptions` is where every description request starts (its `prepare` starts them before its first await). With
+	 * `ledger`, the session is persisted and its session manager journals the description's usage, as the SDK wires it.
+	 */
+	async function describingSession(hold?: { reached: () => void; gate: Promise<void> }, ledger = false) {
+		const vision: Model[] = [];
+		const textOnly: Model = { ...getBundledModel("anthropic", "claude-sonnet-4-5")!, input: ["text"] };
+		// The descriptions read the session's registry and settings, which exist only once the session does.
+		const built: { harness?: Harness } = {};
+		const descriptions = new ImageDescriptions(() => {
+			if (!built.harness) throw new Error("Expected the session");
+			return {
+				modelRegistry: built.harness.modelRegistry,
+				settings: built.harness.settings,
+				localProtocolOptions: { getArtifactsDir: () => harnessDir().path(), getSessionId: () => "test-session" },
+				...(ledger ? { usageLedger: built.harness.s.sessionManager } : {}),
+				completeImpl: (async (model: Model) => {
+					vision.push(model);
+					if (hold && vision.length === 1) {
+						hold.reached();
+						await hold.gate;
+					}
+					return text("A red square.");
+				}) as unknown as typeof completeSimple,
+			};
+		});
+		const h = startSession([answer, answer], {
+			model: textOnly,
+			config: { imageDescriptions: descriptions },
+			...(ledger ? { sessionManager: "persisted" as const } : {}),
+		});
+		built.harness = h;
+		await explicit(h.s, EARLIER);
+		h.s.sessionManager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: FIRST }, PNG],
+			timestamp: Date.now(),
+		});
+		h.s.sessionManager.appendMessage(text("Reply about the image"));
+		h.agent.replaceMessages(h.s.sessionManager.buildSessionContext().messages);
+		return { h, vision, descriptions, textOnly };
+	}
+
+	/** What a summarized navigation left behind: side requests sent since `sideFrom`, the leaf, and the saved entries. */
+	function treeAfter(h: Harness, sideFrom: number, leaf: string | null, entries: number) {
+		return {
+			sideCalls: h.provider.sideRequests.length - sideFrom,
+			leafKept: h.s.sessionManager.getLeafId() === leaf,
+			saved: h.s.sessionManager.getEntries().length - entries,
+		};
+	}
+
+	// Failure mode: a summarized tree navigation is past its hook when dispose begins: its summary request (and, for a
+	// branch with images and a text-only model, its image descriptions) goes out after dispose began, and the navigation
+	// writes the summary into the closing session's tree.
+	it("ends a summarized tree navigation whose key lookup spans the start of dispose, sending nothing", async () => {
+		const h = startSession([answer, answer]);
+		await explicit(h.s, EARLIER);
+		await explicit(h.s, FIRST);
+		const [leaf, entries, sideFrom] = [
+			h.s.sessionManager.getLeafId(),
+			h.s.sessionManager.getEntries().length,
+			h.provider.sideRequests.length,
+		];
+		const lookup = holdKeyLookup(h);
+		const navigating = h.s.navigateTree(userEntryId(h.s, EARLIER), { summarize: true });
+		await lookup.reached;
+		h.s.beginDispose();
+		lookup.release();
+		const result = await navigating.catch((error: unknown) => String(error));
+
+		expect({ result, ...treeAfter(h, sideFrom, leaf, entries) }).toEqual({
+			result: { cancelled: true, aborted: true },
+			sideCalls: 0,
+			leafKept: true,
+			saved: 0,
+		});
+	});
+
+	it("ends a summarized tree navigation of images whose key lookup spans the start of dispose, describing nothing", async () => {
+		const { h, vision, descriptions } = await describingSession();
+		const [leaf, entries, sideFrom] = [
+			h.s.sessionManager.getLeafId(),
+			h.s.sessionManager.getEntries().length,
+			h.provider.sideRequests.length,
+		];
+		const lookup = holdKeyLookup(h);
+		const prepared = vi.spyOn(descriptions, "prepare");
+		const navigating = h.s.navigateTree(userEntryId(h.s, EARLIER), { summarize: true });
+		await lookup.reached;
+		h.s.beginDispose();
+		lookup.release();
+		const result = await navigating.catch((error: unknown) => String(error));
+
+		expect({
+			result,
+			prepared: prepared.mock.calls.length,
+			vision: vision.length,
+			...treeAfter(h, sideFrom, leaf, entries),
+		}).toEqual({
+			result: { cancelled: true, aborted: true },
+			prepared: 0,
+			vision: 0,
+			sideCalls: 0,
+			leafKept: true,
+			saved: 0,
+		});
+	});
+
+	it("ends a summarized tree navigation whose image description spans the start of dispose, sending no summary", async () => {
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const { h } = await describingSession({ reached: reached.resolve, gate: gate.promise });
+		const [leaf, entries, sideFrom] = [
+			h.s.sessionManager.getLeafId(),
+			h.s.sessionManager.getEntries().length,
+			h.provider.sideRequests.length,
+		];
+		const navigating = h.s.navigateTree(userEntryId(h.s, EARLIER), { summarize: true });
+		await reached.promise;
+		h.s.beginDispose();
+		gate.resolve();
+		const result = await navigating.catch((error: unknown) => String(error));
+
+		expect({ result, ...treeAfter(h, sideFrom, leaf, entries) }).toEqual({
+			result: { cancelled: true, aborted: true },
+			sideCalls: 0,
+			leafKept: true,
+			saved: 0,
+		});
+	});
+
+	// Failure mode: a description request that started before dispose writes its usage into the closed session after
+	// dispose sealed it, or is not counted when it settled before the seal. Proof of an accepted limit, not a fix.
+	// Settled while dispose closes the sealed session, #recordEntry drops the entry; #appendToSessionFile's own release
+	// check also keeps it out of the file. Settled after dispose, appendModelUsage's owner check drops it, since dispose
+	// cleared the session's index, and #recordEntry's release check stands behind that: no single line fails that order.
+	// The settle waits on the pending description run, which races its timeout plus grace and settles long before it.
+	it.each([
+		{ name: "before dispose seals the session", settle: "beforeSeal" },
+		{ name: "while dispose closes the sealed session", settle: "whileClosing" },
+		{ name: "after dispose ended", settle: "afterDispose" },
+	] as const)("journals a description started before dispose only when it settles $name", async row => {
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const { h, descriptions, textOnly } = await describingSession(
+			{ reached: reached.resolve, gate: gate.promise },
+			true,
+		);
+		const file = h.s.sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session");
+		const leaf = h.s.sessionManager.getLeafId();
+		const described = (entries: SessionEntry[]) =>
+			entries.flatMap(entry =>
+				entry.type === "model_usage" && entry.purpose === "image-describe"
+					? [{ parentId: entry.parentId, usage: entry.usage !== undefined, completion: "completion" in entry }]
+					: [],
+			);
+		const closing = Promise.withResolvers<void>();
+		const closed = Promise.withResolvers<void>();
+		if (row.settle === "whileClosing") {
+			const close = h.s.sessionManager.close.bind(h.s.sessionManager);
+			vi.spyOn(h.s.sessionManager, "close").mockImplementationOnce(async () => {
+				closing.resolve();
+				await closed.promise;
+				return close();
+			});
+		}
+		void h.s.navigateTree(userEntryId(h.s, EARLIER), { summarize: true }).catch(() => undefined);
+		await reached.promise;
+		h.s.beginDispose();
+		let disposing: Promise<void> | undefined;
+		let sealed: Buffer | undefined;
+		if (row.settle === "whileClosing") {
+			disposing = h.s.dispose();
+			await closing.promise;
+			sealed = await fs.promises.readFile(file);
+		} else if (row.settle === "afterDispose") {
+			await h.s.dispose();
+			sealed = await fs.promises.readFile(file);
+		}
+		gate.resolve();
+		await descriptions.prepare(
+			[{ role: "user", content: [{ type: "text", text: FIRST }, PNG], timestamp: Date.now() }],
+			textOnly,
+		);
+		const recorded = described(h.s.sessionManager.getEntries()).length;
+		const unchanged = sealed && (await fs.promises.readFile(file)).equals(sealed);
+		closed.resolve();
+		await (disposing ?? h.s.dispose());
+		const reopened = await SessionManager.open(file);
+		const journaled = described(reopened.getEntries());
+		await reopened.close();
+
+		expect({ recorded, unchanged, journaled }).toEqual(
+			row.settle === "beforeSeal"
+				? { recorded: 1, unchanged: undefined, journaled: [{ parentId: leaf, usage: true, completion: false }] }
+				: { recorded: 0, unchanged: true, journaled: [] },
+		);
+	});
+
+	// Failure mode: an extension's user-authored message that asks for a turn is sent while the session is idle, and
+	// dispose begins while a usage-aware fallback is decided: the turn's setup still runs on the closing session (memory
+	// publication and recall, before_agent_start hooks) before the turn is refused.
+	it("runs no setup for a user-authored custom message whose usage check commits a fallback after dispose began", async () => {
+		const WAKE = "User text an extension sends to start a turn while dispose begins";
+		let setupHooks = 0;
+		const { h } = await commandSession([answer, answer], [], {}, pi => {
+			pi.on("before_agent_start", async () => {
+				setupHooks++;
+			});
+		});
+		await explicit(h.s, EARLIER);
+		const hooksBefore = setupHooks;
+		const reached = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(async () => {
+			reached.resolve();
+			await proceed.promise;
+			return true;
+		});
+		const published = vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory");
+		const recalled = vi.spyOn(SessionTools.prototype, "buildSystemPromptForAgentStart");
+		const prompted = vi.spyOn(h.agent, "prompt");
+		const sending = h.s.sendCustomMessage(
+			{ customType: "probe-wake", content: WAKE, display: true, attribution: "user" },
+			{ triggerTurn: true },
+		);
+		await reached.promise;
+		h.s.beginDispose();
+		proceed.resolve();
+		await sending;
+		await h.s.waitForIdle();
+
+		expect({
+			setupHooks: setupHooks - hooksBefore,
+			published: published.mock.calls.length,
+			recalled: recalled.mock.calls.length,
+			prompted: prompted.mock.calls.length,
+		}).toEqual({ setupHooks: 0, published: 0, recalled: 0, prompted: 0 });
+	});
+
+	// Failure mode: a custom prompt with follow-ups that dispose ends in its setup comes back to the person without
+	// saying the session is shutting down.
+	it("hands back a custom prompt with follow-ups that dispose ends, naming the shutdown", async () => {
+		const h = startSession([answer, answer]);
+		await explicit(h.s, EARLIER);
+		const dropped: Array<{ text: string; reason: string; followUps: number }> = [];
+		h.s.setPromptDropped(prompt =>
+			dropped.push({ text: prompt.text, reason: prompt.reason ?? "none", followUps: prompt.followUps?.length ?? 0 }),
+		);
+		const from = h.provider.requests.length;
+		const prompting = settledAs(
+			h.s.promptCustomMessage(
+				{ customType: "late-custom", content: LATE_INPUT, display: true, attribution: "user" },
+				{ followUps: [NEXT], throwOnDrop: true },
+			),
+		);
+		h.s.beginDispose();
+		const outcome = await prompting;
+		await h.s.waitForIdle();
+
+		expect({ outcome, dropped, calls: h.provider.requests.length - from }).toEqual({
+			outcome: "dropped",
+			dropped: [{ text: LATE_INPUT, reason: SESSION_DISPOSED_DROP_REASON, followUps: 1 }],
+			calls: 0,
+		});
 	});
 });
 

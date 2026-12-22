@@ -301,7 +301,7 @@ A session starts no autonomous idle work until its owner opts in with `session.e
 
 Call `await session.dispose()` when the embedder is completely done with a session. `dispose()` starts disposal itself and is idempotent: repeated or concurrent calls receive the same teardown promise, so shutdown events and owned resources are not drained twice.
 
-`beginDispose()` is the synchronous teardown boundary for wrappers that must await their own teardown before calling `dispose()`. Call it before the wrapper's first `await`; otherwise deferred work can enter the gap. It immediately marks the session disposed, cancels memory startup, title generation, cache warming, and auto-learn capture, clears queued steers, follow-ups, next-turn messages, and yield/asides, stops advisor runtime, detaches aside delivery, and rejects new eval executions. Deferred session work admitted before this boundary checks the disposed state and is dropped or skipped. `beginDispose()` is also idempotent, and the later `dispose()` call remains required to finish asynchronous cleanup.
+`beginDispose()` is the synchronous teardown boundary for wrappers that must await their own teardown before calling `dispose()`. Call it before the wrapper's first `await`; otherwise deferred work can enter the gap. It immediately marks the session disposed, cancels memory startup, title generation, a branch summary in progress, cache warming, and auto-learn capture, clears queued steers, follow-ups, next-turn messages, and yield/asides, stops advisor runtime, detaches aside delivery, and rejects new eval executions. Deferred session work admitted before this boundary checks the disposed state and is dropped or skipped. `beginDispose()` is also idempotent, and the later `dispose()` call remains required to finish asynchronous cleanup.
 
 Once disposal begins, the session starts nothing: no run, no model call, and no side request, whenever the call lands, before or after `dispose()` settles. Every entry refuses at once:
 
@@ -312,7 +312,7 @@ Once disposal begins, the session starts nothing: no run, no model call, and no 
 - `retry()` resolves `false`.
 - `runEphemeralTurn()`, `compact()`, `navigateTree()` with `summarize`, and `branchFromBtw()` reject with `Session is disposed.`
 
-A prompt that entered before disposal and is still in its setup, or still waiting to start its run, ends there and is handed back through `setPromptDropped` with the same reason, and the run in flight makes no further model call. Disposal does not erase an accepted refusal.
+Input that entered before disposal ends where disposal finds it, and the run in flight makes no further agent-loop model call. A tool or async job already running when disposal begins may still send its own requests until `dispose()` aborts the run. Each such request records at most one usage entry in the session, before `dispose()` seals the session file; nothing is written to the file after that. A `prompt()` still in its setup, or still waiting to start its run, is handed back through `setPromptDropped` with the same reason. A `promptCustomMessage()` that ends there is reported through `setPromptDropped` only when it has follow-ups, also with that reason. A `navigateTree()` with `summarize` rejects with `Session is disposed.` while its `session_before_tree` hooks run, and resolves as aborted (`{ cancelled: true, aborted: true }`) once its summary is under way; either way the tree is unchanged. Disposal does not erase an accepted refusal.
 
 ```ts
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent";

@@ -10070,6 +10070,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#memory.cancelLocalMemoryStartup();
 		this.#titleGenerationAbortController.abort();
+		this.#branchSummaryAbortController?.abort();
 		this.#abortAutolearnCapture();
 		this.#irc.flushPending();
 		this.yieldQueue.clear();
@@ -14010,6 +14011,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			options?.queueChipText ?? this.#getCustomMessageTextContent(message),
 			{ images: images.length > 0 ? images : undefined, richText },
 			followUps,
+			this.#isDisposed ? SESSION_DISPOSED_DROP_REASON : undefined,
 		);
 	}
 
@@ -14386,8 +14388,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Stage extension results; committing them must remain synchronous with delivery validation.
 	 *
 	 * `signal` cancels awaited setup (memory auto-recall) for both direct and queued turns.
-	 * `owner` carries queued batch custody through preparation; a direct prompt admitted after {@link beginDispose}
-	 * still runs to a settled turn, while queued preparation never starts on a disposed session.
+	 * `owner` carries queued batch custody through preparation. Nothing is prepared on a disposed session.
 	 */
 	async #prepareAgentStart(
 		message: AgentMessage,
@@ -14401,11 +14402,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<QueuedMessagePreparation & { toolCommandDelivery: ToolCommandPromptDelivery }> {
 		const delivery = owner === "direct" ? "direct" : "queued";
 		const sessionGeneration = this.#sessionGeneration;
-		const alreadyDisposing = this.#isDisposed && delivery === "direct";
 		const isCurrent = () =>
 			this.#promptGeneration === generation &&
 			this.#sessionGeneration === sessionGeneration &&
-			(!this.#isDisposed || alreadyDisposing) &&
+			!this.#isDisposed &&
 			!signal?.aborted;
 		const cancelled = { toolCommandDelivery: { catalog: false, routes: false }, commit: () => undefined };
 		// Memory recall searches what the user typed; a skill prompt's text is mostly the injected skill body.
@@ -16217,6 +16217,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let observation: TurnObservation | undefined;
 		try {
 			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return "superseded";
+			if (this.#isDisposed) return false;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
 				this.#resetPromptMaintenanceState();
@@ -16231,7 +16232,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#workPoolYieldItems.length === 0
 					? this.#startTurnObservation(prepared.length > 1 ? prepared : [message])
 					: undefined;
-			if (this.#isDisposed) return false;
 			// The claim checks the hold again right before it: a refusal accepted during setup stops an automatic turn,
 			// and input without authority queued meanwhile stays out of a run that only carries its own input.
 			if (this.#refusalHolds(authority)) {
@@ -21691,6 +21691,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const summarySignal = this.#branchSummaryAbortController.signal;
 			if (describeFor) {
 				try {
+					// The vision requests are not tied to the signal: a closing session starts none.
+					if (this.#isDisposed) throw new Error(SESSION_DISPOSED_ERROR);
 					await this.#providerBoundary.prepareImageDescriptions(
 						entriesToSummarize.flatMap(entry => getMessageFromEntry(entry) ?? []),
 						describeFor,
@@ -21719,6 +21721,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Same per-provider concurrency cap rationale as the compaction
 				// path above (chatgpt-codex review on #3751).
 				completeImpl: async (requestModel, requestContext, requestOptions) => {
+					// Nothing on the way here reads the signal before the request starts: a closing session sends none.
+					if (this.#isDisposed) throw new Error(SESSION_DISPOSED_ERROR);
 					const stream = await this.#sideStreamFn(requestModel, requestContext, requestOptions);
 					const message = await stream.result();
 					// One call per provider attempt, so a retried or failed one is billed too.
