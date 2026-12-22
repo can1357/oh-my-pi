@@ -45,15 +45,26 @@ function cellValue(cell: Bun.XML.Node, shared: string[]): string {
 	}
 }
 
-/** 1-based column of an A1-style cell reference; 0 when the optional reference is missing. */
+const CELL_REFERENCE = /^\$?([A-Z]{1,3})\$?\d+$/i;
+
+/** Blank positions a sheet's table may add before its rows are listed by column name instead. */
+const MAX_BLANK_PADDING = 1_000_000;
+
+/** 1-based column of an A1-style cell reference; 0 when the optional reference is missing or malformed. */
 function cellColumn(reference: string | undefined): number {
+	const letters = reference && CELL_REFERENCE.exec(reference)?.[1];
+	if (!letters) return 0;
 	let column = 0;
-	for (let i = 0; reference && i < reference.length; i++) {
-		const letter = reference.charCodeAt(i) - 64;
-		if (letter < 1 || letter > 26) break;
-		column = column * 26 + letter;
-	}
+	for (const letter of letters.toUpperCase()) column = column * 26 + letter.charCodeAt(0) - 64;
 	return column;
+}
+
+function columnName(column: number): string {
+	let name = "";
+	for (let rest = column; rest > 0; rest = Math.floor((rest - 1) / 26)) {
+		name = String.fromCharCode(65 + ((rest - 1) % 26)) + name;
+	}
+	return name;
 }
 
 export class XlsxConverter implements Converter {
@@ -83,20 +94,32 @@ export class XlsxConverter implements Converter {
 			// Only columns some row uses are printed: one stray cell in column XFD must not pad every row to 16,384.
 			const tableRows: Map<number, string>[] = [];
 			const usedColumns = new Set<number>();
+			let cellCount = 0;
 			for (const row of rows) {
 				const values = new Map<number, string>();
-				let column = 0;
+				let lastColumn = 0;
 				for (const cell of childElements(row, "c")) {
-					column = cellColumn(cell.attributes.r) || column + 1;
+					const referenced = cellColumn(cell.attributes.r);
+					const column = referenced && !values.has(referenced) ? referenced : lastColumn + 1;
 					values.set(column, cellValue(cell, shared));
 					usedColumns.add(column);
+					lastColumn = Math.max(lastColumn, column);
 				}
+				cellCount += values.size;
 				tableRows.push(values);
 			}
 			if (tableRows.length === 0) continue;
 
 			const columns = [...usedColumns].sort((a, b) => a - b);
 			const lines: string[] = [];
+			if (tableRows.length * columns.length - cellCount > MAX_BLANK_PADDING) {
+				lines.push("(sparse sheet: each value is labeled with its column)");
+				for (const row of tableRows) {
+					lines.push(Array.from(row, ([column, value]) => `${columnName(column)}: ${value}`).join(" | "));
+				}
+				sections.push(`## ${sheet.attributes.name}`, lines.join("\n"));
+				continue;
+			}
 			for (const row of tableRows) {
 				lines.push(`| ${columns.map(column => row.get(column) ?? "").join(" | ")} |`);
 				if (lines.length === 1) lines.push(`| ${columns.map(() => "---").join(" | ")} |`);
