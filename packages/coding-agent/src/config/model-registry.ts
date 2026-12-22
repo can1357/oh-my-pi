@@ -3493,12 +3493,7 @@ export class ModelRegistry {
 			strategy === "offline"
 				? undefined
 				: new PartialDiscoveryLandings(async (configured, builtIn) => {
-						await this.#landDiscoveryPass(
-							configured,
-							builtIn,
-							{ rows: builtIn.models, replace: false },
-							undefined,
-						);
+						await this.#landDiscoveryPass(configured, builtIn, { discovery: builtIn, replace: false }, undefined);
 						this.#scheduleMirrorFlush();
 					});
 		const startup = credentialScoped?.startup;
@@ -3543,7 +3538,7 @@ export class ModelRegistry {
 		await this.#landDiscoveryPass(
 			configuredDiscoveryResults,
 			builtInDiscovery,
-			{ rows: allBuiltIn.models, replace: providerFilter === undefined },
+			{ discovery: allBuiltIn, replace: providerFilter === undefined },
 			startup,
 		);
 	}
@@ -3552,7 +3547,7 @@ export class ModelRegistry {
 	async #landDiscoveryPass(
 		configuredDiscoveryResults: readonly ConfiguredDiscoveryPassResult[],
 		builtInDiscovery: BuiltInDiscoveryResult,
-		metrics: { rows: readonly Model<Api>[]; replace: boolean },
+		metrics: { discovery: BuiltInDiscoveryResult; replace: boolean },
 		startup: StartupModelCachePass | undefined,
 	): Promise<void> {
 		this.#dropStaleRuntimeDiscoveries(builtInDiscovery);
@@ -3696,17 +3691,20 @@ export class ModelRegistry {
 
 	/**
 	 * Lands discovery results: replaces the runtime layer of every provider they
-	 * touch and recomposes the catalog, in one synchronous step. `metrics` are the
-	 * rows to read catalog metrics from; a full pass replaces the known ones.
+	 * touch and recomposes the catalog, in one synchronous step. `metrics` holds
+	 * the rows to read catalog metrics from, including those of providers that landed
+	 * early; a full pass replaces the known metrics.
 	 */
 	#landRuntimeDiscoveries(
 		configuredDiscoveryResults: readonly ConfiguredDiscoveryPassResult[],
 		builtInDiscovery: BuiltInDiscoveryResult,
-		metrics: { rows: readonly Model<Api>[]; replace: boolean },
+		metrics: { discovery: BuiltInDiscoveryResult; replace: boolean },
 		references: PreparedDiscoveryReferences,
 		startup: StartupModelCachePass | undefined,
 	): void {
-		this.#captureCatalogMetrics(metrics.rows, metrics.replace);
+		// The pass's own drop misses a provider that landed early and changed hooks since.
+		this.#dropStaleRuntimeDiscoveries(metrics.discovery);
+		this.#captureCatalogMetrics(metrics.discovery.models, metrics.replace);
 		const { discovered, replacedConfiguredProviders, touchedProviders } = this.#runtimeDiscoveryLanding(
 			configuredDiscoveryResults,
 			builtInDiscovery,

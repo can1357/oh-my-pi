@@ -779,6 +779,59 @@ describe("ModelRegistry runtime provider registration", () => {
 		});
 	}
 
+	const scored = (provider: string, id: string, int: number) => ({
+		...spec(id),
+		int,
+		provider,
+		api: "openai-completions" as const,
+		baseUrl: runtimeUrl,
+	});
+
+	test("a score from a handed-over discoverModels hook does not override the new owner's", async () => {
+		const provider = "groq";
+		await authStorage.credentials.set(provider, { type: "api_key", key: "groq-key" });
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const discoverOld = async () => {
+			started.resolve();
+			await release.promise;
+			return [scored(provider, "scored-model", 90)];
+		};
+		register(provider, { discoverModels: discoverOld }, "ext://old-owner");
+		const refresh = registry.refreshProvider(provider, "online");
+		await started.promise;
+		register(provider, { discoverModels: async () => [scored(provider, "scored-model", 50)] }, "ext://new-owner");
+		release.resolve();
+		await refresh;
+		await registry.refreshProvider(provider, "online");
+		expect(registry.find(provider, "scored-model")?.int).toBe(50);
+	});
+
+	test("a full pass drops the score of a hook handed over after its rows landed early", async () => {
+		for (const provider of ["groq", "cerebras"])
+			await authStorage.credentials.set(provider, { type: "api_key", key: "provider-key" });
+		const release = Promise.withResolvers<void>();
+		const discoverSlow = async () => {
+			await release.promise;
+			return [scored("cerebras", "slow-model", 70)];
+		};
+		register("groq", { discoverModels: async () => [scored("groq", "scored-model", 90)] }, "ext://old-owner");
+		register("cerebras", { discoverModels: discoverSlow }, "ext://slow");
+		const landedEarly = Promise.withResolvers<void>();
+		const unsubscribe = registry.onCatalogLanded(() => {
+			if (registry.find("groq", "scored-model")) landedEarly.resolve();
+		});
+		const refresh = registry.refresh("online");
+		await landedEarly.promise;
+		unsubscribe();
+		register("groq", { discoverModels: async () => [scored("groq", "scored-model", 50)] }, "ext://new-owner");
+		release.resolve();
+		await refresh;
+		expect(registry.find("cerebras", "slow-model")?.int).toBe(70);
+		await registry.refreshProvider("groq", "online");
+		expect(registry.find("groq", "scored-model")?.int).toBe(50);
+	});
+
 	for (const provider of ["openai-codex", "kiro"]) {
 		test(`${provider} lands both hooks one source registers with different settings`, async () => {
 			await authStorage.credentials.set(provider, { type: "api_key", key: "provider-key" });
