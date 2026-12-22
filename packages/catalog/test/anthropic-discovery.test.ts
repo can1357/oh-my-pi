@@ -1,7 +1,12 @@
-import { expect, it } from "bun:test";
+import { afterEach, expect, it, vi } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import * as bundledCatalog from "@oh-my-pi/pi-catalog/models";
 import { anthropicModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 it("discovers /v1/models from a bare host and merges vision for bundled and unbundled Claude", async () => {
 	const baseUrl = "https://api.anthropic.com";
@@ -29,6 +34,19 @@ it("discovers /v1/models from a bare host and merges vision for bundled and unbu
 	for (const id of [bundled, fresh]) {
 		expect(models?.find(model => model.id === id)).toMatchObject({ baseUrl, input: ["text", "image"] });
 	}
+});
+
+it("keeps a bundled Claude model text-only when /v1/models reports image input", async () => {
+	const [model] = bundledCatalog.getBundledModels("anthropic");
+	vi.spyOn(bundledCatalog, "getBundledModels").mockReturnValue([{ ...model!, input: ["text"] }]);
+	const fetch: FetchImpl = async input =>
+		String(input).endsWith("/v1/models")
+			? Response.json({
+					data: [{ type: "model", id: model!.id, capabilities: { image_input: { supported: true } } }],
+				})
+			: new Response(null, { status: 404 });
+	const models = await anthropicModelManagerOptions({ apiKey: "sk-ant-test", fetch }).fetchDynamicModels?.();
+	expect(models?.map(({ id, input }) => ({ id, input }))).toEqual([{ id: model!.id, input: ["text"] }]);
 });
 
 it("fills the limits and image input no catalog has yet from /v1/models", async () => {

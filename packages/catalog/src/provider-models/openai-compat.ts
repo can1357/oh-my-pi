@@ -5159,6 +5159,7 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 					.then(payload => mapAnthropicModelsDev(payload, baseUrl))
 					.catch(() => []);
 				const references = buildAnthropicReferenceMap(modelsDevModels);
+				const bundledIds = new Set(getBundledModels("anthropic").map(model => model.id));
 				return fetchOpenAICompatibleModels({
 					api: "anthropic-messages",
 					provider: "anthropic",
@@ -5174,9 +5175,11 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 							api: "anthropic-messages",
 							provider: "anthropic",
 							baseUrl,
-							input: known.input.includes("image")
-								? known.input
-								: anthropicInputCapabilities(entry.capabilities),
+							// A bundled row states its modalities; models.dev may have left them out.
+							input:
+								bundledIds.has(defaults.id) || known.input.includes("image")
+									? known.input
+									: anthropicInputCapabilities(entry.capabilities),
 							contextWindow: known.contextWindow ?? toPositiveNumber(entry.max_input_tokens, null),
 							maxTokens: known.maxTokens ?? toPositiveNumber(entry.max_tokens, null),
 						};
