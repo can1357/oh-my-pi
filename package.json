@@ -133,6 +133,8 @@
 		"publish": "bun run prepublishOnly && npm publish -ws --access public",
 		"publish:dry": "bun run prepublishOnly && npm publish -ws --access public --dry-run",
 		"release": "bun scripts/release.ts",
+		"release:prep": "bun run gen:compat && bun run --parallel gen:models release:changelogs",
+		"release:changelogs": "bun run fix:changelogs && bun run gen:changelog",
 		"gen:prompts": "bun scripts/gen-prompts.ts",
 		"gen:compat": "bun --cwd=packages/catalog run gen:compat",
 		"gen:models": "bun --cwd=packages/catalog run gen:models",
