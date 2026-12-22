@@ -182,6 +182,8 @@ export interface RefusalRun {
 export interface ToolGuardCall {
 	toolCallId: string;
 	tool: AgentTool;
+	/** The native built-in of `tool`'s name, which `tool` can hand the call to when it is an extension's replacement. */
+	native?: AgentTool;
 	/** The arguments that run, secrets restored; only local checks read them. */
 	args: unknown;
 	/** What a judge may see of `args`, configured secrets masked; `args` when unset. */
@@ -952,6 +954,11 @@ export class ExtensionRunner {
 	/** Whether a native built-in of `name` is available to delegate to. */
 	hasNativeTool(name: string): boolean {
 		return this.#nativeToolResolver?.(name) !== undefined;
+	}
+
+	/** The native built-in of `name`, whether or not an extension replaces it. */
+	getNativeTool(name: string): AgentTool | undefined {
+		return this.#nativeToolResolver?.(name)?.tool;
 	}
 
 	/** Guidance a same-name replacement inherits from the native `name` tool it can delegate to. */

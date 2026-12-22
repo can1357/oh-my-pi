@@ -701,6 +701,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				{
 					toolCallId,
 					tool: this.tool,
+					native: this.runner.getNativeTool?.(this.tool.name),
 					args: resolvedArgs,
 					judgmentArgs: observableArgs,
 					sanitizeText: secrets?.sanitizeText,

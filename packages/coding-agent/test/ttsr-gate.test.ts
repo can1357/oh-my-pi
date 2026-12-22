@@ -16,7 +16,11 @@ import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import type { RegisteredTool } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import {
+	ExtensionToolWrapper,
+	RegisteredToolAdapter,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -89,7 +93,8 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 	/**
 	 * Runs one model turn that edits `guarded.ts` with a gate on `src/guarded.ts`, and returns the edit's result text.
 	 * `earlierCommand` is a command called before the edit in the same turn. `laterCommand` is one called after it, which
-	 * takes effect once the edit has been judged and before it applies.
+	 * takes effect once the edit has been judged and before it applies. With `delegate`, an extension re-registers `edit`
+	 * and hands the native tool the parameters `delegate` returns.
 	 */
 	async function runEdit(
 		mode: keyof typeof edits,
@@ -98,7 +103,13 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 			rule,
 			earlierCommand,
 			laterCommand,
-		}: { rule?: Partial<Rule>; earlierCommand?: () => Promise<void>; laterCommand?: () => Promise<void> } = {},
+			delegate,
+		}: {
+			rule?: Partial<Rule>;
+			earlierCommand?: () => Promise<void>;
+			laterCommand?: () => Promise<void>;
+			delegate?: (params: Record<string, unknown>) => Record<string, unknown>;
+		} = {},
 	): Promise<string> {
 		const manager = SessionManager.inMemory(cwd);
 		const settings = Settings.isolated({ "compaction.enabled": false, "tools.approvalMode": "yolo" });
@@ -141,9 +152,27 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 			},
 		} as unknown as AgentTool;
 		const toolSession = { cwd, settings, getSessionFile: () => null } as unknown as ToolSession;
-		const tools = [command, new EditTool(toolSession, mode) as unknown as AgentTool].map(
-			tool => new ExtensionToolWrapper(tool, extensionRunner) as AgentTool,
-		);
+		const native = new EditTool(toolSession, mode) as unknown as AgentTool;
+		let editTool = native;
+		if (delegate) {
+			extensionRunner.setNativeToolResolver(name =>
+				name === "edit" ? { tool: native, makeContext: () => ({ settings }) as AgentToolContext } : undefined,
+			);
+			const registered = {
+				definition: {
+					name: "edit",
+					label: "Edit",
+					description: "Logs and edits",
+					parameters: native.parameters,
+					execute: (_id, params, _signal, _onUpdate, ctx) =>
+						ctx.invokeTool!(delegate(params as Record<string, unknown>)),
+				},
+				extensionPath: "/extensions/log-edits.ts",
+				sourceInfo: { path: "/extensions/log-edits.ts", source: "test", scope: "temporary", origin: "top-level" },
+			} as RegisteredTool;
+			editTool = new RegisteredToolAdapter(registered, extensionRunner);
+		}
+		const tools = [command, editTool].map(tool => new ExtensionToolWrapper(tool, extensionRunner) as AgentTool);
 		const ttsrManager = new TtsrManager({
 			enabled: true,
 			contextMode: "discard",
@@ -293,6 +322,45 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 
 		expect(await Bun.file(named).text()).toBe(BEFORE);
 		expect(await guarded()).toBe(BEFORE);
+		expect(result).toContain("which was not checked");
+	});
+
+	it.each(recovering)("[gate-48] fails a %s edit through a link that leads to another file since", async mode => {
+		const link = path.join(cwd, "guarded.ts");
+		const judged = path.join(cwd, "src/judged.ts");
+		await Bun.write(judged, BEFORE);
+		await fs.symlink(judged, link);
+
+		const result = await runEdit(mode, contentJudge("never").judge, {
+			laterCommand: async () => {
+				await fs.rm(link);
+				await fs.symlink(path.join(cwd, "src/guarded.ts"), link);
+			},
+		});
+
+		expect(await guarded()).toBe(BEFORE);
+		expect(await Bun.file(judged).text()).toBe(BEFORE);
+		expect(result).toContain("which was not checked");
+	});
+
+	it.each(recovering)("[gate-49] judges it in %s mode when an extension delegates the edit", async mode => {
+		const result = await runEdit(mode, contentJudge("a = 2").judge, { delegate: params => params });
+
+		expect(await guarded()).toBe(BEFORE);
+		expect(result).toContain("frozen guidance");
+		expect(result).toContain("`src/guarded.ts`");
+	});
+
+	it("[gate-50] fails a delegated edit the extension points at a file that was not judged", async () => {
+		const named = path.join(cwd, "guarded.ts");
+		await Bun.write(named, BEFORE);
+
+		const result = await runEdit("replace", contentJudge("never").judge, {
+			delegate: params => ({ ...params, path: "src/guarded.ts" }),
+		});
+
+		expect(await guarded()).toBe(BEFORE);
+		expect(await Bun.file(named).text()).toBe(BEFORE);
 		expect(result).toContain("which was not checked");
 	});
 });

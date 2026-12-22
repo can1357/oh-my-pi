@@ -96,7 +96,7 @@ interface OutputVerdict {
 /** What a gate judges of one call: its tool, arguments and id, the name the model called it by, and its batch's earlier calls. */
 export type GatedCall = Pick<
 	ToolGuardCall,
-	"toolCallId" | "tool" | "args" | "judgmentArgs" | "name" | "earlier" | "sanitizeText" | "onTargets"
+	"toolCallId" | "tool" | "native" | "args" | "judgmentArgs" | "name" | "earlier" | "sanitizeText" | "onTargets"
 >;
 
 /** Capabilities the TTSR coordinator borrows from its owning session. */
@@ -761,9 +761,11 @@ export class TtsrCoordinator {
 		const manager = this.#manager;
 		if (!manager?.hasGateRules()) return { covered: false };
 		let targets: EditTarget[] = [];
-		const { tool } = call;
-		if (isRecord(call.args) && findsTargets(tool)) {
-			const earlier = call.earlier?.(fileOrder("write", tool.touchedFiles(call.args)));
+		// An extension's replacement can hand the call to the native tool, which then finds the files.
+		const { tool, native } = call;
+		const finder = findsTargets(tool) ? tool : findsTargets(native) ? native : undefined;
+		if (isRecord(call.args) && finder) {
+			const earlier = call.earlier?.(fileOrder("write", finder.touchedFiles(call.args)));
 			if (earlier) {
 				await earlier;
 				// Inspections are memoized per arguments object, and approval already made one: copies are inspected anew.
@@ -776,7 +778,7 @@ export class TtsrCoordinator {
 				};
 			}
 			const { args } = call;
-			targets = await untilAborted(signal, () => tool.findTargets(args));
+			targets = await untilAborted(signal, () => finder.findTargets(args));
 			call.onTargets?.(targets);
 		}
 		const toolCall: ToolCall = {
@@ -795,7 +797,7 @@ export class TtsrCoordinator {
 		const verdicts = await Promise.all(
 			this.#inspector
 				.gateOutputs(toolCall, call.tool, call.judgmentArgs)
-				.map(output => this.#inspector.withTargets(output, targets, call.sanitizeText))
+				.map(output => this.#inspector.withTargets(output, targets, call.sanitizeText, finder !== tool))
 				.map(output => this.#gateOutput(manager, output, signal, deadline, toolAliases)),
 		);
 		// Prefiltering or a judge-less rule settles without waiting on the signal: an abort in

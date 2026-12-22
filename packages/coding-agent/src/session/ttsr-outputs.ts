@@ -231,23 +231,25 @@ export class TtsrToolInspector {
 
 	/**
 	 * `output` once the call's `targets` are known: one about a path the edit recovers to another file also matches as
-	 * that file, which its subject then names, masked by `sanitizeText`.
+	 * that file, which its subject then names, masked by `sanitizeText`. With `whole`, the output is about the whole
+	 * call, and so about every target, whether or not its context names the path.
 	 */
 	withTargets(
 		{ output, judged }: GateOutput,
 		targets: EditTarget[],
 		sanitizeText: ((text: string) => string) | undefined,
+		whole: boolean,
 	): GateOutput {
 		const filePaths = output.context.filePaths ?? [];
-		const files = targets.flatMap(({ path, file }) =>
-			file !== undefined &&
-			file !== path &&
-			this.#normalizePathCandidates(path).some(candidate => filePaths.includes(candidate))
-				? [file]
-				: [],
-		);
-		if (files.length === 0) return { output, judged };
-		const written = files.map(file => `\`${sanitizeText?.(file) ?? file}\``).join(", ");
+		const written = new Set<string>();
+		for (const { path, file } of targets) {
+			if (file === undefined) continue;
+			const named = this.#normalizePathCandidates(path).some(candidate => filePaths.includes(candidate));
+			if (named ? file !== path : whole) written.add(file);
+		}
+		if (written.size === 0) return { output, judged };
+		const files = [...written];
+		const names = files.map(file => `\`${sanitizeText?.(file) ?? file}\``).join(", ");
 		return {
 			output: {
 				...output,
@@ -256,7 +258,7 @@ export class TtsrToolInspector {
 					filePaths: [...filePaths, ...files.flatMap(file => this.#normalizePathCandidates(file))],
 				},
 			},
-			judged: { ...judged, subject: `${judged.subject} (writes ${written})` },
+			judged: { ...judged, subject: `${judged.subject} (writes ${names})` },
 		};
 	}
 
