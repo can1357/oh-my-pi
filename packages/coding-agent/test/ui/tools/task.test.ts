@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import * as os from "node:os";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import "../../../src/ui/styles/tools/task";
+import "../../../src/ui/tools/task";
 import { ToolCall } from "../../../src/ui/transcript/tool-block";
 import { plainToolRows } from "./screens";
 

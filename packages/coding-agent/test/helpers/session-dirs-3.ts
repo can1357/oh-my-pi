@@ -69,7 +69,7 @@ export function assistant(
 		api: "anthropic-messages",
 		provider: "anthropic",
 		model: "claude-sonnet-4-5",
-		usage: ZERO_USAGE,
+		usage: structuredClone(ZERO_USAGE),
 		stopReason: "stop",
 		timestamp: 1,
 		...overrides,
