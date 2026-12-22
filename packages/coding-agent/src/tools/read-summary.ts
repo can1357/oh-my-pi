@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { type SummaryResult, summarizeCodeAsync } from "@oh-my-pi/pi-natives";
+import { type SummaryResult, summarizeCodeAsync, wasmGrammarFor } from "@oh-my-pi/pi-natives";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { isMarkdownPath } from "../utils/lang-from-path";
 import type { ToolSession } from "../sdk";
@@ -26,6 +26,53 @@ export const MAX_SUMMARY_LINES = 20_000;
 /** Prose files (Markdown flavors and plain text) skip summarization unless `read.summarize.prose` opts them in. */
 export function isProseSummaryPath(filePath: string): boolean {
 	return isMarkdownPath(filePath) || path.extname(filePath).toLowerCase() === ".txt";
+}
+
+// Built-in extensionless names from crates/ast/src/language/mod.rs. Wasm names
+// are available through wasmGrammarFor even before the grammar is installed.
+const SHELL_PROFILES = new Set([
+	"zshrc",
+	"zshenv",
+	"zprofile",
+	"zlogin",
+	"zlogout",
+	"zsh_aliases",
+	"bashrc",
+	"bash_profile",
+	"bash_login",
+	"bash_logout",
+	"bash_aliases",
+	"profile",
+	"kshrc",
+	"mkshrc",
+	"shrc",
+]);
+
+/** Recognize direct interpreters and the simple env and env -S forms without evaluating arguments. */
+function shebangLanguage(filePath: string, code: string): string | undefined {
+	if (!code.startsWith("#!") || path.extname(filePath)) return undefined;
+	const stem = path.basename(filePath.trimEnd()).replace(/^\./, "");
+	if (SHELL_PROFILES.has(stem) || wasmGrammarFor({ path: filePath })) return undefined;
+
+	const [line] = code.split(/[\r\n]/, 1);
+	const [command, arg, splitArg] = line
+		.slice(2)
+		.trim()
+		.split(/[ \t]+/, 3);
+	let interpreter = command;
+	if (path.posix.basename(command) === "env") {
+		interpreter = arg;
+		if (arg?.startsWith("-S")) {
+			const word = arg.slice(2) || splitArg;
+			interpreter = word?.replace(/^(["'])(.+)\1$/, "$2");
+		}
+	}
+	if (!interpreter || interpreter.startsWith("-") || /[='"$\\]/.test(interpreter)) return undefined;
+	const name = path.posix.basename(interpreter);
+	if (/^python(?:[23](?:\.\d+)?)?$/.test(name)) return "python";
+	if (name === "node" || name === "nodejs") return "javascript";
+	if (name === "sh" || name === "bash" || name === "dash" || name === "ksh" || name === "zsh") return "bash";
+	return undefined;
 }
 
 export function routeReadThroughBridge(
@@ -72,9 +119,10 @@ export async function trySummarize(
 		const cacheKey = `${absolutePath}\0${Bun.hash(code)}\0${Object.values(folds).join(",")}`;
 		const memoized = cache.get(cacheKey);
 		if (memoized !== undefined) return memoized || null;
-		await ensureGrammar({ path: absolutePath });
+		const grammar = { path: absolutePath, lang: shebangLanguage(absolutePath, code) };
+		await ensureGrammar(grammar);
 		throwIfAborted(signal);
-		const result = await summarizeCodeAsync({ code, path: absolutePath, ...folds });
+		const result = await summarizeCodeAsync({ code, ...grammar, ...folds });
 		const usable = result.parsed && result.elided ? result : false;
 		cache.set(cacheKey, usable);
 		return usable || null;

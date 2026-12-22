@@ -4,6 +4,7 @@
 
 ### Added
 
+- `read` can now summarize extensionless shell, Python and Node.js scripts using the interpreter named in their shebang ([#22687](https://github.com/can1357/oh-my-pi/pull/22687) by [@pasmud](https://github.com/pasmud)).
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 
 ### Changed
