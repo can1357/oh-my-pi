@@ -911,6 +911,7 @@ const MaterializedModel = type({
 	reasoning: "boolean",
 	input: "('text' | 'image' | 'audio')[] > 0",
 	"headers?": "undefined",
+	"advertisedChatApis?": type("string[]").or("undefined"),
 	supportsComputerUseConfig: "boolean | null",
 	contextWindow: "number > 0 | null",
 	maxTokens: "number > 0 | null",

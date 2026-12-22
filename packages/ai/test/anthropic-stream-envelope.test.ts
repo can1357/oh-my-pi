@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { type AnthropicOptions, convertAnthropicMessages, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
-import { AnthropicMessages, type AnthropicRequestOptions } from "@oh-my-pi/pi-ai/providers/anthropic-client";
+import {
+	AnthropicMessages,
+	AnthropicMessagesClient,
+	type AnthropicRequestOptions,
+} from "@oh-my-pi/pi-ai/providers/anthropic-client";
 import type {
 	ToolSearchToolResultBlockParam,
 	WebSearchToolResultBlockParam,
@@ -38,6 +42,7 @@ import {
 	toRequest,
 	wholeBlock,
 } from "./helpers/tai10-anthropic";
+import { captureFetch } from "./helpers/uai9";
 
 const umansModel: Model<"anthropic-messages"> = buildModel({
 	id: "umans-kimi-k2.7",
@@ -168,6 +173,61 @@ afterEach(() => {
 });
 
 withOfficialAnthropicEndpoint();
+describe("discovered Messages roots", () => {
+	const root = "https://gateway.example/v3/compat";
+	const reply = () => new Response(textFrames("ok").join(""), { headers: { "content-type": "text/event-stream" } });
+	const gatewayModel = (suffix: string, advertised: boolean | "other") =>
+		withCompat(
+			{},
+			{
+				id: "gateway-model",
+				provider: "custom-gateway",
+				baseUrl: root + suffix,
+				advertisedChatApis: advertised
+					? [advertised === "other" ? "openai-responses" : "anthropic-messages"]
+					: undefined,
+			},
+		);
+
+	it.each([
+		["/", true, false, "/messages"],
+		["/v1/", true, false, "/v1/messages"],
+		["/", false, false, "/v1/messages"],
+		["/", "other", false, "/v1/messages"],
+		["/", true, true, "/messages?beta=true"],
+	] as const)("routes %s with advertised=%s and OAuth=%s", async (suffix, advertised, isOAuth, expected) => {
+		const { fetch, requests } = captureFetch(reply);
+		const { result } = await run({ apiKey: "test-key", isOAuth, fetch }, gatewayModel(suffix, advertised));
+		expect(result.stopReason).toBe("stop");
+		expect(requests.map(request => request.url)).toEqual([root + expected]);
+		expect(requests[0].headers.get("authorization")).toBe("Bearer test-key");
+	});
+
+	it("uses the advertised root for prewarm and respects an injected client's root", async () => {
+		const { fetch, requests } = captureFetch(() =>
+			requests.length === 1
+				? Response.json({
+						id: "msg_prewarm",
+						type: "message",
+						role: "assistant",
+						content: [],
+						stop_reason: "max_tokens",
+						usage: { input_tokens: 1, output_tokens: 0 },
+					})
+				: reply(),
+		);
+		const target = gatewayModel("", true);
+		const prewarm = await run({ apiKey: "test-key", prewarm: true, fetch }, target);
+		expect(prewarm.result.stopReason).toBe("length");
+		const client = new AnthropicMessagesClient({ baseURL: "https://injected.example", apiKey: "own-key", fetch });
+		const injected = await run({ apiKey: "test-key", client }, target);
+		expect(injected.result.stopReason).toBe("stop");
+		expect(requests.map(request => request.url)).toEqual([
+			`${root}/messages`,
+			"https://injected.example/v1/messages",
+		]);
+	});
+});
 
 describe("Anthropic refusal timeline", () => {
 	it("retains every observed SSE frame through refusal, with UTF-16 lengths but no payloads", async () => {

@@ -89,6 +89,22 @@ it("reads a third-party fast-mode SKU's fallback at the endpoint the encoder key
 	});
 });
 
+it("reads learned fast-mode fallback at the advertised request root", () => {
+	const target = testModel({
+		id: "claude-opus-4-7-fast",
+		api: "anthropic-messages",
+		provider: "acme",
+		baseUrl: "https://gateway.example/v1",
+		advertisedChatApis: ["anthropic-messages"],
+	});
+	const state = new Map<string, ProviderSessionState>();
+	state.set(`anthropic-messages:${target.baseUrl}\u0000${target.id}`, {
+		fastModeDisabled: true,
+		close() {},
+	} as ProviderSessionState);
+	expect(isAnthropicFastModeFallbackDisabled(state, target)).toBe(true);
+});
+
 it("clears only fast-mode learning and does not materialize an unused session", () => {
 	const map = new Map<string, ProviderSessionState>();
 	clearAnthropicFastModeFallback(map);

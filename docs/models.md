@@ -872,7 +872,9 @@ can omit `api`. When providers return several supported endpoints, OMP prefers R
 Completions, then Anthropic Messages. When endpoint metadata is missing or unrecognized, the fallback API is
 Chat Completions (or the default implied by `type`).
 
-An explicit provider `api` pins the route, and `modelOverrides` can pin an individual API.
+An explicit provider `api` pins the default route, subject to the backend type's discovery policy, and
+`modelOverrides` can pin an individual API. If that policy requires an API absent from the recognized
+advertised chat endpoints, the model is omitted. Known non-chat endpoints use their matching runner when supported.
 
 `discovery.injectV1: false` treats the configured URL as the complete API root. Reported
 `max_model_len` wins over `context_length`. If both are absent, nested

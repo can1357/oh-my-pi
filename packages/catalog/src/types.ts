@@ -2035,6 +2035,8 @@ export interface Model<TApi extends Api = Api> {
 	 * publishes no per-model tier list.
 	 */
 	serviceTiers?: readonly string[];
+	/** Chat APIs advertised by discovery, retained for backend-aware routing. */
+	advertisedChatApis?: readonly Api[];
 	/** Preferred model to switch to when context promotion is triggered (model id or provider/id). */
 	contextPromotionTarget?: string;
 	/** Preferred model to use only for compaction (model id or provider/id); the active session model is unchanged. */

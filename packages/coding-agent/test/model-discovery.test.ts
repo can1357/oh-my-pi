@@ -12,6 +12,7 @@ import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-comple
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { writeEndpointTypeDetection } from "@oh-my-pi/pi-catalog/compat/endpoint-detection";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
 import { buildModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/reference";
@@ -43,6 +44,8 @@ import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings"
 import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { sse as responsesSse, toolEvents as responsesToolEvents } from "../../ai/test/fixtures/openai-responses-server";
+import { assistant, sseResponse } from "../../ai/test/helpers/uai5";
 import { saveEnv } from "./helpers/t-coding-agen-41";
 
 /** With either half of these set, Vertex rows are addressable and the catalog skips its URL check. */
@@ -2267,24 +2270,6 @@ describe("ModelRegistry runtime discovery", () => {
 		}
 	});
 
-	test("proxy discovery without a provider API routes each advertised endpoint and defaults unknown rows to chat", async () => {
-		writeRawModelsJson({ gw: { baseUrl: GW, auth: "none", discovery: { type: "proxy" } } });
-		const listing = routes({
-			[`${GW}/v1/models`]: {
-				data: [
-					{ id: "anthropic-row", supported_endpoint_types: ["anthropic"] },
-					{ id: "openai-row", supported_endpoint_types: ["openai"] },
-					{ id: "unknown-row" },
-				],
-			},
-		});
-		const registry = newRegistry(listing);
-		await registry.refreshProvider("gw", "online");
-		expect(registry.find("gw", "anthropic-row")?.api).toBe("anthropic-messages");
-		expect(registry.find("gw", "openai-row")?.api).toBe("openai-completions");
-		expect(registry.find("gw", "unknown-row")?.api).toBe("openai-completions");
-	});
-
 	test("proxy discovery derives the context window from nested token limits before clamping the output cap", async () => {
 		const endpoints = { supported_endpoint_types: ["openai"] };
 		const models = await discoverRows(
@@ -2772,62 +2757,84 @@ describe("ModelRegistry runtime discovery", () => {
 			.sort();
 	}
 
-	test("an unpinned gateway prefers Responses over Chat Completions in either endpoint order", async () => {
-		writeRawModelsJson({ gw: { baseUrl: GW, auth: "none", discovery: { type: "openai-models-list" } } });
-		const listing = routes({
-			[`${GW}/v1/models`]: {
-				data: [
-					{ id: "chat-first", preferred_endpoints: ["/chat/completions", "/responses"] },
-					{ id: "responses-first", preferred_endpoints: ["/responses", "/chat/completions"] },
-				],
-			},
+	async function expectGatewayRequest(model: Model, path: string) {
+		const fetch = routes({
+			"*": () =>
+				model.transport === "pi-native"
+					? sseResponse([
+							{
+								type: "done",
+								reason: "stop",
+								message: assistant([], { api: model.api, provider: model.provider, model: model.id }),
+							},
+						])
+					: new Response("unauthorized", { status: 401 }),
 		});
-		const registry = newRegistry(listing);
-		await registry.refreshProvider("gw", "online");
-		expect(registry.find("gw", "chat-first")?.api).toBe("openai-responses");
-		expect(registry.find("gw", "responses-first")?.api).toBe("openai-responses");
-	});
+		await streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "Hi", timestamp: 1 }] },
+			{
+				apiKey: "test-key",
+				fetch,
+				preferWebsockets: false,
+			},
+		).result();
+		expect(fetch.calls.map(call => call.url)).toEqual([`${GW}${path}`]);
+		expect(auth(fetch.calls)).toEqual(["Bearer test-key"]);
+		expect(fetch.calls[0].headers.get("x-api-key")).toBeNull();
+	}
 
-	test("automatic gateway routing respects endpoints, pins, output tasks and metadata-less models", async () => {
-		const rows = [
-			{ id: "both-a", preferred_endpoints: ["/chat/completions", "/responses"] },
-			{ id: "both-b", preferred_endpoints: ["/responses", "/chat/completions"] },
-			{ id: "responses", preferred_endpoints: ["/responses"] },
-			{ id: "chat", preferred_endpoints: ["/chat/completions"] },
-			{ id: "messages", preferred_endpoints: ["/messages"] },
-			{ id: "missing" },
-			{ id: "unknown", preferred_endpoints: ["/other"] },
-			{ id: "malformed", preferred_endpoints: "/responses" },
-			{ id: "embed", output: ["embedding"], preferred_endpoints: ["/responses"] },
+	test("gateway prefers Responses without API pins and respects overrides, tasks and missing metadata", async () => {
+		const cases: Array<[string, unknown, Api | undefined, ModelKind?, Json?]> = [
+			["both-a", ["/chat/completions", "/responses"], "openai-completions"],
+			["both-b", ["/responses", "/chat/completions"], "anthropic-messages"],
+			["responses", ["/responses"], "openai-responses"],
+			["chat", ["/chat/completions"], "openai-completions"],
+			["messages", ["/messages"], "anthropic-messages"],
+			["missing", undefined, "openai-completions"],
+			["unknown", ["/other"], "openai-completions"],
+			["empty", [], "openai-completions"],
+			["unusable", [null, 42], "openai-completions"],
+			["malformed", "/responses", "openai-completions"],
+			["embed", ["/responses"], "openai-embeddings", "embedding", { output: ["embedding"] }],
+			["endpoint-embed", ["/embeddings"], "openai-embeddings", "embedding"],
+			["forced-embedding", ["/embeddings"], "openai-completions"],
+			["endpoint-image", ["/images/edits", "/images/generations"], "openai-images", "image"],
+			["endpoint-speech", ["/audio/speech"], "openai-speech", "tts"],
+			["endpoint-transcription", ["/audio/transcriptions"], "openai-transcriptions", "stt"],
+			["endpoint-decision", ["/decisions"], undefined],
+			["chat-and-embedding", ["/embeddings", "/responses"], "openai-responses"],
+			["only-rerank", ["/rerank"], undefined],
+			["override-rerank", ["/rerank"], "openai-responses"],
+			["only-image-edit", ["/images/edits"], undefined],
+			["multiple-tasks", ["/embeddings", "/images/generations"], undefined],
 		];
+		const rows = cases.map(([id, preferred_endpoints, , , extra]) => ({ id, preferred_endpoints, ...extra }));
 		const listing = routes({ [`${GW}/v1/models`]: { data: rows } });
-		writeRawModelsJson({
+		const config = { baseUrl: GW, auth: "none", discovery: { type: "openai-models-list" } };
+		writeRawModelsJson({ gw: config });
+		const automatic = newRegistry(listing);
+		await automatic.refreshProvider("gw", "online");
+		for (const id of ["both-a", "both-b"]) expect(automatic.find("gw", id)?.api).toBe("openai-responses");
+
+		rewriteModelsJson({
 			gw: {
-				baseUrl: GW,
-				auth: "none",
-				discovery: { type: "openai-models-list" },
+				...config,
 				modelOverrides: {
 					"both-*": { api: "openai-completions" },
 					"both-b": { api: "anthropic-messages" },
+					"override-rerank": { api: "openai-responses" },
+					"forced-*": { api: "openai-completions" },
 				},
 			},
 		});
 		const registry = newRegistry(listing);
 		await registry.refreshProvider("gw", "online");
-		expect(registry.getError()).toBeUndefined();
-		for (const [id, api] of Object.entries({
-			"both-a": "openai-completions",
-			"both-b": "anthropic-messages",
-			responses: "openai-responses",
-			chat: "openai-completions",
-			messages: "anthropic-messages",
-			missing: "openai-completions",
-			unknown: "openai-completions",
-			malformed: "openai-completions",
-			embed: "openai-embeddings",
-		}))
-			expect(registry.find("gw", id)?.api).toBe(api);
-		expect(registry.find("gw", "embed")?.kind).toBe("embedding");
+		for (const [id, , api, kind] of cases) {
+			const model = registry.find("gw", id);
+			expect(model?.api).toBe(api);
+			if (kind) expect(model?.kind).toBe(kind);
+		}
 
 		rewriteModelsJson({
 			gw: provider(GW, "openai-models-list", {
@@ -2839,228 +2846,272 @@ describe("ModelRegistry runtime discovery", () => {
 		await pinned.refreshProvider("gw", "online");
 		expect(pinned.find("gw", "both-a")?.api).toBe("anthropic-messages");
 		expect(pinned.find("gw", "chat")?.api).toBe("openai-responses");
+		expect(pinned.find("gw", "endpoint-embed")?.api).toBe("anthropic-messages");
 	});
 
-	test("typed generic discovery keeps the advertised route over the engine's default", async () => {
-		writeRawModelsJson({
-			gw: { type: "llama.cpp", baseUrl: GW, auth: "none", discovery: { type: "openai-models-list" } },
-		});
+	test("typed generic discovery honors backend policy with and without a provider pin", async () => {
+		const config = { type: "llama.cpp", baseUrl: GW, auth: "none", discovery: { type: "openai-models-list" } };
+		writeRawModelsJson({ gw: config });
 		const listing = routes({
-			[`${GW}/v1/models`]: { data: [{ id: "qwen3-8b", preferred_endpoints: ["/responses"] }] },
-		});
-		const registry = newRegistry(listing);
-		await registry.refreshProvider("gw", "online");
-		expect(registry.find("gw", "qwen3-8b")).toMatchObject({
-			api: "openai-responses",
-			providerType: "llama.cpp",
-			baseUrl: `${GW}/v1`,
-		});
-	});
-
-	test("an explicit provider API retains the engine's existing discovery policy", async () => {
-		writeRawModelsJson({
-			gw: {
-				type: "llama.cpp",
-				api: "openai-responses",
-				baseUrl: GW,
-				auth: "none",
-				discovery: { type: "openai-models-list" },
+			[`${GW}/v1/models`]: {
+				data: [
+					{ id: "qwen3-8b", preferred_endpoints: ["/responses", "/chat/completions"] },
+					{ id: "qwen3-4b", preferred_endpoints: ["/responses"] },
+					{ id: "qwen3-1b", preferred_endpoints: ["/responses"] },
+					{ id: "plain-model" },
+				],
 			},
-		});
-		const listing = routes({
-			[`${GW}/v1/models`]: { data: [{ id: "qwen3-8b", preferred_endpoints: ["/responses"] }] },
 		});
 		const registry = newRegistry(listing);
 		await registry.refreshProvider("gw", "online");
 		expect(registry.find("gw", "qwen3-8b")).toMatchObject({
 			api: "openai-completions",
 			providerType: "llama.cpp",
+			baseUrl: `${GW}/v1`,
+		});
+		expect(registry.find("gw", "qwen3-4b")).toBeUndefined();
+		for (const current of [registry, newRegistry(offline)]) {
+			const model = current.find("gw", "plain-model")!;
+			expect(model).toMatchObject({ providerType: "llama.cpp", api: "openai-completions", baseUrl: GW });
+			await expectGatewayRequest(model, "/chat/completions");
+		}
+
+		rewriteModelsJson({
+			gw: {
+				...config,
+				modelOverrides: { "qwen3-4*": { api: "openai-responses" }, "qwen3-1b": { name: "Renamed" } },
+			},
+		});
+		const overridden = newRegistry(listing);
+		await overridden.refreshProvider("gw", "online");
+		for (const current of [overridden, newRegistry(offline)]) {
+			expect(current.find("gw", "qwen3-4b")?.api).toBe("openai-responses");
+			expect(current.find("gw", "qwen3-1b")).toBeUndefined();
+		}
+
+		rewriteModelsJson({ gw: { ...config, api: "openai-responses" } });
+		const pinned = newRegistry(listing);
+		await pinned.refreshProvider("gw", "online");
+		expect(pinned.find("gw", "qwen3-4b")).toMatchObject({
+			api: "openai-completions",
+			providerType: "llama.cpp",
 		});
 		const restored = newRegistry(offline);
 		await restored.refreshProvider("gw", "offline");
-		expect(restored.find("gw", "qwen3-8b")?.api).toBe("openai-completions");
+		expect(restored.find("gw", "qwen3-4b")?.api).toBe("openai-completions");
 	});
 
-	test("cached rows apply the current override rather than a previous API pin", async () => {
-		const config = (api: string) => ({
+	test("discovered and pi-native routes retain their respective roots after cache reload", async () => {
+		writeRawModelsJson({
+			gw: {
+				type: "vllm",
+				baseUrl: GW,
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+				models: [{ id: "configured" }],
+			},
+		});
+		const listing = routes({
+			[`${GW}/v1/models`]: {
+				data: [
+					{ id: "chat", preferred_endpoints: ["/chat/completions"] },
+					{ id: "messages", reasoning: false, preferred_endpoints: ["/messages"] },
+				],
+			},
+		});
+		const registry = newRegistry(listing);
+		await registry.refreshProvider("gw", "online");
+		for (const current of [registry, newRegistry(offline)]) {
+			expect(current.find("gw", "configured")?.baseUrl).toBe(GW);
+			for (const [id, api, path] of [
+				["chat", "openai-completions", "/v1/chat/completions"],
+				["messages", "anthropic-messages", "/v1/messages"],
+			] as const) {
+				const model = current.find("gw", id)!;
+				expect(model).toMatchObject({ api, baseUrl: `${GW}/v1` });
+				await expectGatewayRequest(model, path);
+			}
+		}
+
+		rewriteModelsJson({
+			gw: { baseUrl: GW, auth: "none", transport: "pi-native", discovery: { type: "openai-models-list" } },
+		});
+		const nativeListing = routes({
+			[`${GW}/v1/models`]: { data: [{ id: "native", preferred_endpoints: ["/responses"] }] },
+		});
+		const native = newRegistry(nativeListing);
+		await native.refreshProvider("gw", "online");
+		for (const current of [native, newRegistry(offline)]) {
+			const model = current.find("gw", "native")!;
+			expect(model).toMatchObject({ transport: "pi-native", baseUrl: GW });
+			await expectGatewayRequest(model, "/v1/pi/stream");
+		}
+	});
+
+	test("late backend detection applies policy to live and cached advertised routes", async () => {
+		writeRawModelsJson({ gw: { baseUrl: GW, auth: "none", discovery: { type: "openai-models-list" } } });
+		const listing = routes({
+			[`${GW}/v1/models`]: {
+				data: [
+					{ id: "qwen3-8b", preferred_endpoints: ["/responses", "/chat/completions"] },
+					{ id: "qwen3-4b", preferred_endpoints: ["/responses"] },
+					{ id: "embedding", output_modalities: ["embedding"], preferred_endpoints: ["/embeddings"] },
+				],
+			},
+		});
+		const registry = newRegistry(listing);
+		await registry.refreshProvider("gw", "online");
+		expect(registry.find("gw", "qwen3-8b")?.api).toBe("openai-responses");
+		expect(registry.find("gw", "qwen3-4b")?.api).toBe("openai-responses");
+		writeEndpointTypeDetection("gw", GW, { type: "llama.cpp", checkedAt: Date.now() }, cacheDbPath);
+		const { id, name, input, cost } = localModel("gw", "probe-model");
+		for (const current of [registry, newRegistry(offline)]) {
+			current.registerProvider("gw", {
+				baseUrl: GW,
+				api: "openai-completions",
+				apiKey: "test-key",
+				models: [{ id, name, input, cost, contextWindow: 128_000, maxTokens: 8192 }],
+			});
+			await current.refresh("offline");
+			expect(current.find("gw", "qwen3-8b")).toMatchObject({ providerType: "llama.cpp", api: "openai-completions" });
+			expect(current.find("gw", "qwen3-4b")).toBeUndefined();
+			expect(current.find("gw", "embedding")).toMatchObject({
+				providerType: "llama.cpp",
+				kind: "embedding",
+				api: "openai-embeddings",
+			});
+		}
+	});
+
+	test("a retired variant alias pins a discovered route after cache reload", async () => {
+		writeRawModelsJson({
+			devin: {
+				baseUrl: GW,
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+				modelOverrides: { "claude-opus-5-low": { api: "openai-completions" } },
+			},
+		});
+		const listing = routes({
+			[`${GW}/v1/models`]: { data: [{ id: "claude-opus-5", preferred_endpoints: ["/embeddings"] }] },
+		});
+		const registry = newRegistry(listing);
+		await registry.refreshProvider("devin", "online");
+		for (const current of [registry, newRegistry(offline)])
+			expect(current.find("devin", "claude-opus-5")?.api).toBe("openai-completions");
+	});
+
+	test("gateway cache invalidates old rosters and reapplies current model overrides", async () => {
+		const config = (pinned: boolean) => ({
 			gw: {
 				baseUrl: GW,
 				auth: "none",
 				discovery: { type: "openai-models-list" },
-				modelOverrides: { model: { api } },
+				...(pinned ? { modelOverrides: { model: { api: "openai-completions" } } } : {}),
 			},
 		});
-		writeRawModelsJson(config("openai-completions"));
-		const listing = routes({ [`${GW}/v1/models`]: { data: [{ id: "model", preferred_endpoints: ["/responses"] }] } });
-		const registry = newRegistry(listing);
-		await registry.refreshProvider("gw", "online");
-		expect(registry.find("gw", "model")?.api).toBe("openai-completions");
-		rewriteModelsJson(config("anthropic-messages"));
-		const cached = newRegistry(offline);
-		await cached.refreshProvider("gw", "offline");
-		expect(cached.find("gw", "model")?.api).toBe("anthropic-messages");
-	});
-
-	test("automatic gateway routes survive cache reload and never reuse a pinned or older roster", async () => {
-		writeRawModelsJson({ gw: { baseUrl: GW, auth: "none", discovery: { type: "openai-models-list" } } });
-		cacheModels("gw:openai-models-list-context-v10", [localModel("gw", "stale")]);
-		cacheModels("gw:openai-models-list-context-v11-auto", [localModel("gw", "old-auto")]);
+		writeRawModelsJson(config(true));
+		cacheModels("gw:openai-models-list-context-v12-auto", [localModel("gw", "v12-auto")]);
 		cacheModels("gw:openai-models-list-context-v12-openai-completions", [localModel("gw", "pinned")]);
 		const listing = routes({
-			[`${GW}/v1/models`]: {
-				data: [{ id: "fresh", preferred_endpoints: ["/responses"] }, { id: "no-endpoint" }],
-			},
+			[`${GW}/v1/models`]: { data: [{ id: "model", preferred_endpoints: ["/responses"] }, { id: "no-endpoint" }] },
 		});
 		const registry = newRegistry(listing);
-		expect(registry.find("gw", "stale")).toBeUndefined();
-		expect(registry.find("gw", "old-auto")).toBeUndefined();
+		expect(registry.find("gw", "v12-auto")).toBeUndefined();
 		expect(registry.find("gw", "pinned")).toBeUndefined();
 		await registry.refreshProvider("gw", "online-if-uncached");
-		expect(registry.find("gw", "fresh")?.api).toBe("openai-responses");
+		expect(registry.find("gw", "model")?.api).toBe("openai-completions");
 		expect(registry.find("gw", "no-endpoint")?.api).toBe("openai-completions");
-		const restored = newRegistry(offline);
-		await restored.refreshProvider("gw", "offline");
-		expect(restored.find("gw", "fresh")?.api).toBe("openai-responses");
-		expect(restored.find("gw", "no-endpoint")?.api).toBe("openai-completions");
+		rewriteModelsJson(config(false));
+		const cached = newRegistry(offline);
+		await cached.refreshProvider("gw", "offline");
+		expect(cached.find("gw", "model")?.api).toBe("openai-responses");
+		expect(cached.find("gw", "no-endpoint")?.api).toBe("openai-completions");
 	});
 
-	test("gateway-selected APIs stream tool calls on the correct endpoints", async () => {
-		const rows = [
-			{
-				id: "response-model",
-				preferred_endpoints: ["/chat/completions", "/responses"],
-				reasoning: true,
-				supported_reasoning_levels: ["high"],
-			},
-			{ id: "chat-model", preferred_endpoints: ["/chat/completions"], reasoning: false },
-			{ id: "message-model", preferred_endpoints: ["/messages"], reasoning: false },
-		];
+	test("bare model-list roots send Messages to the advertised path, including after cache reload", async () => {
+		for (const root of [`${GW}/v3/compat`, `${GW}/v1`]) {
+			writeRawModelsJson({
+				gw: {
+					baseUrl: root,
+					auth: "none",
+					discovery: { type: "openai-models-list", injectV1: false },
+					modelOverrides: { "mixed-model": { api: "anthropic-messages" } },
+				},
+			});
+			const listing = routes({
+				[`${root}/models`]: {
+					data: [
+						{ id: "messages-model", reasoning: false, preferred_endpoints: ["/messages"] },
+						{ id: "mixed-model", reasoning: false, preferred_endpoints: ["/responses", "/messages"] },
+					],
+				},
+			});
+			const registry = newRegistry(listing);
+			await registry.refreshProvider("gw", "online");
+			const cached = newRegistry(offline);
+			await cached.refreshProvider("gw", "offline");
+			for (const current of [registry, cached]) {
+				for (const id of ["messages-model", "mixed-model"]) {
+					const model = current.find("gw", id)!;
+					expect(model.api).toBe("anthropic-messages");
+					await expectGatewayRequest(model, `${root.slice(GW.length)}/messages`);
+				}
+			}
+		}
+	});
+
+	test("gateway-selected Responses streams tool calls with reasoning", async () => {
 		writeRawModelsJson({
 			gw: { baseUrl: GW, apiKey: "test-gateway-key", discovery: { type: "openai-models-list" } },
 		});
-		const list = routes({ [`${GW}/v1/models`]: { data: rows } });
-		const registry = newRegistry(list);
-		await registry.refreshProvider("gw", "online");
-		expect(auth(list.to(`${GW}/v1/models`))).toEqual(["Bearer test-gateway-key"]);
-		const item = {
-			type: "function_call",
-			id: "fc_1",
-			call_id: "call_1",
-			name: "read",
-			arguments: '{"path":"a"}',
-			status: "completed",
-		};
-		const responseEvents = [
-			{ type: "response.created", response: { id: "resp_1" } },
-			{
-				type: "response.output_item.added",
-				output_index: 0,
-				item: { ...item, arguments: "", status: "in_progress" },
-			},
-			{ type: "response.function_call_arguments.delta", output_index: 0, item_id: item.id, delta: item.arguments },
-			{ type: "response.output_item.done", output_index: 0, item },
-			{
-				type: "response.completed",
-				response: {
-					id: "resp_1",
-					status: "completed",
-					output: [item],
-					usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
-				},
-			},
-		];
-		const chatEvents = [
-			{
-				id: "chat_1",
-				choices: [
+		const listing = routes({
+			[`${GW}/v1/models`]: {
+				data: [
 					{
-						index: 0,
-						delta: {
-							role: "assistant",
-							tool_calls: [
-								{ index: 0, id: "call_1", type: "function", function: { name: "read", arguments: '{"path":' } },
-							],
-						},
+						id: "response-model",
+						preferred_endpoints: ["/chat/completions", "/responses"],
+						reasoning: true,
+						supported_reasoning_levels: ["high"],
 					},
 				],
 			},
-			{
-				id: "chat_1",
-				choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '"a"}' } }] } }],
-			},
-			{ id: "chat_1", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
-		];
-		const messageEvents = [
-			{ type: "message_start", message: { id: "msg_1", usage: { input_tokens: 1, output_tokens: 0 } } },
-			{
-				type: "content_block_start",
-				index: 0,
-				content_block: { type: "tool_use", id: "call_1", name: "read", input: {} },
-			},
-			{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"path":"a"}' } },
-			{ type: "content_block_stop", index: 0 },
-			{ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 1 } },
-			{ type: "message_stop" },
-		];
+		});
+		const registry = newRegistry(listing);
+		await registry.refreshProvider("gw", "online");
+		expect(auth(listing.to(`${GW}/v1/models`))).toEqual(["Bearer test-gateway-key"]);
 		const requests: Array<{ url: string; headers: Headers; body: Json }> = [];
 		const fetch: FetchImpl = async (input, init) => {
-			const url = String(input);
-			requests.push({ url, headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) as Json });
-			const events = url.endsWith("/responses")
-				? responseEvents
-				: url.endsWith("/chat/completions")
-					? chatEvents
-					: messageEvents;
-			return new Response(
-				events
-					.map(
-						event =>
-							`${events === messageEvents && "type" in event ? `event: ${event.type}\n` : ""}data: ${JSON.stringify(event)}\n\n`,
-					)
-					.join("") + (events === chatEvents ? "data: [DONE]\n\n" : ""),
-				{ headers: { "content-type": "text/event-stream" } },
-			);
-		};
-		const context = {
-			messages: [{ role: "user" as const, content: "Read a", timestamp: 1 }],
-			tools: [
-				{
-					name: "read",
-					description: "Read a file",
-					parameters: schemaType({ path: "string" }),
-				},
-			],
-		};
-		for (const id of ["response-model", "chat-model", "message-model"]) {
-			const model = registry.find("gw", id)!;
-			const stream = streamSimple(model, context, {
-				apiKey: "runtime-key",
-				fetch,
-				reasoning: Effort.High,
-				preferWebsockets: false,
+			requests.push({
+				url: String(input),
+				headers: new Headers(init?.headers),
+				body: JSON.parse(String(init?.body)) as Json,
 			});
-			const events = [];
-			for await (const event of stream) events.push(event.type);
-			const result = await stream.result();
-			expect(events).toContain("toolcall_delta");
-			expect(events).toContain("toolcall_end");
-			expect(result.stopReason).toBe("toolUse");
-			expect(result.content.find(block => block.type === "toolCall")).toMatchObject({
-				name: "read",
-				arguments: { path: "a" },
-			});
-		}
-		expect(requests.map(({ url }) => url)).toEqual([
-			`${GW}/v1/responses`,
-			`${GW}/v1/chat/completions`,
-			`${GW}/v1/messages`,
-		]);
+			return responsesSse(responsesToolEvents("read", '{"path":"a"}', "resp_1", "call_1"));
+		};
+		const stream = streamSimple(
+			registry.find("gw", "response-model")!,
+			{
+				messages: [{ role: "user", content: "Read a", timestamp: 1 }],
+				tools: [{ name: "read", description: "Read a file", parameters: schemaType({ path: "string" }) }],
+			},
+			{ apiKey: "runtime-key", fetch, reasoning: Effort.High, preferWebsockets: false },
+		);
+		const events = [];
+		for await (const event of stream) events.push(event.type);
+		const result = await stream.result();
+		expect(events).toContain("toolcall_delta");
+		expect(events).toContain("toolcall_end");
+		expect(result.stopReason).toBe("toolUse");
+		expect(result.content.find(block => block.type === "toolCall")).toMatchObject({
+			name: "read",
+			arguments: { path: "a" },
+		});
+		expect(requests).toHaveLength(1);
+		expect(requests[0].url).toBe(`${GW}/v1/responses`);
+		expect(requests[0].headers.get("authorization")).toBe("Bearer runtime-key");
 		expect(requests[0].body.reasoning).toMatchObject({ effort: "high" });
-		for (const request of requests) {
-			expect(request.headers.get("authorization")).toBe("Bearer runtime-key");
-			expect(request.headers.get("x-api-key")).toBeNull();
-			expect(request.body.tools).toBeDefined();
-		}
+		expect(requests[0].body.tools).toBeDefined();
 	});
 
 	test("openai-models-list discovery routes explicit non-chat output modalities to their runner kind", async () => {

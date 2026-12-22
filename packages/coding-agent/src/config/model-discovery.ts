@@ -590,9 +590,7 @@ function extractLlamaCppInputCapabilities(payload: Record<string, unknown>): ("t
 function buildProviderModel(providerConfig: DiscoveryProviderConfig, spec: ModelSpec<Api>): Model<Api> {
 	const providerType = resolveProviderEndpointType(providerConfig.provider, providerConfig);
 	if (!providerType) return buildModel(spec);
-	return providerConfig.advertisedEndpoints
-		? buildModel({ ...spec, providerType })
-		: buildDiscoveredModel(spec, providerType);
+	return runnerApiKind(spec.api) ? buildModel({ ...spec, providerType }) : buildDiscoveredModel(spec, providerType);
 }
 
 export function discoverModelsByProviderType(
@@ -1230,13 +1228,48 @@ function extractReasoningEffortMap(
 	return effortMap;
 }
 
-/** Agentgateway's optional extension, not part of the OpenAI models schema. */
-function preferredEndpointApi(value: unknown): Api | undefined {
+function preferredEndpointApis(value: unknown): Api[] | undefined {
 	if (!Array.isArray(value)) return undefined;
-	if (value.includes("/responses")) return "openai-responses";
-	if (value.includes("/chat/completions")) return "openai-completions";
-	if (value.includes("/messages")) return "anthropic-messages";
-	return undefined;
+	let apis: Api[] | undefined;
+	if (value.includes("/responses")) (apis ??= []).push("openai-responses");
+	if (value.includes("/chat/completions")) (apis ??= []).push("openai-completions");
+	if (value.includes("/messages")) (apis ??= []).push("anthropic-messages");
+	return apis;
+}
+
+function preferredEndpointTask(value: unknown): { kind: ModelKind; api: Api } | null | undefined {
+	if (!Array.isArray(value)) return undefined;
+	let task: { kind: ModelKind; api: Api } | undefined;
+	let unsupported = false;
+	for (const endpoint of value) {
+		let candidate: { kind: ModelKind; api: Api } | undefined;
+		switch (endpoint) {
+			case "/embeddings":
+				candidate = { kind: "embedding", api: "openai-embeddings" };
+				break;
+			case "/images/generations":
+				candidate = { kind: "image", api: "openai-images" };
+				break;
+			case "/audio/speech":
+				candidate = { kind: "tts", api: "openai-speech" };
+				break;
+			case "/audio/transcriptions":
+				candidate = { kind: "stt", api: "openai-transcriptions" };
+				break;
+			case "/decisions":
+			case "/images/edits":
+			case "/messages/count_tokens":
+			case "/models/{model}:countTokens":
+			case "/models/{model}:generateContent":
+			case "/rerank":
+			case "/systemone":
+				unsupported = true;
+				break;
+		}
+		if (candidate && task && task.api !== candidate.api) return null;
+		if (candidate) task = candidate;
+	}
+	return task ?? (unsupported ? null : undefined);
 }
 
 export async function discoverOpenAIModelsList(
@@ -1373,9 +1406,13 @@ export async function discoverOpenAIModelsList(
 		// cannot serve (issue #13021). LM Studio lists decision models beside chat
 		// models on `/v1/models`; only its native listing says they answer on
 		// `/v1/decisions`, OpenAI's Decisions API.
+		const chatApis = providerConfig.advertisedEndpoints ? preferredEndpointApis(item.preferred_endpoints) : undefined;
+		const endpointTask =
+			providerConfig.advertisedEndpoints && !chatApis ? preferredEndpointTask(item.preferred_endpoints) : undefined;
 		const task: { kind: ModelKind; api: Api } | undefined = nativeMetadataForModel?.decision
 			? { kind: "judge", api: "openai-decisions" }
-			: extractOpenAIModelsListOutputTask(item);
+			: (extractOpenAIModelsListOutputTask(item) ?? endpointTask ?? undefined);
+		const advertisedChatApis = !task && endpointTask === null ? [] : chatApis;
 		if (task) {
 			specs.push({
 				id,
@@ -1396,9 +1433,7 @@ export async function discoverOpenAIModelsList(
 			} as ModelSpec<Api>);
 			continue;
 		}
-		const advertisedApi = providerConfig.advertisedEndpoints
-			? preferredEndpointApi(item.preferred_endpoints)
-			: undefined;
+		const advertisedApi = advertisedChatApis?.[0];
 		const api =
 			providerConfig.discovery.type === "litellm"
 				? resolveLiteLLMApi(item, id, providerConfig.api)
@@ -1414,7 +1449,11 @@ export async function discoverOpenAIModelsList(
 			api,
 			kind: runnerApiKind(api),
 			provider: providerConfig.provider,
-			baseUrl,
+			baseUrl:
+				providerConfig.advertisedEndpoints && !advertisedApi && providerConfig.type && injectV1
+					? (providerConfig.baseUrl ?? baseUrl)
+					: baseUrl,
+			advertisedChatApis,
 			reasoning: reference?.reasoning,
 			thinking: inheritReferenceThinking(undefined, reference, providerConfig.provider),
 			input,
