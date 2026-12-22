@@ -304,6 +304,9 @@ export class FrameWriter {
 	#fullscreen = false;
 	/** Rows on the alternate screen, null to repaint all. */
 	#altShown: string[] | null = null;
+	/** Visible cursor position on the alternate screen (row -1 when hidden). */
+	#altCursorRow = -1;
+	#altCursorCol = 0;
 	/** Deletes for direct Kitty bands on alt. Resizing invalidates row diffs but need not discard placements. */
 	#altPlacements?: Set<string>;
 	#altAnchors = false;
@@ -774,11 +777,22 @@ export class FrameWriter {
 		readonly cursor: FramePlan["cursor"];
 	} {
 		this.#clipped = Math.max(0, frame.viewport.length - this.#rows);
-		const { rows, widths } = this.#normalizeViewport(frame.viewport, this.#columns, this.#clipped);
-		let cursor = frame.cursor;
+		let raw = frame.viewport;
+		let start = this.#clipped;
 		if (this.#clipped > 0) {
-			cursor = cursor && cursor.row >= this.#clipped ? { row: cursor.row - this.#clipped, col: cursor.col } : null;
+			// A tall dock can push even the first image rows out of the viewport; drop cut anchors before normalizing.
+			const cut = frame.viewport.slice(this.#clipped);
+			dropCutImages(cut, 0);
+			raw = cut;
+			start = 0;
 		}
+		const { rows, widths } = this.#normalizeViewport(raw, this.#columns, start);
+		const cursor =
+			this.#clipped > 0
+				? frame.cursor && frame.cursor.row >= this.#clipped
+					? { row: frame.cursor.row - this.#clipped, col: frame.cursor.col }
+					: null
+				: frame.cursor;
 		return { rows, widths, cursor };
 	}
 
@@ -1342,7 +1356,18 @@ export class FrameWriter {
 		}
 		this.#altShown = next;
 		const show = cursor !== null && cursor.row >= 0 && cursor.row < height;
-		const park = show ? position(cursor.row, Math.min(cursor.col, width - 1)) : body ? position(height - 1, 0) : "";
+		let park = "";
+		if (show) {
+			const col = Math.min(cursor.col, width - 1);
+			if (body || lead || cursor.row !== this.#altCursorRow || col !== this.#altCursorCol) {
+				park = position(cursor.row, col);
+			}
+			this.#altCursorRow = cursor.row;
+			this.#altCursorCol = col;
+		} else {
+			if (body) park = position(height - 1, 0);
+			this.#altCursorRow = -1;
+		}
 		this.#write(body, park, show, lead, next);
 	}
 
@@ -1354,6 +1379,8 @@ export class FrameWriter {
 	#paintBorrowed(frame: FramePlan, prefix = ""): void {
 		const height = this.#rows;
 		const tail = frame.viewport.slice(-height);
+		// The borrowed screen has neither a clipped prefix nor the normal screen's history.
+		dropCutImages(tail, 0);
 		const cut = frame.viewport.length - tail.length;
 		const top = Math.min(this.#resize?.top ?? height, height - tail.length);
 		const rows = [...Array.from({ length: top }, () => ""), ...tail];

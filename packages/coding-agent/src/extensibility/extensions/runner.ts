@@ -3194,6 +3194,7 @@ export class ExtensionRunner {
 					headers: response.headers,
 					requestId: response.requestId,
 					metadata: response.metadata,
+					credentialId: response.credentialId,
 				};
 				await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs, undefined, signal);
 			}

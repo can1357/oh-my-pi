@@ -3564,6 +3564,11 @@ export class SessionTools {
 		}
 
 		for (const name of uniqueToolNames) {
+			// MCP refreshes replace every `mcp__` registry entry wholesale, so a host
+			// tool in that namespace would be dropped by the next catalog refresh.
+			if (isMCPToolName(name)) {
+				throw new Error(`RPC host tool "${name}" uses the "mcp__" prefix, which is reserved for MCP tools`);
+			}
 			if (this.#toolRegistry.has(name) && !this.#rpcHostToolNames.has(name)) {
 				throw new Error(`RPC host tool "${name}" conflicts with an existing tool`);
 			}
