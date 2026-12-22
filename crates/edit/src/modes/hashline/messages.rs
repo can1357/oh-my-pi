@@ -640,14 +640,8 @@ pub struct BoundaryFix {
 	pub drop_trailing: u32,
 }
 
-/// Rejection for a patch that breaks a file a boundary change would keep
-/// parsing.
-///
-/// The boundary change keeps a selected row or drops body rows that repeat a
-/// neighbour. Nothing is applied: the body is never rewritten.
-pub fn boundary_fix_message(fixes: &[BoundaryFix], error_line: Option<u32>) -> String {
-	let at = error_line.map_or_default(|line| format!(" (first syntax error near line {line})"));
-	let clauses = fixes
+fn boundary_fix_clauses(fixes: &[BoundaryFix]) -> String {
+	fixes
 		.iter()
 		.map(|fix| {
 			let (start, end) = (fix.start, fix.end);
@@ -693,11 +687,50 @@ pub fn boundary_fix_message(fixes: &[BoundaryFix], error_line: Option<u32>) -> S
 			format!("for `PUT {start}{HL_RANGE_SEP}{end}:` {}", parts.join(" and "))
 		})
 		.collect::<Vec<_>>()
-		.join("; ");
+		.join("; ")
+}
+
+/// Rejection for a patch that breaks a file a boundary change would keep
+/// parsing.
+///
+/// The boundary change keeps a selected row or drops body rows that repeat a
+/// neighbour. Nothing is applied: the body is never rewritten.
+pub fn boundary_fix_message(fixes: &[BoundaryFix], error_line: Option<u32>) -> String {
+	let at = error_line.map_or_default(|line| format!(" (first syntax error near line {line})"));
+	let clauses = boundary_fix_clauses(fixes);
 	format!(
 		"Edit rejected: the file parses now but would not after this edit as written{at}. It parses \
 		 if, {clauses}. Nothing was applied. If that is what you meant, re-issue it that way; \
 		 otherwise correct the body so the result parses."
+	)
+}
+
+/// Rejection when multiple distinct boundary repairs restore parsing to
+/// different texts.
+pub fn competing_boundary_fixes_message(
+	first: &[BoundaryFix],
+	second: &[BoundaryFix],
+	error_line: Option<u32>,
+) -> String {
+	let at = error_line.map_or_default(|line| format!(" (first syntax error near line {line})"));
+	let first = boundary_fix_clauses(first);
+	let second = boundary_fix_clauses(second);
+	format!(
+		"Edit rejected: the file parses now but would not after this edit as written{at}. Multiple \
+		 different boundary fixes restore parsing (either {first}; or {second}). Nothing was \
+		 applied. Re-issue the intended fix, or adjust the ranges and body so the result parses."
+	)
+}
+
+/// Rejection when a patch breaks a file that parsed and the boundary-placement
+/// search hit its combination limit before checking every combination.
+pub fn boundary_search_exhausted_message(limit: usize, error_line: Option<u32>) -> String {
+	let at = error_line.map_or_default(|line| format!(" (first syntax error near line {line})"));
+	format!(
+		"Edit rejected: the file parses now but would not after this edit as written{at}. Checking \
+		 all boundary-placement combinations exceeded the search limit ({limit}), so whether a \
+		 boundary placement restores the parse could not be determined. Nothing was applied. \
+		 Re-issue the edits in smaller batches or adjust the boundary ranges."
 	)
 }
 

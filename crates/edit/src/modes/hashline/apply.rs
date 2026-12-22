@@ -12,9 +12,9 @@ use super::{
 		BoundaryFix, BoundarySide, UNRESOLVED_BLOCK_INTERNAL, UNRESOLVED_CLIPBOARD_INTERNAL,
 		after_insert_landing_message, after_insert_opener_message, ambiguous_boundary_echo_message,
 		ambiguous_boundary_placement_message, block_insert_landing_message,
-		boundary_echo_outcome_message, boundary_fix_message, edit_broke_parse_warning,
-		repeated_boundary_echo_message, trailing_comma_replacement_message,
-		two_sided_boundary_echo_message,
+		boundary_echo_outcome_message, boundary_fix_message, boundary_search_exhausted_message,
+		competing_boundary_fixes_message, edit_broke_parse_warning, repeated_boundary_echo_message,
+		trailing_comma_replacement_message, two_sided_boundary_echo_message,
 	},
 	syntax::{
 		enclosing_boundaries, has_syntax_oracle, node_chain, parses_cleanly, syntax_error_spans,
@@ -579,6 +579,8 @@ struct Variant {
 	keep:        Option<u32>,
 	/// Whether the kept row stays before the body rather than after it.
 	keep_before: bool,
+	/// Whether this candidate checks an uncertain boundary placement.
+	placement:   bool,
 	drop_l:      usize,
 	drop_t:      usize,
 }
@@ -731,12 +733,20 @@ fn group_variants(
 					continue;
 				}
 				let mut kept_inserts = inserts[drop_l..inserts.len() - drop_t].to_vec();
-				if let Some(line) = before {
-					let cursor = if line as usize >= lines.len() {
-						Cursor::Eof
+				if let Some(line) = before.or(after).filter(|_| group.start == group.end) {
+					let cursor = if before.is_some() {
+						Cursor::AfterAnchor(Anchor { line })
 					} else {
-						Cursor::BeforeAnchor(Anchor { line: line + 1 })
+						Cursor::BeforeAnchor(Anchor { line })
 					};
+					for edit in &mut kept_inserts {
+						if let Edit::Insert { cursor: target, replacement, .. } = edit {
+							*target = cursor;
+							*replacement = false;
+						}
+					}
+				} else if let Some(line) = before {
+					let cursor = Cursor::BeforeAnchor(Anchor { line: line + 1 });
 					for edit in &mut kept_inserts {
 						if let Edit::Insert { cursor: target, .. } = edit {
 							*target = cursor;
@@ -751,6 +761,7 @@ fn group_variants(
 					dropped,
 					keep: before.or(after),
 					keep_before: before.is_some(),
+					placement,
 					drop_l,
 					drop_t,
 				});
@@ -846,14 +857,37 @@ fn boundary_fix_rejection(
 			i += 1;
 		}
 	}
-	let undecided = |reason: Option<Undecided>| {
+	let undecided = || {
 		ambiguous.map(|(start, end, kind)| {
-			undecided_error(start, end, reason.unwrap_or(kind), first_error_line(path, authored))
+			undecided_error(start, end, kind, first_error_line(path, authored))
 		})
 	};
 	if groups.is_empty() {
-		return undecided(None);
+		return undecided();
 	}
+	const COMBO_LIMIT: usize = 512;
+	let has_placement = groups
+		.iter()
+		.any(|(_, variants)| variants.iter().any(|variant| variant.placement));
+	let combo_fixes = |choices: &[Option<usize>]| {
+		groups
+			.iter()
+			.zip(choices)
+			.filter_map(|((group, variants), choice)| {
+				choice.map(|index| {
+					let variant = &variants[index];
+					BoundaryFix {
+						start:         group.start,
+						end:           group.end,
+						keep:          variant.keep,
+						keep_before:   variant.keep_before,
+						drop_leading:  variant.drop_l as u32,
+						drop_trailing: variant.drop_t as u32,
+					}
+				})
+			})
+			.collect::<Vec<_>>()
+	};
 	#[derive(Clone)]
 	struct Combo {
 		choices: Vec<Option<usize>>,
@@ -862,6 +896,7 @@ fn boundary_fix_rejection(
 		dropped: usize,
 	}
 	let mut combos = vec![Combo { choices: Vec::new(), touched: 0, kept: 0, dropped: 0 }];
+	let mut truncated_min: Option<(usize, usize, usize)> = None;
 	for (_, variants) in &groups {
 		let mut next = Vec::new();
 		for combo in &combos {
@@ -878,7 +913,12 @@ fn boundary_fix_rejection(
 			}
 		}
 		next.sort_by_key(|combo| (combo.touched, combo.kept, combo.dropped));
-		next.truncate(512);
+		if next.len() > COMBO_LIMIT {
+			let cutoff = &next[COMBO_LIMIT];
+			let key = (cutoff.touched, cutoff.kept, cutoff.dropped);
+			truncated_min = Some(truncated_min.map_or(key, |old| old.min(key)));
+			next.truncate(COMBO_LIMIT);
+		}
 		combos = next;
 	}
 	combos.retain(|combo| combo.touched > 0);
@@ -897,51 +937,69 @@ fn boundary_fix_rejection(
 		}
 		if let Some((best_combo, best_text)) = &best {
 			if *best_text != text {
-				// Two fixes parse differently: placement, not the body, is in
-				// question.
-				if ambiguous.is_none() {
-					let conflict = groups
-						.iter()
-						.zip(&combo.choices)
-						.zip(&best_combo.choices)
-						.find_map(|(((group, _), choice), best_choice)| {
-							(choice != best_choice).then_some((group.start, group.end))
-						});
-					if let Some((start, end)) = conflict {
+				// Only an opposite before/after choice for the same kept row in
+				// one group is a placement ambiguity; other conflicts are
+				// competing repairs.
+				let mut diffs = groups
+					.iter()
+					.zip(&combo.choices)
+					.zip(&best_combo.choices)
+					.filter_map(|(((group, variants), choice), best_choice)| {
+						(choice != best_choice).then_some((group, variants, *choice, *best_choice))
+					});
+				let first_diff = diffs.next();
+				if diffs.next().is_none()
+					&& let Some((group, variants, Some(a), Some(b))) = first_diff
+				{
+					let (va, vb) = (&variants[a], &variants[b]);
+					if va.keep.is_some()
+						&& va.keep == vb.keep
+						&& va.keep_before != vb.keep_before
+						&& va.drop_l == vb.drop_l
+						&& va.drop_t == vb.drop_t
+					{
 						return Some(undecided_error(
-							start,
-							end,
+							group.start,
+							group.end,
 							Undecided::Placement,
 							first_error_line(path, authored),
 						));
 					}
 				}
-				return undecided(Some(Undecided::Placement));
+				return Some(EditError::rejected(
+					Rejection::AmbiguousBoundary,
+					competing_boundary_fixes_message(
+						&combo_fixes(&best_combo.choices),
+						&combo_fixes(&combo.choices),
+						first_error_line(path, authored),
+					),
+				));
 			}
 		} else {
 			best = Some((combo, text));
 		}
 	}
 	let Some((combo, _)) = best else {
-		return undecided(None);
+		if let Some(error) = undecided() {
+			return Some(error);
+		}
+		if has_placement && truncated_min.is_some() {
+			return Some(EditError::rejected(
+				Rejection::AmbiguousBoundary,
+				boundary_search_exhausted_message(COMBO_LIMIT, first_error_line(path, authored)),
+			));
+		}
+		return None;
 	};
-	let fixes = groups
-		.iter()
-		.zip(&combo.choices)
-		.filter_map(|((group, variants), choice)| {
-			choice.map(|index| {
-				let variant = &variants[index];
-				BoundaryFix {
-					start:         group.start,
-					end:           group.end,
-					keep:          variant.keep,
-					keep_before:   variant.keep_before,
-					drop_leading:  variant.drop_l as u32,
-					drop_trailing: variant.drop_t as u32,
-				}
-			})
-		})
-		.collect::<Vec<_>>();
+	if has_placement
+		&& truncated_min.is_some_and(|key| (combo.touched, combo.kept, combo.dropped) >= key)
+	{
+		return Some(EditError::rejected(
+			Rejection::AmbiguousBoundary,
+			boundary_search_exhausted_message(COMBO_LIMIT, first_error_line(path, authored)),
+		));
+	}
+	let fixes = combo_fixes(&combo.choices);
 	Some(EditError::rejected(
 		Rejection::AmbiguousBoundary,
 		boundary_fix_message(&fixes, first_error_line(path, authored)),
