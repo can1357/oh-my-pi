@@ -11998,7 +11998,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			dispatchResult = await this.#promptWithMessage(message, input.display, {
 				...options,
 				onPromptAdmitted: onPromptReachedAdmitted,
-				rearmTodoReminder: options?.userInitiated ?? !options?.synthetic,
+				rearmTodoReminder: options?.userInitiated ?? promptAttribution === "user",
 				followUpBatch: followUps,
 				clientOwned: true,
 				images: normalizedImages,
@@ -12233,7 +12233,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
-			rearmTodoReminder: options?.userInitiated ?? !options?.synthetic,
 			followUpBatch: followUps,
 			prependMessages: keywordNotices.length > 0 ? keywordNotices : undefined,
 		});
@@ -13517,6 +13516,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		richText?: readonly RichTextPart[],
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
+		if (attribution === "user") this.#todo.resetCycle();
 		const userMessage: AgentMessage = {
 			role: "user",
 			content,
@@ -14079,6 +14079,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 		this.#allowQueuedMessageDrainRetry();
+		if (normalizedAppMessage.attribution === "user") this.#todo.resetCycle();
 		// Keyword notices and their user message must enter the queue in one synchronous phase.
 		if (deliverAs === "followUp") {
 			for (const notice of prependMessages) this.agent.followUp(notice);
