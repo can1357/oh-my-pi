@@ -238,6 +238,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		"disabled",
 		"adaptive",
 		"between-tools",
+		"low-effort",
 	]),
 	"escape-builtin-tool-names": wire("escapeBuiltinToolNames", ["anthropic"]),
 	"fast-mode": wire("fastMode", ["anthropic"]),
@@ -261,6 +262,9 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-mid-conversation-tool-changes": wire("supportsMidConversationToolChanges", ["anthropic"]),
 	"supports-per-message-effort": wire("supportsPerMessageEffort", ["anthropic"]),
 	"supports-thinking-display-updates": wire("supportsThinkingDisplayUpdates", ["anthropic"]),
+	"supports-thinking-display-titles": wire("supportsThinkingDisplayTitles", ["anthropic"]),
+	"sends-thinking-heartbeat": wire("sendsThinkingHeartbeat", ["anthropic"]),
+	"uncapped-strict-schemas": wire("uncappedStrictSchemas", ["anthropic"]),
 	"supports-server-compaction": wire("supportsServerCompaction", ["anthropic", "bedrock"]),
 	"supports-message-threads": wire("supportsMessageThreads", ["anthropic"]),
 	"supports-between-tools-thinking": wire("supportsBetweenToolsThinking", ["anthropic"]),
@@ -273,7 +277,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"prompt-cache-mode": wire("promptCacheMode", ["bedrock"], "scalar", ["none", "automatic", "explicit"]),
 
 	// ── wire: devin-agent ──
-	"model-router": wire("modelRouter", ["devin"]),
+	"model-router": wire("modelRouter", ["openai", "devin"]),
 	"supports-parallel-tool-calls": wire("supportsParallelToolCalls", ["devin"]),
 	"temperature-floor": wire("temperatureFloor", ["devin"]),
 	"trust-explicit-thinking-only": wire("trustExplicitThinkingOnly", [...OAI, "devin"]),
@@ -570,6 +574,14 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 * `inline-image-byte-budget` while they fit that room.
 	 */
 	"request-body-byte-limit": { key: "requestBodyByteLimit", set: "catalog", shape: "scalar" },
+	/**
+	 * Most decoded audio one request may carry, in bytes, across every recording in context: earlier turns, tool
+	 * results and video-read soundtracks included. Set by the model line's audio decoder, not the host, so it applies
+	 * on every route. The coding agent drops the oldest recordings past it. Unassigned: no audio budget.
+	 */
+	"decoded-audio-byte-budget": { key: "decodedAudioByteBudget", set: "catalog", shape: "scalar" },
+	/** Decoded bytes one second of audio costs against `decoded-audio-byte-budget`, whatever its rate and channels. */
+	"decoded-audio-bytes-per-second": { key: "decodedAudioBytesPerSecond", set: "catalog", shape: "scalar" },
 	/**
 	 * Opt-in: the host budgets above apply whenever the request reaches the provider's own catalog endpoint
 	 * (`endpoint-hosts`, or an unset `baseUrl`), for a hosted gateway whose compat names no official endpoint.
