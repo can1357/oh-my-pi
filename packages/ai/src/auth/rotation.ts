@@ -359,22 +359,22 @@ export class RateLimits implements LimitsApi {
 		const reports = await raceSignal(
 			Promise.all(
 				siblings
-					.filter(sibling => sibling.credential.type === "oauth")
-					.map(sibling =>
-						this.#deps.usage.probeBlocked(
-							provider,
-							routing.providerKey,
-							sibling.index,
-							sibling.credential,
-							routing.siblingBlockScopes,
-							probe,
-						),
-					),
+					.filter(
+						sibling =>
+							sibling.credential.type === "oauth" &&
+							this.#deps.blocks.canHeal(
+								provider,
+								routing.providerKey,
+								sibling.index,
+								routing.siblingBlockScopes,
+							),
+					)
+					.map(sibling => this.#deps.usage.known(provider, sibling.credential, probe)),
 			),
 			probe.signal,
 			"usage fetch aborted",
 		);
-		return reports.some(report => report !== undefined);
+		return reports.length > 0;
 	}
 
 	/**
@@ -423,13 +423,15 @@ export class RateLimits implements LimitsApi {
 		// measure the whole account, which this refusal says still has quota.
 		if (target && routing.strategy && modelLimitScope === undefined) {
 			const report = await raceSignal(
-				this.#deps.usage.report(provider, target.credential, options),
+				this.#deps.usage.known(provider, target.credential, options),
 				options?.signal,
 				"usage fetch aborted",
 			);
 			if (report) {
 				const scopedLimits = scopedUsageLimits(routing.strategy, report, routing.rankingContext);
 				if (isUsageLimitReached(scopedLimits)) {
+					const reportScope = routing.strategy.usageLimitBlockScope?.(report, routing.rankingContext);
+					if (reportScope !== undefined) routing.blockScope = reportScope;
 					const resetAtMs = usageResetAtMs(scopedLimits, Date.now());
 					if (resetAtMs && resetAtMs > blockedUntil) {
 						blockedUntil = resetAtMs;
@@ -473,11 +475,10 @@ export class RateLimits implements LimitsApi {
 		const blockScope = serviceTierBlockScope(options.serviceTier, options.modelId);
 		if (blockScope === undefined) return false;
 		const blockedUntilMs = Date.now() + (options.retryAfterMs ?? SERVICE_TIER_BLOCK_MS);
-		// A refusal already on record means selection knew and the request went
-		// to this credential with the tier regardless: recording it again changes
-		// nothing, so the caller has to stop asking.
+		// Concurrent requests can report the same refusal. The existing block
+		// already steers selection; don't extend it or treat it as a failure.
 		if (options.credentialId === undefined) {
-			if (this.#deps.blocks.isUnstoredKeyRefused(provider, blockScope)) return false;
+			if (this.#deps.blocks.isUnstoredKeyRefused(provider, blockScope)) return true;
 			this.#deps.blocks.markUnstoredKeyRefused(provider, blockScope, blockedUntilMs);
 			return true;
 		}
@@ -487,7 +488,7 @@ export class RateLimits implements LimitsApi {
 		const entry = entries[index];
 		if (!entry) return false;
 		const providerKey = providerTypeKey(provider, entry.credential.type);
-		if (this.#deps.blocks.isScopeBlocked(provider, providerKey, index, blockScope)) return false;
+		if (this.#deps.blocks.isScopeBlocked(provider, providerKey, index, blockScope)) return true;
 		this.#deps.blocks.mark(
 			provider,
 			providerKey,

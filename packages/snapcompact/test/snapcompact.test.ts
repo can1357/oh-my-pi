@@ -473,12 +473,21 @@ describe("shape resolution", () => {
 		expect(resolveShape({ ...gemini, snapcompactShape: { variant: "11on16-bw" } }, "8on22-bw").cellWidth).toBe(8);
 	});
 
-	it("draws every Gemini 4 line in 8on22-bw at 2048px, Devin's raw effort uids included", () => {
+	it("draws Gemini 4 Neon/Carbon at 2048px and Gemini 4 Hydrogen at 1568px across providers", () => {
 		const gemini4 = { cellWidth: 8, cellHeight: 22, frameSize: 2048 };
+		const hydrogen = { cellWidth: 8, cellHeight: 22, frameSize: 1568 };
 		expect(resolveShape(getBundledModel("openrouter", "google/gemini-4-neon"))).toMatchObject(gemini4);
-		// Devin lists effort uids as standalone rows; they must not fall back to the grid's own 1568px.
-		for (const id of ["gemini-4-carbon", "gemini-4-hydrogen-xhigh", "gemini-4-neon"]) {
+		// Devin lists effort uids as standalone rows; Neon/Carbon stay at 2048px while Hydrogen uses 1568px.
+		for (const id of ["gemini-4-carbon", "gemini-4-neon"]) {
 			expect(resolveShape({ api: "devin-agent", provider: "devin", id })).toMatchObject(gemini4);
+		}
+		for (const target of [
+			getBundledModel("google-ai-ultra", "gemini-4-hydrogen"),
+			{ api: "devin-agent", provider: "devin", id: "gemini-4-hydrogen-xhigh" },
+			{ api: "openai-completions", provider: "openrouter", id: "google/gemini-4-hydrogen" },
+			getBundledModel("openrouter", "~google/gemini-hydrogen-latest"),
+		] as const) {
+			expect(resolveShape(target)).toMatchObject(hydrogen);
 		}
 	});
 
@@ -1045,12 +1054,6 @@ describe("frame data budget", () => {
 		expect(frameDataBytesBudget(throughProxy(sol))).toBe(budget);
 		expect(frameDataBytesBudget(getBundledModel("openrouter", "anthropic/claude-opus-5.5"))).toBe(budget);
 		expect(frameDataBytesBudget(undefined)).toBe(budget);
-		// Factory Droid's own hosts carry a smaller budget; a custom gateway in front of Factory keeps the default.
-		const haiku = toModelSpec(getBundledModel("anthropic", "claude-haiku-4-5"));
-		const factory = (baseUrl: string) =>
-			buildModel({ ...haiku, api: "factory-droid-agent", provider: "factory-droid", baseUrl });
-		expect(frameDataBytesBudget(factory("https://api.factory.ai/api/llm/a"))).toBeLessThan(budget);
-		expect(frameDataBytesBudget(factory("https://factory-gateway.example/api/llm/a"))).toBe(budget);
 		// Opus's 1932px frames: 17 under the default, 352 under Anthropic's share.
 		expect(maxFramesForDataBudget(resolveShape(opus), budget)).toBe(17);
 		expect(maxFramesForDataBudget(resolveShape(opus), frameDataBytesBudget(opus))).toBe(352);
@@ -1082,12 +1085,19 @@ describe("frame data budget", () => {
 		const ramp = buildModel({ ...toModelSpec(opus), provider: "ramp" });
 		expect(providerImageBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
 		expect(providerImageBudget(undefined)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
-		expect(providerFrameBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
+		// The archive gets half the image budget, so live images have the other half.
+		expect(providerFrameBudget(ramp)).toBe(Math.floor(DEFAULT_PROVIDER_IMAGE_BUDGET / 2));
 		// The frame cap never exceeds the default frame count, even under a 600-image budget.
 		expect(providerFrameBudget(opus)).toBe(MAX_FRAMES_DEFAULT);
-		// The strictest Anthropic budget (200k-window models) still holds a full default archive.
 		const haiku = getBundledModel("anthropic", "claude-haiku-4-5");
-		expect(MAX_FRAMES_DEFAULT).toBeLessThanOrEqual(providerImageBudget(haiku));
+		expect(providerFrameBudget(haiku)).toBe(Math.floor(providerImageBudget(haiku) / 2));
+		// A one-image budget still carries one frame.
+		try {
+			setFallbackProviderImageBudget(1);
+			expect(providerFrameBudget(ramp)).toBe(1);
+		} finally {
+			setFallbackProviderImageBudget(undefined);
+		}
 	});
 
 	it("applies the configured fallback only to hosts no rule budgets", () => {

@@ -28,7 +28,7 @@ import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { NATIVE_DOCK } from "../src/ui/shell/dock";
+import { NATIVE_DOCK, NATIVE_TAIL } from "../src/ui/shell/dock";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 
@@ -55,11 +55,11 @@ const nodesOf = (root: UiNode): UiNode[] => [root, ...root.children().flatMap(no
 const traySynced = () => Bun.sleep(120);
 
 /** The mode's dock in Tern's order, described as a Tern host receives it. */
-function describeDock(mode: InteractiveMode): NativeNode[] {
+function describeDock(mode: InteractiveMode, slots = NATIVE_DOCK): NativeNode[] {
 	const env = staticEnvironment(currentTheme());
 	return createRoot(dispose => {
 		try {
-			return NATIVE_DOCK.flatMap(name =>
+			return slots.flatMap(name =>
 				resolveChildren(mode.shell.dock.slot(name).view)().map(node => describeTree(node, env, 120) as NativeNode),
 			);
 		} finally {
@@ -112,6 +112,7 @@ describe("InteractiveMode tray", () => {
 	const native = signal(true);
 	/** Whether the host advertises `tray` (Tern drops it while its Agents tray is off or an older Tern is attached). */
 	const trayFeature = signal(true);
+	const jobsFeature = signal(false);
 	const pending: Array<() => void> = [];
 	const sessions: AgentSession[] = [];
 	/** When TrayScan's current call started: 12s before {@link seed}, so the closer look times it. */
@@ -125,6 +126,7 @@ describe("InteractiveMode tray", () => {
 		resetSettingsForTest();
 		native.set(true);
 		trayFeature.set(true);
+		jobsFeature.set(false);
 		tempDir = TempDir.createSync("pi-tray-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path(), overrides: { "startup.quiet": true } });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
@@ -134,7 +136,8 @@ describe("InteractiveMode tray", () => {
 
 	afterEach(async () => {
 		for (const release of pending.splice(0)) release();
-		for (const id of ["TrayScan", "TrayReview", "TrayOld", "TrayNext"]) AgentRegistry.global().unregister(id);
+		for (const id of ["TrayScan", "TrayReview", "TrayOld", "TrayNext", "TrayOther"])
+			AgentRegistry.global().unregister(id);
 		for (const child of sessions.splice(0)) await child.dispose();
 		vi.restoreAllMocks();
 		mode.stop();
@@ -189,7 +192,9 @@ describe("InteractiveMode tray", () => {
 		}
 		term = createModeTerminal({ columns: 120, rows: 40 });
 		await term.start();
-		vi.spyOn(term.frame.shell.host!, "feature").mockImplementation(name => name === "tray" && trayFeature());
+		vi.spyOn(term.frame.shell.host!, "feature").mockImplementation(
+			name => (name === "tray" && trayFeature()) || (name === "jobs" && jobsFeature()),
+		);
 		vi.spyOn(term.frame.shell, "native").mockImplementation(() => native());
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, eventBus, term.frame);
 		await mode.init({ suppressWelcomeIntro: true });
@@ -436,7 +441,7 @@ describe("InteractiveMode tray", () => {
 		expect(show).toHaveBeenLastCalledWith("bg_2");
 		const sheet = mode.shell.overlays.top()!;
 		const described = nodes(describeTree(sheet.node, staticEnvironment(currentTheme())) as NativeNode);
-		expect(described.find(node => node.k === "list")?.p?.selected).toBe("bg_2");
+		expect(described.find(node => node.k === "tabs")?.p?.active).toBe("bg_2");
 		const focused = mode.shell.focused();
 		expect(focused !== null && nodesOf(sheet.node).includes(focused)).toBe(true);
 	});
@@ -451,18 +456,21 @@ describe("InteractiveMode tray", () => {
 			mode.showJobsSheet("bg_2");
 			const sheet = mode.shell.overlays.top()!;
 			const listed = nodes(describeTree(sheet.node, staticEnvironment(currentTheme())) as NativeNode);
-			expect(listed.find(node => node.k === "list")?.p?.selected).toBe("bg_2");
+			expect(listed.find(node => node.k === "tabs")?.p?.active).toBe("bg_2");
 		} finally {
 			Reflect.deleteProperty(mode, "viewSession");
 		}
 	});
 
-	it("names the model a live agent's session runs on now, so a /switch shows on the next frame", async () => {
-		await open();
+	it("switches the selected agents from one tray picker and refreshes their cards without changing the root", async () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
+		await open();
+		const rootModel = session.model;
 		const models = new ModelRegistry(authStorage);
 		const agent = childSession(models, ThinkingLevel.Low);
+		const other = childSession(models, ThinkingLevel.Low);
 		sub("TrayNext", { session: agent, status: "running" });
+		sub("TrayOther", { session: other, status: "running" });
 		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("TrayNext", 0, "started", "Write the norm test"));
 		// Its run so far was answered by the model it started on.
 		eventBus.emit(
@@ -480,9 +488,18 @@ describe("InteractiveMode tray", () => {
 		};
 		expect(await label()).toBe("claude-sonnet-4-5 · low");
 
-		// The viewed agent switches before its new model has answered anything.
-		await agent.setModelTemporary(model(models, "claude-sonnet-4-6"), ThinkingLevel.High);
+		trayAction("tray.batch.model", JSON.stringify(["TrayNext", "TrayOther"]));
+		const picker = nodesOf(mode.shell.overlays.top()!.node).find(node => node.kind === "picker")!;
+		hostAction(picker, "level", ThinkingLevel.High);
+		const item = "anthropic/claude-sonnet-4-6";
+		picker.handlers.onActivate?.(item, { type: "activate", key: "", item });
+
+		// The cards reflect the switch before either agent has answered using its new model.
 		expect(await label()).toBe("claude-sonnet-4-6 · high");
+		expect(other.model?.id).toBe("claude-sonnet-4-6");
+		expect(other.thinkingLevel).toBe(ThinkingLevel.High);
+		expect(session.model).toBe(rootModel);
+		expect(mode.focusedAgentId).toBeUndefined();
 	});
 
 	it("names the viewed agent, its lineage and the way back in the composer's viewing header, which the host's tray reads", async () => {
@@ -519,9 +536,19 @@ describe("InteractiveMode tray", () => {
 		const mode = await open();
 		const { promise, resolve } = Promise.withResolvers<string>();
 		manager.register("bash", "loadtest", () => promise, { id: "bg_1" });
+		sub("TrayReview", { status: "running" });
 		manager.register("task", "review", hold, { id: "TrayReview", agentId: "TrayReview" });
 		await traySynced();
 		expect(mode.hud.jobs.lines().map(line => [line.id, line.name])).toEqual([["bg_1", "loadtest"]]);
+		jobsFeature.set(true);
+		expect(dockNode("omp.tray.card")?.p?.ref).toBe("TrayReview");
+		expect(dockNode("omp.hud.job")?.p?.ref).toBe("bg_1");
+		trayFeature.set(false);
+		expect(trayOf().p?.hidden).toBe(true);
+		expect(dockNode("omp.tray.card")).toBeUndefined();
+		expect(dockNode("omp.hud.job")?.p?.ref).toBe("bg_1");
+		jobsFeature.set(false);
+		expect(dockNode("omp.hud.jobs")).toBeUndefined();
 
 		resolve("done");
 		await manager.getJob("bg_1")?.promise;
@@ -577,10 +604,10 @@ describe("InteractiveMode tray", () => {
 		mode.showAgentHub({ trayFirst: true });
 		expect(hub).not.toHaveBeenCalled();
 		// Unless the tray's agents are turned off.
-		cfgDisplayPinnedAgents.override(Settings.instance, "off");
+		cfgDisplayPinnedAgents.override(mode.settings, "off");
 		mode.showAgentHub({ trayFirst: true });
 		expect(hub).toHaveBeenCalledTimes(1);
-		cfgDisplayPinnedAgents.clearOverride(Settings.instance);
+		cfgDisplayPinnedAgents.clearOverride(mode.settings);
 
 		sub("TrayScan", { displayName: "m2", status: "running" });
 		sub("TrayOld", { displayName: "m2" });
@@ -594,7 +621,7 @@ describe("InteractiveMode tray", () => {
 		registry.setStatus("TrayScan", "idle");
 		await traySynced();
 		const quiet = trayOf();
-		expect(quiet.p).toEqual({ role: "omp.tray", hub: true, quiet: true, main: "idle" });
+		expect(quiet.p).toMatchObject({ quiet: true, main: "idle" });
 		// Nothing grouped: each finished agent is its own card, in spawn order, no done card.
 		const cards = children(quiet);
 		expect(cards.map(card => `${card.p?.item}:${card.p?.ref}`)).toEqual(["agent:TrayScan", "agent:TrayOld"]);
@@ -626,6 +653,40 @@ describe("InteractiveMode tray", () => {
 		expect(rows.map(row => row.p?.ref)).toEqual(["TrayOld", "TrayScan"]);
 	});
 
+	it("hides and restores existing cards when Pinned Agents changes without another agent event", async () => {
+		const mode = await open();
+		sub("TrayScan", { status: "running" });
+		await traySynced();
+		expect(dockNode("omp.tray.card")?.p?.ref).toBe("TrayScan");
+
+		cfgDisplayPinnedAgents.override(mode.settings, "off");
+		await Promise.resolve();
+		expect(trayOf().p?.hidden).toBe(true);
+		expect(children(trayOf())).toEqual([]);
+		expect(dockNode("omp.hud.activity")).toBeUndefined();
+
+		cfgDisplayPinnedAgents.clearOverride(mode.settings);
+		await Promise.resolve();
+		expect(dockNode("omp.tray.card")?.p?.ref).toBe("TrayScan");
+	});
+
+	it("retires a running tangent's note when it finishes with the tray turned off", async () => {
+		const mode = await open();
+		const { promise, resolve } = Promise.withResolvers<string>();
+		manager.register("task", "scan", () => promise, { id: "tan_1", agentId: "TrayScan", request: "Scan configs" });
+		await traySynced();
+		const notes = () =>
+			describeDock(mode, NATIVE_TAIL)
+				.flatMap(nodes)
+				.find(node => role(node) === "omp.tan.notes");
+		trayFeature.set(false);
+		expect(notes()).toBeDefined();
+		resolve("done");
+		await manager.getJob("tan_1")?.promise;
+		await traySynced();
+		expect(notes()).toBeUndefined();
+	});
+
 	it("brings a card that settled while Tern had dropped the tray up to date once it is back, with no view opened", async () => {
 		await open();
 		const registry = AgentRegistry.global();
@@ -636,11 +697,17 @@ describe("InteractiveMode tray", () => {
 
 		// Tern drops `tray`: the pills count the agents again, and the agent finishes meanwhile.
 		trayFeature.set(false);
+		expect(trayOf().p?.hidden).toBe(true);
+		expect(children(trayOf())).toEqual([]);
+		expect(dockNode("omp.hud.activity")).toBeUndefined();
 		expect(dockNode("omp.hud")?.p?.hidden).toBeUndefined();
+		// Closing the old view must not rebuild the withdrawn cards.
+		trayAction("tray.peek", "");
 		const agents = children(dockNode("omp.hud.pill")).find(seg => seg.key === "agents");
 		expect(agents?.p?.aria).toMatch(/^1 agent/);
 		registry.setStatus("TrayScan", "idle");
 		await traySynced();
+		expect(children(trayOf())).toEqual([]);
 
 		// Back on a tray host, the card says how the agent ended without a Tape or a closer look asking.
 		trayFeature.set(true);

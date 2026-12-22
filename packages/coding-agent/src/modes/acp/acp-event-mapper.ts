@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type {
+	ContentBlock,
 	SessionNotification,
 	SessionUpdate,
 	ToolCall,
@@ -153,7 +154,7 @@ function isInternalAgentMessageTool(toolName: string, args: unknown): boolean {
 }
 
 export function mapToolKind(toolName: string, args?: unknown): ToolKind {
-	// A write to a device-backed URL (proc:// control, out:// replies) is an
+	// A write to a device-backed URL (proc:// control) is an
 	// action, not a file change — "edit" would make ACP clients render it as a
 	// file modification to a nonexistent path (and auto-approve it under edit-tier policies). Reads
 	// stay "read": fetching a URL's content is discovery.
@@ -194,8 +195,15 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 	switch (event.type) {
 		case "message_update":
 			return mapAssistantMessageUpdate(event, sessionId, options);
-		case "message_end":
+		case "message_end": {
+			const { message } = event;
+			// Displayed custom notes (advisor, extension `display: true`) render as user-side
+			// chunks, matching `session/load` replay; hidden ones stay model-only.
+			if ((message.role === "custom" || message.role === "hookMessage") && message.display) {
+				return buildUserMessageChunks(sessionId, message.content, options.resolveImageData);
+			}
 			return mapAssistantMessageEnd(event, sessionId, options);
+		}
 		case "tool_execution_start": {
 			if (isInternalAgentMessageTool(event.toolName, event.args)) return [];
 			const update = buildToolCallStartUpdate({
@@ -266,6 +274,8 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 		}
 		case "todo_auto_clear":
 			return [toSessionNotification(sessionId, { sessionUpdate: "plan", entries: [] })];
+		case "todo_updated":
+			return [toSessionNotification(sessionId, toPlanUpdate(event.phases))];
 		default:
 			return [];
 	}
@@ -384,6 +394,40 @@ function mapAssistantMessageEnd(
 	];
 }
 
+/**
+ * Wrap stored message content (a plain string or text/image blocks) as one
+ * `user_message_chunk` per block under a shared fresh `messageId`. Used for
+ * displayed custom messages both live and in `session/load` replay, and for
+ * replayed user-side rows (prompts, `!` executions, compaction summaries).
+ */
+export function buildUserMessageChunks(
+	sessionId: string,
+	content: unknown,
+	resolveImageData?: AcpEventMapperOptions["resolveImageData"],
+): SessionNotification[] {
+	const blocks: ContentBlock[] = [];
+	if (typeof content === "string") {
+		if (content.length > 0) blocks.push({ type: "text", text: content });
+	} else if (Array.isArray(content)) {
+		for (const item of content) {
+			const type = getContentType(item);
+			if (type === "text") {
+				const text = extractStringProperty<TextLikeContent>(item, "text");
+				if (text) blocks.push({ type: "text", text });
+			} else if (type === "image") {
+				const data = extractStringProperty<BinaryLikeContent>(item, "data");
+				const mimeType = extractStringProperty<BinaryLikeContent>(item, "mimeType");
+				if (data && mimeType)
+					blocks.push({ type: "image", data: resolveImageData?.(data, mimeType) ?? data, mimeType });
+			}
+		}
+	}
+	const messageId = crypto.randomUUID();
+	return blocks.map(block =>
+		toSessionNotification(sessionId, { sessionUpdate: "user_message_chunk", content: block, messageId }),
+	);
+}
+
 function toSessionNotification(sessionId: string, update: SessionUpdate): SessionNotification {
 	return { sessionId, update };
 }
@@ -409,6 +453,10 @@ function mapTodoResultToPlanUpdate(
 	if (!Array.isArray(phases)) {
 		return undefined;
 	}
+	return toPlanUpdate(phases);
+}
+
+function toPlanUpdate(phases: unknown[]): SessionUpdate {
 	return {
 		sessionUpdate: "plan",
 		entries: extractTodoEntries(phases).map(todo => ({
@@ -689,6 +737,10 @@ function extractToolLocationsFromResult(result: unknown, cwd?: string): ToolCall
 	const details = (result as { details?: unknown }).details;
 	if (typeof details !== "object" || details === null) return [];
 	const direct = extractToolLocations(details, cwd);
+	const detailsLine = "firstChangedLine" in details ? details.firstChangedLine : undefined;
+	if (typeof detailsLine === "number" && detailsLine > 0) {
+		for (const location of direct) location.line = detailsLine;
+	}
 	const resolvedFile = existingFileLocationPath(
 		extractStringProperty<ResolvedPathContainer>(details, "resolvedPath"),
 		cwd,
@@ -708,6 +760,13 @@ function extractToolLocationsFromResult(result: unknown, cwd?: string): ToolCall
 		const path = toAcpLocationPath(raw, cwd);
 		if (seen.has(path)) continue;
 		seen.add(path);
+		if (typeof entry === "object" && entry !== null && "firstChangedLine" in entry) {
+			const entryLine = entry.firstChangedLine;
+			if (typeof entryLine === "number" && entryLine > 0) {
+				locations.push({ path, line: entryLine });
+				continue;
+			}
+		}
 		locations.push({ path });
 	}
 	return locations;

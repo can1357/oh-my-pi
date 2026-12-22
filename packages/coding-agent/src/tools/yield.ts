@@ -21,6 +21,8 @@ import yieldSchemaRetryHint from "../prompts/tools/yield-schema-retry-hint.md" w
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import type { YieldItem } from "../task/task-details";
+import { endsRunOnYield, isYieldType, yieldItem } from "../task/yield-sections";
 import type { ToolSession } from ".";
 import { earlierCalls, everyCall } from "./earlier-calls";
 import { buildOutputValidator, formatAllValidationIssues } from "./output-schema-validator";
@@ -94,13 +96,6 @@ const yieldTypeSchema: Record<string, unknown> = {
 	description:
 		"Optional result type. A non-empty string array labels an incremental section; a string is terminal and, without data, finalizes the submitted sections.",
 };
-
-function isYieldType(value: unknown): value is string | string[] {
-	return (
-		typeof value === "string" ||
-		(Array.isArray(value) && value.length > 0 && value.every(item => typeof item === "string"))
-	);
-}
 
 function parseYieldType(value: unknown): string | string[] | undefined {
 	// Strict-mode providers (OpenAI/Codex) make the optional `type` property
@@ -257,22 +252,27 @@ function withSectionVariants(dataSchema: Record<string, unknown>): Record<string
 	return description !== undefined ? { description, anyOf: branches } : { anyOf: branches };
 }
 
-function wrapWorkPoolYieldParameters(items: readonly WorkPoolYieldItem[]): Record<string, unknown> {
-	return {
-		type: "object",
-		additionalProperties: false,
-		description: "submit one workpool item outcome",
-		properties: {
-			key: {
-				enum: items.map(item => item.index),
-				description: "1-based workpool item number",
-			},
-			data: { description: "Self-contained outcome and evidence for this item" },
-			error: { type: "string", description: "Failure reason for this item" },
+/**
+ * A workpool worker's `yield` shape, for its whole life. Batch- and mode-independent on purpose: a
+ * retained worker runs many batches and idles between them, and a schema that changed with either
+ * rewrote the worker's whole conversation to its prompt cache. The batch message lists the valid
+ * numbers; {@link resolveWorkPoolYieldItem} enforces them, and a yield outside a batch is refused.
+ */
+const WORK_POOL_YIELD_PARAMETERS: Record<string, unknown> = {
+	type: "object",
+	additionalProperties: false,
+	description: "submit one workpool item outcome",
+	properties: {
+		key: {
+			type: "integer",
+			minimum: 1,
+			description: "1-based number of an item in the current workpool batch",
 		},
-		required: ["key"],
-	};
-}
+		data: { description: "Self-contained outcome and evidence for this item" },
+		error: { type: "string", description: "Failure reason for this item" },
+	},
+	required: ["key"],
+};
 
 function resolveWorkPoolYieldItem(items: readonly WorkPoolYieldItem[], value: unknown): WorkPoolYieldItem {
 	const item =
@@ -360,23 +360,25 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	#hasIncrementalSections = false;
 	readonly #session: ToolSession;
 	readonly #parameters: TSchema;
+	/** A workpool worker: its `yield` is the pooled shape in and out of a batch (see {@link ToolSession.workPoolWorker}). */
+	readonly #workPoolWorker: boolean;
 	#workPoolBatchKey = "";
 	readonly #submittedWorkPoolItems = new Set<string>();
 
 	get strict(): boolean {
-		return this.#workPoolItems().length === 0 && this.#schemaStrict;
+		return !this.#workPoolWorker && this.#schemaStrict;
 	}
 
 	get description(): string {
 		return prompt.render(yieldDescription, {
 			hasOutputSchema: this.#validate !== undefined,
-			workPoolItems: this.#workPoolItems().length > 0,
+			workPoolItems: this.#workPoolWorker,
 		});
 	}
 
+	/** One schema in and out of pooled mode; the executor enforces which fields each mode takes. */
 	get parameters(): TSchema {
-		const items = this.#workPoolItems();
-		return items.length > 0 ? wrapWorkPoolYieldParameters(items) : this.#parameters;
+		return this.#workPoolWorker ? WORK_POOL_YIELD_PARAMETERS : this.#parameters;
 	}
 
 	constructor(session: ToolSession) {
@@ -465,6 +467,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		this.#knownSectionLabels = knownSectionLabels;
 		this.#isKnownSection = isKnownSection;
 		this.#parameters = parameters;
+		this.#workPoolWorker = session.workPoolWorker === true;
 	}
 
 	/**
@@ -502,9 +505,8 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	): Promise<AgentToolResult<YieldDetails>> {
 		signal?.throwIfAborted();
 		const result = this.#submit(params);
-		const { status, type, complete } = result.details;
-		const forcedFinalYield = this.#runEndsOnForcedYield();
-		if (status === "aborted" || !Array.isArray(type) || complete || forcedFinalYield) {
+		const { status, type } = result.details;
+		if (endsRunOnYield(result.details, this.#runEndsOnForcedYield())) {
 			// Returning this result can synchronously abort the batch in afterToolCall.
 			const earlier = earlierCalls(context, signal, everyCall);
 			if (earlier) {
@@ -542,10 +544,12 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		if (!isRecord(params)) throw new Error("yield arguments must be an object");
 		const raw = params;
 		const workPoolItems = this.#workPoolItems();
-		assertSupportedRootFields(
-			workPoolItems.length > 0 ? wrapWorkPoolYieldParameters(workPoolItems) : this.#parameters,
-			raw,
-		);
+		assertSupportedRootFields(this.parameters, raw);
+		if (this.#workPoolWorker && workPoolItems.length === 0) {
+			throw new Error(
+				"No workpool batch is active, so there is no item to submit; nothing was submitted. Wait for the next batch message.",
+			);
+		}
 		let workPoolItemId: string | undefined;
 		let yieldType: string | string[] | undefined;
 		// Strict-mode providers send omitted optionals as `null`; treat it as absent.
@@ -808,36 +812,11 @@ export function resetYieldTurnState(tool: AgentTool | undefined): void {
 	if (tool && canResetTurnState(tool)) tool.resetTurnState();
 }
 
-// Register subprocess tool handler for extraction + termination.
-subprocessToolRegistry.register<YieldDetails>("yield", {
+// Register subprocess tool handler for extraction.
+subprocessToolRegistry.register<YieldItem>("yield", {
 	extractData: event => {
 		// An extension's tool_result handler can reject a call yet leave success-shaped details.
 		if (event.isError) return undefined;
-		const details = event.result?.details;
-		if (!details || typeof details !== "object") return undefined;
-		const record = details as Record<string, unknown>;
-		const status = record.status;
-		if (status !== "success" && status !== "aborted") return undefined;
-		return {
-			data: record.data,
-			status,
-			error: typeof record.error === "string" ? record.error : undefined,
-			type: isYieldType(record.type) ? record.type : undefined,
-			complete: record.complete === true ? true : undefined,
-			schemaOverridden: record.schemaOverridden === true ? true : undefined,
-		};
-	},
-	shouldTerminate: event => {
-		if (event.isError) return false;
-		const details = event.result?.details;
-		if (!details || typeof details !== "object") return true;
-		const record = details as Record<string, unknown>;
-		if (record.complete === true) return true;
-		return !(
-			record.status === "success" &&
-			Array.isArray(record.type) &&
-			record.type.length > 0 &&
-			record.type.every(item => typeof item === "string")
-		);
+		return yieldItem(event.result?.details);
 	},
 });

@@ -14,9 +14,15 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessageEvent, ImageContent, Model, Usage } from "@oh-my-pi/pi-ai";
+import type { AdvisorRuntimeStatus } from "@oh-my-pi/pi-coding-agent/advisor/config";
 import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import type { RpcGoalResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
+import type { RpcLoopState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-loop";
+import type {
+	LoopConditionConfig,
+	LoopLimitRuntime,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/loop";
 import type { RpcMessagesPage } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-messages";
 import type { RpcModelPickerRole, RpcModelPickerRow } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import type {
@@ -47,6 +53,7 @@ import type {
 	RpcLiveLevelsFrame,
 	RpcLivePhaseFrame,
 	RpcLiveTranscriptFrame,
+	RpcLoopUpdatedFrame,
 	RpcOpenSessionResult,
 	RpcPromptError,
 	RpcPromptResultFrame,
@@ -220,6 +227,7 @@ export type Frames = Assert<
 		dictationEnd: Outbound<RpcDictationEndFrame, Wire.DictationEndEvent>;
 		btwDelta: Outbound<RpcBtwDeltaFrame, Wire.BtwDeltaEvent>;
 		btwRecord: Outbound<RpcBtwRecordFrame, Wire.BtwRecordEvent>;
+		loopUpdated: Outbound<RpcLoopUpdatedFrame, Wire.LoopUpdatedEvent>;
 		hostToolCall: Outbound<RpcHostToolCallRequest, Wire.HostToolCallRequest>;
 		hostToolCancel: Outbound<RpcHostToolCancelRequest, Wire.HostToolCancelRequest>;
 		hostUriRequest: Outbound<RpcHostUriRequest, Wire.HostUriRequest>;
@@ -256,6 +264,9 @@ export type State = Assert<
 		sessionState: Outbound<RpcSessionState, Wire.SessionState>;
 		queuedMessages: Outbound<RpcSessionState["queuedMessages"], Wire.QueuedMessagesState>;
 		dumpTool: Outbound<NonNullable<RpcSessionState["dumpTools"]>[number], Wire.ToolDescriptor>;
+		advisorInfo: Outbound<RpcSessionState["advisors"][number], Wire.AdvisorInfo>;
+		advisorModel: Outbound<NonNullable<RpcSessionState["advisors"][number]["model"]>, Wire.AdvisorModel>;
+		advisorStatuses: Same<AdvisorRuntimeStatus, Wire.AdvisorStatus>;
 		contextUsage: Outbound<ContextUsage, Wire.ContextUsage>;
 		todoPhase: Outbound<TodoPhase, Wire.TodoPhase>;
 		todoItem: Outbound<TodoItem, Wire.TodoItem>;
@@ -266,6 +277,10 @@ export type State = Assert<
 		modelPickerRole: Outbound<RpcModelPickerRole, Wire.ModelPickerRole>;
 		goalModeState: Outbound<GoalModeState, Wire.GoalModeState>;
 		goalResult: Outbound<RpcGoalResult, Wire.GoalResult>;
+		loopState: Outbound<RpcLoopState, Wire.LoopState>;
+		loopIterationsLimit: Outbound<Extract<LoopLimitRuntime, { kind: "iterations" }>, Wire.LoopIterationsLimit>;
+		loopDurationLimit: Outbound<Extract<LoopLimitRuntime, { kind: "duration" }>, Wire.LoopDurationLimit>;
+		loopCondition: Outbound<LoopConditionConfig, Wire.LoopCondition>;
 		usageLimitLowPriority: Outbound<Extract<UsageLimitState, { stage: "low_priority" }>, Wire.UsageLimitLowPriority>;
 		usageLimitWrapUp: Outbound<Extract<UsageLimitState, { stage: "wrap_up" }>, Wire.UsageLimitWrapUp>;
 		usageLimitStages: Same<UsageLimitState["stage"], Wire.UsageLimitState["stage"]>;

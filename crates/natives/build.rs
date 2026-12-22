@@ -9,6 +9,7 @@ fn main() {
 	napi_build::setup();
 	build_syntax_set();
 	build_oauth_callback_helper();
+	name_cursor_art_files();
 	if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
 		// Bind references to the addon's own exports (src/bundled_libc.rs, the
 		// wasm C API) within it. Bazel builds hide those exports instead
@@ -24,7 +25,7 @@ fn main() {
 			"src/desktop/macos/capture/helper.m",
 			"omp-capture-helper",
 			"OMP_CAPTURE_DARWIN_HELPER",
-			&["AppKit", "ScreenCaptureKit", "CoreGraphics"],
+			&["AppKit", "ScreenCaptureKit", "CoreGraphics", "CoreMedia", "CoreVideo"],
 			"14.0",
 		);
 		build_darwin_native_helper(
@@ -33,6 +34,27 @@ fn main() {
 			"OMP_KEYMAP_DARWIN_HELPER",
 			&["Carbon"],
 			"12.0",
+		);
+		build_darwin_native_helper(
+			"src/desktop/presenter/helper.m",
+			"omp-presenter-helper",
+			"OMP_PRESENTER_DARWIN_HELPER",
+			&["AppKit", "CoreGraphics"],
+			"12.0",
+		);
+		build_darwin_native_helper(
+			"src/desktop/cursor/helper.m",
+			"omp-agent-cursor",
+			"OMP_AGENT_CURSOR_DARWIN_HELPER",
+			&["AppKit", "CoreGraphics"],
+			"12.0",
+		);
+		build_darwin_native_helper(
+			"src/desktop/system_audio/helper.m",
+			"omp-system-audio-helper",
+			"OMP_SYSTEM_AUDIO_HELPER",
+			&["Foundation", "ScreenCaptureKit", "CoreGraphics", "CoreMedia", "AudioToolbox"],
+			"13.0",
 		);
 		build_rust_helper(
 			"src/desktop/macos/release_helper.rs",
@@ -47,6 +69,32 @@ fn main() {
 
 #[path = "src/syntaxes/builder.rs"]
 mod syntax_set_builder;
+
+/// The generated agent cursor files `desktop::cursor::art`'s tests compare with
+/// the renderer.
+fn name_cursor_art_files() {
+	let root =
+		PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR should be set"))
+			.join("../..");
+	for (var, file) in [
+		(
+			"OMP_CURSOR_ART_RELAY_JSON",
+			"packages/browser-relay/extension/overlay/cursor-art.generated.json",
+		),
+		(
+			"OMP_CURSOR_ART_TRAIL_JSON",
+			"packages/browser-relay/test/fixtures/cursor-trail.generated.json",
+		),
+		(
+			"OMP_CURSOR_ART_PALETTES_JSON",
+			"packages/coding-agent/src/tools/cursor-palettes.generated.json",
+		),
+	] {
+		let path = root.join(file);
+		println!("cargo:rerun-if-changed={}", path.display());
+		println!("cargo:rustc-env={var}={}", path.display());
+	}
+}
 
 fn build_syntax_set() {
 	println!("cargo:rerun-if-changed=src/syntaxes");

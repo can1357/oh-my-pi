@@ -112,6 +112,16 @@ describe("resource links in assistant replies", () => {
 		expect(rendered).toContain(`[output]: ${artifactUri}`);
 	});
 
+	it("links file:line chips to their file, leaving a missing file unlinked", async () => {
+		const file = path.join(tempDir, "src", "a.ts");
+		await Bun.write(file, "export const value = 1;");
+		const text = "Fixed `src/a.ts:42` and src/a.ts:7:2, not src/missing.ts:3.";
+		const targets = await replyLinkTargets(text, { cwd: tempDir });
+		// The plain `file:` URI drops the line: it stays in the chip's label.
+		const fileUri = url.pathToFileURL(file).href;
+		expect(Object.fromEntries(targets)).toEqual({ "src/a.ts:42": fileUri, "src/a.ts:7:2": fileUri });
+	});
+
 	it("links ordinary paths against the session cwd while preserving source anchors", async () => {
 		const file = path.join(tempDir, "src", "my file.ts");
 		await Bun.write(file, "export const value = 1;");

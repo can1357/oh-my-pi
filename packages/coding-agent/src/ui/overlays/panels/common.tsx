@@ -115,7 +115,7 @@ export function EscCloseButton(props: { readonly act?: string; readonly nodeKey?
 export function IconButton(props: {
 	readonly name: string;
 	readonly act: string;
-	readonly title: string;
+	readonly title: Reactive<string>;
 	/** Accessible name: defaults to the title. */
 	readonly aria?: string;
 	/** A toggle that is on. */
@@ -147,9 +147,11 @@ export function IconButton(props: {
  * `button` where the terminal draws that kind, else `children` (default: a row of the label).
  */
 export function QuietButton(props: {
-	readonly label: string;
+	readonly label: Reactive<string>;
 	readonly act: string;
-	readonly title: string;
+	readonly title: Reactive<string>;
+	/** Icon before the label. */
+	readonly icon?: string;
 	/** What older terminals and rows get instead of the default row. */
 	readonly children?: JSXNode;
 }): JSXNode {
@@ -161,13 +163,15 @@ export function QuietButton(props: {
 				role="omp.app.qbtn"
 				variant="quiet"
 				size="sm"
+				icon={props.icon}
 				text={props.label}
 				actions={actions}
 				title={props.title}
 			/>
 		) : (
 			(props.children ?? (
-				<row key={props.act} role="omp.app.qbtn" actions={actions} title={props.title}>
+				<row key={props.act} role="omp.app.qbtn" align="center" gap="xs" actions={actions} title={props.title}>
+					{props.icon ? <icon key="icon" name={props.icon} /> : null}
 					<text text={props.label} />
 				</row>
 			))
