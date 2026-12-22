@@ -85,7 +85,7 @@ const RECENTLY_EVICTED_SHOWN = 3;
  * {@link WAIT_TOP_MAX_MS}; the default 4m top window without a known entry.
  */
 function waitTopMs(entry: PromptCacheEntry | undefined): number {
-	if (!entry) return WAIT_TOP_MIN_MS;
+	if (!entry || entry.ttlMs === undefined) return WAIT_TOP_MIN_MS;
 	return Math.min(Math.max(entry.ttlMs - WAIT_CACHE_MARGIN_MS, WAIT_TOP_MIN_MS), WAIT_TOP_MAX_MS);
 }
 

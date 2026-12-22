@@ -4054,6 +4054,8 @@ pub enum CacheWarmingMethod {
 	Prewarm,
 	#[serde(rename = "replay")]
 	Replay,
+	#[serde(rename = "touch")]
+	Touch,
 }
 
 impl CacheWarmingMethod {
@@ -4062,6 +4064,7 @@ impl CacheWarmingMethod {
 		match self {
 			Self::Prewarm => "prewarm",
 			Self::Replay => "replay",
+			Self::Touch => "touch",
 		}
 	}
 }

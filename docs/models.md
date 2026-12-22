@@ -716,6 +716,12 @@ reusing a provider id, Bedrock's Anthropic Messages routes, OpenRouter (which
 bills a cancelled replay in full) — is left to expire. See `providers.cacheWarming` in
 [Settings](./settings.md).
 
+On eligible endpoints, a model explicitly marked free can refresh once per real reply.
+The reply must report no charge and at least 4,096 expected reusable tokens: cache reads
+plus cache writes, weighted at 100% during a run and 15% while idle. Uncached input
+doesn't count. Missing prices alone don't qualify. A refresh neither reserves an
+inference slot between requests nor changes fallback routing.
+
 ## Usage costs and time-based pricing
 
 OMP estimates token costs from the selected provider/model's catalog pricing, preferring server-reported monetary costs when available. Completed messages retain their recorded costs: crossing a pricing boundary, switching models, or reopening a session does not reprice accumulated usage.

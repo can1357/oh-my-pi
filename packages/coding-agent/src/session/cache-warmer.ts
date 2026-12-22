@@ -42,11 +42,14 @@ import {
 	type Model,
 	resolveCacheRetention,
 	type SimpleStreamOptions,
+	type StreamOptions,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
+import type { ProviderCacheTouch } from "@oh-my-pi/pi-ai/provider-hooks";
 import { claudeCacheKeepaliveHeldUntil } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { type PromptCacheRefresh, promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
-import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import { calculateCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
+import { isUsageUnbilled } from "@oh-my-pi/pi-catalog/types";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../extensibility/shared-events";
 
@@ -74,9 +77,10 @@ export type CacheWarmingStrategy = "auto" | "keepalive" | "compact";
 
 /**
  * How a refresh reaches the provider, as the catalog declares it: "prewarm" sends the request with
- * `max_tokens: 0` (no output billed), "replay" re-sends it under the API's minimum output cap.
+ * `max_tokens: 0` (no output billed), "replay" re-sends it under the API's minimum output cap, and
+ * "touch" refreshes a provider-declared durable cache handle without sending tokens.
  */
-export type CacheWarmingRentMethod = PromptCacheRefresh;
+export type CacheWarmingRentMethod = PromptCacheRefresh | "touch";
 
 /** Identity of a refresh actually sent to the provider. */
 export interface CacheWarmingRefreshStart {
@@ -102,6 +106,8 @@ export type PromptCacheTier = "short" | "long";
 const MAX_IDLE_WARMING_AGE_MS = 30 * 60_000;
 /** A refresh or bridge compaction is sent only when it is expected to save at least this many dollars. */
 const CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS = 0.05;
+/** Minimum expected reusable tokens for a confirmed free prefix to earn its single refresh. */
+const MINIMUM_EXPECTED_REUSE_TOKENS = 4_096;
 /**
  * Chance that a real request arrives before the cache entry expires while the
  * agent sits idle. Measured from upstream usage over 5-minute entries;
@@ -297,10 +303,13 @@ export interface CacheWarmingDecision {
 	continuationProbability: number;
 	/** `continuationProbability * missCost - warmCost`. */
 	expectedSavings: number;
-	/** False when the prompt size or the model's prices are unknown. */
+	/** Expected reuse for a confirmed free prefix, in tokens rather than dollars. */
+	expectedReuseTokens?: number;
+	/** Whether the decision has a price or a confirmed free prefix to evaluate. */
 	economicsAvailable: boolean;
 	/**
-	 * The warmer's decision. Idle: "warm" when `expectedSavings` is at least $0.05. Streaming: "warm" while that
+	 * Free: one refresh when the expected reuse clears the token floor. Otherwise, idle: "warm" when
+	 * `expectedSavings` is at least $0.05. Streaming: "warm" while that
 	 * holds and `spentCost + warmCost` stays within the cheaper of `missCost` and `compactCost`; then "compact"
 	 * when compaction saves at least $0.05 over `missCost`, else "stop".
 	 */
@@ -371,6 +380,8 @@ export interface CacheBridgeCompactor {
 interface ActiveRun extends CacheWarmRequest {
 	change: () => PromptCacheChange | undefined;
 	tier: PromptCacheTier;
+	/** Metadata-only provider touch; no stream or token usage is created. */
+	touch?: { adapter: ProviderCacheTouch; options: StreamOptions };
 	/** The refresh the catalog declares for the model's endpoint. */
 	refresh: CacheWarmingRentMethod;
 	delayMs: number;
@@ -407,8 +418,8 @@ export interface PromptCacheEntry {
 	touchedAt: number;
 	/** Retention tier the entry was written under. */
 	tier: PromptCacheTier;
-	/** How long the provider keeps the entry after it was last touched. */
-	ttlMs: number;
+	/** How long the provider keeps the entry after it was last touched; absent for metadata-touch LRU entries. */
+	ttlMs?: number;
 }
 
 /**
@@ -419,8 +430,8 @@ export interface ConfirmedPromptCacheEntry {
 	model: Model<Api>;
 	tier: PromptCacheTier;
 	touchedAt: number;
-	/** Lifetime after the last touch ({@link promptCacheTtlMs}). */
-	ttlMs: number;
+	/** Lifetime after the last touch ({@link promptCacheTtlMs}); absent for metadata-touch LRU entries. */
+	ttlMs?: number;
 	/** Anthropic's cache keepalive holds the entry at least until then while it renews the entry's request. */
 	keptAliveUntil?: number;
 	/** Prompt size (input + cacheRead + cacheWrite) of the response that confirmed the entry. */
@@ -456,10 +467,14 @@ interface TrackedCacheEntry {
 	change: () => PromptCacheChange | undefined;
 	refreshMissed?: boolean;
 	promptTokens?: number;
+	/** Only cache reads and writes reported by the real, unbilled reply, not uncached input. */
+	freeCacheTokens?: number;
 	/** Provider session the request went out under: the keepalive registry's key. */
 	sessionId?: string;
 	/** Provider request id of the response that confirmed the entry: the keepalive record that may hold it. */
 	requestId?: string;
+	/** Provider callback and issuing request options for a metadata-only touch; never serialized. */
+	touch?: { adapter: ProviderCacheTouch; options: StreamOptions; handle?: string };
 }
 
 /** When Anthropic's cache keepalive stops holding `entry` unless it renews again; undefined while it holds nothing. */
@@ -488,6 +503,8 @@ export interface CacheWarmerDeps {
 	decide?: (event: CacheWarmingDecisionEvent) => Promise<CacheWarmingAction>;
 	/** Bridge compaction; without it a streaming wait is only rented or left to expire. */
 	bridge?: CacheBridgeCompactor;
+	/** Provider-declared metadata touch adapter, when the provider opted into touch. */
+	getCacheTouch?: (model: Model<Api>) => ProviderCacheTouch | undefined;
 }
 
 /** A decision and, when it stops warming, why. */
@@ -591,6 +608,7 @@ export class CacheWarmer {
 	 * stops paying if prices hold. Undefined while streaming refreshes are free.
 	 */
 	#stopsAt(run: ActiveRun, decision: CacheWarmingDecision): number | undefined {
+		if (decision.expectedReuseTokens !== undefined) return run.nextWarmAt;
 		if (run.phase === "idle") return run.startedAt + MAX_IDLE_WARMING_AGE_MS;
 		if (decision.action !== "warm") return run.nextWarmAt;
 		if (decision.warmCost <= 0) return undefined;
@@ -630,7 +648,7 @@ export class CacheWarmer {
 			model: entry.model,
 			tier: entry.tier,
 			touchedAt: entry.touchedAt,
-			ttlMs: promptCacheTtlMs(entry.model, entry.tier),
+			...(entry.touch ? {} : { ttlMs: promptCacheTtlMs(entry.model, entry.tier) }),
 			...(heldUntil !== undefined ? { keptAliveUntil: heldUntil } : {}),
 			change,
 			refreshMissed: entry.refreshMissed === true,
@@ -677,21 +695,52 @@ export class CacheWarmer {
 			this.#stop("request disabled prompt caching");
 			return dispatched;
 		}
-		const refresh = promptCacheRefresh(request.model);
-		if (refresh === undefined) {
+		const touchAdapter = this.#deps.getCacheTouch?.(request.model);
+		const touchIntervalMs = touchAdapter?.intervalMs;
+		if (touchAdapter && (!Number.isFinite(touchIntervalMs) || touchIntervalMs! <= 0)) {
+			this.#stop("provider touch interval is invalid");
+			return dispatched;
+		}
+		const catalogRefresh = touchAdapter ? undefined : promptCacheRefresh(request.model);
+		if (!touchAdapter && catalogRefresh === undefined) {
 			this.#stop("provider has no prompt-cache refresh");
 			return dispatched;
 		}
-		const delayMs = this.#delayFor(request.model, entry.tier);
+		const refresh: CacheWarmingRentMethod = touchAdapter ? "touch" : catalogRefresh!;
+		const delayMs = touchAdapter ? touchIntervalMs! : this.#delayFor(request.model, entry.tier);
 		if (delayMs === undefined) {
 			this.#stop("cache lifetime too short to refresh");
 			return dispatched;
+		}
+		const touch = touchAdapter
+			? {
+					adapter: touchAdapter,
+					options: {
+						apiKey: request.options.apiKey,
+						headers: request.options.headers,
+						fetch: request.options.fetch,
+						cwd: request.options.cwd,
+					} as StreamOptions,
+				}
+			: undefined;
+		if (touchAdapter && entry.touch === undefined) entry.touch = touch;
+		if (touchAdapter) {
+			const onHandle = request.options.onCacheHandle;
+			request.options.onCacheHandle = (handle, issuing) => {
+				onHandle?.(handle, issuing);
+				if (typeof handle !== "string" || handle.length === 0) return;
+				if (this.#pendingEntry === entry && entry.touch) {
+					const { onCacheHandle: _omit, signal: _signal, ...touchOptions } = issuing;
+					entry.touch = { ...entry.touch, handle, options: touchOptions };
+				}
+			};
 		}
 		this.#run = {
 			...request,
 			change,
 			tier: entry.tier,
 			refresh,
+			touch,
 			entry,
 			delayMs,
 			startedAt: Date.now(),
@@ -704,7 +753,12 @@ export class CacheWarmer {
 			decisions: 0,
 			bridgeFailed: false,
 		};
-		this.#schedule(this.#run);
+		if (touchAdapter) {
+			// Wait for the real reply's cache handle before arming a metadata touch.
+			this.#run.nextWarmAt = Date.now() + delayMs;
+		} else {
+			this.#schedule(this.#run);
+		}
 		return dispatched;
 	}
 
@@ -720,9 +774,24 @@ export class CacheWarmer {
 		const pending = this.#pendingEntry;
 		if (pending && answers(message, pending.model)) {
 			this.#pendingEntry = undefined;
-			if (message.stopReason !== "error" && (message.usage.cacheRead > 0 || message.usage.cacheWrite > 0)) {
+			const real = message.stopReason !== "error" && message.stopReason !== "aborted";
+			if (pending.touch) {
+				if (real && pending.touch.handle) this.#publish(pending);
+				else if (this.#run?.entry === pending) {
+					this.#stop(real ? "response had no cache handle" : "response ended before a durable cache handle");
+					return;
+				}
+			} else if (real && (message.usage.cacheRead > 0 || message.usage.cacheWrite > 0)) {
 				if (observed !== undefined) pending.tier = observed;
 				pending.promptTokens = promptTokensOf(message.usage);
+				if (
+					message.stopReason !== "aborted" &&
+					message.model === pending.model.id &&
+					getModelPricingStatus(pending.model) === "free" &&
+					isUsageUnbilled(message.usage)
+				) {
+					pending.freeCacheTokens = message.usage.cacheRead + message.usage.cacheWrite;
+				}
 				pending.requestId = message.requestId;
 				this.#publish(pending);
 			} else if (
@@ -735,7 +804,16 @@ export class CacheWarmer {
 			}
 		}
 		const run = this.#run;
-		if (!run || run.timer === undefined) return;
+		if (!run) return;
+		if (run.touch) {
+			if (answers(message, run.model) && run.entry.touch?.handle) {
+				clearTimeout(run.timer);
+				run.timer = undefined;
+				this.#schedule(run);
+			}
+			return;
+		}
+		if (run.timer === undefined) return;
 		if (!answers(message, run.model)) return;
 		if (observed === undefined || observed === run.tier) return;
 		const delayMs = this.#delayFor(run.model, observed);
@@ -783,6 +861,8 @@ export class CacheWarmer {
 
 	/** When the run's entry expires: its lifetime from the latest touch, or later while a keepalive holds it. */
 	#expiresAt(run: ActiveRun): number {
+		// LRU providers declare a touch interval, not a TTL: never invent an expiry for them.
+		if (run.touch) return keptAliveUntil(run.entry) ?? Number.POSITIVE_INFINITY;
 		return Math.max(run.entry.touchedAt + promptCacheTtlMs(run.model, run.tier), keptAliveUntil(run.entry) ?? 0);
 	}
 
@@ -836,6 +916,19 @@ export class CacheWarmer {
 	#schedule(run: ActiveRun): void {
 		run.extensionOverride = false;
 		const now = Date.now();
+		if (run.touch) {
+			run.nextWarmAt = now + run.delayMs;
+			if (!run.entry.touch?.handle) return;
+			if (run.phase === "idle") {
+				const reason = this.#idleStopReason(run);
+				if (reason) {
+					this.#stop(reason);
+					return;
+				}
+			}
+			this.#arm(run);
+			return;
+		}
 		// Anchor the refresh to when the entry was written, not to when the
 		// schedule is armed: expiry counts from the entry write (touchedAt), so
 		// rescheduling from `now` (e.g. after a tier change in onResponse) can
@@ -882,6 +975,9 @@ export class CacheWarmer {
 					...(decision.compactCost !== undefined ? { compactCost: decision.compactCost } : {}),
 					spentCost: decision.spentCost,
 					continuationProbability: decision.continuationProbability,
+					...(decision.expectedReuseTokens !== undefined
+						? { expectedReuseTokens: decision.expectedReuseTokens }
+						: {}),
 					action: decision.action,
 				}).then(override => ({ override })),
 				timedOut,
@@ -964,8 +1060,63 @@ export class CacheWarmer {
 		if (this.#run === run) this.#stop("bridge compaction failed", { decision, extensionOverride });
 	}
 
+	/** Touches the provider's cache metadata directly: no stream, assistant reply, or token usage is created. */
+	async #sendTouch(run: ActiveRun, extensionOverride: boolean): Promise<void> {
+		run.extensionOverride = extensionOverride;
+		run.refreshSentAt = Date.now();
+		const touch = run.entry.touch;
+		const refresh: CacheWarmingRefreshStart = {
+			phase: run.phase,
+			method: "touch",
+			provider: run.model.provider,
+			model: run.model.id,
+		};
+		this.onRefreshStart?.(refresh);
+		let outcome: CacheWarmingRefreshEnd["outcome"] = "error";
+		try {
+			if (!touch || !touch.handle) {
+				this.#stop("no durable cache handle");
+				return;
+			}
+			const result = await touch.adapter.touch(run.model, touch.handle, touch.options, run.controller.signal);
+			if (run.controller.signal.aborted || this.#run !== run) {
+				outcome = "aborted";
+				return;
+			}
+			if (result === "touched") {
+				outcome = "hit";
+				run.entry.touchedAt = Date.now();
+				this.#schedule(run);
+			} else if (result === "missing") {
+				outcome = "miss";
+				run.entry.refreshMissed = true;
+				this.#stop("cache handle missing");
+			} else {
+				outcome = "error";
+				this.#stop("cache touch failed");
+			}
+		} catch {
+			if (run.controller.signal.aborted || this.#run !== run) {
+				outcome = "aborted";
+			} else {
+				outcome = "error";
+				this.#stop("cache touch failed");
+			}
+		} finally {
+			this.onRefreshEnd?.({
+				...refresh,
+				outcome,
+				...(run.warmingStopReason ? { warmingStopReason: run.warmingStopReason } : {}),
+			});
+		}
+	}
+
 	/** Sends a refresh and settles the run on its outcome. */
 	async #send(run: ActiveRun, method: CacheWarmingRentMethod, extensionOverride: boolean): Promise<void> {
+		if (method === "touch") {
+			await this.#sendTouch(run, extensionOverride);
+			return;
+		}
 		run.extensionOverride = extensionOverride;
 		run.refreshSentAt = undefined;
 		const refresh: CacheWarmingRefreshStart = {
@@ -1032,7 +1183,9 @@ export class CacheWarmer {
 			// A hit proves the run's entry exists even before its own response
 			// confirmed it, and restarts its lifetime.
 			this.#touch(run, sentAt, message.usage);
-			if (this.#validateRun(run)) this.#schedule(run);
+			if (!this.#validateRun(run)) return;
+			if (run.entry.freeCacheTokens !== undefined) this.#stop("free refresh limit reached");
+			else this.#schedule(run);
 		} finally {
 			this.onRefreshEnd?.({
 				...refresh,
@@ -1105,6 +1258,7 @@ export class CacheWarmer {
 	 * refreshing could change its cache key or the endpoint refuses the pre-warm.
 	 */
 	#rentMethod(run: ActiveRun): CacheWarmingRentMethod | undefined {
+		if (run.refresh === "touch") return "touch";
 		if (!run.replayable) return undefined;
 		if (run.refresh !== "prewarm") return run.refresh;
 		// The endpoint refuses `max_tokens: 0` with a forced tool choice.
@@ -1138,7 +1292,9 @@ export class CacheWarmer {
 		if (this.#run !== run) return false;
 		let reason =
 			this.#getModeStopReason(run) ?? (run.change() !== undefined ? "conversation context changed" : undefined);
-		if (!reason && Date.now() > this.#expiresAt(run) - CACHE_WARMING_EXPIRY_MARGIN_MS)
+		if (!reason && run.touch && (!run.entry.touch?.handle || this.#entry !== run.entry))
+			reason = "no durable cache handle";
+		if (!reason && !run.touch && Date.now() > this.#expiresAt(run) - CACHE_WARMING_EXPIRY_MARGIN_MS)
 			reason = "cache expiry safety margin reached";
 		if (!reason) return true;
 		this.#stop(reason);
@@ -1154,6 +1310,23 @@ export class CacheWarmer {
 
 	/** Prices the decision taken at `decisionAt` and makes it. */
 	#evaluate(run: ActiveRun, decisionAt: number): Evaluation {
+		if (run.touch) {
+			return {
+				decision: {
+					phase: run.phase,
+					method: "touch",
+					warmCost: 0,
+					missCost: 0,
+					spentCost: run.spent,
+					continuationProbability: run.phase === "idle" ? IDLE_CONTINUATION_PROBABILITY : 1,
+					expectedSavings: 0,
+					economicsAvailable: true,
+					action: "warm",
+				},
+				stopReason: "",
+				compactNow: false,
+			};
+		}
 		const model = run.model;
 		const promptTokens = this.#deps.getPromptTokens();
 		const cacheHitCost = price(model, { cacheRead: promptTokens });
@@ -1167,9 +1340,12 @@ export class CacheWarmer {
 					: cacheHitCost + price(model, { output: this.#expectedReplayOutput(model) });
 		const missCost = Math.max(0, cacheMissCost - cacheHitCost);
 		const continuationProbability = run.phase === "idle" ? IDLE_CONTINUATION_PROBABILITY : 1;
-		const economicsAvailable = promptTokens > 0 && (cacheHitCost > 0 || cacheMissCost > 0);
+		const freeTokens = run.entry.freeCacheTokens;
+		const economicsAvailable =
+			freeTokens !== undefined || (promptTokens > 0 && (cacheHitCost > 0 || cacheMissCost > 0));
 		const expectedSavings = continuationProbability * missCost - warmCost;
-		const compactCost = run.phase === "streaming" ? this.#compactCost(run, promptTokens) : undefined;
+		const compactCost =
+			freeTokens === undefined && run.phase === "streaming" ? this.#compactCost(run, promptTokens) : undefined;
 		const deadline = this.#compactDeadline(run);
 		const compactNow = compactCost !== undefined && deadline !== undefined && decisionAt <= deadline;
 		const decision: CacheWarmingDecision = {
@@ -1181,6 +1357,7 @@ export class CacheWarmer {
 			spentCost: run.spent,
 			continuationProbability,
 			expectedSavings,
+			...(freeTokens !== undefined ? { expectedReuseTokens: continuationProbability * freeTokens } : {}),
 			economicsAvailable,
 			action: "stop",
 		};
@@ -1188,21 +1365,26 @@ export class CacheWarmer {
 			? "cache economics unavailable"
 			: method === undefined
 				? "request cannot be refreshed"
-				: expectedSavings < CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS
-					? "expected savings below threshold"
-					: "refresh spend reached the cost of losing the cache";
+				: freeTokens !== undefined
+					? "expected token reuse below threshold"
+					: expectedSavings < CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS
+						? "expected savings below threshold"
+						: "refresh spend reached the cost of losing the cache";
 		decision.action = this.#act(run, decision, compactNow);
 		return { decision, stopReason, compactNow };
 	}
 
 	/**
-	 * The warmer's action on priced `decision`. Idle: refresh while the expected savings clear the floor.
+	 * The warmer's action on a free-token or priced `decision`. Idle: refresh while the expected savings clear the floor.
 	 * Streaming (ski rental): refresh while the spend so far plus this refresh stays within the cheapest
 	 * buy-out, then compact when that saves at least the floor over letting the entry expire, else stop. A
 	 * compaction found too late to read the entry before it expires waits one more refresh.
 	 */
 	#act(run: ActiveRun, decision: CacheWarmingDecision, compactNow: boolean): CacheWarmingAction {
 		if (!decision.economicsAvailable) return "stop";
+		if (decision.expectedReuseTokens !== undefined) {
+			return decision.method && decision.expectedReuseTokens >= MINIMUM_EXPECTED_REUSE_TOKENS ? "warm" : "stop";
+		}
 		const rentPays =
 			decision.method !== undefined && decision.expectedSavings >= CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS;
 		if (decision.phase === "idle") return rentPays ? "warm" : "stop";

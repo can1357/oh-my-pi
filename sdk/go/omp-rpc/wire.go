@@ -4168,6 +4168,7 @@ type CacheWarmingMethod string
 const (
 	CacheWarmingMethodPrewarm CacheWarmingMethod = "prewarm"
 	CacheWarmingMethodReplay  CacheWarmingMethod = "replay"
+	CacheWarmingMethodTouch   CacheWarmingMethod = "touch"
 )
 
 func (v *CacheWarmingMethod) UnmarshalJSON(data []byte) error {
@@ -4176,7 +4177,7 @@ func (v *CacheWarmingMethod) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := CacheWarmingMethod(s); value {
-	case CacheWarmingMethodPrewarm, CacheWarmingMethodReplay:
+	case CacheWarmingMethodPrewarm, CacheWarmingMethodReplay, CacheWarmingMethodTouch:
 		*v = value
 		return nil
 	}

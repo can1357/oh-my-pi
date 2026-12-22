@@ -34,7 +34,10 @@ export interface PromptCacheStatusInputs {
 export function promptCacheStatus(entry: ObservedPromptCacheEntry, inputs: PromptCacheStatusInputs): PromptCacheStatus {
 	const persistent = isPromptCachePersistent(entry.model);
 	const warming = persistent ? undefined : inputs.warming;
-	const expiresAt = persistent ? undefined : Math.max(entry.touchedAt + entry.ttlMs, entry.keptAliveUntil ?? 0);
+	const expiresAt =
+		persistent || entry.ttlMs === undefined
+			? undefined
+			: Math.max(entry.touchedAt + entry.ttlMs, entry.keptAliveUntil ?? 0);
 	let reason: PromptCacheColdReason | undefined;
 	if (expiresAt !== undefined) {
 		const heldOff = warming?.state === "refreshing" && warming.sentAt !== undefined && warming.sentAt < expiresAt;
@@ -47,7 +50,7 @@ export function promptCacheStatus(entry: ObservedPromptCacheEntry, inputs: Promp
 		inferred: entry.inferred,
 		tier: entry.tier,
 		touchedAt: entry.touchedAt,
-		...(persistent ? {} : { ttlMs: entry.ttlMs, expiresAt }),
+		...(persistent || entry.ttlMs === undefined ? {} : { ttlMs: entry.ttlMs, expiresAt }),
 		cachedTokens: entry.promptTokens,
 		nextTokens: inputs.nextTokens,
 		warming: warming && {

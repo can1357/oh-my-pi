@@ -988,7 +988,7 @@ export type AutoCompactionAction = "context-full" | "remote" | "handoff" | "shak
 
 export type CacheWarmingPhase = "streaming" | "idle";
 
-export type CacheWarmingMethod = "prewarm" | "replay";
+export type CacheWarmingMethod = "prewarm" | "replay" | "touch";
 
 export type CacheWarmingOutcome = "hit" | "miss" | "error" | "aborted";
 

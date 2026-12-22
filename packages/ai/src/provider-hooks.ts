@@ -14,8 +14,23 @@
 import type { ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./images/types";
 import type { Api, AssistantMessageEventStream, Context, Model, StreamOptions } from "./types";
 
+/** Provider-owned metadata-only cache touch; the handle is an opaque bearer capability. */
+export interface ProviderCacheTouch {
+	/** Provider-authorized spacing between metadata-only touches; no cache TTL is implied. */
+	intervalMs: number;
+	/** Touches an opaque handle without generating a model response or token usage. */
+	touch(
+		model: Model<Api>,
+		handle: string,
+		options: StreamOptions,
+		signal: AbortSignal,
+	): Promise<"touched" | "missing">;
+}
+
 /** Adapters replacing a provider's built-in ones; omitted members keep the built-in. */
 export interface ProviderHooks {
+	/** Optional provider-owned metadata touch; absent means the provider cannot metadata-touch. */
+	cacheTouch?: ProviderCacheTouch;
 	/**
 	 * Streams every request to the provider's models. Receives what the
 	 * built-in adapter for the model's `api` would: the prepared model, and
@@ -35,7 +50,7 @@ const installed = new Map<string, ProviderHooks>();
 
 /** Installs `provider`'s hooks, replacing earlier ones; `undefined` restores the built-in adapters. */
 export function setProviderHooks(provider: string, hooks: ProviderHooks | undefined): void {
-	if (hooks?.stream || hooks?.generateImage) installed.set(provider, hooks);
+	if (hooks?.stream || hooks?.generateImage || hooks?.cacheTouch) installed.set(provider, hooks);
 	else installed.delete(provider);
 }
 

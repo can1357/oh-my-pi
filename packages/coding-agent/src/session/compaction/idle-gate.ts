@@ -69,8 +69,9 @@ export function computeIdleCompactionDelayMs(
 	timeoutSeconds: number,
 	nowMs = Date.now(),
 ): number {
-	if (promptCacheEntry?.tier === "long" && promptCacheEntry.touchedAt + promptCacheEntry.ttlMs > nowMs) {
-		const refreshDelayMs = getCacheWarmingDelayMs(promptCacheEntry.ttlMs);
+	const ttlMs = promptCacheEntry?.ttlMs;
+	if (promptCacheEntry?.tier === "long" && ttlMs !== undefined && promptCacheEntry.touchedAt + ttlMs > nowMs) {
+		const refreshDelayMs = getCacheWarmingDelayMs(ttlMs);
 		if (refreshDelayMs !== undefined) {
 			return Math.max(0, promptCacheEntry.touchedAt + refreshDelayMs - IDLE_COMPACTION_CACHE_LEAD_MS - nowMs);
 		}

@@ -7779,6 +7779,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const dispatched = warmer.start({ model, context, options: warmingOptions }, () =>
 			this.#promptCacheChange(armShape, armMessages, armRevision),
 		);
+		// The stream receives the outer options object; carry the warmer's private handle sink onto it.
+		if (warmingOptions.onCacheHandle) options.onCacheHandle = warmingOptions.onCacheHandle;
 		this.#promptCacheDispatch.set(context, dispatched);
 	}
 
@@ -7972,14 +7974,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
 		const tier = observedPromptCacheTier(observed.reply.usage) ?? resolvePromptCacheTier(model, undefined, isOAuth);
 		if (tier === undefined) return false;
-		let expiresAt = Math.max(observed.reply.timestamp, observed.warmedAt) + promptCacheTtlMs(model, tier);
 		// The warmer's live keepalive can outlast what the branch records.
 		const confirmed =
 			this.#promptCacheArmSessionId === this.sessionManager.getSessionId()
 				? this.#cacheWarmer?.confirmedEntryFor(modelKey)
 				: undefined;
+		// Metadata-touch entries declare no TTL: do not infer warmth from a generic five-minute fallback.
+		if (confirmed && confirmed.ttlMs === undefined) return false;
+		let expiresAt = Math.max(observed.reply.timestamp, observed.warmedAt) + promptCacheTtlMs(model, tier);
 		if (confirmed) {
-			expiresAt = Math.max(expiresAt, confirmed.touchedAt + confirmed.ttlMs, confirmed.keptAliveUntil ?? 0);
+			expiresAt = Math.max(expiresAt, confirmed.touchedAt + confirmed.ttlMs!, confirmed.keptAliveUntil ?? 0);
 		}
 		return nowMs < expiresAt;
 	}

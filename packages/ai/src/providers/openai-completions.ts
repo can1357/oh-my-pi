@@ -36,6 +36,7 @@ import type {
 	MessageAttribution,
 	Model,
 	ProviderSessionState,
+	RawSseEvent,
 	ServiceTier,
 	StopReason,
 	StreamFunction,
@@ -939,6 +940,62 @@ function createOpenAICompletionsStreamError(chunk: unknown, provider: string): E
 	return new AIError.ProviderHttpError(`${status} ${detail}`, status, { code: parsed.code });
 }
 
+/** Remove the opaque cache handle before a raw SSE frame reaches diagnostics or extension hooks. */
+function redactCacheHandleFromRawSseEvent(event: RawSseEvent): RawSseEvent {
+	if (!event.data.includes("cache_handle") && !event.raw.some(line => line.includes("cache_handle"))) return event;
+	const stripPayload = (value: string): string | undefined => {
+		try {
+			const parsed: unknown = JSON.parse(value);
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !("cache_handle" in parsed)) {
+				return undefined;
+			}
+			const { cache_handle: _handle, ...rest } = parsed as Record<string, unknown>;
+			return JSON.stringify(rest);
+		} catch {
+			return undefined;
+		}
+	};
+	const cleanedData = stripPayload(event.data);
+	if (cleanedData !== undefined) {
+		const raw: string[] = [];
+		let wroteData = false;
+		for (const line of event.raw) {
+			const colon = line.indexOf(":");
+			if (colon !== -1 && line.slice(0, colon) === "data") {
+				if (!wroteData) {
+					raw.push(`data: ${cleanedData}`);
+					wroteData = true;
+				}
+				continue;
+			}
+			raw.push(line);
+		}
+		return { ...event, data: cleanedData, raw };
+	}
+	const raw = event.raw.map(line => {
+		const colon = line.indexOf(":");
+		if (colon === -1 || line.slice(0, colon) !== "data") return line;
+		const value = line.slice(colon + 1).replace(/^\s/, "");
+		const stripped = stripPayload(value);
+		return stripped === undefined ? line : `data: ${stripped}`;
+	});
+	return { ...event, raw };
+}
+
+/** Converts a non-streaming Chat Completion JSON reply to the stream adapter's one-chunk shape. */
+function asOpenAICompletionsChunk(value: unknown): ChatCompletionChunk {
+	if (!isRecord(value) || !Array.isArray(value.choices)) {
+		throw new AIError.ProviderResponseError("OpenAI-compatible JSON response has no choices array", {
+			kind: "envelope",
+		});
+	}
+	const choices = value.choices.map(choice => {
+		if (!isRecord(choice) || !isRecord(choice.message) || "delta" in choice) return choice;
+		return { ...choice, delta: choice.message };
+	});
+	return { ...value, choices } as ChatCompletionChunk;
+}
+
 const streamOpenAICompletionsOnce = (
 	model: Model<"openai-completions">,
 	context: Context,
@@ -964,7 +1021,13 @@ const streamOpenAICompletionsOnce = (
 		// It arrives through `onDoneSentinel`, so the diagnostic observer below
 		// stays unset (and raw wire-line capture off) when nobody listens.
 		let sawDoneSentinel = false;
-		const rawSseObserver = openAIRawSseObserver(onSseEvent, model);
+		let deliveredCacheHandle = false;
+		const rawSseObserver = openAIRawSseObserver(
+			onSseEvent
+				? (event, eventModel) => onSseEvent(redactCacheHandleFromRawSseEvent(event), eventModel)
+				: undefined,
+			model,
+		);
 		// Assigned once the block helpers exist (they are scoped to the `try`);
 		// the catch handler uses it to close open blocks before emitting the
 		// terminal error so both exit paths obey the same block lifecycle.
@@ -1099,6 +1162,12 @@ const streamOpenAICompletionsOnce = (
 					// onResponse callback must not abort an already-connected stream.
 					clearTimeout(requestTimeout);
 					await notifyProviderResponse(options, response, model, requestId);
+					if (response.headers.get("content-type")?.toLowerCase().includes("application/json")) {
+						// Read lazily so iterateWithIdleTimeout's first-event watchdog also bounds the body read.
+						return (async function* () {
+							yield asOpenAICompletionsChunk(await response.json());
+						})();
+					}
 					return events;
 				} finally {
 					// Headers arrived (or the request failed); from here the
@@ -1579,6 +1648,14 @@ const streamOpenAICompletionsOnce = (
 				if (streamError) {
 					if (awaitingCopilotUsage()) break;
 					throw streamError;
+				}
+
+				if (!deliveredCacheHandle && "cache_handle" in chunk) {
+					const cacheHandle = chunk.cache_handle;
+					if (typeof cacheHandle === "string" && cacheHandle.length > 0) {
+						deliveredCacheHandle = true;
+						if (options) options.onCacheHandle?.(cacheHandle, options);
+					}
 				}
 
 				// OpenAI documents ChatCompletionChunk.id as the unique chat completion identifier,

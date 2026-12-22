@@ -556,12 +556,13 @@ export interface SessionBeforeSwitchResult {
 export interface CacheWarmingDecisionEvent {
 	type: "cache_warming_decision";
 	/**
-	 * How the refresh would be sent: "prewarm" (`max_tokens: 0`, no output billed) or "replay" (under the
-	 * API's minimum output cap). Absent when the request cannot be refreshed: refreshing would
-	 * change its cache key, or the endpoint refuses its pre-warm.
+	 * How the refresh would be sent: "prewarm" (`max_tokens: 0`, no output billed), "replay" (under the
+	 * API's minimum output cap), or "touch" (a provider-declared metadata-only cache handle touch). Absent
+	 * when the request cannot be refreshed: refreshing would change its cache key, or the endpoint refuses
+	 * its pre-warm.
 	 */
 	method?: CacheWarmingRentMethod;
-	/** Price of this refresh: a cache read of the prompt, plus the expected billed output for a replay. */
+	/** Price of this refresh: a cache read of the prompt and expected billed output for a replay; zero for a touch. */
 	warmCost: number;
 	/** Extra price of the next real request if the cache entry is lost: re-writing the prompt instead of reading it. */
 	missCost: number;
@@ -574,6 +575,8 @@ export interface CacheWarmingDecisionEvent {
 	spentCost: number;
 	/** Estimated chance that a real request arrives before the entry expires. */
 	continuationProbability: number;
+	/** Expected cache tokens reused if a real request arrives; present for confirmed free prefixes. */
+	expectedReuseTokens?: number;
 	/** The warmer's own decision. */
 	action: CacheWarmingAction;
 }
