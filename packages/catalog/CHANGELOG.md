@@ -9,6 +9,7 @@
 ### Fixed
 
 - Ollama Cloud and local Ollama decision models such as `clef-2:35b-a3b` are now listed as judge models instead of chat models ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
+- Fixed GitHub Copilot `mai-code-2-flash` failing with HTTP 400 on MCP routing hints and other requests that set a temperature ([#23876](https://github.com/can1357/oh-my-pi/issues/23876)).
 ### Changed
 
 - The `slow` and `advisor` roles now default to GPT-6.3 Astra on Codex logins, and to GPT-6.2 Sol instead of GPT-5.6 Sol elsewhere. Both try Kimi K3.1 Pro before K3.
