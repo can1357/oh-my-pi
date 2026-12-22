@@ -243,6 +243,86 @@ fn a_move_destination_gets_the_added_lines_of_its_own_hunk() {
 	assert_eq!(inspection.entries, [("a.txt".into(), "new".into()), ("b.txt".into(), "new".into())]);
 }
 
+/// Inspects `operations` as one complete envelope.
+fn inspect_operations(operations: &[&str]) -> omp_edit::Inspection {
+	let engine = ApplyPatchEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
+	engine.inspect(&omp_edit::stream_json::ArgSnapshot {
+		input: Some(format!("*** Begin Patch\n{}\n*** End Patch", operations.join("\n"))),
+		complete: true,
+		..Default::default()
+	})
+}
+
+fn value_of<'a>(values: &'a [(String, String)], path: &str) -> Option<&'a str> {
+	values
+		.iter()
+		.find(|(candidate, _)| candidate == path)
+		.map(|(_, text)| text.as_str())
+}
+
+#[test]
+fn a_move_destination_carries_what_earlier_operations_put_in_its_source() {
+	let moved = "*** Update File: a.txt\n*** Move to: b.txt";
+	let later = "*** Add File: a.txt\n+later";
+	// The digest is that of the earlier operation: a created file has none.
+	for (earlier, digest) in [
+		("*** Update File: a.txt\n@@\n-old\n+carried", Some("carried")),
+		("*** Add File: a.txt\n+carried", None),
+		// Other spellings of the same source file.
+		("*** Update File: ./a.txt\n@@\n-old\n+carried", Some("carried")),
+		("*** Update File: src/../a.txt\n@@\n-old\n+carried", Some("carried")),
+		("*** Update File: /work/a.txt\n@@\n-old\n+carried", Some("carried")),
+		("*** Update File: file:///work/a.txt\n@@\n-old\n+carried", Some("carried")),
+		("*** Update File: ../work/a.txt\n@@\n-old\n+carried", Some("carried")),
+	] {
+		let inspection = inspect_operations(&[earlier, moved, later]);
+		assert_eq!(
+			value_of(&inspection.sections, "b.txt"),
+			Some(format!("{earlier}\n{moved}").as_str())
+		);
+		assert_eq!(value_of(&inspection.entries, "b.txt"), digest, "{earlier}");
+	}
+}
+
+#[test]
+fn chained_moves_carry_the_text_to_the_last_destination() {
+	let edited = "*** Update File: a.txt\n@@\n-old\n+carried";
+	let first = "*** Update File: a.txt\n*** Move to: b.txt";
+	let second = "*** Update File: b.txt\n*** Move to: c.txt\n@@\n-x\n+own";
+	let inspection = inspect_operations(&[edited, first, second]);
+	assert_eq!(
+		value_of(&inspection.sections, "c.txt"),
+		Some(format!("{edited}\n{first}\n{second}").as_str())
+	);
+	assert_eq!(value_of(&inspection.entries, "c.txt"), Some("carried\nown"));
+}
+
+#[test]
+fn a_move_destination_leaves_out_text_its_source_no_longer_holds() {
+	let moved = "*** Update File: a.txt\n*** Move to: b.txt";
+	let inspection = inspect_operations(&[
+		"*** Add File: a.txt\n+dropped",
+		"*** Delete File: a.txt",
+		"*** Add File: a.txt\n+kept",
+		"*** Add File: src/a.txt\n+sibling",
+		moved,
+	]);
+	assert_eq!(
+		value_of(&inspection.sections, "b.txt"),
+		Some(format!("*** Add File: a.txt\n+kept\n{moved}").as_str())
+	);
+}
+
+#[test]
+fn a_move_carries_text_written_under_another_spelling_outside_the_working_directory() {
+	let moved = "*** Update File: /home/u/work/a.txt\n*** Move to: b.txt";
+	for spelling in ["../work/a.txt", "~/work/a.txt", "a.txt"] {
+		let earlier = format!("*** Update File: {spelling}\n@@\n-old\n+carried");
+		let inspection = inspect_operations(&[&earlier, moved]);
+		assert_eq!(value_of(&inspection.entries, "b.txt"), Some("carried"), "{spelling}");
+	}
+}
+
 #[test]
 fn a_crlf_heredoc_keeps_its_envelope_markers_out_of_the_last_section() {
 	let engine = ApplyPatchEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };

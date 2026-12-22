@@ -247,9 +247,9 @@ pub struct Inspection {
 	/// `(path, section)`: the payload text about each file, patch grammar kept,
 	/// so a check scoped to one file also sees what the payload removes from it,
 	/// deletes or moves, and nothing about its other files. A move destination
-	/// shares its source's section; same-path sections merge. Empty for the
-	/// single-file modes (`replace`, `patch`), whose whole payload is about one
-	/// file.
+	/// gets the sections whose content the move carries; same-path sections
+	/// merge. Empty for the single-file modes (`replace`, `patch`), whose whole
+	/// payload is about one file.
 	pub sections: Vec<(String, String)>,
 }
 

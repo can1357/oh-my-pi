@@ -351,6 +351,31 @@ fn physical_path(path: &Path) -> Option<PathBuf> {
 	}
 }
 
+/// Stands in for the working directory where none is known.
+const UNKNOWN_CWD: &str = "/\0cwd";
+
+/// An authored path in comparable form without a working directory: relative
+/// paths land under [`UNKNOWN_CWD`], absolute ones (and `~`, `file://` and
+/// paths leading out of the working directory) stay outside it.
+pub(crate) fn unrooted_key(authored: &str) -> PathBuf {
+	let expanded = expand_path(unwrap_hashline_header_path(authored), Path::new("/"));
+	lexical_absolute(Path::new(&expanded), Path::new(UNKNOWN_CWD))
+}
+
+/// Whether two [`unrooted_key`]s can name one file. Two paths inside the
+/// unknown working directory must be equal; otherwise where one of them starts
+/// is unknown (the working or home directory), so one ending with the other is
+/// enough.
+pub(crate) fn may_name_same_file(a: &Path, b: &Path) -> bool {
+	let (inside_a, inside_b) = (a.strip_prefix(UNKNOWN_CWD), b.strip_prefix(UNKNOWN_CWD));
+	if inside_a.is_ok() && inside_b.is_ok() {
+		return a == b;
+	}
+	let a = inside_a.unwrap_or_else(|_| a.strip_prefix("/").unwrap_or(a));
+	let b = inside_b.unwrap_or_else(|_| b.strip_prefix("/").unwrap_or(b));
+	a.ends_with(b) || b.ends_with(a)
+}
+
 fn expand_path(value: &str, home: &Path) -> String {
 	// Native Windows paths are preserved, but the TypeScript-only WSL and
 	// `normalizeWindowsDriveAliasPath` environment probes are intentionally

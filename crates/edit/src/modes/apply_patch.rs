@@ -3,7 +3,9 @@
 //! `modes/apply-patch.ts`.
 
 use std::{
+	borrow::Cow,
 	collections::{HashMap, HashSet},
+	path::PathBuf,
 	sync::Arc,
 };
 
@@ -16,7 +18,7 @@ use crate::{
 	error::{EditError, Rejection},
 	files::{FileRead, FileSource},
 	notebook::notebook_to_editable_text,
-	path_policy::PathPolicy,
+	path_policy::{PathPolicy, may_name_same_file, unrooted_key},
 	scan::{keyword, space},
 	store::EditStore,
 	stream_json::{ArgSnapshot, EditEntry},
@@ -641,44 +643,91 @@ fn section_move_destination(section: &str) -> Option<&str> {
 		.strip_prefix(MOVE_TO_MARKER)
 }
 
+/// What the operations read so far put into each path that still holds it, in
+/// patch order: a move carries its source's text to the destination, and text
+/// written to the source path afterwards stays out.
+#[derive(Default)]
+struct LiveText<'a>(Vec<(PathBuf, Cow<'a, str>)>);
+
+impl<'a> LiveText<'a> {
+	fn write(&mut self, path: &str, text: Cow<'a, str>) {
+		self.0.push((unrooted_key(path), text));
+	}
+
+	fn delete(&mut self, path: &str) {
+		let deleted = unrooted_key(path);
+		self.0.retain(|(key, _)| *key != deleted);
+	}
+
+	/// Moves `from` to `to` and returns the text the destination receives. A
+	/// spelling that only may name `from` is carried too, but stays where it is.
+	fn rename(&mut self, from: &str, to: &str) -> String {
+		let source = unrooted_key(from);
+		let mut carried = String::new();
+		for (_, text) in self
+			.0
+			.iter()
+			.filter(|(key, _)| may_name_same_file(key, &source))
+		{
+			if !carried.is_empty() {
+				carried.push('\n');
+			}
+			carried.push_str(text);
+		}
+		self.0.retain(|(key, _)| *key != source);
+		if !carried.is_empty() {
+			self.write(to, Cow::Owned(carried.clone()));
+		}
+		carried
+	}
+}
+
 fn inspect_entries(input: &str) -> Inspection {
 	let paths = envelope_paths(input).map(str::to_owned).collect::<Vec<_>>();
 	let body_end = envelope_body_end(input);
 	let headers = section_headers(input, body_end);
 	let mut sections = Vec::new();
 	let mut moved_sections = Vec::new();
+	let mut live = LiveText::default();
 	for (index, (path, start)) in headers.iter().enumerate() {
 		let end = headers.get(index + 1).map_or(body_end, |(_, next)| *next);
 		let text = super::section_text(&input[*start..end]);
 		super::push_section(&mut sections, path, text);
-		// A move destination judges only its own operation's rows, not later
-		// operations that reuse the source path (e.g. recreating it).
+		if text.starts_with(DELETE_FILE_MARKER) {
+			live.delete(path);
+			continue;
+		}
+		live.write(path, Cow::Borrowed(text));
 		if let Some(destination) = section_move_destination(text) {
-			moved_sections.push((destination, text));
+			moved_sections.push((destination, live.rename(path, destination)));
 		}
 	}
 	for (destination, text) in moved_sections {
-		super::push_section(&mut sections, destination, text);
+		super::push_section(&mut sections, destination, &text);
 	}
 	let entries = parse_apply_patch(input)
 		.or_else(|_| parse_apply_patch_streaming(input))
 		.unwrap_or_default();
 	let mut digests = Vec::<(String, String)>::new();
+	let mut live = LiveText::default();
 	let mut file_ops = Vec::new();
 	for entry in entries {
 		if let Some(diff) = &entry.diff {
 			let added = super::added_lines(diff.split('\n')).unwrap_or_default();
 			if !added.is_empty() {
 				super::push_section(&mut digests, &entry.path, &added);
-				if let Some(rename) = &entry.rename {
-					super::push_section(&mut digests, rename, &added);
-				}
+				live.write(&entry.path, Cow::Owned(added));
 			}
 		}
 		if entry.op == Operation::Delete {
+			live.delete(&entry.path);
 			file_ops.push(FileOpIntent::Delete { path: entry.path.clone() });
 		}
 		if let Some(rename) = entry.rename {
+			let carried = live.rename(&entry.path, &rename);
+			if !carried.is_empty() {
+				super::push_section(&mut digests, &rename, &carried);
+			}
 			file_ops.push(FileOpIntent::Move { from: entry.path, to: rename });
 		}
 	}
