@@ -141,6 +141,33 @@ describe("CredentialSources relend", () => {
 		expect(sources.active(PROVIDER).map(lent => lent.key)).toEqual(["a"]);
 	});
 
+	test("a failed first listing keeps the logins it took over, and the next successful one still ends the takeover", async () => {
+		sources.set(PROVIDER, immediate([outliving("a", "token-a", 2 * HOUR)]));
+		await sources.sync();
+		const [row] = sources.active(PROVIDER);
+
+		// A CLI-backed source that is not ready fails its first listing and answers the next.
+		let attempts = 0;
+		const flaky: CredentialSource = {
+			list: async () => {
+				if (attempts++ === 0) throw new Error("cli not ready");
+				return [outliving("a", "successor-token", HOUR / 2)];
+			},
+			fetch: async () => null,
+		};
+		sources.remove(PROVIDER);
+		sources.set(PROVIDER, flaky);
+		await sources.sync();
+		expect(sources.active(PROVIDER).map(lent => lent.credential.access)).toEqual(["token-a"]);
+
+		await sources.sync();
+		// The takeover ends with the first successful listing, not with the first attempt.
+		expect(sources.active(PROVIDER).map(lent => [lent.id, lent.credential.access])).toEqual([
+			[row?.id, "successor-token"],
+		]);
+		expect(sources.lends(PROVIDER, "token-a")).toBe(false);
+	});
+
 	test("a login hidden before the relend stays hidden until the new source lends another token", async () => {
 		sources.set(PROVIDER, immediate([login("a", "token-a")]));
 		await sources.sync();
