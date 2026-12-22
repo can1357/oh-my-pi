@@ -266,6 +266,64 @@ fn multiline_matches_merge_adjacent_lines_into_blocks() {
 }
 
 #[test]
+fn multiline_hits_extend_blocks_only_when_they_touch_another_line() {
+	for (pattern, doc, expected) in [
+		(r"x\n?", "xxxx", &[(1, "xxxx")][..]),
+		(r"x\n?", "xxxx\n", &[(1, "xxxx")]),
+		(r"x\n?", "xx\r\nxx\r\ngap\r\nxx\r\n", &[(1, "xx\r\nxx"), (4, "xx")]),
+		(r"x|y\nz", "xxy\nz\ngap\nx", &[(1, "xxy\nz"), (4, "x")]),
+		(r"x\n|^", "x\nnext", &[(1, "x\nnext")]),
+		(r"x\n|^", "x\nnext\n", &[(1, "x\nnext")]),
+		(r"x(?=x|\nz)", "xx\nz\nx", &[(1, "xx")]),
+		("x", "xx\nxx", &[(1, "xx"), (2, "xx")]),
+	] {
+		let engine = Engine::compile(pattern, false, true).expect("compile");
+		for mode in [Mode::Content, Mode::Count] {
+			let opts = SearchOptions { multiline: true, mode, ..SearchOptions::default() };
+			let res = search(&engine, doc.as_bytes(), &opts).expect("search");
+			assert_eq!(res.match_count, expected.len() as u64, "{pattern} on {doc:?}");
+			assert!(!res.limit_reached);
+			let found: Vec<_> = res
+				.matches
+				.iter()
+				.map(|m| (m.line, m.text.as_str()))
+				.collect();
+			let want = if mode == Mode::Content { expected } else { &[] };
+			assert_eq!(found, want, "{pattern} on {doc:?}");
+		}
+	}
+}
+
+#[test]
+fn multiline_pages_count_blocks_and_keep_context_around_the_selected_block() {
+	let engine = Engine::compile(r"x\n?", false, true).expect("compile");
+	let doc = "xx\nskip\nlead\néxxxxxxxxxx\r\ntail\nxx\nend\nxx\n";
+	for mode in [Mode::Content, Mode::Count] {
+		let opts = SearchOptions {
+			multiline: true,
+			mode,
+			before: 1,
+			after: 1,
+			offset: 1,
+			max_count: Some(1),
+			max_columns: Some(8),
+		};
+		let res = search(&engine, doc.as_bytes(), &opts).expect("search");
+		assert_eq!((res.match_count, res.limit_reached), (3, true));
+		if mode == Mode::Count {
+			assert!(res.matches.is_empty());
+			continue;
+		}
+		let [m] = &res.matches[..] else {
+			panic!("expected one block")
+		};
+		assert_eq!((m.line, m.column, m.truncated, m.text.as_str()), (4, Some(2), true, "éxxx..."));
+		assert_eq!(m.before, [ContextLine { line: 3, text: "lead".to_owned() }]);
+		assert_eq!(m.after, [ContextLine { line: 5, text: "tail".to_owned() }]);
+	}
+}
+
+#[test]
 fn binary_buffers_have_no_matches_and_late_nul_lines_end_the_scan() {
 	let engine = compile("match");
 	let res = search(&engine, b"match\x00\nmatch\n", &SearchOptions::default()).expect("search");
