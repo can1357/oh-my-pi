@@ -85,39 +85,15 @@ export async function computeSessionContextBreakdownWithSavings(session: AgentSe
 	return computeSessionContextBreakdown(session, await estimateSessionSnapcompactSavings(session));
 }
 
-/** Last `get_state` breakdown per session, keyed on every input that can change it. */
-const rpcBreakdownCache = new WeakMap<AgentSession, { key: string; value: RpcContextBreakdown }>();
-
-/**
- * The per-category context breakdown that RPC `get_state` reports as
- * `contextBreakdown` (called from `modes/rpc/rpc-mode.ts`).
- *
- * Same numbers as `/context`, without the snapcompact savings planner and
- * without the `Model` object (the state snapshot already carries `model`).
- * Between turns the inputs are fixed, so a repeat poll returns the cached value;
- * while streaming the last message grows in place, so the cache is skipped.
- */
+/** Use the session's accounting directly: message count alone cannot identify a branch. */
 export function getRpcContextBreakdown(session: AgentSession): RpcContextBreakdown {
-	const messages = session.messages ?? [];
-	const key = [
-		session.model?.provider,
-		session.model?.id,
-		session.model?.contextWindow,
-		session.settings.revision,
-		session.contextUsageRevision,
-		messages.length,
-	].join("|");
-	const cached = rpcBreakdownCache.get(session);
-	if (!session.isStreaming && cached?.key === key) return cached.value;
 	const breakdown = computeSessionContextBreakdown(session);
-	const value: RpcContextBreakdown = {
+	return {
 		contextWindow: breakdown.contextWindow,
-		categories: breakdown.categories.map(({ id, label, tokens }) => ({ id, label, tokens })),
+		categories: breakdown.categories,
 		usedTokens: breakdown.usedTokens,
 		autoCompactBufferTokens: breakdown.autoCompactBufferTokens,
 		freeTokens: breakdown.freeTokens,
 		...(breakdown.thresholdTokens === undefined ? {} : { thresholdTokens: breakdown.thresholdTokens }),
 	};
-	rpcBreakdownCache.set(session, { key, value });
-	return value;
 }

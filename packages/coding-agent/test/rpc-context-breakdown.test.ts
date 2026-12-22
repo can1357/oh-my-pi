@@ -115,14 +115,11 @@ describe("get_state contextBreakdown", () => {
 		);
 	});
 
-	it("reuses the cached value between turns and recomputes after a new message", () => {
+	it("updates token counts when a replacement history has the same length", () => {
 		const { session, agent } = createSession(history(10));
 		const first = getRpcContextBreakdown(session);
-		expect(getRpcContextBreakdown(session)).toBe(first);
-
-		agent.appendMessage({ role: "user", content: "one more message ".repeat(200), timestamp: 99 } as AgentMessage);
+		agent.replaceMessages([...history(9), { role: "user", content: "one more message ".repeat(200), timestamp: 99 }]);
 		const next = getRpcContextBreakdown(session);
-		expect(next).not.toBe(first);
 		expect(next.usedTokens).toBeGreaterThan(first.usedTokens);
 	});
 
