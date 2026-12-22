@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `fireworks-nexus` provider: the `auto` router plus the open models and serving lanes your Nexus plan includes ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
+- Added Kimi K3.2 Flash support on Kimi Code (`k3.2-flash`) and the Moonshot API (`kimi-k3.2-flash`): official list pricing ($0.30/$1.20 per MTok, $0.006 cache read, $0.30 5m cache write), a 131K output cap, canonical score aliasing, and K3's reasoning and wire contract ([#23890](https://github.com/can1357/oh-my-pi/pull/23890) by [@eggpeat](https://github.com/eggpeat)).
+
+### Fixed
+
+- Ollama Cloud and local Ollama decision models such as `clef-2:35b-a3b` are now listed as judge models instead of chat models ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
+- Long Muse requests through Meta and Muse Code no longer hit spurious context-overflow errors and compaction: omp now leaves enough room below the context window when it lowers the requested output ([#23895](https://github.com/can1357/oh-my-pi/pull/23895) by [@iliaal](https://github.com/iliaal)).
+- Devin's quota tiers list SWE-2.1, SWE-2 and SWE-2 Flash as the pool Pro, Max and Teams plans do not meter ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix)).
+- New dated DeepSeek V4.1 Flash snapshots on Alibaba Token Plan now get their 1M context window and 384K output limit, so auto-compaction works on them ([#23593](https://github.com/can1357/oh-my-pi/pull/23593) by [@niteshmanav](https://github.com/niteshmanav)).
+- Fixed GitHub Copilot `mai-code-2-flash` failing with HTTP 400 on MCP routing hints and other requests that set a temperature ([#23876](https://github.com/can1357/oh-my-pi/issues/23876)).
+- Fixed auto-compaction never running, and images not being sent, on a Claude model newer than your omp version ([#23844](https://github.com/can1357/oh-my-pi/pull/23844) by [@will-bogusz](https://github.com/will-bogusz))
+### Changed
+
+- The `slow` and `advisor` roles now default to GPT-6.3 Astra on Codex logins, and to GPT-6.2 Sol instead of GPT-5.6 Sol elsewhere. Both try Kimi K3.1 Pro before K3.
+- The `slow` role now tries Claude Opus 5.6 before Fable 5.2. `advisor` still prefers Fable 5.2, so on Claude-only logins it reviews with a different model than the default Opus 5.6.
+- The `smol` role now uses GPT-6 Luna instead of GPT-5.3 Codex Spark on OpenAI API keys and instead of GPT-5.6 Luna on Codex, and tries Gemini 3.5 Flash-Lite instead of 3.1 Flash-Lite.
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
@@ -43,6 +62,9 @@
 
 - Fixed HTTP 400 errors in Mistral 5 Nano and Flash side requests when reasoning effort is set ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
 - Removed non-chat models from the OpenCode Console (Zen) and OpenCode Go chat model lists so users no longer see options that fail on first use ([#23523](https://github.com/can1357/oh-my-pi/issues/23523)).
+### Fixed
+
+- Devin's quota tiers list SWE-2.1, SWE-2 and SWE-2 Flash as the pool Pro, Max and Teams plans do not meter ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.6] - 2026-12-20
 

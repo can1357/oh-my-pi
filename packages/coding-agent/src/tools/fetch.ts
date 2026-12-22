@@ -26,6 +26,7 @@ import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { resolveGitlabApiToken } from "../utils/gitlab";
+import { redactUrlForLog } from "../utils/redact-url";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
 import { configuredFirecrawlBaseUrl, findFirecrawlApiKey } from "../web/firecrawl";
 import { findParallelApiKey } from "../web/parallel";
@@ -606,6 +607,7 @@ async function renderUrlJsonQuery(url: string, ctx: RenderContext): Promise<Fetc
 	parsed.search = pairs.length > 0 ? `?${pairs.join("&")}` : "";
 	const result = await renderUrl(parsed.href, ctx);
 	if (!result.contentType.includes("json")) return null;
+	if (isFailedReadUrlMethod(result.method)) return result;
 	const scratch = path.join(os.tmpdir(), `omp-url-json-${crypto.randomUUID()}.json`);
 	await Bun.write(scratch, result.content);
 	try {
@@ -664,6 +666,12 @@ export async function materializeReadUrlToFile(
 ): Promise<{ path: string; details: ReadUrlToolDetails }> {
 	if (!cfgFetchEnabled.get(session.settings)) throw new ToolError("URL reads are disabled by settings.");
 	const { content, details } = await fetchReadUrl(session, params, signal);
+	// A failed fetch is not an empty document: searching it would report a false miss.
+	if (isFailedReadUrlMethod(details.method)) {
+		const target = redactUrlForLog(details.url, "omit") + (params.raw ? ":raw" : "");
+		const reason = details.notes.join("; ").replace(/https?:\/\/[^\s]+/gi, url => redactUrlForLog(url, "omit"));
+		throw new ToolError(`Cannot search ${target}: ${reason || "the fetch failed"}`);
+	}
 	// Without a session file there is no artifacts dir; a per-process temp dir still gives grep a file.
 	const root = session.getArtifactsDir?.();
 	const dir = root ? path.join(root, URL_SEARCH_DIR) : path.join(os.tmpdir(), "omp-url-search", String(process.pid));
