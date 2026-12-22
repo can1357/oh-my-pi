@@ -28,10 +28,29 @@ Say what you want, the same way you would type it. A realtime voice model listen
 | Key | During a call |
 | --- | --- |
 | `Space` | Mute or unmute your microphone |
+| `M` | Switch the voice model |
 | `Esc` or `Ctrl+C` | End the call |
 | `Ctrl+L` | End the call |
 
 Live voice uses your ChatGPT account. Sign in with `/login openai-codex`. See [Providers](/docs/providers).
+
+### Change the voice model
+
+Press `M` during a call, or click the model's name in Tern, and pick one:
+
+| Voice model | Account | How it talks |
+| --- | --- | --- |
+| GPT-Live 1.1 | ChatGPT or Stencil | Speaks and listens at once |
+| Grok Voice 3.0 | Stencil | Takes turns. Uses this machine's microphone and speaker only. |
+
+The call reconnects and keeps the conversation so far. Your choice lasts until you close omp. To keep it, set it in the config:
+
+```sh
+omp config set live.provider stencil
+omp config set live.model xai/grok-voice-3.0
+```
+
+This changes only who you talk to. The work still runs on your session's model.
 
 ### Change the voice
 
