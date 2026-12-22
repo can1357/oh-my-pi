@@ -6,6 +6,12 @@
 
 - `/login fireworks-nexus` signs in to a Fireworks Nexus plan, and `omp usage` shows its 5-hour and monthly limits ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 
+### Fixed
+
+- Fixed SubQ encrypted reasoning traces showing as thinking text or stored twice when a trace is repeated on two reasoning fields (mirrors ahead or behind) or the host streams cumulative snapshots. A reasoning run counts as a trace only when its whole text is one, as in SubQ's own SDK. Long traces now stream in linear time, and only the first trace of a turn is replayed, because SubQ ignores two traces joined in one field; on a turn with both a trace and plain reasoning, the trace wins the reasoning field ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
+- The auth gateway now returns encrypted `rt1` reasoning traces as opaque `thinking_blocks` (streaming and not) instead of dropping them or showing them as reasoning text, and sends echoed `thinking_blocks` traces on to the SubQ model. A trace is never adopted as another model's own reasoning: a target that cannot replay traces drops it ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
+- Fixed one-off requests on the Antigravity CLI keeping a finished process and its conversation files, without dropping the saved conversation of an ordinary chat that has no session id ([#23786](https://github.com/can1357/oh-my-pi/pull/23786) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
@@ -20,9 +26,6 @@
 
 ### Fixed
 
-- Fixed SubQ encrypted reasoning traces showing as thinking text or stored twice when a trace is repeated on two reasoning fields (mirrors ahead or behind) or the host streams cumulative snapshots. A reasoning run counts as a trace only when its whole text is one, as in SubQ's own SDK. Long traces now stream in linear time, and only the first trace of a turn is replayed, because SubQ ignores two traces joined in one field; on a turn with both a trace and plain reasoning, the trace wins the reasoning field ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
-- The auth gateway now returns encrypted `rt1` reasoning traces as opaque `thinking_blocks` (streaming and not) instead of dropping them or showing them as reasoning text, and sends echoed `thinking_blocks` traces on to the SubQ model. A trace is never adopted as another model's own reasoning: a target that cannot replay traces drops it ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
-- Fixed one-off requests on the Antigravity CLI keeping a finished process and its conversation files, without dropping the saved conversation of an ordinary chat that has no session id ([#23786](https://github.com/can1357/oh-my-pi/pull/23786) by [@eggpeat](https://github.com/eggpeat))
 - Fixed HTTP 422 errors in Gemini Decision on OpenRouter when question IDs contain characters such as `/` or `:`, or when images accompany structured state.
 - System One now reports provider refusals as refusals rather than malformed responses.
 - Fixed Claude Opus 5.6 and Sonnet 5.6 requests timing out during long reasoning, and fixed Amazon Bedrock requests using medium effort when thinking was disabled.

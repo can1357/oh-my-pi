@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Branch summaries no longer leave an Antigravity CLI process and its conversation files running for five minutes ([#23786](https://github.com/can1357/oh-my-pi/pull/23786) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.9] - 2026-12-22
 
 ### Fixed
@@ -25,10 +29,6 @@
 ### Fixed
 
 - Fixed an OpenAI prompt cache miss during remote compaction when conversation history quoted reasoning tags or edit headers.
-
-### Fixed
-
-- Branch summaries no longer leave an Antigravity CLI process and its conversation files running for five minutes ([#23786](https://github.com/can1357/oh-my-pi/pull/23786) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.5] - 2026-12-20
 
