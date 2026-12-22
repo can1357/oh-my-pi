@@ -73,7 +73,7 @@ type AuthRemote = RemoteObject<AuthStorageProtocol>;
  * Wrap a main-thread unsubscribe (sync via `rpcSync`): idempotent, and a no-op
  * once the link is closed, because closing dropped the subscription with it.
  */
-function remoteUnsubscribe(unsubscribe: () => void): () => void {
+export function remoteUnsubscribe(unsubscribe: () => void): () => void {
 	let active = true;
 	return () => {
 		if (!active) return;

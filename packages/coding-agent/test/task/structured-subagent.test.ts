@@ -1352,6 +1352,60 @@ describe("per-call model preflight", () => {
 		}
 	});
 
+	it.each([
+		["a one-shot child ends", false],
+		["a parked child is released", true],
+	] as const)("keeps auth storage it discovered open for a parked grandchild after %s", async (_, childParks) => {
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});
+		vi.spyOn(ModelRegistry.prototype, "awaitBackgroundRefresh").mockResolvedValue(undefined);
+		vi.spyOn(ModelRegistry.prototype, "getAll").mockReturnValue([target, other, painter]);
+		vi.spyOn(ModelRegistry.prototype, "getAvailable").mockReturnValue([target, other]);
+		mockDiscovery();
+		const storage = createInMemoryAuthStorage();
+		const close = vi.spyOn(storage, "close");
+		vi.spyOn(sdkModule, "discoverAuthStorage").mockResolvedValue(storage);
+		const park = (options: executorModule.ExecutorOptions) => {
+			const ref = AgentRegistry.global().register({
+				id: options.id,
+				displayName: "worker",
+				kind: "sub",
+				session: null,
+				status: "parked",
+			});
+			AgentLifecycleManager.global().adopt(options.id, { idleTtlMs: 0, onRelease: options.onRelease }, ref);
+		};
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			if (options.id === "Grandchild") {
+				expect(options.modelRegistry?.authStorage).toBe(storage);
+				park(options);
+			} else {
+				// The child's tool session carries the registry the run built for it.
+				const childSession = Object.assign(session(), { modelRegistry: options.modelRegistry });
+				await settle({ session: childSession, identity: { id: "Grandchild" } });
+				if (childParks) park(options);
+				else await options.onRelease?.();
+			}
+			return { ...result(), id: options.id };
+		});
+		const noRegistry = Object.assign(perCallSession({ config: REVIEW }), {
+			modelRegistry: undefined,
+			authStorage: undefined,
+		});
+		try {
+			await settle({ session: noRegistry, perCallModel: "@review", identity: { id: "Child" } });
+			if (childParks) await AgentLifecycleManager.global().release("Child");
+			expect(close).not.toHaveBeenCalled();
+			await AgentLifecycleManager.global().release("Grandchild");
+			expect(close).toHaveBeenCalledTimes(1);
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+			AgentRegistry.resetGlobalForTests();
+			storage.close();
+		}
+	});
+
 	it("hands auth storage it discovered to the dispatched child, and closes it when the run stops first", async () => {
 		mockDiscovery();
 		vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});

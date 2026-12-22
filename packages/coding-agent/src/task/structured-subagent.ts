@@ -47,7 +47,7 @@ import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" 
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { discoverAuthStorage } from "../sdk";
-import type { AuthStorage } from "../session/auth-storage";
+import { holdAuthStorage, shareAuthStorage } from "../session/auth-storage-hold";
 import { journalCompletion } from "../session/model-usage-journal";
 import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
 import type { ToolSession } from "../tools";
@@ -572,7 +572,7 @@ async function preflightPerCallModel(
 				);
 				throw error;
 			}
-			cleanup.adopt(authStorage, closeAuthStorage);
+			cleanup.defer(shareAuthStorage(authStorage));
 		}
 		ownRegistry = new ModelRegistry(authStorage);
 		ownRegistry.refreshInBackground();
@@ -1019,7 +1019,7 @@ function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactHolds {
 	return { releaseResult: holder(), releaseAgent: holder() };
 }
 
-/** Auth storage a run discovered for its child, once the lifecycle keeps that child past the run. */
+/** The child's hold on auth storage a run discovered, once the lifecycle keeps that child past the run. */
 interface KeptRegistry {
 	owner?: DisposableStack;
 }
@@ -1030,11 +1030,6 @@ function releaseWithAgent(kept: KeptRegistry, holds: TemporaryArtifactHolds | un
 		kept.owner?.dispose();
 		await holds?.releaseAgent();
 	};
-}
-
-/** Module-level for the same reason as {@link releaseWithAgent}. */
-function closeAuthStorage(storage: AuthStorage): void {
-	storage.close();
 }
 
 /**
@@ -1338,9 +1333,12 @@ function describeSalvagedWork(result: SingleResult): string {
  * lease or child dispatch; callers keep responsibility for their result text.
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
-	// Auth storage resolved for this run stays open for as long as its child can use it: closed when the
-	// run ends, or with the agent once the lifecycle keeps it for revival.
+	// Auth storage discovered for a run stays open for as long as an agent can use it. The run holds what it
+	// discovers, or what an ancestor's run discovered and this session inherited, until the run ends, or until
+	// the lifecycle releases the agent it keeps for revival.
 	using registryOwner = new DisposableStack();
+	const inheritedHold = holdAuthStorage(request.session.modelRegistry?.authStorage ?? request.session.authStorage);
+	if (inheritedHold) registryOwner.defer(inheritedHold);
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request, registryOwner));
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
 	const temporaryHolds = lease.temporary ? holdTemporaryArtifacts(lease) : undefined;
@@ -1379,7 +1377,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		baseOptions.promptCacheMember = promptCacheMember;
 		// A kept-alive agent's lifecycle calls this when it finally releases the agent (or at once when it
 		// does not keep it), so its transcript outlives the delivered result for as long as it can be revived.
-		if (temporaryHolds || policy.modelRegistry) {
+		if (temporaryHolds || policy.modelRegistry || inheritedHold) {
 			baseOptions.onRelease = releaseWithAgent(keptRegistry, temporaryHolds);
 		}
 		baseOptions.planReference = await loadPlanReference(request, policy);
