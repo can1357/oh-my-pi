@@ -176,6 +176,36 @@ Python `tab.run` accepts a JavaScript string only; it does not accept a Python c
 - **Managed Chromium:** creates an omp-owned page in project-shared Chromium and applies stealth patches. Installation happens automatically on first use. `headed` overrides the default hidden mode.
 - **Spawned (`app` executable path):** starts or reuses a CDP-enabled browser/Electron executable. `argv` applies only here; Chromium-family processes use an omp-owned profile unless args specify `--user-data-dir`.
 - **Connected (`app` CDP URL):** attaches to an existing HTTP CDP discovery endpoint. Some engines, such as Lightpanda, keep each page on the CDP connection that created it. omp recognizes such an engine when the endpoint's target list, read over omp's own connection, does not show the page omp just created. There, listing tabs never mistakes a tab's page for a closed one, and a page closed outside omp still releases its tab. A worker replacement (a run that timed out, a worker that exited, a lost page session) cannot reattach to the page, because it closed with the old worker's connection. Instead omp opens a new page on the new worker with the open's viewport, init scripts, downloads folder and user agent, and loads the old page's URL again. The result says that the page's JavaScript state and its connection's cookies and storage are gone.
+
+  ### Connecting to Moli
+
+  [Moli](https://github.com/lexmount/moli) is an open-source headless browser that exposes a CDP endpoint. Start it locally in a separate terminal:
+
+  ```bash
+  moli serve --host 127.0.0.1 --port 9333 --realtime --resource
+  ```
+
+  Pass the endpoint to `browser.open()` through `app` in JavaScript Eval:
+
+  ```js
+  const tab = await browser.open({
+      name: "moli",
+      app: "http://127.0.0.1:9333",
+      url: "https://example.com",
+  });
+
+  try {
+      console.log(await tab.title());
+  } finally {
+      await tab.close();
+  }
+  ```
+  This prints `Example Domain`. Closing the tab leaves the externally started Moli process running. Run the same example again to reconnect to that instance.
+
+  With Moli 1.1.33, tabs opened by omp appear in the CDP target list (`/json/list`). No special target selection is required for this example.
+
+  Stop Moli with `Ctrl+C` in the terminal where you started it.
+
 - **Relay (`app: "relay"`):** drives the user's real Chrome through the omp extension. Opening a new name without `target` creates omp's own background tab, leaving the user's selected tab and window focus alone; `url` navigates that tab, and screenshots capture it without raising it. With several browsers on one relay, a new tab opens in the browser of the tab omp used last on that relay (for a page `tab.run` opens, the browser of its own tab), else the browser showing the first selected tab in the relay's tab list (whether or not its window is minimized), else the browser whose extension connected last. `target` borrows an existing tab by exact CDP target id or URL/title substring. Reopening a name that is already open keeps its tab, borrowed or owned. Run `omp browser-relay install`, then use _Load unpacked_ in `chrome://extensions`. When moving from the old unpinned extension, remove it first; reloading it does not migrate it to the pinned ID.
   omp emulates focus while driving a borrowed background relay tab without selecting it. If the page still refuses input, `fill`, `type` and `check` can report a mismatch rather than success. Inspect the page before retrying; if the site needs a foreground tab, select it in Chrome first.
 - **Several relays:** the omp extension runs in each Chrome profile the user opened, and each starts its own relay host. `browser.targets()` lists the pages of every relay, each entry carrying its `relay` (only that relay's pages when `app` is a relay's URL); `target` adopts a page from the relay that has it; a new tab opens in the most recently started relay unless `app` is another relay's URL.
