@@ -10,6 +10,7 @@
 
 ### Changed
 
+- `read` returns separated line ranges faster in large files and spill logs ([#23133](https://github.com/can1357/oh-my-pi/pull/23133) by [@itskaism](https://github.com/itskaism))
 - Changed the `advisor` role to try its own model preferences before the `slow` chain when no advisor or slow role is configured, so Claude-only logins review with a different model than the default
 - In Tern, interactive (`pty`) commands open in a compact terminal floating at the top of the pane instead of a sheet covering the chat.
 - In Tern, `/btw` answers now look like mid-turn asides, open and minimized, and their text and code blocks select and copy like the agent's own replies. Right-click the question for the side chat's own actions.
@@ -190,7 +191,6 @@
 - The line that explains a stalled reply's request (waiting for a response, retrying, no data) now waits a minute instead of twenty seconds before it shows. Set `display.requestStatusDelaySeconds` to change the wait.
 - The subagent tray and the Tape now list running and queued agents newest first. Rows still never move as agents work.
 - Subagents never think harder than the agent that spawned them. The parent's current thinking level (its resolved level under `auto`) caps the child's `auto` turns, agent-definition and `:level` selections, `effort` hints and later effort changes, including after a revive. A parent thinking `off` spawns subagents with thinking off. A subagent model whose lowest effort is above the parent's runs at that lowest effort. A model you tag with a level (`^model:level`) keeps that level.
-- `read` returns separated line ranges faster in large files and spill logs ([#23133](https://github.com/can1357/oh-my-pi/pull/23133) by [@itskaism](https://github.com/itskaism)).
 
 ### Fixed
 
