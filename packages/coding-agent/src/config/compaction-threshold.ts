@@ -82,17 +82,24 @@ export function validateAgentCompactionThresholdOverrides(value: unknown): Recor
 	return validateThresholdMap("task.agentCompactionThresholdOverrides", "agent name", value, { allowFixed: false });
 }
 
+/** The `compaction.modelThresholds` key that matches every model. */
+export const CATCH_ALL_MODEL_KEY = "*";
+
 function checkModelThresholdKey(key: string): string | undefined {
+	if (key === CATCH_ALL_MODEL_KEY) return undefined;
 	const star = key.indexOf("*");
 	if (star !== -1 && star !== key.length - 1) return "`*` is only allowed as the last character";
 	const slash = key.indexOf("/");
-	if (slash <= 0 || slash === key.length - 1) return "expected `provider/model-id` or a `provider/…*` prefix";
+	if (slash <= 0 || slash === key.length - 1) {
+		return "expected `provider/model-id`, a `provider/…*` prefix, or `*` for every model";
+	}
 	return undefined;
 }
 
 /**
- * Validate `compaction.modelThresholds`: keys are an exact `provider/model-id`
- * or a `*`-terminated prefix of one (`deepseek/*`, `openrouter/anthropic/*`).
+ * Validate `compaction.modelThresholds`: keys are an exact `provider/model-id`,
+ * a `*`-terminated prefix of one (`deepseek/*`, `openrouter/anthropic/*`), or a
+ * bare `*` matching every model.
  */
 export function validateModelCompactionThresholds(value: unknown): Record<string, CompactionThresholdPair> {
 	return validateThresholdMap("compaction.modelThresholds", "model selector", value, {
@@ -103,7 +110,7 @@ export function validateModelCompactionThresholds(value: unknown): Record<string
 
 /** The `compaction.modelThresholds` entry governing one model. */
 export interface ModelCompactionThresholdMatch {
-	/** The entry's key: the exact `provider/model-id`, or the longest matching `…*` prefix. */
+	/** The entry's key: the exact `provider/model-id`, or the longest matching `…*` prefix (`*` matches every model). */
 	key: string;
 	threshold: CompactionThresholdPair;
 }
@@ -122,7 +129,8 @@ function modelThresholdsOf(raw: unknown): Record<string, CompactionThresholdPair
 
 /**
  * The `compaction.modelThresholds` entry for `model`: an exact `provider/model-id`
- * key wins, else the longest `*`-terminated prefix matching it.
+ * key wins, else the longest `*`-terminated prefix matching it, so a bare `*`
+ * applies only when nothing else does.
  */
 export function matchModelCompactionThreshold(
 	raw: unknown,

@@ -5,6 +5,7 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	applyCompactionThresholdPair,
 	applyModelCompactionThreshold,
+	CATCH_ALL_MODEL_KEY,
 	type CompactionThresholdPair,
 	formatCompactionPointInput,
 	matchModelCompactionThreshold,
@@ -127,19 +128,25 @@ function planModelCompactionEntry(
 ): ModelCompactionEntryPlan {
 	const configured = cfgCompaction.get(settings);
 	let threshold: CompactionThresholdPair | undefined;
+	let catchAll = false;
 	if (entry !== undefined) {
 		threshold = parseModelCompactionEntry(entry);
 	} else if (cfgCompactionModelThresholdsEnabled.get(settings)) {
 		const { [`${model.provider}/${model.id}`]: _removed, ...others } = cfgCompactionModelThresholds.get(settings);
-		threshold = matchModelCompactionThreshold(others, model)?.threshold;
+		const match = matchModelCompactionThreshold(others, model);
+		threshold = match?.threshold;
+		catchAll = match?.key === CATCH_ALL_MODEL_KEY;
 	}
 	const applied = threshold ? applyCompactionThresholdPair(configured, threshold) : configured;
 	const tokens = threshold && threshold.thresholdTokens > 0 ? threshold.thresholdTokens : undefined;
 	const fixed = threshold?.fixed === true;
 	// A base stands in for the window, so it needs a window at least that large;
-	// a fixed trigger needs room above it.
+	// a fixed trigger needs room above it. The catch-all `*` never opens one.
 	const opensExtended =
-		tiers !== undefined && tokens !== undefined && (fixed ? tokens >= tiers.standard : tokens > tiers.standard);
+		!catchAll &&
+		tiers !== undefined &&
+		tokens !== undefined &&
+		(fixed ? tokens >= tiers.standard : tokens > tiers.standard);
 	const window = tiers
 		? opensExtended || cfgExtendedContext.get(settings)
 			? tiers.extended

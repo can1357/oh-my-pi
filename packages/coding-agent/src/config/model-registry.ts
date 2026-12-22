@@ -206,7 +206,7 @@ import {
 	cfgCompactionModelThresholdsEnabled,
 	cfgExtendedContext,
 } from "../session/context-settings";
-import { matchModelCompactionThreshold } from "./compaction-threshold";
+import { CATCH_ALL_MODEL_KEY, matchModelCompactionThreshold } from "./compaction-threshold";
 
 // DeviceCheck attestation (`x-oai-attestation`) for ChatGPT-OAuth Codex
 // requests; the pi-ai provider resolves it just-in-time per request.
@@ -528,10 +528,12 @@ function getModelCompactionPointsFromSettings(settingsInstance?: Settings): unkn
  * once it exceeds `window`; a fixed trigger (`"f90000"`) needs room above it,
  * so it does at `window` already. Such an entry opts that model into its
  * extended window. Percentage entries scale with the window and never opt in.
+ * Neither does the catch-all `*`: it limits every model and names none.
  */
 function compactionPointReaches(points: unknown, model: Model<Api>, window: number): boolean {
-	const threshold = matchModelCompactionThreshold(points, model)?.threshold;
-	if (!threshold || threshold.thresholdTokens <= 0) return false;
+	const match = matchModelCompactionThreshold(points, model);
+	if (!match || match.key === CATCH_ALL_MODEL_KEY || match.threshold.thresholdTokens <= 0) return false;
+	const { threshold } = match;
 	return threshold.fixed ? threshold.thresholdTokens >= window : threshold.thresholdTokens > window;
 }
 

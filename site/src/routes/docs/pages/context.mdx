@@ -44,7 +44,7 @@ Whichever method succeeds, omp keeps recent turns verbatim (targeted by `compact
 
 - **Default rule (`thresholdPercent: -1`, `thresholdTokens: -1`)**: omp compacts at the active model's **context window minus its reserve, capped at 690,000 tokens**. Million-token models therefore compact at 690K tokens by default rather than waiting for 1M.
 - **Reserve sizing**: when `compaction.reserveTokens` is unset, omp reserves the larger of 16,384 tokens or 15% of the window (smaller windows use the proportional reserve).
-- **Explicit overrides**: `compaction.thresholdTokens` (fixed token count) overrides `compaction.thresholdPercent`. Per-model entries in `compaction.modelThresholds` (also editable in `/models`) override global thresholds for exact `provider/model-id` or `provider/*` prefix matches.
+- **Explicit overrides**: `compaction.thresholdTokens` (fixed token count) overrides `compaction.thresholdPercent`. Per-model entries in `compaction.modelThresholds` (also editable in `/models`) override global thresholds for exact `provider/model-id` matches, `provider/*` prefix matches, or every other model with `*`.
 - **When checks fire**: after a turn crosses the threshold, at safe mid-turn boundaries during long tool loops (`compaction.midTurnEnabled: true`), on context-overflow or incomplete-output recovery (followed by an automatic retry), and optionally while idle (`compaction.idleEnabled: false`).
 
 By default, `compaction.asyncEnabled: true` speculatively prepares eligible summaries shortly before the threshold to shrink the pause, and `compaction.autoContinue: true` continues automatically after post-turn threshold compaction.
@@ -119,7 +119,7 @@ compaction:
 | `compaction.methodOrder` | `[remote, snapcompact, handoff, shake, soft]` | Ordered fallback list for automatic maintenance. |
 | `compaction.thresholdPercent` | `-1` | Trigger as a percentage (1–99). `-1` uses window minus reserve, capped at 690K tokens. |
 | `compaction.thresholdTokens` | `-1` | Fixed token trigger when positive; overrides `thresholdPercent`. |
-| `compaction.modelThresholds` | `{}` | Per-model map of `provider/model-id` or `provider/*` to a token base (`500000`), fixed trigger (`"f500000"`), or percentage (`"80%"`). |
+| `compaction.modelThresholds` | `{}` | Per-model map of `provider/model-id`, `provider/*`, or `*` (every model) to a token base (`500000`), fixed trigger (`"f500000"`), or percentage (`"80%"`). |
 | `compaction.reserveTokens` | unset | Headroom used by reserve-based sizing (default: larger of 16,384 or 15% of window). |
 | `compaction.summaryMaxTokens` | unset | Output token cap for generated summaries (unset caps at `min(0.8 * reserve, 16384)`). |
 | `compaction.keepRecentTokens` | `20000` | Approximate recent conversation kept verbatim after compaction. |
