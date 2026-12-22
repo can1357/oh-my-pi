@@ -133,7 +133,7 @@ describe("Xiaomi MiMo standard provider discovery", () => {
 describe("Xiaomi MiMo ASR seed", () => {
 	it("compiles the ASR row onto the xiaomi-asr runner for dictation", async () => {
 		const { kindApis, models } = await compiledSeed("xiaomi", "xiaomi-asr");
-		expect(kindApis.stt).toBe("xiaomi-asr");
+		expect(kindApis?.stt).toBe("xiaomi-asr");
 		const asr = models.find(model => model.id === "mimo-v2.5-asr");
 		expect(asr).toMatchObject({ api: "xiaomi-asr", kind: "stt", baseUrl: "https://api.xiaomimimo.com/v1" });
 	});
