@@ -194,6 +194,7 @@ async function createPersistedSession(cwd: string, init: InitContract = {}): Pro
 }
 
 interface ReviveOwnerOptions {
+	enableMCP?: boolean;
 	extensionRoots?: () => EffectiveExtensionRoots;
 	preparedExtensions?: readonly PreparedExtension[];
 	/** The root's `allowRestrictedExtensionTools` policy. */
@@ -230,6 +231,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 		modelRegistry: owner.modelRegistry ?? ({ authStorage: {} } as ModelRegistry),
 		settings: owner.settings ?? Settings.isolated(),
 		enableLsp: true,
+		enableMCP: owner.enableMCP,
 		eventBus: owner.eventBus,
 	});
 }
@@ -549,6 +551,14 @@ describe("persisted subagent revival", () => {
 		await revivePersisted({ mcpServers: ["alpha"] });
 		expect(scoped.options).toMatchObject({ enableMCP: true, mcpServers: ["alpha"] });
 		expect(scoped.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__alpha_read"]);
+	});
+
+	it("respects the current run's --no-mcp even when the saved child had MCP access", async () => {
+		MCPManager.setInstance(fakeMcpManager(() => [{ name: "mcp__alpha_read", label: "alpha/read" }]));
+		const revived = stubCreate();
+		await revivePersisted({}, { enableMCP: false });
+		expect(revived.options?.enableMCP).toBe(false);
+		expect([revived.options?.mcpManager, revived.options?.mcpTools]).toEqual([undefined, undefined]);
 	});
 
 	it("cold-revives an `mcp: none` subagent without any MCP manager", async () => {

@@ -188,6 +188,9 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+### Added
+
+- Use `--no-mcp` to disable MCP server discovery and connections for one run ([#23735](https://github.com/can1357/oh-my-pi/pull/23735) by [@mattmireles](https://github.com/mattmireles))
 
 ## [19.8.10] - 2026-12-22
 
@@ -197,20 +200,6 @@
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 - Added a hidden `--resume-prefix '<json argv array>'` flag so launchers that wrap omp are kept when a terminal restores the session ([#21064](https://github.com/can1357/oh-my-pi/pull/21064) by [@Dangerboi](https://github.com/Dangerboi))
 - `omp usage reset` and `/usage reset` list each saved reset's id and title, and for Claude the limits it clears; the `/usage reset` picker shows the selected account's resets too ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix)).
-- Added `encryptedReasoningTrace` to the `models.yml` compat overrides, so SubQ models served through a custom provider can opt into redacted `rt1` reasoning traces ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
-- Added `--no-mcp` to disable MCP server discovery and connections for a run.
-- Added `--no-mcp` to disable MCP server discovery and connections for a run. ([#23735](https://github.com/can1357/oh-my-pi/pull/23735) by [@mattmireles](https://github.com/mattmireles))
-- In Tern, Switch model on an agent card accepts suffixes such as `:high:fast`. Select several running or queued agents to steer, stop, kill, or switch their models together.
-- Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
-- Set `modelRoleStorage: session` to keep `/models` role edits and preset switches local to the current session (resuming it brings them back) without changing config or what new sessions start on ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
-- Extension link schemes (`pi.registerLinkScheme`) now work in Tern's native view: when Tern lists its `links` feature, clicking a claimed link raises `link_activate` as in a plain terminal ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
-- Markdown files in `~/.omp/agent/model-instructions/` or `.omp/model-instructions/` add their text to the system prompt only for models matching the globs in their frontmatter, at a named section (for example the end of Tool Policy › General), without forking the whole prompt ([#23546](https://github.com/can1357/oh-my-pi/pull/23546) by [@wolfiesch](https://github.com/wolfiesch))
-- Connect Sarvam Token Factory models with `/login sarvam` or `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam))
-- Desktop and Chrome relay cursors now show the acting agent's colors. Choose a light or dark arrow with `tools.agentCursorStyle` ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
-- RPC dictation sends `dictation_levels` frames with the microphone level of the capture while it records, at most every 100 ms, so clients can show that the microphone hears the user ([#23476](https://github.com/can1357/oh-my-pi/pull/23476) by [@pasquale95](https://github.com/pasquale95))
-- RPC sends a `todo_updated` event with the new list when it changes outside the `todo` tool (an eval cell, `/todo`, `set_todos`), including inside subagents, so clients can follow a subagent's plan live; ACP clients get the same change as a plan update ([#23533](https://github.com/can1357/oh-my-pi/pull/23533) by [@pasquale95](https://github.com/pasquale95))
-- RPC hosts can run `/loop` as in the TUI: `/loop [off] [count|duration] [--while|--until '<cmd>'] [prompt]`, with the `prompt` and `compact` loop modes (`reset` is refused over RPC). `get_state.loop` and a `loop_updated` frame report the loop, `abort` pauses it, and a session change ends it ([#23610](https://github.com/can1357/oh-my-pi/pull/23610) by [@pasquale95](https://github.com/pasquale95)).
-- RPC clients can run `/goal` and `/guided-goal` as prompts: `/goal <objective>` creates the goal and runs the objective as its first turn, and `set`, `show`, `pause`, `resume`, `drop` and `budget <N|off>` manage it as in the TUI. `/guided-goal` starts the goal interview ([#23618](https://github.com/can1357/oh-my-pi/pull/23618) by [@pasquale95](https://github.com/pasquale95)).
 
 ### Changed
 

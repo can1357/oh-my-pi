@@ -78,6 +78,7 @@ export interface PersistedSubagentReviveContext {
 	settings: Settings;
 	/** LSP policy of the top-level session; revived subagents inherit it rather than defaulting on. */
 	enableLsp: boolean;
+	enableMCP?: boolean;
 	/**
 	 * Shared event bus feeding RPC/collab subagent subscriptions. Passed through
 	 * to the wake-turn monitor so an IRC send to a cold-revived subagent emits
@@ -129,6 +130,7 @@ export interface PersistedReviveSpec {
 	readonly modelRegistry: ModelRegistry;
 	readonly settings: Settings;
 	readonly enableLsp: boolean;
+	readonly enableMCP?: boolean;
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
 }
@@ -244,6 +246,7 @@ export function createPersistedSubagentReviverFactory(
 				modelRegistry: ctx.modelRegistry,
 				settings: ctx.settings,
 				enableLsp: ctx.enableLsp,
+				enableMCP: ctx.enableMCP,
 				eventBus: ctx.eventBus,
 				subagentEventBus: ctx.subagentEventBus,
 			};
@@ -456,7 +459,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// state: same-name MCP tools are untrusted capability sources.
 	const restrictToolNames = init.restrictToolNames === true;
 	// A subagent limited to no MCP server revives without one, as it spawned.
-	const mcpServers = init.mcpServers;
+	const mcpServers = spec.enableMCP === false ? [] : init.mcpServers;
 	const mcpManager = restrictToolNames || mcpServers?.length === 0 ? undefined : MCPManager.instance();
 	// Subscribe before minting proxies so a manager change during startup is replayed on bind.
 	// The revived session reopens its own view from the grants its record kept. A record restored from
