@@ -10,8 +10,8 @@
 import * as nodePath from "node:path";
 import type { TspText, TspTone } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
+import { splitUrlScheme } from "@oh-my-pi/pi-utils";
 import type { FindCoverage, FindLexicalMatch } from "../../tools/details/find";
-import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";

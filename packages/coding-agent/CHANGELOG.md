@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Moved `splitPathAndSel`, `splitInternalUrlSel`, `InternalUrlSelectorSpec`, `LINE_RANGE_CHUNK_SOURCE`, and `splitUrlScheme` to `@oh-my-pi/pi-utils`, and recorded the literal file and selector `read` opened so filenames like `notes:-60` stay separate from `notes` during compaction and stale-read pruning ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
+
 ### Added
 
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).

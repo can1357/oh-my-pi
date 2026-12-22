@@ -6,13 +6,6 @@ import type { TruncationResult } from "../streaming-output";
 import type { CfgReadDetails } from "./cfg-render";
 import type { ProcReadDetails } from "./proc-render";
 
-export {
-	isAlternateFormReadSelector,
-	splitInternalUrlSel,
-	splitPathAndSel,
-	type InternalUrlSelectorSpec,
-} from "@oh-my-pi/pi-utils";
-
 /** Read result metadata retains truncation statistics, not a second copy of the body. */
 export type ReadTruncationStats = Omit<TruncationResult, "content">;
 
@@ -33,6 +26,12 @@ export interface ReadToolDetails {
 	 */
 	mediaPath?: string;
 	suffixResolution?: { from: string; to: string; raw?: boolean };
+	/**
+	 * Filesystem target and selector resolved at read time (after literal-path
+	 * probing), used by compaction file lists and stale-read supersession so an
+	 * existing literal filename like `notes:-60` stays distinct from `notes`.
+	 */
+	readTarget?: { path: string; sel?: string };
 	/** Raw source output keeps descriptive diagnostics in details, not in the body. */
 	raw?: boolean;
 	url?: string;

@@ -1,5 +1,5 @@
 import { isExcludedFromContext, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
-import { extractFileOpsFromMessage } from "@oh-my-pi/pi-agent-core/compaction";
+import { collectToolResultsFromEntries, extractFileOpsFromMessage } from "@oh-my-pi/pi-agent-core/compaction";
 import { computeFileLists, createFileOps } from "@oh-my-pi/snapcompact";
 import { operatorTitleText } from "../messages";
 import type { SessionEntry } from "../session-entries";
@@ -44,7 +44,9 @@ export function localHandoff(entries: readonly SessionEntry[], cwd: string): str
 	};
 	let delegatedTask: string | undefined;
 	let imagesToReattach = 0;
-	for (let i = entries.findLastIndex(e => e.type === "reset_boundary") + 1; i < entries.length; i++) {
+	const start = entries.findLastIndex(e => e.type === "reset_boundary") + 1;
+	const toolResults = collectToolResultsFromEntries(entries, start);
+	for (let i = start; i < entries.length; i++) {
 		const entry = entries[i];
 		if (entry.type === "session_init") delegatedTask = entry.task;
 		if (entry.type !== "message" || isExcludedFromContext(entry.message)) continue;
@@ -59,7 +61,7 @@ export function localHandoff(entries: readonly SessionEntry[], cwd: string): str
 				for (const part of message.content) if (part.type === "image") imagesToReattach++;
 			}
 		} else if (message.role === "assistant") {
-			extractFileOpsFromMessage(message, files);
+			extractFileOpsFromMessage(message, files, toolResults);
 			for (const block of message.content) if (block.type === "toolCall") tally(block.name).calls++;
 		} else if (message.role === "toolResult") {
 			const count = tally(message.toolName);

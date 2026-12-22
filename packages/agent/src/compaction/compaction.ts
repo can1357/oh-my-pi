@@ -23,6 +23,7 @@ import {
 	type SimpleStreamOptions,
 	standardEffort,
 	type Tool,
+	type ToolResultMessage,
 	type Usage,
 	withAuth,
 } from "@oh-my-pi/pi-ai";
@@ -100,6 +101,7 @@ import snapcompactArchiveContextPrompt from "./prompts/snapcompact-archive-conte
 
 import {
 	addSummaryFileOps,
+	collectToolResultsByCallId,
 	escapeSummaryBoundaryTags,
 	extractFileOpsFromMessage,
 	incompleteOutputError,
@@ -124,6 +126,7 @@ function extractFileOperations(
 	messages: AgentMessage[],
 	entries: SessionEntry[],
 	prevCompactionIndex: number,
+	toolResultsByCallId?: ReadonlyMap<string, ToolResultMessage>,
 ): snapcompact.FileOperations {
 	const fileOps = snapcompact.createFileOps();
 
@@ -135,9 +138,10 @@ function extractFileOperations(
 		}
 	}
 
+	const toolResults = toolResultsByCallId ?? collectToolResultsByCallId(messages);
 	// Extract from tool calls in messages
 	for (const msg of messages) {
-		extractFileOpsFromMessage(msg, fileOps);
+		extractFileOpsFromMessage(msg, fileOps, toolResults);
 	}
 
 	return fileOps;
@@ -1718,13 +1722,14 @@ function prepareCompactionUnlabeled(
 		recentEntryIds.push(compactionEntries[i].id);
 	}
 
+	const toolResults = collectToolResultsByCallId(compactionMessages);
 	// Extract file operations from messages and previous compaction
-	const fileOps = extractFileOperations(messagesToSummarize, pathEntries, prevCompactionIndex);
+	const fileOps = extractFileOperations(messagesToSummarize, pathEntries, prevCompactionIndex, toolResults);
 
 	// Also extract file ops from turn prefix if splitting
 	if (cutPoint.isSplitTurn) {
 		for (const msg of turnPrefixMessages) {
-			extractFileOpsFromMessage(msg, fileOps);
+			extractFileOpsFromMessage(msg, fileOps, toolResults);
 		}
 	}
 
@@ -2435,7 +2440,10 @@ export async function compact(
 				: safeCut === originalCut
 					? firstKeptEntryId
 					: (recentEntryIds?.[safeCut - originalCut] ?? "");
-		for (let i = originalCut; i < safeCut; i++) extractFileOpsFromMessage(allMessages[i], fileOps);
+		if (safeCut > originalCut) {
+			const toolResults = collectToolResultsByCallId(allMessages);
+			for (let i = originalCut; i < safeCut; i++) extractFileOpsFromMessage(allMessages[i], fileOps, toolResults);
+		}
 		const summarizedMessages = [
 			...(previousSummaryMessage ? [previousSummaryMessage] : []),
 			...allMessages.slice(0, safeCut),

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { extractFileOpsFromMessage, isAlternateFormReadSelector, stripReadSelector } from "../src/compaction/utils";
+import { extractFileOpsFromMessage, stripReadSelector } from "../src/compaction/utils";
 import { createAssistantMessage } from "./helpers";
 
 const call = (name: string, path: string) => ({
@@ -49,21 +50,6 @@ describe("stripReadSelector", () => {
 	});
 });
 
-describe("isAlternateFormReadSelector", () => {
-	it.each([
-		["raw", true],
-		["conflicts", true],
-		["img", true],
-		["1-50:raw", true],
-		["raw:1-50", true],
-		["-60", false],
-		["50-200", false],
-		["5-16,960-973", false],
-	])("%s → %s", (sel, expected) => {
-		expect(isAlternateFormReadSelector(sel)).toBe(expected);
-	});
-});
-
 describe("extractFileOpsFromMessage", () => {
 	it("dedupes the same file read through different selectors to one entry", () => {
 		const { fileOps } = fileListsOf(
@@ -94,5 +80,67 @@ describe("extractFileOpsFromMessage", () => {
 		);
 		expect(readFiles).toEqual(["src/keep.ts"]);
 		expect(modifiedFiles).toEqual([]);
+	});
+
+	it("uses the read-time target so an existing colon-suffixed file stays distinct from its prefix", () => {
+		const calls = [
+			call("read", "notes:-60"),
+			call("read", "notes"),
+			call("read", "src/app.ts:-60"),
+			call("read", "logo.svg:img"),
+		];
+		const results = new Map<string, ToolResultMessage>([
+			[
+				calls[0].id,
+				{
+					role: "toolResult",
+					toolCallId: calls[0].id,
+					toolName: "read",
+					content: [{ type: "text", text: "literal colon file" }],
+					details: { readTarget: { path: "notes:-60" } },
+					isError: false,
+					timestamp: 1,
+				},
+			],
+			[
+				calls[1].id,
+				{
+					role: "toolResult",
+					toolCallId: calls[1].id,
+					toolName: "read",
+					content: [{ type: "text", text: "plain notes" }],
+					details: { readTarget: { path: "notes" } },
+					isError: false,
+					timestamp: 2,
+				},
+			],
+			[
+				calls[2].id,
+				{
+					role: "toolResult",
+					toolCallId: calls[2].id,
+					toolName: "read",
+					content: [{ type: "text", text: "app tail" }],
+					details: { readTarget: { path: "src/app.ts", sel: "-60" } },
+					isError: false,
+					timestamp: 3,
+				},
+			],
+			[
+				calls[3].id,
+				{
+					role: "toolResult",
+					toolCallId: calls[3].id,
+					toolName: "read",
+					content: [{ type: "text", text: "svg image" }],
+					details: { readTarget: { path: "logo.svg", sel: "img" } },
+					isError: false,
+					timestamp: 4,
+				},
+			],
+		]);
+		const fileOps = snapcompact.createFileOps();
+		extractFileOpsFromMessage(createAssistantMessage(calls), fileOps, results);
+		expect([...fileOps.read].sort()).toEqual(["logo.svg", "notes", "notes:-60", "src/app.ts"]);
 	});
 });

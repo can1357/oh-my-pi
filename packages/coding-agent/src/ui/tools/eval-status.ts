@@ -7,10 +7,16 @@
  * (a session tool, an older build's helper) reads as its name, its `detail`
  * or `path`, and its scalar fields.
  */
-import { formatBytes, formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
+import {
+	formatBytes,
+	formatDuration,
+	formatNumber,
+	pluralize,
+	sanitizeText,
+	splitPathAndSel,
+} from "@oh-my-pi/pi-utils";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { EvalStatusEvent } from "../../tools/details/eval";
-import { splitPathAndSel } from "../../tools/details/read";
 import { shortenPath } from "../../utils/render-utils";
 
 /**

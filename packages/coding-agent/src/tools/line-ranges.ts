@@ -1,3 +1,4 @@
+import { LINE_RANGE_CHUNK_SOURCE } from "@oh-my-pi/pi-utils";
 import { ToolError } from "./tool-errors";
 
 /** Inclusive line range of one selector segment (`50-100`, `301-`, `50+10`); `endLine` undefined is open-ended. */
@@ -6,7 +7,7 @@ export interface LineRange {
 	endLine: number | undefined;
 }
 
-const LINE_RANGE_CHUNK_RE = /^L?(\d+)(?:(\.\.|[-+])L?(\d+)?)?$/i;
+const LINE_RANGE_CHUNK_RE = new RegExp(`^${LINE_RANGE_CHUNK_SOURCE}$`, "i");
 
 /** Parse one `N`, `N-` (onward), `N-M`, `N+K`, or `..`-aliased (`N..M`, `N..`) chunk; throws on invalid bounds. */
 export function parseLineRangeChunk(sel: string): LineRange | null {

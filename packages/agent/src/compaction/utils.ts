@@ -2,13 +2,15 @@
  * Shared utilities for compaction and branch summarization.
  */
 
-import type { Message, TextContent, ToolCall } from "@oh-my-pi/pi-ai";
+import type { Message, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type Dialect, getDialectDefinition } from "@oh-my-pi/pi-ai/dialect";
 import { escapeHarmonyControlTokens } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
-import { isAlternateFormReadSelector, prompt, splitPathAndSel, stringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, splitPathAndSel, stringifyJson } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { AgentMessage } from "../types";
+import type { SessionEntry } from "./entries";
+import { getMessageFromEntry } from "./messages";
 import summarizationSystemPrompt from "./prompts/summarization-system.md" with { type: "text" };
 
 /** @deprecated Import these from `@oh-my-pi/snapcompact`. */
@@ -54,12 +56,62 @@ export function stripReadSelector(path: string): string {
 	return splitReadSelector(path).path;
 }
 
-export { isAlternateFormReadSelector };
+/**
+ * Resolve a `read` call's target file and trailing selector, preferring the
+ * target and selector the read tool recorded on `result.details.readTarget`
+ * after probing literal filesystem paths (so an existing literal file like
+ * `notes:-60` stays `notes:-60` rather than peeling as a range of `notes`).
+ * Falls back to {@link splitReadSelector} when no read-time target is present.
+ */
+export function resolveReadTarget(
+	path: string,
+	result?: Pick<ToolResultMessage, "details">,
+): { path: string; sel?: string } {
+	const details = result?.details;
+	if (isRecord(details) && isRecord(details.readTarget)) {
+		const targetPath = details.readTarget.path;
+		if (typeof targetPath === "string" && targetPath.length > 0) {
+			const sel = typeof details.readTarget.sel === "string" ? details.readTarget.sel : undefined;
+			return sel !== undefined ? { path: targetPath, sel } : { path: targetPath };
+		}
+	}
+	return splitReadSelector(path);
+}
+
+/** Index `toolResult` messages by `toolCallId` so file-operation extraction can consult read-time targets. */
+export function collectToolResultsByCallId(messages: Iterable<AgentMessage>): Map<string, ToolResultMessage> {
+	const byCallId = new Map<string, ToolResultMessage>();
+	for (const message of messages) {
+		if (message.role === "toolResult" && typeof message.toolCallId === "string") {
+			byCallId.set(message.toolCallId, message);
+		}
+	}
+	return byCallId;
+}
+
+/** Index `toolResult` messages in `entries` (from `start` onward) by `toolCallId`. */
+export function collectToolResultsFromEntries(
+	entries: readonly SessionEntry[],
+	start = 0,
+): Map<string, ToolResultMessage> {
+	const byCallId = new Map<string, ToolResultMessage>();
+	for (let i = start; i < entries.length; i++) {
+		const message = getMessageFromEntry(entries[i]);
+		if (message?.role === "toolResult" && typeof message.toolCallId === "string") {
+			byCallId.set(message.toolCallId, message);
+		}
+	}
+	return byCallId;
+}
 
 /**
  * Extract file operations from tool calls in an assistant message.
  */
-export function extractFileOpsFromMessage(message: AgentMessage, fileOps: snapcompact.FileOperations): void {
+export function extractFileOpsFromMessage(
+	message: AgentMessage,
+	fileOps: snapcompact.FileOperations,
+	toolResultsByCallId?: ReadonlyMap<string, ToolResultMessage>,
+): void {
 	if (message.role !== "assistant") return;
 	if (!("content" in message) || !Array.isArray(message.content)) return;
 
@@ -79,9 +131,12 @@ export function extractFileOpsFromMessage(message: AgentMessage, fileOps: snapco
 		if (snapcompact.isUrlSchemePath(path)) continue;
 
 		switch (block.name) {
-			case "read":
-				fileOps.read.add(stripReadSelector(path));
+			case "read": {
+				const callId = "id" in block && typeof block.id === "string" ? block.id : undefined;
+				const targetPath = resolveReadTarget(path, callId ? toolResultsByCallId?.get(callId) : undefined).path;
+				if (!snapcompact.isUrlSchemePath(targetPath)) fileOps.read.add(targetPath);
 				break;
+			}
 			case "write":
 				fileOps.written.add(path);
 				break;
@@ -114,7 +169,7 @@ export function addSummaryFileOps(
 	details: { readFiles: readonly string[]; modifiedFiles: readonly string[] },
 ): void {
 	if (Array.isArray(details.readFiles)) {
-		for (const f of details.readFiles) fileOps.read.add(stripReadSelector(f));
+		for (const f of details.readFiles) fileOps.read.add(f);
 	}
 	if (Array.isArray(details.modifiedFiles)) {
 		for (const f of details.modifiedFiles) fileOps.edited.add(f);

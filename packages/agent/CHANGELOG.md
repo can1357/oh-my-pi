@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Compaction file lists and stale-read pruning now recognize the read tool's tail (`:-60`, `:1-12,-15`), image (`:img`), and per-chunk raw (`:1-3:raw,9:raw`) selectors, so such reads dedupe with plain reads of the same file instead of being listed or pruned as separate files ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat))
+- Compaction file lists and stale-read pruning now share `@oh-my-pi/pi-utils`'s selector grammar (moving `isAlternateFormReadSelector` there) and honor the file `read` opened on disk: tail (`:-60`, `:1-12,-15`), image (`:img`), per-chunk raw (`:1-3:raw,9:raw`), and colon-folded selectors group under their target file in compaction, while a complete plain read supersedes earlier text range and tail reads without superseding `:img`, `:raw`, or distinct literal colon filenames ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.9] - 2026-12-22
 

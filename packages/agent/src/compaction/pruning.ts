@@ -3,6 +3,7 @@
  */
 
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { isAlternateFormReadSelector } from "@oh-my-pi/pi-utils";
 import type { Tokenizer } from "../tokenizer";
 import type { AgentMessage, AgentToolCall } from "../types";
 import type { SessionEntry, SessionMessageEntry } from "./entries";
@@ -15,7 +16,7 @@ import {
 	isSkillReadToolResult,
 	type ProtectedToolMatcher,
 } from "./tool-protection";
-import { isAlternateFormReadSelector, splitReadSelector } from "./utils";
+import { resolveReadTarget } from "./utils";
 
 /** Bound warm-cache pruning by the provider's prompt-cache lookback window. */
 export interface CacheLookbackConfig {
@@ -128,7 +129,11 @@ export const USELESS_NOTICE = "[Uneventful result elided]";
  * {@link SupersedeCompleteFn}). Return `undefined` to exempt a call from
  * supersede grouping.
  */
-export type SupersedeKeyFn = (toolName: string, args: Record<string, unknown>) => string | undefined;
+export type SupersedeKeyFn = (
+	toolName: string,
+	args: Record<string, unknown>,
+	result?: ToolResultMessage,
+) => string | undefined;
 
 /**
  * Whether a successful keyed result shows its whole target, so a result for a
@@ -385,7 +390,7 @@ function collectSupersededResults(
 		const toolCall = toolCalls.get(message.toolCallId);
 		if (!toolCall) continue;
 		if (isProtectedToolResult(message, toolCall, protectedTools)) continue;
-		const key = supersedeKey(toolCall.name, toolCall.arguments as Record<string, unknown>);
+		const key = supersedeKey(toolCall.name, toolCall.arguments as Record<string, unknown>, message);
 		if (key === undefined) continue;
 		const separator = key.indexOf("\u0000");
 		const sameKey = newerByKey.get(key);
@@ -666,22 +671,27 @@ export function pruneToolOutputs(
 }
 
 /**
- * Supersede key for the `read` tool: the file path with the trailing line/raw
- * selector stripped (the read tool's own splitter grammar via
- * {@link splitReadSelector}, e.g. `src/foo.ts:50-200`, `:2-4:raw`).
+ * Supersede key for the `read` tool: the file path and trailing selector
+ * resolved at read time via {@link resolveReadTarget} (falling back to the
+ * shared read-tool splitter grammar, e.g. `src/foo.ts:50-200`, `:-60`, `:2-4:raw`).
  * Internal/URL-scheme paths (`skill://…`, `https://…`) are exempt.
- * Selector-free reads key on the bare path; line-range reads key on
- * `path + "\u0000" + selector`, so a complete bare-path read can supersede them.
- * `raw` and `conflicts` reads show a different form than a plain read (e.g. raw
- * notebook JSON vs converted notebook text), so they key on
- * `path + "\u0001" + selector` and are superseded only by the same selector.
+ * Selector-free reads (including literal files whose names end in selector-like
+ * text, such as `notes:-60`) key on the bare path; line-range and tail reads key
+ * on `path + "\u0000" + selector`, so a complete bare-path read can supersede
+ * them. Alternate-form reads (`raw`, `conflicts`, `img`) show a different form
+ * than a plain read, so they key on `path + "\u0001" + selector` and are
+ * superseded only by the same selector.
  */
-export function readToolSupersedeKey(toolName: string, args: Record<string, unknown>): string | undefined {
+export function readToolSupersedeKey(
+	toolName: string,
+	args: Record<string, unknown>,
+	result?: ToolResultMessage,
+): string | undefined {
 	if (toolName !== "read") return undefined;
 	const path = args.path;
 	if (typeof path !== "string" || path.length === 0) return undefined;
 	if (path.includes("://")) return undefined;
-	const { path: base, sel } = splitReadSelector(path);
+	const { path: base, sel } = resolveReadTarget(path, result);
 	if (sel === undefined) return base;
 	return `${base}${isAlternateFormReadSelector(sel) ? "\u0001" : "\u0000"}${sel}`;
 }

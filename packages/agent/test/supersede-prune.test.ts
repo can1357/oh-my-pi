@@ -131,14 +131,6 @@ describe("readToolSupersedeKey", () => {
 		["raw form", "read", { path: "src/foo.ts:raw" }, "src/foo.ts\u0001raw"],
 		["conflicts form", "read", { path: "src/foo.ts:conflicts" }, "src/foo.ts\u0001conflicts"],
 		["range + raw form", "read", { path: "src/foo.ts:2-4:raw" }, "src/foo.ts\u00012-4:raw"],
-		["tail form", "read", { path: "src/foo.ts:-60" }, "src/foo.ts\u0000-60"],
-		["tail in list", "read", { path: "src/foo.ts:1-12,-15" }, "src/foo.ts\u00001-12,-15"],
-		["tail + raw form", "read", { path: "src/foo.ts:-60:raw" }, "src/foo.ts\u0001-60:raw"],
-		["raw + tail form", "read", { path: "src/foo.ts:raw:-60" }, "src/foo.ts\u0001raw:-60"],
-		["image form", "read", { path: "logo.svg:img" }, "logo.svg\u0001img"],
-		["per-chunk raw list", "read", { path: "src/foo.ts:1-3:raw,9:raw" }, "src/foo.ts\u00011-3,9:raw"],
-		["colon-folded list", "read", { path: "src/foo.ts:20:40,85:100" }, "src/foo.ts\u000020-40,85-100"],
-		["trailing bare number peels as a selector", "read", { path: "clip.mp4:1:30" }, "clip.mp4:1\u000030"],
 		["non-selector colon segment", "read", { path: "db.sqlite:users" }, "db.sqlite:users"],
 		["selector after a non-selector segment", "read", { path: "db.sqlite:users:42" }, "db.sqlite:users\u000042"],
 	])("%s", (_name, tool, args, expected) => {
@@ -223,6 +215,54 @@ describe("pruneSupersededToolResults — selectors", () => {
 		const { entries, results } = reads("src/foo.ts", "src/foo.ts:50-200");
 		expect(stalePass(entries, { now: T0 + 1_000 }).prunedCount).toBe(0);
 		expect(texts(results)).toEqual([F, F]);
+	});
+
+	test("a complete bare read discards earlier text tail and colon-folded ranges while retaining :img and raw forms", () => {
+		const tailText = "svg tail lines\n".repeat(30);
+		const listText = "svg head+tail lines\n".repeat(30);
+		const foldedText = "svg folded range lines\n".repeat(30);
+		const imgText = "rasterized svg image metadata\n".repeat(30);
+		const chunkRawText = "verbatim raw lines 1-3,9\n".repeat(30);
+		const rawTailText = "verbatim raw tail\n".repeat(30);
+		const fullText = "complete plain svg source\n".repeat(30);
+
+		const pairs = [
+			readPair("logo.svg:-60", T0, tailText),
+			readPair("logo.svg:1-12,-15", T0 + 1_000, listText),
+			readPair("logo.svg:20:40,85:100", T0 + 2_000, foldedText),
+			readPair("logo.svg:img", T0 + 3_000, imgText),
+			readPair("logo.svg:1-3:raw,9:raw", T0 + 4_000, chunkRawText),
+			readPair("logo.svg:raw:-60", T0 + 5_000, rawTailText),
+			readPair("logo.svg", T0 + 6_000, fullText),
+		];
+		const entries = pairs.flat();
+		const results = pairs.map(([, result]) => result);
+
+		const pruned = pruneWith("stale", entries, T0 + 6_000);
+		expect(pruned.prunedCount).toBe(3);
+		expect(texts(results)).toEqual([S, S, S, imgText, chunkRawText, rawTailText, fullText]);
+
+		// Re-reading the hoisted equivalent raw selector supersedes the per-chunk raw read.
+		const nextRawText = "updated raw lines 1-3,9\n".repeat(30);
+		const [rawCall, rawResult] = readPair("logo.svg:1-3,9:raw", T0 + 7_000, nextRawText);
+		entries.push(rawCall, rawResult);
+		results.push(rawResult);
+		expect(pruneWith("stale", entries, T0 + 7_000).prunedCount).toBe(1);
+		expect(texts(results)).toEqual([S, S, S, imgText, S, rawTailText, fullText, nextRawText]);
+	});
+
+	test("a bare read does not discard an earlier read of a distinct literal colon-suffixed file", () => {
+		const literalText = "distinct file named notes:-60\n".repeat(30);
+		const plainText = "plain file named notes\n".repeat(30);
+		const [callLiteral, resultLiteral] = readPair("notes:-60", T0, literalText, {
+			details: { readTarget: { path: "notes:-60" } },
+		});
+		const [callPlain, resultPlain] = readPair("notes", T0 + 1_000, plainText, {
+			details: { readTarget: { path: "notes" } },
+		});
+
+		expect(pruneWith("stale", [callLiteral, resultLiteral, callPlain, resultPlain], T0 + 1_000).prunedCount).toBe(0);
+		expect(texts([resultLiteral, resultPlain])).toEqual([literalText, plainText]);
 	});
 });
 

@@ -10,10 +10,9 @@
  * of lines already seen that pay for their marker.
  */
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { countNewlines, spillUrl } from "@oh-my-pi/pi-utils";
+import { countNewlines, spillUrl, splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { reasonShows, type SpotlightReason } from "../../tools/details/spotlight";
 import { isMarkdownPath } from "../../utils/lang-from-path";
-import { splitPathAndSel } from "../../tools/details/read";
 import shapeIntentProbe from "../../prompts/spotlight/shape-intent-probe.md" with { type: "text" };
 import shapeProbe from "../../prompts/spotlight/shape-probe.md" with { type: "text" };
 import shapeRule from "../../prompts/spotlight/shape-rule.md" with { type: "text" };

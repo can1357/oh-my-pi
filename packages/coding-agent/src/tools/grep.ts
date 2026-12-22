@@ -55,8 +55,9 @@ import {
 import { RACY_STAMP_WINDOW_MS } from "./racy-stamp";
 import { searchApprovalDetails } from "./search-approval-targets";
 import { exclusionAwareApprovalCacheTargets, exclusionsForRoot, isExclusionEntry } from "./search-exclusions";
+import { splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { type LineRange, parseLineRanges, selectorLineRanges } from "./line-ranges";
-import { isReadableUrlPath, splitPathAndSel } from "./details/read";
+import { isReadableUrlPath } from "./details/read";
 import { toPathList } from "../utils/render-utils";
 import { isRawSelector } from "./read-selector";
 import { formatCodeFrameLine } from "../utils/render-utils";

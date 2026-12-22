@@ -25,6 +25,7 @@ import {
 	parseSpillUrl,
 	prompt,
 	readImageMetadata,
+	splitPathAndSel,
 } from "@oh-my-pi/pi-utils";
 import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import { cfgDisasmBackend, databaseOwner, isExecutableFile } from "../disasm";
@@ -113,7 +114,6 @@ import {
 	splitPathAndSelPreferringLiteralSync,
 } from "./path-utils";
 import { type LineRange } from "./line-ranges";
-import { splitPathAndSel } from "./details/read";
 import { resolveArchiveReadPath } from "./read-archive-path";
 import {
 	appendReadBoundsNotice,
@@ -2683,17 +2683,42 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		readPath: string,
 		options: FilesystemReadOptions,
 	): Promise<AgentToolResult<ReadToolDetails>> {
-		const media: { path?: string } = {};
+		const media: { path?: string; readTarget?: { path: string; sel?: string } } = {};
 		const result = await this.#readFilesystemPipeline(readPath, options, media);
-		if (media.path === undefined || result.isError) return result;
-		return { ...result, details: { ...result.details, mediaPath: media.path } };
+		const suffixResolution = result.details?.suffixResolution;
+		let readTarget =
+			!options.located && media.readTarget && !result.details?.displayReadTargets ? media.readTarget : undefined;
+		if (readTarget && suffixResolution) {
+			const resolvedBase =
+				readTarget.path === suffixResolution.from
+					? suffixResolution.to
+					: readTarget.path.startsWith(`${suffixResolution.from}:`)
+						? `${suffixResolution.to}${readTarget.path.slice(suffixResolution.from.length)}`
+						: readTarget.path;
+			if (resolvedBase !== readTarget.path) {
+				readTarget = {
+					path: resolvedBase,
+					...(readTarget.sel !== undefined ? { sel: readTarget.sel } : {}),
+				};
+			}
+		}
+		const includeMedia = media.path !== undefined && !result.isError;
+		if (!includeMedia && readTarget === undefined) return result;
+		return {
+			...result,
+			details: {
+				...result.details,
+				...(readTarget ? { readTarget } : {}),
+				...(includeMedia ? { mediaPath: media.path } : {}),
+			},
+		};
 	}
 
 	/** {@link #readFilesystemPath}'s body; sets `media.path` once the read is known to be a whole Tern-viewable file. */
 	async #readFilesystemPipeline(
 		readPath: string,
 		options: FilesystemReadOptions,
-		media: { path?: string },
+		media: { path?: string; readTarget?: { path: string; sel?: string } },
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		const { located, questionPath, signal, toolContext, plainWindow } = options;
 		let { question } = options;
@@ -2719,6 +2744,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		let literalSplit = located
 			? { path: readPath, sel: located.sel }
 			: await splitPathAndSelPreferringLiteral(readPath, this.session.cwd);
+		if (!located) {
+			media.readTarget =
+				literalSplit.sel !== undefined
+					? { path: literalSplit.path, sel: literalSplit.sel }
+					: { path: literalSplit.path };
+		}
 		const rawPathIsLiteral =
 			!located &&
 			literalSplit.sel === undefined &&
