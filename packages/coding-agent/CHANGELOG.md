@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `refreshMemoryToolDeveloperInstructionsCacheAfterStartup()` now takes a session with `runToolRegistryMutation()`, `proposeHeadRefresh()`, `promptBound` and `isStreaming`, and publishes the new summary through that session's prompt rebuild instead of writing it to the memory cache directly
+
+### Changed
+
+- Advisors now get a memory change only when it enters the session's system prompt; a change the session holds back to keep its prompt cache reaches them when it is applied
+
+### Fixed
+
+- A memory summary that startup consolidation writes after the first prompt build no longer changes the prompt of a session whose first request already used it, and leaves no record that brings it back on resume; a session with no request yet still takes it
+- A memory backend's prompt refresh (such as a Hindsight mental-model reload) that a request catches mid-render is now held for the next allowed rebuild instead of changing the prompt whose reply is being cached
+
 ## [19.8.10] - 2026-12-22
 
 ### Added

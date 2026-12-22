@@ -185,6 +185,8 @@ export interface SessionToolsHost {
 	persistedHead(model: Model): PersistedHead | undefined;
 	clearMemoryPromotionSnapshot(): void;
 	captureMemoryPromotionSnapshot(prompt: string[]): void;
+	/** Installs the memory block advisor prompts carry; hosts without advisors omit it. */
+	setAdvisorMemoryPrompt?(memoryPrompt: string | undefined): void;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	notifyCommandMetadataChanged(): void;
 	localProtocolOptions(): LocalProtocolOptions;
@@ -206,6 +208,12 @@ export interface SettingsGatedToolDelta {
 	readonly toolCommands: ToolCommandState | undefined;
 }
 
+/** A head render: the base prompt, and the memory block advisors get once the render commits. */
+export interface SystemPromptBuild extends BuildSystemPromptResult {
+	/** Memory block for advisor prompts, published with this render's commit; absent leaves the advisors' block. */
+	advisorMemory?: { readonly prompt: string | undefined };
+}
+
 /**
  * Renders the base prompt for an active tool set. `toolCommands` is the tool command state
  * to render: the live state, or the committed head's roster when a fold
@@ -217,7 +225,7 @@ export type SystemPromptRebuilder = (
 	tools: Map<string, AgentTool>,
 	toolCommands: ToolCommandState | undefined,
 	hiddenSkillNames: ReadonlySet<string> | undefined,
-) => Promise<BuildSystemPromptResult>;
+) => Promise<SystemPromptBuild>;
 
 /** Session-local skill visibility retained across a warm park/revive. */
 export interface SkillVisibilitySnapshot {
@@ -546,7 +554,7 @@ export function headHashes(
 
 /** A base prompt rendered for a candidate surface, not yet committed. */
 interface RenderedHead {
-	readonly built: BuildSystemPromptResult;
+	readonly built: SystemPromptBuild;
 	readonly candidate: PromptSurface;
 	readonly signature: string;
 	readonly activeToolNames: string[];
@@ -2092,8 +2100,8 @@ export class SessionTools {
 
 	/**
 	 * Publishes a rendered head (or, without a renderer, the live tools alone) as the committed
-	 * head for the current model: base prompt, pinned wire tools, and the surface the notices diff
-	 * against. The only writer of a fold.
+	 * head for the current model: base prompt, pinned wire tools, the surface the notices diff
+	 * against, and the advisors' memory block the render carries. The only writer of a fold.
 	 *
 	 * `toolsOnly` moves just the tool half, on a model whose API carries mid-conversation tool
 	 * changes ({@link carriesToolChanges}: Anthropic tool controls, OpenAI `additional_tools`): declared tools keep
@@ -2127,6 +2135,7 @@ export class SessionTools {
 			this.#headSignature = rendered.signature;
 			this.#setBasePromptToolCommandNames(built.toolCommandCatalogNames);
 			this.#host.clearMemoryPromotionSnapshot();
+			if (built.advisorMemory) this.#host.setAdvisorMemoryPrompt?.(built.advisorMemory.prompt);
 		}
 		// Notice baselines follow only what a render (or a renderer-less head) actually declares.
 		if (rendered || !this.#rebuildSystemPrompt) {
@@ -2346,6 +2355,17 @@ export class SessionTools {
 	/** The run ended: a head a request captured but never sent is replaceable again. */
 	clearHeadInFlight(): void {
 		this.#inFlightHead = undefined;
+	}
+
+	/**
+	 * Whether a request bound the prompt: one captured a head and is about to send it, sent one, or
+	 * the transcript holds a reply. A request whose head a fold replaced before it went out counts
+	 * once its reply lands; its run is streaming until then.
+	 */
+	get promptBound(): boolean {
+		if (this.#inFlightHead) return true;
+		for (const head of this.#heads.values()) if (head.sent) return true;
+		return this.#host.agent.state.messages.some(message => message.role === "assistant");
 	}
 
 	/**
@@ -3233,28 +3253,41 @@ export class SessionTools {
 	/**
 	 * Proposes a head re-render after prompt inputs changed (settings, skills, memory, workspace
 	 * roots, MCP instructions): it folds now when allowed (see {@link #headFoldAllowed}), else the
-	 * change is held for the next allowed fold. `commitIf` lets an asynchronous producer discard
-	 * a stale render after its inputs were superseded.
+	 * change is held for the next allowed fold. A request may capture the head while this renders,
+	 * so the fold is checked again at the commit. `commitIf`, also tested at the commit, lets an
+	 * asynchronous producer discard a render whose inputs were superseded; `onPublished` runs once
+	 * this render is the committed head.
 	 */
-	proposeHeadRefresh(commitIf?: () => boolean): Promise<void> {
+	proposeHeadRefresh(commitIf?: () => boolean, onPublished?: () => void): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			if (!this.#headFoldAllowed(false)) {
-				// Held only when it would change what the head sends: a theme or keybinding change
-				// renders the same bytes, and reverting a setting clears what it held.
-				this.#headDrift = await this.#liveHeadDiffers();
-				// A held input change can reshape declared tools (e.g. a setting rewrites a schema).
-				if (this.#headDrift) this.#stepNoticesDue = true;
+				await this.#holdHeadChange();
 				return;
 			}
 			// Without a prompt renderer the head is the fixed prompt plus the live tools.
 			if (!this.#rebuildSystemPrompt) {
-				if (!this.#host.isDisposed() && (!commitIf || commitIf())) this.#commitHead(undefined, "refresh");
+				if (this.#host.isDisposed() || (commitIf && !commitIf())) return;
+				this.#commitHead(undefined, "refresh");
+				onPublished?.();
 				return;
 			}
-			const prepared = await this.#prepareBaseSystemPrompt();
-			if (commitIf && !commitIf()) return;
-			prepared?.commit?.();
+			const prepared = await this.#prepareBaseSystemPrompt(undefined, onPublished);
+			if (!prepared || (commitIf && !commitIf())) return;
+			if (!this.#headFoldAllowed(false)) {
+				await this.#holdHeadChange();
+				return;
+			}
+			prepared.commit?.();
 		});
+	}
+
+	/** Holds the live state for the next allowed fold, when committing it would change what the head sends. */
+	async #holdHeadChange(): Promise<void> {
+		// Held only when it would change what the head sends: a theme or keybinding change
+		// renders the same bytes, and reverting a setting clears what it held.
+		this.#headDrift = await this.#liveHeadDiffers();
+		// A held input change can reshape declared tools (e.g. a setting rewrites a schema).
+		if (this.#headDrift) this.#stepNoticesDue = true;
 	}
 
 	/** Whether tool changes on `model` ride after the cached prefix: its provider carries them and has not refused to. */
@@ -3300,8 +3333,11 @@ export class SessionTools {
 		return live.promptHash !== head.promptHash || live.toolsHash !== head.toolsHash;
 	}
 
-	/** Renders the base prompt for the live tools; committing it folds the head. */
-	async #prepareBaseSystemPrompt(isCurrent?: () => boolean): Promise<SystemPromptPreparation | undefined> {
+	/** Renders the base prompt for the live tools; committing it folds the head, then runs `onPublished`. */
+	async #prepareBaseSystemPrompt(
+		isCurrent?: () => boolean,
+		onPublished?: () => void,
+	): Promise<SystemPromptPreparation | undefined> {
 		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
 		const activeToolNames = this.getActiveToolNames();
 		this.#setActiveToolNames?.(activeToolNames);
@@ -3327,6 +3363,7 @@ export class SessionTools {
 				if (this.#host.isDisposed() || isCurrent?.() === false) return false;
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
 				this.#commitHead(rendered, "refresh");
+				onPublished?.();
 				return true;
 			},
 		};

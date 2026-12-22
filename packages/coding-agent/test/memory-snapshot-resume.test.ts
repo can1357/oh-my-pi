@@ -11,6 +11,7 @@ import { localBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/local-bac
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ZERO_USAGE } from "./helpers/agent-session-9";
+import { memoryStartupSession } from "./helpers/memory-startup-session";
 
 describe("resumed session memory block (issue #15704)", () => {
 	// Failure mode: a resumed process reads learned.md again, so a lesson another
@@ -215,7 +216,7 @@ describe("resumed session memory block (issue #15704)", () => {
 			await saveLearnedLesson(agentDir, cwd, { content: "Lesson before /new" });
 
 			const manager = SessionManager.inMemory(cwd);
-			const session = { sessionManager: manager };
+			const session = memoryStartupSession(manager);
 			const before = await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, session);
 			expect(before).toContain("Lesson before /new");
 
@@ -296,7 +297,7 @@ describe("resumed session memory block (issue #15704)", () => {
 			const initial = await localBackend.buildDeveloperInstructions(agentDir, cwd, settings, undefined, 0, session);
 			const resumed = await SessionManager.open(sessionFile, dir.join("sessions"));
 			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
-				{ sessionManager: resumed },
+				memoryStartupSession(resumed),
 				agentDir,
 				cwd,
 				settings,

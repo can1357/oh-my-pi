@@ -3460,6 +3460,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			persistedHead: model => this.#persistedHeadFor(model),
 			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),
 			captureMemoryPromotionSnapshot: prompt => this.#memory.capturePromotionSnapshot(prompt),
+			setAdvisorMemoryPrompt: memoryPrompt => this.setAdvisorMemoryPrompt(memoryPrompt),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			notifyCommandMetadataChanged: () => this.#notifyCommandMetadataChanged(),
 			localProtocolOptions: () => this.#localProtocolOptions(),
@@ -9944,10 +9945,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Proposes a head re-render for the live state: folds when allowed, else holds it (see
-	 * `SessionTools.proposeHeadRefresh`). `commitIf` discards a stale asynchronous render.
+	 * `SessionTools.proposeHeadRefresh`). `commitIf` discards a stale asynchronous render;
+	 * `onPublished` runs once the render is the committed head.
 	 */
-	proposeHeadRefresh(commitIf?: () => boolean): Promise<void> {
-		return this.#tools.proposeHeadRefresh(commitIf);
+	proposeHeadRefresh(commitIf?: () => boolean, onPublished?: () => void): Promise<void> {
+		return this.#tools.proposeHeadRefresh(commitIf, onPublished);
+	}
+
+	/** Whether a request bound the prompt: it captured or sent a head, or the transcript holds a reply. */
+	get promptBound(): boolean {
+		return this.#tools.promptBound;
 	}
 
 	/** Whether a head change is held for a warm cache, to land at the next fold. */

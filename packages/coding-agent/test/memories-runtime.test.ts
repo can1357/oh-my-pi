@@ -75,6 +75,9 @@ async function createFixture(overrides?: Record<string, unknown>) {
 		settings,
 		model,
 		modelRegistry,
+		isStreaming: false,
+		promptBound: false,
+		runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
 		proposeHeadRefresh: vi.fn(async () => settled.resolve()),
 	};
 	const start = (taskDepth = 0) =>
