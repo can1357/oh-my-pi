@@ -63,6 +63,15 @@ function buildWireOptions(options: SimpleStreamOptions | undefined): Record<stri
 	return wire;
 }
 
+function withoutToolResultDetails(context: Context): Context {
+	return {
+		...context,
+		messages: context.messages.map(message =>
+			message.role === "toolResult" && message.details !== undefined ? { ...message, details: undefined } : message,
+		),
+	};
+}
+
 async function decodeGatewayError(response: Response): Promise<AIError.AuthGatewayError> {
 	const status = response.status;
 	let body: unknown;
@@ -191,7 +200,7 @@ export function streamPiNative<TApi extends Api>(
 			);
 			const body = JSON.stringify({
 				modelId: `${model.provider}/${model.id}`,
-				context,
+				context: model.api === "cursor-agent" ? context : withoutToolResultDetails(context),
 				options: buildWireOptions(options),
 				stream: true,
 			});

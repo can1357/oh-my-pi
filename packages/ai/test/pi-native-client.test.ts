@@ -200,6 +200,41 @@ describe("streamPiNative request shape", () => {
 		});
 	});
 
+	it("sends tool results' details only for Cursor models, and keeps the caller's copy", async () => {
+		const result = {
+			role: "toolResult" as const,
+			toolCallId: "call-1",
+			toolName: "bash",
+			content: [{ type: "text" as const, text: "ok" }],
+			isError: false,
+			timestamp: 1,
+		};
+		const stored = { ...result, details: { output: "full output" } };
+		const context = { ...baseContext, messages: [...baseContext.messages, stored] };
+		const cursor = buildModel({
+			id: "composer-2",
+			name: "Composer 2",
+			api: "cursor-agent",
+			provider: "cursor",
+			baseUrl: "http://llm-gateway.internal:4000",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 64_000,
+			transport: "pi-native",
+		} satisfies ModelSpec<"cursor-agent">);
+
+		const other = capture();
+		await streamPiNative(fakeModel(), context, { ...key, fetch: other.fetch }).result();
+		expect(other.body().context).toEqual({ ...baseContext, messages: [...baseContext.messages, result] });
+
+		const toCursor = capture();
+		await streamPiNative(cursor, context, { ...key, fetch: toCursor.fetch }).result();
+		expect(toCursor.body().context).toEqual(context);
+		expect(stored.details).toEqual({ output: "full output" });
+	});
+
 	it("omits unsupported OpenAI sampling overrides from the gateway envelope", async () => {
 		const { fetch, body } = capture();
 		const model = getBundledModel("openai", "gpt-4o-mini");

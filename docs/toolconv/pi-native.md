@@ -81,6 +81,10 @@ Accept: text/event-stream
 }
 ```
 
+The client omits tool results' `details` from `context.messages`: they hold what
+the local UI renders, and only the Cursor provider reads them, so they are sent
+only for `cursor-agent` models.
+
 The client always qualifies `modelId` as `${provider}/${id}` and always
 requests streaming. The server also accepts `modelId`, a string `model`, or
 `model.id`; its lower-level request parser defaults `stream` to `true`.
