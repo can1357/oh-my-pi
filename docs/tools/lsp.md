@@ -54,7 +54,7 @@
 
 1. `packages/coding-agent/src/tools/index.ts` registers `lsp: LspTool.createIf`. The tool is present only when both `session.enableLsp !== false` and `lsp.enabled` (default `true`) allow it. A session with `lspReadOnly` rejects every action outside `LSP_READONLY_ACTIONS`; restricted sessions default both to LSP disabled and read-only if it is explicitly re-enabled.
 2. `LspTool.execute()` in `packages/coding-agent/src/lsp/tool.ts` resolves `timeout` and the `lsp.requestTimeout` setting with `resolveLspTimeouts()`, including the optional global `tools.maxTimeout` ceiling, builds an `AbortSignal.timeout(...)` for the call deadline, and combines it with the caller signal.
-3. `getConfig()` loads and caches `LspConfig` per cwd and reuses the cached config on later calls. Workspace `reload` is the explicit exception: it clears and rebuilds that cwd's config cache before reloading the newly selected servers.
+3. `resolveLspRoot()` picks the root: the session cwd, or the target file's nearest project when that cwd is an [unsafe session root](../lsp-config.md#unsafe-session-roots). `getConfig()` loads and caches `LspConfig` per root and source policy and reuses the cached config on later calls. Workspace `reload` is the explicit exception: it clears and rebuilds that root's config cache before reloading the newly selected servers. From an unsafe session root, a concrete-file `reload` rereads the file's project config instead, and a `reload` without a file in a project throws but drops the session directory's cached config.
 4. Config loading in `packages/coding-agent/src/lsp/config.ts` merges `defaults.json` with JSON/YAML overrides from project, project config dirs, user config dirs, plugin roots/marketplace metadata, and home. In every case, it filters disabled servers and requires matching root markers plus a resolvable local/PATH executable, then selects one TypeScript server. See [LSP configuration](../lsp-config.md) for filenames, precedence, and server fields.
 5. Server routing uses `getServersForFile()` / `getServerForFile()` from `config.ts`: extension or basename match, then sort primary servers before linters. Helpers in `servers.ts` filter custom `createClient` adapters out of navigation/refactor paths with `getLspServersForFile()` / `getLspServerForFile()`.
 6. `getOrCreateClient()` caches by resolved spawn command, cwd, arguments, initialization options, settings, and language id. With `lsp.shared` (default `true` in SDK sessions), it first asks the broker-managed project mux for a shared transport; failure falls back to a private `ptree.spawn()`. An external `lspmux` wrapper takes precedence over broker sharing. Toggling `lsp.shared` mid-session applies to servers cold-started afterwards; already-running clients keep their transport. The client starts its message reader, sends `initialize`, stores capabilities, and sends `initialized`.
@@ -266,7 +266,7 @@ Uses the same location normalization and output shape as `definition`, but sends
 **Execution**
 
 - Workspace mode invalidates the per-cwd configuration cache, reloads configuration from disk, stops clients whose initialization identity is absent from the new configuration, then reloads every newly configured non-custom LSP server. A teardown failure is surfaced rather than leaving a duplicate stale client silently running. Checkouts added as workspace folders stay added until the client exits.
-- Single-file mode keeps the cached configuration and reloads the primary server for that file.
+- Single-file mode keeps the cached configuration and reloads the primary server for that file. From an unsafe session root, where workspace mode is refused, it first rereads the file's project config and stops the clients that config supersedes.
 - Both modes clear matching recent initialization failures before starting a server. For rust-analyzer, `reloadServer()` first sends `rust-analyzer/reloadWorkspace`; success returns immediately, method-not-found falls back, and other errors propagate. Generic reload sends a `workspace/didChangeConfiguration` notification carrying configured settings, then refreshes open files. If delivery fails, it tears down the client and confirms process exit so the next request cold-starts it. Shared-mux teardown first sends the mux restart notification.
 - When `typescript-language-server` reports that its TypeScript analysis child exited, requests fail instead of returning empty results. Both reload modes stop the wrapper so the next request starts a fresh process.
 
@@ -329,7 +329,7 @@ Uses the same location normalization and output shape as `definition`, but sends
    - `BiomeClient` and `SwiftLintClient` spawn CLI tools.
    - Optional external `lspmux` detection spawns `lspmux status`; supported servers may be wrapped through `lspmux client`.
 - Session state (transcript, memory, jobs, checkpoints, registries)
-   - Caches config per cwd in `configCache`; workspace `reload` invalidates the entry.
+   - Caches config per root in `configCache`; workspace `reload`, or a concrete-file `reload` from an unsafe session root, invalidates the entry.
    - Caches LSP clients by spawn/initialization identity and cwd, with `pendingRequests`, `diagnostics`, `openFiles`, `serverCapabilities`, and project-load state. The transport may represent a shared mux link rather than an owned process.
    - Caches custom linter clients by `serverName:cwd`.
    - Updates client `lastActivity`; idle-timeout cleanup (default 15 min) is driven by workspace `idleTimeoutMs` or `setIdleTimeout()`.
@@ -366,6 +366,7 @@ Uses the same location normalization and output shape as `definition`, but sends
    - invalid JSON in `payload`
    - no matching server
    - invalid `rename_file` source/destination conditions
+- From an unsafe session root, a call without a file in a project throws `Refusing LSP workspace root ...`, except `status`, `rename_file`, and diagnostics from file-scoped linters.
 - `resolveSymbolColumn()` throws explicit errors for missing files, missing symbols, and out-of-bounds `#N` selectors; these surface as `LSP error: ...` or request-specific error text.
 - `sendRequest()` rejects on timeout with `LSP request <method> timed out after <ms>ms`.
 - Client process exit rejects all pending requests with an exit-code/stderr error assembled in `getOrCreateClient()`.
@@ -392,4 +393,4 @@ Uses the same location normalization and output shape as `definition`, but sends
 - `workspace/applyEdit` can apply edits initiated by the server outside the direct tool action result path.
 - `detectLspmux()` can be disabled with `PI_DISABLE_LSPMUX=1`; only `rust-analyzer` is in `DEFAULT_SUPPORTED_SERVERS`.
 - Startup LSP discovery (`discoverStartupLspServers` in `sdk.ts`) requires `enableLsp`, `lsp.enabled`, and `options.hasUI`; background warmup additionally requires `!cfgLspLazy.get(settings)`. `lsp.lazy` defaults to `true`, so discovered servers initially have status `"available"` and cold-start through `getOrCreateClient()` on first use. Calls without `hasUI` skip startup discovery/warmup. Turning `lsp.lazy` off mid-session in a UI session runs warmup once. See [SDK startup performance](../sdk.md).
-- `configCache` is per-process and is not automatically invalidated. Use workspace `reload` (omitted `file` or `file: "*"`) to re-read config, root markers, and plugin configuration; a concrete-file reload only reloads that server and keeps the cached configuration.
+- `configCache` is per-process and is not automatically invalidated. Use workspace `reload` (omitted `file` or `file: "*"`) to re-read config, root markers, and plugin configuration; a concrete-file reload only reloads that server and keeps the cached configuration, except from an unsafe session root, where it rereads the file's project config. There, a `reload` without a file in a project throws, but the next call rereads the session directory's config.

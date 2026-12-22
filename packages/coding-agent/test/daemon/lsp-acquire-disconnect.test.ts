@@ -1,10 +1,9 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import * as os from "node:os";
 import type { ModuleClient, ModuleContext } from "../../src/daemon/module";
 import { lspModule } from "../../src/daemon/modules/lsp";
 import { LSP_ACQUIRE_METHOD, type LspAcquireResult, lspInstanceKey, muxServerKey } from "../../src/lsp/mux/protocol";
 
-const SERVER = { command: "fake-language-server", args: [], cwd: os.tmpdir() };
+const SERVER = { command: "fake-language-server", args: [], cwd: import.meta.dir };
 /** No units yet: every instance key is free unless reserved. */
 const CONTEXT = { unit: () => undefined } as unknown as ModuleContext;
 

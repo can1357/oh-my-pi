@@ -12,7 +12,15 @@ import {
 	sendRequest,
 	workspaceDocumentPath,
 } from "./client";
-import { DEFAULT_LSP_SOURCE_POLICY, getConfig, getServersForFile, type LspSourcePolicy } from "./config";
+import {
+	DEFAULT_LSP_SOURCE_POLICY,
+	getConfig,
+	getServersForFile,
+	type LspRoot,
+	type LspSourcePolicy,
+	resolveLspRoot,
+	UnsafeLspRootError,
+} from "./config";
 import {
 	captureDiagnosticVersions,
 	captureOpenFileVersions,
@@ -316,6 +324,7 @@ function isUnverifiedOnly(diagnostics: FileDiagnosticsResult): boolean {
 async function scheduleDeferredDiagnosticsFetch(args: {
 	documentPath: string;
 	cwd: string;
+	displayCwd: string;
 	servers: Array<[string, ServerConfig]>;
 	minVersions: ServerVersionMap | undefined;
 	expectedDocumentVersions: ServerVersionMap | undefined;
@@ -331,6 +340,7 @@ async function scheduleDeferredDiagnosticsFetch(args: {
 			minVersions: args.minVersions,
 			expectedDocumentVersions: args.expectedDocumentVersions,
 			timeoutMs: args.waitMs,
+			displayCwd: args.displayCwd,
 		});
 		if (args.signal.aborted || diagnostics === undefined || isUnverifiedOnly(diagnostics)) return;
 		args.callback(diagnostics);
@@ -357,6 +367,7 @@ async function fetchDiagnosticsWithDeferral(args: {
 	dst: string;
 	documentPath: string;
 	cwd: string;
+	displayCwd: string;
 	servers: Array<[string, ServerConfig]>;
 	minVersions: ServerVersionMap | undefined;
 	expectedDocumentVersions: ServerVersionMap | undefined;
@@ -369,6 +380,7 @@ async function fetchDiagnosticsWithDeferral(args: {
 		dst,
 		documentPath,
 		cwd,
+		displayCwd,
 		servers,
 		minVersions,
 		expectedDocumentVersions,
@@ -387,6 +399,7 @@ async function fetchDiagnosticsWithDeferral(args: {
 				signal,
 				minVersions,
 				expectedDocumentVersions,
+				displayCwd,
 			}),
 		);
 	}
@@ -397,6 +410,7 @@ async function fetchDiagnosticsWithDeferral(args: {
 		minVersions,
 		expectedDocumentVersions,
 		timeoutMs: deferredWaitMs,
+		displayCwd,
 	});
 	const INLINE_TIMEOUT = Symbol("inline-diagnostics-timeout");
 	const raced = await Promise.race([
@@ -418,10 +432,24 @@ async function fetchDiagnosticsWithDeferral(args: {
 	return undefined;
 }
 
+/**
+ * The root whose servers handle a write to `dst`: the session cwd, or the file's own project when
+ * that cwd is too broad to be a workspace. A file in no project keeps the cwd, where only
+ * file-scoped linters apply.
+ */
+async function resolveWriteRoot(cwd: string, dst: string, policy: LspSourcePolicy): Promise<LspRoot> {
+	try {
+		return await resolveLspRoot(cwd, dst, policy);
+	} catch (error) {
+		if (error instanceof UnsafeLspRootError) return { root: cwd, policy };
+		throw error;
+	}
+}
+
 async function runLspWritethrough(
 	dst: string,
 	content: string,
-	cwd: string,
+	sessionCwd: string,
 	options: ResolvedWritethroughOptions,
 	changeType: FileChangeType,
 	signal?: AbortSignal,
@@ -434,7 +462,10 @@ async function runLspWritethrough(
 ): Promise<WritethroughResult> {
 	const { enableFormat, enableDiagnostics } = options;
 	const contentAlreadyWritten = runOptions?.contentAlreadyWritten ?? false;
-	const documentPath = await workspaceDocumentPath(cwd, dst);
+	const { root: cwd, policy: sourcePolicy } =
+		enableFormat || enableDiagnostics
+			? await resolveWriteRoot(sessionCwd, dst, options.sourcePolicy)
+			: { root: sessionCwd, policy: options.sourcePolicy };
 
 	let finalContent = content;
 	// Bytes this operation has committed to disk; `undefined` until they land
@@ -463,7 +494,7 @@ async function runLspWritethrough(
 		if (writeNotified) return;
 		writeNotified = true;
 		try {
-			await notifyWorkspaceWatchedFiles(cwd, [{ filePath: documentPath, type: changeType }], notifySignal);
+			await notifyWorkspaceWatchedFiles(cwd, [{ filePath: dst, type: changeType }], notifySignal);
 		} catch (error) {
 			if (notifySignal?.aborted && !signal?.aborted) {
 				// The operation budget died mid-notify while the caller is still
@@ -481,7 +512,7 @@ async function runLspWritethrough(
 		return { finalContent, diagnostics: undefined };
 	}
 
-	const config = getConfig(cwd, options.sourcePolicy);
+	const config = getConfig(cwd, sourcePolicy);
 	// Match extensions and nested root markers on the input path, as the lsp tool does.
 	const servers = getServersForFile(config, dst);
 
@@ -490,6 +521,7 @@ async function runLspWritethrough(
 		await notifyWriteCommitted();
 		return { finalContent, diagnostics: undefined };
 	}
+	const documentPath = await workspaceDocumentPath(cwd, dst);
 	const { lspServers, customLinterServers } = splitServers(servers);
 	const useCustomFormatter = enableFormat && customLinterServers.length > 0;
 
@@ -619,6 +651,7 @@ async function runLspWritethrough(
 				void scheduleDeferredDiagnosticsFetch({
 					documentPath,
 					cwd,
+					displayCwd: sessionCwd,
 					servers,
 					minVersions,
 					expectedDocumentVersions,
@@ -641,6 +674,7 @@ async function runLspWritethrough(
 			dst,
 			documentPath,
 			cwd,
+			displayCwd: sessionCwd,
 			servers,
 			minVersions,
 			expectedDocumentVersions,

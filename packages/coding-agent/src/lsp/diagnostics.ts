@@ -555,6 +555,8 @@ interface GetDiagnosticsForFileOptions {
 	 * {@link DIAGNOSTICS_PIPELINE_GRACE_MS}. Exposed as a test seam.
 	 */
 	pipelineBudgetMs?: number;
+	/** Directory the reported paths are relative to. Defaults to the servers' `cwd`. */
+	displayCwd?: string;
 }
 
 /**
@@ -621,7 +623,7 @@ export async function getDiagnosticsForFile(
 	const pipelineBudgetMs = options.pipelineBudgetMs ?? waitBudgetMs + DIAGNOSTICS_PIPELINE_GRACE_MS;
 
 	const uri = fileToUri(absolutePath);
-	const relPath = formatPathRelativeToCwd(absolutePath, cwd);
+	const relPath = formatPathRelativeToCwd(absolutePath, options.displayCwd ?? cwd);
 	const allDiagnostics: Diagnostic[] = [];
 	const serverNames: string[] = [];
 

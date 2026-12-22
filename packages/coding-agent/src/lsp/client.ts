@@ -17,7 +17,13 @@ import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-frami
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
-import { getIdleTimeoutMs } from "./config";
+import {
+	assertSafeLspRoot,
+	assertSafeLspWorkspaceMessage,
+	getIdleTimeoutMs,
+	isCurrentServer,
+	isUnsafeLspRoot,
+} from "./config";
 import { applyWorkspaceEdit, type ExecutedWorkspaceChange, flattenWorkspaceTextEdits } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
@@ -266,10 +272,11 @@ function tunnelTransport(
 }
 
 /**
- * Attach to a daemon-shared language server: reserve a free instance of the
- * server identity, open (find-or-start) its unit, and tunnel to it. Returns
- * null (after a debug log) when the daemon is unavailable or lacks the `lsp`
- * module, so the caller falls back to a process-local spawn.
+ * Attach to a daemon-shared language server at a cwd already validated by
+ * getOrCreateClient: reserve a free instance of the server identity, open
+ * (find-or-start) its unit, and tunnel to it. Returns null (after a debug log)
+ * when the daemon is unavailable or lacks the `lsp` module, so the caller falls
+ * back to a process-local spawn.
  */
 async function connectSharedLspTransport(opts: {
 	command: string;
@@ -639,13 +646,17 @@ function queueWriteMessage(
 ): Promise<void> {
 	const write = client.writeQueue
 		.catch(() => {})
-		.then(() =>
-			writeMessage(
+		.then(() => {
+			if ("method" in message) {
+				if (message.method === "initialize") assertSafeLspRoot(client.cwd);
+				assertSafeLspWorkspaceMessage(message.method, message.params);
+			}
+			return writeMessage(
 				client.proc.stdin,
 				message,
 				deliverQueued && signal?.aborted ? AbortSignal.timeout(DELIVER_QUEUED_TIMEOUT_MS) : signal,
-			),
-		);
+			);
+		});
 	const result = write.catch((err: unknown) => {
 		if (err instanceof LspDrainAbortError) {
 			// Only an abort that raced this write's in-flight drain leaves
@@ -992,7 +1003,8 @@ async function foreignCheckoutForRealPath(cwd: string, realFilePath: string): Pr
 	// A repository at or above the home directory (a dotfiles checkout) would have the
 	// server index everything under it.
 	if (isPathInsideWorkspace(await realPathOf(os.homedir()), checkout)) return undefined;
-	return checkout;
+	// Filesystem and shared temporary-directory roots are not workspaces either.
+	return isUnsafeLspRoot(checkout) ? undefined : checkout;
 }
 
 /**
@@ -1259,16 +1271,18 @@ async function reconcileExecutedChanges(
  * `ignoreIfExists`/`ignoreIfNotExists` neither closes overlays nor notifies watchers, and
  * when the edit fails partway the already-executed prefix is still reconciled before the
  * error propagates so mutated files never keep stale overlays.
+ * `cwd` selects the clients; reported paths are relative to `displayCwd`.
  */
 export async function applyWorkspaceEditWithLsp(
 	edit: WorkspaceEdit,
 	cwd: string,
 	signal?: AbortSignal,
+	displayCwd = cwd,
 ): Promise<string[]> {
 	const executed: ExecutedWorkspaceChange[] = [];
 	let applied: string[];
 	try {
-		({ applied } = await applyWorkspaceEdit(edit, cwd, change => executed.push(change)));
+		({ applied } = await applyWorkspaceEdit(edit, displayCwd, change => executed.push(change)));
 	} catch (err) {
 		// Best-effort: overlays for the mutated prefix must not stay stale, but
 		// reconciliation problems must not mask the original apply failure.
@@ -1647,6 +1661,7 @@ function clientKey(config: ServerConfig, cwd: string): string {
 		config.initOptions ?? null,
 		config.settings ?? null,
 		config.languageId ?? null,
+		config.activateVenv ?? true,
 	]);
 	return `${spawnCommand}:${cwd}:${identity}`;
 }
@@ -1771,7 +1786,9 @@ export async function getOrCreateClient(
 	if (existingLock) {
 		return existingLock.promise;
 	}
-	if (invalidatedClientKeys.has(key)) {
+	// A reload stops a server that no known file activates. When a later lookup activates it from
+	// the reread config, it starts again; callers still holding the replaced config stay refused.
+	if (invalidatedClientKeys.has(key) && !isCurrentServer(cwd, config)) {
 		throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 	}
 
@@ -1792,10 +1809,11 @@ export async function getOrCreateClient(
 		}
 		const lockAfterReload = clientLocks.get(key);
 		if (lockAfterReload) return lockAfterReload.promise;
-		if (invalidatedClientKeys.has(key)) {
+		if (invalidatedClientKeys.has(key) && !isCurrentServer(cwd, config)) {
 			throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 		}
 	}
+	invalidatedClientKeys.delete(key);
 
 	// Fail fast on a recent deterministic init failure instead of re-spawning
 	// a broken server (and paying its full init wait) on every call.
@@ -1808,6 +1826,7 @@ export async function getOrCreateClient(
 	}
 
 	// Create new client with lock
+	assertSafeLspRoot(cwd);
 	const lockToken = Symbol();
 	const clientPromise = (async () => {
 		const baseCommand = config.resolvedCommand ?? config.command;
@@ -1825,7 +1844,7 @@ export async function getOrCreateClient(
 			? await getLspmuxCommand(baseCommand, baseArgs)
 			: { command: baseCommand, args: baseArgs };
 		const { command, args } = wrapped;
-		const venvEnv = await virtualEnvOverlay(cwd);
+		const venvEnv = config.activateVenv === false ? undefined : await virtualEnvOverlay(cwd);
 		const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is
@@ -2485,7 +2504,8 @@ function isPathInsideWorkspace(filePath: string, workspace: string): boolean {
 const WATCHED_FILES_NOTIFY_TIMEOUT_MS = 2_000;
 
 /**
- * Announce harness-authored filesystem changes to active LSP clients for `cwd`.
+ * Announce harness-authored filesystem changes to active LSP clients for `cwd`. A `cwd` too broad
+ * to host a server has its clients at the changed files' projects, so those are told instead.
  *
  * Created or deleted files can change module resolution for otherwise untouched
  * open documents, so those overlays are refreshed after the watcher notification.
@@ -2505,17 +2525,20 @@ export async function notifyWorkspaceWatchedFiles(
 	if (changes.length === 0) return;
 
 	const workspace = path.resolve(cwd);
+	const unsafeCwd = isUnsafeLspRoot(workspace);
 	const activeClients = Array.from(clients.values()).filter(
-		client => client.status === "ready" && path.resolve(client.cwd) === workspace,
+		client => client.status === "ready" && (unsafeCwd || path.resolve(client.cwd) === workspace),
 	);
 	if (activeClients.length === 0) return;
 
-	// Name a file in another checkout the way its documents are opened.
-	const documentPaths = await Promise.all(changes.map(change => workspaceDocumentPath(cwd, change.filePath)));
 	const timeoutSignal = AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS);
 	const sendSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	const results = await Promise.allSettled(
 		activeClients.map(async client => {
+			// Name a file in another checkout the way its documents are opened.
+			const documentPaths = await Promise.all(
+				changes.map(change => workspaceDocumentPath(client.cwd, change.filePath)),
+			);
 			const served = await Promise.all(documentPaths.map(filePath => clientServesPath(client, filePath)));
 			const clientChanges = changes
 				.map((change, index) => ({ change, filePath: documentPaths[index], served: served[index] }))

@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import * as os from "node:os";
 import type { ModuleClient, ModuleContext } from "../../src/daemon/module";
 import { lspModule } from "../../src/daemon/modules/lsp";
 import {
@@ -26,7 +25,7 @@ describe("lsp acquire identity split", () => {
 		const running: LspServerParams = {
 			command: "fake-language-server",
 			args: [],
-			cwd: os.tmpdir(),
+			cwd: import.meta.dir,
 			env: { API_TOKEN: "secret-a" },
 			initializationOptions: { shared: true, tsserver: { maxTsServerMemory: 4096 } },
 		};

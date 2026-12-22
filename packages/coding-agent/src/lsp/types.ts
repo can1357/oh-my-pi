@@ -340,6 +340,8 @@ export interface ServerConfig {
 	watchFiles?: boolean;
 	/** Resolved absolute path to the command binary (set during config loading) */
 	resolvedCommand?: string;
+	/** `false` starts the server without the root's Python virtual environment (set during config loading). */
+	activateVenv?: boolean;
 	/**
 	 * Custom linter client factory. If provided, creates a custom client instead of using LSP.
 	 * The client handles format/lint operations. Useful for tools with buggy LSP implementations.

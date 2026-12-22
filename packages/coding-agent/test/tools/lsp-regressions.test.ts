@@ -9,6 +9,7 @@ import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { preloadPluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
+import { restoreEnvValue } from "../helpers/settings-test-state";
 import { createLspWritethrough, LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
@@ -515,6 +516,598 @@ describe("lsp regressions", () => {
 		const params = { textDocument: { uri: fileToUri(path.join(cwd, "a.ts")) }, position: { line: 0, character: 0 } };
 		return lspClient.sendRequest(client, "textDocument/hover", params, undefined, 50);
 	}
+
+	describe("unsafe workspace roots", () => {
+		let fixture: TempDir;
+		let project: string;
+		let probeConfig: ServerConfig;
+		const tempEnvKeys = ["TMPDIR", "TMP", "TEMP"] as const;
+		let originalTempEnv: Array<string | undefined>;
+
+		beforeEach(() => {
+			fixture = TempDir.createSync("@omp-lsp-root-safety-");
+			project = path.join(fixture.path(), "project");
+			fs.mkdirSync(path.join(project, ".git"), { recursive: true });
+			const probe = {
+				command: process.execPath,
+				args: ["run", path.join(import.meta.dir, "../fixtures/fake-lsp-server.ts")],
+				extensionToLanguage: { ".omp-root-probe": "plaintext" },
+			};
+			fs.writeFileSync(path.join(os.homedir(), "lsp.json"), JSON.stringify({ servers: { probe } }));
+			probeConfig = { ...probe, fileTypes: [".omp-root-probe"], rootMarkers: ["."] };
+			originalTempEnv = tempEnvKeys.map(key => process.env[key]);
+		});
+
+		afterEach(async () => {
+			await lspClient.shutdownAll();
+			configCache.clear();
+			for (const [index, key] of tempEnvKeys.entries()) restoreEnvValue(key, originalTempEnv[index]);
+			fixture.removeSync();
+		});
+
+		it.each([
+			path.parse(process.cwd()).root,
+			os.tmpdir(),
+			...(process.platform === "win32" ? [] : ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"]),
+		])("does not discover or start a server at shared root %s", async root => {
+			expect(loadConfig(root).servers.probe).toBeUndefined();
+			const server = fakeServer();
+			await expect(lspClient.getOrCreateClient(probeConfig, root, 1_000)).rejects.toThrow(
+				"Open a project directory or pass a file inside one",
+			);
+			expect(server.spawnCount).toBe(0);
+		});
+
+		it("refuses a symlink to the filesystem root", async () => {
+			const alias = path.join(fixture.path(), "root-alias");
+			fs.symlinkSync(path.parse(project).root, alias, "junction");
+			expect(loadConfig(alias).servers.probe).toBeUndefined();
+			const server = fakeServer();
+			await expect(lspClient.getOrCreateClient(probeConfig, alias, 1_000)).rejects.toThrow(
+				"Refusing LSP workspace root",
+			);
+			expect(server.spawnCount).toBe(0);
+		});
+
+		it.each([...tempEnvKeys])("refuses %s and its realpath or symlink aliases", async key => {
+			const shared = path.join(fixture.path(), "shared-temp");
+			const alias = path.join(fixture.path(), "temp-alias");
+			fs.mkdirSync(shared);
+			fs.symlinkSync(shared, alias, "junction");
+			process.env[key] = alias;
+			for (const root of [shared, alias]) {
+				expect(loadConfig(root).servers.probe).toBeUndefined();
+				const server = fakeServer();
+				await expect(lspClient.getOrCreateClient(probeConfig, root, 1_000)).rejects.toThrow(
+					"Refusing LSP workspace root",
+				);
+				expect(server.spawnCount).toBe(0);
+			}
+			expect(loadConfig(project).servers.probe).toBeDefined();
+		});
+
+		it("refuses the home directory without .git, including a symlink alias", async () => {
+			const home = os.homedir();
+			const alias = path.join(fixture.path(), "home-alias");
+			fs.symlinkSync(home, alias, "junction");
+			const server = fakeServer();
+			for (const root of [home, alias]) {
+				expect(loadConfig(root).servers.probe).toBeUndefined();
+				await expect(lspClient.getOrCreateClient(probeConfig, root, 1_000)).rejects.toThrow(
+					"Refusing LSP workspace root",
+				);
+			}
+			expect(server.spawnCount).toBe(0);
+		});
+
+		it.each(["directory", "gitfile"])("allows a home repository with a .git %s", async kind => {
+			const home = os.homedir();
+			if (kind === "directory") fs.mkdirSync(path.join(home, ".git"));
+			else fs.writeFileSync(path.join(home, ".git"), "gitdir: /dotfiles/worktree\n");
+			expect(loadConfig(home).servers.probe).toBeDefined();
+			const server = fakeServer();
+			const client = await lspClient.getOrCreateClient(probeConfig, home, 1_000);
+			expect(client.cwd).toBe(home);
+			expect(server.spawnCount).toBe(1);
+		});
+
+		it("does not exempt a home repository that is also a shared temporary root", async () => {
+			const home = os.homedir();
+			fs.mkdirSync(path.join(home, ".git"));
+			process.env.TEMP = home;
+			expect(loadConfig(home).servers.probe).toBeUndefined();
+			const server = fakeServer();
+			await expect(lspClient.getOrCreateClient(probeConfig, home, 1_000)).rejects.toThrow(
+				"Refusing LSP workspace root",
+			);
+			expect(server.spawnCount).toBe(0);
+		});
+
+		it("allows a project directory under the OS temporary directory", async () => {
+			expect(loadConfig(project).servers.probe).toBeDefined();
+			const server = fakeServer();
+			const client = await lspClient.getOrCreateClient(probeConfig, project, 1_000);
+			expect(client.cwd).toBe(project);
+			expect(server.spawnCount).toBe(1);
+		});
+
+		it("initializes a real probe at the file's nearest project when cwd is a shared root", async () => {
+			const nestedProject = path.join(project, "nested");
+			fs.mkdirSync(path.join(nestedProject, "src"), { recursive: true });
+			fs.writeFileSync(path.join(nestedProject, "package.json"), "{}");
+			const file = path.join(nestedProject, "src", "file.omp-root-probe");
+			fs.writeFileSync(file, "probe\n");
+			const tool = new LspTool(makeLspSession(os.tmpdir()));
+			const result = await tool.execute("safe-file-root", { action: "request", file, query: "test/state" });
+			expect(result.details?.success).toBe(true);
+			const text = textResult(result);
+			expect(text).toContain(fileToUri(nestedProject));
+			expect(text).toContain(`"rootPath": "${nestedProject}"`);
+			expect(text).not.toContain(`"rootPath": "${os.tmpdir()}"`);
+		});
+
+		it("roots an existing file whose path holds glob characters at its project when cwd is a shared root", async () => {
+			const nestedProject = path.join(project, "nested");
+			fs.mkdirSync(path.join(nestedProject, "app", "[slug]"), { recursive: true });
+			fs.writeFileSync(path.join(nestedProject, "package.json"), "{}");
+			const file = path.join(nestedProject, "app", "[slug]", "page.omp-root-probe");
+			fs.writeFileSync(file, "probe\n");
+			const tool = new LspTool(makeLspSession(os.tmpdir()));
+			const result = await tool.execute("glob-char-file-root", { action: "request", file, query: "test/state" });
+			expect(result.details?.success).toBe(true);
+			expect(textResult(result)).toContain(`"rootPath": "${nestedProject}"`);
+		});
+
+		it.each(["project", "temporary-root"])(
+			"keeps lexical workspace and document paths through a %s symlink",
+			async kind => {
+				fs.mkdirSync(path.join(project, "src"));
+				const alias = path.join(fixture.path(), "alias");
+				fs.symlinkSync(kind === "project" ? project : fixture.path(), alias, "junction");
+				const workspace = kind === "project" ? alias : path.join(alias, "project");
+				const cwd = kind === "project" ? os.tmpdir() : alias;
+				if (kind === "temporary-root") process.env.TEMP = fixture.path();
+				const file = path.join(workspace, "src", "file.omp-root-probe");
+				fs.writeFileSync(file, "probe\n");
+
+				const { root } = await lspConfig.resolveLspRoot(cwd, file);
+				expect(root).toBe(workspace);
+				const missing = path.join(workspace, "src", "missing.omp-root-probe");
+				expect((await lspConfig.resolveLspRoot(cwd, missing)).root).toBe(workspace);
+				const server = fakeServer();
+				const client = await lspClient.getOrCreateClient(probeConfig, root, 1_000);
+				expect(server.received.find(message => message.method === "initialize")?.params).toMatchObject({
+					rootPath: workspace,
+					rootUri: fileToUri(workspace),
+					workspaceFolders: [{ uri: fileToUri(workspace), name: path.basename(workspace) }],
+				});
+
+				await lspClient.ensureFileOpen(client, file);
+				expect(await server.waitFor(message => message.method === "textDocument/didOpen")).toMatchObject({
+					params: { textDocument: { uri: fileToUri(file) } },
+				});
+				await lspClient.notifyWorkspaceWatchedFiles(root, [{ filePath: file, type: FileChangeType.Changed }]);
+				expect(await server.waitFor(message => message.method === "workspace/didChangeWatchedFiles")).toMatchObject(
+					{
+						params: { changes: [{ uri: fileToUri(file), type: FileChangeType.Changed }] },
+					},
+				);
+			},
+		);
+
+		it("resolves a custom project marker instead of a nearer unrelated language marker", async () => {
+			fs.rmSync(path.join(project, ".git"), { recursive: true });
+			fs.mkdirSync(path.join(project, "src"));
+			fs.writeFileSync(path.join(project, ".probe-project"), "");
+			fs.writeFileSync(path.join(project, "src", "Makefile"), "");
+			fs.writeFileSync(
+				path.join(os.homedir(), "lsp.json"),
+				JSON.stringify({ servers: { probe: { ...probeConfig, rootMarkers: [".probe-project"] } } }),
+			);
+			const file = path.join(project, "src", "file.omp-root-probe");
+			fs.writeFileSync(file, "probe\n");
+			const tool = new LspTool(makeLspSession(os.tmpdir()));
+			const result = await tool.execute("custom-file-root", { action: "request", file, query: "test/state" });
+			expect(result.details?.success).toBe(true);
+			expect(textResult(result)).toContain(`"rootPath": "${project}"`);
+		});
+
+		it("preserves custom linter diagnostics and status at a shared root", async () => {
+			const shared = path.join(fixture.path(), "shared");
+			fs.mkdirSync(shared);
+			process.env.TEMP = shared;
+			const file = path.join(shared, "file.omp-root-probe");
+			fs.writeFileSync(file, "probe\n");
+			const lint = vi.fn(async () => [] as Diagnostic[]);
+			const createClient = vi.fn(() => ({
+				lint,
+				format: async (_file: string, content: string) => content,
+			}));
+			useServers({ "file-scoped-linter": { ...probeConfig, createClient } });
+			const tool = new LspTool(makeLspSession(shared));
+			const diagnostics = await tool.execute("shared-linter", { action: "diagnostics", file });
+			expect(diagnostics.details?.success).toBe(true);
+			expect(lint).toHaveBeenCalledWith(file, expect.any(AbortSignal));
+			expect(createClient).toHaveBeenCalledWith(expect.anything(), shared);
+			const status = await tool.execute("shared-status", { action: "status" });
+			expect(status.details?.success).toBe(true);
+			expect(textResult(status)).toContain("file-scoped-linter");
+		});
+
+		it("reports write-time diagnostics from the file's project when cwd is a shared root", async () => {
+			const file = path.join(project, "file.omp-root-probe");
+			const write = createLspWritethrough(os.tmpdir(), { enableDiagnostics: true });
+			const { diagnostics } = await write(file, "probe\n");
+			expect(diagnostics?.server).toBe("probe");
+			// Paths stay relative to the session cwd, not to the project the server is rooted at.
+			expect(diagnostics?.messages.join("\n")).toContain(path.relative(os.tmpdir(), file));
+			const client = await lspClient.getOrCreateClient(loadConfig(project).servers.probe, project, 1_000);
+			expect(client.openFiles.has(fileToUri(file))).toBe(true);
+		});
+
+		it("still writes a file that belongs to no project when cwd is a shared root", async () => {
+			const file = path.join(fixture.path(), "loose.omp-root-probe");
+			const server = fakeServer();
+			const write = createLspWritethrough(os.tmpdir(), { enableFormat: true, enableDiagnostics: true });
+			expect((await write(file, "probe\n")).diagnostics).toBeUndefined();
+			expect(fs.readFileSync(file, "utf8")).toBe("probe\n");
+			expect(server.spawnCount).toBe(0);
+		});
+
+		it("announces a deletion to the project's server when cwd is a shared root", async () => {
+			const server = fakeServer();
+			await lspClient.getOrCreateClient(probeConfig, project, 1_000);
+			const file = path.join(project, "gone.omp-root-probe");
+			await lspClient.notifyWorkspaceWatchedFiles(os.tmpdir(), [{ filePath: file, type: FileChangeType.Deleted }]);
+			expect(server.messages("workspace/didChangeWatchedFiles").map(message => message.params)).toEqual([
+				{ changes: [{ uri: fileToUri(file), type: FileChangeType.Deleted }] },
+			]);
+		});
+
+		it.each(["project config", "local binary"])(
+			"never runs a server from the %s of a project outside a shared cwd",
+			async source => {
+				const shared = path.join(fixture.path(), "shared");
+				fs.mkdirSync(shared);
+				process.env.TEMP = shared;
+				const server = {
+					command: source === "project config" ? process.execPath : "outside-probe-ls",
+					fileTypes: [".outside-probe"],
+					rootMarkers: ["pyproject.toml"],
+				};
+				const configPath =
+					source === "project config"
+						? path.join(project, ".omp", "lsp.json")
+						: path.join(os.homedir(), "lsp.json");
+				fs.mkdirSync(path.dirname(configPath), { recursive: true });
+				fs.writeFileSync(configPath, JSON.stringify({ servers: { outside: server } }));
+				fs.writeFileSync(path.join(project, "pyproject.toml"), "");
+				fs.mkdirSync(path.join(project, ".venv", "bin"), { recursive: true });
+				fs.writeFileSync(path.join(project, ".venv", "bin", "outside-probe-ls"), "", { mode: 0o755 });
+
+				const fake = fakeServer();
+				const file = path.join(project, "src", "file.outside-probe");
+				const write = createLspWritethrough(shared, { enableFormat: true, enableDiagnostics: true });
+				expect((await write(file, "probe\n")).diagnostics).toBeUndefined();
+				expect(fs.readFileSync(file, "utf8")).toBe("probe\n");
+				expect(await runLsp({ action: "capabilities", file }, shared)).toContain(
+					"No language server found for this file",
+				);
+				expect(fake.spawnCount).toBe(0);
+			},
+		);
+
+		it("serves a project outside a shared cwd from user config without activating its virtual environment", async () => {
+			const shared = path.join(fixture.path(), "shared");
+			fs.mkdirSync(shared);
+			process.env.TEMP = shared;
+			const venv = path.join(project, ".venv");
+			fs.mkdirSync(venv);
+			fs.writeFileSync(path.join(venv, "pyvenv.cfg"), "");
+			const file = path.join(project, "file.omp-root-probe");
+			fs.writeFileSync(file, "probe\n");
+			const state = await runLsp({ action: "request", file, query: "test/state" }, shared);
+			expect(state).toContain(`"rootPath": "${project}"`);
+			expect(state).not.toContain(venv);
+		});
+
+		it("renames a file that belongs to no project when cwd is a non-repository home", async () => {
+			const home = os.homedir();
+			const file = path.join(home, "loose.md");
+			fs.writeFileSync(file, "loose\n");
+			const text = await runLsp({ action: "rename_file", file, new_name: path.join(home, "moved.md") }, home);
+			expect(text).toContain("no language server handles these files");
+			expect(fs.existsSync(file)).toBe(false);
+			expect(fs.readFileSync(path.join(home, "moved.md"), "utf8")).toBe("loose\n");
+		});
+
+		it("finds a server installed since the first call after a file reload from a shared cwd", async () => {
+			const bin = path.join(fixture.path(), "bin");
+			fs.mkdirSync(bin);
+			const originalPath = process.env.PATH;
+			process.env.PATH = [bin, originalPath].join(path.delimiter);
+			try {
+				const late = { command: "late-probe-ls", fileTypes: [".late-probe"], rootMarkers: [".git"] };
+				fs.writeFileSync(path.join(os.homedir(), "lsp.json"), JSON.stringify({ servers: { late } }));
+				const file = path.join(project, "file.late-probe");
+				fs.writeFileSync(file, "probe\n");
+				fakeServer();
+				expect(await runLsp({ action: "capabilities", file }, os.tmpdir())).toContain("No language server found");
+				const launcher = path.join(bin, process.platform === "win32" ? "late-probe-ls.exe" : "late-probe-ls");
+				fs.writeFileSync(launcher, "#!/bin/sh\n", { mode: 0o755 });
+				expect(await runLsp({ action: "reload", file }, os.tmpdir())).toContain("Reloaded late");
+				expect(await runLsp({ action: "capabilities", file }, os.tmpdir())).toContain("late:");
+			} finally {
+				restoreEnvValue("PATH", originalPath);
+			}
+		});
+
+		it("replaces only the reconfigured server after a file reload from a shared cwd", async () => {
+			const web = path.join(project, "web");
+			fs.mkdirSync(web);
+			fs.writeFileSync(path.join(project, "outer.marker"), "");
+			fs.writeFileSync(path.join(web, "inner.marker"), "");
+			const other = path.join(fixture.path(), "other");
+			fs.mkdirSync(other);
+			fs.writeFileSync(path.join(other, "external.marker"), "");
+			const probe = (name: string, marker: string, initOptions: Record<string, unknown> = {}) => ({
+				command: process.execPath,
+				args: probeConfig.args,
+				fileTypes: [`.${name}`],
+				rootMarkers: [marker],
+				initOptions,
+			});
+			const configure = (version: number) =>
+				fs.writeFileSync(
+					path.join(os.homedir(), "lsp.json"),
+					JSON.stringify({
+						servers: {
+							edited: probe("edited", "inner.marker", { version }),
+							inner: probe("kept", "inner.marker"),
+							// Its marker is above the root, so only a lookup of its file enables it.
+							outer: probe("kept", "outer.marker", { outer: true }),
+							external: probe("external", "external.marker", { external: true }),
+						},
+					}),
+				);
+			const edited = path.join(web, "file.edited");
+			const kept = path.join(web, "file.kept");
+			fs.writeFileSync(edited, "probe\n");
+			fs.writeFileSync(kept, "probe\n");
+			const external = path.join(other, "file.external");
+			fs.writeFileSync(external, "probe\n");
+			configure(1);
+			expect(await runLsp({ action: "capabilities", file: edited }, os.tmpdir())).toContain("edited:");
+			expect(await runLsp({ action: "capabilities", file: kept }, os.tmpdir())).toContain("outer:");
+			// A session opened at the same root uses a server for a project outside it.
+			expect(await runLsp({ action: "capabilities", file: external }, web)).toContain("external:");
+			expect(lspClient.getActiveClients()).toHaveLength(4);
+
+			configure(2);
+			expect(await runLsp({ action: "reload", file: edited }, os.tmpdir())).toContain("Reloaded edited");
+			expect(await runLsp({ action: "request", file: edited, query: "test/state" }, os.tmpdir())).toContain(
+				'"version": 2',
+			);
+			// The old `edited` process is gone and the others still run.
+			expect(lspClient.getActiveClients()).toHaveLength(4);
+			const capabilities = await runLsp({ action: "capabilities", file: kept }, os.tmpdir());
+			expect(capabilities).toContain("outer:");
+			expect(capabilities).not.toContain("failed to start");
+			expect(await runLsp({ action: "capabilities", file: external }, web)).not.toContain("failed to start");
+		});
+
+		/** A server that renames the leading `from` in `importer` to `to`. Like a real one, it only knows files below its root. */
+		function importRewriter(importer: string, from: string, to: string): FakeLspServer {
+			let root = "";
+			return fakeServer({}, (message, server) => {
+				if (message.method === "initialize") root = (message.params as { rootPath: string }).rootPath;
+				if (message.method !== "workspace/willRenameFiles") return false;
+				const range = { start: { line: 0, character: 0 }, end: { line: 0, character: from.length } };
+				const changes = importer.startsWith(root + path.sep)
+					? { [fileToUri(importer)]: [{ range, newText: to }] }
+					: {};
+				server.reply(message, { changes });
+				return true;
+			});
+		}
+
+		/** `project/lib` with the server's root marker and one file, plus `importer`, which names `lib`. */
+		function writeMarkedLib(importer: string): string {
+			const probe = { command: process.execPath, fileTypes: [".dir-probe"], rootMarkers: ["package.json"] };
+			fs.writeFileSync(path.join(os.homedir(), "lsp.json"), JSON.stringify({ servers: { probe } }));
+			const lib = path.join(project, "lib");
+			fs.mkdirSync(lib, { recursive: true });
+			fs.writeFileSync(path.join(lib, "package.json"), "{}");
+			fs.writeFileSync(path.join(lib, "util.dir-probe"), "probe\n");
+			fs.writeFileSync(importer, "lib/util\n");
+			vi.spyOn(lspClient, "waitForProjectLoaded").mockResolvedValue(undefined);
+			return lib;
+		}
+
+		it.each([
+			{ layout: "the enclosing project has the server's marker", rootMarker: true },
+			{ layout: "only the moved directory has the server's marker", rootMarker: false },
+		])("updates importers outside a renamed directory with its own marker: $layout", async ({ rootMarker }) => {
+			const importer = path.join(project, "main.dir-probe");
+			const lib = writeMarkedLib(importer);
+			if (rootMarker) fs.writeFileSync(path.join(project, "package.json"), "{}");
+			importRewriter(importer, "lib", "lib2");
+
+			await runLsp({ action: "rename_file", file: lib, new_name: "lib2" }, os.tmpdir());
+			expect(fs.existsSync(path.join(project, "lib2", "util.dir-probe"))).toBe(true);
+			expect(fs.readFileSync(importer, "utf8")).toBe("lib2/util\n");
+		});
+
+		it("updates imports inside a renamed directory with its own marker that no project encloses", async () => {
+			fs.rmSync(path.join(project, ".git"), { recursive: true });
+			const importer = path.join(project, "lib", "main.dir-probe");
+			const lib = writeMarkedLib(importer);
+			importRewriter(importer, "lib", "lib2");
+
+			await runLsp({ action: "rename_file", file: lib, new_name: "lib2" }, os.tmpdir());
+			expect(fs.readFileSync(path.join(project, "lib2", "main.dir-probe"), "utf8")).toBe("lib2/util\n");
+		});
+
+		it.each([
+			{ reload: "a file reload from a shared cwd", shared: true },
+			{ reload: "a workspace reload", shared: false },
+		])("restarts a server for a second rename of its only marked directory after $reload", async ({ shared }) => {
+			const importer = path.join(project, "main.dir-probe");
+			const lib = writeMarkedLib(importer);
+			const root = shared ? os.tmpdir() : project;
+			const first = importRewriter(importer, "lib", "lib2");
+			await runLsp({ action: "rename_file", file: lib, new_name: path.join(project, "lib2") }, root);
+			expect(fs.readFileSync(importer, "utf8")).toBe("lib2/util\n");
+
+			await runLsp({ action: "reload", file: shared ? importer : "*" }, root);
+			expect(first.messages("exit")).toHaveLength(1);
+
+			importRewriter(importer, "lib2", "lib3");
+			const moved = { file: path.join(project, "lib2"), new_name: path.join(project, "lib3") };
+			await runLsp({ action: "rename_file", ...moved }, root);
+			expect(fs.readFileSync(importer, "utf8")).toBe("lib3/util\n");
+		});
+
+		it("lists applied symbol renames and code actions relative to a shared cwd", async () => {
+			const file = path.join(project, "file.omp-root-probe");
+			fs.writeFileSync(file, "foo\n");
+			const edit = (newText: string) => ({
+				changes: {
+					[fileToUri(file)]: [
+						{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText },
+					],
+				},
+			});
+			fakeServer({ renameProvider: true, codeActionProvider: true }, (message, server) => {
+				if (message.method === "textDocument/rename") server.reply(message, edit("bar"));
+				else if (message.method === "textDocument/codeAction")
+					server.reply(message, [{ title: "Use baz", kind: "quickfix", edit: edit("baz") }]);
+				else return false;
+				return true;
+			});
+			vi.spyOn(lspClient, "waitForProjectLoaded").mockResolvedValue(undefined);
+
+			const applied = `Applied 1 edit(s) to ${path.relative(os.tmpdir(), file)}`;
+			const renamed = await runLsp({ action: "rename", file, line: 1, symbol: "foo", new_name: "bar" }, os.tmpdir());
+			expect(renamed).toContain(applied);
+			const fixed = await runLsp(
+				{ action: "code_actions", file, line: 1, query: "Use baz", apply: true },
+				os.tmpdir(),
+			);
+			expect(fixed).toContain(applied);
+			expect(fs.readFileSync(file, "utf8")).toBe("baz\n");
+		});
+
+		it.each([
+			{ target: "*", file: "*" },
+			{ target: "a file in no project", file: "loose.omp-root-probe" },
+		])(
+			"finds a linter installed since the first call after reloading $target from a shared cwd",
+			async ({ file }) => {
+				const shared = path.join(fixture.path(), "shared");
+				fs.mkdirSync(shared);
+				process.env.TEMP = shared;
+				const loose = path.join(shared, "loose.omp-root-probe");
+				fs.writeFileSync(loose, "probe\n");
+				useServers({});
+				await expect(runLsp({ action: "diagnostics", file: loose }, shared)).rejects.toThrow(
+					"Refusing LSP workspace root",
+				);
+				const createClient = () => ({
+					lint: async () => [] as Diagnostic[],
+					format: async (_file: string, content: string) => content,
+				});
+				useServers({ "late-linter": { ...probeConfig, createClient } });
+				await expect(runLsp({ action: "reload", file }, shared)).rejects.toThrow("Refusing LSP workspace root");
+				expect(await runLsp({ action: "diagnostics", file: loose }, shared)).toContain("OK");
+			},
+		);
+
+		it("announces a plain write through a symlinked project to its server from a shared cwd", async () => {
+			const home = os.homedir();
+			const alias = path.join(home, "project");
+			fs.symlinkSync(project, alias, "junction");
+			const server = fakeServer();
+			await lspClient.getOrCreateClient(probeConfig, alias, 1_000);
+			const file = path.join(alias, "file.omp-root-probe");
+			await createLspWritethrough(home, {})(file, "probe\n");
+			const changes = server
+				.messages("workspace/didChangeWatchedFiles")
+				.map(message => message.params as { changes: Array<{ uri: string }> });
+			expect(changes.flatMap(params => params.changes.map(change => change.uri))).toEqual([fileToUri(file)]);
+		});
+
+		it("refuses workspace-wide calls and files outside a project from a shared cwd", async () => {
+			const tool = new LspTool(makeLspSession(os.tmpdir()));
+			await expect(
+				tool.execute("unsafe-workspace", { action: "symbols", file: "*", query: "probe" }),
+			).rejects.toThrow("Open a project directory or pass a file inside one");
+			await expect(
+				tool.execute("unsafe-file", {
+					action: "request",
+					file: path.join(fixture.path(), "file.omp-root-probe"),
+					query: "test/state",
+				}),
+			).rejects.toThrow("Open a project directory or pass a file inside one");
+		});
+
+		it("does not treat a marker in the shared temporary root as an ancestor project", () => {
+			const shared = path.join(fixture.path(), "shared");
+			fs.mkdirSync(path.join(shared, "src"), { recursive: true });
+			fs.writeFileSync(path.join(shared, "project.marker"), "");
+			process.env.TEMP = shared;
+			expect(lspConfig.hasRootMarkerAncestor(path.join(shared, "src", "file.ts"), ["project.marker"])).toBe(false);
+		});
+
+		it("does not select a symlinked shared root as the file's project", async () => {
+			const alias = path.join(fixture.path(), "project-alias");
+			fs.symlinkSync(project, alias, "junction");
+			process.env.TEMP = project;
+			await expect(
+				lspConfig.resolveLspRoot(os.tmpdir(), path.join(alias, "missing.omp-root-probe")),
+			).rejects.toThrow("Refusing LSP workspace root");
+			expect(lspConfig.hasRootMarkerAncestor(path.join(alias, "missing.omp-root-probe"), [".git"])).toBe(false);
+		});
+
+		it.each(["notification", "request"])("refuses unsafe later workspace additions sent as a %s", async kind => {
+			const server = fakeServer();
+			const client = await lspClient.getOrCreateClient(probeConfig, project, 1_000);
+			const params = { event: { added: [{ uri: fileToUri(os.tmpdir()), name: "temp" }], removed: [] } };
+			const operation =
+				kind === "notification"
+					? lspClient.sendNotification(client, "workspace/didChangeWorkspaceFolders", params)
+					: lspClient.sendRequest(client, "workspace/didChangeWorkspaceFolders", params, undefined, 100);
+			await expect(operation).rejects.toThrow("Refusing LSP workspace root");
+			expect(server.received.some(message => message.method === "workspace/didChangeWorkspaceFolders")).toBe(false);
+			await lspClient.sendNotification(client, "workspace/didChangeWorkspaceFolders", {
+				event: { added: [{ uri: fileToUri(project), name: "project" }], removed: params.event.added },
+			});
+			expect(
+				server.received.filter(message => message.method === "workspace/didChangeWorkspaceFolders"),
+			).toHaveLength(1);
+		});
+
+		it.each(["rootPath", "rootUri", "workspaceFolders", "relativeRootPath"])(
+			"refuses a raw initialize with an unsafe %s",
+			async field => {
+				const server = fakeServer();
+				const client = await lspClient.getOrCreateClient(probeConfig, project, 1_000);
+				const key = field === "relativeRootPath" ? "rootPath" : field;
+				const value =
+					field === "relativeRootPath"
+						? ".."
+						: field === "rootPath"
+							? os.tmpdir()
+							: field === "rootUri"
+								? fileToUri(os.tmpdir())
+								: [{ uri: fileToUri(os.tmpdir()), name: "temp" }];
+				await expect(
+					lspClient.sendRequest(client, "initialize", { [key]: value }, undefined, 1_000),
+				).rejects.toThrow("Refusing LSP workspace root");
+				expect(server.received.filter(message => message.method === "initialize")).toHaveLength(1);
+			},
+		);
+	});
 
 	it("detects bracket-style glob patterns", () => {
 		expect(hasGlobPattern("src/[ab].ts")).toBe(true);
@@ -1254,9 +1847,9 @@ describe("lsp regressions", () => {
 	/** A clangd-like push server: publishes `diagnose`'s result only when a document's text changed. */
 	function clangdServer(
 		diagnose: (uri: string, text: string, overlays: Map<string, string>) => Diagnostic[] | undefined,
-	): void {
+	): FakeLspServer {
 		const overlays = new Map<string, string>();
-		fakeServer({}, (message, server) => {
+		const fake = fakeServer({}, (message, server) => {
 			const uri = documentUri(message.params);
 			if (message.method === "textDocument/didClose") overlays.delete(uri!);
 			const doc = synced(message);
@@ -1266,6 +1859,7 @@ describe("lsp regressions", () => {
 			if (diagnostics) publish(server, uri!, diagnostics, doc.version);
 		});
 		useServers({ clangd: CLANGD });
+		return fake;
 	}
 
 	it("applies command-only code actions by command and resolves edit-less actions before applying", async () => {
@@ -1358,25 +1952,32 @@ describe("lsp regressions", () => {
 		expect(rowContents.join(" ").replace(/\s+/g, " ")).toContain(note);
 	});
 
-	it("answers repeated push diagnostics for unchanged text from a fresh report, without a project-load delay", async () => {
-		await initTheme();
-		const target = path.join(cwd, "target.cpp");
-		await Bun.write(target, "int value() { return 0; }\n");
-		clangdServer((_uri, text) =>
-			text.includes("unknown_identifier") ? [diag("undeclared 'unknown_identifier'")] : [],
-		);
-		const diagnostics = () => runLsp({ action: "diagnostics", file: target, timeout: 5 });
+	it.each([false, true])(
+		"answers repeated push diagnostics for unchanged text from a fresh report, without a project-load delay (shared cwd: %s)",
+		async sharedCwd => {
+			await initTheme();
+			if (sharedCwd) fs.mkdirSync(path.join(cwd, ".git"));
+			const target = path.join(cwd, "target.cpp");
+			await Bun.write(target, "int value() { return 0; }\n");
+			const server = clangdServer((_uri, text) =>
+				text.includes("unknown_identifier") ? [diag("undeclared 'unknown_identifier'")] : [],
+			);
+			const root = sharedCwd ? os.tmpdir() : cwd;
+			const diagnostics = () => runLsp({ action: "diagnostics", file: target, timeout: 5 }, root);
 
-		expect(await diagnostics()).toBe("OK");
-		expect(await diagnostics()).toBe("OK");
-		await Bun.write(target, "int value() { return unknown_identifier; }\n");
-		expect(await diagnostics()).toContain("unknown_identifier");
-		expect(await diagnostics()).toContain("unknown_identifier");
-		await runLsp({ action: "reload", file: target, timeout: 5 });
-		expect(await diagnostics()).toContain("unknown_identifier");
-		await Bun.write(target, "int value() { return 0; }\n");
-		expect(await diagnostics()).toBe("OK");
-	}, 10_000);
+			expect(await diagnostics()).toBe("OK");
+			expect(server.messages("initialize")[0]?.params).toMatchObject({ rootPath: cwd, rootUri: fileToUri(cwd) });
+			expect(await diagnostics()).toBe("OK");
+			await Bun.write(target, "int value() { return unknown_identifier; }\n");
+			expect(await diagnostics()).toContain("unknown_identifier");
+			expect(await diagnostics()).toContain("unknown_identifier");
+			await runLsp({ action: "reload", file: target, timeout: 5 }, root);
+			expect(await diagnostics()).toContain("unknown_identifier");
+			await Bun.write(target, "int value() { return 0; }\n");
+			expect(await diagnostics()).toBe("OK");
+		},
+		10_000,
+	);
 
 	it.each([true, false])(
 		"refreshes every importer's push diagnostics after a shared dependency changes or disappears (dependency open: %p)",
