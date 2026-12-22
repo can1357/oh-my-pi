@@ -1525,7 +1525,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#eventBus;
 	}
 	readonly #extensionUiController: ExtensionUiController;
-	/** Aborted when the mode stops: settles pending `cfg://` approvals (it stays aborted so queued ones deny) and ends startup warm-ups. Refreshed by `init`. */
+	/**
+	 * Aborted when the mode stops or a teardown begins: settles pending `cfg://` approvals (it stays aborted so
+	 * queued ones deny) and ends the git reads of startup warm-ups and `@` mentions. Refreshed by `init`.
+	 */
 	#dialogLifetime = new AbortController();
 	#cancelStartupBackground: (() => void) | undefined;
 	readonly #inputController: InputController;
@@ -2522,6 +2525,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			getDraftText: () => richTextToPlainCopy(obfuscateRichText(this.composer.richText(), this.session.obfuscator)),
 			beginDispose: () => {
 				this.#closeAttempt?.abort();
+				// A signal teardown never reaches `stop()`, so it ends the mode's background reads here.
+				this.#dialogLifetime.abort();
 				this.session.beginDispose();
 				this.statusLine.dispose();
 			},
@@ -2845,7 +2850,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.statusLine.finishStartup();
 			this.#predictStatusForNextLaunch();
 			work?.();
-			this.composer.warmAutocomplete(this.#dialogLifetime.signal);
+			this.composer.warmAutocomplete();
 			this.session.prewarmModelConnection();
 			if (!$env.PI_NO_TITLE && !this.sessionManager.getSessionName()) this.#inputController.prewarmTinyTitleModel();
 			this.#selectorController
@@ -2943,6 +2948,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#baseAutocompleteProvider = this.#inputController.createAutocompleteProvider(
 			[...commands, ...promptTemplateCommands],
 			basePath,
+			this.#dialogLifetime.signal,
 		);
 		this.#applyAutocompleteProvider();
 	}

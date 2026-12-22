@@ -45,6 +45,8 @@ export interface UnifiedMentionEngineOptions {
 	readonly models?: ModelsMentionHost;
 	readonly secrets?: SecretsMentionHost;
 	readonly recentFiles?: () => readonly string[];
+	/** The owner's lifetime: when it aborts, git reads the sources still run (warm-up or query) end. */
+	readonly signal?: AbortSignal;
 	/** Custom sources for testing; overrides default built-in sources when supplied. */
 	readonly sources?: readonly MentionSource[];
 }
@@ -83,7 +85,7 @@ export class UnifiedMentionEngine {
 			this.#sourceMetas = options.sources.map(s => ({ id: s.id, label: s.label }));
 			return;
 		}
-		const gitRefs = new GitRefsMentionPart(options.getBasePath);
+		const gitRefs = new GitRefsMentionPart(options.getBasePath, options.signal);
 		const filesSource = new FilesMentionSource({
 			getBasePath: options.getBasePath,
 			dirtyFiles: () => gitRefs.dirtyFiles(),
@@ -114,9 +116,9 @@ export class UnifiedMentionEngine {
 		this.#sourceMetas = sources.map(s => ({ id: s.id, label: s.label }));
 	}
 
-	/** Pre-warm background caches (cwd dir listing, VCS snapshot, GitHub index); `signal` as in {@link MentionSource.warm}. */
-	warm(signal: AbortSignal): void {
-		for (const source of this.#sources) source.warm?.(signal);
+	/** Pre-warm background caches (cwd dir listing, VCS snapshot, GitHub index). */
+	warm(): void {
+		for (const source of this.#sources) source.warm?.();
 	}
 
 	/**

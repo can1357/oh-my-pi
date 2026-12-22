@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed `statusPorcelain` and `statusSummary` letting a running `git status` finish after their abort signal fired; the abort now kills git and every process it started
+- Fixed `statusPorcelain` and `statusSummary` letting a running `git status` finish after their abort signal fired; the abort now ends git and the helper processes it still runs, and leaves a daemon such as git's `fsmonitor--daemon` running
 
 ## [19.8.10] - 2026-12-22
 

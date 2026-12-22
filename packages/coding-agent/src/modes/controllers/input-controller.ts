@@ -4069,7 +4069,8 @@ export class InputController {
 		if (builtin) commandUsage.record(builtin.name);
 	}
 
-	createAutocompleteProvider(commands: SlashCommand[], basePath: string): AutocompleteProvider {
+	/** `signal` is the owner's lifetime: when it aborts, git reads the mention sources still run end. */
+	createAutocompleteProvider(commands: SlashCommand[], basePath: string, signal?: AbortSignal): AutocompleteProvider {
 		void commandUsage.load();
 		const modelHost = {
 			source: createModelBrowserSource(this.ctx.settings, model => this.ctx.session.effectiveServiceTier(model)),
@@ -4110,6 +4111,7 @@ export class InputController {
 			moveCursorToMessageStart: () => this.ctx.composer.setCursor(0),
 			moveCursorToLineStart: () => this.ctx.composer.setCursor(this.#caretLine().start),
 			moveCursorToLineEnd: () => this.ctx.composer.setCursor(this.#caretLine().end),
+			signal,
 		});
 		this.#invalidateSecretsAutocomplete = () => provider.invalidateSecrets();
 		return provider;

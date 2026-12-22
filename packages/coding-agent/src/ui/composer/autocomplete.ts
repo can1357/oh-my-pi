@@ -93,8 +93,8 @@ export interface AutocompleteProvider extends Pick<
 	): AutocompleteResult;
 	/** Dim ghost text for the caret at its line end: the arguments still to type (`/git-sync ` → `[base branch]`). */
 	getInlineHint?(lines: string[], line: number, col: number): string | null;
-	/** Pre-warm background mention caches (non-blocking); `signal` aborts when the composer's owner stops. */
-	warmMentions?(signal: AbortSignal): void;
+	/** Pre-warm background mention caches (non-blocking). */
+	warmMentions?(): void;
 	/**
 	 * Synchronously resolve Tier 0 unified mention suggestions (`@`, `^`, `#<N>`); `lock` keeps an
 	 * `@` token on the one category the user chose for it (the Files scope, which has no token).

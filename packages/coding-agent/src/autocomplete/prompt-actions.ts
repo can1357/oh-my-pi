@@ -108,6 +108,8 @@ interface PromptActionAutocompleteOptions {
 	recentFiles?: () => readonly string[];
 	/** Pre-configured unified mention engine (overrides default construction). */
 	unifiedMentions?: UnifiedMentionEngine;
+	/** The owner's lifetime, handed to the mention engine this provider builds. */
+	signal?: AbortSignal;
 	emojiAutocomplete?: () => boolean;
 	keybindings: KeybindingsManager;
 	copyCurrentLine: () => void;
@@ -179,6 +181,7 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 			secrets?: SecretsMentionHost;
 			recentFiles?: () => readonly string[];
 			unifiedMentions?: UnifiedMentionEngine;
+			signal?: AbortSignal;
 		},
 	) {
 		this.#commands = commands;
@@ -196,12 +199,13 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 						models: mentionOptions.mentionModels,
 						secrets: mentionOptions.secrets,
 						recentFiles: mentionOptions.recentFiles,
+						signal: mentionOptions.signal,
 					})
 				: undefined);
 	}
 
-	warmMentions(signal: AbortSignal): void {
-		this.#unifiedMentions?.warm(signal);
+	warmMentions(): void {
+		this.#unifiedMentions?.warm();
 	}
 
 	invalidateSecrets(): void {
@@ -545,6 +549,7 @@ export function createPromptActionAutocompleteProvider(
 					secrets: options.secrets,
 					recentFiles: options.recentFiles,
 					unifiedMentions: options.unifiedMentions,
+					signal: options.signal,
 				}
 			: undefined,
 	);

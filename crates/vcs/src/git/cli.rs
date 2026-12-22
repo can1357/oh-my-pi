@@ -473,9 +473,21 @@ pub(crate) fn run_sync_capped(
 	run_sync_impl(cwd, &hardened_args(args, Access::Read), timeout, limit, None, None)
 }
 
+/// [`run_sync`] that a triggered `cancel` ends early, as it does
+/// [`run_status`].
+pub(crate) fn run_sync_cancellable(
+	cwd: &Path,
+	args: &[String],
+	timeout: Duration,
+	cancel: Option<&CancellationToken>,
+) -> Result<CliOutput> {
+	run_sync_impl(cwd, &hardened_args(args, Access::Read), timeout, OUTPUT_LIMIT_BYTES, None, cancel)
+}
+
 /// [`run_sync_capped`] for `git status`, under the `overrides` of its
 /// [`StatusGuard`](super::passive::StatusGuard). A triggered `cancel` kills
-/// git and everything it started, and returns [`Error::Canceled`].
+/// git and the processes it started that it still owns (see [`kill_tree`]),
+/// and returns [`Error::Canceled`].
 pub(crate) fn run_status(
 	cwd: &Path,
 	args: &[String],
@@ -561,7 +573,7 @@ fn wait_sync(
 		match child.try_wait()? {
 			Some(status) => break Ok(status),
 			None if cancel.is_some_and(CancellationToken::is_cancelled) => {
-				kill_group(&mut child);
+				kill_tree(&mut child);
 				break Err(Error::Canceled);
 			},
 			None if std::time::Instant::now() >= deadline => {
@@ -597,20 +609,89 @@ fn wait_sync(
 	Ok(CliOutput { exit_code: status?.code().unwrap_or(-1), stdout, stderr })
 }
 
-/// Kill `child` with everything it started, then reap it. On unix
-/// [`detach_from_terminal`] made `child` the leader of its own process group,
-/// so killing `child` alone would orphan its helpers in a group no signal from
-/// the host reaches.
-fn kill_group(child: &mut std::process::Child) {
+/// Kill `child` and the processes it started that are still its descendants,
+/// then reap `child`. Not its process group: a daemon git starts there, such
+/// as the `fsmonitor--daemon` of Git up to 2.53, leaves the tree once the
+/// command that started it exits, and is meant to outlive this one.
+///
+/// Off unix only `child` itself ends.
+fn kill_tree(child: &mut std::process::Child) {
 	#[cfg(unix)]
-	// SAFETY: kill(2) on the group `child` leads; `child` is not reaped yet, so
-	// its pid, which is the group id, cannot have been reused.
-	unsafe {
-		libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+	{
+		let mut tree = vec![child.id() as libc::pid_t];
+		// A stopped process neither forks nor reaps, so a process table read
+		// after a member stopped lists all its children, and their pids stay
+		// theirs until the kill: one that exits stays an unreaped zombie.
+		let stop = |pid| {
+			// SAFETY: kill(2) on a member of `tree`: `child` is unreaped, and
+			// each other member is the child of a stopped member.
+			unsafe { libc::kill(pid, libc::SIGSTOP) };
+		};
+		stop(tree[0]);
+		loop {
+			let found: Vec<libc::pid_t> = process_parents()
+				.into_iter()
+				.filter(|(pid, parent)| tree.contains(parent) && !tree.contains(pid))
+				.map(|(pid, _)| pid)
+				.collect();
+			if found.is_empty() {
+				break;
+			}
+			for &pid in &found {
+				stop(pid);
+			}
+			tree.extend(found);
+		}
+		for &pid in &tree {
+			// SAFETY: as for `stop`.
+			unsafe { libc::kill(pid, libc::SIGKILL) };
+		}
 	}
 	#[cfg(not(unix))]
 	let _ = child.kill();
 	let _ = child.wait();
+}
+
+/// `(pid, parent pid)` of every process `/proc` lists.
+#[cfg(target_os = "linux")]
+fn process_parents() -> Vec<(libc::pid_t, libc::pid_t)> {
+	let Ok(entries) = std::fs::read_dir("/proc") else {
+		return Vec::new();
+	};
+	entries
+		.flatten()
+		.filter_map(|entry| {
+			let pid: libc::pid_t = entry.file_name().to_str()?.parse().ok()?;
+			let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+			// The command name before the fields can itself hold `)`.
+			let parent: libc::pid_t = stat[stat.rfind(')')? + 1..]
+				.split_whitespace()
+				.nth(1)?
+				.parse()
+				.ok()?;
+			Some((pid, parent))
+		})
+		.collect()
+}
+
+/// `(pid, parent pid)` of every process `ps` lists.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_parents() -> Vec<(libc::pid_t, libc::pid_t)> {
+	let Ok(output) = std::process::Command::new("ps")
+		.args(["-A", "-o", "pid=,ppid="])
+		.stdin(Stdio::null())
+		.stderr(Stdio::null())
+		.output()
+	else {
+		return Vec::new();
+	};
+	String::from_utf8_lossy(&output.stdout)
+		.lines()
+		.filter_map(|line| {
+			let mut fields = line.split_whitespace();
+			Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+		})
+		.collect()
 }
 
 struct SyncReader {
@@ -1000,59 +1081,85 @@ mod tests {
 		drop(write);
 	}
 
-	/// A cancelled status must not leave git's helpers running: git leads its
-	/// own process group, which nothing else signals. The helper here holds
-	/// the write end of a FIFO whose read end the test keeps, so the read sees
-	/// EOF only once every process git started has exited.
+	/// A cancelled status ends git and the helper it still owns, and spares a
+	/// process that detached from it though it stays in git's process group,
+	/// as the `fsmonitor--daemon` of Git up to 2.53 does. Each holds the write
+	/// end of a FIFO whose read end the test keeps: a read would block while
+	/// that writer lives, and returns EOF once it is gone.
 	#[cfg(unix)]
 	#[test]
-	fn cancelled_status_kills_git_and_everything_it_started() {
+	fn cancelled_status_ends_git_and_its_helper_but_not_a_detached_process() {
 		use std::{io::Read, os::unix::fs::OpenOptionsExt};
 
 		let fixture = PipeHolder::new();
 		let dir = fixture.0.path();
-		let alive = dir.join("alive");
-		let made = std::process::Command::new("mkfifo")
-			.arg(&alive)
-			.status()
-			.expect("spawn mkfifo");
-		assert!(made.success(), "mkfifo failed");
-		let mut probe = std::fs::OpenOptions::new()
-			.read(true)
-			.custom_flags(libc::O_NONBLOCK)
-			.open(&alive)
-			.expect("open FIFO");
-		// `sleep.pid` is written after the helper opened the FIFO, and lets
-		// `PipeHolder` kill a helper the runner left behind.
+		let fifo = |name: &str| {
+			let made = std::process::Command::new("mkfifo")
+				.arg(dir.join(name))
+				.status()
+				.expect("spawn mkfifo");
+			assert!(made.success(), "mkfifo failed");
+			std::fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(dir.join(name))
+				.expect("open FIFO")
+		};
+		let mut attached = fifo("attached");
+		let mut detached = fifo("detached");
+		let has_writer = |fifo: &mut std::fs::File| {
+			fifo
+				.read(&mut [0u8; 1])
+				.is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock)
+		};
+		// The subshell exits once it started the detached `sleep`, which init
+		// then adopts; `PipeHolder` ends that one through `sleep.pid`.
 		let args = [
 			"-c".to_owned(),
-			r"alias.hold=!sh -c 'echo $$ > sleep.pid; exec sleep 30' > alive & wait".to_owned(),
+			"alias.hold=!sh -c '(sleep 30 >detached </dev/null & echo $! >sleep.pid); sleep 30 \
+			 >attached </dev/null & echo $! >attached.pid; wait'"
+				.to_owned(),
 			"hold".to_owned(),
 		];
 		let cancel = CancellationToken::new();
-		let result = std::thread::scope(|scope| {
+		let (ready, result) = std::thread::scope(|scope| {
 			let read = scope.spawn(|| {
 				run_status(dir, &args, &[], Duration::from_secs(30), OUTPUT_LIMIT_BYTES, Some(&cancel))
 			});
 			let deadline = std::time::Instant::now() + Duration::from_secs(10);
-			while !std::fs::read_to_string(dir.join("sleep.pid")).is_ok_and(|pid| pid.ends_with('\n'))
-				&& std::time::Instant::now() < deadline
-			{
+			let ready = loop {
+				if has_writer(&mut attached) && has_writer(&mut detached) {
+					break true;
+				}
+				if std::time::Instant::now() >= deadline {
+					break false;
+				}
 				std::thread::sleep(Duration::from_millis(10));
-			}
+			};
+			// Also without the helpers, so a failing run does not wait out git.
 			cancel.cancel();
-			read.join().expect("runner thread")
+			(ready, read.join().expect("runner thread"))
 		});
-		assert!(matches!(result, Err(Error::Canceled)), "{result:?}");
 		let deadline = std::time::Instant::now() + Duration::from_secs(5);
-		let closed = loop {
-			match probe.read(&mut [0u8; 1]) {
+		let helper_ended = loop {
+			match attached.read(&mut [0u8; 1]) {
 				Ok(0) => break true,
 				_ if std::time::Instant::now() >= deadline => break false,
 				_ => std::thread::sleep(Duration::from_millis(10)),
 			}
 		};
-		assert!(closed, "a process git started still holds the FIFO");
+		let detached_lives = has_writer(&mut detached);
+		if !helper_ended
+			&& let Ok(pid) = std::fs::read_to_string(dir.join("attached.pid"))
+			&& let Ok(pid) = pid.trim().parse::<libc::pid_t>()
+		{
+			// SAFETY: the pid belongs to the fixture's attached sleep.
+			unsafe { libc::kill(pid, libc::SIGKILL) };
+		}
+		assert!(ready, "the helpers never held their FIFOs");
+		assert!(matches!(result, Err(Error::Canceled)), "{result:?}");
+		assert!(helper_ended, "the helper git started still holds its FIFO");
+		assert!(detached_lives, "the cancel ended a process that had detached from git");
 	}
 
 	#[cfg(unix)]

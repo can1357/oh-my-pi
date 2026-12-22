@@ -1,12 +1,12 @@
 /**
- * Stopping interactive mode ends the `git status` reads it started in the background. Git runs
- * in its own session, so a read still running when the mode stops would otherwise keep going
- * after the session closed, until the runner's five-minute deadline.
+ * Ending interactive mode, by `stop()` or by a signal's session teardown, ends the `git status`
+ * reads it started in the background. Git runs in its own session, so a read still running then
+ * would otherwise keep going after the session closed, until the runner's five-minute deadline.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getProjectDir, setProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, postmortem, setProjectDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { waitFor } from "./fixtures/daemon-harness";
 import { createModeHarness, type ModeHarness } from "./helpers/tcodingagen19";
@@ -96,6 +96,44 @@ describe.skipIf(process.platform !== "linux")("stopping interactive mode", () =>
 		const held = repo!;
 		await harness.mode.init({ suppressWelcomeIntro: true });
 		await waitFor(() => gitProcessesIn(held).length > 0, "the status line's git status", 10_000);
+
+		harness.mode.stop();
+
+		expect(await gitProcessesLeftIn(held, 3_000)).toEqual([]);
+	}, 30_000);
+
+	it("kills the git status the mention warm-up is still running when a signal tears the session down", async () => {
+		let teardown: ((reason: postmortem.Reason) => void | Promise<void>) | undefined;
+		harness = await createModeHarness({
+			setup: async ({ dir }) => {
+				repo = await heldRepo(dir);
+			},
+		});
+		vi.spyOn(postmortem, "register").mockImplementation((id, callback) => {
+			if (id === "session-teardown") teardown = callback;
+			return () => {};
+		});
+		const held = repo!;
+		await harness.mode.init({ suppressWelcomeIntro: true });
+		await waitFor(() => gitProcessesIn(held).length > 0, "the mention warm-up's git status", 10_000);
+
+		await teardown!(postmortem.Reason.SIGTERM);
+
+		expect(await gitProcessesLeftIn(held, 3_000)).toEqual([]);
+	}, 30_000);
+
+	it("kills the git status an `@git:` draft started before the warm-up", async () => {
+		harness = await createModeHarness({
+			setup: async ({ dir }) => {
+				repo = await heldRepo(dir);
+			},
+		});
+		// Only the draft's query reads git here: the warm-up would join the same refresh.
+		vi.spyOn(harness.mode.composer, "warmAutocomplete").mockImplementation(() => {});
+		harness.mode.composer.setText("@git:");
+		const held = repo!;
+		await harness.mode.init({ suppressWelcomeIntro: true });
+		await waitFor(() => gitProcessesIn(held).length > 0, "the `@git:` query's git status", 10_000);
 
 		harness.mode.stop();
 
