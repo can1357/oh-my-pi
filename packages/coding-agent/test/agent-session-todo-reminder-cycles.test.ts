@@ -95,6 +95,20 @@ describe("AgentSession todo reminder across prompt cycles", () => {
 		await session.waitForIdle();
 		expect(reminders).toEqual([1]);
 
+		await session.prompt("continue", { attribution: "agent" });
+		await session.waitForIdle();
+		expect(reminders).toEqual([1]);
+
+		await session.promptCustomMessage({
+			customType: "continuation",
+			content: "continue",
+			display: false,
+			details: undefined,
+			attribution: "agent",
+		});
+		await session.waitForIdle();
+		expect(reminders).toEqual([1]);
+
 		// New user input can unblock the task without touching the checklist, so it re-arms the reminder.
 		await session.prompt("The artifact is signed now, continue");
 		await session.waitForIdle();
@@ -124,5 +138,9 @@ describe("AgentSession todo reminder across prompt cycles", () => {
 		await session.prompt("continue", { synthetic: true });
 		await session.waitForIdle();
 		expect(reminders).toEqual([1, 1, 1, 1, 1]);
+
+		await session.followUp("The signed artifact is available now");
+		await session.waitForIdle();
+		expect(reminders).toEqual([1, 1, 1, 1, 1, 1]);
 	});
 });
