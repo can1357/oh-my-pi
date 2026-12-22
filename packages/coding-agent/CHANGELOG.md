@@ -4,9 +4,7 @@
 
 ### Added
 
-- ACP clients advertising JetBrains Air `asyncTasks` can observe background jobs through result delivery, including passive jobs.
-- Set `acp.asyncJobTurns: true` globally or via `--config` to let late waking jobs start follow-up turns with ACP clients advertising JetBrains Air `asyncTasks`. The default is off. Passive jobs keep their existing behavior.
-
+- ACP clients using JetBrains Air `asyncTasks` can track background jobs through delivery. Enable `acp.asyncJobTurns` to let late waking results start a follow-up turn ([#23912](https://github.com/can1357/oh-my-pi/pull/23912) by [@Phoenix-](https://github.com/Phoenix-)).
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 - Added a hidden `--resume-prefix '<json argv array>'` flag so launchers that wrap omp are kept when a terminal restores the session ([#21064](https://github.com/can1357/oh-my-pi/pull/21064) by [@Dangerboi](https://github.com/Dangerboi))
 - `omp usage reset` and `/usage reset` list each saved reset's id and title, and for Claude the limits it clears; the `/usage reset` picker shows the selected account's resets too ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix)).
