@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, describe, expect, it as test, setSystemTime } from "bun:test";
 import * as zlib from "node:zlib";
 import { AuthGatewayTunnel, type AuthGatewayTunnelLimits, AuthGatewayTunnelSocket } from "@oh-my-pi/pi-ai/auth-gateway";
 import {
 	decodeTunnelFrame,
 	encodeTunnelDelta,
 	encodeTunnelFrame,
+	TUNNEL_MIN_BUN_VERSION,
 	TUNNEL_SUBPROTOCOL,
 	type TunnelFrame,
 	type TunnelHello,
@@ -24,6 +25,9 @@ import { textEvents } from "./helpers/tai10-anthropic";
 import { chatSse, responsesSse } from "./helpers/tai12";
 
 const ENCODER = new TextEncoder();
+// `tunnelFetch` stays on HTTP on Bun older than TUNNEL_MIN_BUN_VERSION (package engines still permit 1.4.4).
+// Gate on the version floor rather than `tunnelZstdSupported()` so a probe regression on >= 1.4.5 still fails.
+const it = test.skipIf(Bun.semver.order(Bun.version, TUNNEL_MIN_BUN_VERSION) < 0);
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -524,7 +528,7 @@ function requestFrames(
 }
 
 describe("gateway tunnel server", () => {
-	it("refuses a bad delta, forgets the anchor, and serves the full resend", async () => {
+	test("refuses a bad delta, forgets the anchor, and serves the full resend", async () => {
 		const endpoint = startEndpoint();
 		const client = await rawClient(endpoint.url);
 		const hello = await client.next();
@@ -559,7 +563,7 @@ describe("gateway tunnel server", () => {
 		expect(endpoint.bodies.map(body => Buffer.from(body).toString())).toEqual([first, second]);
 	});
 
-	it("refuses a second request while one is in flight and a path it does not serve", async () => {
+	test("refuses a second request while one is in flight and a path it does not serve", async () => {
 		const endpoint = startEndpoint();
 		const gate = Promise.withResolvers<void>();
 		endpoint.gate = gate.promise;
@@ -585,7 +589,7 @@ describe("gateway tunnel server", () => {
 		expect(endpoint.bodies.length).toBe(1);
 	});
 
-	it("closes on a text message, a reused seq and an oversized message", async () => {
+	test("closes on a text message, a reused seq and an oversized message", async () => {
 		const endpoint = startEndpoint({ maxFrame: 4_096 });
 		const text = await rawClient(endpoint.url);
 		await text.next();
@@ -613,7 +617,7 @@ describe("gateway tunnel server", () => {
 		expect([1009, 4009]).toContain(await big.closed);
 	});
 
-	it("routes a turn with the socket's credential and only the allowlisted turn headers", async () => {
+	test("routes a turn with the socket's credential and only the allowlisted turn headers", async () => {
 		const endpoint = startEndpoint();
 		const client = await rawClient(endpoint.url);
 		await client.next();
@@ -629,7 +633,7 @@ describe("gateway tunnel server", () => {
 		expect(routed.get("anthropic-beta")).toBe("flag");
 	});
 
-	it("keeps the anchor body but not the response of a cancelled turn", async () => {
+	test("keeps the anchor body but not the response of a cancelled turn", async () => {
 		const endpoint = startEndpoint();
 		endpoint.gate = Promise.withResolvers<void>().promise;
 		endpoint.replies.push(["data: one\n\n", "data: never\n\n"]);
@@ -653,7 +657,7 @@ describe("gateway tunnel server", () => {
 		expect(Buffer.from(endpoint.bodies[1]).toString()).toBe(second);
 	});
 
-	it("answers a request that races GOAWAY during a turn with draining, then closes after the turn", async () => {
+	test("answers a request that races GOAWAY during a turn with draining, then closes after the turn", async () => {
 		const endpoint = startEndpoint();
 		const gate = Promise.withResolvers<void>();
 		endpoint.gate = gate.promise;
@@ -674,7 +678,7 @@ describe("gateway tunnel server", () => {
 	});
 
 	// The two limits below are real timers inside the server; the tests wait on the frames they cause.
-	it("tells a socket past its lifetime to go away and closes it once idle", async () => {
+	test("tells a socket past its lifetime to go away and closes it once idle", async () => {
 		const endpoint = startEndpoint({ lifetimeMs: 30 });
 		const client = await rawClient(endpoint.url);
 		await client.next();
@@ -682,7 +686,7 @@ describe("gateway tunnel server", () => {
 		expect(await client.closed).toBe(4060);
 	});
 
-	it("closes a socket that sends no request for the idle limit", async () => {
+	test("closes a socket that sends no request for the idle limit", async () => {
 		const endpoint = startEndpoint({ idleMs: 30 });
 		const client = await rawClient(endpoint.url);
 		expect(((await client.next()) as { hello: TunnelHello }).hello.idle_ms).toBe(30);
@@ -932,7 +936,7 @@ describe("delta tunnel client", () => {
 		expect(server.upgrades).toBe(4);
 	});
 
-	it("goes over HTTP when an open socket never says HELLO", async () => {
+	test("goes over HTTP when an open socket never says HELLO", async () => {
 		const server = startScripted(() => {}, { onOpen: () => {} });
 		const sessions = new DeltaTunnelSessions();
 		cleanups.push(() => sessions.close());
@@ -998,7 +1002,7 @@ describe("delta tunnel client", () => {
 		}
 	});
 
-	it("leaves requests without a session id, and other routes, on HTTP", async () => {
+	test("leaves requests without a session id, and other routes, on HTTP", async () => {
 		const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"));
 		const client = tunneled();
 		const noSession = await client.fetch(`${server.url}/v1/messages`, { method: "POST", body: "{}" });
@@ -1325,7 +1329,7 @@ describe("auth-gateway tunnel route", () => {
 		expect(gateway.calls[1].json).toEqual(gateway.calls[0].json);
 	});
 
-	it("refuses an upgrade without the gateway bearer, so the client's HTTP request gets the 401", async () => {
+	test("refuses an upgrade without the gateway bearer, so the client's HTTP request gets the 401", async () => {
 		const gateway = await startGateway();
 		cleanups.push(() => gateway.close());
 		const client = tunneled();
