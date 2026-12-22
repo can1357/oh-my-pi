@@ -2,15 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed an EXIT trap set at the start of a `;` / `&&` command list running before the rest of the list when shell output minimization is on ([#23554](https://github.com/can1357/oh-my-pi/issues/23554), [#23741](https://github.com/can1357/oh-my-pi/pull/23741) by [@woustachemaxd](https://github.com/woustachemaxd)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
 
 - Added `LiveSocketAudio` for live voice calls. It captures microphone audio with echo cancellation, noise suppression, and automatic gain control, and plays incoming audio. The host app sends and receives Opus packets over its own socket.
-
-### Fixed
-
-- Fixed an EXIT trap set at the start of a `;` / `&&` command list running before the rest of the list when shell output minimization is on ([#23554](https://github.com/can1357/oh-my-pi/issues/23554), [#23741](https://github.com/can1357/oh-my-pi/pull/23741) by [@woustachemaxd](https://github.com/woustachemaxd)).
 
 ## [19.8.7] - 2026-12-21
 

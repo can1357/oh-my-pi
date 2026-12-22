@@ -10,6 +10,7 @@
 
 - Ollama Cloud and local Ollama decision models such as `clef-2:35b-a3b` are now listed as judge models instead of chat models ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
 - Devin's quota tiers list SWE-2.1, SWE-2 and SWE-2 Flash as the pool Pro, Max and Teams plans do not meter ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix)).
+- New dated DeepSeek V4.1 Flash snapshots on Alibaba Token Plan now get their 1M context window and 384K output limit, so auto-compaction works on them ([#23593](https://github.com/can1357/oh-my-pi/pull/23593) by [@niteshmanav](https://github.com/niteshmanav)).
 - Fixed GitHub Copilot `mai-code-2-flash` failing with HTTP 400 on MCP routing hints and other requests that set a temperature ([#23876](https://github.com/can1357/oh-my-pi/issues/23876)).
 ### Changed
 
@@ -61,9 +62,6 @@
 ### Fixed
 
 - Devin's quota tiers list SWE-2.1, SWE-2 and SWE-2 Flash as the pool Pro, Max and Teams plans do not meter ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix))
-### Fixed
-
-- Alibaba Token Plan discovery no longer materializes unseen dated DeepSeek V4.1 Flash snapshots (such as `deepseek-v4.1-flash-1214`) with a null context window — a state that rendered the status line as `<tokens>/?` and kept auto-compaction from ever firing. The documented 1M context / 384K output contract is now pinned on the model family and revision line, so future dated snapshots are covered the day they appear instead of waiting for an exact-id table entry.
 
 ## [19.8.6] - 2026-12-20
 
