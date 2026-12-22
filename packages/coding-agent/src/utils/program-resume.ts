@@ -24,7 +24,7 @@
  */
 import * as path from "node:path";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
-import { getActiveProfile, isTerminalHeadless } from "@oh-my-pi/pi-utils";
+import { getActiveProfile, isTerminalHeadless, logger } from "@oh-my-pi/pi-utils";
 import { restartArgv } from "../cli/flag-tables";
 import { resolveRestartCmd } from "../subprocess/worker-client";
 
@@ -72,11 +72,14 @@ const runtime: {
 	active: boolean;
 	/** Latched at teardown so late callbacks cannot write into the parent shell. */
 	disposed: boolean;
+	/** True once a rejected `--resume-prefix` was logged; every report rebuild parses it again. */
+	prefixWarned: boolean;
 } = {
 	source: undefined,
 	reportedKey: undefined,
 	active: false,
 	disposed: false,
+	prefixWarned: false,
 };
 
 /**
@@ -122,8 +125,17 @@ export function buildResumeArgv(
 		},
 		dropped,
 	);
+	const rawPrefix = dropped.get("--resume-prefix");
+	const prefix = parseResumePrefix(rawPrefix);
+	if (rawPrefix !== undefined && prefix.length === 0 && !runtime.prefixWarned) {
+		runtime.prefixWarned = true;
+		// The value is left out: it may carry the wrapper's private arguments.
+		logger.warn("Ignoring invalid --resume-prefix; the terminal will restore omp without its launcher", {
+			expected: "JSON array of strings starting with a command name or absolute path, without control characters",
+		});
+	}
 	const cmd = [
-		...(options?.report ? parseResumePrefix(dropped.get("--resume-prefix")) : []),
+		...prefix,
 		...(options?.baseCmd ?? resolveRestartCmd()),
 		// `--restore <file>` goes directly after the base command so trust rules can match
 		// `<base> --restore <under-pattern>` with kept launch flags following (OSC 7577).
@@ -273,4 +285,5 @@ export function resetProgramResumeForTests(): void {
 	runtime.reportedKey = undefined;
 	runtime.active = false;
 	runtime.disposed = false;
+	runtime.prefixWarned = false;
 }

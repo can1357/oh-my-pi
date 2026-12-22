@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as path from "node:path";
+import { logger } from "@oh-my-pi/pi-utils";
 import { __saveDirsForTests, setProfile } from "@oh-my-pi/pi-utils/dirs";
 import {
 	buildResumeArgv,
@@ -289,6 +290,23 @@ describe("--resume-prefix", () => {
 		["missing", undefined],
 	])("ignores a prefix that is %s", (_label, raw) => {
 		expect(parseResumePrefix(raw)).toEqual([]);
+	});
+
+	it("logs a rejected prefix once across report rebuilds, without its value", () => {
+		resetProgramResumeForTests();
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			report(["--resume-prefix", json]);
+			expect(warn).not.toHaveBeenCalled();
+			const bad = ["--resume-prefix", "tern-kata --key s3cret"];
+			report(bad);
+			report(bad);
+			expect(warn).toHaveBeenCalledTimes(1);
+			expect(JSON.stringify(warn.mock.calls)).not.toContain("s3cret");
+		} finally {
+			warn.mockRestore();
+			resetProgramResumeForTests();
+		}
 	});
 
 	it("accepts an absolute first word", () => {
