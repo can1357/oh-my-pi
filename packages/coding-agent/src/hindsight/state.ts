@@ -280,6 +280,14 @@ export class HindsightRetainQueue {
 	}
 }
 
+function parseSourceTimestamp(timestamp: unknown): Date | undefined {
+	if (typeof timestamp !== "string") return undefined;
+	const trimmed = timestamp.trim();
+	if (!trimmed) return undefined;
+	const parsed = new Date(trimmed);
+	return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+}
+
 /**
  * Rolling hash of messages[0, to) for retention-cache validation (see #lastRetainedPrefixKey),
  * continued from `key` = the rolling hash of messages[0, from).
@@ -460,13 +468,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	#sessionSourceTimestamp(): Date | undefined {
-		const header = this.session.sessionManager?.getHeader?.();
-		const timestamp = header?.timestamp;
-		if (typeof timestamp !== "string") return undefined;
-		const trimmed = timestamp.trim();
-		if (!trimmed) return undefined;
-		const parsed = new Date(trimmed);
-		return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+		return parseSourceTimestamp(this.session.sessionManager?.getHeader?.()?.timestamp);
 	}
 
 	/**
@@ -478,6 +480,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * session document, and every delivered send drops any pending snapshot of it;
 	 * `last-turn` keys the document by the turns it covers, so a replay cannot
 	 * overwrite a snapshot of a different turn range.
+	 *
+	 * The item timestamp dates the extracted facts. The one `full-session` document keeps the
+	 * session start; a `last-turn` document takes its first message's time, so facts from a
+	 * session resumed days later are not dated to the day it began.
 	 */
 	async retainSession(
 		messages: HindsightMessage[],
@@ -488,7 +494,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		} = {},
 	): Promise<void> {
 		const retainedAt = new Date();
-		const sourceTimestamp = this.#sessionSourceTimestamp() ?? retainedAt;
+		let sourceTimestamp = this.#sessionSourceTimestamp() ?? retainedAt;
 		const retainFullWindow = this.config.retainMode === "full-session";
 		const persist = options.persist;
 		let documentId: string;
@@ -518,6 +524,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		} else {
 			const windowTurns = options.windowTurns ?? this.config.retainEveryNTurns + this.config.retainOverlapTurns;
 			const target = sliceLastTurnsByUserBoundary(messages, windowTurns);
+			sourceTimestamp = parseSourceTimestamp(target[0]?.timestamp) ?? sourceTimestamp;
 			// Key a persisted remaining retain by session and turn range instead of the wall
 			// clock, so a replay after an aborted send replaces the same document on the server.
 			documentId = persist
