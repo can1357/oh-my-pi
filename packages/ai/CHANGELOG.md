@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.9] - 2026-12-22
+
 ### Added
 
 - Added `thinkingTitles` to show short, live titles of what Claude is working on instead of thinking summaries.

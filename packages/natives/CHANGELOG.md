@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.9] - 2026-12-22
+
 ### Added
 
 - Added `LiveSocketAudio` for live voice calls. It captures microphone audio with echo cancellation, noise suppression, and automatic gain control, and plays incoming audio. The host app sends and receives Opus packets over its own socket.

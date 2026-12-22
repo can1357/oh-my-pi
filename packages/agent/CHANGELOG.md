@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.9] - 2026-12-22
+
 ### Fixed
 
 - Steering messages with audio now wait for the next request so their audio is counted against the model’s decoded-audio limit ([#23115](https://github.com/can1357/oh-my-pi/pull/23115) by [@YupiG123](https://github.com/YupiG123), [#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).

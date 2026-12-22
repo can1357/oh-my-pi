@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.9] - 2026-12-22
+
 ### Added
 
 - Enable `thinkingTitles` to see what Claude is working on in the thinking block and on the working line.

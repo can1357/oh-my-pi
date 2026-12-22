@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.9] - 2026-12-22
+
 ### Changed
 
 - Harbor benchmarks now use Claude Sonnet 5.6 by default.
