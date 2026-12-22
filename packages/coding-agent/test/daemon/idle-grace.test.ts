@@ -1,0 +1,102 @@
+/**
+ * `OMP_DAEMON_IDLE_GRACE_MS` is the daemon's idle-exit wait after its last client
+ * disconnects: `0` exits at once, negative / non-numeric values fall back to the
+ * 3 s default, and a long grace (including one past `setTimeout`'s 32-bit limit)
+ * does not collapse into a near-instant exit.
+ */
+import { afterEach, describe, expect, it } from "bun:test";
+import * as path from "node:path";
+import { FileLock } from "@oh-my-pi/pi-natives";
+import { DAEMON_IDLE_EXIT_GRACE_ENV, graceMsFromEnv } from "../../src/daemon/protocol";
+import { type DaemonConn, TestDaemon, until } from "../fixtures/daemon-proc-harness";
+
+const DEFAULT_GRACE_MS = 3_000;
+/** A 24 h grace, as metaharness sets it. */
+const DAY_MS = 24 * 60 * 60 * 1_000;
+
+let daemon: TestDaemon | undefined;
+
+afterEach(async () => {
+	await daemon?.dispose();
+	daemon = undefined;
+});
+
+async function startDaemon(env: Record<string, string>): Promise<{ daemon: TestDaemon; conn: DaemonConn }> {
+	const started = await TestDaemon.start({ env });
+	daemon = started.daemon;
+	return started;
+}
+
+describe("daemon idle grace from env", () => {
+	it("parses OMP_DAEMON_IDLE_GRACE_MS as a base-10 prefix, honoring 0 and falling back on negative or non-numeric values", () => {
+		const saved = process.env[DAEMON_IDLE_EXIT_GRACE_ENV];
+		try {
+			for (const [value, expected] of [
+				["0", 0],
+				["1", 1],
+				["3000", 3000],
+				["2.5", 2],
+				["5s", 5],
+				[" 250 ", 250],
+			] as const) {
+				process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = value;
+				expect(graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DEFAULT_GRACE_MS)).toBe(expected);
+			}
+			for (const value of ["-1", "abc", "", "   ", "Infinity", "NaN"]) {
+				process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = value;
+				expect(graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DEFAULT_GRACE_MS)).toBe(DEFAULT_GRACE_MS);
+			}
+			delete process.env[DAEMON_IDLE_EXIT_GRACE_ENV];
+			expect(graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DEFAULT_GRACE_MS)).toBe(DEFAULT_GRACE_MS);
+		} finally {
+			if (saved === undefined) delete process.env[DAEMON_IDLE_EXIT_GRACE_ENV];
+			else process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = saved;
+		}
+	});
+
+	it("exits at once when OMP_DAEMON_IDLE_GRACE_MS is 0", async () => {
+		const { conn, daemon: d } = await startDaemon({ [DAEMON_IDLE_EXIT_GRACE_ENV]: "0" });
+		await conn.close();
+		// The shutdown clears the lock on exit; a 0 grace must not linger for the 3 s default.
+		await until(() => (d.running ? undefined : true), "daemon to exit with a 0 idle grace", 3_000);
+		expect(d.running).toBe(false);
+	}, 30_000);
+
+	it("waits the 3 s default after the last client leaves when the grace is -1", async () => {
+		const { conn, daemon: d } = await startDaemon({ [DAEMON_IDLE_EXIT_GRACE_ENV]: "-1" });
+		await conn.close();
+		await Bun.sleep(1_200);
+		expect(d.running).toBe(true);
+		const exited = await Promise.race([d.exited.then(() => true), Bun.sleep(3_000).then(() => false)]);
+		expect(exited).toBe(true);
+	}, 30_000);
+
+	it("stays up well past the 3 s default when the grace is 24 hours", async () => {
+		const { conn, daemon: d } = await startDaemon({ [DAEMON_IDLE_EXIT_GRACE_ENV]: String(DAY_MS) });
+		await conn.close();
+		await Bun.sleep(4_000);
+		expect(d.running).toBe(true);
+	}, 30_000);
+
+	it("a client reconnecting just before the deadline keeps the daemon up for a fresh full grace", async () => {
+		const { conn, daemon: d } = await startDaemon({ [DAEMON_IDLE_EXIT_GRACE_ENV]: "2000" });
+		await conn.close();
+		await Bun.sleep(1_500);
+		const ping = await d.connect();
+		expect(await ping.request({ op: "ping" })).toMatchObject({ pid: d.pid });
+		await ping.close();
+		await Bun.sleep(1_000);
+		expect(d.running).toBe(true);
+		const exited = await Promise.race([d.exited.then(() => true), Bun.sleep(3_000).then(() => false)]);
+		expect(exited).toBe(true);
+		expect(FileLock.isHeld(path.join(d.dir, "daemon.lock"))).toBe(false);
+	}, 30_000);
+
+	it("does not collapse a grace past the 32-bit timer limit into a near-instant exit", async () => {
+		// setTimeout delays above 2^31 - 1 overflow to ~1 ms; the daemon must wait in chunks instead.
+		const { conn, daemon: d } = await startDaemon({ [DAEMON_IDLE_EXIT_GRACE_ENV]: String(2 ** 31) });
+		await conn.close();
+		await Bun.sleep(1_000);
+		expect(d.running).toBe(true);
+	}, 30_000);
+});

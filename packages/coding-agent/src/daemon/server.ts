@@ -49,6 +49,10 @@ const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const LISTEN_OPTIONS = { framing: "lines", maxFrameBytes: MAX_FRAME_BYTES } as const;
 /** How long a re-exec'd image (or one whose exec failed) retries for the lock a stepping-aside daemon briefly holds. */
 const LOCK_HANDOVER_TIMEOUT_MS = 10_000;
+/** Minimum idle wait for a fresh daemon before its first client connects, so the spawner still dialling can land. */
+const STARTUP_IDLE_GRACE_MS = 3_000;
+/** Longest single `setTimeout` delay: Node overflows larger values to ~1 ms, so chunk longer waits. */
+const IDLE_TIMER_CHUNK_MS = 2 ** 31 - 1;
 /** How long a replacement lets queued replies (the `upgrade` answer among them) reach their clients. */
 const REPLACE_DRAIN_MS = 1_000;
 /**
@@ -182,7 +186,12 @@ class Daemon {
 	readonly #store: DaemonStore;
 	readonly #units: UnitTable;
 	readonly #idleExitGraceMs: number;
+	readonly #startupIdleGraceMs: number;
+	/** Milliseconds left on the current idle wait, so a reconnect re-arms the full grace. */
+	#idleRemainingMs = 0;
 	readonly #startedAt = Date.now();
+	/** A client has connected since startup; until one does, the startup wait below applies. */
+	#servedClient = false;
 	readonly #connections = new Set<DaemonConnection>();
 	readonly #finished = Promise.withResolvers<void>();
 	#server: IpcServer | undefined;
@@ -204,6 +213,11 @@ class Daemon {
 		this.#lock = lock;
 		this.#store = store;
 		this.#idleExitGraceMs = idleExitGraceMs;
+		// A resumed daemon already served a client: its re-exec was triggered by one, so the
+		// startup wait (for the spawner still dialling) must not come back here. A fresh daemon
+		// starts with no client, so the startup wait covers the gap before the spawner connects.
+		this.#startupIdleGraceMs = Math.max(idleExitGraceMs, STARTUP_IDLE_GRACE_MS);
+		this.#servedClient = resumed;
 		this.#units = new UnitTable({
 			store,
 			modules: DAEMON_MODULES,
@@ -266,6 +280,7 @@ class Daemon {
 	}
 
 	#accept(connection: IpcConnection): void {
+		this.#servedClient = true;
 		const state = new DaemonConnection(connection);
 		this.#connections.add(state);
 		clearTimeout(this.#idleTimer);
@@ -520,6 +535,30 @@ class Daemon {
 		this.#scheduleIdleExit();
 	}
 
+	/** Arm (or re-arm) the idle timer for the time left on the current wait. */
+	#armIdleTimer(): void {
+		const remaining = this.#idleRemainingMs;
+		if (remaining <= 0 || this.#closing || this.#keepsDaemonAlive()) {
+			if (
+				remaining <= 0 &&
+				!this.#closing &&
+				!this.#keepsDaemonAlive() &&
+				!(this.#touch && !this.#touch.stopIfIdle())
+			) {
+				void this.shutdown();
+			}
+			return;
+		}
+		this.#idleTimer = setTimeout(
+			() => {
+				this.#idleTimer = undefined;
+				this.#idleRemainingMs -= Math.min(remaining, IDLE_TIMER_CHUNK_MS);
+				this.#armIdleTimer();
+			},
+			Math.min(remaining, IDLE_TIMER_CHUNK_MS),
+		);
+	}
+
 	#keepsDaemonAlive(): boolean {
 		return this.#connections.size > 0 || this.#touch?.active === true || this.#units.keepsDaemonAlive();
 	}
@@ -532,11 +571,11 @@ class Daemon {
 			return;
 		}
 		if (this.#idleTimer) return;
-		this.#idleTimer = setTimeout(() => {
-			this.#idleTimer = undefined;
-			if (this.#closing || this.#keepsDaemonAlive() || (this.#touch && !this.#touch.stopIfIdle())) return;
-			void this.shutdown();
-		}, this.#idleExitGraceMs);
+		// setTimeout caps its delay at 2^31 - 1 ms and overflows a larger grace to ~1 ms; wait in
+		// chunks so a grace above that limit still waits. The remaining time is kept on the
+		// instance so a reconnect that clears the timer can be re-armed for the full grace.
+		this.#idleRemainingMs = this.#servedClient ? this.#idleExitGraceMs : this.#startupIdleGraceMs;
+		this.#armIdleTimer();
 	}
 }
 
