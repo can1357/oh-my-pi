@@ -161,9 +161,6 @@ describe("memories/storage", () => {
 			},
 			settings,
 			model,
-			isStreaming: false,
-			promptBound: false,
-			runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
 			proposeHeadRefresh: async () => settled.resolve(),
 		} as unknown as Parameters<typeof startMemoryStartupTask>[0]["session"];
 		const modelRegistry = {

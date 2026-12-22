@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type * as fsNode from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -176,14 +177,25 @@ interface MemoryInstructionSession {
 		AgentSession["sessionManager"],
 		"getSessionFile" | "getBranch" | "appendCustomEntry" | "getSessionId"
 	>;
+	agent?: { state: { messages: readonly unknown[] } };
 }
 
-/** A session whose prompt a startup summary can still be adopted into, through its head refresh. */
+/**
+ * A session a startup summary can be adopted into. With `proposeHeadRefresh` the summary publishes
+ * in the commit of the prompt rebuild; without it, it goes straight to the cache and the record,
+ * and the host rebuilds the prompt itself.
+ */
 interface MemoryStartupSession extends MemoryInstructionSession {
-	readonly isStreaming: boolean;
-	readonly promptBound: boolean;
-	runToolRegistryMutation<T>(mutation: () => Promise<T>): Promise<T>;
-	proposeHeadRefresh(commitIf?: () => boolean, onPublished?: () => void): Promise<void>;
+	readonly isStreaming?: boolean;
+	/** Whether a request bound the prompt; without it, any message in the transcript counts. */
+	readonly promptBound?: boolean;
+	runToolRegistryMutation?<T>(mutation: () => Promise<T>): Promise<T>;
+	proposeHeadRefresh?(commitIf?: () => boolean, onCommit?: () => void): Promise<void>;
+}
+
+// A request built from the current prompt binds any signed thinking it returns to that prompt.
+function promptBound(session: MemoryStartupSession): boolean {
+	return session.promptBound ?? (session.agent?.state.messages.length ?? 0) > 0;
 }
 
 interface MemoryToolDeveloperInstructionsSnapshot {
@@ -208,6 +220,11 @@ const memoryToolDeveloperInstructionsBySession = new WeakMap<
 	CachedMemoryToolDeveloperInstructions
 >();
 const memoryToolDeveloperInstructionsByRoot = new Map<string, MemoryToolDeveloperInstructionsSnapshot | undefined>();
+/** The startup's not yet published entry, visible only to the prompt rebuild that may publish it. */
+const startupCandidate = new AsyncLocalStorage<{
+	session: MemoryInstructionSession;
+	entry: CachedMemoryToolDeveloperInstructions;
+}>();
 
 function getMemoryCacheKey(session: MemoryInstructionSession, root: string): MemoryCacheKey {
 	return {
@@ -308,10 +325,10 @@ function cacheMemoryToolDeveloperInstructions(
 	key: MemoryCacheKey,
 	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined,
 	settings: Settings,
-): CachedMemoryToolDeveloperInstructions {
-	const entry = { key, snapshot, value: renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings) };
-	memoryToolDeveloperInstructionsBySession.set(session, entry);
-	return entry;
+): string | undefined {
+	const value = renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
+	memoryToolDeveloperInstructionsBySession.set(session, { key, snapshot, value });
+	return value;
 }
 
 /**
@@ -329,11 +346,11 @@ export function clearMemoryToolDeveloperInstructionsCache(session: MemoryInstruc
 /**
  * Adopts the consolidated summary startup maintenance wrote after the session's first prompt build.
  *
- * The session takes it only while no request has bound its prompt (`promptBound`): signed thinking
- * is bound to the prompt a request carried, so a later summary waits for the next session, whose
- * cache key (session file, root and session id) differs. The cache entry, the `memory-snapshot`
- * record and the advisors' memory block change only in the commit that publishes the new head; a
- * summary that does not commit leaves all three as they were.
+ * The session takes it only while no request has bound its prompt: signed thinking is bound to the
+ * prompt a request carried, so a later summary waits for the next session, whose cache key (session
+ * file, root and session id) differs. With `proposeHeadRefresh`, only that rebuild's render reads the
+ * summary, and the cache entry, the `memory-snapshot` record, the advisors' memory block and the
+ * prompt change together in its commit; a summary that does not commit changes none of them.
  * It must not reread `learned.md`, because a `learn` call racing with startup belongs to the next
  * session's memory prompt, not the active prompt-cache prefix.
  */
@@ -346,45 +363,42 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 ): Promise<void> {
 	const root = getMemoryRoot(agentDir, cwd);
 	const key = getMemoryCacheKey(session, root);
-	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
 	// A prompt still being prepared may carry a per-turn override built on the current prompt
 	// before its request captures the head.
 	const adoptable = () =>
 		isActive() &&
-		!session.promptBound &&
-		!session.isStreaming &&
+		!promptBound(session) &&
+		session.isStreaming !== true &&
 		sameMemoryCacheKey(key, getMemoryCacheKey(session, root));
-	await session.runToolRegistryMutation(async () => {
+	if (!adoptable()) return;
+	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
+	const adopt = async (): Promise<void> => {
 		if (!adoptable()) return;
-		const previous = memoryToolDeveloperInstructionsBySession.get(session);
+		const cached = memoryToolDeveloperInstructionsBySession.get(session);
 		// This session's own record comes first: the per-root baseline is shared, and another session under
 		// the same root may have replaced it since this session's first build.
 		const recorded = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
-		const cachedLearned = previous && sameMemoryCacheKey(previous.key, key) ? previous.snapshot?.learned : undefined;
+		const cachedLearned = cached && sameMemoryCacheKey(cached.key, key) ? cached.snapshot?.learned : undefined;
 		const learned =
 			recorded?.learned ?? cachedLearned ?? memoryToolDeveloperInstructionsByRoot.get(root)?.learned ?? "";
 		const snapshot = current ? { summary: current.summary, learned } : undefined;
-		// The rebuild reads the session's memory through this cache.
-		const staged = cacheMemoryToolDeveloperInstructions(session, key, snapshot, settings);
-		let published = false;
-		try {
-			await session.proposeHeadRefresh(
-				() => memoryToolDeveloperInstructionsBySession.get(session) === staged && adoptable(),
-				() => {
-					published = true;
-					// Record only a change: the first build may have recorded this snapshot under the pre-session cache key.
-					if (snapshot && (recorded?.summary !== snapshot.summary || recorded?.learned !== snapshot.learned)) {
-						session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
-					}
-				},
-			);
-		} finally {
-			if (!published && memoryToolDeveloperInstructionsBySession.get(session) === staged) {
-				if (previous) memoryToolDeveloperInstructionsBySession.set(session, previous);
-				else memoryToolDeveloperInstructionsBySession.delete(session);
+		const entry = { key, snapshot, value: renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings) };
+		// The record goes first: its append can throw, and a throw must leave everything as it was.
+		const publish = () => {
+			// Record only a change: the first build may have recorded this snapshot under the pre-session cache key.
+			if (snapshot && (recorded?.summary !== snapshot.summary || recorded?.learned !== snapshot.learned)) {
+				session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
 			}
+			memoryToolDeveloperInstructionsBySession.set(session, entry);
+		};
+		const refresh = session.proposeHeadRefresh?.bind(session);
+		if (!refresh) {
+			publish();
+			return;
 		}
-	});
+		await startupCandidate.run({ session, entry }, () => refresh(adoptable, publish));
+	};
+	await (session.runToolRegistryMutation ? session.runToolRegistryMutation(adopt) : adopt());
 }
 
 /**
@@ -408,6 +422,8 @@ export async function buildMemoryToolDeveloperInstructions(
 	}
 
 	const key = getMemoryCacheKey(session, root);
+	const candidate = startupCandidate.getStore();
+	if (candidate?.session === session && sameMemoryCacheKey(candidate.entry.key, key)) return candidate.entry.value;
 	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	if (cached && sameMemoryCacheKey(cached.key, key)) return cached.value;
 
@@ -424,7 +440,7 @@ export async function buildMemoryToolDeveloperInstructions(
 			session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
 		}
 	}
-	return cacheMemoryToolDeveloperInstructions(session, key, snapshot, settings).value;
+	return cacheMemoryToolDeveloperInstructions(session, key, snapshot, settings);
 }
 
 /**

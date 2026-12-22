@@ -48,6 +48,8 @@ interface FixtureOptions {
 	systemPrompt?: string[];
 	extensions?: ExtensionFactory[];
 	reply?: MockResponse;
+	/** A session file to resume instead of starting a new session. */
+	resume?: string;
 }
 
 interface Fixture {
@@ -72,7 +74,10 @@ async function fixture(dir: TempDir, options: FixtureOptions = {}): Promise<Fixt
 	const agentDir = dir.join("agent");
 	const cwd = dir.join("project");
 	await fs.mkdir(cwd, { recursive: true });
-	const manager = SessionManager.create(cwd, dir.join("sessions"));
+	const sessionDir = dir.join("sessions");
+	const manager = options.resume
+		? await SessionManager.open(options.resume, sessionDir)
+		: SessionManager.create(cwd, sessionDir);
 	await manager.ensureOnDisk();
 	const settings = Settings.isolated({
 		"memory.backend": "local",
@@ -430,6 +435,96 @@ describe("startup memory adoption", () => {
 			// A later rebuild for anything else keeps it.
 			await f.session.proposeHeadRefresh();
 			expect(f.advisorMemory.at(-1)).toContain(SUMMARY);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	// Failure mode: the adoption puts the summary in the session's memory cache before its rebuild commits, so
+	// `/memory view`, which reads that cache, shows a summary the prompt may never carry.
+	it("keeps the summary out of the memory view until the adoption commits", async () => {
+		using dir = TempDir.createSync("@memory-startup-adoption-");
+		const f = await fixture(dir);
+		try {
+			await writeSummary(f);
+			const release = Promise.withResolvers<void>();
+			const summaryRead = holdRenderOf(localBackend, SUMMARY, release.promise);
+			f.startStartup();
+			expect(await reachedBeforeEnd(summaryRead, f)).toBe(true);
+			// The read `/memory view` makes, while the adoption's rebuild renders.
+			const duringRender = await localBackend.buildDeveloperInstructions(
+				f.agentDir,
+				f.cwd,
+				f.session.settings,
+				f.session,
+			);
+			release.resolve();
+			await f.startupEnded;
+			expect(duringRender ?? "").not.toContain(SUMMARY);
+			expect(await sessionMemory(f)).toContain(SUMMARY);
+			await f.session.prompt("first");
+			expect(f.prompts[0]).toContain(SUMMARY);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	// Failure mode: the snapshot record is appended after the new prompt was committed; when the append throws (a
+	// session file frozen for a project move), the prompt, the cache and the advisors carry a summary no record holds.
+	it("adopts nothing of a summary whose snapshot record cannot be written", async () => {
+		using dir = TempDir.createSync("@memory-startup-adoption-");
+		const f = await fixture(dir);
+		try {
+			await writeSummary(f);
+			const append = f.manager.appendCustomEntry.bind(f.manager);
+			vi.spyOn(f.manager, "appendCustomEntry").mockImplementation((customType, data) => {
+				if (customType === "memory-snapshot" && JSON.stringify(data ?? null).includes(SUMMARY)) {
+					throw new Error("Writer is frozen for a project move");
+				}
+				return append(customType, data);
+			});
+			f.startStartup();
+			await f.startupEnded;
+			await f.session.prompt("first");
+			expect(f.prompts[0]).not.toContain(SUMMARY);
+			expect((await sessionMemory(f)) ?? "").not.toContain(SUMMARY);
+			expect(snapshotRecords(f)).not.toContain(SUMMARY);
+			expect(f.advisorMemory.join("\n")).not.toContain(SUMMARY);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	// Failure mode: only a reply or a head captured right now counts as binding the prompt, so a transcript whose
+	// request went out before the process ended, and whose reply never came, takes a summary that request did not carry.
+	it("keeps the summary out of a resumed transcript whose request was sent but got no reply", async () => {
+		using dir = TempDir.createSync("@memory-startup-adoption-");
+		const first = await fixture(dir);
+		let file: string | undefined;
+		try {
+			await first.session.prompt("first");
+			file = first.manager.getSessionFile();
+			await first.manager.flush();
+		} finally {
+			await first.dispose();
+		}
+		if (!file) throw new Error("Expected a persisted session file");
+		// The process ended after the request was sent, before its reply was recorded.
+		const lines = (await Bun.file(file).text()).split("\n");
+		const reply = lines.findIndex(line => line.includes('"role":"assistant"'));
+		expect(reply).toBeGreaterThan(0);
+		await Bun.write(file, `${lines.slice(0, reply).join("\n")}\n`);
+		vi.restoreAllMocks();
+		const f = await fixture(dir, { resume: file });
+		try {
+			expect(f.session.agent.state.messages.map(message => message.role)).toEqual(["user"]);
+			await writeSummary(f);
+			f.startStartup();
+			await f.startupEnded;
+			await f.session.prompt("second");
+			expect(f.prompts[0]).not.toContain(SUMMARY);
+			expect(snapshotRecords(f)).not.toContain(SUMMARY);
+			expect(f.advisorMemory.join("\n")).not.toContain(SUMMARY);
 		} finally {
 			await f.dispose();
 		}

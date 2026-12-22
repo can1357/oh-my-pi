@@ -61,9 +61,6 @@ async function startup(project: string, id: string): Promise<void> {
 		},
 		settings,
 		model,
-		isStreaming: false,
-		promptBound: false,
-		runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
 		proposeHeadRefresh: async () => {},
 		// The whole startup task, not only its head refresh, must finish before the temp dir goes:
 		// it still holds the memory DB open until then (EBUSY on Windows).

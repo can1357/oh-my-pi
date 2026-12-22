@@ -3255,10 +3255,11 @@ export class SessionTools {
 	 * roots, MCP instructions): it folds now when allowed (see {@link #headFoldAllowed}), else the
 	 * change is held for the next allowed fold. A request may capture the head while this renders,
 	 * so the fold is checked again at the commit. `commitIf`, also tested at the commit, lets an
-	 * asynchronous producer discard a render whose inputs were superseded; `onPublished` runs once
-	 * this render is the committed head.
+	 * asynchronous producer discard a render whose inputs were superseded. `onCommit` runs only when
+	 * this render becomes the committed head, just before it does, so state published with the head
+	 * is written first: a throw from it leaves the head as it was.
 	 */
-	proposeHeadRefresh(commitIf?: () => boolean, onPublished?: () => void): Promise<void> {
+	proposeHeadRefresh(commitIf?: () => boolean, onCommit?: () => void): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			if (!this.#headFoldAllowed(false)) {
 				await this.#holdHeadChange();
@@ -3267,11 +3268,11 @@ export class SessionTools {
 			// Without a prompt renderer the head is the fixed prompt plus the live tools.
 			if (!this.#rebuildSystemPrompt) {
 				if (this.#host.isDisposed() || (commitIf && !commitIf())) return;
+				onCommit?.();
 				this.#commitHead(undefined, "refresh");
-				onPublished?.();
 				return;
 			}
-			const prepared = await this.#prepareBaseSystemPrompt(undefined, onPublished);
+			const prepared = await this.#prepareBaseSystemPrompt(undefined, onCommit);
 			if (!prepared || (commitIf && !commitIf())) return;
 			if (!this.#headFoldAllowed(false)) {
 				await this.#holdHeadChange();
@@ -3333,10 +3334,10 @@ export class SessionTools {
 		return live.promptHash !== head.promptHash || live.toolsHash !== head.toolsHash;
 	}
 
-	/** Renders the base prompt for the live tools; committing it folds the head, then runs `onPublished`. */
+	/** Renders the base prompt for the live tools; committing it runs `onCommit`, then folds the head. */
 	async #prepareBaseSystemPrompt(
 		isCurrent?: () => boolean,
-		onPublished?: () => void,
+		onCommit?: () => void,
 	): Promise<SystemPromptPreparation | undefined> {
 		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
 		const activeToolNames = this.getActiveToolNames();
@@ -3362,8 +3363,8 @@ export class SessionTools {
 				// handler may have folded while this preparation awaited its commit.
 				if (this.#host.isDisposed() || isCurrent?.() === false) return false;
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
+				onCommit?.();
 				this.#commitHead(rendered, "refresh");
-				onPublished?.();
 				return true;
 			},
 		};

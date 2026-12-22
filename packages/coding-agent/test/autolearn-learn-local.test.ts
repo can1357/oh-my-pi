@@ -14,7 +14,6 @@ import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { getManagedSkillsDir, readManagedSkillProvenance } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
 import { parseFrontmatter, TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
-import { memoryStartupSession } from "./helpers/memory-startup-session";
 
 Bun.env.PI_PYTHON_SKIP_CHECK = "1";
 
@@ -167,7 +166,7 @@ describe("learned-lesson read-back", () => {
 		const initial = await prompt();
 		expect(initial).toContain("Prior-session lesson");
 
-		const session = memoryStartupSession(sessionWithFile("session-consolidate.jsonl").sessionManager);
+		const session = sessionWithFile("session-consolidate.jsonl");
 		// The active session learns while the background pipeline is still running,
 		// before any session-scoped prompt rebuild has populated the WeakMap.
 		await save("Active-session lesson");
@@ -187,15 +186,15 @@ describe("learned-lesson read-back", () => {
 	});
 
 	it("keeps the active session snapshot when startup writes a new summary after the first prompt went out", async () => {
-		const session = memoryStartupSession(
-			{
+		const session = {
+			sessionManager: {
 				getSessionFile: () => "session-active-startup.jsonl",
 				getSessionId: () => "test-session",
 				getBranch: () => [],
 				appendCustomEntry: () => "",
 			},
-			{ promptBound: true },
-		);
+			agent: { state: { messages: [{ role: "user" }] } },
+		};
 		await Bun.write(summaryFile, "Original guidance");
 		const initial = await prompt(session);
 		expect(initial ?? "").toContain("Original guidance");
