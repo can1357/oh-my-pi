@@ -6,6 +6,10 @@
  * State lives in `scheduled_prompts` custom entries, each a full snapshot; the
  * newest one in the session file wins, whatever branch it sits on, so a
  * scheduled prompt follows the session rather than one branch of it.
+ *
+ * Exactly one session holds a pending prompt. When the user moves into a branch
+ * or fork, the list moves along ({@link PromptScheduler.beginMove}): the copied
+ * history may hold an older snapshot, and the source file would send its own.
  */
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import { resolveUsedFraction, type UsageLimit } from "@oh-my-pi/pi-ai";
@@ -52,6 +56,8 @@ export interface SchedulerClock {
 }
 
 export interface PromptSchedulerHost {
+	/** Id of the session `entries` and `persist` address. */
+	sessionId(): string;
 	/** Every entry of the session file, oldest first. */
 	entries(): readonly SessionEntry[];
 	persist(data: ScheduledPromptsEntryData): void;
@@ -110,6 +116,10 @@ export class PromptScheduler {
 	/** Epoch ms before which a busy session is not offered a due prompt again. */
 	#retryAt = 0;
 	#cancelTimer: (() => void) | undefined;
+	/** The open {@link beginMove}: nothing is persisted or sent until {@link endMove}. */
+	#move:
+		| { readonly sourceId: string; readonly carries: boolean; readonly prompts: readonly ScheduledPrompt[] }
+		| undefined;
 
 	constructor(host: PromptSchedulerHost) {
 		this.#host = host;
@@ -122,13 +132,44 @@ export class PromptScheduler {
 		return this.#prompts;
 	}
 
-	/** Re-read the session's snapshot (after a resume, `/new` or a fork). */
+	/** Re-read the session's snapshot (after a resume or `/new`; a branch or fork moves the list instead). */
 	reload(): void {
 		const data = readScheduledPrompts(this.#host.entries());
 		this.#generation++;
 		this.#retryAt = 0;
 		this.#prompts = [...data.prompts].sort(bySoonest);
 		this.#nextId = data.nextId;
+		this.#changed();
+	}
+
+	/**
+	 * Take the pending prompts off the current session, right before its host moves to a branch or
+	 * fork of it; {@link endMove} must follow. A scheduler that is not started never sends them, so
+	 * it leaves them with the source session.
+	 */
+	beginMove(): void {
+		this.#move = { sourceId: this.#host.sessionId(), carries: this.#started, prompts: this.#prompts };
+		this.#arm();
+		if (this.#started && this.#prompts.length > 0) this.#host.persist({ nextId: this.#nextId, prompts: [] });
+	}
+
+	/**
+	 * Give the pending prompts to the session that is current now: the new one, or the source again
+	 * when the transition failed. No-op without an open move.
+	 */
+	endMove(): void {
+		const move = this.#move;
+		if (!move) return;
+		this.#move = undefined;
+		let changed: boolean;
+		if (!move.carries && this.#host.sessionId() === move.sourceId) {
+			// The source kept its snapshot; only a change made meanwhile is unsaved.
+			changed = this.#prompts !== move.prompts;
+		} else {
+			if (!move.carries) this.#prompts = [];
+			changed = this.#prompts.length > 0 || readScheduledPrompts(this.#host.entries()).prompts.length > 0;
+		}
+		if (changed) this.#save();
 		this.#changed();
 	}
 
@@ -176,8 +217,12 @@ export class PromptScheduler {
 	}
 
 	#persist(): void {
-		this.#host.persist({ nextId: this.#nextId, prompts: this.#prompts });
+		this.#save();
 		this.#changed();
+	}
+
+	#save(): void {
+		if (!this.#move) this.#host.persist({ nextId: this.#nextId, prompts: this.#prompts });
 	}
 
 	#changed(): void {
@@ -189,7 +234,7 @@ export class PromptScheduler {
 		this.#cancelTimer?.();
 		this.#cancelTimer = undefined;
 		const next = this.#prompts[0];
-		if (!this.#started || this.#firing || !next) return;
+		if (!this.#started || this.#firing || this.#move || !next) return;
 		const now = this.#clock.now();
 		const delay = Math.min(MAX_TIMER_MS, Math.max(0, next.dueAt - now, this.#retryAt - now));
 		this.#cancelTimer = this.#clock.setTimer(() => void this.#fire(), delay);
@@ -203,7 +248,7 @@ export class PromptScheduler {
 		try {
 			for (;;) {
 				const due = this.#prompts[0];
-				if (!due || due.dueAt > this.#clock.now()) break;
+				if (!due || this.#move || due.dueAt > this.#clock.now()) break;
 				const delivery = await this.#host.deliver(due);
 				if (generation !== this.#generation) return;
 				if (delivery === "busy") {
@@ -214,7 +259,7 @@ export class PromptScheduler {
 				// Cancelled while the session took it: the session already has it either way.
 				if (this.#prompts.includes(due)) {
 					this.#prompts = this.#prompts.filter(prompt => prompt !== due);
-					this.#host.persist({ nextId: this.#nextId, prompts: this.#prompts });
+					this.#save();
 					for (const listener of this.#listeners) listener();
 				}
 			}

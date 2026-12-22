@@ -2985,6 +2985,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#todo = new TodoTracker(todoHost);
 		this.#scheduledPrompts = new PromptScheduler({
+			sessionId: () => this.sessionManager.getSessionId(),
 			entries: () => this.sessionManager.getEntriesView(),
 			persist: data => {
 				this.sessionManager.appendCustomEntry(SCHEDULED_PROMPTS_CUSTOM_TYPE, data);
@@ -2997,7 +2998,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			deliver: prompt => this.#deliverScheduledPrompt(prompt),
 		});
-		this.#disposers.push(() => this.#scheduledPrompts.stop());
+		this.#disposers.push(() => {
+			// Disposed inside a branch or fork: the list must reach a file before the session closes it.
+			this.#scheduledPrompts.endMove();
+			this.#scheduledPrompts.stop();
+		});
 		this.#leftoverProcesses = new LeftoverProcessTracker({
 			agent: this.agent,
 			sessionManager: this.sessionManager,
@@ -15697,7 +15702,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				// No file means fork() is a no-op. Otherwise invalidate admitted
 				// prompt setup before the asynchronous identity rewrite begins.
-				if (previousSessionFile) this.#promptGeneration++;
+				if (previousSessionFile) {
+					this.#promptGeneration++;
+					this.#scheduledPrompts.beginMove();
+				}
 				forkResult = await this.sessionManager.fork(this.getSubagentTreeSpend());
 			} catch (error) {
 				this.#bash.finishSessionTransition(bashTransition, false);
@@ -15722,7 +15730,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId();
 			// The list is the same, but under a new session id: no list write tells the backend.
 			this.#mirrorTodoPhases();
-			this.#scheduledPrompts.reload();
+			this.#scheduledPrompts.endMove();
 			this.#memory.rekeyForCurrentSessionId();
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
@@ -15741,6 +15749,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			return true;
 		} finally {
+			this.#scheduledPrompts.endMove();
 			if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
 		}
 	}
@@ -18446,6 +18455,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (!leafId) {
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
+					this.#scheduledPrompts.beginMove();
 					await this.sessionManager.newSession({
 						parentSession: previousSessionFile,
 						forkTrigger: options.trigger,
@@ -18462,6 +18472,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const origin = isAutomaticForkTrigger(options.trigger)
 						? await this.sessionManager.resolveBranchOrigin(leafId)
 						: undefined;
+					this.#scheduledPrompts.beginMove();
+					// A store that only queues appends must take the emptied list before the manager leaves this file.
+					if (this.sessionManager.getStorage().defersSyncPublish) await this.sessionManager.flush();
 					this.sessionManager.createBranchedSession(leafId, {
 						trigger: options.trigger,
 						origin,
@@ -18483,7 +18496,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#clearSessionScopedToolState();
 			this.#rehydrateCheckpointRewindState();
 			this.#todo.syncFromBranch();
-			this.#scheduledPrompts.reload();
+			this.#scheduledPrompts.endMove();
 			this.#syncBranchRegistries();
 			this.#freshProviderSessionId = undefined;
 			this.#adoptInheritedProviderPromptCacheKey();
@@ -18515,6 +18528,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#reconcileModeAfterTransition();
 			return true;
 		} finally {
+			this.#scheduledPrompts.endMove();
 			if (advisorRecordersDetached) {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();
@@ -18596,6 +18610,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
 					throw new Error("Cannot branch /btw: session changed since /btw started");
 				}
+				this.#scheduledPrompts.beginMove();
+				if (this.sessionManager.getStorage().defersSyncPublish) {
+					// Such a store must take the emptied list before the manager leaves this file. Emptying it
+					// moved the leaf, so the recheck compares with the leaf after that.
+					const sourceLeafId = this.sessionManager.getLeafId();
+					await this.sessionManager.flush();
+					if (
+						this.sessionManager.getSessionId() !== sessionId ||
+						this.sessionManager.getLeafId() !== sourceLeafId
+					) {
+						throw new Error("Cannot branch /btw: session changed since /btw started");
+					}
+				}
 				// A prompt may have been admitted during the flush/drain awaits
 				// after the idle check. It still belongs to the pre-branch context.
 				this.#promptGeneration++;
@@ -18621,7 +18648,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			this.sessionManager.appendMessage(sanitizeAssistantForReparentedHistory(assistantMessage));
 			this.#todo.syncFromBranch();
-			this.#scheduledPrompts.reload();
+			this.#scheduledPrompts.endMove();
 			this.#syncBranchRegistries();
 			this.#freshProviderSessionId = undefined;
 			this.#adoptInheritedProviderPromptCacheKey();
@@ -18648,6 +18675,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			return { cancelled: false, sessionFile: this.sessionFile };
 		} finally {
+			this.#scheduledPrompts.endMove();
 			if (advisorRecordersDetached) {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();

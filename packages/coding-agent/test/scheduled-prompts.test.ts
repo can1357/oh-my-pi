@@ -3,7 +3,7 @@
  * user turn once due (behind a running turn), keeps it across a reopen of the session file, and never
  * sends a cancelled one.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { scheduler as eventLoop } from "node:timers/promises";
 import type { UsageLimit } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -14,11 +14,14 @@ import {
 	type ScheduledPrompt,
 	type ScheduledPromptDelivery,
 	type ScheduledPromptsEntryData,
+	SCHEDULED_PROMPTS_CUSTOM_TYPE,
+	readScheduledPrompts,
 	resolveRateLimitResetAt,
 	resolveScheduleWhen,
 } from "@oh-my-pi/pi-coding-agent/session/scheduled-prompts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { createTestSession, disposeTestSessions, type TestSession } from "./helpers/t-agent-session-7";
 
 afterEach(disposeTestSessions);
 
@@ -103,19 +106,24 @@ describe("resolveRateLimitResetAt", () => {
 	});
 });
 
-/** Scheduler over an empty session and a clock that moves only through `advance`. */
-function fakeScheduler(deliver: (prompt: ScheduledPrompt) => ScheduledPromptDelivery) {
+/** Scheduler over `manager` (an empty session) and a clock that moves only through `advance`. */
+function fakeScheduler(
+	deliver: (prompt: ScheduledPrompt) => ScheduledPromptDelivery | Promise<ScheduledPromptDelivery>,
+	manager = SessionManager.inMemory(),
+) {
 	let now = 0;
 	const timers = new Set<{ at: number; fire: () => void }>();
 	const snapshots: ScheduledPromptsEntryData[] = [];
 	const delivered: string[] = [];
 	const scheduler = new PromptScheduler({
-		entries: () => [],
+		sessionId: () => manager.getSessionId(),
+		entries: () => manager.getEntriesView(),
 		persist: data => {
 			snapshots.push(data);
+			manager.appendCustomEntry(SCHEDULED_PROMPTS_CUSTOM_TYPE, data);
 		},
 		deliver: async prompt => {
-			const outcome = deliver(prompt);
+			const outcome = await deliver(prompt);
 			if (outcome === "done") delivered.push(prompt.text);
 			return outcome;
 		},
@@ -136,8 +144,11 @@ function fakeScheduler(deliver: (prompt: ScheduledPrompt) => ScheduledPromptDeli
 			for (let i = 0; i < 10; i++) await eventLoop.yield();
 		}
 	};
-	return { scheduler, delivered, advance, persisted: () => snapshots.at(-1) };
+	return { scheduler, delivered, advance, persisted: () => snapshots.at(-1), snapshots };
 }
+
+const pendingTexts = (manager: SessionManager): string[] =>
+	readScheduledPrompts(manager.getEntriesView()).prompts.map(prompt => prompt.text);
 
 describe("PromptScheduler", () => {
 	it("sends each prompt once due, soonest first, and only once started", async () => {
@@ -187,6 +198,216 @@ describe("PromptScheduler", () => {
 		expect(persisted()?.prompts.map(prompt => prompt.text)).toEqual(["keep me"]);
 		await advance(2 * MIN);
 		expect(delivered).toEqual(["keep me"]);
+	});
+
+	it.each([
+		{ outcome: "done", settles: "during", offered: 1, pending: [] },
+		{ outcome: "done", settles: "after", offered: 1, pending: [] },
+		{ outcome: "busy", settles: "during", offered: 2, pending: ["in flight"] },
+		{ outcome: "busy", settles: "after", offered: 2, pending: ["in flight"] },
+	] as const)(
+		"a delivery that ends $outcome $settles a move is offered $offered time(s)",
+		async ({ outcome, settles, offered, pending }) => {
+			const manager = SessionManager.inMemory();
+			const gate = Promise.withResolvers<ScheduledPromptDelivery>();
+			let offers = 0;
+			const { scheduler, advance } = fakeScheduler(() => {
+				offers++;
+				return gate.promise;
+			}, manager);
+			const settle = async (): Promise<void> => {
+				gate.resolve(outcome);
+				await advance(0);
+				for (let i = 0; i < 10; i++) await eventLoop.yield();
+			};
+			scheduler.start();
+			scheduler.add("in flight", MIN);
+			const leaf = manager.appendMessage({ role: "user", content: "kept", timestamp: 1 });
+			await advance(MIN);
+
+			scheduler.beginMove();
+			expect(pendingTexts(manager)).toEqual([]);
+			manager.createBranchedSession(leaf);
+			if (settles === "during") await settle();
+			scheduler.endMove();
+			if (settles === "after") await settle();
+			await advance(BUSY_RETRY_MS);
+
+			expect(offers).toBe(offered);
+			expect(scheduler.prompts.map(prompt => prompt.text)).toEqual([...pending]);
+			expect(pendingTexts(manager)).toEqual([...pending]);
+		},
+	);
+
+	it("sends nothing during a move and carries the changes made meanwhile", async () => {
+		const manager = SessionManager.inMemory();
+		const { scheduler, delivered, advance } = fakeScheduler(() => "done", manager);
+		scheduler.start();
+		const cancelled = scheduler.add("cancelled meanwhile", MIN);
+		const leaf = manager.appendMessage({ role: "user", content: "kept", timestamp: 1 });
+
+		scheduler.beginMove();
+		scheduler.add("added meanwhile", MIN);
+		scheduler.cancel(cancelled.id);
+		await advance(MIN);
+		expect(delivered).toEqual([]);
+		manager.createBranchedSession(leaf);
+		scheduler.endMove();
+		expect(pendingTexts(manager)).toEqual(["added meanwhile"]);
+		await advance(0);
+		expect(delivered).toEqual(["added meanwhile"]);
+	});
+
+	it("writes nothing for a failed move of a scheduler that never started, or a repeated end", () => {
+		const { scheduler, snapshots } = fakeScheduler(() => "done");
+		scheduler.add("source's", MIN);
+		scheduler.beginMove();
+		scheduler.endMove();
+		scheduler.endMove();
+		expect(snapshots).toHaveLength(1);
+		expect(scheduler.prompts.map(prompt => prompt.text)).toEqual(["source's"]);
+	});
+});
+
+/** Prompt texts pending in the session file at `file`. */
+async function storedPrompts(file: string | undefined): Promise<string[]> {
+	if (!file) throw new Error("Expected a session file");
+	const manager = await SessionManager.open(file);
+	try {
+		return pendingTexts(manager);
+	} finally {
+		await manager.close();
+	}
+}
+
+interface MoveCase {
+	flow: string;
+	move: (harness: TestSession, requestId: string, answerId: string) => Promise<unknown>;
+}
+
+/** Ways into a new session that keep the conversation through `answerId`, or up to `requestId` before it. */
+const MOVES: MoveCase[] = [
+	{ flow: "branch", move: ({ session }, requestId) => session.branch(requestId) },
+	{ flow: "entry fork", move: ({ session }, _requestId, answerId) => session.fork(answerId) },
+	{
+		flow: "/btw",
+		move: ({ session, sessionManager }, _requestId, answerId) => {
+			sessionManager.branch(answerId);
+			const answer = createAssistantMessage("side answer");
+			return session.branchFromBtw("side question", answer, answerId, sessionManager.getSessionId());
+		},
+	},
+];
+
+/** A persisted session holding one turn, then whatever `beforeSecond` records, then a second turn. */
+function twoTurnSession(beforeSecond?: (session: TestSession["session"]) => void) {
+	const harness = createTestSession({ sessionManager: "persisted", responses: [{ content: ["scheduled answer"] }] });
+	const { session, sessionManager } = harness;
+	sessionManager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+	sessionManager.appendMessage(createAssistantMessage("first answer"));
+	beforeSecond?.(session);
+	const requestId = sessionManager.appendMessage({ role: "user", content: "second", timestamp: 2 });
+	const answerId = sessionManager.appendMessage(createAssistantMessage("second answer"));
+	return { harness, requestId, answerId };
+}
+
+describe("AgentSession scheduled prompts moving to a new session", () => {
+	it.each(MOVES)("$flow from before a cancel does not bring the prompt back", async ({ move }) => {
+		const { harness, requestId, answerId } = twoTurnSession(session => {
+			session.scheduledPrompts.add("cancelled", Date.now() + HOUR);
+		});
+		const { session, sessionManager } = harness;
+		session.scheduledPrompts.start();
+		session.scheduledPrompts.cancelAll();
+		const source = session.sessionFile;
+
+		await move(harness, requestId, answerId);
+		await sessionManager.flush();
+		expect(session.sessionFile).not.toBe(source);
+		expect(session.scheduledPrompts.prompts).toEqual([]);
+		expect(await storedPrompts(session.sessionFile)).toEqual([]);
+	});
+
+	it.each(MOVES)("$flow from before a delivery does not send the prompt again", async ({ move }) => {
+		const { harness, requestId, answerId } = twoTurnSession(session => {
+			session.scheduledPrompts.add("delivered", Date.now() - 1);
+		});
+		const { session, sessionManager, mock } = harness;
+		session.scheduledPrompts.start();
+		while (session.scheduledPrompts.prompts.length > 0 || mock.calls.length === 0) await eventLoop.yield();
+		await session.waitForIdle();
+
+		await move(harness, requestId, answerId);
+		await sessionManager.flush();
+		expect(session.scheduledPrompts.prompts).toEqual([]);
+		expect(await storedPrompts(session.sessionFile)).toEqual([]);
+		expect(mock.calls).toHaveLength(1);
+	});
+
+	it.each<MoveCase>([
+		...MOVES,
+		{ flow: "whole-session fork", move: ({ session }) => session.fork() },
+		{
+			flow: "branch before the first request",
+			move: ({ session, sessionManager }) => {
+				const first = sessionManager.getEntriesView().find(entry => entry.type === "message");
+				if (!first) throw new Error("Expected a request");
+				return session.branch(first.id);
+			},
+		},
+	])("$flow moves a pending prompt out of the source", async ({ move }) => {
+		const { harness, requestId, answerId } = twoTurnSession();
+		const { session, sessionManager } = harness;
+		session.scheduledPrompts.start();
+		session.scheduledPrompts.add("pending", Date.now() + HOUR);
+		const source = session.sessionFile;
+
+		await move(harness, requestId, answerId);
+		await sessionManager.flush();
+		expect(session.sessionFile).not.toBe(source);
+		expect(session.scheduledPrompts.prompts.map(prompt => prompt.text)).toEqual(["pending"]);
+		expect(await storedPrompts(session.sessionFile)).toEqual(["pending"]);
+		expect(await storedPrompts(source)).toEqual([]);
+	});
+
+	it.each(["createBranchedSession", "fork"] as const)(
+		"a failed %s gives the prompt back to the source",
+		async step => {
+			const { harness, answerId } = twoTurnSession();
+			const { session, sessionManager } = harness;
+			session.scheduledPrompts.start();
+			session.scheduledPrompts.add("pending", Date.now() + HOUR);
+			const source = session.sessionFile;
+			let duringMove: string[] | undefined;
+			const failing = spyOn(sessionManager, step).mockImplementation(() => {
+				duringMove = pendingTexts(sessionManager);
+				throw new Error("disk full");
+			});
+			try {
+				await expect(session.fork(step === "fork" ? undefined : answerId)).rejects.toThrow("disk full");
+			} finally {
+				failing.mockRestore();
+			}
+
+			await sessionManager.flush();
+			expect(duringMove).toEqual([]);
+			expect(session.sessionFile).toBe(source);
+			expect(session.scheduledPrompts.prompts.map(prompt => prompt.text)).toEqual(["pending"]);
+			expect(await storedPrompts(source)).toEqual(["pending"]);
+		},
+	);
+
+	it("a host that never sends prompts leaves them with the source it forks", async () => {
+		const { harness } = twoTurnSession();
+		const { session, sessionManager } = harness;
+		session.scheduledPrompts.add("source's", Date.now() + HOUR);
+		const source = session.sessionFile;
+
+		expect(await session.fork()).toBe(true);
+		await sessionManager.flush();
+		expect(session.scheduledPrompts.prompts).toEqual([]);
+		expect(await storedPrompts(session.sessionFile)).toEqual([]);
+		expect(await storedPrompts(source)).toEqual(["source's"]);
 	});
 });
 

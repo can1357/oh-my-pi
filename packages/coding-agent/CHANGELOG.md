@@ -8,6 +8,10 @@
 ### Fixed
 
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
+- Branching from a message no longer drops the conversation before a labelled entry.
+- Writing one file inside an archive no longer changes the permissions, links, timestamps or empty folders of the rest of the archive.
+- Isolated subagents with the same name in two omp processes no longer delete each other's workspace or overwrite each other's task branch.
+- Cancelled or already sent scheduled prompts no longer come back after branching, and a forked session no longer sends the same prompt twice.
 
 ## [19.8.9] - 2026-12-22
 
