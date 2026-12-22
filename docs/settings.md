@@ -1265,7 +1265,7 @@ when the server refuses it; see [Delta tunnel](./models.md#delta-tunnel). It was
 
 Provider credentials and custom model definitions are configured separately — see [Providers](./providers.md) and [Models](./models.md).
 
-If sleep or another delay leaves less than ten seconds before the prompt cache entry expires, `providers.cacheWarming` stops without sending the scheduled refresh.
+If sleep or another delay leaves less than ten seconds before the prompt cache entry expires, `providers.cacheWarming` stops without sending the scheduled refresh. Where the warmer checks the entry again as the refresh is sent, the limit is shorter for an entry that lives less than 200 seconds: a twentieth of its lifetime, and five seconds when it lives 100 seconds or less. A refresh timer that fires a few seconds late then still refreshes the entry, and a refresh that waited for a provider slot until less was left is not sent. A request sent through an auth gateway (`transport: "pi-native"`) or an extension's own provider stream or API is not checked as it is sent, so it keeps the ten-second limit.
 
 #### Saved reset auto-consumption
 

@@ -287,20 +287,19 @@ describe("AgentSession prompt-cache status", () => {
 			response.resolve();
 			await tick(0);
 
-			// Queued for a provider slot, the refresh holds nothing off; sent after the lapse, it revives nothing.
+			// Queued for a provider slot, the refresh holds nothing off; once the entry has lapsed, it is not sent.
 			const slot = Promise.withResolvers<void>();
 			refreshGate = slot.promise;
-			const late = Promise.withResolvers<void>();
-			responseGate = late.promise;
 			sentAt = send();
 			await tick();
 			expectStatus(sentAt + SHORT_TTL_MS, { ...expired(sentAt + SHORT_TTL_MS), warming: { state: "scheduled" } });
 			vi.advanceTimersByTime(SHORT_TTL_MS - REFRESH_DELAY_MS + 1_000);
 			slot.resolve();
 			await tick(0);
-			expectStatus(Date.now(), { ...expired(sentAt + SHORT_TTL_MS), warming: { state: "refreshing" } });
-			late.resolve();
-			await tick(0);
+			expectStatus(Date.now(), {
+				...expired(sentAt + SHORT_TTL_MS),
+				warming: { state: "inactive", reason: "cache expiry safety margin reached" },
+			});
 		});
 
 		it("keeps a logged-in Codex entry warm across any gap", async () => {
