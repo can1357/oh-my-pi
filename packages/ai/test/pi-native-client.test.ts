@@ -200,7 +200,7 @@ describe("streamPiNative request shape", () => {
 		});
 	});
 
-	it("sends tool results' details only for Cursor models, and keeps the caller's copy", async () => {
+	it("leaves tool results' details out only when the gateway advertised that its adapter ignores them", async () => {
 		const result = {
 			role: "toolResult" as const,
 			toolCallId: "call-1",
@@ -209,30 +209,22 @@ describe("streamPiNative request shape", () => {
 			isError: false,
 			timestamp: 1,
 		};
-		const stored = { ...result, details: { output: "full output" } };
-		const context = { ...baseContext, messages: [...baseContext.messages, stored] };
-		const cursor = buildModel({
-			id: "composer-2",
-			name: "Composer 2",
-			api: "cursor-agent",
-			provider: "cursor",
-			baseUrl: "http://llm-gateway.internal:4000",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
-			maxTokens: 64_000,
-			transport: "pi-native",
-		} satisfies ModelSpec<"cursor-agent">);
-
-		const other = capture();
-		await streamPiNative(fakeModel(), context, { ...key, fetch: other.fetch }).result();
-		expect(other.body().context).toEqual({ ...baseContext, messages: [...baseContext.messages, result] });
-
-		const toCursor = capture();
-		await streamPiNative(cursor, context, { ...key, fetch: toCursor.fetch }).result();
-		expect(toCursor.body().context).toEqual(context);
-		expect(stored.details).toEqual({ output: "full output" });
+		const complete = (): Context => ({
+			...baseContext,
+			messages: [...baseContext.messages, { ...result, details: { output: "full output" } }],
+		});
+		const stripped: Context = { ...baseContext, messages: [...baseContext.messages, result] };
+		for (const [ignoresToolResultDetails, sent] of [
+			[true, stripped],
+			[undefined, complete()],
+			[false, complete()],
+		] as const) {
+			const callerContext = complete();
+			const { fetch, body } = capture();
+			await streamPiNative(fakeModel({ ignoresToolResultDetails }), callerContext, { ...key, fetch }).result();
+			expect(body().context).toEqual(sent);
+			expect(callerContext).toEqual(complete());
+		}
 	});
 
 	it("omits unsupported OpenAI sampling overrides from the gateway envelope", async () => {

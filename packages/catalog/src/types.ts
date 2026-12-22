@@ -2047,6 +2047,12 @@ export interface Model<TApi extends Api = Api> {
 	isProviderDefault?: boolean;
 	/** Upstream marks this model as one of its recommended picks. */
 	isRecommended?: boolean;
+	/**
+	 * Advertised by a pi-native gateway whose adapter for this model never reads
+	 * `ToolResultMessage.details`, so the client may leave them out of requests.
+	 * Undefined means unknown: send them.
+	 */
+	ignoresToolResultDetails?: boolean;
 	/** Canonical thinking capability metadata for this model. */
 	thinking?: ThinkingConfig;
 	/** Intelligence score delivered by the model catalog. */

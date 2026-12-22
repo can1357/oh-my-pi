@@ -41,6 +41,7 @@ export type PiNativeModelSpec = Pick<
 	| "isNew"
 	| "isBeta"
 	| "isRecommended"
+	| "ignoresToolResultDetails"
 >;
 
 /** `GET /v1/pi/models` response body. */
@@ -73,6 +74,7 @@ function pickPiNativeSpec(spec: PiNativeModelSpec): PiNativeModelSpec {
 		isNew: spec.isNew,
 		isBeta: spec.isBeta,
 		isRecommended: spec.isRecommended,
+		ignoresToolResultDetails: spec.ignoresToolResultDetails,
 	};
 }
 

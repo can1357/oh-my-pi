@@ -200,7 +200,7 @@ export function streamPiNative<TApi extends Api>(
 			);
 			const body = JSON.stringify({
 				modelId: `${model.provider}/${model.id}`,
-				context: model.api === "cursor-agent" ? context : withoutToolResultDetails(context),
+				context: model.ignoresToolResultDetails === true ? withoutToolResultDetails(context) : context,
 				options: buildWireOptions(options),
 				stream: true,
 			});

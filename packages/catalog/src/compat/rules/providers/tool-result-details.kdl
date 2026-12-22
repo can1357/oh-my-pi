@@ -1,0 +1,3 @@
+on-api "anthropic-messages" "bedrock-converse-stream" "openai-completions" "openai-responses" "openrouter" "openai-codex-responses" "azure-openai-responses" "google-generative-ai" "google-vertex" "google-interactions" "kiro-api" "ollama-chat" "gitlab-duo-agent" "devin-agent" "antigravity-acp" "apple-foundation-models" {
+	ignores-tool-result-details #true
+}

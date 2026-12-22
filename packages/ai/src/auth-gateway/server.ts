@@ -29,6 +29,7 @@
  * serves them over HTTP behind bearer auth, `stdio.ts` over JSON lines.
  */
 
+import { ignoresToolResultDetails } from "@oh-my-pi/pi-catalog/compat/tools";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type PiNativeModelsResponse, toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
@@ -37,6 +38,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { STENCIL_SPEED_HEADER } from "@oh-my-pi/pi-wire";
 import * as AIError from "../error";
 import { classifyGatewayError } from "../error/gateway";
+import { getProviderHooks } from "../provider-hooks";
 import * as anthropicMessages from "../providers/anthropic-messages-server";
 import * as openaiChat from "../providers/openai-chat-server";
 import * as openaiResponses from "../providers/openai-responses-server";
@@ -870,9 +872,20 @@ function handleModelsList(opts: AuthGatewayRouteOptions): Response {
 	return json(200, { object: "list", data });
 }
 
+function servedAdapterIgnoresToolResultDetails(model: Model<Api>): boolean {
+	if (getProviderHooks(model.provider)?.stream) return false;
+	if (model.transport === "pi-native") return model.ignoresToolResultDetails === true;
+	return ignoresToolResultDetails(model);
+}
+
 /** `GET /v1/pi/models`: the `/v1/models` catalog as specs, from which pi-native clients build their rosters. */
 function handlePiNativeModelsList(opts: AuthGatewayRouteOptions): Response {
-	const body: PiNativeModelsResponse = { models: [...uniqueListedModels(opts)].map(toPiNativeModelSpec) };
+	const body: PiNativeModelsResponse = {
+		models: [...uniqueListedModels(opts)].map(model => ({
+			...toPiNativeModelSpec(model),
+			ignoresToolResultDetails: servedAdapterIgnoresToolResultDetails(model) || undefined,
+		})),
+	};
 	return json(200, body);
 }
 

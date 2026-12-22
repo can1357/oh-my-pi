@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { noStoreErrorResponse } from "@oh-my-pi/pi-ai/auth-gateway/http";
+import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/pi-native-server";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
@@ -11,6 +12,7 @@ import type {
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { fetchPiNativeModels } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getAppName } from "@oh-my-pi/pi-utils";
 import {
@@ -173,6 +175,97 @@ describe("pi-native gateway route", () => {
 			thinking: { efforts: served.thinking?.efforts },
 		});
 		for (const key of ["baseUrl", "headers", "accountAccess"]) expect(models[0]).not.toHaveProperty(key);
+	});
+
+	it("advertises ignored tool result details only for models its own adapter serves", async () => {
+		const spec = {
+			id: "served",
+			name: "Served",
+			baseUrl: "https://upstream.test",
+			reasoning: false,
+			input: ["text" as const],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 32_000,
+			maxTokens: 4096,
+		};
+		const builtin = buildModel({ ...spec, api: "openai-completions", provider: "plain" });
+		const hooked = buildModel({ ...spec, api: "openai-completions", provider: "hooked" });
+		const cursor = buildModel({ ...spec, api: "cursor-agent", provider: "cursor" });
+		const chained = buildModel({
+			...spec,
+			api: "openai-completions",
+			provider: "chained",
+			transport: "pi-native",
+		});
+		const chainedIgnoring = buildModel({
+			...spec,
+			api: "openai-completions",
+			provider: "chained-ignoring",
+			transport: "pi-native",
+			ignoresToolResultDetails: true,
+		});
+		const served = [builtin, hooked, cursor, chained, chainedIgnoring];
+		setProviderHooks("hooked", {
+			stream: () => {
+				throw new Error("unused");
+			},
+		});
+		try {
+			await using gw = await startGateway({ models: served, listModels: () => served });
+			const response = await gw.get("/v1/pi/models");
+			const { models } = (await response.json()) as {
+				models: Array<{ provider: string; ignoresToolResultDetails?: boolean }>;
+			};
+			expect(models.map(model => [model.provider, model.ignoresToolResultDetails])).toEqual([
+				["plain", true],
+				["hooked", undefined],
+				["cursor", undefined],
+				["chained", undefined],
+				["chained-ignoring", true],
+			]);
+		} finally {
+			setProviderHooks("hooked", undefined);
+		}
+	});
+
+	it("delivers tool result details to a gateway's custom adapter", async () => {
+		const messages: Context["messages"] = [
+			...context.messages,
+			{
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "bash",
+				content: [{ type: "text", text: "ok" }],
+				details: { output: "full output" },
+				isError: false,
+				timestamp: 1,
+			},
+		];
+		const listed: { models: Parameters<typeof buildModel>[0][] } = { models: [] };
+		await using gw = await startMockGateway(
+			{ responses: [{ content: ["ok"] }] },
+			{ listModels: () => listed.models.map(spec => buildModel(spec)) },
+		);
+		listed.models.push({
+			id: gw.mock.id,
+			name: "Mock",
+			api: gw.mock.api,
+			provider: gw.mock.provider,
+			baseUrl: "https://upstream.test",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 32_000,
+			maxTokens: 4096,
+		});
+		const roster = await fetchPiNativeModels({ providerId: gw.mock.provider, baseUrl: gw.url, apiKey: GW_TOKEN });
+		expect(roster).toHaveLength(1);
+		await streamSimple(
+			buildModel({ ...roster![0]!, transport: "pi-native" }),
+			{ ...context, messages },
+			{ apiKey: GW_TOKEN },
+		).result();
+		expect(gw.mock.calls[0]?.context.messages).toEqual(messages);
 	});
 
 	it("limits upstream OpenAI requests on persistent 429", async () => {

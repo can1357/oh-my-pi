@@ -1,7 +1,9 @@
 # pi-native auth-gateway transport
 
-`pi-native` is the lossless transport between a pi-ai client and an
-`omp auth-gateway`. It is **not a textual tool-call dialect**: there is no
+`pi-native` is the transport between a pi-ai client and an
+`omp auth-gateway`. It is lossless except for tool results' `details`, which
+the client may omit (see [Request](#request)).
+It is **not a textual tool-call dialect**: there is no
 `<call:NAME>` grammar, parser, renderer, or `PI_DIALECT=pi-native` value in the
 current implementation. Tool calls remain canonical pi-ai `ToolCall` content
 blocks inside `Context` and `AssistantMessageEvent`.
@@ -81,9 +83,12 @@ Accept: text/event-stream
 }
 ```
 
-The client omits tool results' `details` from `context.messages`: they hold what
-the local UI renders, and only the Cursor provider reads them, so they are sent
-only for `cursor-agent` models.
+The stock client leaves tool results' `details` out of `context.messages` only
+when the gateway's `/v1/pi/models` row for the model has
+`ignoresToolResultDetails: true`; without it, the client sends them. The omp
+gateway sets it when the built-in adapter serving the model does not read them
+(the catalog's `ignores-tool-result-details` rule). It leaves it unset for
+`cursor-agent` models, custom APIs and providers with a custom `stream` hook.
 
 The client always qualifies `modelId` as `${provider}/${id}` and always
 requests streaming. The server also accepts `modelId`, a string `model`, or
