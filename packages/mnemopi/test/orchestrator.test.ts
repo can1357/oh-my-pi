@@ -4,7 +4,7 @@ import { type BeamMemoryState, initBeam, type RecallResult } from "@oh-my-pi/pi-
 import { orchestrateRecall } from "@oh-my-pi/pi-mnemopi/core/orchestrator";
 import { PolyphonicRecallEngine } from "@oh-my-pi/pi-mnemopi/core/polyphonic-recall";
 import { openDatabase } from "@oh-my-pi/pi-mnemopi/db";
-import { beamState, closing, env } from "./helpers/Umnemopi2";
+import { beamState, owned as closing, environment as env } from "./helpers/Umnemopi1";
 
 interface FakeBeam extends BeamMemoryState {
 	linearCalls: number;
@@ -16,7 +16,7 @@ interface FakeBeam extends BeamMemoryState {
 function fakeBeam(db: Database): FakeBeam {
 	initBeam(db);
 	return {
-		...beamState(db, "orchestrator-test"),
+		...beamState("orchestrator-test", db),
 		linearCalls: 0,
 		enhancedCalls: 0,
 		async recall(query: string, topK = 20): Promise<RecallResult[]> {

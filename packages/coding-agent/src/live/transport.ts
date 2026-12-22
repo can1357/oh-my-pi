@@ -71,13 +71,18 @@ export function liveProviderOf(modelProvider: string | undefined): LiveProvider 
 	return undefined;
 }
 
+/** Whether a ChatGPT login can sign Codex calls. */
+export function hasCodexLogin(authStorage: AuthStorage): boolean {
+	return authStorage.credentials.hasOAuth(LIVE_PROVIDER);
+}
+
 /**
  * The live provider `choice` names: `auto` is Codex with an OpenAI Codex login, else Stencil Cloud with a
  * Stencil credential; with neither it fails, naming both.
  */
 export async function resolveLiveProvider(choice: LiveProviderChoice, authStorage: AuthStorage): Promise<LiveProvider> {
 	if (choice !== "auto") return choice;
-	if (authStorage.credentials.hasOAuth(LIVE_PROVIDER)) return "codex";
+	if (hasCodexLogin(authStorage)) return "codex";
 	if (await new StencilCredential(authStorage).resolve()) return "stencil";
 	throw new Error(
 		`Live voice needs an OpenAI Codex login (/login) or a Stencil account; ${StencilCredential.missingMessage}`,
