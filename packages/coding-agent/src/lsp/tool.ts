@@ -30,6 +30,7 @@ import {
 	getOrCreateClient,
 	isRustAnalyzerClient,
 	type LspServerStatus,
+	openEditedDocuments,
 	realPathOf,
 	reconcileFileFromDisk,
 	reconcileIdleChecker,
@@ -101,6 +102,7 @@ import type { LspIdentitySplit } from "./mux/protocol";
 import { type LspParams, type LspToolDetails } from "../tools/details/lsp";
 import {
 	applyCodeAction,
+	codeActionDiagnostics,
 	dedupeWorkspaceSymbols,
 	extractHoverText,
 	filterWorkspaceSymbols,
@@ -1796,8 +1798,12 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							diagnostics = client.diagnostics.get(uri)?.diagnostics ?? [];
 						}
 					}
+					const contextDiagnostics = codeActionDiagnostics(
+						diagnostics,
+						line === undefined && !symbol ? undefined : symbol ? position : { line: position.line },
+					);
 					const requestActions = async (only: string[] | undefined) => {
-						const context: CodeActionContext = { diagnostics, only, triggerKind: 1 };
+						const context: CodeActionContext = { diagnostics: contextDiagnostics, only, triggerKind: 1 };
 						return (await sendRequest(
 							client,
 							"textDocument/codeAction",
@@ -1957,16 +1963,22 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						};
 					}
 
-					const result = (await sendRequest(
-						client,
-						"textDocument/rename",
-						{
-							textDocument: { uri },
-							position,
-							newName: new_name,
-						},
-						signal,
-					)) as WorkspaceEdit | null;
+					// Ranges for a file the server does not have open come from its index, which
+					// may predate an edit made outside OMP. Open those files and ask again until
+					// every edited file's ranges are computed against its disk text.
+					let result: WorkspaceEdit | null;
+					do {
+						result = (await sendRequest(
+							client,
+							"textDocument/rename",
+							{
+								textDocument: { uri },
+								position,
+								newName: new_name,
+							},
+							signal,
+						)) as WorkspaceEdit | null;
+					} while (result && (await openEditedDocuments(client, result, signal)));
 
 					if (!result) {
 						output = "Rename returned no edits";

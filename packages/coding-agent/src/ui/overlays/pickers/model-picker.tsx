@@ -10,16 +10,26 @@
  * again goes back to all), the Recent block heads the list. Keys are the
  * program's: ↑/↓ and paging move, ←/→ step the slider, Enter picks, Esc
  * clears the query then closes. The catalog is read at once and refreshed
- * in the background when stale; a refresh error shows in the head.
+ * in the background when stale, each provider's models showing as they land;
+ * a refresh error shows in the head.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
-import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { batch, computed, effect, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { batch, computed, effect, type JSXNode, type KeyEvent, onCleanup, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPickerLevel, TspPickerScope } from "@oh-my-pi/pi-wire";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { formatModelString } from "../../../config/model-resolver";
+import { MODEL_SPEED_TIERS, modelSpeedError } from "../../../config/service-tier";
+import {
+	modelMentionSelector,
+	type ModelMentionSelectorParts,
+	parseModelMentionModifier,
+	splitModelMentionModifiers,
+} from "../../../session/model-mention-syntax";
+import { AUTO_THINKING } from "../../../thinking/levels";
 import type { ScopedModelItem } from "../../../modes/view-model/overlays/model-hub";
 import {
 	buildSessionModelScope,
@@ -53,6 +63,8 @@ import { bindingGlyph, keyGlyph, selectNavGlyphs } from "../../styles/panels/com
 export interface ModelPickerRegistry extends ModelBrowserRegistry {
 	/** Bring the catalog up to date without rebuilding a current one; true when it moved. */
 	refreshIfStale(): Promise<boolean>;
+	/** Follow discovered models as they land; returns the unsubscribe function. */
+	onCatalogLanded(listener: () => void): () => void;
 }
 
 export interface ModelPickerProps {
@@ -103,14 +115,39 @@ function levelColor(theme: Theme, level: ConfiguredThinkingLevel): string {
 }
 
 type Mode = "session" | "role" | "task";
+const MODIFIER_KEYWORDS = [...THINKING_EFFORTS, AUTO_THINKING, ...Object.keys(MODEL_SPEED_TIERS)];
+
+interface AgentModelSearch extends ModelMentionSelectorParts {
+	incomplete?: boolean;
+}
+
+/** Keep the model rows visible while a suffix is being typed, without applying an unfinished modifier. */
+function agentModelSearch(query: string, isLiteral: (selector: string) => boolean): AgentModelSearch {
+	const selector = modelMentionSelector(query);
+	const parsed = splitModelMentionModifiers(selector, isLiteral);
+	if (parsed.base !== selector) return parsed;
+	const colon = selector.lastIndexOf(":");
+	if (colon <= 0) return parsed;
+	const tail = selector.slice(colon + 1);
+	// A complete but repeated modifier isn't a draft of another one.
+	if (parseModelMentionModifier(tail) || !MODIFIER_KEYWORDS.some(keyword => keyword.startsWith(tail))) return parsed;
+	if (isLiteral(selector)) return parsed;
+	return { ...splitModelMentionModifiers(selector.slice(0, colon), isLiteral), incomplete: true };
+}
 
 /** The browser state behind a picker; {@link prewarmModelPicker} builds rows through the same one. */
 function pickerBrowser(
 	source: ModelBrowserSource,
 	currentContextTokens: number | undefined,
 	emptyText?: () => string | undefined,
+	searchQuery?: (query: string) => string,
 ): ModelBrowserState {
-	const browser = new ModelBrowserState(source, { currentContextTokens, markOverContext: true, emptyText });
+	const browser = new ModelBrowserState(source, {
+		currentContextTokens,
+		markOverContext: true,
+		emptyText,
+		searchQuery,
+	});
 	// The rail's logos name each row's provider and the thinking chip the highlighted one's ID: rows show names.
 	browser.setPickerNames(true);
 	return browser;
@@ -173,8 +210,9 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	const options = props.options ?? {};
 	const quickRoleKey = `@`;
 	const cycleKey = formatKeyHint("ctrl+p");
-	const taskKey = callbacks.onPickTask ? options.taskModeKeys?.[0] : undefined;
-	const taskKeys = new Set<string>(callbacks.onPickTask ? (options.taskModeKeys ?? []) : []);
+	const taskBindings = !options.agentTargets && callbacks.onPickTask ? options.taskModeKeys : undefined;
+	const taskKey = taskBindings?.[0];
+	const taskKeys = new Set<string>(taskBindings);
 	const currentQuickRole = options.currentQuickRole ? `${quickRoleKey}${options.currentQuickRole}` : undefined;
 
 	const roleMode = signal(false);
@@ -183,8 +221,33 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	const thinking = signal<ConfiguredThinkingLevel | undefined>(undefined);
 	const scope = signal(ALL_SCOPE);
 	const configError = signal<string | undefined>(undefined);
+	const pickError = signal<string | undefined>(undefined);
 	const modelItems = signal<ModelBrowserItem[]>([]);
 	let scopedModels = props.scopedModels;
+	let selectors: Set<string> | undefined;
+	let lastSearch: { query: string; parsed: AgentModelSearch } | undefined;
+
+	const isLiteral = (selector: string): boolean => {
+		if (!selectors) {
+			selectors = new Set();
+			for (const item of modelItems.peek()) {
+				selectors.add(item.id.toLowerCase());
+				selectors.add(item.selector.toLowerCase());
+			}
+			for (const model of registry.getAll()) {
+				selectors.add(model.id.toLowerCase());
+				selectors.add(formatModelString(model).toLowerCase());
+			}
+		}
+		return selectors.has(selector.toLowerCase());
+	};
+
+	const agentSearch = (query: string): AgentModelSearch => {
+		if (lastSearch?.query === query) return lastSearch.parsed;
+		const parsed = agentModelSearch(query, isLiteral);
+		lastSearch = { query, parsed };
+		return parsed;
+	};
 
 	const quickRoles = new Map<string, ResolvedRoleModel>();
 	const quickRoleItems: ModelBrowserItem[] = (() => {
@@ -205,8 +268,11 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 		});
 	})();
 
-	const browser = pickerBrowser(source, options.currentContextTokens, () =>
-		roleMode() ? `  No quick roles in the ${cycleKey} cycle` : undefined,
+	const browser = pickerBrowser(
+		source,
+		options.currentContextTokens,
+		() => (roleMode() ? `  No quick roles in the ${cycleKey} cycle` : undefined),
+		options.agentTargets ? query => agentSearch(query).base : undefined,
 	);
 
 	const mode = (): Mode => (taskMode() ? "task" : roleMode() ? "role" : "session");
@@ -223,7 +289,8 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 		if (!levelFor || mode() !== "session") return undefined;
 		const model = browser.selected()?.model;
 		if (!model) return undefined;
-		return thinkingSlider(model, pendingLevel(model) ?? levelFor(model));
+		const typed = options.agentTargets ? agentSearch(browser.query.trim()).thinkingLevel : undefined;
+		return thinkingSlider(model, typed ?? pendingLevel(model) ?? levelFor(model));
 	};
 
 	/** The pending level as picking `model` applies it; undefined when untouched or the model has no effort. */
@@ -261,7 +328,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 
 	/** The browser's rows for the query's mode: a leading `@` lists the quick roles (outside task mode). */
 	const syncItems = (query: string, refresh = false): void => {
-		const wantRoles = query.startsWith(quickRoleKey) && !taskMode.peek();
+		const wantRoles = !options.agentTargets && query.startsWith(quickRoleKey) && !taskMode.peek();
 		const changed = wantRoles !== roleMode.peek();
 		if (!changed && !refresh) return;
 		batch(() => {
@@ -290,6 +357,8 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 		batch(() => {
 			configError.set(scoped.error);
 			modelItems.set(scoped.items);
+			lastSearch = undefined;
+			selectors = undefined;
 			browser.setRoles(scoped.roles);
 			browser.setMruOrder(scoped.mruOrder);
 			browser.setPerfStats(source.modelPerf);
@@ -318,6 +387,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	};
 
 	const stepThinking = (delta: -1 | 1): void => {
+		if (options.agentTargets && agentSearch(browser.query.trim()).thinkingLevel !== undefined) return;
 		const shown = slider();
 		if (!shown || shown.disabled) return;
 		const index = shown.steps.indexOf(shown.value);
@@ -326,6 +396,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	};
 
 	const setThinking = (value: string | undefined): void => {
+		if (options.agentTargets && agentSearch(browser.query.trim()).thinkingLevel !== undefined) return;
 		const shown = slider();
 		if (!shown || shown.disabled) return;
 		const step = shown.steps.find(level => level === value);
@@ -351,31 +422,59 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			callbacks.onPickTask?.(item.model, item.selector);
 			return;
 		}
-		const thinkingLevel = pendingThinking(item.model);
-		callbacks.onPick(item.model, item.selector, thinkingLevel === undefined ? {} : { thinkingLevel });
+		const typed = options.agentTargets ? agentSearch(browser.query.trim()) : undefined;
+		if (typed?.incomplete) {
+			pickError.set("Complete or remove the model suffix.");
+			return;
+		}
+		const { speed, thinkingLevel: effort } = typed ?? {};
+		const error =
+			(effort && effort !== AUTO_THINKING && !getSupportedEfforts(item.model).includes(effort)
+				? `${item.model.name} does not support ${effort} effort.`
+				: undefined) ??
+			(speed && modelSpeedError(item.model, speed));
+		if (error) {
+			pickError.set(error);
+			return;
+		}
+		pickError.set(undefined);
+		const thinkingLevel = effort ?? pendingThinking(item.model);
+		callbacks.onPick(item.model, item.selector, {
+			...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+			...(speed ? { speed } : {}),
+		});
 	};
 	browser.onCancel = () => {
-		const selected = browser.selected();
-		const kept =
-			selected && selected.selector === options.currentSelector ? pendingThinking(selected.model) : undefined;
-		if (kept !== undefined) callbacks.onKeepThinking?.(kept);
+		if (!options.agentTargets && callbacks.onKeepThinking) {
+			const selected = browser.selected();
+			const kept =
+				selected && selected.selector === options.currentSelector ? pendingThinking(selected.model) : undefined;
+			if (kept !== undefined) callbacks.onKeepThinking(kept);
+		}
 		callbacks.onCancel();
 	};
-	browser.onQueryChange = query => syncItems(query);
+	browser.onQueryChange = query => {
+		pickError.set(undefined);
+		syncItems(query);
+	};
 
 	// Read the catalog as it is now, so the first Enter acts on cached models.
 	syncFromRegistry();
 	if (options.currentSelector) browser.selectSelector(options.currentSelector);
 	// Re-read only when the catalog moved (discovery landing, a models.yml edit).
+	const resync = async (): Promise<void> => {
+		const scope = await callbacks.onCatalogRefreshed?.();
+		if (scope) scopedModels = scope;
+		syncFromRegistry();
+	};
+	const showError = (error: unknown): void => configError.set(error instanceof Error ? error.message : String(error));
+	const stopFollowing = registry.onCatalogLanded(() => void resync().catch(showError));
+	onCleanup(stopFollowing);
 	registry
 		.refreshIfStale()
-		.then(async changed => {
-			if (!changed) return;
-			const scope = await callbacks.onCatalogRefreshed?.();
-			if (scope) scopedModels = scope;
-			syncFromRegistry();
-		})
-		.catch(error => configError.set(error instanceof Error ? error.message : String(error)));
+		.then(changed => (changed ? resync() : undefined))
+		.catch(showError)
+		.finally(stopFollowing);
 
 	effect(() => {
 		const rows = Math.max(16, props.terminalRows?.() ?? 40);
@@ -462,7 +561,9 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 				break;
 			default: {
 				const steps = options.thinkingLevelFor ? ` · ${keyGlyph("left")}/${keyGlyph("right")} thinking` : "";
-				hint = `${nav} models · ${confirm} use for this session · ${provider}${steps} · type to search · @ quick roles · ${close}`;
+				const use = options.agentTargets ? "use for selected agents" : "use for this session";
+				const search = options.agentTargets ? "type to search · :effort:speed" : "type to search · @ quick roles";
+				hint = `${nav} models · ${confirm} ${use} · ${provider}${steps} · ${search} · ${close}`;
 			}
 		}
 		if (taskKey !== undefined && !roleMode())
@@ -471,13 +572,19 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	};
 
 	const term = (): ModelPickerLookTerm => {
-		const error = configError();
+		const error = pickError() ?? configError();
 		const shown = slider();
 		const theme = currentTheme();
 		return {
 			look: "omp.model-picker",
 			browser,
-			heading: taskMode() ? "Switch Task Model" : "Switch Model",
+			heading: taskMode()
+				? "Switch Task Model"
+				: options.agentTargets === 1
+					? "Switch Agent Model"
+					: options.agentTargets
+						? "Switch Agent Models"
+						: "Switch Model",
 			...(taskMode() ? { tone: "error" } : {}),
 			status: error
 				? { text: error, tone: "error" }
@@ -505,7 +612,9 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			density="snug"
 			layout="rows"
 			preview={() => (roleMode() ? "none" : "aside")}
-			placeholder={() => (mode() === "task" ? "Search Task models…" : "Search, @ for roles…")}
+			placeholder={() =>
+				mode() === "task" ? "Search Task models…" : options.agentTargets ? "Search models…" : "Search, @ for roles…"
+			}
 			scopes={() => (mode() === "role" ? undefined : scopes())}
 			scope={() => (mode() === "role" ? undefined : scope())}
 			scopeStyle={() => (mode() === "role" ? undefined : "rail")}
@@ -521,9 +630,9 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			current={() => rows().current}
 			total={() => rows().total}
 			level={level}
-			title={() => (configError() ? "Switch model" : undefined)}
+			title={() => (pickError() || configError() ? "Switch model" : undefined)}
 			subtitle={() => {
-				const error = configError();
+				const error = pickError() ?? configError();
 				return error ? [{ s: "error", t: error }] : undefined;
 			}}
 			empty={() => (mode() === "role" ? `No quick roles in the ${cycleKey} cycle` : "No models available")}
@@ -545,7 +654,8 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			onAction={(act, event) => {
 				switch (act) {
 					case "close":
-						browser.handleCancel();
+						if (options.agentTargets) callbacks.onCancel();
+						else browser.handleCancel();
 						return;
 					case "clear":
 						if (browser.query.length > 0) browser.handleCancel();
