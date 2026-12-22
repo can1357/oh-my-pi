@@ -118,6 +118,27 @@ describe("provider secret stream", () => {
 		expect(events.slice(beforeDone.length)).toMatchObject([{ type: "done" }]);
 	});
 
+	// The next title can be many seconds away: holding a tail back would show a cut-off title until then.
+	it("sends each thinking title whole as it arrives, marked and masked", async () => {
+		const { raw, obfuscator, inner, stream } = fixture();
+		const titles = ["Checking when the timer gets cleared.\n", `Testing ${LITERAL} on the key.\n`, "Wrapping up.\n"];
+		const block = { type: "thinking" as const, thinking: "", titles: true };
+		raw.content.push(block);
+		inner.push({ type: "start", partial: raw });
+		inner.push({ type: "thinking_start", contentIndex: 0, partial: raw });
+		for (const delta of titles) {
+			block.thinking += delta;
+			inner.push({ type: "thinking_delta", contentIndex: 0, delta, partial: snapshot(raw) });
+		}
+		inner.push({ type: "thinking_end", contentIndex: 0, content: block.thinking, partial: raw });
+		inner.push({ type: "done", reason: "stop", message: raw });
+
+		const deltas = deltasOf(await collect(stream), "thinking_delta");
+		expect(deltas.map(event => event.delta)).toEqual(titles.map(title => obfuscator.obfuscate(title)));
+		expect(deltas[1]!.delta).not.toContain(LITERAL);
+		expect(deltas.map(event => event.partial.content[0])).toMatchObject(titles.map(() => ({ titles: true })));
+	});
+
 	it("holds split text and lookaround matches out of deltas and mutable partials", async () => {
 		const { raw, obfuscator, inner, stream } = fixture();
 		const text = `visible ${LITERAL}`;
