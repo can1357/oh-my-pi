@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Set `OMP_SHELL_SYNC_WAKEUP=1` before starting OMP to try faster file-change tracking on Linux 6.6 or newer. Concurrent writes to one directory can be slower ([#22220](https://github.com/can1357/oh-my-pi/pull/22220) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Added

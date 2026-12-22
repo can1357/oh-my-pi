@@ -663,12 +663,15 @@ These affect where coding-agent stores data and which process-local settings ove
 | `CLAUDE_BASH_NO_CI`        | Legacy alias fallback for `PI_BASH_NO_CI`                                                                                            |
 | `PI_BASH_NO_LOGIN`         | Non-empty value disables POSIX login-shell mode (`-c` instead of `-l -c`) and adds PowerShell `-NoProfile`; cmd.exe always uses `/c` |
 | `CLAUDE_BASH_NO_LOGIN`     | Legacy alias fallback for `PI_BASH_NO_LOGIN`                                                                                         |
+| `OMP_SHELL_SYNC_WAKEUP`    | Set to `1` before launch to request synchronous file-tracking wake-ups on Linux 6.6+. Off by default.                                |
 | `PI_SHELL_PREFIX`          | Optional command prefix wrapper                                                                                                      |
 | `CLAUDE_CODE_SHELL_PREFIX` | Legacy alias fallback for `PI_SHELL_PREFIX`                                                                                          |
 | `VISUAL`                   | Preferred external editor command                                                                                                    |
 | `EDITOR`                   | Fallback external editor command                                                                                                     |
 
 `PI_BASH_NO_CI`, `PI_BASH_NO_LOGIN`, and `PI_SHELL_PREFIX` use their `CLAUDE_*` aliases when the canonical variable is unset or empty. These controls use non-empty string checks, not boolean parsing: even `0` or `false` activates the corresponding no-CI/no-login control.
+
+`OMP_SHELL_SYNC_WAKEUP=1` can reduce the time a command waits for file tracking. Leave it unset for parallel builds that write to the same directory. Kernels that reject the hint keep their usual scheduling.
 
 ### Set for session commands
 
