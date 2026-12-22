@@ -36,8 +36,6 @@ export interface TtsrMatchContext {
 	toolName?: string;
 	/** Candidate file paths associated with the current stream chunk. */
 	filePaths?: string[];
-	/** The call may write a file `filePaths` does not list, so path globs match whatever they name. */
-	fileUndecided?: boolean;
 	/** Stable key to isolate buffering (for example a tool call ID). */
 	streamKey?: string;
 }
@@ -740,7 +738,7 @@ export class TtsrManager {
 	}
 
 	#matchesGlobalPaths(entry: TtsrEntry, context: TtsrMatchContext): boolean {
-		if (!entry.globalPathGlobs || entry.globalPathGlobs.length === 0 || context.fileUndecided) {
+		if (!entry.globalPathGlobs || entry.globalPathGlobs.length === 0) {
 			return true;
 		}
 
@@ -772,11 +770,7 @@ export class TtsrManager {
 			if (toolScope.toolName && toolScope.toolName !== toolName && !toolAliases?.includes(toolScope.toolName)) {
 				continue;
 			}
-			if (
-				toolScope.pathGlob &&
-				!context.fileUndecided &&
-				!matchesRulePathGlob(toolScope.pathGlob, context.filePaths)
-			) {
+			if (toolScope.pathGlob && !matchesRulePathGlob(toolScope.pathGlob, context.filePaths)) {
 				continue;
 			}
 			return true;

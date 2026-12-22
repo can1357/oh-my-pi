@@ -5,7 +5,7 @@
 ### Added
 
 - `editInspect()` results now include `sections`, each touched file's part of the payload, and an optional `roots` argument resolves paths as an edit session does ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
-- `EditSession.missingTargets()` and `EditSession.recoveredTargets()` report the missing paths an edit names and the files it would write instead ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+- `EditSession.targets()` reports the file an edit would write for each path it names, and passing that answer to `EditSession.apply()` as `targets` keeps the edit to those files ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.9] - 2026-12-22
 

@@ -371,17 +371,12 @@ export declare class EditSession {
    */
   apply(request: EditApplyRequest, writer: (error: Error | null, request: EditWriteRequest) => Promise<EditWriteResponse>): Promise<EditApplyOutcome>
   /**
-   * The paths the arguments edit that are missing on disk, so that the edit
-   * recovers them to another file if just one below the working directory
-   * ends with them. Looks the paths up without searching for that file.
+   * The file the edit would write for each path its arguments name, found the
+   * way `apply` finds it. Searches the working directory only for paths that
+   * are missing, and changes nothing. Internal URLs are left out. Pass the
+   * answer to `apply` to keep the edit to these files.
    */
-  missingTargets(): Array<string>
-  /**
-   * The files the edit writes under another path than the arguments spell,
-   * found by the recovery `apply` uses. Searches the working directory only
-   * for paths that are missing, and changes nothing.
-   */
-  recoveredTargets(): Promise<Array<EditRecoveredTarget>>
+  targets(): Promise<Array<EditTarget>>
   /** Stop the preview pump and release buffers. */
   close(): void
 }
@@ -2972,6 +2967,12 @@ export interface EditApplyOutcome {
 export interface EditApplyRequest {
   lspBatchId?: string
   lspFlush: boolean
+  /**
+   * The answer of [`EditSession::targets`] for the same arguments: the edit
+   * then writes only to those files, and fails when they no longer hold,
+   * instead of searching for missing paths itself.
+   */
+  targets?: Array<EditTarget>
 }
 
 /**
@@ -3129,16 +3130,17 @@ export interface EditPreviewBatch {
   files: Array<EditFilePreview>
 }
 
-/** A file an edit writes under another path than its arguments spell. */
-export interface EditRecoveredTarget {
+/** A path an edit names and the file it edits for it. */
+export interface EditTarget {
   /** The path as the arguments spell it. */
   path: string
   /**
-   * The file written, relative to the working directory when it is below it.
-   * Undefined when the search for it ran out of time or failed: the edit
-   * searches again and may find one.
+   * The file, relative to the working directory when it is recovered below
+   * it. Undefined for a missing path with no single file to recover it to.
    */
   file?: string
+  /** Absolute path of `file`. */
+  location?: string
 }
 
 /** Host answer for one internal URL (`resolveUrl`). */

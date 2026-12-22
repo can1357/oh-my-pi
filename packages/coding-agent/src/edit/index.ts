@@ -21,6 +21,7 @@ import {
 	type EditInspection,
 	type EditPolicy,
 	type EditPreviewBatch,
+	type EditTarget,
 	type EditUrlResolution,
 	type EditWriteRequest,
 	type EditWriteResponse,
@@ -49,13 +50,7 @@ import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
 import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
 import type { ToolSession } from "../tools";
 import { routeWriteThroughBridge } from "../tools/acp-bridge";
-import {
-	type DiskMatchingTool,
-	earlierCalls,
-	type FileTouchingTool,
-	fileWriteOrder,
-	type RecoveredPath,
-} from "../tools/earlier-calls";
+import { earlierCalls, type FileTouchingTool, fileWriteOrder, type TargetFindingTool } from "../tools/earlier-calls";
 import { approvalTargetKey } from "../tools/approval-targets";
 import { strictestApproval, truncateForPrompt } from "../tools/approval";
 import {
@@ -573,7 +568,7 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 	return Buffer.from(left.buffer, left.byteOffset, left.byteLength).equals(right);
 }
 
-export class EditTool implements AgentTool<TInput>, FileTouchingTool, DiskMatchingTool {
+export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFindingTool {
 	readonly name = "edit";
 	readonly label = "Edit";
 	readonly loadMode = "essential";
@@ -737,38 +732,22 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, DiskMatchi
 		return sections.length > 0 ? sections : undefined;
 	}
 
-	/**
-	 * A path missing on disk may be recovered to another file, and what an apply_patch move carries depends on which of
-	 * the payload's paths exist.
-	 */
-	matchesByDisk(args: unknown): boolean {
-		if (this.#magic) return false;
-		if (this.mode === "apply_patch" && this.#inspect(args).fileOps.some(op => op.kind === "move")) return true;
-		const probe = this.#probe(args);
-		try {
-			return probe.missingTargets().length > 0;
-		} finally {
-			probe.close();
-		}
-	}
-
-	async recoveredPaths(args: unknown): Promise<readonly RecoveredPath[]> {
-		// Described changes are applied to the file they name, or fail.
-		if (this.#magic) return [];
-		const probe = this.#probe(args);
-		try {
-			return await probe.recoveredTargets();
-		} finally {
-			probe.close();
-		}
-	}
-
-	/** A native session holding `args`, for looking up its targets the way the edit does; the caller closes it. */
-	#probe(args: unknown): EditSession {
-		const { native } = this.#openSession(false);
-		native.setArgsJson(JSON.stringify(args ?? {}));
-		native.finish();
-		return native;
+	async findTargets(args: unknown): Promise<EditTarget[]> {
+		// A magic call edits each file it names on its own, as a `replace` batch.
+		const edits = this.#magic ? this.#inspect(args).paths.map(path => ({ path, edits: [] })) : [args ?? {}];
+		const found = await Promise.all(
+			edits.map(async edit => {
+				const { native } = this.#openSession(false);
+				try {
+					native.setArgsJson(JSON.stringify(edit));
+					native.finish();
+					return await native.targets();
+				} finally {
+					native.close();
+				}
+			}),
+		);
+		return found.flat();
 	}
 
 	openArgStream(init: AgentToolArgStreamInit): AgentToolArgStream {
@@ -901,7 +880,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, DiskMatchi
 		let outcome;
 		try {
 			outcome = await editSession.apply(
-				{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false },
+				{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false, targets: context?.judgedTargets },
 				async (_error, request) => {
 					if (rawSnapshot !== undefined && (await Bun.file(request.path).text()) !== rawSnapshot) {
 						throw new ToolError("The file changed while the edit was being prepared; re-read and retry.", {

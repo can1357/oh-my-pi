@@ -14,6 +14,7 @@
 import * as path from "node:path";
 import type { AgentToolContext, EarlierToolCall, ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import { effectWaitsFor, type ToolEffect } from "@oh-my-pi/pi-ai";
+import type { EditTarget } from "@oh-my-pi/pi-natives";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import { getLspBatchRequest, LSP_BATCH_TOOLS } from "../lsp/batch";
 
@@ -45,30 +46,17 @@ function isFileTouching(tool: unknown): tool is FileTouchingTool {
 	return typeof (tool as Partial<FileTouchingTool> | undefined)?.touchedFiles === "function";
 }
 
-/** A missing path a call spells, and the file the call writes instead. */
-export interface RecoveredPath {
-	path: string;
-	/** Undefined when the search for the file ran out of time or failed: the call may still find and write one. */
-	file?: string;
-}
-
-/**
- * A tool whose calls' files depend on which files exist, so a gate reads its matcher hooks (`matcherEntries`,
- * `matcherSections`) only once the batch's earlier calls that can change the answer have run
- * ({@link settleDiskMatches}).
- */
-export interface DiskMatchingTool {
-	/** Whether files that `args` does not name decide what the call matches: any earlier write can then change it. */
-	matchesByDisk(args: unknown): boolean;
+/** A {@link FileTouchingTool} whose calls can write another file than the one they name, found by looking at the disk. */
+export interface TargetFindingTool extends FileTouchingTool {
 	/**
-	 * The files the call writes, or may write, under another path than `args` spells. The matcher hooks report the
-	 * spelled path.
+	 * The file the call would write now for each path it names. A guard that judged these files hands them back as the
+	 * call's `judgedTargets`, and the call then writes no other file.
 	 */
-	recoveredPaths(args: unknown): Promise<readonly RecoveredPath[]>;
+	findTargets(args: unknown): Promise<EditTarget[]>;
 }
 
-export function isDiskMatching(tool: unknown): tool is DiskMatchingTool {
-	return typeof (tool as Partial<DiskMatchingTool> | undefined)?.matchesByDisk === "function";
+export function findsTargets(tool: unknown): tool is TargetFindingTool {
+	return typeof (tool as Partial<TargetFindingTool> | undefined)?.findTargets === "function";
 }
 
 /**
@@ -115,24 +103,6 @@ export function fileOrder(
 		const theirs = call.tool.touchedFiles(call.args);
 		return theirs === undefined || filesOverlap(files, theirs);
 	};
-}
-
-/**
- * Waits for the earlier calls of the batch (offered through `earlier`) that can change which files a call of `tool`
- * with `args` matches. Resolves with whether it waited, after which results computed before are stale.
- */
-export async function settleDiskMatches(
-	tool: DiskMatchingTool,
-	args: unknown,
-	earlier: ((matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined) | undefined,
-): Promise<boolean> {
-	if (!earlier) return false;
-	// The calls the write itself follows can remove a file it names, so look at the disk after them.
-	const own = earlier(fileOrder("write", isFileTouching(tool) ? tool.touchedFiles(args) : undefined));
-	if (own) await own;
-	const others = tool.matchesByDisk(args) ? earlier(({ effect }) => effect !== "read") : undefined;
-	if (others) await others;
-	return own !== undefined || others !== undefined;
 }
 
 /**

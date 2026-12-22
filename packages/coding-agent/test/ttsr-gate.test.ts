@@ -29,7 +29,6 @@ for (const provider of ["anthropic", "mock"]) authStorage.keys.setRuntime(provid
 const modelRegistry = new ModelRegistry(authStorage);
 
 const BEFORE = "export const a = 1;\n";
-const AFTER = "export const a = 2;\n";
 
 /** An edit of `guarded.ts` from `a = 1` to `a = 2`, as each mode writes it. */
 const edits = {
@@ -89,12 +88,17 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 
 	/**
 	 * Runs one model turn that edits `guarded.ts` with a gate on `src/guarded.ts`, and returns the edit's result text.
-	 * `earlierCommand` is a command called before the edit in the same turn.
+	 * `earlierCommand` is a command called before the edit in the same turn. `laterCommand` is one called after it, which
+	 * takes effect once the edit has been judged and before it applies.
 	 */
 	async function runEdit(
 		mode: keyof typeof edits,
 		judge: Judge,
-		{ rule, earlierCommand }: { rule?: Partial<Rule>; earlierCommand?: () => Promise<void> } = {},
+		{
+			rule,
+			earlierCommand,
+			laterCommand,
+		}: { rule?: Partial<Rule>; earlierCommand?: () => Promise<void>; laterCommand?: () => Promise<void> } = {},
 	): Promise<string> {
 		const manager = SessionManager.inMemory(cwd);
 		const settings = Settings.isolated({ "compaction.enabled": false, "tools.approvalMode": "yolo" });
@@ -107,14 +111,32 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 			undefined,
 			settings,
 		);
+		const judged = Promise.withResolvers<void>();
+		const changed = Promise.withResolvers<void>();
+		if (laterCommand) {
+			const guard = extensionRunner.runToolGuard.bind(extensionRunner);
+			vi.spyOn(extensionRunner, "runToolGuard").mockImplementation(async (call, signal) => {
+				const refusal = await guard(call, signal);
+				if (call.toolCallId === "edit-1") {
+					judged.resolve();
+					await changed.promise;
+				}
+				return refusal;
+			});
+		}
 		const command = {
 			name: "bash",
 			label: "Bash",
 			description: "Runs a command",
 			parameters: { type: "object", properties: {} },
 			effect: "exec",
-			execute: async () => {
-				await earlierCommand?.();
+			execute: async (toolCallId: string) => {
+				if (toolCallId === "bash-1") await earlierCommand?.();
+				else {
+					await judged.promise;
+					await laterCommand?.();
+					changed.resolve();
+				}
 				return { content: [{ type: "text", text: "ok" }] };
 			},
 		} as unknown as AgentTool;
@@ -141,9 +163,10 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 			...rule,
 		});
 		const edit = { type: "toolCall" as const, id: "edit-1", name: "edit", arguments: edits[mode] };
-		const earlier = { type: "toolCall" as const, id: "bash-1", name: "bash", arguments: {} };
+		const bash = (id: string) => ({ type: "toolCall" as const, id, name: "bash", arguments: {} });
+		const calls = [...(earlierCommand ? [bash("bash-1")] : []), edit, ...(laterCommand ? [bash("bash-2")] : [])];
 		const mock = createMockModel({
-			responses: [{ content: earlierCommand ? [earlier, edit] : [edit] }, { content: ["Done"] }],
+			responses: [{ content: calls }, { content: ["Done"] }],
 		});
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -217,26 +240,59 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 		expect(await guarded()).toBe(BEFORE);
 	});
 
-	// The gate's search ends undecided; the edit's own search, moments later, finds src/guarded.ts.
-	it.each([
-		["refuses on the judge's yes", "a = 2", "allow", { globs: ["src/guarded.ts"] }, BEFORE],
-		["does not take the judge's no for a rule that blocks", "never", "block", { globs: ["src/guarded.ts"] }, BEFORE],
-		[
-			"covers a path in the tool scope",
-			"never",
-			"block",
-			{ globs: undefined, scope: ["tool:edit(src/*.ts)"] },
-			BEFORE,
-		],
-		["runs on the judge's no for a rule that allows", "never", "allow", { globs: ["src/guarded.ts"] }, AFTER],
-	] as const)("[gate-44] when the search for it is cut off, %s", async (_, needle, onJudgeError, paths, content) => {
-		vi.spyOn(EditSession.prototype, "recoveredTargets").mockResolvedValue([{ path: "guarded.ts" }]);
-		const rule: Partial<Rule> = { onJudgeError, globs: paths.globs && [...paths.globs] };
-		if ("scope" in paths) rule.scope = [...paths.scope];
+	it("[gate-44] writes nothing when the gate's search finds no single file, whatever a later search would", async () => {
+		vi.spyOn(EditSession.prototype, "targets").mockResolvedValue([{ path: "guarded.ts" }]);
+		const { judge, requests } = contentJudge("a = 2");
 
-		const result = await runEdit("replace", contentJudge(needle).judge, { rule });
+		const result = await runEdit("replace", judge);
 
-		expect(await guarded()).toBe(content);
-		expect(result.includes("frozen guidance")).toBe(content === BEFORE);
+		expect(requests).toEqual([]);
+		expect(await guarded()).toBe(BEFORE);
+		expect(result).toContain("File not found: guarded.ts");
+	});
+
+	it.each(recovering)(
+		"[gate-45] keeps an ambiguous path from %s mode once a later call removes the other match",
+		async mode => {
+			const other = path.join(cwd, "other/guarded.ts");
+			await Bun.write(other, BEFORE);
+			const { judge, requests } = contentJudge("a = 2");
+
+			const result = await runEdit(mode, judge, { laterCommand: () => fs.rm(other) });
+
+			expect(requests).toEqual([]);
+			expect(await guarded()).toBe(BEFORE);
+			expect(result).toContain("File not found: guarded.ts");
+		},
+	);
+
+	it.each(recovering)("[gate-46] fails a %s edit whose judged file moved before it applies", async mode => {
+		const moved = path.join(cwd, "lib/guarded.ts");
+		const { judge, requests } = contentJudge("never");
+
+		const result = await runEdit(mode, judge, {
+			laterCommand: async () => {
+				await fs.mkdir(path.dirname(moved));
+				await fs.rename(path.join(cwd, "src/guarded.ts"), moved);
+			},
+		});
+
+		expect(requests).not.toEqual([]);
+		expect(await Bun.file(moved).text()).toBe(BEFORE);
+		expect(result).toContain("File not found: src/guarded.ts");
+	});
+
+	it.each(recovering)("[gate-47] fails a %s edit whose missing path exists before it applies", async mode => {
+		const named = path.join(cwd, "guarded.ts");
+
+		const result = await runEdit(mode, contentJudge("never").judge, {
+			laterCommand: async () => {
+				await Bun.write(named, BEFORE);
+			},
+		});
+
+		expect(await Bun.file(named).text()).toBe(BEFORE);
+		expect(await guarded()).toBe(BEFORE);
+		expect(result).toContain("which was not checked");
 	});
 });

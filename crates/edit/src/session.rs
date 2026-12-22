@@ -136,6 +136,14 @@ pub const EDIT_RESULT_SEPARATOR: &str = "\n\n";
 /// count as seen, so a run of up to `2 * N + 1` rows renders whole.
 const RESPONSE_ADDED_RUN_CONTEXT_LINES: usize = 20;
 
+/// A path an edit names and the file it edits for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditTarget {
+	pub authored: String,
+	/// `None` for a missing path with no single file to recover it to.
+	pub file:     Option<Resolved>,
+}
+
 /// Per-call edit session.
 pub struct Session {
 	config:          SessionConfig,
@@ -149,6 +157,8 @@ pub struct Session {
 	final_pass_done: bool,
 	/// Apply began: URL answers provided from here on belong to apply.
 	applying:        bool,
+	/// See [`Self::settle_targets`].
+	settled:         Option<Vec<EditTarget>>,
 }
 
 impl Session {
@@ -171,6 +181,7 @@ impl Session {
 			previewed: 0,
 			final_pass_done: false,
 			applying: false,
+			settled: None,
 		}
 	}
 
@@ -246,39 +257,92 @@ impl Session {
 		self.generation += 1;
 	}
 
+	/// Keep [`Self::apply`] to `targets`, the [`Self::targets`] of the same
+	/// arguments looked up earlier: missing paths take their answers from them,
+	/// never from a new search, and an edit of any other file fails before the
+	/// first write.
+	pub fn settle_targets(&mut self, targets: Vec<EditTarget>) {
+		self.settled = Some(targets);
+	}
+
 	/// Enter the apply phase (idempotent), stage the finished arguments in
 	/// memory without writing, and list the authored paths that were missing
 	/// on disk with no recovery answer, so the host can answer them before
 	/// [`Self::apply`] writes anything. Staging failures are left for
-	/// [`Self::apply`] to raise. Empty while the arguments are incomplete.
+	/// [`Self::apply`] to raise. Empty while the arguments are incomplete, and
+	/// with settled targets, which answer every miss.
 	pub fn apply_recovery_misses(&mut self) -> Vec<String> {
 		self.begin_apply();
-		self.files.clear();
-		let snapshot = self.args.snapshot();
-		if !snapshot.complete {
-			return Vec::new();
+		loop {
+			self.files.clear();
+			let snapshot = self.args.snapshot();
+			if !snapshot.complete {
+				return Vec::new();
+			}
+			// A probe: staging into the live store would record what a rejection
+			// reveals (unseen lines become seen, so the real apply passes the
+			// guard) and move clipboard registers.
+			let _ = self
+				.engine
+				.stage(&snapshot, &mut self.files, &self.store.fork());
+			let misses = self.files.take_recovery_misses();
+			let Some(settled) = &self.settled else {
+				return misses;
+			};
+			if misses.is_empty() {
+				return misses;
+			}
+			for authored in misses {
+				let file = settled
+					.iter()
+					.find(|target| target.authored == authored)
+					.and_then(|target| target.file.clone());
+				self.files.provide_recovery(authored, file);
+			}
 		}
-		// A probe: staging into the live store would record what a rejection
-		// reveals (unseen lines become seen, so the real apply passes the
-		// guard) and move clipboard registers.
-		let _ = self
-			.engine
-			.stage(&snapshot, &mut self.files, &self.store.fork());
-		self.files.take_recovery_misses()
 	}
 
-	/// The files the arguments edit under another path than the one they spell,
-	/// as `(authored, file)`: staging recovers a missing path to a file that
-	/// exists. Stages and reads nothing. Paths still missing without a recovery
-	/// answer are left for [`Self::take_recovery_misses`].
-	pub fn recovered_targets(&mut self) -> Vec<(String, Resolved)> {
+	/// The file the arguments edit for each path they name, resolved as staging
+	/// resolves it. Stages and reads nothing. Internal URLs without a host
+	/// answer are left out; paths missing without a recovery answer are left
+	/// for [`Self::take_recovery_misses`].
+	pub fn targets(&mut self) -> Vec<EditTarget> {
 		self.files.clear();
 		let snapshot = self.args.snapshot();
-		let mut targets = self
+		self
 			.engine
-			.resolve_targets(&snapshot, &mut self.files, &self.store);
-		targets.retain(|(authored, file)| file.display != *authored);
-		targets
+			.resolve_targets(&snapshot, &mut self.files, &self.store)
+			.into_iter()
+			.map(|(authored, file)| {
+				let file = (!self.files.is_unrecovered(&authored)).then_some(file);
+				EditTarget { authored, file }
+			})
+			.collect()
+	}
+
+	/// Refuse files the edit was not settled on. Internal URLs are resolved per
+	/// call and never recovered, so they always pass.
+	fn check_settled(&self, staged: &[StagedFile]) -> EditResult<()> {
+		let Some(settled) = &self.settled else {
+			return Ok(());
+		};
+		let changed = staged.iter().find(|file| {
+			!self.config.policy.is_internal_url(&file.display)
+				&& !settled.iter().any(|target| {
+					target
+						.file
+						.as_ref()
+						.is_some_and(|known| known.location == file.location)
+				})
+		});
+		let Some(file) = changed else {
+			return Ok(());
+		};
+		Err(EditError::apply(format!(
+			"The files on disk changed after this edit was checked: it would now edit {}, which was \
+			 not checked. Nothing was written; re-read the file and send the edit again.",
+			file.display
+		)))
 	}
 
 	/// Enter the apply phase (idempotent) and list the internal URL targets
@@ -366,6 +430,7 @@ impl Session {
 			return Err(EditError::parse("Edit arguments were incomplete"));
 		}
 		let staged = self.engine.stage(&snapshot, &mut self.files, &self.store)?;
+		self.check_settled(&staged)?;
 		for file in &staged {
 			self.files.enforce_write(
 				&file.display,
@@ -728,28 +793,27 @@ mod tests {
 		assert!(session.apply_recovery_misses().is_empty());
 	}
 
-	/// The recovered targets once every miss is answered with `deep/<path>`,
-	/// after the misses themselves.
+	/// The missing paths, then the paths edited as another file once every miss
+	/// is answered with `deep/<path>`.
 	fn targets_of(mode: EditMode, args: &serde_json::Value) -> (Vec<String>, Vec<(String, String)>) {
 		let tmp = tempfile::tempdir().unwrap();
 		std::fs::write(tmp.path().join("here.ts"), "old\n").unwrap();
 		let mut session = session_for(tmp.path(), mode, args);
-		assert!(session.recovered_targets().is_empty());
+		session.targets();
 		let missed = session.take_recovery_misses();
 		for authored in &missed {
 			let display = format!("deep/{authored}");
 			let location = tmp.path().join(&display).into();
 			session.provide_recovery(authored.clone(), Some(Resolved { location, display }));
 		}
-		let targets = session.recovered_targets();
+		let targets = session.targets();
 		assert!(session.take_recovery_misses().is_empty());
-		(
-			missed,
-			targets
-				.into_iter()
-				.map(|(path, file)| (path, file.display))
-				.collect(),
-		)
+		let recovered = targets
+			.into_iter()
+			.map(|target| (target.authored, target.file.unwrap().display))
+			.filter(|(authored, file)| authored != file)
+			.collect();
+		(missed, recovered)
 	}
 
 	#[test]

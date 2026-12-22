@@ -2,6 +2,7 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { EditTarget } from "@oh-my-pi/pi-natives";
 import type { AcpToolApprovals } from "../../session/acp-tool-approvals";
 import {
 	type AgentMessage,
@@ -199,6 +200,8 @@ export interface ToolGuardCall {
 	name?: string;
 	/** Waits for the batch's earlier calls `matches` accepts; a guard that judges awaits those it reads after. */
 	earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined;
+	/** Told the files the gate judged the call on; the call must then run with them as its `judgedTargets`. */
+	onTargets?: (targets: EditTarget[]) => void;
 }
 
 /**
