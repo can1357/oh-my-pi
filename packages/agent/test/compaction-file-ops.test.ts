@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { extractFileOpsFromMessage, stripReadSelector } from "../src/compaction/utils";
+import { extractFileOpsFromMessage, isAlternateFormReadSelector, stripReadSelector } from "../src/compaction/utils";
 import { createAssistantMessage } from "./helpers";
 
 const call = (name: string, path: string) => ({
@@ -30,6 +30,13 @@ describe("stripReadSelector", () => {
 			"conflicts",
 			"100-170:raw",
 			"raw:2-4",
+			"-60",
+			"1-12,-15",
+			"raw:-60",
+			"-60:raw",
+			"img",
+			"1-3:raw,9:raw",
+			"20:40,85:100",
 		].map(selector => [`src/foo.ts:${selector}`, "src/foo.ts"]),
 		// Archive members keep their path; only the trailing selector goes.
 		["archive.zip:dir/file.ts:50-60", "archive.zip:dir/file.ts"],
@@ -39,6 +46,21 @@ describe("stripReadSelector", () => {
 		),
 	])("%s → %s", (input, expected) => {
 		expect(stripReadSelector(input)).toBe(expected);
+	});
+});
+
+describe("isAlternateFormReadSelector", () => {
+	it.each([
+		["raw", true],
+		["conflicts", true],
+		["img", true],
+		["1-50:raw", true],
+		["raw:1-50", true],
+		["-60", false],
+		["50-200", false],
+		["5-16,960-973", false],
+	])("%s → %s", (sel, expected) => {
+		expect(isAlternateFormReadSelector(sel)).toBe(expected);
 	});
 });
 
