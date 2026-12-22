@@ -1186,7 +1186,7 @@ async fn sink_errors_and_global_limits_fail_the_search() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn provider_url_trees_report_raw_relative_paths() {
-	let (_mem, vfs) = crate::testing::MemFs::with_files(&[
+	let (_mem, vfs) = omp_vfs::testing::MemFs::with_files(&[
 		("mem://root/dir/a.txt", "before\nneedle one\n"),
 		("mem://root/dir/sub/b%20c.txt", "needle two\n"),
 		("mem://root/dir/skip.txt", "haystack\n"),
@@ -1218,7 +1218,7 @@ async fn provider_url_trees_report_raw_relative_paths() {
 
 /// A provider whose directories cannot be listed.
 #[derive(Debug)]
-struct Unlistable(Arc<crate::testing::MemFs>);
+struct Unlistable(Arc<omp_vfs::testing::MemFs>);
 
 #[async_trait::async_trait]
 impl omp_vfs::FileSystem for Unlistable {
@@ -1243,7 +1243,7 @@ impl omp_vfs::FileSystem for Unlistable {
 /// budget, instead of reporting an empty tree.
 #[tokio::test(flavor = "multi_thread")]
 async fn unlistable_root_fails_the_search() {
-	let (mem, _) = crate::testing::MemFs::with_files(&[("mem://h/dir/a.txt", "needle\n")]);
+	let (mem, _) = omp_vfs::testing::MemFs::with_files(&[("mem://h/dir/a.txt", "needle\n")]);
 	let vfs = omp_vfs::Fs::new(Arc::new(Unlistable(mem)));
 	let root = Path::new("mem://h/dir");
 	let fs = Fs::new(&vfs, root);

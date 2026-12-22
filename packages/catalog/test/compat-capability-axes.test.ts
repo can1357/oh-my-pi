@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
+import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
+import {
+	canCacheMidTurnSideTurn,
+	canCacheTurnEndSideTurn,
+	resolveSideTurnCache,
+} from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
 import { getBundledModel, getBundledModels, type GeneratedProvider } from "@oh-my-pi/pi-catalog/models";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
@@ -30,4 +36,32 @@ test("requiresNativeTools marks only cursor-agent transports", () => {
 test("requiresToolFreeHistoryForToolOptOut marks only bedrock-converse-stream", () => {
 	expect(requiresToolFreeHistoryForToolOptOut(fixture("amazon-bedrock", m => m.reasoning))).toBe(true);
 	expect(requiresToolFreeHistoryForToolOptOut(getBundledModel("anthropic", "claude-sonnet-4-6")!)).toBe(false);
+});
+
+test("side-turn-cache defaults to always, marks antigravity-acp as turn-end, and allows runtime provider overrides", () => {
+	const claude = getBundledModel("anthropic", "claude-sonnet-4-6")!;
+	expect(resolveSideTurnCache(claude)).toBe("always");
+	expect(canCacheMidTurnSideTurn(claude)).toBe(true);
+	expect(canCacheTurnEndSideTurn(claude)).toBe(true);
+
+	const agy = fixture("antigravity-cli", m => m.api === "antigravity-acp");
+	expect(resolveSideTurnCache(agy)).toBe("turn-end");
+	expect(canCacheMidTurnSideTurn(agy)).toBe(false);
+	expect(canCacheTurnEndSideTurn(agy)).toBe(true);
+
+	const customAcp: Model = { ...agy, provider: "custom-acp-ext", api: "custom-acp-ext" as Model["api"] };
+	try {
+		setRuntimeProviderRule("custom-acp-ext", { "side-turn-cache": "never" });
+		expect(resolveSideTurnCache(customAcp)).toBe("never");
+		expect(canCacheMidTurnSideTurn(customAcp)).toBe(false);
+		expect(canCacheTurnEndSideTurn(customAcp)).toBe(false);
+
+		// A runtime provider rule also outranks the bundled `on-api "antigravity-acp"` rule.
+		setRuntimeProviderRule("antigravity-cli", { "side-turn-cache": "never" });
+		expect(resolveSideTurnCache(agy)).toBe("never");
+	} finally {
+		setRuntimeProviderRule("custom-acp-ext", undefined);
+		setRuntimeProviderRule("antigravity-cli", undefined);
+	}
+	expect(resolveSideTurnCache(agy)).toBe("turn-end");
 });

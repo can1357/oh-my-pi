@@ -33,7 +33,7 @@
 
 There is no `env` input. Every command and named service also gets `PI_SESSION_ID`, `PI_SESSION_FILE` (the transcript's absolute path, empty when the session is not persisted), and `PI_TOOL_CALL_ID` (the id of the running `bash` call), read when the call starts; see [environment variables](../environment-variables.md#set-for-session-commands). Named services otherwise inherit the configured shell environment; put command-specific assignments in `command`.
 
-Without `name`, `pty`, or a client terminal, commands run in the embedded bash engine (bash 5.3 semantics), even when `shellPath` points to PowerShell or another external shell. `shellPath` selects the external shell for named services, supported terminal routes, and interactive `!` commands; a bash path may still supply environment and rc snapshots to the embedded session. To use PowerShell syntax in a plain tool call, invoke `pwsh -Command '...'` explicitly, quoting so the embedded shell preserves PowerShell's `$` variables.
+Without `name` or `pty`, commands run in the embedded bash engine (bash 5.3 semantics), even when `shellPath` points to PowerShell or another external shell. `shellPath` selects the external shell for named services, supported terminal routes, and interactive `!` commands; a bash path may still supply environment and rc snapshots to the embedded session. To use PowerShell syntax in a plain tool call, invoke `pwsh -Command '...'` explicitly, quoting so the embedded shell preserves PowerShell's `$` variables.
 
 Named service example:
 
@@ -84,7 +84,7 @@ A tool mounted as a session command (`isMountableAsToolCommand`) is a command of
 - `@FILE` and `-` merge a JSON object, or bind their text to the next positional (`-` reads stdin);
 - `--help` prints the schema-derived usage.
 
-A usage error exits `2`; the tool's own failure exits `1`. Each invocation is recorded on the result as `details.toolCommands` (partial and final results), in invocation order. A line naming a tool command stays on the embedded engine even when a client terminal is available, and `pty: true` refuses it (`<name> is a session tool command and cannot run in a PTY; run it without \`pty\`.`). A line made only of tool commands — joined by `;`, `&&`, `||`, `|`, `|&`, or newlines, with no redirection, expansion, or substitution — passes the outer bash approval gate; each tool is approved on its own tier and `tools.approval.<tool>` policy when it runs. Image blocks a tool returns reach the shell as kitty graphics on stdout, and the output pipeline decodes terminal graphics from any command into attached images plus `Image saved: <path>` link lines.
+A usage error exits `2`; the tool's own failure exits `1`. Each invocation is recorded on the result as `details.toolCommands` (partial and final results), in invocation order. `pty: true` refuses a line naming a tool command (`<name> is a session tool command and cannot run in a PTY; run it without \`pty\`.`). A line made only of tool commands — joined by `;`, `&&`, `||`, `|`, `|&`, or newlines, with no redirection, expansion, or substitution — passes the outer bash approval gate; each tool is approved on its own tier and `tools.approval.<tool>` policy when it runs. Image blocks a tool returns reach the shell as kitty graphics on stdout, and the output pipeline decodes terminal graphics from any command into attached images plus `Image saved: <path>` link lines.
 
 ## Outputs
 
@@ -94,10 +94,9 @@ The tool returns a `text` content block plus optional `details` and image blocks
   - `content[0].text`: command output, or `(no output)` when the command produced nothing.
   - `details.timeoutSeconds`: effective positive timeout after global/per-tool clamping, or `details.timeoutDisabled: true` when `timeout: 0` and no positive `tools.maxTimeout` is set.
   - `details.requestedTimeoutSeconds`: present when the requested/default timeout differs from the effective timeout, including `0` when the deadline is disabled.
-  - `details.wallTimeMs`: elapsed wall-clock milliseconds for completed local/client-terminal runs.
-  - `details.terminalId`: present in streaming updates when execution is routed through a client terminal bridge; not retained in the completed result.
+  - `details.wallTimeMs`: elapsed wall-clock milliseconds for completed local runs.
   - `details.exitCode`: present when the command completed with a non-zero exit code.
-  - `details.timedOut: true`: present on local, PTY, and client-terminal timeout results.
+  - `details.timedOut: true`: present on local and PTY timeout results.
   - `details.meta.truncation`: present when output was truncated in memory; includes `artifactId` when full output spilled to an artifact.
   - `details.meta.minimized`: present when the shell minimizer's text replaced the output; `{ filter, inputBytes, outputBytes, artifactId }` names the native filter (`chain` for a minimized `&&`/`;` chain), the raw and minimized byte counts, and the `bash-original` artifact holding the raw capture.
   - non-zero exits and timeouts return a tool result marked `isError`; definite non-zero output ends with `[exit code <n>]`.
@@ -228,44 +227,39 @@ Choose the setting by the desired outcome:
 8. Execution path splits:
    1. An embedded non-PTY command runs in the foreground. With a free slot, a command that outlasts the foreground window (60 seconds or 1 second before its deadline, whichever comes first) returns its running job ID. Steering or an approval prompt can expose the same job early. Waiting for a verdict pauses the command deadline.
    2. At the end of the command, each surviving `&` unit gets its own ID regardless of the root exit code. This also applies at the end of a timer-promoted command and of a published compound job. When the job cap is full, an ordinary command can still run inline, but starting another shell job fails in Bash.
-   3. Non-PTY client-terminal bridge, when the session advertises terminal capability and `pty` is false -> creates a remote terminal, streams/polls current output, and releases the terminal after completion.
-   4. Otherwise runs foreground execution.
-9. Foreground non-PTY without client terminal calls `executeBash()` from `packages/coding-agent/src/exec/bash-executor.ts`; that path performs direnv/devenv preflight itself.
-10. Foreground PTY and client-terminal paths run the same direnv preflight in `BashTool` before dispatch. With `bash.direnv: "auto"` (the default), an allowed `.envrc` may merge environment changes into the command; `"off"` disables this. `bash.direnvLoadTimeoutMs` defaults to `30_000`, and a positive command timeout also bounds the preflight.
+   3. Otherwise runs foreground execution.
+9. Foreground non-PTY calls `executeBash()` from `packages/coding-agent/src/exec/bash-executor.ts`; that path performs direnv/devenv preflight itself.
+10. With `bash.direnv: "auto"` (the default), an allowed `.envrc` may merge environment changes into the command; `"off"` disables this. `bash.direnvLoadTimeoutMs` defaults to `30_000`, and a positive command timeout also bounds the preflight.
 11. Local non-PTY and PTY paths allocate an output artifact first when `session.allocateOutputArtifact` is available. The artifact path/id are passed into the sink so large output can spill to disk.
 12. `executeBash()` loads shell settings, optional shell snapshot, and shell minimizer settings, then runs via a persistent native `Shell` session or one-shot `executeShell()`. `docs/bash-tool-runtime.md` covers that path in detail.
 13. `runInteractiveBashPty()` creates a `PtySession`, overlays an xterm-backed console UI, forwards user key input into the PTY, captures output through `OutputSink`, and kills the PTY on dismiss/dispose.
-14. Client-terminal bridge mode calls `session.getClientBridge().createTerminal(...)`, emits `terminalId` updates, polls output until exit/timeout/abort, maps a signal exit to `128` plus the signal's number (SIGTERM gives `143`) only when the exit code is absent (a supplied exit code is kept, and a signal name the OS table does not contain gives `128` alone), and releases the handle in `finally`.
+14. Under ACP, `session.getClientBridge().openToolOutput(toolCallId)` receives each raw output chunk for clients that draw display-only terminals. Runs whose output is redacted send only the sanitized result.
 15. On completion, `#buildCompletedResult()` formats `(no output)` when needed, attaches truncation metadata from the output summary, appends wall-time/timeout/exit notices, and re-checks unfinished status before returning.
-16. Local, PTY, and client-terminal timeout outcomes become `isError` results with `details.timedOut`. Client-terminal allocation/polling races the deadline; on timeout, late allocations are cleaned up or the live terminal is killed before a bounded final output read. Cancellation and missing exit status still throw.
+16. Local and PTY timeout outcomes become `isError` results with `details.timedOut`. Cancellation and missing exit status still throw.
 
 ## Modes / Variants
 
 1. Foreground non-PTY local
-   - Default path when no client terminal bridge is available.
+   - Default path.
    - Uses `executeBash()`.
    - Streams tail-only updates through `streamTailUpdates()` and `TailBuffer(DEFAULT_MAX_BYTES)`.
-2. Foreground non-PTY client terminal
-   - Used when `session.getClientBridge()?.capabilities.terminal` is true, `createTerminal` exists, and `pty` is false.
-   - Streams current terminal output via polling updates with `details.terminalId`.
-   - Enforces the same timeout and abort behavior, then releases the terminal handle.
-3. Foreground PTY
+2. Foreground PTY
    - Requires `pty: true`, UI context, and `PI_NO_PTY !== "1"`.
    - Uses `runInteractiveBashPty()` and a `PtySession` overlay.
    - Supports interactive input; `Esc` kills the session from the overlay.
    - While the program waits on keys, the run shows as blocked on the user (title `!`, OSC 7501 `blocked`), and each new wait sends a `Console waiting for input` terminal notification unless `pty.notify` is `off` or keys were sent to the console in the last 10s. `PtySession.awaitsInput()` decides: terminal echo off (password prompts, full-screen programs) on every Unix; on Linux, also a foreground process blocked in `read` on the terminal (`/proc/<pid>/syscall`). Where it cannot tell (macOS and Windows line prompts, an uninspectable setuid process on Linux), 2s of silent output with the cursor after text counts as a prompt.
-4. Shell children (`&`, including `nohup cmd &` and disowned jobs)
+3. Shell children (`&`, including `nohup cmd &` and disowned jobs)
    - The launching call returns its own output and exit status, followed by a list of `proc://` IDs and deadlines. `details.backgroundJobs` contains the descriptors. Jobs already ended before the call returned are not published.
    - With an omitted timeout, children are observed without a run hold or deadline beyond a positive `tools.maxTimeout`. A positive timeout shares the command’s absolute deadline. An unnamed command in a strict subagent scope must be bounded; the default is 300 s. Other subagents may hand their running jobs to their parent.
-5. Auto-backgrounded non-PTY job
-   - Requires no PTY/client terminal and a free job slot. Print/JSON without `async.printWake` keeps ordinary commands inline; explicit `&` still works.
+4. Auto-backgrounded non-PTY job
+   - Requires no PTY and a free job slot. Print/JSON without `async.printWake` keeps ordinary commands inline; explicit `&` still works.
    - Starts like a foreground managed job, then backgrounds it when it outlives the wait window; at capacity, Bash falls back to direct foreground execution.
-6. Named supervised service
+5. Named supervised service
    - Requires `launch.enabled` and an active Bash tool. Use `ready.timeout` for the startup budget; services have no command timeout.
    - `notify` reports the service's matching output while it runs, up to 30 notices per start; starting it again re-arms it. A broker left running by an older omp starts the service and ignores the regex; the result then says `Ignored notify: …` instead of confirming it.
    - Runs through the launch broker with project-unique `name`, the configured shell environment plus the session identity, PTY defaulting to `true`, and optional readiness conditions. Reusing a live name restarts it with the new spec.
    - Readiness waits for all supplied log/port conditions, service exit, or timeout. `ready.log` is a Unicode multiline regex over accumulated output: `^` and `$` match line boundaries, including after earlier startup output, and matches may span output chunks. `$` also matches at the end of the output received so far, so an anchored pattern can match a line the service has not finished writing (this lets prompts without a trailing newline match). Inspect with `read proc://<name>`.
-7. Intercepted command
+6. Intercepted command
    - No subprocess created.
    - Returns a `ToolError` pointing the model at the dedicated tool or named service mode.
 
@@ -276,10 +270,9 @@ Choose the setting by the desired outcome:
   - May allocate and write artifact files for full local output (`bash`) and minimizer-preserved raw output (`bash-original`).
   - `scheme://` paths are served per operation by `InternalUrlFilesystem`: file-backed schemes redirect to their backing files (writes only for mutable file-written schemes such as `local://`, within the approved tier); rendered resources are read-only; `realpath`/`readlink` print the physical backing path of file-backed URLs.
   - A redirect to a handler-written URL (`: > proc://<id>/kill`, `echo hi > agent://<id>`, `cfg://`, `ssh://`, …) opens a write-only handle; on close its bytes (UTF-8 only) reach the scheme's handler as one write, as with the `write` tool. The handler's answer (or refusal reason) is appended to the result as a notice; a refusal also fails the close, so the command exits non-zero. Appends (`>>`) are refused except for the `proc://` and `agent://` channels that hold no content, since a handler write replaces its target.
-- Subprocesses / native bindings / client terminal
+- Subprocesses / native bindings
   - Non-PTY local execution uses native shell execution via `@oh-my-pi/pi-natives` (`Shell.run()` or `executeShell()`).
   - PTY uses native `PtySession.start()`.
-  - Client-terminal mode delegates process execution to the connected client terminal capability.
   - Named services run in the project-scoped launch broker and retain logs/status for `proc://`.
 - Session state
   - Reads the job cap, interceptor, direnv, global timeout cap, tool availability and shell configuration.
@@ -322,7 +315,7 @@ Choose the setting by the desired outcome:
 - Execution:
   - non-zero exit -> returned tool result marked `isError`, with `details.exitCode` and text ending in `[exit code <n>]`.
   - missing exit code -> thrown `ToolError` with `[missing exit status]`.
-  - timeout -> local, PTY, and client-terminal execution return an `isError` result with `details.timedOut: true` and a timeout notice. Managed background execution records it as a failed job.
+  - timeout -> local and PTY execution return an `isError` result with `details.timedOut: true` and a timeout notice. Managed background execution records it as a failed job.
   - user abort -> `ToolAbortError` when the caller signal is aborted.
 - Artifact allocation/save failures in `saveBashOriginalArtifact()` do not fail the command. Sink artifact failures also permit execution to continue, but return `artifactError` metadata and an incomplete-capture notice instead of advertising an incomplete artifact as full output.
 
