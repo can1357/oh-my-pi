@@ -1088,7 +1088,7 @@ pub(super) mod tests {
 	/// An ordinary opaque top-level window of class `class` whose visible frame
 	/// is `frame`, shown without activation in the topmost band above every
 	/// window made before it, so the desktop's own windows never cover it.
-	fn window(class: &str, frame: RECT) -> HWND {
+	pub(in crate::desktop::win32) fn window(class: &str, frame: RECT) -> HWND {
 		let class = wide(class);
 		// SAFETY: the class name outlives the call; no parent, menu or data.
 		let hwnd = unsafe {
@@ -1147,7 +1147,12 @@ pub(super) mod tests {
 		}
 	}
 
-	const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+	pub(in crate::desktop::win32) const fn rect(
+		left: i32,
+		top: i32,
+		right: i32,
+		bottom: i32,
+	) -> RECT {
 		RECT { left, top, right, bottom }
 	}
 
@@ -1769,7 +1774,8 @@ public static class Fixture {
 			}
 		};
 		let (main, dialog, other) = (handle(&ready[1]), handle(&ready[2]), handle(&ready[3]));
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), false);
+		let mut worker =
+			Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), Default::default());
 		let token = CancellationSource::default().token();
 		// SAFETY: GetForegroundWindow has no preconditions.
 		let foreground = || unsafe { GetForegroundWindow() };

@@ -3,7 +3,7 @@ import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { Accessor, JSXNode, KeyEvent, Signal, UiNode } from "@oh-my-pi/pi-tui";
 
-import type { RichTextPart, TspText, TspTone } from "@oh-my-pi/pi-wire";
+import type { RichTextPart, TspText } from "@oh-my-pi/pi-wire";
 import type { CollabController } from "../collab/controller";
 import type { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
@@ -93,6 +93,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { DialogKind } from "../utils/run-status";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
+import type { BtwSpanMessage } from "./controllers/btw-controller";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { TanDispatch } from "./tangents";
@@ -312,8 +313,8 @@ export interface PresentAssistantOptions {
 	readonly contentOffset?: number;
 	/** Mount before this block instead of at the transcript's end. */
 	readonly before?: TranscriptBlock;
-	/** Tone of the reply's prose (`/live`'s spoken reply: accent). */
-	readonly tone?: TspTone;
+	/** The voice model's spoken words, rather than a written reply. */
+	readonly spoken?: boolean;
 }
 
 /** A tool call about to get its transcript block. */
@@ -1083,7 +1084,7 @@ export interface InteractiveModeContext {
 	/** Space-bar push-to-talk into `target`: a recognized hold starts dictation and its release stops
 	 *  it. Gated on `stt.enabled`, so a disabled STT leaves the space bar typing normally. */
 	dictationSpaceHold(target: DictationTarget): SpaceHoldHandler;
-	/** Start or stop the Codex-backed realtime voice session. */
+	/** Start or stop the realtime voice session. */
 	handleLiveCommand(): Promise<void>;
 	/** Start a live session whose audio runs on an extension's own WebRTC peer (`ctx.startLive`). */
 	startRemoteLive(options: ExtensionLiveStartOptions): Promise<ExtensionLiveSession>;
@@ -1174,6 +1175,8 @@ export interface InteractiveModeContext {
 	readonly isBtwFocused: boolean;
 	/** Sends a draft to the focused `/btw` note's topic; false when no follow-up started. */
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean>;
+	/** Answers a message sent while main works in its run's /btw side conversation; false when none took it. */
+	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean>;
 	/** The `/tan` tangent the composer talks to (Tern): plain drafts go to it as the user's messages. */
 	readonly tangentFocus: string | undefined;
 	/** Sends a draft to the tangent the composer talks to; its reply lands as a card. */
@@ -1191,6 +1194,8 @@ export interface InteractiveModeContext {
 	handleBtwFollowUpKey(): boolean;
 	/** The inject key (`app.btw.inject`, Alt+I): steer the main session with the completed /btw answer's `<inject>` block (`btw.inject`). */
 	handleBtwInjectKey(): boolean;
+	/** The fold key (`app.btw.fold`, Alt+S): minimize the newest mid-turn aside or /btw note, or open it again. */
+	handleBtwFoldKey(): boolean;
 	handleBtwBranch(
 		question: string,
 		assistantMessage: AssistantMessage,

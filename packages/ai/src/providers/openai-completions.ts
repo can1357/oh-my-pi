@@ -6,9 +6,10 @@ import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
-import { $env, isRecord, logger, parseStreamingJson, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { renderDemotedThinking } from "../dialect/demotion";
+import type { InbandScanEvent } from "../dialect/types";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import {
@@ -20,12 +21,16 @@ import {
 	type ReasoningField,
 	reasoningDetailsWithoutThinkingText,
 	signatureReasoningField,
+	encryptedReasoningTraces,
+	isEncryptedReasoningTrace,
 } from "../utils/reasoning-source";
+import { EncryptedTraceHold, type HeldReasoningRelease } from "../utils/encrypted-trace-hold";
 import { StreamingReasoning } from "../utils/streaming-reasoning";
 import { getKimiCommonHeaders } from "../registry/oauth/kimi";
 import { getEnvApiKey } from "../env-api-key";
 import type {
 	AssistantMessage,
+	AudioContent,
 	Context,
 	Message,
 	MessageAttribution,
@@ -42,6 +47,7 @@ import type {
 	ToolChoice,
 	ToolResultMessage,
 } from "../types";
+import { parseServiceTier } from "../types";
 import {
 	normalizeSystemPrompts,
 	normalizeToolCallId,
@@ -82,11 +88,8 @@ import {
 	sanitizeSchemaForGrammar,
 	toolWireSchema,
 } from "../utils/schema";
-import {
-	type HealedToolCall,
-	StreamMarkupHealing,
-	type StreamMarkupHealingEvent,
-} from "../utils/stream-markup-healing";
+import { generateHealedToolCallId, MarkupHealingScanner, replyCallGrammar } from "../utils/stream-markup-healing";
+import { withDefusedToolMarkup } from "../utils/tool-markup-defuse";
 import { isForcedToolChoice, mapToOpenAICompletionsToolChoice } from "../utils/tool-choice";
 import { reportProviderLatch } from "../utils/provider-latch";
 import { notifyProviderRetry } from "../utils/retry-wait";
@@ -95,6 +98,7 @@ import type {
 	ChatCompletionChunk,
 	ChatCompletionContentPart,
 	ChatCompletionContentPartImage,
+	ChatCompletionContentPartInputAudio,
 	ChatCompletionContentPartText,
 	ChatCompletionMessageFunctionToolCall,
 	ChatCompletionMessageParam,
@@ -118,6 +122,7 @@ import { servedModelFromOpenRouterReasoning } from "./anthropic-signature";
 import { resolveCopilotRequestIdentity, wrapFetchForCopilotFallback } from "./github-copilot-headers";
 import { applyCopilotUsageFrame, markMissingCopilotUsageFrame } from "./github-copilot-billing";
 import { getNativeFinishReasonError } from "./native-finish-reason";
+import { recordStencilServedTier, stripStencilBodySpeed } from "./stencil-speed";
 import {
 	applyChatCompletionsReasoningParams,
 	applyChatCompletionsToolStream,
@@ -125,12 +130,14 @@ import {
 	applyOpenAIGatewayRouting,
 	applyOpenAIServiceTier,
 	applyProviderReportedCost,
+	applyReportedUsageCost,
 	applyWireModelIdTransform,
 	calculateOpenAIUsageAccounting,
 	clearOpenAIStrictToolsState,
 	createOpenAIStrictToolsState,
 	disableStrictToolsForScope,
 	getOpenAIPromptCacheKey,
+	getOpenAIRequestPromptCacheKey,
 	getOpenAIStrictToolsScope,
 	isCompiledGrammarTooLargeStrictError,
 	isStrictToolsDisabledForScope,
@@ -147,6 +154,7 @@ import {
 	resolveOpenAICompletionsOutputClamp,
 	resolveOpenAIOutputTokenParam,
 	resolveOpenAIRequestSetup,
+	scaleUsageCost,
 	shouldDropAutoToolChoiceForReasoning,
 	shouldRetryWithoutStrictTools,
 	withOpenAIPromptCacheBreakpoint,
@@ -165,6 +173,7 @@ import {
 	isOpenAICompletionsVisionSupported,
 	joinTextWithImagePlaceholder,
 	flattenFallbackMediaBlocks,
+	NON_AUDIO_PLACEHOLDER,
 	NON_VISION_IMAGE_PLACEHOLDER,
 } from "./vision-guard";
 import { applyFinalizeResult, createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
@@ -444,14 +453,17 @@ export function isLiteLLMThinkingSignature(signature: string | undefined): signa
  * signatures and redacted blocks on cross-model replays, so only the issuing
  * model ever receives them back.
  */
-function encodeLiteLLMThinkingBlocks(content: AssistantMessage["content"]): LiteLLMThinkingBlock[] {
+function encodeLiteLLMThinkingBlocks(
+	content: AssistantMessage["content"],
+	skipEncryptedTraces: boolean,
+): LiteLLMThinkingBlock[] {
 	const blocks: LiteLLMThinkingBlock[] = [];
 	for (const block of content) {
 		if (block.type === "thinking") {
 			const signature = block.thinkingSignature;
 			if (!isLiteLLMThinkingSignature(signature)) continue;
 			blocks.push({ type: "thinking", thinking: block.thinking, signature });
-		} else if (block.type === "redactedThinking") {
+		} else if (block.type === "redactedThinking" && !(skipEncryptedTraces && isEncryptedReasoningTrace(block.data))) {
 			blocks.push({ type: "redacted_thinking", data: block.data });
 		}
 	}
@@ -470,6 +482,7 @@ type OpenAICompletionsToolMessageParam = ChatCompletionToolMessageParam & {
 };
 
 type OpenAICompletionsUsageLike = {
+	cost?: unknown;
 	completion_tokens?: unknown;
 	prompt_tokens?: unknown;
 	cached_tokens?: unknown;
@@ -534,7 +547,7 @@ function normalizeMistralToolId(id: string, isMistral: boolean): string {
 // performs server-side tool-call parsing on the upstream DeepSeek stream and
 // 502s with `code: "malformed_tool_call"` on more complex tool schemas (issue
 // #1488). The default route forwards `delta.content` (including DSML
-// envelope leaks) which `StreamMarkupHealing` heals into a structured call
+// envelope leaks) which `MarkupHealingScanner` heals into a structured call
 // client-side.
 function resolveOpenAICompletionsRoutingEffort(
 	model: Model<"openai-completions">,
@@ -823,11 +836,6 @@ export interface OpenAICompletionsOptions extends StreamOptions {
 	openrouterVariant?: string;
 	/** Prompt-cache policy. Explicit caching is opt-in. */
 	promptCache?: OpenAIPromptCacheOptions;
-	/**
-	 * Send no `X-Stainless-Timeout` for the first-event budget. For adapter
-	 * wrappers whose native client strips the SDK telemetry headers.
-	 */
-	omitStainlessTimeoutHeader?: boolean;
 }
 
 type AppliedToolStrictMode = "mixed" | "all_strict" | "none";
@@ -874,97 +882,6 @@ function getOpenAICompletionsProviderSessionState(
 	return created;
 }
 
-// DeepSeek models leak chat-template special tokens (e.g. `<｜tool_calls_begin｜>`,
-// `<｜DSML｜tool_calls｜>`) into visible `content` deltas when hosted behind providers
-// (such as NVIDIA NIM) that don't strip them server-side. The structured `tool_calls`
-// payload is still emitted correctly — we only need to filter the leaked markers from
-// user-visible text. Tokens use either fullwidth pipes (｜, U+FF5C) or ASCII pipes.
-// Body is restricted to identifier-like chars (with the DeepSeek tokenizer's `▁`),
-// capped at a sane length to avoid swallowing legitimate angle-bracket text.
-const DEEPSEEK_SPECIAL_TOKEN_REGEX = /<(?:｜|\|)[A-Za-z0-9_.｜|▁]{1,64}(?:｜|\|)>/g;
-const DEEPSEEK_SPECIAL_TOKEN_AT_START_REGEX = /^\s*<(?:｜|\|)[A-Za-z0-9_.｜|▁]{1,64}(?:｜|\|)>/;
-const DEEPSEEK_SPECIAL_TOKEN_AT_END_REGEX = /<(?:｜|\|)[A-Za-z0-9_.｜|▁]{1,64}(?:｜|\|)>\s*$/;
-const DEEPSEEK_OPEN_DELIMS = ["<｜", "<|"] as const;
-
-function stripDeepseekSpecialTokens(text: string): string {
-	const stripped = text.replace(DEEPSEEK_SPECIAL_TOKEN_REGEX, "");
-	if (stripped === text) return text;
-
-	let normalized = stripped;
-	if (DEEPSEEK_SPECIAL_TOKEN_AT_START_REGEX.test(text)) normalized = normalized.replace(/^\s+/u, "");
-	if (DEEPSEEK_SPECIAL_TOKEN_AT_END_REGEX.test(text)) normalized = normalized.replace(/\s+$/u, "");
-	return normalized;
-}
-
-// Outbound counterpart: the DeepSeek encoder parses `<｜…｜>` in message text as special
-// tokens, and V4.1's rejects its image placeholder outright, so a tool result quoting the
-// chat template fails every later request. A zero-width space breaks each token without
-// changing the visible text. Covers the fullwidth-pipe `<｜…｜>` tokens and the bare
-// `｜DSML｜` tool-call token; ASCII spellings (`<|EOT|>`, `<think>`) are common in ordinary
-// text and stay untouched.
-const DEEPSEEK_RESERVED_TOKEN_START_REGEX = /<(?=｜[A-Za-z0-9_.｜▁]{1,64}｜>)/g;
-const DEEPSEEK_DSML_TOKEN = "｜DSML｜";
-const DEEPSEEK_DSML_TOKEN_NEUTRALIZED = "｜\u200bDSML｜";
-// Reasoning can replay under the configured field or a signature-derived one.
-const DEEPSEEK_REASONING_FIELDS: readonly OpenAICompletionsReasoningField[] = [
-	"reasoning_content",
-	"reasoning",
-	"reasoning_text",
-];
-
-function neutralizeDeepseekSpecialTokens(text: string): string {
-	if (!text.includes("｜")) return text;
-	return text
-		.replace(DEEPSEEK_RESERVED_TOKEN_START_REGEX, "<\u200b")
-		.replaceAll(DEEPSEEK_DSML_TOKEN, DEEPSEEK_DSML_TOKEN_NEUTRALIZED);
-}
-
-/** Neutralize DeepSeek special tokens in every text field of the wire messages, in place. */
-function neutralizeDeepseekSpecialTokensInParams(params: ChatCompletionMessageParam[]): void {
-	for (const param of params) {
-		if (typeof param.content === "string") {
-			param.content = neutralizeDeepseekSpecialTokens(param.content);
-		} else if (Array.isArray(param.content)) {
-			for (const part of param.content) {
-				if (part.type === "text") {
-					part.text = neutralizeDeepseekSpecialTokens(part.text);
-				} else if (part.type === "thinking") {
-					for (const inner of part.thinking) inner.text = neutralizeDeepseekSpecialTokens(inner.text);
-				}
-			}
-		}
-		if (param.role !== "assistant") continue;
-		const assistant: OpenAICompletionsAssistantMessageParam = param;
-		for (const field of DEEPSEEK_REASONING_FIELDS) {
-			const reasoning = assistant[field];
-			if (reasoning !== undefined) assistant[field] = neutralizeDeepseekSpecialTokens(reasoning);
-		}
-		for (const toolCall of assistant.tool_calls ?? []) {
-			if (toolCall.type === "function") {
-				toolCall.function.arguments = neutralizeDeepseekSpecialTokens(toolCall.function.arguments);
-			}
-		}
-	}
-}
-
-// Find a trailing partial `<｜...` (or `<|...`) that has not yet been closed by a
-// matching `｜>`/`|>`, so it can be held back until the next chunk arrives. A solo
-// trailing `<` is also held in case it is the start of a new token.
-function getTrailingPartialDeepseekToken(text: string): string {
-	let bestIdx = -1;
-	for (const delim of DEEPSEEK_OPEN_DELIMS) {
-		const idx = text.lastIndexOf(delim);
-		if (idx > bestIdx) bestIdx = idx;
-	}
-	if (bestIdx === -1) {
-		return text.endsWith("<") ? "<" : "";
-	}
-	const tail = text.slice(bestIdx);
-	if (tail.includes("｜>") || tail.includes("|>")) return "";
-	// Cap the held-back length so a stray `<｜` in normal prose can't grow unboundedly.
-	if (tail.length > 256) return "";
-	return tail;
-}
 const OPENAI_COMPLETIONS_FIRST_EVENT_TIMEOUT_MESSAGE =
 	"OpenAI completions stream timed out while waiting for the first event";
 // How long to keep draining the stream after a `finish_reason` chunk arrived.
@@ -975,10 +892,16 @@ const OPENAI_COMPLETIONS_FIRST_EVENT_TIMEOUT_MESSAGE =
 // converts the already-successful response into a timeout error.
 const OPENAI_COMPLETIONS_POST_FINISH_GRACE_MS = 2_500;
 
+/**
+ * In-band error `type` → the HTTP status the host would have answered with. `server_error`
+ * is OpenAI's type for a 500-class fault; gateways relay upstream model failures under it
+ * (stencil: `stream_interrupted` when Gemini emits a malformed answer), which replay can fix.
+ */
 const OPENAI_COMPLETIONS_ERROR_STATUS_BY_TYPE: Readonly<Record<string, number>> = {
 	SERVICE_UNAVAILABLE: 503,
 	TOO_MANY_REQUESTS: 429,
 	REQUEST_TIMEOUT: 408,
+	SERVER_ERROR: 500,
 };
 
 function parseOpenAICompletionsErrorStatus(value: unknown): number | undefined {
@@ -1078,6 +1001,7 @@ const streamOpenAICompletionsOnce = (
 				// identity; the sessionId-derived cache-id fallback never does.
 				options?.promptCacheKey ? promptCacheSessionId : undefined,
 				resolveCacheAffinitySessionId(options),
+				options?.serviceTier,
 			);
 			const premiumRequestsTotal = copilotPremiumRequests;
 			let appliedStrictTools = false;
@@ -1086,6 +1010,7 @@ const streamOpenAICompletionsOnce = (
 			let activeReasoningEffortFallbackKey: string | undefined;
 			let activeRequestParams: OpenAICompletionsParams | undefined;
 			let reasoningOpaqueReplay = false;
+			let encryptedReasoningTrace = false;
 			const providerSessionState = getOpenAICompletionsProviderSessionState(
 				model,
 				baseUrl,
@@ -1102,6 +1027,7 @@ const streamOpenAICompletionsOnce = (
 				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride);
 				appliedStrictTools = builtParams.strictToolsApplied;
 				reasoningOpaqueReplay = builtParams.reasoningOpaqueReplay;
+				encryptedReasoningTrace = builtParams.encryptedReasoningTrace;
 				let params = builtParams.params;
 				// Tool-triggered suppression is a hard wire constraint; cached
 				// enabled-effort negotiation must not overwrite its `none`.
@@ -1120,6 +1046,7 @@ const streamOpenAICompletionsOnce = (
 				activeReasoningEffortFallbackKey = reasoningEffortFallbackKey;
 				const replacedParams = await options?.onPayload?.(params, model);
 				if (replacedParams !== undefined) params = replacedParams as typeof params;
+				if (model.provider === "stencil") stripStencilBodySpeed(params);
 				activeRequestParams = params;
 				rawRequestDump = {
 					provider: model.provider,
@@ -1138,16 +1065,14 @@ const streamOpenAICompletionsOnce = (
 					);
 				}
 				try {
-					const headersWithTimeout = withStainlessTimeout(
-						headers,
-						options?.omitStainlessTimeoutHeader ? undefined : requestTimeoutMs,
-					);
+					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);
 					const { events, response, requestId } = await postOpenAIStream<ChatCompletionChunk>({
 						url: completionsUrl,
 						headers: headersWithTimeout,
 						body: params,
 						signal: requestSignal,
 						maxAttempts: options?.maxHttpAttempts,
+						maxRetryDelayMs: options?.maxRetryDelayMs,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
@@ -1181,9 +1106,9 @@ const streamOpenAICompletionsOnce = (
 					clearTimeout(requestTimeout);
 				}
 			};
-			// droid CLI parity: cache-read details can arrive on the
-			// `fireworks-cached-prompt-tokens` response header when the SSE body
-			// omits `cached_tokens`; captured here for the usage parser.
+			// Cache-read details can arrive on the `fireworks-cached-prompt-tokens`
+			// response header when the SSE body omits `cached_tokens`; captured here
+			// for the usage parser.
 			let responseHeaders: Headers | undefined;
 			let openaiStream: AsyncIterable<ChatCompletionChunk>;
 			try {
@@ -1251,11 +1176,6 @@ const streamOpenAICompletionsOnce = (
 			}
 			stream.push({ type: "start", partial: output });
 
-			// Some OpenAI-compatible DeepSeek hosts (including NVIDIA NIM and DeepSeek's
-			// native API) leak chat-template tool-call markers in `delta.content` even
-			// though tool calls are also surfaced structurally. Strip the leaked markers
-			// so users don't see raw `<｜...｜>` tokens.
-			const stripDeepseekChatTemplateTokens = policy.stream.stripSpecialTokens === "deepseek";
 			type ToolCallStreamBlock = ToolCall &
 				StreamingPartialJsonCarrier & {
 					partialArgs?: string | Record<string, unknown>;
@@ -1345,6 +1265,7 @@ const streamOpenAICompletionsOnce = (
 				finishToolCallBlock(block);
 			};
 			finishOpenBlocksOnError = () => {
+				applyHeldReasoning(encryptedTraceHold.end());
 				if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
 				finishPendingToolCallBlocks();
 			};
@@ -1437,7 +1358,7 @@ const streamOpenAICompletionsOnce = (
 
 			const appendTextDelta = (text: string): void => {
 				if (!text) return;
-				thinkingStream.boundary(text);
+				boundaryReasoning(text);
 				if (!firstTokenTime) firstTokenTime = performance.now();
 				appendText(text);
 			};
@@ -1452,79 +1373,96 @@ const streamOpenAICompletionsOnce = (
 			const reasoningFields: readonly ReasoningField[] = reasoningOpaqueReplay
 				? ["reasoning_text", "reasoning_content", "reasoning"]
 				: ["reasoning_content", "reasoning", "reasoning_text"];
+			// Encrypted reasoning traces (SubQ's `rt1...` scheme) arrive in the
+			// plain reasoning fields but are opaque ciphertext, not thinking
+			// text. `encryptedTraceHold` holds a field's reasoning run while it
+			// can still be a trace, so no fragment renders. At the run's end a
+			// whole-run trace becomes a `redactedThinking` block (the encoder
+			// replays its data); a run that stops matching streams as thinking.
+			const encryptedTraceHold = new EncryptedTraceHold();
+			const applyHeldReasoning = (released: readonly HeldReasoningRelease[]): void => {
+				for (const item of released) {
+					if (item.type === "thinking") {
+						thinkingStream.push(item.field, item.text);
+						continue;
+					}
+					thinkingStream.boundary();
+					if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
+					currentBlock = undefined;
+					output.content.push({ type: "redactedThinking", data: item.data });
+				}
+			};
+			const pushReasoningField = (field: ReasoningField, delta: string): void => {
+				if (!encryptedReasoningTrace) {
+					thinkingStream.push(field, delta);
+					return;
+				}
+				if (!firstTokenTime) firstTokenTime = performance.now();
+				applyHeldReasoning(encryptedTraceHold.push(field, delta));
+			};
+			// A visible answer or tool call ends the reasoning run, held text included.
+			const boundaryReasoning = (text?: string): void => {
+				applyHeldReasoning(encryptedTraceHold.end());
+				thinkingStream.boundary(text);
+			};
 
-			let deepseekStripBuffer = "";
-			const flushDeepseekStripBuffer = (final: boolean): void => {
-				if (deepseekStripBuffer.length === 0) return;
-				let flushable: string;
-				if (final) {
-					flushable = deepseekStripBuffer;
-					deepseekStripBuffer = "";
-				} else {
-					const trailing = getTrailingPartialDeepseekToken(deepseekStripBuffer);
-					flushable = deepseekStripBuffer.slice(0, deepseekStripBuffer.length - trailing.length);
-					deepseekStripBuffer = trailing;
-				}
-				const stripped = stripDeepseekSpecialTokens(flushable);
-				if (stripped && (stripped === flushable || stripped.trim().length > 0)) appendTextDelta(stripped);
-			};
 			const appendProcessedText = (processedText: string): void => {
-				if (processedText.length === 0) return;
-				if (stripDeepseekChatTemplateTokens) {
-					deepseekStripBuffer += processedText;
-					flushDeepseekStripBuffer(false);
-				} else {
-					appendTextDelta(processedText);
-				}
+				if (processedText.length > 0) appendTextDelta(processedText);
 			};
+			// The scanner for the model's call grammar runs wherever its replies can carry it, so
+			// template tokens never reach the reader; whether a call found in text runs is the host's.
 			const streamMarkupHealingPattern = policy.stream.markupHealingPattern;
-			const streamMarkupHealing = streamMarkupHealingPattern
-				? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern, tools: context.tools })
-				: undefined;
+			const callGrammar = replyCallGrammar(model, options?.textToolCalls);
+			const streamMarkupHealing =
+				streamMarkupHealingPattern || callGrammar
+					? new MarkupHealingScanner({
+							toolCallPattern: callGrammar?.pattern ?? streamMarkupHealingPattern,
+							reasoning: streamMarkupHealingPattern !== undefined,
+							callsRun: callGrammar?.runs,
+							context,
+						})
+					: undefined;
 			const explicitReasoningDeltasMayBeCumulative = policy.stream.reasoningDeltasMayBeCumulative;
 			// Retain the field marker even when `reasoning.text` supplied the readable block first.
 			let mirroredReasoningField: ReasoningField | undefined;
 			const receivedReasoningDetails: ReasoningDetail[] = [];
 			let healedToolCallEmitted = false;
-			const emitHealedToolCall = (call: HealedToolCall): void => {
-				thinkingStream.boundary();
+			const emitHealedToolCall = (name: string, args: Record<string, unknown>): void => {
+				boundaryReasoning();
 				finishCurrentBlock(currentBlock);
+				const partialArgs = JSON.stringify(args);
 				const block: ToolCall & { partialArgs: string } = {
 					type: "toolCall",
-					id: call.id,
-					name: call.name,
-					arguments: {},
-					partialArgs: call.arguments,
+					id: generateHealedToolCallId(),
+					name,
+					arguments: args,
+					partialArgs,
 				};
-				block.arguments = parseStreamingJson(call.arguments);
 				currentBlock = block;
 				pushContentBlock(block);
 				stream.push({ type: "toolcall_start", contentIndex: blockIndex(block), partial: output });
 				stream.push({
 					type: "toolcall_delta",
 					contentIndex: blockIndex(block),
-					delta: call.arguments,
+					delta: partialArgs,
 					partial: output,
 				});
 				finishCurrentBlock(block);
 				currentBlock = undefined;
 				healedToolCallEmitted = true;
 			};
-			const emitHealingEvent = (event: StreamMarkupHealingEvent): void => {
-				if (event.type === "text") {
-					appendProcessedText(event.text);
-				} else if (event.type === "thinking") {
-					thinkingStream.push("inline", event.thinking);
-				} else if (event.type === "thinkingEnd") {
-					thinkingStream.endInline();
-				} else {
-					emitHealedToolCall(event.call);
+			/**
+			 * Healed text joins the visible channel and healed reasoning the native
+			 * reasoning channels, which is why this provider hosts the scanner itself.
+			 * A chunk's structured `tool_calls` stand over calls healed from its text.
+			 */
+			const applyHealing = (events: readonly InbandScanEvent[], chunkHasToolCalls = false): void => {
+				for (const event of events) {
+					if (event.type === "text") appendProcessedText(event.text);
+					else if (event.type === "thinkingDelta") thinkingStream.push("inline", event.delta);
+					else if (event.type === "thinkingEnd") thinkingStream.endInline();
+					else if (event.type === "toolEnd" && !chunkHasToolCalls) emitHealedToolCall(event.name, event.arguments);
 				}
-			};
-			const flushHealedToolCalls = (): void => {
-				if (!streamMarkupHealing) return;
-				const calls = streamMarkupHealing.drainCompleted();
-				for (const call of calls) emitHealedToolCall(call);
 			};
 
 			// Terminal-chunk bookkeeping for the post-finish grace window below.
@@ -1551,11 +1489,12 @@ const streamOpenAICompletionsOnce = (
 				!copilotAiu &&
 				output.stopReason !== "error" &&
 				output.stopReason !== "aborted";
+			let servedServiceTier: string | undefined;
 			const applyUsagePayload = (rawUsage: object): void => {
 				output.usage = parseChunkUsage(
 					rawUsage,
 					model,
-					premiumRequestsTotal,
+					output.usage.premiumRequests ?? premiumRequestsTotal,
 					output.timestamp,
 					parseFireworksCachedPromptTokens(responseHeaders),
 				);
@@ -1656,8 +1595,18 @@ const streamOpenAICompletionsOnce = (
 						typeof upstreamProvider === "string" && upstreamProvider.length > 0 ? upstreamProvider : undefined;
 				}
 
+				servedServiceTier = chunk.service_tier ?? servedServiceTier;
+				// A router answers with the id of the model it picked.
+				if (model.compat.modelRouter && chunk.model && chunk.model !== activeRequestParams?.model) {
+					output.upstreamModel ??= chunk.model;
+				}
+
 				if (chunk.usage) {
 					applyUsagePayload(chunk.usage);
+				}
+				if (model.provider === "stencil" && chunk.service_tier != null) {
+					output.serviceTier =
+						recordStencilServedTier(model, output.usage, chunk.service_tier) ?? output.serviceTier;
 				}
 
 				const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined;
@@ -1774,9 +1723,11 @@ const streamOpenAICompletionsOnce = (
 								if (thinkingStream.source === "details") continue;
 								reasoningDetailsText = "";
 							}
-							thinkingStream.push(field, delta);
+							pushReasoningField(field, delta);
 						}
-						if (reasoningDetailsText) thinkingStream.push("details", reasoningDetailsText);
+						if (reasoningDetailsText) {
+							thinkingStream.push("details", reasoningDetailsText);
+						}
 					}
 					if (mistralParts) {
 						for (const part of mistralParts) {
@@ -1790,10 +1741,7 @@ const streamOpenAICompletionsOnce = (
 								if (streamMarkupHealing) {
 									const hasStructuredToolCalls =
 										Array.isArray(choice.delta.tool_calls) && choice.delta.tool_calls.length > 0;
-									const events = hasStructuredToolCalls
-										? streamMarkupHealing.feedEventsWithoutCalls(part.text)
-										: streamMarkupHealing.feedEvents(part.text);
-									for (const event of events) emitHealingEvent(event);
+									applyHealing(streamMarkupHealing.feed(part.text), hasStructuredToolCalls);
 								} else {
 									appendProcessedText(part.text);
 								}
@@ -1808,19 +1756,14 @@ const streamOpenAICompletionsOnce = (
 							Array.isArray(choice.delta.tool_calls) && choice.delta.tool_calls.length > 0;
 
 						if (streamMarkupHealing) {
-							const healingEvents = hasStructuredToolCalls
-								? streamMarkupHealing.feedEventsWithoutCalls(normalizedDeltaText)
-								: streamMarkupHealing.feedEvents(normalizedDeltaText);
-							for (const event of healingEvents) {
-								emitHealingEvent(event);
-							}
+							applyHealing(streamMarkupHealing.feed(normalizedDeltaText), hasStructuredToolCalls);
 						} else {
 							appendProcessedText(normalizedDeltaText);
 						}
 					}
 
 					if (choice?.delta?.tool_calls && choice.delta.tool_calls.length > 0) {
-						thinkingStream.boundary();
+						boundaryReasoning();
 						const toolCalls = choice.delta.tool_calls;
 						// Pure tool-call responses never emit a text/thinking delta, so
 						// without this stamp TTFT stays undefined for every turn that
@@ -2015,11 +1958,18 @@ const streamOpenAICompletionsOnce = (
 					break;
 			}
 
-			if (streamMarkupHealing) {
-				for (const event of streamMarkupHealing.flushEvents()) {
-					emitHealingEvent(event);
+			// Usage and the tier echo can arrive in either order, so the label and the price settle together here.
+			if (model.provider === "fireworks-nexus" && activeRequestParams?.service_tier === "priority") {
+				output.serviceTier = servedServiceTier ? parseServiceTier(servedServiceTier) : "priority";
+				if (output.serviceTier === "priority") {
+					scaleUsageCost(output.usage, model.serviceTierCost?.priority ?? 1);
 				}
-				flushHealedToolCalls();
+			}
+
+			if (streamMarkupHealing) {
+				applyHealing(streamMarkupHealing.flush());
+				const madeCall = output.content.some(block => block.type === "toolCall");
+				for (const call of streamMarkupHealing.refused(madeCall)) emitHealedToolCall(call.name, call.arguments);
 				if (healedToolCallEmitted && output.stopReason === "stop") {
 					// Hosts that leak tool-call templates often still report
 					// `finish_reason: stop` for the surrounding turn. Promote
@@ -2027,10 +1977,6 @@ const streamOpenAICompletionsOnce = (
 					// `length`, `aborted`, etc. untouched.
 					output.stopReason = "toolUse";
 				}
-			}
-
-			if (stripDeepseekChatTemplateTokens) {
-				flushDeepseekStripBuffer(true);
 			}
 
 			// Detect premature stream closure before the normal block-finalization
@@ -2044,7 +1990,11 @@ const streamOpenAICompletionsOnce = (
 			// `[DONE]` alone, so finalize those as the default `stop`
 			// (mapStopReason(null)) instead of surfacing a false incomplete-stream
 			// error and retrying every turn.
-			if (streamFinishedAt === undefined && !sawDoneSentinel && output.content.length > 0) {
+			if (
+				streamFinishedAt === undefined &&
+				!sawDoneSentinel &&
+				(output.content.length > 0 || encryptedTraceHold.holding)
+			) {
 				throw new AIError.ProviderResponseError(
 					"OpenAI completions stream closed before a finish_reason was received",
 					{ provider: model.provider, kind: "incomplete-stream" },
@@ -2061,6 +2011,7 @@ const streamOpenAICompletionsOnce = (
 				abortTracker.getLocalAbortReason() !== undefined ||
 				abortTracker.wasCallerAbort();
 			const persistReasoningOpaque = failedTurn ? undefined : reasoningOpaque;
+			applyHeldReasoning(encryptedTraceHold.end());
 			if (receivedReasoningDetails.length > 0 || persistReasoningOpaque !== undefined) {
 				// Bind replay state to the actual reasoning field, not an earlier
 				// inline block that came through the markup healer.
@@ -2208,11 +2159,14 @@ function resolveOpenAICompletionsCompat(model: Model<"openai-completions">): Mod
  */
 export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (model, context, options) => {
 	const resolvedModel = resolveOpenAICompletionsCompat(model);
-	return withReplaySafeStreamRetry(resolvedModel, context, options, streamOpenAICompletionsOnce, {
-		retryEmptyCompletion: true,
-		retryProviderErrors: options?.maxHttpAttempts === undefined,
-		maxProviderErrorRetries: 1,
-	});
+	// Defused here, where the healing scanner is built: no caller gets one without the other.
+	return withDefusedToolMarkup(resolvedModel, context, wire =>
+		withReplaySafeStreamRetry(resolvedModel, wire, options, streamOpenAICompletionsOnce, {
+			retryEmptyCompletion: true,
+			retryProviderErrors: options?.maxHttpAttempts === undefined,
+			maxProviderErrorRetries: 1,
+		}),
+	);
 };
 
 function createRequestSetup(
@@ -2225,11 +2179,13 @@ function createRequestSetup(
 	sessionId?: string,
 	promptCacheAffinityKey?: string,
 	affinitySessionId?: string,
+	serviceTier?: ServiceTier,
 ): OpenAIRequestSetup & { baseUrl: string } {
 	const apiVersion = $env.AZURE_OPENAI_API_VERSION || "2024-10-21";
 	const deploymentName = parseAzureDeploymentNameMap($env.AZURE_OPENAI_DEPLOYMENT_NAME_MAP).get(model.id) ?? model.id;
 	const setup = resolveOpenAIRequestSetup(model, {
 		apiKey,
+		serviceTier,
 		extraHeaders,
 		initiatorOverride,
 		promptCacheSessionId,
@@ -2343,7 +2299,7 @@ function applyOpenAIChatCompletionsPromptCachePolicy(
 	model: Model<"openai-completions">,
 	options: OpenAICompletionsOptions | undefined,
 ): void {
-	const promptCacheKey = getOpenAIPromptCacheKey(options);
+	const promptCacheKey = getOpenAIRequestPromptCacheKey(model, options);
 	if (model.compat.supportsPromptCacheKey && promptCacheKey !== undefined) {
 		params.prompt_cache_key = promptCacheKey;
 	}
@@ -2365,7 +2321,6 @@ function applyOpenAIChatCompletionsPromptCachePolicy(
 		);
 	}
 
-	params.prompt_cache_key = promptCacheKey;
 	params.prompt_cache_options = {
 		mode: promptCache.mode,
 		ttl: promptCache.ttl ?? model.compat.promptCacheBreakpointTtl,
@@ -2389,6 +2344,7 @@ function buildParams(
 	strictToolsApplied: boolean;
 	reasoningEffortFallbackAllowed: boolean;
 	reasoningOpaqueReplay: boolean;
+	encryptedReasoningTrace: boolean;
 } {
 	const initialPolicy = resolveOpenAICompatForRequest(model, options, Boolean(context.tools?.length));
 	const initialCompat = initialPolicy.compat as ResolvedOpenAICompat;
@@ -2592,12 +2548,13 @@ function buildParams(
 		strictToolsApplied,
 		reasoningEffortFallbackAllowed: finalPolicy.reasoning.disableReason !== "tools",
 		reasoningOpaqueReplay: compat.reasoningOpaqueReplay,
+		encryptedReasoningTrace: compat.encryptedReasoningTrace === true,
 	};
 }
 
-/** droid CLI parity: the Factory completions route can report prompt-cache
- * hits via the `fireworks-cached-prompt-tokens` response header when the SSE
- * body omits `cached_tokens`. Returns a positive count or undefined. */
+/** Fireworks-backed completions routes can report prompt-cache hits via the
+ * `fireworks-cached-prompt-tokens` response header when the SSE body omits
+ * `cached_tokens`. Returns a positive count or undefined. */
 function parseFireworksCachedPromptTokens(headers: Headers | undefined): number | undefined {
 	const raw = headers?.get("fireworks-cached-prompt-tokens");
 	if (!raw) return undefined;
@@ -2633,10 +2590,9 @@ export function parseChunkUsage(
 	const completionReasoningTokens = completionTokenDetails?.reasoning_tokens;
 	const cacheWriteTokens = promptTokenDetails?.cache_write_tokens;
 	const outputTokens = typeof completionTokens === "number" ? completionTokens : 0;
-	// droid CLI parity: the Factory completions route can report prompt-cache
-	// hits only through the `fireworks-cached-prompt-tokens` response header
-	// when the body omits `cached_tokens` (the CLI's transport reads it as a
-	// fallback for exactly that case). Body fields win when present.
+	// Fireworks-backed completions routes can report prompt-cache hits only
+	// through the `fireworks-cached-prompt-tokens` response header when the body
+	// omits `cached_tokens`. Body fields win when present.
 	const bodyCachedTokens = firstPositiveNumber(
 		cachedTokens,
 		promptCacheHitTokens,
@@ -2668,7 +2624,11 @@ export function parseChunkUsage(
 		...(premiumRequests !== undefined ? { premiumRequests } : {}),
 	};
 	calculateCost(model, usage, timestamp);
-	applyProviderReportedCost(model, usage, rawUsage);
+	if (resolveCatalogPolicy(model).reportsCompletionsCost === true) {
+		applyReportedUsageCost(usage, usageLike.cost);
+	} else {
+		applyProviderReportedCost(model, usage, rawUsage);
+	}
 	return usage;
 }
 
@@ -2776,6 +2736,24 @@ function normalizeCompletionsToolCallId(
 		: id;
 }
 
+function convertCompletionsAudio(
+	audio: AudioContent,
+	supportsAudio: boolean,
+): ChatCompletionContentPartInputAudio | ChatCompletionContentPartText {
+	if (!supportsAudio) return { type: "text", text: NON_AUDIO_PLACEHOLDER };
+	switch (audio.mimeType.toLowerCase()) {
+		case "audio/wav":
+		case "audio/x-wav":
+		case "audio/wave":
+			return { type: "input_audio", input_audio: { data: audio.data, format: "wav" } };
+		case "audio/mpeg":
+		case "audio/mp3":
+			return { type: "input_audio", input_audio: { data: audio.data, format: "mp3" } };
+		default:
+			return { type: "text", text: "[audio omitted: Chat Completions requires WAV or MP3]" };
+	}
+}
+
 export function convertMessages(
 	model: Model<"openai-completions">,
 	context: Context,
@@ -2784,6 +2762,8 @@ export function convertMessages(
 ): ChatCompletionMessageParam[] {
 	const params: ChatCompletionMessageParam[] = [];
 	const reasoningPlaceholder = toolReasoningPlaceholder(compat);
+	const supportsImages = isOpenAICompletionsVisionSupported(model);
+	const supportsAudio = model.input.includes("audio");
 
 	const maxNormalizedToolCallIdLength = compat.requiresMistralToolIds
 		? 9
@@ -2887,10 +2867,9 @@ export function convertMessages(
 					content: text,
 				});
 			} else {
-				const supportsImages = isOpenAICompletionsVisionSupported(model);
 				const content: ChatCompletionContentPart[] = [];
 				let omittedImages = false;
-				for (const item of flattenFallbackMediaBlocks(msg.content)) {
+				for (const item of flattenFallbackMediaBlocks(msg.content, true)) {
 					if (item.type === "text") {
 						const text = item.text.toWellFormed();
 						if (text.trim().length === 0) continue;
@@ -2898,6 +2877,8 @@ export function convertMessages(
 							type: "text",
 							text,
 						} satisfies ChatCompletionContentPartText);
+					} else if (item.type === "audio") {
+						content.push(convertCompletionsAudio(item, supportsAudio));
 					} else if (supportsImages) {
 						if (isUnresolvedBlobRef(item.data) && !item.url) {
 							content.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
@@ -2961,16 +2942,19 @@ export function convertMessages(
 			// Filter out empty thinking blocks to avoid API validation errors
 			const nonEmptyThinkingBlocks = thinkingBlocks.filter(b => b.thinking && b.thinking.trim().length > 0);
 			if (compat.mistralReasoningContentParts && nonEmptyThinkingBlocks.length > 0) {
-				// Mistral Medium 3.5 reads thinking from ordered content parts,
-				// not a top-level reasoning_content field. Preserve boundaries
-				// across mixed thinking/text and tool-call assistant turns.
-				const parts: Array<ChatCompletionContentPartText | ChatCompletionMistralThinkingPart> = [];
-				for (const block of msg.content) {
-					if (block.type === "thinking" && block.thinking.trim()) {
-						parts.push({ type: "thinking", thinking: [{ type: "text", text: block.thinking.toWellFormed() }] });
-					} else if (block.type === "text" && block.text.trim()) {
-						parts.push({ type: "text", text: block.text.toWellFormed() });
-					}
+				// Mistral reads thinking from content parts, not a top-level
+				// reasoning_content field, and rejects more than one leading
+				// ThinkChunk (400). Fold every thinking block (e.g. a loop-guard cut
+				// plus its continuation) into one leading chunk, one TextChunk per
+				// block, then the text parts in order.
+				const parts: Array<ChatCompletionContentPartText | ChatCompletionMistralThinkingPart> = [
+					{
+						type: "thinking",
+						thinking: nonEmptyThinkingBlocks.map(b => ({ type: "text", text: b.thinking.toWellFormed() })),
+					},
+				];
+				for (const block of nonEmptyTextBlocks) {
+					parts.push({ type: "text", text: block.text.toWellFormed() });
 				}
 				assistantMsg.content = parts;
 			} else if (nonEmptyThinkingBlocks.length > 0) {
@@ -3054,8 +3038,29 @@ export function convertMessages(
 				}
 			}
 
-			const liteLLMThinkingBlocks = encodeLiteLLMThinkingBlocks(msg.content);
+			const liteLLMThinkingBlocks = encodeLiteLLMThinkingBlocks(
+				msg.content,
+				compat.encryptedReasoningTrace === true,
+			);
 			if (liteLLMThinkingBlocks.length > 0) assistantMsg.thinking_blocks = liteLLMThinkingBlocks;
+			// Replay encrypted traces on the configured reasoning field: the
+			// endpoint decrypts them back into its prompt. They are stored as
+			// redacted thinking, never as visible thinking text, and are
+			// excluded from LiteLLM `thinking_blocks` above. Only the first trace
+			// replays: SubQ decrypts one trace per field and silently ignores the
+			// field when two are joined (live: prompt tokens grew by the one trace
+			// reasoning-token count, and by zero for `rt1…\nrt1…`).
+			const [encryptedTrace] = encryptedReasoningTraces(msg.content);
+			if (compat.encryptedReasoningTrace && encryptedTrace !== undefined) {
+				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
+				// The trace wins over replayed plain reasoning on the same field:
+				// two payloads joined there would corrupt the trace, and the
+				// endpoint decrypts only the trace. Plain-only turns are unchanged.
+				assistantMsg[reasoningField] = encryptedTrace;
+				for (const field of ["reasoning_content", "reasoning", "reasoning_text"] as const) {
+					if (field !== reasoningField) delete assistantMsg[field];
+				}
+			}
 
 			const toolCalls = msg.content.filter(b => b.type === "toolCall") as ToolCall[];
 			// Replay reasoning_content on assistant turns for backends that validate
@@ -3103,8 +3108,7 @@ export function convertMessages(
 			// thinking blocks at all (e.g. proxy stripped reasoning_content from the response),
 			// emit the configured fallback (empty string by default — the most honest
 			// representation of "no reasoning was captured"). Providers that validate
-			// the exact value opt in via `syntheticReasoningContentFallback` (the droid
-			// proxy's DeepSeek family requires a single space).
+			// the exact value opt in via `syntheticReasoningContentFallback`.
 			if (
 				needsReasoningField &&
 				!hasReasoningField &&
@@ -3208,23 +3212,44 @@ export function convertMessages(
 			}
 			params.push(assistantMsg);
 		} else if (msg.role === "toolResult") {
-			// Batch consecutive tool results and collect all images
-			const imageBlocks: Array<ChatCompletionContentPartImage | ChatCompletionContentPartText> = [];
+			// Tool messages only carry text. Hoist media after the contiguous batch.
+			const mediaBlocks: ChatCompletionContentPart[] = [];
+			let hasAudioAttachments = false;
 			let j = i;
 
 			for (; j < transformedMessages.length && transformedMessages[j].role === "toolResult"; j++) {
 				const toolMsg = transformedMessages[j] as ToolResultMessage;
-
-				// Extract text and image content
-				const textResult = toolMsg.content
-					.filter(c => c.type === "text")
-					.map(c => (c as TextContent).text)
-					.join("\n");
-				const supportsImages = isOpenAICompletionsVisionSupported(model);
-				const hasImages = toolMsg.content.some(c => c.type === "image");
+				const textBlocks: string[] = [];
+				let hasImages = false;
+				for (const block of toolMsg.content) {
+					if (block.type === "text") {
+						textBlocks.push(block.text);
+					} else if (block.type === "audio") {
+						const part = convertCompletionsAudio(block, supportsAudio);
+						if (part.type === "input_audio") {
+							hasAudioAttachments = true;
+							mediaBlocks.push(part);
+							textBlocks.push("(audio attached in following user message)");
+						} else {
+							textBlocks.push(part.text);
+						}
+					} else if (block.type === "image") {
+						hasImages = true;
+						if (!supportsImages) continue;
+						if (isUnresolvedBlobRef(block.data) && !block.url) {
+							mediaBlocks.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
+						} else {
+							mediaBlocks.push({
+								type: "image_url",
+								image_url: {
+									url: block.url ?? `data:${block.mimeType};base64,${block.data}`,
+								},
+							});
+						}
+					}
+				}
+				const textResult = textBlocks.join("\n");
 				const omittedImages = hasImages && !supportsImages;
-
-				// Always send tool result with text (or placeholder if only images)
 				const hasText = textResult.length > 0;
 				const remappedToolCallId = consumeToolCallId(toolMsg.toolCallId);
 				const resolvedToolCallId =
@@ -3248,29 +3273,11 @@ export function convertMessages(
 					toolResultMsg.name = toolMsg.toolName;
 				}
 				params.push(toolResultMsg);
-
-				if (hasImages && supportsImages) {
-					for (const block of toolMsg.content) {
-						if (block.type === "image") {
-							if (isUnresolvedBlobRef(block.data) && !block.url) {
-								imageBlocks.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
-							} else {
-								imageBlocks.push({
-									type: "image_url",
-									image_url: {
-										url: block.url ?? `data:${block.mimeType};base64,${block.data}`,
-									},
-								});
-							}
-						}
-					}
-				}
 			}
 
 			i = j - 1;
 
-			// After all consecutive tool results, add a single user message with all images
-			if (imageBlocks.length > 0) {
+			if (mediaBlocks.length > 0) {
 				if (compat.requiresAssistantAfterToolResult) {
 					params.push({
 						role: "assistant",
@@ -3283,9 +3290,11 @@ export function convertMessages(
 					content: [
 						{
 							type: "text",
-							text: "Attached image(s) from tool result:",
+							text: hasAudioAttachments
+								? "Attached media from tool result:"
+								: "Attached image(s) from tool result:",
 						},
-						...imageBlocks,
+						...mediaBlocks,
 					],
 				});
 				lastRole = "user";
@@ -3301,10 +3310,6 @@ export function convertMessages(
 					? "developer"
 					: "system"
 				: msg.role;
-	}
-
-	if (compat.neutralizeDeepseekSpecialTokens) {
-		neutralizeDeepseekSpecialTokensInParams(params);
 	}
 
 	return params;

@@ -4,7 +4,8 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { createRoot, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import type { BtwInjectState } from "../../../../src/modes/view-model/overlays/btw-inject";
 import type { BtwNoteHost } from "../../../../src/modes/view-model/overlays/btw-note";
-import { type BtwHistoryRecord, splitBtwInject } from "../../../../src/session/btw-history-model";
+import type { BtwHistoryRecord } from "../../../../src/session/btw-history-model";
+import { splitBtwInject } from "../../../../src/session/btw-inject";
 import { patchLatestBtwTurn } from "../../../../src/session/btw-turn";
 import { BtwInjectAnswer } from "../../../../src/ui/overlays/panels/btw-answer";
 import { BtwNote } from "../../../../src/ui/overlays/panels/btw-note";
@@ -81,7 +82,16 @@ panelSuite({
 		const refresh = () => revision.set(revision() + 1);
 		const action = (act: string) => (d: Driver) => void d.emit({ type: "action", key: "", act, mods: [] });
 		return {
-			view: () => <BtwNote record={record} folded={folded} active={active} revision={revision} host={host} />,
+			view: () => (
+				<BtwNote
+					record={record}
+					folded={folded}
+					foldKey={() => "Alt+S"}
+					active={active}
+					revision={revision}
+					host={host}
+				/>
+			),
 			steps: {
 				running: () => record.set(NOTE_RUNNING),
 				failed: () => record.set(NOTE_FAILED),
@@ -120,7 +130,9 @@ test("streaming a follow-up keeps both turns' pictures", () => {
 	const host: BtwNoteHost = { menu: () => [], injectState: () => undefined, canSteer: () => false, run: () => {} };
 	createRoot(dispose => {
 		try {
-			const nodes = resolveChildren(() => <BtwNote record={record} folded={() => false} host={host} />);
+			const nodes = resolveChildren(() => (
+				<BtwNote record={record} folded={() => false} foldKey={() => ""} host={host} />
+			));
 			const at = (path: string) => nodeAtKeypath(nodes()[0]!, path)?.props();
 			expect(at("turn-0/0/#1")).toMatchObject({ w: 2, h: 1 });
 			expect(at("turn-1/1/#1")).toMatchObject({ w: 3, h: 1 });

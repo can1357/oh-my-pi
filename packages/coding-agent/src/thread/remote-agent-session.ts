@@ -66,6 +66,7 @@ import {
 	type AgentViewSessionManager,
 	type AgentViewState,
 	isLocalAgentSession,
+	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
 import type {
@@ -128,9 +129,10 @@ import {
 	type SessionViewState,
 	applyWirePatch,
 	meteredDelta,
+	rebuildToolUpdate,
 	type TokenRateUpdate,
 	toWireData,
-	type WireStreamUpdate,
+	type WireSessionEvent,
 } from "./session-mirror";
 
 /** Main-side proxy of a worker's publisher (remote-object kind `"agent-session-host"`). */
@@ -320,7 +322,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	#builtInTools = new Set<string>();
 	#runToolCallIds = new Set<string>();
 	readonly #activeUpdates = new Map<string, ToolExecutionUpdateEvent>();
-	/** Streaming assistant message the last forwarded event carried; a {@link WireStreamUpdate} patches it. */
+	/** Streaming assistant message the last forwarded event carried; the next delta patches it. */
 	#streamBase: AgentMessage | undefined;
 	#entries: SessionEntry[] = [];
 	readonly #entryIndex = new SessionEntryIndex();
@@ -620,6 +622,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		return buildSessionContext(this.#entries, this.#entryIndex.leafId(), this.#entryIndex.entriesById(), {
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
+			includeLiveTranscript: options?.includeLiveTranscript,
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
 		});
@@ -668,7 +671,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: TemporaryModelOptions,
 	): Promise<void> {
 		return this.#command("setModelTemporary", toWireData(model), thinkingLevel, options);
 	}
@@ -764,6 +767,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	commitTodoPhases(phases: TodoPhase[]): void {
 		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
 		this.setTodoPhases(phases);
+		// The home worker only applies the list; the event belongs to the session that committed it.
+		this.#dispatch({ type: "todo_updated", phases });
 	}
 
 	/**
@@ -941,6 +946,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
+	reloadContext(keepCache?: boolean): Promise<boolean> {
+		return this.#command("reloadContext", keepCache);
+	}
+
 	/**
 	 * Dispose on the home worker; a session that is already gone counts as disposed. Once `wait`
 	 * aborts, every command in flight here (this dispose included, also once the home closed the
@@ -1057,10 +1066,14 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/** Bridge only: dispatch one forwarded event to subscribers. */
-	applyEvent(forwarded: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined): void {
+	applyEvent(forwarded: WireSessionEvent, tokenRate: TokenRateUpdate | undefined): void {
 		if (this.#closed !== undefined) return;
 		const event = this.#rebuildEvent(forwarded);
 		this.#trackEvent(event, tokenRate);
+		this.#dispatch(event);
+	}
+
+	#dispatch(event: AgentSessionEvent): void {
 		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
 		for (const listener of [...this.#listeners]) {
 			try {
@@ -1131,7 +1144,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */
-	#rebuildEvent(forwarded: AgentSessionEvent | WireStreamUpdate): AgentSessionEvent {
+	#rebuildEvent(forwarded: WireSessionEvent): AgentSessionEvent {
+		if ("toolPatch" in forwarded) return rebuildToolUpdate(this.#activeUpdates, forwarded);
 		if ("patch" in forwarded) {
 			const message = applyWirePatch(this.#streamBase, forwarded.patch) as AgentMessage;
 			this.#streamBase = message;

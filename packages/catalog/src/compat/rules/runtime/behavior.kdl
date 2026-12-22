@@ -35,7 +35,7 @@ behavior {
 	// Llama 4 and Muse share one vocabulary, packed from Glimmer's own release;
 	// Glimmer classifies outside the Muse families and Llama ids carry no revision.
 	// https://huggingface.co/meta-models/Muse-Glimmer-30B/blob/main/tokenizer.json
-	model-tokenizer "llama4" "muse-glimmer-30b" "muse-glimmer-30b:batch" \
+	model-tokenizer "llama4" "muse-glimmer-30b" "muse-glimmer-30b:batch" "muse-glimmer-1.5" \
 		"llama-4-scout" "llama-4-scout-17b-16e-instruct" "llama-4-scout-17b-16e-instruct-maas" \
 		"llama-4-maverick" "llama-4-maverick-17b-128e-instruct" "llama-4-maverick-17b-128e-instruct-maas" \
 		"llama-4-maverick-17b-128e-instruct-fp8"
@@ -65,7 +65,8 @@ behavior {
 	// controls; matching them by bare model id contaminates unrelated proxy
 	// models (a LiteLLM proxy serving `glm-5.3-flash`), so its rows are barred
 	// from seeding cross-provider bare-id enrichment references (#10932).
-	reference-isolated-providers "cline-pass"
+	// Fireworks Nexus's `auto` is a router; another gateway's `auto` is not it.
+	reference-isolated-providers "cline-pass" "fireworks-nexus"
 
 	// Discovered Responses/Codex models receive these additional operations.
 	model-operations provider="openai" {
@@ -106,26 +107,15 @@ behavior {
 		fallback "spark" substring="-spark"
 		fallback "chat" substring="gpt-"
 	}
-	// Factory Droid bills each model from one subscription pool: Droid Core
-	// (flat rate) or Standard Credits. Unknown ids have no inferred entitlement.
-	quota-tiers provider="factory-droid" {
-		tier "core" "inkling" "mistral-large-4" "mistral-medium-3.5" "glm-5.3-flash" "glm-5.3" "glm-5.2" "glm-5.2-fast" \
-			"kimi-k3.1-pro" "kimi-k3" "qwen3.8-max" "nemotron-3-ultra" "deepseek-v4.1-flash" "deepseek-v4.1-flash-1017" \
-			"nemotron-3.5-super" "beam-1.0" \
-			"deepseek-v4-flash-0731" "deepseek-v4-pro" "minimax-m3" "minimax-m2.7"
-		tier "standard" "claude-fable-5.2" "claude-fable-5.1" "claude-fable-5" "claude-opus-5-5" "claude-opus-5-5-fast" \
-			"claude-opus-5" "claude-opus-5-fast" "claude-opus-4-8" "claude-opus-4-8-fast" "claude-opus-4-7" \
-			"claude-opus-4-6" "claude-opus-4-5-20251101" "claude-sonnet-5-5" "claude-sonnet-5" \
-			"claude-sonnet-4-6" "claude-sonnet-4-5-20250929" "claude-haiku-5-5" "claude-haiku-4-5-20251001" "gpt-6-astra" \
-			"gpt-6.1-sol" "gpt-6-sol" "gpt-6-luna" "gpt-5.6-sol" "gpt-5.6-sol-fast" "gpt-5.6-terra" \
-			"gpt-6-astra-ultrafast" "gpt-6.1-sol-ultrafast" "gpt-6.1-terra" "gpt-6-sol-fast" "gpt-6-luna-fast" \
-			"muse-spark-open" "muse-spark-1.2" "muse-spark-1.3" \
-			"gpt-5.6-luna" "gpt-5.5" "gpt-5.5-fast" "gpt-5.5-pro" "gpt-5.4" "gpt-5.4-fast" "gpt-5.4-mini" \
-			"gpt-5.4-mini-fast" "gpt-5.3-codex" "gpt-5.3-codex-fast" "gpt-5.2" "garnet-07-15" \
-			"gemini-4-neon" "gemini-4-hydrogen" "gemini-4-carbon" "gemini-4-argon" "gemini-3.1-pro-preview" "gemini-3.8-flash" \
-			"gemini-3.7-flash" "gemini-3.6-flash" "gemini-3.5-flash" "gemini-3-flash-preview" "grok-4.7" "grok-4.6" "grok-4.5" "atlas-07-21" \
-			"aster-07-15" "gpt-image-2.6-sunburst" "gpt-image-2.6-flare" "gpt-image-2.5-sunburst" "gpt-image-2.5-flare" \
-			"gemini-3-pro-image-preview"
+	// Devin's daily and weekly quota windows do not meter SWE-2.1, SWE-2 and
+	// SWE-2 Flash in Devin Desktop and CLI on Pro, Max and Teams plans, with
+	// no end date (https://docs.devin.ai/desktop/models, updated 2026-12-08).
+	// SWE-2.1 Ultrafast is metered and the docs do not list SWE-2 Fast as free,
+	// so no substring fallback: the logical ids and raw effort uids are exact.
+	quota-tiers provider="devin" {
+		tier "swe-free" "swe-2" "swe-2-medium" "swe-2-high" "swe-2-max" \
+			"swe-2-1" "swe-2-1-low" "swe-2-1-medium" "swe-2-1-high" "swe-2-1-xhigh" "swe-2-1-max" \
+			"swe-2-flash" "swe-2-flash-medium" "swe-2-flash-high" "swe-2-flash-max"
 	}
 	// Subscription eligibility for model-aware Codex credential routing.
 	// GPT-6.1 Terra launched for Plus, Pro, Enterprise, and Edu, not Free/Go
@@ -165,6 +155,8 @@ behavior {
 
 	// Provider-default wire model for model-less hosted search operations.
 	hosted-default provider="kimi-search" model="kimi-for-coding"
+	// Bare wire ids for Stencil Cloud's /v1/spotlight, default first. Not chat or /v1/rerank models.
+	spotlight-models "whiskers-latest" "whiskers-1.0.0"
 	// LiteLLM publishes task-specific endpoint models beside conversational
 	// models. Exact mode metadata avoids brittle model-name heuristics while
 	// unknown and malformed future values remain selectable.
@@ -212,6 +204,9 @@ behavior {
 	// Control-plane resource ids are not accepted by the inference API.
 	exclude-models provider="fireworks" prefix="accounts/fireworks/"
 	exclude-models provider="firepass" prefix="accounts/fireworks/"
+	// Rune 26B-A4B is a System One decision model (0 output tokens) that rejects
+	// /chat/completions with 400 `unsupported_endpoint`.
+	exclude-models provider="fireworks-nexus" exact="rune"
 	// Text-chat transports cannot serve Xiaomi's audio-only models.
 	exclude-models provider="xiaomi" substring="-tts" substring="-asr"
 	exclude-models provider="xiaomi-token-plan-ams" substring="-tts" substring="-asr"
@@ -247,6 +242,11 @@ behavior {
 	// metadata-less non-chat rows behind the `<bifrost-provider>/` prefix.
 	exclude-models provider="bifrost" substring="embed" substring="rerank" substring="-tts" substring="transcribe" \
 		substring="whisper" substring="realtime" substring="/dall-e" substring="/gpt-image-" substring="moderation"
+	// Sarvam's sarvam-105b-conversations is a voice-agent variant with a 32K
+	// window and reasoning always off (docs.sarvam.ai/api/token-factory/models/
+	// sarvam-105b#conversational-variant): too small for a coding session's
+	// system prompt and tools.
+	exclude-models provider="sarvam" exact="sarvam-105b-conversations"
 	// SuperGrok's roster interleaves media models the chat picker cannot
 	// serve; the dedicated tool surfaces route them instead.
 	exclude-models provider="xai-oauth" exact="grok-imagine-image-quality" exact="grok-imagine-image-2.0" \
@@ -294,6 +294,13 @@ behavior {
 		route "openai-completions" prefix="gemini-" prefix="kimi-" prefix="gpt-4" prefix="gpt-3.5" \
 			exact="grok-code-fast-1" exact="raptor-mini"
 	}
+	// Stencil Cloud (omp pass) serves each vendor on its native wire: OpenAI
+	// reasoning models refuse tools with reasoning on chat completions, and
+	// Claude is served best by Messages. Ids keep their vendor prefix on the wire.
+	api-routes provider="stencil" default="openai-completions" {
+		route "openai-responses" prefix="openai/"
+		route "anthropic-messages" prefix="anthropic/"
+	}
 	// Command Code serves Claude ids through its Anthropic-compatible Messages
 	// endpoint and everything else through chat completions or Responses
 	// (`supported_endpoints` on /provider/v1/models). Chat completions rejects
@@ -331,6 +338,19 @@ behavior {
 	api-routes provider="zenmux" default="openai-completions" {
 		route "anthropic-messages" prefix="anthropic/"
 	}
+	// SubQ Snap ids answer typed decisions on the System One route; Savant ids
+	// stay on chat completions.
+	api-routes provider="subq" default="openai-completions" {
+		route "subq-systemone" prefix="subq-snap-"
+	}
+	// Bedrock Mantle serves each model on one wire (probed per model in
+	// us-east-1, 2026-12): Claude only at /anthropic/v1/messages; the OpenAI
+	// frontier GPTs, Grok, and Gemma 4 only at /openai/v1/responses; every other
+	// model (gpt-oss included) at /v1/chat/completions.
+	api-routes provider="bedrock-mantle" default="openai-completions" {
+		route "anthropic-messages" prefix="anthropic."
+		route "openai-responses" prefix="openai.gpt-5" prefix="openai.gpt-6" prefix="xai." prefix="google.gemma-4"
+	}
 	// GLM-5.3-Flash is available on Z.AI's native chat-completions API but
 	// not its Anthropic-compatible coding endpoint (#10539).
 	api-routes provider="zai" default="anthropic-messages" {
@@ -366,36 +386,6 @@ behavior {
 			exact="muse-spark-1.3-contributor" exact="muse-ember-1.1-free" exact="subq-savant-1.4-free"
 		route "openai-completions" exact="minimax-m2.7" exact="minimax-m3" exact="minimax-m3-free" \
 			exact="qwen3.5-plus" exact="qwen3.6-plus"
-	}
-	// Factory Droid's proxy multiplexes four wires behind one client identity
-	// (packages/ai/src/providers/factory-droid.ts); `google-generate` is its
-	// native Gemini client. The registry names each model's wire, so every
-	// roster id routes exactly; unknown ids fall back to chat completions.
-	api-routes provider="factory-droid" default="openai-completions" {
-		route "anthropic-messages" exact="claude-fable-5.2" exact="claude-fable-5.1" exact="claude-fable-5" exact="claude-opus-5-5" \
-			exact="claude-opus-5-5-fast" exact="claude-opus-5" exact="claude-opus-5-fast" \
-			exact="claude-opus-4-8" exact="claude-opus-4-8-fast" exact="claude-opus-4-7" \
-			exact="claude-opus-4-6" exact="claude-opus-4-5-20251101" exact="claude-sonnet-5-5" \
-			exact="claude-sonnet-5" exact="claude-sonnet-4-6" exact="claude-sonnet-4-5-20250929" \
-			exact="claude-haiku-5-5" exact="claude-haiku-4-5-20251001" exact="atlas-07-21" exact="aster-07-15" \
-			exact="minimax-m2.7"
-		route "openai-responses" exact="gpt-6-astra" exact="gpt-6.1-sol" exact="gpt-6-sol" exact="gpt-6-luna" \
-			exact="gpt-6-astra-ultrafast" exact="gpt-6.1-sol-ultrafast" exact="gpt-6.1-terra" exact="gpt-6-sol-fast" \
-			exact="gpt-6-luna-fast" exact="muse-spark-1.3" \
-			exact="gpt-5.6-sol" exact="gpt-5.6-sol-fast" exact="gpt-5.6-terra" exact="gpt-5.6-luna" \
-			exact="gpt-5.5" exact="gpt-5.5-fast" exact="gpt-5.5-pro" exact="gpt-5.4" exact="gpt-5.4-fast" \
-			exact="gpt-5.4-mini" exact="gpt-5.4-mini-fast" exact="gpt-5.3-codex" exact="gpt-5.3-codex-fast" \
-			exact="gpt-5.2" exact="grok-4.7" exact="grok-4.6" exact="grok-4.5" exact="gpt-image-2.6-sunburst" \
-			exact="gpt-image-2.6-flare" exact="gpt-image-2.5-sunburst" exact="gpt-image-2.5-flare"
-		route "google-generate" exact="garnet-07-15" exact="gemini-4-neon" exact="gemini-4-hydrogen" exact="gemini-4-carbon" \
-			exact="gemini-4-argon" exact="gemini-3.1-pro-preview" exact="gemini-3.8-flash" \
-			exact="gemini-3.7-flash" exact="gemini-3.6-flash" exact="gemini-3.5-flash" \
-			exact="gemini-3-flash-preview" exact="gemini-3-pro-image-preview"
-		route "openai-completions" exact="inkling" exact="mistral-large-4" exact="mistral-medium-3.5" exact="glm-5.3-flash" \
-			exact="glm-5.3" exact="glm-5.2" exact="glm-5.2-fast" exact="kimi-k3.1-pro" exact="kimi-k3" exact="qwen3.8-max" \
-			exact="nemotron-3-ultra" exact="deepseek-v4.1-flash" exact="deepseek-v4.1-flash-1017" \
-			exact="nemotron-3.5-super" exact="muse-spark-open" exact="muse-spark-1.2" exact="beam-1.0" \
-			exact="deepseek-v4-flash-0731" exact="deepseek-v4-pro" exact="minimax-m3"
 	}
 
 	// Copilot's effective limits where its /models metadata or the upstream
@@ -443,9 +433,10 @@ behavior {
 		limits "kimi-for-coding-highspeed" max-tokens=32768
 	}
 	// Bedrock lists conversational SKUs OMP cannot drive over Converse
-	// tool-calling: Jamba, Titan Text Express, and Mistral 7B v0.
+	// tool-calling: Jamba, Titan Text Express, Mistral 7B v0, and TwelveLabs
+	// Pegasus (video analysis over InvokeModel only).
 	exclude-models provider="amazon-bedrock" prefix="ai21.jamba" prefix="amazon.titan-text-express" \
-		prefix="mistral.mistral-7b-instruct-v0"
+		prefix="mistral.mistral-7b-instruct-v0" prefix="twelvelabs.pegasus"
 	model-limits provider="alibaba-token-plan" {
 		limits "qwen3.6-plus" context=1000000 max-tokens=65536
 		limits "qwen3.8-max" context=1000000 max-tokens=131072
@@ -495,6 +486,7 @@ behavior {
 	// Built-in default model selector chains per agent role, most preferred
 	// first; the coding agent reads them through `roleDefaultModels()`.
 	role-defaults "smol" {
+		model "stencil/deepseek/deepseek-v4.1-flash"
 		model "claude-haiku-5-5"
 		model "claude-haiku-5.5"
 		model "haiku-5-5"
@@ -508,13 +500,15 @@ behavior {
 		model "gemini-3.5-flash"
 		model "gemini-3-5-flash"
 		model "openai-codex/gpt-5.3-codex-spark"
+		model "openai-codex/gpt-6-luna"
+		model "gpt-6-luna"
 		model "gpt-5.3-codex-spark"
 		model "5.3-spark"
 		model "spark"
 		model "zai/glm-5.3-flash"
 		model "glm-5.3-flash"
-		model "gemini-3.1-flash-lite"
-		model "gemini-3-1-flash-lite"
+		model "gemini-3.5-flash-lite"
+		model "gemini-3-5-flash-lite"
 		model "flash-lite"
 		model "cerebras/gpt-oss-120b"
 		model "gpt-oss-120b"
@@ -528,16 +522,21 @@ behavior {
 		model "haiku"
 		model "openai-codex/gpt-5.6-luna"
 		model "gpt-5.6-luna"
-		model "openai-codex/gpt-5.4-mini"
-		model "gpt-5.4-mini"
 		model "-mini"
 		// Google routes plan users' background work to Flash-Lite, which draws the
 		// shared monthly allowance slowest; last, so no existing default moves.
 		model "google-ai-ultra/gemini-3.5-flash-lite"
 	}
 	role-defaults "slow" {
-		model "openai-codex/gpt-5.6-sol"
-		model "gpt-5.6-sol"
+		model "stencil/openai/gpt-6.3-astra"
+		model "openai-codex/gpt-6.3-astra"
+		model "openai-codex/gpt-6.2-sol"
+		model "gpt-6.2-sol"
+		model "anthropic/claude-opus-5-6"
+		model "claude-opus-5-6"
+		model "claude-opus-5.6"
+		model "opus-5-6"
+		model "opus-5.6"
 		model "anthropic/claude-fable-5-2"
 		model "claude-fable-5-2"
 		model "claude-fable-5.2"
@@ -551,6 +550,9 @@ behavior {
 		model "anthropic/claude-fable-5"
 		model "claude-fable-5"
 		model "fable-5"
+		model "kimi-code/k3.1-pro"
+		model "kimi-k3.1-pro"
+		model "moonshotai/kimi-k3.1-pro"
 		model "kimi-code/k3"
 		model "kimi-k3"
 		model "moonshotai/kimi-k3"
@@ -565,11 +567,25 @@ behavior {
 		model "anthropic/claude-opus-5"
 		model "claude-opus-5"
 		model "opus-5"
+		model "gpt-5.6-sol"
 		model "gpt-5.5"
 		model "claude-opus-4-8"
 		model "claude-opus-4.8"
 		model "opus-4-8"
 		model "opus-4.8"
+	}
+	// Tried before the `slow` chain, which the coding agent appends. The advisor
+	// reviews the main model, so it prefers Fable to Opus 5.6, Anthropic's default.
+	role-defaults "advisor" {
+		model "stencil/openai/gpt-6.3-astra"
+		model "openai-codex/gpt-6.3-astra"
+		model "openai-codex/gpt-6.2-sol"
+		model "gpt-6.2-sol"
+		model "anthropic/claude-fable-5-2"
+		model "claude-fable-5-2"
+		model "claude-fable-5.2"
+		model "fable-5.2"
+		model "fable-5-2"
 	}
 	role-defaults "image" {
 		model "openai/gpt-image-2"
@@ -580,14 +596,9 @@ behavior {
 		model "google/gemini-nano-banana-3"
 		model "deepinfra/black-forest-labs/FLUX-2-pro"
 		// Subscription logins last, so no API-key provider's turn moves: an
-		// Antigravity CLI login generates through agy's own image tool, then
-		// Factory Droid in the CLI's own preference order.
+		// Antigravity CLI login generates through agy's own image tool.
 		model "antigravity-cli/gemini-nano-banana-3"
-		model "factory-droid/gpt-image-2.6-sunburst"
-		model "factory-droid/gpt-image-2.6-flare"
-		model "factory-droid/gpt-image-2.5-sunburst"
-		model "factory-droid/gpt-image-2.5-flare"
-		model "factory-droid/gemini-3-pro-image-preview"
+		model "stencil/xai/grok-imagine-image-2.0"
 	}
 	role-defaults "web" {
 		model "web/parallel"
@@ -611,12 +622,14 @@ behavior {
 		model "local/fluid-speech-pro"
 	}
 	// Pinned: TypeSafe's `jev-latest` alias moves only after a release ships (jev-1.14.0 shipped 2026-10-14; the alias moved 2026-10-22).
+	// Stencil, OpenRouter and TypeSafe carry jev-1.16 (TypeSafe's is opt-in); OpenCode Zen still tops out at 1.14.
 	role-defaults "judge" {
+		model "stencil/jev-1.16.0"
 		model "typesafe/jev-1.14.0"
 		// OpenCode's limited-time free Jev, for Go and Zen logins.
 		model "opencode-go/jev-1.13-free"
 		model "opencode-zen/jev-1.13-free"
-		model "openrouter/typesafe/jev-1.14"
+		model "openrouter/typesafe/jev-1.16"
 		model "opencode-zen/jev-1.14"
 		model "@tiny"
 		model "@smol"

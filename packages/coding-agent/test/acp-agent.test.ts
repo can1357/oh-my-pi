@@ -41,6 +41,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	type CustomMessage,
+	type HookMessage,
 	SILENT_ABORT_MARKER,
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -158,7 +159,7 @@ const textDelta = (message: object, delta: string) => messageUpdate(message, { t
 
 type QueuedText = { text: string; images: unknown[] };
 type PlanProposalHandler = (title: string) => Promise<unknown> | unknown;
-type StoredMessage = Message | CustomMessage;
+type StoredMessage = Message | CustomMessage | HookMessage;
 type ElicitationReply =
 	| CreateElicitationResponse
 	| ((req: CreateElicitationRequest) => Promise<CreateElicitationResponse>);
@@ -402,6 +403,7 @@ class FakeAgentSession {
 	isUltrafastModeEnabled = (): boolean => false;
 	isSlowModeEnabled = (): boolean => false;
 	getPlanModeState = (): PlanModeState | undefined => this.planModeState;
+	getGoalModeState = (): undefined => undefined;
 	branch = async (_entryId: string) => ({ cancelled: false });
 	navigateTree = async (_targetId: string) => ({ cancelled: false });
 	subscribeCommandMetadataChanged = (_listener: () => void) => () => {};
@@ -422,6 +424,9 @@ class FakeAgentSession {
 	}
 	setUsageFallbackConfirmer(_confirmer: ((confirmation: UsageFallbackConfirmation) => Promise<boolean>) | undefined) {}
 	setSlashCommands(_commands: unknown[]): void {}
+	isSpotlightCompactionAvailable(): boolean {
+		return false;
+	}
 	setActiveToolsByName(_toolNames: string[]): void {}
 	setMcpServerInstructionsSource(_source: unknown): void {}
 	async refreshSkillsAndCommands(): Promise<void> {}
@@ -953,6 +958,16 @@ describe("ACP agent", () => {
 		await expect(
 			harness.agent.setSessionMode({ sessionId: forked.sessionId, modeId: "default" }),
 		).rejects.toMatchObject({ code: -32002 });
+	});
+
+	it("switches plan mode through /plan like the mode selector", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => cfgPlanEnabled.set(Settings.instance, true));
+		await promptText(harness, sessionId, "/plan on");
+		expect(session.planModeState?.enabled).toBe(true);
+		expect(modeIds(harness).at(-1)).toBe("plan");
+		await promptText(harness, sessionId, "/plan off");
+		expect(session.planModeState).toBeUndefined();
+		expect(modeIds(harness).at(-1)).toBe("default");
 	});
 
 	it("advertises plan mode and emits schema-valid mode updates", async () => {
@@ -1679,6 +1694,23 @@ describe("ACP agent", () => {
 		expectAcpNotifications(harness.updates);
 	});
 
+	it("omits internal reminders from ACP history without filtering identical user text", async () => {
+		const text = "<system-reminder>Update the todo list.</system-reminder>";
+		const timestamp = Date.now();
+		const { harness } = await replay([
+			userMessage("Check the build"),
+			{ role: "developer", content: [{ type: "text", text }], timestamp },
+			{ role: "custom", customType: "ttsr-injection", content: "Style reminder", display: false, timestamp },
+			{ role: "hookMessage", customType: "legacy", content: "\n", display: false, timestamp },
+			userMessage(text),
+		]);
+
+		expect(updatesOf(harness, "user_message_chunk").map(update => update.content)).toEqual([
+			{ type: "text", text: "Check the build" },
+			{ type: "text", text },
+		]);
+	});
+
 	it("replays messageIds and returns turn usage for prompts", async () => {
 		const harness = await createHarness();
 		const stored = await storeSession(harness, [userMessage("hello"), makeAssistantMessage("reply", "reasoning")]);
@@ -2137,7 +2169,7 @@ describe("ACP agent", () => {
 		});
 	});
 
-	it("refreshes task agent descriptions on ACP /reload-plugins", async () => {
+	it("refreshes task agent descriptions on ACP /reload keep", async () => {
 		const harness = await createHarness();
 		const agentFile = path.join(harness.cwdA, ".omp", "agents", "acp-reload-agent.md");
 		const agentDefinition = (version: string) =>
@@ -2154,7 +2186,7 @@ describe("ACP agent", () => {
 		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
 
 		await Bun.write(agentFile, agentDefinition("VERSION_TWO"));
-		await promptText(harness, created.sessionId, "/reload-plugins");
+		await promptText(harness, created.sessionId, "/reload keep");
 		expect(taskTool.description).toContain("VERSION_TWO");
 		expect(taskTool.description).not.toContain("VERSION_ONE");
 	});
@@ -2165,11 +2197,11 @@ describe("ACP agent", () => {
 	it("advertises ACP-safe builtins and skill commands", async () => {
 		const { harness, sessionId, session } = await openSession();
 		await addSkill(harness, session, "sample", "# Sample\nDo work.\n");
-		await promptText(harness, sessionId, "/reload-plugins");
+		await promptText(harness, sessionId, "/reload keep");
 
 		const names = advertisedCommands(harness, sessionId).map(command => command.name);
-		expect(names).toEqual(expect.arrayContaining(["fast", "retry", "force", "handoff", "skill:sample"]));
-		const hidden = ["settings", "copy", "plan", "loop", "login", "new", "fork", "btw", "delete", "resume"];
+		expect(names).toEqual(expect.arrayContaining(["fast", "plan", "retry", "force", "handoff", "skill:sample"]));
+		const hidden = ["settings", "copy", "loop", "login", "new", "fork", "btw", "delete", "resume"];
 		hidden.push("agents", "extensions", "hotkeys");
 		expect(names.filter(name => hidden.includes(name))).toEqual([]);
 	});
@@ -2187,7 +2219,7 @@ describe("ACP agent", () => {
 					{ name: "model:foo", description: "Colon-shadowed by /model", handler: async () => {} },
 				].filter(cmd => !reserved?.has(cmd.name)),
 		};
-		await promptText(harness, sessionId, "/reload-plugins");
+		await promptText(harness, sessionId, "/reload keep");
 
 		const commands = advertisedCommands(harness, sessionId);
 		const names = commands.map(command => command.name);

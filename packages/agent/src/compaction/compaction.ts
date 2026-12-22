@@ -32,6 +32,7 @@ import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
+import { defuseToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
@@ -43,6 +44,7 @@ import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking"
 import { isRecord, logger, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { countContextOverrun } from "../output-budget";
+import { isExcludedFromContext } from "../message-context";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { ThinkingLevel } from "../thinking";
 import { Tokenizer } from "../tokenizer";
@@ -467,11 +469,11 @@ export function resolveThresholdTokens(contextWindow: number, settings: Compacti
 // ============================================================================
 
 /**
- * Find valid cut points: indices of user, assistant, custom, or bashExecution messages.
+ * Find valid cut points: indices of context-visible user, assistant, custom, or execution messages.
  * Never cut at tool results (they must follow their tool call).
  * When we cut at an assistant message with tool calls, its tool results follow it
  * and will be kept.
- * BashExecutionMessage is treated like a user message (user-initiated context).
+ * BashExecutionMessage and PythonExecutionMessage are treated like user messages (user-initiated context).
  */
 function findValidCutPoints(entries: SessionEntry[], startIndex: number, endIndex: number): number[] {
 	const cutPoints: number[] = [];
@@ -479,9 +481,11 @@ function findValidCutPoints(entries: SessionEntry[], startIndex: number, endInde
 		const entry = entries[i];
 		switch (entry.type) {
 			case "message": {
+				if (isExcludedFromContext(entry.message)) break;
 				const role = entry.message.role as string;
 				switch (role) {
 					case "bashExecution":
+					case "pythonExecution":
 					case "hookMessage":
 					case "branchSummary":
 					case "compactionSummary":
@@ -512,8 +516,8 @@ function findValidCutPoints(entries: SessionEntry[], startIndex: number, endInde
 }
 
 /**
- * True for entries that begin a conversational turn (a user request, a
- * bash-execution card, a branch summary, or a custom user-role message).
+ * True for entries that begin a conversational turn (a user request, a shell or
+ * Python execution card, a branch summary, or a custom user-role message).
  * Compaction cut alignment, turn discovery, and the collapsed display
  * transcript's orphan-head trim all share this boundary definition.
  */
@@ -522,16 +526,17 @@ export function isTurnStartEntry(entry: SessionEntry): boolean {
 		return true;
 	}
 	if (entry.type === "message") {
+		if (isExcludedFromContext(entry.message)) return false;
 		const role = entry.message.role as string;
-		return role === "user" || role === "bashExecution";
+		return role === "user" || role === "bashExecution" || role === "pythonExecution";
 	}
 	return false;
 }
 
 /**
- * Find the user message (or bashExecution) that starts the turn containing the given entry index.
+ * Find the user message (or shell/Python execution) that starts the turn containing the given entry index.
  * Returns -1 if no turn start found before the index.
- * BashExecutionMessage is treated like a user message for turn boundaries.
+ * Execution messages are treated like user messages for turn boundaries.
  */
 export function findTurnStartIndex(entries: SessionEntry[], entryIndex: number, startIndex: number): number {
 	for (let i = entryIndex; i >= startIndex; i--) {
@@ -690,9 +695,9 @@ function nativeCompactionEffort(model: Model, options: SummaryOptions): Effort |
  */
 function createSummarizationError(prefix: string, response: AssistantMessage): Error {
 	const text = `${prefix}: ${response.errorMessage || "Unknown error"}`;
-	return response.errorStatus === undefined
-		? new Error(text)
-		: new AIError.ProviderHttpError(text, response.errorStatus);
+	const error =
+		response.errorStatus === undefined ? new Error(text) : new AIError.ProviderHttpError(text, response.errorStatus);
+	return response.errorId === undefined ? error : AIError.attach(error, response.errorId);
 }
 
 function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boolean {
@@ -794,6 +799,8 @@ export interface SummaryOptions {
 	codexAccessPrograms?: boolean;
 	/** Classification shared by every provider request in this logical compaction. */
 	codexCompaction?: CodexCompactionContext;
+	/** Isolate provider WebSocket transport from the live session (used for background speculation). */
+	isolateCompactionTransport?: boolean;
 	/** Provider-visible tools for remote compaction transports that replay native tool history. */
 	tools?: Tool[];
 	/** Optional fetch implementation threaded into remote compaction calls. */
@@ -2125,14 +2132,18 @@ export async function compact(
 							},
 						)
 					: undefined;
-			const messages =
-				live?.messages ??
-				convertToLlm([
-					...(historySummary ? [historySummary] : []),
-					...(includeTail ? remoteMessages : remotePrefixMessages),
-				]);
-			const systemPrompt = live?.systemPrompt ?? remoteSystemPrompt;
 			const requestTools = live ? live.tools : summaryOptions.tools;
+			// Defused as a normal turn sends it, so the request shares that turn's cached prefix.
+			const { systemPrompt, messages } = defuseToolMarkup(model, {
+				systemPrompt: live?.systemPrompt ?? remoteSystemPrompt,
+				messages:
+					live?.messages ??
+					convertToLlm([
+						...(historySummary ? [historySummary] : []),
+						...(includeTail ? remoteMessages : remotePrefixMessages),
+					]),
+				tools: requestTools,
+			});
 			const hasHistory = messages.length > 0 || (historyBase?.length ?? 0) > 0;
 			const userMessages = convertToLlm(
 				[...messagesToSummarize, ...turnPrefixMessages, ...(includeTail ? recentMessages : [])].filter(
@@ -2255,6 +2266,7 @@ export async function compact(
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
 						codexCompaction: summaryOptions.codexCompaction,
+						isolateCompactionTransport: summaryOptions.isolateCompactionTransport,
 					}),
 				{ signal },
 			);
@@ -2337,16 +2349,19 @@ export async function compact(
 			includeTail: boolean,
 		): Promise<{ history: Array<Record<string, unknown>>; instructions: string }> => {
 			const live = await buildLiveRemoteContext(includeTail, previousReplacementHistory);
+			// Defused as a normal turn sends it, so the model reads the history it was shown.
+			const { systemPrompt, messages } = defuseToolMarkup(model, {
+				systemPrompt: live?.systemPrompt ?? summaryOptions.remoteSystemPrompt,
+				messages: live?.messages ?? convertToLlm(includeTail ? remoteMessages : remotePrefixMessages),
+				tools: live ? live.tools : summaryOptions.tools,
+			});
 			// The live history carries the replacement history in its summary.
-			const history = live
-				? buildOpenAiNativeHistory(live.messages, model, undefined, supportsOriginalDetail)
-				: buildOpenAiNativeHistory(
-						convertToLlm(includeTail ? remoteMessages : remotePrefixMessages),
-						model,
-						previousReplacementHistory,
-						supportsOriginalDetail,
-					);
-			const systemPrompt = live?.systemPrompt ?? summaryOptions.remoteSystemPrompt;
+			const history = buildOpenAiNativeHistory(
+				messages,
+				model,
+				live ? undefined : previousReplacementHistory,
+				supportsOriginalDetail,
+			);
 			return { history, instructions: systemPrompt?.join("\n\n") ?? SUMMARIZATION_SYSTEM_PROMPT };
 		};
 		// The input build awaits the host's live context: a failure there falls back too.

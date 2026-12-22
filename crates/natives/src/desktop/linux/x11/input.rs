@@ -47,7 +47,7 @@ use crate::desktop::{
 		DeliveryMode, ElementInput, MAX_WHEEL_NOTCHES, Modifiers, MouseButton,
 		PIXELS_PER_WHEEL_NOTCH, PointerEvent, wheel_notches,
 	},
-	control,
+	control, cursor,
 	error::{CoreResult, DesktopError, ErrorCode},
 	keys::KeyName,
 	linux::{CLICK_DELAY, pace_clicks},
@@ -781,13 +781,16 @@ impl X11Input {
 					state |= mask;
 				}
 				let mut last = (root_x, root_y, event_x, event_y);
+				let mut held = cursor::Pressed::default();
 				let moved = (|| {
 					pressed?;
+					held = cursor::begin_drag((f64::from(root_x), f64::from(root_y)));
 					let final_point = path.len().saturating_sub(2);
 					for (index, &(x, y)) in path.iter().skip(1).enumerate() {
 						control::check()?;
 						last = self.coordinates(window, x, y)?;
 						self.send_motion(window, last.0, last.1, last.2, last.3, state)?;
+						held.dragged((f64::from(last.0), f64::from(last.1)));
 						control::sent_gap_wait(DRAG_STEP_DELAY, index == final_point)?;
 					}
 					Ok(())
@@ -876,12 +879,15 @@ impl X11Input {
 				self.xtest_motion(x, y)?;
 				let detail = button_detail(*button);
 				control::check()?;
+				let mut held = cursor::Pressed::default();
 				let dragged = (|| {
 					self.xtest_button(detail, true)?;
+					held = cursor::begin_drag((f64::from(x), f64::from(y)));
 					let final_point = path.len().saturating_sub(2);
 					for (index, &(x, y)) in path.iter().skip(1).enumerate() {
 						let (x, y) = validate_xtest_point(x, y)?;
 						self.xtest_motion(x, y)?;
+						held.dragged((f64::from(x), f64::from(y)));
 						control::sent_gap_wait(DRAG_STEP_DELAY, index == final_point)?;
 					}
 					Ok(())

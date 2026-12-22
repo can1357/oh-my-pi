@@ -4,6 +4,7 @@
  * or nothing while it has nothing to show.
  */
 import { pathToFileURL } from "node:url";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { nativeRendering } from "@oh-my-pi/pi-tui";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -130,8 +131,8 @@ function thinkingPieces(facts: StatusFacts, s: string): [] | [IconPiece, ...Text
 }
 
 /**
- * `id` and `full` show the selector instead of the display name; `showProvider` prefixes the provider;
- * `maxLength` cuts the end with `…`.
+ * `id` and `full` keep the model and provider IDs; name mode uses friendly names.
+ * `showProvider` adds the prefix, and `maxLength` cuts the end with `…`.
  */
 function modelLabel(facts: StatusFacts, options: StatusLineSegmentOptions["model"] = {}): string {
 	const model = facts.model;
@@ -141,7 +142,11 @@ function modelLabel(facts: StatusFacts, options: StatusLineSegmentOptions["model
 	let label = name;
 	if (options.display === "id") label = id;
 	else if (options.display === "full") label = name !== id ? `${id} (${name})` : id;
-	if (options.showProvider && model?.provider) label = `${model.provider}/${label}`;
+	if (options.showProvider && model?.provider) {
+		const provider =
+			options.display === "id" || options.display === "full" ? model.provider : providerDisplayName(model.provider);
+		label = `${provider}/${label}`;
+	}
 	// Ids and providers can come from custom configs; keep the bar on one row.
 	label = sanitizeStatusText(label);
 	return options.maxLength !== undefined ? truncateToWidth(label, options.maxLength) : label;

@@ -26,6 +26,7 @@ import { useModeHarness } from "../helpers/tcodingagen19";
 
 const ESCAPE = "\x1b[27u";
 const ENTER = "\r";
+const FORM = `<form><label><input type="radio" name="db" value="sqlite" checked> SQLite</label></form>`;
 
 interface NativeUi {
 	node(kind: string, key?: string): NativeNode;
@@ -166,17 +167,46 @@ describe("sheets Tern draws", () => {
 		expect(ui.node("item", "ultrafast").p.icon).toBe("rocket");
 	});
 
-	it("mounts the jobs sheet as Background jobs and closes it from its Close control", async () => {
+	it("mounts the jobs sheet as Background jobs and closes it on Escape", async () => {
 		const { session } = harness;
 		await using ui = await nativeShell(mode.shell);
 		vi.spyOn(session, "getAsyncJobTree").mockReturnValue({ running: [], recent: [], agents: [] });
 		const closed = await overDraft(ui, () => mode.showJobsSheet());
 
-		const screen = expectLayout(ui, "jobs", "lg", "center", "Background jobs");
+		expect(sheetOf(ui).props).toEqual({
+			role: "omp.overlay.jobs",
+			size: "lg",
+			anchor: "center",
+			modal: true,
+			aria: "Background jobs",
+		});
 
-		const close = ui.children(ui.children(screen).at(-1)!).at(-1)!;
-		ui.send({ ev: "action", sf: ui.sf, id: close.id, act: "close" });
+		ui.type(ESCAPE);
 		closed();
+	});
+
+	// Regression: the ask took the keys from under the modal sheet, so Esc cancelled the hidden ask and
+	// left the sheet open with no key reaching it.
+	it("leaves the keys with the jobs sheet while an ask arrives under it, then hands them to the ask", async () => {
+		const { session } = harness;
+		await using ui = await nativeShell(mode.shell);
+		await mode.initHooksAndCustomTools();
+		vi.spyOn(session, "getAsyncJobTree").mockReturnValue({ running: [], recent: [], agents: [] });
+		mode.showJobsSheet();
+		const sheet = mode.shell.focused();
+		const abort = new AbortController();
+		const form = mode.getToolUIContext()?.formDialog?.(FORM, { signal: abort.signal });
+		if (!form) throw new Error("the interactive mode offers no form dialog");
+		try {
+			expect(mode.shell.focused()).toBe(sheet);
+
+			ui.type(ESCAPE);
+			expect(mode.shell.overlays.open()).toBe(false);
+			expect(mode.shell.focused()?.props().role).toBe("omp.ask.card");
+		} finally {
+			abort.abort();
+			await form;
+		}
 	});
 
 	it("titles the plan review sheet by the plan's heading and cancels it on Escape", async () => {
@@ -352,7 +382,7 @@ describe("sheets Tern draws", () => {
 		expect(mode.shell.overlays.open()).toBe(false);
 	});
 
-	it("mounts the interactive console as the full Console sheet and forwards keys to the program", async () => {
+	it("floats the interactive console at the pane's top and forwards keys to the program", async () => {
 		await using ui = await nativeShell(mode.shell);
 		const input: string[] = [];
 		const kill = vi.fn();
@@ -371,9 +401,11 @@ describe("sheets Tern draws", () => {
 			}));
 		});
 
-		expectLayout(ui, "console", "full", "bottom", "Console");
-		// The screen is fixed to the PTY grid, which leaves the sheet's padding free.
-		expect(ui.node("ansi").p.cols).toBe(mode.shell.size().columns - 8);
+		// Modal: nothing under the card may take the program's keys.
+		expect(sheetOf(ui).props).toMatchObject({ role: "omp.overlay.console", anchor: "top", modal: true });
+		// The card is as wide as the PTY grid, which leaves its margins free.
+		const cols = Math.min(100, mode.shell.size().columns - 8);
+		expect(ui.node("ansi").p).toMatchObject({ cols, min: { w: `${cols}ch` } });
 		expect(ui.node("button", "kill").p).toMatchObject({ title: "Force kill  esc", actions: { click: "kill" } });
 
 		ui.type("y");

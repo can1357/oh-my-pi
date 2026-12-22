@@ -2,7 +2,8 @@
  * Snapcompact compaction: archive conversation history as dense bitmap images.
  *
  * Instead of asking an LLM to summarize discarded history, the serialized
- * conversation is rendered into PNG frames using a single installed font that vision
+ * conversation is rendered into PNG frames using a single font (installed, else the
+ * natives' bundled DejaVu Sans Mono subset) that vision
  * models read back directly, like an archivist at a snapcompact frame
  * reader. Frames are `frameSize` wide; their height hugs the text rows
  * actually printed, with a 64px floor for vision processors that reject
@@ -570,9 +571,14 @@ export function providerImageBudget(model: Model | undefined): number {
 	);
 }
 
-/** Archive frame cap for `model`: its image budget, never above {@link MAX_FRAMES_DEFAULT}. */
+/**
+ * Archive frame cap for `model`: half its image budget (at least one frame), never above {@link MAX_FRAMES_DEFAULT}.
+ * Archive frames are a request's oldest images, so an archive that filled the budget would lose a frame to the
+ * eviction of every later screenshot, each loss rewriting the cached prompt from message 0. Half leaves live images
+ * the other half.
+ */
 export function providerFrameBudget(model: Model | undefined): number {
-	return Math.min(providerImageBudget(model), MAX_FRAMES_DEFAULT);
+	return Math.min(Math.max(1, Math.floor(providerImageBudget(model) / 2)), MAX_FRAMES_DEFAULT);
 }
 
 /** Whether `model` may get a fresh `read` result as frames (catalog `snapcompact-image-reads`, opt-in). */
@@ -1362,7 +1368,7 @@ interface FontFit {
 }
 
 /**
- * Pick one installed face for normalized text. A face that covers every character
+ * Pick one face for normalized text: an installed one, else the bundled fallback. A face that covers every character
  * is used as is. Otherwise ASCII is admitted first, then the other characters most
  * frequent first, each only while some face still covers the admitted set; the rest
  * fall back to `?`, so a handful of stray glyphs must not veto the whole transcript.

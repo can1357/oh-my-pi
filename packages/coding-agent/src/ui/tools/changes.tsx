@@ -1,8 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * `changes`: the files one bash run or eval cell changed outside the edit tools, as one card
- * (`session/transcript/file-change-calls.ts` draws several this way; one keeps its own edit or write
- * card). Folded, the head (`Write 32 files in vendor/sysinfo +4812`) over a wrap of file chips, each
+ * (`session/transcript/file-change-calls.ts` groups only large batches). Folded, the head
+ * (`Write 32 files in vendor/sysinfo +4812`) over a wrap of file chips, each
  * with its `+a −r`; unfolded, each file's own edit or write card.
  *
  * Terminal look: `changes` (`src/ui/styles/tools/changes.ts`), fed by {@link ChangesTerm}.

@@ -4,6 +4,7 @@
  * in order, keyed by content index so streamed deltas reach a native terminal
  * as appends to the same node.
  *
+ * - A `label` heads the turn as a badge in its tone (`/live`'s spoken reply).
  * - Text is `md`; the block being written carries `stream: true` until the
  *   reply settles. Relative links are handed to native terminals resolved
  *   (once the block closes). A settled reply's ```svg fences become rasters
@@ -48,9 +49,10 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { holdPartialTableRow, speculativeStreamingSource } from "@oh-my-pi/pi-tui/text/markdown/index";
+import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber, logger } from "@oh-my-pi/pi-utils";
-import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { RichTextTermChip } from "../../../atoms";
 import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import {
@@ -139,8 +141,8 @@ export interface AssistantMessageModel {
 	readonly toolResultMedia?: Reactive<ReadonlyMap<string, ToolResultMedia>>;
 	/** Session-resolved destinations of relative prose links. */
 	readonly linkTargets?: Reactive<ReadonlyMap<string, string>>;
-	/** Tone of the reply's prose (`/live`'s spoken reply reads in the accent); undefined keeps the theme's text. */
-	readonly tone?: Reactive<TspTone | undefined>;
+	/** Render a spoken transcript as accented, italic text, not Markdown. */
+	readonly spoken?: boolean;
 	/** Show the whole turn-ending error. */
 	readonly errorExpanded?: Reactive<boolean>;
 	/** The same error is pinned above the composer (the terminal then keeps only the expanded inline copy). */
@@ -154,6 +156,8 @@ export interface AssistantMessageModel {
 	readonly request?: Reactive<RequestTrace | undefined>;
 	/** Show the connection line's details (the transcript-wide expand). */
 	readonly requestExpanded?: Reactive<boolean>;
+	/** Wait (ms) before the connection line shows (`display.requestStatusDelaySeconds`); undefined: a minute. */
+	readonly requestDelayMs?: Reactive<number>;
 	/** A TTSR rule rewound this partial answer. */
 	readonly rewound?: Reactive<boolean>;
 	/** Whether a host handles transcript actions (controls are only shown when one does). */
@@ -219,11 +223,13 @@ type Part =
 			marks?: readonly TspSpan[];
 			termChips?: readonly RichTextTermChip[];
 	  }
+	| { kind: "spoken"; text: string }
 	| { kind: "chart"; source: string | Promise<void> }
 	| { kind: "svg"; source: string }
 	| { kind: "embed"; html: string }
 	/** Consecutive `<img>` embeds a native terminal lays out side by side. */
 	| { kind: "embeds"; html: readonly string[] }
+	| { kind: "thinkingStatus"; start: number; tokens: number }
 	| {
 			kind: "thinking";
 			text: string;
@@ -240,7 +246,6 @@ type Part =
 			 * else the span it was seen streaming here; unset when neither knows.
 			 */
 			took?: number;
-			hidden: boolean;
 			spaceAfter: boolean;
 	  }
 	| {
@@ -438,7 +443,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const showImages = flag(model.showImages, true);
 		const native = nativeRendering();
 		// Tern draws a reply's ```svg fences itself, as vectors in its own palette and fonts, streaming or settled.
-		const renderSvg = !native && flag(model.renderSvg, false) && showFigureImages();
+		const renderSvg = !native && flag(model.renderSvg, false) && showImages;
 		const renderEmbeds = flag(model.renderEmbeds, false);
 		const charts = flag(model.tableCharts, false) && showFigureImages();
 		const tail = finalized ? undefined : thinkingTail(answer);
@@ -457,7 +462,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				lastVisible = i;
 			}
 		}
-		const liveThought = live && tail !== undefined ? tailIndex : -1;
+		const liveThought = live && tail !== undefined ? (hide ? tail : tailIndex) : -1;
 		const toggles = toggled();
 		const tokens = answer.usage.reasoningTokens ?? answer.usage.output;
 		const textRenderers = read(model.textRenderers) ?? [];
@@ -466,6 +471,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		let view: AssistantMessage | undefined;
 		let thinkingIndex = 0;
 		let run: ThinkingRun | undefined;
+		let hiddenStart: number | undefined;
 		const finishThinking = () => {
 			if (!run) return;
 			// Keep the first key (and any fold choice) as the provider opens more reasoning items.
@@ -485,7 +491,6 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				tokens,
 				start,
 				took: thinkingLive ? undefined : took,
-				hidden: hide,
 				spaceAfter: lastVisible > last,
 			});
 			if (extensions) {
@@ -496,7 +501,10 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			const content = displayed.content[i]!;
 			const streaming = live && i === tailIndex;
 			if (content.type === "text" && !canonicalizeMessage(content.text)) continue;
-			if (content.type !== "thinking") finishThinking();
+			if (content.type !== "thinking") {
+				finishThinking();
+				hiddenStart = undefined;
+			}
 			if (content.type === "text") {
 				const rendered =
 					textRenderers.length > 0
@@ -508,6 +516,11 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 								streaming,
 							)
 						: content.text;
+				if (model.spoken) {
+					const text = providerDisplayText(rendered.trim(), obfuscator, streaming, wireRefs);
+					out.set(`t${i}`, { kind: "spoken", text: replaceTabs(text) });
+					continue;
+				}
 				let count = 0;
 				const slot = (): string => (count++ === 0 ? `t${i}` : `t${i}.${count - 1}`);
 				const linked = (text: string): string =>
@@ -587,6 +600,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					const picture = native && figure.kind === "embed" && parseEmbed(figure.html)?.kind === "img";
 					if (!picture) pictures = undefined;
 					if (figure.kind === "md") markdown(figure.text, streaming && at === figures.length - 1);
+					else if (figure.kind === "svg" && !showFigureImages())
+						markdown("SVG figure · `/copy` for source", false);
 					else if (picture) {
 						if (pictures) pictures.push(figure.html);
 						else out.set(`embeds:${slot()}`, { kind: "embeds", html: (pictures = [figure.html]) });
@@ -594,8 +609,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				}
 			} else if (content.type === "thinking") {
 				const ordinal = thinkingIndex++;
-				const text = thinkingText(content, proseOnly);
-				if (!text) continue;
+				const text = hide ? undefined : thinkingText(content, proseOnly);
+				if (!hide && !text) continue;
 				const thinkingLive = i === liveThought;
 				let clock = clocks.get(i);
 				if (thinkingLive) {
@@ -604,7 +619,15 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				} else if (clock && clock.end === undefined) {
 					clock.end = untrack(now);
 				}
-				if (hide) continue;
+				if (!text) {
+					if (native) {
+						// Keep one live row across adjacent reasoning items without sending a body to Tern.
+						hiddenStart ??= clock?.start;
+						if (thinkingLive && hiddenStart !== undefined)
+							out.set("thinking-status", { kind: "thinkingStatus", start: hiddenStart, tokens });
+					}
+					continue;
+				}
 				const took = content.duration ?? (clock?.end === undefined ? undefined : clock.end - clock.start);
 				const count = thinkingLive ? tokens : (clock?.tokens ?? 0);
 				if (!run) {
@@ -750,7 +773,6 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						embedHost={model.embedHost}
 						showFigureImages={showFigureImages}
 						rate={() => read(model.thinkingRate) ?? 0}
-						tone={() => read(model.tone)}
 						thinkingRenderers={() => read(model.thinkingRenderers) ?? []}
 						fleet={model.fleet}
 					/>
@@ -762,6 +784,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				finalized={() => flag(model.finalized, false)}
 				expanded={requestFold.expanded}
 				actions={actions}
+				delayMs={() => read(model.requestDelayMs)}
 			/>
 			{() => {
 				const info = read(model.servedModelMismatch);
@@ -844,6 +867,37 @@ function errorPart(message: AssistantMessage, model: AssistantMessageModel): Err
 	};
 }
 
+function thinkingTokenTitle(tokens: number | undefined): string | undefined {
+	return tokens !== undefined && tokens > 0 ? `${formatNumber(tokens)} tokens` : undefined;
+}
+
+/** Native progress row shared by visible and hidden live thinking. */
+function LiveThinkingHead(props: {
+	key: string;
+	role?: string;
+	progress: () => { start?: number; tokens: number } | undefined;
+	now: () => number;
+	rate: () => number;
+}): JSXNode {
+	return (
+		<row key={props.key} role={props.role} gap="sm" title={() => thinkingTokenTitle(props.progress()?.tokens)}>
+			<spinner style="starburst" role="omp.thinking.spin" />
+			<text spans={[{ t: "Thinking…", s: "muted" }]} />
+			<elapsed
+				age={() => {
+					const start = props.progress()?.start;
+					return start === undefined ? 0 : Math.max(0, untrack(props.now) - start);
+				}}
+				format="short"
+			/>
+			{() => {
+				const rate = Math.round(props.rate() * 10) / 10;
+				return rate >= 0.05 && <rate value={rate} unit="tok/s" />;
+			}}
+		</row>
+	);
+}
+
 /** One part of the reply, kept by slot. */
 function ReplyPart(props: {
 	slot: string;
@@ -854,13 +908,25 @@ function ReplyPart(props: {
 	embedHost?: EmbedHost;
 	showFigureImages: () => boolean;
 	rate: () => number;
-	tone: () => TspTone | undefined;
 	thinkingRenderers: () => readonly AssistantThinkingRenderer[];
 	fleet: FleetView | undefined;
 }): JSXNode {
 	const initial = untrack(props.part);
 	const kind = initial?.kind;
 	const slot = props.slot;
+	if (kind === "spoken") {
+		return (
+			<text
+				key={slot}
+				role="omp.assistant.spoken"
+				wrap="word"
+				spans={() => {
+					const part = props.part();
+					return part?.kind === "spoken" ? [{ t: part.text, s: "accent em" }] : [];
+				}}
+			/>
+		);
+	}
 	if (kind === "text") {
 		const text = (): Extract<Part, { kind: "text" }> | undefined => {
 			const part = props.part();
@@ -881,7 +947,6 @@ function ReplyPart(props: {
 				stream={() => (text()?.stream ? true : undefined)}
 				// Held before it was trimmed: a second hold would take the finished row for a partial one.
 				prepared={() => (text()?.stream ? true : undefined)}
-				tone={props.tone}
 				term={() => ({
 					source: text()?.source,
 					chips: text()?.termChips,
@@ -964,16 +1029,26 @@ function ReplyPart(props: {
 			</col>
 		);
 	}
+	if (kind === "thinkingStatus") {
+		return (
+			<LiveThinkingHead
+				key={slot}
+				role="omp.thinking.live"
+				progress={() => {
+					const part = props.part();
+					return part?.kind === "thinkingStatus" ? part : undefined;
+				}}
+				now={props.now}
+				rate={props.rate}
+			/>
+		);
+	}
 	if (kind === "thinking") {
 		const thinking = (): ThinkingPart | undefined => {
 			const part = props.part();
 			return part?.kind === "thinking" ? part : undefined;
 		};
 		const live = (): boolean => thinking()?.live === true;
-		const title = (): string | undefined => {
-			const tokens = thinking()?.tokens ?? 0;
-			return tokens > 0 ? `${formatNumber(tokens)} tokens` : undefined;
-		};
 		return (
 			<section
 				key={slot}
@@ -984,34 +1059,23 @@ function ReplyPart(props: {
 					const took = thinking()?.took;
 					return took === undefined ? undefined : Math.max(0, Math.round(took));
 				}}
-				term={() => ({
-					hidden: thinking()?.hidden,
-					spaceAfter: thinking()?.spaceAfter,
-				})}
+				term={() => ({ spaceAfter: thinking()?.spaceAfter })}
 			>
 				{() =>
 					live() ? (
-						<row key="head" gap="sm" title={title}>
-							<spinner style="starburst" role="omp.thinking.spin" />
-							<text spans={[{ t: "Thinking…", s: "muted" }]} />
-							<elapsed
-								age={() => {
-									const start = thinking()?.start;
-									return start === undefined ? 0 : Math.max(0, untrack(props.now) - start);
-								}}
-								format="short"
-							/>
-							{() => {
-								const rate = Math.round(props.rate() * 10) / 10;
-								return rate >= 0.05 && <rate value={rate} unit="tok/s" />;
-							}}
-						</row>
+						<LiveThinkingHead key="head" progress={thinking} now={props.now} rate={props.rate} />
 					) : (
-						<text key="head" spans={() => [{ t: thoughtLabel(thinking()), s: "muted" }]} title={title} />
+						<text
+							key="head"
+							spans={() => [{ t: thoughtLabel(thinking()), s: "muted" }]}
+							title={() => thinkingTokenTitle(thinking()?.tokens)}
+						/>
 					)
 				}
 				<md
 					key="body"
+					// A thought's links stay as written, as in the terminal: no extension scheme is routed from it.
+					links={[]}
 					text={() => {
 						const part = thinking();
 						return part?.stream && !part.marks?.length

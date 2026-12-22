@@ -1,6 +1,6 @@
 {
 	"name": "@oh-my-pi/pi-coding-agent",
-	"version": "19.6.1",
+	"version": "19.8.9",
 	"description": "Coding agent CLI with read, bash, edit, write tools and session management",
 	"keywords": [
 		"agent",
@@ -37,6 +37,7 @@
 		"!src/export/html/template.js",
 		"!src/export/html/share-loader.js",
 		"dist/cli.js",
+		"dist/tool-views.js",
 		"dist/docs-index.generated.txt",
 		"dist/CHANGELOG-*.md",
 		"dist/*.node",
@@ -222,6 +223,14 @@
 		"./export/html/*": {
 			"types": "./src/export/html/*.ts",
 			"import": "./src/export/html/*.ts"
+		},
+		"./goals": {
+			"types": "./src/goals/index.ts",
+			"import": "./src/goals/index.ts"
+		},
+		"./goals/*": {
+			"types": "./src/goals/*.ts",
+			"import": "./src/goals/*.ts"
 		},
 		"./extensibility/*": {
 			"types": "./src/extensibility/*.ts",
@@ -569,8 +578,9 @@
 		"format-prompts": "bun scripts/format-prompts.ts",
 		"gen:export-viewer": "bun --cwd=../collab-web run gen:export-viewer",
 		"gen:bundle": "bun scripts/bundle-dist.ts",
+		"gen:tool-views": "bun --cwd=../collab-web run gen:tool-views",
 		"gen:rpc": "bun scripts/gen-rpc/index.ts",
-		"prepack": "bun run gen:export-viewer && bun run gen:bundle",
+		"prepack": "bun run gen:export-viewer && bun run gen:bundle && bun run gen:tool-views",
 		"bench:guard": "bun scripts/bench-guard.ts"
 	},
 	"dependencies": {
