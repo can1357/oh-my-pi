@@ -46,17 +46,22 @@ function isFileTouching(tool: unknown): tool is FileTouchingTool {
 }
 
 /**
- * A tool whose matcher hooks (`matcherEntries`, `matcherSections`) answer for some calls by which files exist, so a
- * gate reads them only once the batch's earlier calls have run.
+ * A tool whose calls' files depend on which files exist, so a gate reads its matcher hooks (`matcherEntries`,
+ * `matcherSections`) only once the batch's earlier calls that can change the answer have run
+ * ({@link settleDiskMatches}).
  */
 export interface DiskMatchingTool {
-	/** Whether the matcher hooks' answer for `args` depends on the files on disk. */
+	/** Whether files that `args` does not name decide what the call matches: any earlier write can then change it. */
 	matchesByDisk(args: unknown): boolean;
+	/**
+	 * The files the call writes under another path than `args` spells, each with that path. The matcher hooks report
+	 * the spelled path.
+	 */
+	recoveredPaths(args: unknown): Promise<readonly { path: string; file: string }[]>;
 }
 
-/** Whether `tool` is a {@link DiskMatchingTool} whose matcher hooks read the disk for `args`. */
-export function matchesByDisk(tool: unknown, args: unknown): boolean {
-	return (tool as Partial<DiskMatchingTool> | undefined)?.matchesByDisk?.(args) === true;
+export function isDiskMatching(tool: unknown): tool is DiskMatchingTool {
+	return typeof (tool as Partial<DiskMatchingTool> | undefined)?.matchesByDisk === "function";
 }
 
 /**
@@ -103,6 +108,24 @@ export function fileOrder(
 		const theirs = call.tool.touchedFiles(call.args);
 		return theirs === undefined || filesOverlap(files, theirs);
 	};
+}
+
+/**
+ * Waits for the earlier calls of the batch (offered through `earlier`) that can change which files a call of `tool`
+ * with `args` matches. Resolves with whether it waited, after which results computed before are stale.
+ */
+export async function settleDiskMatches(
+	tool: DiskMatchingTool,
+	args: unknown,
+	earlier: ((matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined) | undefined,
+): Promise<boolean> {
+	if (!earlier) return false;
+	// The calls the write itself follows can remove a file it names, so look at the disk after them.
+	const own = earlier(fileOrder("write", isFileTouching(tool) ? tool.touchedFiles(args) : undefined));
+	if (own) await own;
+	const others = tool.matchesByDisk(args) ? earlier(({ effect }) => effect !== "read") : undefined;
+	if (others) await others;
+	return own !== undefined || others !== undefined;
 }
 
 /**

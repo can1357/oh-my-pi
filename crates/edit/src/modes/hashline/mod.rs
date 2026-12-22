@@ -25,7 +25,7 @@ use self::{
 	types::FileOp,
 };
 use crate::{
-	engine::{EditMode, FileOpIntent, Inspection, ModeEngine, PreviewFile, StagedFile},
+	engine::{EditMode, FileOpIntent, Inspection, ModeEngine, PreviewFile, Resolved, StagedFile},
 	error::EditError,
 	files::FileSource,
 	path_policy::PathRoots,
@@ -94,6 +94,30 @@ impl ModeEngine for HashlineEngine {
 
 	fn inspect_in(&self, args: &ArgSnapshot, roots: PathRoots<'_>) -> Inspection {
 		inspect_input(args.input.as_deref().unwrap_or_default(), Some(roots.cwd))
+	}
+
+	fn resolve_targets(
+		&self,
+		args: &ArgSnapshot,
+		files: &mut dyn FileSource,
+		store: &EditStore,
+	) -> Vec<(String, Resolved)> {
+		let input = args.input.as_deref().unwrap_or_default();
+		let Ok(patch) =
+			Patch::parse(input, &SplitOptions { cwd: Some(&files.policy().cwd), path: None })
+		else {
+			return Vec::new();
+		};
+		patch
+			.sections
+			.iter()
+			.filter_map(|section| {
+				let initial = files.resolve(&section.path, false).ok()?;
+				let recovered = patcher::recover_target(section, &initial, files, store).ok()?;
+				let resolved = recovered.map_or(initial, |(_, resolved)| resolved);
+				Some((section.path.clone(), resolved))
+			})
+			.collect()
 	}
 }
 

@@ -702,6 +702,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					tool: this.tool,
 					args: resolvedArgs,
 					judgmentArgs: observableArgs,
+					sanitizeText: secrets?.sanitizeText,
 					refusalRun: context?.refusalRun,
 					tier: resolved.tier,
 					prompted,

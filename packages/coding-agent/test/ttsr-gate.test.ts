@@ -88,7 +88,7 @@ async function gateAtDeadline(coordinator: TtsrCoordinator, call: GatedCall): Pr
 	return Promise.race([gated, nextTurn()]);
 }
 
-function editTool(mode: "apply_patch" | "hashline", cwd: string): AgentTool {
+function editTool(mode: ConstructorParameters<typeof EditTool>[1], cwd: string): AgentTool {
 	const session = { cwd, settings: Settings.isolated(), getSessionFile: () => null };
 	return new EditTool(session as unknown as ToolSession, mode) as AgentTool;
 }
@@ -102,6 +102,47 @@ function patchAddingLineAnd(...sections: string[]) {
 	return {
 		input: ["*** Begin Patch", "*** Update File: src/a.ts", "@@", "+// x", ...sections, "*** End Patch"].join("\n"),
 	};
+}
+
+/**
+ * Runs an edit call through the extension wrapper with the gate in its tool guard: "ran", or the error it ended with.
+ * `earlierBash` is a bash call before it in the same batch, which takes effect only once the edit waits for it.
+ */
+async function runGatedEdit(
+	{
+		edit,
+		coordinator,
+		settings,
+		cwd,
+	}: {
+		edit: AgentTool;
+		coordinator: TtsrCoordinator;
+		settings: Settings;
+		cwd: string;
+	},
+	args: Record<string, unknown>,
+	earlierBash?: () => Promise<void>,
+): Promise<string> {
+	const runner = new ExtensionRunner([], new ExtensionRuntime(), cwd, SessionManager.inMemory(), {} as ModelRegistry);
+	runner.setToolGuard(guardOver(coordinator, settings));
+	const wrapped = new ExtensionToolWrapper(edit, runner) as ExtensionToolWrapper<any>;
+	const earlier: EarlierToolCall = { id: "call-1", name: "bash", args: {}, tool: bash, effect: "exec" };
+	let settled: Promise<void> | undefined;
+	const toolCall = earlierBash && {
+		batchId: "batch-1",
+		index: 1,
+		total: 2,
+		toolCalls: [
+			{ id: "call-1", name: "bash" },
+			{ id: "call-2", name: "edit" },
+		],
+		earlierSettled: (matches: (call: EarlierToolCall) => boolean) =>
+			matches(earlier) ? (settled ??= earlierBash()) : undefined,
+	};
+	return wrapped.execute("call-2", args, undefined, undefined, { settings, toolCall } as AgentToolContext).then(
+		() => "ran",
+		(error: Error) => error.message,
+	);
 }
 
 function guardOver(coordinator: TtsrCoordinator, settings: Settings, stops: string[] = []): ToolGuard {
@@ -702,46 +743,109 @@ describe("TTSR gate rules", () => {
 		it("[gate-39] judges a move on the files the batch's earlier calls leave", async () => {
 			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
 			const { edit, coordinator } = moveGate("apply_patch", settings);
-			const runner = new ExtensionRunner(
-				[],
-				new ExtensionRuntime(),
-				cwd,
-				SessionManager.inMemory(),
-				{} as ModelRegistry,
-			);
-			runner.setToolGuard(guardOver(coordinator, settings));
-			const wrapped = new ExtensionToolWrapper(edit, runner) as ExtensionToolWrapper<any>;
-			// `rm a.ts` runs once the edit waits for it; the edit then recovers its missing a.ts to src/a.ts.
-			const rm: EarlierToolCall = {
-				id: "call-1",
-				name: "bash",
-				args: { command: "rm a.ts" },
-				tool: bash,
-				effect: "exec",
-			};
-			let removed: Promise<void> | undefined;
-			const toolCall = {
-				batchId: "batch-1",
-				index: 1,
-				total: 2,
-				toolCalls: [
-					{ id: "call-1", name: "bash" },
-					{ id: "call-2", name: "edit" },
-				],
-				earlierSettled: (matches: (call: EarlierToolCall) => boolean) =>
-					matches(rm) ? (removed ??= fs.rm(path.join(cwd, "a.ts"))) : undefined,
-			};
 			const args = { input: patchMoving("a.ts", "src/a.ts").join("\n") };
 
-			const outcome = await wrapped
-				.execute("call-2", args, undefined, undefined, { settings, toolCall } as AgentToolContext)
-				.then(
-					() => "ran",
-					(error: Error) => error.message,
-				);
+			// `rm a.ts` runs once the edit waits for it; the edit then recovers its missing a.ts to src/a.ts.
+			const outcome = await runGatedEdit({ edit, coordinator, settings, cwd }, args, () =>
+				fs.rm(path.join(cwd, "a.ts")),
+			);
 
 			expect(await Bun.file(path.join(cwd, "src/guarded.ts")).exists()).toBe(false);
 			expect(outcome).toContain("no-drop guidance");
+		});
+	});
+
+	describe("on a file a missing path is recovered to", () => {
+		let cwd: string;
+
+		beforeEach(async () => {
+			cwd = await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-recovered-"));
+			await Bun.write(path.join(cwd, "src/guarded.ts"), "export const a = 1;\n");
+		});
+
+		afterEach(() => fs.rm(cwd, { recursive: true, force: true }));
+
+		/** An edit of `guarded.ts` from `a = 1` to `a = 2`, as each mode writes it. */
+		const edits = {
+			apply_patch: {
+				input: [
+					"*** Begin Patch",
+					"*** Update File: guarded.ts",
+					"@@",
+					"-export const a = 1;",
+					"+export const a = 2;",
+					"*** End Patch",
+				].join("\n"),
+			},
+			patch: {
+				path: "guarded.ts",
+				edits: [{ op: "update", diff: "@@\n-export const a = 1;\n+export const a = 2;" }],
+			},
+			replace: { path: "guarded.ts", old_string: "a = 1", new_string: "a = 2" },
+			sloppy: {
+				input: ["@@:open guarded.ts", "@@:find", "export const a = 1;", "@@:rep", "export const a = 2;"].join("\n"),
+			},
+			hashline: { input: "[guarded.ts#ABCD]\nPUT 1.=1:\n+export const a = 2;" },
+		};
+		const recovering = ["apply_patch", "patch", "replace", "sloppy"] as const;
+		const guarded = () => Bun.file(path.join(cwd, "src/guarded.ts")).text();
+		const gateOver = (mode: keyof typeof edits) => {
+			const edit = editTool(mode, cwd);
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			const rule = judgedRule("frozen", {
+				gate: "before",
+				question: "Does this change the constant?",
+				scope: ["tool:edit"],
+				globs: ["src/guarded.ts"],
+			});
+			return {
+				edit,
+				settings,
+				cwd,
+				coordinator: setup([rule], contentJudge("a = 2"), settings, [edit]).coordinator,
+			};
+		};
+
+		it.each(recovering)("[gate-40] judges it before %s mode writes to it, and names it", async mode => {
+			const outcome = await runGatedEdit(gateOver(mode), edits[mode]);
+
+			expect(await guarded()).toBe("export const a = 1;\n");
+			expect(outcome).toContain("frozen guidance");
+			expect(outcome).toContain("`src/guarded.ts`");
+		});
+
+		it.each(recovering)(
+			"[gate-41] judges it in %s mode when an earlier call of the batch removes the named file",
+			async mode => {
+				const named = path.join(cwd, "guarded.ts");
+				await Bun.write(named, "export const a = 1;\n");
+
+				const outcome = await runGatedEdit(gateOver(mode), edits[mode], () => fs.rm(named));
+
+				expect(await guarded()).toBe("export const a = 1;\n");
+				expect(outcome).toContain("frozen guidance");
+			},
+		);
+
+		it.each(recovering)("[gate-42] leaves an ambiguous path to %s mode, which edits neither file", async mode => {
+			await Bun.write(path.join(cwd, "other/guarded.ts"), "export const a = 1;\n");
+			const { edit, coordinator, ...rest } = gateOver(mode);
+
+			expect(await coordinator.gateToolCall({ tool: edit, args: edits[mode], toolCallId: "call-1" })).toEqual({
+				covered: false,
+			});
+			await runGatedEdit({ edit, coordinator, ...rest }, edits[mode]);
+			expect(await guarded()).toBe("export const a = 1;\n");
+		});
+
+		it("[gate-43] does not cover a hashline edit of a missing path, which is never recovered to it", async () => {
+			const { edit, coordinator, ...rest } = gateOver("hashline");
+
+			expect(await coordinator.gateToolCall({ tool: edit, args: edits.hashline, toolCallId: "call-1" })).toEqual({
+				covered: false,
+			});
+			await runGatedEdit({ edit, coordinator, ...rest }, edits.hashline);
+			expect(await guarded()).toBe("export const a = 1;\n");
 		});
 	});
 

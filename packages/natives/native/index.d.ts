@@ -370,6 +370,18 @@ export declare class EditSession {
    * model-facing message.
    */
   apply(request: EditApplyRequest, writer: (error: Error | null, request: EditWriteRequest) => Promise<EditWriteResponse>): Promise<EditApplyOutcome>
+  /**
+   * The paths the arguments edit that are missing on disk, so that the edit
+   * recovers them to another file if just one below the working directory
+   * ends with them. Looks the paths up without searching for that file.
+   */
+  missingTargets(): Array<string>
+  /**
+   * The files the edit writes under another path than the arguments spell,
+   * found by the recovery `apply` uses. Searches the working directory only
+   * for paths that are missing, and changes nothing.
+   */
+  recoveredTargets(): Promise<Array<EditRecoveredTarget>>
   /** Stop the preview pump and release buffers. */
   close(): void
 }
@@ -3115,6 +3127,14 @@ export interface EditPreviewBatch {
   /** False for the final untrimmed pass after `finish()`. */
   streaming: boolean
   files: Array<EditFilePreview>
+}
+
+/** A file an edit writes under another path than its arguments spell. */
+export interface EditRecoveredTarget {
+  /** The path as the arguments spell it. */
+  path: string
+  /** The file written, relative to the working directory when it is below it. */
+  file: string
 }
 
 /** Host answer for one internal URL (`resolveUrl`). */

@@ -865,6 +865,40 @@ impl ModeEngine for ApplyPatchEngine {
 	fn inspect_in(&self, args: &ArgSnapshot, roots: PathRoots<'_>) -> Inspection {
 		inspect_entries(args.input.as_deref().unwrap_or_default(), Some(roots))
 	}
+
+	fn resolve_targets(
+		&self,
+		args: &ArgSnapshot,
+		files: &mut dyn FileSource,
+		_store: &EditStore,
+	) -> Vec<(String, Resolved)> {
+		let Ok(entries) = parse_apply_patch(args.input.as_deref().unwrap_or_default()) else {
+			return Vec::new();
+		};
+		// Later sections resolve against what earlier ones leave, as in `stage`:
+		// a path the patch itself added or removed is never recovered.
+		let mut files = VirtualFiles { source: files, state: HashMap::new() };
+		let mut targets = Vec::with_capacity(entries.len());
+		for entry in entries {
+			let Ok(resolved) = files.resolve(&entry.path, entry.op != Operation::Create) else {
+				continue;
+			};
+			let leaves = entry.op == Operation::Delete || entry.rename.is_some();
+			files.state.insert(
+				resolved.location.canonical_key(),
+				(!leaves).then(|| VirtualFile::Raw(String::new())),
+			);
+			if let Some(rename) = &entry.rename
+				&& let Ok(destination) = files.resolve(rename, false)
+			{
+				files
+					.state
+					.insert(destination.location.canonical_key(), Some(VirtualFile::Raw(String::new())));
+			}
+			targets.push((entry.path, resolved));
+		}
+		targets
+	}
 }
 
 #[cfg(test)]

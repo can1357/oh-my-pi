@@ -228,6 +228,33 @@ export class TtsrToolInspector {
 		return outputs.map(output => ({ output, judged: { content, context: output.context, subject } }));
 	}
 
+	/**
+	 * `output` once the call's `recovered` files are known: one about a path the edit recovers to another file also
+	 * matches as that file, which its subject then names, masked by `sanitizeText`.
+	 */
+	withRecoveredFiles(
+		{ output, judged }: GateOutput,
+		recovered: readonly { path: string; file: string }[],
+		sanitizeText: ((text: string) => string) | undefined,
+	): GateOutput {
+		const filePaths = output.context.filePaths ?? [];
+		const files = recovered
+			.filter(({ path }) => this.#normalizePathCandidates(path).some(candidate => filePaths.includes(candidate)))
+			.map(({ file }) => file);
+		if (files.length === 0) return { output, judged };
+		const written = files.map(file => `\`${sanitizeText?.(file) ?? file}\``).join(", ");
+		return {
+			output: {
+				...output,
+				context: {
+					...output.context,
+					filePaths: [...filePaths, ...files.flatMap(file => this.#normalizePathCandidates(file))],
+				},
+			},
+			judged: { ...judged, subject: `${judged.subject} (writes ${written})` },
+		};
+	}
+
 	#gateOutputs(toolCall: ToolCall, tool: TtsrTool): TtsrOutput[] {
 		const entries = this.entries(toolCall, tool);
 		const context = this.matchContext(toolCall, 0, tool);

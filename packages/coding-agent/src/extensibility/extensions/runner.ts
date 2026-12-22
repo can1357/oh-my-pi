@@ -185,6 +185,8 @@ export interface ToolGuardCall {
 	args: unknown;
 	/** What a judge may see of `args`, configured secrets masked; `args` when unset. */
 	judgmentArgs?: unknown;
+	/** Masks configured secrets in other text a judge is shown about the call; unset when there are none. */
+	sanitizeText?: (text: string) => string;
 	/** The run the call belongs to; the session's own when unset. */
 	refusalRun?: RefusalRun;
 	tier: ToolTier;

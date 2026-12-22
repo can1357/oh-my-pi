@@ -639,6 +639,15 @@ async fn resolve_misses(
 	progressed
 }
 
+/// A file an edit writes under another path than its arguments spell.
+#[napi(object)]
+pub struct EditRecoveredTarget {
+	/// The path as the arguments spell it.
+	pub path: String,
+	/// The file written, relative to the working directory when it is below it.
+	pub file: String,
+}
+
 /// One edit tool call's streaming session.
 #[napi]
 pub struct EditSession {
@@ -792,6 +801,42 @@ impl EditSession {
 				is_error:   true,
 			},
 		})
+	}
+
+	/// The paths the arguments edit that are missing on disk, so that the edit
+	/// recovers them to another file if just one below the working directory
+	/// ends with them. Looks the paths up without searching for that file.
+	#[napi]
+	pub fn missing_targets(&self) -> Result<Vec<String>> {
+		let mut session = self.shared.session.try_lock().map_err(reason)?;
+		self.shared.drain_into(&mut session);
+		session.recovered_targets();
+		Ok(session.take_recovery_misses())
+	}
+
+	/// The files the edit writes under another path than the arguments spell,
+	/// found by the recovery `apply` uses. Searches the working directory only
+	/// for paths that are missing, and changes nothing.
+	#[napi]
+	pub async fn recovered_targets(&self) -> Vec<EditRecoveredTarget> {
+		let shared = Arc::clone(&self.shared);
+		let mut session = shared.session.lock().await;
+		shared.drain_into(&mut session);
+		// Every pass follows newly answered paths, and an answered path never
+		// misses again.
+		loop {
+			let targets = session.recovered_targets();
+			let missing = session.take_recovery_misses();
+			if missing.is_empty() {
+				return targets
+					.into_iter()
+					.map(|(path, file)| EditRecoveredTarget { path, file: file.display })
+					.collect();
+			}
+			for (authored, answer) in recover_all(&shared.cwd, missing).await {
+				session.provide_recovery(authored, answer);
+			}
+		}
 	}
 
 	/// Stop the preview pump and release buffers.

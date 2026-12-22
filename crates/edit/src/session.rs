@@ -267,6 +267,20 @@ impl Session {
 		self.files.take_recovery_misses()
 	}
 
+	/// The files the arguments edit under another path than the one they spell,
+	/// as `(authored, file)`: staging recovers a missing path to a file that
+	/// exists. Stages and reads nothing. Paths still missing without a recovery
+	/// answer are left for [`Self::take_recovery_misses`].
+	pub fn recovered_targets(&mut self) -> Vec<(String, Resolved)> {
+		self.files.clear();
+		let snapshot = self.args.snapshot();
+		let mut targets = self
+			.engine
+			.resolve_targets(&snapshot, &mut self.files, &self.store);
+		targets.retain(|(authored, file)| file.display != *authored);
+		targets
+	}
+
 	/// Enter the apply phase (idempotent) and list the internal URL targets
 	/// the finished arguments name — section paths and move destinations,
 	/// deduped in payload order — so the host can answer them all in one
@@ -639,9 +653,13 @@ mod tests {
 	}
 
 	fn patch_session(root: &std::path::Path, input: &str) -> Session {
+		session_for(root, EditMode::ApplyPatch, &serde_json::json!({ "input": input }))
+	}
+
+	fn session_for(root: &std::path::Path, mode: EditMode, args: &serde_json::Value) -> Session {
 		let config = SessionConfig {
-			mode:               EditMode::ApplyPatch,
-			policy:             PathPolicy {
+			mode,
+			policy: PathPolicy {
 				cwd:                  root.to_owned(),
 				home_dir:             root.to_owned(),
 				url_schemes:          Vec::new(),
@@ -650,14 +668,14 @@ mod tests {
 				plan_active:          false,
 				block_auto_generated: false,
 			},
-			allow_fuzzy:        true,
-			fuzzy_threshold:    0.95,
+			allow_fuzzy: true,
+			fuzzy_threshold: 0.95,
 			enforce_seen_lines: false,
-			max_columns:        0,
-			raw_input:          false,
+			max_columns: 0,
+			raw_input: false,
 		};
 		let mut session = Session::new(config, EditStore::new());
-		session.set_args_json(&serde_json::json!({ "input": input }).to_string());
+		session.set_args_json(&args.to_string());
 		session.finish();
 		session
 	}
@@ -708,6 +726,86 @@ mod tests {
 		assert_eq!(session.apply_recovery_misses(), ["src/a.ts"]);
 		session.provide_recovery("src/a.ts".to_owned(), Some(answer));
 		assert!(session.apply_recovery_misses().is_empty());
+	}
+
+	/// The recovered targets once every miss is answered with `deep/<path>`,
+	/// after the misses themselves.
+	fn targets_of(mode: EditMode, args: &serde_json::Value) -> (Vec<String>, Vec<(String, String)>) {
+		let tmp = tempfile::tempdir().unwrap();
+		std::fs::write(tmp.path().join("here.ts"), "old\n").unwrap();
+		let mut session = session_for(tmp.path(), mode, args);
+		assert!(session.recovered_targets().is_empty());
+		let missed = session.take_recovery_misses();
+		for authored in &missed {
+			let display = format!("deep/{authored}");
+			let location = tmp.path().join(&display).into();
+			session.provide_recovery(authored.clone(), Some(Resolved { location, display }));
+		}
+		let targets = session.recovered_targets();
+		assert!(session.take_recovery_misses().is_empty());
+		(
+			missed,
+			targets
+				.into_iter()
+				.map(|(path, file)| (path, file.display))
+				.collect(),
+		)
+	}
+
+	#[test]
+	fn only_paths_an_edit_needs_to_exist_are_recovered_targets() {
+		use serde_json::json;
+		let recovered = (vec!["a.ts".to_owned()], vec![("a.ts".to_owned(), "deep/a.ts".to_owned())]);
+		let literal = (Vec::new(), Vec::new());
+		let update = json!({ "op": "update", "diff": "@@\n-old\n+new" });
+		let create = json!({ "op": "create", "diff": "new" });
+		for (mode, args, expected) in [
+			(EditMode::Patch, json!({ "path": "a.ts", "edits": [update] }), &recovered),
+			(EditMode::Patch, json!({ "path": "here.ts", "edits": [update] }), &literal),
+			(EditMode::Patch, json!({ "path": "a.ts", "edits": [create, update] }), &literal),
+			(
+				EditMode::Replace,
+				json!({ "path": "a.ts", "old_string": "old", "new_string": "new" }),
+				&recovered,
+			),
+			(
+				EditMode::Sloppy,
+				json!({ "input": "@@:open a.ts\n@@:find\nold\n@@:rep\nnew" }),
+				&recovered,
+			),
+			(
+				EditMode::Sloppy,
+				json!({ "input": "*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** End Patch" }),
+				&literal,
+			),
+			(EditMode::Hashline, json!({ "input": "[a.ts#ABCD]\nPUT 1.=1:\n+new" }), &literal),
+		] {
+			assert_eq!(&targets_of(mode, &args), expected, "{mode:?} {args}");
+		}
+	}
+
+	#[test]
+	fn apply_patch_recovers_no_path_the_patch_itself_added_or_removed() {
+		let patch = |sections: &str| serde_json::json!({ "input": format!("*** Begin Patch\n{sections}\n*** End Patch") });
+		let update = |path: &str| format!("*** Update File: {path}\n@@\n-old\n+new");
+		for sections in [
+			format!("*** Add File: a.ts\n+old\n{}", update("a.ts")),
+			format!("*** Delete File: here.ts\n{}", update("here.ts")),
+			format!("*** Update File: here.ts\n*** Move to: a.ts\n{}", update("a.ts")),
+		] {
+			assert_eq!(
+				targets_of(EditMode::ApplyPatch, &patch(&sections)),
+				(vec![], vec![]),
+				"{sections}"
+			);
+		}
+		let mixed = format!("{}\n{}\n*** Delete File: b.ts", update("here.ts"), update("a.ts"));
+		let (missed, targets) = targets_of(EditMode::ApplyPatch, &patch(&mixed));
+		assert_eq!(missed, ["a.ts", "b.ts"]);
+		assert_eq!(targets, [
+			("a.ts".to_owned(), "deep/a.ts".to_owned()),
+			("b.ts".to_owned(), "deep/b.ts".to_owned()),
+		]);
 	}
 
 	#[test]

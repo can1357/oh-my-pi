@@ -818,6 +818,12 @@ async fn coding_agent_hashline_executor_cases_run_through_session() {
 		.record(&canonical_key(&artifact).into(), source, None);
 	let args =
 		json!({ "input": format!("[cfg-module-hygiene-plan.md#{tag}]\nPUT 4.=4:\n+- new\n") });
+	let mut session = plan.session();
+	session.set_args_json(&args.to_string());
+	session.finish();
+	let [(authored, file)] = session.recovered_targets().try_into().expect("one target");
+	assert_eq!(authored, "cfg-module-hygiene-plan.md");
+	assert_eq!(file.location, artifact.clone().into());
 	let outcome = plan
 		.apply_json(&args, &common::DiskWriter::default())
 		.await

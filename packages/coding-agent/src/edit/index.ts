@@ -49,7 +49,7 @@ import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
 import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
 import type { ToolSession } from "../tools";
 import { routeWriteThroughBridge } from "../tools/acp-bridge";
-import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "../tools/earlier-calls";
+import { type DiskMatchingTool, earlierCalls, type FileTouchingTool, fileWriteOrder } from "../tools/earlier-calls";
 import { approvalTargetKey } from "../tools/approval-targets";
 import { strictestApproval, truncateForPrompt } from "../tools/approval";
 import {
@@ -567,7 +567,7 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 	return Buffer.from(left.buffer, left.byteOffset, left.byteLength).equals(right);
 }
 
-export class EditTool implements AgentTool<TInput>, FileTouchingTool {
+export class EditTool implements AgentTool<TInput>, FileTouchingTool, DiskMatchingTool {
 	readonly name = "edit";
 	readonly label = "Edit";
 	readonly loadMode = "essential";
@@ -731,9 +731,38 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return sections.length > 0 ? sections : undefined;
 	}
 
-	/** What an apply_patch move carries depends on which of the payload's paths exist: a missing one may be recovered to another. */
+	/**
+	 * A path missing on disk may be recovered to another file, and what an apply_patch move carries depends on which of
+	 * the payload's paths exist.
+	 */
 	matchesByDisk(args: unknown): boolean {
-		return this.mode === "apply_patch" && this.#inspect(args).fileOps.some(op => op.kind === "move");
+		if (this.#magic) return false;
+		if (this.mode === "apply_patch" && this.#inspect(args).fileOps.some(op => op.kind === "move")) return true;
+		const probe = this.#probe(args);
+		try {
+			return probe.missingTargets().length > 0;
+		} finally {
+			probe.close();
+		}
+	}
+
+	async recoveredPaths(args: unknown): Promise<readonly { path: string; file: string }[]> {
+		// Described changes are applied to the file they name, or fail.
+		if (this.#magic) return [];
+		const probe = this.#probe(args);
+		try {
+			return await probe.recoveredTargets();
+		} finally {
+			probe.close();
+		}
+	}
+
+	/** A native session holding `args`, for looking up its targets the way the edit does; the caller closes it. */
+	#probe(args: unknown): EditSession {
+		const { native } = this.#openSession(false);
+		native.setArgsJson(JSON.stringify(args ?? {}));
+		native.finish();
+		return native;
 	}
 
 	openArgStream(init: AgentToolArgStreamInit): AgentToolArgStream {

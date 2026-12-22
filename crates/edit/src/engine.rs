@@ -302,4 +302,32 @@ pub trait ModeEngine: Send + Sync {
 	fn inspect_in(&self, args: &ArgSnapshot, _roots: PathRoots<'_>) -> Inspection {
 		self.inspect(args)
 	}
+
+	/// The file [`Self::stage`] resolves each path it edits in place to, as
+	/// `(authored, file)`, without staging or reading any. A path that fails to
+	/// resolve is left out; a missing one the host has not answered yet is
+	/// recorded in `files` and resolves as authored.
+	fn resolve_targets(
+		&self,
+		args: &ArgSnapshot,
+		files: &mut dyn FileSource,
+		_store: &EditStore,
+	) -> Vec<(String, Resolved)> {
+		resolve_each(self.inspect(args).paths, true, files)
+	}
+}
+
+/// `(authored, file)` for each of `paths` that resolves.
+pub(crate) fn resolve_each(
+	paths: Vec<String>,
+	must_exist: bool,
+	files: &mut dyn FileSource,
+) -> Vec<(String, Resolved)> {
+	paths
+		.into_iter()
+		.filter_map(|path| {
+			let resolved = files.resolve(&path, must_exist).ok()?;
+			Some((path, resolved))
+		})
+		.collect()
 }

@@ -1942,6 +1942,31 @@ impl ModeEngine for PatchEngine {
 		}])
 	}
 
+	fn resolve_targets(
+		&self,
+		args: &ArgSnapshot,
+		files: &mut dyn FileSource,
+		_store: &EditStore,
+	) -> Vec<(String, Resolved)> {
+		let Some(path) = args.path.as_ref() else {
+			return Vec::new();
+		};
+		// As in `stage`, the first operation decides whether the file must exist.
+		let Some(first) = args
+			.edits
+			.iter()
+			.find(|entry| entry.closed || args.complete)
+		else {
+			return Vec::new();
+		};
+		let Ok(op) = Operation::parse(first.op.as_deref()) else {
+			return Vec::new();
+		};
+		files
+			.resolve(path, op != Operation::Create)
+			.map_or_default(|resolved| vec![(path.clone(), resolved)])
+	}
+
 	fn inspect(&self, args: &ArgSnapshot) -> Inspection {
 		let Some(path) = args.path.as_ref().filter(|path| !path.is_empty()) else {
 			return Inspection::default();

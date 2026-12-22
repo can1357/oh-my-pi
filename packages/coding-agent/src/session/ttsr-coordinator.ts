@@ -35,7 +35,7 @@ import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { t
 import ttsrProseNoticeTemplate from "../prompts/system/ttsr-prose-notice.md" with { type: "text" };
 import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" with { type: "text" };
 import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type: "text" };
-import { matchesByDisk } from "../tools/earlier-calls";
+import { isDiskMatching, settleDiskMatches } from "../tools/earlier-calls";
 import type { GateVerdict } from "../tools/tool-guard";
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
@@ -93,7 +93,10 @@ interface OutputVerdict {
 }
 
 /** What a gate judges of one call: its tool, arguments and id, the name the model called it by, and its batch's earlier calls. */
-export type GatedCall = Pick<ToolGuardCall, "toolCallId" | "tool" | "args" | "judgmentArgs" | "name" | "earlier">;
+export type GatedCall = Pick<
+	ToolGuardCall,
+	"toolCallId" | "tool" | "args" | "judgmentArgs" | "name" | "earlier" | "sanitizeText"
+>;
 
 /** Capabilities the TTSR coordinator borrows from its owning session. */
 export interface TtsrCoordinatorHost {
@@ -749,15 +752,16 @@ export class TtsrCoordinator {
 	 * When the judge is off, fails, outlasts `ttsr.gateTimeoutMs`, answers no probability in 0..1 or
 	 * can read only part of the call, each rule's `onJudgeError` decides. Rejects when `signal` aborts
 	 * the gate at any point: an aborted call is neither refused nor run. A call matched by the files on
-	 * disk is judged once the earlier calls of its batch that can change them have run; that wait is not timed.
+	 * disk is judged once the earlier calls of its batch that can change them have run, on the files it
+	 * writes as well as the paths it spells; neither that wait nor finding those files is timed.
 	 */
 	async gateToolCall(call: GatedCall, signal?: AbortSignal): Promise<GateVerdict> {
 		const manager = this.#manager;
 		if (!manager?.hasGateRules()) return { covered: false };
-		if (isRecord(call.args) && matchesByDisk(call.tool, call.args)) {
-			const earlier = call.earlier?.(({ effect }) => effect !== "read");
-			if (earlier) {
-				await earlier;
+		let recovered: readonly { path: string; file: string }[] = [];
+		const { tool } = call;
+		if (isRecord(call.args) && isDiskMatching(tool)) {
+			if (await settleDiskMatches(tool, call.args, call.earlier)) {
 				// Inspections are memoized per arguments object, and approval already made one: copies are inspected anew.
 				const args = { ...call.args };
 				const { judgmentArgs } = call;
@@ -767,6 +771,8 @@ export class TtsrCoordinator {
 					judgmentArgs: judgmentArgs !== call.args && isRecord(judgmentArgs) ? { ...judgmentArgs } : args,
 				};
 			}
+			const { args } = call;
+			recovered = await untilAborted(signal, () => tool.recoveredPaths(args));
 		}
 		const toolCall: ToolCall = {
 			type: "toolCall",
@@ -784,6 +790,7 @@ export class TtsrCoordinator {
 		const verdicts = await Promise.all(
 			this.#inspector
 				.gateOutputs(toolCall, call.tool, call.judgmentArgs)
+				.map(output => this.#inspector.withRecoveredFiles(output, recovered, call.sanitizeText))
 				.map(output => this.#gateOutput(manager, output, signal, deadline, toolAliases)),
 		);
 		// Prefiltering or a judge-less rule settles without waiting on the signal: an abort in
