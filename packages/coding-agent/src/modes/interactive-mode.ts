@@ -5417,7 +5417,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const excerpt = planSaveTitleExcerpt(planContent);
 		if (excerpt) {
 			void this.session
-				.generateTitle(excerpt, PLAN_FILENAME_SYSTEM_PROMPT)
+				.generateTitle(excerpt, PLAN_FILENAME_SYSTEM_PROMPT, undefined, "outside")
 				.then(generatedTitle => {
 					if (!generatedTitle) return;
 					suggestedPath = planSaveFileName(generatedTitle);
@@ -5929,6 +5929,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				images: input?.images,
 				richText: input?.richText,
 				propagateErrors: true,
+				origin: "outside",
 			});
 			return true;
 		}

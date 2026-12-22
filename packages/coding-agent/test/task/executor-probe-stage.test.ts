@@ -5,7 +5,9 @@
  * them), a probe that resolves after the terminal `yield` keeps the bar at 99%
  * and the stage unchanged, and every finished tool call reaches
  * `onToolResult` with its intent and result text (the task job's `tools`
- * widget source).
+ * widget source). The spawn's tiny-model label waits while the spawning
+ * session's accepted refusal holds: the run publishes no `description`, so its
+ * row shows the agent id and the assignment, as when no label came back.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -14,6 +16,7 @@ import * as probeModule from "@oh-my-pi/pi-coding-agent/task/completion-probe";
 import { runSubprocess, type SubagentToolResult } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as titleGenerator from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { childSessionDefaults, executorOptions, mockCreateAgentSession, sessionEvents } from "../helpers/Ucodingagen10";
 
@@ -114,5 +117,51 @@ describe("executor completion-probe stage and tool results", () => {
 			{ tool: "bash", intent: "run the decoder bench", text: "BENCH tok_s=182\nBENCH tok_s=186", isError: false },
 			{ tool: "yield", intent: undefined, text: "Result submitted.", isError: false },
 		]);
+	});
+});
+
+describe("executor task label under the spawning session's refusal", () => {
+	const LABEL = "Investigate the shutdown hang";
+
+	afterEach(() => vi.restoreAllMocks());
+
+	/** Runs one spawn whose label the spawning session holds per `held`; returns its label requests and descriptions. */
+	async function spawnLabeled(held: () => boolean | Promise<boolean>) {
+		const requests = vi.spyOn(titleGenerator, "generateSessionTitle").mockResolvedValue(LABEL);
+		mockCreateAgentSession(
+			scriptedSession(async emit => {
+				for (const event of yieldEvents) emit(event);
+			}),
+		);
+		const descriptions: Array<string | undefined> = [];
+		const result = await runSubprocess(
+			executorOptions("label-hold", {
+				agent,
+				assignment: "Investigate why shutdown hangs",
+				settings: Settings.isolated(),
+				eventBus: new EventBus(),
+				taskLabelHeld: held,
+				onProgress: progress => descriptions.push(progress.description),
+			}),
+		);
+		return { requests: requests.mock.calls.length, descriptions: [...descriptions, result.description] };
+	}
+
+	// Failure mode: a subagent that starts while the spawning session's refusal holds (a background spawn parked at
+	// `task.maxConcurrency`) asks the tiny model for its label, a model call no explicit request made.
+	it("asks no label while the spawning session's refusal holds, and publishes no description", async () => {
+		const { requests, descriptions } = await spawnLabeled(async () => true);
+
+		expect({ requests, labeled: descriptions.some(description => description !== undefined) }).toEqual({
+			requests: 0,
+			labeled: false,
+		});
+	});
+
+	// Failure mode: the hold check also stops the label of a spawn no refusal holds, so its row never gets one.
+	it("labels a spawn the spawning session does not hold", async () => {
+		const { requests, descriptions } = await spawnLabeled(() => false);
+
+		expect({ requests, label: descriptions.at(-1) }).toEqual({ requests: 1, label: LABEL });
 	});
 });

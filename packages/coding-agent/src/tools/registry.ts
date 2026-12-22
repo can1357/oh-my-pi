@@ -182,6 +182,8 @@ export interface ToolSession {
 	[DSM_REFERENCES]?: DsmReferenceOwner;
 	/** Cost gate of the session tree, forwarded to subagents. */
 	costGate?: CostGateApi;
+	/** Whether an accepted refusal holds this session's automatic side requests, such as a spawn's task label. */
+	sideRequestHeld?: () => boolean;
 	/** Additional workspace directories beyond cwd (multi-root), forwarded to subagents. */
 	additionalDirectories?: string[];
 	/** Whether UI is available */

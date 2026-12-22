@@ -695,7 +695,7 @@ describe("InteractiveMode goal mode integration", () => {
 	});
 
 	/**
-	 * An inline plan/vibe prompt that invokes a registered skill dispatches it as a user-attributed
+	 * An inline plan/vibe/precise prompt that invokes a registered skill dispatches it as a user-attributed
 	 * SKILL_PROMPT_MESSAGE (surrounding prose collapsed into the skill args), not as raw prompt text.
 	 */
 	describe("inline /skill in mode-command prompts", () => {
@@ -703,6 +703,7 @@ describe("InteractiveMode goal mode integration", () => {
 			["plan", "handlePlanModeCommand", "planModeEnabled"],
 			["vibe", "handleVibeModeCommand", "vibeModeEnabled"],
 		] as const;
+		const allSkillModes = [...skillModes, ["precise", "handlePreciseModeCommand", "preciseModeEnabled"]] as const;
 
 		beforeEach(async () => {
 			const skillPath = path.join(tempDir.path(), "grilling.md");
@@ -753,6 +754,41 @@ describe("InteractiveMode goal mode integration", () => {
 
 			expect(handleModeCommand.mock.calls[0]?.[0]).toBe("do X /skill:grilling");
 			expect(clearedBeforeTurnFinished).toBe(1);
+		});
+
+		// Failure mode: a person's mode prompt that invokes a skill after a refused run is held as automatic input, so no
+		// request goes out and the input the refusal held stays behind with it.
+		it.each(allSkillModes)("carries held input with an inline /skill from /%s", async (_name, handler, flag) => {
+			const retained = "refused task before mode skill";
+			const marker = "MODE-SKILL-ORIGIN-ARGS";
+			const mock = createMockModel({ responses: [{ content: ["seeded"] }], handler: { content: ["answered"] } });
+			session.agent.streamFn = mock.stream;
+			// Precise mode judges a text-only stop with a prediction turn on the side transport, which stays real here.
+			vi.spyOn(session, "runEphemeralTurn").mockRejectedValue(new Error("no side transport"));
+			await session.prompt("seed");
+			refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
+			await session.followUp(retained);
+			await session.waitForIdle();
+			expect(recordedUserMessages(session.messages, retained)).toBe(0);
+			const callsBefore = mock.calls.length;
+
+			await mode[handler](`/skill:grilling ${marker}`);
+			await session.waitForIdle();
+
+			expect(mode[flag]).toBe(true);
+			// This harness's agent sends no custom message to the model, so the skill prompt is read from the transcript.
+			const sent = mock.calls.slice(callsBefore).map(call => JSON.stringify(call.context.messages));
+			expect(sent.filter(messages => messages.includes(retained))).toHaveLength(1);
+			const skillAt = session.messages.findIndex(
+				message => message.role === "custom" && message.customType === SKILL_PROMPT_MESSAGE_TYPE,
+			);
+			expect(session.messages[skillAt]).toMatchObject({ details: { name: "grilling", args: marker } });
+			expect(recordedUserMessages(session.messages, retained)).toBe(1);
+			const retainedAt = session.messages.findIndex(
+				message => message.role === "user" && JSON.stringify(message.content).includes(retained),
+			);
+			expect(retainedAt).toBeGreaterThan(skillAt);
+			expect(session.agent.hasQueuedMessages()).toBe(false);
 		});
 
 		it("propagates a failed skill dispatch so the detached draft can be restored", async () => {

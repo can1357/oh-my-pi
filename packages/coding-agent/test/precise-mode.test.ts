@@ -291,6 +291,10 @@ describe("AgentSession /precise mode stop handling", () => {
 		expect(mock.calls).toHaveLength(1 + PRECISE_MAX_CORRECTIONS);
 		expect(predSpy).toHaveBeenCalledTimes(PRECISE_MAX_CORRECTIONS);
 		expect(judgeSpy).toHaveBeenCalledTimes(PRECISE_MAX_CORRECTIONS);
+		// Each correction's own request carries the reminder that quotes the prediction it acts on.
+		for (const [index, prediction] of ["fix bug 1", "fix sibling 2 too", "rerun the benchmark"].entries()) {
+			expect(JSON.stringify(mock.calls[index + 1]?.context.messages)).toContain(prediction);
+		}
 
 		// Session "done" event (`agent_end`) fires ONLY ONCE after all 3 corrections finish!
 		const endEvents = events.filter(event => event.type === "agent_end");

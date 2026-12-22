@@ -509,7 +509,7 @@ async function handleRename(command: ParsedSlashCommand, runtime: SlashCommandRu
 			sessionManager.getSessionId() === sessionId &&
 			sessionManager.titleRevision === titleRevision;
 		try {
-			const generation = session.renameTitle(command.args, runtime.signal);
+			const generation = session.renameTitle(command.args, runtime.signal, "outside");
 			titleRevision = sessionManager.titleRevision;
 			const title = await generation;
 			if (!isCurrent() || title === undefined) return;
@@ -842,7 +842,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			const { sessionManager } = session;
 			const sessionId = sessionManager.getSessionId();
 			// `renameTitle` resolves undefined for a generated title an interrupt cancelled.
-			const generation = session.renameTitle(command.args.trim());
+			const generation = session.renameTitle(command.args.trim(), undefined, "outside");
 			const titleRevision = sessionManager.titleRevision;
 			const title = await generation;
 			if (

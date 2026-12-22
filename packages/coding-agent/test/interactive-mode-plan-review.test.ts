@@ -1219,6 +1219,8 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(generateTitle).toHaveBeenCalledWith(
 			"# Auto QA\nSave the final plan.\n## Verify\n- run focused tests",
 			expect.any(String),
+			undefined,
+			"outside",
 		);
 		expect(await Bun.file(path.join(tempDir.path(), "AUTO_QA_PLAN.md")).text()).toBe(edited);
 		expect(clear).not.toHaveBeenCalled();

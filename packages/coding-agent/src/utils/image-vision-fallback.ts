@@ -90,6 +90,8 @@ export interface DescribeAttachedImagesDeps {
 	costGate?: CostGateApi;
 	/** The session the images were attached to; each description request is journaled there as `image-describe`. */
 	usageLedger?: Partial<ModelUsageLedger>;
+	/** Whether the caller's requests wait now (a refusal holds them), read as each vision request would start. */
+	held?: () => boolean;
 }
 
 /** Map an image MIME type to a file extension for the saved artifact. */
@@ -221,8 +223,8 @@ async function describeImage(
 
 /**
  * One image's `<image path>` block and how it came about: `described` (final), `unrequested` (a note made
- * without a vision request: no vision model, or the cost cap; worth redoing once a request is possible), or
- * `failed` (the vision request gave nothing usable; worth redoing later).
+ * without a vision request: no vision model, the cost cap, or a hold on the caller's requests; worth redoing once
+ * a request is possible), or `failed` (the vision request gave nothing usable; worth redoing later).
  */
 interface ImageDescription {
 	text: string;
@@ -259,7 +261,7 @@ async function createImageDescriber(deps: DescribeAttachedImagesDeps): Promise<I
 					: NO_VISION_MODEL_NOTE;
 			return { text: formatImageBlock(localUrl, note), outcome: "unrequested" };
 		}
-		if (deps.costGate?.check()) {
+		if (deps.costGate?.check() || deps.held?.()) {
 			return { text: formatImageBlock(localUrl, DESCRIPTION_UNAVAILABLE_NOTE), outcome: "unrequested" };
 		}
 		const description = await describeImage(image, visionModel, deps, telemetry, signal);
@@ -315,7 +317,7 @@ interface SentImageForm {
 }
 
 /** What {@link ImageDescriptions} reads per use; the model the images go to is given each time. */
-export type ImageDescriptionDeps = Omit<DescribeAttachedImagesDeps, "activeModel" | "activeModelString"> & {
+export type ImageDescriptionDeps = Omit<DescribeAttachedImagesDeps, "activeModel" | "activeModelString" | "held"> & {
 	/** Test seam: overrides {@link IMAGE_DESCRIPTION_TIMEOUT_MS}. */
 	timeoutMs?: number;
 	/**
@@ -414,23 +416,31 @@ export class ImageDescriptions {
 	/**
 	 * Describe the input images of `messages` for `model` when it cannot see them, so
 	 * {@link withDescriptions} can apply the results synchronously. The vision requests are not tied to
-	 * `signal`: an aborted caller leaves them to finish for the next use.
+	 * `signal`: an aborted caller leaves them to finish for the next use. A request of this call's that would start
+	 * while `held` says the caller's requests wait is not sent; its image is described at a later use.
 	 */
 	async prepare(
 		messages: readonly (Message | AgentMessage)[],
 		model: Model<Api> | undefined,
 		signal?: AbortSignal,
+		held?: () => boolean,
 	): Promise<void> {
-		if (this.describesFor(model)) await this.#prepareImages(describableImages(messages), model, signal);
+		if (this.describesFor(model)) await this.#prepareImages(describableImages(messages), model, signal, held);
 	}
 
-	async #prepareImages(images: readonly ImageContent[], model: Model<Api>, signal?: AbortSignal): Promise<void> {
+	async #prepareImages(
+		images: readonly ImageContent[],
+		model: Model<Api>,
+		signal?: AbortSignal,
+		held?: () => boolean,
+	): Promise<void> {
 		if (images.length === 0) return;
 		const { timeoutMs = IMAGE_DESCRIPTION_TIMEOUT_MS, ...baseDeps } = this.#getDeps();
 		const deps: DescribeAttachedImagesDeps = {
 			...baseDeps,
 			activeModel: model,
 			activeModelString: formatModelString(model),
+			held,
 		};
 		const localRoot = resolveLocalRoot(deps.localProtocolOptions);
 		const waits: Promise<void>[] = [];

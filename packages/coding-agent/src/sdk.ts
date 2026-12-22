@@ -238,6 +238,7 @@ import {
 } from "./secrets";
 import {
 	AgentSession,
+	type AutolearnCaptureHold,
 	CollabReplicaTurnError,
 	type InitialRetryFallbackState,
 	MCP_DISCOVERY_TURN_WAIT_MS,
@@ -1930,11 +1931,14 @@ function skillMutationFromDetails(
 	return { name, action };
 }
 
-/** Build a private capture runner over a detached message snapshot and provider session. */
+/**
+ * Build a private capture runner over a detached message snapshot and provider session. A session's capture passes
+ * the session's refusal `hold` ({@link AgentSession.runAutolearnCapture}).
+ */
 export function createAutoLearnCaptureRunner(
 	options: AutoLearnCaptureRunnerOptions,
-): (content: string, signal?: AbortSignal) => Promise<void> {
-	return async (content, signal) => {
+): (content: string, signal?: AbortSignal, hold?: AutolearnCaptureHold) => Promise<void> {
+	return async (content, signal, hold) => {
 		const captureTools = options.captureTools();
 		if (captureTools.length === 0 || signal?.aborted) return;
 		// One snapshot of the source turn before any await: the primary keeps running while a capture is built.
@@ -1965,7 +1969,7 @@ export function createAutoLearnCaptureRunner(
 		const stripInheritedReasoning =
 			captureModel.api === "openai-responses" ||
 			(captureModel.api === "openrouter" && $env.PI_OPENROUTER_RESPONSES !== "0");
-		const captureMessages = sourceMessages.map((message): AgentMessage => {
+		const captureMessages = (hold?.sendable(sourceMessages) ?? sourceMessages).map((message): AgentMessage => {
 			if (message.role === "assistant") {
 				let content = message.content;
 				if (
@@ -2013,6 +2017,7 @@ export function createAutoLearnCaptureRunner(
 			onPayload: options.onPayload,
 			onResponse: options.onResponse,
 		});
+		if (hold) captureAgent.addBeforeModelCall(hold.beforeModelCall);
 		// The request declares the primary's pinned specs verbatim and in order, so it opens with the primary's
 		// cached prefix; capture-only tools follow. The refused copies above are only what executes.
 		if (sourceWire && sourceWire.modelKey === wireModelKey(captureModel)) {
@@ -3009,6 +3014,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			get costGate() {
 				return currentCostGate();
 			},
+			sideRequestHeld: () => session?.sideRequestHeld() === true,
 			isToolActive: name => activeToolNames.has(name),
 			setActiveToolNames,
 			toolRegistry,
@@ -7200,7 +7206,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				new AutoLearnController({
 					session,
 					settings,
-					capture: content => session.runAutolearnCapture(signal => runAutoLearnCapture(content, signal)),
+					capture: content =>
+						session.runAutolearnCapture((signal, hold) => runAutoLearnCapture(content, signal, hold)),
 				});
 			}
 		}

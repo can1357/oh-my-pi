@@ -224,9 +224,14 @@ export class SessionProviderBoundary {
 		return this.#host.imageDescriptions?.textOnlyModel(reader, this.#host.model());
 	}
 
-	/** Describe the images of `messages` for `model`, a model that cannot see them. */
-	async prepareImageDescriptions(messages: AgentMessage[], model: Model, signal?: AbortSignal): Promise<void> {
-		await this.#host.imageDescriptions?.prepare(convertToLlm(messages), model, signal);
+	/** Describe the images of `messages` for `model`, a model that cannot see them; none starts while `held` says so. */
+	async prepareImageDescriptions(
+		messages: AgentMessage[],
+		model: Model,
+		signal?: AbortSignal,
+		held?: () => boolean,
+	): Promise<void> {
+		await this.#host.imageDescriptions?.prepare(convertToLlm(messages), model, signal, held);
 	}
 
 	/** Converts session messages using the configured pre-LLM pipeline. */

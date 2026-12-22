@@ -24,13 +24,20 @@ import { ProjectMoveWriter } from "./project-move-writer";
  * any failure the temp file is removed and the existing artifact at `path` is
  * untouched.
  *
+ * `Bun.write` creates a missing parent directory unless `options.createPath`
+ * is false; then a missing directory fails the write.
+ *
  * Returns the verified UTF-8 byte count.
  */
-export async function writeArtifact(path: string, content: string): Promise<number> {
+export async function writeArtifact(
+	path: string,
+	content: string,
+	options?: { createPath?: boolean },
+): Promise<number> {
 	const expectedBytes = Buffer.byteLength(content);
 	const tempPath = `${path}.tmp-${crypto.randomUUID()}`;
 	try {
-		const writtenBytes = await Bun.write(tempPath, content);
+		const writtenBytes = await Bun.write(tempPath, content, options);
 		if (writtenBytes !== expectedBytes) {
 			throw new Error(`Artifact write incomplete: wrote ${writtenBytes} of ${expectedBytes} bytes`);
 		}

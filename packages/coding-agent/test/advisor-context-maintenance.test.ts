@@ -1,9 +1,10 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-import { Agent, type AgentMessage, type CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type CompactionSummaryMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { calculateContextTokens, resolveThresholdTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import { buildOpenAiNativeHistory } from "@oh-my-pi/pi-agent-core/compaction/openai";
 import type { AssistantMessage, Context, Model, OpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai";
+import { streamSimple } from "@oh-my-pi/pi-ai";
 import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createMockModel, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -18,11 +19,13 @@ import {
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionThresholdTokens,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { guardStreamFn } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { stubRemoteCompaction } from "./helpers/remote-compaction-stub";
 
 const CONTEXT_WINDOW = 372_000;
 const ANCHOR_TOKENS = 371_200 + 200 + 150;
@@ -120,6 +123,7 @@ describe("AgentSession advisor context maintenance", () => {
 		advisorMock: MockModel,
 		overrides: Record<string, unknown>,
 		primaryMock = createMockModel({ provider: "anthropic", responses: [{ content: ["primary complete"] }] }),
+		sideStreamFn?: StreamFn,
 	) {
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 		const settings = Settings.isolated({
@@ -140,6 +144,7 @@ describe("AgentSession advisor context maintenance", () => {
 			settings,
 			modelRegistry,
 			advisorStreamFn: advisorMock.stream,
+			sideStreamFn,
 		});
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		const advisor = session.getAdvisorAgent();
@@ -900,6 +905,94 @@ describe("AgentSession advisor context maintenance", () => {
 
 			expect(advisorMock.calls).toHaveLength(1);
 			expect(session.getAdvisorStats().advisors[0]?.status).toBe("running");
+		});
+	});
+
+	describe("at the session's cost cap", () => {
+		// The SDK's side transport passes every request through the session tree's cost gate (`guardStreamFn`).
+		const guardedSideStream = guardStreamFn(streamSimple, () => session.costGate);
+
+		const newSummarizer = () =>
+			createMockModel({
+				id: "capped-summarizer",
+				provider: "anthropic",
+				handler: () => ({ content: ["capped advisor summary"], usage: { cost: { total: 0.2 } } }),
+			});
+
+		/**
+		 * An advisor past its compaction point whose summaries come from `summarizer`, in a session capped at $1
+		 * whose primary turn spends `turnCost` before the advisor reviews it.
+		 */
+		function openCappedAdvisor(turnCost: number, summarizer: MockModel): void {
+			registerMockApi();
+			const primaryMock = createMockModel({
+				provider: "anthropic",
+				handler: () => {
+					session.costGate.record(turnCost);
+					return { content: ["primary complete"] };
+				},
+			});
+			const advisorMock = createMockModel({
+				provider: "anthropic",
+				contextWindow: CONTEXT_WINDOW,
+				responses: [{ content: ["advisor reviewed current update"] }],
+			});
+			const { advisor, modelRegistry, settings } = openSession(
+				advisorMock,
+				{ "session.maxCost": 1, modelRoles: { advisor: "anthropic/claude-sonnet-4-5" } },
+				primaryMock,
+				guardedSideStream,
+			);
+			const active: Model<"anthropic-messages"> = {
+				...getBundledModel<"anthropic-messages">("anthropic", "claude-sonnet-4-5"),
+				contextWindow: CONTEXT_WINDOW,
+				compactionModel: key(summarizer),
+			};
+			advisor.setModel(active);
+			cfgCompactionKeepRecentTokens.set(settings, 1);
+			vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([active, summarizer]);
+			vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+			advisor.state.messages.push(
+				{ role: "user", content: "archived advisor decision", timestamp: Date.now() - 3_000 },
+				usageAnchor(advisorMock, Date.now() - 2_000),
+				{ role: "user", content: "retained advisor tail", timestamp: Date.now() - 1_000 },
+			);
+		}
+
+		// Failure mode: the advisor's overflow compaction sends its summary request past the cap.
+		it("sends no advisor summary request once the primary reaches the cap", async () => {
+			const summarizer = newSummarizer();
+			openCappedAdvisor(1.2, summarizer);
+
+			await session.prompt("review at the cap");
+
+			expect(summarizer.calls).toHaveLength(0);
+			expect(session.costGate.spent).toBeCloseTo(1.2, 10);
+		});
+
+		// Failure mode: an advisor summary request below the cap is billed without counting toward it.
+		it("counts each advisor summary request below the cap toward it", async () => {
+			const summarizer = newSummarizer();
+			openCappedAdvisor(0.5, summarizer);
+
+			await session.prompt("review below the cap");
+
+			expect(summarizer.calls.length).toBeGreaterThan(0);
+			expect(session.costGate.spent).toBeCloseTo(0.5 + 0.2 * summarizer.calls.length, 10);
+		});
+
+		// Failure mode: a remote advisor compaction is sent past the cap, or billed without counting toward it.
+		it.each([
+			["sends no remote advisor compaction once the primary reaches the cap", 1.2, 0, 1.2],
+			["counts a remote advisor compaction's cost below the cap toward it", 0.5, 1, 0.8],
+		])("%s", async (_case, turnCost, requests, spent) => {
+			openCappedAdvisor(turnCost, newSummarizer());
+			const sent = stubRemoteCompaction(0.3);
+
+			await session.prompt("review");
+
+			expect(sent).toHaveLength(requests);
+			expect(session.costGate.spent).toBeCloseTo(spent, 10);
 		});
 	});
 

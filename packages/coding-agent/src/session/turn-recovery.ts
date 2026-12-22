@@ -428,6 +428,8 @@ export interface TurnRecoveryHost {
 	preciseModeEnabled?(): boolean;
 	agentKind?(): "main" | "sub";
 	hasQueuedMessages?(): boolean;
+	/** Whether a side request started now waits for an explicit request (the session's side-call rule). */
+	sideCallHeld?(): boolean;
 	runEphemeralTurn?(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	ephemeralMaxTokensPreservesRequest?(): boolean;
 	emitNotice?(level: "info" | "warning" | "error", message: string, source?: string): void;
@@ -1543,6 +1545,11 @@ export class TurnRecovery {
 				this.#unexpectedStopRetryCount = 0;
 				return false;
 			}
+			// The judge is a side request: it starts only with the authority the session gives one now.
+			if (this.#host.sideCallHeld?.() === true) {
+				this.#unexpectedStopRetryCount = 0;
+				return false;
+			}
 			const controller = new AbortController();
 			const timeout = setTimeout(() => controller.abort(), this.#unexpectedStopJudgeTimeoutMs);
 			// Esc/session teardown must interrupt the extended judge wait: link the
@@ -1588,16 +1595,11 @@ export class TurnRecovery {
 			return false;
 		}
 
-		this.#host.agent.appendMessage({
-			role: "developer",
-			content: [{ type: "text", text: this.#unexpectedStopRetryReminder() }],
-			attribution: "agent",
-			timestamp: Date.now(),
-		});
-		this.#host.scheduleAgentContinue({
-			source: "unexpected-stop-retry",
-			generation: this.#host.promptGeneration(),
-		});
+		this.#continueWithReminder(
+			"unexpected-stop-retry",
+			this.#host.promptGeneration(),
+			this.#unexpectedStopRetryReminder(),
+		);
 		return true;
 	}
 
@@ -1652,7 +1654,9 @@ export class TurnRecovery {
 			this.#host.isDisposed() ||
 			this.#host.promptGeneration() !== generation ||
 			!this.#host.preciseModeEnabled?.() ||
-			this.#host.hasQueuedMessages?.() === true;
+			this.#host.hasQueuedMessages?.() === true ||
+			// The judge is a side request: it starts only with the authority the session gives one now.
+			this.#host.sideCallHeld?.() === true;
 
 		const leafId = this.#host.sessionManager.getLeafId();
 		const sessionId = this.#host.sessionManager.getSessionId();
@@ -1773,22 +1777,36 @@ export class TurnRecovery {
 			attempt: this.#preciseCorrectionCount,
 			maxAttempts: PRECISE_MAX_CORRECTIONS,
 		});
-		this.#host.agent.appendMessage({
-			role: "developer",
-			content: [{ type: "text", text: reminder }],
-			attribution: "agent",
-			timestamp: Date.now(),
-		});
 		this.#host.emitNotice?.(
 			"info",
 			`Precise mode (${this.#preciseCorrectionCount}/${PRECISE_MAX_CORRECTIONS}): ${prediction}`,
 			"precise",
 		);
-		this.#host.scheduleAgentContinue({
-			source: "precise-mode",
-			generation,
-		});
+		this.#continueWithReminder("precise-mode", generation, reminder);
 		return true;
+	}
+
+	/**
+	 * Schedules the continuation a stop `reminder` asks for. The reminder joins the context only once the continuation's
+	 * start passed its checks, and leaves it if the run then does not start: a held continuation leaves none behind.
+	 */
+	#continueWithReminder(source: string, generation: number, reminder: string): void {
+		this.#host.scheduleAgentContinue({
+			source,
+			generation,
+			prepareRun: async record => {
+				const message: AgentMessage = {
+					role: "developer",
+					content: [{ type: "text", text: reminder }],
+					attribution: "agent",
+					timestamp: Date.now(),
+				};
+				this.#host.agent.appendMessage(message);
+				record(() =>
+					this.#host.agent.replaceMessages(this.#host.agent.state.messages.filter(kept => kept !== message)),
+				);
+			},
+		});
 	}
 
 	removeAssistantMessageFromActiveContext(

@@ -29,6 +29,7 @@ import type {
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { AutoLearnController } from "@oh-my-pi/pi-coding-agent/autolearn/controller";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
@@ -38,6 +39,7 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { ULTRATHINK_NOTICE } from "@oh-my-pi/pi-coding-agent/modes/magic-keywords";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { createAutoLearnCaptureRunner } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import {
 	type AgentSession,
@@ -66,6 +68,7 @@ import { cfgSessionMaxCost } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import * as unexpectedStopClassifier from "@oh-my-pi/pi-coding-agent/session/unexpected-stop-classifier";
 import { SUBAGENT_COMMAND_OUTPUT_TYPE } from "@oh-my-pi/pi-coding-agent/slash-commands/subagent-commands";
+import { type CompletionEstimate, startCompletionProbe } from "@oh-my-pi/pi-coding-agent/task/completion-probe";
 import { remindUntilYield } from "@oh-my-pi/pi-coding-agent/task/yield-driver";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
@@ -75,6 +78,7 @@ import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import { ImageDescriptions } from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import { getPreservedArchive } from "@oh-my-pi/snapcompact";
+import { nextTitle, stubTitleModel, useTitlingEnabled } from "./helpers/agent-session-8";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { createModeTerminal } from "./helpers/mode-terminal";
 import { hold, requestsCarrying } from "./helpers/queued-message-fixtures";
@@ -150,6 +154,8 @@ interface ProviderCall {
 /** How one provider request plays out. */
 type Turn = (stream: AssistantMessageEventStream, call: ProviderCall) => unknown;
 
+let replies = 0;
+
 function reply(content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"]): AssistantMessage {
 	return {
 		role: "assistant",
@@ -159,6 +165,9 @@ function reply(content: AssistantMessage["content"], stopReason: AssistantMessag
 		model: "mock",
 		usage: ZERO_USAGE,
 		stopReason,
+		// A provider names each response. Without that name, a second reply that ends in the first reply's millisecond
+		// with the same content reads as the saved first reply and is not saved.
+		responseId: `response-${++replies}`,
 		timestamp: Date.now(),
 	};
 }
@@ -2791,8 +2800,9 @@ describe("runs of the session's own input", () => {
 	);
 });
 
-describe("precise mode under a standing hold", () => {
+describe("stop judges under a standing hold", () => {
 	const OWN_RUN = "Request an extension relayed for an outside caller while the hold stands";
+	const COMMAND_RUN = "Request a command the user ran sent while the hold stands";
 	const PREDICTION = "Now fix the sibling call site too";
 	const CONTINUE: preciseStopClassifier.PreciseStopVerdict = {
 		shouldContinue: true,
@@ -2811,6 +2821,17 @@ describe("precise mode under a standing hold", () => {
 		},
 	};
 
+	/**
+	 * Answers a side request with `PREDICTION` as streamed text: a prediction turn reads its reply from the text deltas,
+	 * not from the final message.
+	 */
+	const predict: Turn = stream => {
+		const message = text(PREDICTION);
+		stream.push({ type: "start", partial: message });
+		stream.push({ type: "text_delta", contentIndex: 0, delta: PREDICTION, partial: message });
+		stream.push({ type: "done", reason: "stop", message });
+	};
+
 	/** A refused run with input held behind it, precise mode on, and an own run that then stops. */
 	async function ownRunStops(prepare?: (h: Harness) => void): Promise<{ h: Harness; from: number }> {
 		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
@@ -2826,12 +2847,60 @@ describe("precise mode under a standing hold", () => {
 	}
 
 	/** Only the own run's request went out; the held input waits for the explicit request, which carries it once. */
-	async function expectHeldUntilExplicit(h: Harness, from: number): Promise<void> {
+	async function expectHeldUntilExplicit(h: Harness, from: number, own = OWN_RUN): Promise<void> {
 		expect(h.provider.requests).toHaveLength(from + 1);
-		expect(occurrences(h.provider.requests[from], OWN_RUN)).toBe(1);
+		expect(occurrences(h.provider.requests[from], own)).toBe(1);
 		expectCarriesNone(h.provider.requests.slice(from), HELD);
 		await explicit(h.s, NEXT);
 		expect(behind(h.provider.requests.at(-1), NEXT, HELD).counts).toEqual([1, 1, 1, 1]);
+	}
+
+	/**
+	 * A refused run with input held behind it, then a run a user command starts and awaits, which stops while the hold
+	 * stands. Side requests are answered with `PREDICTION`.
+	 */
+	async function commandRunStops({
+		precise = false,
+		settings = {},
+	}: { precise?: boolean; settings?: Record<string, unknown> } = {}): Promise<{
+		h: Harness;
+		from: number;
+		predictions: Context[];
+	}> {
+		const provider = new Provider([refuse, answer]);
+		const predictions: Context[] = [];
+		const test = await createExtensionSession(
+			pi => {
+				pi.registerCommand("relay", {
+					handler: async () => {
+						await pi.sendUserMessage(COMMAND_RUN);
+					},
+				});
+			},
+			{
+				tools: [probeTool],
+				settings,
+				agent: { streamFn: provider.stream, convertToLlm },
+				config: {
+					sideStreamFn: (model, context) => {
+						predictions.push(context);
+						const stream = new AssistantMessageEventStream();
+						queueMicrotask(() => predict(stream, { model, context }));
+						return stream;
+					},
+				},
+			},
+		);
+		await initializeExtensions(test.session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+		const h: Harness = { ...test, s: test.session, provider };
+		registerYieldKind(h.s, MCP_KIND);
+		if (precise) h.s.setPreciseModeState({ enabled: true });
+		await refusedRun(h);
+		await holdInput(h.s);
+		const from = h.provider.requests.length;
+		await h.s.prompt("/relay", PERSON);
+		await h.s.waitForIdle();
+		return { h, from, predictions };
 	}
 
 	// Failure mode: an own run's stop starts precise mode's prediction turn, an automatic side call, while the hold
@@ -2856,20 +2925,356 @@ describe("precise mode under a standing hold", () => {
 		await expectHeldUntilExplicit(h, from);
 	});
 
-	// Failure mode: precise mode's continuation, automatic work, starts while the hold stands once its prediction and
-	// judge ask for one, sending a turn before the person's explicit request.
-	it("starts no continuation for an own run's stop, even when its judge asks for one", async () => {
-		const { h, from } = await ownRunStops(h => {
-			vi.spyOn(h.s, "runEphemeralTurn").mockResolvedValue({
-				replyText: PREDICTION,
-				assistantMessage: text(PREDICTION),
-				messages: [],
-			});
-			vi.spyOn(preciseStopClassifier, "classifyPreciseStop").mockResolvedValue(CONTINUE);
+	// Failure mode: an own run's text-only stop while the hold stands sends the smart unexpected-stop judge request, an
+	// automatic side call, so a model reads the conversation before the person's explicit request.
+	it("asks no unexpected-stop judge for an own run's stop", async () => {
+		const judge = vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
+		const h = startSession([refuse, answer], { settings: { "features.unexpectedStopDetection": "smart" } });
+		await refusedRun(h);
+		await holdInput(h.s);
+		const from = h.provider.requests.length;
+
+		await h.s.sendUserMessage(OWN_RUN, PERSON);
+		await h.s.waitForIdle();
+
+		expect(judge).not.toHaveBeenCalled();
+		await expectHeldUntilExplicit(h, from);
+	});
+
+	// Failure mode: the judge of a run a command the user ran started is held although the command's authority admitted
+	// its prediction turn; or the continuation the judge asks for starts before the person's explicit request, or the
+	// hold refuses it and its reminder still rides with that request.
+	it("judges the stop of a run a user command started, leaving no continuation or reminder", async () => {
+		const judge = vi.spyOn(preciseStopClassifier, "classifyPreciseStop").mockResolvedValue(CONTINUE);
+		const { h, from, predictions } = await commandRunStops({ precise: true });
+
+		// The running command admits the prediction turn, so the stop reaches the judge.
+		expect(predictions).toHaveLength(1);
+		expect(judge).toHaveBeenCalledTimes(1);
+		await expectHeldUntilExplicit(h, from, COMMAND_RUN);
+		// The reminder quotes the prediction: the person's own request carries none for the continuation the hold
+		// refused. That request resets precise mode's last prediction, so its stop is judged again, and the continuation
+		// that follows once the hold has ended carries its own reminder.
+		expect(h.provider.requests).toHaveLength(from + 3);
+		const [personal, continued] = h.provider.requests.slice(from + 1);
+		expect(occurrences(personal, PREDICTION)).toBe(0);
+		expect(occurrences(continued, PREDICTION)).toBe(1);
+	});
+
+	// Failure mode: the hold refuses the retry an unexpected-stop judge asks for in a run a user command started, and
+	// the retry's reminder stays in the context, so the person's next request nudges for a retry that never ran.
+	it("leaves no retry reminder when the hold refuses the retry of a user command's run", async () => {
+		const judge = vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(true);
+		const { h, from } = await commandRunStops({ settings: { "features.unexpectedStopDetection": "smart" } });
+
+		expect(judge).toHaveBeenCalledTimes(1);
+		expect(h.s.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		await expectHeldUntilExplicit(h, from, COMMAND_RUN);
+	});
+});
+
+describe("auto-learn capture under a standing hold", () => {
+	/** Opening of the capture prompt (`autolearn-nudge-autocontinue.md`). */
+	const CAPTURE_MARKER = "Automated capture turn";
+	const AUTOLEARN = { "autolearn.enabled": true, "autolearn.autoContinue": true, "autolearn.minToolCalls": 0 };
+	const manageSkill: AgentTool = { ...probeTool, name: "manage_skill", label: "manage_skill" };
+
+	/**
+	 * The session's auto-learn capture wired as `createAgentSession` wires it, its model requests sent to `streamFn`.
+	 * Returns the captures the controller starts, in order.
+	 */
+	function installAutolearn(h: Harness, streamFn: StreamFn = h.provider.side): Promise<void>[] {
+		const runCapture = createAutoLearnCaptureRunner({
+			sourceAgent: h.agent,
+			settings: h.settings,
+			captureTools: () => [manageSkill],
+			createAgent: options => new Agent({ ...options, convertToLlm, streamFn }),
+		});
+		const captures: Promise<void>[] = [];
+		new AutoLearnController({
+			session: h.s,
+			settings: h.settings,
+			capture: content => {
+				const capture = h.s.runAutolearnCapture((signal, hold) => runCapture(content, signal, hold));
+				captures.push(capture);
+				return capture;
+			},
+		});
+		return captures;
+	}
+
+	// Failure mode: the capture a refused run's stop starts replays the conversation to the model before the person's
+	// explicit request.
+	it("sends no capture request after a refused run until the person's next request", async () => {
+		const h = startSession([refuse, answer], { settings: AUTOLEARN });
+		const captures = installAutolearn(h);
+
+		await refusedRun(h);
+		await h.s.waitForRunEnd();
+		expect(captures).toHaveLength(1);
+		await captures[0];
+		expect(h.provider.sideRequests).toHaveLength(0);
+
+		await explicit(h.s, NEXT);
+		await h.s.waitForRunEnd();
+		expect(captures).toHaveLength(2);
+		await captures[1];
+		expect(h.provider.sideRequests).toHaveLength(1);
+	});
+
+	// Failure mode: the hold check also stops the capture of a run no refusal touched, so auto-learn never captures.
+	it("sends the capture of an ordinary run's stop over its conversation", async () => {
+		const h = startSession([answer], { settings: AUTOLEARN });
+		const captures = installAutolearn(h);
+
+		await explicit(h.s, FIRST);
+		await h.s.waitForRunEnd();
+		await captures[0];
+
+		expect(h.provider.sideRequests).toHaveLength(1);
+		expect(behind(h.provider.sideRequests[0], FIRST, [CAPTURE_MARKER])).toEqual({ counts: [1, 1], behind: true });
+	});
+
+	// Failure mode: a capture still running when the person's next request is refused sends its next model request,
+	// so the model reads the conversation again before the person's explicit request.
+	it("stops a running capture at its next model request once a refusal holds", async () => {
+		const reached = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const requests: Context[] = [];
+		const capture: StreamFn = (model, context) => {
+			requests.push(context);
+			const stream = new AssistantMessageEventStream();
+			if (requests.length === 1) {
+				reached.resolve();
+				void proceed.promise.then(() => finishWithToolCall(stream));
+			} else {
+				queueMicrotask(() => answer(stream, { model, context }));
+			}
+			return stream;
+		};
+		const h = startSession([answer, refuse, answer], { settings: AUTOLEARN });
+		const captures = installAutolearn(h, capture);
+
+		await explicit(h.s, FIRST);
+		await reached.promise;
+		await explicit(h.s, NEXT);
+		expect(h.s.getLastAssistantMessage()).toMatchObject({ stopReason: "error", errorDispatchRefused: true });
+		proceed.resolve();
+		await captures[0];
+
+		expect(requests).toHaveLength(1);
+	});
+});
+
+describe("session titles under a standing hold", () => {
+	useTitlingEnabled();
+	const TITLE = "Stabilize park tests";
+	const TITLED = { modelRoles: { tiny: "anthropic/claude-sonnet-4-5" }, "title.icons": "boring" };
+	const PLAN = [{ name: "Park", tasks: [{ content: "Stabilize park test timing", status: "pending" }] }];
+	const todo: AgentTool = {
+		...probeTool,
+		name: "todo",
+		label: "todo",
+		execute: async () => ({ content: [{ type: "text", text: "Planned" }], details: { op: "init", phases: PLAN } }),
+	};
+
+	/** Answers in a text block, whose start names a session that has no name yet. */
+	const spoken: Turn = stream => {
+		const message = text("ok");
+		stream.push({ type: "start", partial: message });
+		stream.push({ type: "text_start", contentIndex: 0, partial: message });
+		stream.push({ type: "text_end", contentIndex: 0, content: "ok", partial: message });
+		stream.push({ type: "done", reason: "stop", message });
+	};
+
+	/** Starts a plan with `todo`, a replan that retitles the session, then answers once the call has its result. */
+	const replans: Turn = (stream, call) => {
+		if (call.context.messages.at(-1)?.role === "toolResult") return answer(stream, call);
+		const toolCall: ToolCall = { type: "toolCall", id: `todo-${Date.now()}`, name: "todo", arguments: {} };
+		const message = reply([toolCall], "toolUse");
+		stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
+		stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: message });
+		stream.push({ type: "done", reason: "toolUse", message });
+	};
+
+	/** The title requests the session starts, fork side turns and title-model calls, each settled once it ends. */
+	function titleRequests(h: Harness): Promise<unknown>[] {
+		const requests: Promise<unknown>[] = [];
+		const fork = h.s.runEphemeralTurn.bind(h.s);
+		vi.spyOn(h.s, "runEphemeralTurn").mockImplementation(args => {
+			const request = fork(args);
+			requests.push(request.catch(() => undefined));
+			return request;
+		});
+		const generate = h.s.generateTitle.bind(h.s);
+		vi.spyOn(h.s, "generateTitle").mockImplementation((...args) => {
+			const request = generate(...args);
+			requests.push(request);
+			return request;
+		});
+		return requests;
+	}
+
+	// Failure mode: a peer's reply under the hold starts the title fork, a side turn that reads the conversation before
+	// the person's explicit request; or the dropped title counts as tried, and the session stays unnamed.
+	it("names the session from no reply while the hold stands, and from the reply to the person's next request", async () => {
+		const h = startSession([refuse, spoken], { settings: TITLED, config: { autoTitle: true } });
+		const titleModel = stubTitleModel(`<title>${TITLE}</title>`);
+		const requests = titleRequests(h);
+
+		await refusedRun(h);
+		await peerRun(h, "peer-before-title");
+		await Promise.all(requests);
+		expect({ forks: h.provider.sideRequests.length, titleModel: titleModel.length }).toEqual({
+			forks: 0,
+			titleModel: 0,
 		});
 
-		expect(preciseStopClassifier.classifyPreciseStop).toHaveBeenCalledTimes(1);
-		await expectHeldUntilExplicit(h, from);
+		const named = nextTitle(h.s);
+		await explicit(h.s, NEXT);
+		await named;
+		expect(h.s.sessionName).toBe(TITLE);
+	});
+
+	// Failure mode: a todo replan in a peer's run under the hold retitles the session, a title request that reads the
+	// conversation before the person's explicit request.
+	it("retitles the session on no replan while the hold stands, and on the replan of the person's next request", async () => {
+		const h = startSession([answer, refuse, replans], {
+			settings: TITLED,
+			tools: [todo],
+			config: { autoTitle: true },
+		});
+		await h.s.sessionManager.setSessionName("Earlier title", "auto");
+		const titleModel = stubTitleModel(`<title>${TITLE}</title>`);
+		const requests = titleRequests(h);
+		await explicit(h.s, EARLIER);
+
+		await refusedRun(h);
+		await peerRun(h, "peer-replan");
+		await Promise.all(requests);
+		expect({ titleModel: titleModel.length, name: h.s.sessionName }).toEqual({
+			titleModel: 0,
+			name: "Earlier title",
+		});
+
+		const renamed = nextTitle(h.s);
+		await explicit(h.s, NEXT);
+		await renamed;
+		expect(h.s.sessionName).toBe(TITLE);
+	});
+
+	// Failure mode: the hold check also stops the title of a run no refusal touched, so the session is never named.
+	it("names the session from the reply to an ordinary run", async () => {
+		const h = startSession([spoken], { settings: TITLED, config: { autoTitle: true } });
+		stubTitleModel(`<title>${TITLE}</title>`);
+
+		const named = nextTitle(h.s);
+		await explicit(h.s, FIRST);
+		await named;
+
+		expect({ name: h.s.sessionName, forks: h.provider.sideRequests.length }).toEqual({ name: TITLE, forks: 1 });
+	});
+
+	// Failure mode: the hold also stops the title the person asks for with /rename after a refused run; or a rename
+	// nobody asked for still asks the title model.
+	it("asks the title model for the person's /rename while the hold stands, and for no unflagged rename", async () => {
+		const h = startSession([answer, refuse], { settings: TITLED });
+		const titleModel = stubTitleModel(`<title>${TITLE}</title>`);
+		await explicit(h.s, EARLIER);
+		await refusedRun(h);
+
+		expect(await h.s.renameTitle()).toBeNull();
+		expect(titleModel).toHaveLength(0);
+		expect(await h.s.renameTitle(undefined, undefined, "outside")).toBe(TITLE);
+		expect(titleModel).toHaveLength(1);
+	});
+});
+
+describe("subagent completion probes under a standing hold", () => {
+	const ESTIMATE = '{"pct": 40, "stage": "Reading the park tests"}';
+
+	/** A side stream that records each request and answers it with `ESTIMATE` as streamed text. */
+	function estimating(requests: Context[]): StreamFn {
+		return (_model, context) => {
+			requests.push(context);
+			const stream = new AssistantMessageEventStream();
+			const message = text(ESTIMATE);
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial: message });
+				stream.push({ type: "text_start", contentIndex: 0, partial: message });
+				stream.push({ type: "text_delta", contentIndex: 0, delta: ESTIMATE, partial: message });
+				stream.push({ type: "text_end", contentIndex: 0, content: ESTIMATE, partial: message });
+				stream.push({ type: "done", reason: "stop", message });
+			});
+			return stream;
+		};
+	}
+
+	/**
+	 * Starts the run monitor's probe on `h.s` and runs its first tick now, not after its two-minute delay. Returns the
+	 * estimates it reported, which the subagent's row shows, and how many probe turns it started.
+	 */
+	async function probeOnce(h: Harness): Promise<{ estimates: CompletionEstimate[]; turns: number }> {
+		const estimates: CompletionEstimate[] = [];
+		let turns = 0;
+		const turn = h.s.runEphemeralTurn.bind(h.s);
+		vi.spyOn(h.s, "runEphemeralTurn").mockImplementation(args => {
+			turns++;
+			return turn(args);
+		});
+		let tick: (() => Promise<void>) | undefined;
+		const timer = vi.spyOn(globalThis, "setTimeout").mockImplementationOnce(((handler: () => Promise<void>) => {
+			tick = handler;
+			return { unref: () => {} };
+		}) as unknown as typeof setTimeout);
+		const controller = new AbortController();
+		startCompletionProbe({
+			session: () => h.s,
+			signal: controller.signal,
+			onEstimate: estimate => estimates.push(estimate),
+		});
+		timer.mockRestore();
+		await tick?.();
+		controller.abort();
+		return { estimates, turns };
+	}
+
+	// Failure mode: while a refused subagent's hold stands, its progress probe asks the model how far the run got, a
+	// side turn over the conversation before the person's explicit request.
+	it("sends no completion probe while a refused subagent's hold stands, and reports no estimate", async () => {
+		const requests: Context[] = [];
+		const streaming = Promise.withResolvers<void>();
+		const h = startSession([refuse, streamUntilAborted(streaming)], {
+			config: { sideStreamFn: estimating(requests) },
+		});
+		await refusedRun(h);
+		void h.s.deliverIrcMessage(peerMessage("peer-while-probed"));
+		await streaming.promise;
+
+		const { estimates, turns } = await probeOnce(h);
+
+		expect({ turns, probes: requests.length, estimates }).toEqual({ turns: 1, probes: 0, estimates: [] });
+		await h.s.abort();
+		await h.s.waitForIdle();
+	});
+
+	// Failure mode: the hold check also stops the probe of a subagent run no refusal touched, so its row never shows
+	// how far it got.
+	it("estimates the completion of an ordinary subagent run", async () => {
+		const requests: Context[] = [];
+		const streaming = Promise.withResolvers<void>();
+		const h = startSession([streamUntilAborted(streaming)], { config: { sideStreamFn: estimating(requests) } });
+		const running = h.s.prompt(FIRST, PERSON);
+		await streaming.promise;
+
+		const { estimates } = await probeOnce(h);
+
+		expect({ probes: requests.length, estimates }).toEqual({
+			probes: 1,
+			estimates: [{ percent: 40, stage: "Reading the park tests" }],
+		});
+		await h.s.abort();
+		await running;
 	});
 });
 
@@ -4643,6 +5048,25 @@ describe("held input form", () => {
 		}).toEqual({ shown: queuedShown, ...expected });
 	});
 
+	// Failure mode: a subagent's prompt without authority that names /retry is kept after a refused run, and its command
+	// still runs the session's retry, a request of explicit authority: a model call starts without the person's request
+	// and carries what the refusal held.
+	it("starts no run for a subagent's /retry kept after a refusal", async () => {
+		const { h } = await commandSession([refuse, answer, answer], [], { config: { agentKind: "sub" } });
+		await refusedRun(h);
+		await h.s.sendUserMessage(HELD_USER_TEXT);
+		const from = h.provider.requests.length;
+		await h.s.prompt("/retry");
+		await h.s.waitForIdle();
+		const calls = h.provider.requests.length - from;
+		await explicit(h.s, NEXT);
+
+		expect({ calls, next: behind(h.provider.requests.at(-1), NEXT, [HELD_USER_TEXT]) }).toEqual({
+			calls: 0,
+			next: { counts: [1, 1], behind: true },
+		});
+	});
+
 	/** Whether a prompt settled sent, or dropped (`throwOnDrop`). */
 	const settledAs = (prompting: Promise<unknown>): Promise<string> =>
 		prompting.then(
@@ -5811,12 +6235,17 @@ describe("held input form", () => {
 	}
 
 	/**
-	 * A session on a text-only model whose branch after EARLIER holds an image: a summary of that branch needs the image
-	 * described first. `vision` counts the description requests; with `hold`, the first one waits for `hold.gate`.
+	 * A session on a text-only model whose branch after EARLIER holds `images` images (one by default): a summary of that
+	 * branch needs them described first. `vision` counts the description requests; with `hold`, the first one waits for
+	 * `hold.gate`, and with `hold.every` each one does.
 	 * `descriptions` is where every description request starts (its `prepare` starts them before its first await). With
 	 * `ledger`, the session is persisted and its session manager journals the description's usage, as the SDK wires it.
 	 */
-	async function describingSession(hold?: { reached: () => void; gate: Promise<void> }, ledger = false) {
+	async function describingSession(
+		hold?: { reached: () => void; gate: Promise<void>; every?: true },
+		ledger = false,
+		images = 1,
+	) {
 		const vision: Model[] = [];
 		const textOnly: Model = { ...getBundledModel("anthropic", "claude-sonnet-4-5")!, input: ["text"] };
 		// The descriptions read the session's registry and settings, which exist only once the session does.
@@ -5830,10 +6259,8 @@ describe("held input form", () => {
 				...(ledger ? { usageLedger: built.harness.s.sessionManager } : {}),
 				completeImpl: (async (model: Model) => {
 					vision.push(model);
-					if (hold && vision.length === 1) {
-						hold.reached();
-						await hold.gate;
-					}
+					if (hold && vision.length === 1) hold.reached();
+					if (hold && (hold.every || vision.length === 1)) await hold.gate;
 					return text("A red square.");
 				}) as unknown as typeof completeSimple,
 			};
@@ -5845,9 +6272,14 @@ describe("held input form", () => {
 		});
 		built.harness = h;
 		await explicit(h.s, EARLIER);
+		// Each further image is the same picture in another file: the PNG with one more byte after its end.
+		const more = Array.from({ length: images - 1 }, (_, index) => ({
+			...PNG,
+			data: Buffer.concat([Buffer.from(PNG.data, "base64"), Buffer.from([index])]).toString("base64"),
+		}));
 		h.s.sessionManager.appendMessage({
 			role: "user",
-			content: [{ type: "text", text: FIRST }, PNG],
+			content: [{ type: "text", text: FIRST }, PNG, ...more],
 			timestamp: Date.now(),
 		});
 		h.s.sessionManager.appendMessage(text("Reply about the image"));
@@ -5941,6 +6373,127 @@ describe("held input form", () => {
 			sideCalls: 0,
 			leafKept: true,
 			saved: 0,
+		});
+	});
+
+	/** The person's next prompt, refused by the session's cost cap before its run starts; the cap is lifted after it. */
+	async function refusedOverCostCap(h: Harness): Promise<boolean> {
+		cfgSessionMaxCost.override(h.s.settings, 1);
+		h.s.costGate.record(1.2);
+		await h.s.prompt(NEXT, PERSON).catch(() => undefined);
+		cfgSessionMaxCost.override(h.s.settings, 100);
+		return h.s.costCapRefusal !== undefined;
+	}
+
+	/** A session past EARLIER and FIRST whose next summarized navigation waits in its key lookup until `release`. */
+	async function keyLookupSession() {
+		const h = startSession([answer, answer]);
+		await explicit(h.s, EARLIER);
+		await explicit(h.s, FIRST);
+		const lookup = holdKeyLookup(h);
+		return { h, reached: lookup.reached, release: lookup.release };
+	}
+
+	/** A session whose next summarized navigation waits in its first image description until `release`. */
+	async function describingNavigationSession() {
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const { h } = await describingSession({ reached: reached.resolve, gate: gate.promise });
+		return { h, reached: reached.promise, release: gate.resolve };
+	}
+
+	// Failure mode: a summarized tree navigation without authority passes the hold's check at its entry, the person's
+	// prompt is refused while the navigation waits for its key lookup or an image description, and its summary request
+	// still goes out; or the refusal also stops a summary the person asked for.
+	it.each([
+		{ name: "an automatic navigation's key lookup", origin: undefined, start: keyLookupSession, sent: false },
+		{
+			name: "an automatic navigation's image description",
+			origin: undefined,
+			start: describingNavigationSession,
+			sent: false,
+		},
+		{ name: "an explicit navigation's key lookup", origin: "outside", start: keyLookupSession, sent: true },
+	] as const)("sends the branch summary of $name only with authority after a refusal meanwhile", async row => {
+		const { h, reached, release } = await row.start();
+		const navigating = h.s.navigateTree(userEntryId(h.s, EARLIER), { summarize: true, origin: row.origin });
+		await reached;
+		const refused = await refusedOverCostCap(h);
+		const [leaf, sideFrom] = [h.s.sessionManager.getLeafId(), h.provider.sideRequests.length];
+		release();
+		const result = await navigating.catch((error: unknown) => String(error));
+
+		expect({
+			refused,
+			cancelled: typeof result === "string" ? result : result.cancelled,
+			sideCalls: h.provider.sideRequests.length - sideFrom,
+			leafKept: h.s.sessionManager.getLeafId() === leaf,
+		}).toEqual({ refused: true, cancelled: !row.sent, sideCalls: row.sent ? 1 : 0, leafKept: !row.sent });
+	});
+
+	// Failure mode: an automatic summarized navigation has more images to describe than are described at once; the
+	// person's prompt is refused while the first descriptions are out, and the descriptions queued behind them still go
+	// out after the refusal.
+	it("sends no image description queued behind the running ones of an automatic navigation after a refusal", async () => {
+		// More than the four descriptions that run at once.
+		const images = 6;
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const { h, vision } = await describingSession(
+			{ reached: reached.resolve, gate: gate.promise, every: true },
+			false,
+			images,
+		);
+		const navigating = h.s.navigateTree(userEntryId(h.s, EARLIER), { summarize: true });
+		await reached.promise;
+		const refused = await refusedOverCostCap(h);
+		const sentBefore = vision.length;
+		gate.resolve();
+		const result = await navigating.catch((error: unknown) => String(error));
+
+		expect({ refused, result, queued: sentBefore < images, sentAfter: vision.length - sentBefore }).toEqual({
+			refused: true,
+			result: { cancelled: true },
+			queued: true,
+			sentAfter: 0,
+		});
+	});
+
+	// Failure mode: a command the person runs starts a summarized tree navigation without awaiting it while an earlier
+	// transition still runs; the navigation runs after the command's handler returned, and the refusal's hold cancels the
+	// summary the person asked for.
+	it("keeps the authority of a command whose summarized tree navigation waits behind an earlier transition", async () => {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let blocking = true;
+		const queued: { navigation?: Promise<{ cancelled: boolean }> } = {};
+		const { h } = await commandSession([answer, refuse, answer], [], {}, pi => {
+			pi.on("session_before_tree", async () => {
+				if (!blocking) return;
+				blocking = false;
+				entered.resolve();
+				await gate.promise;
+			});
+			pi.registerCommand("summarize-to", {
+				handler: async (args, ctx) => {
+					queued.navigation = ctx.navigateTree(args, { summarize: true });
+				},
+			});
+		});
+		await explicit(h.s, EARLIER);
+		await refusedRun(h);
+		const earlier = userEntryId(h.s, EARLIER);
+		const moving = h.s.navigateTree(userEntryId(h.s, FIRST), {});
+		await entered.promise;
+		const sideFrom = h.provider.sideRequests.length;
+		await h.s.prompt(`/summarize-to ${earlier}`, PERSON);
+		gate.resolve();
+		await moving;
+		const outcome = await queued.navigation;
+
+		expect({ outcome, sideCalls: h.provider.sideRequests.length - sideFrom }).toEqual({
+			outcome: { cancelled: false },
+			sideCalls: 1,
 		});
 	});
 
@@ -8529,6 +9082,42 @@ describe("a live history edit that removes the running prompt", () => {
 			reset: true,
 			reopened: [[EARLIER, "reply", FIRST, "reply"]],
 		});
+	});
+
+	// Failure mode: records the session keeps without a turn wait behind a refusal report's write with no keyed save
+	// behind them, and a settle of the saves in flight returns before they land: a view rebuilt from the saved session
+	// then (a focus attach) lacks records whose events it never saw.
+	it("settles the saves of records kept without a turn that wait behind a refusal report's write", async () => {
+		const KEPT_KIND = "kept-without-turn";
+		const kept = ["First kept record", "Second kept record", "Third kept record"];
+		const h = startSession([answer, contentRefusal], {
+			sessionManager: "persisted",
+			settings: { "retry.enabled": false },
+		});
+		await explicit(h.s, EARLIER);
+		const report = holdReportWrite(h);
+		await h.s.prompt(DECLINED, PERSON);
+		await report.writing.promise;
+		// The events the session emits for a record it keeps without a turn: they add it to the transcript and save it.
+		for (const content of kept) {
+			const record: AgentMessage = {
+				role: "custom",
+				customType: KEPT_KIND,
+				content,
+				display: true,
+				timestamp: Date.now(),
+			};
+			h.agent.emitExternalEvent({ type: "message_start", message: record });
+			h.agent.emitExternalEvent({ type: "message_end", message: record });
+		}
+		const settled = h.s.settleInFlightMessagePersistence();
+		report.written.resolve();
+		await settled;
+
+		const saved = h.s.sessionManager
+			.getBranch()
+			.flatMap(entry => (entry.type === "custom_message" && entry.customType === KEPT_KIND ? [entry.content] : []));
+		expect(saved).toEqual(kept);
 	});
 
 	// Failure mode: a run that records no reply to its later request records what that request answers on the branch a

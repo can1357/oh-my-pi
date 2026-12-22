@@ -35,6 +35,7 @@ import { cfgSessionMaxCost, cfgSessionWarnCost } from "@oh-my-pi/pi-coding-agent
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { rejectionOf } from "./helpers/rejection";
+import { stubRemoteCompaction } from "./helpers/remote-compaction-stub";
 
 /** The test model's catalog fields, for registering it as a provider's model. */
 const costModelSpec = {
@@ -358,6 +359,53 @@ describe("cost gate in a running session", () => {
 		return notices;
 	}
 
+	/** A reply that reports 150k input tokens: past the compaction threshold, half of the 200k-token window. */
+	function overThreshold(cost: number): AssistantMessage {
+		const message = response(cost);
+		message.usage.input = 150_000;
+		message.usage.totalTokens = 150_000;
+		return message;
+	}
+
+	/** A capped session that compacts automatically, with `soft`, after a reply past the threshold. */
+	async function autoCompactingSession(): Promise<{
+		session: AgentSession;
+		compacted: Promise<Extract<AgentSessionEvent, { type: "auto_compaction_end" }>>;
+	}> {
+		// The 4096-token test model is too small for automatic maintenance to make room in.
+		const spec = { ...costModelSpec, contextWindow: 200_000 };
+		const session = await createSession(
+			{
+				"session.maxCost": 1,
+				"compaction.enabled": true,
+				"compaction.asyncEnabled": false,
+				"compaction.thresholdPercent": 50,
+				"compaction.keepRecentTokens": 1,
+				"compaction.autoContinue": false,
+				"compaction.methodOrder": ["soft"],
+			},
+			{
+				model: buildModel({
+					...spec,
+					api,
+					provider: "llama.cpp",
+					baseUrl: "http://127.0.0.1:8080/v1",
+				} as ModelSpec<Api>) as Model<Api>,
+			},
+		);
+		session.modelRegistry.registerProvider("llama.cpp", {
+			api,
+			baseUrl: "http://127.0.0.1:8080/v1",
+			apiKey: "test-key",
+			models: [spec],
+		});
+		const compacted = Promise.withResolvers<Extract<AgentSessionEvent, { type: "auto_compaction_end" }>>();
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end") compacted.resolve(event);
+		});
+		return { session, compacted: compacted.promise };
+	}
+
 	it("refuses the next request of a turn once a response reaches the cap", async () => {
 		const provider = scriptedProvider(response(1.5, true), response(0.1));
 		const session = await createSession();
@@ -490,51 +538,84 @@ describe("cost gate in a running session", () => {
 				queueMicrotask(() => stream.fail(error));
 				return stream;
 			}
-			const message = response(sent++ === 0 ? 1.2 : 0.1);
-			// Past the compaction threshold, half of the 200k-token window.
-			message.usage.input = 150_000;
-			message.usage.totalTokens = 150_000;
+			const message = overThreshold(sent++ === 0 ? 1.2 : 0.1);
 			queueMicrotask(() => stream.push({ type: "done", reason: "stop", message }));
 			return stream;
 		});
-		// The 4096-token test model is too small for automatic maintenance to make room in.
-		const spec = { ...costModelSpec, contextWindow: 200_000 };
-		const session = await createSession(
-			{
-				"session.maxCost": 1,
-				"compaction.enabled": true,
-				"compaction.asyncEnabled": false,
-				"compaction.thresholdPercent": 50,
-				"compaction.keepRecentTokens": 1,
-				"compaction.autoContinue": false,
-				"compaction.methodOrder": ["soft"],
-			},
-			{
-				model: buildModel({
-					...spec,
-					api,
-					provider: "llama.cpp",
-					baseUrl: "http://127.0.0.1:8080/v1",
-				} as ModelSpec<Api>) as Model<Api>,
-			},
-		);
-		session.modelRegistry.registerProvider("llama.cpp", {
-			api,
-			baseUrl: "http://127.0.0.1:8080/v1",
-			apiKey: "test-key",
-			models: [spec],
-		});
-		const compacted = Promise.withResolvers<Extract<AgentSessionEvent, { type: "auto_compaction_end" }>>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") compacted.resolve(event);
-		});
+		const { session, compacted } = await autoCompactingSession();
 
 		await prompt(session, "first");
-		const end = await compacted.promise;
+		const end = await compacted;
 		await session.waitForIdle();
 
 		expect(sent).toBe(1);
 		expect(end.errorMessage).toContain("Cost cap reached");
+	});
+
+	describe("remote compaction", () => {
+		// Failure mode: a remote compaction is billed without counting toward the cap, so requests past it still go out.
+		it("counts a manual remote compaction's reported cost toward the cap", async () => {
+			scriptedProvider(response(0.2), response(0.2));
+			const sent = stubRemoteCompaction(0.3);
+			const session = await createSession({
+				...cap,
+				"compaction.keepRecentTokens": 1,
+				"compaction.methodOrder": ["soft"],
+			});
+			enableRegistryModel(session);
+			await prompt(session, "first");
+			await prompt(session, "second");
+
+			await session.compact();
+
+			expect(sent).toHaveLength(1);
+			expect(session.costGate.spent).toBeCloseTo(0.7, 10);
+		});
+
+		it("counts an automatic remote compaction's reported cost toward the cap", async () => {
+			scriptedProvider(overThreshold(0.2));
+			const sent = stubRemoteCompaction(0.3);
+			const { session, compacted } = await autoCompactingSession();
+
+			await prompt(session, "first");
+			await compacted;
+			await session.waitForIdle();
+
+			expect(sent).toHaveLength(1);
+			expect(session.costGate.spent).toBeCloseTo(0.5, 10);
+		});
+	});
+
+	describe("smolscan compaction", () => {
+		/** Two turns costing `turnCost` each; `/compact smolscan`'s `@smol` request then costs `scanCost`. */
+		async function twoTurnSession(turnCost: number, scanCost: number) {
+			const provider = scriptedProvider(response(turnCost), response(turnCost), response(scanCost));
+			const session = await createSession({ ...cap, "modelRoles.smol": "llama.cpp/cost-gate-model" });
+			enableRegistryModel(session);
+			await prompt(session, "first");
+			await prompt(session, "second");
+			return { provider, session };
+		}
+
+		// Failure mode: `/compact smolscan` past the cap still sends its `@smol` request and is billed past the cap.
+		it("sends no smolscan request once the session is at its cap", async () => {
+			const { provider, session } = await twoTurnSession(0.6, 0.1);
+
+			await session.compact(undefined, { mode: "smolscan" });
+
+			expect(provider()).toBe(2);
+			expect(session.costGate.spent).toBeCloseTo(1.2, 10);
+		});
+
+		// Failure mode: a smolscan request below the cap is billed without counting toward it.
+		it("counts a smolscan request below the cap toward it", async () => {
+			const { provider, session } = await twoTurnSession(0.2, 0.1);
+
+			await session.compact(undefined, { mode: "smolscan" });
+
+			expect(provider()).toBe(3);
+			expect(session.costGate.spent).toBeCloseTo(0.5, 10);
+		});
 	});
 
 	it("sends no title request once the session is at its cap", async () => {

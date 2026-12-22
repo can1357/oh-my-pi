@@ -24,6 +24,7 @@ import {
 	type AfterToolCallContext,
 	type AfterToolCallResult,
 	type Agent,
+	type AgentBeforeModelCall,
 	AgentBusyError,
 	type AgentEvent,
 	type AgentContinueOptions,
@@ -130,6 +131,7 @@ import {
 	formatDuration,
 	getAgentDbPath,
 	isBunTestRuntime,
+	isEexist,
 	isInteractiveHost,
 	isRecord,
 	Laps,
@@ -758,7 +760,11 @@ import type { UsageLimitState } from "./usage-limit";
 import { limitMatchesActiveAccount, sessionActiveAccount } from "../slash-commands/helpers/active-oauth-account";
 import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
-import { isSubagentCommand, SUBAGENT_COMMAND_OUTPUT_TYPE } from "../slash-commands/subagent-commands";
+import {
+	isSubagentCommand,
+	SUBAGENT_COMMAND_OUTPUT_TYPE,
+	SUBAGENT_RUN_COMMANDS,
+} from "../slash-commands/subagent-commands";
 import {
 	PromptScheduler,
 	resolveRateLimitResetAt,
@@ -953,6 +959,14 @@ export interface NavigateTreeResult {
 	 * pre-rebuild UI (issue #6483).
 	 */
 	askReanswerCommitted?: boolean;
+}
+
+/** The refusal hold an auto-learn capture applies to the agent it builds ({@link AgentSession.runAutolearnCapture}). */
+export interface AutolearnCaptureHold {
+	/** `messages` without the records a refusal withholds from provider history, as every side request sends them. */
+	sendable(messages: AgentMessage[]): AgentMessage[];
+	/** Stops each model call of the capture while an accepted refusal holds. */
+	beforeModelCall: AgentBeforeModelCall;
 }
 
 const EXPERIMENTAL_CONTEXT_REQUIRED_TOOLS: Record<string, true> = {
@@ -2005,6 +2019,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastTurnSystemPromptOverride: string[] | undefined;
 	#autolearnCaptureAbortController: AbortController | undefined;
 	#autolearnCaptureTask: Promise<void> | undefined;
+	readonly #autolearnCaptureHold: AutolearnCaptureHold = {
+		sendable: messages => this.#withoutWithheldRecords(messages),
+		beforeModelCall: () =>
+			this.#refusalInForce()
+				? { stop: true, reason: "An accepted refusal holds the auto-learn capture until an explicit request" }
+				: undefined,
+	};
 	#isDisposed = false;
 	#modelDiscoveryAbortController = new AbortController();
 	/** Aborted by dispose: a refusal report still being written stops holding the saves queued behind it. */
@@ -3543,6 +3564,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agentKind: () => this.#agentKind,
 			// Input a refused request holds waits for an explicit request: it is no work a precise continuation defers to.
 			hasQueuedMessages: () => this.agent.hasDeliverableQueuedMessages() || this.#hasDeliverableNextTurnMessages(),
+			// A judge has no origin of its own: only the user-command scope it runs in can give it authority.
+			sideCallHeld: () => this.#sideCallHeld(undefined),
 			runEphemeralTurn: args => this.runEphemeralTurn(args),
 			ephemeralMaxTokensPreservesRequest: () => this.ephemeralMaxTokensPreservesRequest(),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
@@ -4253,6 +4276,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
+			sideStreamFn: this.#sideStreamFn,
+			costGate: () => this.#costGate,
 			yieldQueue: this.yieldQueue,
 			obfuscator: () => this.#obfuscator,
 			imageDescriptions: config.imageDescriptions,
@@ -4329,7 +4354,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			prepareMemoryRequest: (signal, onRefusal) => this.#memory.prepareMemoryRequest(signal, "installed", onRefusal),
-			admitCostCap: () => this.#costGate.admit(),
+			costGate: () => this.#costGate,
 			isHeldEntry: entryId => this.#isHeldEntry(entryId),
 			refusalInForce: () => this.#refusalInForce(),
 			modelRegistry: this.#modelRegistry,
@@ -6166,7 +6191,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	};
 
 	/**
-	 * Await only message persistence already in flight at call time.
+	 * Await only message persistence already in flight at call time: the whole queue, since a save of a record with no
+	 * persistence key (a custom message, a moved request's acceptance record) has no entry of its own to wait for.
 	 *
 	 * Focus attach uses this after subscribing to the target so a tool result
 	 * emitted during the focus blackout is present in the transcript rebuild.
@@ -6174,7 +6200,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * provider-backed compaction and must not block switching sessions.
 	 */
 	async settleInFlightMessagePersistence(): Promise<void> {
-		await Promise.allSettled(this.#pendingMessageEndPersistence.values());
+		await this.#messageEndPersistenceTail;
 	}
 
 	/**
@@ -6985,15 +7011,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			// A session transition's abort awaits this write: a stalled disk must not hold the abort. Dispose cancels the
 			// wait, so the saves queued behind it land before the file closes; the write itself goes on (nothing it calls
-			// takes a signal).
+			// takes a signal), so it can outlive the directory that holds the session file: it makes `dir` only inside
+			// that directory, and fails where that is gone rather than make it again.
 			await withTimeout(
 				(async () => {
-					await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
-					const bytes = await writeArtifact(file, formatRefusalReport(message));
+					await fs.promises.mkdir(dir, { mode: 0o700 }).catch((error: unknown) => {
+						if (!isEexist(error)) throw error;
+					});
+					const bytes = await writeArtifact(file, formatRefusalReport(message), { createPath: false });
 					logger.debug("Saved refusal report", { file, bytes });
 					if (privateLog) {
 						file = path.join(dir, `${path.parse(file).name}.private.sse.log`);
-						await writeArtifact(file, privateLog);
+						await writeArtifact(file, privateLog, { createPath: false });
 					}
 				})(),
 				3_000,
@@ -9958,14 +9987,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Run one abortable auto-learn capture outside the primary agent loop. */
-	async runAutolearnCapture(capture: (signal: AbortSignal) => Promise<void>): Promise<void> {
-		if (this.#autolearnCaptureTask || this.#isDisposed) return;
+	/**
+	 * Run one abortable auto-learn capture outside the primary agent loop. It is automatic work: none starts while an
+	 * accepted refusal holds ({@link #refusalInForce}), and the capture applies `hold` to the agent it builds.
+	 */
+	async runAutolearnCapture(
+		capture: (signal: AbortSignal, hold: AutolearnCaptureHold) => Promise<void>,
+	): Promise<void> {
+		if (this.#autolearnCaptureTask || this.#isDisposed || this.#refusalInForce()) return;
 		const controller = new AbortController();
 		this.#autolearnCaptureAbortController = controller;
 		const task = (async () => {
 			try {
-				await capture(controller.signal);
+				await capture(controller.signal, this.#autolearnCaptureHold);
 			} catch (error) {
 				if (!controller.signal.aborted) throw error;
 			} finally {
@@ -11942,12 +11976,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether a side request (a compaction, a branch summary, an ephemeral turn) waits: while an accepted refusal
-	 * holds ({@link #refusalInForce}), only an explicit host request (`origin: "outside"`) or a command the user ran,
-	 * while its handler runs, starts one.
+	 * Whether a side request (a compaction, a branch summary, an ephemeral turn, a session title) waits: while an
+	 * accepted refusal holds ({@link #refusalInForce}), only an explicit host request (`origin: "outside"`) or a command
+	 * the user ran, while its handler runs, starts one.
 	 */
 	#sideCallHeld(origin: InputOrigin | undefined, userCommand = this.#userCommandRunning()): boolean {
 		return origin !== "outside" && !userCommand && this.#refusalInForce();
+	}
+
+	/**
+	 * Whether a side request this session makes on its own, such as a spawned subagent's task label, waits
+	 * ({@link #sideCallHeld}).
+	 */
+	sideRequestHeld(): boolean {
+		return this.#sideCallHeld(undefined);
 	}
 
 	/** Cancel active context maintenance, preserving an optional source reason. */
@@ -13440,8 +13482,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * A prompt's command step, run the same way whether or not a refusal holds the prompt: a subagent built-in, an
 	 * extension or a custom TS command named by `text` runs as local code, and anything it sends passes its own hold
-	 * check. Returns undefined when the command consumed the prompt (its follow-ups released, or handed back with it
-	 * when the command failed), else the text the prompt sends: a custom command's rewrite, or `text`.
+	 * check. The exception is a subagent built-in that starts a run of the session, which needs the prompt's
+	 * `authority` ({@link #tryExecuteSubagentBuiltinCommand}). Returns undefined when the command consumed the prompt
+	 * (its follow-ups released, or handed back with it when the command failed), else the text the prompt sends: a
+	 * custom command's rewrite, or `text`.
 	 */
 	async #runPromptCommand(
 		text: string,
@@ -13460,7 +13504,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			options?.runCommands !== false &&
 			!options?.synthetic &&
 			options?.attribution !== "agent" &&
-			(await this.#tryExecuteSubagentBuiltinCommand(text))
+			(await this.#tryExecuteSubagentBuiltinCommand(text, authority))
 		) {
 			followUps?.release();
 			return undefined;
@@ -15034,27 +15078,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Returns `true` when a command consumed `text`. Commands resolve through the
 	 * shared subagent table ({@link isSubagentCommand}), so the set matches
 	 * what a focused subagent view runs; TUI-only commands (no text `handle`) are
-	 * skipped here.
+	 * skipped here. A command that starts a run of this session ({@link SUBAGENT_RUN_COMMANDS}) needs the prompt's
+	 * `authority` for it: after a refused run, a prompt without authority gets a notice that the run waits instead.
 	 */
-	async #tryExecuteSubagentBuiltinCommand(text: string): Promise<boolean> {
+	async #tryExecuteSubagentBuiltinCommand(text: string, authority: InputAuthority | undefined): Promise<boolean> {
 		const parsed = parseSlashCommand(text);
 		if (!parsed) return false;
 		const command = lookupBuiltinSlashCommand(parsed.name);
 		if (!command?.handle) return false;
 		if (!isSubagentCommand(command.name, parsed.args)) return false;
+		const output = async (content: string): Promise<void> => {
+			await this.sendCustomMessage({
+				customType: SUBAGENT_COMMAND_OUTPUT_TYPE,
+				content,
+				display: true,
+				excludeFromContext: true,
+			});
+		};
+		// The handler starts that run as an explicit request of its own (`retry()`), whatever the prompt that named it.
+		if (SUBAGENT_RUN_COMMANDS[command.name] && this.#refusalKeepsInput(authority)) {
+			await output(`/${command.name} waits for an explicit request after a refused run.`);
+			return true;
+		}
 		await command.handle(parsed, {
 			session: this,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			cwd: this.sessionManager.getCwd(),
-			output: async output => {
-				await this.sendCustomMessage({
-					customType: SUBAGENT_COMMAND_OUTPUT_TYPE,
-					content: output,
-					display: true,
-					excludeFromContext: true,
-				});
-			},
+			output,
 			refreshCommands: () => {},
 			reloadPlugins: () => this.refreshSkillsAndCommands(),
 		});
@@ -17472,6 +17523,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The first title is still being named: a refreshed title landing first would
 		// make that request, which carries the card, drop its reply.
 		if (this.#titleGenerationInFlightFor === sessionId) return;
+		// Retitling is automatic: no judge or title request starts while an accepted refusal holds, and the prompts that
+		// call for a drift check keep counting.
+		if (this.#refusalInForce()) return;
 		if (!this.#titleRefreshable(sessionId, trigger)) return;
 		// A check consumes the prompts that triggered it whatever its verdict; prompts sent while it runs count toward the next.
 		if (trigger === "drift") this.#titleDrift = undefined;
@@ -17602,8 +17656,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// provider error still records its spend before rejecting.
 			onUsage: message => this.#reportTitleUsage(usageOwner, "title-fork", message),
 			signal: AbortSignal.any([signal, AbortSignal.timeout(TITLE_FORK_TIMEOUT_MS)]),
-			// Naming the session starts no turn: a refusal does not hold it.
-			offPath: true,
 		})
 			.then(
 				async ({ replyText, assistantMessage }) => {
@@ -17662,7 +17714,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#fallBackFromTitleFork(input: TitleInput, signal: AbortSignal): void {
-		if (signal.aborted) {
+		if (signal.aborted || this.#refusalInForce()) {
 			this.#cancelTitle(input.sessionId);
 			return;
 		}
@@ -17699,7 +17751,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.#titleGenerationInFlightFor === sessionId) {
 					this.#titleGenerationInFlightFor = undefined;
 				}
-				if (signal.aborted) this.#cancelTitle(sessionId);
+				if (signal.aborted || this.#refusalInForce()) this.#cancelTitle(sessionId);
 				else this.#afterTitleRequest();
 			});
 	}
@@ -17714,9 +17766,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * An interrupt cancelled `sessionId`'s title request: no title model and no
-	 * context retitle, but the operator's latest message tries again when its
-	 * next reply begins (a flushed steer or a continue).
+	 * An interrupt cancelled `sessionId`'s title request, or the refusal's hold dropped it ({@link generateTitle}): no
+	 * title model and no context retitle, but the operator's latest message tries again when its next reply begins (a
+	 * flushed steer, a continue, or the reply to the person's next request).
 	 */
 	#cancelTitle(sessionId: string): void {
 		this.#deferredTitle = undefined;
@@ -17772,12 +17824,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * foreground provider session while its request is waiting.
 	 * `customSystemPrompt` swaps the title prompt for special-purpose titling
 	 * (e.g. plan-save filename topics) without touching the session override.
+	 * While an accepted refusal holds it asks nothing and resolves `null`, unless `origin` is `"outside"` (the person's
+	 * `/rename`, `/tan` or plan save) or a command the user ran asks while its handler runs ({@link #sideCallHeld}).
 	 */
 	async generateTitle(
 		firstMessage: string,
 		customSystemPrompt?: string,
 		signal?: AbortSignal,
+		origin?: InputOrigin,
 	): Promise<string | null> {
+		if (this.#sideCallHeld(origin)) return null;
 		const parentSessionId = this.sessionId;
 		const sessionGeneration = this.#sessionGeneration;
 		const sessionId = this.#resolveTitleProviderSessionId(parentSessionId);
@@ -17875,8 +17931,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * fails, and `undefined` when a session switch or newer rename invalidated
 	 * the request, or an interrupt cancelled a generated title (a typed title
 	 * still applies, without the card it was waiting for).
+	 *
+	 * Its title requests are side requests ({@link generateTitle}): the person's `/rename` passes `origin: "outside"`.
 	 */
-	async renameTitle(title?: string, signal?: AbortSignal): Promise<string | null | undefined> {
+	async renameTitle(title?: string, signal?: AbortSignal, origin?: InputOrigin): Promise<string | null | undefined> {
 		if (title && (this.#cardIcons() === "boring" || splitCardTitle(title))) return title;
 		const context = title ? undefined : this.#buildReplanTitleContext();
 		if (context !== undefined && (!context || isLowSignalTitleInput(context))) return null;
@@ -17888,10 +17946,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(!title && titleSignal.aborted) ||
 			sessionManager.getSessionId() !== sessionId ||
 			sessionManager.titleRevision !== revision;
-		const named = context === undefined ? title : await this.#retitle(context, signal);
+		const named = context === undefined ? title : await this.#retitle(context, signal, origin);
 		if (stale()) return undefined;
 		if (!named) return null;
-		const carded = await this.#cardTitle(named, signal);
+		const carded = await this.#cardTitle(named, signal, origin);
 		return stale() ? undefined : carded;
 	}
 
@@ -17900,18 +17958,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * automatic titles that came out plain. `title` unchanged when it already has
 	 * a card, `title.icons` is `boring`, or the card request fails or names no valid card.
 	 */
-	async #cardTitle(title: string, signal?: AbortSignal): Promise<string> {
+	async #cardTitle(title: string, signal?: AbortSignal, origin?: InputOrigin): Promise<string> {
 		const icons = this.#cardIcons();
 		if (icons === "boring" || splitCardTitle(title)) return title;
 		const cardPrompt = prompt.render(titleCardPrompt, { nerdFonts: icons === "nf+emoji" });
-		const reply = await this.generateTitle(title, cardPrompt, signal);
+		const reply = await this.generateTitle(title, cardPrompt, signal, origin);
 		const card = reply ? parseCardReply(reply, icons) : undefined;
 		return card ? formatCardTitle(card, title) : title;
 	}
 
 	/** A fresh title-model title for `context` that keeps the current title's card; null when generation fails. */
-	async #retitle(context: string, signal?: AbortSignal): Promise<string | null> {
-		const title = await this.generateTitle(context, undefined, signal);
+	async #retitle(context: string, signal?: AbortSignal, origin?: InputOrigin): Promise<string | null> {
+		const title = await this.generateTitle(context, undefined, signal, origin);
 		return title && keepTitleCard(this.sessionName, title);
 	}
 
@@ -20186,7 +20244,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Read before any await: a command's call does not wait, and its handler may return meanwhile.
 		const userCommand = this.#userCommandRunning();
 		const assertNotHeld = () => {
-			if (!args.offPath && this.#sideCallHeld(args.origin, userCommand)) {
+			if (this.#sideCallHeld(args.origin, userCommand)) {
 				throw new Error("Ephemeral turn waits for an explicit request after a refused run.");
 			}
 		};
@@ -21580,8 +21638,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#isDisposed && options.summarize) throw new Error(SESSION_DISPOSED_ERROR);
 		// A branch summary is a request on the host's transcript; moving the replica's leaf alone sends none.
 		if (options.summarize && this.#collabReplica) throw new CollabReplicaTurnError();
-		if (options.summarize && this.#sideCallHeld(options.origin)) return { cancelled: true };
-		const queued = this.#enterSessionTransition(() => this.navigateTree(targetId, options));
+		// Read before any await: a command's call does not wait, and its handler may return meanwhile.
+		const userCommand = this.#userCommandRunning();
+		if (options.summarize && this.#sideCallHeld(options.origin, userCommand)) return { cancelled: true };
+		// A queued navigation may run after its command returned: the command's authority goes on as an explicit request.
+		const queued = this.#enterSessionTransition(() =>
+			this.navigateTree(targetId, userCommand ? { ...options, origin: "outside" } : options),
+		);
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
 		await this.#bash.flushPending();
@@ -21713,12 +21776,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);
 			}
+			// A refusal can be accepted while the hooks and the key lookup run: the summary's requests, the image
+			// descriptions' included, start only with the navigation's own authority.
+			if (this.#sideCallHeld(options.origin, userCommand)) {
+				this.#branchSummaryAbortController = undefined;
+				return { cancelled: true };
+			}
 			// The summary is stored as a branch summary entry; only the spend needs journaling.
 			const journal = journalCompletion(this.sessionManager, { purpose: "branch-summary", usageOnly: true });
 			// The summary carries the branch as text: when its model or the session's cannot see images, their
 			// descriptions stand in for them.
 			const describeFor = this.#providerBoundary.imageDescriptionModel(model);
-			const summarySignal = this.#branchSummaryAbortController.signal;
+			const summaryAbort = this.#branchSummaryAbortController;
+			const summarySignal = summaryAbort.signal;
 			if (describeFor) {
 				try {
 					// The vision requests are not tied to the signal: a closing session starts none.
@@ -21727,6 +21797,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						entriesToSummarize.flatMap(entry => getMessageFromEntry(entry) ?? []),
 						describeFor,
 						summarySignal,
+						// Descriptions queued behind the running ones start later, after a cancel too: each reads the hold.
+						() => this.#sideCallHeld(options.origin, userCommand),
 					);
 				} catch (error) {
 					if (summarySignal.aborted) {
@@ -21736,6 +21808,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					throw error;
 				}
 			}
+			let heldAtRequest = false;
 			const result = await generateBranchSummary(entriesToSummarize, {
 				model,
 				apiKey: this.#modelRegistry.resolver(model, this.sessionId),
@@ -21753,6 +21826,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				completeImpl: async (requestModel, requestContext, requestOptions) => {
 					// Nothing on the way here reads the signal before the request starts: a closing session sends none.
 					if (this.#isDisposed) throw new Error(SESSION_DISPOSED_ERROR);
+					// The image descriptions, or a retried attempt's backoff, can outlast an accepted refusal.
+					if (this.#sideCallHeld(options.origin, userCommand)) {
+						heldAtRequest = true;
+						summaryAbort.abort();
+						throw new Error("Branch summary waits for an explicit request after a refused run.");
+					}
 					const stream = await this.#sideStreamFn(requestModel, requestContext, requestOptions);
 					const message = await stream.result();
 					// One call per provider attempt, so a retried or failed one is billed too.
@@ -21761,6 +21840,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				},
 			});
 			this.#branchSummaryAbortController = undefined;
+			if (heldAtRequest) return { cancelled: true };
 			// A provider can complete the request after the signal aborted: the navigation ends all the same.
 			if (result.aborted || summarySignal.aborted) {
 				return { cancelled: true, aborted: true };

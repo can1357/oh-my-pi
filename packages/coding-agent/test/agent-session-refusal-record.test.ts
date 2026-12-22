@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { expect, it } from "bun:test";
+import { afterEach, expect, it, vi } from "bun:test";
 import type { BodyInit } from "bun";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Context } from "@oh-my-pi/pi-ai";
@@ -9,11 +9,14 @@ import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { RawSseDebugBuffer } from "@oh-my-pi/pi-coding-agent/debug/raw-sse-buffer";
 import { formatRefusalReport, PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { logger } from "@oh-my-pi/pi-utils";
 import { assistantMessage, sonnet, useSessionHarness, ZERO_USAGE } from "./helpers/agent-session-9";
 
 const REFUSED_THINKING = "Planning entr.rs around the watcher core";
 const DONE: MockResponse = { content: ["Done"] };
 const h = useSessionHarness();
+
+afterEach(() => vi.restoreAllMocks());
 
 function refusal(thinking?: string): MockResponse {
 	return {
@@ -185,6 +188,63 @@ it("writes no refusal report for a turn that fails without a refusal", async () 
 		: [];
 	expect(reports).toEqual([]);
 });
+
+/** Holds the refusal report's creation of `reportDir` until `written` resolves. */
+function holdReportDirectory(reportDir: string) {
+	const writing = Promise.withResolvers<void>();
+	const written = Promise.withResolvers<void>();
+	const mkdir = fs.promises.mkdir;
+	vi.spyOn(fs.promises, "mkdir").mockImplementation(async function (this: typeof fs.promises, ...args) {
+		if (args[0] === reportDir) {
+			writing.resolve();
+			await written.promise;
+		}
+		await mkdir.apply(this, args);
+	});
+	return { writing, written };
+}
+
+/** Holds the write of the refusal report's file in `reportDir` until `written` resolves. */
+function holdReportFile(reportDir: string) {
+	const writing = Promise.withResolvers<void>();
+	const written = Promise.withResolvers<void>();
+	const write = Bun.write.bind(Bun);
+	vi.spyOn(Bun, "write").mockImplementation((async (destination: unknown, ...rest: unknown[]) => {
+		if (typeof destination === "string" && destination.startsWith(path.join(reportDir, "refusal-"))) {
+			writing.resolve();
+			await written.promise;
+		}
+		return (write as (...args: unknown[]) => Promise<number>)(destination, ...rest);
+	}) as typeof Bun.write);
+	return { writing, written };
+}
+
+// Failure mode: the directory that holds the session file is removed while a refusal report's write waits, and the
+// write, going on, makes that directory again to hold a report nobody reads.
+it.each([
+	{ step: "creates its directory", hold: holdReportDirectory },
+	{ step: "writes its file", hold: holdReportFile },
+])(
+	"makes no directory again when the session file's directory is removed while a refusal report $step",
+	async ({ hold }) => {
+		const { session } = persistentSession(createMockModel({ responses: [refusal(), DONE] }).stream);
+		const reportDir = session.sessionManager.getArtifactsDir()!;
+		const sessionDir = path.dirname(reportDir);
+		const { writing, written } = hold(reportDir);
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const prompted = session.prompt("Implement entr");
+		await writing.promise;
+		fs.rmSync(sessionDir, { recursive: true, force: true });
+		written.resolve();
+		await prompted;
+		await session.waitForIdle();
+
+		expect({
+			recreated: fs.existsSync(sessionDir),
+			failures: warn.mock.calls.filter(([message]) => message === "Failed to save refusal diagnostics").length,
+		}).toEqual({ recreated: false, failures: 1 });
+	},
+);
 
 const CYBER_REFUSAL = wire("message_delta", {
 	delta: { stop_reason: "refusal", stop_details: { type: "refusal", category: "cyber" } },

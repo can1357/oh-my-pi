@@ -841,11 +841,6 @@ export interface EphemeralTurnOptions {
 	 * before it sends. Extension bindings drop it.
 	 */
 	origin?: InputOrigin;
-	/**
-	 * @internal A side turn that starts no turn and serves no held continuation (a session title, a subagent completion
-	 * probe), so a refusal does not hold it. Extension bindings drop it.
-	 */
-	offPath?: boolean;
 }
 
 /** A side-turn response that is not appended to session history. */

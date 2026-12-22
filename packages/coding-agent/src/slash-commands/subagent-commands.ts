@@ -89,3 +89,9 @@ const SUBAGENT_COMMANDS: Readonly<Record<string, (args: string) => boolean>> = {
 export function isSubagentCommand(name: string, args: string): boolean {
 	return SUBAGENT_COMMANDS[name]?.(args) ?? false;
 }
+
+/**
+ * Subagent commands whose handler starts a run of the session's agent rather than local work only: `/retry` continues
+ * the failed turn as an explicit request of its own.
+ */
+export const SUBAGENT_RUN_COMMANDS: Readonly<Record<string, true>> = { retry: true };

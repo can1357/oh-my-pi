@@ -22,10 +22,13 @@ export async function generateTaskLabel(
 	parentActiveModelPattern?: string,
 	parentActiveProvider?: string,
 	onUsage?: TitleUsageReporter,
+	held?: () => boolean | Promise<boolean>,
 ): Promise<string | null> {
 	const text = assignment.trim();
 	if (!text) return null;
 	try {
+		// The label is the spawning session's automatic side request: none goes out while its accepted refusal holds.
+		if (await held?.()) return null;
 		const resolvedModel =
 			cfgOffline.get(settings) && parentActiveModelPattern
 				? resolveModelOverride([parentActiveModelPattern], registry, settings, { exactOnly: true }).model

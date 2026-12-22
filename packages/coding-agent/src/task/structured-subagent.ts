@@ -830,6 +830,7 @@ function buildExecutorOptions(
 		parentActiveModelPattern: policy.parentActiveModelPattern,
 		parentActiveProvider: session.getActiveModel?.()?.provider,
 		journalTaskLabel: journalCompletion(session.sessionManager, { purpose: "task-label" }),
+		taskLabelHeld: session.sideRequestHeld,
 		perCallModelGrants: policy.perCallModelGrants,
 		callerSelectedModel:
 			request.perCallModel !== undefined &&

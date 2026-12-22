@@ -38,7 +38,7 @@ import type {
 	ServiceTier,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
+import { isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -113,6 +113,7 @@ import {
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ClientBridge } from "./client-bridge";
 import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction";
+import type { CostGateApi } from "./cost-gate";
 import {
 	type CustomMessage,
 	type CustomMessagePayload,
@@ -550,6 +551,10 @@ export interface SessionAdvisorsHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
+	/** The session's side transport: advisor compaction requests go through it, as the primary's do. */
+	sideStreamFn: StreamFn;
+	/** The session tree's current cost gate: a remote advisor compaction admits against it, and its cost is added to it. */
+	costGate(): CostGateApi;
 	yieldQueue: YieldQueue;
 	obfuscator(): SecretObfuscator | undefined;
 	/** Input-image descriptions; an advisor model that cannot see images reads them in its transcript. */
@@ -2954,13 +2959,19 @@ export class SessionAdvisors {
 						textVerbosity: cfgTextVerbosity.get(this.#host.settings),
 						codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 						codexCompaction,
-						// The default transport, wrapped so every provider attempt is journaled.
+						// Remote requests bypass `completeImpl`: they admit here and report their spend through `onRemoteUsage`.
+						beforeDispatch: () => this.#host.costGate().admit(),
+						// The session's side transport, wrapped so every provider attempt is journaled.
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const message = await completeSimple(requestModel, requestContext, requestOptions);
+							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+							const message = await stream.result();
 							journal?.(message);
 							return message;
 						},
-						onRemoteUsage: journal,
+						onRemoteUsage: message => {
+							this.#host.costGate().record(message.usage.cost.total);
+							journal?.(message);
+						},
 					},
 				);
 				break;

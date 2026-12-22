@@ -63,7 +63,6 @@ import {
 	type AssistantMessage,
 	type CodexCompactionContext,
 	type Context,
-	completeSimple,
 	type Message,
 	type Model,
 	type ProviderSessionState,
@@ -133,6 +132,7 @@ import {
 } from "./compaction";
 import type { IdleCompactionMarkerInfo, IdleCompactionTrigger } from "./compaction/labels";
 import { setCompactionPresentation } from "./compaction/presentation";
+import type { CostGateApi } from "./cost-gate";
 import { createCompactionMarker } from "./transcript/idle-compaction-marker";
 import {
 	assistantTurnDelivered,
@@ -582,8 +582,8 @@ export interface SessionMaintenanceHost {
 	 * text, ends the compaction's retries, candidates and methods.
 	 */
 	prepareMemoryRequest(signal?: AbortSignal, onRefusal?: (error: unknown) => void): Promise<() => void>;
-	/** Throws a `CostCapError` when a model request must not be sent past the session tree's cost cap. */
-	admitCostCap(): void;
+	/** The session tree's current cost gate: each compaction request admits against it, and its cost is added to it. */
+	costGate(): CostGateApi;
 	/** Whether session entry `entryId` is input a refusal holds: compaction keeps it in the retained tail, unsummarized. */
 	isHeldEntry(entryId: string): boolean;
 	/** Whether an accepted refusal holds automatic work: only an explicit or own request may still start maintenance. */
@@ -5098,6 +5098,14 @@ export class SessionMaintenance {
 		return journalCompletion(this.#host.sessionManager, { purpose: `compaction:${method}`, usageOnly: true });
 	}
 
+	/** Remote compaction transports report a request's spend only here: charge it to the cost gate and journal it. */
+	#chargeRemoteUsage(journal: CompletionJournal | undefined): (message: AssistantMessage) => void {
+		return message => {
+			this.#host.costGate().record(message.usage.cost.total);
+			journal?.(message);
+		};
+	}
+
 	/**
 	 * History conversion for a summary request to `candidate`. A summary carries history as text, so when the
 	 * candidate or the session's model cannot see images, each summarized image is described first and its
@@ -5139,7 +5147,7 @@ export class SessionMaintenance {
 		// and current memory; the compaction's root records either refusal in `memoryRefusal`.
 		const admit = (): void => {
 			this.#assertOwner();
-			this.#host.admitCostCap();
+			this.#host.costGate().admit();
 			memoryReady();
 		};
 		const candidates =
@@ -5201,7 +5209,7 @@ export class SessionMaintenance {
 							journal?.(message);
 							return message;
 						},
-						onRemoteUsage: journal,
+						onRemoteUsage: this.#chargeRemoteUsage(journal),
 					},
 				);
 			} catch (error) {
@@ -7851,7 +7859,7 @@ export class SessionMaintenance {
 									// cap and current memory; the compaction's root records either refusal in the slot's record.
 									beforeDispatch: () => {
 										this.#assertOwner(owner);
-										this.#host.admitCostCap();
+										this.#host.costGate().admit();
 										memoryReady();
 									},
 									onDispatchRefusal: memoryRefusalSlot.current.refuse,
@@ -7877,7 +7885,7 @@ export class SessionMaintenance {
 										journal?.(message);
 										return message;
 									},
-									onRemoteUsage: journal,
+									onRemoteUsage: this.#chargeRemoteUsage(journal),
 								},
 							);
 							// compact() joins every primary sibling before resolving; a remaining refusal is display-only.
@@ -8469,15 +8477,18 @@ export class SessionMaintenance {
 			saveArtifact: text => this.#host.sessionManager.saveArtifact(text),
 			signal,
 			onAttempt: message => journal?.(message),
+			// The session's side transport, like the other compaction requests: it refuses the request at the cost cap
+			// and charges its cost.
 			completeImpl: async (model, context, options) => {
 				this.#assertOwner();
-				return await completeSimple(model, context, {
+				const stream = await this.#host.sideStreamFn(model, context, {
 					...options,
 					beforeDispatch: () => {
 						this.#assertOwner();
 						options?.beforeDispatch?.();
 					},
 				});
+				return await stream.result();
 			},
 		});
 	}
