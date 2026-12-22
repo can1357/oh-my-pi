@@ -207,6 +207,8 @@ export function discoveryDefaultMaxTokens(api: Api | undefined): number {
 export interface DiscoveryProviderConfig {
 	provider: string;
 	api: Api;
+	/** Use gateway endpoint metadata only when no provider API was pinned. */
+	advertisedEndpoints?: boolean;
 	baseUrl?: string;
 	headers?: Record<string, string>;
 	compat?: ModelSpec<Api>["compat"];
@@ -587,7 +589,10 @@ function extractLlamaCppInputCapabilities(payload: Record<string, unknown>): ("t
 /** Build a discovered row under its provider's endpoint type, when the provider has one. */
 function buildProviderModel(providerConfig: DiscoveryProviderConfig, spec: ModelSpec<Api>): Model<Api> {
 	const providerType = resolveProviderEndpointType(providerConfig.provider, providerConfig);
-	return providerType ? buildDiscoveredModel(spec, providerType) : buildModel(spec);
+	if (!providerType) return buildModel(spec);
+	return providerConfig.advertisedEndpoints
+		? buildModel({ ...spec, providerType })
+		: buildDiscoveredModel(spec, providerType);
 }
 
 export function discoverModelsByProviderType(
@@ -1225,6 +1230,15 @@ function extractReasoningEffortMap(
 	return effortMap;
 }
 
+/** Agentgateway's optional extension, not part of the OpenAI models schema. */
+function preferredEndpointApi(value: unknown): Api | undefined {
+	if (!Array.isArray(value)) return undefined;
+	if (value.includes("/responses")) return "openai-responses";
+	if (value.includes("/chat/completions")) return "openai-completions";
+	if (value.includes("/messages")) return "anthropic-messages";
+	return undefined;
+}
+
 export async function discoverOpenAIModelsList(
 	providerConfig: DiscoveryProviderConfig,
 	ctx: DiscoveryContext,
@@ -1290,6 +1304,7 @@ export async function discoverOpenAIModelsList(
 						reasoning_effort_map?: unknown;
 						reasoning_required?: unknown;
 						service_tiers?: unknown;
+						preferred_endpoints?: unknown;
 					}>;
 				};
 			})(),
@@ -1381,10 +1396,13 @@ export async function discoverOpenAIModelsList(
 			} as ModelSpec<Api>);
 			continue;
 		}
+		const advertisedApi = providerConfig.advertisedEndpoints
+			? preferredEndpointApi(item.preferred_endpoints)
+			: undefined;
 		const api =
 			providerConfig.discovery.type === "litellm"
 				? resolveLiteLLMApi(item, id, providerConfig.api)
-				: providerConfig.api;
+				: (advertisedApi ?? providerConfig.api);
 		const contextWindow = reportedContextWindow ?? DISCOVERY_DEFAULT_CONTEXT_WINDOW;
 		// Relays in front of the Codex backend republish its per-model tier list
 		// (bare ids or codex-rs `{ id }` objects; codex-lb nests it under

@@ -141,6 +141,7 @@ import {
 	LLAMA_CPP_DEFAULT_BASE_URLS,
 	normalizeBareDiscoveryBaseUrl,
 	normalizeLiteLLMDiscoveryBaseUrl,
+	normalizeOpenAIModelsListBaseUrl,
 } from "./model-discovery";
 import {
 	AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS,
@@ -3245,13 +3246,14 @@ export class ModelRegistry {
 			// Scope: effective APIs of models inheriting the provider URL; a
 			// provider-level api covers the override-only case; none is wide.
 			const providerApi = resolveProviderApi(providerConfig);
+			const advertisedEndpoints = providerConfig.discovery?.type === "openai-models-list" && !providerConfig.api;
 			const baseUrlApis = new Set<Api>();
 			for (const modelDef of providerConfig.models ?? []) {
 				if (modelDef.baseUrl) continue;
 				const modelApi = modelDef.api ?? providerApi;
 				if (modelApi) baseUrlApis.add(modelApi);
 			}
-			if (providerApi && (providerConfig.models?.length ?? 0) === 0) {
+			if (providerApi && !advertisedEndpoints && (providerConfig.models?.length ?? 0) === 0) {
 				baseUrlApis.add(providerApi);
 			}
 			const baseUrlScope = baseUrlApis.size > 0 ? [...baseUrlApis] : undefined;
@@ -3269,14 +3271,18 @@ export class ModelRegistry {
 				providerConfig.transport
 			) {
 				const disableStrictCompat = providerConfig.disableStrictTools ? { disableStrictTools: true } : undefined;
+				// Explicit APIs retain their configured URL; automatic routing uses the discovered /v1 root.
 				overrides.set(providerName, {
 					baseUrlApis: baseUrlScope,
 					baseUrl:
 						providerConfig.discovery?.type === "litellm"
 							? normalizeLiteLLMDiscoveryBaseUrl(providerConfig.baseUrl)
-							: providerConfig.discovery?.type === "openai-models-list" &&
-								  providerConfig.discovery.injectV1 === false
-								? normalizeBareDiscoveryBaseUrl(providerConfig.baseUrl)
+							: providerConfig.discovery?.type === "openai-models-list" && providerConfig.baseUrl
+								? providerConfig.discovery.injectV1 === false
+									? normalizeBareDiscoveryBaseUrl(providerConfig.baseUrl)
+									: advertisedEndpoints
+										? normalizeOpenAIModelsListBaseUrl(providerConfig.baseUrl)
+										: providerConfig.baseUrl
 								: providerConfig.baseUrl,
 					headers: providerConfig.headers,
 					apiKey: providerConfig.apiKey,
@@ -3308,14 +3314,12 @@ export class ModelRegistry {
 				});
 			}
 
-			if (providerConfig.discovery && (providerApi || providerConfig.discovery.type === "proxy")) {
+			if (providerConfig.discovery) {
 				const disableStrictCompat = providerConfig.disableStrictTools ? { disableStrictTools: true } : undefined;
 				discoverableProviders.push({
 					provider: providerName,
-					// Proxy discovery derives per-model api from /v1/models's
-					// supported_endpoint_types; the provider-level api is only a
-					// fallback for entries that don't advertise one.
 					api: providerApi ?? "openai-completions",
+					advertisedEndpoints,
 					baseUrl: providerConfig.baseUrl,
 					headers: providerConfig.headers,
 					compat: mergeCompat(providerConfig.compat, disableStrictCompat),
@@ -3888,7 +3892,9 @@ export class ModelRegistry {
 			// cached from the `/v1`-injected URL can hold a different (smaller)
 			// model set and must never satisfy a bare provider's cache read.
 			const bare = providerConfig.discovery.injectV1 === false ? "bare-" : "";
-			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v10`;
+			// Endpoint routing changes the cached roster; explicit pins and automatic routing must not share one.
+			const route = providerConfig.advertisedEndpoints ? "auto" : providerConfig.api;
+			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v12-${route}`;
 		}
 		if (providerConfig.discovery.type === "proxy") {
 			// proxy-v2 invalidates rows cached before a proxy row's advertised
@@ -4019,12 +4025,13 @@ export class ModelRegistry {
 			try {
 				const resolvedHeaders = await resolveConfigHeaders(providerConfig.headers);
 				const requestConfig = { ...providerConfig, headers: resolvedHeaders };
-				const models = this.#applyProviderModelOverrides(
-					providerId,
-					await discoverModelsByProviderType(requestConfig, this.#discoveryContext(providerId)),
-				);
+				const models = await discoverModelsByProviderType(requestConfig, this.#discoveryContext(providerId));
 				this.#lastDiscoveryWarnings.delete(providerId);
-				return models.map(toModelSpec);
+				// Auto-routed rows are cached before overlays so a later API pin does not stick.
+				// Both fresh and cached rows receive current overlays after the cache read.
+				return (
+					providerConfig.advertisedEndpoints ? models : this.#applyProviderModelOverrides(providerId, models)
+				).map(toModelSpec);
 			} catch (error) {
 				if (optionalLocal && error instanceof DiscoveryEndpointUnavailableError) {
 					localProbeUnavailable = true;
@@ -4700,7 +4707,7 @@ export class ModelRegistry {
 	// Reapply backend policy after cache/config merges so discovery roots do not
 	// overwrite the URLs required by each transport.
 	#applyDiscoveryPolicies(models: Model<Api>[]): Model<Api>[] {
-		const providers = new Map<string, { providerType: string; llamaCpp: boolean }>();
+		const providers = new Map<string, { providerType: string; llamaCpp: boolean; genericList?: boolean }>();
 		for (const config of this.#discoverableProviders) {
 			const providerType = resolveProviderEndpointType(
 				config.provider,
@@ -4708,7 +4715,11 @@ export class ModelRegistry {
 				this.#detectedEndpointTypes.get(config.provider),
 			);
 			if (providerType === undefined) continue;
-			providers.set(config.provider, { providerType, llamaCpp: config.discovery.type === "llama.cpp" });
+			providers.set(config.provider, {
+				providerType,
+				llamaCpp: config.discovery.type === "llama.cpp",
+				genericList: config.advertisedEndpoints,
+			});
 		}
 		// Detected types also re-type rows fetched or cached before the detection (e.g. `fetchDynamicModels`).
 		for (const [provider, providerType] of this.#detectedEndpointTypes) {
@@ -4721,7 +4732,9 @@ export class ModelRegistry {
 			// llama.cpp discovery also owns its request URL shape, so it rebuilds every time.
 			if (policy.llamaCpp) return buildLlamaCppModel(toModelSpec(model));
 			if (model.providerType === policy.providerType) return model;
-			return buildDiscoveredModel(toModelSpec(model), policy.providerType);
+			return policy.genericList
+				? buildModel({ ...toModelSpec(model), providerType: policy.providerType })
+				: buildDiscoveredModel(toModelSpec(model), policy.providerType);
 		});
 	}
 
