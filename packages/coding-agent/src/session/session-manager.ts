@@ -46,7 +46,7 @@ import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
-import { ColdStore, readColdTransiently } from "./cold-store";
+import { ColdStore, isColdStowed, readColdTransiently } from "./cold-store";
 import type { CompactionMethod } from "./compaction";
 import {
 	type BashExecutionMessage,
@@ -60,9 +60,17 @@ import {
 } from "./messages";
 import {
 	createInterruptedToolResults,
+	forgetStowedToolStartCallId,
+	rememberStowedToolStartCallId,
 	SESSION_ACTIVATION_CUSTOM_TYPE,
 	sessionExitFollowsLastMessage,
+	TOOL_EXECUTION_START_CUSTOM_TYPE,
 } from "./exit-diagnostics";
+import {
+	forgetStowedJobResultCallId,
+	JOB_RESULT_CUSTOM_TYPE,
+	rememberStowedJobResultCallId,
+} from "./transcript/tool-execution";
 import {
 	type BuildSessionContextOptions,
 	buildBranchContext,
@@ -475,6 +483,13 @@ function emptyUsageStatistics(): UsageStatistics {
 	};
 }
 
+/**
+ * Cached top-level `Usage` for `task` tool results whose `details` are stowed in {@link ColdStore}.
+ * Valid only while `isColdStowed(message, "details")` holds: any normal read or write restores a plain
+ * `details` property, so subsequent reads inspect the live value directly.
+ */
+const stowedTaskUsage = new WeakMap<object, Usage | undefined>();
+
 function taskUsageFrom(details: unknown): Usage | undefined {
 	if (details === null || typeof details !== "object") return undefined;
 	const maybeUsage = (details as Record<string, unknown>).usage;
@@ -486,7 +501,13 @@ function entryUsage(entry: SessionEntry): Usage | undefined {
 	if (entry.type !== "message") return undefined;
 	const message = entry.message;
 	if (message.role === "assistant") return message.usage;
-	if (message.role === "toolResult" && message.toolName === "task") return taskUsageFrom(message.details);
+	if (message.role === "toolResult" && message.toolName === "task") {
+		if (isColdStowed(message, "details") && stowedTaskUsage.has(message)) {
+			return stowedTaskUsage.get(message);
+		}
+		stowedTaskUsage.delete(message);
+		return taskUsageFrom(message.details);
+	}
 	return undefined;
 }
 
@@ -834,6 +855,11 @@ export class SessionEntryIndex {
 		this.#branchCache = undefined;
 	}
 
+	/** Current memoized shake-projected branch, if one has been built for the active leaf. */
+	cachedModelBranch(): readonly SessionEntry[] | undefined {
+		return this.#branchCache?.model?.projected;
+	}
+
 	/** Mark `entry` and its ancestors as holding a user turn, stopping at the first already marked. */
 	#markUserTurn(entry: SessionEntry): void {
 		let cursor: SessionEntry | undefined = entry;
@@ -985,7 +1011,10 @@ export class SessionEntryIndex {
 	}
 
 	/** Active branch with its model-only edits applied; ordinary appends extend the cached projection. */
-	modelBranchView(revision: number): readonly SessionEntry[] {
+	modelBranchView(
+		revision: number,
+		onProjected?: (projected: readonly SessionEntry[], rawBranch: readonly SessionEntry[]) => void,
+	): readonly SessionEntry[] {
 		this.branchView();
 		const cache = this.#branchCache!;
 		const branch = cache.branch;
@@ -997,7 +1026,10 @@ export class SessionEntryIndex {
 			memo.projected?.push(entry);
 			if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) needsProjection = true;
 		}
-		if (needsProjection) memo.projected = projectShakeBranch(memo.projected ?? branch);
+		if (needsProjection) {
+			memo.projected = projectShakeBranch(memo.projected ?? branch);
+			onProjected?.(memo.projected, branch);
+		}
 		memo.scanned = branch.length;
 		return memo.projected ?? branch;
 	}
@@ -1352,7 +1384,7 @@ export class SessionManager {
 	#entries: SessionEntry[] = [];
 	#index = new SessionEntryIndex();
 	/**
-	 * Spill space for the bulky fields of messages outside the model's context ({@link #stowColdEntries});
+	 * Spill space for the bulky fields of archived entries outside the model's context ({@link #stowColdEntries});
 	 * `undefined` until first needed, `null` when it could not be created.
 	 */
 	#cold: ColdStore | null | undefined;
@@ -3803,6 +3835,7 @@ export class SessionManager {
 		manager.#index.rebuild(manager.#entries);
 		manager.#forceFileCreation = true;
 		await manager.#rewriteAtomically();
+		manager.#stowColdEntries();
 		return manager;
 	}
 
@@ -4945,6 +4978,7 @@ export class SessionManager {
 	appendResetBoundary(): string {
 		const entry: ResetBoundaryEntry = { type: "reset_boundary", ...this.#freshEntryFields() };
 		this.#recordEntry(entry);
+		this.#stowColdEntries();
 		return entry.id;
 	}
 
@@ -4967,49 +5001,236 @@ export class SessionManager {
 		this.#stowColdEntries();
 	}
 
+	#activeContextStart(branch: readonly SessionEntry[]): number {
+		const compactionAt = branch.findLastIndex(entry => entry.type === "compaction");
+		const resetAt = branch.findLastIndex(entry => entry.type === "reset_boundary");
+		if (resetAt > compactionAt) return resetAt + 1;
+		if (compactionAt >= 0) {
+			const compaction = branch[compactionAt] as CompactionEntry;
+			const keptAt = branch.findIndex(entry => entry.id === compaction.firstKeptEntryId);
+			// A kept point off the branch: leave the branch whole rather than guess the context.
+			return keptAt === -1 ? 0 : Math.min(keptAt, compactionAt);
+		}
+		return 0;
+	}
+
+	/** Restore stowed fields on entries inside the active context window and active branch state after leaf navigation. */
+	#hydrateActiveContext(): void {
+		const branch = this.#index.branchView();
+		const contextStart = this.#activeContextStart(branch);
+		let sawModeChange = false;
+		const seenCustomTypes = new Set<string>();
+		for (let index = contextStart; index < branch.length; index++) {
+			const entry = branch[index]!;
+			if (entry.type === "message") {
+				const message = entry.message;
+				if (message.role === "assistant") {
+					if (isColdStowed(message, "content")) void message.content;
+					if (isColdStowed(message, "providerPayload")) void message.providerPayload;
+				} else if (message.role === "toolResult") {
+					if (isColdStowed(message, "content")) void message.content;
+					if (isColdStowed(message, "details")) {
+						void message.details;
+						stowedTaskUsage.delete(message);
+					}
+				} else if (message.role === "user") {
+					if (isColdStowed(message, "content")) void message.content;
+				}
+			} else if (entry.type === "custom_message") {
+				if (isColdStowed(entry, "content")) void entry.content;
+				if (isColdStowed(entry, "details")) void entry.details;
+			} else if (entry.type === "custom") {
+				seenCustomTypes.add(entry.customType);
+				if (isColdStowed(entry, "data")) {
+					void entry.data;
+					if (entry.customType === JOB_RESULT_CUSTOM_TYPE) forgetStowedJobResultCallId(entry);
+					else if (entry.customType === TOOL_EXECUTION_START_CUSTOM_TYPE) forgetStowedToolStartCallId(entry);
+				}
+			} else if (entry.type === "mode_change") {
+				sawModeChange = true;
+				if (isColdStowed(entry, "data")) void entry.data;
+			}
+		}
+		// Hydrate the active branch's latest mode_change and latest custom entry per customType even when they sit
+		// before contextStart (e.g. after branching to an internal node whose mode/custom was superseded on leaves).
+		for (let index = contextStart - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			if (entry.type === "mode_change") {
+				if (sawModeChange) continue;
+				sawModeChange = true;
+				if (isColdStowed(entry, "data")) void entry.data;
+			} else if (entry.type === "custom") {
+				if (seenCustomTypes.has(entry.customType)) continue;
+				seenCustomTypes.add(entry.customType);
+				if (isColdStowed(entry, "data")) {
+					void entry.data;
+					if (entry.customType === JOB_RESULT_CUSTOM_TYPE) forgetStowedJobResultCallId(entry);
+					else if (entry.customType === TOOL_EXECUTION_START_CUSTOM_TYPE) forgetStowedToolStartCallId(entry);
+				}
+			}
+		}
+	}
+
 	/**
-	 * Stow the bulky fields of messages outside the model's context (before the kept point of the active
-	 * branch's latest compaction, or off the branch) in {@link ColdStore} spill space next to the session
-	 * file. Compaction shrinks the context, never the journal: without this a long session's memory grows
-	 * with its whole history. Reading a stowed field loads it back. File-backed sessions only.
+	 * Stow the bulky fields of entries outside the model's context (before the kept point of the active
+	 * branch's latest compaction or reset boundary, or off the branch) and superseded `mode_change` snapshots
+	 * in {@link ColdStore} spill space next to the session file. The latest `mode_change` and latest `custom`
+	 * entry per `customType` on every branch in the tree, plus all shake deltas, stay hot so switching
+	 * branches preserves active state reference identity. Stowed `task` results retain only a small in-memory
+	 * `Usage` summary for index rebuilds. Reading a stowed field loads it back. File-backed sessions only.
 	 */
 	#stowColdEntries(): void {
 		const sessionFile = this.#sessionFile;
 		if (this.#released || !this.#persist || !sessionFile || !(this.#storage instanceof FileSessionStorage)) return;
 		if (this.#cold === null) return;
 		const branch = this.#index.branchView();
-		const compactionAt = branch.findLastIndex(entry => entry.type === "compaction");
-		let contextStart = 0;
-		if (compactionAt >= 0) {
-			const compaction = branch[compactionAt] as CompactionEntry;
-			const keptAt = branch.findIndex(entry => entry.id === compaction.firstKeptEntryId);
-			// A kept point off the branch: leave the branch whole rather than guess the context.
-			contextStart = keptAt === -1 ? 0 : Math.min(keptAt, compactionAt);
-		}
+		const contextStart = this.#activeContextStart(branch);
 		const context = new Set<string>();
 		for (let index = contextStart; index < branch.length; index++) context.add(branch[index].id);
-		for (const entry of this.#entries) {
-			if (entry.type !== "message" || context.has(entry.id)) continue;
+
+		const protectedModeIds = new Set<string>();
+		const protectedCustomIds = new Set<string>();
+		const activeLeafId = this.#index.leafId();
+		const roots = this.#index.tree(this.#entries);
+		const stack: Array<{
+			node: SessionTreeNode;
+			latestModeId: string | undefined;
+			latestCustom: Map<string, string>;
+		}> = roots.map(node => ({ node, latestModeId: undefined, latestCustom: new Map() }));
+		for (let frame = stack.pop(); frame; frame = stack.pop()) {
+			const { node } = frame;
+			const entry = node.entry;
+			let latestModeId = frame.latestModeId;
+			const latestCustom = frame.latestCustom;
+			if (entry.type === "mode_change") latestModeId = entry.id;
+			else if (entry.type === "custom") latestCustom.set(entry.customType, entry.id);
+			if (node.children.length === 0 || entry.id === activeLeafId) {
+				if (latestModeId) protectedModeIds.add(latestModeId);
+				for (const id of latestCustom.values()) protectedCustomIds.add(id);
+			}
+			if (node.children.length === 1) {
+				stack.push({ node: node.children[0]!, latestModeId, latestCustom });
+			} else {
+				for (const child of node.children) {
+					stack.push({ node: child, latestModeId, latestCustom: new Map(latestCustom) });
+				}
+			}
+		}
+
+		const ensureColdStore = (): ColdStore | null => {
 			this.#cold ??= ColdStore.open(path.dirname(sessionFile)) ?? null;
-			if (!this.#cold) return;
+			return this.#cold;
+		};
+
+		for (const entry of this.#entries) {
+			if (entry.type === "mode_change") {
+				if (protectedModeIds.has(entry.id)) continue;
+				const cold = ensureColdStore();
+				if (!cold) return;
+				cold.stow(entry, "data");
+				continue;
+			}
+			if (context.has(entry.id)) continue;
+			if (entry.type === "custom") {
+				if (protectedCustomIds.has(entry.id) || entry.customType === SHAKE_DELTA_TYPE) continue;
+				const cold = ensureColdStore();
+				if (!cold) return;
+				if (!isColdStowed(entry, "data")) {
+					const rawData =
+						entry.customType === JOB_RESULT_CUSTOM_TYPE || entry.customType === TOOL_EXECUTION_START_CUSTOM_TYPE
+							? entry.data
+							: undefined;
+					if (cold.stow(entry, "data")) {
+						if (entry.customType === JOB_RESULT_CUSTOM_TYPE) rememberStowedJobResultCallId(entry, rawData);
+						else if (entry.customType === TOOL_EXECUTION_START_CUSTOM_TYPE)
+							rememberStowedToolStartCallId(entry, rawData);
+					}
+				}
+				continue;
+			}
+			if (entry.type === "custom_message") {
+				const cold = ensureColdStore();
+				if (!cold) return;
+				cold.stow(entry, "content");
+				cold.stow(entry, "details");
+				continue;
+			}
+			if (entry.type !== "message") continue;
+			const cold = ensureColdStore();
+			if (!cold) return;
 			const message = entry.message;
 			let stowed = false;
 			switch (message.role) {
 				case "assistant":
-					stowed = this.#cold.stow(message, "content");
-					stowed = this.#cold.stow(message, "providerPayload") || stowed;
+					stowed = cold.stow(message, "content");
+					stowed = cold.stow(message, "providerPayload") || stowed;
 					break;
 				case "toolResult":
-					stowed = this.#cold.stow(message, "content");
-					// Task results stay: the usage index reads their details on every rebuild.
-					if (message.toolName !== "task") stowed = this.#cold.stow(message, "details") || stowed;
+					stowed = cold.stow(message, "content");
+					if (message.toolName === "task") {
+						if (!isColdStowed(message, "details")) {
+							const usage = taskUsageFrom(message.details);
+							if (cold.stow(message, "details")) {
+								stowedTaskUsage.set(message, usage ? structuredClone(usage) : undefined);
+								stowed = true;
+							}
+						}
+					} else {
+						stowed = cold.stow(message, "details") || stowed;
+					}
 					break;
 				case "user":
-					stowed = this.#cold.stow(message, "content");
+					stowed = cold.stow(message, "content");
 					break;
 			}
 			// The journal keeps the message alive as a cache key, and its cached model conversion still
 			// references the payload just moved to disk.
+			if (stowed) {
+				invalidateMessageCache(message);
+			}
+		}
+		const projected = this.#index.cachedModelBranch();
+		if (projected) this.#stowProjectedBranch(projected, branch);
+	}
+
+	/** Stow pre-context clones produced by shake projection so cached model views do not hold archived payloads hot. */
+	#stowProjectedBranch(projected: readonly SessionEntry[], rawBranch: readonly SessionEntry[]): void {
+		const sessionFile = this.#sessionFile;
+		if (this.#released || !this.#persist || !sessionFile || !(this.#storage instanceof FileSessionStorage)) return;
+		if (this.#cold === null) return;
+		const limit = Math.min(this.#activeContextStart(rawBranch), projected.length);
+		const ensureColdStore = (): ColdStore | null => {
+			this.#cold ??= ColdStore.open(path.dirname(sessionFile)) ?? null;
+			return this.#cold;
+		};
+		for (let index = 0; index < limit; index++) {
+			const entry = projected[index];
+			if (!entry || entry === rawBranch[index]) continue;
+			if (entry.type === "custom_message") {
+				const cold = ensureColdStore();
+				if (!cold) return;
+				cold.stow(entry, "content");
+				cold.stow(entry, "details");
+				continue;
+			}
+			if (entry.type !== "message") continue;
+			const cold = ensureColdStore();
+			if (!cold) return;
+			const message = entry.message;
+			let stowed = false;
+			switch (message.role) {
+				case "assistant":
+					stowed = cold.stow(message, "content");
+					stowed = cold.stow(message, "providerPayload") || stowed;
+					break;
+				case "toolResult":
+					stowed = cold.stow(message, "content");
+					stowed = cold.stow(message, "details") || stowed;
+					break;
+				case "user":
+					stowed = cold.stow(message, "content");
+					break;
+			}
 			if (stowed) invalidateMessageCache(message);
 		}
 	}
@@ -5231,7 +5452,9 @@ export class SessionManager {
 
 	/** Read-only model branch for synchronous accounting and context assembly. */
 	getModelBranchView(): readonly SessionEntry[] {
-		return this.#index.modelBranchView(this.#bodyRevision);
+		return this.#index.modelBranchView(this.#bodyRevision, (projected, rawBranch) => {
+			this.#stowProjectedBranch(projected, rawBranch);
+		});
 	}
 
 	/**
@@ -5354,6 +5577,7 @@ export class SessionManager {
 		if (!this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
 		this.#branchNavigationRevision++;
 		this.#setLeaf(branchFromId);
+		this.#hydrateActiveContext();
 	}
 
 	/** Reset the leaf to null so the next append creates a new root entry. */
@@ -5470,10 +5694,12 @@ export class SessionManager {
 		// Every kept entry lies on the forked path, so a late-usage or off-branch leaf
 		// marker no longer applies.
 		const entriesToKeep: SessionEntry[] = [];
-		for (const entry of branchPath) {
-			if (entry.type === "label") continue;
-			entriesToKeep.push(entry.activeLeafId === undefined ? entry : { ...entry, activeLeafId: undefined });
-		}
+		readColdTransiently(() => {
+			for (const entry of branchPath) {
+				if (entry.type === "label") continue;
+				entriesToKeep.push(entry.activeLeafId === undefined ? entry : { ...entry, activeLeafId: undefined });
+			}
+		});
 		const keptIds = new Set(entriesToKeep.map(entry => entry.id));
 		const labelsToCarry: Array<{ targetId: string; label: string }> = [];
 		for (const [targetId, label] of this.#index.labelsInEffect()) {
@@ -5554,6 +5780,8 @@ export class SessionManager {
 		}
 
 		this.#sessionFile = newSessionFile;
+		this.#hydrateActiveContext();
+		this.#stowColdEntries();
 		if (options?.copyArtifacts && sourceSessionFile) {
 			this.#pendingArtifactCopy = {
 				sessionFile: newSessionFile,
@@ -5740,6 +5968,7 @@ export class SessionManager {
 		} finally {
 			manager.#verbatimEntryLines = undefined;
 		}
+		manager.#stowColdEntries();
 		if (options?.copyArtifacts !== false) {
 			await copySessionArtifacts(sourcePath, manager.#sessionFile!);
 		}
@@ -5759,9 +5988,13 @@ export class SessionManager {
 	 */
 	static #resetInheritedUsageCost(history: SessionEntry[]): void {
 		for (const entry of history) {
-			resetUsageCost(entryUsage(entry));
 			if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "task") {
-				resetTaskResultBilling(entry.message.details);
+				const details = entry.message.details;
+				stowedTaskUsage.delete(entry.message);
+				resetUsageCost(taskUsageFrom(details));
+				resetTaskResultBilling(details);
+			} else {
+				resetUsageCost(entryUsage(entry));
 			}
 		}
 	}

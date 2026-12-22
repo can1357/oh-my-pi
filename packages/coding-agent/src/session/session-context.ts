@@ -30,7 +30,10 @@ import {
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isEmptyErrorTurn,
+	isUserTurnInitiator,
 	isUserWrittenPrompt,
+	LIVE_DELEGATION_MESSAGE_TYPE,
+	LIVE_ENDED_MESSAGE_TYPE,
 	liveVoiceScopeChange,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	PREWALK_PLAN_MESSAGE_TYPE,
@@ -43,10 +46,12 @@ import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from 
 import { createCompactionMarker, pairedIdleCompaction } from "./transcript/idle-compaction-marker";
 import { isEvalStateContext } from "../eval/state";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
+import { readColdTransiently } from "./cold-store";
 import {
 	type CompactionEntry,
 	type CustomMessageEntry,
 	EPHEMERAL_MODEL_CHANGE_ROLE,
+	type ModeChangeEntry,
 	resolveSessionLeafId,
 	type SessionEntry,
 	type SessionMessageEntry,
@@ -63,13 +68,9 @@ const SUPERSEDED_COMPACTION_SUMMARY = "[Superseded compaction summary elided aft
 const SUPERSEDED_COMPACTION_SHORT_SUMMARY = "Superseded compaction elided";
 
 function isRolloverRequestEntry(entry: SessionEntry): boolean {
-	return (
-		isUserRequestEntry(entry) ||
-		(entry.type === "custom_message" &&
-			entry.customType === "irc:incoming" &&
-			isRecord(entry.details) &&
-			entry.details.fromParent === true)
-	);
+	if (isUserRequestEntry(entry)) return true;
+	if (entry.type !== "custom_message" || entry.customType !== "irc:incoming") return false;
+	return readColdTransiently(() => isRecord(entry.details) && entry.details.fromParent === true);
 }
 
 function isRolloverInterjection(entry: SessionEntry): boolean {
@@ -80,9 +81,8 @@ function isRolloverInterjection(entry: SessionEntry): boolean {
 	// A user-invoked skill can also be queued as a steer. Unmarked custom
 	// requests (including idle parent IRC and collab) still open a turn.
 	const message = entry.type === "message" ? entry.message : entry.type === "custom_message" ? entry : undefined;
-	return (
-		message !== undefined && "details" in message && isRecord(message.details) && message.details.steering === true
-	);
+	if (message === undefined || !("details" in message)) return false;
+	return readColdTransiently(() => isRecord(message.details) && message.details.steering === true);
 }
 
 /**
@@ -94,16 +94,17 @@ function fitRolloverReplay(
 	interjectionsOldestFirst: readonly SessionEntry[],
 	maxTokens: number,
 ): SessionEntry[] {
-	const tokens = (entry: SessionEntry) => {
-		const message =
-			entry.type === "message"
-				? entry.message
-				: entry.type === "custom_message"
-					? customMessageEntryMessage(entry)
-					: undefined;
-		const text = message ? userWrittenText(message)?.trim() : undefined;
-		return text ? Math.ceil(text.length / 4) : 0;
-	};
+	const tokens = (entry: SessionEntry) =>
+		readColdTransiently(() => {
+			let message: AgentMessage | undefined;
+			if (entry.type === "message") {
+				message = entry.message;
+			} else if (entry.type === "custom_message" && !entry.excludeFromContext && isUserTurnInitiator(entry)) {
+				message = customMessageEntryMessage(entry);
+			}
+			const text = message ? userWrittenText(message)?.trim() : undefined;
+			return text ? Math.ceil(text.length / 4) : 0;
+		});
 	const kept: SessionEntry[] = [];
 	let remaining = maxTokens;
 	for (let i = interjectionsOldestFirst.length - 1; i >= 0 && remaining > 0; i--) {
@@ -338,38 +339,40 @@ function retainedUserTextBlock(
 	end: number,
 	maxTokens: number = V2_RETAINED_MESSAGE_TOKEN_BUDGET,
 ): TextContent | undefined {
-	const kept: string[] = [];
-	let remaining = maxTokens;
-	let truncated = false;
-	for (let i = end - 1; i >= start; i--) {
-		const entry = path[i];
-		const message =
-			entry.type === "message"
-				? entry.message
-				: entry.type === "custom_message"
-					? customMessageEntryMessage(entry)
-					: undefined;
-		const text = message ? userWrittenText(message)?.trim() : undefined;
-		if (!text) continue;
-		if (remaining <= 0) {
+	return readColdTransiently(() => {
+		const kept: string[] = [];
+		let remaining = maxTokens;
+		let truncated = false;
+		for (let i = end - 1; i >= start; i--) {
+			const entry = path[i];
+			let message: AgentMessage | undefined;
+			if (entry.type === "message") {
+				message = entry.message;
+			} else if (entry.type === "custom_message" && !entry.excludeFromContext && isUserTurnInitiator(entry)) {
+				message = customMessageEntryMessage(entry);
+			}
+			const text = message ? userWrittenText(message)?.trim() : undefined;
+			if (!text) continue;
+			if (remaining <= 0) {
+				truncated = true;
+				break;
+			}
+			const tokens = Math.ceil(text.length / 4);
+			if (tokens <= remaining) {
+				kept.push(text);
+				remaining -= tokens;
+				continue;
+			}
+			// Cut at the budget, never inside a surrogate pair.
+			const cut = remaining * 4;
+			const unit = text.charCodeAt(cut - 1);
+			kept.push(text.slice(0, unit >= 0xd800 && unit <= 0xdbff ? cut - 1 : cut));
+			remaining = 0;
 			truncated = true;
-			break;
 		}
-		const tokens = Math.ceil(text.length / 4);
-		if (tokens <= remaining) {
-			kept.push(text);
-			remaining -= tokens;
-			continue;
-		}
-		// Cut at the budget, never inside a surrogate pair.
-		const cut = remaining * 4;
-		const unit = text.charCodeAt(cut - 1);
-		kept.push(text.slice(0, unit >= 0xd800 && unit <= 0xdbff ? cut - 1 : cut));
-		remaining = 0;
-		truncated = true;
-	}
-	if (kept.length === 0) return undefined;
-	return { type: "text", text: prompt.render(retainedPromptsTemplate, { prompts: kept.reverse(), truncated }) };
+		if (kept.length === 0) return undefined;
+		return { type: "text", text: prompt.render(retainedPromptsTemplate, { prompts: kept.reverse(), truncated }) };
+	});
 }
 
 /**
@@ -512,6 +515,7 @@ export function buildBranchContext(
 	const injectedTtsrRulesSet = new Set<string>();
 	let mode = "none";
 	let modeData: Record<string, unknown> | undefined;
+	let latestModeChange: ModeChangeEntry | undefined;
 	// Track whether an explicit `model_change` with role="default" has been
 	// seen on this path. Once a user (or the agent itself) records an
 	// explicit default, later assistant-message inference must NOT overwrite
@@ -571,11 +575,14 @@ export function buildBranchContext(
 				injectedTtsrRulesSet.add(ruleName);
 			}
 		} else if (entry.type === "mode_change") {
-			// A recorded plan pause already restored the normal tools and model.
-			mode = entry.mode === "plan_paused" ? "none" : entry.mode;
-			modeData = entry.data;
+			latestModeChange = entry;
 		}
 		previous = entry;
+	}
+	if (latestModeChange) {
+		// A recorded plan pause already restored the normal tools and model.
+		mode = latestModeChange.mode === "plan_paused" ? "none" : latestModeChange.mode;
+		modeData = latestModeChange.data;
 	}
 	if (preFallbackThinking && thinkingFromFallbackHop) {
 		thinkingLevel = preFallbackThinking.thinkingLevel;
@@ -862,13 +869,21 @@ export function buildBranchContext(
 		if (!options?.transcript) {
 			for (let i = retainedStart - 1; i > resetBoundaryIdx; --i) {
 				const entry = path[i];
-				const message =
-					entry.type === "message"
-						? entry.message
-						: entry.type === "custom_message"
-							? customMessageEntryMessage(entry)
-							: undefined;
-				const change = message && liveVoiceScopeChange(message);
+				let change: boolean | undefined;
+				if (entry.type === "message") {
+					change = liveVoiceScopeChange(entry.message);
+				} else if (
+					entry.type === "custom_message" &&
+					!entry.excludeFromContext &&
+					(entry.customType === LIVE_DELEGATION_MESSAGE_TYPE ||
+						entry.customType === LIVE_ENDED_MESSAGE_TYPE ||
+						isUserTurnInitiator(entry))
+				) {
+					change = readColdTransiently(() => {
+						const message = customMessageEntryMessage(entry);
+						return message ? liveVoiceScopeChange(message) : undefined;
+					});
+				}
 				if (change !== undefined) {
 					if (change) compactionSummaryMsg.liveVoiceOpen = true;
 					break;
@@ -1027,74 +1042,80 @@ export function buildBranchContext(
 	// Those callers pass `inFlightToolCallIds` so the in-flight call stays visible as
 	// a pending block instead of vanishing from the chat, while older abandoned calls
 	// are still stripped.)
-	const pairedToolResultIds = new Set<string>(options?.inFlightToolCallIds);
-	for (const message of messages) {
-		if (message.role === "toolResult") pairedToolResultIds.add(message.toolCallId);
-	}
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const message = messages[i];
-		if (message.role !== "assistant") continue;
-		let strippedToolCalls = 0;
-		for (const block of message.content) {
-			if (block.type === "toolCall" && !pairedToolResultIds.has(block.id)) strippedToolCalls++;
+	readColdTransiently(() => {
+		const pairedToolResultIds = new Set<string>(options?.inFlightToolCallIds);
+		for (const message of messages) {
+			if (message.role === "toolResult") pairedToolResultIds.add(message.toolCallId);
 		}
-		if (strippedToolCalls === 0) continue;
-		const normalized = message.content
-			.filter(
-				block =>
-					!(block.type === "toolCall" && !pairedToolResultIds.has(block.id)) && block.type !== "redactedThinking",
-			)
-			.map(block =>
-				block.type === "thinking" && block.thinkingSignature ? { ...block, thinkingSignature: undefined } : block,
-			);
-		if (normalized.length === 0 && !options?.transcript) {
-			messages.splice(i, 1);
-		} else {
-			const rewritten = { ...message, content: normalized };
-			if (options?.transcript) {
-				// Display transcript: keep the turn (even content-less) and mark
-				// how many calls were dropped so the TUI renders a placeholder
-				// row instead of silently erasing the turn's activity.
-				(rewritten as AgentMessage & StrippedToolCallsMarker).strippedToolCalls = strippedToolCalls;
-			}
-			messages[i] = rewritten;
-		}
-	}
-
-	// Error/abort assistant turns are transcript events, not safe assistant
-	// turns to replay into the next provider request. Drop them even when a
-	// later user message follows through non-context entries (`session_exit`,
-	// labels, etc.); otherwise a resumed session replays a dead partial turn
-	// and can spend minutes reprocessing old context before the new prompt.
-	// Keep the interrupted-thinking continuity pair: convertToLlm strips the
-	// unsafe trailing thinking from that assistant and sends the hidden
-	// continuity note instead.
-	if (!options?.transcript) {
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const message = messages[i];
-			if (message?.role !== "assistant") continue;
-			if (message.stopReason !== "aborted" && message.stopReason !== "error") continue;
-			const next = messages[i + 1];
-			if (next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
-			// A failed turn that emitted tool calls persists paired synthetic
-			// tool_result placeholders after it. Dropping only the assistant would
-			// strand those results with no preceding tool_use — a shape providers
-			// reject — so remove the paired results alongside the turn.
-			const droppedToolCallIds = new Set<string>();
-			for (const block of message.content) {
-				if (block.type === "toolCall") droppedToolCallIds.add(block.id);
+			if (message.role !== "assistant") continue;
+			const content = message.content;
+			let strippedToolCalls = 0;
+			for (const block of content) {
+				if (block.type === "toolCall" && !pairedToolResultIds.has(block.id)) strippedToolCalls++;
 			}
-			messages.splice(i, 1);
-			if (droppedToolCallIds.size > 0) {
-				for (let j = messages.length - 1; j >= i; j--) {
-					const candidate = messages[j];
-					if (candidate?.role === "toolResult" && droppedToolCallIds.has(candidate.toolCallId)) {
-						messages.splice(j, 1);
+			if (strippedToolCalls === 0) continue;
+			const normalized = content
+				.filter(
+					block =>
+						!(block.type === "toolCall" && !pairedToolResultIds.has(block.id)) &&
+						block.type !== "redactedThinking",
+				)
+				.map(block =>
+					block.type === "thinking" && block.thinkingSignature
+						? { ...block, thinkingSignature: undefined }
+						: block,
+				);
+			if (normalized.length === 0 && !options?.transcript) {
+				messages.splice(i, 1);
+			} else {
+				const rewritten = { ...message, content: normalized };
+				if (options?.transcript) {
+					// Display transcript: keep the turn (even content-less) and mark
+					// how many calls were dropped so the TUI renders a placeholder
+					// row instead of silently erasing the turn's activity.
+					(rewritten as AgentMessage & StrippedToolCallsMarker).strippedToolCalls = strippedToolCalls;
+				}
+				messages[i] = rewritten;
+			}
+		}
+
+		// Error/abort assistant turns are transcript events, not safe assistant
+		// turns to replay into the next provider request. Drop them even when a
+		// later user message follows through non-context entries (`session_exit`,
+		// labels, etc.); otherwise a resumed session replays a dead partial turn
+		// and can spend minutes reprocessing old context before the new prompt.
+		// Keep the interrupted-thinking continuity pair: convertToLlm strips the
+		// unsafe trailing thinking from that assistant and sends the hidden
+		// continuity note instead.
+		if (!options?.transcript) {
+			for (let i = messages.length - 1; i >= 0; i--) {
+				const message = messages[i];
+				if (message?.role !== "assistant") continue;
+				if (message.stopReason !== "aborted" && message.stopReason !== "error") continue;
+				const next = messages[i + 1];
+				if (next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
+				// A failed turn that emitted tool calls persists paired synthetic
+				// tool_result placeholders after it. Dropping only the assistant would
+				// strand those results with no preceding tool_use — a shape providers
+				// reject — so remove the paired results alongside the turn.
+				const droppedToolCallIds = new Set<string>();
+				for (const block of message.content) {
+					if (block.type === "toolCall") droppedToolCallIds.add(block.id);
+				}
+				messages.splice(i, 1);
+				if (droppedToolCallIds.size > 0) {
+					for (let j = messages.length - 1; j >= i; j--) {
+						const candidate = messages[j];
+						if (candidate?.role === "toolResult" && droppedToolCallIds.has(candidate.toolCallId)) {
+							messages.splice(j, 1);
+						}
 					}
 				}
 			}
 		}
-	}
+	});
 
 	return {
 		messages:
