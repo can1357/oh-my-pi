@@ -304,7 +304,7 @@ fn a_move_destination_leaves_out_text_its_source_no_longer_holds() {
 		"*** Add File: a.txt\n+dropped",
 		"*** Delete File: a.txt",
 		"*** Add File: a.txt\n+kept",
-		"*** Add File: src/a.txt\n+sibling",
+		"*** Add File: src/other.txt\n+sibling",
 		moved,
 	]);
 	assert_eq!(
@@ -314,11 +314,18 @@ fn a_move_destination_leaves_out_text_its_source_no_longer_holds() {
 }
 
 #[test]
-fn a_move_carries_text_written_under_another_spelling_outside_the_working_directory() {
-	let moved = "*** Update File: /home/u/work/a.txt\n*** Move to: b.txt";
-	for spelling in ["../work/a.txt", "~/work/a.txt", "a.txt"] {
+fn a_move_carries_text_written_under_another_path_that_can_name_its_source() {
+	for (source, spelling) in [
+		("/home/u/work/a.txt", "../work/a.txt"),
+		("/home/u/work/a.txt", "~/work/a.txt"),
+		("/home/u/work/a.txt", "a.txt"),
+		// A missing path is recovered to the one file whose path ends with it.
+		("src/a.txt", "a.txt"),
+		("a.txt", "src/a.txt"),
+	] {
 		let earlier = format!("*** Update File: {spelling}\n@@\n-old\n+carried");
-		let inspection = inspect_operations(&[&earlier, moved]);
+		let moved = format!("*** Update File: {source}\n*** Move to: b.txt");
+		let inspection = inspect_operations(&[&earlier, &moved]);
 		assert_eq!(value_of(&inspection.entries, "b.txt"), Some("carried"), "{spelling}");
 	}
 }

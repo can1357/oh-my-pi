@@ -362,17 +362,17 @@ pub(crate) fn unrooted_key(authored: &str) -> PathBuf {
 	lexical_absolute(Path::new(&expanded), Path::new(UNKNOWN_CWD))
 }
 
-/// Whether two [`unrooted_key`]s can name one file. Two paths inside the
-/// unknown working directory must be equal; otherwise where one of them starts
-/// is unknown (the working or home directory), so one ending with the other is
-/// enough.
+/// Whether two [`unrooted_key`]s can name one file: one path ends with the
+/// other. Where a path starts can be unknown (the working or home directory),
+/// and a missing one is recovered to the file whose path ends with it (see
+/// [`RecoveryGlob`]).
 pub(crate) fn may_name_same_file(a: &Path, b: &Path) -> bool {
-	let (inside_a, inside_b) = (a.strip_prefix(UNKNOWN_CWD), b.strip_prefix(UNKNOWN_CWD));
-	if inside_a.is_ok() && inside_b.is_ok() {
-		return a == b;
-	}
-	let a = inside_a.unwrap_or_else(|_| a.strip_prefix("/").unwrap_or(a));
-	let b = inside_b.unwrap_or_else(|_| b.strip_prefix("/").unwrap_or(b));
+	let [a, b] = [a, b].map(|path| {
+		path
+			.strip_prefix(UNKNOWN_CWD)
+			.or_else(|_| path.strip_prefix("/"))
+			.unwrap_or(path)
+	});
 	a.ends_with(b) || b.ends_with(a)
 }
 
