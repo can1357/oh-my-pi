@@ -1588,6 +1588,48 @@ describe("wait", () => {
 			release();
 		});
 
+		test("a subagent's own wait hands its waiting parent the turn that unblocks it", async () => {
+			const { registry } = registerParentAndChild();
+			const grandchild = new LiveSession();
+			registry.register({
+				id: "Grandchild",
+				displayName: "Grandchild",
+				kind: "sub",
+				parentId: "Child",
+				session: grandchild.session,
+				status: "running",
+			});
+			await ask();
+			vi.useFakeTimers();
+			let settled = false;
+			const childWaiting = cached(quietManager(), "Child", 600_000)
+				.execute("child-wait", {})
+				.finally(() => {
+					settled = true;
+				});
+			await flushMicrotasks();
+			vi.advanceTimersByTime(120_000);
+			await flushMicrotasks();
+			expect(settled).toBe(false);
+
+			const grandchildWaiting = waitAs("Grandchild", quietManager());
+			await flushMicrotasks();
+			vi.advanceTimersByTime(1);
+			await flushMicrotasks();
+			expect(settled).toBe(true);
+			const text = report(await childWaiting);
+			expect(text).toContain("No reply within 2m");
+			expect(text).toContain("`Grandchild` is waiting on you");
+
+			await send("Child", "Grandchild", "go");
+			expect(await received(grandchildWaiting, grandchild)).toMatchObject([{ from: "Child", body: "go" }]);
+			// `Main` still owes its answer, so the child goes back to waiting for it.
+			const again = childWait(quietManager());
+			await flushMicrotasks();
+			await answer();
+			expect((await again).details).toMatchObject({ op: "wait", interrupted: true });
+		});
+
 		test("the interactive session's first window stretches to the cache lifetime too", async () => {
 			const { manager } = idleJob();
 			const tool = cached(manager, "Main", 3_600_000, { tuiTranscript: true });
