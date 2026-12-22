@@ -365,7 +365,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const earlier = earlierCalls(ctx, signal, call => call.name === "eval" || OBSERVED_BY.exec(call));
 		if (earlier) await earlier;
 		const result = await this.#execute(toolCallId, params, signal, onUpdate, ctx);
-		if (!this.session) return result;
+		// A program parses the result: Spotlight's markers and cut lines would corrupt it.
+		if (!this.session || ctx?.programmatic) return result;
 		// Output shaped by the session's Spotlight experiment no longer matches the sink's line ranges.
 		return shapeToolResult(
 			this.session,

@@ -291,7 +291,7 @@ function extendRetentionPrefixKey(key: string, messages: HindsightMessage[], fro
 	for (let i = from; i < to; i++) {
 		const m = messages[i];
 		if (m === undefined) break;
-		key = Bun.hash(`${key}\u0000${m.role}\u0000${m.content}\u0000${m.timestamp ?? ""}`).toString(36);
+		key = Bun.hash(`${key}^@${m.role}^@${m.content}^@${m.timestamp ?? ""}`).toString(36);
 	}
 	return key;
 }

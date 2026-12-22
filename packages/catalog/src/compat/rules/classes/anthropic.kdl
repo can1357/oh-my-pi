@@ -377,6 +377,15 @@ class "anthropic" {
 			}
 		}
 	}
+	// Thinking titles: short status lines in place of each block's summary, under
+	// `thinking.display: "titles"` (beta thinking-display-titles-2026-12-01).
+	// Claude 4 and later; Vertex and Bedrock stay off until verified.
+	// https://platform.claude.com/docs/en/build-with-claude/thinking/titles
+	on "anthropic" "cloudflare-ai-gateway" {
+		revision ">=4" {
+			supports-thinking-display-titles #true
+		}
+	}
 	on "aimlapi" "gitlab-duo" "kilo" "nanogpt" "venice" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
 	}
@@ -468,12 +477,18 @@ class "anthropic" {
 	}
 	// The 5.6 Messages API defaults to medium and rejects explicit thinking-off
 	// tags. Set the mode on Stencil too, whose roster does not carry a wire mode.
+	// Summaries arrive only after a block's reasoning ends, with empty deltas until then:
+	// https://platform.claude.com/docs/en/build-with-claude/thinking/reference/blocks#summaries-that-dont-stream
+	// Strict schemas are limited only in tool count:
+	// https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#explicit-limits
 	on-api "anthropic-messages" {
 		family "opus" {
 			revision "=5.6" {
 				thinking-mode "anthropic-adaptive"
 				thinking-efforts "low" "medium" "high" "xhigh" "max"
 				thinking-default-level "medium"
+				sends-thinking-heartbeat #true
+				uncapped-strict-schemas #true
 			}
 		}
 		family "sonnet" {
@@ -481,6 +496,8 @@ class "anthropic" {
 				thinking-mode "anthropic-adaptive"
 				thinking-efforts "low" "medium" "high" "xhigh" "max"
 				thinking-default-level "medium"
+				sends-thinking-heartbeat #true
+				uncapped-strict-schemas #true
 			}
 		}
 	}
@@ -525,11 +542,9 @@ class "anthropic" {
 				}
 			}
 		}
-		// Anthropic's /v1/models omits token limits and pricing for the
-		// Fable/Mythos generation; pin the model-card values. It omits
-		// reasoning and vision too, so a row models.dev has not catalogued yet
-		// (Fable 5.2 at launch) would materialize text-only and non-reasoning;
-		// every Fable/Mythos model thinks adaptively and reads images.
+		// Anthropic's /v1/models omits pricing for the Fable/Mythos generation;
+		// pin the model-card values, limits included. Every Fable/Mythos model
+		// thinks adaptively and reads images.
 		family "fable" {
 			thinking-upgrade-neutral #true
 			input-modalities "text" "image"
@@ -572,10 +587,9 @@ class "anthropic" {
 				max-tokens 128000
 			}
 		}
-		// /v1/models reports neither reasoning, vision, pricing nor limits for
-		// Haiku 5.5, so a discovered row would materialize as a text-only,
-		// unpriced, non-reasoning model; pin the model card. Prompts over 100K
-		// input tokens bill the whole request at the long-context rates.
+		// /v1/models reports no pricing for Haiku 5.5, so a discovered row would
+		// materialize unpriced; pin the model card. Prompts over 100K input
+		// tokens bill the whole request at the long-context rates.
 		// https://platform.claude.com/docs/en/models/haiku-5-5/overview
 		family "haiku" {
 			revision ">=5.5 <6" {
