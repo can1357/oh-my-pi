@@ -58,7 +58,7 @@ import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
-import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
+import { type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
 import { backgroundJobToolContext, createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
@@ -72,15 +72,8 @@ import {
 } from "../internal-urls/url-filesystem";
 import { PipeTextSources, TextTap } from "../job-widgets";
 import bashDescription from "../prompts/tools/bash.md" with { type: "text" };
-import type {
-	ClientBridgeTerminalExitStatus,
-	ClientBridgeTerminalHandle,
-	ClientBridgeTerminalOutput,
-} from "../session/client-bridge";
-import { DEFAULT_MAX_BYTES, enforceInlineByteCap, saveOutputArtifact } from "./streaming-output";
+import { enforceInlineByteCap, saveOutputArtifact } from "./streaming-output";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
-import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
-import { appendImageLinks } from "../utils/image-temp";
 import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
@@ -88,7 +81,6 @@ import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
-import { hostCommandUrls, urlBacking } from "./bash-host-urls";
 import { bashInterception } from "./bash-interceptor";
 import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
@@ -127,8 +119,6 @@ import {
 	type BashPatternApproval,
 	cfgBashAllowedEnvVars,
 	cfgBashAllowCompoundCommands,
-	cfgBashDirenv,
-	cfgBashDirenvLoadTimeoutMs,
 	cfgBashGitGuard,
 	cfgBashPatterns,
 } from "../exec/settings";
@@ -140,34 +130,6 @@ import { SPOTLIGHT_FULL_OUTPUT_MAX_BYTES } from "../spotlight/types";
 import type { SpotlightDetails } from "./details/spotlight";
 
 const BASH_PATTERN_APPROVAL_VALUES = new Set(["allow", "deny", "prompt"]);
-
-/**
- * Shape a shell command line for an ACP-conformant `terminal/create` request.
- *
- * ACP's `command` field is documented as the executable and `args` as its
- * argv tail (see https://agentclientprotocol.com/protocol/v1/terminals), so a
- * spec-conformant client `spawn(command, args)`s them directly — no implicit
- * shell. A raw `bash` tool line ("git status && echo x | head") therefore has
- * to be wrapped in an explicit shell invocation, otherwise the client tries
- * to spawn the whole line as argv[0] and fails with `ENOENT` for anything
- * containing a space, pipe, `&&`, redirect, or `$(...)`.
- *
- * The wrap reuses the same shell binary + args the local `bash-executor` would
- * pick via `settings.getShellConfig()` — Git Bash / `bash.exe` on Windows
- * (`cmd.exe /c` as the last-resort fallback when no bash exists on the host),
- * `$SHELL` (bash/zsh) with the `sh` fallback on POSIX — so the ACP path
- * preserves `bash` tool semantics (`$VAR`, `$(...)`, `source`, POSIX quoting,
- * `-l`) wherever a POSIX shell is available. The agent host's shell path is
- * used as a proxy for the client's, matching the near-universal ACP
- * deployment shape of an editor spawning omp as a co-hosted subprocess.
- */
-export function wrapShellLineForClientTerminal(
-	line: string,
-	shellConfig: { shell: string; args: string[]; prefix?: string | undefined },
-): { command: string; args: string[] } {
-	const finalLine = shellConfig.prefix ? `${shellConfig.prefix} ${line}` : line;
-	return { command: shellConfig.shell, args: [...shellConfig.args, finalLine] };
-}
 
 // Scan complete operands so a protected target can follow ordinary paths, but
 // never borrow an operand from a later shell command.
@@ -685,39 +647,6 @@ function normalizeResultOutput(result: BashResult | BashInteractiveResult): stri
 }
 
 /**
- * Incrementally decodes cumulative client-terminal snapshots. Normal snapshots
- * append only the unseen suffix; a host-side rolling/truncated window retires
- * the old decoder and starts from the replacement snapshot without losing
- * images already completed before the rollover.
- */
-class TerminalSnapshotDecoder {
-	#decoder = new TerminalGraphicsDecoder();
-	#raw = "";
-	#clean = "";
-	#retiredImages: Array<Promise<ImageContent[]>> = [];
-
-	push(snapshot: string): string {
-		if (!snapshot.startsWith(this.#raw)) {
-			this.#decoder.finish();
-			this.#retiredImages.push(this.#decoder.images());
-			this.#decoder = new TerminalGraphicsDecoder();
-			this.#raw = "";
-			this.#clean = "";
-		}
-		const suffix = snapshot.slice(this.#raw.length);
-		this.#raw = snapshot;
-		this.#clean += this.#decoder.push(suffix);
-		return this.#clean;
-	}
-
-	async finish(snapshot: string): Promise<{ text: string; images: ImageContent[] }> {
-		const text = this.push(snapshot) + this.#decoder.finish();
-		const batches = await Promise.all([...this.#retiredImages, this.#decoder.images()]);
-		return { text, images: batches.flat() };
-	}
-}
-
-/**
  * Records handler answers to a command's URL writes (`> proc://<id>/kill`) as
  * result notices: the shell itself shows only an errno for a refused write.
  */
@@ -903,9 +832,6 @@ class ToolCommandRecorder {
 		return toolCommands.length > 0 ? { toolCommands } : {};
 	}
 }
-
-// Signal name → number from the OS table. A Map holds only the table's own names, so a wire name the table lacks misses without a cast.
-const SIGNAL_NUMBERS: ReadonlyMap<string, number> = new Map(Object.entries(os.constants.signals));
 
 /**
  * Bash tool implementation.
@@ -1471,6 +1397,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			wallTimeMs?: number;
 			/** The call the result answers; shapes the output under the session's Spotlight experiment. */
 			toolCallId?: string;
+			/** The result feeds a program, not the model (see `AgentToolContext.programmatic`): no shaping. */
+			programmatic?: boolean;
 			/** Tool command dispatches of the run, in invocation order. */
 			toolCommands?: readonly ToolCommandDispatch[];
 			/** What the run did through the embedded shell's filesystem. */
@@ -1485,7 +1413,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const command = sanitizeOutput?.(options.command) ?? options.command;
 
 		const shaped =
-			options.toolCallId === undefined ? undefined : await this.#shapeOutput(result, options.toolCallId, command);
+			options.toolCallId === undefined || options.programmatic
+				? undefined
+				: await this.#shapeOutput(result, options.toolCallId, command);
 		const outputLines = [shaped?.text ?? this.#formatResultOutput(result)];
 		const notices: string[] = [];
 		const wallTimeMs = options.wallTimeMs;
@@ -1725,6 +1655,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		onApprovalPrompt?: () => void;
 		/** A tool command waits on a user's verdict while the call still waits on the run; returns its release. */
 		onAwaitingVerdict?: () => () => void;
+		/** Receives each raw output chunk once, for a client's live terminal card. */
+		liveOutput?: (chunk: string) => void;
 	}): ManagedBashJobHandle {
 		const manager = this.session.asyncJobManager;
 		if (!manager) {
@@ -1799,7 +1731,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					const { output: _output, ...frame } = details;
 					options.onUpdate?.({
 						content: [{ type: "text", text }],
-						details: withLiveDetails(backgrounded ? frame : (latestProgressDetails ?? {})),
+						details: withLiveDetails(backgrounded ? frame : { ...latestProgressDetails, job: jobId }),
 					});
 					await reported;
 				};
@@ -1888,6 +1820,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							if (backgrounded) notifier?.poll();
 							else notifier?.skip();
 						},
+						onRawChunk: options.liveOutput,
 						onPreview: text => {
 							if (sanitizeOutput) outputTap.updateSnapshot(text);
 							void report(text, { output: text, async: { state: "running", jobId, type: "bash" } });
@@ -1928,6 +1861,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						notices,
 						wallTimeMs,
 						toolCallId: options.toolCallId,
+						programmatic: options.context?.programmatic === true,
 						toolCommands: toolCommandRecorder.list(),
 						access,
 					});
@@ -2181,7 +2115,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// URL paths resolve through the embedded shell's filesystem, within the
 		// tier this command was approved at. A URL cwd stays a URL: only that
 		// filesystem can enter it, so a service's or pty command's shell process
-		// starts on the host and enters it, and the client terminal never runs there.
+		// starts on the host and enters it.
 		const approval = this.approval({ command: rawCommand }, undefined, { prompts: false });
 		const approvalTier = typeof approval === "string" ? approval : approval.tier;
 		const router = InternalUrlRouter.instance();
@@ -2292,21 +2226,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			pendingNotices.push(formatTimeoutClampNotice(requestedTimeoutSec, timeoutSec));
 		}
 
-		// A client-bridge terminal provides a live terminal card in the editor.
-		// A line naming a tool command stays on the embedded shell, the only one that has them.
-		const clientBridge = this.session.getClientBridge?.();
-		const bridgeTerminalAvailable = Boolean(
-			clientBridge?.capabilities.terminal &&
-			clientBridge.createTerminal &&
-			!pty &&
-			virtualCwd === undefined &&
-			invokedCommand === undefined,
-		);
+		// A secret can straddle two chunks, so a redacted run shows only its sanitized result.
+		const liveOutput = sanitizeOutput ? undefined : this.session.getClientBridge?.()?.openToolOutput?.(toolCallId);
 
 		const autoBgManager = this.session.asyncJobManager;
 		// At the running-job cap, fall through to direct foreground execution
 		// instead of failing every bash call until a slot frees up.
-		if (!pty && !bridgeTerminalAvailable && autoBgManager && !autoBgManager.atCapacity) {
+		if (!pty && autoBgManager && !autoBgManager.atCapacity) {
 			const foregroundWaitMs =
 				this.session.timedPromotion !== false ? resolveAutoBackgroundWaitMs(timeoutMs) : undefined;
 			// A tool command about to ask the user promotes the run to the background at once.
@@ -2332,6 +2258,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				context: ctx,
 				onApprovalPrompt: () => approvalPrompt.resolve({ kind: "approval" }),
 				onAwaitingVerdict: () => verdictHold.acquire(),
+				liveOutput,
 			});
 			// The job was registered as foreground-backed: hidden from listings and
 			// delivery-suppressed until backgroundJob() promotes it, so a command
@@ -2404,328 +2331,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				trace: job.getLatestTrace(),
 				toolCommands: job.toolCommands(),
 			});
-		}
-
-		// Fold direnv/devenv env into (command, env) ONCE for the one backend
-		// that runs outside the engine: the ACP client terminal. The
-		// `executeBash` branch below is intentionally excluded: it runs its own
-		// preflight internally, so routing the pre-applied command there too
-		// would double-apply the unset prefix. No
-		// `commandPrefix` here: ACP applies the shell prefix via
-		// `wrapShellLineForClientTerminal`.
-		// `callerTimeoutMs` clamps the direnv load to a positive command timeout
-		// (the backend's own timeout is installed only after this await), matching
-		// the executeBash branch so a cold `.envrc` can't outlast a short call.
-		const backendPreflight = bridgeTerminalAvailable
-			? await applyDirenvPreflight(
-					// The client's shell knows no internal URL.
-					await hostCommandUrls(
-						command,
-						urlBacking(this.#urlFilesystem(signal, { tier: approvalTier })),
-						this.session.settings.getShellConfig().shell,
-					),
-					commandCwd,
-					{
-						callerEnv: sessionEnv,
-						signal,
-						timeoutMs: cfgBashDirenvLoadTimeoutMs.get(this.session.settings),
-						callerTimeoutMs: timeoutMs,
-						direnvSetting: cfgBashDirenv.get(this.session.settings),
-					},
-				)
-			: undefined;
-
-		// Route through the client terminal when the client advertises the terminal capability.
-		// Skip when pty=true (PTY needs the local terminal UI), the cwd is a URL
-		// (only the embedded shell's filesystem can enter it), or the line names a tool command.
-		if (bridgeTerminalAvailable && clientBridge?.createTerminal) {
-			// Invariant (ACP terminal bridge): createTerminal has no signal in its
-			// contract; allocation cannot be cancelled retroactively. Guard before
-			// allocation. Shared timeout helper / pure AbortSignal fusion rejected:
-			// we need explicit kill-before-read ordering and distinct abort vs
-			// timeout result shapes. Per-route race retained for testability.
-			if (signal?.aborted) {
-				throw new ToolAbortError("[aborted]");
-			}
-
-			const bridgeWallTimeStart = performance.now();
-			const bridgeGraphics = new TerminalSnapshotDecoder();
-			const killGraceMs = 1000;
-			const outputSnapshotGraceMs = 2000;
-			// Cancellable timeout: a bare Bun.sleep(timeoutMs) would leave a live,
-			// ref'd timer for the full command timeout after fast completions —
-			// accumulating timers and delaying process shutdown in SDK/headless use.
-			// `timeoutMs` is optional (#4642): without one, no timer is armed and
-			// the promise simply never resolves.
-			const { promise: timeoutPromise, resolve: resolveTimeout } = Promise.withResolvers<{
-				kind: "timeout";
-			}>();
-			const timeoutTimer = timeoutMs ? setTimeout(() => resolveTimeout({ kind: "timeout" }), timeoutMs) : undefined;
-			const { promise: abortedP, resolve: resolveAborted } = Promise.withResolvers<void>();
-			let handle: ClientBridgeTerminalHandle | undefined;
-			let killStarted = false;
-			const fireKill = (): Promise<void> => {
-				if (killStarted) return Promise.resolve();
-				const currentHandle = handle;
-				if (!currentHandle) return Promise.resolve();
-				killStarted = true;
-				return currentHandle.kill().catch((error: unknown) => {
-					logger.warn("ACP terminal kill failed", { terminalId: currentHandle.terminalId, error });
-				});
-			};
-			const cleanupLateCreate = (createP: Promise<ClientBridgeTerminalHandle>): void => {
-				void createP
-					.then(async lateHandle => {
-						try {
-							await lateHandle.kill();
-						} catch (error) {
-							logger.warn("ACP terminal kill failed", { terminalId: lateHandle.terminalId, error });
-						}
-						try {
-							await lateHandle.release();
-						} catch (error) {
-							logger.warn("ACP terminal release failed", { terminalId: lateHandle.terminalId, error });
-						}
-					})
-					.catch((error: unknown) => {
-						logger.warn("ACP terminal create failed after cancellation", { error });
-					});
-			};
-			const onAbortSignal = () => {
-				resolveAborted();
-				void fireKill();
-			};
-			signal?.addEventListener("abort", onAbortSignal, { once: true });
-
-			try {
-				// direnv-transformed command (carries any `unset -v` prefix) + direnv
-				// env; falls back to the raw command when direnv is off/absent.
-				const bridgeCommand = backendPreflight?.command ?? command;
-				const bridgeEnv = backendPreflight?.env;
-				const shellSpawn = wrapShellLineForClientTerminal(bridgeCommand, this.session.settings.getShellConfig());
-				const createP = clientBridge.createTerminal({
-					command: shellSpawn.command,
-					args: shellSpawn.args,
-					cwd: commandCwd,
-					env: bridgeEnv
-						? Object.entries(bridgeEnv).map(([name, value]) => ({ name, value: value as string }))
-						: undefined,
-					outputByteLimit: DEFAULT_MAX_BYTES,
-				});
-				const createRaced = await Promise.race([
-					createP.then(createdHandle => ({ kind: "created" as const, handle: createdHandle })),
-					timeoutPromise,
-					abortedP.then(() => ({ kind: "aborted" as const })),
-				]);
-				if (createRaced.kind === "aborted" || signal?.aborted) {
-					cleanupLateCreate(createP);
-					throw new ToolAbortError("[aborted]");
-				}
-				if (createRaced.kind === "timeout") {
-					cleanupLateCreate(createP);
-					const timedOutResult: BashInteractiveResult = {
-						output: "",
-						exitCode: undefined,
-						cancelled: false,
-						timedOut: true,
-						truncated: false,
-						totalLines: 0,
-						totalBytes: 0,
-						outputLines: 0,
-						outputBytes: 0,
-					};
-					return this.#buildCompletedResult(timedOutResult, timeoutSec, {
-						command,
-						cwd: commandCwd,
-						requestedTimeoutSec,
-						notices: pendingNotices,
-						wallTimeMs: performance.now() - bridgeWallTimeStart,
-						toolCallId,
-						sanitizeOutput,
-					});
-				}
-
-				handle = createRaced.handle;
-
-				// Emit partial update so the editor can embed the live terminal card.
-				onUpdate?.({ content: [], details: { terminalId: handle.terminalId } });
-
-				// Exit, timeout, and abort are each subscribed once and latch the first
-				// outcome. Every wait below races only a fresh per-iteration promise, so
-				// a long command does not pile reactions onto promises that stay pending.
-				type BridgeOutcome =
-					| { kind: "exit"; status: ClientBridgeTerminalExitStatus }
-					| { kind: "timeout" }
-					| { kind: "aborted" }
-					| { kind: "failed"; error: unknown };
-				// Held on an object: TypeScript would narrow a closure-assigned `let` to `undefined`.
-				const bridge: { outcome?: BridgeOutcome; wake?: () => void } = {};
-				const settle = (next: BridgeOutcome): void => {
-					bridge.outcome ??= next;
-					bridge.wake?.();
-				};
-				void handle.waitForExit().then(
-					status => settle({ kind: "exit", status }),
-					(error: unknown) => settle({ kind: "failed", error }),
-				);
-				void timeoutPromise.then(settle);
-				void abortedP.then(() => settle({ kind: "aborted" }));
-				let exitStatus!: ClientBridgeTerminalExitStatus;
-				let lastPolledOutput: ClientBridgeTerminalOutput = { output: "", truncated: false };
-
-				// Poll until the process exits, times out, or the caller aborts.
-				for (;;) {
-					if (!bridge.outcome) {
-						// The sleep settles within one tick even when an outcome wakes us first.
-						const tick = Promise.withResolvers<void>();
-						bridge.wake = tick.resolve;
-						void Bun.sleep(250).then(tick.resolve);
-						await tick.promise;
-					}
-					const outcome = bridge.outcome;
-
-					if (outcome?.kind === "failed") throw outcome.error;
-
-					if (outcome?.kind === "aborted" || signal?.aborted) {
-						await Promise.race([fireKill(), Bun.sleep(killGraceMs)]);
-						throw new ToolAbortError("[aborted]");
-					}
-
-					if (outcome?.kind === "timeout") {
-						// Kill before reading final output so a slow `terminal/output`
-						// RPC cannot let a timed-out command keep running past the
-						// enforced timeout. The handle stays valid post-kill so the
-						// buffered output is still readable.
-						await Promise.race([fireKill(), Bun.sleep(killGraceMs)]);
-						let current = lastPolledOutput;
-						try {
-							current = await Promise.race([
-								handle.currentOutput(),
-								Bun.sleep(outputSnapshotGraceMs).then(() => lastPolledOutput),
-							]);
-						} catch (error) {
-							logger.warn("ACP terminal final output read failed", {
-								terminalId: handle.terminalId,
-								error,
-							});
-						}
-						const decoded = await bridgeGraphics.finish(current.output);
-						const timedOutText = await appendImageLinks(decoded.text, decoded.images);
-						const timedOutResult: BashInteractiveResult = {
-							output: timedOutText,
-							exitCode: undefined,
-							cancelled: false,
-							timedOut: true,
-							truncated: current.truncated,
-							totalLines: timedOutText.length > 0 ? timedOutText.split("\n").length : 0,
-							totalBytes: timedOutText.length,
-							outputLines: timedOutText.length > 0 ? timedOutText.split("\n").length : 0,
-							outputBytes: timedOutText.length,
-							...(decoded.images.length > 0 ? { images: decoded.images } : {}),
-						};
-						return this.#buildCompletedResult(timedOutResult, timeoutSec, {
-							command,
-							cwd: commandCwd,
-							requestedTimeoutSec,
-							notices: pendingNotices,
-							wallTimeMs: performance.now() - bridgeWallTimeStart,
-							toolCallId,
-							sanitizeOutput,
-						});
-					}
-
-					if (outcome?.kind === "exit") {
-						exitStatus = outcome.status;
-						break;
-					}
-
-					// Poll tick: push current output so agent-loop transcript stays consistent.
-					// Race the read against the outcomes so a stuck `terminal/output` RPC does
-					// not delay cancellation or let the command outlive its deadline.
-					const interrupted = Promise.withResolvers<undefined>();
-					bridge.wake = () => interrupted.resolve(undefined);
-					const pollOutput = await Promise.race([handle.currentOutput(), interrupted.promise]);
-					if (pollOutput === undefined) {
-						// An outcome landed during the poll-tick read; let the next loop
-						// iteration exit via the matching branch.
-						continue;
-					}
-					lastPolledOutput = pollOutput;
-					onUpdate?.({
-						content: [{ type: "text", text: bridgeGraphics.push(pollOutput.output) }],
-						details: { terminalId: handle.terminalId },
-					});
-				}
-
-				// Fetch final output; the terminal is released in the outer finally.
-				let finalOutput = lastPolledOutput;
-				try {
-					finalOutput = await Promise.race([
-						handle.currentOutput(),
-						Bun.sleep(outputSnapshotGraceMs).then(() => lastPolledOutput),
-					]);
-				} catch (error) {
-					logger.warn("ACP terminal final output read failed", {
-						terminalId: handle.terminalId,
-						error,
-					});
-				}
-
-				// Map exit status: null exitCode with a signal → 128 + the signal's number (shell convention).
-				// A name the OS table does not contain keeps the bare 128, so the kill never reads as success.
-				const rawExitCode = exitStatus.exitCode;
-				const exitCode: number | undefined =
-					rawExitCode != null
-						? rawExitCode
-						: exitStatus.signal
-							? 128 + (SIGNAL_NUMBERS.get(exitStatus.signal) ?? 0)
-							: undefined;
-
-				const decoded = await bridgeGraphics.finish(finalOutput.output);
-				const outputText = await appendImageLinks(decoded.text, decoded.images);
-				const outputByteLen = outputText.length;
-				const outputLineCount = outputText.length > 0 ? outputText.split("\n").length : 0;
-
-				const bridgeResult: BashResult = {
-					output: outputText,
-					exitCode,
-					cancelled: false,
-					truncated: finalOutput.truncated,
-					totalLines: outputLineCount,
-					totalBytes: outputByteLen,
-					outputLines: outputLineCount,
-					outputBytes: outputByteLen,
-					...(decoded.images.length > 0 ? { images: decoded.images } : {}),
-				};
-
-				const bridgeNotices: string[] = [];
-				if (finalOutput.truncated) bridgeNotices.push("[output truncated]");
-				for (const notice of pendingNotices) bridgeNotices.push(notice);
-
-				return this.#buildCompletedResult(bridgeResult, timeoutSec, {
-					command,
-					cwd: commandCwd,
-					requestedTimeoutSec,
-					notices: bridgeNotices,
-					wallTimeMs: performance.now() - bridgeWallTimeStart,
-					toolCallId,
-					sanitizeOutput,
-				});
-			} finally {
-				clearTimeout(timeoutTimer);
-				signal?.removeEventListener("abort", onAbortSignal);
-				if (handle) {
-					const releaseHandle = handle;
-					// Bound release like kill/output: a hung `terminal/release` RPC must not
-					// keep the tool pending after the result is already decided.
-					await Promise.race([
-						releaseHandle.release().catch((error: unknown) => {
-							logger.warn("ACP terminal release failed", { terminalId: releaseHandle.terminalId, error });
-						}),
-						Bun.sleep(killGraceMs),
-					]);
-				}
-			}
 		}
 
 		const interactiveUi = canUseInteractiveBashPty(pty === true, ctx) ? ctx?.ui : undefined;
@@ -2812,6 +2417,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					}),
 					allocateArtifact: this.session.allocateOutputArtifact,
 					sanitizeOutput,
+					onRawChunk: liveOutput,
 					// Stream the sink's own inline view rather than re-buffering chunks.
 					onPreview: emitFrame
 						? text => {
@@ -2858,6 +2464,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			wallTimeMs,
 			toolCommands: toolCommandRecorder.list(),
 			toolCallId,
+			programmatic: ctx?.programmatic === true,
 			sanitizeOutput,
 			access,
 		});

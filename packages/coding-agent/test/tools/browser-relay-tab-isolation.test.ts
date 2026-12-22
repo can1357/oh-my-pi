@@ -147,6 +147,7 @@ async function launchRelayFixture(
 ): Promise<RelayFixture> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-isolation-"));
 	const hello = Promise.withResolvers<void>();
+	const registryFile = path.join(root, "omp", "installs.json");
 	const server = startRelayServer({
 		port: 0,
 		group: false,
@@ -154,7 +155,7 @@ async function launchRelayFixture(
 			if (message === "extension connected") hello.resolve();
 			log?.(message, data);
 		},
-		installRegistryFile: path.join(root, "omp", "installs.json"),
+		installRegistryFile: registryFile,
 	});
 	let install: FixtureRelayExtension;
 	// Every fixture browser saves downloads here, as the user's Chrome would its own folder (real names, " (1)" on a clash).
@@ -257,7 +258,7 @@ async function launchRelayFixture(
 		return { browser, inExtension };
 	}
 	try {
-		install = await prepareRelayExtension(root, server.port);
+		install = await prepareRelayExtension(root, server.port, registryFile);
 		const backgroundPath = path.join(install.dir, "background.js");
 		await Bun.write(backgroundPath, TEST_BACKGROUND + (await Bun.file(backgroundPath).text()));
 		const { browser, inExtension } = await launchBrowser();
