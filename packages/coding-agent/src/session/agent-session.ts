@@ -9305,8 +9305,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			const current = this.model;
 			// Skip if the user switched models mid-stream, or the runtime window
-			// matches what the session already holds.
-			if (!current || !modelsAreEqual(current, refreshed) || refreshed.contextWindow === current.contextWindow) {
+			// and input modalities match what the session already holds.
+			if (!current || !modelsAreEqual(current, refreshed)) return;
+			if (refreshed.contextWindow === current.contextWindow && refreshed.input.join() === current.input.join()) {
 				return;
 			}
 			this.agent.setModel(refreshed);
@@ -20279,7 +20280,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * discovery; the bundled base entry still carries the full long-context
 	 * window, so a fresh session runs with the 1.05M window that contradicts the
 	 * 400K catalog value until the user re-selects the same model. Re-look-up the
-	 * active selector post-discovery and, when its window, price class or pass speeds changed, fold
+	 * active selector post-discovery and, when its window, input modalities, price class or pass speeds changed, fold
 	 * the refreshed spec into the live model. Same selector, so this is a metadata
 	 * refresh with no provider-session reset; reconcile model-dependent tools and
 	 * the head before `model_changed` notifies the status line and RPC
@@ -20315,6 +20316,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (
 			!speedsChanged &&
 			refreshed.contextWindow === current.contextWindow &&
+			refreshed.input.join() === current.input.join() &&
 			refreshed.pricingStatus === current.pricingStatus
 		) {
 			return;

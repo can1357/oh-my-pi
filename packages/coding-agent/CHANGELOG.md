@@ -23,6 +23,10 @@
 - Ollama and Ollama Cloud decision models such as Clef now work as the `judge` role without a `models.yml` entry, instead of failing with HTTP 400 and falling back to the next judge ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
 - `omp usage reset` and `/usage reset` take `<provider>/<credential id>:<credit id>` to spend exactly that saved reset, refuse a bare target when the account holds resets that clear different limits, show per-reset rows in the `/usage reset` picker, name the expiring grant in the expiry banner, and hold wider automatic Claude restores when a narrower grant is banked ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix)).
 
+### Fixed
+
+- Fixed sessions leaving out images after model discovery reported image support when `models.yml` sets the model's `contextWindow` ([#23840](https://github.com/can1357/oh-my-pi/pull/23840) by [@pedropaulovc](https://github.com/pedropaulovc))
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
