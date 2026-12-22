@@ -11,7 +11,7 @@
 - Branching from a message no longer drops the conversation before a labelled entry ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
 - Writing one file inside an archive no longer changes the permissions, links, timestamps or empty folders of the rest of the archive ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
 - Isolated subagents with the same name in two omp processes no longer delete each other's workspace or overwrite each other's task branch ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
-- Cancelled or already sent scheduled prompts no longer come back after branching, and a forked session no longer sends the same prompt twice ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
+- Cancelled or already sent scheduled prompts no longer come back after branching, and pending prompts move rather than duplicate when branching or using in-session `/fork` or `/btw` (CLI `--fork` still copies them) ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
 
 ## [19.8.9] - 2026-12-22
 

@@ -7,9 +7,9 @@
  * newest one in the session file wins, whatever branch it sits on, so a
  * scheduled prompt follows the session rather than one branch of it.
  *
- * Exactly one session holds a pending prompt. When the user moves into a branch
- * or fork, the list moves along ({@link PromptScheduler.beginMove}): the copied
- * history may hold an older snapshot, and the source file would send its own.
+ * In-session branch, /fork and /btw moves carry the list along
+ * ({@link PromptScheduler.beginMove}) so the source does not send it too.
+ * CLI --fork still copies the source snapshot.
  */
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import { resolveUsedFraction, type UsageLimit } from "@oh-my-pi/pi-ai";

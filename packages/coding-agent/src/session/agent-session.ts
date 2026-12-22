@@ -18475,6 +18475,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#scheduledPrompts.beginMove();
 					// A store that only queues appends must take the emptied list before the manager leaves this file.
 					if (this.sessionManager.getStorage().defersSyncPublish) await this.sessionManager.flush();
+					// A prompt admitted during origin lookup or flush still belongs to the source.
+					this.#promptGeneration++;
 					this.sessionManager.createBranchedSession(leafId, {
 						trigger: options.trigger,
 						origin,

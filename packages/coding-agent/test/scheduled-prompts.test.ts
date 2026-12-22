@@ -370,6 +370,56 @@ describe("AgentSession scheduled prompts moving to a new session", () => {
 		expect(await storedPrompts(source)).toEqual([]);
 	});
 
+	it("a deferred entry fork saves the emptied source and drops a prompt admitted during flush", async () => {
+		const { harness, answerId } = twoTurnSession();
+		const { session, sessionManager, mock, modelRegistry } = harness;
+		session.scheduledPrompts.start();
+		session.scheduledPrompts.add("pending", Date.now() + HOUR);
+		const source = session.sessionFile;
+		await sessionManager.flush();
+
+		// Exercise the deferred-publish branch against a persisted session we can reopen.
+		const storage = sessionManager.getStorage();
+		const getStorage = spyOn(sessionManager, "getStorage").mockReturnValue(
+			Object.assign(Object.create(storage), { defersSyncPublish: true }),
+		);
+		const flush = sessionManager.flush.bind(sessionManager);
+		const admitted = Promise.withResolvers<void>();
+		const branchFinished = Promise.withResolvers<void>();
+		const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+		const apiKeySpy = spyOn(modelRegistry, "getApiKey").mockImplementation(async (...args) => {
+			await branchFinished.promise;
+			return getApiKey(...args);
+		});
+		let latePrompt: Promise<boolean> | undefined;
+		let flushCount = 0;
+		const flushSpy = spyOn(sessionManager, "flush").mockImplementation(async () => {
+			if (++flushCount === 2) {
+				await flush();
+				latePrompt = session.prompt("late prompt", { onPromptAdmitted: () => admitted.resolve() });
+				await admitted.promise;
+				return;
+			}
+			await flush();
+		});
+		try {
+			await session.fork(answerId);
+		} finally {
+			flushSpy.mockRestore();
+			getStorage.mockRestore();
+			branchFinished.resolve();
+			apiKeySpy.mockRestore();
+		}
+
+		expect(latePrompt).toBeDefined();
+		await latePrompt;
+		expect(mock.calls).toHaveLength(0);
+		await sessionManager.flush();
+		expect(session.sessionFile).not.toBe(source);
+		expect(await storedPrompts(source)).toEqual([]);
+		expect(await storedPrompts(session.sessionFile)).toEqual(["pending"]);
+	});
+
 	it.each(["createBranchedSession", "fork"] as const)(
 		"a failed %s gives the prompt back to the source",
 		async step => {
