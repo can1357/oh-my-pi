@@ -111,11 +111,21 @@ impl ModeEngine for HashlineEngine {
 		patch
 			.sections
 			.iter()
-			.filter_map(|section| {
-				let initial = files.resolve(&section.path, false).ok()?;
-				let recovered = patcher::recover_target(section, &initial, files, store).ok()?;
-				let resolved = recovered.map_or(initial, |(_, resolved)| resolved);
-				Some((section.path.clone(), resolved))
+			.flat_map(|section| {
+				let source = files
+					.resolve(&section.path, false)
+					.and_then(|initial| {
+						let recovered = patcher::recover_target(section, &initial, files, store)?;
+						Ok(recovered.map_or(initial, |(_, resolved)| resolved))
+					})
+					.map(|resolved| (section.path.clone(), resolved));
+				let destination = match section.file_op() {
+					Ok(Some(FileOp::Move { dest })) => {
+						files.resolve(dest, false).ok().map(|to| (dest.clone(), to))
+					},
+					_ => None,
+				};
+				source.ok().into_iter().chain(destination)
 			})
 			.collect()
 	}

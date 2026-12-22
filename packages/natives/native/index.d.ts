@@ -371,10 +371,11 @@ export declare class EditSession {
    */
   apply(request: EditApplyRequest, writer: (error: Error | null, request: EditWriteRequest) => Promise<EditWriteResponse>): Promise<EditApplyOutcome>
   /**
-   * The file the edit would write for each path its arguments name, found the
-   * way `apply` finds it. Searches the working directory only for paths that
-   * are missing, and changes nothing. Internal URLs are left out. Pass the
-   * answer to `apply` to keep the edit to these files.
+   * The file the edit would write for each path its arguments name, move
+   * destinations included, found the way `apply` finds it. Searches the
+   * working directory only for paths that are missing, and changes nothing.
+   * Internal URLs are left out. Pass the answer to `apply` to keep the edit
+   * to these files.
    */
   targets(): Promise<Array<EditTarget>>
   /** Stop the preview pump and release buffers. */
@@ -3141,6 +3142,8 @@ export interface EditTarget {
   file?: string
   /** Absolute path of `file`. */
   location?: string
+  /** Where `location` led, symlinks followed, when it was looked up. */
+  canonical?: string
 }
 
 /** Host answer for one internal URL (`resolveUrl`). */

@@ -880,22 +880,24 @@ impl ModeEngine for ApplyPatchEngine {
 		let mut files = VirtualFiles { source: files, state: HashMap::new() };
 		let mut targets = Vec::with_capacity(entries.len());
 		for entry in entries {
-			let Ok(resolved) = files.resolve(&entry.path, entry.op != Operation::Create) else {
-				continue;
-			};
-			let leaves = entry.op == Operation::Delete || entry.rename.is_some();
-			files.state.insert(
-				resolved.location.canonical_key(),
-				(!leaves).then(|| VirtualFile::Raw(String::new())),
-			);
-			if let Some(rename) = &entry.rename
-				&& let Ok(destination) = files.resolve(rename, false)
+			// An internal URL has no answer here, but a move from one still
+			// creates its destination.
+			if let Ok(resolved) = files.resolve(&entry.path, entry.op != Operation::Create) {
+				let leaves = entry.op == Operation::Delete || entry.rename.is_some();
+				files.state.insert(
+					resolved.location.canonical_key(),
+					(!leaves).then(|| VirtualFile::Raw(String::new())),
+				);
+				targets.push((entry.path, resolved));
+			}
+			if let Some(rename) = entry.rename
+				&& let Ok(destination) = files.resolve(&rename, false)
 			{
 				files
 					.state
 					.insert(destination.location.canonical_key(), Some(VirtualFile::Raw(String::new())));
+				targets.push((rename, destination));
 			}
-			targets.push((entry.path, resolved));
 		}
 		targets
 	}

@@ -303,9 +303,9 @@ pub trait ModeEngine: Send + Sync {
 		self.inspect(args)
 	}
 
-	/// The file [`Self::stage`] resolves each path it edits in place to, as
-	/// `(authored, file)`, without staging or reading any. A path that fails to
-	/// resolve is left out; a missing one the host has not answered yet is
+	/// The file [`Self::stage`] resolves each path it edits or moves a file to,
+	/// as `(authored, file)`, without staging or reading any. A path that fails
+	/// to resolve is left out; a missing one the host has not answered yet is
 	/// recorded in `files` and resolves as authored.
 	fn resolve_targets(
 		&self,

@@ -10,7 +10,7 @@ use crate::{
 	},
 	engine::{
 		EditMode, FileOp, FileOpIntent, HeaderKind, Inspection, ModeEngine, PreviewFile, Resolved,
-		StagedFile,
+		StagedFile, resolve_each,
 	},
 	error::{EditError, Rejection},
 	files::{FileRead, FileSource, persist_new},
@@ -1962,9 +1962,10 @@ impl ModeEngine for PatchEngine {
 		let Ok(op) = Operation::parse(first.op.as_deref()) else {
 			return Vec::new();
 		};
-		files
-			.resolve(path, op != Operation::Create)
-			.map_or_default(|resolved| vec![(path.clone(), resolved)])
+		let mut targets = resolve_each(vec![path.clone()], op != Operation::Create, files);
+		let renames = args.edits.iter().filter_map(|entry| entry.rename.clone());
+		targets.extend(resolve_each(renames.collect(), false, files));
+		targets
 	}
 
 	fn inspect(&self, args: &ArgSnapshot) -> Inspection {

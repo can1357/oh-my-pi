@@ -141,7 +141,15 @@ const RESPONSE_ADDED_RUN_CONTEXT_LINES: usize = 20;
 pub struct EditTarget {
 	pub authored: String,
 	/// `None` for a missing path with no single file to recover it to.
-	pub file:     Option<Resolved>,
+	pub file:     Option<TargetFile>,
+}
+
+/// The file of an [`EditTarget`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetFile {
+	pub resolved:  Resolved,
+	/// Where the location led, symlinks followed, when it was looked up.
+	pub canonical: Location,
 }
 
 /// Per-call edit session.
@@ -296,16 +304,17 @@ impl Session {
 				let file = settled
 					.iter()
 					.find(|target| target.authored == authored)
-					.and_then(|target| target.file.clone());
+					.and_then(|target| target.file.as_ref())
+					.map(|file| file.resolved.clone());
 				self.files.provide_recovery(authored, file);
 			}
 		}
 	}
 
-	/// The file the arguments edit for each path they name, resolved as staging
-	/// resolves it. Stages and reads nothing. Internal URLs without a host
-	/// answer are left out; paths missing without a recovery answer are left
-	/// for [`Self::take_recovery_misses`].
+	/// The file the arguments edit for each path they name, move destinations
+	/// included, resolved as staging resolves it. Stages and reads nothing.
+	/// Internal URLs without a host answer are left out; paths missing without a
+	/// recovery answer are left for [`Self::take_recovery_misses`].
 	pub fn targets(&mut self) -> Vec<EditTarget> {
 		self.files.clear();
 		let snapshot = self.args.snapshot();
@@ -314,34 +323,44 @@ impl Session {
 			.resolve_targets(&snapshot, &mut self.files, &self.store)
 			.into_iter()
 			.map(|(authored, file)| {
-				let file = (!self.files.is_unrecovered(&authored)).then_some(file);
+				let file = (!self.files.is_unrecovered(&authored))
+					.then(|| TargetFile { canonical: file.location.canonical_key(), resolved: file });
 				EditTarget { authored, file }
 			})
 			.collect()
 	}
 
-	/// Refuse files the edit was not settled on. Internal URLs are resolved per
-	/// call and never recovered, so they always pass.
+	/// Refuse files the edit was not settled on, among them one a symlink leads
+	/// to only since. Internal URLs are resolved per call and never recovered,
+	/// so they always pass.
 	fn check_settled(&self, staged: &[StagedFile]) -> EditResult<()> {
 		let Some(settled) = &self.settled else {
 			return Ok(());
 		};
-		let changed = staged.iter().find(|file| {
-			!self.config.policy.is_internal_url(&file.display)
-				&& !settled.iter().any(|target| {
-					target
-						.file
-						.as_ref()
-						.is_some_and(|known| known.location == file.location)
+		let is_settled = |location: &Location| {
+			settled
+				.iter()
+				.filter_map(|target| target.file.as_ref())
+				.any(|known| {
+					known.resolved.location == *location && known.canonical == location.canonical_key()
 				})
-		});
-		let Some(file) = changed else {
+		};
+		let changed = staged
+			.iter()
+			.flat_map(|file| {
+				let moved = file.move_to.as_ref();
+				std::iter::once((&file.display, &file.location))
+					.chain(moved.map(|to| (&to.display, &to.location)))
+			})
+			.find(|(display, location)| {
+				!self.config.policy.is_internal_url(display) && !is_settled(location)
+			});
+		let Some((display, _)) = changed else {
 			return Ok(());
 		};
 		Err(EditError::apply(format!(
-			"The files on disk changed after this edit was checked: it would now edit {}, which was \
-			 not checked. Nothing was written; re-read the file and send the edit again.",
-			file.display
+			"This edit would change {display}, which was not checked: the edit or the files on disk \
+			 changed after the check. Nothing was written; re-read the file and send the edit again."
 		)))
 	}
 
@@ -727,7 +746,7 @@ mod tests {
 			policy: PathPolicy {
 				cwd:                  root.to_owned(),
 				home_dir:             root.to_owned(),
-				url_schemes:          Vec::new(),
+				url_schemes:          vec!["local".to_owned()],
 				url_alias_schemes:    Vec::new(),
 				plan_writable_roots:  Vec::new(),
 				plan_active:          false,
@@ -810,7 +829,7 @@ mod tests {
 		assert!(session.take_recovery_misses().is_empty());
 		let recovered = targets
 			.into_iter()
-			.map(|target| (target.authored, target.file.unwrap().display))
+			.map(|target| (target.authored, target.file.unwrap().resolved.display))
 			.filter(|(authored, file)| authored != file)
 			.collect();
 		(missed, recovered)
@@ -856,6 +875,7 @@ mod tests {
 			format!("*** Add File: a.ts\n+old\n{}", update("a.ts")),
 			format!("*** Delete File: here.ts\n{}", update("here.ts")),
 			format!("*** Update File: here.ts\n*** Move to: a.ts\n{}", update("a.ts")),
+			format!("*** Update File: local://notes.md\n*** Move to: a.ts\n{}", update("a.ts")),
 		] {
 			assert_eq!(
 				targets_of(EditMode::ApplyPatch, &patch(&sections)),

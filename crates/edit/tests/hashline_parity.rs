@@ -826,7 +826,7 @@ async fn coding_agent_hashline_executor_cases_run_through_session() {
 	};
 	let [target] = session_of(&args).targets().try_into().expect("one target");
 	assert_eq!(target.authored, "cfg-module-hygiene-plan.md");
-	assert_eq!(target.file.expect("rebound").location, artifact.clone().into());
+	assert_eq!(target.file.expect("rebound").resolved.location, artifact.clone().into());
 
 	// Settled while two sandbox files share the tag, the edit does not follow
 	// the one that is left when it applies.

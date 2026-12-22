@@ -46,7 +46,8 @@ use omp_edit::{
 	modes::{hashline, sloppy},
 	path_policy::{PathRoots, RecoveryGlob, canonical_key},
 	session::{
-		self, ApplyRequest, EditWriter, PreviewBatch, SessionConfig, WriteRequest, WriteResponse,
+		self, ApplyRequest, EditWriter, PreviewBatch, SessionConfig, TargetFile, WriteRequest,
+		WriteResponse,
 	},
 	store,
 	stream_json::snapshot_from_text,
@@ -649,32 +650,38 @@ async fn resolve_misses(
 #[napi(object)]
 pub struct EditTarget {
 	/// The path as the arguments spell it.
-	pub path:     String,
+	pub path:      String,
 	/// The file, relative to the working directory when it is recovered below
 	/// it. Undefined for a missing path with no single file to recover it to.
-	pub file:     Option<String>,
+	pub file:      Option<String>,
 	/// Absolute path of `file`.
-	pub location: Option<String>,
+	pub location:  Option<String>,
+	/// Where `location` led, symlinks followed, when it was looked up.
+	pub canonical: Option<String>,
 }
 
 impl From<session::EditTarget> for EditTarget {
 	fn from(target: session::EditTarget) -> Self {
-		let (file, location) = target
-			.file
-			.map(|Resolved { display, location: Location::Disk(path) }| {
-				(display, path.to_string_lossy().into_owned())
-			})
-			.unzip();
-		Self { path: target.authored, file, location }
+		let text = |Location::Disk(path): Location| path.to_string_lossy().into_owned();
+		let mut result =
+			Self { path: target.authored, file: None, location: None, canonical: None };
+		if let Some(TargetFile { resolved, canonical }) = target.file {
+			result.file = Some(resolved.display);
+			result.location = Some(text(resolved.location));
+			result.canonical = Some(text(canonical));
+		}
+		result
 	}
 }
 
 impl From<EditTarget> for session::EditTarget {
 	fn from(target: EditTarget) -> Self {
-		let file = target
-			.file
-			.zip(target.location)
-			.map(|(display, location)| Resolved { display, location: PathBuf::from(location).into() });
+		let file = target.file.zip(target.location).zip(target.canonical).map(
+			|((display, location), canonical)| TargetFile {
+				resolved:  Resolved { display, location: PathBuf::from(location).into() },
+				canonical: PathBuf::from(canonical).into(),
+			},
+		);
 		Self { authored: target.path, file }
 	}
 }
@@ -837,10 +844,11 @@ impl EditSession {
 		})
 	}
 
-	/// The file the edit would write for each path its arguments name, found the
-	/// way `apply` finds it. Searches the working directory only for paths that
-	/// are missing, and changes nothing. Internal URLs are left out. Pass the
-	/// answer to `apply` to keep the edit to these files.
+	/// The file the edit would write for each path its arguments name, move
+	/// destinations included, found the way `apply` finds it. Searches the
+	/// working directory only for paths that are missing, and changes nothing.
+	/// Internal URLs are left out. Pass the answer to `apply` to keep the edit
+	/// to these files.
 	#[napi]
 	pub async fn targets(&self) -> Vec<EditTarget> {
 		let shared = Arc::clone(&self.shared);
