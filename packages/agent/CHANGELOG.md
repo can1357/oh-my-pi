@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `generateHandoffFromContext` accepts `summaryMaxTokens`, so the handoff document's output budget follows `compaction.summaryMaxTokens` instead of the hardcoded 16,384-token ceiling.
+
 ## [19.8.9] - 2026-12-22
 
 ### Fixed

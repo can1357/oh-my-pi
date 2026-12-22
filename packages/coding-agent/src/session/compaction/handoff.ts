@@ -28,7 +28,11 @@ import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
 import { obfuscateProviderContext } from "../../secrets/message-transform";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
-import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "../context-settings";
+import {
+	cfgCompactionHandoffSaveToDisk,
+	cfgCompactionHandoffTimeoutSeconds,
+	cfgCompactionSummaryMaxTokens,
+} from "../context-settings";
 import { journalCompletion } from "../model-usage-journal";
 import type { SessionManager } from "../session-manager";
 
@@ -158,6 +162,7 @@ export class SessionHandoff {
 						thinkingLevel: this.#host.thinkingLevel(),
 						// One more turn over the live conversation: keep its reasoning.
 						conversationShaped: modelsAreEqual(model, this.#host.agent.state.model),
+						summaryMaxTokens: cfgCompactionSummaryMaxTokens.get(this.#host.settings),
 					},
 				);
 			} finally {

@@ -254,6 +254,18 @@ function regularSummaryMaxTokens(model: Model, reserveTokens: number, summaryMax
 	return model.maxTokens && model.maxTokens > 0 ? Math.min(requested, model.maxTokens) : requested;
 }
 
+/**
+ * Output budget for the handoff document: unset keeps {@link MAX_SUMMARY_TOKENS}, a configured
+ * value is clamped to the model's output limit.
+ */
+function handoffSummaryMaxTokens(model: Model, summaryMaxTokens: number | undefined): number {
+	if (summaryMaxTokens === undefined || !Number.isFinite(summaryMaxTokens) || summaryMaxTokens <= 0) {
+		return MAX_SUMMARY_TOKENS;
+	}
+	const requested = Math.floor(summaryMaxTokens);
+	return model.maxTokens && model.maxTokens > 0 ? Math.min(requested, model.maxTokens) : requested;
+}
+
 // reserveTokens is deliberately absent: an unset reserve is what marks it as
 // defaulted, which resolveBudgetReserveTokens needs to distinguish "user never
 // chose a reserve" from "user explicitly configured the default value".
@@ -1234,6 +1246,8 @@ export interface HandoffFromContextOptions {
 	 * instead of resolving the effort from {@link thinkingLevel}.
 	 */
 	conversationShaped?: boolean;
+	/** Output budget for the handoff document; unset keeps {@link MAX_SUMMARY_TOKENS}. */
+	summaryMaxTokens?: number;
 }
 
 /**
@@ -1263,11 +1277,11 @@ export async function generateHandoffFromContext(
 	}
 	const requestOptions: SimpleStreamOptions = {
 		...options.streamOptions,
-		// Bound the document like a summary: without an explicit cap a local
+		// Bound the output: without an explicit cap a local
 		// server falls back to its own (possibly unlimited) output limit, so a
 		// runaway stream never ends and maintenance never reaches its next method.
 		// Hitting the cap ends with `stopReason: "length"`, rejected below.
-		maxTokens: MAX_SUMMARY_TOKENS,
+		maxTokens: handoffSummaryMaxTokens(model, options.summaryMaxTokens),
 		...(!options.conversationShaped && { reasoning: resolveCompactionEffort(model, options.thinkingLevel) }),
 		toolChoice: "none",
 	};
