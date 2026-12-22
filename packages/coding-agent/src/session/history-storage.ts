@@ -14,6 +14,7 @@ import {
 	type SqliteFileIdentity,
 	sqliteFileIdentity,
 } from "@oh-my-pi/pi-utils";
+import { HISTORY_TRIGRAM_TRIGGERS_DROP_DDL, retryWithoutTrigramTriggers } from "./history-trigram";
 import { matchingExcerpt, type WordQuery, wordQuery } from "./search-query";
 import { closeSessionIndex, salvageSessionIndex } from "./session-index";
 import { inWindow, type TimeWindow } from "./time-window";
@@ -210,6 +211,107 @@ const HISTORY_FILTER_INDEXES = [
 	],
 ] as const;
 
+/**
+ * Trigram full-text index of `history`, which finds the prompts that hold a substring search term. A store made before
+ * it gets it empty, with `history_trigram_build` holding the id range `(next_id, end_id]` a background build still has
+ * to index; the insert trigger indexes every other new row, so each row is indexed once. The build fills the range in
+ * short write transactions, from whichever process holds the store, and a later open resumes it. Positions are left
+ * out (`detail=none`): a term is searched as its trigrams, and `LIKE` tests each row found. Each bound of the range is
+ * its own query: SQLite reads `min(id)` or `max(id)` from one end of the table only as a query's sole aggregate. The
+ * delete trigger removes only a row the index holds, which has a `history_trigram_docsize` row: a `delete` of a row
+ * the build has not reached yet would corrupt the index. It does not read the range, since the end of the build drops
+ * that table.
+ */
+const HISTORY_TRIGRAM_DDL = `
+CREATE VIRTUAL TABLE history_trigram USING fts5(prompt, content='history', content_rowid='id', tokenize='trigram', detail='none');
+CREATE TABLE history_trigram_build (id INTEGER PRIMARY KEY CHECK (id = 1), next_id INTEGER NOT NULL, end_id INTEGER NOT NULL);
+INSERT INTO history_trigram_build (id, next_id, end_id)
+VALUES (1, coalesce((SELECT min(id) FROM history), 1) - 1, coalesce((SELECT max(id) FROM history), 0));
+CREATE TRIGGER history_trigram_ai AFTER INSERT ON history
+WHEN new.id > (SELECT end_id FROM history_trigram_build) OR new.id <= (SELECT next_id FROM history_trigram_build)
+BEGIN
+	INSERT INTO history_trigram(rowid, prompt) VALUES (new.id, new.prompt);
+END;
+CREATE TRIGGER history_trigram_ad AFTER DELETE ON history
+WHEN EXISTS (SELECT 1 FROM history_trigram_docsize WHERE id = old.id)
+BEGIN
+	INSERT INTO history_trigram(history_trigram, rowid, prompt) VALUES ('delete', old.id, old.prompt);
+END;
+`;
+
+/**
+ * Ends the trigram index build, in the write transaction that finds its range empty. The range table is dropped first:
+ * a DROP TABLE fails with SQLITE_LOCKED while a statement of this connection is still reading, as a search does between
+ * the history picker's slices, and a rollback after an earlier schema change of the transaction would abort that read.
+ */
+const HISTORY_TRIGRAM_BUILT_DDL = `
+DROP TABLE history_trigram_build;
+DROP TRIGGER history_trigram_ai;
+CREATE TRIGGER history_trigram_ai AFTER INSERT ON history BEGIN
+	INSERT INTO history_trigram(rowid, prompt) VALUES (new.id, new.prompt);
+END;
+`;
+
+/** The write of a submitted prompt: a new row, or its latest provenance and one more use. */
+const HISTORY_UPSERT_SQL = `
+INSERT INTO history (prompt, created_at, cwd, session_id)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(prompt) DO UPDATE SET
+	created_at = excluded.created_at,
+	cwd = excluded.cwd,
+	session_id = excluded.session_id,
+	use_count = history.use_count + 1
+`;
+
+/** Drops the trigram index; run in one transaction, since an index left without its triggers drifts from `history`. */
+const HISTORY_TRIGRAM_DROP_DDL = `
+${HISTORY_TRIGRAM_TRIGGERS_DROP_DDL}
+DROP TABLE IF EXISTS history_trigram_build;
+DROP TABLE IF EXISTS history_trigram;
+`;
+
+/** Bytes of prompt text one build step indexes at most (and at least one row), which keeps its write lock short. */
+const TRIGRAM_BUILD_STEP_BYTES = 64 * 1024;
+
+/** Rows one build step reads the sizes of. */
+const TRIGRAM_BUILD_STEP_ROWS = 256;
+
+/** Delay before a build step that met another connection's write lock tries again. */
+const TRIGRAM_BUILD_BUSY_RETRY_MS = 1000;
+
+/** Shortest term the trigram index can find: a shorter one holds no trigram. */
+const TRIGRAM_MIN_TERM_CHARS = 3;
+
+/**
+ * The trigram index's MATCH query for `terms`: every distinct trigram of the terms of
+ * {@link TRIGRAM_MIN_TERM_CHARS} or more characters, each a phrase. Undefined when no term is that long.
+ */
+function trigramQuery(terms: string[]): string | undefined {
+	const trigrams = new Set<string>();
+	for (const term of terms) {
+		const chars = [...term];
+		for (let start = 0; start + TRIGRAM_MIN_TERM_CHARS <= chars.length; start++) {
+			trigrams.add(chars.slice(start, start + TRIGRAM_MIN_TERM_CHARS).join(""));
+		}
+	}
+	if (trigrams.size === 0) return undefined;
+	return [...trigrams].map(trigram => `"${trigram.replaceAll('"', '""')}"`).join(" ");
+}
+
+/**
+ * Runs `fn` in a write transaction that does not wait for another connection's lock: under that lock it throws
+ * SQLITE_BUSY at once. For work that only speeds reads, which a later attempt can do instead.
+ */
+function writeWithoutWaiting<T>(db: Database, fn: () => T): T {
+	const busyTimeout = db.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()?.timeout ?? 0;
+	db.run("PRAGMA busy_timeout = 0");
+	try {
+		return db.transaction(fn).immediate();
+	} finally {
+		db.run(`PRAGMA busy_timeout = ${busyTimeout}`);
+	}
+}
+
 /** Rows {@link HistoryStorage.getRecent} reads first; checked on open for decoded foreign rows. */
 const RECENT_WINDOW = 100;
 
@@ -249,7 +351,11 @@ function reindexHistory(db: Database): void {
 
 /** Statements prepared on one connection; replaced together when the store is repaired. */
 interface HistoryStatements {
-	upsertRow: Statement;
+	/**
+	 * Prepared at the first write: where this SQLite lacks the trigram tokenizer and loads tokenizers when it prepares
+	 * a statement, preparing it fails until the trigram triggers are dropped ({@link retryWithoutTrigramTriggers}).
+	 */
+	upsertRow?: Statement;
 	search: Statement;
 	sessionMatches: Statement<{ id: number; session_id: string; created_at: number }, [string]>;
 	row: Statement<HistoryRow, [number]>;
@@ -278,11 +384,13 @@ export class HistoryStorage {
 
 	// Prepared statements, made by #attach for each connection
 	#stmts: HistoryStatements;
-	// Search scans by their SQL, which depends on whether they query the full-text index, the term count and which
-	// filter fields are set ({@link #scanStmt}).
+	// Search scans by their SQL, which depends on whether they query the full-text index or the trigram index, the term
+	// count and which filter fields are set ({@link #scanStmt}).
 	#scanStmts = new Map<string, Statement<ScanRow, SQLQueryBindings[]>>();
 	// Recent-prompt reads by their SQL, which depends on which filter fields are set ({@link #recent}).
 	#recentStmts = new Map<string, Statement<HistoryRow, SQLQueryBindings[]>>();
+	// The next step of the trigram index build on this connection ({@link #startTrigramIndex}).
+	#trigramBuildTimer: NodeJS.Timeout | undefined;
 
 	private constructor(db: Database, dbPath: string) {
 		this.#dbPath = dbPath;
@@ -328,6 +436,7 @@ END;
 			}
 		}
 		this.#assertRecentWindowReadable();
+		const trigramReadable = this.#trigramIndexReadable();
 		const search = this.#db.prepare(
 			`SELECT h.id, h.prompt, h.created_at, h.cwd, h.session_id, h.use_count FROM history_fts f JOIN history h ON h.id = f.rowid WHERE history_fts MATCH ?1 AND ${readableRowClause("h.")} AND ${historyFilterClause("h.", 2)} ORDER BY h.created_at DESC, h.id DESC LIMIT ?${HISTORY_FILTER_PARAMS + 2}`,
 		);
@@ -338,19 +447,12 @@ END;
 				AND typeof(h.session_id) = 'text' AND h.session_id != ''
 			ORDER BY h.created_at DESC, h.id DESC
 		`);
-		const upsertRow = this.#db.prepare(`
-INSERT INTO history (prompt, created_at, cwd, session_id)
-VALUES (?, ?, ?, ?)
-ON CONFLICT(prompt) DO UPDATE SET
-	created_at = excluded.created_at,
-	cwd = excluded.cwd,
-	session_id = excluded.session_id,
-	use_count = history.use_count + 1
-		`);
 		const row = this.#db.prepare<HistoryRow, [number]>(
 			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE id = ?1 AND ${readableRowClause("")}`,
 		);
-		return { upsertRow, search, sessionMatches, row };
+		// Last, so an open that throws on a damaged store leaves no build timer behind.
+		if (trigramReadable) this.#startTrigramIndex();
+		return { search, sessionMatches, row };
 	}
 
 	/**
@@ -363,20 +465,144 @@ ON CONFLICT(prompt) DO UPDATE SET
 			([name]) => !this.#db.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(name),
 		);
 		if (missing.length === 0) return;
-		const busyTimeout = this.#db.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()?.timeout ?? 0;
-		this.#db.run("PRAGMA busy_timeout = 0");
 		try {
-			this.#db
-				.transaction(() => {
-					for (const [, ddl] of missing) this.#db.run(ddl);
-				})
-				.immediate();
+			writeWithoutWaiting(this.#db, () => {
+				for (const [, ddl] of missing) this.#db.run(ddl);
+			});
 		} catch (error) {
 			if (!isSqliteBusyError(error)) throw error;
 			logger.debug("HistoryStorage left its filter indexes for a later open: another connection is writing");
-		} finally {
-			this.#db.run(`PRAGMA busy_timeout = ${busyTimeout}`);
 		}
+	}
+
+	/**
+	 * Whether this SQLite can read the store's current trigram index, or there is none. A SQLite without the trigram
+	 * tokenizer (older than 3.34) cannot use an index another omp made, and the index's triggers then fail every write
+	 * of a prompt; this drops them, without waiting for the write lock, so the index stops being current until an omp
+	 * that can read it makes it again. Under another connection's lock the first write or delete of a prompt drops them
+	 * ({@link retryWithoutTrigramTriggers}).
+	 */
+	#trigramIndexReadable(): boolean {
+		if (!this.#hasTrigger("history_trigram_ad")) return true;
+		try {
+			// SQLite 3.53 loads the index's tokenizer only for a MATCH or a write; no prompt holds this term.
+			this.#db.run("SELECT 1 FROM history_trigram WHERE history_trigram MATCH '\"' || char(1, 1, 1) || '\"'");
+			return true;
+		} catch (error) {
+			logger.warn("HistoryStorage cannot read its trigram index; dropping its triggers", { error: String(error) });
+			try {
+				writeWithoutWaiting(this.#db, () => this.#db.run(HISTORY_TRIGRAM_TRIGGERS_DROP_DDL));
+			} catch (dropError) {
+				logger.warn("HistoryStorage could not drop its trigram index triggers", { error: String(dropError) });
+			}
+			return false;
+		}
+	}
+
+	/**
+	 * Makes the trigram index of a store that lacks a current one, and starts or resumes its build in the background.
+	 * The index is current while its delete trigger exists: a store whose index lost its triggers gets it made again.
+	 * It is made without waiting for the write lock: under another connection's lock the open goes on without it,
+	 * substring search tests every prompt it reads, and a later open makes it. The transaction looks again, so a store
+	 * another process set up first is not set up twice; the index of an empty store is built when made.
+	 */
+	#startTrigramIndex(): void {
+		if (!this.#hasTrigger("history_trigram_ad")) {
+			try {
+				writeWithoutWaiting(this.#db, () => {
+					if (this.#hasTrigger("history_trigram_ad")) return;
+					this.#db.run(HISTORY_TRIGRAM_DROP_DDL);
+					this.#db.run(HISTORY_TRIGRAM_DDL);
+					if (!this.#db.query("SELECT 1 FROM history LIMIT 1").get()) this.#db.run(HISTORY_TRIGRAM_BUILT_DDL);
+				});
+			} catch (error) {
+				if (isSqliteBusyError(error)) {
+					logger.debug("HistoryStorage left its trigram index for a later open: another connection is writing");
+				} else {
+					logger.warn("HistoryStorage could not make its trigram index", { error: String(error) });
+				}
+				return;
+			}
+		}
+		if (this.#hasTable("history_trigram_build")) this.#scheduleTrigramBuild(0);
+	}
+
+	#scheduleTrigramBuild(delayMs: number): void {
+		this.#trigramBuildTimer = setTimeout(() => this.#stepTrigramBuild(), delayMs).unref();
+	}
+
+	/**
+	 * Runs one step of the trigram index build in a write transaction that does not wait for another connection's
+	 * lock, and schedules the next: at once while rows remain, {@link TRIGRAM_BUILD_BUSY_RETRY_MS} later under that
+	 * lock or while a statement of this connection still reads (the last step drops a table, which SQLite refuses
+	 * then with SQLITE_LOCKED). Any other failure stops the build until a later open.
+	 */
+	#stepTrigramBuild(): void {
+		this.#trigramBuildTimer = undefined;
+		let more: boolean;
+		try {
+			more = writeWithoutWaiting(this.#db, () => this.#indexTrigramBuildRows());
+		} catch (error) {
+			const locked = error instanceof Error && "code" in error && String(error.code).startsWith("SQLITE_LOCKED");
+			if (isSqliteBusyError(error) || locked) {
+				this.#scheduleTrigramBuild(TRIGRAM_BUILD_BUSY_RETRY_MS);
+				return;
+			}
+			logger.warn("HistoryStorage trigram index build stopped", { error: String(error) });
+			return;
+		}
+		if (more) this.#scheduleTrigramBuild(0);
+	}
+
+	/**
+	 * Indexes the next rows of the build's range, up to {@link TRIGRAM_BUILD_STEP_BYTES} of prompt text, and returns
+	 * whether rows remain. The step that finds the range empty ends the build; one that finds the build ended, by
+	 * another process, is done. Ids travel as decimal text: a row id is a signed 64-bit integer, which a JS number
+	 * rounds past 2^53. The text column is not named `id`, since `ORDER BY id` would then sort by the text.
+	 */
+	#indexTrigramBuildRows(): boolean {
+		if (!this.#hasTable("history_trigram_build")) return false;
+		const range = this.#db
+			.query<{ next_id: string; end_id: string }, []>(
+				"SELECT CAST(next_id AS TEXT) AS next_id, CAST(end_id AS TEXT) AS end_id FROM history_trigram_build",
+			)
+			.get();
+		if (!range) return false;
+		const rows = this.#db
+			.query<{ row_id: string; bytes: number }, [string, string, number]>(
+				"SELECT CAST(id AS TEXT) AS row_id, length(CAST(prompt AS BLOB)) AS bytes FROM history WHERE id > CAST(?1 AS INTEGER) AND id <= CAST(?2 AS INTEGER) ORDER BY id LIMIT ?3",
+			)
+			.all(range.next_id, range.end_id, TRIGRAM_BUILD_STEP_ROWS);
+		if (rows.length === 0) {
+			this.#db.run(HISTORY_TRIGRAM_BUILT_DDL);
+			return false;
+		}
+		let last = rows[0].row_id;
+		let bytes = rows[0].bytes;
+		for (const row of rows.slice(1)) {
+			if (bytes + row.bytes > TRIGRAM_BUILD_STEP_BYTES) break;
+			bytes += row.bytes;
+			last = row.row_id;
+		}
+		this.#db.run(
+			"INSERT INTO history_trigram(rowid, prompt) SELECT id, prompt FROM history WHERE id > CAST(?1 AS INTEGER) AND id <= CAST(?2 AS INTEGER)",
+			[range.next_id, last],
+		);
+		this.#db.run("UPDATE history_trigram_build SET next_id = CAST(?1 AS INTEGER)", [last]);
+		return true;
+	}
+
+	/** Whether the trigram index holds every stored prompt: current, and its build ended by any process. */
+	#trigramBuilt(): boolean {
+		return this.#hasTrigger("history_trigram_ad") && !this.#hasTable("history_trigram_build");
+	}
+
+	#hasTable(name: string): boolean {
+		return this.#db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== null;
+	}
+
+	#hasTrigger(name: string): boolean {
+		return this.#db.query("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?").get(name) !== null;
 	}
 
 	/**
@@ -444,11 +670,13 @@ ON CONFLICT(prompt) DO UPDATE SET
 	#closeConnection(): void {
 		if (!this.#connected) return;
 		this.#connected = false;
+		clearTimeout(this.#trigramBuildTimer);
+		this.#trigramBuildTimer = undefined;
 		for (const stmt of this.#scanStmts.values()) stmt.finalize();
 		this.#scanStmts.clear();
 		for (const stmt of this.#recentStmts.values()) stmt.finalize();
 		this.#recentStmts.clear();
-		this.#stmts.upsertRow.finalize();
+		this.#stmts.upsertRow?.finalize();
 		this.#stmts.search.finalize();
 		this.#stmts.sessionMatches.finalize();
 		this.#stmts.row.finalize();
@@ -456,9 +684,10 @@ ON CONFLICT(prompt) DO UPDATE SET
 	}
 
 	#insertBatch(rows: QueuedPrompt[]): void {
+		const upsertRow = (this.#stmts.upsertRow ??= this.#db.prepare(HISTORY_UPSERT_SQL));
 		this.#db.transaction((rows: QueuedPrompt[]) => {
 			for (const row of rows) {
-				this.#stmts.upsertRow.run(row.prompt, row.createdAt, row.cwd ?? null, row.sessionId ?? null);
+				upsertRow.run(row.prompt, row.createdAt, row.cwd ?? null, row.sessionId ?? null);
 			}
 		})(rows);
 	}
@@ -497,7 +726,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 	/** The error writing `rows` failed with, or undefined once they are stored. */
 	#tryInsertBatch(rows: QueuedPrompt[]): unknown {
 		try {
-			this.#insertBatch(rows);
+			retryWithoutTrigramTriggers(this.#db, () => this.#insertBatch(rows));
 			return undefined;
 		} catch (error) {
 			return error;
@@ -523,9 +752,12 @@ ON CONFLICT(prompt) DO UPDATE SET
 				if (check.quick_check !== "ok") throw corruptStoreError(check.quick_check);
 				if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history'").get()) reindexHistory(db);
 				// quick_check passes some full-text index damage (a lost averages record) that fails every
-				// insert; the index is derived from `history`, so rebuild it.
+				// insert; the indexes are derived from `history`, so rebuild them. The trigram index loses its
+				// triggers, so the attach below makes it again and builds it in the background, as an open does;
+				// dropping the index itself would need its tokenizer, which this SQLite may lack.
 				if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_fts'").get())
 					db.run("INSERT INTO history_fts(history_fts) VALUES('rebuild')");
+				db.transaction(() => db.run(HISTORY_TRIGRAM_TRIGGERS_DROP_DDL))();
 				this.#db = db;
 				this.#stmts = this.#attach();
 				this.#connected = true;
@@ -620,12 +852,14 @@ ON CONFLICT(prompt) DO UPDATE SET
 			return;
 		}
 		if (id >= 0) {
-			this.#db.query("DELETE FROM history WHERE id = ?").run(id);
+			retryWithoutTrigramTriggers(this.#db, () => this.#db.query("DELETE FROM history WHERE id = ?").run(id));
 			return;
 		}
 		for (const [prompt, provisional] of this.#provisionalIds) {
 			if (provisional !== id) continue;
-			this.#db.query("DELETE FROM history WHERE prompt = ?").run(prompt);
+			retryWithoutTrigramTriggers(this.#db, () =>
+				this.#db.query("DELETE FROM history WHERE prompt = ?").run(prompt),
+			);
 			return;
 		}
 	}
@@ -693,8 +927,10 @@ ON CONFLICT(prompt) DO UPDATE SET
 
 	/**
 	 * Ids of the newest `limit` stored prompts matching every term as a substring
-	 * or `words` in the full-text index, newest first. A failed full-text query
-	 * (a damaged index) leaves the substring scan alone.
+	 * or `words` in the full-text index, newest first. Once the trigram index is
+	 * built, the substring terms are tested only on the rows it finds for the
+	 * terms of {@link TRIGRAM_MIN_TERM_CHARS} or more characters. A failed query
+	 * of an index (a damaged one) leaves the scans without it.
 	 */
 	*#scanMatches(
 		terms: string[],
@@ -702,6 +938,17 @@ ON CONFLICT(prompt) DO UPDATE SET
 		limit: number,
 		filter: HistoryFilter,
 	): Generator<void, number[], void> {
+		const trigram = trigramQuery(terms);
+		if (trigram !== undefined) {
+			try {
+				if (this.#trigramBuilt()) {
+					const { stmt, params } = this.#scanStmt(true, terms, words, filter, trigram);
+					return yield* scanIds(stmt, params, limit);
+				}
+			} catch (error) {
+				logger.debug("HistoryStorage trigram scan failed", { error: String(error) });
+			}
+		}
 		try {
 			const { stmt, params } = this.#scanStmt(true, terms, words, filter);
 			return yield* scanIds(stmt, params, limit);
@@ -913,8 +1160,9 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * the use counts of every collapsed row summed, and recreates the table from
 	 * {@link HISTORY_TABLE_DDL}. Subsumes every legacy shape at once — unixepoch
 	 * defaults, missing session_id, non-unique prompt, per-line trailing
-	 * padding — without per-shape SQL migrations. Returns whether it ran so the
-	 * caller can rebuild the FTS index.
+	 * padding — without per-shape SQL migrations. It drops the trigram index,
+	 * which the open makes again; returns whether it ran so the caller can
+	 * rebuild the FTS index.
 	 */
 	#rebuildHistory(): boolean {
 		const versionRow = this.#db.query("PRAGMA user_version").get() as { user_version: number };
@@ -951,6 +1199,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 			this.#db.run("DROP INDEX IF EXISTS idx_history_created_at");
 			this.#db.run("DROP TRIGGER IF EXISTS history_ai");
 			this.#db.run("DROP TABLE IF EXISTS history_fts");
+			this.#db.run(HISTORY_TRIGRAM_DROP_DDL);
 			this.#db.run("DROP TABLE history");
 			this.#db.run(HISTORY_TABLE_DDL);
 			const insert = this.#db.query(
@@ -1075,14 +1324,19 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * every term as a substring or, with `fts`, on `words` in the full-text index.
 	 * It returns the matches and the {@link SCAN_BEAT} beats, never whole prompts;
 	 * the full-text matches are materialized once, on the first prompt no
-	 * substring term finds. A scan filtered by project or session walks that
-	 * column's index.
+	 * substring term finds. With `trigram`, a MATCH query of the trigram index,
+	 * it tests the substring terms only on the rows that index finds, and
+	 * returns only those, the full-text matches and the beats, unless the index is
+	 * not current or its build is pending when the scan reads: then it tests every
+	 * row it reads. A scan filtered by project or session walks that column's
+	 * index.
 	 */
 	#scanStmt(
 		fts: boolean,
 		terms: string[],
 		words: WordQuery,
 		filter: HistoryFilter,
+		trigram?: string,
 	): { stmt: Statement<ScanRow, SQLQueryBindings[]>; params: SQLQueryBindings[] } {
 		const params: SQLQueryBindings[] = fts ? [words.match] : [];
 		const likes = terms
@@ -1091,14 +1345,22 @@ ON CONFLICT(prompt) DO UPDATE SET
 				return `prompt LIKE ?${params.length} ESCAPE '\\' COLLATE NOCASE`;
 			})
 			.join(" AND ");
+		const hit = fts ? `((${likes}) OR id IN fts)` : `(${likes})`;
+		let read = hit;
+		if (trigram !== undefined) {
+			params.push(trigram);
+			// A prompt holding a term holds each of its trigrams, so no row the trigram index leaves out holds every term.
+			// Whether the index is current and built is looked at again in the scan's own snapshot: another process
+			// can make it again (a repair does) after #trigramBuilt() looked, and it then lacks the rows not yet built.
+			read = `(EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'history_trigram_build') OR NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'history_trigram_ad') OR id IN (SELECT rowid FROM history_trigram WHERE history_trigram MATCH ?${params.length})${fts ? " OR id IN fts" : ""})`;
+		}
 		const filtered = historyFilterConditions(filter, params.length + 1);
 		params.push(...filtered.params);
 		const where = [readableRowClause(""), ...filtered.conditions].join(" AND ");
-		const hit = fts ? `((${likes}) OR id IN fts)` : `(${likes})`;
 		const matches = fts
 			? "WITH fts(id) AS MATERIALIZED (SELECT rowid FROM history_fts WHERE history_fts MATCH ?1) "
 			: "";
-		const sql = `${matches}SELECT id, ${hit} AS hit FROM history WHERE ${where} AND (${hit} OR id % ${SCAN_BEAT} = 0) ORDER BY created_at DESC, id DESC`;
+		const sql = `${matches}SELECT id, ${hit} AS hit FROM history WHERE ${where} AND (${read} OR id % ${SCAN_BEAT} = 0) ORDER BY created_at DESC, id DESC`;
 		let stmt = this.#scanStmts.get(sql);
 		if (!stmt) {
 			stmt = this.#db.prepare<ScanRow, SQLQueryBindings[]>(sql);

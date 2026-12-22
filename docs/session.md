@@ -755,6 +755,7 @@ Discovery helpers live in `session-listing.ts`; `SessionManager` exposes project
 - DB: `~/.omp/agent/history.db`
 - Table: `history(id, prompt, created_at, cwd, session_id, use_count)`, with unique `prompt`
 - FTS5 index: `history_fts`; new prompts are indexed by an insert trigger
+- Trigram FTS5 index: `history_trigram`; substring search tests `LIKE` only on the prompts it finds for terms of three or more characters. A store made before it builds it in short background write steps that never wait for another process's lock, resumed by a later open; until then substring search tests every prompt it reads
 - Normalizes line endings and surrounding/trailing whitespace, then deduplicates prompts across the database
 - Resubmission updates the latest timestamp/cwd/session provenance and increments `use_count`
 - `add()` writes synchronously before returning its resolved promise; failures are logged rather than thrown

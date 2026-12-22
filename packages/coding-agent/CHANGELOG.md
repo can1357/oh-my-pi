@@ -5,6 +5,7 @@
 ### Changed
 
 - Listing a project's or session's prompts is faster with large prompt histories ([#23378](https://github.com/can1357/oh-my-pi/pull/23378) by [@sjawhar](https://github.com/sjawhar))
+- Searching prompt history for part of a word is faster with large prompt histories ([#23378](https://github.com/can1357/oh-my-pi/pull/23378) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 

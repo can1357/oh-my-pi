@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getHistoryDbPath, getStatsDbPath, isTestOnRealAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { retryWithoutTrigramTriggers } from "./history-trigram";
 import { readSessionHeaderIdSync, sessionIdFromContent } from "./session-header-id";
 /**
  * Purge the SQLite rows a deleted session leaves behind (`history.db` prompts,
@@ -113,7 +114,8 @@ export function deleteHistoryRowsForSessions(
 	const db = new Database(dbPath);
 	try {
 		db.run("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys=ON");
-		return deleteHistoryRows(db, sessionIds);
+		// An omp whose SQLite lacks the trigram tokenizer meets the history's trigram triggers here as any writer does.
+		return retryWithoutTrigramTriggers(db, () => deleteHistoryRows(db, sessionIds));
 	} finally {
 		db.close();
 	}

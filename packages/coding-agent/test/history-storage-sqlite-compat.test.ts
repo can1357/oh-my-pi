@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { isSqliteCorruptionError, TempDir } from "@oh-my-pi/pi-utils";
 import { readTableSql } from "./helpers/sqlite-inspect";
 
 const LEGACY_TIMESTAMP = 1_700_000_000;
@@ -362,15 +362,15 @@ function zeroFtsRootPage(dbPath: string): void {
 }
 
 /**
- * Loses the FTS5 averages record (`history_fts_data` rowid 1) of the store at `dbPath` by renumbering
- * its cell to rowid 0, which keeps the leaf page ordered: `quick_check` still passes while every insert
+ * Loses the FTS5 averages record (`<index>_data` rowid 1) of the full-text `index` of the store at `dbPath` by
+ * renumbering its cell to rowid 0, which keeps the leaf page ordered: `quick_check` still passes while every insert
  * fails with SQLITE_CORRUPT_VTAB. SQLite's defensive mode refuses to edit the shadow table through SQL.
  */
-function hideFtsAveragesRecord(dbPath: string): void {
+function hideFtsAveragesRecord(dbPath: string, index = "history_fts"): void {
 	const db = new Database(dbPath);
 	const { rootpage } = db
-		.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_master WHERE name = 'history_fts_data'")
-		.get()!;
+		.query<{ rootpage: number }, [string]>("SELECT rootpage FROM sqlite_master WHERE name = ?")
+		.get(`${index}_data`)!;
 	const { page_size } = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!;
 	db.run("PRAGMA wal_checkpoint(TRUNCATE)");
 	db.close();
@@ -668,13 +668,14 @@ it("reads a project's and a session's prompts through their indexes", () => {
 	expect(plans.some(detail => detail.includes("INDEX idx_history_session_created_at (session_id=?)"))).toBe(true);
 });
 
-// If this regresses, a search limited to one project reads every stored prompt of every project, also in a store
-// made before the project index.
-it("searches a project's prompts of a store made before its index through that index", () => {
-	tempDir = TempDir.createSync("@omp-history-storage-filtered-search-");
-	const dbPath = tempDir.join("history.db");
+/**
+ * A store as the release before the filter and trigram indexes wrote it, holding `prompts` (`[prompt, cwd]`) one
+ * second apart.
+ */
+function makeStoreBeforeIndexes(dbPath: string, prompts: Array<[string, string]>): void {
 	const previous = new Database(dbPath);
 	previous.exec(`
+		PRAGMA journal_mode = WAL;
 		CREATE TABLE history (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			prompt TEXT NOT NULL UNIQUE,
@@ -694,11 +695,21 @@ it("searches a project's prompts of a store made before its index through that i
 		PRAGMA user_version = 1;
 	`);
 	const insert = previous.prepare("INSERT INTO history (prompt, created_at, cwd) VALUES (?, ?, ?)");
-	insert.run("run git commit later", LEGACY_TIMESTAMP, "/repo");
-	insert.run("unrelated text", LEGACY_TIMESTAMP + 1, "/repo");
-	insert.run("recommit the patch", LEGACY_TIMESTAMP + 2, "/other");
+	for (const [index, [prompt, cwd]] of prompts.entries()) insert.run(prompt, LEGACY_TIMESTAMP + index, cwd);
 	insert.finalize();
 	previous.close();
+}
+
+// If this regresses, a search limited to one project reads every stored prompt of every project, also in a store
+// made before the project index.
+it("searches a project's prompts of a store made before its index through that index", () => {
+	tempDir = TempDir.createSync("@omp-history-storage-filtered-search-");
+	const dbPath = tempDir.join("history.db");
+	makeStoreBeforeIndexes(dbPath, [
+		["run git commit later", "/repo"],
+		["unrelated text", "/repo"],
+		["recommit the patch", "/other"],
+	]);
 	const storage = HistoryStorage.open(dbPath);
 	let inRepo: string[] = [];
 
@@ -775,3 +786,452 @@ it("writes a batch again, ahead of later prompts, once another process releases 
 		peer.close();
 	}
 });
+
+/** Matches that scans through the trigram index returned to searches, counted by the wrapper {@link traceSearch} adds. */
+let trigramScanMatches = 0;
+
+/**
+ * Runs `search` and returns the prompts it found, whether a statement it prepared plans a MATCH of the trigram index,
+ * and how many matches scans through that index returned to it. A scan through the index that fails is followed by the
+ * walk without it, which finds the same prompts, so only the count shows that the index answered. A statement is
+ * prepared once per store and SQL; its wrapper stays on it and counts for later searches too.
+ */
+function traceSearch(
+	dbPath: string,
+	search: () => Array<{ prompt: string }>,
+): { prompts: string[]; trigramPlanned: boolean; trigramMatches: number } {
+	const prepare = Database.prototype.prepare;
+	const prepared: string[] = [];
+	const spy = spyOn(Database.prototype, "prepare").mockImplementation(function (
+		this: Database,
+		...args: Parameters<typeof prepare>
+	) {
+		prepared.push(args[0]);
+		const statement = prepare.apply(this, args);
+		if (args[0].includes("history_trigram MATCH")) {
+			const iterate = statement.iterate.bind(statement);
+			statement.iterate = function* (...params) {
+				for (const row of iterate(...params)) {
+					if (row !== null && typeof row === "object" && "hit" in row && row.hit) trigramScanMatches++;
+					yield row;
+				}
+			};
+		}
+		return statement;
+	} as typeof prepare);
+	trigramScanMatches = 0;
+	let prompts: string[];
+	try {
+		prompts = search().map(entry => entry.prompt);
+	} finally {
+		spy.mockRestore();
+	}
+	using reader = new Database(dbPath, { readonly: true });
+	const trigramPlanned = prepared
+		.filter(sql => sql.includes("history_trigram MATCH"))
+		.some(sql =>
+			(reader.query(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).some(row =>
+				/^SCAN history_trigram VIRTUAL TABLE INDEX \d+:M/.test(row.detail),
+			),
+		);
+	return { prompts, trigramPlanned, trigramMatches: trigramScanMatches };
+}
+
+/** How far the trigram index of the store at `dbPath` is built, as another connection sees it; undefined without one. */
+function trigramIndexState(dbPath: string): { indexed: number; pending: boolean } | undefined {
+	using reader = new Database(dbPath, { readonly: true });
+	if (!reader.query("SELECT 1 FROM sqlite_master WHERE name = 'history_trigram'").get()) return undefined;
+	const { indexed } = reader
+		.query<{ indexed: number }, []>("SELECT count(*) AS indexed FROM history_trigram_docsize")
+		.get()!;
+	const pending = reader.query("SELECT 1 FROM sqlite_master WHERE name = 'history_trigram_build'").get() !== null;
+	return { indexed, pending };
+}
+
+/** Waits on the real clock, as the build's steps run, until the trigram index of the store at `dbPath` is built. */
+async function trigramBuildEnded(dbPath: string): Promise<boolean> {
+	const deadline = Date.now() + 3_000;
+	while (Date.now() < deadline) {
+		if (trigramIndexState(dbPath)?.pending === false) return true;
+		await Bun.sleep(5);
+	}
+	return false;
+}
+
+/** Whether the trigram index of the store at `dbPath` holds exactly its stored prompts, by FTS5's check against them. */
+function trigramIndexMatches(dbPath: string): boolean {
+	using checker = new Database(dbPath);
+	try {
+		checker.run("INSERT INTO history_trigram(history_trigram, rank) VALUES ('integrity-check', 1)");
+		return true;
+	} catch (error) {
+		if (isSqliteCorruptionError(error)) return false;
+		throw error;
+	}
+}
+
+// If this regresses, a search by a word part of three or more characters runs LIKE on every stored prompt again, or
+// returns other prompts than LIKE finds.
+it("finds a word part of three or more characters through the trigram index, as LIKE finds it", () => {
+	tempDir = TempDir.createSync("omp-history-storage-trigram-search-");
+	const dbPath = tempDir.join("history.db");
+	HistoryStorage.open(dbPath);
+	HistoryStorage.close();
+	using writer = new Database(dbPath);
+	const insert = writer.prepare("INSERT INTO history (prompt, created_at, cwd) VALUES (?, ?, ?)");
+	// Matches in either ASCII case, prompts that hold the word part's trigrams apart, two prompts a second, and
+	// resubmissions newer than their ids.
+	const kinds = ["recommit change", "COMMIT change", "omm then mmi", "unrelated change"];
+	writer.transaction(() => {
+		for (let i = 0; i < 1_200; i++) {
+			const resubmitted = i % 7 === 3 ? 400 : 0;
+			insert.run(`${kinds[i % 4]} ${i}`, LEGACY_TIMESTAMP + Math.floor(i / 2) + resubmitted, `/repo-${i % 3}`);
+		}
+	})();
+	insert.finalize();
+	const likeScan = (cwd: string | null, limit: number): string[] =>
+		writer
+			.query<{ prompt: string }, [string | null, number]>(
+				"SELECT prompt FROM history WHERE prompt LIKE '%ommi%' AND (?1 IS NULL OR cwd = ?1) ORDER BY created_at DESC, id DESC LIMIT ?2",
+			)
+			.all(cwd, limit)
+			.map(row => row.prompt);
+	const storage = HistoryStorage.open(dbPath);
+
+	const newest = traceSearch(dbPath, () => storage.search("OMMI", 25));
+	const all = traceSearch(dbPath, () => storage.search("ommi", 1000));
+	const inRepo = traceSearch(dbPath, () => storage.search("ommi", 1000, { cwd: "/repo-1" }));
+
+	const expected = [likeScan(null, 25), likeScan(null, 1000), likeScan("/repo-1", 1000)];
+	expect([newest.prompts, all.prompts, inRepo.prompts]).toEqual(expected);
+	// Every prompt found is a match the scan through the index returned.
+	expect([newest.trigramMatches, all.trigramMatches, inRepo.trigramMatches]).toEqual(expected.map(set => set.length));
+	expect([newest.trigramPlanned, inRepo.trigramPlanned]).toEqual([true, true]);
+});
+
+// If this regresses, the first open after the upgrade waits for another process's write lock to make the trigram
+// index, or a search reads the index before its build reaches every stored prompt and misses some.
+it("makes the trigram index of an earlier store at an open that finds no write lock, and searches without it until built", async () => {
+	tempDir = TempDir.createSync("omp-history-storage-trigram-build-");
+	const dbPath = tempDir.join("history.db");
+	makeStoreBeforeIndexes(dbPath, [
+		["run git commit later", "/repo"],
+		["unrelated text", "/repo"],
+		["recommit the patch", "/other"],
+	]);
+	const searchMit = (storage: HistoryStorage): { prompts: string[]; trigramMatches: number } => {
+		const { prompts, trigramMatches } = traceSearch(dbPath, () => storage.search("mit", 10));
+		return { prompts, trigramMatches };
+	};
+	const found = ["recommit the patch", "run git commit later"];
+	const peer = new Database(dbPath);
+	let openMs: number;
+	try {
+		peer.run("BEGIN IMMEDIATE");
+		const started = performance.now();
+		const locked = HistoryStorage.open(dbPath);
+		openMs = performance.now() - started;
+		expect(searchMit(locked)).toEqual({ prompts: found, trigramMatches: 0 });
+	} finally {
+		peer.run("ROLLBACK");
+		peer.close();
+	}
+	HistoryStorage.close();
+	expect(openMs).toBeLessThan(500);
+	expect(trigramIndexState(dbPath)).toBeUndefined();
+
+	const storage = HistoryStorage.open(dbPath);
+	expect(trigramIndexState(dbPath)).toEqual({ indexed: 0, pending: true });
+	expect(searchMit(storage)).toEqual({ prompts: found, trigramMatches: 0 });
+
+	expect(await trigramBuildEnded(dbPath)).toBe(true);
+	expect(trigramIndexMatches(dbPath)).toBe(true);
+	expect(searchMit(storage)).toEqual({ prompts: found, trigramMatches: 2 });
+});
+
+// If this regresses, a step of the trigram index build that meets another process's write lock stalls this process
+// for the whole busy timeout. SQLite's busy handler waits on the real clock, so the probe does too.
+it("runs a 10 ms timer on time while another process holds the write lock during the trigram index build", async () => {
+	tempDir = TempDir.createSync("omp-history-storage-trigram-busy-");
+	const dbPath = tempDir.join("history.db");
+	makeStoreBeforeIndexes(
+		dbPath,
+		Array.from({ length: 20 }, (_, i): [string, string] => [`deploy step ${i}`, "/repo"]),
+	);
+	HistoryStorage.open(dbPath);
+	const peer = new Database(dbPath);
+	let elapsed: number;
+	try {
+		peer.run("BEGIN IMMEDIATE");
+		const started = performance.now();
+		await Bun.sleep(10);
+		elapsed = performance.now() - started;
+	} finally {
+		peer.run("ROLLBACK");
+		peer.close();
+	}
+
+	expect(elapsed).toBeLessThan(500);
+	expect(await trigramBuildEnded(dbPath)).toBe(true);
+	expect(trigramIndexMatches(dbPath)).toBe(true);
+});
+
+// If this regresses, the trigram index drifts from the stored prompts as they are written and deleted: a new prompt
+// is missing from it, a deleted one stays in it, or deleting a prompt its build has not reached corrupts it.
+it("keeps the trigram index exact as prompts are added and deleted during and after its build", async () => {
+	tempDir = TempDir.createSync("omp-history-storage-trigram-writes-");
+	const dbPath = tempDir.join("history.db");
+	makeStoreBeforeIndexes(dbPath, [
+		["deploy step 0", "/repo"],
+		["deploy step 1", "/repo"],
+		["deploy step 2", "/repo"],
+	]);
+	const storage = HistoryStorage.open(dbPath);
+	const idOf = (prompt: string): number => storage.getRecent(100).find(entry => entry.prompt === prompt)!.id;
+	// Before the build's first step: the insert trigger indexes step 3, and step 0 is a row the build has not reached.
+	void storage.add("deploy step 3", "/repo");
+	void storage.flush();
+	storage.delete(idOf("deploy step 3"));
+	storage.delete(idOf("deploy step 0"));
+	expect(trigramIndexState(dbPath)).toEqual({ indexed: 0, pending: true });
+	expect(await trigramBuildEnded(dbPath)).toBe(true);
+	expect(trigramIndexMatches(dbPath)).toBe(true);
+
+	await storage.add("deploy step 4", "/repo");
+	storage.delete(idOf("deploy step 1"));
+	// Another process's writes reach the index through the store's own triggers.
+	using other = new Database(dbPath);
+	other.run("INSERT INTO history (prompt, created_at, cwd) VALUES ('deploy step 5', ?, '/repo')", [
+		LEGACY_TIMESTAMP + 10,
+	]);
+	other.run("DELETE FROM history WHERE prompt = 'deploy step 2'");
+
+	expect(trigramIndexMatches(dbPath)).toBe(true);
+	expect(traceSearch(dbPath, () => storage.search("ploy", 10))).toEqual({
+		prompts: ["deploy step 4", "deploy step 5"],
+		trigramPlanned: true,
+		trigramMatches: 2,
+	});
+});
+
+// If this regresses, damage to the trigram index that quick_check passes fails every later write of a prompt.
+it("rebuilds a trigram index whose damage passes quick_check, so writes resume", async () => {
+	tempDir = TempDir.createSync("omp-history-trigram-averages-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	for (let i = 0; i < 30; i++) void storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	await storage.flush();
+	hideFtsAveragesRecord(dbPath, "history_trigram");
+
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	await storage.add("beta prompt after damage", "/project", "session-b");
+
+	expect(failures).toEqual([]);
+	expect(await trigramBuildEnded(dbPath)).toBe(true);
+	expect(trigramIndexMatches(dbPath)).toBe(true);
+	const { prompts, trigramMatches } = traceSearch(dbPath, () => storage.search("pha prom", 100));
+	expect({ found: prompts.length, trigramMatches }).toEqual({ found: 30, trigramMatches: 30 });
+});
+
+// If this regresses, a search that finds the trigram index built reads it after another process has started its build
+// again (as a repair makes the index again), and misses every prompt the new build has not reached.
+it("tests every prompt when another process starts the trigram index build again before a search reads it", async () => {
+	tempDir = TempDir.createSync("omp-history-storage-trigram-restart-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	await storage.add("prefixneedle suffix", "/repo", "session-a");
+	using peer = new Database(dbPath);
+	const prepare = Database.prototype.prepare;
+	// The scan through the index is prepared and run after the search found the build ended; the peer restarts the
+	// build in between, as its repair and next open do.
+	const spy = spyOn(Database.prototype, "prepare").mockImplementation(function (
+		this: Database,
+		...args: Parameters<typeof prepare>
+	) {
+		const statement = prepare.apply(this, args);
+		if (args[0].includes("history_trigram MATCH")) {
+			const iterate = statement.iterate.bind(statement);
+			statement.iterate = function* (...params) {
+				peer.exec(`
+					BEGIN;
+					INSERT INTO history_trigram(history_trigram) VALUES ('delete-all');
+					CREATE TABLE history_trigram_build (id INTEGER PRIMARY KEY CHECK (id = 1), next_id INTEGER NOT NULL, end_id INTEGER NOT NULL);
+					INSERT INTO history_trigram_build VALUES (1, 0, (SELECT max(id) FROM history));
+					COMMIT;
+				`);
+				yield* iterate(...params);
+			};
+		}
+		return statement;
+	} as typeof prepare);
+	let found: string[];
+	try {
+		found = storage.search("needle", 10).map(entry => entry.prompt);
+	} finally {
+		spy.mockRestore();
+	}
+
+	expect(found).toEqual(["prefixneedle suffix"]);
+});
+
+// If this regresses, the background build of a large store skips prompts, or a build an earlier process left
+// unfinished never ends, and substring search keeps testing every prompt.
+it("resumes at a later open a trigram index build of several steps that an earlier process left unfinished", async () => {
+	tempDir = TempDir.createSync("omp-history-storage-trigram-resume-");
+	const dbPath = tempDir.join("history.db");
+	// More prompts than one step reads, and more prompt text than one step indexes.
+	const prompts = Array.from({ length: 600 }, (_, i): [string, string] => [
+		`deploy step ${i} ${"x".repeat(400)}`,
+		"/repo",
+	]);
+	makeStoreBeforeIndexes(dbPath, prompts);
+	// The close stops the build before its first step.
+	HistoryStorage.open(dbPath);
+	HistoryStorage.close();
+	expect(trigramIndexState(dbPath)).toEqual({ indexed: 0, pending: true });
+
+	const storage = HistoryStorage.open(dbPath);
+	expect(await trigramBuildEnded(dbPath)).toBe(true);
+	await storage.add(prompts[0]![0], "/repo");
+
+	expect(trigramIndexState(dbPath)).toEqual({ indexed: 600, pending: false });
+	expect(trigramIndexMatches(dbPath)).toBe(true);
+});
+
+// If this regresses, the build's last step fails while a search holds its scan open between two of its steps, as the
+// history picker does between slices: the index waits for the next open, or the failed step aborts the search's scan
+// and the search loses its full-text matches.
+it("ends the trigram index build when its last step runs while a search holds its scan open", async () => {
+	tempDir = TempDir.createSync("omp-history-storage-trigram-open-scan-");
+	const dbPath = tempDir.join("history.db");
+	// The oldest prompt matches "zzze" only in the full-text index, which folds accents.
+	makeStoreBeforeIndexes(dbPath, [
+		["zzzébra stripes", "/repo"],
+		...Array.from({ length: 300 }, (_, i): [string, string] => [`deploy step ${i}`, "/repo"]),
+	]);
+	const storage = HistoryStorage.open(dbPath);
+	const steps = storage.searchSteps("zzze", 10);
+	// The scan stops at its first beat and keeps its statement open.
+	let step = steps.next();
+	expect(step.done).toBe(false);
+	const deadline = Date.now() + 3_000;
+	while (trigramIndexState(dbPath)?.indexed !== 301 && Date.now() < deadline) await Bun.sleep(5);
+	// The step after the one that indexed the last rows is scheduled at once; it runs while the scan is open.
+	await Bun.sleep(50);
+	while (!step.done) step = steps.next();
+
+	expect(step.value.map(entry => entry.prompt)).toEqual(["zzzébra stripes"]);
+	expect(await trigramBuildEnded(dbPath)).toBe(true);
+	expect(trigramIndexMatches(dbPath)).toBe(true);
+});
+
+/** Renames the tokenizer the trigram index of the closed store at `dbPath` names, as an omp on another SQLite sees it. */
+async function renameTrigramTokenizer(dbPath: string, from: string, to: string): Promise<void> {
+	const file = Buffer.from(await Bun.file(dbPath).bytes());
+	const at = file.indexOf(`tokenize='${from}'`);
+	expect(at).toBeGreaterThan(0);
+	Buffer.from(`tokenize='${to}'`).copy(file, at);
+	await Bun.write(dbPath, file);
+}
+
+// If this regresses, an omp whose SQLite lacks the trigram tokenizer (older than 3.34) loses every prompt it writes to
+// a history whose index a newer omp made, or a newer omp later searches an index that misses those prompts.
+it("writes prompts where the trigram tokenizer is missing, and makes the index again where it is not", async () => {
+	tempDir = TempDir.createSync("omp-history-storage-trigram-tokenizer-");
+	const dbPath = tempDir.join("history.db");
+	await HistoryStorage.open(dbPath).add("prefixneedle suffix", "/repo", "session-a");
+	HistoryStorage.close();
+	// "missing" has as many letters as "trigram", so the schema record keeps its length.
+	await renameTrigramTokenizer(dbPath, "trigram", "missing");
+
+	const older = HistoryStorage.open(dbPath);
+	const failures: unknown[] = [];
+	older.setErrorListener(error => failures.push(error));
+	await older.add("second needle prompt", "/repo", "session-b");
+	older.delete(older.getRecent(10).find(entry => entry.prompt === "prefixneedle suffix")!.id);
+	expect(failures).toEqual([]);
+	expect(older.search("needle", 10).map(entry => entry.prompt)).toEqual(["second needle prompt"]);
+	HistoryStorage.close();
+
+	await renameTrigramTokenizer(dbPath, "missing", "trigram");
+	const storage = HistoryStorage.open(dbPath);
+	expect(await trigramBuildEnded(dbPath)).toBe(true);
+	expect(trigramIndexMatches(dbPath)).toBe(true);
+	expect(traceSearch(dbPath, () => storage.search("needle", 10))).toEqual({
+		prompts: ["second needle prompt"],
+		trigramPlanned: true,
+		trigramMatches: 1,
+	});
+});
+
+// If this regresses, an omp whose SQLite lacks the trigram tokenizer waits for another process's write lock at open
+// or fails to open, or, once that lock is released, cannot delete a prompt or loses the prompts it writes.
+it.each([
+	["runs", "deletes", false],
+	["runs", "writes", false],
+	["prepares", "deletes", true],
+	["prepares", "writes", true],
+] as const)(
+	"opens at once without the trigram tokenizer, loaded when SQLite %s a statement, and first %s a prompt",
+	async (_loads, first, eager) => {
+		tempDir = TempDir.createSync("omp-history-storage-trigram-tokenizer-busy-");
+		const dbPath = tempDir.join("history.db");
+		await HistoryStorage.open(dbPath).add("prefixneedle suffix", "/repo", "session-a");
+		HistoryStorage.close();
+		await renameTrigramTokenizer(dbPath, "trigram", "missing");
+		using checker = new Database(dbPath, { readonly: true });
+		const prepare = Database.prototype.prepare;
+		const query = Database.prototype.query;
+		// Bun's SQLite loads a tokenizer when a statement runs; an older one fails the prepare of a statement whose
+		// triggers need it, as the prompt upsert's insert trigger and a delete's trigger do.
+		const failsEagerly = (sql: string) =>
+			eager &&
+			/^\s*(INSERT INTO history \(prompt|DELETE FROM history\b)/.test(sql) &&
+			query
+				.call(checker, "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'history_trigram_ai'")
+				.get() !== null;
+		const spy = spyOn(Database.prototype, "prepare").mockImplementation(function (
+			this: Database,
+			...args: Parameters<typeof prepare>
+		) {
+			if (failsEagerly(args[0])) throw new Error("no such tokenizer: missing");
+			return prepare.apply(this, args);
+		} as typeof prepare);
+		const querySpy = spyOn(Database.prototype, "query").mockImplementation(function (
+			this: Database,
+			...args: Parameters<typeof query>
+		) {
+			if (failsEagerly(args[0])) throw new Error("no such tokenizer: missing");
+			return query.apply(this, args);
+		} as typeof query);
+		try {
+			const peer = new Database(dbPath);
+			let openMs: number;
+			let older: HistoryStorage;
+			try {
+				peer.run("BEGIN IMMEDIATE");
+				const started = performance.now();
+				older = HistoryStorage.open(dbPath);
+				openMs = performance.now() - started;
+			} finally {
+				peer.run("ROLLBACK");
+				peer.close();
+			}
+			const failures: unknown[] = [];
+			older.setErrorListener(error => failures.push(error));
+			const deleteStored = () =>
+				older.delete(older.getRecent(10).find(entry => entry.prompt === "prefixneedle suffix")!.id);
+			if (first === "deletes") deleteStored();
+			await older.add("second needle prompt", "/repo", "session-b");
+			if (first === "writes") deleteStored();
+
+			expect(openMs).toBeLessThan(500);
+			expect(failures).toEqual([]);
+			expect(older.getRecent(10).map(entry => entry.prompt)).toEqual(["second needle prompt"]);
+		} finally {
+			spy.mockRestore();
+			querySpy.mockRestore();
+		}
+	},
+);
