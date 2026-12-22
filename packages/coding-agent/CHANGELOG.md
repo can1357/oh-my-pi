@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.10] - 2026-12-22
+
 ### Added
 
 - With Steering Target set to `aside`, `Tab` on an empty prompt minimizes the open aside above it; a shown prediction still takes `Tab` first
