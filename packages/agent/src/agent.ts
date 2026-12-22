@@ -1,6 +1,7 @@
 /** Agent class that uses the agent-loop directly.
  * No transport abstraction - calls streamSimple via the loop.
  */
+import * as timers from "node:timers/promises";
 import { isPromise } from "node:util/types";
 import {
 	type ApiKey,
@@ -2346,9 +2347,9 @@ export class Agent {
 			getToolContext: this.#getToolContext,
 			syncContextBeforeModelCall: async (context, signal) => {
 				await this.#runBeforeModelCallHooks(signal, context);
-				// Give outstanding subscribers one turn, never await them: a listener can itself wait for this run.
+				// Queue behind subscriber immediates. A zero-delay timer can fire first, and awaiting the listener can deadlock.
 				if (this.#listeners.size > 0 && delivery.pending > 0) {
-					await Bun.sleep(0);
+					await timers.setImmediate();
 				}
 				context.systemPrompt = this.#state.systemPrompt;
 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
