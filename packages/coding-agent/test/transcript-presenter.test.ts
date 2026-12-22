@@ -71,7 +71,8 @@ describe("extension transcript presenters", () => {
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated(),
+			// Ghost words come from an n-gram model of the machine's prompt history (served by the user's daemon).
+			settings: Settings.isolated({ "spelling.autocomplete": "off" }),
 			modelRegistry,
 		});
 		term = createModeTerminal({ columns: 120, rows: 32 });

@@ -70,7 +70,8 @@ describe("BTW session boundaries", () => {
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: manager,
-			settings: Settings.isolated(),
+			// Ghost words come from an n-gram model of the machine's prompt history (served by the user's daemon).
+			settings: Settings.isolated({ "spelling.autocomplete": "off" }),
 			modelRegistry: registry,
 			extensionRunner,
 			rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),

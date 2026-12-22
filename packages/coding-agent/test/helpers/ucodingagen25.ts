@@ -31,7 +31,8 @@ export function interactiveFixture(prefix: string, dimensions?: { columns: numbe
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(dir.path(), dir.path()),
-			settings: Settings.isolated(),
+			// Ghost words come from an n-gram model of the machine's prompt history (served by the user's daemon).
+			settings: Settings.isolated({ "spelling.autocomplete": "off" }),
 			modelRegistry,
 		});
 		start(dimensions);
