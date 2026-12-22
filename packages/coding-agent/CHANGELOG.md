@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- With `hindsight.retainMode` set to `last-turn`, auto-retained memories are now dated by the first message of the turns they come from instead of the session's start, so facts from a session resumed days later no longer look days old
+- With `hindsight.retainMode` set to `last-turn`, auto-retained memories are now dated by the first message of the turns they come from instead of the session's start, so facts from a session resumed days later no longer look days old ([#23926](https://github.com/can1357/oh-my-pi/pull/23926) by [@artbred](https://github.com/artbred))
 
 ## [19.8.10] - 2026-12-22
 
