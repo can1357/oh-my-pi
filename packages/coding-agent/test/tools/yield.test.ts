@@ -119,7 +119,7 @@ describe("YieldTool", () => {
 			items = twoItems;
 			// A worker's schema is the pooled one for its whole life, batch active or not.
 			expect(JSON.stringify(tool.parameters)).toBe(idle);
-			expect(tool.description).toContain("ONE workpool item at a time");
+			expect(tool.description).toContain("Submit workpool items one per `yield` call");
 			const first = await tool.execute("pool-1", { key: 1, data: "one" });
 			expect(first.content).toEqual([{ type: "text", text: "Item 1 submitted. Remaining item(s): 2." }]);
 			expect(first.details).toMatchObject({ status: "success", type: ["review#1"], complete: undefined });
