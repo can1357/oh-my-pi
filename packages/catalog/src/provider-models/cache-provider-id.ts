@@ -44,6 +44,7 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	stencil: true,
 	// LiteLLM virtual keys have different /v1/models rosters on the same proxy.
 	litellm: true,
+	mistral: true,
 	// Kiro's namespace is scoped per login route (OAuth) or per key and region
 	// (API key), so a synchronous bare-provider read would leak another
 	// credential's catalog or hide the scoped one.
@@ -108,6 +109,8 @@ export function getDefaultModelDiscoveryBaseUrl(providerId: string): string | un
 		case "meta":
 		case "muse-code":
 			return "https://api.meta.ai/v1";
+		case "mistral":
+			return "https://api.mistral.ai/v1";
 		case "ollama":
 			return "http://127.0.0.1:11434";
 		case "litellm":
@@ -256,9 +259,10 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		}
 		// Per-key rosters (SubQ: one key's chat and decision rows; Otari: one
 		// workspace's enabled models; Bifrost: one virtual key's allowed models;
-		// Refuseless: one account's private models and rates) behind a
-		// configurable endpoint: scope by both so switching either re-runs
-		// discovery.
+		// Refuseless: one account's private models and rates; Mistral: one key's
+		// Vibe/API roster) behind a configurable endpoint: scope by both so
+		// switching either re-runs discovery.
+		case "mistral":
 		case "subq":
 		case "muse-code":
 		case "otari":

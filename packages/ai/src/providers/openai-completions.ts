@@ -121,6 +121,7 @@ import {
 import { servedModelFromOpenRouterReasoning } from "./anthropic-signature";
 import { resolveCopilotRequestIdentity, wrapFetchForCopilotFallback } from "./github-copilot-headers";
 import { applyCopilotUsageFrame, markMissingCopilotUsageFrame } from "./github-copilot-billing";
+import { prepareMistralVibeRequest } from "./mistral-vibe";
 import { getNativeFinishReasonError } from "./native-finish-reason";
 import { recordStencilServedTier, stripStencilBodySpeed } from "./stencil-speed";
 import {
@@ -1003,6 +1004,10 @@ const streamOpenAICompletionsOnce = (
 				resolveCacheAffinitySessionId(options),
 				options?.serviceTier,
 			);
+			const vibeMetadata =
+				options?.subscriptionLoginHook === "mistral-vibe-sign-in"
+					? prepareMistralVibeRequest(baseUrl, headers, requestHeaders, context, options)
+					: undefined;
 			const premiumRequestsTotal = copilotPremiumRequests;
 			let appliedStrictTools = false;
 			const requestReasoningEffortFallbacks = new Map<string, OpenAIReasoningEffortFallback>();
@@ -1029,6 +1034,7 @@ const streamOpenAICompletionsOnce = (
 				reasoningOpaqueReplay = builtParams.reasoningOpaqueReplay;
 				encryptedReasoningTrace = builtParams.encryptedReasoningTrace;
 				let params = builtParams.params;
+				if (vibeMetadata) params.metadata = { ...vibeMetadata, ...params.metadata };
 				// Tool-triggered suppression is a hard wire constraint; cached
 				// enabled-effort negotiation must not overwrite its `none`.
 				const reasoningEffortFallbackKey = builtParams.reasoningEffortFallbackAllowed

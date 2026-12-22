@@ -7,6 +7,14 @@
 - `/login fireworks-nexus` signs in to a Fireworks Nexus plan, and `omp usage` shows its 5-hour and monthly limits ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 - Added the `ollama-systemone` judgment API for decision models on Ollama and Ollama Cloud, with image support ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
 
+### Changed
+
+- `omp usage` and `/usage` show Mistral's included Vibe Code usage and API credits separately, with monthly spend, reset times, weekly and five-hour Vibe limits when available, and pay-as-you-go status for each ([#23351](https://github.com/can1357/oh-my-pi/pull/23351) by [@wtfsayo](https://github.com/wtfsayo)).
+
+### Fixed
+
+- `/login mistral` now identifies chat requests as Vibe Code on Mistral's own endpoints. Pasted keys, `MISTRAL_API_KEY` and explicit API-key overrides keep normal API billing ([#23351](https://github.com/can1357/oh-my-pi/pull/23351) by [@wtfsayo](https://github.com/wtfsayo)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Added

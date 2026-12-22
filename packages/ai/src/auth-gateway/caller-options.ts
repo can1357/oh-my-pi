@@ -83,6 +83,7 @@ const OPTION_TIERS = {
 	credentialId: "server",
 	oauthIdentity: "server",
 	estimatedPromptTokens: "server",
+	subscriptionLoginHook: "server",
 	fetch: "server",
 	cwd: "server",
 	providerOptions: "server",

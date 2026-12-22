@@ -2233,7 +2233,9 @@ export function mistralModelManagerOptions(config?: ProviderConfig): ModelManage
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "mistral",
-		defaultBaseUrl: "https://api.mistral.ai/v1",
+		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl("mistral")!,
+		cacheProviderId: resolveModelCacheProviderId("mistral", config),
+		dynamicModelsAuthoritative: providerEntry("mistral")?.dynamicModelsAuthoritative === true,
 		config,
 		requireApiKey: true,
 		mapModel: (entry, defaults, reference, references) => {

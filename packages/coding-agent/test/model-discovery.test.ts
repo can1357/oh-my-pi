@@ -3162,6 +3162,24 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("github-copilot", "gpt-5.3-codex-1m")?.headers).toEqual(base.headers);
 	});
 
+	test("expired Mistral discovery still excludes unlisted chat models for that key offline", async () => {
+		const apiKey = "mistral-test-key";
+		authStorage.keys.setRuntime("mistral", apiKey);
+		const cacheId = resolveModelCacheProviderId("mistral", { apiKey });
+		const cached = getBundledModel("mistral", "mistral-medium-latest");
+		cacheModels(cacheId, [cached], Date.now() - 25 * 60 * 60 * 1000);
+
+		const registry = newRegistry(offline);
+		await registry.hydrateCredentialScopedModelCaches(new Set(["mistral"]));
+		expect(registry.getProviderDiscoveryState("mistral")).toMatchObject({ source: "cache", stale: true });
+		expect(providerIds(registry, "mistral")).toEqual([cached.id]);
+
+		authStorage.keys.setRuntime("mistral", "another-key");
+		const other = newRegistry(offline);
+		await other.hydrateCredentialScopedModelCaches(new Set(["mistral"]));
+		expect(other.find("mistral", "devstral-medium-latest")).toBeDefined();
+	});
+
 	test("repeated Copilot cache hydration keeps the cached catalog with two signed-in accounts", async () => {
 		// Repeated offline reads must keep selecting account A rather than rotating to account B's empty namespace.
 		const base = copilotBase();

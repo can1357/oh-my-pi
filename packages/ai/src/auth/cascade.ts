@@ -477,7 +477,13 @@ export class KeyCascade implements KeysApi {
 		const credentialId = this.#deps.pool.entries(provider)[selection.index]?.id;
 		const apiKey = await this.#deps.overrides.resolve(selection.credential.key);
 		if (apiKey === undefined) return undefined;
-		return { apiKey, credentialId, ...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}) };
+		const policy = selection.credential.source === "login" ? authPolicyFor(provider) : undefined;
+		const resolved: ResolvedApiKey = { apiKey, credentialId };
+		if (policy?.loginSubscription && policy.login?.kind === "custom" && apiKey === selection.credential.key) {
+			resolved.subscriptionLoginHook = policy.login.hook;
+		}
+		if (serviceTierUnavailable) resolved.serviceTierUnavailable = true;
+		return resolved;
 	}
 
 	/**
