@@ -1,6 +1,6 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ApprovalAnswerer, ApprovalMode } from "../tools/approval";
-import type { SessionManager } from "./session-manager";
+import { SessionManager } from "./session-manager";
 
 const TOOL_APPROVAL_REQUESTED_CUSTOM_TYPE = "tool_approval_requested";
 const TOOL_APPROVAL_RESOLVED_CUSTOM_TYPE = "tool_approval_resolved";
@@ -28,7 +28,24 @@ export interface ToolApprovalResolvedData {
 	resolvedAt: string;
 }
 
-export type ApprovalRecordSink = Pick<SessionManager, "appendCustomEntry" | "ensureOnDisk" | "flush">;
+export type ApprovalRecordSink = Pick<
+	SessionManager,
+	| "appendCustomEntry"
+	| "ensureOnDisk"
+	| "flush"
+	| "getSessionId"
+	| "getSessionFile"
+	| "getStorage"
+	| "onLocationChanged"
+>;
+
+interface ApprovalJournal {
+	sink: ApprovalRecordSink;
+	requestId: string;
+	sessionId: string;
+	file: string | undefined;
+	unsubscribe?: () => void;
+}
 
 /**
  * Approval prompts otherwise reach only extension hooks and the terminal, so a process reading the
@@ -44,33 +61,64 @@ export type ApprovalRecordSink = Pick<SessionManager, "appendCustomEntry" | "ens
 export async function recordToolApprovalRequested(
 	sink: ApprovalRecordSink,
 	data: Omit<ToolApprovalRequestedData, "requestedAt">,
-): Promise<void> {
-	await persist(sink, async () => {
+): Promise<ApprovalJournal | undefined> {
+	const sessionId = sink.getSessionId();
+	let journal: ApprovalJournal | undefined;
+	await persist(async () => {
 		await sink.ensureOnDisk();
-		sink.appendCustomEntry(TOOL_APPROVAL_REQUESTED_CUSTOM_TYPE, {
+		if (sink.getSessionId() !== sessionId) return;
+		const requestId = sink.appendCustomEntry(TOOL_APPROVAL_REQUESTED_CUSTOM_TYPE, {
 			...data,
 			requestedAt: new Date().toISOString(),
 		} satisfies ToolApprovalRequestedData);
+		// Appending can move a contested transcript to a new file and session ID.
+		const owner: ApprovalJournal = { sink, requestId, sessionId: sink.getSessionId(), file: sink.getSessionFile() };
+		journal = owner;
+		if (owner.file) {
+			owner.unsubscribe = sink.onLocationChanged(() => {
+				if (sink.getSessionId() === owner.sessionId) owner.file = sink.getSessionFile();
+			});
+		}
+		await sink.flush();
 	});
+	return journal;
 }
 
 export async function recordToolApprovalResolved(
-	sink: ApprovalRecordSink,
+	journal: ApprovalJournal | undefined,
 	data: Omit<ToolApprovalResolvedData, "resolvedAt">,
 ): Promise<void> {
-	await persist(sink, async () => {
-		sink.appendCustomEntry(TOOL_APPROVAL_RESOLVED_CUSTOM_TYPE, {
-			...data,
-			resolvedAt: new Date().toISOString(),
-		} satisfies ToolApprovalResolvedData);
+	if (!journal) return;
+	journal.unsubscribe?.();
+	const { sink, sessionId, file } = journal;
+	await persist(async () => {
+		// A manager follows /new. Reopen only on a switch, never recreating a dropped transcript.
+		let original: SessionManager | undefined;
+		try {
+			if (sink.getSessionId() !== sessionId) {
+				if (!file) return;
+				original = await SessionManager.open(file, undefined, sink.getStorage(), {
+					throwIfMissing: true,
+					suppressBreadcrumb: true,
+				});
+				if (original.getSessionId() !== sessionId || !original.getEntry(journal.requestId)) return;
+			}
+			const target = original ?? sink;
+			target.appendCustomEntry(TOOL_APPROVAL_RESOLVED_CUSTOM_TYPE, {
+				...data,
+				resolvedAt: new Date().toISOString(),
+			} satisfies ToolApprovalResolvedData);
+			await target.flush();
+		} finally {
+			await original?.close();
+		}
 	});
 }
 
 /** The records serve observers; a failed disk write must not decide the approval itself. */
-async function persist(sink: ApprovalRecordSink, append: () => Promise<void>): Promise<void> {
+async function persist(append: () => Promise<void>): Promise<void> {
 	try {
 		await append();
-		await sink.flush();
 	} catch (error) {
 		logger.warn("Failed to persist a tool approval record", { error: String(error) });
 	}

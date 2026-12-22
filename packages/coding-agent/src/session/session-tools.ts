@@ -1749,9 +1749,10 @@ export class SessionTools {
 		ctx: AgentToolContext | undefined,
 	): Promise<(approved: boolean, reason?: string) => Promise<void>> {
 		const records = this.#host.sessionManager;
+		const sessionId = records.getSessionId();
 		const secrets = ctx?.toolSecrets;
 		const requestedReason = reason === undefined ? undefined : (secrets?.sanitizeText(reason) ?? reason);
-		await recordToolApprovalRequested(records, {
+		const journal = await recordToolApprovalRequested(records, {
 			toolCallId,
 			...(ctx?.parentToolCallId !== undefined && { parentToolCallId: ctx.parentToolCallId }),
 			toolName,
@@ -1761,7 +1762,7 @@ export class SessionTools {
 		const recordResolved = async (approved: boolean, resolvedReason: string | undefined): Promise<void> => {
 			const journalReason =
 				resolvedReason === undefined ? undefined : (secrets?.sanitizeText(resolvedReason) ?? resolvedReason);
-			await recordToolApprovalResolved(records, {
+			await recordToolApprovalResolved(journal, {
 				toolCallId,
 				toolName,
 				approved,
@@ -1773,7 +1774,6 @@ export class SessionTools {
 		if (!runner?.hasHandlers("tool_approval_requested") && !runner?.hasHandlers("tool_approval_resolved")) {
 			return recordResolved;
 		}
-		const sessionId = this.#host.sessionManager.getSessionId();
 		const approvalId = crypto.randomUUID();
 		const report = (event: ToolApprovalRequestedEvent | ToolApprovalResolvedEvent): void => {
 			runner.emit(event).catch(error => {

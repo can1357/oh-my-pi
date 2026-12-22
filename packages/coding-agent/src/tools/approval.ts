@@ -1070,7 +1070,7 @@ export class ApprovalBroker {
 		const requestedHandlers = reporting.hasHandlers("tool_approval_requested");
 		const resolvedHandlers = reporting.hasHandlers("tool_approval_resolved");
 		if (signal?.aborted) throw new AbortError(signal);
-		await recordToolApprovalRequested(reporting.records(), {
+		const journal = await recordToolApprovalRequested(reporting.records(), {
 			toolCallId: subject.toolCallId,
 			...(subject.parentToolCallId !== undefined && { parentToolCallId: subject.parentToolCallId }),
 			toolName: subject.toolName,
@@ -1080,7 +1080,7 @@ export class ApprovalBroker {
 		let announced = false;
 		const reportResolved = async (approved: boolean, by: ApprovalAnswerer, rawReason?: string): Promise<void> => {
 			const reason = rawReason === undefined ? undefined : (options.sanitizeText?.(rawReason) ?? rawReason);
-			await recordToolApprovalResolved(reporting.records(), {
+			await recordToolApprovalResolved(journal, {
 				toolCallId: subject.toolCallId,
 				toolName: subject.toolName,
 				approved,
