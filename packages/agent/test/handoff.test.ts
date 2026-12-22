@@ -180,6 +180,46 @@ describe("handoff helpers", () => {
 		expect(completeImpl.mock.calls[0]![2]).toMatchObject({ maxTokens: MAX_SUMMARY_TOKENS });
 	});
 
+	test("generateHandoffFromContext lets a configured summary budget replace the fixed ceiling", async () => {
+		const completeImpl = vi.fn(async (_model: unknown, _context: unknown, _options: { maxTokens?: number }) =>
+			reply("## Goal\nContinue"),
+		);
+		await generateHandoffFromContext(handoffContext(), model, {
+			streamOptions: { apiKey: "test-key" },
+			completeImpl,
+			summaryMaxTokens: 64_000,
+		});
+		expect(completeImpl.mock.calls[0]![2]).toMatchObject({ maxTokens: 64_000 });
+	});
+
+	test("generateHandoffFromContext clamps a configured summary budget to the model output limit", async () => {
+		const completeImpl = vi.fn(async (_model: unknown, _context: unknown, _options: { maxTokens?: number }) =>
+			reply("## Goal\nContinue"),
+		);
+		await generateHandoffFromContext(
+			handoffContext(),
+			{ ...model, maxTokens: 32_000 },
+			{
+				streamOptions: { apiKey: "test-key" },
+				completeImpl,
+				summaryMaxTokens: 640_000,
+			},
+		);
+		expect(completeImpl.mock.calls[0]![2]).toMatchObject({ maxTokens: 32_000 });
+	});
+
+	test("generateHandoffFromContext ignores a configured budget below one token", async () => {
+		const completeImpl = vi.fn(async (_model: unknown, _context: unknown, _options: { maxTokens?: number }) =>
+			reply("## Goal\nContinue"),
+		);
+		await generateHandoffFromContext(handoffContext(), model, {
+			streamOptions: { apiKey: "test-key" },
+			completeImpl,
+			summaryMaxTokens: 0.5,
+		});
+		expect(completeImpl.mock.calls[0]![2]).toMatchObject({ maxTokens: MAX_SUMMARY_TOKENS });
+	});
+
 	test("generateHandoffFromContext keeps a conversation-shaped request's reasoning", async () => {
 		const completeImpl = vi.fn(
 			async (_model: unknown, _context: unknown, _options: { maxTokens?: number; reasoning?: Effort }) =>

@@ -803,6 +803,45 @@ describe("AgentSession handoff", () => {
 		expect(compaction.summary).not.toContain("Let me find");
 	});
 
+	it("commits an automatic handoff that needs a configured budget above the fixed cap", async () => {
+		const requests: { maxTokens?: number }[] = [];
+		/** Stops at the fixed cap; writes the document once a larger budget is sent. */
+		const budgetAwareSideStreamFn: StreamFn = (requestModel, _context, options) => {
+			const capped = (options?.maxTokens ?? 0) <= compactionModule.MAX_SUMMARY_TOKENS;
+			requests.push({ maxTokens: options?.maxTokens });
+			const stream = new AssistantMessageEventStream();
+			const message = assistantMessage(
+				requestModel,
+				[{ type: "text", text: capped ? "## Goal\nKeep" : HANDOFF_TEXT }],
+				{ stopReason: capped ? "length" : "stop" },
+			);
+			queueMicrotask(() => {
+				if (capped) {
+					stream.push({ type: "done", reason: "length", message });
+					return;
+				}
+				stream.push({ type: "text_delta", contentIndex: 0, delta: HANDOFF_TEXT, partial: message });
+				stream.push({ type: "done", reason: "stop", message });
+			});
+			return stream;
+		};
+		await rebuild({
+			agent: { initialState: { model: { ...model, maxTokens: 256_000 } } },
+			settings: {
+				"compaction.methodOrder": ["handoff", "soft"],
+				"compaction.idleMethodOrder": ["handoff", "soft"],
+				"compaction.summaryMaxTokens": 64_000,
+			},
+			config: { sideStreamFn: budgetAwareSideStreamFn },
+		});
+		mockPreparation({ messagesToSummarize: [{ role: "user", content: "original goal", timestamp: 1 }] });
+
+		await session.runIdleCompaction();
+
+		expect(requests).toEqual([{ maxTokens: 64_000 }]);
+		expect(lastCompaction().method).toBe("handoff");
+	});
+
 	describe("with a handoff model that never stops streaming", () => {
 		let requests: { maxTokens?: number; sessionId?: string }[];
 

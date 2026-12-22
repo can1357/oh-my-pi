@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The handoff document's output budget now follows `compaction.summaryMaxTokens` (16,384 when unset) instead of a hardcoded ceiling ([#23916](https://github.com/can1357/oh-my-pi/issues/23916), [#23918](https://github.com/can1357/oh-my-pi/pull/23918) by [@zhaob1n](https://github.com/zhaob1n)).
+
+### Fixed
+
+- A `compaction.summaryMaxTokens` below one token no longer resolves to a zero output cap, which OpenAI-compatible servers omit instead of capping ([#23918](https://github.com/can1357/oh-my-pi/pull/23918) by [@zhaob1n](https://github.com/zhaob1n)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Fixed

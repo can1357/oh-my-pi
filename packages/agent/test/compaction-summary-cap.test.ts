@@ -36,6 +36,8 @@ describe("compaction summary output budget", () => {
 		{ reserve: 10_000, model: sonnet(), expected: 8_000 },
 		// A configured budget is bounded by the model's output limit.
 		{ reserve: 16_384, model: { ...sonnet(), maxTokens: 24_000 }, summaryMaxTokens: 100_000, expected: 24_000 },
+		// A budget below one token rounds to zero, which the wire omits instead of capping.
+		{ reserve: 150_000, model: sonnet(), summaryMaxTokens: 0.5, expected: MAX_SUMMARY_TOKENS },
 	])(
 		"generateSummary budgets $expected output tokens for reserve $reserve",
 		async ({ reserve, model, summaryMaxTokens, expected }) => {
