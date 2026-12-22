@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Terminating a worker now closes the `IpcConnection`s it started, instead of leaving them open until the process exits ([#22868](https://github.com/can1357/oh-my-pi/issues/22868)).
+
 ## [19.8.10] - 2026-12-22
 
 ### Fixed

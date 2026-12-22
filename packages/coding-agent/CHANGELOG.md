@@ -9,6 +9,7 @@
 ### Fixed
 
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- Sessions keep saving after the omp daemon is slow to answer once, instead of failing every save with `Another writer holds session:…` until omp restarts ([#22868](https://github.com/can1357/oh-my-pi/issues/22868), [#23921](https://github.com/can1357/oh-my-pi/issues/23921)).
 
 ## [19.8.10] - 2026-12-22
 

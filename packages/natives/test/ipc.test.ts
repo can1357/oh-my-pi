@@ -239,6 +239,30 @@ describe("native IPC", () => {
 		expect(await fs.exists(endpoint)).toBe(false);
 	});
 
+	test("terminating a worker closes the connections it started", async () => {
+		const endpoint = freshEndpoint();
+		const accepted = Promise.withResolvers<IpcConnection>();
+		await listen(endpoint, LINES, connection => accepted.resolve(connection));
+		const script = `
+			import { IpcConnection } from ${JSON.stringify(path.join(import.meta.dir, "../native/index.js"))};
+			const connection = await IpcConnection.connect(${JSON.stringify(endpoint)}, { framing: "lines" });
+			connection.start(() => {}, () => {});
+			connection.send("started");
+		`;
+		const worker = new Worker(`data:text/javascript,${encodeURIComponent(script)}`);
+		try {
+			const peer = record(await accepted.promise);
+			await peer.until(1);
+			expect(peer.events).toEqual(["started"]);
+			worker.terminate();
+			// This realm keeps the native runtime alive, so only the worker's own teardown can close it.
+			await peer.closed;
+			expect(peer.reason).toBeNull();
+		} finally {
+			worker.terminate();
+		}
+	}, 30_000);
+
 	test("an unref'd idle client does not keep the process alive", async () => {
 		const endpoint = freshEndpoint();
 		const accepted = Promise.withResolvers<IpcConnection>();

@@ -27,6 +27,7 @@ mod cork;
 mod endpoint;
 mod lines;
 mod tcp;
+mod teardown;
 mod touch;
 #[cfg(unix)]
 mod unix;
@@ -697,7 +698,7 @@ impl IpcConnection {
 impl Drop for IpcConnection {
 	/// A connection JavaScript never started has no observer left: close it
 	/// instead of leaking the stream. Started connections keep running until
-	/// they close, like `net.Socket`.
+	/// they close or their environment ends ([`teardown`]), like `net.Socket`.
 	fn drop(&mut self) {
 		if !self.shared.is_started() {
 			self.shared.destroy();

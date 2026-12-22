@@ -12,6 +12,7 @@ import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
 import { daemonEndpoint } from "../../src/daemon/paths";
 import { DAEMON_PROTOCOL_VERSION, type DaemonWelcome } from "../../src/daemon/protocol";
+import type { LeaseHandle } from "../../src/session/lease-client";
 import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
@@ -232,6 +233,43 @@ describe("session lease bridge", () => {
 		expect(next).not.toBeNull();
 		next!.release();
 	}, 30_000);
+
+	it("takes its claims back after the daemon left a request unanswered", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		const peer = await daemonClient();
+		const { pid } = peer.welcome.daemon;
+		const id = Bun.randomUUIDv7();
+		const lease = tryAcquireSessionLease(id);
+		expect(lease).not.toBeNull();
+		try {
+			process.kill(pid, "SIGSTOP");
+			let late: LeaseHandle | null;
+			try {
+				late = tryAcquireSessionLease(Bun.randomUUIDv7()); // Times out, which drops the connection holding `id`.
+			} finally {
+				process.kill(pid, "SIGCONT");
+			}
+			late?.release();
+			// Past the stall backoff, the next bridge must get the claim from the daemon, not a refusal.
+			const next = Bun.randomUUIDv7();
+			await waitFor(async () => {
+				lease!.assertHeld();
+				const probe = tryAcquireSessionLease(next);
+				try {
+					const params = { profile: getSessionsDir(), ids: [id, next] };
+					return (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params)).every(Boolean);
+				} finally {
+					probe?.release();
+				}
+			}, "the claim on a new connection");
+			lease!.assertHeld();
+		} finally {
+			lease!.release();
+		}
+		expect(
+			await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", { profile: getSessionsDir(), ids: [id] }),
+		).toEqual([false]);
+	}, 60_000);
 
 	it("keeps writing through a claim whose daemon died, and claims it again from the next daemon", async () => {
 		await using daemon = await IsolatedDaemon.running();

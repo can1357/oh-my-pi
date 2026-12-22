@@ -53,7 +53,7 @@ use super::{
 	IpcError,
 	lines::{FrameTooLarge, LineBatch, LineReader, READ_CHUNK, Text},
 	platform::{self, WriteFinish},
-	tcp,
+	tcp, teardown,
 };
 
 /// Queued-but-unwritten bytes above which `send` reports backpressure.
@@ -442,6 +442,15 @@ impl Shared {
 		}
 	}
 
+	/// Close because the owning environment is ending (JS thread). Nothing more
+	/// is delivered: the sink is released here, so the actor cannot call into
+	/// the environment while it is torn down.
+	pub fn abandon(&self) {
+		let delivery = mem::replace(&mut self.js.lock().delivery, Delivery::Done);
+		drop(delivery);
+		self.destroy();
+	}
+
 	/// Resolve once nothing is queued or the connection closed.
 	pub async fn wait_drained(&self) {
 		loop {
@@ -457,11 +466,12 @@ impl Shared {
 	/// Begin delivery to `on_frame`/`on_close`. The caller checked
 	/// [`Self::is_started`] on the JS thread, the only thread that starts.
 	pub fn start(
-		&self,
+		self: &Arc<Self>,
 		env: &Env,
 		on_frame: FrameCallback,
 		on_close: &Function<'_, Option<String>, UnknownReturnValue>,
 	) -> Result<()> {
+		teardown::close_with_env(env, self)?;
 		let mut sink = build_sink(env, on_frame, Arc::clone(&self.upgrade), on_close.create_ref()?)?;
 		let mut js = self.js.lock();
 		if !js.refed {
