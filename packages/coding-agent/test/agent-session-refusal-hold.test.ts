@@ -46,12 +46,16 @@ import {
 	SESSION_DISPOSED_DROP_REASON,
 	SESSION_DISPOSED_ERROR,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AutoParallelCoordinator } from "@oh-my-pi/pi-coding-agent/session/auto-parallel";
+import { BashRunner } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import {
 	convertToLlm,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import * as preciseStopClassifier from "@oh-my-pi/pi-coding-agent/session/precise-stop-classifier";
+import { PrewalkCoordinator } from "@oh-my-pi/pi-coding-agent/session/prewalk";
+import { RefusalHold } from "@oh-my-pi/pi-coding-agent/session/refusal-hold";
 import type { AdvisorToolFactory } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
@@ -5395,6 +5399,146 @@ describe("held input form", () => {
 		}).toEqual({ outcome: "dropped", reasons: [SESSION_DISPOSED_DROP_REASON], published: 0, calls: 0, saved: 0 });
 	});
 
+	/**
+	 * One wait of a prompt's setup, held from the moment it starts (`reached`) until `gate`; `started` counts what the
+	 * setup starts or commits after that wait. `capped` reaches the session's cost cap before the prompt.
+	 */
+	interface SetupWait {
+		name: string;
+		hold: (h: Harness, reached: () => void, gate: Promise<void>) => () => number;
+		capped?: true;
+	}
+	/** The key lookup right after the pending bash results are flushed resolves `lookup()`: no credential when undefined. */
+	function afterBashFlush(h: Harness, lookup: () => Promise<string | undefined>): void {
+		vi.spyOn(BashRunner.prototype, "flushPending").mockImplementationOnce(async () => {
+			vi.spyOn(h.modelRegistry, "getApiKey").mockImplementationOnce(lookup);
+		});
+	}
+	const handoffReturn: SetupWait["hold"] = (_h, reached, gate) => {
+		vi.spyOn(PrewalkCoordinator.prototype, "beginAutoTask").mockImplementationOnce(async () => {
+			reached();
+			await gate;
+		});
+		const planned = vi.spyOn(AutoParallelCoordinator.prototype, "start");
+		const judged = vi.spyOn(PrewalkCoordinator.prototype, "classifyAuto");
+		return () => planned.mock.calls.length + judged.mock.calls.length;
+	};
+	const SETUP_WAITS: SetupWait[] = [
+		{
+			name: "restores the retry fallback primary (a model switch follows)",
+			hold: (_h, reached, gate) => {
+				vi.spyOn(TurnRecovery.prototype, "maybeRestoreRetryFallbackPrimary").mockImplementationOnce(async () => {
+					reached();
+					await gate;
+					return false;
+				});
+				const begun = vi.spyOn(PrewalkCoordinator.prototype, "beginAutoTask");
+				return () => begun.mock.calls.length;
+			},
+		},
+		{ name: "returns from an auto handoff (the auto-parallel plan and prewalk judge follow)", hold: handoffReturn },
+		{
+			name: "returns from an auto handoff on a capped session (the cost-cap notice and refusal follow)",
+			hold: (h, reached, gate) => {
+				handoffReturn(h, reached, gate);
+				const refused = vi.spyOn(RefusalHold.prototype, "refuse");
+				return () => refused.mock.calls.length + (h.s.costCapRefusal ? 1 : 0);
+			},
+			capped: true,
+		},
+		{
+			name: "judges the task for auto-prewalk (the usage check follows)",
+			hold: (_h, reached, gate) => {
+				vi.spyOn(PrewalkCoordinator.prototype, "classifyAuto").mockImplementationOnce(async () => {
+					reached();
+					await gate;
+					return undefined;
+				});
+				const checked = vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback");
+				return () => checked.mock.calls.length;
+			},
+		},
+		{
+			name: "flushes pending bash results (the credential lookup follows)",
+			hold: (h, reached, gate) => {
+				vi.spyOn(BashRunner.prototype, "flushPending").mockImplementationOnce(async () => {
+					reached();
+					await gate;
+				});
+				const looked = vi.spyOn(h.modelRegistry, "getApiKey");
+				return () => looked.mock.calls.length;
+			},
+		},
+		{
+			name: "looks up a missing credential (the credential fallback follows)",
+			hold: (h, reached, gate) => {
+				afterBashFlush(h, async () => {
+					reached();
+					await gate;
+					return undefined;
+				});
+				const fellBack = vi.spyOn(TurnRecovery.prototype, "applyMissingCredentialFallback");
+				return () => fellBack.mock.calls.length;
+			},
+		},
+		{
+			name: "falls back from a missing credential (plan-mode arming follows)",
+			hold: (h, reached, gate) => {
+				afterBashFlush(h, async () => undefined);
+				vi.spyOn(TurnRecovery.prototype, "applyMissingCredentialFallback").mockImplementationOnce(async () => {
+					reached();
+					await gate;
+					return true;
+				});
+				const armed = vi.spyOn(PrewalkCoordinator.prototype, "armPlanYoloIfNeeded");
+				return () => armed.mock.calls.length;
+			},
+		},
+	];
+
+	// Failure mode: dispose begins during one of a prompt's setup waits, and the setup goes on to start or commit the
+	// next step on the closing session: a model switch, the auto-parallel plan and prewalk judge, a cost-cap notice and
+	// refusal, a usage check, a credential lookup or fallback, plan-mode arming.
+	it.each(SETUP_WAITS)("hands back a prompt whose setup $name while dispose begins, starting nothing", async row => {
+		const h = startSession([answer, answer]);
+		await explicit(h.s, EARLIER);
+		if (row.capped) {
+			cfgSessionMaxCost.override(h.s.settings, 1);
+			h.s.costGate.record(1.2);
+		}
+		const reasons: string[] = [];
+		h.s.setPromptDropped(prompt => reasons.push(prompt.reason ?? "none"));
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const started = row.hold(h, reached.resolve, gate.promise);
+		const from = h.provider.requests.length;
+		const prompting = settledAs(h.s.prompt(FIRST, { ...PERSON, throwOnDrop: true }));
+		await reached.promise;
+		const before = started();
+		h.s.beginDispose();
+		gate.resolve();
+		const outcome = await prompting;
+		await h.s.waitForIdle();
+
+		expect({ outcome, reasons, started: started() - before, calls: h.provider.requests.length - from }).toEqual({
+			outcome: "dropped",
+			reasons: [SESSION_DISPOSED_DROP_REASON],
+			started: 0,
+			calls: 0,
+		});
+	});
+
+	// Control for the credential rows: on a live session, a prompt whose model has no credential and no fallback still
+	// fails with the missing-key error.
+	it("rejects a prompt whose model has no credential on a live session", async () => {
+		const h = startSession([answer, answer]);
+		await explicit(h.s, EARLIER);
+		afterBashFlush(h, async () => undefined);
+		const outcome = await settledAs(h.s.prompt(FIRST, { ...PERSON, throwOnDrop: true }));
+
+		expect(outcome).toStartWith("Error: No API key found for ");
+	});
+
 	// Failure mode: a side turn started just before dispose begins sends its side request once its preparation ends,
 	// after dispose began, though a session that is shutting down starts no side request.
 	it("refuses a side turn whose preparation spans the start of dispose", async () => {
@@ -5460,6 +5604,40 @@ describe("held input form", () => {
 			sideCalls: h.provider.sideRequests.length - sideFrom,
 			leafKept: h.s.sessionManager.getLeafId() === leaf,
 		}).toEqual({ outcome: `Error: ${SESSION_DISPOSED_ERROR}`, sideCalls: 0, leafKept: true });
+	});
+
+	// Failure mode: the person cancels a summarized tree navigation with abortBranchSummary() while an extension's
+	// session_before_tree handler runs, and the handler returns its summary anyway: the navigation saves that summary and
+	// moves the tree.
+	it("ends a summarized tree navigation cancelled during its hook, writing the hook's summary nowhere", async () => {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const { h } = await commandSession([answer, answer], [], {}, pi => {
+			pi.on("session_before_tree", async () => {
+				entered.resolve();
+				await gate.promise;
+				return { summary: { summary: "Summary an extension wrote" } };
+			});
+		});
+		await explicit(h.s, EARLIER);
+		await explicit(h.s, FIRST);
+		const [leaf, entries, sideFrom] = [
+			h.s.sessionManager.getLeafId(),
+			h.s.sessionManager.getEntries().length,
+			h.provider.sideRequests.length,
+		];
+		const navigating = h.s.navigateTree(userEntryId(h.s, EARLIER), { summarize: true });
+		await entered.promise;
+		h.s.abortBranchSummary();
+		gate.resolve();
+		const result = await navigating.catch((error: unknown) => String(error));
+
+		expect({ result, ...treeAfter(h, sideFrom, leaf, entries) }).toEqual({
+			result: { cancelled: true, aborted: true },
+			sideCalls: 0,
+			leafKept: true,
+			saved: 0,
+		});
 	});
 
 	// Failure mode: a summarized tree navigation entered after dispose began still runs the extensions'

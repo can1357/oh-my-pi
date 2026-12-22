@@ -14597,14 +14597,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let takenNextTurn: CustomMessage[] = [];
 		let resetsAtTake = this.#nextTurnResets;
 		let runStarted = false;
+		// Dispose or an abort can land during any setup wait: a stale setup then starts and commits nothing more (no model
+		// switch, request, fetch, fallback or notice) and hands the prompt back.
+		const stale = () => this.#isDisposed || this.#promptGeneration !== generation;
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
+			if (stale()) return false;
 			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			// When `escalate` can move the task to its planner, that settles first, so setup runs on the planner.
 			const userTask = this.#isUserTask(message);
 			if (userTask) await this.#prewalk.beginAutoTask(message);
+			if (stale()) return false;
 			// A capped session hands the prompt back rather than start a run whose first request it refuses; refusing
 			// before the judges spares their calls and keeps `escalate` from moving a task that will not run.
 			const refusal = this.#refuseOverCostCap();
@@ -14620,6 +14625,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						() => this.#promptGeneration === generation,
 					)
 				: undefined;
+			if (stale()) return false;
 			if (!(await logger.time("prompt:usagePreflight", () => this.#runUsageAwarePreflightForNextModelCall())))
 				return false;
 			// Flush any pending bash messages before the new prompt
@@ -14644,8 +14650,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 			}
 
+			if (stale()) return false;
 			// Validate API key; a provider without one walks the retry fallback chain first.
 			const apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
+			if (stale()) return false;
 			if (!apiKey && !(await this.#recovery.applyMissingCredentialFallback(setupAbort.signal))) {
 				if (setupAbort.signal.aborted) return false;
 				throw new PromptPreflightError(
@@ -14668,6 +14676,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#maintenance.checkCompaction(lastAssistant, false, false),
 				);
 			}
+			if (stale()) return false;
 
 			await this.#prewalk.armPlanYoloIfNeeded();
 
@@ -21676,6 +21685,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// The session_before_tree hook can span the start of dispose: a closing session sends no summary request.
 		if (options.summarize && this.#isDisposed) throw new Error(SESSION_DISPOSED_ERROR);
+		// A handler can return its summary after abortBranchSummary() was called during it: the navigation ends all the same.
+		if (options.summarize && this.#branchSummaryAbortController.signal.aborted) {
+			this.#branchSummaryAbortController = undefined;
+			return { cancelled: true, aborted: true };
+		}
 		// Run default summarizer if needed
 		let summaryText: string | undefined;
 		let summaryDetails: unknown;
