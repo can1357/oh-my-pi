@@ -8,6 +8,8 @@ import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-ind
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { closeTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
 import { __saveDirsForTests, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { ZERO_USAGE } from "./agent-session-setup";
+import { bareSessionOptions as baseBareSessionOptions } from "./sdk-bare-session";
 
 /**
  * Points the agent dir at a fresh temp dir (with a `project` cwd inside) for each test, then puts back the profile and
@@ -41,17 +43,12 @@ export function useTempAgentDir(prefix: string): { dir: string; cwd: string } {
 /** `createAgentSession` options for an in-memory session with every discovery source disabled. */
 export function bareSessionOptions(cwd: string) {
 	return {
+		...baseBareSessionOptions(),
 		cwd,
 		agentDir: cwd,
 		sessionManager: SessionManager.inMemory(),
-		disableExtensionDiscovery: true,
-		skills: [],
-		contextFiles: [],
-		promptTemplates: [],
-		slashCommands: [],
 		rules: [],
-		enableMCP: false,
-		enableLsp: false,
+		skipPythonPreflight: undefined,
 	} satisfies CreateAgentSessionOptions;
 }
 
@@ -72,14 +69,7 @@ export function assistant(
 		api: "anthropic-messages",
 		provider: "anthropic",
 		model: "claude-sonnet-4-5",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
+		usage: ZERO_USAGE,
 		stopReason: "stop",
 		timestamp: 1,
 		...overrides,

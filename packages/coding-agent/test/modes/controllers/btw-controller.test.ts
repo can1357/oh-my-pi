@@ -23,7 +23,7 @@ import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "@oh-my-pi/pi-coding-agent/ui/styles/messages/index";
-import { KITTY } from "../../ui/transcript/figures/harness";
+import { KITTY } from "../../ui/transcript/messages/harness";
 import {
 	btwShellMembers,
 	historySheet,
