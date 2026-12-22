@@ -25,6 +25,11 @@
 - In Tern, interactive (`pty`) commands open in a compact terminal floating at the top of the pane instead of a sheet covering the chat.
 - In Tern, `/btw` answers now look like mid-turn asides, open and minimized, and their text and code blocks select and copy like the agent's own replies. Right-click the question for the side chat's own actions.
 - In Tern, the minimize button on a mid-turn aside now shows only while the pointer is on the aside, like the buttons on a `/btw` answer.
+- Changed addressing so an explicit agent address takes precedence over the viewed chat and a focused agent can be addressed from the composer
+- Long sessions spend less time saving messages between tool calls ([#22680](https://github.com/can1357/oh-my-pi/pull/22680) by [@itskaism](https://github.com/itskaism)).
+- Long sessions spend less time finding the last compaction during turn checks and prompt-cache bridge estimates ([#23024](https://github.com/can1357/oh-my-pi/pull/23024) by [@itskaism](https://github.com/itskaism)).
+- Stdio MCP servers are now shared across concurrent omp sessions by default, including handshake-era servers, so sessions reuse one process instead of starting one per session.
+- `omp --help` lists `HOPSCOTCH_API_KEY` for the Hopscotch provider ([#23168](https://github.com/can1357/oh-my-pi/pull/23168) by [@robpalumbowow](https://github.com/robpalumbowow))
 
 ### Fixed
 
