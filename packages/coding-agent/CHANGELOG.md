@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Reading an Excel workbook now keeps each value under its own column when a row has blank cells.
+- Reading an Excel workbook now keeps each value under its own column when a row has blank cells ([#23855](https://github.com/can1357/oh-my-pi/pull/23855) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.9] - 2026-12-22
 
