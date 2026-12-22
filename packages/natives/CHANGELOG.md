@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Set `OMP_SHELL_SYNC_WAKEUP=1` before starting OMP to try faster file-change tracking on Linux 6.6 or newer. Concurrent writes to one directory can be slower ([#22220](https://github.com/can1357/oh-my-pi/pull/22220) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
@@ -12,8 +16,6 @@
 
 ### Changed
 
-- On macOS, Windows and X11, the agent cursor is now a pixel arrow that fills on press and leaves a short trail during drags. Its rim stays lit until release ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
-- Set `OMP_SHELL_SYNC_WAKEUP=1` before starting OMP to try faster file-change tracking on Linux 6.6 or newer. Concurrent writes to one directory can be slower ([#22220](https://github.com/can1357/oh-my-pi/pull/22220) by [@itskaism](https://github.com/itskaism))
 - On macOS, Windows, and X11, the agent cursor is now a pixel arrow that fills on press, stays outlined until release, and leaves a short trail while dragging ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
 - The embedded shell’s `ls -C` and `ls -x` lay out large directories faster at typical terminal widths ([#23040](https://github.com/can1357/oh-my-pi/pull/23040) by [@itskaism](https://github.com/itskaism)).
 - Built-in `sed` uses less memory for substitutions on UTF-8 text ([#23039](https://github.com/can1357/oh-my-pi/pull/23039) by [@itskaism](https://github.com/itskaism)).
