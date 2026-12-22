@@ -10296,7 +10296,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Dispose is a reset: a prompt still in its setup (a fallback restore, recall, judges) stops there too.
 		this.#promptSetupAbortController?.abort(abortReason);
 		this.agent.abort(abortReason);
-		// A running extension or MCP prompt command stops with the run's tools.
+		// A running custom command or MCP prompt command stops with the run's tools.
 		for (const controller of this.#commandAbortControllers) controller.abort(abortReason);
 		try {
 			await withTimeout(
@@ -14419,6 +14419,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!isCurrent()) return cancelled;
 		if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 		laps.lap("extensionsMs");
+		if (!isCurrent()) return cancelled;
 		const pendingMCPDiscovery = this.startPendingMCPDiscovery();
 		if (pendingMCPDiscovery) {
 			const timedOut = new Error("MCP discovery still pending");

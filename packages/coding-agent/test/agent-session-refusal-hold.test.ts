@@ -5432,6 +5432,48 @@ describe("held input form", () => {
 		});
 	});
 
+	// Failure mode: a run that started without admission (an IRC wake) dequeues a follow-up while the startup-deferred
+	// extensions still load; dispose begins while the follow-up's setup waits for that load, and the setup then starts
+	// the deferred MCP discovery's connection pass on the closing session.
+	it("starts no MCP discovery for a queued follow-up whose setup waits for the deferred extensions when dispose begins", async () => {
+		const wakeStarted = Promise.withResolvers<void>();
+		const wakeReply = Promise.withResolvers<void>();
+		const h = startSession([answer, streamThen(wakeStarted, wakeReply.promise, stop), answer]);
+		await explicit(h.s, EARLIER);
+		const loadStarted = Promise.withResolvers<void>();
+		const loaded = Promise.withResolvers<void>();
+		h.s.setDeferredExtensionLoader(async () => {
+			loadStarted.resolve();
+			await loaded.promise;
+		});
+		let discoveries = 0;
+		h.s.setPendingMCPDiscovery(async () => {
+			discoveries++;
+		});
+		// Started and not awaited, as interactive startup starts it.
+		void h.s.loadDeferredExtensions();
+		await loadStarted.promise;
+		const setupWaits = Promise.withResolvers<void>();
+		const load = h.s.loadDeferredExtensions.bind(h.s);
+		vi.spyOn(h.s, "loadDeferredExtensions").mockImplementation(() => {
+			setupWaits.resolve();
+			return load();
+		});
+		void h.s.deliverIrcMessage(peerMessage("peer-wake-while-extensions-load"));
+		await wakeStarted.promise;
+		await h.s.sendUserMessage(FIRST, { deliverAs: "followUp" });
+		wakeReply.resolve();
+		await setupWaits.promise;
+		h.s.beginDispose();
+		loaded.resolve();
+		await h.s.waitForIdle();
+
+		expect({
+			discoveries,
+			sent: h.provider.requests.filter(context => JSON.stringify(context).includes(FIRST)).length,
+		}).toEqual({ discoveries: 0, sent: 0 });
+	});
+
 	/**
 	 * One wait of a prompt's setup, held from the moment it starts (`reached`) until `gate`; `started` counts what the
 	 * setup starts or commits after that wait. `capped` reaches the session's cost cap before the prompt.
@@ -5585,12 +5627,13 @@ describe("held input form", () => {
 		expect(outcome).toStartWith("Error: No API key found for ");
 	});
 
-	// Failure mode: an extension command still runs when dispose has finished, holding a signal nothing aborts, so it
-	// never learns the session is gone.
-	it("cancels an extension command that still runs when dispose ends", async () => {
+	// Failure mode: a custom command still runs when dispose has finished, holding a signal nothing aborts, so it never
+	// learns the session is gone; or dispose cancels it before session_shutdown, which must still reach a running command.
+	it("cancels a custom command that still runs when dispose ends, after session_shutdown", async () => {
 		const entered = Promise.withResolvers<void>();
 		const gate = Promise.withResolvers<void>();
 		let signal: AbortSignal | undefined;
+		let abortedAtShutdown: boolean | undefined;
 		const held: LoadedCustomCommand = {
 			path: "held",
 			resolvedPath: "held",
@@ -5607,7 +5650,11 @@ describe("held input form", () => {
 				},
 			},
 		};
-		const { h } = await commandSession([answer, answer], [], { config: { customCommands: [held] } });
+		const { h } = await commandSession([answer, answer], [], { config: { customCommands: [held] } }, pi => {
+			pi.on("session_shutdown", async () => {
+				abortedAtShutdown = signal?.aborted === true;
+			});
+		});
 		const from = h.provider.requests.length;
 		const running = settledAs(h.s.prompt("/held", PERSON));
 		await entered.promise;
@@ -5616,7 +5663,8 @@ describe("held input form", () => {
 		gate.resolve();
 		const outcome = await running;
 
-		expect({ abortedAfterDispose, outcome, calls: h.provider.requests.length - from }).toEqual({
+		expect({ abortedAtShutdown, abortedAfterDispose, outcome, calls: h.provider.requests.length - from }).toEqual({
+			abortedAtShutdown: false,
 			abortedAfterDispose: true,
 			outcome: "sent",
 			calls: 0,
