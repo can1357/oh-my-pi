@@ -275,7 +275,12 @@ describe("AgentSession.prepareConversationRequest PrefixEpochGuard wiring", () =
 		await turn4.options.onPayload?.({ ...basePayload, instructions: "mutated mid-epoch" }, model);
 		expect(driftCalls()).toHaveLength(2);
 
-		session.noteProviderLatch({ provider: model.provider, modelId: model.id, name: "additional-tools" });
+		session.noteProviderLatch({
+			api: model.api,
+			provider: model.provider,
+			modelId: model.id,
+			name: "additional-tools",
+		});
 		const turn5 = session.prepareConversationRequest(model, { messages: [] }, { sessionId: session.sessionId });
 		await turn5.options.onPayload?.({ ...basePayload, instructions: "sanctioned new epoch prompt" }, model);
 		expect(driftCalls()).toHaveLength(2);
@@ -291,7 +296,12 @@ describe("AgentSession.prepareConversationRequest PrefixEpochGuard wiring", () =
 		);
 		expect(turn6SameEpoch.options.textVerbosity).toBe("low");
 
-		session.noteProviderLatch({ provider: model.provider, modelId: model.id, name: "verbosity-fold" });
+		session.noteProviderLatch({
+			api: model.api,
+			provider: model.provider,
+			modelId: model.id,
+			name: "verbosity-fold",
+		});
 		const turn7NewEpoch = session.prepareConversationRequest(
 			model,
 			{ messages: [] },
