@@ -1930,6 +1930,135 @@ describe("requestCompactionV2Streaming", () => {
 		}
 	});
 
+	test("non-/v1 custom baseUrl hits <baseUrl>/responses on V2 compaction and inherits liveRoot", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const sessionId = "non-v1-proxy-baseurl";
+		const { fetch, requests } = recordFetch((_url, attempt) =>
+			attempt === 1 ? sseResponse(assistantTextEvents("ok", "live_non_v1")) : compactionSse(),
+		);
+		const messages = [{ role: "user" as const, content: "hello non-v1", timestamp: 1 }];
+		const model = makeModel("openai-responses", {
+			id: "gpt-6-luna",
+			provider: "custom-proxy",
+			baseUrl: "https://proxy.example/openai",
+			preferWebsockets: false,
+			remoteCompaction: { enabled: true, api: "openai-responses", v2StreamingEnabled: true },
+		});
+		try {
+			const reply = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live non-v1 prompt"], messages },
+					{
+						apiKey: "test-key",
+						fetch,
+						sessionId,
+						providerSessionState,
+						preferWebsockets: false,
+						cursorRole: "main",
+					},
+				)
+				.result();
+			expect(reply.stopReason).toBe("stop");
+
+			await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+				fetch,
+				sessionId,
+				providerSessionState,
+				preferWebsockets: false,
+				remoteSystemPrompt: ["mismatched prompt"],
+			});
+
+			expect(requests).toHaveLength(2);
+			expect(requests[0]!.url).toBe("https://proxy.example/openai/responses");
+			expect(requests[1]!.url).toBe("https://proxy.example/openai/responses");
+			expect(requests[1]!.body.instructions).toBe("live non-v1 prompt");
+			expect(requests[1]!.body.prompt_cache_key).toBe(sessionId);
+		} finally {
+			for (const state of providerSessionState.values()) state.close?.();
+		}
+	});
+
+	test("Codex V2 compaction refuses SSE replay on post-send WS drop when images are present, but replays text-only", async () => {
+		let wsMessages = 0;
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, srv) {
+				if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+					return srv.upgrade(request) ? undefined : new Response("no upgrade", { status: 400 });
+				}
+				return compactionSse("enc-codex-sse-replayed");
+			},
+			websocket: {
+				message(socket) {
+					wsMessages++;
+					socket.close(1006, "mid-stream drop");
+				},
+			},
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		try {
+			const model = makeModel("openai-codex-responses", {
+				id: "gpt-6-luna",
+				provider: "openai-codex",
+				baseUrl: `${server.url.origin}/backend-api`,
+				preferWebsockets: true,
+				remoteCompaction: { enabled: true, api: "openai-codex-responses", v2StreamingEnabled: true },
+			});
+
+			// 1. With an image in history: post-send WS drop must reject without SSE replay.
+			const imageFetch = recordFetch(() => compactionSse("should-not-replay"));
+			const imageReq = buildCompactionV2Request(
+				model,
+				{
+					model: model.id,
+					instructions: "sys",
+					input: [
+						{
+							type: "function_call_output",
+							call_id: "c1",
+							output: [{ type: "input_image", image_url: "data:image/png;base64,AA==" }],
+						},
+					],
+				},
+				{ sessionId: "codex-ws-postsend-images" },
+			);
+			await expect(
+				requestCompactionV2Streaming(model, "test-key", imageReq, undefined, {
+					fetch: imageFetch.fetch,
+					preferWebsockets: true,
+					providerSessionState,
+					isolateCompactionTransport: true,
+					codexCompaction: TEST_CODEX_COMPACTION,
+				}),
+			).rejects.toThrow();
+			expect(wsMessages).toBe(1);
+			expect(imageFetch.requests).toHaveLength(0);
+
+			// 2. Text-only history: post-send WS drop replays cleanly over SSE.
+			const textFetch = recordFetch(() => compactionSse("enc-codex-text-replayed"));
+			const textReq = buildCompactionV2Request(
+				model,
+				{ model: model.id, instructions: "sys", input: [{ role: "user", content: "hi" }] },
+				{ sessionId: "codex-ws-postsend-text" },
+			);
+			const replayed = await requestCompactionV2Streaming(model, "test-key", textReq, undefined, {
+				fetch: textFetch.fetch,
+				preferWebsockets: true,
+				providerSessionState,
+				isolateCompactionTransport: true,
+				codexCompaction: TEST_CODEX_COMPACTION,
+			});
+			expect(wsMessages).toBe(2);
+			expect(textFetch.requests).toHaveLength(1);
+			expect(replayed.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc-codex-text-replayed" });
+		} finally {
+			for (const state of providerSessionState.values()) state.close?.();
+			await server.stop(true);
+		}
+	});
+
 	test("local summarization fallback under isolateCompactionTransport passes cursorRole=fork and preferWebsockets=false", async () => {
 		const providerSessionState = new Map<string, ProviderSessionState>();
 		const sessionId = "local-fallback-isolated";

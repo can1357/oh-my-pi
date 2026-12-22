@@ -254,6 +254,8 @@ export interface OpenAICodexCompactionStreamOptions extends Omit<OpenAICodexResp
 	responsesLite: boolean;
 	/** Explicit cursor isolation choice (`true` for background speculation, `false` for blocking foreground compaction). */
 	isolateCompactionTransport: boolean;
+	/** Replay a post-send WebSocket drop over SSE (false when binary media would bust image caching across transports). */
+	allowPostSendSseReplay?: boolean;
 }
 
 /** Inputs for synthesizing Codex request identity outside the normal stream path. */
@@ -1811,7 +1813,11 @@ async function* streamCodexCompactionEvents(
 			try {
 				for await (const event of initial.eventStream) bufferedEvents.push(event);
 			} catch (error) {
-				if (options.signal?.aborted || !(error instanceof CodexWebSocketTransportError)) {
+				if (
+					options.signal?.aborted ||
+					!(error instanceof CodexWebSocketTransportError) ||
+					options.allowPostSendSseReplay === false
+				) {
 					throw error;
 				}
 				const state = requestContext.websocketState;
