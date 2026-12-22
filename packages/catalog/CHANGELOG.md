@@ -18,6 +18,7 @@
 - Refused Claude Sonnet 5.6 requests can now also use fallback credit when retried on Claude Sonnet 5.
 - Fixed Claude Opus 5.6 on Cursor being priced at $0.
 - Fixed Claude Opus 5.6 and Sonnet 5.6 on Kilo not accepting images.
+- Added Neuralwatt as a provider, with the models, prices and reasoning efforts available to your API key ([#23831](https://github.com/can1357/oh-my-pi/pull/23831) by [@dany-on-demand](https://github.com/dany-on-demand))
 
 ## [19.8.8] - 2026-12-21
 
