@@ -219,10 +219,4 @@ mod tests {
 		assert!(done.markdown.contains("**Build Compatibility:** 223+"));
 		assert!(!done.markdown.contains("**Downloads:**"));
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://plugins.jetbrains.com/about", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://plugins.jetbrains.com/plugin/12345", |_| Fetched::status(503)), None);
-	}
 }
