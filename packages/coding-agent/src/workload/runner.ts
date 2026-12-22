@@ -19,7 +19,6 @@ import {
 	resolveAllowedModels,
 	resolveRoleSelection,
 } from "../config/model-resolver";
-import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { createHeadlessSession, type HeadlessSession, type InheritedModel } from "../task/headless-session";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
@@ -86,16 +85,18 @@ export type WorkloadRunEvent =
 
 /**
  * The model a step inherits when neither it nor its agent names one: the
- * configured chat roles in order, or the startup default when none is set. A
- * configured role that matches nothing is an error, not a reason to run the
- * workload on some other model. Only models `enabledModels` allows are considered.
+ * configured `default` role, or the provider default when that role is unset. A
+ * `default` role that matches nothing is an error, not a reason to run the
+ * workload on some other model. The other roles never count: `tiny` and `memory`
+ * may name local models that cannot run a step. Only models `enabledModels`
+ * allows are considered.
  */
 async function resolveInheritedModel(modelRegistry: ModelRegistry, settings: Settings): Promise<InheritedModel> {
 	const allowed = await resolveAllowedModels(modelRegistry, settings, getModelMatchPreferences(settings));
-	const role = resolveRoleSelection(CHAT_MODEL_ROLE_IDS, settings, allowed);
+	const role = resolveRoleSelection(["default"], settings, allowed);
 	const model =
 		role?.model ??
-		(CHAT_MODEL_ROLE_IDS.some(id => settings.getModelRole(id))
+		(settings.getModelRole("default")
 			? undefined
 			: pickDefaultAvailableModel(allowed, provider => modelRegistry.hasConcreteAuth(provider)));
 	if (!model) {

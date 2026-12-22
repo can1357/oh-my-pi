@@ -367,6 +367,21 @@ steps:
 		expect(spawns()).toBe(0);
 	});
 
+	it("runs when only the tiny and memory roles are set, to models that are not chat models", async () => {
+		const selectors: (string | undefined)[] = [];
+		await stubSpawnEnvironment(
+			request => {
+				selectors.push(request.session.getActiveModelString?.());
+				return subagentResult();
+			},
+			{ modelRoles: { tiny: "local/lfm2.5-230m", memory: "local/lfm2-1.2b" } },
+			[testModel("openai", "gpt-5.4")],
+		);
+		const result = await run(`name: local-roles\nsteps:\n  - id: ask\n    prompt: "do work"\n`);
+		expect(result.status).toBe("ok");
+		expect(selectors).toEqual(["openai/gpt-5.4"]);
+	});
+
 	it("inherits a model only from the enabledModels allow-list", async () => {
 		const models = [testModel("anthropic", "claude-sonnet-4-5"), testModel("openai", "gpt-5.4")];
 		const yaml = `name: scoped\nsteps:\n  - id: ask\n    prompt: "do work"\n`;
