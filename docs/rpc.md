@@ -497,9 +497,10 @@ Both wait behind user input received before them, so a `prompt` sent just before
 `tokensPerSecond` is a number when output throughput is available and `null`
 otherwise. `fastModeEnabled` reports the session's selected model-family tier
 (`priority` or `ultrafast`), while `fastModeActive` reports the actual computed
-active state. For Fireworks, `providers.fireworksTier: priority` is independent
-of the `/fast` family setting, so `fastModeActive` may remain `true` for a model
-that `/fast` cannot toggle. Fireworks `-fast` serving variants do not use priority.
+active state. For Fireworks and Fireworks Nexus, `providers.fireworksTier: priority`
+is independent of the `/fast` family setting, so `fastModeActive` may remain `true`
+for a model that `/fast` cannot toggle. Fireworks `-fast` variants and Fireworks Nexus
+models without a discovered `priority` lane do not use priority.
 
 For direct Anthropic, a provider rejection of `speed: "fast"` uses a sticky
 fallback scoped by the resolved endpoint and exact model: `fastModeEnabled` may
