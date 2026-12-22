@@ -4,9 +4,9 @@
 
 ### Fixed
 
-- Steering that carries audio waits for the next request instead of joining the live one, so the audio counts toward the model's decoded-audio limit ([#23115](https://github.com/can1357/oh-my-pi/pull/23115) by [@YupiG123](https://github.com/YupiG123), [#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
-- `Agent.buildSideRequestContext` takes the model a request goes to, so compaction on a model other than the active one fits images and audio to that model's limits ([#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
-- Fixed continuing a run after a `!!` command or other context-excluded message skipping unanswered tool calls ([#23490](https://github.com/can1357/oh-my-pi/pull/23490) by [@eggpeat](https://github.com/eggpeat)).
+- Steering messages with audio now wait for the next request so their audio is counted against the model’s decoded-audio limit ([#23115](https://github.com/can1357/oh-my-pi/pull/23115) by [@YupiG123](https://github.com/YupiG123), [#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
+- `Agent.buildSideRequestContext` accepts the destination model so compaction uses that model’s image and audio limits, even when it differs from the active model ([#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
+- Fixed an issue where resuming a run after a `!!` command or another message excluded from context could skip unanswered tool calls ([#23490](https://github.com/can1357/oh-my-pi/pull/23490) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.8] - 2026-12-21
 

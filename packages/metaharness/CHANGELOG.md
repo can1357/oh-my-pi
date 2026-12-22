@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Changed the default Harbor benchmark model to Claude Sonnet 5.6.
+- Harbor benchmarks now use Claude Sonnet 5.6 by default.
 
 ## [19.8.0] - 2026-12-17
 
