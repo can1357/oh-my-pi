@@ -1444,8 +1444,8 @@ export class BtwController {
 			if (this.#isActiveRequest(request)) {
 				request.panel.setAnswer(replyText);
 				request.panel.markComplete();
-				// Tern: an answer folded away or left only in history says it is ready.
-				if (this.ctx.shell.native() && !this.#historyOverlay) {
+				// Tern: an answer folded away or left only in history says it is ready. An aside shows in its own card.
+				if (this.ctx.shell.native() && !this.#historyOverlay && !request.span) {
 					const note = this.#notes.get(request.record.id);
 					if (!note) this.ctx.showStatus("/btw answer ready · /btw to read it", feedback.hint);
 					else if (note.folded.peek()) this.ctx.showStatus("/btw answer ready", feedback.hint);
@@ -1503,6 +1503,7 @@ export class BtwController {
 					record: note.record,
 					showImages: this.#showImages,
 					folded: note.folded,
+					foldKey: () => (this.#latestEntry() === note ? actionKey("app.btw.fold", this.ctx.keybindings) : ""),
 					active: () => this.#focus() === id,
 					revision: note.revision,
 					host: this.#noteHost,
@@ -1531,7 +1532,7 @@ export class BtwController {
 		entries.push(
 			{ id: "btw-history", label: "Open in BTW history", icon: "history" },
 			"-",
-			folded ? { id: "btw-expand", label: "Expand" } : { id: "btw-fold", label: "Fold to one line" },
+			folded ? { id: "btw-expand", label: "Expand" } : { id: "btw-fold", label: "Minimize" },
 		);
 		return entries;
 	}

@@ -107,6 +107,16 @@ behavior {
 		fallback "spark" substring="-spark"
 		fallback "chat" substring="gpt-"
 	}
+	// Devin's daily and weekly quota windows do not meter SWE-2.1, SWE-2 and
+	// SWE-2 Flash in Devin Desktop and CLI on Pro, Max and Teams plans, with
+	// no end date (https://docs.devin.ai/desktop/models, updated 2026-12-08).
+	// SWE-2.1 Ultrafast is metered and the docs do not list SWE-2 Fast as free,
+	// so no substring fallback: the logical ids and raw effort uids are exact.
+	quota-tiers provider="devin" {
+		tier "swe-free" "swe-2" "swe-2-medium" "swe-2-high" "swe-2-max" \
+			"swe-2-1" "swe-2-1-low" "swe-2-1-medium" "swe-2-1-high" "swe-2-1-xhigh" "swe-2-1-max" \
+			"swe-2-flash" "swe-2-flash-medium" "swe-2-flash-high" "swe-2-flash-max"
+	}
 	// Subscription eligibility for model-aware Codex credential routing.
 	// GPT-6.1 Terra launched for Plus, Pro, Enterprise, and Edu, not Free/Go
 	// (https://openai.com/index/introducing-gpt-6-1-terra/, 2026-10-26); so did
