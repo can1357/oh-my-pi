@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Thinking blocks keep the provider stream's reasoning time when reasoning-markup healing re-emits them, so a signed reasoning block that arrives whole no longer shows a near-zero duration
+- Thinking blocks keep the provider stream's reasoning time when reasoning-markup healing re-emits them, so a signed reasoning block that arrives whole no longer shows a near-zero duration ([#23941](https://github.com/can1357/oh-my-pi/pull/23941) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.10] - 2026-12-22
 
