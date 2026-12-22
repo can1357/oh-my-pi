@@ -577,6 +577,26 @@ describe("lsp regressions", () => {
 		]);
 	});
 
+	it("sends the GLSL language id to LSP without treating .fs as a shader", async () => {
+		const server = fakeServer();
+		const client = await startClient({ fileTypes: [".comp", ".frag", ".fs"] });
+		const computePath = path.join(cwd, "shader.comp");
+		const fragmentPath = path.join(cwd, "shader.FRAG");
+		const fsharpPath = path.join(cwd, "Program.fs");
+		const shader = "#version 450\nvoid main() {}\n";
+
+		await Bun.write(computePath, shader);
+		await lspClient.ensureFileOpen(client, computePath);
+		await lspClient.syncContent(client, fragmentPath, shader);
+		await lspClient.syncContent(client, fsharpPath, "let value = 42\n");
+		await server.waitFor(message => documentUri(message.params) === fileToUri(fsharpPath));
+		expect(server.messages("textDocument/didOpen").map(message => message.params)).toMatchObject([
+			{ textDocument: { uri: fileToUri(computePath), languageId: "glsl" } },
+			{ textDocument: { uri: fileToUri(fragmentPath), languageId: "glsl" } },
+			{ textDocument: { uri: fileToUri(fsharpPath), languageId: "fsharp" } },
+		]);
+	});
+
 	it("opens ERB templates in the bundled ruby-lsp as erb, which it would otherwise parse as Ruby", async () => {
 		const filePath = path.join(cwd, "_header.html.erb");
 		await Bun.write(filePath, "<h1><%= title %></h1>\n");

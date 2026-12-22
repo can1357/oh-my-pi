@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- GLSL shader files now show syntax colors in Read and Write cards and open as GLSL instead of plaintext in configured language servers ([#23853](https://github.com/can1357/oh-my-pi/issues/23853)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
