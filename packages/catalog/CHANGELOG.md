@@ -9,6 +9,7 @@
 ### Fixed
 
 - Ollama Cloud and local Ollama decision models such as `clef-2:35b-a3b` are now listed as judge models instead of chat models ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
+- Devin's quota tiers list SWE-2.1, SWE-2 and SWE-2 Flash as the pool Pro, Max and Teams plans do not meter ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix)).
 ### Changed
 
 - The `slow` and `advisor` roles now default to GPT-6.3 Astra on Codex logins, and to GPT-6.2 Sol instead of GPT-5.6 Sol elsewhere. Both try Kimi K3.1 Pro before K3.
@@ -56,6 +57,9 @@
 
 - Fixed HTTP 400 errors in Mistral 5 Nano and Flash side requests when reasoning effort is set ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
 - Removed non-chat models from the OpenCode Console (Zen) and OpenCode Go chat model lists so users no longer see options that fail on first use ([#23523](https://github.com/can1357/oh-my-pi/issues/23523)).
+### Fixed
+
+- Devin's quota tiers list SWE-2.1, SWE-2 and SWE-2 Flash as the pool Pro, Max and Teams plans do not meter ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.6] - 2026-12-20
 
