@@ -309,6 +309,24 @@
         return false;
       }
 
+      function assistantUsageIsBilled(usage) {
+        const orchestration = usage && usage.orchestration;
+        return usage && (usage.input > 0 || usage.output > 0 || usage.cacheRead > 0 ||
+          usage.cacheWrite > 0 || usage.premiumRequests > 0 ||
+          (orchestration && (orchestration.input > 0 || orchestration.output > 0 || orchestration.cacheRead > 0)));
+      }
+
+      function assistantAttemptLabel(msg) {
+        if (!assistantUsageIsBilled(msg.usage)) return '';
+        if (msg.stopReason === 'aborted') return 'Aborted attempt';
+        if (msg.stopReason !== 'stop' && msg.stopReason !== 'length' && msg.stopReason !== 'toolUse') return '';
+        const empty = !msg.content.some(block =>
+          block.type === 'text' ? canonicalizeMessage(block.text) :
+          block.type === 'thinking' ? canonicalizeMessage(block.thinking) :
+          block.type === 'image' || block.type === 'toolCall');
+        return empty ? 'No visible response' : '';
+      }
+
       function extractContent(content) {
         if (typeof content === 'string') return content;
         if (Array.isArray(content)) {
@@ -378,7 +396,7 @@
             const msg = entry.message;
             const hasText = hasTextContent(msg.content);
             const isErrorOrAborted = msg.stopReason && msg.stopReason !== 'stop' && msg.stopReason !== 'toolUse';
-            if (!hasText && !isErrorOrAborted) return false;
+            if (!hasText && !isErrorOrAborted && !assistantAttemptLabel(msg)) return false;
           }
 
           // Apply filter mode
@@ -1213,7 +1231,13 @@
               }
             }
 
-            if (msg.stopReason === 'aborted') {
+            const attemptLabel = assistantAttemptLabel(msg);
+            if (attemptLabel) {
+              const cost = msg.usage.cost?.total;
+              const costText = cost >= 0.000001 ? ` · $${cost.toFixed(6)}` : cost > 0 ? ' · &lt; $0.000001' : '';
+              const labelClass = msg.stopReason === 'aborted' ? ' class="error-text"' : '';
+              html += `<div${labelClass}>${attemptLabel}${costText}</div>`;
+            } else if (msg.stopReason === 'aborted') {
               html += '<div class="error-text">Aborted</div>';
             } else if (msg.stopReason === 'error') {
               html += `<div class="error-text">Error: ${escapeHtml(msg.errorMessage || 'Unknown error')}</div>`;
