@@ -506,10 +506,13 @@ export function resolveInlineByteCapBudget(s: Settings | undefined): number {
 /**
  * Resolve the per-line column cap from session settings. Shared by streaming
  * executors (bash/python/ssh/eval via OutputSink) and the `read` tool's
- * line-buffer post-processing, so one setting controls both surfaces.
+ * line-buffer post-processing, so one setting controls both surfaces. Whole
+ * bytes: a value below 1 is off (`0`), so every surface and the
+ * `OMP_OUTPUT_MAX_COLUMNS` commands receive agree on what is cut.
  */
 export function resolveOutputMaxColumns(s: Settings | undefined): number {
-	return s ? cfgToolsOutputMaxColumns.get(s) : cfgToolsOutputMaxColumns.default;
+	const columns = s ? cfgToolsOutputMaxColumns.get(s) : cfgToolsOutputMaxColumns.default;
+	return columns >= 1 ? Math.floor(columns) : 0;
 }
 
 /**

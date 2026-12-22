@@ -5,6 +5,7 @@
 ### Added
 
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
+- Commands omp runs (`bash` tool calls, eval `sh()`, `!` commands) can read `OMP_OUTPUT_MAX_COLUMNS`, the per-line output cap in bytes (`0` when off), and wrap their output instead of having long lines cut ([#22878](https://github.com/can1357/oh-my-pi/pull/22878) by [@Dangerboi](https://github.com/Dangerboi))
 - `omp usage reset` and `/usage reset` list each saved reset's id and title, and for Claude the limits it clears; the `/usage reset` picker shows the selected account's resets too ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Changed
