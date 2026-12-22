@@ -22,6 +22,7 @@
 - Fixed thinking titles appearing cut off or unmarked when secret obfuscation is enabled; each title now arrives whole with secrets masked
 - Tern shows the live `Thinking…` row with Hide Thinking Blocks on, without showing reasoning text or leaving a row in history ([#23830](https://github.com/can1357/oh-my-pi/issues/23830)).
 - In Tern, a `/btw` question asked after a mid-turn aside now appears below it instead of above
+- GPT-6.3 Astra sessions no longer fail every request with `audio_too_large` once they hold more than 64 MiB of decoded audio: the oldest recordings are left out of requests, each replaced by a note naming its source so it can be read again ([#23115](https://github.com/can1357/oh-my-pi/pull/23115) by [@YupiG123](https://github.com/YupiG123), [#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
 - An overdrawn dollar balance in `/usage` and `omp usage` now reads `$1.50 debt` instead of `$-1.50 left`
 
 ## [19.8.8] - 2026-12-21

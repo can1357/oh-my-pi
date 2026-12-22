@@ -6,6 +6,7 @@
 
 - Added `thinkingTitles` to show short live titles of what Claude is working on instead of thinking summaries.
 - Image generation and editing now work through Stencil with `xai/grok-imagine-image-2.0` and `xai/grok-imagine-image`, with up to five reference images.
+- `video_read` results can carry a `note` sent to the model after their frames, such as why the soundtrack is missing ([#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
 
 ### Changed
 

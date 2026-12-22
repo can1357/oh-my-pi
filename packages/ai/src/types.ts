@@ -1476,6 +1476,8 @@ export interface VideoReadToolResultMetadata {
 	type: "video_read";
 	execution: "client" | "server";
 	output: VideoReadMediaWireOutput | string;
+	/** Text sent to the model after the result, whose output has no field for it. */
+	note?: string;
 }
 
 export type ToolResultProviderMetadata =

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Steering that carries audio waits for the next request instead of joining the live one, so the audio counts toward the model's decoded-audio limit ([#23115](https://github.com/can1357/oh-my-pi/pull/23115) by [@YupiG123](https://github.com/YupiG123), [#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
+- `Agent.buildSideRequestContext` takes the model a request goes to, so compaction on a model other than the active one fits images and audio to that model's limits ([#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
