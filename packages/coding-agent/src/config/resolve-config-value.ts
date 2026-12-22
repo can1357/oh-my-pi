@@ -56,9 +56,9 @@ async function executeCommand(valueConfig: string): Promise<string | undefined> 
 	const command = commandKey(valueConfig);
 
 	const cached = commandResultCache.get(command);
-	if (cached !== undefined) return cached;
+	if (cached) return cached;
 	const retryAt = commandFailureRetryAt.get(command);
-	if (retryAt !== undefined && Date.now() < retryAt) return undefined;
+	if (retryAt !== undefined && Date.now() < retryAt) return cached;
 
 	const existing = commandInFlight.get(command);
 	if (existing) return await existing;
@@ -67,12 +67,14 @@ async function executeCommand(valueConfig: string): Promise<string | undefined> 
 	const promise: Promise<string | undefined> = (async () => {
 		const cwd = getProjectDir();
 		if (!(await directoryIsEnterable(cwd))) return undefined;
-		return await runShellCommand(command, 10_000, cwd);
+		return await runShellCommand(command, 10_000, cwd, true);
 	})()
 		.then(result => {
 			if ((commandGeneration.get(command) ?? 0) !== generation) return result;
-			if (result === undefined) {
+			if (!result) {
 				commandFailureRetryAt.set(command, Date.now() + COMMAND_FAILURE_RETRY_MS);
+				if (result === "") commandResultCache.set(command, result);
+				else commandResultCache.delete(command);
 			} else {
 				commandFailureRetryAt.delete(command);
 				commandResultCache.set(command, result);
@@ -87,6 +89,7 @@ async function executeCommand(valueConfig: string): Promise<string | undefined> 
 			logger.warn("config: !command value resolution failed", { code });
 			if ((commandGeneration.get(command) ?? 0) === generation) {
 				commandFailureRetryAt.set(command, Date.now() + COMMAND_FAILURE_RETRY_MS);
+				commandResultCache.delete(command);
 			}
 			return undefined;
 		})
@@ -112,7 +115,8 @@ export function setCommandConfigValuesEnabled(enabled: boolean): void {
  * successful stdout is cached; environment-backed and literal values stay live.
  */
 export async function resolveConfigValue(valueConfig: string): Promise<string | undefined> {
-	if (isCommandConfigValue(valueConfig)) return commandValuesEnabled ? await executeCommand(valueConfig) : undefined;
+	if (isCommandConfigValue(valueConfig))
+		return commandValuesEnabled ? (await executeCommand(valueConfig)) || undefined : undefined;
 	const envValue = $envExact(valueConfig);
 	return envValue || valueConfig;
 }
@@ -127,6 +131,7 @@ export async function runShellCommand(
 	command: string,
 	timeoutMs: number,
 	cwd: string = getProjectDir(),
+	keepEmptyOutput = false,
 ): Promise<string | undefined> {
 	try {
 		if (process.platform === "win32") {
@@ -136,7 +141,7 @@ export async function runShellCommand(
 			});
 			if (result.timedOut || result.exitCode !== 0) return undefined;
 			const trimmed = output.trim();
-			return trimmed.length > 0 ? trimmed : undefined;
+			return trimmed || (keepEmptyOutput ? "" : undefined);
 		}
 
 		const result = await ptree.exec(["/bin/sh", "-c", command], {
@@ -149,9 +154,25 @@ export async function runShellCommand(
 		});
 		if (!result.ok || result.exitError?.aborted) return undefined;
 		const trimmed = result.stdout.trim();
-		return trimmed.length > 0 ? trimmed : undefined;
+		return trimmed || (keepEmptyOutput ? "" : undefined);
 	} catch {
 		return undefined;
+	}
+}
+
+/** Apply the winning configured list headers. A successful empty command omits its header. */
+export async function resolveModelListHeaders(
+	headers: Headers,
+	configured: Readonly<Record<string, string>> | undefined,
+	signal?: AbortSignal,
+): Promise<void> {
+	for (const [name, value] of Object.entries(configured ?? {})) {
+		if (headers.has(name)) continue;
+		const command = isCommandConfigValue(value);
+		if (command && !commandValuesEnabled) throw new Error("model list requires a disabled header command");
+		const resolved = await untilAborted(signal, () => (command ? executeCommand(value) : resolveConfigValue(value)));
+		if (command && resolved === undefined) throw new Error("model list header command failed");
+		if (resolved) headers.set(name, resolved);
 	}
 }
 

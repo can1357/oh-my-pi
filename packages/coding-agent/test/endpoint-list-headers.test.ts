@@ -8,6 +8,7 @@ import * as path from "node:path";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { setCommandConfigValuesEnabled } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { Snowflake } from "@oh-my-pi/pi-utils";
 
@@ -48,13 +49,13 @@ function writeModels(providers: Record<string, unknown>): string {
 }
 
 /** Records every list request and answers each address with one model. */
-function listHarness(extra?: (url: URL) => Response | undefined) {
+function listHarness(extra?: (url: URL, headers: Headers) => Response | undefined) {
 	const lists: Listed[] = [];
 	const fetch: FetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
 		const request = input instanceof Request ? input : new Request(String(input), init);
 		const headers = new Headers(init?.headers ?? request.headers);
 		const url = new URL(request.url);
-		const answer = extra?.(url);
+		const answer = extra?.(url, headers);
 		if (answer) {
 			if (url.pathname.endsWith("/models")) {
 				const authorization = headers.get("authorization");
@@ -93,6 +94,104 @@ function listHarness(extra?: (url: URL) => Response | undefined) {
 function registry(modelsPath: string, fetch: FetchImpl): ModelRegistry {
 	return new ModelRegistry(auth, modelsPath, { fetch, cacheDbPath: path.join(dir, "models.db") });
 }
+
+test("a built-in list cache belongs to its configured headers, not just its address and key", async () => {
+	const provider = { baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A };
+	const pathA = writeModels({ openai: { ...provider, headers: TENANT_A } });
+	const wire = listHarness((url, headers) =>
+		url.pathname.endsWith("/models")
+			? Response.json({ data: [{ id: headers.get("x-tenant") === "tenant-a" ? "gpt-tenant-a" : "gpt-tenant-b" }] })
+			: undefined,
+	);
+	await registry(pathA, wire.fetch).refreshProvider("openai", "online");
+	await registry(pathA, wire.fetch).refreshProvider("openai", "online-if-uncached");
+	expect(wire.at("list-a.example").map(call => call.tenant)).toEqual(["tenant-a"]);
+
+	const pathB = writeModels({ openai: { ...provider, headers: TENANT_B } });
+	const listB = registry(pathB, wire.fetch);
+	await listB.refreshProvider("openai", "online-if-uncached");
+	expect(
+		listB
+			.getAvailable("all")
+			.filter(model => model.provider === "openai")
+			.map(model => model.id),
+	).toEqual(["gpt-tenant-b"]);
+	await registry(pathB, wire.fetch).refreshProvider("openai", "online-if-uncached");
+	expect(wire.at("list-a.example").map(call => call.tenant)).toEqual(["tenant-a", "tenant-b"]);
+});
+
+test("a built-in list does not use a configured header command that the caller disabled", async () => {
+	const modelsPath = writeModels({
+		openai: { baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A, headers: { "X-Tenant": "!printf %s tenant-a" } },
+	});
+	const wire = listHarness();
+	setCommandConfigValuesEnabled(false);
+	try {
+		await registry(modelsPath, wire.fetch).refreshProvider("openai", "online-if-uncached");
+		expect(wire.at("list-a.example")).toEqual([]);
+	} finally {
+		setCommandConfigValuesEnabled(true);
+	}
+	await registry(modelsPath, wire.fetch).refreshProvider("openai", "online");
+	expect(wire.at("list-a.example").map(call => call.tenant)).toEqual(["tenant-a"]);
+});
+
+test("a built-in list distinguishes a failed header command from an empty successful command", async () => {
+	const provider = { baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A };
+	const wire = listHarness();
+	const failure = writeModels({ openai: { ...provider, headers: { "X-Tenant": "!exit 17" } } });
+	await registry(failure, wire.fetch).refreshProvider("openai", "online");
+	expect(wire.at("list-a.example")).toEqual([]);
+
+	const empty = writeModels({ openai: { ...provider, headers: { "X-Tenant": "!printf '  '" } } });
+	await registry(empty, wire.fetch).refreshProvider("openai", "online");
+	expect(wire.at("list-a.example").map(call => call.tenant)).toEqual([null]);
+});
+
+test("a built-in list normalizes case variants within one header layer before checking commands", async () => {
+	const modelsPath = writeModels({
+		openai: { baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A, headers: { "X-Tenant": "!exit 17", "x-tenant": "tenant-b" } },
+	});
+	const wire = listHarness();
+	setCommandConfigValuesEnabled(false);
+	try {
+		await registry(modelsPath, wire.fetch).refreshProvider("openai", "online-if-uncached");
+	} finally {
+		setCommandConfigValuesEnabled(true);
+	}
+	expect(wire.at("list-a.example").map(call => [call.key, call.tenant])).toEqual([[KEY_A, "tenant-b"]]);
+});
+
+test("a built-in list sends the effective literal and bearer over shadowed disabled commands", async () => {
+	const modelsPath = writeModels({
+		openai: {
+			baseUrl: ADDRESS_A,
+			[KEY_FIELD]: KEY_A,
+			headers: { "X-Tenant": "!printf tenant-a", Authorization: "!printf 'Bearer obsolete'" },
+		},
+	});
+	const wire = listHarness();
+	const models = registry(modelsPath, wire.fetch);
+	models.registerProvider("openai", { baseUrl: ADDRESS_A, headers: { "x-tenant": "tenant-b" } });
+	setCommandConfigValuesEnabled(false);
+	try {
+		await models.refreshProvider("openai", "online-if-uncached");
+	} finally {
+		setCommandConfigValuesEnabled(true);
+	}
+	expect(wire.at("list-a.example").map(call => [call.key, call.tenant])).toEqual([[KEY_A, "tenant-b"]]);
+});
+
+test("a built-in list does not follow a non-HTTP redirect target", async () => {
+	const modelsPath = writeModels({ openai: { baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A, headers: TENANT_A } });
+	const start = `${ADDRESS_A}/models`;
+	const other = "file:///fixture/models";
+	const wire = listHarness(url =>
+		url.href === start ? new Response(null, { status: 302, headers: { location: other } }) : undefined,
+	);
+	await registry(modelsPath, wire.fetch).refreshProvider("openai", "online");
+	expect(wire.lists.map(call => call.url)).toEqual([start]);
+});
 
 test("B2b-file: a registration that moves the provider sends no models.yml header to the new address", async () => {
 	const modelsPath = writeModels({ openai: { baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A, headers: { ...TENANT_A } } });

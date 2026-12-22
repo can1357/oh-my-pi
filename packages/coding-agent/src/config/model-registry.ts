@@ -144,6 +144,7 @@ import {
 	isCommandConfigValue,
 	resolveConfigHeaders,
 	resolveConfigValue,
+	resolveModelListHeaders,
 } from "./resolve-config-value";
 import {
 	buildLlamaCppModel,
@@ -397,10 +398,17 @@ function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
 		let left = false;
 		for (let hop = 0; hop <= 20; hop++) {
 			const response = await fetchImpl(target, options);
-			const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
+			const { status } = response;
+			const location =
+				status === 301 || status === 302 || status === 303 || status === 307 || status === 308
+					? response.headers.get("location")
+					: null;
 			if (!location) return response;
 			const next = URL.parse(location, target);
-			if (!next) return response;
+			await response.body?.cancel();
+			if (!next || (next.protocol !== "http:" && next.protocol !== "https:")) {
+				throw new Error("invalid model list redirect");
+			}
 			if (!left && next.origin !== origin) {
 				left = true;
 				options = { ...options, headers: new Headers() };
@@ -997,7 +1005,7 @@ export class ModelRegistry {
 	 * Per provider, the address its runtime registrations set (none when none set one) and the headers
 	 * registered **for that address**, merged by name across registrations that keep it, as configured.
 	 * A list request to that address carries these and no header a registration set for an address the
-	 * provider has left (`#headersForAddress`).
+	 * provider has left (`#endpointListHeaders`).
 	 */
 	#runtimeAddressHeaders = new Map<string, { baseUrl?: string; headers: Record<string, string> }>();
 	// An endpoint override registered without models survives replacement of the
@@ -3105,8 +3113,8 @@ export class ModelRegistry {
 	 * Cache namespace of a provider that takes its roster from its endpoint. Its
 	 * discovery is authoritative, so a fresh roster answers for the whole cache
 	 * lifetime without a new request; the namespace therefore follows the
-	 * endpoint and its configured key and never answers for the vendor or for
-	 * another endpoint. `v3`: a stored list holds only what the endpoint listed
+	 * endpoint, configured key and configured header sources, rather than answering for another
+	 * account at the same address. `v3`: a stored list holds only what the endpoint listed
 	 * to the configured key, of every kind. A list a runtime key fetched is never
 	 * stored (`#createDescriptorModelManagerOptions`), and a `v2` row, which an
 	 * earlier build could write with one, is never read.
@@ -3116,12 +3124,17 @@ export class ModelRegistry {
 		// of the rows an earlier scope stored.
 		const apis =
 			providerId === "google" ? this.#endpointApis(providerId, this.#providerOverrides.get(providerId)) : undefined;
-		const tag = apis === undefined ? "endpoint-v3" : `endpoint-v3:apis=${[...apis].sort().join(",")}`;
+		const baseUrl =
+			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
+			this.#providerOverrides.get(providerId)?.baseUrl ??
+			"";
+		const headers = this.#endpointListHeaders(providerId, endpointAddress(baseUrl));
+		let tag = apis === undefined ? "endpoint-v3" : `endpoint-v3:apis=${[...apis].sort().join(",")}`;
+		if (headers) {
+			tag += `:headers=${Bun.hash(JSON.stringify(headers)).toString(36)}`;
+		}
 		return resolveEndpointModelCacheProviderId(namespace, tag, {
-			baseUrl:
-				this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
-				this.#providerOverrides.get(providerId)?.baseUrl ??
-				"",
+			baseUrl,
 			apiKey: this.#configuredApiKey(providerId),
 		});
 	}
@@ -5265,7 +5278,7 @@ export class ModelRegistry {
 
 	/**
 	 * `#discoveryFetch`, adding to each request bound for the origin of `baseUrl` the headers
-	 * configured **for that address** (`#headersForAddress`): that endpoint may answer its model list by
+	 * configured **for that address**: that endpoint may answer its model list by
 	 * them (an account tag), as it answers the model requests that carry them. A layer configured for
 	 * another address, such as a models.yml entry a runtime registration moved away from, contributes
 	 * none of its headers. A header the request sets itself (its credential) wins.
@@ -5284,9 +5297,11 @@ export class ModelRegistry {
 			if (URL.parse(url)?.origin !== origin) return bounded(input, init);
 			const headers = new Headers(input instanceof Request ? input.headers : undefined);
 			for (const [name, value] of new Headers(init?.headers)) headers.set(name, value);
-			for (const [name, value] of await this.#headersForAddress(providerId, address)) {
-				if (!headers.has(name)) headers.set(name, value);
-			}
+			await resolveModelListHeaders(
+				headers,
+				this.#endpointListHeaders(providerId, address),
+				init?.signal ?? undefined,
+			);
 			return await bounded(url, { ...init, headers });
 		};
 		return Object.assign(withHeaders, { preconnect: fetchImpl.preconnect });
@@ -5299,7 +5314,7 @@ export class ModelRegistry {
 	 * both do. Registrations that set no address of their own add their headers to the override's, as
 	 * before. A later layer's value wins over an earlier one's whatever the name's case.
 	 */
-	async #headersForAddress(providerId: string, address: string): Promise<Headers> {
+	#endpointListHeaders(providerId: string, address: string): Record<string, string> | undefined {
 		const file = this.#providerOverrides.get(providerId);
 		const at = (candidate: string | undefined): boolean =>
 			candidate !== undefined && endpointAddress(candidate) === address;
@@ -5308,12 +5323,14 @@ export class ModelRegistry {
 			recorded?.baseUrl === undefined
 				? [file?.headers, recorded?.headers]
 				: [at(file?.baseUrl) ? file?.headers : undefined, at(recorded.baseUrl) ? recorded.headers : undefined];
-		const merged = new Headers();
+		let headers: Record<string, string> | undefined;
 		for (const source of sources) {
-			const resolved = await createConfigHeaderResolver([source])?.();
-			for (const [name, value] of Object.entries(resolved ?? {})) merged.set(name, value);
+			if (!source) continue;
+			for (const [name, value] of Object.entries(source)) {
+				(headers ??= Object.create(null))[name.toLowerCase()] = value;
+			}
 		}
-		return merged;
+		return headers;
 	}
 
 	async #collectBuiltInModelManagerOptions(

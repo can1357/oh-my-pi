@@ -705,14 +705,15 @@ this list:
    and `supportsImageInput`; and the context length and capabilities that Ollama's `/api/show`
    reports. A listed model offered as any kind other than chat does not reason.
 
-- The roster is cached per endpoint and configured key, so it never answers for the vendor or
+- The roster is cached per endpoint, configured key and list headers, so it never answers for the vendor or
   for another endpoint. A first start with no cache and no answer offers the catalog. Once the
   endpoint has answered with a nonempty list, a failed refresh, or a restart while its list is
   down, keeps offering the last list it gave. An empty list is used until the next refresh and
   is not kept, so a transient empty answer recovers at once.
-- The cache row is named by the configured key reference. Without one (a key from `/login` or the
-  environment), every login at that endpoint shares one row, so a key whose endpoint lists other
-  models sees the shared list until a refresh asks the endpoint. A runtime key (`--api-key`,
+- The cache row is named by the configured key reference and list headers. Without a configured
+  key reference, logins with the same endpoint and header configuration share a row. Use
+  `omp models refresh` to fetch a list that needs a `!` header command. If a required command
+  fails, omp does not fetch an untagged list. A runtime key (`--api-key`,
   `keys.setRuntime`) is sent with the list request. Its list adds to the models already offered,
   including models restored from the configured key's cache. omp does not store the runtime
   key's list. If the pass gets no endpoint list, including when offline, it keeps the existing
@@ -724,8 +725,8 @@ this list:
   the CLI resolved at startup, including its one re-resolution when startup discovery lands; a later
   list does not change them. The one exception is the startup refinement (#10488):
   when the session starts before the first list lands, that first list re-describes its model once.
-- Changing the provider's `baseUrl` or configured key, at runtime or in models.yml, drops the
-  old endpoint's list and cancels its discovery. Cancellation stops new list requests and
+- Changing the provider's `baseUrl`, configured key or list headers drops the old list and cancels
+  its discovery. Cancellation stops new list requests and
   pending cache writes. It cannot undo a request already sent or a cache write already committed.
   The catalog is offered until the new endpoint answers. A running session keeps the address
   and headers its model was picked with until its next model pick or a restart; its next request
