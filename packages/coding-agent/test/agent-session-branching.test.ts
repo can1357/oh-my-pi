@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
@@ -129,7 +128,7 @@ describe("AgentSession branching", () => {
 		expect(imageAttachmentSource(editorImages![0]!)).toBeUndefined();
 	});
 
-	it("keeps approved-plan reference and live tool-roster notices on the branch when rewinding a prompt with preludes", async () => {
+	it("keeps the approved-plan reference and the live tool roster on the branch when rewinding a prompt with preludes", async () => {
 		const readTool = stubTool("read");
 		const bashTool = stubTool("bash");
 		const { session, sessionManager, mock } = harness.create({
@@ -176,11 +175,14 @@ describe("AgentSession branching", () => {
 		expect(afterRosterRewind).toContain("bash");
 		expect(afterRosterRewind).toContain("right-roster.png");
 		expect(afterRosterRewind).not.toContain("wrong-roster.png");
+		// Uncached replies leave the head free to fold: the rewound request declares bash itself, so no
+		// notice calls it not yet callable.
+		expect((mock.calls.at(-1)!.context.tools ?? []).map(tool => tool.name)).toEqual(["read", "bash"]);
 		expect(
 			sessionManager
 				.getBranch()
 				.some(entry => entry.type === "custom_message" && entry.customType === "tool-roster-notice"),
-		).toBe(true);
+		).toBe(false);
 	});
 
 	it("summarizes the abandoned prompt and its prelude, even when nothing precedes them", async () => {
@@ -215,9 +217,6 @@ describe("AgentSession branching", () => {
 		expect(sessionManager.getSessionId()).not.toBe(sourceId);
 		expect(session.agent.sessionId).toBe(sessionManager.getSessionId());
 		expect(session.agent.promptCacheKey).toBe(sourceId);
-		// Changing the request shape makes the inherited affinity useless; it falls back to the session id.
-		session.setThinkingLevel(ThinkingLevel.High);
-		expect(session.agent.promptCacheKey).toBeUndefined();
 	});
 
 	it("preserves an explicit title when branching before the first prompt", async () => {

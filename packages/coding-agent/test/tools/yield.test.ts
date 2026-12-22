@@ -112,11 +112,14 @@ describe("YieldTool", () => {
 
 		it("accepts one workpool item per yield and completes on the final item", async () => {
 			let items: Array<{ id: string; index: number }> = [];
-			const tool = makeTool(undefined, { getWorkPoolYieldItems: () => items });
-			expect(toRecord(tool.parameters).required).toEqual([]);
+			const tool = makeTool(undefined, { workPoolWorker: true, getWorkPoolYieldItems: () => items });
+			const idle = JSON.stringify(tool.parameters);
+			expect(toRecord(tool.parameters).required).toEqual(["key"]);
 
 			items = twoItems;
-			expect(toRecord(tool.parameters).required).toEqual(["key"]);
+			// A worker's schema is the pooled one for its whole life, batch active or not.
+			expect(JSON.stringify(tool.parameters)).toBe(idle);
+			expect(tool.description).toContain("Submit workpool items one per `yield` call");
 			const first = await tool.execute("pool-1", { key: 1, data: "one" });
 			expect(first.content).toEqual([{ type: "text", text: "Item 1 submitted. Remaining item(s): 2." }]);
 			expect(first.details).toMatchObject({ status: "success", type: ["review#1"], complete: undefined });
@@ -136,7 +139,7 @@ describe("YieldTool", () => {
 		});
 
 		it("keeps a failed item in the batch output and accepts its sibling", async () => {
-			const tool = makeTool(undefined, { getWorkPoolYieldItems: () => twoItems });
+			const tool = makeTool(undefined, { workPoolWorker: true, getWorkPoolYieldItems: () => twoItems });
 			const failed = await tool.execute("pool-failed", { key: 1, error: "review unavailable" });
 			expect(failed.details).toMatchObject({
 				status: "success",
@@ -157,7 +160,10 @@ describe("YieldTool", () => {
 		});
 
 		it("ends a workpool turn when its last item reports an error", async () => {
-			const tool = makeTool(undefined, { getWorkPoolYieldItems: () => [{ id: "review#1", index: 1 }] });
+			const tool = makeTool(undefined, {
+				workPoolWorker: true,
+				getWorkPoolYieldItems: () => [{ id: "review#1", index: 1 }],
+			});
 			const failed = await tool.execute("pool-final-error", { key: 1, error: "review unavailable" });
 			expect(failed.details).toMatchObject({
 				status: "success",
@@ -168,7 +174,10 @@ describe("YieldTool", () => {
 		});
 
 		it("keeps the workpool key in data/error conflict resend guidance", async () => {
-			const tool = makeTool(undefined, { getWorkPoolYieldItems: () => [{ id: "review#2", index: 2 }] });
+			const tool = makeTool(undefined, {
+				workPoolWorker: true,
+				getWorkPoolYieldItems: () => [{ id: "review#2", index: 2 }],
+			});
 			const submission = tool.execute("pool-conflict", { key: 2, data: { ok: true }, error: "boom" });
 			await expect(submission).rejects.toThrow("workpool yield requires exactly one of data or error");
 			await expect(submission).rejects.toThrow('{"key":2,"data":<your output>}');

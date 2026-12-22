@@ -3,6 +3,7 @@ import { feedback } from "../modes/view-model/chrome/status-notice";
 import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
+import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import {
@@ -44,7 +45,13 @@ import { parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
 import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./builtin-completions";
-import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
+import type {
+	GoalCommandResult,
+	SlashCommandResult,
+	SlashCommandRuntime,
+	SlashCommandSpec,
+	TuiSlashCommandRuntime,
+} from "./types";
 import { cfgComputerEnabled, cfgRatchetEnabled } from "../tools/settings";
 import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
 import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings";
@@ -136,6 +143,26 @@ function modelAutocompleteDescription(runtime: TuiSlashCommandRuntime): string {
 	return model ? `Model: ${model.provider}/${model.id}` : "Model: none selected";
 }
 
+const PLAN_YOLO_REFUSAL = "Plan mode is unavailable in a --plan-yolo session.";
+
+/**
+ * Why a text-mode host cannot enter plan mode now, or `undefined` when it can.
+ *
+ * @param session the session that would enter plan mode
+ * @returns the refusal shown to the user, if any
+ */
+function planModeRefusal(
+	session: Pick<AgentSession, "settings" | "restrictToolNames" | "getGoalModeState" | "planYoloConfigured">,
+): string | undefined {
+	if (!cfgPlanEnabled.get(session.settings)) return "Plan mode is disabled. Enable it in settings (plan.enabled).";
+	// `--plan-yolo` approves its own plan; explicit plan mode would lose its approval to it.
+	if (session.planYoloConfigured) return PLAN_YOLO_REFUSAL;
+	// Plan mode ends with `propose`, which a --no-tools session does not register.
+	if (session.restrictToolNames) return "Plan mode is unavailable in a --no-tools session.";
+	if (session.getGoalModeState()) return "Exit goal mode first.";
+	return undefined;
+}
+
 /** TUI handler for a mode command that takes its whole draft as the mode's prompt. */
 function draftModeHandler(
 	run: (
@@ -187,14 +214,13 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 				const legacyUltra = name === "fast" && arg === "ultra";
 				const ultra = name === "ultrafast" || legacyUltra;
 				const tier = legacyUltra ? "Ultrafast" : label;
-				const ultrafastEnabled = session.isUltrafastModeEnabled();
+				const model = session.model;
 				const enabled = speedTierEnabled(session, ultra);
 				const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
 				if (enable === undefined) return undefined;
 				const applied = ultra
-					? (!enable && !ultrafastEnabled) || session.setUltrafastMode(enable)
+					? (!enable && (!model || serviceTierFamily(model) !== "openai")) || session.setUltrafastMode(enable)
 					: session.setFastMode(enable);
-				const model = session.model;
 				if (!applied) {
 					let error = `${tier} is unavailable for ${model?.id ?? "the current model"}.`;
 					if (ultra && model && realizesServiceTierSetting("priority", model)) {
@@ -332,6 +358,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "plan",
 		description: "Toggle plan mode (agent plans before executing)",
 		inlineHint: "[prompt]",
+		acpInputHint: "[on|off|prompt]",
+		hostFeature: "plan",
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgPlanEnabled.get(runtime.ctx.settings)) return "Plan: disabled in settings";
@@ -343,6 +371,33 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (runtime.ctx.preciseModeEnabled) return "Plan: blocked by precise mode";
 			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Plan: blocked by goal mode";
 			return "Plan: off";
+		},
+		handle: async (command, runtime) => {
+			const { session, setPlanMode } = runtime;
+			if (!setPlanMode) return usage("Plan mode is not available in this mode.", runtime);
+
+			// `on` and `off` set the mode, so a repeated request never flips it back; a bare `/plan` toggles.
+			const args = command.args.trim();
+			const verb = args.toLowerCase();
+			const planning = session.getPlanModeState()?.enabled === true;
+			let enable = true;
+			if (verb === "off") enable = false;
+			else if (args === "") enable = !planning;
+
+			// Entering checks what the TUI checks; leaving works unless `--plan-yolo` owns the plan mode.
+			if (enable && !planning) {
+				const refusal = planModeRefusal(session);
+				if (refusal) return usage(refusal, runtime);
+				await setPlanMode(true);
+			} else if (!enable && planning) {
+				// `--plan-yolo` leaves plan mode on its own approval and restores the tools it saved.
+				if (session.planYoloConfigured) return usage(PLAN_YOLO_REFUSAL, runtime);
+				await setPlanMode(false);
+			}
+
+			// `/plan <task>` plans that task once plan mode is on.
+			if (args !== "" && verb !== "on" && verb !== "off") return { prompt: args };
+			await runtime.output(enable ? "Plan mode on." : "Plan mode off.");
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePlanModeCommand(prompt, input)),
 	},
@@ -398,6 +453,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 		inlineHint: "[objective]",
 		allowArgs: true,
+		hostFeature: "goal",
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
 			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
@@ -405,6 +461,18 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (runtime.ctx.preciseModeEnabled) return "Goal: blocked by precise mode";
 			const state = runtime.ctx.session.getGoalModeState();
 			return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
+		},
+		// Hosts with a goal controller (RPC) own the goal; the handler reports and forwards the first turn's prompt.
+		handle: async (command, runtime) => {
+			if (!runtime.runGoalCommand) return usage("Goal mode is not available in this mode.", runtime);
+			let result: GoalCommandResult;
+			try {
+				result = await runtime.runGoalCommand(command.args);
+			} catch (error) {
+				return usage(errorMessage(error), runtime);
+			}
+			if (result.message) await runtime.output(result.message);
+			if (result.prompt) return { prompt: result.prompt };
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGoalModeCommand(prompt, input)),
 	},
@@ -414,6 +482,16 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Have the agent interview you in chat, then set up goal mode",
 		inlineHint: "[rough objective]",
 		allowArgs: true,
+		hostFeature: "goal",
+		// The host exposes the goal tool; the kickoff then runs as the prompt, as `/ratchet` does.
+		handle: async (command, runtime) => {
+			if (!runtime.startGuidedGoal) return usage("Goal mode is not available in this mode.", runtime);
+			try {
+				return { prompt: await runtime.startGuidedGoal(command.args) };
+			} catch (error) {
+				return usage(errorMessage(error), runtime);
+			}
+		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGuidedGoalCommand(prompt, input)),
 	},
 	{
@@ -422,7 +500,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		get description() {
 			return `Toggle loop mode. While enabled, the next prompt you send re-submits after every yield. Bound it with a count/duration, or gate it with \`--until '<cmd>'\` / \`--while '<cmd>'\` — the command's exit status decides whether the next iteration runs. ${formatKeyHint("escape")} suspends the ongoing loop. While a loop runs, typed messages steer it once; /loop <prompt> replaces its prompt and a bare /loop disables it.`;
 		},
+		acpDescription:
+			"Toggle loop mode: re-send the next prompt after every yield, bounded by a count or duration or gated by a --while/--until command. Abort pauses the loop; /loop off ends it.",
 		inlineHint: "[count|duration] [--while|--until '<cmd>'] [prompt]",
+		acpInputHint: "[off] [count|duration] [--while|--until '<cmd>'] [prompt]",
+		hostFeature: "loop",
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!runtime.ctx.loopModeEnabled) return "Loop: off";
@@ -434,6 +516,14 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (bounds.length > 0) return `Loop: on (${bounds.join(", ")})`;
 			if (runtime.ctx.loopPrompt) return "Loop: on (repeating prompt)";
 			return "Loop: on (waiting for next prompt)";
+		},
+		// Hosts that run loops (RPC) own their state; the handler only reports and forwards the first prompt.
+		handle: async (command, runtime) => {
+			if (!runtime.runLoopCommand) return usage("Loop mode is not available in this mode.", runtime);
+			const result = runtime.runLoopCommand(command.args);
+			if ("error" in result) return usage(result.error, runtime);
+			if (result.message) await runtime.output(result.message);
+			if (result.prompt) return { prompt: result.prompt };
 		},
 		handleTui: async (command, runtime) => {
 			const prompt = await runtime.ctx.handleLoopCommand(command.args);
@@ -558,7 +648,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime =>
-			`Skill listing: ${cfgSkillful.get(runtime.ctx.session.settings) ? "on" : "off"}`,
+			`Skill listing: ${cfgSkillful.get(runtime.ctx.viewSession.settings) ? "on" : "off"}`,
 		...replyHandlers("Usage: /skillful [on|off|status]", async (args, session, _settings, tui) => {
 			const arg = args.trim().toLowerCase();
 			if (arg === "status") {
@@ -586,7 +676,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime =>
-			`Extended context: ${cfgExtendedContext.get(runtime.ctx.settings) ? "on" : "off"}`,
+			`Extended context: ${cfgExtendedContext.get(runtime.ctx.viewSession.settings) ? "on" : "off"}`,
 		...replyHandlers("Usage: /extended-context [on|off|status]", (args, _session, settings) => {
 			const arg = args.trim().toLowerCase();
 			const current = cfgExtendedContext.get(settings);
@@ -652,6 +742,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "prewalk",
 		description: "Arm, restart, or cancel a one-shot model handoff",
 		allowArgs: true,
+		allowFileArgs: false,
 		acpDescription: "Arm, restart, or cancel prewalk",
 		acpInputHint: "[into] | restart [from] [into] | off",
 		subcommands: subcommands({

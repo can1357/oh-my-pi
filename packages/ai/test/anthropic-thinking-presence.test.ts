@@ -67,14 +67,17 @@ function assistantBlocks(
 }
 
 describe("Anthropic thinking-presence replay (DeepSeek strict validator)", () => {
-	it("leaves turns before the last user prompt untouched", () => {
-		const turns = assistantBlocks([
-			makeUser("first"),
-			makeAssistant([{ type: "text", text: "answer" }], "stop"),
+	it("keeps a padded turn's bytes once a newer user prompt arrives", () => {
+		const history: Message[] = [makeUser("first"), makeAssistant([{ type: "text", text: "answer" }], "stop")];
+		const [sent] = assistantBlocks(history);
+		const [resent, later] = assistantBlocks([
+			...history,
 			makeUser("second"),
 			makeAssistant([{ type: "text", text: "later" }], "stop"),
 		]);
-		expect(turns).toEqual([[{ type: "text", text: "answer" }], [padding, { type: "text", text: "later" }]]);
+		expect(sent).toEqual([padding, { type: "text", text: "answer" }]);
+		expect(JSON.stringify(resent)).toBe(JSON.stringify(sent));
+		expect(later).toEqual([padding, { type: "text", text: "later" }]);
 	});
 
 	it("pads every in-window turn of a multi-step tool loop", () => {

@@ -1,4 +1,4 @@
-import type { Agent, AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentMessage, type Tokenizer, tokenizerEncodingForModel } from "@oh-my-pi/pi-agent-core";
 import {
 	calculatePromptTokens,
 	findTranscriptUsageAnchor,
@@ -12,6 +12,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 
 import type { ContextUsage } from "../extensibility/extensions/types";
+import { RemoteUsage } from "../thread/services/auth-remote";
 import {
 	computeNonMessageBreakdown,
 	computeNonMessageTokens,
@@ -114,6 +115,20 @@ export class SessionStatsTracker {
 			sourceRevision: session.settings?.revision,
 			pruneDescriptions: session.agent?.prunesToolDescriptions?.(session.model),
 		});
+	}
+
+	/**
+	 * Whether `assistant`'s provider-reported prompt tokens are in `tokenizer`'s
+	 * units. A turn billed under another encoding (o200k before a switch to a
+	 * Claude model) measures the same history in different tokens, often 1.5×
+	 * apart on code, so usage counts locally until the new model reports its own.
+	 * An unresolvable billing model keeps the anchor: unknown is not different.
+	 */
+	#sharesEncoding(assistant: AssistantMessage, tokenizer: Tokenizer): boolean {
+		const active = this.#host.agent.state.model;
+		if (assistant.provider === active?.provider && assistant.model === active.id) return true;
+		const billed = this.#host.modelRegistry.find(assistant.provider, assistant.model);
+		return billed === undefined || tokenizerEncodingForModel(billed) === tokenizer.encoding;
 	}
 
 	/**
@@ -325,7 +340,8 @@ export class SessionStatsTracker {
 		const useAnchor =
 			anchorAssistant !== undefined &&
 			anchorIndex !== -1 &&
-			(!pending || (anchorIndex >= pending.cutoffCount && anchorEpoch >= pending.epoch));
+			(!pending || (anchorIndex >= pending.cutoffCount && anchorEpoch >= pending.epoch)) &&
+			this.#sharesEncoding(anchorAssistant, tokenizer);
 		if (useAnchor && anchorAssistant) {
 			anchored = true;
 			usedTokens = this.#anchoredUsedTokens(
@@ -352,7 +368,7 @@ export class SessionStatsTracker {
 
 		if (!anchored && !pending && branchEntries.length === 0) {
 			const liveAnchor = findTranscriptUsageAnchor(activeMessages);
-			if (liveAnchor) {
+			if (liveAnchor && this.#sharesEncoding(liveAnchor.message, tokenizer)) {
 				usedTokens = this.#anchoredUsedTokens(
 					correctedPromptTokens(liveAnchor.message),
 					liveAnchor.message.contextSnapshot ?? current,
@@ -493,15 +509,19 @@ export class SessionStatsTracker {
 		});
 	}
 
-	/** Records provider usage headers against the active session account. */
+	/** Records provider usage headers against the credential that signed the request. */
 	ingestProviderUsageHeaders(response: ProviderResponseMetadata, model?: Model): void {
 		const provider = model?.provider;
 		if (!provider) return;
-		this.#host.modelRegistry.authStorage.usage.ingestHeaders(provider, response.headers, {
+		const { usage } = this.#host.modelRegistry.authStorage;
+		const options = {
 			sessionId: this.#host.agent.sessionId,
 			baseUrl: this.#host.modelRegistry.getProviderBaseUrl?.(provider),
 			responseStatus: response.status,
-		});
+			credentialId: response.credentialId,
+		};
+		if (usage instanceof RemoteUsage) usage.recordHeaders(provider, response.headers, options);
+		else usage.ingestHeaders(provider, response.headers, options);
 	}
 }
 

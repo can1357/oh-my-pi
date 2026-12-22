@@ -3,8 +3,7 @@ import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Ellipsis } from "@oh-my-pi/pi-natives";
 import { expandWindowsLongPath, getWindowsShortPath } from "@oh-my-pi/pi-natives/path";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
-import { pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
+import { flattenLine, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import { stripInlineMarkdown } from "../plan-mode/plan-toc";
 import { replaceTabs, truncateToWidth } from "./text-width";
 

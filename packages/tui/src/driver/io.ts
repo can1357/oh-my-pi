@@ -63,7 +63,7 @@ export interface TerminalInput extends Pick<
 	"columns" | "rows" | "capabilities" | "start" | "onInput" | "onResize" | "onCapabilities" | "setTitle"
 > {
 	readonly identity: TerminalIdentity;
-	/** Quiesce input and consume trailing replies in raw mode before a graceful or fatal handoff. */
+	/** Quiesce input, request a bounded output flush, then consume trailing replies in raw mode. */
 	drainInput?(flush: () => Promise<void>): Promise<void>;
 	/** Restore sequence for terminal input modes (cached after stop). */
 	restoreSequence?(options?: { readonly idempotentOnly?: boolean }): string;
@@ -80,6 +80,11 @@ export interface TerminalInput extends Pick<
 	queryCursor(): Promise<{ readonly row: number; readonly col: number } | null>;
 	/** `sequence` wrapped so it reaches the outer terminal through the multiplexer. */
 	passthrough(sequence: string): string;
+	/**
+	 * Ask whether the terminal loads kitty images from our files, naming the PNG at `path`; false
+	 * when it refuses, does not answer, or is not asked (see `kittyFilesProbeable`).
+	 */
+	queryKittyFile?(path: string): Promise<boolean>;
 	/** Show or clear the terminal's progress indicator (OSC 9;4). */
 	setProgress(active: boolean): void;
 	/** Set the hardware cursor's shape; a stop hands the user's own back. */

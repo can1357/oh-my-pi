@@ -521,6 +521,7 @@ describe("workpool yields under the forced last reminder", () => {
 			settings: Settings.isolated({ "lsp.enabled": false, "edit.mode": "replace", "edit.enforceSeenLines": false }),
 			...(workPoolItems > 0
 				? {
+						workPoolWorker: true,
 						getWorkPoolYieldItems: () =>
 							Array.from({ length: workPoolItems }, (_, i) => ({ id: `p#${i + 1}`, index: i + 1 })),
 					}
