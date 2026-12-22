@@ -2665,6 +2665,96 @@
 			],
 			"description": "Outcome of every `goal` op; both fields are null when the session has no goal."
 		},
+		"LoopIterationsLimit": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "iterations"
+				},
+				"initial": {
+					"type": "integer"
+				},
+				"remaining": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"kind",
+				"initial",
+				"remaining"
+			],
+			"description": "A loop bounded by a count of automatic iterations."
+		},
+		"LoopDurationLimit": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "duration"
+				},
+				"durationMs": {
+					"type": "integer"
+				},
+				"deadlineMs": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"kind",
+				"durationMs",
+				"deadlineMs"
+			],
+			"description": "A loop bounded by time; `deadlineMs` is epoch milliseconds."
+		},
+		"LoopLimit": {
+			"anyOf": [
+				{
+					"$ref": "#/$defs/LoopIterationsLimit"
+				},
+				{
+					"$ref": "#/$defs/LoopDurationLimit"
+				}
+			],
+			"description": "A loop's budget, discriminated by `kind`: iterations left, or a deadline."
+		},
+		"LoopCondition": {
+			"type": "object",
+			"properties": {
+				"command": {
+					"type": "string"
+				},
+				"until": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"command",
+				"until"
+			],
+			"description": "`--while`/`--until` gate: `until` continues while the command fails, otherwise while it succeeds."
+		},
+		"LoopState": {
+			"type": "object",
+			"properties": {
+				"state": {
+					"enum": [
+						"waiting",
+						"running",
+						"paused"
+					],
+					"type": "string"
+				},
+				"limit": {
+					"$ref": "#/$defs/LoopLimit"
+				},
+				"condition": {
+					"$ref": "#/$defs/LoopCondition"
+				}
+			},
+			"required": [
+				"state"
+			],
+			"description": "Loop mode: `waiting` for its first prompt, `running` its prompt, or `paused` until the next host prompt."
+		},
 		"SlowModeScope": {
 			"enum": [
 				"session",
@@ -2969,6 +3059,18 @@
 						}
 					],
 					"description": "Current goal mode; null when the session has no goal.",
+					"default": null
+				},
+				"loop": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/LoopState"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Loop mode; null when off. `/loop` switches it.",
 					"default": null
 				}
 			},
@@ -4797,6 +4899,25 @@
 				"type"
 			]
 		},
+		"TodoUpdatedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "todo_updated"
+				},
+				"phases": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/TodoPhase"
+					}
+				}
+			},
+			"required": [
+				"type",
+				"phases"
+			],
+			"description": "The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result."
+		},
 		"IrcMessageEvent": {
 			"type": "object",
 			"properties": {
@@ -5005,6 +5126,9 @@
 				},
 				{
 					"$ref": "#/$defs/TodoAutoClearEvent"
+				},
+				{
+					"$ref": "#/$defs/TodoUpdatedEvent"
 				},
 				{
 					"$ref": "#/$defs/IrcMessageEvent"
@@ -5474,6 +5598,26 @@
 			],
 			"description": "Full accumulated draft preview; replaces the previous preview for this capture."
 		},
+		"DictationLevelsEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "dictation_levels"
+				},
+				"captureId": {
+					"type": "string"
+				},
+				"level": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"type",
+				"captureId",
+				"level"
+			],
+			"description": "Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends."
+		},
 		"DictationEndEvent": {
 			"type": "object",
 			"properties": {
@@ -5552,6 +5696,29 @@
 				"text"
 			],
 			"description": "Output of a builtin slash command."
+		},
+		"LoopUpdatedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "loop_updated"
+				},
+				"loop": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/LoopState"
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"type",
+				"loop"
+			],
+			"description": "Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`)."
 		},
 		"SessionInfoUpdateEvent": {
 			"type": "object",
@@ -6676,6 +6843,9 @@
 					"$ref": "#/$defs/DictationTranscriptEvent"
 				},
 				{
+					"$ref": "#/$defs/DictationLevelsEvent"
+				},
+				{
 					"$ref": "#/$defs/DictationEndEvent"
 				},
 				{
@@ -6692,6 +6862,9 @@
 				},
 				{
 					"$ref": "#/$defs/ConfigUpdateEvent"
+				},
+				{
+					"$ref": "#/$defs/LoopUpdatedEvent"
 				},
 				{
 					"$ref": "#/$defs/RpcFrameErrorEvent"
