@@ -2,12 +2,21 @@
 
 ## [Unreleased]
 
-### Breaking Changes
+## [19.8.8] - 2026-12-21
 
-- `AgentState.model` is now typed `Model | undefined` (an agent can start or be put on no model), `Agent.setModel` accepts `undefined`, and `Agent.requireModel()` returns the model or throws `No model configured` ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko))
 ### Fixed
 
-- Fixed OpenAI remote compaction missing the prompt cache after history quoted reasoning tags or edit headers: the compaction request now replays history exactly as normal turns send it
+- Anthropic server compaction at xhigh or max effort now leaves enough output room for the longer summaries Claude Opus 5.6 writes, so they are no longer cut off or missing
+
+## [19.8.7] - 2026-12-21
+
+### Breaking Changes
+
+- Agents can now start without a model, and `Agent.setModel(undefined)` clears the current model. Callers must handle `undefined` when reading `AgentState.model`, or use `Agent.requireModel()` to get the model or throw a `No model configured` error ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
+
+### Fixed
+
+- Fixed an OpenAI prompt cache miss during remote compaction when conversation history quoted reasoning tags or edit headers.
 
 ## [19.8.5] - 2026-12-20
 

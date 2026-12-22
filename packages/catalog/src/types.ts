@@ -793,6 +793,23 @@ export interface AnthropicCompat {
 	 */
 	supportsThinkingDisplayUpdates?: boolean;
 	/**
+	 * Whether the endpoint accepts `thinking.display: "titles"` (beta
+	 * `thinking-display-titles-2026-12-01`), which streams short status titles
+	 * in place of each thinking block's summary.
+	 */
+	supportsThinkingDisplayTitles?: boolean;
+	/**
+	 * Whether the model withholds each thinking summary until that block's
+	 * reasoning ends and sends empty `thinking_delta` events meanwhile. The
+	 * stream watchdog then counts those events as progress.
+	 */
+	sendsThinkingHeartbeat?: boolean;
+	/**
+	 * Whether strict tool schemas have no limit on optional and union-typed
+	 * parameters (Claude models later than 5.5).
+	 */
+	uncappedStrictSchemas?: boolean;
+	/**
 	 * Whether the endpoint accepts `thinking.block_binding` and reports
 	 * `input_transformations` under the thinking-binding-controls beta.
 	 */
@@ -922,10 +939,11 @@ export interface AnthropicCompat {
 	stripThinkingHistory?: boolean;
 	/**
 	 * Wire form of a disabled-thinking turn: omit the field, send
-	 * `{ type: "disabled" }`, keep adaptive thinking, or send
-	 * `{ type: "between_tools" }`. Unset keeps the direct-provider behavior.
+	 * `{ type: "disabled" }`, keep adaptive thinking, send
+	 * `{ type: "between_tools" }`, or omit the field and pin effort to `low` for a
+	 * model that always thinks. Unset keeps the direct-provider behavior.
 	 */
-	disabledThinking?: "omit" | "disabled" | "adaptive" | "between-tools";
+	disabledThinking?: "omit" | "disabled" | "adaptive" | "between-tools" | "low-effort";
 	/** The model is a fast-mode SKU: send `speed: "fast"` with the fast-mode beta. Default: false. */
 	fastMode?: boolean;
 	/**
