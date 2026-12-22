@@ -270,7 +270,7 @@ describe("discarded speculative launch", () => {
 describe("speculative launch authorization", () => {
 	it("allows launches only under auto-allow approval without lifecycle handlers", async () => {
 		const launch = { tool: { name: "task", approval: "exec" as const }, toolCall, args: { context: "ctx" } };
-		const authorize = (approvalMode: string, handlers: boolean) => {
+		const authorize = (approvalMode: string, handler?: string) => {
 			const settings = Settings.isolated({ "tools.approvalMode": approvalMode });
 			const session = {
 				cwd: "/tmp",
@@ -280,12 +280,13 @@ describe("speculative launch authorization", () => {
 				settings,
 			};
 			return createSpeculativeToolExecutionConfig(settings, session, {
-				hasHandlers: event => handlers && event === "tool_call",
+				hasHandlers: event => event === handler,
 			}).host?.authorizeLaunch(launch);
 		};
 
-		expect(await authorize("yolo", false)).toMatchObject({ allowed: true });
-		expect(await authorize("yolo", true)).toMatchObject({ allowed: false });
-		expect(await authorize("always-ask", false)).toMatchObject({ allowed: false });
+		expect(await authorize("yolo")).toMatchObject({ allowed: true });
+		expect(await authorize("yolo", "tool_call")).toMatchObject({ allowed: false });
+		expect(await authorize("yolo", "tool_call_final")).toMatchObject({ allowed: false });
+		expect(await authorize("always-ask")).toMatchObject({ allowed: false });
 	});
 });

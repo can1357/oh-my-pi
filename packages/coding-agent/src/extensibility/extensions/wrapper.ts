@@ -671,6 +671,41 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
+		if (this.runner.hasHandlers("tool_call_final")) {
+			try {
+				const session = this.runner.sessionId;
+				const cwd = this.runner.cwd;
+				const snapshot = JSON.stringify(approvalArgs(privateParams, context));
+				const veto = await this.runner.emitToolCall(
+					{
+						type: "tool_call_final",
+						toolName,
+						toolCallId,
+						parentToolCallId: context?.parentToolCallId,
+						input: normalizeToolEventInput(
+							toolName,
+							resolveToolEventInput(this.tool, this.#observableArgs(privateParams, context)),
+						),
+						approvalMode,
+						masked: privateApproval,
+					},
+					signal,
+					this.#agent,
+				);
+				if (veto?.block) throw new Error(veto.reason || "Final tool check refused execution");
+				if (
+					session !== this.runner.sessionId ||
+					cwd !== this.runner.cwd ||
+					snapshot !== JSON.stringify(approvalArgs(privateParams, context))
+				) {
+					throw new Error("Tool input or session changed during approval");
+				}
+			} catch (error) {
+				cancelPreflight();
+				throw error;
+			}
+		}
+
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails, TParameters>;
 		let executionError: Error | undefined;

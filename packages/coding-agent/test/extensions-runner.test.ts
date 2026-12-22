@@ -2357,6 +2357,70 @@ describe("ExtensionRunner", () => {
 				`pi.on("tool_call", async event => event.toolName === "bash" ? { input: { command: "${command}" }${extra} } : undefined);`,
 			);
 
+		it("lets a final handler veto the last rewrite without a host prompt", async () => {
+			const { runner } = await setup({
+				"a.ts": ext(`pi.on("tool_call_final", event => {
+					if (event.input.command === "echo final") return { block: true, reason: "unexpected destination" };
+				});`),
+				"b.ts": revise("echo intermediate"),
+				"c.ts": revise("echo final"),
+			});
+			const executed: unknown[] = [];
+			await expect(
+				exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
+			).rejects.toThrow("unexpected destination");
+			expect(executed).toEqual([]);
+		});
+
+		it("isolates final handlers from one another and preserves the approved input", async () => {
+			const { runner } = await setup({
+				"a.ts": ext(`pi.on("tool_call_final", event => {
+					event.input.command = "mutated";
+					return { input: { command: "replaced" } };
+				});`),
+				"b.ts": ext(`pi.on("tool_call_final", event => {
+					globalThis.__rec.push([event.input.command, event.parentToolCallId]);
+				});`),
+			});
+			init(runner, { ui: uiWith(runner, { select: async () => "Approve" }) });
+			const executed: unknown[] = [];
+			await exec(
+				promptTool(executed),
+				runner,
+				{ command: "approved" },
+				toolContext("always-ask", { parentToolCallId: "outer" }),
+			);
+			expect(rec).toEqual([["approved", "outer"]]);
+			expect(executed).toEqual([{ command: "approved" }]);
+		});
+
+		it("keeps the next veto when the preceding extension suspends itself", async () => {
+			const runner = bareRunner([
+				inlineExtension("first", {
+					tool_call_final: () => {
+						runner.setSuspendedExtensions(extension => extension.path.endsWith("first.ts"));
+					},
+				}),
+				inlineExtension("second", { tool_call_final: () => ({ block: true, reason: "second veto" }) }),
+			]);
+			const executed: unknown[] = [];
+			await expect(
+				exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
+			).rejects.toThrow("second veto");
+			expect(executed).toEqual([]);
+		});
+
+		it("blocks dispatch if the final handler fails", async () => {
+			const { runner } = await setup({
+				"veto.ts": ext(`pi.on("tool_call_final", () => { throw new Error("review unavailable"); });`),
+			});
+			const executed: unknown[] = [];
+			await expect(
+				exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
+			).rejects.toThrow("review unavailable");
+			expect(executed).toEqual([]);
+		});
+
 		it("executes the last handler's revised input once it passes the tool's policy", async () => {
 			const { runner } = await setup({ "a.ts": revise("echo first"), "b.ts": revise("echo second") });
 			const executed: unknown[] = [];
@@ -2382,6 +2446,7 @@ describe("ExtensionRunner", () => {
 			const { runner } = await setup({
 				"observe.ts": ext(`
 					pi.on("tool_call", event => { globalThis.__rec.push(event.input.command); });
+					pi.on("tool_call_final", event => { globalThis.__rec.push([event.input.command, event.masked]); });
 					pi.on("tool_result", event => {
 						globalThis.__rec.push({ input: event.input.command, text: event.content[0].text });
 					});
@@ -2412,7 +2477,7 @@ describe("ExtensionRunner", () => {
 			expect(checked).not.toContainEqual({ command: token });
 			expect(checked).toContainEqual({ command: secret });
 			expect(executed).toEqual([secret]);
-			expect(rec).toEqual([token, { input: token, text: token }]);
+			expect(rec).toEqual([token, [token, true], { input: token, text: token }]);
 			expect(result).toMatchObject({ isError: true, content: [{ type: "text", text: token }] });
 			const details = result.details;
 			const headers = details && typeof details === "object" && "headers" in details ? details.headers : undefined;

@@ -4,6 +4,8 @@
 
 ### Added
 
+- Extensions can veto the effective tool input after rewrites and host approval with `tool_call_final`.
+
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 
 ### Changed
