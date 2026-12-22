@@ -7,7 +7,9 @@ import type {
 	FetchImpl,
 	Model,
 	OpenAIResponseInclude,
+	RawSseEvent,
 } from "@oh-my-pi/pi-ai/types";
+import { clearGitLabDuoDirectAccessCache, getGitLabDuoModels } from "@oh-my-pi/pi-ai/providers/gitlab-duo";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { createCodexTestToken } from "./helpers/tai5";
 import { sseResponse } from "./helpers/uai5";
@@ -39,6 +41,58 @@ function anthropicSseResponse(text: string): Response {
 		.map(([event, fields]) => `event: ${event}\ndata: ${JSON.stringify({ type: event, ...fields })}\n\n`)
 		.join("");
 	return new Response(body, { headers: { "content-type": "text/event-stream" } });
+}
+
+async function expectTerminalDrain(
+	model: Model<Api>,
+	body: string,
+	isTerminal: (event: RawSseEvent) => boolean,
+	tail = "",
+): Promise<void> {
+	const terminalSeen = Promise.withResolvers<void>();
+	const releaseTail = Promise.withResolvers<void>();
+	const encoder = new TextEncoder();
+	const fetch: FetchImpl = async () => {
+		const stream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(encoder.encode(body));
+				void releaseTail.promise.then(() => {
+					if (tail) controller.enqueue(encoder.encode(tail));
+					controller.close();
+				});
+			},
+		});
+		return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+	};
+	const completion = completeSimple(model, context, {
+		apiKey: "test-key",
+		fetch,
+		waitForTerminalDrain: true,
+		onSseEvent: event => {
+			if (isTerminal(event)) terminalSeen.resolve();
+		},
+	});
+	await terminalSeen.promise;
+	try {
+		const state = await Promise.race([completion.then(() => "settled"), Bun.sleep(20).then(() => "draining")]);
+		expect(state).toBe("draining");
+	} finally {
+		releaseTail.resolve();
+	}
+	expect((await completion).stopReason).toBe("stop");
+}
+
+function completionsSseBody(text: string): string {
+	const chunk = (choices: unknown[], usage?: object) =>
+		`data: ${JSON.stringify({ id: "chat_test", object: "chat.completion.chunk", choices, usage })}\n\n`;
+	return (
+		chunk([{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }]) +
+		chunk([{ index: 0, delta: {}, finish_reason: "stop" }], {
+			prompt_tokens: 3,
+			completion_tokens: 1,
+			total_tokens: 4,
+		})
+	);
 }
 
 function responsesSseResponse(text = "ok"): Response {
@@ -80,6 +134,7 @@ describe("mapOptionsForApi option forwarding", () => {
 	});
 
 	afterEach(() => {
+		clearGitLabDuoDirectAccessCache();
 		for (const key of ISOLATED_ENV_KEYS) {
 			const previous = savedEnv[key];
 			if (previous === undefined) delete Bun.env[key];
@@ -137,6 +192,47 @@ describe("mapOptionsForApi option forwarding", () => {
 		expect(result.content).toEqual([{ type: "text", text: "Resumed on fallback" }]);
 	});
 
+	it("honors waitForTerminalDrain through completeSimple on Anthropic", async () => {
+		const model = buildModel({
+			id: "claude-opus-4-8",
+			name: "Claude Opus 4.8",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl: LOOPBACK_ORIGIN,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 16_384,
+		});
+		await expectTerminalDrain(
+			model,
+			await anthropicSseResponse("ok").text(),
+			event => event.event === "message_stop",
+		);
+	});
+
+	it("honors waitForTerminalDrain through completeSimple on OpenAI Completions", async () => {
+		const model = buildModel({
+			id: "gpt-4o-mini",
+			name: "GPT-4o Mini",
+			api: "openai-completions",
+			provider: "openai",
+			baseUrl: `${LOOPBACK_ORIGIN}/v1`,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 16_384,
+		});
+		await expectTerminalDrain(
+			model,
+			completionsSseBody("ok"),
+			event => event.data.includes('"finish_reason":"stop"'),
+			"data: [DONE]\n\n",
+		);
+	});
+
 	it.each([
 		{
 			label: "openai-responses",
@@ -152,7 +248,7 @@ describe("mapOptionsForApi option forwarding", () => {
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow: 400_000,
 				maxTokens: 128_000,
-			}) as Model<Api>,
+			}),
 		},
 		{
 			label: "azure-openai-responses",
@@ -168,7 +264,7 @@ describe("mapOptionsForApi option forwarding", () => {
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow: 400_000,
 				maxTokens: 128_000,
-			}) as Model<Api>,
+			}),
 		},
 		{
 			label: "openai-codex-responses",
@@ -185,7 +281,7 @@ describe("mapOptionsForApi option forwarding", () => {
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow: 128_000,
 				maxTokens: 128_000,
-			}) as Model<Api>,
+			}),
 		},
 		{
 			label: "openrouter responses",
@@ -201,23 +297,55 @@ describe("mapOptionsForApi option forwarding", () => {
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow: 400_000,
 				maxTokens: 128_000,
-			}) as Model<Api>,
+			}),
 		},
-	])("forwards include through completeSimple for $label", async ({ model, apiKey }) => {
+	] satisfies Array<{ label: string; apiKey: string; model: Model<Api> }>)(
+		"forwards include through completeSimple for $label",
+		async ({ model, apiKey }) => {
+			const requestedInclude: OpenAIResponseInclude[] = [
+				"reasoning.encrypted_content",
+				"web_search_call.action.sources",
+			];
+			let capturedBody: Record<string, unknown> | undefined;
+			const fetch: FetchImpl = async (_input, init) => {
+				capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+				return responsesSseResponse();
+			};
+
+			const result = await completeSimple(model, context, {
+				apiKey,
+				fetch,
+				preferWebsockets: false,
+				include: requestedInclude,
+			});
+
+			expect(result.stopReason).toBe("stop");
+			expect(capturedBody?.include).toEqual(expect.arrayContaining(requestedInclude));
+		},
+	);
+
+	it("forwards include through completeSimple to the GitLab Duo Responses gateway", async () => {
+		clearGitLabDuoDirectAccessCache();
+		const duo = getGitLabDuoModels().find(candidate => candidate.id === "duo-chat-gpt-5-codex");
+		if (!duo) throw new Error("Expected GitLab Duo Responses model");
+		const model: Model<Api> = { ...duo, preferWebsockets: false };
 		const requestedInclude: OpenAIResponseInclude[] = [
 			"reasoning.encrypted_content",
 			"web_search_call.action.sources",
 		];
 		let capturedBody: Record<string, unknown> | undefined;
-		const fetch: FetchImpl = async (_input, init) => {
+		const fetch: FetchImpl = async (input, init) => {
+			const url = input instanceof Request ? input.url : input.toString();
+			if (url.includes("/direct_access")) {
+				return Response.json({ token: "test-token", headers: {} });
+			}
 			capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
 			return responsesSseResponse();
 		};
 
 		const result = await completeSimple(model, context, {
-			apiKey,
+			apiKey: "test-key",
 			fetch,
-			preferWebsockets: false,
 			include: requestedInclude,
 		});
 
@@ -239,6 +367,8 @@ describe("mapOptionsForApi option forwarding", () => {
 			maxTokens: 16_384,
 		});
 		const waits: number[] = [];
+		const retryStarted = Promise.withResolvers<void>();
+		const releaseRetry = Promise.withResolvers<void>();
 		let attempts = 0;
 		const fetch: FetchImpl = async () => {
 			attempts++;
@@ -251,13 +381,23 @@ describe("mapOptionsForApi option forwarding", () => {
 			return anthropicSseResponse("Recovered");
 		};
 
-		const result = await completeSimple(model, context, {
+		const completion = completeSimple(model, context, {
 			apiKey: "test-key",
 			fetch,
 			providerRetryWait: async delayMs => {
 				waits.push(delayMs);
+				retryStarted.resolve();
+				await releaseRetry.promise;
 			},
 		});
+		await retryStarted.promise;
+		await Bun.sleep(10);
+		try {
+			expect(attempts).toBe(1);
+		} finally {
+			releaseRetry.resolve();
+		}
+		const result = await completion;
 
 		expect(result.stopReason).toBe("stop");
 		expect(attempts).toBe(2);

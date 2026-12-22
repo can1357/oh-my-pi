@@ -1936,6 +1936,8 @@ export interface AssistantMessage {
 	providerPayload?: ProviderPayload;
 	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */
 	fallbackCreditHandle?: AnthropicFallbackCreditHandle;
+	/** @internal In-memory redeemed tokens to mask when this refused reply and its diagnostics are persisted. */
+	fallbackCreditRedactionTokens?: readonly string[];
 	/** On a refusal: how many of other models' reasoning blocks the refused request replayed as text. */
 	demotedReasoningBlocks?: number;
 	timestamp: number; // Unix timestamp in milliseconds
@@ -2386,6 +2388,8 @@ export interface AnthropicFallbackCreditHandle {
 	expiresAt: number;
 	/** The refused response's content, in `AssistantMessage` block form. */
 	refusedContent?: AssistantMessage["content"];
+	/** In-memory tokens redeemed earlier in this fallback chain, carried forward for diagnostic masking. */
+	fallbackCreditRedactionTokens?: readonly string[];
 	/** How many of other models' reasoning blocks the refused request replayed as text. */
 	demotedReasoningBlocks?: number;
 }

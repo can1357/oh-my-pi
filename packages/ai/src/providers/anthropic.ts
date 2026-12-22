@@ -2684,6 +2684,12 @@ const streamAnthropicOnce = (
 									const explanation = stopDetails.explanation?.trim();
 									const label = stopDetails.category ? `Refusal (${stopDetails.category})` : "Refusal";
 									output.errorMessage = explanation ? `${label}: ${explanation}` : label;
+									if (usingFallbackCredit && frozenRedemption) {
+										output.fallbackCreditRedactionTokens = [
+											...(frozenRedemption.fallbackCreditRedactionTokens ?? []),
+											frozenRedemption.token,
+										];
+									}
 									// Refusal turns are never written to the session, so the frozen body stays in memory.
 									if (stopDetails.fallback_credit_token) {
 										output.fallbackCreditHandle = {
@@ -2694,6 +2700,7 @@ const streamAnthropicOnce = (
 											betaHeader: sentBetaHeader,
 											expiresAt: Date.now() + FALLBACK_CREDIT_TTL_MS,
 											refusedContent: output.content ? structuredClone(output.content) : undefined,
+											fallbackCreditRedactionTokens: output.fallbackCreditRedactionTokens,
 											demotedReasoningBlocks,
 										};
 									}

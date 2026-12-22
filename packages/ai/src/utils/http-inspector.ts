@@ -43,11 +43,15 @@ function addFallbackCreditToken(tokens: Set<string>, token: unknown): void {
 
 /** Collect redeemable fallback-credit tokens attached to an assistant refusal message. */
 export function collectAssistantFallbackCreditTokens(
-	message: Pick<AssistantMessage, "stopDetails" | "fallbackCreditHandle">,
+	message: Pick<AssistantMessage, "stopDetails" | "fallbackCreditHandle" | "fallbackCreditRedactionTokens">,
 	tokens = new Set<string>(),
 ): Set<string> {
 	addFallbackCreditToken(tokens, message.stopDetails?.fallback_credit_token);
 	addFallbackCreditToken(tokens, message.fallbackCreditHandle?.token);
+	for (const token of message.fallbackCreditRedactionTokens ?? []) addFallbackCreditToken(tokens, token);
+	for (const token of message.fallbackCreditHandle?.fallbackCreditRedactionTokens ?? []) {
+		addFallbackCreditToken(tokens, token);
+	}
 	return tokens;
 }
 
@@ -68,6 +72,35 @@ export function maskFallbackCreditTokens(text: string, tokens: ReadonlySet<strin
 		masked = masked.replace(FALLBACK_CREDIT_TOKEN_JSON_PATTERN, '$1"[redacted]"');
 	}
 	return masked;
+}
+
+/** Copy-on-write projection that masks known credit tokens in every nested string. */
+export function maskFallbackCreditTokensInValue<T>(value: T, tokens: ReadonlySet<string>): T {
+	if (typeof value === "string") return maskFallbackCreditTokens(value, tokens) as T;
+	if (Array.isArray(value)) {
+		let masked: unknown[] | undefined;
+		for (let index = 0; index < value.length; index++) {
+			const item = maskFallbackCreditTokensInValue(value[index], tokens);
+			if (item !== value[index]) {
+				masked ??= value.slice();
+				masked[index] = item;
+			}
+		}
+		return (masked ?? value) as T;
+	}
+	if (!isRecord(value)) return value;
+	let masked: Record<string, unknown> | undefined;
+	for (const [key, item] of Object.entries(value)) {
+		const next =
+			key === "fallback_credit_token" && typeof item === "string" && item.length > 0
+				? "[redacted]"
+				: maskFallbackCreditTokensInValue(item, tokens);
+		if (next !== item) {
+			masked ??= { ...value };
+			masked[key] = next;
+		}
+	}
+	return (masked ?? value) as T;
 }
 
 /**
@@ -120,7 +153,12 @@ export function buildRefusalDumpPayload(
 	return {
 		...sanitized,
 		errorResponse: { message: cleanMessage },
-		reply: { requestId, stopDetails, content, refusalTimeline },
+		reply: {
+			requestId,
+			stopDetails,
+			content: maskFallbackCreditTokensInValue(content, tokens),
+			refusalTimeline,
+		},
 	};
 }
 
@@ -172,7 +210,7 @@ export async function appendRawHttpRequestDumpFor400(
 	if (!dump) return maskFallbackCreditTokens(message, EMPTY_TOKENS);
 	if (!shouldDumpRejectedRequest(error)) {
 		const tokens = new Set<string>();
-		sanitizeRequestBody(dump.body, tokens);
+		sanitizeFallbackCreditTokenRequestBody(dump.body, tokens);
 		return maskFallbackCreditTokens(message, tokens);
 	}
 	const payload = buildHttp400DumpPayload(dump, error, message);
@@ -376,27 +414,33 @@ export function rewriteClinePassError(errorMessage: string, provider: string): s
 	return errorMessage;
 }
 
-function sanitizeRequestBody(body: unknown, tokens: Set<string>): unknown {
-	if (isRecord(body)) {
-		const token = body.fallback_credit_token;
-		if (typeof token === "string" && token.length > 0) {
-			addFallbackCreditToken(tokens, token);
-			return token === "[redacted]" ? body : { ...body, fallback_credit_token: "[redacted]" };
-		}
-		return body;
-	}
-	if (typeof body === "string" && body.includes("fallback_credit_token")) {
-		return body.replace(FALLBACK_CREDIT_TOKEN_JSON_PATTERN, (full, prefix: string, rawToken: string) => {
-			if (rawToken === "[redacted]") return full;
+function collectFallbackCreditTokensFromValue(value: unknown, tokens: Set<string>): void {
+	if (typeof value === "string") {
+		if (!value.includes("fallback_credit_token")) return;
+		for (const match of value.matchAll(FALLBACK_CREDIT_TOKEN_JSON_PATTERN)) {
+			const rawToken = match[2];
+			if (rawToken === undefined || rawToken === "[redacted]") continue;
 			try {
 				addFallbackCreditToken(tokens, JSON.parse(`"${rawToken}"`));
 			} catch {
 				addFallbackCreditToken(tokens, rawToken);
 			}
-			return `${prefix}"[redacted]"`;
-		});
+		}
+		return;
 	}
-	return body;
+	if (Array.isArray(value)) {
+		for (const item of value) collectFallbackCreditTokensFromValue(item, tokens);
+		return;
+	}
+	if (!isRecord(value)) return;
+	addFallbackCreditToken(tokens, value.fallback_credit_token);
+	for (const item of Object.values(value)) collectFallbackCreditTokensFromValue(item, tokens);
+}
+
+/** Redact credit fields and their echoes from a copied request snapshot, never the outgoing body. */
+export function sanitizeFallbackCreditTokenRequestBody(body: unknown, tokens = new Set<string>()): unknown {
+	collectFallbackCreditTokensFromValue(body, tokens);
+	return maskFallbackCreditTokensInValue(body, tokens);
 }
 
 function prepareSanitizedDump(
@@ -408,7 +452,7 @@ function prepareSanitizedDump(
 			...dump,
 			url: redactUrlQuery(dump.url),
 			headers: redactHeaders(dump.headers),
-			body: sanitizeRequestBody(dump.body, tokens),
+			body: sanitizeFallbackCreditTokenRequestBody(dump.body, tokens),
 		},
 		tokens,
 	};

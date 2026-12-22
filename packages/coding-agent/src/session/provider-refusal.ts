@@ -12,6 +12,7 @@ import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
 import {
 	collectAssistantFallbackCreditTokens,
 	maskFallbackCreditTokens,
+	maskFallbackCreditTokensInValue,
 	rawHttpRequestDumpPath,
 } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import type { SessionEntry } from "./session-entries";
@@ -68,7 +69,7 @@ export function providerRefusalData(message: AssistantMessage): ProviderRefusalD
 		timestamp: message.timestamp,
 		duration: message.duration,
 		ttft: message.ttft,
-		content: message.content,
+		content: maskFallbackCreditTokensInValue(message.content, tokens),
 	};
 }
 

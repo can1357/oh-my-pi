@@ -598,6 +598,7 @@ function streamDispatch<TApi extends Api>(
 		model,
 		withTransportFetch(model, (options || {}) as StreamOptions),
 	) as OptionsForApi<TApi>;
+	const waitForTerminalDrain = limited || (requestOptions as StreamOptions).waitForTerminalDrain === true;
 	assertExplicitOpenAIResponsesPromptCacheSupport(model, requestOptions);
 
 	// A provider hook owns every request to the provider, ahead of api-level dispatch.
@@ -607,14 +608,14 @@ function streamDispatch<TApi extends Api>(
 		return hooks.stream(prepared.model, context, {
 			...prepared.options,
 			apiKey: prepared.options.apiKey || getEnvApiKey(prepared.model.provider),
-			waitForTerminalDrain: limited,
+			waitForTerminalDrain,
 		});
 	}
 
 	// Check custom API registry first (extension-provided APIs like "vertex-claude-api")
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
-		return customApiProvider.stream(model, context, { ...requestOptions, waitForTerminalDrain: limited });
+		return customApiProvider.stream(model, context, { ...requestOptions, waitForTerminalDrain });
 	}
 
 	if (model.provider === "gitlab-duo") {
@@ -625,7 +626,7 @@ function streamDispatch<TApi extends Api>(
 		return streamGitLabDuo(model, context, {
 			...(requestOptions as SimpleStreamOptions),
 			apiKey,
-			waitForTerminalDrain: limited,
+			waitForTerminalDrain,
 		});
 	}
 
@@ -678,7 +679,7 @@ function streamDispatch<TApi extends Api>(
 			return streamAnthropic(providerModel as Model<"anthropic-messages">, context, {
 				...anthropicOptions,
 				isOAuth: anthropicOptions.isOAuth ?? providerModel.isOAuth,
-				waitForTerminalDrain: limited,
+				waitForTerminalDrain,
 			});
 		}
 
@@ -686,7 +687,7 @@ function streamDispatch<TApi extends Api>(
 		case "openai-completions":
 			return streamOpenAICompletions(providerModel as Model<"openai-completions">, context, {
 				...(providerOptions as OpenAICompletionsOptions),
-				waitForTerminalDrain: limited,
+				waitForTerminalDrain,
 			});
 
 		case "openai-responses":
@@ -1202,7 +1203,10 @@ function streamSimpleRoute<TApi extends Api>(
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
 		return withProviderInFlightLimit(model, context, requestOptions, limited =>
-			customApiProvider.streamSimple(model, context, { ...requestOptions, waitForTerminalDrain: limited }),
+			customApiProvider.streamSimple(model, context, {
+				...requestOptions,
+				waitForTerminalDrain: limited || requestOptions.waitForTerminalDrain === true,
+			}),
 		);
 	}
 
@@ -1237,7 +1241,7 @@ function streamSimpleRoute<TApi extends Api>(
 			streamGitLabDuo(model, context, {
 				...requestOptions,
 				apiKey,
-				waitForTerminalDrain: limited,
+				waitForTerminalDrain: limited || requestOptions.waitForTerminalDrain === true,
 			}),
 		);
 	}
@@ -1270,7 +1274,7 @@ function streamSimpleRoute<TApi extends Api>(
 				...kimiOptions,
 				apiKey,
 				format: kimiOptions?.kimiApiFormat,
-				waitForTerminalDrain: limited,
+				waitForTerminalDrain: limited || kimiOptions?.waitForTerminalDrain === true,
 			}),
 		);
 	}
@@ -1283,7 +1287,7 @@ function streamSimpleRoute<TApi extends Api>(
 				...requestOptions,
 				apiKey,
 				format: requestOptions.syntheticApiFormat ?? "openai",
-				waitForTerminalDrain: limited,
+				waitForTerminalDrain: limited || requestOptions.waitForTerminalDrain === true,
 			}),
 		);
 	}

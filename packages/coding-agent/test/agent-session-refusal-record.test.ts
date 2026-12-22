@@ -172,7 +172,7 @@ it("saves every refused-response event after raw-frame eviction without includin
 	expect(local).not.toMatch(/private-neighbor|event: message_start/);
 });
 
-it("masks issued and quoted fallback_credit_token in refusal records, reports, and raw SSE logs while redeeming the live handle on fallback", async () => {
+it("masks issued and redeemed fallback_credit_token in refusal records, reports, and raw SSE logs when the fallback also refuses", async () => {
 	const previousFoundry = Bun.env.CLAUDE_CODE_USE_FOUNDRY;
 	const previousFoundryUrl = Bun.env.FOUNDRY_BASE_URL;
 	Bun.env.CLAUDE_CODE_USE_FOUNDRY = "0";
@@ -186,6 +186,7 @@ it("masks issued and quoted fallback_credit_token in refusal records, reports, a
 
 	const token = "test-credit-token";
 	const requestId = "req_credit_refusal";
+	const fallbackRequestId = "req_fallback_refusal";
 	const refusalBody = [
 		wire("message_start", { message: { id: "msg_refused_credit", usage: { input_tokens: 4, output_tokens: 0 } } }),
 		wire("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "" } }),
@@ -210,12 +211,24 @@ it("masks issued and quoted fallback_credit_token in refusal records, reports, a
 		}),
 		wire("message_stop"),
 	].join("");
-	const recoveryBody = [
-		wire("message_start", { message: { id: "msg_recovered", usage: { input_tokens: 5, output_tokens: 0 } } }),
+	const fallbackRefusalBody = [
+		wire("message_start", {
+			message: { id: "msg_refused_fallback", usage: { input_tokens: 5, output_tokens: 0 } },
+		}),
 		wire("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
-		wire("content_block_delta", { index: 0, delta: { type: "text_delta", text: " and recovered" } }),
+		wire("content_block_delta", { index: 0, delta: { type: "text_delta", text: `Fallback quoted ${token}` } }),
 		wire("content_block_stop", { index: 0 }),
-		wire("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 4 } }),
+		wire("message_delta", {
+			delta: {
+				stop_reason: "refusal",
+				stop_details: {
+					type: "refusal",
+					category: "cyber",
+					explanation: `Fallback refused redeemed token ${token}.`,
+				},
+			},
+			usage: { output_tokens: 4 },
+		}),
 		wire("message_stop"),
 	].join("");
 
@@ -245,10 +258,10 @@ it("masks issued and quoted fallback_credit_token in refusal records, reports, a
 					const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
 					outboundBodies.push(parsed);
 					const isInitial = outboundBodies.length === 1;
-					return new Response(isInitial ? refusalBody : recoveryBody, {
+					return new Response(isInitial ? refusalBody : fallbackRefusalBody, {
 						headers: {
 							"content-type": "text/event-stream",
-							"request-id": isInitial ? requestId : "req_recovered",
+							"request-id": isInitial ? requestId : fallbackRequestId,
 						},
 					});
 				},
@@ -266,24 +279,42 @@ it("masks issued and quoted fallback_credit_token in refusal records, reports, a
 	});
 
 	const records = refusalRecords(created.session);
-	expect(records).toHaveLength(1);
+	expect(records).toHaveLength(2);
 	expect(records[0]?.data).toMatchObject({
 		requestId,
 		category: "cyber",
 		explanation: "Blocked with token [redacted].",
 		errorMessage: "Refusal (cyber): Blocked with token [redacted].",
 	});
+	expect(records[1]?.data).toMatchObject({
+		requestId: fallbackRequestId,
+		category: "cyber",
+		explanation: "Fallback refused redeemed token [redacted].",
+		errorMessage: "Refusal (cyber): Fallback refused redeemed token [redacted].",
+		content: expect.arrayContaining([{ type: "text", text: "Fallback quoted [redacted]" }]),
+	});
 	expect(JSON.stringify(records)).not.toContain(token);
 
-	const base = path.join(created.session.sessionManager.getArtifactsDir()!, `refusal-${requestId}`);
-	const report = await Bun.file(`${base}.txt`).text();
-	expect(report).toContain("explanation: Blocked with token [redacted].");
-	expect(report).not.toContain(token);
+	const artifactsDir = created.session.sessionManager.getArtifactsDir()!;
+	for (const [id, explanation] of [
+		[requestId, "Blocked with token [redacted]."],
+		[fallbackRequestId, "Fallback refused redeemed token [redacted]."],
+	] as const) {
+		const base = path.join(artifactsDir, `refusal-${id}`);
+		const report = await Bun.file(`${base}.txt`).text();
+		expect(report).toContain(`explanation: ${explanation}`);
+		expect(report).not.toContain(token);
 
-	const privateSse = await Bun.file(`${base}.private.sse.log`).text();
-	expect(privateSse).toContain('"fallback_credit_token":"[redacted]"');
-	expect(privateSse).toContain("Blocked with token [redacted].");
-	expect(privateSse).not.toContain(token);
+		const privateSse = await Bun.file(`${base}.private.sse.log`).text();
+		expect(privateSse).toContain(explanation);
+		expect(privateSse).not.toContain(token);
+	}
+	const initialPrivateSse = await Bun.file(path.join(artifactsDir, `refusal-${requestId}.private.sse.log`)).text();
+	expect(initialPrivateSse).toContain('"fallback_credit_token":"[redacted]"');
+	const fallbackPrivateSse = await Bun.file(
+		path.join(artifactsDir, `refusal-${fallbackRequestId}.private.sse.log`),
+	).text();
+	expect(fallbackPrivateSse).toContain("Fallback quoted [redacted]");
 });
 
 it("writes no refusal report for a turn that fails without a refusal", async () => {

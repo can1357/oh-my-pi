@@ -133,33 +133,41 @@ describe("HTTP request dumps", () => {
 		);
 	});
 
-	it("redacts issued fallback_credit_token in refusal dumps and returned messages while preserving the live reply handle", async () => {
+	it("redacts issued and redeemed fallback_credit_token throughout refusal dumps while preserving the live reply", async () => {
 		const token = "test-issued-token";
-		const reply: AssistantMessage = assistant([{ type: "text", text: "partial" }], {
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-fable-5",
-			requestId: "req_refusal_1",
-			stopReason: "error",
-			stopDetails: {
-				type: "refusal",
-				category: "cyber",
-				explanation: `Refused with credit ${token}`,
-				fallback_credit_token: token,
-				fallback_has_prefill_claim: true,
-			},
-			fallbackCreditHandle: {
-				token,
-				prefillClaim: true,
-				params: {
-					model: "claude-fable-5",
-					messages: [{ role: "user", content: "hi" }],
-					max_tokens: 1024,
-					stream: true,
+		const redeemedToken = "test-redeemed-token";
+		const reply: AssistantMessage = assistant(
+			[
+				{ type: "text", text: `Partial reply quoted ${redeemedToken}` },
+				{ type: "thinking", thinking: `Reasoning quoted ${token}` },
+			],
+			{
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-fable-5",
+				requestId: "req_refusal_1",
+				stopReason: "error",
+				stopDetails: {
+					type: "refusal",
+					category: "cyber",
+					explanation: `Refused with credit ${token}`,
+					fallback_credit_token: token,
+					fallback_has_prefill_claim: true,
 				},
-				expiresAt: Date.now() + 60_000,
+				fallbackCreditRedactionTokens: [redeemedToken],
+				fallbackCreditHandle: {
+					token,
+					prefillClaim: true,
+					params: {
+						model: "claude-fable-5",
+						messages: [{ role: "user", content: "hi" }],
+						max_tokens: 1024,
+						stream: true,
+					},
+					expiresAt: Date.now() + 60_000,
+				},
 			},
-		});
+		);
 		const message = `Refusal (cyber): Refused with credit ${token}`;
 
 		const payload = buildRefusalDumpPayload(dump, message, reply);
@@ -171,11 +179,21 @@ describe("HTTP request dumps", () => {
 			fallback_credit_token: "[redacted]",
 			fallback_has_prefill_claim: true,
 		});
+		expect(payload.reply.content).toEqual([
+			{ type: "text", text: "Partial reply quoted [redacted]" },
+			{ type: "thinking", thinking: "Reasoning quoted [redacted]" },
+		]);
+		expect(JSON.stringify(payload)).not.toContain(token);
+		expect(JSON.stringify(payload)).not.toContain(redeemedToken);
 		expect(await appendRawHttpRequestDumpForRefusal(message, dump, reply)).toBe(
 			"Refusal (cyber): Refused with credit [redacted]",
 		);
 		expect(reply.stopDetails?.fallback_credit_token).toBe(token);
 		expect(reply.fallbackCreditHandle?.token).toBe(token);
+		expect(reply.content).toEqual([
+			{ type: "text", text: `Partial reply quoted ${redeemedToken}` },
+			{ type: "thinking", thinking: `Reasoning quoted ${token}` },
+		]);
 	});
 });
 
