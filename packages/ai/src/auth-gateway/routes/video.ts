@@ -3,7 +3,12 @@ import type { ResolvedApiKey } from "../../auth-retry";
 import * as videoServer from "../../providers/video-server";
 import { downloadVideo, pollVideo, submitVideo } from "../../video";
 import type { VideoJob } from "../../video/types";
-import { type AuthGatewayRouteOptions, buildGatewayApiKeyResolver, ServedCredential } from "../dispatch";
+import {
+	type AuthGatewayRouteOptions,
+	buildGatewayApiKeyResolver,
+	type ServedCredential,
+	trackServedCredential,
+} from "../dispatch";
 import { codedErrorResponse, gatewayResponseHeaders, json, mirrorRequestAbort, resolveClientIdentity } from "../http";
 import { abortedResponse, gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
 
@@ -50,19 +55,18 @@ function videoOptions(
 	bootOpts: AuthGatewayRouteOptions,
 	resolved: ResolvedVideoRequest,
 	peer: string,
-	served: ServedCredential,
+	served: ServedCredential | undefined,
 ) {
 	return {
-		apiKey: served.track(
-			buildGatewayApiKeyResolver(
-				bootOpts,
-				resolved.model,
-				resolved.sessionId,
-				resolved.apiKey,
-				resolved.controller.signal,
-				"video",
-				peer,
-			),
+		apiKey: buildGatewayApiKeyResolver(
+			bootOpts,
+			resolved.model,
+			resolved.sessionId,
+			resolved.apiKey,
+			resolved.controller.signal,
+			"video",
+			peer,
+			served,
 		),
 		fetch: bootOpts.fetch,
 		signal: resolved.controller.signal,
@@ -142,11 +146,18 @@ export async function handleVideoSubmit(
 		peer,
 		apiKey,
 	});
-	const served = new ServedCredential(bootOpts);
+	const served = trackServedCredential(bootOpts);
 	try {
 		const job = await submitVideo(model, parsed.request, {
-			apiKey: served.track(
-				buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "video", peer),
+			apiKey: buildGatewayApiKeyResolver(
+				bootOpts,
+				model,
+				sessionId,
+				apiKey,
+				controller.signal,
+				"video",
+				peer,
+				served,
 			),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
@@ -159,7 +170,7 @@ export async function handleVideoSubmit(
 		return json(
 			202,
 			videoServer.encodeSubmitResponse(job, req, gatewayId),
-			gatewayResponseHeaders(model, { requestId, startedAt, credentialId: served.credentialId }),
+			gatewayResponseHeaders(model, { requestId, startedAt, credentialId: served?.credentialId }),
 		);
 	} catch (error) {
 		return gatewayFailureResponse(error, controller.signal, "video submit", "video-submit", peer);
@@ -178,7 +189,7 @@ export async function handleVideoPoll(
 	const resolved = await resolveVideoJob(bootOpts, req, peer, gatewayId);
 	if (resolved instanceof Response) return resolved;
 	logVideoRequest(bootOpts, requestId, "poll", resolved, peer);
-	const served = new ServedCredential(bootOpts);
+	const served = trackServedCredential(bootOpts);
 	try {
 		const job = await pollVideo(resolved.model, resolved.upstreamId, videoOptions(bootOpts, resolved, peer, served));
 		recordCompletedUsage(bootOpts, resolved, req, job);
@@ -189,7 +200,7 @@ export async function handleVideoPoll(
 				requestId,
 				...(job.usage !== undefined && { costUsd: job.usage.cost.total }),
 				startedAt,
-				credentialId: served.credentialId,
+				credentialId: served?.credentialId,
 			}),
 		);
 	} catch (error) {
@@ -209,7 +220,7 @@ export async function handleVideoContent(
 	const resolved = await resolveVideoJob(bootOpts, req, peer, gatewayId);
 	if (resolved instanceof Response) return resolved;
 	logVideoRequest(bootOpts, requestId, "content", resolved, peer);
-	const served = new ServedCredential(bootOpts);
+	const served = trackServedCredential(bootOpts);
 	try {
 		const content = await downloadVideo(
 			resolved.model,
@@ -217,7 +228,7 @@ export async function handleVideoContent(
 			videoOptions(bootOpts, resolved, peer, served),
 		);
 		const headers = new Headers(
-			gatewayResponseHeaders(resolved.model, { requestId, startedAt, credentialId: served.credentialId }),
+			gatewayResponseHeaders(resolved.model, { requestId, startedAt, credentialId: served?.credentialId }),
 		);
 		headers.set("Content-Type", content.contentType);
 		headers.set("X-Content-Type-Options", "nosniff");

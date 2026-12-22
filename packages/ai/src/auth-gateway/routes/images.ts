@@ -6,7 +6,7 @@ import {
 	type AuthGatewayRouteOptions,
 	buildGatewayApiKeyResolver,
 	recordGatewayUsage,
-	ServedCredential,
+	trackServedCredential,
 } from "../dispatch";
 import { codedErrorResponse, gatewayResponseHeaders, json, mirrorRequestAbort, resolveClientIdentity } from "../http";
 import { abortedResponse, gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
@@ -80,11 +80,18 @@ async function handleImages(
 		apiKey,
 	});
 
-	const served = new ServedCredential(bootOpts);
+	const served = trackServedCredential(bootOpts);
 	try {
 		const result = await generateImage(model, parsed.request, {
-			apiKey: served.track(
-				buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "images", peer),
+			apiKey: buildGatewayApiKeyResolver(
+				bootOpts,
+				model,
+				sessionId,
+				apiKey,
+				controller.signal,
+				"images",
+				peer,
+				served,
 			),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
@@ -98,7 +105,7 @@ async function handleImages(
 				requestId,
 				costUsd: result.usage.cost.total,
 				startedAt,
-				credentialId: served.credentialId,
+				credentialId: served?.credentialId,
 			}),
 		);
 	} catch (error) {

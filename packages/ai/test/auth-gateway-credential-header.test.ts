@@ -107,6 +107,60 @@ describe("auth-gateway x-omp-credential-id on chat routes", () => {
 	});
 });
 
+describe("auth-gateway x-omp-credential-id around the first output", () => {
+	it.each([
+		{ type: "message", id: "m1", role: "assistant", status: "in_progress", content: [] },
+		{ type: "reasoning", id: "rs1", summary: [] },
+		{ type: "function_call", id: "f1", call_id: "c1", name: "lookup", arguments: "" },
+	])("is omitted when the upstream fails after opening an empty $type item", async item => {
+		const events = [
+			{ type: "response.created", response: { id: "r1", status: "in_progress" } },
+			{ type: "response.output_item.added", output_index: 0, item },
+			{
+				type: "response.failed",
+				response: { id: "r1", status: "failed", error: { code: "invalid_prompt", message: "upstream broke" } },
+			},
+		];
+		await using gw = await startGateway({
+			exposeCredentialId: true,
+			models: [RESPONSES],
+			upstream: () =>
+				new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+		});
+		await storeKeys(gw, RESPONSES.provider);
+		const res = await gw.post(CHAT_ROUTE, { ...CHAT_BODY, model: RESPONSES.id, stream: true });
+		expect(await res.text()).toContain("upstream broke");
+		expect(res.headers.get(HEADER)).toBeNull();
+	});
+
+	it.each([true, false])("handles a loop continuation served by another account: stream=%p", async stream => {
+		const thought = "I am verifying the module once more to be sure that the code is completely safe. ";
+		let calls = 0;
+		await using gw = await bootChat(
+			{
+				provider: "openrouter",
+				id: "google/gemini-3.5-flash",
+				handler: () => {
+					calls++;
+					if (calls === 1) return { content: [{ type: "thinking", thinking: thought.repeat(40) }] };
+					if (calls === 2) {
+						throw new ProviderHttpError("quota exhausted", 429, { code: "insufficient_quota" });
+					}
+					return { content: ["final answer"] };
+				},
+			},
+			{ exposeCredentialId: true },
+		);
+		const res = await gw.post(CHAT_ROUTE, { ...CHAT_BODY, stream });
+		expect(await res.text()).toContain("final answer");
+		const [first, , last] = gw.mock.calls.map(call => call.options?.apiKey as string);
+		expect(last).not.toBe(first);
+		expect(res.headers.get(HEADER)).toBe(stream ? rowId(gw, gw.mock.provider, first) : null);
+	});
+});
+
 describe("auth-gateway x-omp-credential-id while the upstream is silent", () => {
 	afterEach(() => {
 		vi.useRealTimers();
@@ -150,8 +204,17 @@ const model = (spec: Partial<ModelSpec<Api>> & { id: string; api: Api; provider:
 		...spec,
 	} as ModelSpec<Api>);
 
+const RESPONSES = model({
+	id: "responses",
+	api: "openai-responses",
+	provider: "openai",
+	maxTokens: 100,
+	baseUrl: "https://api.openai.com/v1",
+});
 const EMBEDDING = model({ id: "embed", api: "openai-embeddings", provider: "openai", kind: "embedding" });
 const IMAGE = model({ id: "gpt-image-1", api: "openai-images", provider: "openai", kind: "image" });
+const RERANK = model({ id: "rerank", api: "openrouter-rerank", provider: "openrouter", kind: "rerank" });
+const TRANSCRIPTION = model({ id: "whisper-1", api: "openai-transcriptions", provider: "openai", kind: "stt" });
 const VIDEO = model({ id: "vendor/video", api: "openrouter-video", provider: "openrouter", kind: "video" });
 // The catalog caps this self-hosted judge at 16 questions per request.
 const JUDGE = model({ id: "openjev-4b", api: "typesafe", provider: "typesafe", baseUrl: "http://localhost:8000" });
@@ -186,6 +249,27 @@ const MEDIA_CASES: {
 				data: [{ object: "embedding", index: 0, embedding: [0.5] }],
 				usage: { prompt_tokens: 1, total_tokens: 1 },
 			}),
+	},
+	{
+		name: "rerank",
+		model: RERANK,
+		send: gw => gw.post("/v1/rerank", { model: RERANK.id, query: "capital", documents: ["Paris"] }),
+		answer: () =>
+			Response.json({
+				model: RERANK.id,
+				results: [{ index: 0, relevance_score: 0.9, document: { text: "Paris" } }],
+				usage: { search_units: 1, total_tokens: 1, cost: 0 },
+			}),
+	},
+	{
+		name: "transcription",
+		model: TRANSCRIPTION,
+		send: gw =>
+			gw.post("/v1/audio/transcriptions", {
+				model: TRANSCRIPTION.id,
+				input_audio: { data: "AQI=", format: "wav" },
+			}),
+		answer: () => Response.json({ text: "hello" }),
 	},
 	{
 		name: "images",

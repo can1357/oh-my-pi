@@ -1,4 +1,4 @@
-import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
+import { extractHttpStatusFromError, logger } from "@oh-my-pi/pi-utils";
 import type {
 	CredentialRotation,
 	LimitsApi,
@@ -78,14 +78,28 @@ export interface ResolvedApiKey {
 	 */
 	serviceTierUnavailable?: boolean;
 	/**
-	 * Called when a request sent with this bearer produced the response the
-	 * caller gets, never for an attempt the driver retried or failed. A stream
-	 * calls it at the first event it can no longer replay on another credential.
+	 * Called once when a request sent with this bearer answered: it returned a
+	 * response, or its stream produced the first non-empty output or completed.
+	 * A stream may still fail after that. An error thrown here is logged and
+	 * otherwise ignored: it neither fails nor retries the answered request.
 	 */
 	onServed?: () => void;
 }
 
 export type ApiKeyResolution = string | ResolvedApiKey | undefined;
+
+/** Run {@link ResolvedApiKey.onServed}, keeping its errors away from the retry drivers' classification. */
+export function reportServed(resolved: ApiKeyResolution): void {
+	if (typeof resolved !== "object" || !resolved.onServed) return;
+	try {
+		resolved.onServed();
+	} catch (error) {
+		logger.warn("onServed observer threw", {
+			credentialId: resolved.credentialId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
 
 export type ApiKeyResolver = (ctx: ApiKeyResolveContext) => Promise<ApiKeyResolution> | ApiKeyResolution;
 
@@ -440,7 +454,7 @@ export async function withAuth<T>(
 	};
 	const attemptResolved = async (bearer: string): Promise<T> => {
 		const result = await attempt(bearer);
-		if (typeof resolved === "object") resolved.onServed?.();
+		reportServed(resolved);
 		return result;
 	};
 	let initialKey: string | undefined;

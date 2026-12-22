@@ -5,7 +5,7 @@ import {
 	type AuthGatewayRouteOptions,
 	buildGatewayApiKeyResolver,
 	recordGatewayUsage,
-	ServedCredential,
+	trackServedCredential,
 } from "../dispatch";
 import { codedErrorResponse, gatewayResponseHeaders, json, mirrorRequestAbort, resolveClientIdentity } from "../http";
 import { abortedResponse, gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
@@ -74,11 +74,18 @@ export async function handleUnaryGatewayRoute<Parsed extends { modelId: string }
 		apiKey,
 	});
 
-	const served = new ServedCredential(bootOpts);
+	const served = trackServedCredential(bootOpts);
 	try {
 		const result = await route.call(model, parsed, {
-			apiKey: served.track(
-				buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, route.format, peer),
+			apiKey: buildGatewayApiKeyResolver(
+				bootOpts,
+				model,
+				sessionId,
+				apiKey,
+				controller.signal,
+				route.format,
+				peer,
+				served,
 			),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
@@ -91,7 +98,7 @@ export async function handleUnaryGatewayRoute<Parsed extends { modelId: string }
 				requestId,
 				costUsd: result.usage.cost.total,
 				startedAt,
-				credentialId: served.credentialId,
+				credentialId: served?.credentialId,
 			}),
 		);
 	} catch (error) {

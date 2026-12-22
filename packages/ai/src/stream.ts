@@ -29,6 +29,7 @@ import {
 	createAuthRetryKeyState,
 	isApiKeyResolver,
 	preferAuthRetryError,
+	reportServed,
 	resolvedApiKeyBearer,
 	resolveNextAuthRetryKey,
 	SERVICE_TIER_UNAVAILABLE_FEATURE,
@@ -837,6 +838,26 @@ function emitBufferedEvents(stream: AssistantMessageEventStream, events: Assista
 		stream.push(event);
 	}
 }
+
+/** Whether `event` shows the upstream answering; adapters open blocks before they have any content. */
+function carriesOutput(event: AssistantMessageEvent): boolean {
+	switch (event.type) {
+		case "text_delta":
+		case "thinking_delta":
+		case "toolcall_delta":
+			return event.delta.length > 0;
+		case "text_end":
+		case "thinking_end":
+			return event.content.length > 0;
+		case "image_end":
+		case "toolcall_end":
+		case "done":
+			return true;
+		default:
+			return false;
+	}
+}
+
 function withInferenceSessionId(options?: SimpleStreamOptions): SimpleStreamOptions {
 	if (options?.sessionId) return options;
 	return { ...options, sessionId: crypto.randomUUID() };
@@ -970,6 +991,7 @@ function streamSimpleRequest<TApi extends Api>(
 		const runAttempt = async (resolved?: ApiKeyResolution): Promise<AuthRetryFailure | undefined> => {
 			const bufferedEvents: AssistantMessageEvent[] = [];
 			let emittedReplayUnsafeEvent = false;
+			let servedReported = false;
 			const flushBuffered = (): void => {
 				emitBufferedEvents(outer, bufferedEvents);
 				bufferedEvents.length = 0;
@@ -1021,7 +1043,10 @@ function streamSimpleRequest<TApi extends Api>(
 							terminalEvent: event,
 						};
 					}
-					if (!emittedReplayUnsafeEvent && event.type !== "error") credential?.onServed?.();
+					if (!servedReported && carriesOutput(event)) {
+						servedReported = true;
+						reportServed(credential);
+					}
 					flushBuffered();
 					emittedReplayUnsafeEvent = true;
 					outer.push(event);
@@ -1032,8 +1057,8 @@ function streamSimpleRequest<TApi extends Api>(
 					const result = await inner.result();
 					if (credentialId !== undefined) result.credentialId = credentialId;
 					tagWithheldTier(result);
-					if (!emittedReplayUnsafeEvent && result.stopReason !== "error" && result.stopReason !== "aborted") {
-						credential?.onServed?.();
+					if (!servedReported && result.stopReason !== "error" && result.stopReason !== "aborted") {
+						reportServed(credential);
 					}
 					outer.end(result);
 				}

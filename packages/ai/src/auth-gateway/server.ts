@@ -60,7 +60,8 @@ import {
 	recordGatewayUsage,
 	resolveGatewayAccount,
 	resolveGatewayApiKey,
-	ServedCredential,
+	type ServedCredential,
+	trackServedCredential,
 } from "./dispatch";
 import {
 	beginGatewayJsonRequest,
@@ -368,7 +369,7 @@ interface GatewayTurn {
 	stream: boolean;
 	modelId: string;
 	apiKey: ResolvedApiKey;
-	served: ServedCredential;
+	served: ServedCredential | undefined;
 	lease: AuthGatewaySessionStateLease;
 	controller: AbortController;
 	requestId: string;
@@ -426,7 +427,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 					requestId,
 					costUsd: message.usage.cost.total,
 					startedAt,
-					credentialId: served.credentialId,
+					credentialId: served?.credentialId,
 				}),
 			);
 		} catch (error) {
@@ -470,7 +471,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 			.catch(() => {})
 			.finally(settle);
 		streamOwnsLease = true;
-		if (bootOpts.exposeCredentialId) {
+		if (served) {
 			await served.waitForStream(events);
 			if (controller.signal.aborted) return aborted();
 		}
@@ -486,7 +487,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 		return new Response(sseStream, {
 			status: 200,
 			headers: {
-				...gatewayResponseHeaders(model, { requestId, credentialId: served.credentialId }),
+				...gatewayResponseHeaders(model, { requestId, credentialId: served?.credentialId }),
 				"Content-Type": "text/event-stream; charset=utf-8",
 				"Cache-Control": "no-cache",
 				Connection: "keep-alive",
@@ -630,11 +631,17 @@ async function handleFormatEndpoint(
 		client: bootOpts.client?.name,
 	});
 	streamOpts.providerSessionState = lease.states;
-	const served = new ServedCredential(bootOpts);
-	streamOpts.apiKey = served.track(
-		buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, route.label, peer, resolved =>
-			lease.updateAccount(resolveGatewayAccount(resolved)),
-		),
+	const served = trackServedCredential(bootOpts);
+	streamOpts.apiKey = buildGatewayApiKeyResolver(
+		bootOpts,
+		model,
+		sessionId,
+		apiKey,
+		controller.signal,
+		route.label,
+		peer,
+		served,
+		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
 	);
 
 	return runGatewayTurn({
@@ -746,11 +753,17 @@ async function handlePiNative(
 	};
 	normalizeGatewayThinking(model, streamOpts);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
-	const served = new ServedCredential(bootOpts);
-	streamOpts.apiKey = served.track(
-		buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "pi-native", peer, resolved =>
-			lease.updateAccount(resolveGatewayAccount(resolved)),
-		),
+	const served = trackServedCredential(bootOpts);
+	streamOpts.apiKey = buildGatewayApiKeyResolver(
+		bootOpts,
+		model,
+		sessionId,
+		apiKey,
+		controller.signal,
+		"pi-native",
+		peer,
+		served,
+		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
 	);
 	if (model.compat && "supportsSamplingParams" in model.compat && model.compat.supportsSamplingParams === false) {
 		delete streamOpts.temperature;

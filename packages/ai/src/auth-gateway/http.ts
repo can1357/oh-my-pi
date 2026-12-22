@@ -119,7 +119,7 @@ export function openAIErrorResponse(status: number, type: string, message: strin
 	});
 }
 
-/** Names the stored credential that served a response; sent only with `exposeCredentialId`. */
+/** Sent only with `exposeCredentialId`; `ServedCredential` defines which credential it names. */
 const CREDENTIAL_ID_HEADER = "x-omp-credential-id";
 
 /**

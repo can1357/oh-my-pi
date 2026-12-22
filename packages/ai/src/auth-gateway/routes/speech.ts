@@ -5,7 +5,7 @@ import {
 	type AuthGatewayRouteOptions,
 	buildGatewayApiKeyResolver,
 	recordGatewayUsage,
-	ServedCredential,
+	trackServedCredential,
 } from "../dispatch";
 import {
 	codedErrorResponse,
@@ -62,11 +62,18 @@ export async function handleSpeech(bootOpts: AuthGatewayRouteOptions, req: Reque
 		apiKey,
 	});
 
-	const served = new ServedCredential(bootOpts);
+	const served = trackServedCredential(bootOpts);
 	try {
 		const result = await synthesizeSpeech(model, parsed.request, {
-			apiKey: served.track(
-				buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "speech", peer),
+			apiKey: buildGatewayApiKeyResolver(
+				bootOpts,
+				model,
+				sessionId,
+				apiKey,
+				controller.signal,
+				"speech",
+				peer,
+				served,
 			),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
@@ -77,7 +84,7 @@ export async function handleSpeech(bootOpts: AuthGatewayRouteOptions, req: Reque
 			requestId,
 			costUsd: result.usage.cost.total,
 			startedAt,
-			credentialId: served.credentialId,
+			credentialId: served?.credentialId,
 		});
 		for (const name in responseHeaders) response.headers.set(name, responseHeaders[name]);
 		return response;

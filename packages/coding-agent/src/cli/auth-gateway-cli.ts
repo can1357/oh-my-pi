@@ -66,7 +66,7 @@ export interface AuthGatewayCommandArgs {
 		bind?: string;
 		regenerate?: boolean;
 		trustProxyHeaders?: boolean;
-		/** `serve`: name the credential that served each response in `x-omp-credential-id`. */
+		/** `serve`: name the serving credential in `x-omp-credential-id`; on a stream, the one behind the first output. */
 		exposeCredentialId?: boolean;
 		/**
 		 * Disable bearer-token auth on inbound requests. Useful when the gateway
