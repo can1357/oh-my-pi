@@ -5470,9 +5470,26 @@ export class SessionManager {
 		// Every kept entry lies on the forked path, so a late-usage or off-branch leaf
 		// marker no longer applies.
 		const entriesToKeep: SessionEntry[] = [];
+		let droppedIds: string[] = [];
+		// A compaction may name a label as its first kept entry; the entry after the label stands in for it.
+		const standIns = new Map<string, string>();
 		for (const entry of branchPath) {
-			if (entry.type === "label") continue;
-			entriesToKeep.push(entry.activeLeafId === undefined ? entry : { ...entry, activeLeafId: undefined });
+			if (entry.type === "label") {
+				droppedIds.push(entry.id);
+				continue;
+			}
+			// A dropped label's child hangs off the entry before it, or the walk to root would stop there.
+			const parentId = droppedIds.length > 0 ? (entriesToKeep.at(-1)?.id ?? null) : entry.parentId;
+			for (const id of droppedIds) standIns.set(id, entry.id);
+			droppedIds = [];
+			const kept =
+				entry.activeLeafId === undefined && parentId === entry.parentId
+					? entry
+					: { ...entry, parentId, activeLeafId: undefined };
+			const firstKeptEntryId = kept.type === "compaction" ? standIns.get(kept.firstKeptEntryId) : undefined;
+			entriesToKeep.push(
+				kept.type === "compaction" && firstKeptEntryId !== undefined ? { ...kept, firstKeptEntryId } : kept,
+			);
 		}
 		const keptIds = new Set(entriesToKeep.map(entry => entry.id));
 		const labelsToCarry: Array<{ targetId: string; label: string }> = [];
