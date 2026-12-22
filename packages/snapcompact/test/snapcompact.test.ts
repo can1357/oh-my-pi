@@ -1144,12 +1144,19 @@ describe("frame data budget", () => {
 		const ramp = buildModel({ ...toModelSpec(opus), provider: "ramp" });
 		expect(providerImageBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
 		expect(providerImageBudget(undefined)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
-		expect(providerFrameBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
+		// The archive gets half the image budget, so live images have the other half.
+		expect(providerFrameBudget(ramp)).toBe(Math.floor(DEFAULT_PROVIDER_IMAGE_BUDGET / 2));
 		// The frame cap never exceeds the default frame count, even under a 600-image budget.
 		expect(providerFrameBudget(opus)).toBe(MAX_FRAMES_DEFAULT);
-		// The strictest Anthropic budget (200k-window models) still holds a full default archive.
 		const haiku = getBundledModel("anthropic", "claude-haiku-4-5");
-		expect(MAX_FRAMES_DEFAULT).toBeLessThanOrEqual(providerImageBudget(haiku));
+		expect(providerFrameBudget(haiku)).toBe(Math.floor(providerImageBudget(haiku) / 2));
+		// A one-image budget still carries one frame.
+		try {
+			setFallbackProviderImageBudget(1);
+			expect(providerFrameBudget(ramp)).toBe(1);
+		} finally {
+			setFallbackProviderImageBudget(undefined);
+		}
 	});
 
 	it("applies the configured fallback only to hosts no rule budgets", () => {

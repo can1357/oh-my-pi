@@ -57,7 +57,7 @@ import { vocalizer } from "../../tts/vocalizer";
 import { type AttachmentLoad, collapsesPaste } from "../../ui/composer/attachments";
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/magic-keywords";
 import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
-import { draftAddress } from "../../ui/composer/address";
+import { addressPrefix, draftAddress, stripAddress } from "../../ui/composer/address";
 import { CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
 import { attachSpelling } from "../../ui/composer/spelling";
@@ -795,6 +795,7 @@ export class InputController {
 				void this.ctx.handleBtwCopyKey();
 				return true;
 			}
+			if (km.matches(key, "tui.input.tab") && this.ctx.handleBtwTabKey()) return true;
 		}
 		if (km.matches(key, "app.clipboard.pasteImage")) {
 			void this.handleImagePaste();
@@ -891,6 +892,7 @@ export class InputController {
 			["app.clipboard.copyLine", () => this.handleCopyCurrentLine()],
 			// A modifier chord, not a bare letter: it sends text into the main session, mid-run if it is working.
 			["app.btw.inject", () => this.ctx.handleBtwInjectKey()],
+			["app.btw.fold", () => this.ctx.handleBtwFoldKey()],
 			["app.agents.hub", () => this.ctx.showAgentHub({ trayFirst: true })],
 			["app.session.observe", () => this.ctx.showAgentHub()],
 		];
@@ -1662,6 +1664,46 @@ export class InputController {
 			const btwQuestion = parseBtwShortcutInput(text);
 			if (btwQuestion) text = `/btw ${btwQuestion}`;
 
+			// An explicit address takes precedence over the viewed chat, note or tangent.
+			const address = draftAddress(text);
+			if (
+				address &&
+				!this.ctx.approvalOwnsComposer &&
+				(address.ids.length > 1 || this.ctx.isAddressable(address.ids[0]!))
+			) {
+				const body = text.slice(address.bodyFrom).trim();
+				if (!body && !hasPendingImages) {
+					this.ctx.composer.addressTo(address.ids);
+					return;
+				}
+				this.#clearDraft(text, richText);
+				const bodyRichText = richText && stripAddress(richText, address.bodyFrom);
+				const deliveries = await Promise.allSettled(
+					address.ids.map(async id => {
+						if (!this.ctx.isAddressable(id)) throw new Error("Agent is no longer available");
+						await this.ctx.sendToAgent(id, body, inputImages, bodyRichText);
+					}),
+				);
+				const failed: string[] = [];
+				const errors: string[] = [];
+				for (const [index, result] of deliveries.entries()) {
+					if (result.status !== "rejected") continue;
+					const id = address.ids[index]!;
+					failed.push(id);
+					errors.push(`${id}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
+				}
+				if (failed.length) {
+					restoreDetachedDraft(
+						this.ctx.composer,
+						[addressPrefix(failed), bodyRichText ?? body],
+						inputImages,
+						inputImageLinks,
+					);
+					this.ctx.showError(errors.join("\n"));
+				}
+				return;
+			}
+
 			// A `/btw` note the composer talks to takes plain drafts as its follow-ups (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
 			if (this.ctx.isBtwFocused && !text.startsWith("/") && !isCommandDraft(text, richText)) {
@@ -1682,31 +1724,6 @@ export class InputController {
 				this.#clearDraft(text, richText);
 				try {
 					await this.ctx.submitTangentMessage(text, inputImages, richText);
-				} catch (error) {
-					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-				}
-				return;
-			}
-
-			// A draft that starts with an agent's mention goes to that agent as the user's message,
-			// without moving the view (a parked agent revives).
-			const address = draftAddress(text);
-			if (address && !this.ctx.approvalOwnsComposer && this.ctx.isAddressable(address.id)) {
-				const body = text.slice(address.bodyFrom).trim();
-				// A bare address sends nothing: keep it for the message to come.
-				if (!body && !hasPendingImages) {
-					this.ctx.composer.addressTo(address.id);
-					return;
-				}
-				this.#clearDraft(text, richText);
-				try {
-					const first = richText?.[0];
-					const bodyRichText =
-						typeof first === "string"
-							? stripDraftPrefix(richText, address.bodyFrom)
-							: richText && flattenRichText(richText.slice(1));
-					await this.ctx.sendToAgent(address.id, body, inputImages, bodyRichText);
 				} catch (error) {
 					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
 					this.ctx.showError(error instanceof Error ? error.message : String(error));

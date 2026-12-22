@@ -7,6 +7,7 @@ import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
 import { stripStencilBodySpeed } from "./stencil-speed";
 import type {
+	Api,
 	AssistantMessage,
 	CacheRetention,
 	Context,
@@ -27,6 +28,7 @@ import {
 	resolveCacheAffinitySessionId,
 	resolveCacheRetention,
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
+	systemPromptCacheAnchor,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
 import { sendsAdditionalTools } from "../utils/tool-carry";
@@ -115,6 +117,7 @@ import {
 	encodeResponsesToolName,
 	getJuiceValue,
 	getOpenAIPromptCacheKey,
+	getOpenAIRequestPromptCacheKey,
 	getOpenAIResponsesRoutingSessionId,
 	hasResponsesVideoItems,
 	normalizeOpenAIPromptCacheKey,
@@ -127,6 +130,7 @@ import {
 	markOpenAIPromptCacheBoundaries,
 	readOpenRouterRawMetadata,
 	type OpenAIPromptCacheBoundary,
+	type OpenAIPromptCacheBreakpoint,
 	type OpenAIPromptCacheOptions,
 	type OpenAIStrictToolsScope,
 	type OpenAIStrictToolsState,
@@ -147,6 +151,7 @@ import {
 	withStainlessTimeout,
 } from "./openai-shared";
 import { readOpenRouterGenerationError } from "./openrouter-generation";
+import { extractOpenAIWireCacheRoot } from "./openai-wire-prefix";
 import {
 	OPENAI_RESPONSES_PROVIDER_SESSION_STATE_PREFIX,
 	resetOpenAIResponsesChainState,
@@ -727,8 +732,8 @@ interface ResponsesAttemptContext {
 	providerSessionState?: OpenAIResponsesProviderSessionState;
 }
 
-function isPreSendTransportFallback(error: unknown, signal: AbortSignal): boolean {
-	if (signal.aborted || !(error instanceof ResponsesWebSocketTransportError)) return false;
+function isPreSendTransportFallback(error: unknown, signal?: AbortSignal): boolean {
+	if (signal?.aborted || !(error instanceof ResponsesWebSocketTransportError)) return false;
 	if (error.status !== undefined) return [404, 405, 426, 501].includes(error.status);
 	return (
 		error.reason === "closed" ||
@@ -842,13 +847,16 @@ const streamOpenAIResponsesOnce = (
 				getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs, model.compat.streamFirstEventTimeoutMs);
 			const requestTimeoutMs =
 				firstEventTimeoutMs !== undefined && firstEventTimeoutMs > 0 ? firstEventTimeoutMs : undefined;
+			const transportScope = providerSessionState
+				? {
+						url: new URL(requestUrl).href,
+						modelId: model.id,
+						sessionId: normalizeOpenAIPromptCacheKey(options?.sessionId),
+					}
+				: undefined;
 			if (attemptContext.mode === "websocket") {
 				const endpoint = new URL(requestUrl);
-				const scope = {
-					url: endpoint.href,
-					modelId: model.id,
-					sessionId: providerSessionState ? normalizeOpenAIPromptCacheKey(options?.sessionId) : undefined,
-				};
+				const scope = transportScope ?? { url: endpoint.href, modelId: model.id, sessionId: undefined };
 				if (transportSessions?.isSseOnly(scope)) {
 					attemptContext.mode = "sse";
 				} else {
@@ -859,12 +867,18 @@ const streamOpenAIResponsesOnce = (
 						headers,
 						proxy: getProxyForUrl(model.provider, endpoint),
 						connectTimeoutMs: Math.min(30_000, requestTimeoutMs ?? 30_000),
-						retainConnection: routingSessionId !== undefined,
+						role: routingSessionId !== undefined ? "main" : "fork",
 					});
 				}
 			}
+			const recordsLiveRoot = routingSessionId !== undefined && options?.cursorRole === "main";
 			let useWebSocket = attemptContext.mode === "websocket";
 			const closeCountAtStart = providerSessionState?.closeCount;
+			if (!useWebSocket && recordsLiveRoot && transportScope && model.provider !== "stencil") {
+				transportSessions ??= new OpenAIResponsesTransportSessions();
+				providerSessionState!.transports = transportSessions;
+				transportSessions.recordActiveTransport(transportScope, "sse");
+			}
 			const strictToolsScope = getOpenAIStrictToolsScope(model, baseUrl);
 			const promptCacheBreakpointPolicy =
 				resolveCacheRetention(options?.cacheRetention) !== "none" && options?.promptCache?.mode === "explicit"
@@ -900,12 +914,22 @@ const streamOpenAIResponsesOnce = (
 				}
 				return fallbackKey;
 			};
+			let pendingLiveRoot: Readonly<Record<string, unknown>> | undefined;
 			const applyPayloadReplacement = async (requestParams: OpenAIResponsesSamplingParams) => {
 				const replacementPayload = await options?.onPayload?.(requestParams, model);
 				const payload =
 					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
 				applyReasoningEffortFallbackForRequest(payload);
 				if (model.provider === "stencil") stripStencilBodySpeed(payload);
+				pendingLiveRoot = undefined;
+				if (recordsLiveRoot && transportScope && model.provider !== "stencil") {
+					const bodyRecord = payload as unknown as Record<string, unknown>;
+					if (bodyRecord.tool_choice === undefined || bodyRecord.tool_choice === "auto") {
+						const root = extractOpenAIWireCacheRoot(bodyRecord);
+						delete root.tool_choice;
+						pendingLiveRoot = Object.freeze(root);
+					}
+				}
 				return payload;
 			};
 			// Rebuilt with each request so the table reflects the tools that
@@ -947,6 +971,9 @@ const streamOpenAIResponsesOnce = (
 				const freshHandshake = !connection.isOpen();
 				try {
 					await connection.connect(requestSignal);
+					if (recordsLiveRoot) {
+						webSocketLease.recordActiveTransport("websocket");
+					}
 					if (freshHandshake && connection.handshakeHeaders) {
 						await options?.onResponse?.(
 							{
@@ -973,6 +1000,9 @@ const streamOpenAIResponsesOnce = (
 						// failure or timeout may be a blip, so only repeated ones stick.
 						if (upgrade?.status !== undefined) webSocketLease.markSseOnly();
 						else webSocketLease.recordConnectFailure();
+						if (recordsLiveRoot) {
+							webSocketLease.recordActiveTransport("sse");
+						}
 						attemptContext.mode = "sse";
 						useWebSocket = false;
 						if (providerSessionState && routingSessionId) {
@@ -1049,6 +1079,8 @@ const streamOpenAIResponsesOnce = (
 						headers: headersWithTimeout,
 						body: requestParams,
 						signal: requestSignal,
+						maxAttempts: options?.maxHttpAttempts,
+						maxRetryDelayMs: options?.maxRetryDelayMs,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
@@ -1524,6 +1556,7 @@ const streamOpenAIResponsesOnce = (
 					const canRetry =
 						encryptedReasoningRetry ||
 						(replaySafe &&
+							options?.maxHttpAttempts === undefined &&
 							transientStreamRetryAttempt < OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES &&
 							isRetryableOpenAIResponsesStreamFailure(streamFailure));
 					if (!canRetry) {
@@ -1637,6 +1670,20 @@ const streamOpenAIResponsesOnce = (
 				chainState.lastResponseId = undefined;
 				chainState.lastResponseItems = undefined;
 			}
+			// Commit liveRoot only once the server accepted the turn so a failed or
+			// aborted attempt never overwrites the prior accepted prefix root.
+			if (pendingLiveRoot && transportScope) {
+				if (webSocketLease) {
+					webSocketLease.recordActiveTransport(
+						attemptContext.mode === "websocket" ? "websocket" : "sse",
+						pendingLiveRoot,
+					);
+				} else if (providerSessionState && providerSessionState.closeCount === closeCountAtStart) {
+					transportSessions ??= new OpenAIResponsesTransportSessions();
+					providerSessionState.transports = transportSessions;
+					transportSessions.recordActiveTransport(transportScope, "sse", pendingLiveRoot);
+				}
+			}
 		} catch (error) {
 			if (chainState) resetOpenAIResponsesChainState(chainState);
 			const failure = abortTracker.getLocalAbortReason() ?? error;
@@ -1691,6 +1738,24 @@ const streamOpenAIResponsesOnce = (
 	return stream;
 };
 
+function isOpenAIResponsesModel(model: Model<Api>): model is Model<"openai-responses"> {
+	return model.api === "openai-responses";
+}
+
+/**
+ * Whether `model`'s requests write their system prompt and tools head to a
+ * prompt cache other sessions read: GPT-5.6+ on OpenAI's own endpoint, with
+ * caching on. Callers starting several agents on one head let one request
+ * write it while the others wait to read it.
+ */
+export function sharesPromptCacheHead(model: Model<Api>, cacheRetention?: CacheRetention): boolean {
+	return (
+		isOpenAIResponsesModel(model) &&
+		model.compat.supportsPromptCacheBreakpoints === true &&
+		resolveCacheRetention(cacheRetention) !== "none"
+	);
+}
+
 /**
  * Public entry: retry benign empty completions before they reach the agent
  * loop. Transient stream failures are retried inside the attempt so stateful
@@ -1738,33 +1803,49 @@ function responsesPromptCacheBoundary(item: ResponseInput[number]): OpenAIPrompt
 	return isResponsesToolOutputBoundary(item) ? "output" : undefined;
 }
 
-function markedResponsesContent<T extends object>(content: string | T[]): ResponseInputText[] | T[] | undefined {
+function markedResponsesContent<T extends object>(
+	content: string | T[],
+	breakpoint: OpenAIPromptCacheBreakpoint = { mode: "explicit" },
+): ResponseInputText[] | T[] | undefined {
 	if (typeof content !== "string") {
-		return withOpenAIPromptCacheBreakpoint(content, isResponsesPromptCacheableContentBlock);
+		return withOpenAIPromptCacheBreakpoint(content, isResponsesPromptCacheableContentBlock, breakpoint);
 	}
-	return content ? [{ type: "input_text", text: content, prompt_cache_breakpoint: { mode: "explicit" } }] : undefined;
+	return content ? [{ type: "input_text", text: content, prompt_cache_breakpoint: breakpoint }] : undefined;
 }
 
 /** A copy of `item` with its last cacheable block marked; undefined when nothing in it can carry a breakpoint. */
-function withResponsesItemBreakpoint(item: ResponseInput[number]): ResponseInput[number] | undefined {
+function withResponsesItemBreakpoint(
+	item: ResponseInput[number],
+	breakpoint?: OpenAIPromptCacheBreakpoint,
+): ResponseInput[number] | undefined {
 	// The SDK's two tool output types allow different input_file fields.
 	if (item.type === "custom_tool_call_output") {
-		const output = markedResponsesContent(item.output);
+		const output = markedResponsesContent(item.output, breakpoint);
 		return output && { ...item, output };
 	}
 	if (item.type === "function_call_output") {
-		const output = markedResponsesContent(item.output);
+		const output = markedResponsesContent(item.output, breakpoint);
 		return output && { ...item, output };
 	}
 	if (!("role" in item) || item.role === "assistant" || !("content" in item)) return undefined;
-	const content = markedResponsesContent(item.content);
+	const content = markedResponsesContent(item.content, breakpoint);
 	return content && { ...item, content };
 }
 
+/**
+ * GPT-5.6+ prompt caching. Every request marks the cache head on the system
+ * prompt item at `headItem` (see {@link systemPromptCacheAnchor}), so sessions,
+ * subagents and forks on the same tools and static prompt read one cached head;
+ * OpenAI's implicit breakpoint still closes the newest message. Long retention
+ * gives only that head a 12h lifetime: conversation writes stay at 30m, half the
+ * 12h write price. An explicit `promptCache` policy sets the request-wide mode and
+ * lifetime; `breakpoint: "none"` places no markers at all.
+ */
 function applyOpenAIResponsesPromptCachePolicy(
 	params: OpenAIResponsesSamplingParams,
 	model: Model<"openai-responses">,
 	options: OpenAIResponsesOptions | undefined,
+	headItem: number,
 ): void {
 	const cacheRetention = resolveCacheRetention(options?.cacheRetention);
 	if (cacheRetention === "none") return;
@@ -1778,16 +1859,22 @@ function applyOpenAIResponsesPromptCachePolicy(
 		return;
 	}
 
-	// GPT-5.6+ replaces `prompt_cache_retention` with `prompt_cache_options.ttl`;
-	// long retention selects the 12h minimum lifetime even without an explicit policy.
-	const ttl = promptCache?.ttl ?? (cacheRetention === "long" ? "12h" : undefined);
-	if (!promptCache && ttl === undefined) return;
-	params.prompt_cache_options = {
-		mode: promptCache?.mode ?? "implicit",
-		ttl: ttl ?? model.compat.promptCacheBreakpointTtl,
-	};
-	if (promptCache?.mode === "explicit" && promptCache.breakpoint !== "none" && params.input)
-		markOpenAIPromptCacheBoundaries(params.input, responsesPromptCacheBoundary, withResponsesItemBreakpoint);
+	if (promptCache) {
+		params.prompt_cache_options = {
+			mode: promptCache.mode,
+			ttl: promptCache.ttl ?? model.compat.promptCacheBreakpointTtl,
+		};
+	}
+	const input = params.input;
+	if (promptCache?.breakpoint === "none" || !input) return;
+	if (promptCache?.mode === "explicit")
+		markOpenAIPromptCacheBoundaries(input, responsesPromptCacheBoundary, item => withResponsesItemBreakpoint(item));
+	// After the boundaries, which may close on the same item: the head's lifetime wins.
+	const head = input[headItem];
+	const breakpoint: OpenAIPromptCacheBreakpoint =
+		cacheRetention === "long" ? { mode: "explicit", ttl: "12h" } : { mode: "explicit" };
+	const marked = head && withResponsesItemBreakpoint(head, breakpoint);
+	if (marked) input[headItem] = marked;
 }
 
 export function buildParams(
@@ -1893,6 +1980,8 @@ export function buildParams(
 
 	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
 	let systemInstructions: string | undefined;
+	// Top-level `instructions` cannot carry a breakpoint: only leading developer items get a cache head.
+	let cacheHeadItem = -1;
 	if (systemPrompts.length > 0) {
 		if (policy.messages.systemRole === "developer" || model.compat.uncachedInstructions) {
 			// Use leading developer items for reasoning models that require them
@@ -1900,6 +1989,7 @@ export function buildParams(
 			messages.unshift(
 				...systemPrompts.map(systemPrompt => ({ role: "developer" as const, content: systemPrompt })),
 			);
+			cacheHeadItem = systemPromptCacheAnchor(systemPrompts);
 		} else {
 			// All other endpoints (including third-party /v1/responses proxies) use
 			// the canonical top-level `instructions` field so that proxies that
@@ -1909,7 +1999,7 @@ export function buildParams(
 	}
 
 	const cacheRetention = resolveCacheRetention(options?.cacheRetention);
-	const promptCacheKey = getOpenAIPromptCacheKey(options);
+	const promptCacheKey = getOpenAIRequestPromptCacheKey(model, options);
 	const modelId = applyWireModelIdTransform(
 		model.requestModelId ?? model.id,
 		model.compat.wireModelIdMode,
@@ -2042,7 +2132,7 @@ export function buildParams(
 	}
 
 	applyOpenAIExtraBody(params, options?.extraBody);
-	applyOpenAIResponsesPromptCachePolicy(params, model, options);
+	applyOpenAIResponsesPromptCachePolicy(params, model, options, cacheHeadItem);
 
 	let trailingScaffoldingItems = 0;
 	if (options?.forceReasoningOff && model.compat.requiresReasoningOffJuiceInstruction) {
@@ -2276,4 +2366,121 @@ export function convertTools(
 		} as OpenAITool);
 	}
 	return out;
+}
+
+export interface OpenAIResponsesCompactionStreamOptions {
+	endpoint: string;
+	headers: Record<string, string>;
+	sessionId: string | undefined;
+	providerSessionState: Map<string, ProviderSessionState> | undefined;
+	preferWebsockets: boolean | undefined;
+	signal: AbortSignal | undefined;
+	callerSignal: AbortSignal | undefined;
+	timeoutMs: number | undefined;
+}
+
+/**
+ * Read the frozen cache-defining root recorded by the last live main turn on this
+ * `openai-responses` scope so forked V2 compaction extends the exact same root.
+ */
+export function getOpenAIResponsesLivePrefix(
+	model: Model<"openai-responses">,
+	endpoint: string,
+	sessionId: string | undefined,
+	providerSessionState: Map<string, ProviderSessionState> | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+	const routingSessionId = getOpenAIResponsesRoutingSessionId({ sessionId });
+	if (!routingSessionId || !providerSessionState) return undefined;
+	const state = peekOpenAIResponsesProviderSessionState(model, providerSessionState);
+	if (!state) return undefined;
+	const scope = { url: new URL(endpoint).href, modelId: model.id, sessionId: routingSessionId };
+	return state.transports?.getLiveRoot(scope);
+}
+/**
+ * Open an isolated ephemeral WebSocket stream for `openai-responses` V2 compaction.
+ * Returns `undefined` when WebSocket is disabled, sticky SSE-only, or fails pre-send
+ * so the caller falls back to HTTP POST. Post-send transport failures mark the scope
+ * SSE-only and reject without hidden HTTP replay.
+ */
+export async function openOpenAIResponsesCompactionEventStream(
+	model: Model<"openai-responses">,
+	body: Record<string, unknown>,
+	options: OpenAIResponsesCompactionStreamOptions,
+): Promise<AsyncGenerator<Record<string, unknown>> | undefined> {
+	if (model.provider === "stencil" || !resolveResponsesWebSocketPreference(model, options.preferWebsockets)) {
+		return undefined;
+	}
+	const providerSessionState = getOpenAIResponsesProviderSessionState(model, options.providerSessionState);
+	const endpointUrl = new URL(options.endpoint);
+	const scope = {
+		url: endpointUrl.href,
+		modelId: model.id,
+		sessionId: providerSessionState ? normalizeOpenAIPromptCacheKey(options.sessionId) : undefined,
+	};
+	let transportSessions = providerSessionState?.transports;
+	if (transportSessions?.isSseOnly(scope) || transportSessions?.getActiveTransport(scope) === "sse") {
+		return undefined;
+	}
+
+	transportSessions ??= new OpenAIResponsesTransportSessions();
+	if (providerSessionState) providerSessionState.transports = transportSessions;
+	const wsHeaders: Record<string, string> = {};
+	for (const [key, value] of Object.entries(options.headers)) {
+		if (key.toLowerCase() !== "content-type") wsHeaders[key] = value;
+	}
+	const lease = transportSessions.acquire({
+		scope,
+		headers: wsHeaders,
+		proxy: getProxyForUrl(model.provider, endpointUrl),
+		connectTimeoutMs: Math.min(30_000, options.timeoutMs ?? 30_000),
+		role: "fork",
+	});
+	try {
+		await lease.session.connection.connect(options.signal);
+	} catch (error) {
+		const upgrade = error instanceof ResponsesWebSocketTransportError ? error : undefined;
+		try {
+			if (!isPreSendTransportFallback(error, options.signal)) {
+				if (upgrade?.status !== undefined && !options.signal?.aborted) {
+					throw new AIError.ProviderHttpError(upgrade.message, upgrade.status, {
+						headers: upgrade.headers,
+						cause: upgrade,
+					});
+				}
+				throw error;
+			}
+			if (upgrade?.status !== undefined) lease.markSseOnly();
+			else lease.recordConnectFailure();
+			return undefined;
+		} finally {
+			lease.release();
+		}
+	}
+
+	const streamSignal = options.signal ?? new AbortController().signal;
+	return (async function* (): AsyncGenerator<Record<string, unknown>> {
+		try {
+			for await (const event of lease.session.events(body as unknown as ResponseCreateParamsStreaming, {
+				signal: streamSignal,
+				chain: false,
+				supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
+			})) {
+				yield event as unknown as Record<string, unknown>;
+			}
+		} catch (error) {
+			if (isPostSendTransportFailure(error) && !options.signal?.aborted) {
+				lease.markSseOnly();
+			} else if (options.signal?.aborted && !options.callerSignal?.aborted) {
+				lease.markSseOnly();
+				throw new ResponsesWebSocketTransportError(
+					"timeout",
+					"stream",
+					"OpenAI responses WebSocket compaction timed out after send",
+				);
+			}
+			throw error;
+		} finally {
+			lease.release();
+		}
+	})();
 }
