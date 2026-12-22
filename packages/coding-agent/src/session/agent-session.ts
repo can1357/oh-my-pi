@@ -202,6 +202,7 @@ import { combine, type SettingsScope } from "../config/registry";
 import { type Settings, withActiveSettings } from "../config/settings";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { RequestMonitor } from "./request-trace";
+import { releaseAgentHandles } from "../eval/agent-bridge";
 import { releaseCompletionHandles } from "../eval/completion-bridge";
 import { releaseJudgmentBatches } from "../eval/judgment-batch-bridge";
 import { type MentionablePrelude, mentionedPrelude, switchPrelude } from "../eval/mentionable-preludes";
@@ -4621,10 +4622,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#runActive) this.#closeRun();
 		this.#asyncJobManager?.tailCursors.forgetReader(this.#agentId ?? "");
 		if (!this.#agentId) return;
+		const manager = this.#asyncJobManager;
+		if (manager) releaseAgentHandles(this.#agentId, manager);
 		releaseCompletionHandles(this.#agentId);
 		releaseJudgmentBatches(this.#agentId);
 		WorkPoolRegistry.global().releaseOwner(this.#agentId);
-		const manager = this.#asyncJobManager;
 		manager?.closeOwnerJobs(this.#agentId, this.backgroundLifecycle, reason);
 		manager?.evictCompletedJobs({ ownerId: this.#agentId });
 		// Invalidate this owner's in-flight/drained deliveries and open notify
