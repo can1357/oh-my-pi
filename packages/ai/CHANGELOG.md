@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/login fireworks-nexus` signs in to a Fireworks Nexus plan, and `omp usage` shows its 5-hour and monthly limits ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
+
 ### Fixed
 
 - Fixed lent logins (`registerProvider(name, { credentials })`) disappearing, with `No API key for provider`, while a subagent started or the provider was registered again ([#23698](https://github.com/can1357/oh-my-pi/issues/23698), [#23789](https://github.com/can1357/oh-my-pi/pull/23789) by [@Bensonluo](https://github.com/Bensonluo)).

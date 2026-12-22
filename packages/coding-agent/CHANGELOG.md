@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
