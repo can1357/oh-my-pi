@@ -9,6 +9,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
+import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -109,10 +110,12 @@ describe("async speculative compaction", () => {
 			"compaction.autoContinue": false,
 			"compaction.experimentalContextManagement": experimental,
 		});
+		const costGate = new CostGate(maintenanceSettings, 0, () => {});
 		const fields: Record<string, unknown> = {
 			agent,
 			sessionManager,
 			settings: maintenanceSettings,
+			costGate: () => costGate,
 			refusalInForce: () => false,
 			prepareMemoryRequest: async (signal?: AbortSignal) => () => signal?.throwIfAborted(),
 			modelRegistry,
