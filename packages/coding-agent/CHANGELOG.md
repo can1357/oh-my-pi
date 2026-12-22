@@ -8,6 +8,7 @@
 ### Fixed
 
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
+- Fixed web reads waiting for the full request timeout before trying another user agent when response headers stall ([#22142](https://github.com/can1357/oh-my-pi/pull/22142) by [@brainage04](https://github.com/brainage04))
 
 ## [19.8.9] - 2026-12-22
 
