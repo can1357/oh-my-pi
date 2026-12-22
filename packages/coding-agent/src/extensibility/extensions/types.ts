@@ -1012,8 +1012,8 @@ export interface ExtensionLiveSession {
 }
 
 export interface ExtensionContext {
-	/** Current session approval mode, not an authorization decision for a particular call. */
-	currentApprovalMode?(): ApprovalMode | undefined;
+	/** Effective session mode including autoApprove, not a decision for a particular call. */
+	getApprovalMode(): ApprovalMode | undefined;
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
 	/** Current run mode. Use `"tui"` to guard terminal-only UI such as custom components. */

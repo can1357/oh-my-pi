@@ -454,7 +454,7 @@ Handlers and tool `execute` receive `ctx` with:
 
 - `ui`
 - `mode`: `"tui" | "rpc" | "json" | "print"`; ACP uses `"rpc"`. Check `"tui"` before using terminal-only components
-- `currentApprovalMode?.()` reads the session's current `tools.approvalMode` without waiting for an approval prompt. It returns `undefined` when the host has no session settings. Use it for status displays, not to predict whether OMP will allow a particular call.
+- `getApprovalMode()` returns the effective session mode without waiting for an approval prompt. For example, `--yolo --approval-mode write` returns `yolo` because `autoApprove` takes precedence. Without session settings it returns `undefined`. Use it for status displays, not to predict whether OMP will allow a particular call.
 - `hasUI`: whether this runner has a non-no-op UI context, not whether every UI method is supported
 - `cwd`
 - `sessionManager` (read-only)

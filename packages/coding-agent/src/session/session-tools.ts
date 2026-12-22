@@ -1721,6 +1721,10 @@ export class SessionTools {
 		}) as T;
 	}
 
+	getApprovalMode(): ApprovalMode {
+		return resolveApprovalFromContext({ settings: this.#host.settings, autoApprove: this.#autoApprove }).approvalMode;
+	}
+
 	#isExplicitAutoApproveMode(): boolean {
 		return (
 			this.#autoApprove ||

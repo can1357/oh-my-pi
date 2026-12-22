@@ -351,11 +351,31 @@ describe("ExtensionRunner", () => {
 		const { runner } = await setup({}, { settings });
 		const ctx = runner.createContext();
 		const command = runner.createCommandContext();
-		expect(ctx.currentApprovalMode?.()).toBe("write");
+		expect(ctx.getApprovalMode()).toBe("write");
 		cfgToolsApprovalMode.override(settings, "always-ask");
-		expect(ctx.currentApprovalMode?.()).toBe("always-ask");
-		expect(command.currentApprovalMode?.()).toBe("always-ask");
-		expect(bareRunner().createContext().currentApprovalMode?.()).toBeUndefined();
+		expect(ctx.getApprovalMode()).toBe("always-ask");
+		expect(command.getApprovalMode()).toBe("always-ask");
+		expect(bareRunner().createContext().getApprovalMode()).toBeUndefined();
+	});
+
+	it("reports yolo when autoApprove overrides the configured write mode", () => {
+		const settings = Settings.isolated({ "tools.approvalMode": "write" });
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			tempDir.path(),
+			sessionManager,
+			modelRegistry,
+			undefined,
+			settings,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			true,
+		);
+		expect(runner.createContext().getApprovalMode()).toBe("yolo");
+		expect(runner.createCommandContext().getApprovalMode()).toBe("yolo");
 	});
 
 	it("exposes the initialized host mode to extension contexts", () => {
