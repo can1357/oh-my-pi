@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cache warming now refreshes a prompt cache that lives 100 seconds or less when its refresh timer fires a few seconds late, instead of only when the timer fires on the exact millisecond it was due
+
 ## [19.8.10] - 2026-12-22
 
 ### Added

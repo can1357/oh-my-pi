@@ -1265,7 +1265,7 @@ when the server refuses it; see [Delta tunnel](./models.md#delta-tunnel). It was
 
 Provider credentials and custom model definitions are configured separately — see [Providers](./providers.md) and [Models](./models.md).
 
-If sleep or another delay leaves less than ten seconds before the prompt cache entry expires, `providers.cacheWarming` stops without sending the scheduled refresh.
+If sleep or another delay leaves less than ten seconds before the prompt cache entry expires, `providers.cacheWarming` stops without sending the scheduled refresh. For an entry that lives less than 200 seconds, the limit is a twentieth of its lifetime, and five seconds when it lives 100 seconds or less, so a refresh timer that fires a few seconds late still refreshes the entry.
 
 #### Saved reset auto-consumption
 

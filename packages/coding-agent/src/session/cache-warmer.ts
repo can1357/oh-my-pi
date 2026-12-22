@@ -124,7 +124,7 @@ const ASSUMED_PROMPT_CACHE_TTL_SECONDS = 300;
 const KEEPALIVE_REFRESH_LEAD_MS = 60_000;
 /** A bridge compaction is decided this long before its entry expires, so its request still reads the entry. */
 const BRIDGE_COMPACTION_LEAD_MS = 60_000;
-/** Minimum remaining cache lifetime for a warming decision to act. */
+/** Least cache lifetime a scheduled refresh leaves, and the most a warming decision needs left to act. */
 const CACHE_WARMING_EXPIRY_MARGIN_MS = 10_000;
 /** Status reason while a bridge compaction holds the entry. */
 const BRIDGE_IN_PROGRESS_REASON = "bridge compaction in progress";
@@ -786,6 +786,14 @@ export class CacheWarmer {
 		return Math.max(run.entry.touchedAt + promptCacheTtlMs(run.model, run.tier), keptAliveUntil(run.entry) ?? 0);
 	}
 
+	/**
+	 * Least remaining lifetime at which a warming decision still acts: the expiry margin, or half of what the
+	 * schedule leaves when that is less, so a short-lived entry whose timer fires late is still refreshed.
+	 */
+	#expiryFloorMs(run: ActiveRun): number {
+		return Math.min(CACHE_WARMING_EXPIRY_MARGIN_MS, (promptCacheTtlMs(run.model, run.tier) - run.delayMs) / 2);
+	}
+
 	/** Latest decision time at which a bridge compaction still reads the entry before it expires. */
 	#compactDeadline(run: ActiveRun): number | undefined {
 		const deadline = this.#expiresAt(run) - BRIDGE_COMPACTION_LEAD_MS;
@@ -1138,7 +1146,7 @@ export class CacheWarmer {
 		if (this.#run !== run) return false;
 		let reason =
 			this.#getModeStopReason(run) ?? (run.change() !== undefined ? "conversation context changed" : undefined);
-		if (!reason && Date.now() > this.#expiresAt(run) - CACHE_WARMING_EXPIRY_MARGIN_MS)
+		if (!reason && Date.now() > this.#expiresAt(run) - this.#expiryFloorMs(run))
 			reason = "cache expiry safety margin reached";
 		if (!reason) return true;
 		this.#stop(reason);

@@ -534,6 +534,34 @@ describe("cache warmer lifecycle", () => {
 		}
 	});
 
+	test.each([
+		{ late: 1, requests: 1 },
+		{ late: 5_000, requests: 1 },
+		{ late: 5_001, requests: 0 },
+		{ late: 10_001, requests: 0 },
+	])(
+		"makes $requests idle refresh requests when an 11-second entry's timer wakes $late ms late",
+		async ({ late, requests }) => {
+			const h = harness();
+			const model = makeModel({ cost: { input: 3, output: 15, cacheRead: 0.5, cacheWrite: 7.5 } });
+			// buildModel reapplies catalog TTLs.
+			model.promptCache = { short: 11 };
+			const touchedAt = Date.now();
+			start(h, { cacheRetention: "short" }, model);
+			h.warmer.onResponse(makeMessage(makeUsage({ cacheWrite: PROMPT_TOKENS })));
+			h.warmer.onAgentSettled();
+			// Due ten seconds before the entry expires; a late timer still refreshes while five seconds remain.
+			const delayMs = 1_000;
+			expect(h.warmer.status.nextWarmAt).toBe(touchedAt + delayMs);
+			vi.spyOn(Date, "now").mockReturnValue(touchedAt + delayMs + late);
+			await advance(delayMs);
+			expect(h.replays).toHaveLength(requests);
+			if (requests === 0) {
+				expect(h.warmer.status).toMatchObject({ state: "inactive", reason: "cache expiry safety margin reached" });
+			}
+		},
+	);
+
 	test("does not refresh when an extension decision resumes inside the expiry margin", async () => {
 		const override = Promise.withResolvers<"warm">();
 		const decide = vi.fn(() => override.promise);
