@@ -47,8 +47,8 @@ function cellValue(cell: Bun.XML.Node, shared: string[]): string {
 
 const CELL_REFERENCE = /^\$?([A-Z]{1,3})\$?\d+$/i;
 
-/** Blank positions a sheet's table may add before its rows are listed by column name instead. */
-const MAX_BLANK_PADDING = 1_000_000;
+/** Characters of blank cells a table may hold before a mostly blank sheet is listed by column name instead. */
+const MAX_BLANK_PADDING = 16_384;
 
 /** 1-based column of an A1-style cell reference; 0 when the optional reference is missing or malformed. */
 function cellColumn(reference: string | undefined): number {
@@ -91,31 +91,49 @@ export class XlsxConverter implements Converter {
 			const rows = childElements(firstChild(worksheet, "sheetData"), "row");
 
 			// Files leave out blank cells, so a cell's reference gives its column, not its place in the row.
-			// Only columns some row uses are printed: one stray cell in column XFD must not pad every row to 16,384.
+			// Only columns holding a value are printed: a stray cell in column XFD must not pad every row to 16,384.
 			const tableRows: Map<number, string>[] = [];
 			const usedColumns = new Set<number>();
-			let cellCount = 0;
+			let valueCount = 0;
+			let valueChars = 0;
 			for (const row of rows) {
+				const cells = Array.from(childElements(row, "c"), cell => ({
+					cell,
+					column: cellColumn(cell.attributes.r),
+				}));
+				const referenced = new Set(cells.map(({ column }) => column));
 				const values = new Map<number, string>();
 				let lastColumn = 0;
-				for (const cell of childElements(row, "c")) {
-					const referenced = cellColumn(cell.attributes.r);
-					const column = referenced && !values.has(referenced) ? referenced : lastColumn + 1;
-					values.set(column, cellValue(cell, shared));
-					usedColumns.add(column);
+				for (const { cell, column: ownColumn } of cells) {
+					let column = ownColumn;
+					// No usable reference, or a repeated one: take the next column no other cell claims.
+					if (!column || values.has(column)) {
+						column = lastColumn + 1;
+						while (referenced.has(column)) column++;
+					}
 					lastColumn = Math.max(lastColumn, column);
+					const value = cellValue(cell, shared);
+					values.set(column, value);
+					if (!value) continue;
+					usedColumns.add(column);
+					valueCount++;
+					valueChars += value.length + 3;
 				}
-				cellCount += values.size;
 				tableRows.push(values);
 			}
 			if (tableRows.length === 0) continue;
 
 			const columns = [...usedColumns].sort((a, b) => a - b);
 			const lines: string[] = [];
-			if (tableRows.length * columns.length - cellCount > MAX_BLANK_PADDING) {
-				lines.push("(sparse sheet: each value is labeled with its column)");
+			const paddingChars = (tableRows.length * columns.length - valueCount) * 3;
+			if (paddingChars > MAX_BLANK_PADDING && paddingChars > valueChars) {
+				lines.push("(mostly blank sheet: one line per row, each value quoted after its column)");
 				for (const row of tableRows) {
-					lines.push(Array.from(row, ([column, value]) => `${columnName(column)}: ${value}`).join(" | "));
+					const labeled: string[] = [];
+					for (const [column, value] of row) {
+						if (value) labeled.push(`${columnName(column)}: ${JSON.stringify(value)}`);
+					}
+					lines.push(labeled.join(" | "));
 				}
 				sections.push(`## ${sheet.attributes.name}`, lines.join("\n"));
 				continue;
