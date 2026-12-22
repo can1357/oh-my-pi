@@ -423,7 +423,112 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await registry.refreshIfStale()).toBe(false);
 	});
 
-	test("refreshIfStale picks up models another process discovered once the catalog is a TTL old", async () => {
+	test("a provider's models land while a slower provider is still answering", async () => {
+		const slowHost = "http://127.0.0.1:9991";
+		writeRawModelsJson({
+			fast: provider(GW, "openai-models-list"),
+			slow: provider(slowHost, "openai-models-list"),
+		});
+		const slowResponse = Promise.withResolvers<Response>();
+		const registry = newRegistry(
+			routes({
+				[`${GW}/v1/models`]: { data: [{ id: "fast-model" }] },
+				[`${slowHost}/v1/models`]: () => slowResponse.promise,
+			}),
+		);
+		const landed = Promise.withResolvers<void>();
+		const stop = registry.onCatalogLanded(landed.resolve);
+
+		const refreshed = registry.refresh("online-if-uncached");
+		await landed.promise;
+		stop();
+		expect(registry.find("fast", "fast-model")).toBeDefined();
+		expect(registry.find("slow", "slow-model")).toBeUndefined();
+
+		slowResponse.resolve(Response.json({ data: [{ id: "slow-model" }] }));
+		await refreshed;
+		expect(registry.find("fast", "fast-model")).toBeDefined();
+		expect(registry.find("slow", "slow-model")).toBeDefined();
+	});
+
+	test("a slow pass does not overwrite a newer list of a provider it landed early", async () => {
+		const slowHost = "http://127.0.0.1:9991";
+		writeRawModelsJson({
+			fast: provider(GW, "openai-models-list"),
+			slow: provider(slowHost, "openai-models-list"),
+		});
+		let served = "first-model";
+		const slowResponse = Promise.withResolvers<Response>();
+		const registry = newRegistry(
+			routes({
+				[`${GW}/v1/models`]: () => ({ data: [{ id: served }] }),
+				[`${slowHost}/v1/models`]: () => slowResponse.promise,
+			}),
+		);
+		const landed = Promise.withResolvers<void>();
+		const stop = registry.onCatalogLanded(landed.resolve);
+		const refreshed = registry.refresh("online-if-uncached");
+		await landed.promise;
+		stop();
+
+		served = "second-model";
+		await registry.refreshDiscoverableProviders(["fast"], "online");
+		slowResponse.resolve(Response.json({ data: [{ id: "slow-model" }] }));
+		await refreshed;
+		expect(registry.find("fast", "second-model")).toBeDefined();
+		expect(registry.find("fast", "first-model")).toBeUndefined();
+	});
+
+	test("an expired OAuth token that is slow to refresh does not hold back other built-in providers", async () => {
+		await setOAuth("anthropic", "live-anthropic");
+		await setOAuth("openai-codex", "expired-openai-codex", -60_000);
+		const refreshGate = Promise.withResolvers<string | undefined>();
+		const fetch = anthropicFetch();
+		const registry = newRegistry(fetch);
+		const getKey = registry.getApiKeyForProvider.bind(registry);
+		vi.spyOn(registry, "getApiKeyForProvider").mockImplementation((id, ...rest) =>
+			id === "openai-codex" ? refreshGate.promise : getKey(id, ...rest),
+		);
+		const landed = Promise.withResolvers<void>();
+		const stop = registry.onCatalogLanded(() => {
+			if (registry.find("anthropic", "claude-regression-4893")) landed.resolve();
+		});
+
+		const refreshed = registry.refreshDiscoverableProviders(["anthropic", "openai-codex"], "online");
+		await landed.promise;
+		stop();
+		refreshGate.resolve(undefined);
+		await refreshed;
+		expect(registry.find("anthropic", "claude-regression-4893")).toBeDefined();
+	});
+
+	test("opening a view retries a provider whose last fetch failed, at most once a minute", async () => {
+		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
+		let up = false;
+		const fetch = routes({
+			[`${GW}/v1/models`]: () => (up ? { data: [{ id: "new-model" }] } : new Response("", { status: 503 })),
+		});
+		const startedAt = Date.now();
+		try {
+			setSystemTime(new Date(startedAt));
+			const registry = newRegistry(fetch);
+			await registry.refresh("online-if-uncached");
+			expect(await registry.refreshIfStale()).toBe(true);
+			const attempts = fetch.to(`${GW}/v1/models`).length;
+
+			up = true;
+			expect(await registry.refreshIfStale()).toBe(false);
+			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(attempts);
+
+			setSystemTime(new Date(startedAt + 60_000));
+			expect(await registry.refreshIfStale()).toBe(true);
+			expect(registry.find("gw", "new-model")).toBeDefined();
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	test("refreshIfStale refetches a list that is five minutes old, keeping suppressions", async () => {
 		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
 		let served = ["old-model"];
 		const fetch = routes({ [`${GW}/v1/models`]: () => ({ data: served.map(id => ({ id })) }) });
@@ -434,16 +539,15 @@ describe("ModelRegistry runtime discovery", () => {
 			const session = newRegistry(fetch);
 			await session.refresh("online-if-uncached");
 
-			// A later process (`omp models refresh`, a new session) sees the provider's new model.
 			served = ["old-model", "new-model"];
-			await newRegistry(fetch).refresh("online");
-
-			setSystemTime(new Date(startedAt + 2 * hour - 1));
-			expect(await session.refreshIfStale()).toBe(false);
+			// Opening a view just before is no reason to hold the due refetch back: spacing is per provider.
+			setSystemTime(new Date(startedAt + 5 * 60_000 - 1));
+			await session.refreshIfStale();
+			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(1);
 			expect(session.find("gw", "new-model")).toBeUndefined();
 
-			setSystemTime(new Date(startedAt + 2 * hour));
-			session.suppressSelector("gw/old-model", startedAt + 3 * hour);
+			setSystemTime(new Date(startedAt + 5 * 60_000));
+			session.suppressSelector("gw/old-model", startedAt + hour);
 			expect(await session.refreshIfStale()).toBe(true);
 			expect(session.find("gw", "new-model")).toBeDefined();
 			expect(session.isSelectorSuppressed("gw/old-model")).toBe(true);
@@ -1042,6 +1146,39 @@ describe("ModelRegistry runtime discovery", () => {
 		const available = registry.getAvailable().map(model => `${model.provider}/${model.id}`);
 		expect(available).toContain("ollama/phi4-mini");
 		expect(available).toContain("ollama-cloud/gpt-oss:120b");
+	});
+
+	test("discovers local and cloud ollama decision models as judges over System One", async () => {
+		// The configured `/v1` base URL must not leak into the judge's route.
+		writeRawModelsJson({ ollama: provider(`${OLLAMA}/v1`, "ollama", { api: "openai-responses" }) });
+		authStorage.keys.setRuntime("ollama-cloud", "cloud-test-key");
+		const show: Route = call => ({
+			capabilities: String(call.body?.model).startsWith("clef") ? ["decision", "vision"] : ["completion"],
+		});
+		const registry = newRegistry(
+			routes({
+				...ollamaRoutes(["clef-flash:latest", "phi4-mini"], OLLAMA, show),
+				...ollamaRoutes(["clef-2:35b-a3b", "gpt-oss:120b"], "https://ollama.com", show),
+			}),
+		);
+		await registry.refresh();
+
+		expect(registry.find("ollama", "phi4-mini")?.api).toBe("openai-responses");
+		expect(registry.find("ollama-cloud", "gpt-oss:120b")?.api).toBe("ollama-chat");
+		for (const [providerId, id, root] of [
+			["ollama", "clef-flash:latest", OLLAMA],
+			["ollama-cloud", "clef-2:35b-a3b", "https://ollama.com"],
+		] as const) {
+			const judgeModel = registry.find(providerId, id);
+			expect(judgeModel).toMatchObject({ api: "ollama-systemone", kind: "judge", input: ["text", "image"] });
+			const judgeFetch = routes({ "*": { model: id, answers: { urgent: { type: "noul", noul: 0.9 } }, usage: {} } });
+			const { answers } = await createNativeJudge(judgeModel!, { apiKey: "test-key", fetch: judgeFetch }).judge({
+				state: "I was charged twice.",
+				questions: { urgent: { type: "noul", instructions: "Does this need attention today?" } },
+			});
+			expect(judgeFetch.calls.map(call => call.url)).toEqual([`${root}/v1/systemone`]);
+			expect(answers.urgent).toEqual({ type: "noul", noul: 0.9 });
+		}
 	});
 
 	test("discovers configured ollama models at runtime and treats auth:none providers as available", async () => {

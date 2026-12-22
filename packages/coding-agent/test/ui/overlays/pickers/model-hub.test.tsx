@@ -66,6 +66,7 @@ const registry: ModelHubRegistry = {
 	getProviderDiscoveryState: () => undefined,
 	find: (provider, id) => models.find(model => model.provider === provider && model.id === id),
 	refreshIfStale: async () => false,
+	onCatalogLanded: () => () => {},
 	refreshProvider: async () => {},
 };
 
@@ -83,7 +84,7 @@ pickerSuite({
 					registry={registry}
 					scopedModels={models.map(model => ({ model }))}
 					callbacks={{ onAssign: () => true, onUnassign: () => {}, onCancel: () => {}, onSavePreset: () => {} }}
-					options={{ currentSelector: "anthropic/claude-sonnet-4-5" }}
+					options={{ currentSelector: () => "anthropic/claude-sonnet-4-5" }}
 					terminalRows={() => 30}
 					onState={state => {
 						hub = state;
