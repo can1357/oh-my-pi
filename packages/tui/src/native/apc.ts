@@ -38,20 +38,6 @@ function isKeyByte(byte: number): boolean {
 	);
 }
 
-/** Whether the bytes at `at` read as a `key=value;` parameter segment. */
-function paramShapedAt(bytes: Uint8Array, at: number): boolean {
-	let i = at;
-	while (i < bytes.length && isKeyByte(bytes[i]!)) i++;
-	if (i === at || bytes[i] !== 0x3d) return false;
-	for (i++; i < bytes.length; i++) if (bytes[i] === 0x3b) return true;
-	return false;
-}
-
-/** Whether a chunk may end before `at`: on a code point boundary, with no parameter-shaped remainder. */
-function canCut(bytes: Uint8Array, at: number): boolean {
-	return (bytes[at]! & 0xc0) !== 0x80 && !paramShapedAt(bytes, at);
-}
-
 function header(verb: string, params: Readonly<Record<string, string>> | undefined): string {
 	let out = `${PREFIX}${verb};`;
 	if (params) for (const key in params) out += `${key}=${params[key]};`;
@@ -69,28 +55,51 @@ export function encodeTsp(
 	limit = Number.POSITIVE_INFINITY,
 ): string {
 	// Every UTF-16 unit is at most 3 UTF-8 bytes: short bodies skip the byte count.
-	if (body.length * 3 <= limit || Buffer.byteLength(body) <= limit) return `${header(verb, params)}${body}${ST}`;
-	const bytes = encoder.encode(body);
+	const size = body.length * 3 <= limit ? body.length : Buffer.byteLength(body);
+	if (size <= limit) return `${header(verb, params)}${body}${ST}`;
+	// For ASCII (including base64 blobs) byte offsets are string offsets. Slice
+	// the original rather than encoding the whole body and decoding each chunk.
+	const bytes = size === body.length ? undefined : encoder.encode(body);
+	const byteAt = (at: number): number => (bytes ? bytes[at]! : body.charCodeAt(at));
 	const id = (nextChunkId++).toString(36);
 	const step = Math.max(1, Math.floor(limit));
 	let out = "";
 	let start = 0;
 	let first = true;
-	while (start < bytes.length) {
-		let end = bytes.length;
-		if (bytes.length - start > step) {
+	let checkedTo = 0;
+	let lastSemicolon: number | undefined;
+	while (start < size) {
+		let end = size;
+		if (size - start > step) {
 			end = start + step;
-			while (end > start && !canCut(bytes, end)) end--;
-			if (end === start) {
-				// No cut fits under the limit: take the first one past it.
-				end = start + step + 1;
-				while (end < bytes.length && !canCut(bytes, end)) end++;
+			if (bytes) {
+				while (end > start && (bytes[end]! & 0xc0) === 0x80) end--;
+				if (end === start) {
+					// The first code point alone exceeds the limit.
+					end = start + step + 1;
+					while (end < size && (bytes[end]! & 0xc0) === 0x80) end++;
+				}
+			}
+			// Every suffix of one key run has the same `=value;` tail. Check it
+			// once, even when the run spans many chunks or forces a long retreat.
+			if (end >= checkedTo) {
+				let keyEnd = end;
+				while (keyEnd < size && isKeyByte(byteAt(keyEnd))) keyEnd++;
+				const hasEquals = keyEnd > end && keyEnd < size && byteAt(keyEnd) === 0x3d;
+				if (hasEquals && (lastSemicolon ??= bytes ? bytes.lastIndexOf(0x3b) : body.lastIndexOf(";")) > keyEnd) {
+					while (end > start && isKeyByte(byteAt(end))) end--;
+					if (bytes) while (end > start && (bytes[end]! & 0xc0) === 0x80) end--;
+					if (end === start) end = keyEnd; // No cut fits: take the `=` boundary.
+				} else {
+					checkedTo = keyEnd;
+				}
 			}
 		}
-		const last = end >= bytes.length;
+		const last = end >= size;
 		const chunkParams: Record<string, string> = first && params ? { ...params, c: id } : { c: id };
 		if (!last) chunkParams.m = "1";
-		out += `${header(verb, chunkParams)}${decoder.decode(bytes.subarray(start, end))}${ST}`;
+		const chunk = bytes ? decoder.decode(bytes.subarray(start, end)) : body.slice(start, end);
+		out += `${header(verb, chunkParams)}${chunk}${ST}`;
 		first = false;
 		start = end;
 	}
@@ -102,8 +111,7 @@ export function encodeTspJson(verb: TspVerb | "t", value: unknown, limit?: numbe
 	return encodeTsp(verb, stringifyTspJson(value), undefined, limit);
 }
 
-/** An escaped backslash, or a `\uXXXX` escape of a surrogate; the alternation keeps `\\ud800` (literal text) intact. */
-const SURROGATE_ESCAPE = /\\\\|\\ud[89a-f][0-9a-f]{2}/g;
+const SURROGATE_ESCAPE = /\\ud[89a-f][0-9a-f]{2}/g;
 
 /**
  * `JSON.stringify` for the wire. JavaScript strings may hold lone UTF-16
@@ -114,8 +122,23 @@ const SURROGATE_ESCAPE = /\\\\|\\ud[89a-f][0-9a-f]{2}/g;
  */
 export function stringifyTspJson(value: unknown): string {
 	const json = JSON.stringify(value);
-	if (!json.includes("\\ud")) return json;
-	return json.replace(SURROGATE_ESCAPE, match => (match.length === 2 ? match : "\\ufffd"));
+	const slash = json.indexOf("\\");
+	if (slash < 0 || !json.includes("\\ud", slash)) return json;
+
+	// Visit only surrogate candidates, not every escaped backslash in a code
+	// block. An odd number of preceding backslashes makes this one literal.
+	SURROGATE_ESCAPE.lastIndex = slash;
+	let start = 0;
+	let out = "";
+	while (SURROGATE_ESCAPE.test(json)) {
+		const at = SURROGATE_ESCAPE.lastIndex - 6;
+		let first = at;
+		while (json.charCodeAt(first - 1) === 0x5c) first--;
+		if ((at - first) % 2 !== 0) continue;
+		out += `${json.slice(start, at)}\\ufffd`;
+		start = SURROGATE_ESCAPE.lastIndex;
+	}
+	return start === 0 ? json : out + json.slice(start);
 }
 
 const PARAM = /^([A-Za-z0-9_]+)=([^;]*);/;
