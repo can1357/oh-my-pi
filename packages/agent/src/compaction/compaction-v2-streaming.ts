@@ -26,6 +26,8 @@ import {
 	parseAzureDeploymentNameMap,
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { openOpenAIResponsesCompactionEventStream } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { ResponsesWebSocketTransportError } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -156,6 +158,18 @@ function shouldUseCodexProviderTransport(model: Model): model is Model<"openai-c
 	);
 }
 
+function shouldUseOpenAIResponsesWebSocketTransport(model: Model): model is Model<"openai-responses"> {
+	return (
+		model.api === "openai-responses" &&
+		compactionV2Api(model) === "openai-responses" &&
+		model.provider !== "stencil" &&
+		model.provider !== "openai-codex" &&
+		!isBedrockOpenAIUrl(model.baseUrl) &&
+		model.remoteCompaction?.v2Endpoint === undefined &&
+		model.remoteCompaction?.streamingEndpoint === undefined
+	);
+}
+
 function resolveOpenAiResponsesEndpoint(baseUrl: string | undefined): string {
 	const rawBase = baseUrl && baseUrl.length > 0 ? baseUrl : "https://api.openai.com/v1";
 	const normalizedBase = rawBase.replace(/\/+$/, "");
@@ -242,7 +256,11 @@ export function buildCompactionV2Request(
 			? include
 			: [...include, "reasoning.encrypted_content"];
 		applyCodexResponsesLiteShape(body);
-	} else {
+	} else if (
+		model.api !== "openai-responses" ||
+		compactionV2Api(model) !== "openai-responses" ||
+		model.provider === "openai-codex"
+	) {
 		moveCodexInstructionsToInput(body);
 	}
 	return buildCompactionV2RequestFromBody(model, body, options);
@@ -288,6 +306,7 @@ export async function requestCompactionV2Streaming(
 		codexCompaction?: CodexCompactionContext;
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
+		isolateCompactionTransport?: boolean;
 	},
 ): Promise<CompactionV2Response> {
 	model = await withResolvedHeaders(model, signal);
@@ -332,6 +351,9 @@ export async function requestCompactionV2Streaming(
 				codexCompaction: options?.codexCompaction,
 				preferWebsockets: options?.preferWebsockets,
 				codexAccessPrograms: options?.codexAccessPrograms,
+				isolateCompactionTransport: options?.isolateCompactionTransport,
+				callerSignal: signal,
+				timeoutMs: options?.timeoutMs,
 			});
 		} catch (err) {
 			const error = toError(err);
@@ -369,6 +391,9 @@ async function attemptCompactionV2Streaming(
 		codexCompaction?: CodexCompactionContext;
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
+		isolateCompactionTransport?: boolean;
+		callerSignal?: AbortSignal;
+		timeoutMs?: number;
 	},
 ): Promise<CompactionV2Response> {
 	// Faithful to Codex: append the compaction trigger as the final input item
@@ -396,6 +421,7 @@ async function attemptCompactionV2Streaming(
 			preferWebsockets: options.preferWebsockets,
 			codexAccessPrograms: options.codexAccessPrograms,
 			responsesLite: compactionUsesResponsesLite(model),
+			isolateCompactionTransport: options.isolateCompactionTransport,
 			codexCompaction: createOpenAICodexCompactionRequestContext({
 				context: options.codexCompaction,
 				implementation: "responses_compaction_v2",
@@ -404,9 +430,26 @@ async function attemptCompactionV2Streaming(
 		return collectCompactionV2Events(eventStream, request);
 	}
 
+	const headers = buildCompactionV2Headers(model, apiKey, request, options.codexMetadata);
+	if (shouldUseOpenAIResponsesWebSocketTransport(model)) {
+		const eventStream = await openOpenAIResponsesCompactionEventStream(model, body, {
+			endpoint,
+			headers,
+			sessionId: request.sessionId,
+			providerSessionState: options.providerSessionState,
+			preferWebsockets: options.preferWebsockets,
+			signal,
+			callerSignal: options.callerSignal,
+			timeoutMs: options.timeoutMs,
+		});
+		if (eventStream) {
+			return collectCompactionV2Events(eventStream, request);
+		}
+	}
+
 	const response = await fetchImpl(endpoint, {
 		method: "POST",
-		headers: buildCompactionV2Headers(model, apiKey, request, options.codexMetadata),
+		headers,
 		body: stringifyJson(withCodexRoutingFieldsFirst(body)),
 		signal,
 	});
@@ -698,6 +741,8 @@ function formatCompactionV2Failure(event: Record<string, unknown>, type: string)
 }
 
 function isRetryableCompactionError(error: Error): boolean {
+	// Post-send WebSocket failures must not silently replay over HTTP.
+	if (error instanceof ResponsesWebSocketTransportError) return false;
 	// The gateway's synthetic auth_unavailable is an HTTP 503, but the
 	// captured response cause classifies it as auth. Let provider fallback run
 	// immediately instead of spending the transient retry budget.

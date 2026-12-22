@@ -8,19 +8,11 @@ use std::sync::{Arc, Mutex};
 
 use bstr::{BStr, BString};
 
+use super::run;
 use crate::{
 	bash::SpawnSpec,
 	testkit::{FakeHost, Fault, MemFs, run_script},
 };
-
-fn run(src: &str) -> (String, String, i32) {
-	let out = run_script(FakeHost::new(), src.as_bytes(), &[], Fault::None);
-	(
-		String::from_utf8_lossy(&out.stdout).into_owned(),
-		String::from_utf8_lossy(&out.stderr).into_owned(),
-		out.status,
-	)
-}
 
 #[test]
 fn keyword_words_are_assignments_after_the_prefix_ones() {
