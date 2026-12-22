@@ -157,7 +157,6 @@ import {
 import type { SessionWorktree } from "../worktree/backend";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
-import { formatCoarseDuration } from "./view-model/chrome/format";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 
@@ -428,6 +427,14 @@ import {
 import { renderGuidedGoalInterview } from "../goals/guided-interview";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../goals/state";
+import {
+	formatGoalDetails,
+	GOAL_ALREADY_ACTIVE,
+	GOAL_RESUME_FIRST,
+	type GoalSubcommand,
+	parseGoalBudget,
+	parseGoalSubcommand,
+} from "../slash-commands/helpers/goal";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import { cfgStreamRedactPatterns } from "../stream/settings";
 import { cfgSttEnabled } from "../stt/settings";
@@ -669,11 +676,6 @@ export function computeFigureMaxRows(terminalRows: number): number {
 	return figureMaxRows(terminalRows - EDITOR_MIN_RENDERED_ROWS);
 }
 
-type GoalSubcommand = "set" | "show" | "pause" | "resume" | "drop" | "budget";
-
-const GOAL_SUBCOMMANDS = new Set<GoalSubcommand>(["set", "show", "pause", "resume", "drop", "budget"]);
-const GOAL_ALREADY_ACTIVE = "Goal mode is already active. Use /goal to manage it, or /goal drop to start over.";
-const GOAL_RESUME_FIRST = "Resume the current goal first, or drop it before setting a new objective.";
 const PLAN_KEEP_CONTEXT_DISABLE_THRESHOLD_PERCENT = 95;
 const PLAN_SAVE_TITLE_LINE_LIMIT = 6;
 
@@ -702,21 +704,6 @@ function planSaveTitleExcerpt(planContent: string): string {
 		.filter(Boolean)
 		.slice(0, PLAN_SAVE_TITLE_LINE_LIMIT)
 		.join("\n");
-}
-
-function parseGoalSubcommand(args: string): {
-	sub: GoalSubcommand | undefined;
-	rest: string;
-} {
-	const trimmed = args.trim();
-	if (!trimmed) return { sub: undefined, rest: "" };
-	const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed);
-	if (!match) return { sub: undefined, rest: trimmed };
-	const first = match[1].toLowerCase();
-	if (GOAL_SUBCOMMANDS.has(first as GoalSubcommand)) {
-		return { sub: first as GoalSubcommand, rest: match[2]?.trim() ?? "" };
-	}
-	return { sub: undefined, rest: trimmed };
 }
 
 function formatContextTokenCount(value: number): string {
@@ -5975,15 +5962,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showStatus("Goal is already complete.");
 			return;
 		}
-		const trimmed = rawBudget.trim().toLowerCase();
-		let nextBudget: number | undefined;
-		if (trimmed !== "off") {
-			const parsed = Number.parseInt(trimmed, 10);
-			if (!Number.isInteger(parsed) || parsed <= 0) {
-				this.showError("Goal budget must be a positive integer or `off`.");
-				return;
-			}
-			nextBudget = parsed;
+		const nextBudget = parseGoalBudget(rawBudget);
+		if (typeof nextBudget === "object") {
+			this.showError(nextBudget.error);
+			return;
 		}
 		await this.session.goalRuntime.onBudgetMutated(nextBudget);
 		this.#resetGoalContinuationSuppression();
@@ -6130,23 +6112,11 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#showGoalDetails(): void {
 		const state = this.session.getGoalModeState();
-		const goal = state?.goal;
-		if (!goal) {
+		if (!state?.goal) {
 			this.showStatus("No goal set.");
 			return;
 		}
-		const used = goal.tokensUsed.toLocaleString();
-		const budgetLine =
-			goal.tokenBudget !== undefined
-				? `${used} / ${goal.tokenBudget.toLocaleString()} (${Math.max(0, goal.tokenBudget - goal.tokensUsed).toLocaleString()} left)`
-				: `${used} (no budget)`;
-		const lines = [
-			`Objective: ${goal.objective}`,
-			`Status: ${goal.status}${state?.enabled ? "" : " (paused)"}`,
-			`Tokens: ${budgetLine}`,
-			`Time spent: ${formatCoarseDuration(goal.timeUsedSeconds * 1000)}`,
-		];
-		this.showStatus(lines.join("\n"));
+		this.showStatus(formatGoalDetails(state));
 	}
 
 	async #promptGoalBudgetEdit(): Promise<void> {
@@ -8272,6 +8242,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	handleBtwInjectKey(): boolean {
 		return this.#btwController.handleInject();
+	}
+
+	handleBtwFoldKey(): boolean {
+		return this.#btwController.handleFoldKey();
 	}
 
 	async handleBtwBranch(

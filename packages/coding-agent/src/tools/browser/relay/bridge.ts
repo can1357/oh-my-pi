@@ -2993,10 +2993,8 @@ export class RelayBridge {
 		const held = armed ? this.#heldDownloads.get(tab.tabKey) : undefined;
 		if (held) {
 			this.#heldDownloads.delete(tab.tabKey);
-			for (const { itemKey, event } of held) {
-				this.#downloadOwners.handOver(itemKey);
-				this.#emit(conn, "OMP.download", event);
-			}
+			const now = Date.now();
+			for (const { event, at } of held) if (now - at < HELD_DOWNLOAD_MS) this.#emit(conn, "OMP.download", event);
 		}
 		const filename = wait && typeof params.filename === "string" && params.filename ? params.filename : undefined;
 		const named = filename === undefined ? this.#downloadNames.delete(tab.tabKey) : true;
@@ -3178,27 +3176,26 @@ export class RelayBridge {
 				});
 			}
 		}
-		if (item.state !== "in_progress") this.#downloadOwners.finished(itemKey);
-		if (owner.kind === "tab") this.#deliverDownload(owner.tabKey, itemKey, item);
+		// A change that tells the tab nothing new (a completed download's late size or end time) goes nowhere.
+		const news = this.#downloadOwners.changed(itemKey, item.state);
+		if (owner.kind === "tab" && news) this.#deliverDownload(owner.tabKey, itemKey, item);
 	}
 
 	/**
 	 * Send a change of the tab's download `itemKey` to every worker driving the tab. One that armed it (a wait or a
 	 * run in flight) takes it. Without one, the change also waits for the next worker to arm the tab: Chrome detached
-	 * the last one (for its PDF viewer), or none expects a download right now. A change to a download an armed worker
-	 * already took (Chrome resends its size or end time) is not one the next worker should receive.
+	 * the last one (for its PDF viewer), or none expects a download right now. Only the latest change of each download
+	 * waits: where it stands now, not a running state that would read as Chrome resuming it.
 	 */
 	#deliverDownload(tabKey: string, itemKey: string, item: RelayDownloadItem): void {
 		const event = { targetId: pageTargetIdFromKey(tabKey), download: item };
 		const drivers = this.#tabDrivers(tabKey);
 		for (const conn of drivers) this.#emit(conn, "OMP.download", event);
-		if (drivers.some(conn => this.#downloadOwners.holds(tabKey, conn.id))) {
-			this.#downloadOwners.handOver(itemKey);
-			return;
-		}
-		if (this.#downloadOwners.handedOver(itemKey)) return;
+		if (drivers.some(conn => this.#downloadOwners.holds(tabKey, conn.id))) return;
 		const now = Date.now();
-		const held = (this.#heldDownloads.get(tabKey) ?? []).filter(entry => now - entry.at < HELD_DOWNLOAD_MS);
+		const held = (this.#heldDownloads.get(tabKey) ?? []).filter(
+			entry => entry.itemKey !== itemKey && now - entry.at < HELD_DOWNLOAD_MS,
+		);
 		held.push({ itemKey, event, at: now });
 		this.#heldDownloads.set(tabKey, held.slice(-HELD_DOWNLOADS));
 	}

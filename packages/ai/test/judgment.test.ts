@@ -732,7 +732,57 @@ describe("NativeJudge", () => {
 		});
 	});
 
-	it("preserves OpenRouter state roots and appends validated image data URLs to state", async () => {
+	it("sends OpenRouter question ids no model may refuse by position and answers under the caller's ids", async () => {
+		const noul = (instructions: string) => ({ type: "noul" as const, instructions });
+		const { sent, fetch } = recorder(body => {
+			const answers: Record<string, unknown> = {};
+			let score = 0;
+			for (const key in body.questions) answers[key] = { type: "noul", noul: (score += 0.25) };
+			return Response.json({ model: "google/gemini-decision-2", answers, usage: { input_tokens: 1 } });
+		});
+		const judge = native({
+			api: "stencil-systemone",
+			provider: "stencil",
+			baseUrl: "https://cloud.example.test",
+			model: "gemini-decision-2",
+			fetch,
+		});
+
+		const mixed = await judge.judge({
+			state: "x",
+			questions: { "src/a.ts: ok?": noul("first"), plain: noul("second"), ["k".repeat(65)]: noul("third") },
+		});
+		expect(sent[0].body.questions).toEqual({ q0: noul("first"), q1: noul("second"), q2: noul("third") });
+		expect(mixed.answers).toMatchObject({
+			"src/a.ts: ok?": { noul: 0.25 },
+			plain: { noul: 0.5 },
+			["k".repeat(65)]: { noul: 0.75 },
+		});
+
+		const portable = { ["k".repeat(64)]: noul("first"), "a_B-9": noul("second") };
+		await judge.judge({ state: "x", questions: portable });
+		expect(sent[1].body.questions).toEqual(portable);
+	});
+
+	it("reports a declined System One question as a refusal naming the caller's id", async () => {
+		for (const id of ["plain", "src/a.ts: ok?"]) {
+			const judge = openrouter({
+				model: "google/gemini-decision-2",
+				fetch: async (_url, init) => {
+					const [key] = Object.keys(JSON.parse(String(init?.body)).questions);
+					return Response.json({
+						model: "m",
+						answers: { [key]: { type: "refusal" } },
+						usage: { input_tokens: 0 },
+					});
+				},
+			});
+			const judged = judge.judge({ state: "x", questions: { [id]: { type: "noul", instructions: "ok?" } } });
+			await expect(judged).rejects.toThrow(`refused to answer question "${id}"`);
+		}
+	});
+
+	it("keeps an OpenRouter state whole and appends validated image data URLs to it as array parts", async () => {
 		const details = ["auto", "low", "high", "original"] as const;
 		const images = details.map(detail => ({ type: "image" as const, data: JEV_PNG, mimeType: "image/png", detail }));
 		const parts = details.map(detail => ({
@@ -752,7 +802,7 @@ describe("NativeJudge", () => {
 			await judge.judge({ ...request, state, images });
 
 		expect(sent.map(call => call.body.state)).toEqual([
-			{ ...objectState, __omp_judgment_images_2: parts },
+			[objectState, ...parts],
 			[...arrayState, ...parts],
 			["Inspect this image.", ...parts],
 		]);
