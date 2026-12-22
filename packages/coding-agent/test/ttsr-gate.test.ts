@@ -422,4 +422,48 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 			expect(JSON.stringify(requests)).not.toContain("a = 2");
 		});
 	});
+
+	describe("when its command decides", () => {
+		/** A rule whose probe keeps the call it reads on stdin, then exits with `code`. */
+		const probeRule = (code: number): Partial<Rule> => ({
+			question: undefined,
+			condition: ["a = 2"],
+			command: `cat > call.json; exit ${code}`,
+			_source: { provider: "test", providerName: "test", path: "/rules/frozen.md", level: "user" },
+		});
+		const probed = () => Bun.file(path.join(cwd, "call.json")).json();
+		const recovered = { tool: "edit", toolCallId: "edit-1", arguments: edits.replace, writes: ["src/guarded.ts"] };
+		const delegated = { ...edits.replace, path: "src/guarded.ts" };
+		const extension = { args: { target: "constant" }, delegated };
+
+		it("[gate-55] refuses an edit whose missing path is recovered to it, telling the probe the file", async () => {
+			const result = await runEdit("replace", contentJudge("never").judge, { rule: probeRule(1) });
+
+			expect(await probed()).toEqual(recovered);
+			expect(await guarded()).toBe(BEFORE);
+			expect(result).toContain("frozen guidance");
+		});
+
+		it("[gate-56] applies an edit whose missing path is recovered to it, telling the probe the file", async () => {
+			await runEdit("replace", contentJudge("a = 2").judge, { rule: probeRule(0) });
+
+			expect(await probed()).toEqual(recovered);
+			expect(await guarded()).toBe(AFTER);
+		});
+
+		it("[gate-57] refuses a delegated edit on the parameters the native tool gets", async () => {
+			const result = await runEdit("replace", contentJudge("never").judge, { extension, rule: probeRule(1) });
+
+			expect(await probed()).toEqual({ tool: "edit", toolCallId: "edit-1", arguments: delegated });
+			expect(await guarded()).toBe(BEFORE);
+			expect(result).toContain("frozen guidance");
+		});
+
+		it("[gate-58] applies a delegated edit on the parameters the native tool gets", async () => {
+			await runEdit("replace", contentJudge("a = 2").judge, { extension, rule: probeRule(0) });
+
+			expect(await probed()).toEqual({ tool: "edit", toolCallId: "edit-1", arguments: delegated });
+			expect(await guarded()).toBe(AFTER);
+		});
+	});
 });

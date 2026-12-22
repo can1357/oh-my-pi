@@ -113,9 +113,20 @@ async function runGateProbe(
 	call: ToolCall,
 	cwd: string,
 	settings: Settings,
+	/** Files the call writes that its arguments do not name. */
+	writes: readonly string[],
 	signal: AbortSignal,
 ): Promise<ProbeVerdict> {
-	const input = JSON.stringify({ tool: call.name, toolCallId: call.id, arguments: call.arguments });
+	if (signal.aborted) {
+		logger.warn("TTSR gate probe had no time left to run; onJudgeError decides", { rule: rule.name });
+		return "failed";
+	}
+	const input = JSON.stringify({
+		tool: call.name,
+		toolCallId: call.id,
+		arguments: call.arguments,
+		writes: writes.length > 0 ? writes : undefined,
+	});
 	try {
 		// Operator layers only, like the gate's wait: a project cannot pick the shell that runs the probe.
 		const { shell, args, env } = (settings.grantAuthority?.() ?? settings).getShellConfig();
@@ -845,21 +856,22 @@ export class TtsrCoordinator {
 		// Read from the operator layers only; a project layer does not set the gate's wait.
 		const timeout = AbortSignal.timeout(gateTimeoutMs(settings.grantAuthority?.() ?? settings));
 		const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+		const outputs = this.#inspector
+			.gateOutputs(toolCall, call.tool, call.judgmentArgs)
+			.map(output => this.#inspector.withTargets(output, targets, call.sanitizeText));
+		const writes = [...new Set(outputs.flatMap(({ written }) => written ?? []))];
 		const probes = new Map<Rule, Promise<ProbeVerdict>>();
 		const probe: GateProbe = (rule, command) => {
 			let verdict = probes.get(rule);
 			if (!verdict) {
 				const cwd = this.#host.sessionManager.getCwd();
-				verdict = runGateProbe(rule, command, toolCall, cwd, settings, deadline);
+				verdict = runGateProbe(rule, command, toolCall, cwd, settings, writes, deadline);
 				probes.set(rule, verdict);
 			}
 			return verdict;
 		};
 		const verdicts = await Promise.all(
-			this.#inspector
-				.gateOutputs(toolCall, call.tool, call.judgmentArgs)
-				.map(output => this.#inspector.withTargets(output, targets, call.sanitizeText))
-				.map(output => this.#gateOutput(manager, output, probe, signal, deadline, toolAliases)),
+			outputs.map(output => this.#gateOutput(manager, output, probe, signal, deadline, toolAliases)),
 		);
 		// Prefiltering or a judge-less rule settles without waiting on the signal: an abort in
 		// between still rejects.

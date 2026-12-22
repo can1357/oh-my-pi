@@ -1491,13 +1491,19 @@ describe("CursorExecHandlers toolInterceptor, abort, and preflight", () => {
 			const keepFile = path.join(workspace, "keep.txt");
 			await Bun.write(keepFile, "keep");
 			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
-			const screened: { tool: string; args: unknown; tier: string; targets?: readonly string[] }[] = [];
+			const screened: { id: string; tool: string; args: unknown; tier: string; targets?: readonly string[] }[] = [];
 			const handlers = new CursorExecHandlers({
 				cwd: workspace,
 				tools: new Map(),
 				getToolContext: () => ({ settings }) as AgentToolContext,
-				runToolGuard: async (tool, args, tier) => {
-					screened.push({ tool: tool.name, args, tier, targets: tool.approvalCacheTargets?.(args) });
+				runToolGuard: async ({ toolCallId, tool, args, tier }) => {
+					screened.push({
+						id: toolCallId,
+						tool: tool.name,
+						args,
+						tier,
+						targets: tool.approvalCacheTargets?.(args),
+					});
 					return "The tool guard refused this call; it did not run.";
 				},
 				mcpResources: {
@@ -1514,8 +1520,8 @@ describe("CursorExecHandlers toolInterceptor, abort, and preflight", () => {
 			).rejects.toThrow("The tool guard refused this call");
 			expect(await Bun.file(keepFile).text()).toBe("keep");
 			expect(screened).toEqual([
-				{ tool: "delete", args: { path: "keep.txt" }, tier: "write", targets: [keepFile] },
-				{ tool: "write", args: { path: "keep.txt" }, tier: "write", targets: [keepFile] },
+				{ id: "del-1", tool: "delete", args: { path: "keep.txt" }, tier: "write", targets: [keepFile] },
+				{ id: "cursor:write", tool: "write", args: { path: "keep.txt" }, tier: "write", targets: [keepFile] },
 			]);
 		} finally {
 			await removeWithRetries(workspace);

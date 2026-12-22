@@ -11,7 +11,6 @@ import {
 	resolveToolEffect,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
-	type ToolTier,
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
 import type {
@@ -46,6 +45,7 @@ import type { Settings } from "./config/settings";
 import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./cursor-replace-args";
 import { createCheckoutNotice } from "./edit/checkout-notice";
 import { normalizeToLF, stripBom } from "./edit/normalize";
+import type { ToolGuardCall } from "./extensibility/extensions/runner";
 import type { MCPResourceReadResult } from "./mcp/types";
 import {
 	approvalRestrictions,
@@ -112,7 +112,10 @@ interface CursorExecBridgeOptions {
 	getToolContext?: () => AgentToolContext | undefined;
 	getJudge?: (purpose: string, settings?: Settings) => Judge | undefined;
 	/** The session's tool guard (`tools.guard`): its refusal of a call approval allowed, or undefined to run it. */
-	runToolGuard?: (tool: AgentTool, args: unknown, tier: ToolTier, signal?: AbortSignal) => Promise<string | undefined>;
+	runToolGuard?: (
+		call: Pick<ToolGuardCall, "toolCallId" | "tool" | "args" | "tier">,
+		signal?: AbortSignal,
+	) => Promise<string | undefined>;
 	emitEvent?: (event: AgentEvent) => void;
 	/**
 	 * Whether frames that mutate the filesystem WITHOUT running a registry tool
@@ -492,6 +495,7 @@ function allowsDirectFileMutation(options: CursorExecBridgeOptions): boolean {
  */
 async function refuseByWritePolicy(
 	options: CursorExecBridgeOptions,
+	toolCallId: string,
 	toolName: string,
 	pathArg: string,
 	signal?: AbortSignal,
@@ -555,7 +559,8 @@ async function refuseByWritePolicy(
 			throw new Error(`The native "${toolName}" frame runs outside the tool registry.`);
 		},
 	};
-	return (await options.runToolGuard?.(frameTool, { path: pathArg }, "write", signal)) ?? null;
+	const call = { toolCallId, tool: frameTool, args: { path: pathArg }, tier: "write" as const };
+	return (await options.runToolGuard?.(call, signal)) ?? null;
 }
 
 /** What the native frames that mutate the filesystem directly do, as the tool guard's judge reads them. */
@@ -581,7 +586,7 @@ async function executeDelete(
 	// `allowDirectFileMutation` answers "was a mutating tool granted", which is a
 	// different question from "does the user's policy allow this call" — without
 	// this, a configured `deny` or an `always-ask` session still lost the file.
-	const refusal = await refuseByWritePolicy(options, toolName, pathArg, signal);
+	const refusal = await refuseByWritePolicy(options, toolCallId, toolName, pathArg, signal);
 	if (refusal) {
 		return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(refusal), true);
 	}
@@ -1130,7 +1135,8 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			if (!allowsDirectFileMutation(this.options)) {
 				throw new Error('Tool "write" not available: this session cannot download resources to disk.');
 			}
-			const refusal = await refuseByWritePolicy(this.options, "write", downloadPath, frame?.signal);
+			// The frame reaches this handler without its call id.
+			const refusal = await refuseByWritePolicy(this.options, "cursor:write", "write", downloadPath, frame?.signal);
 			if (refusal) throw new Error(refusal);
 		}
 		if (frame?.signal?.aborted) {

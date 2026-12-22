@@ -31,6 +31,8 @@ export type TtsrHookErrorHandler = (toolName: string, hook: TtsrMatcherHook, err
 export interface GateOutput {
 	output: TtsrOutput;
 	judged: TtsrOutput;
+	/** Files the call writes for this output that its arguments do not name: a recovered path, or a link's target. */
+	written?: readonly string[];
 }
 
 /** What each matcher hook answers. */
@@ -263,6 +265,7 @@ export class TtsrToolInspector {
 				},
 			},
 			judged: { ...judged, subject: `${judged.subject} (writes ${names})` },
+			written: files,
 		};
 	}
 

@@ -1568,11 +1568,8 @@ export class SessionAdvisors {
 					// `always-ask`.
 					getToolContext: () => getAdvisorScopedToolContext(),
 					getJudge: (purpose, s) => this.#host.getJudge?.(purpose, s),
-					runToolGuard: async (tool, args, tier, signal) =>
-						this.#host.runToolGuard?.(
-							{ toolCallId: `cursor:${tool.name}`, tool, args, tier, refusalRun: advisorRefusalRun },
-							signal,
-						),
+					runToolGuard: async (call, signal) =>
+						this.#host.runToolGuard?.({ ...call, refusalRun: advisorRefusalRun }, signal),
 					allowDirectFileMutation: advisorCanMutateFiles,
 					// Gated on the advisor's own grant: the factory builds a fresh
 					// tool, so handing it over unconditionally would give a roster
