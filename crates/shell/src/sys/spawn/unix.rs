@@ -8,10 +8,11 @@
 //! `POSIX_SPAWN_CLOEXEC_DEFAULT` so no stray host fd leaks into the child.
 //! It cannot set a umask, *ignore* a signal or raise the out-of-memory score,
 //! so a spec whose umask differs from the process's, or that ignores a signal
-//! the host does not ignore, and every spawn while [`omp_builtins::oom`]
-//! raising is on, takes the fork path: std's `Command` with an
+//! the host does not ignore, takes the fork path: std's `Command` with an
 //! async-signal-safe `pre_exec` hook (umask, extra fds, dispositions,
-//! `setsid`, out-of-memory score). A spec with
+//! `setsid`, out-of-memory score). Raising the out-of-memory score also
+//! requires a fork unless the tracking helper can raise it before it
+//! installs the filter and execs the program. A spec with
 //! redirections for the process to apply ([`SpawnSpec::redirs`]) takes a
 //! bare `fork`: std's `Command` and `posix_spawn` both wait for the exec,
 //! and an open in the child may wait for a FIFO's other end, which only the
@@ -410,19 +411,23 @@ fn child_fd(
 	}
 }
 
+fn dup_from(fd: BorrowedFd<'_>, floor: RawFd) -> io::Result<OwnedFd> {
+	// SAFETY: fcntl on an fd we hold; returns a new descriptor.
+	let lifted = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, floor) };
+	if lifted < 0 {
+		return Err(io::Error::last_os_error());
+	}
+	// SAFETY: a successful F_DUPFD_CLOEXEC returned a descriptor we own.
+	Ok(unsafe { OwnedFd::from_raw_fd(lifted) })
+}
+
 /// Move every source fd above every target fd, so installing one target
 /// (`dup2`) can never clobber a source still to be installed.
 fn lift(fds: &mut [(i32, Source)]) -> io::Result<()> {
 	let floor = fds.iter().map(|(t, _)| *t).max().unwrap_or(2).max(2) + 1;
 	for (_, fd) in fds.iter_mut() {
 		if fd.as_raw_fd() < floor {
-			// SAFETY: fcntl on an fd we hold; returns a new descriptor.
-			let lifted = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, floor) };
-			if lifted < 0 {
-				return Err(io::Error::last_os_error());
-			}
-			// SAFETY: a successful F_DUPFD_CLOEXEC returned a descriptor we own.
-			*fd = Source::Owned(unsafe { OwnedFd::from_raw_fd(lifted) });
+			*fd = Source::Owned(dup_from(fd.as_fd(), floor)?);
 		}
 	}
 	Ok(())
@@ -667,6 +672,23 @@ pub(super) fn spawn(
 		}
 		fds.push((fd, child_fd(shared, s, Dir::Probe, &mut pumps, &mut feeds)?));
 	}
+	// Reserve the program's layout first. The tracking socket can then use
+	// slots the lift freed instead of consuming one above the highest target.
+	lift(&mut fds)?;
+	// A setuid program would refuse (or escape) the filter: untracked. A
+	// failed setup only loses the tracking, never the spawn.
+	#[cfg(target_os = "linux")]
+	let tracking = (changes.is_some()
+		&& seccomp::supported()
+		&& !seccomp::is_setuid_or_setgid(Path::new(OsStr::from_bytes(path))))
+	.then(seccomp::ChildSetup::new)
+	.and_then(Result::ok);
+	#[cfg(not(target_os = "linux"))]
+	let seccomp: Option<Seccomp> = None;
+	#[cfg(not(target_os = "linux"))]
+	drop(changes);
+	#[cfg(target_os = "linux")]
+	let direct_len = fds.len();
 	#[cfg(target_os = "linux")]
 	let report = (measured
 		&& redirs.is_none()
@@ -676,31 +698,43 @@ pub(super) fn spawn(
 	.flatten();
 	#[cfg(not(target_os = "linux"))]
 	let _ = measured;
-	lift(&mut fds)?;
+	#[cfg(target_os = "linux")]
+	let (seccomp, channel) = tracking
+		.and_then(|(mut setup, channel)| {
+			setup.avoid_targets(&fds, redirs.as_ref()).ok()?;
+			Some((Arc::new(setup), channel))
+		})
+		.unzip();
+	let program =
+		Program { path, argv, env, cwd, umask, ign: sigmask_ign, rlimits, tty, closed: &closed };
+	// A tracked spawn the measuring helper does not take starts the program
+	// through the track helper if `posix_spawn` can launch the helper.
+	// Otherwise the fork hook can do both the OOM adjustment and tracking.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	let posix = || posix_add_chdir(&shared.state, &program).is_some();
+	#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+	let posix = || false;
+	#[cfg(target_os = "linux")]
+	let track = match &seccomp {
+		Some(setup) if report.is_none() && redirs.is_none() && posix() => {
+			track::Track::attach(&mut fds, setup)
+		},
+		_ => None,
+	};
+	#[cfg(target_os = "linux")]
+	let (report, track) = if fds.len() > direct_len && lift(&mut fds).is_err() {
+		// Sources moved before the helper ran out of slots still satisfy the
+		// program's lower floor. Only the helper's ends need to go.
+		fds.truncate(direct_len);
+		drop((report, track));
+		(None, None)
+	} else {
+		(report, track)
+	};
 	let tracker = Tracker::new(pumps.iter().map(Pump::outputs).sum());
 	// Polled by the `ExtProc`; dropped (stopping every pump) on any failure
 	// below.
 	let pumps = Pumps::new(pumps, feeds, &tracker);
-	let program =
-		Program { path, argv, env, cwd, umask, ign: sigmask_ign, rlimits, tty, closed: &closed };
-	// A setuid program would refuse (or escape) the filter: untracked. A
-	// failed setup only loses the tracking, never the spawn.
-	#[cfg(target_os = "linux")]
-	let (seccomp, channel) = if changes.is_some()
-		&& seccomp::supported()
-		&& !seccomp::is_setuid_or_setgid(Path::new(OsStr::from_bytes(path)))
-	{
-		match seccomp::ChildSetup::new() {
-			Ok((setup, channel)) => (Some(Arc::new(setup)), Some(channel)),
-			Err(_) => (None, None),
-		}
-	} else {
-		(None, None)
-	};
-	#[cfg(not(target_os = "linux"))]
-	let seccomp: Option<Seccomp> = None;
-	#[cfg(not(target_os = "linux"))]
-	drop(changes);
 	let direct = |fds: &[(i32, Source)]| match &redirs {
 		Some(redirs) => fork_redirs(&program, fds, place, redirs, seccomp.as_ref()),
 		None => launch(&shared.state, &program, fds, place, seccomp.as_ref()),
@@ -724,13 +758,16 @@ pub(super) fn spawn(
 		.and_then(|job| warm::claim(shared, &job, &program, &fds))
 		.map(|pid| Ok((pid, Place::Session)));
 	#[cfg(target_os = "linux")]
-	let (launched, report) = match (warm, report) {
+	let (launched, report) = match (warm, report, track) {
 		// A spare is only claimed untracked, so no measuring report exists.
-		(Some(warm), _) => (warm, None),
-		(None, Some(report)) => {
+		(Some(warm), ..) => (warm, None),
+		(None, Some(report), _) => {
 			report.launch(&shared.state, &program, &mut fds, place, seccomp.as_ref(), direct)
 		},
-		(None, None) => (direct(&fds), None),
+		(None, None, Some(track)) => {
+			(track.launch(&shared.state, &program, &mut fds, place, direct), None)
+		},
+		(None, None, None) => (direct(&fds), None),
 	};
 	#[cfg(not(target_os = "linux"))]
 	let launched = warm.unwrap_or_else(|| direct(&fds));
@@ -820,24 +857,41 @@ fn launch(
 	place: Place,
 	seccomp: Option<&Seccomp>,
 ) -> io::Result<(i32, Place)> {
-	// `posix_spawn` cannot set resource limits either, nor hand a terminal
-	// to the child's group before the exec, nor install a seccomp filter,
-	// nor raise the out-of-memory score (a write after the spawn would lose
-	// the race to the program's first children).
+	// Both operations must precede the program's exec: a write after
+	// spawning would race the program's first children.
+	if seccomp.is_some() || omp_builtins::oom::enabled() {
+		return fork_exec(prog, fds, place, seccomp.cloned());
+	}
+	launch_plain(state, prog, fds, place)
+}
+
+/// No filter or OOM adjustment needed before this exec. The tracking
+/// helper performs both itself before it execs the program.
+fn launch_plain(
+	state: &State,
+	prog: &Program<'_>,
+	fds: &[(i32, Source)],
+	place: Place,
+) -> io::Result<(i32, Place)> {
 	#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-	if seccomp.is_none()
-		&& !omp_builtins::oom::enabled()
-		&& prog.rlimits.is_empty()
-		&& prog.tty.is_none()
-		&& state.posix_eligible(prog.umask, prog.ign)
-		&& let Some(add_chdir) = state.add_chdir
-	{
+	if let Some(add_chdir) = posix_add_chdir(state, prog) {
 		let exec = Exec::new(prog)?;
 		return retry_join(place, |p| posix::spawn(&exec, fds, prog.closed, p, prog.ign, add_chdir));
 	}
 	#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 	let _ = state;
-	fork_exec(prog, fds, place, seccomp.cloned())
+	fork_exec(prog, fds, place, None)
+}
+
+/// The libc's `addchdir` when `posix_spawn` can start `prog`: no resource
+/// limits and no terminal to hand to the child's group before the exec
+/// (`posix_spawn` cannot do either), the host's umask and ignored signals
+/// ([`State::posix_eligible`]), and a libc that sets the cwd.
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+fn posix_add_chdir(state: &State, prog: &Program<'_>) -> Option<posix::AddChdir> {
+	(prog.rlimits.is_empty() && prog.tty.is_none() && state.posix_eligible(prog.umask, prog.ign))
+		.then_some(state.add_chdir)
+		.flatten()
 }
 
 /// Run `spawn` at `place`; a join refused with `EPERM` (the group emptied
@@ -985,6 +1039,15 @@ fn fork_exec(
 		.filter(|(t, _)| *t > 2)
 		.map(|(t, fd)| (*t, fd.as_raw_fd()))
 		.collect();
+	// The stdio copies, exec pipe and extra targets can fill the child's
+	// descriptor table. Once installed, an owned source can make room for
+	// the listener. Never close an inherited host handle.
+	let spare = seccomp.as_ref().and_then(|_| {
+		fds.iter().find_map(|(_, source)| match source {
+			Source::Owned(fd) => Some(fd.as_raw_fd()),
+			Source::Host(_) => None,
+		})
+	});
 	let closed = prog.closed.to_vec();
 	let ignore = ignored(prog.ign);
 	let mask = prog.umask as libc::mode_t;
@@ -1035,6 +1098,9 @@ fn fork_exec(
 			}
 			// Last: the filter must not see the setup above.
 			if let Some(setup) = &seccomp {
+				if let Some(fd) = spare {
+					libc::close(fd);
+				}
 				setup.install_in_child();
 			}
 			libc::execve(exec.path(), exec.argv.as_ptr().cast(), exec.env.ptrs.as_ptr().cast());
@@ -2081,9 +2147,13 @@ pub(super) fn kill_leftovers(shared: &Shared) -> io::Result<Vec<Leftover>> {
 }
 
 #[cfg(target_os = "linux")]
+mod helper;
+#[cfg(target_os = "linux")]
 mod measure;
 #[cfg(target_os = "linux")]
 pub(crate) mod seccomp;
+#[cfg(target_os = "linux")]
+mod track;
 mod warm;
 
 /// Whether spawns can track their process tree's file changes.

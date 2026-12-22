@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- On Linux x86-64 with glibc, the embedded shell starts most programs faster when tracking file changes in a large host process ([#22226](https://github.com/can1357/oh-my-pi/pull/22226) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Added

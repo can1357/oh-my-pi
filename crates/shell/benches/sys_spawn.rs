@@ -7,6 +7,13 @@
 //! - `fork_exec`: the same with a different umask: the fork + `pre_exec` path.
 //! - `posix_spawn_pumped`: `posix_spawn` with stdout pumped into an engine file
 //!   (pump thread + completion on drain).
+//! - `tracked_<N>GiB` (64-bit Linux with seccomp tracking): a spawn
+//!   whose file changes are tracked, as every program the bash tool starts,
+//!   while the process holds `N` GiB of written memory, rewritten between
+//!   starts as a live heap is; beside it an untracked start after the same
+//!   rewrite, and the minor faults of rewriting the memory after a tracked
+//!   start (a forked spawn leaves every page copy-on-write).
+//!   `OMP_SPAWN_BENCH_HELD_GIB` lists the sizes (comma-separated, default `0`).
 //!
 //! Run: `cango bench -p omp-shell --bench sys_spawn`.
 //! Reports median and p99 after untimed warmup, like the engine benches.
@@ -131,8 +138,122 @@ mod unix {
 		println!("{name}: median {median:?}, p99 {p99:?} over {ITERS} iterations");
 	}
 
+	/// Tracked spawns of `argv` while the process holds each size of
+	/// `OMP_SPAWN_BENCH_HELD_GIB` in written memory: per start, and the
+	/// faults of rewriting the memory after it.
+	#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+	fn tracked(s: &NativeSpawner, argv: &[BString], env: &EnvView, umask: u32) {
+		use std::{
+			env, mem,
+			path::{Path, PathBuf},
+		};
+
+		use omp_shell::sys::{SpawnChanges, has_seccomp_tracking};
+		use omp_vfs::{ChangeSink, Fs};
+
+		const HELD_WARMUP: usize = 3;
+		const HELD_ITERS: usize = 20;
+		const GIB: usize = 1 << 30;
+
+		struct Unwanted;
+
+		impl ChangeSink for Unwanted {
+			fn wants(&self, _: &Path) -> bool {
+				false
+			}
+
+			fn changed(&self, _: PathBuf, _: Option<Vec<u8>>, _: Option<Vec<u8>>) {}
+		}
+
+		fn thread_faults() -> i64 {
+			// SAFETY: all-zero bytes are a valid `rusage`.
+			let mut usage: libc::rusage = unsafe { mem::zeroed() };
+			// SAFETY: `usage` is a writable `rusage`.
+			assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_THREAD, &raw mut usage) }, 0);
+			usage.ru_minflt
+		}
+
+		fn rewrite(held: &mut [Vec<u8>], page: usize, value: u8) {
+			for chunk in held.iter_mut() {
+				for at in (0..chunk.len()).step_by(page) {
+					chunk[at] = value;
+				}
+			}
+			black_box(&*held);
+		}
+
+		if !has_seccomp_tracking() {
+			println!("tracked: no seccomp tracking here, skipped");
+			return;
+		}
+		let sizes: Vec<usize> = env::var("OMP_SPAWN_BENCH_HELD_GIB")
+			.unwrap_or_else(|_| "0".to_owned())
+			.split(',')
+			.map(|size| {
+				size
+					.trim()
+					.parse()
+					.expect("OMP_SPAWN_BENCH_HELD_GIB: sizes in GiB")
+			})
+			.collect();
+		let collector = Fs::native()
+			.with_change_sink(Arc::new(Unwanted))
+			.change_collector()
+			.expect("a change collector");
+		// SAFETY: sysconf takes no pointer.
+		let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).expect("page size");
+		let mut held: Vec<Vec<u8>> = Vec::new();
+		for size in sizes {
+			while held.len() < size {
+				held.push(vec![1u8; GIB]);
+			}
+			held.truncate(size);
+			let (warmup, iters) = if size == 0 {
+				(WARMUP, ITERS)
+			} else {
+				(HELD_WARMUP, HELD_ITERS)
+			};
+			let mut starts = Vec::with_capacity(iters);
+			let mut plain = Vec::with_capacity(iters);
+			let mut faults = Vec::with_capacity(iters);
+			for i in 0..warmup + iters {
+				// The reference: an untracked start right after the same rewrite,
+				// which leaves the caches as a tracked start finds them.
+				let start = Instant::now();
+				let p = s.spawn(spec(argv, env, umask, StdioSpec::Null)).unwrap();
+				let untracked = start.elapsed();
+				wait(p);
+				rewrite(&mut held, page, i as u8);
+				let start = Instant::now();
+				let changes = Some(SpawnChanges::Shared(collector.clone()));
+				let p = s
+					.spawn_tracked(spec(argv, env, umask, StdioSpec::Null), changes)
+					.unwrap();
+				let elapsed = start.elapsed();
+				wait(p);
+				let before = thread_faults();
+				rewrite(&mut held, page, i as u8);
+				let after = thread_faults();
+				if i >= warmup {
+					starts.push(elapsed);
+					plain.push(untracked);
+					faults.push(after - before);
+				}
+			}
+			let (median, p99) = quantiles(&mut starts);
+			let (plain_median, _) = quantiles(&mut plain);
+			faults.sort_unstable();
+			println!(
+				"tracked_{size}GiB: median {median:?}, p99 {p99:?} per start over {iters} iterations \
+				 (untracked, after the same rewrite: median {plain_median:?}); median {} minor faults \
+				 rewriting the held memory after a start",
+				faults[faults.len() / 2]
+			);
+		}
+	}
+
 	/// Measure the four external-process spawn paths with the engine bench
-	/// reporter.
+	/// reporter, then the tracked spawn.
 	pub fn run() {
 		let argv = vec![BString::from("/usr/bin/true")];
 		let env = EnvView::default();
@@ -150,6 +271,8 @@ mod unix {
 			let out = StdioSpec::File(Box::new(Sink));
 			wait(s.spawn(spec(&argv, &env, host, out)).unwrap())
 		});
+		#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+		tracked(&s, &argv, &env, host);
 	}
 }
 

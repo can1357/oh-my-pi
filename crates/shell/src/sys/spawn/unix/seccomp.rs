@@ -9,6 +9,9 @@
 //! As its last step before `execve` the child installs the filter
 //! ([`ChildSetup::install_in_child`]), which yields the filter's listener,
 //! and passes the listener to the parent over the socket (`SCM_RIGHTS`).
+//! Where the spawn starts the program through the track helper
+//! ([`super::track`]), the helper takes these two steps in itself before
+//! it execs the program, so the host is not forked.
 //! [`ParentChannel::start_supervisor`] hands the parent's end to a thread
 //! that serves every listener arriving on it (one spawn may fork more than
 //! once) until the socket ends.
@@ -36,11 +39,11 @@ use std::{
 	io,
 	mem::offset_of,
 	os::{
-		fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+		fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
 		unix::{ffi::OsStrExt, fs::MetadataExt},
 	},
 	path::{Component, Path, PathBuf},
-	ptr,
+	ptr, slice,
 	sync::LazyLock,
 	thread,
 };
@@ -48,7 +51,7 @@ use std::{
 use omp_vfs::ChangeCollector;
 
 use self::arch::{AUDIT_ARCH, TRACED};
-use super::errno;
+use super::{ChildRedir, ChildRedirs, Source, dup_from, errno};
 
 const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
 const SECCOMP_GET_ACTION_AVAIL: libc::c_uint = 2;
@@ -249,6 +252,17 @@ mod arch {
 /// Empty where tracking is unsupported.
 static FILTER: LazyLock<Vec<SockFilter>> = LazyLock::new(build_filter);
 
+/// The filter's instructions as bytes (`struct sock_filter`, native
+/// order), for a helper that installs it ([`super::track`]). Empty where
+/// tracking is unsupported.
+pub(super) fn filter_bytes() -> &'static [u8] {
+	let filter: &'static [SockFilter] = &FILTER;
+	// SAFETY: `SockFilter` is plain data of 8 bytes without padding (asserted
+	// above), so the instructions are `8 * len` initialized bytes, which live
+	// as long as the 'static filter.
+	unsafe { slice::from_raw_parts(filter.as_ptr().cast::<u8>(), size_of_val(filter)) }
+}
+
 /// Instructions of one flags check.
 const FLAGS_CHECK: usize = 3;
 
@@ -379,9 +393,16 @@ pub(super) struct ParentChannel {
 
 /// Written by a child that installed the filter but could not pass on its
 /// listener.
-const LOST_LISTENER: &[u8] = b"omp: file-change tracking: cannot pass the seccomp listener on\n";
+pub(super) const LOST_LISTENER: &[u8] =
+	b"omp: file-change tracking: cannot pass the seccomp listener on\n";
 
 impl ChildSetup {
+	/// The child's end of the socket, which a helper installing the filter
+	/// in itself sends the listener over ([`super::track`]).
+	pub(super) fn child_sock(&self) -> BorrowedFd<'_> {
+		self.sock.as_fd()
+	}
+
 	/// Both halves of a tracked spawn; builds the filter, so the forked
 	/// child only reads it. `Unsupported` on architectures without tracking.
 	pub(super) fn new() -> io::Result<(Self, ParentChannel)> {
@@ -405,6 +426,30 @@ impl ChildSetup {
 		// SAFETY: socketpair returned two new descriptors, now ours.
 		let (parent, child) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
 		Ok((Self { sock: child, filter }, ParentChannel { sock: parent }))
+	}
+
+	/// A fork, including a helper fallback, uses the original socket after
+	/// installing the program's fds, the measuring pipe and any redirections.
+	/// Skip only occupied numbers: a high target may be near RLIMIT_NOFILE.
+	pub(super) fn avoid_targets(
+		&mut self,
+		fds: &[(RawFd, Source)],
+		redirs: Option<&ChildRedirs>,
+	) -> io::Result<()> {
+		let reserved = |sock| {
+			fds.iter().any(|(target, _)| *target == sock)
+				|| redirs.is_some_and(|steps| {
+					steps.list.iter().any(|step| match step {
+						ChildRedir::Open { fds, .. } => fds.contains(&sock),
+						ChildRedir::Dup { fd, src, .. } => *fd == sock || *src == sock,
+						ChildRedir::Close { fd } => *fd == sock,
+					})
+				})
+		};
+		while reserved(self.sock.as_raw_fd()) {
+			self.sock = dup_from(self.sock.as_fd(), self.sock.as_raw_fd() + 1)?;
+		}
+		Ok(())
 	}
 
 	/// Installs the filter and sends its listener to the parent, then closes
@@ -764,17 +809,43 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
 	use std::{
-		os::unix::process::CommandExt as _,
+		env, fs,
+		io::{self, Write as _},
+		iter, mem,
+		os::{
+			fd::{AsFd as _, AsRawFd as _, OwnedFd},
+			unix::{ffi::OsStrExt as _, fs::PermissionsExt as _, process::CommandExt as _},
+		},
 		path::{Path, PathBuf},
-		process::{Command, ExitStatus, Stdio},
+		process::{Command, Stdio},
 		sync::{Arc, Mutex},
-		time::{Duration, Instant},
+		thread,
 	};
+	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+	use std::{hint::black_box, sync::atomic::Ordering};
 
+	use bstr::BString;
 	use omp_vfs::{ChangeCollector, ChangeSink, Fs};
 	use tempfile::TempDir;
 
-	use super::{ChildSetup, supported};
+	use super::{
+		super::{
+			dup_from,
+			tests::{NEW, argv, pgid, spec, until, wait},
+			track,
+		},
+		ChildSetup, supported,
+	};
+	use crate::{
+		bash::{
+			ChildRedir, ChildRedirs, EnvView, ExitStatus, ExtProc, OpenFlags, OsHandle, Rlimit,
+			Signal, StdioSpec,
+		},
+		sys::{
+			StdFile, rlimit,
+			spawn::{NativeSpawner, SpawnChanges},
+		},
+	};
 
 	/// A reported change: the file's name below the root, and its text before
 	/// and after (`None`: no file).
@@ -783,6 +854,21 @@ mod tests {
 	fn change(name: &str, before: Option<&str>, after: Option<&str>) -> Change {
 		(name.to_owned(), before.map(str::to_owned), after.map(str::to_owned))
 	}
+
+	/// How a tracked program starts.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum Via {
+		/// A fork whose hook installs the filter
+		/// ([`ChildSetup::install_in_child`]).
+		Hook,
+		/// The spawner: through the track helper where it runs.
+		Spawner,
+		/// The spawner without the helper, as where none can be built: the
+		/// fork path, the filter installed by its hook.
+		Fallback,
+	}
+
+	const VIAS: [Via; 3] = [Via::Hook, Via::Spawner, Via::Fallback];
 
 	/// Records what a collector asks and tells about paths below `root`, and
 	/// refuses every other path.
@@ -835,7 +921,7 @@ mod tests {
 			// Canonical, as the supervisor resolves paths through `/proc`.
 			let root = dir.path().canonicalize().unwrap();
 			for &(name, text) in files {
-				std::fs::write(root.join(name), text).unwrap();
+				fs::write(root.join(name), text).unwrap();
 			}
 			let log = Arc::new(Log { root, asked: Mutex::default(), changes: Mutex::default() });
 			let collector = Fs::native()
@@ -847,13 +933,53 @@ mod tests {
 
 		/// Runs `program` with `args` in the directory under the filter, until
 		/// it exits.
-		fn run(&self, program: &str, args: &[&str]) -> ExitStatus {
+		fn run(&self, via: Via, program: &str, args: &[&str]) -> ExitStatus {
+			if via == Via::Hook {
+				return self.run_hooked(program, args, Stdio::null());
+			}
+			let mut p = self.spawn(via, program, args).unwrap();
+			wait(&mut p)
+		}
+
+		/// Starts `program` with `args` in the directory through the spawner,
+		/// as the shell does.
+		fn spawn(&self, via: Via, program: &str, args: &[&str]) -> io::Result<Box<dyn ExtProc>> {
+			self.spawn_with(via, program, args, None, Vec::new())
+		}
+
+		fn spawn_with(
+			&self,
+			via: Via,
+			program: &str,
+			args: &[&str],
+			stdin: Option<io::PipeReader>,
+			extra_fds: Vec<(i32, StdioSpec)>,
+		) -> io::Result<Box<dyn ExtProc>> {
+			let words: Vec<&str> = iter::once(program).chain(args.iter().copied()).collect();
+			let argv: Vec<BString> = argv(&words);
+			let env = EnvView::default();
+			let mut spec = spec(&argv, &env, NEW);
+			spec.cwd = self.log.root.as_os_str().as_bytes().into();
+			if let Some(reader) = stdin {
+				let file = fs::File::from(OwnedFd::from(reader));
+				spec.stdio[0] = StdioSpec::File(Box::new(StdFile::new(file)));
+			}
+			spec.extra_fds = extra_fds;
+			track::UNAVAILABLE.set(via == Via::Fallback);
+			let spawned = NativeSpawner::default()
+				.spawn_tracked(spec, Some(SpawnChanges::Shared(self.collector.clone())));
+			track::UNAVAILABLE.set(false);
+			spawned
+		}
+
+		/// Runs `program` with `args` in a fork whose hook installs the filter.
+		fn run_hooked(&self, program: &str, args: &[&str], stdin: Stdio) -> ExitStatus {
 			let (setup, channel) = ChildSetup::new().unwrap();
 			let mut command = Command::new(program);
 			command
 				.args(args)
 				.current_dir(&self.log.root)
-				.stdin(Stdio::null())
+				.stdin(stdin)
 				.stdout(Stdio::null())
 				.stderr(Stdio::null());
 			let install = move || {
@@ -868,13 +994,14 @@ mod tests {
 			// socket with it.
 			drop(command);
 			channel.start_supervisor(self.collector.clone());
-			child.wait().unwrap()
+			let status = child.wait().unwrap();
+			ExitStatus::Exited(status.code().expect("exited"))
 		}
 
 		/// The changes reported once the collector flushed, sorted.
 		fn changes(&self) -> Vec<Change> {
 			self.collector.flush();
-			let mut changes = std::mem::take(&mut *self.log.changes.lock().unwrap());
+			let mut changes = mem::take(&mut *self.log.changes.lock().unwrap());
 			changes.sort();
 			changes
 		}
@@ -882,62 +1009,517 @@ mod tests {
 
 	#[test]
 	fn tracks_native_write_rename_and_unlink() {
-		let files = [("a.txt", "old\n"), ("b.txt", "b\n"), ("gone.txt", "gone\n")];
-		let Some(tracked) = Tracked::new(&files) else {
-			return;
-		};
-		let status =
-			tracked.run("/bin/sh", &["-c", "echo edited > a.txt; mv b.txt c.txt; rm gone.txt"]);
-		assert!(status.success());
-		assert_eq!(tracked.changes(), [
-			change("a.txt", Some("old\n"), Some("edited\n")),
-			change("b.txt", Some("b\n"), None),
-			change("c.txt", None, Some("b\n")),
-			change("gone.txt", Some("gone\n"), None),
-		]);
+		for via in VIAS {
+			let files = [("a.txt", "old\n"), ("b.txt", "b\n"), ("gone.txt", "gone\n")];
+			let Some(tracked) = Tracked::new(&files) else {
+				return;
+			};
+			let status = tracked
+				.run(via, "/bin/sh", &["-c", "echo edited > a.txt; mv b.txt c.txt; rm gone.txt"]);
+			assert_eq!(status, ExitStatus::Exited(0), "{via:?}");
+			assert_eq!(
+				tracked.changes(),
+				[
+					change("a.txt", Some("old\n"), Some("edited\n")),
+					change("b.txt", Some("b\n"), None),
+					change("c.txt", None, Some("b\n")),
+					change("gone.txt", Some("gone\n"), None),
+				],
+				"{via:?}"
+			);
+		}
 	}
 
 	#[test]
 	fn tracks_grandchild_across_env_i() {
-		let Some(tracked) = Tracked::new(&[]) else {
-			return;
-		};
-		// `; true`: the outer shell forks the inner one rather than exec it.
-		let status = tracked.run("/usr/bin/env", &[
-			"-i",
-			"/bin/sh",
-			"-c",
-			"/bin/sh -c \"echo deep > deep.txt\"; true",
-		]);
-		assert!(status.success());
-		assert_eq!(tracked.changes(), [change("deep.txt", None, Some("deep\n"))]);
+		for via in VIAS {
+			let Some(tracked) = Tracked::new(&[]) else {
+				return;
+			};
+			// `; true`: the outer shell forks the inner one rather than exec it.
+			let status = tracked.run(via, "/usr/bin/env", &[
+				"-i",
+				"/bin/sh",
+				"-c",
+				"/bin/sh -c \"echo deep > deep.txt\"; true",
+			]);
+			assert_eq!(status, ExitStatus::Exited(0), "{via:?}");
+			assert_eq!(tracked.changes(), [change("deep.txt", None, Some("deep\n"))], "{via:?}");
+		}
 	}
 
 	#[test]
 	fn does_not_report_readonly_opens() {
-		let Some(tracked) = Tracked::new(&[("a.txt", "kept\n")]) else {
-			return;
-		};
-		let status = tracked.run("/bin/sh", &["-c", "cat a.txt > /dev/null"]);
-		assert!(status.success());
-		assert_eq!(tracked.changes(), Vec::<Change>::new());
-		// The filter let the read-only open through unnotified.
-		assert_eq!(*tracked.log.asked.lock().unwrap(), Vec::<PathBuf>::new());
+		for via in VIAS {
+			let Some(tracked) = Tracked::new(&[("a.txt", "kept\n")]) else {
+				return;
+			};
+			let status = tracked.run(via, "/bin/sh", &["-c", "cat a.txt > /dev/null"]);
+			assert_eq!(status, ExitStatus::Exited(0), "{via:?}");
+			assert_eq!(tracked.changes(), Vec::<Change>::new(), "{via:?}");
+			// The filter let the read-only open through unnotified.
+			assert_eq!(*tracked.log.asked.lock().unwrap(), Vec::<PathBuf>::new(), "{via:?}");
+		}
 	}
 
 	#[test]
 	fn flush_does_not_hang_on_background_grandchild() {
+		for via in VIAS {
+			let Some(tracked) = Tracked::new(&[]) else {
+				return;
+			};
+			let (reader, mut release) = io::pipe().unwrap();
+			let flush = thread::spawn(move || {
+				// Background jobs get null stdin. Keep the filter alive on fd 3
+				// until flush returns.
+				let args = &["-c", "echo ok > a.txt; exec 3<&0; read reply <&3 &"];
+				let status = if via == Via::Hook {
+					tracked.run_hooked("/bin/sh", args, reader.into())
+				} else {
+					let mut p = tracked
+						.spawn_with(via, "/bin/sh", args, Some(reader), Vec::new())
+						.unwrap();
+					wait(&mut p)
+				};
+				(status, tracked.changes())
+			});
+			until("flush with a live grandchild", || flush.is_finished());
+			let (status, changes) = flush.join().unwrap();
+			release.write_all(b"done\n").unwrap();
+			assert_eq!(status, ExitStatus::Exited(0), "{via:?}");
+			assert_eq!(changes, [change("a.txt", None, Some("ok\n"))], "{via:?}");
+		}
+	}
+
+	/// Descriptor allocation, resource limits and page faults are process-wide.
+	fn alone(name: &str) -> bool {
+		const ALONE: &str = "OMP_SPAWN_TEST_ALONE";
+		if env::var(ALONE).as_deref() == Ok(name) {
+			return true;
+		}
+		let test = format!("sys::spawn::unix::seccomp::tests::{name}");
+		let output = Command::new(env::current_exe().expect("test binary"))
+			.args(["--exact", &test, "--nocapture"])
+			.env(ALONE, name)
+			.output()
+			.expect("child test");
+		let stdout = String::from_utf8_lossy(&output.stdout);
+		let stderr = String::from_utf8_lossy(&output.stderr);
+		eprint!("{stderr}");
+		assert!(output.status.success() && stdout.contains(" 1 passed;"), "{stdout}{stderr}");
+		false
+	}
+
+	/// Probe the same allocation order as a spawn with `streams` null devices.
+	/// The runner may have handed the test descriptors besides stdio.
+	fn socket_after(streams: usize) -> i32 {
+		let _held: Vec<_> = (0..streams)
+			.map(|_| fs::File::open("/dev/null").unwrap())
+			.collect();
+		let (setup, _channel) = ChildSetup::new().unwrap();
+		setup.child_sock().as_raw_fd()
+	}
+
+	fn require_null(fd: i32, command: &str) -> String {
+		format!("test /proc/$$/fd/{fd} -ef /dev/null && {command}")
+	}
+
+	#[test]
+	fn child_redirections_leave_the_tracking_socket_intact() {
+		if !alone("child_redirections_leave_the_tracking_socket_intact") {
+			return;
+		}
 		let Some(tracked) = Tracked::new(&[]) else {
 			return;
 		};
-		let started = Instant::now();
-		// The orphaned sleep keeps the filter, and so the supervisor, alive
-		// past the shell's exit.
-		let status = tracked.run("/bin/sh", &["-c", "echo ok > a.txt; (sleep 5 &)"]);
-		let changes = tracked.changes();
-		let elapsed = started.elapsed();
-		assert!(status.success());
-		assert!(elapsed < Duration::from_secs(2), "flushed after {elapsed:?}");
-		assert_eq!(changes, [change("a.txt", None, Some("ok\n"))]);
+		let fd = socket_after(3);
+		let script = format!(
+			"test /proc/$$/fd/{fd} -ef /dev/null && test /proc/$$/fd/{} -ef /dev/null && test ! -e \
+			 /proc/$$/fd/{} && echo ok > out",
+			fd + 1,
+			fd + 2
+		);
+		let argv = argv(&["/bin/sh", "-c", &script]);
+		let env = EnvView::default();
+		let mut spec = spec(&argv, &env, NEW);
+		spec.cwd = tracked.log.root.as_os_str().as_bytes().into();
+		spec.redirs = Some(ChildRedirs {
+			list:      vec![
+				ChildRedir::Open {
+					fds:   vec![fd],
+					path:  "/dev/null".into(),
+					flags: OpenFlags::WRITE,
+					mode:  0,
+					diag:  "open: ".into(),
+				},
+				ChildRedir::Dup { fd: fd + 1, src: 1, diag: "dup: ".into() },
+				ChildRedir::Close { fd: fd + 2 },
+			],
+			exec_diag: "exec: ".into(),
+		});
+		let mut child = NativeSpawner::default()
+			.spawn_tracked(spec, Some(SpawnChanges::Shared(tracked.collector.clone())))
+			.unwrap();
+		assert_eq!(wait(&mut child), ExitStatus::Exited(0));
+		assert_eq!(tracked.changes(), [change("out", None, Some("ok\n"))]);
+	}
+
+	#[test]
+	fn the_measuring_pipe_leaves_the_tracking_socket_intact() {
+		if !alone("the_measuring_pipe_leaves_the_tracking_socket_intact") {
+			return;
+		}
+		let Some(tracked) = Tracked::new(&[]) else {
+			return;
+		};
+		// Keep every source above the pipe's target so lifting the program
+		// leaves the socket pair exactly at (extra, extra + 1).
+		let null = fs::File::options()
+			.read(true)
+			.write(true)
+			.open("/dev/null")
+			.unwrap();
+		let socket = socket_after(0);
+		let source = dup_from(null.as_fd(), socket + 1).unwrap();
+		let inherited = || StdioSpec::Inherit(OsHandle(source.as_raw_fd() as u64));
+		let extra = socket - 1;
+		let script = require_null(extra, "echo ok > out");
+		let argv = argv(&["/bin/sh", "-c", &script]);
+		let env = EnvView::default();
+		let mut spec = spec(&argv, &env, NEW);
+		spec.cwd = tracked.log.root.as_os_str().as_bytes().into();
+		spec.stdio = [inherited(), inherited(), inherited()];
+		spec.extra_fds.push((extra, inherited()));
+		let mut child = NativeSpawner::default()
+			.spawn_measured_tracked(spec, Some(SpawnChanges::Shared(tracked.collector.clone())))
+			.unwrap();
+		assert_eq!(wait(&mut child), ExitStatus::Exited(0));
+		assert_eq!(tracked.changes(), [change("out", None, Some("ok\n"))]);
+	}
+
+	fn constrain_nofile() -> i32 {
+		let (soft, hard) = rlimit::get(Rlimit::Nofile).unwrap();
+		let limit =
+			libc::rlimit { rlim_cur: rlimit::to_raw(soft).min(64), rlim_max: rlimit::to_raw(hard) };
+		// SAFETY: only the isolated test process lowers its soft limit.
+		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
+		i32::try_from(limit.rlim_cur).unwrap()
+	}
+
+	#[test]
+	fn a_socket_collision_does_not_take_the_last_program_slot() {
+		if !alone("a_socket_collision_does_not_take_the_last_program_slot") {
+			return;
+		}
+		let Some(tracked) = Tracked::new(&[]) else {
+			return;
+		};
+		// At a limit of 64, hold 0..49. Six null streams occupy 50..55.
+		// A socket pair made now would put its child end on target 57 and
+		// moving it to 58 would leave only five slots for six sources.
+		let limit = constrain_nofile();
+		let first = limit - 14;
+		let _held: Vec<_> = iter::repeat_with(|| fs::File::open("/dev/zero").unwrap())
+			.take_while(|file| file.as_raw_fd() < first)
+			.collect();
+		let extra = limit - 7;
+		assert_eq!(socket_after(6), extra);
+		let script = format!(
+			"for fd in 10 11 {extra}; do test /proc/$$/fd/$fd -ef /dev/null || exit 1; done; echo ok \
+			 > out"
+		);
+		let argv = argv(&["/bin/sh", "-c", &script]);
+		let env = EnvView::default();
+		let mut spec = spec(&argv, &env, NEW);
+		spec.cwd = tracked.log.root.as_os_str().as_bytes().into();
+		spec.umask ^= 0o002;
+		spec.extra_fds = [10, 11, extra].map(|fd| (fd, StdioSpec::Null)).into();
+		let mut child = NativeSpawner::default()
+			.spawn_tracked(spec, Some(SpawnChanges::Shared(tracked.collector.clone())))
+			.unwrap();
+		assert_eq!(wait(&mut child), ExitStatus::Exited(0));
+		assert_eq!(tracked.changes(), [change("out", None, Some("ok\n"))]);
+	}
+
+	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+	#[test]
+	fn helper_fd_pressure_falls_back_to_a_tracked_spawn() {
+		if !alone("helper_fd_pressure_falls_back_to_a_tracked_spawn") {
+			return;
+		}
+		let Some(tracked) = Tracked::new(&[]) else {
+			return;
+		};
+		// Leave five slots above the target. The program needs four, but
+		// neither helper can fit its own targets and sources there too.
+		let extra = constrain_nofile() - 6;
+		let env = EnvView::default();
+		let spawner = NativeSpawner::default();
+		for (measured, name) in [(false, "plain"), (true, "measured")] {
+			let script = require_null(extra, &format!("echo ok > {name}"));
+			let argv = argv(&["/bin/sh", "-c", &script]);
+			let mut spec = spec(&argv, &env, NEW);
+			spec.cwd = tracked.log.root.as_os_str().as_bytes().into();
+			spec.extra_fds.push((extra, StdioSpec::Null));
+			let changes = Some(SpawnChanges::Shared(tracked.collector.clone()));
+			let mut child = if measured {
+				spawner.spawn_measured_tracked(spec, changes)
+			} else {
+				spawner.spawn_tracked(spec, changes)
+			}
+			.unwrap();
+			assert_eq!(wait(&mut child), ExitStatus::Exited(0), "measured: {measured}");
+			assert_eq!(tracked.changes(), [change(name, None, Some("ok\n"))]);
+		}
+	}
+
+	/// The minor page faults of the calling thread so far.
+	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+	fn thread_faults() -> i64 {
+		// SAFETY: all-zero bytes are a valid `rusage`.
+		let mut usage: libc::rusage = unsafe { mem::zeroed() };
+		// SAFETY: `usage` is a writable `rusage`.
+		assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_THREAD, &raw mut usage) }, 0);
+		usage.ru_minflt
+	}
+
+	/// A tracked spawn leaves the host's memory alone: no fork, so no page of
+	/// the host turns copy-on-write and the host's next writes cost no
+	/// faults. A fork would cost one per page written (16,384 here). Where
+	/// there is no helper (other architectures, no glibc), tracked spawns
+	/// fork as before.
+	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+	#[test]
+	fn a_tracked_spawn_leaves_the_hosts_pages_alone() {
+		const PAGES: usize = 16_384;
+		if !alone("a_tracked_spawn_leaves_the_hosts_pages_alone") {
+			return;
+		}
+		let Some(tracked) = Tracked::new(&[]) else {
+			return;
+		};
+		// SAFETY: sysconf takes no pointer.
+		let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+		let mut held = vec![0u8; PAGES * page];
+		let touch = |held: &mut [u8], value: u8| {
+			for at in (0..held.len()).step_by(page) {
+				held[at] = value;
+			}
+		};
+		touch(&mut held, 1);
+		// The native module enables raising; a standalone shell does not.
+		// Its first grandchild must inherit the score in either case.
+		let own = fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+		let raised = format!("{}\n", omp_builtins::oom::CHILD_SCORE_ADJ);
+		let mut check = |name: &str, expected: &str, value| {
+			let script = format!("/bin/cat /proc/self/oom_score_adj > {name}; true");
+			let mut p = tracked
+				.spawn(Via::Spawner, "/bin/sh", &["-c", &script])
+				.unwrap();
+			let before = thread_faults();
+			touch(&mut held, value);
+			let faults = thread_faults() - before;
+			assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+			black_box(&held);
+			eprintln!("{name}: {faults} faults writing {PAGES} pages after a tracked spawn");
+			assert!(faults < 1_024, "{name}: {faults} faults writing {PAGES} pages after the spawn");
+			assert_eq!(tracked.changes(), [change(name, None, Some(expected))]);
+		};
+		check("plain", &own, 2);
+		omp_builtins::oom::enable();
+		check("raised", &raised, 3);
+		assert_eq!(fs::read_to_string("/proc/self/oom_score_adj").unwrap(), own);
+	}
+
+	/// The program the helper failed to exec fails the spawn with that exec's
+	/// error, on every path, as an untracked spawn does: the engine runs a
+	/// script without `#!` itself on `ENOEXEC`.
+	#[test]
+	fn a_failed_exec_fails_the_tracked_spawn_with_its_error() {
+		let Some(tracked) = Tracked::new(&[]) else {
+			return;
+		};
+		let dir = tracked.log.root.clone();
+		let plain = dir.join("plain.txt");
+		crate::testkit::program::write(&plain, "echo not a program\n", 0o644);
+		let script = dir.join("script");
+		crate::testkit::program::write(&script, "echo inscript\n", 0o755);
+		for via in [Via::Spawner, Via::Fallback] {
+			for (path, errno) in [
+				(dir.join("missing"), libc::ENOENT),
+				(plain.clone(), libc::EACCES),
+				(script.clone(), libc::ENOEXEC),
+			] {
+				let err = tracked
+					.spawn(via, path.to_str().unwrap(), &[])
+					.err()
+					.unwrap_or_else(|| panic!("{via:?}: spawned {}", path.display()));
+				assert_eq!(err.raw_os_error(), Some(errno), "{via:?}: {}: {err}", path.display());
+			}
+		}
+	}
+
+	/// A program started through the helper is the spawn's process: the pid
+	/// is the program's (its own `comm` and executable), in the group the
+	/// spawn placed it in, and it ends as the program did.
+	#[test]
+	fn a_tracked_program_is_the_spawned_process_and_ends_as_it_did() {
+		let Some(tracked) = Tracked::new(&[]) else {
+			return;
+		};
+		for via in [Via::Spawner, Via::Fallback] {
+			for (script, status) in [
+				("exit 3", ExitStatus::Exited(3)),
+				("kill -USR1 $$", ExitStatus::Signaled(Signal::Usr1)),
+			] {
+				assert_eq!(tracked.run(via, "/bin/sh", &["-c", script]), status, "{via:?}: {script}");
+			}
+			let (reader, _hold) = io::pipe().unwrap();
+			let mut p = tracked
+				.spawn_with(via, "/bin/cat", &[], Some(reader), Vec::new())
+				.unwrap();
+			let pid = p.pid();
+			let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+			// The exec closes the pipe the spawn waits on just before it
+			// renames the process.
+			until("the program's name", || {
+				fs::read_to_string(proc_dir.join("comm")).is_ok_and(|comm| comm == "cat\n")
+			});
+			assert_eq!(
+				fs::canonicalize(proc_dir.join("exe")).unwrap(),
+				fs::canonicalize("/bin/cat").unwrap(),
+				"{via:?}"
+			);
+			assert_eq!(pgid(pid), i32::try_from(pid).unwrap(), "{via:?}: leads its group");
+			p.signal(Signal::Term).unwrap();
+			assert_eq!(wait(&mut p), ExitStatus::Signaled(Signal::Term), "{via:?}");
+		}
+	}
+
+	/// A set-user-ID program runs untracked, as before the helper: the
+	/// filter would strip its privileges.
+	#[test]
+	fn a_setuid_program_runs_untracked() {
+		let Some(tracked) = Tracked::new(&[]) else {
+			return;
+		};
+		let shell = tracked.log.root.join("setuid-sh");
+		// A child copies it: a copy written in this process would hand its
+		// write descriptor to every child another test forks meanwhile, and
+		// the exec would fail with ETXTBSY (see `testkit::program`).
+		let copied = Command::new("/bin/cp")
+			.arg("/bin/sh")
+			.arg(&shell)
+			.status()
+			.unwrap();
+		assert!(copied.success(), "copying /bin/sh: {copied}");
+		fs::set_permissions(&shell, fs::Permissions::from_mode(0o4755)).unwrap();
+		let status = tracked.run(Via::Spawner, shell.to_str().unwrap(), &["-c", "echo x > a.txt"]);
+		assert_eq!(status, ExitStatus::Exited(0));
+		assert_eq!(tracked.changes(), Vec::<Change>::new());
+		assert_eq!(fs::read_to_string(tracked.log.root.join("a.txt")).unwrap(), "x\n");
+	}
+	/// The program holds its own fds and no other: the helper's ends of the
+	/// tracking socket and of its exec pipe never reach it.
+	#[test]
+	fn a_tracked_program_holds_only_its_own_fds() {
+		// Lists the open fds from 3 up, but for 5, without opening one.
+		const SCRIPT: &str = "echo five >&5; open=; n=3; while [ $n -lt 1024 ]; do [ $n = 5 ] || ! \
+		                      [ -e /proc/$$/fd/$n ] || open=\"$open $n\"; n=$((n + 1)); done; echo \
+		                      \"open:$open\" > open.txt";
+		for via in [Via::Spawner, Via::Fallback] {
+			let Some(tracked) = Tracked::new(&[]) else {
+				return;
+			};
+			let five = fs::File::create(tracked.log.root.join("five.txt")).unwrap();
+			let extra = vec![(5, StdioSpec::File(Box::new(StdFile::new(five))))];
+			let mut p = tracked
+				.spawn_with(via, "/bin/sh", &["-c", SCRIPT], None, extra)
+				.unwrap();
+			assert_eq!(wait(&mut p), ExitStatus::Exited(0), "{via:?}");
+			let read = |name: &str| fs::read_to_string(tracked.log.root.join(name)).unwrap();
+			assert_eq!(read("five.txt"), "five\n", "{via:?}");
+			assert_eq!(read("open.txt"), "open:\n", "{via:?}");
+			assert_eq!(tracked.changes(), [change("open.txt", None, Some("open:\n"))], "{via:?}");
+		}
+	}
+
+	/// A host that refuses the helper's exec gets the fork path, tracked,
+	/// and later tracked spawns fork at once instead of trying again.
+	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+	#[test]
+	fn a_refused_helper_forks_tracked_and_is_not_tried_again() {
+		if !alone("a_refused_helper_forks_tracked_and_is_not_tried_again") {
+			return;
+		}
+		/// Ends the refusal however the test ends: `REFUSED` holds for the
+		/// rest of this thread.
+		struct Unrefuse;
+		impl Drop for Unrefuse {
+			fn drop(&mut self) {
+				track::REFUSING.set(false);
+				track::REFUSED.with(|refused| refused.store(false, Ordering::Relaxed));
+			}
+		}
+		let Some(tracked) = Tracked::new(&[]) else {
+			return;
+		};
+		// Build the helper first so its memfd cannot take the extra fd's
+		// number when the spawner moves the socket out of the way.
+		let setup = Arc::new(ChildSetup::new().unwrap().0);
+		drop(track::Track::attach(&mut Vec::new(), &setup).unwrap());
+		drop(setup);
+		let extra = socket_after(0);
+		let script = require_null(extra, "echo one > one.txt");
+		let unrefuse = Unrefuse;
+		track::REFUSING.set(true);
+		let mut child = tracked
+			.spawn_with(Via::Spawner, "/bin/sh", &["-c", &script], None, vec![(
+				extra,
+				StdioSpec::Null,
+			)])
+			.unwrap();
+		let first = wait(&mut child);
+		let second = tracked.run(Via::Spawner, "/bin/sh", &["-c", "echo two > two.txt"]);
+		let refusals = track::REFUSALS.get();
+		let remembered = track::REFUSED.with(|refused| refused.load(Ordering::Relaxed));
+		drop(unrefuse);
+		assert_eq!((first, second), (ExitStatus::Exited(0), ExitStatus::Exited(0)));
+		assert_eq!(refusals, 1, "the second spawn tried the helper again");
+		assert!(remembered);
+		assert_eq!(tracked.changes(), [
+			change("one.txt", None, Some("one\n")),
+			change("two.txt", None, Some("two\n")),
+		]);
+	}
+
+	/// A spawn `launch` forks anyway (here a umask other than the host's,
+	/// which `posix_spawn` cannot set) keeps the hook: the helper would only
+	/// add its exec to that fork.
+	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+	#[test]
+	fn a_spawn_launch_forks_anyway_keeps_the_hook() {
+		if !alone("a_spawn_launch_forks_anyway_keeps_the_hook") {
+			return;
+		}
+		let Some(tracked) = Tracked::new(&[]) else {
+			return;
+		};
+		let extra = socket_after(0);
+		let script = require_null(extra, "echo x > x.txt");
+		let argv = argv(&["/bin/sh", "-c", &script]);
+		let env = EnvView::default();
+		let mut spec = spec(&argv, &env, NEW);
+		spec.cwd = tracked.log.root.as_os_str().as_bytes().into();
+		spec.umask ^= 0o002;
+		spec.extra_fds.push((extra, StdioSpec::Null));
+		// A helper launch would be counted here (and refused).
+		track::REFUSING.set(true);
+		let spawned = NativeSpawner::default()
+			.spawn_tracked(spec, Some(SpawnChanges::Shared(tracked.collector.clone())));
+		track::REFUSING.set(false);
+		assert_eq!(wait(&mut spawned.unwrap()), ExitStatus::Exited(0));
+		assert_eq!(track::REFUSALS.get(), 0, "the spawn tried the helper");
+		assert_eq!(tracked.changes(), [change("x.txt", None, Some("x\n"))]);
 	}
 }
