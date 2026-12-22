@@ -51,7 +51,7 @@ import type {
 	ModelRoleSelectionScope,
 	ScopedModelItem,
 } from "../../../modes/view-model/overlays/model-hub";
-import { AUTO_THINKING, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
+import { AUTO_THINKING, canTurnThinkingOff, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import { END_SLICE, runSlicedWork, type SlicedWork } from "../../../utils/sliced-work";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { hubGeometry } from "../../styles/pickers/hub-frame";
@@ -560,8 +560,9 @@ export class ModelHubState {
 	/** Thinking levels a role assignment can apply to `model` (none when it does not reason). */
 	thinkingOptionsFor(model: Model): ConfiguredThinkingLevel[] {
 		if (!model.reasoning) return [];
-		if (model.thinking?.unverified) return [ThinkingLevel.Inherit, ThinkingLevel.Off, ...getSupportedEfforts(model)];
-		return [ThinkingLevel.Inherit, ThinkingLevel.Off, AUTO_THINKING, ...getSupportedEfforts(model)];
+		const off = canTurnThinkingOff(model) ? [ThinkingLevel.Off] : [];
+		if (model.thinking?.unverified) return [ThinkingLevel.Inherit, ...off, ...getSupportedEfforts(model)];
+		return [ThinkingLevel.Inherit, ...off, AUTO_THINKING, ...getSupportedEfforts(model)];
 	}
 
 	/** `t` edits the effective model, except in project mode where it targets the persisted scope. */
@@ -1304,7 +1305,7 @@ export class ModelHubState {
 		if (!resolved) return;
 		const options: ConfiguredThinkingLevel[] = [
 			ThinkingLevel.Inherit,
-			ThinkingLevel.Off,
+			...(canTurnThinkingOff(resolved.item.model) ? [ThinkingLevel.Off] : []),
 			...getSupportedEfforts(resolved.item.model),
 		];
 		const current =

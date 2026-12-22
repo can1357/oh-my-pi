@@ -82,3 +82,10 @@ on-api "google-decisions" {
 		judgment-questions-max 1000
 	}
 }
+// The same models behind OpenRouter Decisions and Stencil Cloud: 1,000
+// questions answer, 1,001 are refused with HTTP 422.
+on-api "openrouter-decisions" "stencil-systemone" {
+	models "gemini-decision-*" "google/gemini-decision-*" {
+		judgment-questions-max 1000
+	}
+}
