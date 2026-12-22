@@ -1425,6 +1425,11 @@ export interface ResolvedExternalSearchUrl {
 }
 
 export interface ToolScopeOptions {
+	/**
+	 * Scope entries, already split by {@link expandDelimitedPathEntries}. They are
+	 * not split again: a part of a `;` list must stay whole, or a missing
+	 * `notes/ a.md` would turn into `notes/` + `a.md` once both exist (issue #23568).
+	 */
 	rawPaths: string[];
 	cwd: string;
 	/** Verb used in the "Cannot {action} …" errors for unreachable internal URLs and external URLs. */
@@ -1483,11 +1488,7 @@ export function searchPathTier(args: unknown): ToolTier {
  */
 export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<ToolScopeResolution> {
 	const { rawPaths: inputs, cwd, internalUrlAction } = opts;
-	const normalizedRawPaths = inputs.map(normalizePathLikeInput);
-	if (normalizedRawPaths.some(rawPath => rawPath.length === 0)) {
-		throw new ToolError("Search scope entries must be non-empty paths or globs");
-	}
-	const rawPaths = await expandDelimitedPathEntries(normalizedRawPaths, cwd);
+	const rawPaths = inputs.map(normalizePathLikeInput);
 	if (rawPaths.some(rawPath => rawPath.length === 0)) {
 		throw new ToolError("Search scope entries must be non-empty paths or globs");
 	}

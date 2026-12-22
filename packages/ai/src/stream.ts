@@ -98,6 +98,7 @@ import { AssistantMessageEventStream } from "./utils/event-stream";
 import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withResolvedHeaders } from "./utils/model-headers";
+import { withResponseCredential } from "./utils/provider-response";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import { withDefusedToolMarkup } from "./utils/tool-markup-defuse";
 import { withTransportFetch } from "./utils/transport-fetch";
@@ -988,6 +989,7 @@ function streamSimpleRequest<TApi extends Api>(
 					...requestOptions,
 					apiKey: resolvedApiKeyBearer(resolved),
 					credentialId,
+					onResponse: withResponseCredential(requestOptions.onResponse, credentialId),
 					oauthIdentity: credential?.oauthIdentity,
 					...(withheldTier ? { serviceTier: undefined } : {}),
 				};
@@ -1623,12 +1625,14 @@ function mapOptionsForApi<TApi extends Api>(
 
 	switch (model.api) {
 		case "anthropic-messages": {
-			// Omitted summaries win; progress updates replace them where the model writes them.
+			// Omitted summaries win; titles, then progress updates, replace them where the model writes them.
 			const thinkingDisplay = options?.hideThinkingSummary
 				? "omitted"
-				: options?.thinkingProgressUpdates
-					? "updates"
-					: undefined;
+				: options?.thinkingTitles
+					? "titles"
+					: options?.thinkingProgressUpdates
+						? "updates"
+						: undefined;
 			// Explicitly disable thinking when reasoning is not specified, the caller
 			// disabled it, an external scratchpad replaces it, or the model doesn't
 			// support it. These SimpleStreamOptions flags never reach AnthropicOptions

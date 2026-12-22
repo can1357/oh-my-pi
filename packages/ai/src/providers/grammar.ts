@@ -50,9 +50,7 @@ export function wireGrammarDefinition(format: CustomToolFormat): string {
  * the input.
  */
 export function customToolInput(format: CustomToolFormat, input: string): string {
-	if (ownsPatchTrailer(compactGrammarDefinition(format.syntax, format.definition)) || OPENS_PATCH.test(input)) {
-		return input;
-	}
+	if (!input || formatOwnsPatchTrailer(format) || OPENS_PATCH.test(input)) return input;
 	for (let end = input.length; end > 0;) {
 		const start = input.lastIndexOf("\n", end - 1) + 1;
 		const row = input.slice(start, end);
@@ -66,6 +64,19 @@ export function customToolInput(format: CustomToolFormat, input: string): string
 /** A compacted grammar that spells the closing row itself requested it. */
 function ownsPatchTrailer(definition: string): boolean {
 	return definition.includes("End Patch");
+}
+
+// Streamed previews consult the same format on every delta. Keep only the decision, not a second grammar.
+const larkTrailerOwnership = new WeakMap<CustomToolFormat, { definition: string; owned: boolean }>();
+
+function formatOwnsPatchTrailer(format: CustomToolFormat): boolean {
+	const { syntax, definition } = format;
+	if (syntax === "regex") return ownsPatchTrailer(definition);
+	const cached = larkTrailerOwnership.get(format);
+	if (cached?.definition === definition) return cached.owned;
+	const owned = ownsPatchTrailer(compactLarkGrammarDefinition(definition));
+	larkTrailerOwnership.set(format, { definition, owned });
+	return owned;
 }
 
 function compactLarkGrammarDefinition(definition: string): string {

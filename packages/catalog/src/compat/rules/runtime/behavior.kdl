@@ -228,6 +228,11 @@ behavior {
 	// metadata-less non-chat rows behind the `<bifrost-provider>/` prefix.
 	exclude-models provider="bifrost" substring="embed" substring="rerank" substring="-tts" substring="transcribe" \
 		substring="whisper" substring="realtime" substring="/dall-e" substring="/gpt-image-" substring="moderation"
+	// Sarvam's sarvam-105b-conversations is a voice-agent variant with a 32K
+	// window and reasoning always off (docs.sarvam.ai/api/token-factory/models/
+	// sarvam-105b#conversational-variant): too small for a coding session's
+	// system prompt and tools.
+	exclude-models provider="sarvam" exact="sarvam-105b-conversations"
 	// SuperGrok's roster interleaves media models the chat picker cannot
 	// serve; the dedicated tool surfaces route them instead.
 	exclude-models provider="xai-oauth" exact="grok-imagine-image-quality" exact="grok-imagine-image-2.0" \
@@ -533,6 +538,11 @@ behavior {
 		model "glm-5.4"
 		model "zai/glm-5.3"
 		model "glm-5.3"
+		model "anthropic/claude-opus-5-6"
+		model "claude-opus-5-6"
+		model "claude-opus-5.6"
+		model "opus-5-6"
+		model "opus-5.6"
 		model "anthropic/claude-opus-5-5"
 		model "claude-opus-5-5"
 		model "opus-5-5"
@@ -556,6 +566,7 @@ behavior {
 		// Subscription logins last, so no API-key provider's turn moves: an
 		// Antigravity CLI login generates through agy's own image tool.
 		model "antigravity-cli/gemini-nano-banana-3"
+		model "stencil/xai/grok-imagine-image-2.0"
 	}
 	role-defaults "web" {
 		model "web/parallel"
