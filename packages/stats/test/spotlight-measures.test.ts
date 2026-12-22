@@ -14,7 +14,6 @@ installStatsTestIsolation("pi-stats-spotlight-measures-");
 
 it("attributes colon edits to actual files, raw Find rows and whole-word repn matches", () => {
 	const input = [
-		"@@:begin",
 		'@@:open " main.ts "',
 		"@@:find",
 		"*** Edit File: ghost.ts",
@@ -31,7 +30,6 @@ it("attributes colon edits to actual files, raw Find rows and whole-word repn ma
 		"id",
 		"@@:repn",
 		"*** Update File: another-ghost.ts",
-		"@@:end",
 	].join("\n");
 	expect(editedPaths("edit", { input })).toEqual([" main.ts ", "lib.ts"]);
 	const blocks = editFindBlocks(input);

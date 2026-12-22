@@ -1,4 +1,6 @@
+import { hasSessionModelPresetEdits, type SessionModelPreset } from "../config/model-settings";
 import type { Settings } from "../config/settings";
+import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
@@ -21,7 +23,9 @@ import {
 	isEnotdir,
 	isEnotempty,
 	isFsError,
+	isRecord,
 	logger,
+	normalizePathForComparison,
 	pathIsWithin,
 	spillIdOfFileName,
 	stringifyJson,
@@ -41,6 +45,7 @@ import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
+import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
 import { ColdStore, readColdTransiently } from "./cold-store";
 import type { CompactionMethod } from "./compaction";
 import {
@@ -130,7 +135,6 @@ import {
 	type SessionInfo,
 } from "./session-listing";
 import {
-	loadEntriesFromFile,
 	loadSessionFile,
 	normalizeAssistantUsage,
 	parseSessionContent,
@@ -153,9 +157,12 @@ import {
 import { forgetExternalizedBlobs, prepareEntryForPersistence } from "./session-persistence";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
+	customSessionStorage,
 	FileSessionStorage,
+	joinSessionLines,
 	MemorySessionStorage,
 	SessionFileMissingError,
+	type SessionLine,
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
@@ -607,6 +614,7 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 		case "model_change":
 		case "thinking_level_change":
 		case "service_tier_change":
+		case "model_preset":
 		case "mode_change":
 		case "credential_pin":
 			return true;
@@ -700,8 +708,10 @@ export class SessionEntryIndex {
 	 */
 	#withUserTurn = new Set<string>();
 	#treePositionMemo: { generation: number; position: SessionTreePosition | undefined } | undefined;
-	/** Compactions counted over `branch` (a branch memo) up to `scanned`: an append to the leaf scans one entry. */
-	#compactionMemo: { branch: readonly SessionEntry[]; scanned: number; count: number } | undefined;
+	/** Compactions over `branch` (a branch memo) up to `scanned`: an append to the leaf scans one entry. */
+	#compactionMemo:
+		| { branch: readonly SessionEntry[]; scanned: number; count: number; latest: CompactionEntry | null }
+		| undefined;
 	/** Own assistant prompt-cache counters on `branch` since the latest compaction or reset boundary. */
 	#assistantCacheMemo:
 		| { branch: readonly SessionEntry[]; scanned: number; input: number; cacheRead: number; cacheWrite: number }
@@ -848,15 +858,28 @@ export class SessionEntryIndex {
 		return position;
 	}
 
-	/** Compaction entries on the active branch: how many times its context was compacted. */
-	compactionCount(): number {
+	#compactions(): { count: number; latest: CompactionEntry | null } {
 		const branch = this.branchView();
 		let memo = this.#compactionMemo;
-		if (memo?.branch !== branch) memo = this.#compactionMemo = { branch, scanned: 0, count: 0 };
+		if (memo?.branch !== branch) memo = this.#compactionMemo = { branch, scanned: 0, count: 0, latest: null };
 		for (; memo.scanned < branch.length; memo.scanned++) {
-			if (branch[memo.scanned]!.type === "compaction") memo.count++;
+			const entry = branch[memo.scanned]!;
+			if (entry.type === "compaction") {
+				memo.count++;
+				memo.latest = entry;
+			}
 		}
-		return memo.count;
+		return memo;
+	}
+
+	/** Compaction entries on the active branch: how many times its context was compacted. */
+	compactionCount(): number {
+		return this.#compactions().count;
+	}
+
+	/** The newest compaction entry on the active branch, or null. */
+	latestCompaction(): CompactionEntry | null {
+		return this.#compactions().latest;
 	}
 
 	/**
@@ -1131,22 +1154,79 @@ interface SessionBodyStamp {
 }
 
 /**
+ * Entry lines of a session file a fork copies verbatim instead of re-serializing its history, with
+ * the journal state they stand for: they hold `entryCount` entries ending in `lastEntry` of
+ * `entries`, at body `revision`. Loading them yields those entries, as resuming the source would.
+ * Kept as the source's bytes: decoding them would double the memory and could change their length.
+ */
+interface VerbatimEntryLines {
+	data: Uint8Array;
+	bytes: number;
+	entries: readonly SessionEntry[];
+	entryCount: number;
+	lastEntry: SessionEntry | undefined;
+	revision: number;
+}
+
+/**
+ * The entry lines of `data`'s first `size` bytes, when those bytes are exactly
+ * `prefixLines` lines (title slot, header) followed by one newline-terminated line per entry,
+ * `entryCount` of them, the last carrying `lastEntry`'s id. `undefined` when the bytes do not
+ * line up with the entries (skipped malformed or blank lines, a file replaced since it was loaded).
+ */
+function verbatimEntryBytes(
+	data: Uint8Array,
+	size: number,
+	prefixLines: number,
+	entryCount: number,
+	lastEntry: SessionEntry | undefined,
+): { data: Uint8Array; bytes: number } | undefined {
+	const buffer = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+	if (size <= 0 || buffer.length < size || buffer[size - 1] !== 0x0a) return undefined;
+	let start = 0;
+	for (let line = 0; line < prefixLines; line++) {
+		const newline = buffer.indexOf(0x0a, start);
+		if (newline === -1 || newline >= size) return undefined;
+		start = newline + 1;
+	}
+	let lines = 0;
+	let lastLineStart = start;
+	for (let newline = buffer.indexOf(0x0a, start); newline !== -1 && newline < size;) {
+		lines++;
+		const next = buffer.indexOf(0x0a, newline + 1);
+		if (next !== -1 && next < size) lastLineStart = newline + 1;
+		newline = next;
+	}
+	if (lines !== entryCount) return undefined;
+	if (lastEntry) {
+		const idField = Buffer.from(`"id":${JSON.stringify(lastEntry.id)}`, "utf8");
+		const at = buffer.indexOf(idField, lastLineStart);
+		if (at === -1 || at >= size) return undefined;
+	}
+	return { data: buffer.subarray(start, size), bytes: size - start };
+}
+
+/**
  * One full-file serialization: title slot, header, and entry lines in file
  * order plus their total UTF-8 byte length. Kept as lines so the file backend
  * streams them instead of materializing one string the size of the session.
+ * A fork's copied entry lines arrive as one byte run ({@link VerbatimEntryLines}).
  */
 interface SessionFileBody {
-	lines: string[];
+	lines: SessionLine[];
 	bytes: number;
 	stamp: SessionBodyStamp;
 }
 
+const bodyDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+
 /** Whether `text` is exactly the concatenation of `lines`, compared without building it. */
-function textMatchesLines(text: string, lines: readonly string[]): boolean {
+function textMatchesLines(text: string, lines: readonly SessionLine[]): boolean {
 	let offset = 0;
 	for (const line of lines) {
-		if (!text.startsWith(line, offset)) return false;
-		offset += line.length;
+		const part = typeof line === "string" ? line : bodyDecoder.decode(line);
+		if (!text.startsWith(part, offset)) return false;
+		offset += part.length;
 	}
 	return offset === text.length;
 }
@@ -1160,12 +1240,18 @@ export class SessionPersistenceIndeterminateError extends AggregateError {
 	readonly recoveryErrors: readonly Error[];
 
 	constructor(operationError: Error, recoveryErrors: readonly Error[]) {
+		// A failed repair of an already indeterminate session names the failure that started it, not the
+		// latched report, which would nest one level deeper on every retry.
+		const cause =
+			operationError instanceof SessionPersistenceIndeterminateError
+				? operationError.operationError
+				: operationError;
 		super(
-			[operationError, ...recoveryErrors],
-			`Session persistence is indeterminate after "${operationError.message}" and authoritative repair failed.`,
+			[cause, ...recoveryErrors],
+			`Session persistence is indeterminate after "${cause.message}" and authoritative repair failed.`,
 		);
 		this.name = "SessionPersistenceIndeterminateError";
-		this.operationError = operationError;
+		this.operationError = cause;
 		this.recoveryErrors = [...recoveryErrors];
 	}
 }
@@ -1257,6 +1343,8 @@ export class SessionManager {
 	#branchNavigationRevision = 0;
 	/** Bumped by in-place entry updates, which a {@link SessionBodyStamp} cannot otherwise see. */
 	#bodyRevision = 0;
+	/** Source entry lines the fork in progress publishes in place of serializing its history ({@link #serializeBody}). */
+	#verbatimEntryLines: VerbatimEntryLines | undefined;
 	#sessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
@@ -1990,7 +2078,7 @@ export class SessionManager {
 		try {
 			await (this.#storage.writeLinesAtomic
 				? this.#storage.writeLinesAtomic(target, body.lines, options)
-				: this.#storage.writeTextAtomic(target, body.lines.join(""), options));
+				: this.#storage.writeTextAtomic(target, joinSessionLines(body.lines), options));
 		} catch (error) {
 			const retryPath = await this.#recoverFromWriteConflict(error, recoveries);
 			if (retryPath) return this.#publishAuthoritativeBody(retryPath, operationError, commitGuard, recoveries + 1);
@@ -2093,12 +2181,26 @@ export class SessionManager {
 		const titleLine = this.#titleSlotLine();
 		const headerLine = this.#lineFor(this.#header);
 		const entries = this.#entries;
-		const lines = [titleLine, headerLine];
+		const lines: SessionLine[] = [titleLine, headerLine];
 		let bytes = Buffer.byteLength(titleLine, "utf8") + Buffer.byteLength(headerLine, "utf8");
+		// A fork's history is its source's: copy those lines, serializing only entries recorded since.
+		const verbatim = this.#verbatimEntryLines;
+		let first = 0;
+		if (
+			verbatim &&
+			verbatim.entries === entries &&
+			verbatim.revision === this.#bodyRevision &&
+			entries.length >= verbatim.entryCount &&
+			(verbatim.entryCount === 0 || entries[verbatim.entryCount - 1] === verbatim.lastEntry)
+		) {
+			if (verbatim.bytes > 0) lines.push(verbatim.data);
+			bytes += verbatim.bytes;
+			first = verbatim.entryCount;
+		}
 		withLoopPhase("session.rewrite", () =>
 			readColdTransiently(() => {
-				for (const entry of entries) {
-					const line = this.#lineFor(entry);
+				for (let index = first; index < entries.length; index++) {
+					const line = this.#lineFor(entries[index]);
 					bytes += Buffer.byteLength(line, "utf8");
 					lines.push(line);
 				}
@@ -2163,7 +2265,7 @@ export class SessionManager {
 				try {
 					const options = { expectedSize: this.#expectedDiskSize };
 					if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
-					else this.#storage.writeTextSync(targetPath, body.lines.join(""), options);
+					else this.#storage.writeTextSync(targetPath, joinSessionLines(body.lines), options);
 					break;
 				} catch (err) {
 					const retryPath = this.#recoverFromWriteConflictSync(err, recoveries);
@@ -2301,7 +2403,7 @@ export class SessionManager {
 				try {
 					await (this.#storage.writeLinesAtomic
 						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
-						: this.#storage.writeTextAtomic(sessionFile, body.lines.join(""), options));
+						: this.#storage.writeTextAtomic(sessionFile, joinSessionLines(body.lines), options));
 				} catch (error) {
 					if (await this.#recoverFromWriteConflict(error, recoveries)) {
 						recoveries++;
@@ -3189,12 +3291,16 @@ export class SessionManager {
 		// cannot enter. Keep the current cwd so the session stays where the
 		// user already is.
 		const headerCwd = header.cwd ? path.resolve(header.cwd) : undefined;
-		if (headerCwd && headerCwd !== path.resolve(this.#cwd) && (await directoryIsEnterable(headerCwd))) {
+		// A symlink spelling of the runtime cwd (`/tmp/x` vs `/private/tmp/x`) is the same
+		// directory: keep the runtime spelling so later cwd checks still match it (#23311).
+		const movesCwd =
+			headerCwd !== undefined && normalizePathForComparison(headerCwd) !== normalizePathForComparison(this.#cwd);
+		if (headerCwd && movesCwd && (await directoryIsEnterable(headerCwd))) {
 			this.#cwd = headerCwd;
 			this.#sessionDir = path.dirname(resolvedSessionFile);
 			this.#fallbackRuntimeOnly = false;
 			this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
-		} else if (headerCwd && headerCwd !== path.resolve(this.#cwd)) {
+		} else if (movesCwd) {
 			// Header cwd not enterable: keep runtime cwd but mark fallback
 			// so workspace changes stay runtime-only until the transcript
 			// is relocated.
@@ -3339,6 +3445,9 @@ export class SessionManager {
 		await this.#drainAndCloseWriter();
 		this.#clearDiskError();
 		this.#reconcileSessionDirForFallback();
+		// The source file holds every entry already: copy its lines rather than serialize the history.
+		// Read synchronously so nothing appends to the source between the check and the switch below.
+		this.#verbatimEntryLines = this.#currentFileEntryLines(oldSessionFile);
 
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
@@ -3374,8 +3483,41 @@ export class SessionManager {
 		this.#artifactManagerLocalRoot = null;
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 
-		await this.#rewriteAtomically();
+		try {
+			await this.#rewriteAtomically();
+		} finally {
+			this.#verbatimEntryLines = undefined;
+		}
 		return { oldSessionFile, newSessionFile: this.#sessionFile };
+	}
+
+	/**
+	 * The entry lines of `sessionFile` when it mirrors the journal: current, needing no rewrite,
+	 * at the current format version, and still the size this manager last wrote or loaded.
+	 */
+	#currentFileEntryLines(sessionFile: string): VerbatimEntryLines | undefined {
+		const size = this.#expectedDiskSize;
+		if (
+			customSessionStorage(this.#storage) !== undefined ||
+			!this.#fileIsCurrent ||
+			this.#rewriteRequired ||
+			this.#header.version !== CURRENT_SESSION_VERSION ||
+			size === null
+		) {
+			return undefined;
+		}
+		const entries = this.#entries;
+		const lastEntry = entries.at(-1);
+		let copied: { data: Uint8Array; bytes: number } | undefined;
+		try {
+			const data = fs.readFileSync(sessionFile);
+			copied = verbatimEntryBytes(data, size, this.#hasTitleSlot ? 2 : 1, entries.length, lastEntry);
+		} catch {
+			// Serialize the history instead.
+			return undefined;
+		}
+		if (!copied) return undefined;
+		return { ...copied, entries, entryCount: entries.length, lastEntry, revision: this.#bodyRevision };
 	}
 
 	/** Move the session to a new working directory. */
@@ -4674,6 +4816,45 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	/**
+	 * Append the session's model preset (`null`: it is on none and holds no edits) as a child of the
+	 * current leaf, then advance the leaf. Edits made on no preset record `preset: null` with them.
+	 */
+	appendModelPreset(preset: SessionModelPreset | null): void {
+		this.#recordEntry({
+			type: "model_preset",
+			...this.#freshEntryFields(),
+			...preset,
+			preset: preset?.preset ?? null,
+		});
+	}
+
+	/**
+	 * The model preset the active branch last recorded: `null` when it left its preset without edits
+	 * of its own, undefined when it never recorded one. A session file can hold anything: malformed
+	 * entries are skipped, malformed role selectors and thinking levels dropped.
+	 */
+	getModelPreset(): SessionModelPreset | null | undefined {
+		const entry = this.getBranch().findLast(
+			candidate =>
+				candidate.type === "model_preset" && (candidate.preset === null || typeof candidate.preset === "string"),
+		);
+		if (entry?.type !== "model_preset") return undefined;
+		const preset: SessionModelPreset = entry.preset === null ? {} : { preset: entry.preset };
+		if (isRecord(entry.roles)) {
+			const roles: Record<string, string | null> = {};
+			for (const [role, value] of Object.entries(entry.roles)) {
+				if (value === null || (typeof value === "string" && value.trim() !== "")) roles[role] = value;
+			}
+			preset.roles = roles;
+		}
+		if (cfgDefaultThinkingLevel.accepts(entry.defaultThinkingLevel)) {
+			preset.defaultThinkingLevel = entry.defaultThinkingLevel;
+		}
+		if (preset.preset === undefined && !hasSessionModelPresetEdits(preset)) return null;
+		return preset;
+	}
+
 	/** Read the latest sampling snapshot, even after moving to another conversation branch. */
 	getSamplingOverrides(): SamplingOverrides | undefined {
 		return this.#latestSamplingChange()?.sampling;
@@ -4812,20 +4993,24 @@ export class SessionManager {
 			this.#cold ??= ColdStore.open(path.dirname(sessionFile)) ?? null;
 			if (!this.#cold) return;
 			const message = entry.message;
+			let stowed = false;
 			switch (message.role) {
 				case "assistant":
-					this.#cold.stow(message, "content");
-					this.#cold.stow(message, "providerPayload");
+					stowed = this.#cold.stow(message, "content");
+					stowed = this.#cold.stow(message, "providerPayload") || stowed;
 					break;
 				case "toolResult":
-					this.#cold.stow(message, "content");
+					stowed = this.#cold.stow(message, "content");
 					// Task results stay: the usage index reads their details on every rebuild.
-					if (message.toolName !== "task") this.#cold.stow(message, "details");
+					if (message.toolName !== "task") stowed = this.#cold.stow(message, "details") || stowed;
 					break;
 				case "user":
-					this.#cold.stow(message, "content");
+					stowed = this.#cold.stow(message, "content");
 					break;
 			}
+			// The journal keeps the message alive as a cache key, and its cached model conversion still
+			// references the payload just moved to disk.
+			if (stowed) invalidateMessageCache(message);
 		}
 	}
 
@@ -4847,6 +5032,7 @@ export class SessionManager {
 		attribution: MessageAttribution | undefined = "agent",
 		timestamp?: number,
 		excludeFromContext?: boolean,
+		promptPrelude?: boolean,
 	): string {
 		const normalized = normalizeCustomMessagePayload<T>({
 			customType,
@@ -4866,6 +5052,7 @@ export class SessionManager {
 			details: stripInternalDetailsFields(normalized.details),
 			attribution: normalized.attribution,
 			excludeFromContext: normalized.excludeFromContext,
+			promptPrelude,
 			...fresh,
 			// Prefer the initiating message's own timestamp: without it the entry
 			// records the emission time, which on rebuild excludes provider
@@ -4986,6 +5173,11 @@ export class SessionManager {
 		return this.#index.compactionCount();
 	}
 
+	/** The active branch's newest compaction entry (the live object, so in-place updates show), or null. */
+	getLatestCompaction(): CompactionEntry | null {
+		return this.#index.latestCompaction();
+	}
+
 	/** All direct children of an entry. */
 	getChildren(parentId: string): SessionEntry[] {
 		return this.#index.childrenOf(parentId);
@@ -5055,10 +5247,15 @@ export class SessionManager {
 		});
 	}
 
-	/** Prompt blocks for a snapcompact archive, budgeted and resolved as {@link buildSessionContext} attaches them. */
-	snapcompactHistoryBlocks(archive: snapcompact.Archive): (TextContent | ImageContent)[] {
+	/** Prompt blocks for a snapcompact archive, budgeted and resolved as {@link buildSessionContext} attaches them:
+	 *  frames past `maxFrameDataBytes` of base64 (the reading model's {@link snapcompact.frameDataBytesBudget}) are
+	 *  omitted, oldest first. */
+	snapcompactHistoryBlocks(archive: snapcompact.Archive, maxFrameDataBytes: number): (TextContent | ImageContent)[] {
 		const resolveFrameData = (data: string) => this.resolveFrameData(data);
-		return snapcompact.historyBlocks(archive, snapcompactHistoryBlockOptions(archive, { resolveFrameData }));
+		return snapcompact.historyBlocks(
+			archive,
+			snapcompactHistoryBlockOptions(archive, { resolveFrameData, maxFrameDataBytes }),
+		);
 	}
 
 	/** A snapcompact frame's payload, read from the blob store when persistence externalized it. */
@@ -5094,6 +5291,16 @@ export class SessionManager {
 		using _writer = this.#moveWriter.enter();
 		if (this.#header.taskPromptCacheKey === key && this.#header.providerPromptCacheKey === undefined) return;
 		this.#header.taskPromptCacheKey = key;
+		this.#header.providerPromptCacheKey = undefined;
+		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+		this.#rewriteRequired = true;
+		await this.#rewriteAtomically();
+	}
+
+	/** Forget an inherited `providerPromptCacheKey` the live session stopped sending; a different key is kept. */
+	async dropProviderPromptCacheKey(key: string): Promise<void> {
+		using _writer = this.#moveWriter.enter();
+		if (this.#header.providerPromptCacheKey !== key) return;
 		this.#header.providerPromptCacheKey = undefined;
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
 		this.#rewriteRequired = true;
@@ -5175,7 +5382,8 @@ export class SessionManager {
 		if (!entry) return;
 		const children = this.#index.childrenOf(entryId);
 		const canReparentChildren = children.every(
-			child => child.type === "service_tier_change" || child.type === "sampling_change",
+			child =>
+				child.type === "service_tier_change" || child.type === "model_preset" || child.type === "sampling_change",
 		);
 		let leafId = entry.parentId;
 		if (canReparentChildren) {
@@ -5448,20 +5656,44 @@ export class SessionManager {
 
 		// A missing source must fail instead of forking an empty parentless session:
 		// the loader swallows ENOENT by default for fresh-session opens, so fork opts out.
-		let sourceEntries: FileEntry[];
+		let loaded: SessionLoadResult;
 		try {
-			sourceEntries = await loadEntriesFromFile(sourcePath, storage, { throwIfMissing: true });
+			loaded = await loadSessionFile(sourcePath, storage, { throwIfMissing: true });
 		} catch (err) {
 			if (isEnoent(err) || isEnotdir(err)) throw new ForkSourceNotFoundError(sourcePath);
 			throw err;
 		}
-		migrateToCurrentVersion(sourceEntries);
+		const sourceEntries = loaded.entries;
+		const migrated = migrateToCurrentVersion(sourceEntries);
 		await resolveBlobRefsInEntries(sourceEntries, manager.#blobs);
 
 		const sourceHeader = sourceEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		const history = sourceEntries.filter(entry => entry.type !== "session") as SessionEntry[];
-		normalizeLoadedUsage(history);
+		const repairedUsage = normalizeLoadedUsage(history);
 		if (options?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(history);
+		// The copy loads as the source does when nothing here changed what the source's lines hold:
+		// publish those lines instead of serializing the history again. A transfer re-persists its
+		// staged entries so their blobs land in this store.
+		let verbatimBody: { data: Uint8Array; bytes: number } | undefined;
+		const sourceSize = loaded.sourceSize;
+		if (
+			customSessionStorage(storage) === undefined &&
+			sourceHeader &&
+			typeof sourceSize === "number" &&
+			!migrated &&
+			loaded.malformedRecords === 0 &&
+			repairedUsage === 0 &&
+			!options?.resetInheritedCost &&
+			options?.trigger !== "transfer"
+		) {
+			try {
+				const data = await fs.promises.readFile(sourcePath);
+				const prefixLines = loaded.titleSlot ? 2 : 1;
+				verbatimBody = verbatimEntryBytes(data, sourceSize, prefixLines, history.length, history.at(-1));
+			} catch {
+				verbatimBody = undefined;
+			}
+		}
 		manager.#resetToNewSession(
 			{
 				parentSession: sourceHeader?.id,
@@ -5487,13 +5719,27 @@ export class SessionManager {
 		manager.#hasTitleSlot = true;
 		manager.#entries = history;
 		manager.#index.rebuild(history);
+		// Sanitizing bumps the revision, which voids the copy; the repaired tail serializes after it.
+		if (verbatimBody) {
+			manager.#verbatimEntryLines = {
+				...verbatimBody,
+				entries: history,
+				entryCount: history.length,
+				lastEntry: history.at(-1),
+				revision: manager.#bodyRevision,
+			};
+		}
 		manager.sanitizeLoadedOpenAIResponsesReplayMetadata();
 		if (options?.repairInterruptedTail) {
 			SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());
 			manager.#index.rebuild(history);
 		}
 		manager.#forceFileCreation = true;
-		await manager.#rewriteAtomically();
+		try {
+			await manager.#rewriteAtomically();
+		} finally {
+			manager.#verbatimEntryLines = undefined;
+		}
 		if (options?.copyArtifacts !== false) {
 			await copySessionArtifacts(sourcePath, manager.#sessionFile!);
 		}
@@ -5948,6 +6194,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			perCallModelIdentity: entry.perCallModelIdentity,
 			perCallThinkingLevel: entry.perCallThinkingLevel,
 			...(entry.taskEffortCeiling ? { taskEffortCeiling: true } : undefined),
+			parentEffortCeiling: entry.parentEffortCeiling,
 			retryFallback: entry.retryFallback,
 			readOnly: entry.readOnly,
 			outputSchema: entry.outputSchema,

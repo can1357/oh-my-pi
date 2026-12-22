@@ -28,7 +28,7 @@ import { AuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
 import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
-import { formatProviderName } from "../modes/view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, formatDuration, formatNumber, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -66,7 +66,6 @@ import {
 import { formatCodexUsageReportLabel, usageReportIdentity } from "../slash-commands/helpers/active-oauth-account";
 import {
 	describeRedeemOutcome,
-	formatResetProviderName,
 	formatResetUsageAccountLine,
 	normalizeResetProvider,
 	oneLine,
@@ -82,6 +81,7 @@ import {
 	selectReportableAccounts,
 	type UsageAccountIdentity,
 } from "../slash-commands/helpers/usage-accounts";
+import { formatRemaining } from "../slash-commands/helpers/usage-amounts";
 
 import { cfgRetryUsageReservePct } from "../session/settings";
 
@@ -278,6 +278,7 @@ const UNIT_SUFFIX: Record<UsageUnit, string> = {
 	bytes: " bytes",
 	percent: "",
 	usd: "",
+	kwh: " kWh",
 	unknown: "",
 };
 
@@ -292,6 +293,8 @@ function describeAmount(limit: UsageLimit): string {
 		parts.push(
 			`${formatUnitValue(amount.used, amount.unit)} / ${formatUnitValue(amount.limit, amount.unit)}${UNIT_SUFFIX[amount.unit]}`,
 		);
+	} else if (amount.unit === "usd" && amount.remaining !== undefined) {
+		parts.push(formatRemaining(amount.remaining, amount.unit));
 	} else if (absoluteUnit && amount.remaining !== undefined) {
 		parts.push(`${formatUnitValue(amount.remaining, amount.unit)}${UNIT_SUFFIX[amount.unit]} left`);
 	} else if (
@@ -782,7 +785,11 @@ function computePolicyDiagnostics(
 				? "inside-reserve"
 				: "eligible";
 	// Rounded exactly as the text view prints it (`toFixed(1)`), so JSON carries 9 rather than 8.999999999999996.
-	return { ...base, state, remainingPct: Number((remainingFraction * 100).toFixed(1)) };
+	return {
+		...base,
+		state,
+		remainingPct: Number((remainingFraction * 100).toFixed(1)),
+	};
 }
 
 function formatPolicyLine(policy: UsagePolicyDiagnostics, limits?: UsageLimit[]): string {
@@ -807,7 +814,9 @@ export function annotateUsagePolicy(
 	options: UsagePolicyDiagnosticsOptions,
 ): {
 	reports: (UsageReport & { policy?: UsagePolicyDiagnostics })[];
-	accountsWithoutUsage: (UsageAccountIdentity & { policy?: UsagePolicyDiagnostics })[];
+	accountsWithoutUsage: (UsageAccountIdentity & {
+		policy?: UsagePolicyDiagnostics;
+	})[];
 } {
 	const enabled = policyEnabledProviders(reports, accounts, options);
 	return {
@@ -878,7 +887,7 @@ function formatResetExpiryBanner(
 		const expiresAt = `${expiry.toLocaleDateString(undefined, { month: "short", day: "numeric" })} ${expiry.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}`;
 		const used = `${limitTitle(warning.limit)} ${Math.round(warning.usedFraction * 100)}% used`;
 		lines.push(
-			`  ${formatResetProviderName(warning.provider)} · ${identity} · ${formatExpiringResets(warning, nowMs)} (${expiresAt}) · ${used}`,
+			`  ${providerDisplayName(warning.provider)} · ${identity} · ${formatExpiringResets(warning, nowMs)} (${expiresAt}) · ${used}`,
 		);
 		lines.push(`    ${chalk.dim(formatResetSpendVerdict(verdicts[index]!))}`);
 		if (!warning.usableNow) return;
@@ -954,7 +963,7 @@ export function formatUsageBreakdown(
 		const accountCount = providerReports.length + providerUnreported.length;
 		lines.push("");
 		lines.push(
-			`${chalk.bold.cyan(formatProviderName(provider))} ${chalk.dim(`— ${accountCount} ${accountCount === 1 ? "account" : "accounts"}`)}`,
+			`${chalk.bold.cyan(providerDisplayName(provider))} ${chalk.dim(`— ${accountCount} ${accountCount === 1 ? "account" : "accounts"}`)}`,
 		);
 		// Provider-wide disclaimers render once per provider, not per limit.
 		const providerNotes = [...new Set(providerReports.flatMap(report => report.notes ?? []))];
@@ -1153,7 +1162,7 @@ export function formatUsageHistory(
 		const accounts = providers.get(provider) ?? new Map<string, HistoryAccount>();
 		lines.push("");
 		lines.push(
-			`${chalk.bold.cyan(formatProviderName(provider))} ${chalk.dim(`— ${accounts.size} ${accounts.size === 1 ? "account" : "accounts"}`)}`,
+			`${chalk.bold.cyan(providerDisplayName(provider))} ${chalk.dim(`— ${accounts.size} ${accounts.size === 1 ? "account" : "accounts"}`)}`,
 		);
 		const sortedAccounts = [...accounts.values()].sort((a, b) => a.label.localeCompare(b.label));
 		const reports = provider === "openai-codex" ? sortedAccounts.map(historyIdentityReport) : undefined;
@@ -1269,7 +1278,7 @@ function formatOrgPolicyRejections(
 		...rejected.map(account => {
 			const label = accountIdentityLabel(account, redaction);
 			const wait = formatDuration(account.blockedUntilMs - nowMs);
-			return `  ${formatProviderName(account.provider)} · ${label} — ${chalk.red(account.status)} ${chalk.dim(`(retry in ${wait})`)}`;
+			return `  ${providerDisplayName(account.provider)} · ${label} — ${chalk.red(account.status)} ${chalk.dim(`(retry in ${wait})`)}`;
 		}),
 	].join("\n");
 }
@@ -1489,7 +1498,7 @@ async function runUsageResetCommand(
 	settings: Settings,
 	authStorage: AuthStorage,
 ): Promise<void> {
-	let providers = ["openai-codex", "anthropic"];
+	let providers = ["openai-codex", "anthropic", "stencil"];
 	if (cmd.target) {
 		const target = parseResetUsageTarget(cmd.target, RESET_COMMAND);
 		if ("error" in target) {
@@ -1507,7 +1516,7 @@ async function runUsageResetCommand(
 		const provider = normalizeResetProvider(cmd.provider);
 		if (!provider) {
 			failUsageReset(
-				"Saved resets exist only for Codex and Claude accounts. Use --provider openai-codex or anthropic.",
+				"Saved resets exist only for Codex, Claude and omp pass accounts. Use --provider openai-codex, anthropic or stencil.",
 			);
 			return;
 		}
@@ -1523,7 +1532,7 @@ async function runUsageResetCommand(
 				authStorage.resets.list({
 					provider,
 					baseUrlResolver,
-					signal: provider === "openai-codex" ? AbortSignal.timeout(10_000) : undefined,
+					signal: provider === "anthropic" ? undefined : AbortSignal.timeout(10_000),
 				}),
 			),
 		)
@@ -1590,7 +1599,7 @@ async function runUsageResetCommand(
 			return;
 		}
 		if (accounts.length === 0) {
-			const names = providers.map(formatResetProviderName).join(" or ");
+			const names = providers.map(providerDisplayName).join(" or ");
 			process.stderr.write(chalk.yellow(`No ${names} accounts found. Run \`omp\` and use /login to add one.\n`));
 			process.exitCode = 1;
 			return;
@@ -1607,7 +1616,7 @@ async function runUsageResetCommand(
 		return;
 	}
 	const { label, provider, availableCount, target } = resolved.account;
-	const who = `${oneLine(label)} (${formatResetProviderName(provider)})`;
+	const who = `${oneLine(label)} (${providerDisplayName(provider)})`;
 	const lockKey = resetAccountLockKey(target);
 	if (!lockKey) {
 		failUsageReset(
@@ -1639,22 +1648,41 @@ async function runUsageResetCommand(
 			const { outcome } = await markedRedeem(async () => {
 				try {
 					// Bounded like the session executor's redeem: the fence is held until it settles.
-					return await authStorage.resets.redeem({ target, baseUrlResolver, signal: AbortSignal.timeout(15_000) });
+					return await authStorage.resets.redeem({
+						target,
+						baseUrlResolver,
+						signal: AbortSignal.timeout(15_000),
+					});
 				} catch (error) {
 					// A transport failure can land after the provider applied the reset.
 					recorded = { code: "error", error: String(error) };
-					return { ok: false, code: "network_error", provider, reason: errorMessage(error) };
+					return {
+						ok: false,
+						code: "network_error",
+						provider,
+						reason: errorMessage(error),
+					};
 				}
 			});
 			return outcome;
 		},
 	).catch(error => {
 		// The marker write after a spend can fail too; the attempt still gets its record.
-		logResetSpend({ trigger: "manual", target, code: "error", error: String(error) });
+		logResetSpend({
+			trigger: "manual",
+			target,
+			code: "error",
+			error: String(error),
+		});
 		throw error;
 	});
 	if ("state" in result) {
-		logResetSpend({ trigger: "manual", target, code: "fenced", marker: result.state });
+		logResetSpend({
+			trigger: "manual",
+			target,
+			code: "fenced",
+			marker: result.state,
+		});
 		const ago = formatDuration(Date.now() - result.atMs);
 		failUsageReset(
 			result.state === "reset"

@@ -48,7 +48,6 @@ import type { AntigravityCliOptions } from "./providers/antigravity-cli";
 import type { AppleFoundationModelsOptions } from "./providers/apple-foundation-models";
 import type { CursorOptions } from "./providers/cursor";
 import type { DevinOptions } from "./providers/devin";
-import { type FactoryDroidOptions, streamFactoryDroid } from "./providers/factory-droid";
 import { streamGitLabDuo } from "./providers/gitlab-duo";
 import { type GitLabDuoWorkflowOptions, streamGitLabDuoWorkflow } from "./providers/gitlab-duo-workflow";
 import type { GoogleOptions } from "./providers/google";
@@ -99,7 +98,9 @@ import { AssistantMessageEventStream } from "./utils/event-stream";
 import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withResolvedHeaders } from "./utils/model-headers";
+import { withResponseCredential } from "./utils/provider-response";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
+import { withDefusedToolMarkup } from "./utils/tool-markup-defuse";
 import { withTransportFetch } from "./utils/transport-fetch";
 
 function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
@@ -114,10 +115,16 @@ function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 /**
  * Apply live leaked-thinking healing unless the request reaches the model's official endpoint
  * ({@link reachesOfficialEndpoint}): official Anthropic / OpenAI / Codex endpoints return structured
- * thinking blocks and never leak reasoning idioms into the visible text channel.
+ * thinking blocks and never leak reasoning idioms into the visible text channel. `context` is the
+ * request the provider is sent, its reasoning tags defused by {@link withDefusedToolMarkup} on the same
+ * condition; one the model still writes next to a line of that request is a quote, and stays text.
  */
-function healLeakedThinking(model: Model<Api>, inner: AssistantMessageEventStream): AssistantMessageEventStream {
-	return reachesOfficialEndpoint(model) ? inner : wrapLeakedThinkingStream(inner);
+function healLeakedThinking(
+	model: Model<Api>,
+	context: Context,
+	inner: AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	return reachesOfficialEndpoint(model) ? inner : wrapLeakedThinkingStream(inner, { context });
 }
 
 /**
@@ -352,6 +359,7 @@ function withProviderInFlightLimit<
 	},
 >(
 	model: Model<Api>,
+	context: Context,
 	options: TOptions | undefined,
 	dispatch: (limited: boolean) => AssistantMessageEventStream,
 	planCapExempt = false,
@@ -370,7 +378,7 @@ function withProviderInFlightLimit<
 	const limit = resolveProviderInFlightLimit(model.provider, policy?.maxInFlight, options);
 	if (limit === undefined) {
 		options?.beforeDispatch?.();
-		return healLeakedThinking(model, dispatch(false));
+		return healLeakedThinking(model, context, dispatch(false));
 	}
 	const sharedScope =
 		policy?.maxInFlight !== undefined
@@ -390,7 +398,7 @@ function withProviderInFlightLimit<
 				throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
 			}
 			options?.beforeDispatch?.();
-			const inner = healLeakedThinking(model, dispatch(true));
+			const inner = healLeakedThinking(model, context, dispatch(true));
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
 				if (event.type === "done" || event.type === "error") {
@@ -543,15 +551,29 @@ function streamUnguarded<TApi extends Api>(
 			streamUnguarded(resolvedModel, context, options),
 		);
 	}
+	// Cursor's tool calls and results travel through exec handlers, outside the request: there
+	// is no wire copy to defuse or reply to restore.
+	if (model.api === "cursor-agent") return streamWire(model, context, options);
+	return withDefusedToolMarkup(model, context, wire => streamWire(model, wire, options));
+}
+
+/** {@link streamUnguarded} once the request is in its wire form: markup defused, headers resolved. */
+function streamWire<TApi extends Api>(
+	model: Model<TApi>,
+	context: Context,
+	options: OptionsForApi<TApi> | undefined,
+): AssistantMessageEventStream {
 	if (!model.requiresGlyphTokenization) {
-		return withProviderInFlightLimit(model, options, limited => streamDispatch(model, context, options, limited));
+		return withProviderInFlightLimit(model, context, options, limited =>
+			streamDispatch(model, context, options, limited),
+		);
 	}
 	const codec = applyGlyphCodec(context);
 	const execHandlers = options?.execHandlers;
 	const wireOptions: OptionsForApi<TApi> | undefined =
 		execHandlers === undefined ? options : { ...options, execHandlers: codec.wrapCursorExecHandlers(execHandlers) };
 	return codec.wrap(
-		withProviderInFlightLimit(model, wireOptions, limited =>
+		withProviderInFlightLimit(model, codec.context, wireOptions, limited =>
 			streamDispatch(model, codec.context, wireOptions, limited),
 		),
 	);
@@ -624,12 +646,6 @@ function streamDispatch<TApi extends Api>(
 	}
 	if (model.api === "bedrock-converse-stream") {
 		return streamBedrock(model as Model<"bedrock-converse-stream">, context, requestOptions as BedrockOptions);
-	}
-	if (model.api === "factory-droid-agent") {
-		return streamFactoryDroid(model as Model<"factory-droid-agent">, context, {
-			...(requestOptions as FactoryDroidOptions),
-			waitForTerminalDrain: limited,
-		});
 	}
 
 	const { model: providerModel, options: preparedOptions } = prepareProviderRequest(
@@ -973,6 +989,7 @@ function streamSimpleRequest<TApi extends Api>(
 					...requestOptions,
 					apiKey: resolvedApiKeyBearer(resolved),
 					credentialId,
+					onResponse: withResponseCredential(requestOptions.onResponse, credentialId),
 					oauthIdentity: credential?.oauthIdentity,
 					...(withheldTier ? { serviceTier: undefined } : {}),
 				};
@@ -1118,6 +1135,17 @@ function streamSimpleDispatch<TApi extends Api>(
 	context: Context,
 	requestOptions: SimpleStreamOptions,
 ): AssistantMessageEventStream {
+	// Cursor's tool calls and results travel outside the request (see `streamUnguarded`).
+	if (model.api === "cursor-agent") return streamSimpleRoute(model, context, requestOptions);
+	// Some routes below heal reasoning without passing through `streamUnguarded`.
+	return withDefusedToolMarkup(model, context, wire => streamSimpleRoute(model, wire, requestOptions));
+}
+
+function streamSimpleRoute<TApi extends Api>(
+	model: Model<TApi>,
+	context: Context,
+	requestOptions: SimpleStreamOptions,
+): AssistantMessageEventStream {
 	// Pi-native transport short-circuits the per-provider dispatch entirely:
 	// the gateway resolves provider + credential server-side, so we don't
 	// need an `apiKey` from `getEnvApiKey` here — `options.apiKey` carries
@@ -1127,6 +1155,7 @@ function streamSimpleDispatch<TApi extends Api>(
 	if (model.transport === "pi-native") {
 		return withProviderInFlightLimit(
 			model,
+			context,
 			requestOptions,
 			() => {
 				const nativeOptions =
@@ -1164,7 +1193,7 @@ function streamSimpleDispatch<TApi extends Api>(
 	// Check custom API registry (extension-provided APIs)
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
-		return withProviderInFlightLimit(model, requestOptions, limited =>
+		return withProviderInFlightLimit(model, context, requestOptions, limited =>
 			customApiProvider.streamSimple(model, context, { ...requestOptions, waitForTerminalDrain: limited }),
 		);
 	}
@@ -1196,7 +1225,7 @@ function streamSimpleDispatch<TApi extends Api>(
 
 	// GitLab Duo - wraps Anthropic/OpenAI behind GitLab AI Gateway direct access tokens
 	if (model.provider === "gitlab-duo") {
-		return withProviderInFlightLimit(model, requestOptions, limited =>
+		return withProviderInFlightLimit(model, context, requestOptions, limited =>
 			streamGitLabDuo(model, context, {
 				...requestOptions,
 				apiKey,
@@ -1211,6 +1240,7 @@ function streamSimpleDispatch<TApi extends Api>(
 		requestOptions.beforeDispatch?.();
 		return healLeakedThinking(
 			model,
+			context,
 			streamGitLabDuoWorkflow(model as Model<"gitlab-duo-agent">, context, {
 				...requestOptions,
 				apiKey,
@@ -1227,7 +1257,7 @@ function streamSimpleDispatch<TApi extends Api>(
 		// thinking, so clamp disabled requests to the lowest supported effort
 		// (mirrors the mapOptionsForApi path every other provider takes).
 		const kimiOptions = normalizeMandatoryReasoningOptions(model, requestOptions);
-		return withProviderInFlightLimit(model, kimiOptions, limited =>
+		return withProviderInFlightLimit(model, context, kimiOptions, limited =>
 			streamKimi(model as Model<"openai-completions">, context, {
 				...kimiOptions,
 				apiKey,
@@ -1240,7 +1270,7 @@ function streamSimpleDispatch<TApi extends Api>(
 	// Synthetic - route to dedicated handler that wraps OpenAI or Anthropic API
 	if (model.provider === "synthetic") {
 		// Pass raw SimpleStreamOptions - streamSynthetic handles mapping internally.
-		return withProviderInFlightLimit(model, requestOptions, limited =>
+		return withProviderInFlightLimit(model, context, requestOptions, limited =>
 			streamSynthetic(model as Model<"openai-completions">, context, {
 				...requestOptions,
 				apiKey,
@@ -1540,7 +1570,11 @@ function mapOptionsForApi<TApi extends Api>(
 		repetitionPenalty: options?.repetitionPenalty,
 		stopSequences: options?.stopSequences,
 		frequencyPenalty: options?.frequencyPenalty,
-		maxTokens: options?.maxTokens ?? model.maxTokens ?? undefined,
+		// Responses rejects smaller caps, including when selected through OpenRouter.
+		maxTokens:
+			options?.cacheReplay && isOpenAIResponsesPromptCacheSurface(model)
+				? 16
+				: (options?.maxTokens ?? model.maxTokens ?? undefined),
 		signal: options?.signal,
 		maxHttpAttempts: options?.maxHttpAttempts,
 		apiKey: apiKey ?? (typeof options?.apiKey === "string" ? options.apiKey : undefined),
@@ -1559,6 +1593,7 @@ function mapOptionsForApi<TApi extends Api>(
 		codexSseMaxAttempts: options?.codexSseMaxAttempts,
 		providerSessionState: options?.providerSessionState,
 		parentSessionId: options?.parentSessionId,
+		parentProviderSessionState: options?.parentProviderSessionState,
 		statefulResponses: options?.statefulResponses,
 		minimizeEffort: options?.minimizeEffort,
 		liveSteering: options?.liveSteering,
@@ -1568,6 +1603,7 @@ function mapOptionsForApi<TApi extends Api>(
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,
 		onProviderRetry: options?.onProviderRetry,
+		onProviderLatch: options?.onProviderLatch,
 		stallSignal: options?.stallSignal,
 		execHandlers: options?.execHandlers,
 		fetch: options?.fetch,
@@ -1577,9 +1613,11 @@ function mapOptionsForApi<TApi extends Api>(
 		anthropicPrefixMismatchBehavior: options?.anthropicPrefixMismatchBehavior,
 		omitDemotedReasoning: options?.omitDemotedReasoning,
 		dumpRefusals: options?.dumpRefusals,
+		textToolCalls: options?.textToolCalls,
 		anthropicCompaction: options?.anthropicCompaction,
 		anthropicSlowMode: options?.anthropicSlowMode,
 		anthropicCacheKeepalive: options?.anthropicCacheKeepalive,
+		streamFunctionCallArguments: options?.streamFunctionCallArguments,
 		userProfileId: options?.userProfileId,
 		prewarm: options?.prewarm,
 		...simpleProviderOptions,
@@ -1587,12 +1625,14 @@ function mapOptionsForApi<TApi extends Api>(
 
 	switch (model.api) {
 		case "anthropic-messages": {
-			// Omitted summaries win; progress updates replace them where the model writes them.
+			// Omitted summaries win; titles, then progress updates, replace them where the model writes them.
 			const thinkingDisplay = options?.hideThinkingSummary
 				? "omitted"
-				: options?.thinkingProgressUpdates
-					? "updates"
-					: undefined;
+				: options?.thinkingTitles
+					? "titles"
+					: options?.thinkingProgressUpdates
+						? "updates"
+						: undefined;
 			// Explicitly disable thinking when reasoning is not specified, the caller
 			// disabled it, an external scratchpad replaces it, or the model doesn't
 			// support it. These SimpleStreamOptions flags never reach AnthropicOptions
@@ -1642,7 +1682,7 @@ function mapOptionsForApi<TApi extends Api>(
 			if (thinkingMode === "anthropic-adaptive") {
 				return castApi<"anthropic-messages">({
 					...base,
-					maxTokens: maxTokensWithThinking,
+					maxTokens: options.cacheReplay ? base.maxTokens : maxTokensWithThinking,
 					requestModelId: resolveWireModelId(model, reasoning),
 					thinkingEnabled: true,
 					effort,
@@ -1712,6 +1752,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "bedrock-converse-stream": {
 			const bedrockBase: BedrockOptions = {
 				...base,
+				estimatedPromptTokens: options?.estimatedPromptTokens,
 				// Explicit reasoning-off must fold here like the anthropic-messages
 				// branch: the provider gates thinking only on `reasoning`, and the
 				// budget path below must not inflate a capped request for thinking
@@ -1732,6 +1773,7 @@ function mapOptionsForApi<TApi extends Api>(
 			// wants, so add the effort's budget on top. Uncapped requests keep the
 			// provider default.
 			if (model.thinking?.mode === "anthropic-adaptive") {
+				if (options?.cacheReplay) return castApi<"bedrock-converse-stream">(bedrockBase);
 				const reasoning = bedrockBase.reasoning;
 				const budget = reasoning
 					? (options?.thinkingBudgets?.[reasoning] ?? BEDROCK_CLAUDE_THINKING[reasoning])
@@ -2040,27 +2082,6 @@ function mapOptionsForApi<TApi extends Api>(
 				externalToolExecutor: options?.cursorExternalToolExecutor,
 				wireModelId: resolveWireModelId(cursorModel, effort),
 				hideThinkingSummary: options?.hideThinkingSummary,
-			});
-		}
-
-		case "factory-droid-agent": {
-			const factoryModel = model as Model<"factory-droid-agent">;
-			const reasoning =
-				options?.reasoning && !options.disableReasoning && !options.forceReasoningOff
-					? requireSupportedEffort(factoryModel, options.reasoning)
-					: undefined;
-			return castApi<"factory-droid-agent">({
-				...base,
-				// The wrapper resolves native defaults for the selected OAuth
-				// account; do not turn the discovery scope's cap into a caller cap.
-				maxTokens: options?.maxTokens,
-				reasoning,
-				disableReasoning: options?.disableReasoning || options?.forceReasoningOff,
-				disableServerSideFallback: options?.disableServerSideFallback,
-				hideThinkingSummary: options?.hideThinkingSummary,
-				textVerbosity: options?.textVerbosity,
-				serviceTier: options?.serviceTier,
-				toolChoice: options?.toolChoice,
 			});
 		}
 

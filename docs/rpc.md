@@ -100,7 +100,7 @@ Clients MUST keep reading stdout, including after closing stdin. Normal EOF and 
 13.   Builtin slash-command side channels (`command_output`, `session_info_update`, `config_update`)
 14.   Transport overflow notifications (`rpc_frame_error`), when an event cannot fit within the transport limits
 15.   Live voice frames (`live_phase`, `live_levels`, `live_transcript`, `live_end`); see [Live Voice Sub-Protocol](#live-voice-sub-protocol)
-16.   Draft-only dictation frames (`dictation_state`, `dictation_transcript`, `dictation_end`); see [Dictation Sub-Protocol](#dictation-sub-protocol)
+16.   Draft-only dictation frames (`dictation_state`, `dictation_transcript`, `dictation_levels`, `dictation_end`); see [Dictation Sub-Protocol](#dictation-sub-protocol)
 
 Protocol v2 may wrap oversized logical frames from these categories in `rpc_chunk` frames.
 
@@ -260,11 +260,11 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 - `{ id?, type: "get_branch_messages" }`
 - `{ id?, type: "get_last_assistant_text" }`
 - `{ id?, type: "set_session_name", name: string }`
-- `{ id?, type: "handoff", customInstructions?: string }`
+- `{ id?, type: "handoff", customInstructions?: string, local?: boolean }`
 
-`handoff` fails while a response is streaming. On success, its payload is `{ savedPath? }` or `null` when no handoff was produced. Session transitions (`new_session`, `switch_session`, `branch`, `fork`, `open_session`) report cancellation when an extension prevents the transition.
+The model `handoff` fails while a response is streaming; on success its payload is `{ savedPath? }`, or `null` when no handoff was produced. `local: true` runs `/handoff --local` instead: without calling a model it saves a continuation brief of the active branch as it stands, even mid-stream, leaves the session unchanged, and returns `{ savedPath }`, or `null` when the session has no recorded task. It refuses non-empty `customInstructions`. Session transitions (`new_session`, `switch_session`, `branch`, `fork`, `open_session`) report cancellation when an extension prevents the transition.
 
-`fork` moves the process onto a new session file and returns `{ cancelled }`; read the new `sessionFile`/`sessionId` with `get_state`. With `entryId` (any `message` entry from `get_entries`, such as a user or assistant message), the new file holds the root-to-entry path including that entry plus the session's artifacts (spills included), so kept `local://N.log` references still resolve, and its header's `parentSession` is the old session file. When `entryId` sits inside an assistant tool-call batch (the assistant message itself, or one of its tool results), the cut extends through the batch's recorded tool results so the fork never ends on tool calls whose results were dropped. This runs `session_before_branch`/`session_branch` hooks with reason `"fork"`, and the hook's `entryId` is the last kept entry. Without `entryId` it copies the whole session and its artifacts (`/fork`), records the old session id as `parentSession`, runs `session_before_switch`/`session_switch` with reason `"fork"`, and reports `cancelled: true` when the session is not persisted. A non-message `entryId` fails. Both variants fail with `code: "session_busy"` while a response is streaming or bash, eval, compaction, handoff, or retry work is running, including work that starts while the fork's hooks or flushes are awaited; a refused fork keeps the current session, its transcript, and its queued next-turn messages and background jobs. The Python client exposes `fork(entry_id=None) -> CancellationResult`.
+`fork` moves the process onto a new session file and returns `{ cancelled }`; read the new `sessionFile`/`sessionId` with `get_state`. With `entryId` (any `message` entry from `get_entries`, such as a user or assistant message), the new file holds the root-to-entry path including that entry plus the session's artifacts (spills included), so kept `local://N.log` references still resolve, and its header's `parentSession` is the old session file. Inside an assistant tool-call batch, the cut includes its recorded results on the active branch, up to that branch's leaf; off the active branch it follows the newest recorded results. This runs `session_before_branch`/`session_branch` hooks with reason `"fork"`, and the hook's `entryId` is the last kept entry. Without `entryId` it copies the whole session and its artifacts (`/fork`), records the old session id as `parentSession`, runs `session_before_switch`/`session_switch` with reason `"fork"`, and reports `cancelled: true` when the session is not persisted. A non-message `entryId` fails. Both variants fail with `code: "session_busy"` while a response is streaming or bash, eval, compaction, handoff, or retry work is running, including work that starts while the fork's hooks or flushes are awaited; a refused fork keeps the current session, its transcript, and its queued next-turn messages and background jobs. The Python client exposes `fork(entry_id=None) -> CancellationResult`.
 
 `navigate_tree` moves the session's leaf to `entryId` in the same session file, as the interactive `/tree` selector does: a user message rewinds past itself (the leaf moves to its parent and `editorText` carries its text), any other entry becomes the leaf. With `summarize`, the abandoned branch is summarized by the session's model (with `customInstructions`, if given) and the summary entry lands at the target. A refusal never moves the leaf or writes to the transcript. An unknown `entryId` (`code: "entry_not_found"`) and a session already busy when the command runs (`code: "session_busy"`, as for `fork`) are refused before any side effect, so a running `btw` question and a waiting goal continuation are left alone. Two refusals come after the navigation has started, so they still cancel a running `btw` question (a waiting goal continuation is held and then resumes): `code: "session_busy"` when work started while the summary was generated, and `code: "ask_reanswer_unsupported"` for an `ask` tool result whose questions the interactive picker could reopen, since re-answering needs that picker (an `ask` result whose original questions cannot be recovered is a plain leaf move). A goal continuation waiting to start is held until the navigation ends and then runs on the new leaf. Read the new transcript with `get_messages`. `abort_branch_summary` stops a running summary: that `navigate_tree` answers `{ cancelled: true, aborted: true }` and nothing moves; it skips the command queue, which would otherwise hold it behind the `navigate_tree` it stops.
 
@@ -507,6 +507,27 @@ remain `true` while `fastModeActive` is `false`. An explicit `set_fast_mode`
 enable expresses retry intent and clears that fallback so the provider attempt
 is re-armed.
 
+`planModeEnabled` reports whether plan mode is on. Prompting `/plan on` or
+`/plan off` sets it and does nothing when it already has that value; a bare
+`/plan` toggles it, and `/plan <task>` turns it on and prompts the task.
+Entering is refused while `plan.enabled` is off, in a `--no-tools` or
+`--plan-yolo` session, for a `--no-ui` host (which cannot show the plan
+approval), or while a goal is set. Plan mode belongs to one transcript: a new,
+switched, forked or reopened session starts outside it.
+
+Prompting `/goal <objective>` creates a goal and runs the objective as the
+goal's first turn; `/goal set <objective>` replaces the active goal the same
+way. `/goal show`, `pause`, `resume`, `drop` and `budget <N|off>` manage the
+goal without a turn and answer with `command_output`. `/guided-goal [idea]`
+exposes the `goal` tool and prompts the interview that ends with the agent's
+`goal create`. Both are refused while `goal.enabled` is off, in plan mode or a
+`--no-tools` session. While a turn runs, a command that starts a turn needs a
+`streamingBehavior`; without one it is refused before the goal changes.
+
+`fastModeSupported` reports whether turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support while `fastModeActive` stays `true` until the endpoint rejects Fast. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Hosts that predate the field omit it, and support is then unknown.
+
+`extendedContextEnabled` reports whether larger context windows are on, from settings or `/extended-context`. `computerActive` reports whether computer use is loaded in the session, from settings or `/computer`. Neither says whether the mode could be turned on; `/computer on` still reports when computer use is unavailable in the session. `dictationAvailable` reports whether `dictation_start` can start: `stt.enabled` is on and, in offline mode, a `modelRoles.dictation` model matches the session provider. A started capture can still fail, for example without a reachable microphone or when the speech model cannot load.
+
 `slowModeSupported` reports whether `/slow` applies to the active model: the
 `flex` service tier on OpenAI- and Google-family models, or the low-priority
 lane on direct Anthropic models. `slowModeEnabled` reports whether it is on for
@@ -527,6 +548,8 @@ may also report `allowanceLeftPercent`, while wrap-up reports whether
 field is absent outside both stages. No event carries it, so re-read
 `get_state` while a run is active, after `agent_end`, and after slash commands.
 
+`advisorEnabled` reports whether the advisor setting is on for the session, including when it is on by default. `advisors` lists every configured advisor with its `name`, its `status` (`running`, `paused`, `quota_exhausted`, `error` or `no_model`) and, as `model: { provider, id }`, the model that reviews the turns. An entry with `model` has a live runtime attached; a runtime that failed or ran out of quota stays attached, so `model` is present while `status` is `error` or `quota_exhausted`. An entry without `model` has no live runtime and cannot review, so clients can derive whether any advisor is attached as `advisors.some(a => a.model)`. `paused` means the advisor is turned off in the roster (`enabled: false`); the process-wide `/pause` gate is not an advisor status. The list is empty while `advisorEnabled` is `false`. Re-read them after slash commands and after the `advisor_*` events. A role or settings change made outside the session emits no event.
+
 ```json
 {
 	"model": { "provider": "...", "id": "..." },
@@ -544,6 +567,11 @@ field is absent outside both stages. No event carries it, so re-read
 	"fastModeEnabled": false,
 	"tokensPerSecond": null,
 	"fastModeActive": false,
+	"planModeEnabled": false,
+	"fastModeSupported": true,
+	"extendedContextEnabled": false,
+	"computerActive": false,
+	"dictationAvailable": false,
 	"slowModeSupported": true,
 	"slowModeEnabled": true,
 	"slowModeScope": "global",
@@ -552,6 +580,8 @@ field is absent outside both stages. No event carries it, so re-read
 		"resetsAtSec": 1770000000,
 		"allowanceLeftPercent": 62
 	},
+	"advisorEnabled": true,
+	"advisors": [{ "name": "advisor", "status": "running", "model": { "provider": "...", "id": "..." } }],
 	"autoCompactionEnabled": true,
 	"messageCount": 0,
 	"queuedMessageCount": 0,
@@ -669,6 +699,17 @@ turn, sent as a hidden `goal-continuation` message.
 
 When the agent completes the goal, the goal tool is removed again and
 `get_state.goal` becomes `null`.
+
+### `/loop` over RPC
+
+Prompting `/loop` runs loop mode as in the interactive TUI: after every yield the loop prompt is sent again as a normal user message (a `/skill:` prompt runs as its skill each time), bounded by a count or duration or gated by a `--while`/`--until` command, with `loop.mode` deciding whether the session is compacted first. The `reset` loop mode is not supported over RPC: `/loop` is refused while it is set, and a loop ends if it is set while the loop runs.
+
+- `/loop` with no prompt turns the loop on and waits: the next host prompt that reaches the agent becomes the loop prompt (a prompt an extension or custom command handles locally does not, and one refused before its turn runs, or taken back from a queue with `remove_queued_message`, is given back). `/loop <prompt>` turns it on and sends the prompt. On an active loop, `/loop <prompt>` replaces the prompt and a bare `/loop` ends it. `/loop off` always ends it.
+- `get_state.loop` is `null` when the loop is off, otherwise `{ state: "waiting" | "running" | "paused", limit?, condition? }`. Every change is also sent as `{ type: "loop_updated", loop }`. Why a loop ended (limit reached, condition halted or failed, session changed) is sent as a `notice` with `source: "loop"`.
+- `abort`, `abort_and_restore_queue` and `abort_and_prompt` pause the loop; the next host prompt becomes the loop prompt and resumes it. A provider error also pauses it, and so does a repeat that fails before its turn starts, with a `notice` saying why.
+- An iteration waits for any turn, compaction or session change in progress, and is counted only once. While it is decided but not yet started, the session is not reported as settled.
+- A loop belongs to one transcript: `new_session`, `switch_session`, `branch`, `fork`, `open_session` and the same changes made by extensions end it.
+- Goal continuation waits while a loop is on.
 
 ### `set_slow_mode` payload
 
@@ -858,8 +899,9 @@ The response payload is:
 These tools are registered before the next model call. New non-hidden tools
 are enabled automatically; new hidden tools are registered without being enabled.
 Re-sending `set_host_tools` replaces the previous host-owned set, preserving the
-enabled state of surviving host tools. Names must be unique and cannot conflict
-with an existing non-host tool.
+enabled state of surviving host tools. Names must be unique, cannot conflict
+with an existing non-host tool, and cannot start with `mcp__` (reserved for MCP
+tools); a violating request fails without changing the registered set.
 
 Definitions also accept `hidden?: boolean`,
 `loadMode?: "essential" | "discoverable"`, and `readsSkillUris?: boolean`.
@@ -924,7 +966,7 @@ Common event types:
 - `advisor_cost_changed`, `advisor_yielded`
 - `advisor_catchup_start` (`advisors`: the named advisors the run is parked on), `advisor_catchup_end`
 - `ttsr_triggered` (rule injection)
-- `todo_reminder`, `todo_auto_clear`
+- `todo_reminder`, `todo_auto_clear`, `todo_updated` (`phases`: the list after a change made outside the `todo` tool result, such as a `todo` call inside an eval cell, `/todo`, or `set_todos`)
 - `irc_message`, `notice`, `goal_updated`
 - `queue_update`
 
@@ -1034,7 +1076,7 @@ is active** to observe complete refresh lifecycles:
 {
   type: "cache_warming_start";
   phase: "streaming" | "idle";
-  method: "prewarm" | "replay"; // max_tokens 0 pre-warm, or a replay under a one-token output cap
+  method: "prewarm" | "replay"; // max_tokens 0 pre-warm, or a replay capped at 16 tokens on Responses and one on Messages or Converse
   provider: string;
   model: string; // model id
 }
@@ -1210,13 +1252,7 @@ transcript; they are checkpointed in the session's BTW history sidecar, which
 the TUI `/btw` history reads too. With `recordId`, the question is a follow-up
 in that topic and its earlier turns are replayed as context.
 
-With `inject: true`, the turn asks the model, like the TUI's `btw.inject`
-setting, to draft a steering prompt for the main session in one
-`<inject>…</inject>` block when the question calls for one. The flag applies
-to that `btw` call only; set it on each follow-up that should keep asking.
-When such a turn completes with a closed, non-blank block, its `btw_record`
-frame carries the block's text in `inject`, formatted exactly as the TUI sends
-it; send it to the main session with `prompt` or `steer`.
+An inject turn asks the model, like the TUI, to draft a steering prompt for the main session in one `<inject>…</inject>` block when the question calls for one. Omitting `inject` follows the user's `btw.inject` setting, read on each call; `true` or `false` overrides it for that `btw` call only, so a follow-up that omits it falls back to the setting again. When such a turn completes with a closed, non-blank block, its `btw_record` frame carries the block's text in `inject`, formatted exactly as the TUI sends it; send it to the main session with `prompt` or `steer`.
 
 ```json
 { "type": "btw_record", "record": { "id": "1596…", "answer": "Fix the build first.\n<inject>Pause the refactor and fix the failing build first.</inject>", "status": "complete", … }, "inject": "Pause the refactor and fix the failing build first." }
@@ -1387,6 +1423,23 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
      `approval?: boolean` is `true` on tool-approval selects (and when an
      extension passes `approval: true`), so hosts can render the prompt as a
      permission request; it is omitted otherwise and never sent as `false`.
+     A tool-approval select also carries `toolCallId?: string`, the id of the
+     gated call, so hosts can show the prompt on that call. A call dispatched
+     from inside another call (an eval cell or a `bash` tool command) adds
+     `parentToolCallId?: string`, the id of that enclosing call; its
+     `toolCallId` is the inner call's id, which has no `tool_execution_start`
+     of its own, so hosts show the prompt on the `parentToolCallId` call. A
+     direct call's `toolCallId` is the one on its `tool_execution_start`.
+     A plan approval (sent when the agent calls `propose` in plan mode) is an
+     approval select whose title previews the plan's first lines and whose
+     options are `Approve and execute` and `Refine plan`. It also carries
+     `planFilePath`, the plan file's absolute path, so hosts can open the
+     whole plan. Only the approve option approves; the agent then receives
+     the plan file as it is at that moment, including edits the host made
+     while the approval was open. Any other
+     answer, a dismissal, or a cancellation keeps plan mode on, and the agent
+     ends its turn and waits for the user's next message before revising the
+     plan.
    - `input` carries `title: string` and optional `placeholder?: string`,
      `timeout?: number`, and `secret?: boolean`. `secret` is an unnegotiated
      host hint from `ExtensionUIDialogOptions.secret`; hosts that support
@@ -1578,7 +1631,9 @@ session runs per RPC server.
 `live_start` responds once the session is connected and recording, so it is
 dispatched concurrently like `bash`; `live_stop` sent meanwhile cancels the
 connection and the pending `live_start` then fails. `voice` defaults to the
-`live.voice` setting and the response reports the voice used. `instructions`
+`live.voice` setting and the response reports it; with neither, the response
+has no `voice` and the call uses the voice selected in the ChatGPT account. An
+unknown Codex voice fails the start, naming the available ones. `instructions`
 replaces the bundled live prompt; it is rendered as a template with
 `{{username}}` and `{{firstName}}` of the local OS account. Starting while a
 session is connecting, active, or closing, or while dictation is active, fails.
@@ -1594,7 +1649,8 @@ microphone track while that phase lasts. The server sends no `live_levels` and
 no `speaking` phase for these sessions. `voice`, `instructions`, `live_stop` and
 the frames work as for `live_start`. The server cannot see the client's peer, so
 send `live_stop` when that peer disconnects (`connectionstatechange` to `failed`
-or `closed`); otherwise the session stays open.
+or `closed`); otherwise the session stays open. `live.idleStopMinutes` does not end
+these sessions, because the server cannot hear the peer's playback.
 
 `live_stop` responds after the session has stopped and succeeds when none is
 active. `live_mute` sets the microphone mute, or toggles it when `muted` is
@@ -1619,11 +1675,17 @@ process exits.
 
 ### Custom live endpoint
 
-Live sessions signal Codex with the session's ChatGPT (Codex) sign-in. Set
-`live.endpoint` to a server's base URL (for example `http://127.0.0.1:8080/v1`)
-to run every live session (`/live`, `live_start`, `live_connect`, extension
-`startLive`) on that server instead; no Codex sign-in is needed, and offline mode
-(`models.offline`) allows it. Empty uses Codex. The server speaks the public
+Live sessions run on the service `live.provider` picks: Codex with the session's
+ChatGPT (Codex) sign-in, or Stencil Cloud with the Stencil account, billed to the
+omp pass (`auto`, the default, uses Codex when signed in to OpenAI Codex, else
+Stencil Cloud). `live.model` picks the voice model on Stencil Cloud; with
+`xai/grok-voice-3.0` only `/live` and `live_start` on this machine's own
+microphone work, since that model has no WebRTC for a peer or a remote viewer
+to connect with. Set `live.endpoint` to a server's base URL (for example
+`http://127.0.0.1:8080/v1`) to run every live session (`/live`, `live_start`,
+`live_connect`, extension `startLive`) on that server instead; no Codex or Stencil
+sign-in is needed, and offline mode (`models.offline`) allows it. Empty uses
+`live.provider`. The server speaks the public
 OpenAI Realtime WebRTC API relative to the base:
 
 1. `POST {base}/realtime/calls` with the SDP offer as the body
@@ -1670,6 +1732,7 @@ These unsolicited frames bypass `set_event_filter`:
 
 - `{ type: "dictation_state", captureId, state: "starting" | "recording" | "transcribing" }`
 - `{ type: "dictation_transcript", captureId, text }` — full accumulated preview; replace the prior preview for this capture rather than appending it.
+- `{ type: "dictation_levels", captureId, level: number }` — microphone RMS in `[0, 1]` while the capture is `recording`, at most one frame per 100 ms. Intermediate values are dropped. A value still pending when recording ends is dropped, so no level follows `transcribing` or `dictation_end`.
 - `{ type: "dictation_end", captureId, text, error? }` — exactly one terminal frame for a started capture, with its accumulated result and an optional error. The stop result and terminal frame describe the same text; insert it only once into the draft that initiated the capture.
 
 Session changes stop and flush dictation before changing sessions, including

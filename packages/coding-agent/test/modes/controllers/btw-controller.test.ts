@@ -1,11 +1,13 @@
 import { afterEach, beforeAll, describe, expect, it, type Mock, vi } from "bun:test";
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { BtwController } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
+import { BTW_INJECT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { BtwController, type BtwSpanMessage } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
+import { flattenRichText, type RichText } from "@oh-my-pi/pi-wire";
 import { cfgBtwInject } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/btw-inject";
@@ -20,12 +22,14 @@ import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import "@oh-my-pi/pi-coding-agent/ui/styles/messages/index";
 import { KITTY } from "../../ui/transcript/figures/harness";
 import {
 	btwShellMembers,
 	historySheet,
 	inlineText,
 	isNoteBlock,
+	nodeText,
 	noteIn,
 	notesIn,
 	setNative,
@@ -42,6 +46,7 @@ interface TurnArgs {
 interface TurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
+	messages: Message[];
 }
 type Turn = Mock<(args: TurnArgs) => Promise<TurnResult>>;
 type Session = InteractiveModeContext["session"];
@@ -51,7 +56,10 @@ type Ctx = InteractiveModeContext & {
 	setShowImages(visible: boolean): void;
 };
 
-const reply = (text: string): TurnResult => ({ replyText: text, assistantMessage: assistantMessage(text) });
+const reply = (text: string): TurnResult => {
+	const message = assistantMessage(text);
+	return { replyText: text, assistantMessage: message, messages: [message] };
+};
 const answering = (text = "Answer"): Turn => vi.fn(async () => reply(text));
 const hanging = (): Turn => vi.fn(() => Promise.withResolvers<TurnResult>().promise);
 const failing = (): Turn =>
@@ -66,7 +74,33 @@ function held() {
 
 function fakeSession(runEphemeralTurn: Turn, extra: object = {}): Session {
 	return Object.assign(
-		{ model: { provider: "anthropic", id: "claude-sonnet-4-5" }, isStreaming: false, messages: [], runEphemeralTurn },
+		{
+			model: { provider: "anthropic", id: "claude-sonnet-4-5" },
+			isStreaming: false,
+			messages: [],
+			runEphemeralTurn,
+			/** A `btw → main` message reaches the same `prompt` mock, its type in the options. */
+			promptCustomMessage(
+				this: { prompt?: (text: unknown, options?: object) => Promise<boolean>; isStreaming?: boolean },
+				message: { customType: string; content: unknown; display: boolean },
+				options?: { onPromptQueued?: (queued: readonly object[]) => void; onPromptAdmitted?: () => void },
+			) {
+				// As the session does: while main runs, the message object lands on its queue right before admission.
+				const streaming = this.isStreaming === true;
+				const onPromptAdmitted = () => {
+					if (streaming) options?.onPromptQueued?.([message]);
+					options?.onPromptAdmitted?.();
+				};
+				return (
+					this.prompt?.(message.content, {
+						...options,
+						onPromptAdmitted,
+						customType: message.customType,
+						display: message.display,
+					}) ?? Promise.resolve(true)
+				);
+			},
+		},
 		extra,
 	) as unknown as Session;
 }
@@ -454,6 +488,41 @@ describe("BtwController", () => {
 		expect(note.text()).toContain("More?");
 	});
 
+	it("in Tern steers the main chat with a note's whole conversation, once per answer", async () => {
+		const prompt = vi.fn(async (_text: string, options?: { onPromptAdmitted?: () => void }) => {
+			options?.onPromptAdmitted?.();
+			return true;
+		});
+		const session = fakeSession(answering("Because."), { prompt });
+		const { ctx, controller } = await ask({ native: true, session, question: "Why?" });
+		const note = noteIn(ctx.shell);
+		expect(note.clicks("btw-steer")).toEqual(["omp.btw.note.tool"]);
+		expect(note.menu).toContain("btw-steer");
+		note.press("btw-steer");
+		note.press("btw-steer");
+		await drain();
+		expect(prompt).toHaveBeenCalledTimes(1);
+		expect(prompt.mock.calls[0]?.[0]).toContain("Q: Why?\n\nA: Because.");
+		// Sent as a `btw → main` steer, never as a user prompt that could expand as a command or template.
+		expect(prompt.mock.calls[0]?.[1]).toMatchObject({
+			customType: BTW_INJECT_MESSAGE_TYPE,
+			streamingBehavior: "steer",
+		});
+		expect(note.menu).not.toContain("btw-steer");
+		expect(note.clicks("btw-steer")).toEqual([]);
+
+		// Following up in the same note brings new context, which may steer again with every turn.
+		note.press("btw-reply");
+		expect(controller.isFocused()).toBe(true);
+		expect(await controller.submitFollowUp("And then?")).toBe(true);
+		await drain();
+		expect(notesIn(ctx.shell)).toHaveLength(1);
+		note.press("btw-steer");
+		await drain();
+		expect(prompt).toHaveBeenCalledTimes(2);
+		expect(prompt.mock.calls[1]?.[0]).toContain("Q: Why?\n\nA: Because.\n\nQ: And then?\n\nA: Because.");
+	});
+
 	it("in Tern branches a completed answer from its note's menu, leaving plain b to the composer", async () => {
 		const { ctx, controller } = await ask({ native: true });
 		const branch = vi.spyOn(controller, "handleBranch");
@@ -707,7 +776,11 @@ describe("BtwController", () => {
 				},
 			},
 		);
-		const turn: Turn = vi.fn(async () => ({ replyText: "sanitized", assistantMessage: message }));
+		const turn: Turn = vi.fn(async () => ({
+			replyText: "sanitized",
+			assistantMessage: message,
+			messages: [message],
+		}));
 		const { ctx, controller } = await ask({ turn, images: [screenshot] });
 		expect(turn.mock.calls[0]?.[0].promptImages).toEqual([screenshot]);
 
@@ -736,6 +809,7 @@ describe("BtwController", () => {
 			return {
 				replyText: "  Visible\tanswer\n\nfrom /btw  ",
 				assistantMessage: assistantMessage("raw assistant payload"),
+				messages: [],
 			};
 		});
 		const { ctx, controller } = await ask({ turn });
@@ -822,6 +896,531 @@ describe("BtwController", () => {
 	});
 });
 
+describe("BtwController while working", () => {
+	type SpanTurnArgs = TurnArgs & { history?: readonly unknown[] };
+	type MainPrompt = (text: string, options?: { onPromptAdmitted?: () => void }) => Promise<boolean>;
+
+	/** Main's `prompt`: every send is admitted as a steer. */
+	const mainPrompt = () =>
+		vi.fn<MainPrompt>(async (_text, options) => {
+			options?.onPromptAdmitted?.();
+			return true;
+		});
+
+	/** The card held at the transcript's end (`btwAside`), as text; empty when none is. */
+	const heldCard = (ctx: InteractiveModeContext): string => {
+		const view = ctx.shell.dock.slot("btwAside").view();
+		return view ? nodeText(view as UiNode) : "";
+	};
+
+	/** The held card's tone (its rail color): `success` once its request reached main. */
+	const heldTone = (ctx: InteractiveModeContext): string | undefined => {
+		const find = (node: UiNode): UiNode | undefined =>
+			(node.props() as { role?: string }).role === "omp.btw.aside"
+				? node
+				: node.children().reduce<UiNode | undefined>((hit, child) => hit ?? find(child), undefined);
+		const view = ctx.shell.dock.slot("btwAside").view();
+		const aside = view ? find(view as UiNode) : undefined;
+		return (aside?.props() as { tone?: string } | undefined)?.tone;
+	};
+
+	/** The transcript blocks whose text holds `needle`. */
+	const transcriptCards = (ctx: InteractiveModeContext, needle: string): string[] =>
+		ctx.shell.transcript
+			.blocks()
+			.map(block => nodeText(block.node))
+			.filter(text => text.includes(needle));
+
+	/** A plain message as typed while main works. */
+	const said = (text: string): BtwSpanMessage => ({ question: text, draft: { text } });
+
+	/** A composer that records what is handed back to it, first in line first. */
+	function fakeComposer() {
+		let rich: RichText = [];
+		return {
+			pendingImages: [] as ImageContent[],
+			pendingImageLinks: [] as (string | undefined)[],
+			richText: () => rich,
+			setRichText(next: RichText) {
+				rich = next;
+			},
+			text: () =>
+				flattenRichText(rich)
+					.map(part => (typeof part === "string" ? part : ""))
+					.join(""),
+		};
+	}
+
+	/** Waits (bounded) for the controller's async chain to reach `done`. */
+	async function until(done: () => boolean): Promise<void> {
+		for (let tick = 0; tick < 1000 && !done(); tick++) await Promise.resolve();
+		expect(done()).toBe(true);
+	}
+
+	it("steers a held block the moment it closes, once, and keeps status answers and follow-ups to the side topic", async () => {
+		const first = Promise.withResolvers<TurnResult>();
+		const second = Promise.withResolvers<TurnResult>();
+		const turn = vi
+			.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise)
+			.mockImplementationOnce(() => first.promise)
+			.mockImplementationOnce(() => second.promise);
+		const prompt = mainPrompt();
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const controller = track(new BtwController(makeCtx(session)));
+
+		expect(await controller.askWhileWorking(said("also add new arrivals to the homepage"))).toBe(true);
+		// Sent while the first answer streams: waits for it instead of opening another topic.
+		expect(await controller.askWhileWorking(said("how's it going?"))).toBe(true);
+		expect(turn).toHaveBeenCalledTimes(1);
+		const args = turn.mock.calls[0]![0];
+
+		const block = "<inject>Also add the new arrivals to the homepage.</inject>";
+		args.onTextDelta?.(block);
+		await until(() => prompt.mock.calls.length === 1);
+		// Steered before the answer finished streaming.
+		expect(prompt.mock.calls[0]![0]).toBe("Also add the new arrivals to the homepage.");
+		args.onTextDelta?.(" Passed on.");
+		first.resolve(reply(`${block} Passed on.`));
+		await until(() => turn.mock.calls.length === 2);
+		// The follow-up replays the first turn: the same topic.
+		expect(turn.mock.calls[1]![0].history).toHaveLength(2);
+
+		second.resolve(reply("Going well: the tests are running."));
+		await controller.flush();
+		await drain();
+		// The status answer stays on the side; the block went exactly once.
+		expect(prompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("carries the run's earlier side turns whole, lookups included, at the tail of the next one's context", async () => {
+		const first = Promise.withResolvers<TurnResult>();
+		const turn = vi
+			.fn((_args: SpanTurnArgs) => Promise.resolve(reply("Still on the tests.")))
+			.mockImplementationOnce(() => first.promise);
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const controller = track(new BtwController(makeCtx(session)));
+
+		expect(await controller.askWhileWorking(said("did it touch banner.ts yet?"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		const lookup: AssistantMessage = {
+			...assistantMessage(""),
+			content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "banner.ts" } }],
+			stopReason: "toolUse",
+		};
+		const result: Message = {
+			role: "toolResult",
+			toolCallId: "c1",
+			toolName: "read",
+			content: [{ type: "text", text: "banner = blue" }],
+			isError: false,
+			timestamp: 1,
+		};
+		const answer = assistantMessage("Not yet: it is still blue.");
+		first.resolve({
+			replyText: "Not yet: it is still blue.",
+			assistantMessage: answer,
+			messages: [lookup, result, answer],
+		});
+		await controller.flush();
+		await drain();
+		expect(await controller.askWhileWorking(said("and now?"))).toBe(true);
+		await until(() => turn.mock.calls.length === 2);
+
+		const history = turn.mock.calls[1]![0].history as Message[];
+		// The first prompt, its read and result, then its answer: what the first turn saw and said.
+		expect(history.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "assistant"]);
+		expect(JSON.stringify(history[0]!.content)).toContain("did it touch banner.ts yet?");
+		expect(history[2]).toMatchObject({ toolCallId: "c1", content: [{ text: "banner = blue" }] });
+	});
+
+	it("when main finishes first, cancels an undecided turn and replays it, then the queued messages, to main in order", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
+		const prompt = mainPrompt();
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const controller = track(new BtwController(makeCtx(session)));
+
+		expect(await controller.askWhileWorking(said("also add new arrivals"))).toBe(true);
+		expect(await controller.askWhileWorking(said("and make it blue"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+
+		controller.endWorkingSpan("finished");
+		expect(turn.mock.calls[0]![0].signal?.aborted).toBe(true);
+		await until(() => prompt.mock.calls.length === 2);
+		expect(prompt.mock.calls.map(([text]) => text)).toEqual(["also add new arrivals", "and make it blue"]);
+		await controller.flush();
+		await drain();
+		// The queued message went to main, not to another side turn.
+		expect(turn).toHaveBeenCalledTimes(1);
+	});
+
+	it("when main finishes after the turn's block went, stops the turn and replays nothing", async () => {
+		const pending = Promise.withResolvers<TurnResult>();
+		const turn = vi.fn((_args: SpanTurnArgs) => pending.promise);
+		const prompt = mainPrompt();
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const controller = track(new BtwController(makeCtx(session)));
+
+		expect(await controller.askWhileWorking(said("also add new arrivals"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		turn.mock.calls[0]![0].onTextDelta?.("<inject>Also add new arrivals.</inject>");
+		await until(() => prompt.mock.calls.length === 1);
+
+		// Its request already went; what is left is prose nobody can stop once main yields.
+		controller.endWorkingSpan("finished");
+		expect(turn.mock.calls[0]![0].signal?.aborted).toBe(true);
+		pending.resolve(reply("<inject>Also add new arrivals.</inject> Passed on."));
+		await controller.flush();
+		await drain();
+		expect(prompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("holds a message's answer at the transcript's end behind a rail until main yields, not the /btw panel or a note, showing what went to the agent", async () => {
+		const pending = Promise.withResolvers<TurnResult>();
+		const turn = vi.fn((_args: SpanTurnArgs) => pending.promise);
+		const prompt = mainPrompt();
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session);
+		setNative(ctx.shell, true);
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.askWhileWorking(said("also add new arrivals"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		turn.mock.calls[0]![0].onTextDelta?.("<inject>Also add the new arrivals.</inject>");
+		await drain();
+		pending.resolve(reply("<inject>Also add the new arrivals.</inject> Passing it on."));
+		await controller.flush();
+		await drain();
+
+		expect(inlineText(ctx.shell)).toBe("");
+		expect(notesIn(ctx.shell)).toHaveLength(0);
+		// Held at the transcript's end while main works; placed in the transcript once it yields.
+		expect(transcriptCards(ctx, "also add new arrivals")).toHaveLength(0);
+		const card = heldCard(ctx);
+		expect(card).toContain("also add new arrivals");
+		expect(card).toContain("Passing it on.");
+		expect(card).toContain("Also add the new arrivals.");
+		expect(card).toContain("Passed to the agent");
+		expect(card).not.toContain("<inject>");
+		// The request shows once, in this block: main's transcript hides the message that carries it.
+		// Persisted as shown, so a rebuild that drops this card still shows the request; drawn once while it is on screen.
+		expect(prompt.mock.calls[0]![1]).toMatchObject({ customType: BTW_INJECT_MESSAGE_TYPE, display: true });
+		// Every row sits behind the rail; the head names it an aside, with the theme's aside glyph.
+		for (const row of card.split("\n")) expect(row.startsWith("▎")).toBe(true);
+		expect(card.split("\n")[0]).toContain(`${currentTheme().symbols.symbol("btw.aside")} aside`);
+		// Its request reached main: the rail takes the success tone.
+		expect(heldTone(ctx)).toBe("success");
+		controller.endWorkingSpan("finished");
+		expect(heldCard(ctx)).toBe("");
+		// Minimized with main's reply: the answer goes, the request main got stays.
+		const [placed] = transcriptCards(ctx, "also add new arrivals");
+		expect(placed).not.toContain("Passing it on.");
+		expect(placed).toContain("Also add the new arrivals.");
+	});
+
+	it("places each answer back where its message was sent, in send order, ahead of what main said after", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.resolve(reply("On it.")));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		const controller = track(new BtwController(ctx));
+		const mainSays = (text: string) => ctx.present(() => jsx("md", { text }));
+
+		mainSays("main before");
+		expect(await controller.askWhileWorking(said("first question"))).toBe(true);
+		await controller.flush();
+		await drain();
+		expect(await controller.askWhileWorking(said("second question"))).toBe(true);
+		await controller.flush();
+		await drain();
+		mainSays("main after");
+		controller.endWorkingSpan("finished");
+
+		const order = ctx.shell.transcript.blocks().map(block => {
+			const text = nodeText(block.node);
+			return ["main before", "first question", "second question", "main after"].find(part => text.includes(part));
+		});
+		expect(order).toEqual(["main before", "first question", "second question", "main after"]);
+	});
+
+	it("holds only the latest answer at the end: a newer message places the one before it in the transcript", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.resolve(reply("On it.")));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.askWhileWorking(said("first question"))).toBe(true);
+		await controller.flush();
+		await drain();
+		expect(await controller.askWhileWorking(said("second question"))).toBe(true);
+
+		expect(transcriptCards(ctx, "first question")).toHaveLength(1);
+		expect(heldCard(ctx)).toContain("second question");
+		expect(heldCard(ctx)).not.toContain("first question");
+		// Nothing went to main: the rail keeps the accent.
+		expect(heldTone(ctx)).toBeUndefined();
+	});
+
+	it("minimizes an answered aside to one line when another comes in or main finishes, unless the user opened it", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.resolve(reply("Still on the tests.")));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		const controller = track(new BtwController(ctx));
+		const ask = async (text: string) => {
+			expect(await controller.askWhileWorking(said(text))).toBe(true);
+			await controller.flush();
+			await drain();
+		};
+
+		await ask(`first question\n\n${"and more ".repeat(40)}`);
+		expect(heldCard(ctx)).toContain("Still on the tests.");
+		await ask("second question");
+		const first = transcriptCards(ctx, "first question")[0]!;
+		expect(first).not.toContain("Still on the tests.");
+		expect(first.split("\n")).toHaveLength(1);
+
+		// The key acts on the newest card, both ways; one the user opened stays open when main finishes.
+		expect(controller.handleFoldKey()).toBe(true);
+		expect(heldCard(ctx)).not.toContain("Still on the tests.");
+		expect(controller.handleFoldKey()).toBe(true);
+		expect(heldCard(ctx)).toContain("Still on the tests.");
+		await ask("third question");
+		controller.endWorkingSpan("finished");
+		expect(transcriptCards(ctx, "second question")[0]).toContain("Still on the tests.");
+		const third = transcriptCards(ctx, "third question")[0]!;
+		expect(third).not.toContain("Still on the tests.");
+		expect(third.split("\n")).toHaveLength(1);
+		// Still reachable once placed.
+		expect(controller.handleFoldKey()).toBe(true);
+		expect(transcriptCards(ctx, "third question")[0]).toContain("Still on the tests.");
+		// A question longer than the line leaves room for the key that opens it.
+		await ask(`fourth question ${"and more ".repeat(40)}`);
+		expect(controller.handleFoldKey()).toBe(true);
+		expect(heldCard(ctx).split("\n")).toHaveLength(1);
+		expect(heldCard(ctx)).toContain("expand");
+	});
+
+	it("puts a /btw note below the asides sent before it and above those sent after", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.resolve(reply("On it.")));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		setNative(ctx.shell, true);
+		const controller = track(new BtwController(ctx));
+		const settle = async () => {
+			await controller.flush();
+			await drain();
+		};
+
+		ctx.present(() => jsx("md", { text: "main working" }));
+		expect(await controller.askWhileWorking(said("first aside"))).toBe(true);
+		await settle();
+		expect(await controller.askWhileWorking(said("second aside"))).toBe(true);
+		await settle();
+		expect(await controller.start("side question")).toBe(true);
+		await settle();
+		// Nothing is pinned under the newer note.
+		expect(heldCard(ctx)).toBe("");
+		// The fold key acts on the newest entry: the note now, the aside sent after it next.
+		const second = transcriptCards(ctx, "second aside");
+		noteIn(ctx.shell).press("btw-focus");
+		expect(controller.isFocused()).toBe(true);
+		expect(controller.handleFoldKey()).toBe(true);
+		expect(noteIn(ctx.shell).folded).toBe(true);
+		expect(controller.isFocused()).toBe(false);
+		expect(transcriptCards(ctx, "second aside")).toEqual(second);
+		expect(controller.handleFoldKey()).toBe(true);
+		expect(noteIn(ctx.shell).folded).toBe(false);
+		expect(await controller.askWhileWorking(said("third aside"))).toBe(true);
+		await settle();
+		expect(controller.handleFoldKey()).toBe(true);
+		expect(heldCard(ctx)).not.toContain("On it.");
+		expect(noteIn(ctx.shell).folded).toBe(false);
+		controller.endWorkingSpan("finished");
+
+		const order = ctx.shell.transcript.blocks().map(block => {
+			const text = nodeText(block.node);
+			return ["main working", "first aside", "second aside", "side question", "third aside"].find(part =>
+				text.includes(part),
+			);
+		});
+		expect(order).toEqual(["main working", "first aside", "second aside", "side question", "third aside"]);
+	});
+
+	it("keeps an aside still answering open when another comes in", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		const controller = track(new BtwController(ctx));
+		expect(controller.handleFoldKey()).toBe(false);
+
+		expect(await controller.askWhileWorking(said("first question"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		expect(await controller.askWhileWorking(said("second question"))).toBe(true);
+		turn.mock.calls[0]![0].onTextDelta?.("Halfway there");
+		await drain();
+		expect(transcriptCards(ctx, "first question")[0]).toContain("Halfway there");
+	});
+
+	it("marks a request main never took in back in the editor when main is stopped", async () => {
+		const pending = Promise.withResolvers<TurnResult>();
+		const turn = vi.fn((_args: SpanTurnArgs) => pending.promise);
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.askWhileWorking(said("also update the changelog"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		turn.mock.calls[0]![0].onTextDelta?.("<inject>Also update the changelog.</inject>");
+		await until(() => heldTone(ctx) === "success");
+		pending.resolve(reply("<inject>Also update the changelog.</inject> Will do."));
+		await controller.flush();
+		await drain();
+
+		// Esc withdrew it from main's queue before the next step: it never reached main's transcript.
+		controller.endWorkingSpan("stopped");
+		const card = transcriptCards(ctx, "also update the changelog")[0]!;
+		expect(card).toContain("Back in the editor");
+		expect(card).not.toContain("Passed to the agent");
+	});
+
+	it("passes the question's images to main with the request", async () => {
+		const pending = Promise.withResolvers<TurnResult>();
+		const turn = vi.fn((_args: SpanTurnArgs) => pending.promise);
+		const prompt = mainPrompt();
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const controller = track(new BtwController(makeCtx(session)));
+		const image: ImageContent = { type: "image", data: "aGVsbG8=", mimeType: "image/png" };
+
+		expect(
+			await controller.askWhileWorking({
+				question: "make the header look like this",
+				images: [image],
+				draft: { text: "make the header look like this" },
+			}),
+		).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		turn.mock.calls[0]![0].onTextDelta?.("<inject>Make the header look like the attached image.</inject>");
+		await until(() => prompt.mock.calls.length === 1);
+		expect(prompt.mock.calls[0]![0] as unknown).toEqual([
+			{ type: "text", text: "Make the header look like the attached image." },
+			image,
+		]);
+		pending.resolve(reply("Done."));
+	});
+
+	it("gives a run's messages back and drops its held card when main moves to another session mid-run", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
+		const prompt = mainPrompt();
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session);
+		const composer = fakeComposer();
+		Object.assign(ctx, { composer });
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.askWhileWorking(said("rename the module"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		(ctx as unknown as { setTestSessionId(id: string): void }).setTestSessionId("session-2");
+		await controller.dispose();
+
+		expect(heldCard(ctx)).toBe("");
+		expect(composer.text()).toBe("rename the module");
+		expect(prompt).not.toHaveBeenCalled();
+		expect(transcriptCards(ctx, "rename the module")).toHaveLength(0);
+	});
+
+	it("when main is stopped, puts an undecided turn's message and the queue back in the editor instead of sending them", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
+		const prompt = mainPrompt();
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session);
+		const composer = fakeComposer();
+		Object.assign(ctx, { composer });
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.askWhileWorking(said("also add new arrivals"))).toBe(true);
+		expect(await controller.askWhileWorking(said("and make it blue"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+
+		controller.endWorkingSpan("stopped");
+		expect(turn.mock.calls[0]![0].signal?.aborted).toBe(true);
+		await controller.flush();
+		await drain();
+		expect(prompt).not.toHaveBeenCalled();
+		expect(composer.text()).toBe("also add new arrivals\n\nand make it blue");
+	});
+
+	it("when main finishes while the first turn is still starting, sends each message exactly once, in order", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
+		const prompt = mainPrompt();
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const controller = track(new BtwController(makeCtx(session)));
+
+		const first = controller.askWhileWorking(said("m1"));
+		const second = controller.askWhileWorking(said("m2"));
+		controller.endWorkingSpan("finished");
+		// Both were taken: the input path must not steer either one again.
+		expect(await first).toBe(true);
+		expect(await second).toBe(true);
+		await until(() => prompt.mock.calls.length === 2);
+		await controller.flush();
+		await drain();
+		expect(prompt.mock.calls.map(([text]) => text)).toEqual(["m1", "m2"]);
+	});
+
+	it("drops a span left by a run that ended without agent_end: the next run's message opens a new topic", async () => {
+		const turn = vi.fn(async (_args: SpanTurnArgs) => reply("Fine."));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		Object.assign(ctx, { composer: fakeComposer() });
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.askWhileWorking(said("how's it going?"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		await controller.flush();
+		await drain();
+		controller.beginWorkingRun();
+		expect(await controller.askWhileWorking(said("and now?"))).toBe(true);
+		await until(() => turn.mock.calls.length === 2);
+		expect(turn.mock.calls[1]![0].history).toEqual([]);
+	});
+
+	it("puts a message main refused back in the editor", async () => {
+		const turn = vi.fn(async (_args: SpanTurnArgs) => {
+			throw new Error("overloaded");
+		});
+		const prompt = vi.fn<MainPrompt>(async () => {
+			throw new Error("No model selected.");
+		});
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session);
+		const composer = fakeComposer();
+		Object.assign(ctx, { composer });
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.askWhileWorking(said("use blue"))).toBe(true);
+		await until(() => composer.text() === "use blue");
+		expect(prompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("steers the message as is when its side turn fails before deciding, and opens a new topic after the run", async () => {
+		const turn = vi
+			.fn(async (_args: SpanTurnArgs) => reply("Fine."))
+			.mockImplementationOnce(async () => {
+				throw new Error("overloaded");
+			});
+		const prompt = mainPrompt();
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const controller = track(new BtwController(makeCtx(session)));
+
+		expect(await controller.askWhileWorking(said("use blue for the banner"))).toBe(true);
+		await until(() => prompt.mock.calls.length === 1);
+		expect(prompt.mock.calls[0]![0]).toBe("use blue for the banner");
+
+		controller.endWorkingSpan("finished");
+		expect(await controller.askWhileWorking(said("how's it going?"))).toBe(true);
+		await until(() => turn.mock.calls.length === 2);
+		expect(turn.mock.calls[1]![0].history).toEqual([]);
+	});
+});
+
 describe("BtwController inject", () => {
 	const steeringReply =
 		"It keeps retrying the flaky build.\n<inject>\n/stop retrying; run the unit tests first\n</inject>";
@@ -863,7 +1462,8 @@ describe("BtwController inject", () => {
 		// A leading slash stays text: no slash-command or template expansion.
 		expect(session.prompt).toHaveBeenCalledWith(
 			steeringPrompt,
-			expect.objectContaining({ expandPromptTemplates: false }),
+			// No side-answer block shows it: main's transcript does, as `btw → main`.
+			expect.objectContaining({ customType: BTW_INJECT_MESSAGE_TYPE, display: true }),
 		);
 		expect(shown(ctx)).toContain(BTW_INJECTED_LABEL);
 		expect(controller.canInject()).toBe(false);
@@ -920,7 +1520,7 @@ describe("BtwController inject", () => {
 		expect(session.prompt).not.toHaveBeenCalled();
 	});
 
-	it("with btw.inject off or as a collab guest (turns run on the host), neither asks for a block nor sends one", async () => {
+	it("with btw.inject off or as a collab guest (/btw refused: turns run on the host), neither asks for a block nor sends one", async () => {
 		const off = await steer({ inject: false });
 		const guest = injectSession(steeringTurn());
 		const guestCtx = Object.assign(makeCtx(guest, { "btw.inject": true }), { collabGuest: {} });
@@ -928,16 +1528,12 @@ describe("BtwController inject", () => {
 		await guestController.start(question);
 		await drain();
 
-		for (const { turn, controller, session, ctx } of [
+		expect(off.turn.mock.calls[0]?.[0].promptText).not.toContain("<inject>");
+		expect(guest.runEphemeralTurn).not.toHaveBeenCalled();
+		for (const { controller, session, ctx } of [
 			off,
-			{
-				turn: guest.runEphemeralTurn as unknown as Turn,
-				controller: guestController,
-				session: guest,
-				ctx: guestCtx,
-			},
+			{ controller: guestController, session: guest, ctx: guestCtx },
 		]) {
-			expect(turn.mock.calls[0]?.[0].promptText).not.toContain("<inject>");
 			expect(shown(ctx)).not.toContain(BTW_INJECT_LABEL);
 			expect(controller.handleInject()).toBe(false);
 			expect(session.prompt).not.toHaveBeenCalled();
