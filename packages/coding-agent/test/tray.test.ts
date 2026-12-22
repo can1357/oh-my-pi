@@ -802,7 +802,11 @@ describe("tray items", () => {
 
 		it("lets go of the frame it read mid-run once a session switch comes while it is hidden, keeping its card and Tape", async () => {
 			const run = running();
-			const tray = feedTray({ ...host(run.f), input: run.input });
+			// The input the tray last built from stays referenced through the wait, as the runtime can keep what
+			// a build was handed past the tray's release: a row the session switch drops must not keep the frame
+			// alive through it.
+			let read: TrayInput | undefined;
+			const tray = feedTray({ ...host(run.f), input: () => (read = run.input()) });
 			try {
 				tray.feed.refresh();
 				expect(cardFaces(tray.feed.items)).toEqual(["agent:Live:running", `agent:${ID}:running`]);
@@ -812,6 +816,8 @@ describe("tray items", () => {
 				run.observers.resetSessions();
 				run.end();
 				expect(await collected(run.yielded, COLLECT_DEADLINE_MS)).toBe(true);
+				// Read after the collection, so that input stayed reachable through it.
+				expect(read?.sessions.map(session => session.id)).toEqual([ID]);
 				// Shown again: the settled card, its Tape whole.
 				tray.feed.refresh();
 				expect(cardFaces(tray.feed.items)).toEqual(["agent:Live:running", `agent:${ID}:done`]);
