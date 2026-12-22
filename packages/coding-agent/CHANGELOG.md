@@ -2,9 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Cache warming no longer warms requests that go through an auth gateway or an extension's own provider stream or API, because those routes cannot check the cache's remaining lifetime when the refresh is sent
+
 ### Fixed
 
-- Cache warming now refreshes a prompt cache that lives 100 seconds or less when its refresh timer fires a few seconds late, instead of only when the timer fires on the exact millisecond it was due
+- Cache warming now refreshes a prompt cache that lives 100 seconds or less when its refresh timer fires a few seconds late, and no longer sends and pays for a refresh that waited for a provider slot until too little of the cache's lifetime was left
 
 ## [19.8.10] - 2026-12-22
 

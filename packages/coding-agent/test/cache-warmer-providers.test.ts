@@ -8,7 +8,9 @@ import type {
 	SimpleStreamOptions,
 	Usage,
 } from "@oh-my-pi/pi-ai/types";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { __providerInFlightForTesting, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { withEnv } from "../../ai/test/helpers";
 import { encodeBedrockFrame as encodeBedrockTestFrame } from "../../ai/test/helpers/bedrock-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -404,5 +406,154 @@ describe("cache warmer provider replay behavior", () => {
 		const { warmer } = startWarmer(model, stream, { reasoning: Effort.High });
 		expect(warmer.status).toMatchObject({ state: "inactive", reason: "request cannot be refreshed" });
 		expect(stream).not.toHaveBeenCalled();
+	});
+});
+
+describe("cache warmer expiry check at the send", () => {
+	const BEDROCK_AUTH = { providerOptions: { bearerToken: "test-bedrock-token" } };
+	const LATE_REASON = "cache expiry safety margin reached";
+
+	afterEach(() => {
+		__providerInFlightForTesting.setWaitObserver(undefined);
+		vi.restoreAllMocks();
+	});
+
+	test.each([
+		{ freedAt: 0, sent: true },
+		{ freedAt: 10_002, sent: false },
+	])(
+		"a refresh through the Bedrock compaction transport whose provider slot frees $freedAt ms after the touch is sent: $sent",
+		async ({ freedAt, sent }) => {
+			// `anthropicCompaction` routes the request through the Anthropic stream's Bedrock wrapping transport.
+			const model = makeConverseModel();
+			model.compat.supportsServerCompaction = true;
+			const slot = { maxInFlightRequests: { "amazon-bedrock": 1 } };
+			const holderSent = Promise.withResolvers<void>();
+			const releaseHolder = Promise.withResolvers<void>();
+			const holder = streamSimple(model, CONTEXT, {
+				...BEDROCK_AUTH,
+				...slot,
+				fetch: async () => {
+					holderSent.resolve();
+					await releaseHolder.promise;
+					return new Response("{}", { status: 400 });
+				},
+			}).result();
+			await holderSent.promise;
+			const queued = Promise.withResolvers<void>();
+			__providerInFlightForTesting.setWaitObserver(provider => {
+				if (provider === "amazon-bedrock") queued.resolve();
+			});
+			const urls: string[] = [];
+			const sessionOnPayload = vi.fn();
+			const touchedAt = Date.now();
+			const h = startWarmer(model, streamSimple, {
+				...BEDROCK_AUTH,
+				...slot,
+				anthropicCompaction: {},
+				onPayload: sessionOnPayload,
+				fetch: async input => {
+					urls.push(input instanceof Request ? input.url : String(input));
+					return new Response("{}", { status: 400 });
+				},
+			});
+			await advanceWarmTimer();
+			await queued.promise;
+			vi.spyOn(Date, "now").mockReturnValue(touchedAt + freedAt);
+			releaseHolder.resolve();
+			await holder;
+			await h.refreshEnded;
+			if (sent) {
+				expect(urls).toHaveLength(1);
+				expect(urls[0]).toEndWith("/invoke-with-response-stream");
+				expect(sessionOnPayload).toHaveBeenCalledTimes(1);
+			} else {
+				expect(urls).toEqual([]);
+				expect(sessionOnPayload).not.toHaveBeenCalled();
+				expect(h.warmer.status).toMatchObject({ state: "inactive", reason: LATE_REASON });
+			}
+		},
+	);
+
+	test("Converse does not resend a refresh once its entry reached the expiry floor", async () => {
+		const touchedAt = Date.now();
+		const attempts: number[] = [];
+		const h = startWarmer(makeConverseModel(), streamSimple, {
+			...BEDROCK_AUTH,
+			fetch: async () => {
+				attempts.push(Date.now());
+				// Answered after the entry reached its floor, with the error Converse resends on without the payload hook.
+				vi.spyOn(Date, "now").mockReturnValue(touchedAt + 10_002);
+				return Response.json(
+					{ message: "Invalid signature in thinking block: it is bound to a different conversation prefix" },
+					{ status: 400 },
+				);
+			},
+		});
+		await advanceWarmTimer();
+		await h.refreshEnded;
+		expect(attempts).toHaveLength(1);
+		expect(h.warmer.status).toMatchObject({ state: "inactive", reason: LATE_REASON });
+	});
+
+	const UNCHECKED_PROVIDER = "r38-unchecked-route";
+	const UNCHECKED_SOURCE = "test://r38-unchecked-route";
+	const uncheckedModel = (api: Api) =>
+		({
+			...makeModel({ api: "openai-responses", provider: UNCHECKED_PROVIDER, baseUrl: "https://example.invalid/v1" }),
+			api,
+		}) as Model;
+	test.each([
+		{
+			route: "an auth gateway",
+			arrange: (): Model => {
+				const model = makeConverseModel();
+				model.transport = "pi-native";
+				model.baseUrl = "https://gateway.example.invalid";
+				return model;
+			},
+		},
+		{
+			route: "an extension's provider stream",
+			arrange: (): Model => {
+				setProviderHooks(UNCHECKED_PROVIDER, {
+					stream: () => {
+						throw new Error("unchecked route was sent");
+					},
+				});
+				return uncheckedModel("openai-responses");
+			},
+		},
+		{
+			route: "an extension's custom API",
+			arrange: (): Model => {
+				registerCustomApi(
+					"r38-unchecked-api",
+					() => {
+						throw new Error("unchecked route was sent");
+					},
+					UNCHECKED_SOURCE,
+				);
+				return uncheckedModel("r38-unchecked-api");
+			},
+		},
+	])("refuses to warm a request sent through $route, where the send cannot be checked", async ({ arrange }) => {
+		setRuntimeProviderRule(UNCHECKED_PROVIDER, { "prompt-cache-refresh": "replay" });
+		try {
+			const stream = vi.fn((): CacheWarmStream => {
+				throw new Error("unchecked route was sent");
+			});
+			const { warmer } = startWarmer(arrange(), stream, {});
+			expect(warmer.status).toMatchObject({
+				state: "inactive",
+				reason: "refresh route cannot check cache expiry at send",
+			});
+			await advanceWarmTimer();
+			expect(stream).not.toHaveBeenCalled();
+		} finally {
+			setRuntimeProviderRule(UNCHECKED_PROVIDER, undefined);
+			setProviderHooks(UNCHECKED_PROVIDER, undefined);
+			unregisterCustomApis(UNCHECKED_SOURCE);
+		}
 	});
 });

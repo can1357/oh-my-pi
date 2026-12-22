@@ -562,6 +562,97 @@ describe("cache warmer lifecycle", () => {
 		},
 	);
 
+	/**
+	 * An idle 11-second entry, touched at `touchedAt`, whose refresh the provider holds until `release()`, as a
+	 * request queued for a provider slot waits, then calls `onPayload` as it sends. A send the hook refuses never
+	 * reaches `sends`.
+	 */
+	function heldRefresh() {
+		const release = Promise.withResolvers<void>();
+		const sends: number[] = [];
+		const sessionOnPayload = vi.fn();
+		const h = harness({
+			stream: (model, _context, options) => {
+				const replay = replayStream(options);
+				return {
+					async *[Symbol.asyncIterator](): AsyncGenerator<AssistantMessageEvent> {
+						await release.promise;
+						try {
+							await options?.onPayload?.({}, model, options.signal);
+						} catch {
+							yield { type: "error", reason: "aborted", error: makeMessage(makeUsage({}), "aborted") };
+							return;
+						}
+						sends.push(Date.now());
+						yield* replay;
+					},
+					result: () => replay.result(),
+				};
+			},
+		});
+		const model = makeModel({ cost: { input: 3, output: 15, cacheRead: 0.5, cacheWrite: 7.5 } });
+		// buildModel reapplies catalog TTLs.
+		model.promptCache = { short: 11 };
+		const arm = () => start(h, { cacheRetention: "short", onPayload: sessionOnPayload }, model);
+		const touchedAt = Date.now();
+		arm();
+		h.warmer.onResponse(makeMessage(makeUsage({ cacheWrite: PROMPT_TOKENS })));
+		h.warmer.onAgentSettled();
+		return { h, sends, sessionOnPayload, touchedAt, arm, release: () => release.resolve() };
+	}
+
+	test.each([
+		{ dispatchAt: 6_000, sends: 1 },
+		{ dispatchAt: 6_001, sends: 0 },
+		{ dispatchAt: 11_001, sends: 0 },
+	])(
+		"sends $sends refreshes when the provider holds an 11-second entry's refresh until $dispatchAt ms",
+		async ({ dispatchAt, sends }) => {
+			const held = heldRefresh();
+			await advance(1_000);
+			expect(held.h.refreshes).toMatchObject([{ type: "start" }]);
+			vi.spyOn(Date, "now").mockReturnValue(held.touchedAt + dispatchAt);
+			held.release();
+			await drain();
+			expect(held.sends).toHaveLength(sends);
+			if (sends === 0) {
+				expect(held.h.warmer.status).toMatchObject({
+					state: "inactive",
+					reason: "cache expiry safety margin reached",
+				});
+			}
+		},
+	);
+
+	test("a refresh refused as it is sent records nothing and the next request warms its entry", async () => {
+		const held = heldRefresh();
+		await advance(1_000);
+		vi.spyOn(Date, "now").mockReturnValue(held.touchedAt + 11_001);
+		held.release();
+		await drain();
+		expect(held.sessionOnPayload).not.toHaveBeenCalled();
+		expect(held.h.warmed).toEqual([]);
+		expect(held.h.refreshes).toEqual([
+			{ type: "start", phase: "idle", method: "prewarm", provider: "anthropic", model: "claude-sonnet-5" },
+			{
+				type: "end",
+				phase: "idle",
+				method: "prewarm",
+				provider: "anthropic",
+				model: "claude-sonnet-5",
+				outcome: "aborted",
+				warmingStopReason: "cache expiry safety margin reached",
+			},
+		]);
+		expect(held.h.warmer.status).toMatchObject({ state: "inactive", reason: "cache expiry safety margin reached" });
+
+		held.arm();
+		expect(held.h.warmer.status).toMatchObject({ state: "scheduled", nextWarmAt: held.touchedAt + 12_001 });
+		await advance(1_000);
+		expect(held.sends).toHaveLength(1);
+		expect(held.sessionOnPayload).toHaveBeenCalledTimes(1);
+	});
+
 	test("does not refresh when an extension decision resumes inside the expiry margin", async () => {
 		const override = Promise.withResolvers<"warm">();
 		const decide = vi.fn(() => override.promise);
