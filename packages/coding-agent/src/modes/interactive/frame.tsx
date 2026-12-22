@@ -564,12 +564,28 @@ export class AppFrame {
 
 	/** The prepaint's emergency key handler, held from adoption until the mode's own keys exist. */
 	#startupKeys: ((replay?: boolean) => void) | undefined;
+	/** Ends the prepaint's emergency Ctrl+C / Ctrl+D exits; set with the handler itself. */
+	#startupEmergency: (() => void) | undefined;
 	/** The last bar control clicked while the bar was a startup prediction. */
 	#startupClick: { readonly act: ComposerBarAction; readonly value: string | undefined } | undefined;
 
-	/** Keep the prepaint's emergency keys (Ctrl+C / Ctrl+D exit) until {@link releaseStartupInput}. */
-	holdStartupKeys(release: (replay?: boolean) => void): void {
+	/**
+	 * Keep the prepaint's held input until {@link releaseStartupInput}. The emergency keys
+	 * (Ctrl+C / Ctrl+D exit) stay live only until {@link retireStartupEmergencyKeys}.
+	 */
+	holdStartupKeys(release: (replay?: boolean) => void, retireEmergency?: () => void): void {
 		this.#startupKeys = release;
+		this.#startupEmergency = retireEmergency;
+	}
+
+	/**
+	 * End the prepaint's emergency Ctrl+C / Ctrl+D exits: the mode's own key handlers exist now, so a
+	 * key meant for a dialog a `session_start` hook opened must not kill the process. The held input
+	 * stays until {@link releaseStartupInput}.
+	 */
+	retireStartupEmergencyKeys(): void {
+		this.#startupEmergency?.();
+		this.#startupEmergency = undefined;
 	}
 
 	/**
@@ -577,6 +593,7 @@ export class AppFrame {
 	 * paste and keys go to the composer, then the last click on the predicted bar goes to the session's route.
 	 */
 	releaseStartupInput(options?: { replay: boolean }): void {
+		this.retireStartupEmergencyKeys();
 		const release = this.#startupKeys;
 		const click = this.#startupClick;
 		this.#startupKeys = undefined;

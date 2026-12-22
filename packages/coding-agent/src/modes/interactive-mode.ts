@@ -2573,6 +2573,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		this.#inputController.setupKeyHandlers();
 		this.#inputController.setupEditorSubmitHandler();
+		// The mode's own keys exist: the prepaint's emergency Ctrl+C / Ctrl+D exits must retire, or a
+		// key meant for a dialog a `session_start` hook opens during the rest of init would kill the
+		// process. The composer-bound input stays held until the submit gate lifts (#23766).
+		this.#frame.retireStartupEmergencyKeys();
 		if (this.#eventBus) {
 			this.#observerRegistry.subscribeToEventBus(this.#eventBus, this.#subagentEventBus ?? this.#eventBus);
 		}
@@ -2711,23 +2715,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		// reconciler: plan-approval handoffs and loop resets must never be dragged back into plan mode.
 		await this.#applyPlanModeDefault();
 
-		// One-shot restore of the unsent draft; text typed during startup stays after it.
-		try {
-			const draft = await logger.time("InteractiveMode.init:draft", () => this.sessionManager.consumeDraft());
-			if (draft) {
-				const { composer } = this;
-				composer.setRichText(
-					[draft, composer.richText()],
-					[...composer.pendingImages],
-					[...composer.pendingImageLinks],
-				);
-				this.updateEditorBorderColor();
-			}
-		} catch (err) {
-			logger.warn("Failed to restore session draft", { error: String(err) });
-		}
-		this.#eventController.composerPrediction.restore();
-
 		this.#eventController.subscribeToAgent();
 
 		this.#syncJobWidgetsListener();
@@ -2809,9 +2796,28 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Everything is wired: lift the bootstrap submit gate set in the constructor, then release the
 		// prepaint's held input. The replay must wait for the lifted gate — a replayed Enter while
-		// submit is still disabled lands in the composer as a newline instead of submitting (#23766).
+		// submit is still disabled lands in the composer as a newline instead of submitting (#23766) —
+		// and it must precede the draft restore: the queued Return submits only the queued text, and
+		// the restored draft stays in the composer for editing instead of joining that submission.
 		this.composer.setDisableSubmit(false);
 		this.#frame.releaseStartupInput({ replay: true });
+
+		// One-shot restore of the unsent draft; text typed during startup stays after it.
+		try {
+			const draft = await logger.time("InteractiveMode.init:draft", () => this.sessionManager.consumeDraft());
+			if (draft) {
+				const { composer } = this;
+				composer.setRichText(
+					[draft, composer.richText()],
+					[...composer.pendingImages],
+					[...composer.pendingImageLinks],
+				);
+				this.updateEditorBorderColor();
+			}
+		} catch (err) {
+			logger.warn("Failed to restore session draft", { error: String(err) });
+		}
+		this.#eventController.composerPrediction.restore();
 		this.#idleMaintenanceActivity.ready = true;
 		if (!options.suppressWelcomeIntro) this.playWelcomeIntro();
 		this.syncIdleMaintenanceView();

@@ -130,33 +130,50 @@ function startFrame(options: PrepaintComposerOptions) {
 	// forward-deletes in a draft and exits (0) on an empty one, so a raw-mode user can always abort.
 	// Ahead of the focused composer, which takes both keys for its own editing.
 	const deferred: InputEvent[] = [];
+	// The emergency exits cover only the prepaint: once the interactive mode's own key handlers
+	// exist (`retireEmergencyKeys`), Ctrl+C / Ctrl+D pass through to them, or a key meant for a
+	// dialog a `session_start` hook opened would kill the process instead.
+	let emergencyKeys = true;
+	// Whether input right now is bound for the composer: a focused dialog (a `session_start` ask)
+	// keeps its keys and pastes while init is still pending, so it stays answerable.
+	const composerHoldsFocus = (): boolean => untrack(() => frame.shell.focused()) === frame.composer.field;
 	const removeStartupKeys = frame.shell.interceptInput(event => {
 		// Never let an uninspected paste (or keys after it) into the prepaint document.
 		if (event.type === "paste") {
+			if (!emergencyKeys && !composerHoldsFocus()) return false;
 			deferred.push(event);
 			return true;
 		}
 		if (event.type !== "key") return false;
-		const draft = deferred.length > 0 || untrack(frame.composer.text) !== "";
-		if (event.key.kind !== "release") {
-			if (event.key.id === "ctrl+c") {
-				if (draft) {
-					deferred.length = 0;
-					frame.composer.setText("");
-				} else exit(130);
-				return true;
-			}
-			if (event.key.id === "ctrl+d" && !draft) {
-				exit(0);
-				return true;
+		if (emergencyKeys) {
+			const draft = deferred.length > 0 || untrack(frame.composer.text) !== "";
+			if (event.key.kind !== "release") {
+				if (event.key.id === "ctrl+c") {
+					if (draft) {
+						deferred.length = 0;
+						frame.composer.setText("");
+					} else exit(130);
+					return true;
+				}
+				if (event.key.id === "ctrl+d" && !draft) {
+					exit(0);
+					return true;
+				}
 			}
 		}
 		if (deferred.length === 0) return false;
+		// Keys after a held paste belong to its queued submission: they wait only while the composer
+		// keeps focus, so a dialog opened during init receives its own keys.
+		if (!emergencyKeys && !composerHoldsFocus()) return false;
 		deferred.push(event);
 		return true;
 	});
+	const retireEmergencyKeys = () => {
+		emergencyKeys = false;
+	};
 	const releaseKeys = (replay?: boolean) => {
 		removeStartupKeys();
+		retireEmergencyKeys();
 		if (replay) for (const event of deferred) frame.shell.input(event);
 		deferred.length = 0;
 	};
@@ -167,7 +184,7 @@ function startFrame(options: PrepaintComposerOptions) {
 	});
 	// Remember the background the terminal reports (OSC 11), so the next launch paints for it.
 	if (cache) void started.then(() => rememberAppearance(frame, cache, cwd));
-	return { frame, started, cwd, cache, releaseKeys };
+	return { frame, started, cwd, cache, releaseKeys, retireEmergencyKeys };
 }
 
 /** Cache each appearance the terminal reports for the frame's lifetime (its driver's). */

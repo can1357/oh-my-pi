@@ -417,6 +417,84 @@ describe("startup prepaint frame", () => {
 		expect(mode.composer.text()).toBe("");
 	});
 
+	it("answers a dialog a session_start hook opens while init is still pending", async () => {
+		const lease = await prepaint();
+		const { mode, session } = await adopt(lease);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		// The hold is armed with a queued paste and its Return before the hook's dialog opens.
+		term.feed("\x1b[200~queued paste\x1b[201~\r");
+		await term.settle();
+		expect(lease.frame.composer.text()).toBe("");
+
+		const enteredHooks = Promise.withResolvers<void>();
+		const releaseHooks = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<string | undefined>();
+		vi.spyOn(mode, "initHooksAndCustomTools").mockImplementation(async () => {
+			// A `session_start` hook asks its question while init is still pending.
+			enteredHooks.resolve();
+			answer.resolve(await mode.showHookInput("Continue?"));
+			await releaseHooks.promise;
+		});
+		const initializing = mode.init({ suppressWelcomeIntro: true });
+		await enteredHooks.promise;
+
+		// The dialog owns the input while the hold is armed: typed keys and a paste reach it, and the
+		// held paste stays queued for the composer instead of swallowing the dialog's answer.
+		term.type("yes");
+		term.feed("\x1b[200~ now\x1b[201~");
+		term.press("enter");
+		expect(await answer.promise).toBe("yes now");
+
+		releaseHooks.resolve();
+		await initializing;
+		await term.waitFor(() => prompt.mock.calls.length > 0);
+		expect(prompt).toHaveBeenCalledWith("queued paste", expect.objectContaining({ streamingBehavior: "steer" }));
+		expect(exit).not.toHaveBeenCalled();
+	});
+
+	it("leaves a session_start dialog's Ctrl+C to the dialog instead of exiting", async () => {
+		const lease = await prepaint();
+		const { mode } = await adopt(lease);
+		const enteredHooks = Promise.withResolvers<void>();
+		const releaseHooks = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<string | undefined>();
+		vi.spyOn(mode, "initHooksAndCustomTools").mockImplementation(async () => {
+			// A `session_start` hook asks its question while init is still pending.
+			enteredHooks.resolve();
+			answer.resolve(await mode.showHookInput("Continue?"));
+			await releaseHooks.promise;
+		});
+		const initializing = mode.init({ suppressWelcomeIntro: true });
+		await enteredHooks.promise;
+
+		// The mode's own key handlers exist now: the prepaint's emergency exits retired, so the
+		// dialog's Ctrl+C cancels the dialog instead of killing the process.
+		term.press("ctrl+c");
+		expect(await answer.promise).toBeUndefined();
+		expect(exit).not.toHaveBeenCalled();
+
+		releaseHooks.resolve();
+		await initializing;
+	});
+
+	it("leaves a restored draft in the composer when a queued startup submission replays", async () => {
+		const lease = await prepaint();
+		const { mode, session, sessionManager } = await adopt(lease);
+		vi.spyOn(sessionManager, "consumeDraft").mockResolvedValue("old unsent draft ");
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		// The queued submission: a paste and its Return sent before the draft was on screen.
+		term.feed("\x1b[200~run tests\x1b[201~\r");
+		await term.settle();
+		expect(lease.frame.composer.text()).toBe("");
+
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.waitFor(() => prompt.mock.calls.length > 0);
+		expect(prompt).toHaveBeenCalledWith("run tests", expect.objectContaining({ streamingBehavior: "steer" }));
+		// The Return was pressed before the draft reached the composer: the submission carries only
+		// the queued text, and the restored draft stays in the composer for editing.
+		expect(mode.composer.text()).toBe("old unsent draft ");
+	});
+
 	it("keeps submit gated during initialization, then dispatches with steer", async () => {
 		const lease = await prepaint();
 		const { mode, session } = await adopt(lease);
