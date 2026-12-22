@@ -46,6 +46,20 @@ function isFileTouching(tool: unknown): tool is FileTouchingTool {
 }
 
 /**
+ * A tool whose matcher hooks (`matcherEntries`, `matcherSections`) answer for some calls by which files exist, so a
+ * gate reads them only once the batch's earlier calls have run.
+ */
+export interface DiskMatchingTool {
+	/** Whether the matcher hooks' answer for `args` depends on the files on disk. */
+	matchesByDisk(args: unknown): boolean;
+}
+
+/** Whether `tool` is a {@link DiskMatchingTool} whose matcher hooks read the disk for `args`. */
+export function matchesByDisk(tool: unknown, args: unknown): boolean {
+	return (tool as Partial<DiskMatchingTool> | undefined)?.matchesByDisk?.(args) === true;
+}
+
+/**
  * The file a key lands in: an archive or database member (`a.zip:dir/f.txt`, `db.sqlite:table`) rewrites its
  * container, so members of one container share its key. URL keys stay whole.
  */

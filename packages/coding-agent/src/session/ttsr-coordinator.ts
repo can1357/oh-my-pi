@@ -35,6 +35,7 @@ import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { t
 import ttsrProseNoticeTemplate from "../prompts/system/ttsr-prose-notice.md" with { type: "text" };
 import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" with { type: "text" };
 import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type: "text" };
+import { matchesByDisk } from "../tools/earlier-calls";
 import type { GateVerdict } from "../tools/tool-guard";
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
@@ -91,8 +92,8 @@ interface OutputVerdict {
 	truncated?: boolean;
 }
 
-/** What a gate judges of one call: its tool, arguments and id, and the name the model called it by. */
-export type GatedCall = Pick<ToolGuardCall, "toolCallId" | "tool" | "args" | "judgmentArgs" | "name">;
+/** What a gate judges of one call: its tool, arguments and id, the name the model called it by, and its batch's earlier calls. */
+export type GatedCall = Pick<ToolGuardCall, "toolCallId" | "tool" | "args" | "judgmentArgs" | "name" | "earlier">;
 
 /** Capabilities the TTSR coordinator borrows from its owning session. */
 export interface TtsrCoordinatorHost {
@@ -747,11 +748,26 @@ export class TtsrCoordinator {
 	 * eval cell, which reaches a tool by either name) matches scopes naming the tool or its wire name.
 	 * When the judge is off, fails, outlasts `ttsr.gateTimeoutMs`, answers no probability in 0..1 or
 	 * can read only part of the call, each rule's `onJudgeError` decides. Rejects when `signal` aborts
-	 * the gate at any point: an aborted call is neither refused nor run.
+	 * the gate at any point: an aborted call is neither refused nor run. A call matched by the files on
+	 * disk is judged once the earlier calls of its batch that can change them have run; that wait is not timed.
 	 */
 	async gateToolCall(call: GatedCall, signal?: AbortSignal): Promise<GateVerdict> {
 		const manager = this.#manager;
 		if (!manager?.hasGateRules()) return { covered: false };
+		if (isRecord(call.args) && matchesByDisk(call.tool, call.args)) {
+			const earlier = call.earlier?.(({ effect }) => effect !== "read");
+			if (earlier) {
+				await earlier;
+				// Inspections are memoized per arguments object, and approval already made one: copies are inspected anew.
+				const args = { ...call.args };
+				const { judgmentArgs } = call;
+				call = {
+					...call,
+					args,
+					judgmentArgs: judgmentArgs !== call.args && isRecord(judgmentArgs) ? { ...judgmentArgs } : args,
+				};
+			}
+		}
 		const toolCall: ToolCall = {
 			type: "toolCall",
 			id: call.toolCallId,

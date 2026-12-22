@@ -731,6 +731,11 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return sections.length > 0 ? sections : undefined;
 	}
 
+	/** What an apply_patch move carries depends on which of the payload's paths exist: a missing one may be recovered to another. */
+	matchesByDisk(args: unknown): boolean {
+		return this.mode === "apply_patch" && this.#inspect(args).fileOps.some(op => op.kind === "move");
+	}
+
 	openArgStream(init: AgentToolArgStreamInit): AgentToolArgStream {
 		this.#sessions.get(init.toolCallId)?.native.close();
 		const rawInput = init.customWireName !== undefined;

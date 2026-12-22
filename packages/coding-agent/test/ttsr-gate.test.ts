@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentTool, AgentToolContext, EarlierToolCall } from "@oh-my-pi/pi-agent-core";
 import type { Judge, JudgmentRequest, NoulAnswer } from "@oh-my-pi/pi-ai";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -89,7 +89,8 @@ async function gateAtDeadline(coordinator: TtsrCoordinator, call: GatedCall): Pr
 }
 
 function editTool(mode: "apply_patch" | "hashline", cwd: string): AgentTool {
-	return new EditTool({ cwd, settings: Settings.isolated() } as unknown as ToolSession, mode) as AgentTool;
+	const session = { cwd, settings: Settings.isolated(), getSessionFile: () => null };
+	return new EditTool(session as unknown as ToolSession, mode) as AgentTool;
 }
 
 function applyPatchTool(): AgentTool {
@@ -641,7 +642,7 @@ describe("TTSR gate rules", () => {
 
 		afterEach(() => fs.rm(cwd, { recursive: true, force: true }));
 
-		const gateMove = (mode: "apply_patch" | "hashline", rows: string[]) => {
+		const moveGate = (mode: "apply_patch" | "hashline", settings = Settings.isolated()) => {
 			const edit = editTool(mode, cwd);
 			const rule = judgedRule("no-drop", {
 				gate: "before",
@@ -650,7 +651,10 @@ describe("TTSR gate rules", () => {
 				globs: ["src/guarded.ts"],
 				condition: ["dropAll"],
 			});
-			const { coordinator } = setup([rule], contentJudge("dropAll"), Settings.isolated(), [edit]);
+			return { edit, coordinator: setup([rule], contentJudge("dropAll"), settings, [edit]).coordinator };
+		};
+		const gateMove = (mode: "apply_patch" | "hashline", rows: string[]) => {
+			const { edit, coordinator } = moveGate(mode);
 			return coordinator.gateToolCall({ tool: edit, args: { input: rows.join("\n") }, toolCallId: "call-1" });
 		};
 		const patchMoving = (edited: string, source: string) => [
@@ -693,6 +697,51 @@ describe("TTSR gate rules", () => {
 
 		it("[gate-38] keeps the edits of another existing file out of a move's destination", async () => {
 			expect(await gateMove("apply_patch", patchMoving("src/a.ts", "a.ts"))).toEqual({ covered: false });
+		});
+
+		it("[gate-39] judges a move on the files the batch's earlier calls leave", async () => {
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			const { edit, coordinator } = moveGate("apply_patch", settings);
+			const runner = new ExtensionRunner(
+				[],
+				new ExtensionRuntime(),
+				cwd,
+				SessionManager.inMemory(),
+				{} as ModelRegistry,
+			);
+			runner.setToolGuard(guardOver(coordinator, settings));
+			const wrapped = new ExtensionToolWrapper(edit, runner) as ExtensionToolWrapper<any>;
+			// `rm a.ts` runs once the edit waits for it; the edit then recovers its missing a.ts to src/a.ts.
+			const rm: EarlierToolCall = {
+				id: "call-1",
+				name: "bash",
+				args: { command: "rm a.ts" },
+				tool: bash,
+				effect: "exec",
+			};
+			let removed: Promise<void> | undefined;
+			const toolCall = {
+				batchId: "batch-1",
+				index: 1,
+				total: 2,
+				toolCalls: [
+					{ id: "call-1", name: "bash" },
+					{ id: "call-2", name: "edit" },
+				],
+				earlierSettled: (matches: (call: EarlierToolCall) => boolean) =>
+					matches(rm) ? (removed ??= fs.rm(path.join(cwd, "a.ts"))) : undefined,
+			};
+			const args = { input: patchMoving("a.ts", "src/a.ts").join("\n") };
+
+			const outcome = await wrapped
+				.execute("call-2", args, undefined, undefined, { settings, toolCall } as AgentToolContext)
+				.then(
+					() => "ran",
+					(error: Error) => error.message,
+				);
+
+			expect(await Bun.file(path.join(cwd, "src/guarded.ts")).exists()).toBe(false);
+			expect(outcome).toContain("no-drop guidance");
 		});
 	});
 
