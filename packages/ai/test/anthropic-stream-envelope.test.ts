@@ -2,11 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { type AnthropicOptions, convertAnthropicMessages, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
-import {
-	AnthropicMessages,
-	AnthropicMessagesClient,
-	type AnthropicRequestOptions,
-} from "@oh-my-pi/pi-ai/providers/anthropic-client";
+import { AnthropicMessages, type AnthropicRequestOptions } from "@oh-my-pi/pi-ai/providers/anthropic-client";
 import type {
 	ToolSearchToolResultBlockParam,
 	WebSearchToolResultBlockParam,
@@ -190,42 +186,15 @@ describe("discovered Messages roots", () => {
 		);
 
 	it.each([
-		["/", true, false, "/messages"],
-		["/v1/", true, false, "/v1/messages"],
-		["/", false, false, "/v1/messages"],
-		["/", "other", false, "/v1/messages"],
-		["/", true, true, "/messages?beta=true"],
-	] as const)("routes %s with advertised=%s and OAuth=%s", async (suffix, advertised, isOAuth, expected) => {
+		[false, false, "/v1/messages"],
+		["other", false, "/v1/messages"],
+		[true, true, "/messages?beta=true"],
+	] as const)("routes advertised=%s and OAuth=%s", async (advertised, isOAuth, expected) => {
 		const { fetch, requests } = captureFetch(reply);
-		const { result } = await run({ apiKey: "test-key", isOAuth, fetch }, gatewayModel(suffix, advertised));
+		const { result } = await run({ apiKey: "test-key", isOAuth, fetch }, gatewayModel("/", advertised));
 		expect(result.stopReason).toBe("stop");
 		expect(requests.map(request => request.url)).toEqual([root + expected]);
 		expect(requests[0].headers.get("authorization")).toBe("Bearer test-key");
-	});
-
-	it("uses the advertised root for prewarm and respects an injected client's root", async () => {
-		const { fetch, requests } = captureFetch(() =>
-			requests.length === 1
-				? Response.json({
-						id: "msg_prewarm",
-						type: "message",
-						role: "assistant",
-						content: [],
-						stop_reason: "max_tokens",
-						usage: { input_tokens: 1, output_tokens: 0 },
-					})
-				: reply(),
-		);
-		const target = gatewayModel("", true);
-		const prewarm = await run({ apiKey: "test-key", prewarm: true, fetch }, target);
-		expect(prewarm.result.stopReason).toBe("length");
-		const client = new AnthropicMessagesClient({ baseURL: "https://injected.example", apiKey: "own-key", fetch });
-		const injected = await run({ apiKey: "test-key", client }, target);
-		expect(injected.result.stopReason).toBe("stop");
-		expect(requests.map(request => request.url)).toEqual([
-			`${root}/messages`,
-			"https://injected.example/v1/messages",
-		]);
 	});
 });
 

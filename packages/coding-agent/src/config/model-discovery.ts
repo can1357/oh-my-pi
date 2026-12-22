@@ -1237,39 +1237,34 @@ function preferredEndpointApis(value: unknown): Api[] | undefined {
 	return apis;
 }
 
+const PREFERRED_TASK_APIS: Readonly<Record<string, Api | null>> = {
+	"/embeddings": "openai-embeddings",
+	"/images/generations": "openai-images",
+	"/audio/speech": "openai-speech",
+	"/audio/transcriptions": "openai-transcriptions",
+	"/decisions": null,
+	"/images/edits": null,
+	"/messages/count_tokens": null,
+	"/models/{model}:countTokens": null,
+	"/models/{model}:generateContent": null,
+	"/rerank": null,
+	"/systemone": null,
+};
+
 function preferredEndpointTask(value: unknown): { kind: ModelKind; api: Api } | null | undefined {
 	if (!Array.isArray(value)) return undefined;
-	let task: { kind: ModelKind; api: Api } | undefined;
+	let api: Api | undefined;
 	let unsupported = false;
 	for (const endpoint of value) {
-		let candidate: { kind: ModelKind; api: Api } | undefined;
-		switch (endpoint) {
-			case "/embeddings":
-				candidate = { kind: "embedding", api: "openai-embeddings" };
-				break;
-			case "/images/generations":
-				candidate = { kind: "image", api: "openai-images" };
-				break;
-			case "/audio/speech":
-				candidate = { kind: "tts", api: "openai-speech" };
-				break;
-			case "/audio/transcriptions":
-				candidate = { kind: "stt", api: "openai-transcriptions" };
-				break;
-			case "/decisions":
-			case "/images/edits":
-			case "/messages/count_tokens":
-			case "/models/{model}:countTokens":
-			case "/models/{model}:generateContent":
-			case "/rerank":
-			case "/systemone":
-				unsupported = true;
-				break;
+		if (typeof endpoint !== "string" || !Object.hasOwn(PREFERRED_TASK_APIS, endpoint)) continue;
+		const candidate = PREFERRED_TASK_APIS[endpoint];
+		if (candidate === null) unsupported = true;
+		else if (candidate) {
+			if (api && api !== candidate) return null;
+			api = candidate;
 		}
-		if (candidate && task && task.api !== candidate.api) return null;
-		if (candidate) task = candidate;
 	}
-	return task ?? (unsupported ? null : undefined);
+	return api ? { kind: runnerApiKind(api)!, api } : unsupported ? null : undefined;
 }
 
 export async function discoverOpenAIModelsList(
