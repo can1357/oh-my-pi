@@ -21,12 +21,30 @@ export type ModelTagsSettings = Record<string, ModelTagDef>;
 
 /**
  * One saved model preset (`modelPresets.<name>`): the role assignments and default thinking level
- * captured by `/modelpreset save` or the model hub, re-applied as a whole by `/modelpreset switch`.
+ * captured by `/modelpreset save` or the model hub. A session on it takes these over `modelRoles`;
+ * a `null` role is unset even where config assigns it, and roles the preset leaves out come from config.
  */
 export interface ModelPreset {
-	modelRoles: Record<string, string>;
+	modelRoles: Record<string, string | null>;
 	/** `defaultThinkingLevel` at save time; absent in hand-written presets that leave it alone. */
 	defaultThinkingLevel?: SettingValueOf<typeof cfgDefaultThinkingLevel>;
+}
+
+/**
+ * The model preset a session is on, recorded in its session file: `modelPresets.<preset>` as it is
+ * now, under the session's own edits not yet saved back with `/modelpreset save`: `roles` (`null`
+ * unsets a role) and `defaultThinkingLevel`. Without `preset`, the edits apply over config
+ * `modelRoles` alone (role edits made on no preset with `modelRoleStorage: session`).
+ */
+export interface SessionModelPreset {
+	preset?: string;
+	roles?: Record<string, string | null>;
+	defaultThinkingLevel?: SettingValueOf<typeof cfgDefaultThinkingLevel>;
+}
+
+/** Whether the session holds edits of its own over its preset (see {@link SessionModelPreset}). */
+export function hasSessionModelPresetEdits(preset: SessionModelPreset): boolean {
+	return preset.roles !== undefined || preset.defaultThinkingLevel !== undefined;
 }
 
 const EMPTY_STRING_ARRAY: string[] = [];
@@ -150,23 +168,28 @@ export const cfgDisabledProviders = register({
 export const cfgModelRoleStorage = register({
 	id: "modelRoleStorage",
 	type: "enum",
-	values: ["global", "project"] as const,
+	values: ["global", "project", "session"] as const,
 	default: "global",
 	ui: {
 		tab: "model",
 		group: "Prompt",
 		label: "Model Role Storage",
-		description: "Where model selector role assignments are saved",
+		description: "Where model role edits apply and whether preset switches change the startup preset",
 		options: [
 			{
 				value: "global",
 				label: "Global",
-				description: "Save role models in the active profile config (current behavior)",
+				description: "Save role models and the startup preset in the active profile config",
 			},
 			{
 				value: "project",
 				label: "Per-project",
-				description: "Save project role models in .omp/config.yml; missing project roles use global defaults",
+				description: "Choose project or global roles; save the startup preset globally",
+			},
+			{
+				value: "session",
+				label: "Session only",
+				description: "Keep role edits and preset switches in this session without changing config",
 			},
 		],
 	},
@@ -193,6 +216,9 @@ export const cfgModelPresets = register({
 	type: "record",
 	default: EMPTY_MODEL_PRESETS_RECORD,
 });
+
+/** The configured preset new sessions start on. */
+export const cfgModelPreset = register({ id: "modelPreset", type: "string", default: undefined });
 
 export const cfgModelTags = register({ id: "modelTags", type: "record", default: EMPTY_MODEL_TAGS_RECORD });
 

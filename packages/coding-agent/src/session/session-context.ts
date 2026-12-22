@@ -1,5 +1,11 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { customMessageEntryMessage, isUserRequestEntry, textContent } from "./transcript/transcript-entry";
+import {
+	customMessageEntryMessage,
+	isUserRequestEntry,
+	liveTranscriptEntryMessage,
+	textContent,
+} from "./transcript/transcript-entry";
+import { LIVE_TRANSCRIPT_ENTRY_TYPE } from "./transcript/messages";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
 import {
@@ -33,8 +39,9 @@ import {
 } from "./messages";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
 import { projectShakeBranch, SHAKE_DELTA_TYPE } from "./shake-delta";
-import { isIdleCompactionMarkerInfo } from "./compaction/labels";
-import { createCompactionMarker } from "./transcript/idle-compaction-marker";
+import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "./compaction/labels";
+import { createCompactionMarker, pairedIdleCompaction } from "./transcript/idle-compaction-marker";
+import { isEvalStateContext } from "../eval/state";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
 	type CompactionEntry,
@@ -173,6 +180,8 @@ export interface SessionContext {
 	thinkingLevel?: string;
 	/** Configured thinking selector (`"auto"` or a concrete level) from the latest change. */
 	configuredThinkingLevel?: string;
+	/** Whether the path records a thinking choice other than a retry-fallback hop's. */
+	hasSavedThinkingEntry?: boolean;
 	serviceTier?: ServiceTierByFamily;
 	/** Model roles: { default: "provider/modelId", small: "provider/modelId", ... } */
 	models: Record<string, string>;
@@ -237,6 +246,8 @@ export interface BuildSessionContextOptions {
 	diagnosticTranscript?: boolean;
 	/** In transcript mode, elide entries replaced by the latest compaction. */
 	collapseCompactedHistory?: boolean;
+	/** In the interactive replay only, project finished voice turns from journal metadata. */
+	includeLiveTranscript?: boolean;
 	/**
 	 * Tool calls the live agent loop is still executing. They count as paired, so a
 	 * mid-turn rebuild keeps the in-flight assistant turn; the loop appends their results.
@@ -276,7 +287,10 @@ function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undef
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
-export interface TranscriptSessionContextOptions extends Pick<BuildSessionContextOptions, "collapseCompactedHistory"> {
+export interface TranscriptSessionContextOptions extends Pick<
+	BuildSessionContextOptions,
+	"collapseCompactedHistory" | "includeLiveTranscript"
+> {
 	/**
 	 * Keep the unpaired tool calls of the turn the agent loop is still executing,
 	 * so a mid-turn rebuild keeps them routable. Calls left unpaired by earlier
@@ -510,22 +524,23 @@ export function buildBranchContext(
 	// pre-fallback model, so the thinking level the hop applied (a chain entry's
 	// `:level` suffix) must not outlive it either. Snapshot the level in effect
 	// before the first hop; it wins unless a later change (user pick, restore,
-	// non-fallback model switch) superseded the hop's own entry.
+	// non-fallback model switch) superseded the hop's own entry. Hop entries are
+	// not saved choices: with none other recorded, the configured default applies.
 	let preFallbackThinking: { thinkingLevel: string | undefined; configured: string | undefined } | undefined;
 	let thinkingFromFallbackHop = false;
-	let hasThinkingEntry = false;
+	let hasSavedThinkingEntry = false;
 	let previous: SessionEntry | undefined;
 
 	for (const entry of path) {
 		if (entry.type === "thinking_level_change") {
 			thinkingLevel = entry.thinkingLevel ?? "off";
 			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
-			hasThinkingEntry = true;
 			thinkingFromFallbackHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
+			if (!thinkingFromFallbackHop) hasSavedThinkingEntry = true;
 		} else if (entry.type === "model_change") {
 			if (entry.resolvedModelIsFallback !== true) {
 				preFallbackThinking = undefined;
-			} else if (!preFallbackThinking && hasThinkingEntry) {
+			} else if (!preFallbackThinking && hasSavedThinkingEntry) {
 				preFallbackThinking = { thinkingLevel, configured: configuredThinkingLevel };
 			}
 			// New format: { model: "provider/id", role?: string }
@@ -565,6 +580,9 @@ export function buildBranchContext(
 	if (preFallbackThinking && thinkingFromFallbackHop) {
 		thinkingLevel = preFallbackThinking.thinkingLevel;
 		configuredThinkingLevel = preFallbackThinking.configured;
+	} else if (!hasSavedThinkingEntry) {
+		thinkingLevel = "off";
+		configuredThinkingLevel = undefined;
 	}
 
 	if (options?.model && !options.transcript) {
@@ -665,16 +683,31 @@ export function buildBranchContext(
 			) {
 				return;
 			}
+			if (entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE && isIdleCompactionMarkerInfo(entry.details)) {
+				// The compaction commit can append a hidden eval snapshot before the old marker.
+				const index = messages.length - (isEvalStateContext(messages.at(-1)) ? 2 : 1);
+				const summary = messages[index];
+				if (summary?.role === "compactionSummary") {
+					const idle = pairedIdleCompaction(summary, entry.details);
+					if (idle) {
+						messages[index] = { ...summary, idle };
+						return;
+					}
+				}
+			}
 			const message = customMessageEntryMessage(entry);
 			if (message) pushMessage(message);
-		} else if (
-			options?.transcript &&
-			entry.type === "custom" &&
-			entry.customType === SHAKE_DELTA_TYPE &&
-			isRecord(entry.data) &&
-			isIdleCompactionMarkerInfo(entry.data.marker)
-		) {
-			pushMessage(createCompactionMarker(entry.data.marker, entry.timestamp));
+		} else if (options?.transcript && entry.type === "custom") {
+			if (
+				entry.customType === SHAKE_DELTA_TYPE &&
+				isRecord(entry.data) &&
+				isIdleCompactionMarkerInfo(entry.data.marker)
+			) {
+				pushMessage(createCompactionMarker(entry.data.marker, entry.timestamp));
+			} else if (options.includeLiveTranscript && entry.customType === LIVE_TRANSCRIPT_ENTRY_TYPE) {
+				const message = liveTranscriptEntryMessage(entry.data, entry.timestamp);
+				if (message) pushMessage(message);
+			}
 		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
 			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
 		}
@@ -714,6 +747,7 @@ export function buildBranchContext(
 							warning: entry.warning,
 							method: entry.method,
 							tokensAfter: entry.tokensAfter,
+							idle: entry.idle,
 						},
 					),
 				);
@@ -818,6 +852,7 @@ export function buildBranchContext(
 				warning: compaction.warning,
 				method: compaction.method,
 				tokensAfter: compaction.tokensAfter,
+				idle: compaction.idle,
 				historyRewriteAt,
 			},
 		);
@@ -1068,6 +1103,7 @@ export function buildBranchContext(
 		nextCacheMissExplained: options?.transcript ? pendingReset : undefined,
 		thinkingLevel,
 		configuredThinkingLevel,
+		hasSavedThinkingEntry,
 		serviceTier,
 		models,
 		injectedTtsrRules,

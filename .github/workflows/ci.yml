@@ -32,6 +32,7 @@ on:
          # release retagged onto such a commit never triggered its run.
          - "bun.lock"
          - "bunfig.toml"
+         - ".bun-version"
          - "package.json"
          - "patches/**"
          - ".github/**"
@@ -63,6 +64,7 @@ on:
          - "types/**"
          - "bun.lock"
          - "bunfig.toml"
+         - ".bun-version"
          - "package.json"
          - "patches/**"
          - ".github/**"
@@ -248,7 +250,7 @@ jobs:
          - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.5
+              bun-version-file: .bun-version
          - name: Check crate_universe entry
            run: bun scripts/gen-bazel-lock.ts --check
          - name: Refresh MODULE.bazel.lock
@@ -425,6 +427,10 @@ jobs:
               echo "::notice title=Bazel build summary::${summary:-no process summary found}"
 
          # ---- both paths ----
+         # Load the addons with the bun every test job runs, on either runner.
+         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version-file: .bun-version
          # A corrupt download or cache entry must fail here, not as a
          # confusing dlopen error in every downstream test shard.
          - name: Smoke native addons
@@ -432,8 +438,8 @@ jobs:
            run: |
               set -euo pipefail
               # NOTE: `bun -e 'require("./x.node")'` swallows dlopen failures
-              # (exit 0 on a bogus addon); a script file enforces them in
-              # both bun and node. Verified against a corrupt .node fixture.
+              # (exit 0 on a bogus addon); a script file enforces them.
+              # Verified against a corrupt .node fixture.
               cat > "$RUNNER_TEMP/smoke-addons.js" <<'EOF'
               for (const f of process.argv.slice(2)) {
                const m = require(f);
@@ -443,9 +449,7 @@ jobs:
                }
               }
               EOF
-              loader=node
-              if command -v bun >/dev/null 2>&1; then loader=bun; fi
-              "$loader" "$RUNNER_TEMP/smoke-addons.js" \
+              bun "$RUNNER_TEMP/smoke-addons.js" \
                 "$PWD/ci-natives/natives-linux-x64/pi_natives.linux-x64.node"
          # Only main saves: an entry saved on any other ref is readable by
          # that ref alone yet counts against the shared 10 GB repo quota,
@@ -844,7 +848,7 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.5
+              bun-version-file: .bun-version
          - name: Restore bun store
            id: bun-cache
            uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -876,6 +880,23 @@ jobs:
               name: natives-release-${{ matrix.target_id }}
               path: packages/natives/native/pi_natives.${{ matrix.native_targets }}.node
               if-no-files-found: error
+         # macOS native addons must be Developer ID-signed and notarized
+         # before being embedded: the standalone binary extracts the addon to
+         # disk at runtime, and a browser-spawned native host can be the
+         # first to unpack it while Chrome quarantines it
+         # (com.apple.quarantine) — Gatekeeper then blocks dlopen() unless
+         # the addon carries a notarized Developer ID signature (issue
+         # #22863). Ad hoc until the APPLE_* secrets exist, mirroring the
+         # binary itself.
+         - name: Sign macOS native addon
+           if: matrix.platform == 'darwin'
+           env:
+              APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+              APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+              APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+              APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+              APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+           run: bash scripts/ci-macos-sign.sh "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
          - name: Build release binary
            env:
               RELEASE_TARGETS: ${{ matrix.target_id }}
@@ -972,7 +993,14 @@ jobs:
               set -euo pipefail
               chmod +x "$BINARY"
               if [ "$RUNNER_OS" = macOS ]; then codesign --verify --strict --verbose=2 "$BINARY"; fi
-              runtime_dir="$(mktemp -d)"
+              # macOS: pin the smoke home under RUNNER_TEMP so the next step
+              # can inspect the addon the binary extracts and loads there.
+              if [ "$RUNNER_OS" = macOS ]; then
+                runtime_dir="$RUNNER_TEMP/omp-smoke"
+                mkdir -p "$runtime_dir"
+              else
+                runtime_dir="$(mktemp -d)"
+              fi
               HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" "$BINARY" --version
               HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" "$BINARY" --smoke-test
          # ci-macos-sign.sh signs ad hoc whenever its step lacks the APPLE_*
@@ -993,6 +1021,71 @@ jobs:
               # notarization ticket lookup, so surface the Gatekeeper result
               # without gating the release on it.
               spctl -a -t exec -vv "$BINARY" || echo "spctl non-zero (expected for unstapled bare binary; ticket served online)"
+         # The addon the binary wrote under the smoke HOME and loaded: verify it
+         # like the binary above (mirrors the Windows addon check). A broken or
+         # ad-hoc (while Developer ID secrets exist) addon signature fails, and
+         # so does a Developer ID addon Gatekeeper refuses once quarantined.
+         - name: Assert macOS native addon signature
+           if: runner.os == 'macOS'
+           env:
+              BINARY: binaries/${{ matrix.binary }}
+              MACOS_SIGNING: ${{ env.MACOS_SIGNING }}
+              SIGNING: ${{ needs.release_metadata.outputs.signing }}
+           run: |
+              set -euo pipefail
+              runtime_dir="$RUNNER_TEMP/omp-smoke"
+              # macOS runners ship bash 3.2: no mapfile.
+              addons=()
+              while IFS= read -r addon; do addons+=("$addon"); done < <(find "$runtime_dir" -type f -name 'pi_natives.*.node')
+              if ((${#addons[@]} == 0)); then
+                if [ "$SIGNING" = required ]; then
+                  echo "::error::--smoke-test left no native addon under $runtime_dir to check"
+                  exit 1
+                fi
+                echo "::warning::--smoke-test left no native addon under $runtime_dir to check"
+                exit 0
+              fi
+              for addon in "${addons[@]}"; do
+                echo "checking $addon"
+                codesign --verify --strict --verbose=2 "$addon"
+                info="$(codesign -dvvv "$addon" 2>&1)"
+                echo "$info"
+                if [ "$MACOS_SIGNING" = true ] && grep -qE "flags=.*adhoc|Signature=adhoc" <<< "$info"; then
+                  echo "::error::$addon is ad-hoc signed (Developer ID signing did not run)"
+                  exit 1
+                fi
+                # Informational only: a bare (unstapled) dylib relies on the
+                # online notarization ticket lookup, like the binary above.
+                spctl -a -t install -vv "$addon" || echo "spctl non-zero (expected for unstapled dylib; ticket served online)"
+              done
+              # Issue #22863: an addon first unpacked by a quarantine-enabled
+              # process (Chrome's native messaging host) carries
+              # com.apple.quarantine, and Gatekeeper judges it at dlopen().
+              # Copy the extracted addons to the same relative paths under a
+              # fresh home (no assessment of the already-loaded file carries
+              # over), quarantine them the way Chrome does, and load them
+              # there; the binary reuses an addon of the right size in place,
+              # so only a notarized Developer ID signature lets this pass.
+              if [ "$MACOS_SIGNING" = true ]; then
+                quarantine_dir="$RUNNER_TEMP/omp-smoke-quarantined"
+                rm -rf "$quarantine_dir"
+                for addon in "${addons[@]}"; do
+                  copy="$quarantine_dir/${addon#"$runtime_dir"/}"
+                  mkdir -p "$(dirname "$copy")"
+                  cp "$addon" "$copy"
+                  xattr -w com.apple.quarantine "0081;$(printf '%x' "$(date +%s)");Chrome;" "$copy"
+                done
+                HOME="$quarantine_dir/home" XDG_DATA_HOME="$quarantine_dir/xdg" "$BINARY" --smoke-test
+                # A re-extraction would have replaced the copy and dropped the
+                # attribute, leaving the quarantined load untested.
+                for addon in "${addons[@]}"; do
+                  copy="$quarantine_dir/${addon#"$runtime_dir"/}"
+                  if ! xattr -p com.apple.quarantine "$copy" >/dev/null; then
+                    echo "::error::$copy was re-extracted; the quarantined load was not exercised"
+                    exit 1
+                  fi
+                done
+              fi
          - name: Smoke release binary (Alpine)
            if: matrix.alpine
            env:
@@ -1071,7 +1164,7 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.5
+              bun-version-file: .bun-version
          - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
            with:
               node-version: "24"
@@ -1181,7 +1274,7 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.5
+              bun-version-file: .bun-version
          - name: Generate release notes from CHANGELOGs
            env:
               # `gh release list` (used to find the latest published GitHub
@@ -1259,7 +1352,7 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.5
+              bun-version-file: .bun-version
          - name: Download release binaries
            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
            with:
@@ -1286,7 +1379,10 @@ jobs:
          !inputs.skip_npm }}
       # release_native_leaves must finish first: the core package lists the
       # leaf packages as lockstep-versioned optionalDependencies, so installs
-      # resolve them the moment the core version is live. release_build too:
+      # resolve them the moment the core version is live. Job success is not
+      # enough — npm can list a large leaf minutes after `npm publish` returns —
+      # so ci:release:publish also holds the core until the registry serves
+      # every leaf (waitUntilServed). release_build too:
       # binary updates install what build.stencil.so published (update-cli.ts),
       # and HTML exports load its pinned viewer, so the build service must lead npm.
       needs: [release_metadata, release_binary, release_smoke, release_build, release_native_leaves]
@@ -1302,7 +1398,7 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.5
+              bun-version-file: .bun-version
          - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
            with:
               node-version: "24"
@@ -1372,7 +1468,7 @@ jobs:
            if: env.HAS_TAP_KEY == 'true'
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.5
+              bun-version-file: .bun-version
            if: env.HAS_TAP_KEY == 'true'
          - name: Check out the Homebrew tap
            if: env.HAS_TAP_KEY == 'true'

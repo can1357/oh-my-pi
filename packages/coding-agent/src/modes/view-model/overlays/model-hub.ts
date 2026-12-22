@@ -6,7 +6,8 @@ import type { ModelBrowserRegistry, ModelBrowserSource } from "./model-browser";
 export interface ModelHubSource extends ModelBrowserSource {
 	readonly disabledProviders: readonly string[];
 	readonly fallbackChains: Record<string, string[]>;
-	readonly modelRoleStorage: "global" | "project";
+	/** Where role edits go: `session` while the session is on a model preset, else the configured storage. */
+	readonly modelRoleStorage: "global" | "project" | "session";
 	readonly cycleOrder: readonly string[];
 	getProjectModelRole(role: string): string | undefined;
 	getGlobalModelRole(role: string): string | undefined;
@@ -29,6 +30,8 @@ export interface ModelHubRegistry extends ModelBrowserRegistry {
 		| undefined;
 	find(provider: string, id: string): Model | undefined;
 	refreshIfStale(): Promise<boolean>;
+	/** Follow discovered models as they land; returns the unsubscribe function. */
+	onCatalogLanded(listener: () => void): () => void;
 	refreshProvider(
 		provider: string,
 		strategy: "online",
@@ -45,7 +48,7 @@ export interface ScopedModelItem {
 export type ModelRoleSelectionScope = "global" | "project";
 
 export interface ModelHubCallbacks {
-	/** Persist a role assignment. */
+	/** Assign a role in the active storage mode. Only project mode offers a choice of scopes. */
 	onAssign: (
 		model: Model,
 		role: string,
@@ -106,5 +109,5 @@ export interface ModelHubOptions {
 	/** Preselect this provider's sidebar entry (e.g. when reopening after /login). */
 	initialProviderId?: string;
 	/** `provider/id` of the session's model, marked current in the native picker. */
-	currentSelector?: string;
+	currentSelector?: () => string | undefined;
 }

@@ -26,10 +26,10 @@ The OpenAI Chat Completions provider implements HTTP POST JSON body streaming ov
 - **Gateway Routing & Variant Transformations**: `applyOpenAIGatewayRouting` in `packages/ai/src/providers/openai-shared.ts` injects OpenRouter provider routing preferences (`params.provider`). `applyOpenRouterRoutingVariant` and `applyWireModelIdTransform` append OpenRouter model variant suffixes (`:nitro`, `:floor`, `:online`, `:extended`). `resolveSakanaRequestBaseUrl` handles Sakana/Fugu base URL overrides (`SAKANA_BASE_URL` / `FUGU_BASE_URL`), and `applyCoreWeaveProjectHeader` injects CoreWeave project headers.
 - **Empty-Completion Retry**: `streamOpenAICompletions` is wrapped with `withReplaySafeStreamRetry` (`packages/ai/src/utils/empty-completion-retry.ts`), which retries a request up to `MAX_EMPTY_COMPLETION_RETRIES` (2 retries with exponential backoff `EMPTY_COMPLETION_BASE_DELAY_MS` = 500ms) if an attempt finishes cleanly with `finish_reason: "stop"` but emits no visible assistant content (`hasVisibleAssistantContent` checks for text, thinking, image, or tool calls) and <= 1 output token. The wrapper buffers pre-output events so discarded attempts are never replayed, and (with `retryProviderErrors: true`, `maxProviderErrorRetries: 1`) also retries transient provider errors before any output is committed.
 - **Reasoning-Effort 400 Fallback**: `resolveOpenAIReasoningEffortFallback` and `applyOpenAIReasoningEffortFallback` (`packages/ai/src/providers/openai-reasoning-fallback.ts`) intercept 400/422 HTTP error responses caused by unsupported `reasoning_effort` values. One 5xx is also covered: a chat-template render crash (`apply_chat_template() got multiple values for keyword argument 'reasoning_effort'`) while the request carries `chat_template_kwargs.reasoning_effort`. `isTemplateKwargReasoningEffortRenderFailure` marks that response non-retryable for the transport (`shouldRetryResponse`), so the first one strips the kwarg and hoists the effort onto top-level `reasoning_effort`; other 5xx keep normal transport retries. It parses allowed levels from error messages (or resolves nearest supported level/null), remembers the fallback per-endpoint/model key (`createOpenAIReasoningEffortFallbackKey`, `rememberOpenAIReasoningEffortFallback`) in provider session state (`getOpenAICompletionsProviderSessionState`), and transparently retries the request without failing the turn.
-- **Finish Reason Promotion**: In `streamOpenAICompletionsOnce` (`packages/ai/src/providers/openai-completions.ts`), if the backend reports `finish_reason: "stop"` but the turn produced structural `toolCall` blocks or healed tool calls via `StreamMarkupHealing`, `output.stopReason` is promoted from `"stop"` to `"toolUse"` so the agent execution loop correctly invokes tool handlers.
+- **Finish Reason Promotion**: In `streamOpenAICompletionsOnce` (`packages/ai/src/providers/openai-completions.ts`), if the backend reports `finish_reason: "stop"` but the turn produced structural `toolCall` blocks or healed tool calls via `MarkupHealingScanner`, `output.stopReason` is promoted from `"stop"` to `"toolUse"` so the agent execution loop correctly invokes tool handlers.
 - **Mistral Tool ID Normalization**: `normalizeMistralToolId` in `packages/ai/src/providers/openai-completions.ts` restricts tool call IDs for Mistral models to exactly 9 alphanumeric characters (padding with deterministic characters `"ABCDEFGHI"` or truncating).
 - **MiniMax Object Arguments Deep Merge**: `mergeStreamingArgumentObjects` in `packages/ai/src/providers/openai-completions.ts` handles MiniMax-compatible backends that stream `function.arguments` as JSON objects rather than strings, recursively merging partial object deltas across stream chunks.
-- **DeepSeek Chat Template & Special Token Stripping**: `stripDeepseekSpecialTokens` and `getTrailingPartialDeepseekToken` in `packages/ai/src/providers/openai-completions.ts` buffer and strip raw `<｜...｜>` / `<|...|>` chat-template markers leaked in `delta.content` on DeepSeek endpoints (e.g. NVIDIA NIM, DeepSeek native API).
+- **DeepSeek Chat Template & Special Token Stripping**: the DeepSeek scanner (`packages/ai/src/dialect/deepseek.ts`, hosted by `MarkupHealingScanner`) drops raw `<｜...｜>` chat-template markers leaked in `delta.content` on every DeepSeek-class host.
 - **Dialect & Provider-Specific Quirks**: `isZaiReasoningEffortDialect` in `packages/ai/src/providers/openai-shared.ts` handles GLM-5.2 `zai` thinking formats, and `zaiPreservedThinking` (a resolved compat flag) adds `thinking.clear_thinking: false` for GLM 4.7+ on Z.ai and Zhipu hosts so earlier reasoning stays in context. `dropOpenRouterKimiForcedToolReasoning`, `hasActiveNativeKimiK3Reasoning`, and `normalizeSchemaForMoonshot` manage Kimi (Moonshot) K3 tool schemas and reasoning modes. `applyOpenAIChatCompletionsPromptCachePolicy` injects prompt caching breakpoints (`cache_control: { type: "ephemeral" }` or `normalizeOpenAIPromptCacheKey` 64-char `pc_` prefix).
 
 ### Stream behavior
@@ -37,7 +37,7 @@ The OpenAI Chat Completions provider implements HTTP POST JSON body streaming ov
 - **SSE Delta Decoding & Normalization**: `postOpenAIStream` (`packages/ai/src/utils/openai-http.ts`) uses `readSseJson` to decode raw SSE `data:` payloads into `ChatCompletionChunk` objects. `normalizeStreamingContentText` (`packages/ai/src/providers/openai-completions.ts`) normalizes `delta.content` whether received as a string or an array of content parts (`[{ type: "text", text: "..." }]`, e.g., Mistral Medium 3.5), preventing `[object Object]` string coercions.
 - **Reasoning Fields & `reasoning_details`**: `streamOpenAICompletionsOnce` inspects `delta.reasoning_content` (llama.cpp/vLLM), `delta.reasoning`, and `delta.reasoning_text`, using the first non-empty field per chunk to prevent duplicate reasoning text. `delta.reasoning_details` entries are kept as received (streamed `reasoning.text` / `reasoning.summary` fragments of one entry concatenated) in the turn's first thinking block, whose `thinkingSignature` becomes a JSON envelope of the entries plus the reasoning field marker (`parseReasoningDetailsSignature` in `packages/ai/src/utils/reasoning-source.ts`); a turn with only encrypted entries gets an empty thinking block to hold them. OpenRouter mirrors its `reasoning` string into `reasoning.text` entries, so whichever of the two streams first in the turn renders as thinking and the other does not render again. `convertMessages` replays the entries verbatim as `reasoning_details`, except that a request which drops the model's own thinking leaves out `reasoning.text` / `reasoning.summary` entries without a `signature` or `data`. The entries cover the whole turn, so when secret obfuscation, credential redaction, or DSML cleanup rewrites any thinking block or tool call arguments of the turn, `dropReasoningDetailsEnvelopes` reduces every envelope to its field marker; share export does the same and also drops the encrypted entry kept on `toolCall.thoughtSignature`. A `reasoning.encrypted` entry with an `id` (blob in `data`, or in `signature`) is also attached to the matching `toolCall.thoughtSignature`, which replays it once the envelope is gone (or the turn predates it); a call whose arguments were rewritten loses that signature too.
 - **Partial JSON Throttling**: `parseStreamingJsonThrottled` (from `@oh-my-pi/pi-utils`) throttles incremental JSON parsing during tool argument streaming in `streamOpenAICompletionsOnce` to avoid high CPU overhead.
-- **Stream Markup Healing**: `StreamMarkupHealing` (`packages/ai/src/utils/stream-markup-healing.ts`) is activated when `policy.stream.markupHealingPattern` is configured. It inspects streamed text for XML/markdown-wrapped tool calls (e.g. DSML leaks), parses completed tool calls, emits `toolcall_start`/`toolcall_delta`/`toolcall_end` events, and promotes `stop` finish reasons to `toolUse`.
+- **Stream Markup Healing**: `MarkupHealingScanner` (`packages/ai/src/utils/stream-markup-healing.ts`) runs when the host has a healing pattern, and for every DeepSeek-class model (`replyCallGrammar`). It inspects streamed text for XML/markdown-wrapped tool calls (e.g. DSML leaks), parses completed tool calls, emits `toolcall_start`/`toolcall_delta`/`toolcall_end` events, and promotes `stop` finish reasons to `toolUse`.
 - **Demoted Thinking & Cumulative Reasoning**: `renderDemotedThinking` (`packages/ai/src/dialect/demotion.ts`) handles demoted thinking blocks (`isDemotedThinking`). `lastCumulativeReasoningBySignature` tracks cumulative reasoning streams (e.g., MiniMax-M3) across text block transitions to prevent re-emitting thinking text as duplicate blocks after visible text has started.
 - **Watchdogs & Terminal Grace Window**: `iterateWithIdleTimeout` (`packages/ai/src/utils/idle-iterator.ts`) monitors stream activity using `getOpenAIStreamFirstEventTimeoutMs` and `getOpenAIStreamIdleTimeoutMs`, injecting `X-Stainless-Timeout` headers downstream. On stream finish, `iterateWithTerminalGrace` enforces a 2,500ms post-finish grace window (`OPENAI_COMPLETIONS_POST_FINISH_GRACE_MS`) allowing trailing usage-only chunks (`stream_options.include_usage`) with cache-read token details (`awaitTrailingUsageDetails`) to arrive before closing the stream.
 - **Usage Chunk Parsing**: `parseChunkUsage` and `applyUsagePayload` in `packages/ai/src/providers/openai-completions.ts` process token usage from `chunk.usage` or `choice.usage`. Fields extracted include `prompt_tokens_details.cached_tokens`, `prompt_cache_hit_tokens`, `prompt_cache_miss_tokens`, `completion_tokens_details.reasoning_tokens`, `cache_write_tokens`, and provider-reported costs via `applyProviderReportedCost` (`packages/ai/src/providers/openai-shared.ts`).
@@ -184,6 +184,9 @@ The Anthropic provider (`packages/ai/src/providers/anthropic.ts`) implements the
 - **Paused replies**: `pause_turn` ends the current turn; `max_tokens` and `server_timeout` return a truncated reply. omp keeps the partial output without sending a continuation request. This is separate from continuing a message thread when the user sends another prompt.
 - **Cache keepalive** (`anthropic-cache-keepalive.ts`, `providers.anthropic.cacheKeepalive`, on by default): with a session id and the 1h OAuth cache, agent-loop requests add `cache-keepalive-2026-09-03`. A response with `anthropic-cache-keepalive: active` arms a sender that `POST`s `/v1/messages/cache_touch {request_id}` every 30 s while the session saw activity (requests, typing via `noteClaudeCacheActivity`) within the hour; records lapse about 5 minutes after their last renewal. 400/403 disables it for the process, three straight failures for an hour. The cache warmer reads the live record (`claudeCacheKeepaliveHeldUntil`): the entry counts as warm until the record would lapse, and the warmer holds its own refreshes off until a minute before then.
 - **Progress-update display**: `thinkingProgressUpdates` sends `thinking.display: "updates"` with `thinking-display-updates-2026-08-18` on models KDL marks `supports-thinking-display-updates` (Fable 5+, Mythos 5.1+, Opus 5.5, Sonnet 5.5); elsewhere `"summarized"`. `hideThinkingSummary` wins.
+- **Thinking titles**: `thinkingTitles` sends `thinking.display: "titles"` with `thinking-display-titles-2026-12-01` on models KDL marks `supports-thinking-display-titles` (Claude 4+ on the Anthropic API and Cloudflare AI Gateway); elsewhere `"summarized"`. It wins over `thinkingProgressUpdates`; `hideThinkingSummary` wins over both.
+- **Silent thinking**: Claude 5.6 returns each summary only after its reasoning ends and sends empty `thinking_delta` events meanwhile. Models KDL marks `sends-thinking-heartbeat` count those as stream progress for up to an hour.
+- **Schema enforcement failures**: Claude 5.6 can end a strict-tool response with `schema_enforcement_failed`. The turn becomes an error, runs no tools, and is discarded and resent at most three times. If its text was already shown, the turn stays and a reminder asks for the calls again, under the same cap.
 - **System-Prompt Injection**: `buildAnthropicSystemBlocks` (`packages/ai/src/providers/anthropic.ts`) automatically prepends `claudeCodeSystemInstruction` ("You are Claude Code, Anthropic's official CLI for Claude.") as `system[0]` for OAuth credentials. Mid-conversation system messages in turn history are enabled for Opus 4.8+ / Sonnet 5+ via `mid-conversation-system-2026-04-07`.
 - **Thinking Signatures & Redacted Thinking**: Replaying modified or unsigned thinking blocks causes Anthropic API errors (`invalid signature in thinking block`). `convertAnthropicMessages` converts `ThinkingContent` and `RedactedThinkingContent` (`type: "redacted_thinking"`, `data`). `maybeAddReplayUnsignedThinkingHint` attaches recovery hints on signature errors, while `unwrapAnthropicThinkingEnvelope` strips legacy `<thinking>` XML wrappers.
 - **Tool Use Replay & Prefixes**: `encodeAnthropicToolName` / `decodeAnthropicToolName` (`packages/ai/src/providers/anthropic.ts`) prefixes custom tool names with `_` (`claudeToolPrefix`) when using OAuth to prevent collisions with built-in tools (`web_search`, `code_execution`, `text_editor`, `computer`). Server-executed web searches and tool searches (`AnthropicServerToolHistoryBlockParam` in `anthropic-wire.ts`) are detected via `isAnthropicServerToolHistoryBlock` for turn replay. Empty tool errors are filled by `ensureErrorToolResultWireContent`.
@@ -208,7 +211,7 @@ The Anthropic provider (`packages/ai/src/providers/anthropic.ts`) implements the
 
 ### Catalog model handling
 
-- **Provider entry (`anthropic`)**: `packages/catalog/src/compat/rules/providers/anthropic.kdl` declares default model `claude-opus-5-5`. Environment keys: `ANTHROPIC_API_KEY`.
+- **Provider entry (`anthropic`)**: `packages/catalog/src/compat/rules/providers/anthropic.kdl` declares default model `claude-opus-5-6`. Environment keys: `ANTHROPIC_API_KEY`.
 - **Authored seeds**: `claude-sonnet-5`, `claude-sonnet-5-5`, `claude-fable-5`, `claude-mythos-5`, `claude-fable-5-1`, `claude-mythos-5-1`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows.
 - **Pricing & Multipliers**: `COPILOT_PREMIUM_MULTIPLIERS` in `packages/catalog/scripts/generate-models.ts` assigns premium multipliers for GitHub Copilot Anthropic models (e.g. `claude-opus-4.6`: 3x, `claude-haiku-4.5`: 0.33x) during model catalog generation.
 
@@ -226,7 +229,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/goog
 
 - **`generateContent` protocol**: System prompts are lifted into `{ systemInstruction: { parts: [{ text }] } }` in `buildGoogleGenerateContentParams`. Tools are formatted into `tools[].functionDeclarations` using `parametersJsonSchema` (sanitized via `normalizeSchemaForGoogle` in `packages/ai/src/utils/schema/normalize.ts`).
 - **`thinkingConfig` mapping**: `buildGoogleGenerateContentParams` sets `includeThoughts: !options.hideThinkingSummary`. Gemini 3 models map `options.thinking.level` to `thinkingLevel` (`THINKING_LEVEL_UNSPECIFIED`, `MINIMAL`, `LOW`, `MEDIUM`, `HIGH`). Gemini 2.x models map `options.thinking.budgetTokens` to `thinkingBudget`.
-- **Contiguous `functionResponse` rule**: Gemini requires parallel tool call results to reside in a single contiguous `user` role message. `convertMessages` in `google-shared.ts` inspects `lastContent` and merges `functionResponse` parts into existing `user` turns (`lastContent.parts.push(functionResponsePart)`). Gemini pairs id-less responses with calls by position, so `FunctionCallOrder` sorts each merged turn's responses (and Gemini < 3's buffered tool-result images) into call order. The agent loop already stores results in call order; this guards histories that arrive out of order (sessions saved before 18.4.2, SDK-built contexts). The Factory Droid Gemini wire does the same.
+- **Contiguous `functionResponse` rule**: Gemini requires parallel tool call results to reside in a single contiguous `user` role message. `convertMessages` in `google-shared.ts` inspects `lastContent` and merges `functionResponse` parts into existing `user` turns (`lastContent.parts.push(functionResponsePart)`). Gemini pairs id-less responses with calls by position, so `FunctionCallOrder` sorts each merged turn's responses (and Gemini < 3's buffered tool-result images) into call order. The agent loop already stores results in call order; this guards histories that arrive out of order (sessions saved before 18.4.2, SDK-built contexts).
 - **Safety settings & Prompt feedback**: Safety blocks in `PromptFeedback` (`blockReason`, `blockReasonMessage`) throw `AIError.ProviderResponseError` with `kind: "content-blocked"`. `FinishReason` values (`SAFETY`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII`, `IMAGE_SAFETY`, `RECITATION`, `MALFORMED_FUNCTION_CALL`, `UNEXPECTED_TOOL_CALL`, `NO_IMAGE`, `OTHER`) map to `stopReason: "error"` in `mapStopReason`.
 
 ### Stream behavior
@@ -447,7 +450,7 @@ The Ollama integration consists of two distinct provider definitions in `package
 
 Provider-specific overrides in `packages/catalog/src/compat/rules/providers/ollama.kdl` (more-specific selectors override provider defaults):
 
-- Provider defaults: `emptyLengthFinishIsContextError=true`, `thinking.efforts=["low","medium","high","max"]`.
+- Provider defaults: `emptyLengthFinishIsContextError=true`, `streamFirstEventTimeoutMs=0`, `thinking.efforts=["low","medium","high","max"]`.
 
 Provider-specific overrides in `packages/catalog/src/compat/rules/providers/ollama-cloud.kdl` (more-specific selectors override provider defaults):
 
@@ -458,6 +461,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/olla
 - Provider defaults: `thinking.mode="effort"`.
 
 - **Transport Routing**: Local `ollama` defaults to OpenAI-compatible paths (`openai-responses` / `openai-completions`), while `ollama-cloud` uses the native `ollama-chat` protocol.
+- **Decision models (judges)**: models with the `/api/show` `decision` capability (Clef, Nimble) become `kind: judge` rows on `ollama-systemone` (`ollamaJudgeSpec` in `packages/catalog/src/provider-models/ollama.ts`) on both providers: the System One body at `POST {server root}/v1/systemone`, with images as bare base64 strings in a top-level `images` array. Requests take 64 questions; Ollama Cloud, including `:cloud` tags behind a local server, also takes at most 4 images of 4 MiB and 16 MP each, 8 MiB in total.
 - **Tool Choice Emulation**: `selectToolsForToolChoice` in `packages/ai/src/providers/ollama.ts` manually filters `context.tools` down to the target tool when a specific named tool choice is requested (`{ type: "function", function: { name } }` or `{ name }`). Map `toolChoice` maps `"none"` to `"none"`, `"required"`/`"any"`/named object to `"required"`, and `"auto"` to `undefined`.
 - **Developer Role & History Sanitization**: Developer system prompts stay on Ollama's `system` role if they are initial system prompts or agent-attributed, but user-attributed developer turns demote to `user` for stable prefix caching. If no `user` role exists, `convertMessages` demotes the last system turn to `user` to prevent Ollama from emitting `done_reason: "load"` without generating output. For `ollama-cloud`, `thinking` fields are stripped from assistant history messages (`convertMessages`) because Ollama Cloud rejects incoming history carrying `thinking` with HTTP 400.
 - **Schema Sanitization**: Tool schemas pass through `sanitizeSchemaForOllama(toolWireSchema(tool))` to ensure compatibility.
@@ -467,7 +471,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/olla
 
 - **NDJSON / JSONL Event Protocol**: Native `ollama-chat` streams NDJSON chunks parsed via `readJsonl<OllamaChatChunk>`.
 - **Reasoning vs Content Handling**: Reasoning chunks arrive as `chunk.message.thinking` (yielding `thinking_start`, `thinking_delta`, `thinking_end`). Content text arrives as `chunk.message.content`. Structured tool calls arrive as `chunk.message.tool_calls`.
-- **Stream Markup Healing**: Stream markup healing (`StreamMarkupHealing` using `getStreamMarkupHealingPattern`) is engaged for text-channel tool call and reasoning recovery. When native `chunk.message.thinking` is present, `suppressHealedThinking` is set to `true` to avoid double-counting reasoning blocks.
+- **Stream Markup Healing**: Stream markup healing (`MarkupHealingScanner` with the catalog's `streamMarkupHealingPattern`) is engaged for text-channel tool call and reasoning recovery. When native `chunk.message.thinking` is present, `suppressHealedThinking` is set to `true` to avoid double-counting reasoning blocks.
 - **Finish Reason Mapping**: `mapDoneReason` maps `done_reason`: `"length"` -> `"length"`, `"tool_calls"` -> `"toolUse"`, `"load"` -> `"error"`, and `undefined` with tool calls -> `"toolUse"`. Natural `stop` with produced tool calls is promoted to `"toolUse"`.
 - **Watchdogs & Local Prefill**: Pre-response timeout is armed via `armPreResponseTimeout` with `firstEventTimeoutMs` (derived from `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` or `idleTimeoutMs`) while `timeout: false` is passed to `fetchWithRetry` to avoid premature Bun fetch timeout aborts during heavy local prefill. Retries use delays `[2000, 5000, 10000]`.
 - **Empty Completion Retry**: `streamOllama` is wrapped with `withReplaySafeStreamRetry` to transparently retry EOS-only empty completions.
@@ -557,7 +561,7 @@ Cursor's integration in `packages/ai` operates over an HTTP/2 Connect RPC transp
 
 ### Catalog model handling
 
-- **Provider entry (`cursor`)**: `packages/catalog/src/compat/rules/providers/cursor.kdl` declares default model `claude-opus-5-high`. Environment keys: `CURSOR_ACCESS_TOKEN`. The `discovery` block's `CURSOR_API_KEY` is read only by `packages/catalog/scripts/generate-models.ts` when regenerating the bundled catalog, never at runtime.
+- **Provider entry (`cursor`)**: `packages/catalog/src/compat/rules/providers/cursor.kdl` declares default model `claude-opus-5-6`. Environment keys: `CURSOR_ACCESS_TOKEN`. The `discovery` block's `CURSOR_API_KEY` is read only by `packages/catalog/scripts/generate-models.ts` when regenerating the bundled catalog, never at runtime.
 - **Cache Provider ID (`packages/catalog/src/provider-models/cache-provider-id.ts`)**:
    - Returns `"cursor:max-mode-v3"` to ensure context window cache invalidation.
 - **Model Discovery (`packages/catalog/src/discovery/cursor.ts`)**:
@@ -954,7 +958,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/deep
 - Provider defaults: `extraBody={"thinking":{"type":"enabled"}}`, `supportsReasoningEffort=true`.
 
 - **Reasoning Content Invariants**: Replays exact prior `reasoning_content` on follow-up turns (`requiresReasoningContentForToolCalls` and `requiresReasoningContentForAllAssistantTurns`), rejecting synthetic `"."` placeholders (`allowsSyntheticReasoningContentForToolCalls: false`). Empty assistant content on tool turns is promoted to `"."` (`requiresAssistantContentForToolCalls: true`).
-- **Chat Template Token Stripping & Healing**: `stripDeepseekSpecialTokens` in `packages/ai/src/providers/openai-completions.ts` buffers and strips raw streamed chat-template tokens (`<｜User｜>`, `<｜Assistant｜>`, etc.). In-band DSML tool blocks (`<｜DSML｜tool_calls>`) are healed via `StreamMarkupHealing` with pattern `"dsml"` for every DeepSeek-class model on any host. This includes local backends and custom providers; the rule is the class-level `stream-markup-healing-pattern` in `classes/deepseek.kdl`. A malformed envelope (e.g. missing `<｜DSML｜tool_calls>`/`<｜DSML｜invoke>` openers) is not healed; once a bare opener is visible, the healer keeps that call's closers instead of stripping them as orphans, so the call's end stays findable. When such a turn stops with no tool call on a DSML model (DeepSeek class, or `streamMarkupHealingPattern: "dsml"`; see `isDsmlLeakRecoveryTarget`), the agent loop removes the broken markup before committing the message (`removeDsmlToolMarkupLeak` in `packages/ai/src/utils/dsml-leak.ts`), so it never reaches history. That includes the tool-name line written in place of the invoke tag. The loop then sends a "Tool call failed" developer message that shows the correct envelope, and samples the model again, at most `MAX_DSML_LEAK_NUDGES` (2) times in a row. DSML inside code fences or inline code is left untouched.
+- **Chat Template Tokens & Text Tool Calls**: one scanner (`MarkupHealingScanner`, pattern `"dsml"`) reads every DeepSeek-class reply. It drops chat-template tokens from the visible text (`<｜User｜>`, `<｜Assistant｜>`, and any other `<｜…｜>` token outside a code span) and parses DSML tool blocks (`<｜DSML｜tool_calls>`). Whether a parsed call runs is the request's (`replyCallGrammar` in `packages/ai/src/utils/stream-markup-healing.ts`): it runs unless `tools.textToolCalls` is off (`StreamOptions.textToolCalls`), in which case it becomes a failed call that tells the model to use the tool-calling interface, unless the turn also made a real call, in which case the text copy is dropped. Running it is not sound: a call the model repeats from a file or an image cannot always be told from one it meant. A malformed envelope (missing `<｜DSML｜tool_calls>`/`<｜DSML｜invoke>` openers) cannot run on any host: its markup stays visible and it is reported as a failed call naming the tool. DSML inside code fences or inline code is left untouched. On the way out, the same tokens are broken with a zero-width space in message text, call arguments and replayed reasoning (`packages/ai/src/utils/tool-markup-defuse.ts`), which DeepSeek's encoder requires, and restored in what the model copies back.
 
 ### Auth & usage
 
@@ -1059,6 +1063,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/gith
 - **Anthropic Wire & Signing Compat**:
    - `supportsEagerToolInputStreaming`: Disabled (`supportsEagerToolInputStreaming: false`) in `packages/catalog/src/compat/anthropic.ts` and fine-grained tool streaming beta headers are omitted because the Copilot Anthropic proxy rejects `eager_input_streaming` (#2558).
    - Recognized as a signing host (resolved signing-endpoint policy), suppressing unsigned thinking replay for Claude models (#2851).
+- **Decision models (judges)**: `/models` rows with `capabilities.type: "decisions"` (hidden from Copilot's pickers) become `kind: judge` rows in `mapCopilotDecisionModel` (`packages/catalog/src/provider-models/openai-compat.ts`), on the judgment API their `supported_endpoints` names: `/v1/decisions` → `openai-decisions`, `/v1/systemone` → `typesafe`. Rows keep the path-less host discovery used, like chat rows; `NativeJudge` posts each attempt to the credential's own plan or enterprise host with its GitHub token, and the `judgment-base-path "/v1"` rule in `providers/github-copilot.kdl` puts OpenAI Decisions under `/v1`. The same file caps questions per request at the direct API's limits (256 on `/v1/decisions`, which rejects above 400; 255 on `/v1/systemone`), not the Copilot SDK's 32. Judges send the CLI `Copilot-Integration-Id` the routes were verified with unless the caller or `COPILOT_INTEGRATION_ID` names another, and make no reverse retry on an identity denial.
 
 ### Auth & usage
 
@@ -1237,7 +1242,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/kilo
 
 ### Catalog model handling
 
-- **Provider entry (`kilo`)**: `packages/catalog/src/compat/rules/providers/kilo.kdl` declares default model `anthropic/claude-opus-5`. Environment keys: `KILO_API_KEY`.
+- **Provider entry (`kilo`)**: `packages/catalog/src/compat/rules/providers/kilo.kdl` declares default model `anthropic/claude-opus-5.6`. Environment keys: `KILO_API_KEY`.
 - **Model Manager & Wire Descriptor**: `kiloModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts` maps `providerId: "kilo"` to base URL `https://api.kilo.ai/api/gateway` and delegates dynamic model discovery to `fetchOpenAICompatibleModels`. Associated with `openAiCompletionsDescriptor("kilo", "kilo", "https://api.kilo.ai/api/gateway")`.
 
 ## Kimi Code (`kimi-code`, `kimi-code-global`)
@@ -1290,7 +1295,7 @@ LiteLLM is an open-source AI proxy and gateway that unifies access to multiple L
 
 ### Catalog model handling
 
-- **Provider entry (`litellm`)**: `packages/catalog/src/compat/rules/providers/litellm.kdl` declares default model `claude-opus-5-5`. Environment keys: `LITELLM_API_KEY`.
+- **Provider entry (`litellm`)**: `packages/catalog/src/compat/rules/providers/litellm.kdl` declares default model `claude-opus-5-6`. Environment keys: `LITELLM_API_KEY`.
 - **Rich management endpoint discovery (`packages/catalog/src/provider-models/openai-compat.ts`)**: `fetchLiteLLMRichModels` probes `/model_group/info`, `/v2/model/info`, `/model/info`, and `/v1/model/info`. It filters sentinel placeholder IDs (`all-team-models`, `all-proxy-models`, `no-default-models`) and known task-specific modes (`audio_speech`, `audio_transcription`, `batch`, `embedding`, `guardrail`, `image_edit`, `image_generation`, `moderation`, `ocr`, `rerank`, `search`, `vector_store`, `video_generation`), while retaining null, missing, malformed, and unknown modes. It parses context limits (`max_input_tokens`), output limits (`max_output_tokens`), `supports_vision`, `supports_reasoning`, `supported_openai_params` (mapping `reasoning_effort`), and per-token pricing (`input_cost_per_token`, `output_cost_per_token`, cache read/write costs mapped to $/million tokens).
 - **Fallback discovery & display names (`packages/catalog/src/provider-models/openai-compat.ts`)**: If rich endpoints fail, discovery falls back to `/v1/models` (`fetchOpenAICompatibleModels`), applies the same mode filtering, and resolves specs against `models.dev` references. Strips reseller multiplier suffixes (e.g., `(1.5x usage)`) from display names.
 - **Compatibility overrides (`packages/catalog/src/provider-models/openai-compat.ts`)**: Hardcodes `compat.supportsStore: false` and `compat.supportsDeveloperRole: false` for all resolved models.
@@ -1303,13 +1308,13 @@ LM Studio is a local OpenAI-compatible model server running on user hardware (de
 
 Provider-specific overrides in `packages/catalog/src/compat/rules/providers/lm-studio.kdl` (more-specific selectors override provider defaults):
 
-- Provider defaults: `supportsNamedToolChoice=false`.
+- Provider defaults: `supportsNamedToolChoice=false`, `streamFirstEventTimeoutMs=0`.
 
 - **Grammar Schema Normalization**: Configures `toolSchemaFlavor: "grammar"` in catalog compat (`packages/catalog/src/compat/resolve.ts`). Tool JSON schemas are sanitized via `sanitizeSchemaForGrammar` (`packages/ai/src/utils/schema/normalize.ts`), widening bare boolean `true` or `{}` subschemas in property positions into primitive unions to avoid GBNF grammar parser failures (`Unrecognized schema: true`, issue #5914).
 
 ### Stream behavior
 
-- **Watchdog Timeout Floors**: Configures `streamFirstEventTimeoutMs: 0` (`packages/catalog/src/compat/resolve.ts`) to disable the pre-response first-event watchdog during long local model cold-loads or prompt prefills, and sets `streamIdleTimeoutMs: 300_000` (300s inter-event floor; see [Provider compat reference](./provider-compat-reference.md)) to prevent stream cancellation during slow token generation.
+- **Watchdog Timeout Floors**: The provider rule sets `streamFirstEventTimeoutMs: 0` (`stream-first-event-timeout-ms 0` in `packages/catalog/src/compat/rules/providers/lm-studio.kdl`) to disable the pre-response first-event watchdog during long local model cold-loads or prompt prefills, and the resolver sets `streamIdleTimeoutMs: 300_000` (`packages/catalog/src/compat/resolve.ts`; 300s inter-event floor; see [Provider compat reference](./provider-compat-reference.md)) to prevent stream cancellation during slow token generation.
 
 ### Auth & usage
 
@@ -1439,15 +1444,19 @@ Mistral AI provides access to Mistral, Codestral, Devstral, Ministral, and Pixtr
 - **Host Matching**: Host URL marker matching checks for `mistral.ai` (`packages/catalog/src/hosts.ts`: `mistral`).
 
 ## Modular (`modular`)
+
 Modular Cloud serves open models on an OpenAI-compatible API at `https://api.modular.com/v1`. Requests use the OpenAI Chat Completions transport (`openai-completions`).
 
 ### Special casings
+
 - **Thinking wire format**: `packages/catalog/src/compat/rules/providers/modular.kdl` uses OpenRouter's `reasoning` object for the whole provider (`thinking-format "openrouter"`), which the API accepts for every model, so a model models.dev adds later needs no rule of its own: on sends `reasoning.effort`, off sends `reasoning.enabled: false`. Two per-model overrides, as measured against the API: MiniMax M3.1 Flash takes a nested `reasoning.effort` (low through max) and always thinks, so it uses `thinking-requires-effort`. MiniMax M3 and Gemma 4 31B switch reasoning with `reasoning.enabled` and ignore effort, so they are toggle-only, with `enabled: true` sent through `when-thinking` extra-body.
 
 ### Auth & usage
+
 - **API Key Login**: `packages/catalog/src/compat/rules/auth/modular.kdl` declares a `login "api-key"` rule pointing at the Modular Console and validates the key against `https://api.modular.com/v1/models`. Environment key: `MODULAR_API_KEY`.
 
 ### Catalog model handling
+
 - **Catalog-only**: the models.dev `modular` entry (`openAiCompletionsDescriptor` in `packages/catalog/src/provider-models/openai-compat.ts`) supplies models, prices, and limits, and receives additive models.dev updates at runtime. There is no `/v1/models` discovery: that endpoint returns only ids, and it also lists models that are not sold on the shared endpoint yet.
 
 ## Moonshot (`moonshot`)
@@ -1712,12 +1721,12 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/open
 
 ### Catalog model handling
 
-- **Provider entry (`opencode-zen`)**: `packages/catalog/src/compat/rules/providers/opencode-zen.kdl` declares default model `claude-opus-5`. Environment keys: `OPENCODE_API_KEY`.
+- **Provider entry (`opencode-zen`)**: `packages/catalog/src/compat/rules/providers/opencode-zen.kdl` declares default model `claude-opus-5-6`. Environment keys: `OPENCODE_API_KEY`.
 - **Discovery replacement**: Successful authoritative discovery replaces fallback provider rows rather than retaining retired seed models.
 - **Dynamic Discovery & Base URL Normalization**: `opencodeZenModelManagerOptions` invokes `openCodeModelManagerOptions("opencode-zen", config)`, fetching dynamic OpenAI-compatible models from `https://opencode.ai/inference/v1/models` (`discoveryBaseUrl`). Models are mapped to positive `contextWindow` (`context_length`) and `maxTokens` (`max_completion_tokens`), with base URLs normalized per API type (`openCodeBaseUrlForApi` / `normalizeOpenCodeBasePath`).
 - **Zen vs Go Differences**:
    - **Base URL Root**: Console uses base path `https://opencode.ai/inference` (completions at `/inference/v1`), whereas OpenCode Go (`opencode-go`) targets `https://opencode.ai/inference/go` (completions at `/inference/go/v1`).
-   - **Default Models**: Zen defaults to `claude-opus-5`; Go defaults to `kimi-k2.7-code`.
+   - **Default Models**: Zen defaults to `claude-opus-5-6`; Go defaults to `kimi-k2.7-code`.
    - **API Resolution Overrides**: Zen (`OPENCODE_ZEN_API_RESOLUTION`) overrides `"minimax-m3"` and `"minimax-m3-free"` to `"openai-completions"`. Go (`OPENCODE_GO_API_RESOLUTION`) overrides `"minimax-m2.7"`, `"minimax-m3"`, `"minimax-m3-free"`, `"qwen3.5-plus"`, and `"qwen3.6-plus"` to `"openai-completions"` to prevent gateway 404s or XML markup leaks (#887, #1617).
    - **Model Aliasing**: Zen includes the `big-pickle` alias (DeepSeek reasoning), which is uniquely detected through the reviewed taxonomy override for DeepSeek compat policy application.
 
@@ -2299,8 +2308,8 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zai.
 ### Auth & usage
 
 - **API Key Login**: Declared in `packages/catalog/src/compat/rules/auth/zai.kdl` as a `login "api-key"` rule (`packages/ai/src/registry/engine/api-key.ts`), prompting for `ZAI_API_KEY` (dashboard `https://z.ai/manage-apikey/apikey-list`) and validating via a chat completions probe against `https://api.z.ai/api/coding/paas/v4` with model `glm-5.2`.
-- **OAuth flow & browser sign-in**: Declared in `packages/catalog/src/compat/rules/auth/zai-coding-plan.kdl` as a `login "oauth-code"` rule (`packages/ai/src/registry/engine/oauth-code.ts`) with key minting hook in `packages/ai/src/registry/oauth/zai.ts`. It initiates authorization at `https://chat.z.ai/api/oauth/authorize` with the ZCode-registered CLI redirect `http://127.0.0.1:9999/callback` (paste-code fallback) and exchanges authorization codes at `https://zcode.z.ai/api/v1/oauth/token`.
-- **Durable key minting**: `mintZaiApiKey` (`packages/ai/src/registry/oauth/zai.ts`) exchanges the short-lived OAuth token for a business token via `businessLogin` (`https://api.z.ai/api/auth/z/login`), resolves default org/project via `getCustomerInfo` (`BIZ_BASE` = `https://api.z.ai`), creates or reuses key `"oh-my-pi"` (`KEY_NAME`), and copies the secret via `/copy/${apiKey}` to output a durable 49-char `${apiKey}.${secretKey}` token saved as `storeCredentialsAs: "zai"`.
+- **OAuth flow & browser sign-in**: Declared in `packages/catalog/src/compat/rules/auth/zai-coding-plan.kdl` as a `login "oauth-code"` rule (`packages/ai/src/registry/engine/oauth-code.ts`) with the `zai-project-token` after-exchange hook in `packages/ai/src/registry/oauth/zai.ts`. It initiates authorization at `https://chat.z.ai/api/oauth/authorize` with ZCode's desktop redirect `zcode://zai-auth/callback` (paste-code fallback) and exchanges authorization codes at `https://zcode.z.ai/api/v1/oauth/token`.
+- **Project access tokens**: Z.ai retired `api_keys/copy`, so no durable key secret exists. `zaiProjectTokenHook` exchanges the OAuth token for a biz token via `businessLogin` (`https://api.z.ai/api/auth/z/login`); `issueProjectToken` resolves the default org/project via `getCustomerInfo` (`BIZ_BASE` = `https://api.z.ai`), reuses or creates key `"oh-my-pi"` (`KEY_NAME`, matched by name only, created with `usageScene: 1`), and POSTs `{clientType: "zcode", clientVersion}` to `…/api_keys/{apiKey}/access_tokens`. The token is stored as `access` (expiring after `expiresIn`), the biz token as `refresh`, under `zai`. Refresh dispatches on the stored provider, so `zai` declares `refresh hook="zai-project-token"`, which reissues from the biz token. A rejected biz token (HTTP 401 or envelope `code: 401`) and pre-project-token logins (no biz token) fail definitively; a same-name key without an ID fails instead of creating a duplicate.
 - **Usage & quota fetcher**: `fetchZaiUsage` / `zaiUsageProvider` (`packages/ai/src/usage/zai.ts`) queries `QUOTA_PATH` (`/api/monitor/usage/quota/limit`) on `DEFAULT_ENDPOINT` (`https://api.z.ai`) with direct key authorization. `parseLimitItem` parses `TOKENS_LIMIT` into token quotas (`zai:tokens:<window>`), `TIME_LIMIT` into request quotas (`zai:requests:<window>` or `zai:features:zread:<window>` when `isZaiFeatureRequestLimit` matches), and `CREDIT_LIMIT` into credit quotas (`zai:credits:<window>`, unit `credits`) for the credit-based GLM Coding Plan (e.g. 12k credits / 5h + 60k credits / week; `usage` is the allotment, `currentValue` the spend). The payload's `data.level` (e.g. `"lite"`, `"pro"`, `"max"`) is surfaced as `metadata.planType`. `buildZaiWindow` maps time units to 1h, 1d, 1mo, or 1w windows, and optionally fetches `MODEL_USAGE_PATH` (`/api/monitor/usage/model-usage`).
 - **Credential ranking**: `zaiRankingStrategy` (`packages/ai/src/usage/zai.ts`, registered in `packages/ai/src/auth-storage.ts`) ranks request limits via `rankZaiRequestLimits` (falling back to the full credential limit set — tokens/requests/credits — when no request quotas exist), selecting primary 5-hour and secondary weekly quota windows.
 
@@ -2462,7 +2471,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 
 ### Catalog model handling
 
-- **Provider entry (`commandcode`)**: `packages/catalog/src/compat/rules/providers/commandcode.kdl` declares default model `claude-sonnet-5`. Environment keys: `COMMAND_CODE_API_KEY`, `COMMANDCODE_API_KEY`. Model management permits unauthenticated access.
+- **Provider entry (`commandcode`)**: `packages/catalog/src/compat/rules/providers/commandcode.kdl` declares default model `claude-sonnet-5-6`. Environment keys: `COMMAND_CODE_API_KEY`, `COMMANDCODE_API_KEY`. Model management permits unauthenticated access.
 - **Discovery replacement**: Successful authoritative discovery replaces fallback provider rows rather than retaining retired seed models.
 - **Authored seeds**: `typesafe/jev`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows.
 - Runtime manager: `commandCodeModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
@@ -2566,6 +2575,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 ## Scaleway (`scaleway`)
 
 ### Special casings
+
 - Chat discovery uses `openai-completions` at `https://api.scaleway.ai/v1` (fr-par serverless Generative APIs). `/v1/models` returns bare ids with no capability metadata, so the documented catalog is an authored seed in `packages/catalog/src/compat/rules/providers/scaleway.kdl` (`bundle="always" precedence="seed"`): it is the bundle in every regeneration and the reference live rows merge names, modalities, prices, and limits from. Discovery is authoritative (`dynamic-models-authoritative`), so a successful fetch prunes retired rows (`glm-5.2` routes to `glm-5.3` after 2026-11-16), and `skip-cross-provider-reference-fills` keeps same-id rows on other hosts (zai serves `glm-5.3` at 1M/131k) out of the bundle.
 - The roster interleaves non-chat SKUs (transcription `whisper-`, embeddings `qwen3-embedding-`/`bge-`, OCR `lightonocr-`); exclusion prefixes in `runtime/behavior.kdl` keep them out of the chat model list. `gpt-oss-120b` is excluded too: Scaleway's Chat Completions route does not support its tool calling (Scaleway recommends the Responses API for it).
 - Reasoning traces stream back on the message `reasoning` field; the shared OpenAI-completions transport already parses both shapes. Verified wire quirk: `glm-5.3` at effort `low` genuinely emits no reasoning trace on Scaleway — a serving behavior, not a parsing gap.
@@ -2573,13 +2583,39 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 - Prices are EUR/Mtok list rates converted at the 2026-10-21 ECB reference rate (1 EUR = 1.1234 USD); cache rates Scaleway does not publish surface as `0`. Context and output caps read the documented "k" as 1,000 tokens so a serverless cap is never overstated (`glm-5.3`: 256,000 / 16,000).
 
 ### Auth & usage
+
 - Login kind `api-key` is declared in `packages/catalog/src/compat/rules/auth/scaleway.kdl`. Environment keys: `SCW_SECRET_KEY`, then legacy `SCW_API_KEY`. Validation uses `models-endpoint`: `/v1/models` answers 401 without a bearer key and 403 to a rejected one (verified 2026-10-21), so the probe rejects bad keys and bills nothing.
 
 ### Catalog model handling
+
 - **Provider entry (`scaleway`)**: `packages/catalog/src/compat/rules/providers/scaleway.kdl` declares default model `glm-5.3`. Environment keys: `SCW_SECRET_KEY`, then `SCW_API_KEY`.
 - **Thinking controls**: every reasoning card documents `none` as its off value, so thinking-off sends `reasoning_effort: "none"`; omitting the field falls back to the server default (`medium`) and keeps reasoning on. GLM 5.3/5.2 diverge from the lineage glob in `classes/glm.kdl` (thinking cannot be disabled): exact-id `priority=20` residues outrank it so the Scaleway cards keep their `none` tier. Qwen 3.8 keeps its native `xhigh` tier; Mistral Medium 3.5 documents `high` only (its server default `medium` is not a valid tier, so the omp default pins `high`). Ladders are cascade rules, not seed thinking, so bare discovered rows without a bundled reference still get them.
 - **Modalities**: image input follows Scaleway's model table: DeepSeek V4.1 Flash, Qwen 3.8/3.6/3.5, Gemma 4, Mistral Medium 3.5, and Mistral Small 3.2 take images; GLM, DeepSeek V4 Flash 0731, Qwen3 235B Instruct, and Llama 3.3 are text-only.
 - Runtime manager: `scalewayModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
+
+## Sarvam (`sarvam`)
+
+### Special casings
+- Chat uses `openai-completions` at `https://api.sarvam.ai/v2` (Sarvam Token Factory). `/v2/models` is public and lists Provisioned Throughput rows (`access: "provisioned"`, which need a dedicated deployment) and non-chat rows (`type: "decision"`, `"embedding"`) beside the serverless chat models; discovery keeps only `type: "chat"` rows with `access: "standard"`. The kept roster is authoritative (`dynamic-models-authoritative`), and each row's `modalities.input` is authoritative for image input. The authored seed in `packages/catalog/src/compat/rules/providers/sarvam.kdl` (`bundle="always" precedence="seed"`) carries names, prices and limits, since `/v2/models` publishes no prices or output caps.
+- `sarvam-105b-conversations` is excluded in `runtime/behavior.kdl`: a voice-agent variant with a 32K window and reasoning always off, too small for a coding session's system prompt and tools.
+- Model ids drop the dash or dot from their version (`glm5.3`, `deepseekv4.1-flash-1017`, `deepseekv4.1-flash-1214`, `qwen38-27b`, `gemma4`). Taxonomy overrides classify them as GLM 5.3 (Flash), DeepSeek V4.1 Flash, Qwen 3.8 and Gemma 4; without them `qwen38-27b` reads as Qwen revision 38 and the DeepSeek ids stay unclassified.
+- Reasoning traces come back on `reasoning_content`; Qwen 3.8 streams them on `reasoning` instead (its non-streaming replies carry both). Assistant tool-call turns replay without their reasoning, and usage reports cached prompt tokens in `prompt_tokens_details.cached_tokens`.
+- Prices are INR rates converted at ₹94 per USD, the rate Sarvam's pricing page uses for its USD view; `sarvam-105b`, `deepseekv4.1-flash-1017` (standard) and `deepseekv4.1-flash-1214` are at introductory rates through 31 Dec 2026. Sarvam bills no cache writes. Every model takes a 32,768-token `max_completion_tokens`, the bundled output cap, except `sarvam-105b` at 16,384: its tokenizer counts about 1.76x the chars/4 estimate, so a 32K reserve lets a large file read overflow its 128K window.
+- The cache namespace follows the configured endpoint only: the roster does not vary by key, but a proxy publishes its own.
+- `gemma4` carries the conversation id in `x-session-affinity` (KDL `session-header`), so a session's turns route together and reuse cached prompt context. `prompt_cache_key` is not sent to any Sarvam model.
+
+### Auth & usage
+- Login kind `api-key` is declared in `packages/catalog/src/compat/rules/auth/sarvam.kdl`. Environment key: `SARVAM_API_KEY`. `/v2/models` answers 200 with any key or none, so login validates with a one-token `sarvam-105b` chat completion; a bad key gets 403 `invalid_api_key_error` (verified 2026-12-15).
+
+### Catalog model handling
+- **Provider entry (`sarvam`)**: default model `sarvam-105b`.
+- **Thinking controls** (verified live on Chat Completions, 2026-12-15):
+  - `sarvam-105b`: low/medium/high; off sends `reasoning_effort: "none"`.
+  - `glm5.3`, `glm5.3-flash`: low/high/max only (minimal, medium, xhigh and `none` return 400). Reasoning cannot be disabled, so off sends the lowest tier.
+  - `deepseekv4.1-flash-1017`, its `-interactive` lane and `deepseekv4.1-flash-1214`: the Flash lineage's low/high/max; off sends `none`.
+  - `qwen38-27b`: Sarvam rejects Qwen's native `enable_thinking` with 400, so the `qwen` class uses `reasoning_effort` (`thinking-format "openai"`). The model thinks by default, `none` turns it off, and the other efforts do not change the thinking, so the ladder is a single `high` tier.
+  - `gemma4`: reasons only when an effort is set (low/high/max); `none` keeps it off. `/v2/models` publishes no `reasoning` block for it, so `thinking-upgrade-neutral` keeps a bare discovered row reasoning-capable.
+- Runtime manager: `sarvamModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
 
 ## SingularityAPI (`singularityapi-dev`)
 
@@ -2613,6 +2649,25 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 - **Discovery replacement**: Successful authoritative discovery replaces fallback provider rows rather than retaining retired seed models.
 - Runtime manager: `singularityApiTechModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
 
+## SubQ (`subq`)
+
+### Special casings
+
+- Savant chat models use `openai-completions` at `https://api.subq.ai/v1`. The host fixes temperature at 1, always reasons, returns its trace on `message.reasoning`, and takes `reasoning_effort` values `low`, `high`, and `max` (`minimal`/`medium`/`xhigh` are aliases). Sampling controls and forced tool choice are off.
+- The reasoning trace is an encrypted `rt1.<version>.<base64>` payload, and `subq.kdl` sets `encrypted-reasoning-trace` (`encryptedReasoningTrace` in compat): a reasoning run (one field's reasoning up to the answer, a tool call, or the stream's end) is a trace only when its whole text matches, as in SubQ's own SDK. Traces are held out of thinking text, stored as redacted thinking, and replayed on the reasoning field, one per turn.
+- Snap decision models use `subq-systemone` at `POST https://api.subq.ai/v1/systemone`: the System One body with top-level images as `{ mediaType, base64 }` objects. Snap 1.3 and later take 16 images and 256 questions; the retired ids it routes keep 4 images and 128 questions.
+
+### Auth & usage
+
+- Login kind `api-key` is declared in `packages/catalog/src/compat/rules/auth/subq.kdl`. Environment keys: `SUBQ_API_KEY`. Validation uses `systemone` against `subq-snap-latest` because `GET /v1/models` is public and a models-endpoint probe would accept any string.
+
+### Catalog model handling
+
+- **Provider entry (`subq`)**: `packages/catalog/src/compat/rules/providers/subq.kdl` declares default model `subq-savant-1.4`. Environment keys: `SUBQ_API_KEY`.
+- **Authored seeds**: `subq-savant-1.4`, `subq-savant-latest`, `subq-snap-1.3`, `subq-snap-latest`; bundle policy `always`. Snap rows carry no output budget because decisions return typed answers, not completion tokens.
+- **Discovery**: `GET /v1/models` lists the key-scoped roster. `api-routes provider="subq"` in `runtime/behavior.kdl` sends `subq-snap-*` to `subq-systemone`; a successful keyed fetch is authoritative for the APIs it covers. A configured `providers.subq.baseUrl` moves discovery and every row, with Snap rooted beside the chat endpoint's `/v1`.
+- Runtime manager: `subqModelManagerOptions` in `packages/catalog/src/provider-models/special.ts`.
+
 ## TypeSafe (`typesafe`)
 
 ### Special casings
@@ -2626,7 +2681,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 ### Catalog model handling
 
 - **Provider entry (`typesafe`)**: `packages/catalog/src/compat/rules/providers/typesafe.kdl` declares default model `jev-1.14.0`. Environment keys: `TYPESAFE_API_KEY`.
-- **Authored seeds**: `jev-1.14.0`, `jev-latest`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows. Live discovery lists only aliases, so seeded ids it omits are kept beside the discovered rows.
+- **Authored seeds**: `jev-1.14.0`, `jev-1.16.0`, `jev-latest`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows. Live discovery lists only aliases, so seeded ids it omits are kept beside the discovered rows.
 - Runtime manager: `typesafeModelManagerOptions` in `packages/catalog/src/provider-models/special.ts`.
 
 ## Cloudflare Workers AI (`cloudflare-workers-ai`)

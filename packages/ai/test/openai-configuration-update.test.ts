@@ -235,6 +235,35 @@ describe("openai-codex configuration_update", () => {
 		expect(shape(parentNext.input)).toEqual(["user", update("medium"), "user", "user"]);
 	});
 
+	it("reads the parent's updates from its own provider state when the side request keeps a separate one", async () => {
+		const model = createCodexModel("gpt-6-astra");
+		const parentState = new Map<string, ProviderSessionState>();
+		const parent = { apiKey: "token", sessionId: "astra-parent", providerSessionState: parentState };
+		await buildTransformedCodexRequestBody(model, turnContext([firstUser]), { ...parent, reasoning: "high" });
+		await buildTransformedCodexRequestBody(model, turnContext([firstUser, firstAssistant, secondUser]), {
+			...parent,
+			reasoning: "medium",
+		});
+		const sidePrompt = { role: "user" as const, content: "side", timestamp: 5 };
+		const history = [firstUser, firstAssistant, secondUser, secondAssistant, sidePrompt];
+		const side = {
+			apiKey: "token",
+			sessionId: "capture",
+			parentSessionId: "astra-parent",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+			reasoning: "medium" as const,
+		};
+		const detached = await buildTransformedCodexRequestBody(model, turnContext(history), side);
+		const linked = await buildTransformedCodexRequestBody(model, turnContext(history), {
+			...side,
+			parentProviderSessionState: parentState,
+		});
+		// Without the parent's state the request baselines at its own effort, diverging from the cached prefix.
+		expect(detached.reasoning?.effort).toBe("medium");
+		expect(linked.reasoning?.effort).toBe("high");
+		expect(shape(linked.input)).toEqual(["user", update("medium"), "user", "user"]);
+	});
+
 	it("keeps a minimized side request at the requested effort when the parent has no baseline", async () => {
 		// Lowering the request-level effort would forfeit the cached prefix.
 		const body = await buildTransformedCodexRequestBody(createCodexModel("gpt-6-astra"), turnContext([firstUser]), {

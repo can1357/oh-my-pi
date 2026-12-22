@@ -70,17 +70,33 @@ function unavailable(error: unknown): undefined {
 	return undefined;
 }
 
+// Untraced presentations by options and script: a card refreshes far more often than its streamed command grows.
+const SCRIPT_FRAMES = 32;
+const scriptFrames = new Map<string, ShellVizPresentation | undefined>();
+
 /** Present the command before its run has produced a trace. */
 export function presentShellScript(
 	script: string,
 	preferences: ShellVizPreferences,
 	streaming: boolean,
 ): ShellVizPresentation | undefined {
-	try {
-		return readShellPresentation(new RunTrace(script), preferences, undefined, undefined, streaming);
-	} catch (error) {
-		return unavailable(error);
+	const key = `${JSON.stringify(shellPresentationOptions(preferences, undefined, false, streaming))}\u0000${script}`;
+	if (scriptFrames.has(key)) {
+		const frame = scriptFrames.get(key);
+		// Most recently used last.
+		scriptFrames.delete(key);
+		scriptFrames.set(key, frame);
+		return frame;
 	}
+	let frame: ShellVizPresentation | undefined;
+	try {
+		frame = readShellPresentation(new RunTrace(script), preferences, undefined, undefined, streaming);
+	} catch (error) {
+		frame = unavailable(error);
+	}
+	if (scriptFrames.size >= SCRIPT_FRAMES) scriptFrames.delete(scriptFrames.keys().next().value!);
+	scriptFrames.set(key, frame);
+	return frame;
 }
 
 /**
