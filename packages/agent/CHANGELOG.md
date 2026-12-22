@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Model requests no longer wait for an extra event-loop turn when subscribers have caught up ([#22674](https://github.com/can1357/oh-my-pi/pull/22674) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Fixed

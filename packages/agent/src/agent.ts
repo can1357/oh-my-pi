@@ -1,6 +1,7 @@
 /** Agent class that uses the agent-loop directly.
  * No transport abstraction - calls streamSimple via the loop.
  */
+import * as timers from "node:timers/promises";
 import { isPromise } from "node:util/types";
 import {
 	type ApiKey,
@@ -409,6 +410,15 @@ interface QueuedMessageClaim {
 	controller: AbortController;
 }
 
+/** A run starts with `agent_start` in the stream. Each `turn_end` also follows all
+ * the tool events whose listeners can change the next request's prompt or tools. */
+class ListenerDelivery {
+	pending = 1;
+	settled = () => {
+		this.pending--;
+	};
+}
+
 export class Agent {
 	#state: AgentState = {
 		systemPrompt: [],
@@ -424,6 +434,7 @@ export class Agent {
 	};
 	#tokenizer = new Tokenizer(this.#state.model);
 	#listeners = new Set<(e: AgentEvent) => void>();
+	#listenerDelivery?: ListenerDelivery;
 	#queueListeners = new Set<() => void>();
 	#pauseListeners = new Set<(paused: boolean) => void>();
 	#abortController?: AbortController;
@@ -1202,6 +1213,11 @@ export class Agent {
 		return context;
 	}
 
+	/**
+	 * Apply changes for the next model request synchronously or return the promise that applies them.
+	 * The agent gives pending listeners one event-loop turn but does not await them or track detached work.
+	 * Use {@link Agent.addBeforeModelCallHook} for async changes that must finish before dispatch.
+	 */
 	subscribe(fn: (e: AgentEvent) => void): () => void {
 		this.#listeners.add(fn);
 		return () => this.#listeners.delete(fn);
@@ -2294,6 +2310,8 @@ export class Agent {
 			return refreshToolChoiceForActiveTools(options?.toolChoice, this.#state.tools);
 		};
 
+		const delivery = new ListenerDelivery();
+		this.#listenerDelivery = delivery;
 		let requestModel: Model | undefined;
 		// The wire head taken with the system prompt and executable roster before each model call, so a
 		// roster change during the request's awaited preparation cannot pair a new declaration with them.
@@ -2329,8 +2347,9 @@ export class Agent {
 			getToolContext: this.#getToolContext,
 			syncContextBeforeModelCall: async (context, signal) => {
 				await this.#runBeforeModelCallHooks(signal, context);
-				if (this.#listeners.size > 0) {
-					await Bun.sleep(0);
+				// Queue behind subscriber immediates. A zero-delay timer can fire first, and awaiting the listener can deadlock.
+				if (this.#listeners.size > 0 && delivery.pending > 0) {
+					await timers.setImmediate();
 				}
 				context.systemPrompt = this.#state.systemPrompt;
 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
@@ -2392,6 +2411,7 @@ export class Agent {
 			onHarmonyLeak: this.#onHarmonyLeak,
 			onTurnEnd: (messages, signal, context) => this.#onTurnEnd?.(messages, signal, context),
 			onTurnEndEmitted: () => {
+				delivery.pending++;
 				requestModel = undefined;
 			},
 			onPauseChange: paused => {
@@ -2527,6 +2547,7 @@ export class Agent {
 
 				// Emit to listeners
 				this.#emit(event);
+				if (event.type === "agent_start" || event.type === "turn_end") delivery.settled();
 			}
 
 			// Handle any remaining partial message
@@ -2687,6 +2708,7 @@ export class Agent {
 			this.#restoreUndeliveredQueuedMessages(loopAbortController);
 			resolveRun?.();
 			if (this.#detachController === detachController) this.#detachController = undefined;
+			if (this.#listenerDelivery === delivery) this.#listenerDelivery = undefined;
 			if (this.#abortController === loopAbortController) {
 				this.#state.isStreaming = false;
 				this.#state.streamMessage = null;
@@ -2711,11 +2733,16 @@ export class Agent {
 	}
 
 	#emit(e: AgentEvent) {
+		const delivery = this.#listenerDelivery;
 		for (const listener of this.#listeners) {
 			try {
 				const result = listener(e) as unknown;
 				if (isPromise(result)) {
-					result.catch(error => logger.warn("Agent listener rejected", { event: e.type, error }));
+					if (delivery) delivery.pending++;
+					result.then(delivery?.settled, error => {
+						delivery?.settled();
+						logger.warn("Agent listener rejected", { event: e.type, error });
+					});
 				}
 			} catch (error) {
 				logger.warn("Agent listener threw", { event: e.type, error });
