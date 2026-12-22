@@ -37,6 +37,7 @@ describe("PrefixEpochGuard", () => {
 		const input = [{ role: "user", content: "turn 1" }];
 
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 1,
 			body: { ...baseBody, input, store: true, max_output_tokens: 4096 },
@@ -45,6 +46,7 @@ describe("PrefixEpochGuard", () => {
 		expect(Object.isFrozen(input)).toBe(false);
 
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 1,
 			body: {
@@ -69,15 +71,23 @@ describe("PrefixEpochGuard", () => {
 
 		// Turn 1 forces a single tool on a host without named tool_choice.
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 1,
 			body: { ...baseBody, tool_choice: "required", tools: [baseBody.tools[0]] },
 			role: "main",
 		});
 		// Turn 2 sends the full tool roster: commits cleanly without spurious drift.
-		guard.observe({ modelKey: "openai:gpt-6-luna", epoch: 1, body: baseBody, role: "main" });
+		guard.observe({
+			api: "openai-responses",
+			modelKey: "openai:gpt-6-luna",
+			epoch: 1,
+			body: baseBody,
+			role: "main",
+		});
 		// `/btw` fork with `tools: false` sends empty tools and `tool_choice: "none"`.
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 1,
 			body: { ...baseBody, tools: [], tool_choice: "none" },
@@ -87,6 +97,7 @@ describe("PrefixEpochGuard", () => {
 
 		// Turn 3 mutates the full tool roster without an epoch bump: caught.
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 1,
 			body: { ...baseBody, tools: [{ type: "function", name: "bash", parameters: {} }] },
@@ -99,8 +110,15 @@ describe("PrefixEpochGuard", () => {
 		const drifts = spyDrifts();
 		const guard = new PrefixEpochGuard();
 
-		guard.observe({ modelKey: "openai:gpt-6-luna", epoch: 1, body: baseBody, role: "main" });
 		guard.observe({
+			api: "openai-responses",
+			modelKey: "openai:gpt-6-luna",
+			epoch: 1,
+			body: baseBody,
+			role: "main",
+		});
+		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 1,
 			body: { ...baseBody, instructions: "mutated prompt" },
@@ -108,6 +126,7 @@ describe("PrefixEpochGuard", () => {
 		});
 		// Subsequent turn carrying the already-reported mutated root does not spam duplicate drifts.
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 1,
 			body: { ...baseBody, instructions: "mutated prompt", input: [{ role: "user", content: "turn 3" }] },
@@ -115,6 +134,7 @@ describe("PrefixEpochGuard", () => {
 		});
 		// A sanctioned epoch transition commits a new root cleanly.
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 2,
 			body: { ...baseBody, instructions: "new epoch prompt" },
@@ -135,8 +155,15 @@ describe("PrefixEpochGuard", () => {
 			additional_tools: [],
 			input: [{ role: "user", content: "hi" }],
 		};
-		guard.observe({ modelKey: "openai-codex:gpt-6-luna", epoch: 1, body: body1, role: "main" });
 		guard.observe({
+			api: "openai-codex-responses",
+			modelKey: "openai-codex:gpt-6-luna",
+			epoch: 1,
+			body: body1,
+			role: "main",
+		});
+		guard.observe({
+			api: "openai-codex-responses",
 			modelKey: "openai-codex:gpt-6-luna",
 			epoch: 1,
 			body: { ...body1, additional_tools: [{ type: "function", name: "grep" }] },
@@ -150,19 +177,28 @@ describe("PrefixEpochGuard", () => {
 		const guard = new PrefixEpochGuard();
 
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 1,
 			body: { ...baseBody, instructions: "unrelated fork" },
 			role: "fork",
 		});
-		guard.observe({ modelKey: "openai:gpt-6-luna", epoch: 1, body: baseBody, role: "main" });
 		guard.observe({
+			api: "openai-responses",
+			modelKey: "openai:gpt-6-luna",
+			epoch: 1,
+			body: baseBody,
+			role: "main",
+		});
+		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 1,
 			body: { ...baseBody, store: false, input: [...baseBody.input, { type: "compaction_trigger" }] },
 			role: "fork",
 		});
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 1,
 			body: {
@@ -175,6 +211,138 @@ describe("PrefixEpochGuard", () => {
 		});
 		expect(drifts()).toEqual([
 			{ modelKey: "openai:gpt-6-luna", epoch: 1, role: "fork", changedKeys: ["instructions"] },
+		]);
+	});
+
+	test("guards anthropic-messages roots: allows transient fields, forced-tool deferral, and /btw omitted tools; catches system/tools/thinking drift", () => {
+		const drifts = spyDrifts();
+		const guard = new PrefixEpochGuard();
+		const messages = [{ role: "user", content: "turn 1" }];
+		const fullTools = [
+			{ name: "read", input_schema: { type: "object" } },
+			{ name: "bash", input_schema: { type: "object" }, cache_control: { type: "ephemeral" } },
+		];
+		const billing = (turn: string) => ({
+			type: "text",
+			text: `x-anthropic-billing-header: cc_version=2.1.0; cc_entrypoint=cli; cch=${turn};`,
+		});
+		const baseAnthropic = {
+			model: "claude-sonnet-4-6",
+			system: [billing("00001"), { type: "text", text: "sys v1", cache_control: { type: "ephemeral" } }],
+			tools: fullTools,
+			thinking: { type: "adaptive" },
+			tool_choice: { type: "auto" },
+			max_tokens: 8192,
+			metadata: { user_id: "u1" },
+			output_config: { effort: "high", task_budget: { total: 50000, remaining: 49000 } },
+			messages,
+			stream: true,
+		};
+
+		// Turn 1 forced-tool turn suppresses thinking and narrows tools: defers baseline commit cleanly.
+		guard.observe({
+			api: "anthropic-messages",
+			modelKey: "anthropic:claude-sonnet-4-6",
+			epoch: 1,
+			body: {
+				...baseAnthropic,
+				tools: [fullTools[1]],
+				thinking: undefined,
+				tool_choice: { type: "tool", name: "bash" },
+			},
+			role: "main",
+		});
+		expect(Object.isFrozen(messages)).toBe(false);
+
+		// Turn 2 unforced main turn commits full tools and thinking; varying transient fields produce zero drift.
+		guard.observe({
+			api: "anthropic-messages",
+			modelKey: "anthropic:claude-sonnet-4-6",
+			epoch: 1,
+			body: baseAnthropic,
+			role: "main",
+		});
+		guard.observe({
+			api: "anthropic-messages",
+			modelKey: "anthropic:claude-sonnet-4-6",
+			epoch: 1,
+			body: {
+				...baseAnthropic,
+				system: [billing("00002"), { type: "text", text: "sys v1", cache_control: { type: "ephemeral" } }],
+				max_tokens: 16384,
+				metadata: { user_id: "u2" },
+				output_config: { effort: "medium", task_budget: { total: 50000, remaining: 42000 } },
+				context_management: { edits: [{ type: "clear_thinking_20251015", keep: "all" }] },
+				compaction: { type: "summarize" },
+				anthropic_beta: ["compact-2026-01-12"],
+				messages: [...messages, { role: "assistant", content: "ok" }],
+			},
+			role: "main",
+		});
+		// `/btw` fork omits `tools` entirely on Anthropic: exempt on tools, still checked on system/thinking.
+		guard.observe({
+			api: "anthropic-messages",
+			modelKey: "anthropic:claude-sonnet-4-6",
+			epoch: 1,
+			body: {
+				model: baseAnthropic.model,
+				system: baseAnthropic.system,
+				thinking: baseAnthropic.thinking,
+				messages,
+				stream: true,
+			},
+			role: "fork",
+		});
+		// Mid-epoch forced-tool turn suppresses thinking and narrows tools without clobbering baseline.
+		guard.observe({
+			api: "anthropic-messages",
+			modelKey: "anthropic:claude-sonnet-4-6",
+			epoch: 1,
+			body: {
+				...baseAnthropic,
+				tools: [fullTools[0]],
+				thinking: undefined,
+				tool_choice: { type: "any" },
+			},
+			role: "main",
+		});
+		expect(drifts()).toHaveLength(0);
+
+		// Unsanctioned mid-epoch drift on tools with `{ type: "auto" }` (must NOT be treated as forced tool_choice!).
+		guard.observe({
+			api: "anthropic-messages",
+			modelKey: "anthropic:claude-sonnet-4-6",
+			epoch: 1,
+			body: { ...baseAnthropic, tools: [fullTools[0]], tool_choice: { type: "auto" } },
+			role: "main",
+		});
+		// Unsanctioned mid-epoch drift on system and thinking.
+		guard.observe({
+			api: "anthropic-messages",
+			modelKey: "anthropic:claude-sonnet-4-6",
+			epoch: 1,
+			body: {
+				...baseAnthropic,
+				tools: [fullTools[0]],
+				system: [{ type: "text", text: "sys mutated", cache_control: { type: "ephemeral" } }],
+				thinking: { type: "disabled" },
+			},
+			role: "main",
+		});
+		// Sanctioned epoch bump commits a fresh Anthropic root cleanly.
+		guard.observe({
+			api: "anthropic-messages",
+			modelKey: "anthropic:claude-sonnet-4-6",
+			epoch: 2,
+			body: {
+				...baseAnthropic,
+				system: [{ type: "text", text: "sys epoch 2", cache_control: { type: "ephemeral" } }],
+			},
+			role: "main",
+		});
+		expect(drifts()).toEqual([
+			{ modelKey: "anthropic:claude-sonnet-4-6", epoch: 1, role: "main", changedKeys: ["tools"] },
+			{ modelKey: "anthropic:claude-sonnet-4-6", epoch: 1, role: "main", changedKeys: ["system", "thinking"] },
 		]);
 	});
 });
@@ -454,6 +622,7 @@ describe("AgentSession.prepareConversationRequest PrefixEpochGuard wiring", () =
 
 		// 1. Forced-tool turn 1 followed by a full-roster fork before any unforced turn: no false warning.
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 1,
 			body: {
@@ -465,6 +634,7 @@ describe("AgentSession.prepareConversationRequest PrefixEpochGuard wiring", () =
 			role: "main",
 		});
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 1,
 			body: { model: "gpt-6-luna", instructions: "sys", tools: fullTools },
@@ -474,12 +644,14 @@ describe("AgentSession.prepareConversationRequest PrefixEpochGuard wiring", () =
 
 		// 2. Unforced turn adopts fullTools; a later forced-tool turn drifting on instructions keeps fullTools in baseline.
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 1,
 			body: { model: "gpt-6-luna", instructions: "sys", tools: fullTools },
 			role: "main",
 		});
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 1,
 			body: {
@@ -494,6 +666,7 @@ describe("AgentSession.prepareConversationRequest PrefixEpochGuard wiring", () =
 		expect(warnSpy.mock.calls[0]?.[1]).toMatchObject({ changedKeys: ["instructions"] });
 		// Next normal turn with fullTools and "mutated" produces zero extra warning.
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 1,
 			body: { model: "gpt-6-luna", instructions: "mutated", tools: fullTools },
@@ -503,12 +676,14 @@ describe("AgentSession.prepareConversationRequest PrefixEpochGuard wiring", () =
 
 		// 3. Genuinely tool-less unforced turn 1 followed by a tooled turn 2 warns on `tools`.
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 2,
 			body: { model: "gpt-6-luna", instructions: "sys" },
 			role: "main",
 		});
 		guard.observe({
+			api: "openai-responses",
 			modelKey: "openai:gpt-6-luna",
 			epoch: 2,
 			body: { model: "gpt-6-luna", instructions: "sys", tools: fullTools },
@@ -516,5 +691,102 @@ describe("AgentSession.prepareConversationRequest PrefixEpochGuard wiring", () =
 		});
 		expect(warnSpy).toHaveBeenCalledTimes(2);
 		expect(warnSpy.mock.calls[1]?.[1]).toMatchObject({ changedKeys: ["tools"] });
+	});
+
+	test("prepareConversationRequest wires PrefixEpochGuard for anthropic-messages models", async () => {
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const model = buildModel({
+			id: "claude-sonnet-4-6",
+			name: "Claude Sonnet 4.6",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl: "https://api.anthropic.com",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+			contextWindow: 200_000,
+			maxTokens: 16_384,
+		});
+		const { session } = h.create({
+			model,
+			systemPrompt: ["base system prompt"],
+			settings: { "compaction.enabled": false, "todo.enabled": false },
+		});
+		const context = { messages: [{ role: "user" as const, content: "hi", timestamp: 1 }] };
+		const system = [{ type: "text", text: "sys v1", cache_control: { type: "ephemeral" } }];
+		const tools = [{ name: "read", input_schema: { type: "object" } }];
+
+		const main = session.prepareConversationRequest(model, context, { sessionId: session.sessionId });
+		expect(main.options.cursorRole).toBe("main");
+		expect(main.options.onPayload).toBeDefined();
+
+		await main.options.onPayload?.(
+			{
+				model: model.id,
+				system,
+				tools,
+				thinking: { type: "adaptive" },
+				tool_choice: { type: "auto" },
+				max_tokens: 8192,
+				messages: [{ role: "user", content: "turn 1" }],
+				stream: true,
+			},
+			model,
+		);
+		// Fork (/btw) omitting tools does not warn or overwrite main root.
+		const fork = session.prepareConversationRequest(model, context, {
+			sessionId: `${session.sessionId}:btw`,
+			parentSessionId: session.sessionId,
+		});
+		expect(fork.options.cursorRole).toBe("fork");
+		await fork.options.onPayload?.(
+			{
+				model: model.id,
+				system,
+				thinking: { type: "adaptive" },
+				max_tokens: 4096,
+				messages: [{ role: "user", content: "btw" }],
+				stream: true,
+			},
+			model,
+		);
+		expect(warnSpy).not.toHaveBeenCalled();
+
+		// Unsanctioned mid-epoch system mutation warns once.
+		await main.options.onPayload?.(
+			{
+				model: model.id,
+				system: [{ type: "text", text: "sys drifted", cache_control: { type: "ephemeral" } }],
+				tools,
+				thinking: { type: "adaptive" },
+				tool_choice: { type: "auto" },
+				max_tokens: 8192,
+				messages: [{ role: "user", content: "turn 2" }],
+				stream: true,
+			},
+			model,
+		);
+		expect(warnSpy).toHaveBeenCalledTimes(1);
+		expect(warnSpy.mock.calls[0]?.[1]).toMatchObject({
+			role: "main",
+			changedKeys: ["system"],
+		});
+
+		// Sanctioned epoch bump accepts a new system prompt with zero warning.
+		session.noteProviderLatch({ provider: model.provider, modelId: model.id, api: model.api, name: "test-fold" });
+		await main.options.onPayload?.(
+			{
+				model: model.id,
+				system: [{ type: "text", text: "sys epoch 2", cache_control: { type: "ephemeral" } }],
+				tools,
+				thinking: { type: "adaptive" },
+				tool_choice: { type: "auto" },
+				max_tokens: 8192,
+				messages: [{ role: "user", content: "turn 3" }],
+				stream: true,
+			},
+			model,
+		);
+		expect(warnSpy).toHaveBeenCalledTimes(1);
 	});
 });
