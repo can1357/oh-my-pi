@@ -9,6 +9,7 @@ import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { TtsrMatchContext, TtsrOutput } from "../export/ttsr";
+import type { RecoveredPath } from "../tools/earlier-calls";
 import { resolveToCwd } from "../tools/path-utils";
 
 /** Tool surface TTSR reads: identity plus the optional matcher hooks. */
@@ -230,18 +231,20 @@ export class TtsrToolInspector {
 
 	/**
 	 * `output` once the call's `recovered` files are known: one about a path the edit recovers to another file also
-	 * matches as that file, which its subject then names, masked by `sanitizeText`.
+	 * matches as that file, which its subject then names, masked by `sanitizeText`. One about a path whose file could
+	 * not be determined matches every path glob.
 	 */
 	withRecoveredFiles(
 		{ output, judged }: GateOutput,
-		recovered: readonly { path: string; file: string }[],
+		recovered: readonly RecoveredPath[],
 		sanitizeText: ((text: string) => string) | undefined,
 	): GateOutput {
 		const filePaths = output.context.filePaths ?? [];
-		const files = recovered
-			.filter(({ path }) => this.#normalizePathCandidates(path).some(candidate => filePaths.includes(candidate)))
-			.map(({ file }) => file);
-		if (files.length === 0) return { output, judged };
+		const own = recovered.filter(({ path }) =>
+			this.#normalizePathCandidates(path).some(candidate => filePaths.includes(candidate)),
+		);
+		if (own.length === 0) return { output, judged };
+		const files = own.flatMap(({ file }) => file ?? []);
 		const written = files.map(file => `\`${sanitizeText?.(file) ?? file}\``).join(", ");
 		return {
 			output: {
@@ -249,9 +252,10 @@ export class TtsrToolInspector {
 				context: {
 					...output.context,
 					filePaths: [...filePaths, ...files.flatMap(file => this.#normalizePathCandidates(file))],
+					fileUndecided: files.length < own.length,
 				},
 			},
-			judged: { ...judged, subject: `${judged.subject} (writes ${written})` },
+			judged: written ? { ...judged, subject: `${judged.subject} (writes ${written})` } : judged,
 		};
 	}
 

@@ -35,7 +35,7 @@ import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { t
 import ttsrProseNoticeTemplate from "../prompts/system/ttsr-prose-notice.md" with { type: "text" };
 import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" with { type: "text" };
 import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type: "text" };
-import { isDiskMatching, settleDiskMatches } from "../tools/earlier-calls";
+import { isDiskMatching, type RecoveredPath, settleDiskMatches } from "../tools/earlier-calls";
 import type { GateVerdict } from "../tools/tool-guard";
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
@@ -90,6 +90,7 @@ interface OutputVerdict {
 	rule?: Rule;
 	unjudged?: boolean;
 	truncated?: boolean;
+	fileUndecided?: boolean;
 }
 
 /** What a gate judges of one call: its tool, arguments and id, the name the model called it by, and its batch's earlier calls. */
@@ -750,7 +751,8 @@ export class TtsrCoordinator {
 	 * name the model called the tool by, which rule scopes name; a call without one (bridged from an
 	 * eval cell, which reaches a tool by either name) matches scopes naming the tool or its wire name.
 	 * When the judge is off, fails, outlasts `ttsr.gateTimeoutMs`, answers no probability in 0..1 or
-	 * can read only part of the call, each rule's `onJudgeError` decides. Rejects when `signal` aborts
+	 * can read only part of the call, or the file the call writes cannot be determined, each rule's
+	 * `onJudgeError` decides. Rejects when `signal` aborts
 	 * the gate at any point: an aborted call is neither refused nor run. A call matched by the files on
 	 * disk is judged once the earlier calls of its batch that can change them have run, on the files it
 	 * writes as well as the paths it spells; neither that wait nor finding those files is timed.
@@ -758,7 +760,7 @@ export class TtsrCoordinator {
 	async gateToolCall(call: GatedCall, signal?: AbortSignal): Promise<GateVerdict> {
 		const manager = this.#manager;
 		if (!manager?.hasGateRules()) return { covered: false };
-		let recovered: readonly { path: string; file: string }[] = [];
+		let recovered: readonly RecoveredPath[] = [];
 		const { tool } = call;
 		if (isRecord(call.args) && isDiskMatching(tool)) {
 			if (await settleDiskMatches(tool, call.args, call.earlier)) {
@@ -799,7 +801,7 @@ export class TtsrCoordinator {
 		const covered = verdicts.some(verdict => verdict !== undefined);
 		const refused = verdicts.find(verdict => verdict?.rule !== undefined);
 		if (!refused?.rule) return { covered };
-		const { rule, output, unjudged, truncated } = refused;
+		const { rule, output, unjudged, truncated, fileUndecided } = refused;
 		this.#host.emitSessionEvent({ type: "ttsr_triggered", rules: [rule] }).catch(() => {});
 		return {
 			covered,
@@ -810,6 +812,7 @@ export class TtsrCoordinator {
 				content: rule.content,
 				unjudged,
 				truncated,
+				fileUndecided,
 			}),
 		};
 	}
@@ -827,6 +830,7 @@ export class TtsrCoordinator {
 		deadline: AbortSignal,
 		toolAliases: readonly string[] | undefined,
 	): Promise<OutputVerdict | undefined> {
+		const fileUndecided = output.context.fileUndecided === true;
 		const ready: GateCandidate[] = [];
 		const waiting: GateCandidate[] = [];
 		for (const candidate of manager.gateCandidates(output.content, output.context, toolAliases)) {
@@ -842,6 +846,7 @@ export class TtsrCoordinator {
 			return this.#judgeCandidates(
 				waiting.filter((_, index) => matches[index]),
 				shown,
+				fileUndecided,
 				signal,
 				deadline,
 			);
@@ -849,7 +854,7 @@ export class TtsrCoordinator {
 		const later = judgeWaiting();
 		// Awaited below, unless the rules judged first refuse the call or the call is aborted.
 		later.catch(() => {});
-		const verdict = await this.#judgeCandidates(ready, shown, signal, deadline);
+		const verdict = await this.#judgeCandidates(ready, shown, fileUndecided, signal, deadline);
 		if (verdict?.rule) {
 			refused = true;
 			return verdict;
@@ -859,11 +864,13 @@ export class TtsrCoordinator {
 
 	/**
 	 * Undefined without `candidates`; else the first one, in rule order, that refuses `shown` (`unjudged`
-	 * when the judge gave no answer, `truncated` when it read only a prefix), or no rule when all allow it.
+	 * when the judge gave no answer, `truncated` when it read only a prefix, `fileUndecided` when it could not
+	 * be told which file the call writes), or no rule when all allow it.
 	 */
 	async #judgeCandidates(
 		candidates: readonly GateCandidate[],
 		shown: TtsrOutput,
+		fileUndecided: boolean,
 		signal: AbortSignal | undefined,
 		deadline: AbortSignal,
 	): Promise<OutputVerdict | undefined> {
@@ -889,12 +896,19 @@ export class TtsrCoordinator {
 			const probability = judged?.probabilities[index];
 			// A probability outside 0..1 is no answer.
 			const answered = probability !== undefined && probability >= 0 && probability <= 1;
-			// A yes about the part the judge read refuses; a no covers only that part.
+			// A yes about what the judge was shown refuses; a no covers neither an unread part nor an unknown file.
 			if (answered && probability >= JUDGED_RULE_THRESHOLD) return { rule, output: shown, unjudged: false };
-			if (answered && !truncated) continue;
-			if (rule.onJudgeError === "block") return { rule, output: shown, unjudged: true, truncated };
+			if (answered && !truncated && !fileUndecided) continue;
+			if (rule.onJudgeError === "block") {
+				return { rule, output: shown, unjudged: true, truncated, fileUndecided };
+			}
 			if (truncated) {
 				logger.warn("TTSR gate judge read only part of the call; running it", {
+					rule: rule.name,
+					subject: shown.subject,
+				});
+			} else if (fileUndecided) {
+				logger.warn("TTSR gate could not determine the file the call writes; running it", {
 					rule: rule.name,
 					subject: shown.subject,
 				});

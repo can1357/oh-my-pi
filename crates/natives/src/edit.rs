@@ -25,6 +25,7 @@
 
 use std::{
 	collections::HashSet,
+	io,
 	path::{Path, PathBuf},
 	sync::{
 		Arc,
@@ -52,7 +53,7 @@ use omp_edit::{
 };
 use omp_xfs::{
 	Fs,
-	walk::{self, Action, Options},
+	walk::{self, Action, Options, WalkError},
 };
 
 use crate::memory::{self, Settled, native_work};
@@ -430,6 +431,37 @@ struct Shared {
 }
 
 impl Shared {
+	/// [`EditSession::recovered_targets`], searching up to `timeout` per path.
+	async fn recovered_targets(&self, timeout: Duration) -> Vec<EditRecoveredTarget> {
+		let mut session = self.session.lock().await;
+		self.drain_into(&mut session);
+		let mut undecided = Vec::new();
+		// Every pass follows newly answered paths, and an answered path never
+		// misses again.
+		loop {
+			let targets = session.recovered_targets();
+			let missing = session.take_recovery_misses();
+			if missing.is_empty() {
+				return targets
+					.into_iter()
+					.map(|(path, file)| EditRecoveredTarget { path, file: Some(file.display) })
+					.chain(
+						undecided
+							.into_iter()
+							.map(|path| EditRecoveredTarget { path, file: None }),
+					)
+					.collect();
+			}
+			for (authored, answer) in recover_all(&self.cwd, missing, timeout).await {
+				let answer = answer.unwrap_or_else(|Undecided| {
+					undecided.push(authored.clone());
+					None
+				});
+				session.provide_recovery(authored, answer);
+			}
+		}
+	}
+
 	fn enqueue(&self, op: ArgOp) {
 		self.queue.lock().push(op);
 		let _ = self.wake.try_send(());
@@ -558,12 +590,26 @@ async fn resolve_one(resolver: &ResolverCallback, url: &str) -> UrlAnswer {
 	}
 }
 
+/// A recovery search ended before it could tell whether there is one match, so
+/// a later search may still find it.
+#[derive(Debug)]
+struct Undecided;
+
 /// The single file or directory below `cwd` whose path ends with the missing
 /// `authored` path (hidden entries included, ignore files honoured, `.git`
-/// pruned). `None` when there is no match, more than one, or the search
-/// outlives [`RECOVERY_TIMEOUT`]; the walk stops at the second match.
-async fn recover_one(cwd: &Path, authored: &str) -> Option<Resolved> {
-	let glob = RecoveryGlob::new(authored)?;
+/// pruned). `None` when there is no match or more than one; the walk stops at
+/// the second match.
+///
+/// # Errors
+/// [`Undecided`] when the search outlives `timeout` or fails.
+async fn recover_one(
+	cwd: &Path,
+	authored: &str,
+	timeout: Duration,
+) -> std::result::Result<Option<Resolved>, Undecided> {
+	let Some(glob) = RecoveryGlob::new(authored) else {
+		return Ok(None);
+	};
 	let matches = Arc::new(AtomicUsize::new(0));
 	let seen = Arc::clone(&matches);
 	let root = cwd.to_path_buf();
@@ -599,22 +645,41 @@ async fn recover_one(cwd: &Path, authored: &str) -> Option<Resolved> {
 	});
 	// The deadline stays on the caller's runtime, which is free to fire it;
 	// dropping the timed-out future stops the walk.
-	let found = tokio::time::timeout(RECOVERY_TIMEOUT, search)
-		.await
-		.ok()??
-		.ok()?;
-	if matches.load(Ordering::Acquire) != 1 {
-		return None;
+	let found = match tokio::time::timeout(timeout, search).await {
+		Ok(Some(Ok(found))) => found,
+		// No directory to search, so no file to recover to.
+		Ok(Some(Err(WalkError::Root { error, .. }))) if error.kind() == io::ErrorKind::NotFound => {
+			return Ok(None);
+		},
+		_ => return Err(Undecided),
+	};
+	match matches.load(Ordering::Acquire) {
+		1 => {},
+		// A directory that could not be listed may hold the file, unless it is
+		// gone or closed to the edit's search too.
+		0 if found.errors().iter().any(|dir| {
+			!matches!(dir.error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied)
+		}) =>
+		{
+			return Err(Undecided);
+		},
+		_ => return Ok(None),
 	}
-	let display = found.iter().next()?.path_lossy().into_owned();
-	Some(Resolved { location: cwd.join(&display).into(), display })
+	Ok(found.iter().next().map(|entry| {
+		let display = entry.path_lossy().into_owned();
+		Resolved { location: cwd.join(&display).into(), display }
+	}))
 }
 
 /// [`recover_one`] for every path, paired with its answer.
-async fn recover_all(cwd: &Path, paths: Vec<String>) -> Vec<(String, Option<Resolved>)> {
+async fn recover_all(
+	cwd: &Path,
+	paths: Vec<String>,
+	timeout: Duration,
+) -> Vec<(String, std::result::Result<Option<Resolved>, Undecided>)> {
 	let mut answers = Vec::with_capacity(paths.len());
 	for authored in paths {
-		let answer = recover_one(cwd, &authored).await;
+		let answer = recover_one(cwd, &authored, timeout).await;
 		answers.push((authored, answer));
 	}
 	answers
@@ -645,7 +710,9 @@ pub struct EditRecoveredTarget {
 	/// The path as the arguments spell it.
 	pub path: String,
 	/// The file written, relative to the working directory when it is below it.
-	pub file: String,
+	/// Undefined when the search for it ran out of time or failed: the edit
+	/// searches again and may find one.
+	pub file: Option<String>,
 }
 
 /// One edit tool call's streaming session.
@@ -750,8 +817,8 @@ impl EditSession {
 			let mut missing = session.apply_recovery_misses();
 			missing.retain(|authored| recovered.insert(authored.clone()));
 			if !missing.is_empty() {
-				for (authored, answer) in recover_all(&shared.cwd, missing).await {
-					session.provide_recovery(authored, answer);
+				for (authored, answer) in recover_all(&shared.cwd, missing, RECOVERY_TIMEOUT).await {
+					session.provide_recovery(authored, answer.unwrap_or(None));
 				}
 				continue;
 			}
@@ -819,24 +886,7 @@ impl EditSession {
 	/// for paths that are missing, and changes nothing.
 	#[napi]
 	pub async fn recovered_targets(&self) -> Vec<EditRecoveredTarget> {
-		let shared = Arc::clone(&self.shared);
-		let mut session = shared.session.lock().await;
-		shared.drain_into(&mut session);
-		// Every pass follows newly answered paths, and an answered path never
-		// misses again.
-		loop {
-			let targets = session.recovered_targets();
-			let missing = session.take_recovery_misses();
-			if missing.is_empty() {
-				return targets
-					.into_iter()
-					.map(|(path, file)| EditRecoveredTarget { path, file: file.display })
-					.collect();
-			}
-			for (authored, answer) in recover_all(&shared.cwd, missing).await {
-				session.provide_recovery(authored, answer);
-			}
-		}
+		self.shared.recovered_targets(RECOVERY_TIMEOUT).await
 	}
 
 	/// Stop the preview pump and release buffers.
@@ -938,7 +988,7 @@ async fn settled_preview(shared: &Arc<Shared>) -> Option<PreviewBatch> {
 				url_answers.push((url, resolution));
 			}
 		}
-		let path_answers = recover_all(&shared.cwd, paths).await;
+		let path_answers = recover_all(&shared.cwd, paths, RECOVERY_TIMEOUT).await;
 		let mut session = shared.session.lock().await;
 		if shared.stop_previewing(&mut session) {
 			return None;
@@ -947,7 +997,7 @@ async fn settled_preview(shared: &Arc<Shared>) -> Option<PreviewBatch> {
 			session.provide(url, resolution);
 		}
 		for (authored, answer) in path_answers {
-			session.provide_recovery(authored, answer);
+			session.provide_recovery(authored, answer.unwrap_or(None));
 		}
 	}
 }
@@ -1254,6 +1304,12 @@ mod tests {
 		}
 	}
 
+	async fn recover(tree: &Scratch, authored: &str) -> Option<Resolved> {
+		recover_one(&tree.0, authored, RECOVERY_TIMEOUT)
+			.await
+			.unwrap()
+	}
+
 	const ADD_PATCH: &str =
 		"*** Begin Patch\n*** Add File: pi-edit-session-test.txt\n+hi\n*** End Patch\n";
 
@@ -1265,7 +1321,7 @@ mod tests {
 		let tree = Scratch::new("unique");
 		tree.write("deep/src/a.ts", "");
 		tree.write("deep/src/other.ts", "");
-		let recovered = recover_one(&tree.0, "src/a.ts").await.unwrap();
+		let recovered = recover(&tree, "src/a.ts").await.unwrap();
 		assert_eq!(recovered.display, "deep/src/a.ts");
 		assert_eq!(recovered.location, Location::Disk(tree.0.join("deep/src/a.ts")));
 	}
@@ -1275,13 +1331,10 @@ mod tests {
 		let tree = Scratch::new("hidden");
 		tree.write(".config/app/settings.json", "");
 		assert_eq!(
-			recover_one(&tree.0, "app/settings.json")
-				.await
-				.unwrap()
-				.display,
+			recover(&tree, "app/settings.json").await.unwrap().display,
 			".config/app/settings.json"
 		);
-		assert_eq!(recover_one(&tree.0, "./app/").await.unwrap().display, ".config/app");
+		assert_eq!(recover(&tree, "./app/").await.unwrap().display, ".config/app");
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -1289,9 +1342,9 @@ mod tests {
 		let tree = Scratch::new("ambiguous");
 		tree.write("deep/src/a.ts", "");
 		tree.write("other/src/a.ts", "");
-		assert!(recover_one(&tree.0, "src/a.ts").await.is_none());
-		assert!(recover_one(&tree.0, "src/missing.ts").await.is_none());
-		assert!(recover_one(&tree.0, "/").await.is_none());
+		assert!(recover(&tree, "src/a.ts").await.is_none());
+		assert!(recover(&tree, "src/missing.ts").await.is_none());
+		assert!(recover(&tree, "/").await.is_none());
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -1299,7 +1352,7 @@ mod tests {
 		let tree = Scratch::new("git");
 		tree.write(".git/objects/a.ts", "");
 		tree.write("deep/a.ts", "");
-		assert_eq!(recover_one(&tree.0, "a.ts").await.unwrap().display, "deep/a.ts");
+		assert_eq!(recover(&tree, "a.ts").await.unwrap().display, "deep/a.ts");
 	}
 
 	/// The recovery walk stays off the host scheduler pool. The host's only
@@ -1328,8 +1381,8 @@ mod tests {
 		let (done_tx, done_rx) = std::sync::mpsc::channel();
 		let root = tree.0.clone();
 		std::thread::spawn(move || {
-			let recovered = host.block_on(recover_one(&root, "src/a.ts"));
-			let _ = done_tx.send(recovered.map(|resolved| resolved.display));
+			let recovered = host.block_on(recover_one(&root, "src/a.ts", RECOVERY_TIMEOUT));
+			let _ = done_tx.send(recovered.unwrap().map(|resolved| resolved.display));
 		});
 		let recovered = done_rx.recv_timeout(Duration::from_secs(30));
 		// Let the occupying task go, so the walk this test may have left
@@ -1372,6 +1425,44 @@ mod tests {
 				.all(|file| !file.display.ends_with("/src/a.ts")),
 			"{batch:?}"
 		);
+	}
+
+	/// A search cut off by its deadline is not "no such file": the edit searches
+	/// again and may find one, so a gate has to hear about the path.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn recovered_targets_name_a_path_whose_search_ran_out_of_time() {
+		let tree = Scratch::new("undecided");
+		tree.write("deep/src/a.ts", "old\n");
+		// Every filesystem worker is held, so the search cannot finish in time.
+		let runtime = crate::task::filesystem_runtime();
+		let workers = runtime.metrics().num_workers();
+		let held = Arc::new(std::sync::Barrier::new(workers + 1));
+		let release = Arc::new(std::sync::Barrier::new(workers + 1));
+		for _ in 0..workers {
+			let (held, release) = (Arc::clone(&held), Arc::clone(&release));
+			runtime.spawn(async move {
+				held.wait();
+				release.wait();
+			});
+		}
+		held.wait();
+		let targets = async |timeout| {
+			shared_with_finished_patch(&tree.0, UPDATE_PATCH)
+				.recovered_targets(timeout)
+				.await
+				.into_iter()
+				.map(|target| (target.path, target.file))
+				.collect::<Vec<_>>()
+		};
+		let cut_off = targets(Duration::from_millis(10)).await;
+		release.wait();
+		assert_eq!(cut_off, [("src/a.ts".to_owned(), None)]);
+		assert_eq!(targets(RECOVERY_TIMEOUT).await, [(
+			"src/a.ts".to_owned(),
+			Some("deep/src/a.ts".to_owned())
+		)]);
+		tree.write("other/src/a.ts", "old\n");
+		assert!(targets(RECOVERY_TIMEOUT).await.is_empty(), "an ambiguous path is not undecided");
 	}
 
 	fn shared_with_finished_patch(cwd: &Path, patch: &str) -> Shared {

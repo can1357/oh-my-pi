@@ -3133,8 +3133,12 @@ export interface EditPreviewBatch {
 export interface EditRecoveredTarget {
   /** The path as the arguments spell it. */
   path: string
-  /** The file written, relative to the working directory when it is below it. */
-  file: string
+  /**
+   * The file written, relative to the working directory when it is below it.
+   * Undefined when the search for it ran out of time or failed: the edit
+   * searches again and may find one.
+   */
+  file?: string
 }
 
 /** Host answer for one internal URL (`resolveUrl`). */

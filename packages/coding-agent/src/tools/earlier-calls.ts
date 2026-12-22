@@ -45,6 +45,13 @@ function isFileTouching(tool: unknown): tool is FileTouchingTool {
 	return typeof (tool as Partial<FileTouchingTool> | undefined)?.touchedFiles === "function";
 }
 
+/** A missing path a call spells, and the file the call writes instead. */
+export interface RecoveredPath {
+	path: string;
+	/** Undefined when the search for the file ran out of time or failed: the call may still find and write one. */
+	file?: string;
+}
+
 /**
  * A tool whose calls' files depend on which files exist, so a gate reads its matcher hooks (`matcherEntries`,
  * `matcherSections`) only once the batch's earlier calls that can change the answer have run
@@ -54,10 +61,10 @@ export interface DiskMatchingTool {
 	/** Whether files that `args` does not name decide what the call matches: any earlier write can then change it. */
 	matchesByDisk(args: unknown): boolean;
 	/**
-	 * The files the call writes under another path than `args` spells, each with that path. The matcher hooks report
-	 * the spelled path.
+	 * The files the call writes, or may write, under another path than `args` spells. The matcher hooks report the
+	 * spelled path.
 	 */
-	recoveredPaths(args: unknown): Promise<readonly { path: string; file: string }[]>;
+	recoveredPaths(args: unknown): Promise<readonly RecoveredPath[]>;
 }
 
 export function isDiskMatching(tool: unknown): tool is DiskMatchingTool {

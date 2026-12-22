@@ -49,7 +49,13 @@ import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
 import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
 import type { ToolSession } from "../tools";
 import { routeWriteThroughBridge } from "../tools/acp-bridge";
-import { type DiskMatchingTool, earlierCalls, type FileTouchingTool, fileWriteOrder } from "../tools/earlier-calls";
+import {
+	type DiskMatchingTool,
+	earlierCalls,
+	type FileTouchingTool,
+	fileWriteOrder,
+	type RecoveredPath,
+} from "../tools/earlier-calls";
 import { approvalTargetKey } from "../tools/approval-targets";
 import { strictestApproval, truncateForPrompt } from "../tools/approval";
 import {
@@ -746,7 +752,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, DiskMatchi
 		}
 	}
 
-	async recoveredPaths(args: unknown): Promise<readonly { path: string; file: string }[]> {
+	async recoveredPaths(args: unknown): Promise<readonly RecoveredPath[]> {
 		// Described changes are applied to the file they name, or fail.
 		if (this.#magic) return [];
 		const probe = this.#probe(args);
