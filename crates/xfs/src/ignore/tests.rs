@@ -1,9 +1,10 @@
 use std::path::Path;
 
 use futures::future::BoxFuture;
+use omp_vfs::testing::MemFs;
 
 use super::*;
-use crate::{fs::Detail, testing::MemFs};
+use crate::fs::Detail;
 
 /// Expectations produced by the `ignore` crate through
 /// `GitignoreBuilder::add_line` + `Gitignore::matched`, re-checked live below.
