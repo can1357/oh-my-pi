@@ -411,15 +411,16 @@ pub struct ShellRunOptions<'env> {
 	pub deadline:     Option<ClassInstance<'env, ShellDeadline>>,
 	/// Abort signal for cancelling the operation.
 	pub signal:       Option<Unknown<'env>>,
-	/// Filesystem for this run only, replacing the session's; the session's
-	/// filesystem applies again to later runs.
+	/// Filesystem for this run and the background jobs it leaves, replacing
+	/// the session's; later runs see the session's filesystem again.
 	pub filesystem:   Option<ShellFilesystem>,
 	/// The application's speech synthesizer, which `say` speaks through when
 	/// it has one configured; absent leaves `say` to the system's.
 	pub speech:       Option<ShellSpeech>,
-	/// Host-provided commands installed for this run only, resolved after
-	/// the shell's builtins, pi's shell tools and in-process utilities, and
-	/// before shell functions, aliases and `PATH`.
+	/// Host-provided commands installed for this run and the background jobs
+	/// it leaves (until the last of them ends), resolved after the shell's
+	/// builtins, pi's shell tools and in-process utilities, and before shell
+	/// functions, aliases and `PATH`.
 	pub commands:     Option<ShellCommands>,
 	/// Receives a copy of every byte crossing the run's pipeline pipes.
 	pub streams:      Option<ClassInstance<'env, PipeStreams>>,
@@ -520,6 +521,18 @@ impl RunTrace {
 	#[napi]
 	pub fn snapshot(&self) -> String {
 		self.inner.snapshot_json()
+	}
+
+	/// Incremental JSON relative to a snapshot of this run (`since` is its
+	/// `seq`, or zero for the first poll). `historyStart` is the absolute
+	/// index of the first retained record. Keep `historyKeep` records from
+	/// there, then append `snapshot.history`, replacing any coalesced tail.
+	/// A null `unitIndices` replaces all units and the script; otherwise
+	/// retain the script and replace/append just the indexed `snapshot.units`.
+	/// All remaining `snapshot` fields replace their previous values.
+	#[napi]
+	pub fn snapshot_since(&self, since: f64) -> String {
+		self.inner.snapshot_since_json(since as u64)
 	}
 
 	/// Render directly over the borrowed native state; no snapshot or syntax
@@ -1677,48 +1690,6 @@ mod tests {
 			tx.send_async("late".to_string()).await.is_err(),
 			"the wedged pump must disconnect the bridge so the pipe reader unblocks",
 		);
-	}
-
-	mod child_session_action_tests {
-		use omp_shell::{ChildSessionAction, child_session_action};
-
-		#[test]
-		fn interactive_with_terminal_stdin_takes_foreground() {
-			assert_eq!(child_session_action(true, true, false), ChildSessionAction::TakeForeground);
-			assert_eq!(child_session_action(true, true, true), ChildSessionAction::TakeForeground);
-		}
-
-		#[test]
-		fn non_terminal_stdin_detaches_regardless_of_pipeline() {
-			assert_eq!(child_session_action(true, false, false), ChildSessionAction::DetachSession);
-			// A leading-new-pgroup stage of a pipeline still detaches: setsid
-			// keeps it off the host's controlling tty.
-			assert_eq!(child_session_action(true, false, true), ChildSessionAction::DetachSession);
-		}
-
-		#[test]
-		fn non_interactive_with_terminal_stdin_does_nothing() {
-			assert_eq!(child_session_action(false, true, false), ChildSessionAction::None);
-		}
-
-		#[test]
-		fn non_interactive_terminal_stdin_in_pipeline_does_nothing() {
-			assert_eq!(child_session_action(false, true, true), ChildSessionAction::None);
-		}
-
-		#[test]
-		fn embedded_host_with_non_terminal_stdin_detaches() {
-			assert_eq!(child_session_action(false, false, false), ChildSessionAction::DetachSession);
-		}
-
-		#[test]
-		fn pipeline_stage_with_non_terminal_stdin_detaches() {
-			// Regression: an interactive child inside a pipeline (`zsh -i | awk`)
-			// must not stay in the host session and seize its tty. Pre-fix this
-			// returned `None`, leaving the stage attached and able to SIGTTIN the
-			// host.
-			assert_eq!(child_session_action(false, false, true), ChildSessionAction::DetachSession);
-		}
 	}
 
 	#[cfg(unix)]

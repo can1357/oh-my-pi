@@ -68,6 +68,8 @@ export class StandardResponsesWebSocketSession {
 			onSseEvent?: (event: RawSseEvent) => void;
 			/** Reports whether a sent continuation anchor was accepted or definitely rejected as stale. */
 			onChainResult?: (accepted: boolean) => void;
+			/** Receives the input each frame actually sends: a chained frame sends only its delta. */
+			onSend?: (input: ResponseCreateParamsBase["input"]) => void;
 		},
 	): AsyncGenerator<ResponseStreamEvent> {
 		this.#completed = false;
@@ -94,6 +96,7 @@ export class StandardResponsesWebSocketSession {
 			try {
 				const closedError = this.connection.closedError;
 				if (closedError) throw closedError;
+				options.onSend?.(wireRequest.input);
 				for await (const raw of this.connection.streamRequest(
 					{ send: wireRequest },
 					{},
@@ -247,6 +250,8 @@ export class OpenAIResponsesTransportSessions {
 		proxy?: string;
 		connectTimeoutMs: number;
 		retainConnection: boolean;
+		/** Open an ephemeral socket without evicting any idle cached socket on `scope`. */
+		isolated?: boolean;
 	}): StandardResponsesWebSocketLease {
 		const key = this.#key(args.scope);
 		let entry = key ? this.#sessions.get(key) : undefined;
@@ -261,7 +266,7 @@ export class OpenAIResponsesTransportSessions {
 			};
 			this.#sessions.set(key, entry);
 		}
-		let cached = entry?.connection;
+		let cached = args.isolated ? undefined : entry?.connection;
 		if (cached && !cached.busy) {
 			clearTimeout(cached.timer);
 			const previousHeaders = cached.session.headers;
@@ -275,7 +280,8 @@ export class OpenAIResponsesTransportSessions {
 				cached = undefined;
 			}
 		}
-		const retained = entry !== undefined && args.retainConnection && !entry.sseOnly && !cached?.busy;
+		const retained =
+			!args.isolated && entry !== undefined && args.retainConnection && !entry.sseOnly && !cached?.busy;
 		const leased =
 			cached && retained
 				? cached

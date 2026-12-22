@@ -107,6 +107,7 @@ export interface InteractionsRequest {
 		max_output_tokens?: number;
 		stop_sequences?: string[];
 		tool_choice?: InteractionToolChoice;
+		stream_function_call_arguments?: boolean;
 	};
 	input: InteractionStep[];
 }
@@ -161,7 +162,7 @@ interface InteractionEvent {
 	index?: number;
 	step?: StreamedStep;
 	delta?: StreamedDelta;
-	interaction?: { status?: string; usage?: InteractionUsage };
+	interaction?: { status?: string; usage?: InteractionUsage; errors?: InteractionError[] };
 	error?: InteractionError;
 }
 
@@ -289,6 +290,8 @@ export function buildInteractionsRequest(
 			}))
 		: undefined;
 	const toolChoice = tools ? mapToolChoice(options.toolChoice) : undefined;
+	const streamCallArguments =
+		tools && toolChoice !== "none" && options.streamFunctionCallArguments && model.compat.streamFunctionCallArguments;
 	return {
 		model: model.id,
 		store: false,
@@ -301,6 +304,7 @@ export function buildInteractionsRequest(
 			...(options.maxTokens !== undefined ? { max_output_tokens: options.maxTokens } : {}),
 			...(options.stopSequences?.length ? { stop_sequences: [...options.stopSequences] } : {}),
 			...(toolChoice ? { tool_choice: toolChoice } : {}),
+			...(streamCallArguments ? { stream_function_call_arguments: true } : {}),
 		},
 		input: convertInteractionSteps(model, context),
 	};
@@ -500,6 +504,10 @@ function httpError(
 			"Your Google AI Ultra plan is off for this Google account (declined at sign-in or turned off at https://myaccount.google.com/connections). Run /login google-ai-ultra to turn it on.",
 		);
 	}
+	// Google's text carries the verification link, the only action that restores access.
+	if (status === 403 && AIError.isGeminiVerificationRequiredText(detail)) {
+		return fail(`Google requires account verification before Gemini can be used: ${detail}`);
+	}
 	// Every other 403 is the plan-eligibility refusal: no Ultra plan, or it lapsed during the grant.
 	if (status === 403 && !PERMISSION_PROPAGATION_PATTERN.test(detail)) {
 		return fail(
@@ -548,6 +556,27 @@ function streamError(error: InteractionError | undefined, provider: string): Err
 	return status !== undefined
 		? new AIError.GoogleApiError(text, status)
 		: new AIError.ProviderResponseError(text, { provider, kind: "output" });
+}
+
+/**
+ * Error for an interaction that completed with a non-success status. The
+ * interaction's own `errors` (e.g. `malformed_tool_call`) go into the message
+ * so the shared classifiers can tell a retryable failure from a terminal one.
+ */
+function interactionStatusError(
+	status: string,
+	errors: readonly InteractionError[] | undefined,
+	provider: string,
+): AIError.ProviderResponseError {
+	const details = (errors ?? []).map(({ message, code }) => {
+		const text = message?.trim() || "unknown error";
+		return code === undefined ? text : `${text} (${code})`;
+	});
+	const suffix = details.length > 0 ? `: ${details.join("; ")}` : "";
+	return new AIError.ProviderResponseError(`Gemini interaction ended with status ${status}${suffix}`, {
+		provider,
+		kind: "output",
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -601,6 +630,7 @@ class InteractionStepFolder {
 	readonly #onProgress: () => void;
 	readonly #open = new Map<number, OpenStep>();
 	#completedStatus: string | undefined;
+	#completedErrors: InteractionError[] | undefined;
 
 	constructor(output: AssistantMessage, stream: AssistantMessageEventStream, onProgress: () => void) {
 		this.#output = output;
@@ -611,6 +641,11 @@ class InteractionStepFolder {
 	/** The final `interaction.status`, once `interaction.completed` arrived. */
 	get completedStatus(): string | undefined {
 		return this.#completedStatus;
+	}
+
+	/** The final `interaction.errors`, reported alongside a failed status. */
+	get completedErrors(): readonly InteractionError[] | undefined {
+		return this.#completedErrors;
 	}
 
 	handle(event: InteractionEvent, model: Model<"google-interactions">): void {
@@ -628,6 +663,7 @@ class InteractionStepFolder {
 				this.closeAll();
 				const interaction = event.interaction;
 				this.#completedStatus = interaction?.status ?? "unknown";
+				this.#completedErrors = interaction?.errors;
 				const usage = interaction?.usage;
 				if (usage) {
 					this.#output.usage = mapGoogleUsage({
@@ -906,10 +942,7 @@ const streamGoogleInteractionsOnce = (
 			}
 			output.stopReason = mapStatus(status, output);
 			if (output.stopReason === "error") {
-				throw new AIError.ProviderResponseError(`Gemini interaction ended with status ${status}`, {
-					provider: model.provider,
-					kind: "output",
-				});
+				throw interactionStatusError(status, folder.completedErrors, model.provider);
 			}
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;

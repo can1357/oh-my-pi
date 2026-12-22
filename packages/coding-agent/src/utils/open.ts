@@ -56,7 +56,9 @@ function getExistingWslLocalPath(urlOrPath: string): string | undefined {
  * - `-EncodedCommand` carries the target as a UTF-16LE/base64 payload, so no
  *   cmd/PowerShell metacharacter parsing ever sees it (OAuth authorize URLs
  *   carry `&`); inside the decoded script the target is a single-quoted
- *   literal (no `$` expansion) with embedded quotes doubled.
+ *   literal (no `$` expansion) with embedded quotes doubled. PowerShell
+ *   reads `‘ ’ ‚ ‛` (U+2018–U+201B) as single quotes too, so those are
+ *   doubled as well: one left alone would close the literal.
  *
  * PowerShell is anchored to `%SystemRoot%\System32` for the same reason the
  * previous revision anchored `rundll32`: machine PATHs that dropped
@@ -71,7 +73,7 @@ function windowsOpenerCommand(target: string): string[] {
 	// conventions on the real target.
 	const absolute = path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 	const powershell = fs.existsSync(absolute) ? absolute : "powershell.exe";
-	const script = `$ErrorActionPreference='Stop';Start-Process '${target.replaceAll("'", "''")}'`;
+	const script = `$ErrorActionPreference='Stop';Start-Process '${target.replace(/['\u2018-\u201B]/g, "$&$&")}'`;
 	return [
 		powershell,
 		"-NoProfile",

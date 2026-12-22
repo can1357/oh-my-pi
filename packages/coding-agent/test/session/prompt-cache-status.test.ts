@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel, wireModelKey } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model, StopReason, Usage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
+import { COMMITTED_HEAD_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { cfgProvidersCacheRetention, cfgProvidersCacheWarming } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { useSessionHarness } from "../helpers/agent-session-9";
@@ -106,10 +107,17 @@ describe("AgentSession prompt-cache status", () => {
 
 	describe("for a request this process sent", () => {
 		const opus = () => getBundledModel("anthropic", "claude-opus-4-5") as Model;
+		// Tool specs reach the wire only when a head is committed.
 		const toolChange = (change: object) => ({
 			name: `a same-name tool with ${Object.keys(change)[0]} changed`,
-			before: () => session.agent.setTools([LOOKUP_TOOL]),
-			after: () => session.agent.setTools([{ ...LOOKUP_TOOL, ...change }]),
+			before: () => {
+				session.agent.setTools([LOOKUP_TOOL]);
+				session.agent.commitWireTools();
+			},
+			after: () => {
+				session.agent.setTools([{ ...LOOKUP_TOOL, ...change }]);
+				session.agent.commitWireTools();
+			},
 			expected: () => ({ state: "cold", reason: { kind: "tools" } }),
 		});
 		it.each([
@@ -240,6 +248,19 @@ describe("AgentSession prompt-cache status", () => {
 			expect(session.sessionManager.getEntries().some(entry => entry.type === "model_usage")).toBe(false);
 		});
 
+		it("reports a model's own entry after a switch to another model and back", () => {
+			const sentAt = send();
+			vi.advanceTimersByTime(10_000);
+			session.agent.setModel(opus());
+			session.startCacheWarming(opus(), { messages: [] }, { cacheRetention: "short" });
+			warmer.onResponse(reply(opus(), usage({ cacheWrite: 50_000 })));
+			session.agent.setModel(model);
+
+			// The other model's newer entry would read cold with a model change; the switch-back
+			// compaction gate takes a confirmed warm entry as its veto.
+			expectStatus(sentAt + 20_000, { state: "warm", inferred: false, touchedAt: sentAt });
+		});
+
 		it("counts the lifetime and the next refresh from when the provider sent the request, past a slot wait", () => {
 			session.setCacheWarmingMode("idle");
 			const context = { messages: [] };
@@ -350,12 +371,19 @@ describe("AgentSession prompt-cache status", () => {
 			expectStatus(Date.now() + 1, expected);
 		});
 
-		it("judges the system prompt by the digest recorded before the cached reply, unless the entry lapsed", () => {
-			const digest = () => session.sessionManager.appendCustomEntry("system-prompt-digest", "0");
+		it("judges the system prompt by the head persisted before the cached reply, unless the entry lapsed", () => {
+			const persistHead = (systemPrompt: string[]) =>
+				session.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, {
+					modelKey: wireModelKey(model),
+					systemPrompt,
+					wire: session.agent.wireTools,
+				});
+			persistHead([...session.agent.state.systemPrompt]);
 			append(usage({ cacheRead: 50_000 }));
-			digest();
 			expectStatus(Date.now() + 1, { state: "warm", inferred: true });
 
+			// The branch was last sent another prompt than the live head.
+			persistHead(["another prompt"]);
 			const sentAt = Date.now();
 			append(usage({ cacheRead: 50_000, cttl: { ephemeral5m: 50_000 } }));
 			expectStatus(sentAt + 1, { state: "cold", reason: { kind: "system-prompt" } });

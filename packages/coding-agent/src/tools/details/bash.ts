@@ -38,8 +38,6 @@ export interface BashToolDetails {
 	timedOut?: boolean;
 	/** True when the shell stopped delivering output before the command's output ended, so the output lacks its tail. */
 	outputIncomplete?: boolean;
-	/** Text the command wrote to `out://`, oldest first; transcripts draw each as a reply after the call. */
-	replies?: string[];
 	/**
 	 * The embedded shell's live trace of the command (omp-shell `RunTrace`): every frame carries the
 	 * latest snapshot and the final result the last one. Absent on the PTY and user-shell paths.
@@ -68,6 +66,11 @@ export interface BashToolDetails {
 	changesOmitted?: number;
 	/** What the session's Spotlight shaping did to the output. */
 	spotlight?: SpotlightDetails;
+	/**
+	 * The job a live frame's run is while the call still waits on it (`async` names it once backgrounded):
+	 * the card follows the pipes and files it writes. Live frames only.
+	 */
+	job?: string;
 	/** Live ACP update only; completed results refer to released terminals. */
 	terminalId?: string;
 	service?: {

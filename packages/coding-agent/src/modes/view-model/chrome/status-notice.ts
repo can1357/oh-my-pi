@@ -29,6 +29,7 @@ export function noticeFeedback(source: string | undefined): ShowStatusOptions | 
 	switch (source) {
 		case "toolCommands":
 		case "prewalk":
+		case "precise":
 		case "task":
 			return { key: source };
 		case "plan-yolo":

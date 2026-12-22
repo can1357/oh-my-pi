@@ -50,6 +50,7 @@ describe("ModelsConfigSchema compat overrides", () => {
 		["supportsConfigurationUpdate", "openai-responses", "provider"],
 		["stripImageInput", "openai-completions", "model"],
 		["neutralizeDeepseekSpecialTokens", "openai-completions", "model"],
+		["encryptedReasoningTrace", "openai-completions", "model"],
 	])("rejects a non-boolean %s instead of passing the typo through", (key, api, at) => {
 		const where = at === "provider" ? "providers.p.compat" : "providers.p.models.0.compat";
 		expect(schemaErrors(compatConfig(api, at, { [key]: "no" }))).toEqual([
@@ -59,6 +60,14 @@ describe("ModelsConfigSchema compat overrides", () => {
 });
 
 describe("ModelsConfigSchema model fields", () => {
+	test("accepts the native SubQ judgment API", () => {
+		const config = providerWith({
+			api: "subq-systemone",
+			models: [{ id: "subq-snap-latest", kind: "judge" }],
+		});
+		expect(ModelsConfigSchema(config)).not.toBeInstanceOf(OmpErrors);
+	});
+
 	test("accepts the cl100k tokenizer and rejects an unknown one", () => {
 		const config = (tokenizer: string) =>
 			providerWith({ models: [{ id: "legacy-gpt-4", api: "openai-completions", tokenizer }] });
@@ -134,6 +143,17 @@ describe("model kind must match its api", () => {
 			/modelOverrides\.x: kind "tts" does not match api "openai-images"/,
 		);
 		validate({ ...provider, modelOverrides: { "gpt-image-2": { kind: "image", api: "openai-images" } } })();
+		// An exact key's kind is checked against the api a matching wildcard key layers under it.
+		validate({
+			...provider,
+			modelOverrides: { "gpt-image-*": { api: "openai-speech" }, "gpt-image-2": { kind: "tts" } },
+		})();
+		expect(
+			validate({
+				...provider,
+				modelOverrides: { "gpt-image-*": { api: "openai-speech" }, "gpt-image-2": { kind: "embedding" } },
+			}),
+		).toThrow(/modelOverrides\.gpt-image-2: kind "embedding" does not match api "openai-speech"/);
 		// A built-in provider names no api in the file.
 		validateProviderConfiguration(
 			"openrouter",
@@ -169,7 +189,7 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 		const config = ModelsConfigFile.relocate(writeModelsFile(videoModel));
 		const result = config.tryLoad();
 		if (result.status !== "ok") throw new Error("expected the file to load");
-		expect(firstInput(result)).toEqual(catalogModalities);
+		expect(firstInput(result)).toEqual(["text", "image"]);
 		const [warning] = result.warnings;
 		const parts = ['provider "openrouter"', `model "${videoModel.id}"`, 'modality "video"', ...catalogModalities];
 		for (const part of parts) expect(warning).toContain(part);
@@ -206,7 +226,7 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 			await registry.refresh("offline", { refreshCommandCredentials: true });
 			expect(registry.getError()).toBeUndefined();
 			const input: readonly string[] = registry.getAll().find(entry => entry.id === videoModel.id)?.input ?? [];
-			expect(input).toEqual(catalogModalities);
+			expect(input).toEqual(["text", "image"]);
 			const warnings = registry.drainConfigWarnings().filter(warning => warning.includes('modality "video"'));
 			expect(warnings).toHaveLength(1);
 			expect(warnings[0]).toContain(`model "${videoModel.id}"`);
