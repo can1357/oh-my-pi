@@ -2,7 +2,7 @@
 // models behind an OpenAI-compatible API at uncensoredlabs.dev/v1.
 
 provider "uncensoredlabs" {
-	default-model "deepseek-v4.1-flash-1017-abliterated"
+	default-model "deepseek-v4.1-flash-1214-abliterated"
 	env "UNCENSOREDLABS_API_KEY"
 	base-url "https://uncensoredlabs.dev/v1"
 	dynamic-models-authoritative #true
@@ -10,12 +10,12 @@ provider "uncensoredlabs" {
 	discovery label="UncensoredLabs"
 
 	// Curated public lineup from `GET https://uncensoredlabs.dev/v1/models`
-	// (2026-12-06). Authenticated `/v1/models` filters results to the key's
+	// (2026-12-22). Authenticated `/v1/models` filters results to the key's
 	// model allowlist, so bundle generation stays seed-only
 	// (`CREDENTIAL_SCOPED_PROVIDERS`) and keyed runtime discovery is
 	// authoritative per credential.
 	seed api="openai-completions" base-url="https://uncensoredlabs.dev/v1" bundle="always" precedence="seed" {
-		model "deepseek-v4.1-flash-1017-abliterated" name="DeepSeek V4.1 Flash 1017 Abliterated" {
+		model "deepseek-v4.1-flash-1214-abliterated" name="DeepSeek V4.1 Flash 1214 Abliterated" {
 			reasoning #true
 			input "text" "image"
 			cost input=0.12 output=0.45 cache-read=0.019 cache-write=0
@@ -24,20 +24,11 @@ provider "uncensoredlabs" {
 			thinking-efforts "low" "high" "max"
 			trust-explicit-thinking-only #true
 		}
-		model "deepseek-v4.1-flash-abliterated-fast" name="DeepSeek V4.1 Flash 1017 Fast Abliterated" {
+		model "deepseek-v4.1-flash-1214" name="DeepSeek V4.1 Flash 1214" {
 			reasoning #true
 			input "text" "image"
-			cost input=0.12 output=0.45 cache-read=0.025 cache-write=0
-			limits context=1048576 max-tokens=65536
-			thinking-mode "effort"
-			thinking-efforts "low" "high" "max"
-			trust-explicit-thinking-only #true
-		}
-		model "deepseek-v4.1-flash-fast" name="DeepSeek V4.1 Flash 1017" {
-			reasoning #true
-			input "text" "image"
-			cost input=0.01 output=0.08 cache-read=0.002 cache-write=0
-			limits context=1048576 max-tokens=262144
+			cost input=0.04 output=0.12 cache-read=0.003 cache-write=0
+			limits context=1048576 max-tokens=131072
 			thinking-mode "effort"
 			thinking-efforts "low" "high" "max"
 			trust-explicit-thinking-only #true
@@ -89,6 +80,15 @@ provider "uncensoredlabs" {
 			limits context=1048576 max-tokens=131072
 			thinking-mode "effort"
 			thinking-efforts "low" "high" "max"
+			trust-explicit-thinking-only #true
+		}
+		model "mistral-5-nano-abliterated" name="Mistral 5 Nano Abliterated" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.06 output=0.24 cache-read=0.006 cache-write=0
+			limits context=1048576 max-tokens=131072
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
 			thinking-requires-effort #true
 			trust-explicit-thinking-only #true
 		}
@@ -117,9 +117,9 @@ provider "uncensoredlabs" {
 	}
 	// Mandatory-reasoning models (ladders without `none`) fail closed to their
 	// lowest served effort even when built directly from seeded fallbacks;
-	// DeepSeek Flash rows advertise `none` and disable with `reasoning_effort: "none"`.
+	// DeepSeek Flash and Qwen4 rows advertise `none` and disable with `reasoning_effort: "none"`.
 	reasoning-disable-mode "lowest-effort"
-	models "deepseek-v4.1-flash-1017-abliterated" "deepseek-v4.1-flash-abliterated-fast" "deepseek-v4.1-flash-fast" {
+	models "deepseek-v4.1-flash-1214-abliterated" "deepseek-v4.1-flash-1214" "qwen4-35b-a3b-abliterated" {
 		reasoning-disable-mode "none-effort"
 	}
 

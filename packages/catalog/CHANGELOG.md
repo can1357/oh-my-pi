@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added UncensoredLabs (`uncensoredlabs`) with seeded abliterated and standard open-weight models and live per-key `/v1/models` discovery ([#21951](https://github.com/can1357/oh-my-pi/pull/21951) by [@xenxenxen00](https://github.com/xenxenxen00)).
+
 ## [19.8.10] - 2026-12-22
 
 ### Added
@@ -164,7 +168,6 @@
 - Bedrock Mantle now shows model names, prices, and context limits, and hides models unavailable to your account. Models with unknown prices are shown as unpriced rather than free.
 - Amazon Bedrock cross-region inference profiles now use consistent region labels in their display names, including US and global profiles.
 - Standardized capitalization of GLM, DeepSeek, and MiniMax model names across providers.
-- Added UncensoredLabs (`uncensoredlabs`) with seeded abliterated and standard open-weight models and live per-key `/v1/models` discovery ([#21951](https://github.com/can1357/oh-my-pi/pull/21951) by [@xenxenxen00](https://github.com/xenxenxen00))
 
 ## [19.6.1] - 2026-12-14
 
