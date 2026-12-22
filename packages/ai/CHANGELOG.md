@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+## [19.8.9] - 2026-12-22
+
+### Added
+
+- Added `thinkingTitles` to show short, live titles of what Claude is working on instead of thinking summaries.
+- Stencil now supports image generation and editing with `xai/grok-imagine-image-2.0` and `xai/grok-imagine-image`, using up to five reference images.
+- `video_read` results can now include a `note` after the frames to give the model additional context, such as why the audio is missing ([#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
+
+### Changed
+
+- Strict tools on Claude Opus 5.6 and Sonnet 5.6 no longer have the optional and union parameter limits imposed on earlier models.
+
+### Fixed
+
+- Fixed HTTP 422 errors in Gemini Decision on OpenRouter when question IDs contain characters such as `/` or `:`, or when images accompany structured state.
+- System One now reports provider refusals as refusals rather than malformed responses.
+- Fixed Claude Opus 5.6 and Sonnet 5.6 requests timing out during long reasoning, and fixed Amazon Bedrock requests using medium effort when thinking was disabled.
+- Gemini now honors the selected Google service tier when using a thinking budget. Turning reasoning off now disables thinking in Ollama and Devin without dropping chats that still have an unused persistent setting ([#23536](https://github.com/can1357/oh-my-pi/pull/23536) by [@eggpeat](https://github.com/eggpeat)).
+- Claude prompt-cache keepalive now stops when you close or switch sessions, disable keepalive, or abort a stream. It also stops after stream failures or an hour of inactivity on a stalled stream ([#23608](https://github.com/can1357/oh-my-pi/pull/23608) by [@eggpeat](https://github.com/eggpeat)).
+- Removing a Claude account during credential selection no longer transfers its quota block or Fast-mode refusal to a healthy account. Fast requests also check other accounts if the only confirmed Fast-capable account becomes blocked during a usage check ([#23578](https://github.com/can1357/oh-my-pi/pull/23578) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed MCP tool calls being rejected when schema rules in `pattern` or `patternProperties` use Unicode escapes such as `\p{L}` ([#23838](https://github.com/can1357/oh-my-pi/issues/23838)).
+- Neuralwatt usage reports now show daily free energy and its 14-day history, subscription energy, API credits, and the current month's metered cost ([#23831](https://github.com/can1357/oh-my-pi/pull/23831) by [@dany-on-demand](https://github.com/dany-on-demand)).
+
+## [19.8.8] - 2026-12-21
+
+### Fixed
+
+- Claude Opus 5.6 and Sonnet 5.6 replies that end with `schema_enforcement_failed` are now treated as failed and retried instead of being accepted with invalid tool input
+
 ## [19.8.7] - 2026-12-21
 
 ### Changed
