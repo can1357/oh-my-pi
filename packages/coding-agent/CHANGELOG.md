@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- In ACP mode, `bash` calls with `pty: true` now run without a terminal and return their output instead of failing with `undefined is not an object` ([#23898](https://github.com/can1357/oh-my-pi/issues/23898)).
 - In Tern, mid-turn asides no longer show a "/btw answer ready" message when they finish.
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
 - Opening a folder that came with its own `.git` (an unpacked archive, a shared drive) no longer runs commands set in that repository's git config ([#23864](https://github.com/can1357/oh-my-pi/issues/23864)).

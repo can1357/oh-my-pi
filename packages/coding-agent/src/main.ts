@@ -1951,7 +1951,8 @@ export async function runRootCommand(
 			() => new ModelRegistry(authStorage, undefined, { settings: settingsInstance }),
 		);
 		createAuthStorageSettingsSync(settingsInstance, authStorage, modelRegistry);
-		if (parsedArgs.noPty || parsedArgs.mode === "rpc-ui") Bun.env.PI_NO_PTY = "1";
+		// The tool UIs of rpc-ui and ACP cannot show the PTY overlay: their `custom()` resolves to undefined.
+		if (parsedArgs.noPty || parsedArgs.mode === "rpc-ui" || parsedArgs.mode === "acp") Bun.env.PI_NO_PTY = "1";
 		if (parsedArgs.noTitle || isRpcMode(parsedArgs.mode) || parsedArgs.mode === "acp") Bun.env.PI_NO_TITLE = "1";
 
 		logger.time("initializeWithSettings", initializeWithSettings, settingsInstance);
