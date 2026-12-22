@@ -1,0 +1,10 @@
+auth "uncensoredlabs" {
+	name "UncensoredLabs"
+	login "api-key" {
+		auth-url "https://uncensoredlabs.dev/dashboard/keys"
+		instructions "Sign in to UncensoredLabs and create an API key in the dashboard"
+		prompt "Paste your UncensoredLabs API key" placeholder="ul_..."
+		// `/v1/models` rejects an invalid or revoked key with 401 without spending credit.
+		validate "models-endpoint" label="UncensoredLabs" url="https://uncensoredlabs.dev/v1/models"
+	}
+}
