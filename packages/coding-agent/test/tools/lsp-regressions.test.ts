@@ -8,6 +8,7 @@ import { arkToWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { preloadPluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { elapse } from "../helpers/fake-clock";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
 import { createLspWritethrough, LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
@@ -2793,19 +2794,36 @@ describe("lsp regressions", () => {
 
 		it("retries ContentModified within the request's timeout and never re-runs a command", async () => {
 			let commands = 0;
+			let hovers = 0;
 			const { client } = await serverClient((message, srv) => {
 				if (message.method === "workspace/executeCommand") commands++;
-				else if (message.method !== "textDocument/hover") return false;
+				else if (message.method === "textDocument/hover") hovers++;
+				else return false;
 				srv.send({ id: message.id, error: CONTENT_MODIFIED });
 				return true;
 			});
-			// The added checkout's load never reports an end.
-			await addFolder(client, siblingRoot);
-
-			const started = Date.now();
-			const hover = lspClient.sendRequest(client, "textDocument/hover", {}, undefined, 300);
-			expect(String(await rejectionOf(hover))).toContain("-32801");
-			expect(Date.now() - started).toBeLessThan(1_500);
+			vi.useFakeTimers();
+			try {
+				// The added checkout's load never reports an end; only its silent window, 2 s away on this clock, ends it.
+				await addFolder(client, siblingRoot);
+				const load = watchLoad(client);
+				let settled = false;
+				const hover = rejectionOf(lspClient.sendRequest(client, "textDocument/hover", {}, undefined, 300)).finally(
+					() => {
+						settled = true;
+					},
+				);
+				// The barrier's reply follows the ContentModified: the retry is waiting, its deadline timer armed.
+				await barrier(client);
+				await elapse(300);
+				// Read before awaiting: a retry that outwaits its deadline fails here, not on the test timeout.
+				expect(settled).toBe(true);
+				expect(String(await hover)).toContain("-32801");
+				expect(load.loaded).toBe(false);
+				expect(hovers).toBe(1);
+			} finally {
+				vi.useRealTimers();
+			}
 
 			const command = lspClient.sendRequest(client, "workspace/executeCommand", { command: "x" }, undefined, 1_000);
 			expect(String(await rejectionOf(command))).toContain("-32801");
