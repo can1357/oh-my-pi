@@ -14,7 +14,7 @@ import { type AstReplaceChange, type AstReplaceFileChange, astEdit, type ShellFi
 import { $envpos, isRecord, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { getEditStore } from "../edit/store";
 import { normalizeToLF } from "../edit/normalize";
-import { InternalUrlRouter, sessionResolveContext } from "../internal-urls";
+import { InternalUrlRouter, type ResolveContext, sessionResolveContext } from "../internal-urls";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import { formatHashlineHeader } from "./hashline-format";
 
@@ -31,13 +31,23 @@ import { formatGroupedFiles } from "./grouped-file-output";
 
 import {
 	expandDelimitedPathEntries,
+	isInternalUrlPath,
+	normalizePathLikeInput,
+	parseSearchPath,
 	relativeSearchResultPath,
 	resolveTargetResultPath,
 	resolveToolSearchScope,
 } from "./path-utils";
-import { capParseErrors, formatCodeFrameLine, formatParseErrors } from "../utils/render-utils";
+import {
+	capParseErrors,
+	formatCodeFrameLine,
+	formatParseErrors,
+	splitTopLevelDelimitedPath,
+} from "../utils/render-utils";
 import { formatCount } from "@oh-my-pi/pi-utils";
+import { enforcePlanModeWrite } from "./plan-mode-guard";
 import { PREVIEW_PENDING_NOTICE, queueResolveHandler } from "./resolve";
+import { approvalRootCandidates, searchApprovalCacheTargets } from "./search-approval-targets";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
@@ -170,6 +180,23 @@ function runAstEditOnce(
 	});
 }
 
+/** Targets one raw `paths` entry can expand into at execution time, for fail-closed write-tier checks. */
+function writeTierTargetsForEntry(entry: string): string[] {
+	const normalized = normalizePathLikeInput(entry);
+	if (isInternalUrlPath(normalized)) {
+		const parts = splitTopLevelDelimitedPath(normalized, "semicolon")
+			.map(normalizePathLikeInput)
+			.filter(part => part.length > 0);
+		if (parts.length > 1 && parts.every(isInternalUrlPath)) return parts;
+		return [normalized];
+	}
+	const targets = [normalized];
+	for (const candidate of approvalRootCandidates(normalized).slice(1)) {
+		if (isInternalUrlPath(candidate)) targets.push(candidate);
+	}
+	return targets;
+}
+
 type AstEditSchemaInfer = typeof astEditSchema.infer;
 
 export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolDetails> {
@@ -185,9 +212,19 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 		for (const target of paths) {
 			// A malformed entry fails closed rather than reaching a tier decision.
 			if (typeof target !== "string") return "exec";
-			decisions.push(router.writeTier(target, undefined, undefined));
+			for (const candidate of writeTierTargetsForEntry(target)) {
+				decisions.push(router.writeTier(candidate, undefined, this.session));
+			}
 		}
 		return strictestApproval(decisions);
+	};
+	/** `always-ask-cached` and `tools.restrictedFolders` keys: every file, folder, or tree root `paths` can rewrite. */
+	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
+		const paths = isRecord(args) ? args.paths : undefined;
+		if (!Array.isArray(paths) || paths.length === 0 || paths.some(entry => typeof entry !== "string")) {
+			return undefined;
+		}
+		return searchApprovalCacheTargets(paths, this.session.cwd, entry => parseSearchPath(entry).basePath);
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const params = args as Partial<AstEditSchemaInfer>;
@@ -262,6 +299,27 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 		this.description = prompt.render(astEditDescription);
 	}
 
+	async #enforcePlanModeTargets(targets: readonly string[], signal?: AbortSignal): Promise<void> {
+		if (!this.session.getPlanModeState?.()?.enabled) return;
+		for (const target of targets) {
+			await enforcePlanModeWrite(this.session, target, { op: "update", signal });
+		}
+	}
+
+	async #enforcePlanModeMatchedFiles(
+		fileList: readonly string[],
+		context: ResolveContext,
+		signal?: AbortSignal,
+	): Promise<void> {
+		if (!this.session.getPlanModeState?.()?.enabled || fileList.length === 0) return;
+		const matchedTargets = await Promise.all(
+			fileList.map(
+				async relativePath => (await resultSnapshotPath(relativePath, this.session.cwd, context)) ?? relativePath,
+			),
+		);
+		await this.#enforcePlanModeTargets(matchedTargets, signal);
+	}
+
 	async execute(
 		_toolCallId: string,
 		params: AstEditSchemaInfer,
@@ -309,6 +367,8 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 				},
 			});
 			const { searchPath: resolvedSearchPath, scopePath, isDirectory, multiTargets, globFilter } = scope;
+			const planTargets = multiTargets ? multiTargets.map(target => target.basePath) : [resolvedSearchPath];
+			await this.#enforcePlanModeTargets(planTargets, signal);
 
 			// Dry run, so a re-run after installing missing grammars cannot double-apply.
 			const result = await rerunWithGrammars(() =>
@@ -456,6 +516,8 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 				outputLines.push("", grammarNote);
 			}
 
+			await this.#enforcePlanModeMatchedFiles(fileList, resolveContext, signal);
+
 			// Register pending action so `resolve` can apply or discard these previewed changes
 			if (!result.applied && result.totalReplacements > 0) {
 				const previewReplacementPlural = result.totalReplacements !== 1 ? "s" : "";
@@ -466,6 +528,8 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 					apply: async (_reason: string) => {
 						// The apply outlives the preview call: its filesystem carries no signal.
 						const applyContext = sessionResolveContext(this.session);
+						await this.#enforcePlanModeTargets(planTargets);
+						await this.#enforcePlanModeMatchedFiles(fileList, applyContext);
 						// Snapshot the previewed files so each rewrite is journaled with its before/after.
 						const journaled: Array<{ path: string; before: FileSnapshot }> = [];
 						if (this.session.recordFileChange) {

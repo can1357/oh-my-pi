@@ -7,6 +7,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { ToolChoiceQueue } from "@oh-my-pi/pi-coding-agent/session/tool-choice-queue";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { recordApprovalGrant, resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { getApprovalGrants } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 type InvokedToolResult = { content: Array<{ type: string; text?: string }>; details?: unknown; isError?: boolean };
@@ -207,5 +209,105 @@ describe("ast_edit tool", () => {
 			expect(change.after).toBe("modernWrap(value, other)\n");
 		}
 		for (const file of Object.values(targets)) expect(await read(file)).toBe("modernWrap(value, other)\n");
+	});
+
+	it("blocks working-tree edits in plan mode at preview and apply while allowing local:// sandbox rewrites", async () => {
+		const artifactsDir = path.join(tempDir, "artifacts");
+		const localOpts = { getArtifactsDir: () => artifactsDir, getSessionId: () => "ast-edit-plan" };
+		const worktreeFile = path.join(tempDir, "src", "app.ts");
+		const sandboxFile = resolveLocalUrlToPath("local://scratch/plan-helper.ts", localOpts);
+		await Bun.write(worktreeFile, "legacyWrap(a, b)\n");
+		await Bun.write(sandboxFile, "legacyWrap(c, d)\n");
+
+		let planEnabled = true;
+		const { preview, apply } = await astEdit({
+			...localOpts,
+			getPlanModeState: () => ({ enabled: planEnabled, planFilePath: "local://plan.md" }),
+		});
+
+		await expect(preview(["src/app.ts"])).rejects.toThrow(/working tree is read-only/);
+		await expect(preview(["**/*.ts"])).rejects.toThrow(/working tree is read-only/);
+		await expect(preview(["local://scratch/plan-helper.ts", "src/app.ts"])).rejects.toThrow(
+			/working tree is read-only/,
+		);
+		expect(await read(worktreeFile)).toBe("legacyWrap(a, b)\n");
+
+		// Plan mode still permits AST edits inside the local:// sandbox.
+		const sandboxPreview = await preview(["local://scratch/plan-helper.ts"]);
+		expect(sandboxPreview.details.totalReplacements).toBe(1);
+		expect((await apply()).isError).toBeUndefined();
+		expect(await read(sandboxFile)).toBe("modernWrap(c, d)\n");
+
+		// A preview staged before entering plan mode must still be rejected if plan mode is enabled before apply.
+		planEnabled = false;
+		const staged = await preview(["src/app.ts"]);
+		expect(staged.details.totalReplacements).toBe(1);
+		planEnabled = true;
+		await expect(apply()).rejects.toThrow(/working tree is read-only/);
+		expect(await read(worktreeFile)).toBe("legacyWrap(a, b)\n");
+	});
+
+	it("enforces tools.restrictedFolders and caches write grants in always-ask-cached mode", async () => {
+		const restrictedDir = path.join(tempDir, "restricted");
+		const plainDir = path.join(tempDir, "plain");
+		await Bun.write(path.join(restrictedDir, "secret.ts"), "legacyWrap(a, b)\n");
+		await Bun.write(path.join(plainDir, "open.ts"), "legacyWrap(c, d)\n");
+		await Bun.write(path.join(plainDir, "sibling.ts"), "legacyWrap(e, f)\n");
+
+		const { tool } = await astEdit();
+		const restrictions = { restrictedFolders: [restrictedDir], cwd: tempDir };
+
+		// Direct file, recursive glob above the folder, and delimited lists touching the restricted folder all prompt in yolo.
+		for (const paths of [["restricted/secret.ts"], ["**/*.ts"], ["plain/open.ts; restricted/secret.ts"]]) {
+			const resolved = resolveApproval(tool, { ops: LEGACY_OP, paths }, "yolo", {}, undefined, restrictions);
+			expect(resolved).toMatchObject({ policy: "prompt", tier: "write", source: "restriction", override: true });
+		}
+		expect(
+			resolveApproval(tool, { ops: LEGACY_OP, paths: ["plain/open.ts"] }, "yolo", {}, undefined, restrictions)
+				.policy,
+		).toBe("allow");
+
+		// always-ask-cached remembers folder grants for ast_edit targets.
+		const grants = getApprovalGrants(path.join(tempDir, "agent"), "ast-edit-cached");
+		const openArgs = { ops: LEGACY_OP, paths: ["plain/open.ts"] };
+		expect(resolveApproval(tool, openArgs, "always-ask-cached", {}, grants)).toMatchObject({
+			policy: "prompt",
+			reason: "target not yet approved",
+		});
+		recordApprovalGrant(tool, openArgs, grants, "write", { grant: "folder", always: false });
+		expect(
+			resolveApproval(tool, { ops: LEGACY_OP, paths: ["plain/sibling.ts"] }, "always-ask-cached", {}, grants).policy,
+		).toBe("allow");
+		expect(
+			resolveApproval(tool, { ops: LEGACY_OP, paths: ["restricted/secret.ts"] }, "always-ask-cached", {}, grants)
+				.policy,
+		).toBe("prompt");
+	});
+
+	it("evaluates the strictest write tier across delimited internal URL lists without downgrading", async () => {
+		const { tool } = await astEdit();
+		// Single local:// file (even with a literal semicolon in its name) stays read-tier; mixed internal URL lists take the strictest scheme.
+		expect(resolveApproval(tool, { ops: LEGACY_OP, paths: ["local://a;b.ts"] }, "always-ask", {})).toMatchObject({
+			policy: "allow",
+			tier: "read",
+		});
+		expect(
+			resolveApproval(tool, { ops: LEGACY_OP, paths: ["local://a.ts;vault://b.ts"] }, "always-ask", {}),
+		).toMatchObject({
+			policy: "prompt",
+			tier: "write",
+		});
+		expect(
+			resolveApproval(tool, { ops: LEGACY_OP, paths: ["local://a.ts;ssh://host/b.ts"] }, "write", {}),
+		).toMatchObject({
+			policy: "prompt",
+			tier: "exec",
+		});
+		expect(
+			resolveApproval(tool, { ops: LEGACY_OP, paths: ["local://a.ts;skill://demo/file.ts"] }, "yolo", {}),
+		).toMatchObject({
+			policy: "deny",
+			tier: "write",
+		});
 	});
 });
