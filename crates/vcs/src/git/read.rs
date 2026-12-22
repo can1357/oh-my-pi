@@ -3,6 +3,7 @@
 use std::{
 	collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
 	path::{Path, PathBuf},
+	time::Instant,
 };
 
 use gix::bstr::ByteSlice;
@@ -317,7 +318,8 @@ impl GitRepo {
 		if options.nul_terminated {
 			args.push("-z".to_owned());
 		}
-		let output = self.status_guard().and_then(|guard| {
+		let deadline = Instant::now() + super::cli::COMMAND_TIMEOUT;
+		let output = self.status_guard(deadline).and_then(|guard| {
 			if guard.ignore_submodules {
 				args.push("--ignore-submodules=dirty".to_owned());
 			}
@@ -325,7 +327,8 @@ impl GitRepo {
 				args.push("--".to_owned());
 				args.extend(options.pathspecs.iter().cloned());
 			}
-			Ok(super::cli::run_status(self.root(), &args, &guard.overrides, limit)?
+			let timeout = deadline.saturating_duration_since(Instant::now());
+			Ok(super::cli::run_status(self.root(), &args, &guard.overrides, timeout, limit)?
 				.into_checked(&args)?
 				.stdout)
 		});

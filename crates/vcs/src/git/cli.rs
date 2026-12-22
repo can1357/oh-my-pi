@@ -48,6 +48,10 @@ pub const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum captured bytes per stream before truncation.
 pub const OUTPUT_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 
+/// `-c` value that turns fsmonitor off. Git before 2.36 has no boolean here and
+/// would run `false` as a hook; every release takes an empty value as unset.
+pub(crate) const FSMONITOR_OFF: &str = "core.fsmonitor=";
+
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 /// Descendants can retain the pipes after git exits; do not wait for their EOF.
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
@@ -159,11 +163,11 @@ fn hardened_args(args: &[String], access: Access<'_>) -> Vec<String> {
 	}
 	let mut pin = |value: &str| out.extend(["-c".to_owned(), value.to_owned()]);
 	match access {
-		Access::Read => ["core.fsmonitor=false", "log.showSignature=false"]
+		Access::Read => [FSMONITOR_OFF, "log.showSignature=false"]
 			.into_iter()
 			.for_each(pin),
 		Access::Status(overrides) => overrides.iter().for_each(|value| pin(value)),
-		Access::Write => ["core.fsmonitor=false", "core.untrackedCache=false"]
+		Access::Write => [FSMONITOR_OFF, "core.untrackedCache=false"]
 			.into_iter()
 			.for_each(pin),
 	}
@@ -211,8 +215,12 @@ impl EnvSink for tokio::process::Command {
 /// builds match a filename containing that prefix (i.e. nothing), and
 /// `GIT_ICASE_PATHSPECS=1` would match case variants the caller did not ask
 /// for. Explicit magic is only explicit once they are gone.
+///
+/// `GIT_CONFIG` redirects `git config` and no other command, so config listed
+/// under it would not be the config the next command runs with.
 fn apply_env(cmd: &mut impl EnvSink) {
 	for stripped in [
+		"GIT_CONFIG",
 		"GIT_DIR",
 		"GIT_COMMON_DIR",
 		"GIT_WORK_TREE",
@@ -471,10 +479,11 @@ pub(crate) fn run_status(
 	cwd: &Path,
 	args: &[String],
 	overrides: &[String],
+	timeout: Duration,
 	limit: usize,
 ) -> Result<CliOutput> {
 	let argv = hardened_args(args, Access::Status(overrides));
-	run_sync_impl(cwd, &argv, COMMAND_TIMEOUT, limit, None)
+	run_sync_impl(cwd, &argv, timeout, limit, None)
 }
 
 /// Shared synchronous runner for a hardened `argv`: read-only when `write` is

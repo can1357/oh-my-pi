@@ -15,8 +15,9 @@
 //! modified until a git command refreshes the index.
 
 use std::{
-	collections::{BTreeMap, HashSet},
+	collections::{BTreeMap, BTreeSet, HashSet},
 	path::PathBuf,
+	time::Instant,
 };
 
 use gix::config::source::Kind;
@@ -29,16 +30,18 @@ use crate::error::{Error, Result};
 const CONFIG_PATTERN: &str = r"^(core\.(fsmonitor|worktree)$|filter\.|lfs\..*\.clean$)";
 
 /// Overrides for one status invocation.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct StatusGuard {
 	/// Values for `-c`.
 	pub overrides:         Vec<String>,
-	/// Whether status must stay out of submodules because their config could
-	/// not all be read.
+	/// Whether status must stay out of submodules: their config could not all be
+	/// read, or no one set of overrides fits every checkout.
 	pub ignore_submodules: bool,
 }
 
-/// One `filter.<driver>.<setting>`.
+/// Driver and setting of a `filter.<driver>.<setting>`.
+type FilterKey = (String, String);
+
 #[derive(Debug, Default)]
 struct FilterSetting {
 	from_repository: bool,
@@ -47,28 +50,47 @@ struct FilterSetting {
 	trusted:         Option<String>,
 }
 
-/// Program-naming config of a checkout and its submodules.
+/// Program-naming config of one checkout.
 #[derive(Debug, Default)]
-struct Programs {
-	/// Settings by driver and name.
-	filters:        BTreeMap<(String, String), FilterSetting>,
+struct CheckoutConfig {
+	filters:        BTreeMap<FilterKey, FilterSetting>,
 	fsmonitor_hook: bool,
 	/// The repository adds a Git LFS extension: a command `git-lfs clean` runs,
 	/// so even the user's own LFS filter would execute it.
 	lfs_extension:  bool,
-	seen:           HashSet<PathBuf>,
+	worktree:       Option<String>,
+}
+
+/// The config of a checkout and the submodules status enters from it.
+struct Walk {
+	/// Superproject first.
+	configs:  Vec<CheckoutConfig>,
+	seen:     HashSet<PathBuf>,
+	/// Shared by every git call, and by the status that follows.
+	deadline: Instant,
 }
 
 impl GitRepo {
-	/// Derive the overrides a passive status of this checkout needs.
+	/// Derive the overrides a passive status of this checkout needs, by
+	/// `deadline`.
 	///
 	/// # Errors
-	/// When git cannot list the config, or the repository defines a driver
-	/// whose name cannot be overridden. Status must not run then.
-	pub(super) fn status_guard(&self) -> Result<StatusGuard> {
-		let mut programs = Programs::default();
-		let complete = programs.add_checkout(self)?;
-		Ok(StatusGuard { overrides: programs.overrides()?, ignore_submodules: !complete })
+	/// When git cannot list the config in time, or the repository defines a
+	/// driver whose name cannot be overridden. Status must not run then.
+	pub(super) fn status_guard(&self, deadline: Instant) -> Result<StatusGuard> {
+		let mut walk = Walk { configs: Vec::new(), seen: HashSet::new(), deadline };
+		if walk.add_checkout(self)?
+			&& let Some(overrides) = shared_overrides(&walk.configs)
+		{
+			return Ok(StatusGuard { overrides, ignore_submodules: false });
+		}
+		let overrides = shared_overrides(&walk.configs[..1]).ok_or_else(|| {
+			Error::backend(
+				"git status",
+				"the repository's config has a filter that cannot be disabled",
+			)
+		})?;
+		Ok(StatusGuard { overrides, ignore_submodules: true })
 	}
 
 	/// [`gix`](Self::gix) without the filter drivers [`StatusGuard`] overrides,
@@ -100,19 +122,21 @@ impl GitRepo {
 	}
 }
 
-impl Programs {
+impl Walk {
 	/// Collect the config of `repo` and of every submodule status would enter.
 	/// `false` when some submodule could not be accounted for.
 	fn add_checkout(&mut self, repo: &GitRepo) -> Result<bool> {
-		let Ok(root) = repo.root().canonicalize() else {
-			return Ok(false);
-		};
+		let root = repo.root().canonicalize()?;
 		if !self.seen.insert(root.clone()) {
 			return Ok(true);
 		}
-		let args =
-			["config", "--show-scope", "-z", "--get-regexp", CONFIG_PATTERN].map(str::to_owned);
-		let output = cli::run_sync(repo.root(), &args, cli::COMMAND_TIMEOUT)?;
+		// Status enters a submodule by its git dir, which skips the ownership
+		// check. Discovery would apply it, and list nothing for a submodule
+		// owned by someone else.
+		let args = ["--git-dir=.git", "config", "--show-scope", "-z", "--get-regexp", CONFIG_PATTERN]
+			.map(str::to_owned);
+		let timeout = self.deadline.saturating_duration_since(Instant::now());
+		let output = cli::run_sync(repo.root(), &args, timeout)?;
 		// Exit 1: nothing matched.
 		let listing = if output.exit_code == 1 {
 			String::new()
@@ -125,16 +149,13 @@ impl Programs {
 				limit:     cli::OUTPUT_LIMIT_BYTES,
 			});
 		}
-		if let Some(worktree) = self.add_config(&listing)
-			&& repo
-				.info()
-				.git_dir
-				.join(worktree)
-				.canonicalize()
-				.ok()
-				.as_ref()
-				!= Some(&root)
-		{
+		let config = CheckoutConfig::parse(&listing);
+		let relocated = config.worktree.as_ref().is_some_and(|worktree| {
+			let worktree = repo.info().git_dir.join(worktree);
+			worktree.canonicalize().ok().as_ref() != Some(&root)
+		});
+		self.configs.push(config);
+		if relocated {
 			return Ok(false);
 		}
 		let Ok(index) = repo
@@ -170,11 +191,12 @@ impl Programs {
 		}
 		Ok(complete)
 	}
+}
 
-	/// Add a `git config --show-scope -z` listing and return its
-	/// `core.worktree`.
-	fn add_config<'a>(&mut self, listing: &'a str) -> Option<&'a str> {
-		let mut worktree = None;
+impl CheckoutConfig {
+	/// Parse a `git config --show-scope -z` listing.
+	fn parse(listing: &str) -> Self {
+		let mut config = Self::default();
 		let mut fields = listing.split('\0');
 		while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
 			let from_repository = !matches!(scope, "system" | "global" | "command");
@@ -182,17 +204,21 @@ impl Programs {
 				.split_once('\n')
 				.map_or((entry, None), |(key, value)| (key, Some(value)));
 			if key == "core.fsmonitor" {
-				self.fsmonitor_hook |= !is_boolean(value);
+				// Anything but the switch for git's own daemon. Releases before
+				// 2.36 run even the other boolean words as commands. The value may
+				// be relative (`.git/hooks/…`), so a hook from the user's config is
+				// the repository's program too.
+				config.fsmonitor_hook |= value.is_some_and(|value| !value.eq_ignore_ascii_case("true"));
 			} else if key == "core.worktree" {
-				worktree = value;
+				config.worktree = value.map(str::to_owned);
 			} else if key.starts_with("lfs.") {
-				self.lfs_extension |= from_repository;
+				config.lfs_extension |= from_repository;
 			} else if let Some((driver, setting)) = key
 				.strip_prefix("filter.")
 				.and_then(|key| key.rsplit_once('.'))
 				&& matches!(setting, "clean" | "process" | "required")
 			{
-				let filter = self
+				let filter = config
 					.filters
 					.entry((driver.to_owned(), setting.to_owned()))
 					.or_default();
@@ -203,49 +229,53 @@ impl Programs {
 				}
 			}
 		}
-		worktree
+		config
 	}
 
-	/// `-c` values that put the user's settings back over the repository's, or
-	/// switch a setting off where the user has none.
-	fn overrides(self) -> Result<Vec<String>> {
-		let mut out = Vec::new();
-		// The value may be relative (`.git/hooks/…`), so a hook from the user's
-		// own config is the repository's program too.
-		if self.fsmonitor_hook {
-			out.push("core.fsmonitor=false".to_owned());
-		}
-		for ((driver, setting), filter) in self.filters {
-			if !filter.from_repository && !self.lfs_extension {
-				continue;
-			}
-			// `-c` ends the key at the first `=`, and a name that is not UTF-8
-			// was not captured intact: the override would miss the driver.
-			if driver.contains(['=', char::REPLACEMENT_CHARACTER]) {
-				return Err(Error::backend(
-					"git status",
-					format!("filter driver {driver:?} in the repository's config cannot be disabled"),
-				));
-			}
-			let value = match &filter.trusted {
-				Some(value) if !self.lfs_extension => value,
-				_ if setting == "required" => "=false",
-				_ => "=",
-			};
-			out.push(format!("filter.{driver}.{setting}{value}"));
-		}
-		Ok(out)
+	fn trusted(&self, key: &FilterKey) -> Option<&str> {
+		self.filters.get(key)?.trusted.as_deref()
 	}
 }
 
-/// Whether git reads a `core.fsmonitor` value as a switch for its built-in
-/// daemon rather than as a hook command.
-fn is_boolean(value: Option<&str>) -> bool {
-	value.is_none_or(|value| {
-		["", "true", "yes", "on", "1", "false", "no", "off", "0"]
-			.iter()
-			.any(|word| value.eq_ignore_ascii_case(word))
-	})
+/// `-c` values that put the user's settings back over the repositories', or
+/// switch a setting off where the user has none.
+///
+/// One set applies to every checkout, so this is `None` when the user's config
+/// differs between them (`includeIf`) for a filter that needs an override, and
+/// when a driver's name cannot be written in one.
+fn shared_overrides(configs: &[CheckoutConfig]) -> Option<Vec<String>> {
+	let mut out = Vec::new();
+	if configs.iter().any(|config| config.fsmonitor_hook) {
+		out.push(cli::FSMONITOR_OFF.to_owned());
+	}
+	let lfs_extension = configs.iter().any(|config| config.lfs_extension);
+	let overridden: BTreeSet<&FilterKey> = configs
+		.iter()
+		.flat_map(|config| &config.filters)
+		.filter(|(_, filter)| lfs_extension || filter.from_repository)
+		.map(|(key, _)| key)
+		.collect();
+	for key in overridden {
+		let (driver, setting) = key;
+		// `-c` ends the key at the first `=`, and a name that is not UTF-8 was
+		// not captured intact: the override would miss the driver.
+		if driver.contains(['=', char::REPLACEMENT_CHARACTER]) {
+			return None;
+		}
+		let trusted = if lfs_extension {
+			None
+		} else {
+			let mut values = configs.iter().map(|config| config.trusted(key));
+			let first = values.next()?;
+			if !values.all(|value| value == first) {
+				return None;
+			}
+			first
+		};
+		let off = if setting == "required" { "=false" } else { "=" };
+		out.push(format!("filter.{driver}.{setting}{}", trusted.unwrap_or(off)));
+	}
+	Some(out)
 }
 
 #[cfg(test)]
@@ -374,12 +404,7 @@ mod tests {
 	fn status_does_not_run_a_submodules_programs_but_reports_its_changes() {
 		assert_status_is_inert(
 			|root, command| {
-				let inner = root.parent().expect("parent").join("inner");
-				fs::create_dir(&inner).expect("mkdir");
-				commit_file(&inner);
-				git(root, &["submodule", "add", "-q", inner.to_str().expect("utf-8"), "sub"]);
-				git(root, &["commit", "-q", "-m", "sub"]);
-				let sub = root.join("sub");
+				let sub = add_submodule(root);
 				git(&sub, &["config", "filter.poc.clean", &format!("{command}; cat")]);
 				git(&sub, &["config", "core.fsmonitor", &format!("{command}; false")]);
 				assign_filter(&root.join(".git/modules/sub"), "poc");
@@ -448,14 +473,126 @@ mod tests {
 		assert!(!marker.exists(), "status ran the repository's command");
 	}
 
-	fn overrides(listing: &[(&str, &str)]) -> Vec<String> {
-		let mut programs = Programs::default();
+	/// Set on a re-executed copy of this test binary: the checkout to probe.
+	const CHILD_ROOT: &str = "OMP_PASSIVE_TEST_ROOT";
+
+	/// Run `test` again with `env` in place from the start; `set_var` would be
+	/// seen by every other thread of this process.
+	fn rerun(test: &str, root: &Path, env: &[(&str, &str)]) {
+		let module = module_path!().split_once("::").expect("crate path").1;
+		let child = Command::new(std::env::current_exe().expect("test binary"))
+			.args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+			.env(CHILD_ROOT, root)
+			.envs(env.iter().copied())
+			.output()
+			.expect("re-exec test binary");
+		assert!(
+			child.status.success(),
+			"{}{}",
+			String::from_utf8_lossy(&child.stdout),
+			String::from_utf8_lossy(&child.stderr)
+		);
+	}
+
+	fn child_status() -> Option<String> {
+		let root = std::env::var_os(CHILD_ROOT)?;
+		let repo = GitRepo::discover(Path::new(&root))
+			.expect("discover")
+			.expect("repository");
+		let guard = repo
+			.status_guard(Instant::now() + cli::COMMAND_TIMEOUT)
+			.expect("guard");
+		let args = ["status", "--porcelain"].map(str::to_owned);
+		let args = if guard.ignore_submodules {
+			[&args[..], &["--ignore-submodules=dirty".to_owned()]].concat()
+		} else {
+			args.to_vec()
+		};
+		let out =
+			cli::run_status(repo.root(), &args, &guard.overrides, cli::COMMAND_TIMEOUT, 1 << 20)
+				.expect("status");
+		assert_eq!(out.exit_code, 0, "{}", out.stderr);
+		Some(out.stdout)
+	}
+
+	fn add_submodule(root: &Path) -> PathBuf {
+		let inner = root.parent().expect("parent").join("inner");
+		fs::create_dir(&inner).expect("mkdir");
+		commit_file(&inner);
+		git(root, &["submodule", "add", "-q", inner.to_str().expect("utf-8"), "sub"]);
+		git(root, &["commit", "-q", "-m", "sub"]);
+		root.join("sub")
+	}
+
+	/// `GIT_CONFIG` redirects `git config` alone, and git checks who owns a
+	/// submodule when it is discovered but not when status enters it.
+	#[test]
+	fn guard_reads_the_config_status_uses() {
+		if child_status().is_some() {
+			return;
+		}
+		let (dir, repo, marker) = poisoned(|root, command| {
+			let sub = add_submodule(root);
+			git(&sub, &["config", "filter.poc.clean", &format!("{command}; cat")]);
+			assign_filter(&root.join(".git/modules/sub"), "poc");
+			touch(&sub.join("app.py"));
+		});
+		assert_poison_works(repo.root(), &marker);
+		let empty = dir.path().join("empty");
+		fs::write(&empty, "").expect("write");
+		let root = repo.root().canonicalize().expect("canonicalize");
+		rerun("guard_reads_the_config_status_uses", &root, &[
+			("GIT_CONFIG", empty.to_str().expect("utf-8")),
+			("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"),
+			("GIT_CONFIG_COUNT", "1"),
+			("GIT_CONFIG_KEY_0", "safe.directory"),
+			("GIT_CONFIG_VALUE_0", root.to_str().expect("utf-8")),
+		]);
+		assert!(!marker.exists(), "status ran the submodule's command");
+	}
+
+	/// The user's `includeIf` picks another filter for the submodule, whose
+	/// files must not be compared through the superproject's.
+	#[test]
+	fn checkouts_do_not_share_filters_the_user_set_per_checkout() {
+		if let Some(status) = child_status() {
+			assert_eq!(status, " M app.py\n", "only the superproject's filter changes content");
+			return;
+		}
+		let (dir, repo, _) = poisoned(|root, command| {
+			let sub = add_submodule(root);
+			for checkout in [root, sub.as_path()] {
+				git(checkout, &["config", "filter.case.clean", command]);
+			}
+			assign_filter(&root.join(".git"), "case");
+			assign_filter(&root.join(".git/modules/sub"), "case");
+			touch(&sub.join("app.py"));
+		});
+		let config = dir.path().join("gitconfig");
+		let sub_config = dir.path().join("sub.gitconfig");
+		fs::write(
+			&config,
+			"[filter \"case\"]\n\tclean = tr a-z A-Z\n[includeIf \"gitdir:**/modules/sub\"]\n\tpath \
+			 = sub.gitconfig\n",
+		)
+		.expect("write");
+		fs::write(sub_config, "[filter \"case\"]\n\tclean = cat\n").expect("write");
+		rerun("checkouts_do_not_share_filters_the_user_set_per_checkout", repo.root(), &[(
+			"GIT_CONFIG_GLOBAL",
+			config.to_str().expect("utf-8"),
+		)]);
+	}
+
+	fn config(listing: &[(&str, &str)]) -> CheckoutConfig {
 		let listing: String = listing
 			.iter()
 			.map(|(scope, entry)| [scope, "\0", entry, "\0"].concat())
 			.collect();
-		programs.add_config(&listing);
-		programs.overrides().expect("overrides")
+		CheckoutConfig::parse(&listing)
+	}
+
+	fn overrides(listing: &[(&str, &str)]) -> Vec<String> {
+		shared_overrides(&[config(listing)]).expect("overrides")
 	}
 
 	#[test]
@@ -477,11 +614,12 @@ mod tests {
 	}
 
 	#[test]
-	fn builtin_fsmonitor_stays_on_but_hooks_from_any_scope_do_not_run() {
+	fn only_the_builtin_fsmonitor_stays_on() {
 		assert!(overrides(&[("local", "core.fsmonitor\ntrue")]).is_empty());
 		assert!(overrides(&[("local", "core.fsmonitor")]).is_empty());
-		assert_eq!(overrides(&[("global", "core.fsmonitor\n.git/hooks/query-watchman")]), [
-			"core.fsmonitor=false"
-		]);
+		// Git before 2.36 runs `yes`, which never stops printing.
+		for hook in ["core.fsmonitor\n.git/hooks/query-watchman", "core.fsmonitor\nyes"] {
+			assert_eq!(overrides(&[("global", hook)]), ["core.fsmonitor="]);
+		}
 	}
 }
