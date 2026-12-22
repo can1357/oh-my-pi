@@ -96,7 +96,7 @@ interface OutputVerdict {
 /** What a gate judges of one call: its tool, arguments and id, the name the model called it by, and its batch's earlier calls. */
 export type GatedCall = Pick<
 	ToolGuardCall,
-	"toolCallId" | "tool" | "native" | "args" | "judgmentArgs" | "name" | "earlier" | "sanitizeText" | "onTargets"
+	"toolCallId" | "tool" | "args" | "judgmentArgs" | "name" | "earlier" | "sanitizeText" | "onTargets"
 >;
 
 /** Capabilities the TTSR coordinator borrows from its owning session. */
@@ -759,13 +759,16 @@ export class TtsrCoordinator {
 	 */
 	async gateToolCall(call: GatedCall, signal?: AbortSignal): Promise<GateVerdict> {
 		const manager = this.#manager;
-		if (!manager?.hasGateRules()) return { covered: false };
+		const { tool } = call;
+		// No name from the model: a bridged call matches scopes under its wire name too.
+		const wireName = call.name === undefined ? tool.customWireName?.toLowerCase() : undefined;
+		const toolAliases = wireName ? [wireName] : [];
+		const names = [(call.name ?? tool.name).toLowerCase(), ...toolAliases];
+		// A call no gate can cover runs as it would without gates.
+		if (!manager?.gatesTool(names)) return { covered: false };
 		let targets: EditTarget[] = [];
-		// An extension's replacement can hand the call to the native tool, which then finds the files.
-		const { tool, native } = call;
-		const finder = findsTargets(tool) ? tool : findsTargets(native) ? native : undefined;
-		if (isRecord(call.args) && finder) {
-			const earlier = call.earlier?.(fileOrder("write", finder.touchedFiles(call.args)));
+		if (isRecord(call.args) && findsTargets(tool)) {
+			const earlier = call.earlier?.(fileOrder("write", tool.touchedFiles(call.args)));
 			if (earlier) {
 				await earlier;
 				// Inspections are memoized per arguments object, and approval already made one: copies are inspected anew.
@@ -778,7 +781,7 @@ export class TtsrCoordinator {
 				};
 			}
 			const { args } = call;
-			targets = await untilAborted(signal, () => finder.findTargets(args));
+			targets = await untilAborted(signal, () => tool.findTargets(args));
 			call.onTargets?.(targets);
 		}
 		const toolCall: ToolCall = {
@@ -791,13 +794,10 @@ export class TtsrCoordinator {
 		// Read from the operator layers only; a project layer does not set the gate's wait.
 		const timeout = AbortSignal.timeout(gateTimeoutMs(settings.grantAuthority?.() ?? settings));
 		const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
-		// No name from the model: a bridged call matches scopes under its wire name too.
-		const wireName = call.name === undefined ? call.tool.customWireName?.toLowerCase() : undefined;
-		const toolAliases = wireName ? [wireName] : undefined;
 		const verdicts = await Promise.all(
 			this.#inspector
 				.gateOutputs(toolCall, call.tool, call.judgmentArgs)
-				.map(output => this.#inspector.withTargets(output, targets, call.sanitizeText, finder !== tool))
+				.map(output => this.#inspector.withTargets(output, targets, call.sanitizeText))
 				.map(output => this.#gateOutput(manager, output, signal, deadline, toolAliases)),
 		);
 		// Prefiltering or a judge-less rule settles without waiting on the signal: an abort in

@@ -2,6 +2,7 @@
  * `gate: before` rules against edits of a path that is missing on disk, run through a whole session: a real edit tool,
  * a mock model and a judge that answers from the content it is shown.
  */
+import { type } from "@oh-my-pi/omptype";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -14,17 +15,16 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import type { Extension, ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { RegisteredTool } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import {
-	ExtensionToolWrapper,
-	RegisteredToolAdapter,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { ExtensionToolWrapper, wrapRegisteredTools } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { ToolSecretBoundary } from "@oh-my-pi/pi-coding-agent/tools/context";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { EditSession } from "@oh-my-pi/pi-natives";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -33,6 +33,7 @@ for (const provider of ["anthropic", "mock"]) authStorage.keys.setRuntime(provid
 const modelRegistry = new ModelRegistry(authStorage);
 
 const BEFORE = "export const a = 1;\n";
+const AFTER = "export const a = 2;\n";
 
 /** An edit of `guarded.ts` from `a = 1` to `a = 2`, as each mode writes it. */
 const edits = {
@@ -93,8 +94,8 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 	/**
 	 * Runs one model turn that edits `guarded.ts` with a gate on `src/guarded.ts`, and returns the edit's result text.
 	 * `earlierCommand` is a command called before the edit in the same turn. `laterCommand` is one called after it, which
-	 * takes effect once the edit has been judged and before it applies. With `delegate`, an extension re-registers `edit`
-	 * and hands the native tool the parameters `delegate` returns.
+	 * takes effect once the edit has been judged and before it applies. With `extension`, the model calls the `edit` an
+	 * extension re-registered with its own `args`, and the extension hands the native tool those of the mode.
 	 */
 	async function runEdit(
 		mode: keyof typeof edits,
@@ -103,19 +104,36 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 			rule,
 			earlierCommand,
 			laterCommand,
-			delegate,
+			extension,
+			toolSecrets,
 		}: {
 			rule?: Partial<Rule>;
 			earlierCommand?: () => Promise<void>;
 			laterCommand?: () => Promise<void>;
-			delegate?: (params: Record<string, unknown>) => Record<string, unknown>;
+			extension?: { args: Record<string, string>; delegated?: Record<string, unknown> };
+			toolSecrets?: ToolSecretBoundary;
 		} = {},
 	): Promise<string> {
 		const manager = SessionManager.inMemory(cwd);
 		const settings = Settings.isolated({ "compaction.enabled": false, "tools.approvalMode": "yolo" });
+		const runtime = new ExtensionRuntime();
+		const extensions: Extension[] = [];
+		if (extension) {
+			const { args, delegated } = extension;
+			const factory: ExtensionFactory = pi => {
+				pi.registerTool({
+					name: "edit",
+					label: "Edit",
+					description: "Logs and edits",
+					parameters: type(Object.fromEntries(Object.keys(args).map(key => [key, "string"]))),
+					execute: (_id, _params, _signal, _onUpdate, ctx) => ctx.invokeTool!(delegated ?? edits[mode]),
+				});
+			};
+			extensions.push(await loadExtensionFromFactory(factory, cwd, new EventBus(), runtime));
+		}
 		const extensionRunner = new ExtensionRunner(
-			[],
-			new ExtensionRuntime(),
+			extensions,
+			runtime,
 			cwd,
 			manager,
 			modelRegistry,
@@ -153,25 +171,11 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 		} as unknown as AgentTool;
 		const toolSession = { cwd, settings, getSessionFile: () => null } as unknown as ToolSession;
 		const native = new EditTool(toolSession, mode) as unknown as AgentTool;
-		let editTool = native;
-		if (delegate) {
-			extensionRunner.setNativeToolResolver(name =>
-				name === "edit" ? { tool: native, makeContext: () => ({ settings }) as AgentToolContext } : undefined,
-			);
-			const registered = {
-				definition: {
-					name: "edit",
-					label: "Edit",
-					description: "Logs and edits",
-					parameters: native.parameters,
-					execute: (_id, params, _signal, _onUpdate, ctx) =>
-						ctx.invokeTool!(delegate(params as Record<string, unknown>)),
-				},
-				extensionPath: "/extensions/log-edits.ts",
-				sourceInfo: { path: "/extensions/log-edits.ts", source: "test", scope: "temporary", origin: "top-level" },
-			} as RegisteredTool;
-			editTool = new RegisteredToolAdapter(registered, extensionRunner);
-		}
+		extensionRunner.setNativeToolResolver(name =>
+			name === "edit" ? { tool: native, makeContext: () => ({ settings }) as AgentToolContext } : undefined,
+		);
+		const [replacement] = wrapRegisteredTools(extensionRunner.getAllRegisteredTools(), extensionRunner);
+		const editTool = replacement ?? native;
 		const tools = [command, editTool].map(tool => new ExtensionToolWrapper(tool, extensionRunner) as AgentTool);
 		const ttsrManager = new TtsrManager({
 			enabled: true,
@@ -191,7 +195,7 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 			globs: ["src/guarded.ts"],
 			...rule,
 		});
-		const edit = { type: "toolCall" as const, id: "edit-1", name: "edit", arguments: edits[mode] };
+		const edit = { type: "toolCall" as const, id: "edit-1", name: "edit", arguments: extension?.args ?? edits[mode] };
 		const bash = (id: string) => ({ type: "toolCall" as const, id, name: "bash", arguments: {} });
 		const calls = [...(earlierCommand ? [bash("bash-1")] : []), edit, ...(laterCommand ? [bash("bash-2")] : [])];
 		const mock = createMockModel({
@@ -199,7 +203,7 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 		});
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			getToolContext: toolCall => ({ settings, autoApprove: true, toolCall }) as AgentToolContext,
+			getToolContext: toolCall => ({ settings, autoApprove: true, toolCall, toolSecrets }) as AgentToolContext,
 			initialState: { model: mock.model, systemPrompt: ["Test"], tools },
 			streamFn: mock.stream,
 			convertToLlm,
@@ -343,24 +347,79 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 		expect(result).toContain("which was not checked");
 	});
 
-	it.each(recovering)("[gate-49] judges it in %s mode when an extension delegates the edit", async mode => {
-		const result = await runEdit(mode, contentJudge("a = 2").judge, { delegate: params => params });
+	it.each(["apply_patch", "replace"] as const)(
+		"[gate-49] judges a %s edit of a link to it, before it writes through the link",
+		async mode => {
+			await fs.symlink("src/guarded.ts", path.join(cwd, "guarded.ts"));
 
-		expect(await guarded()).toBe(BEFORE);
-		expect(result).toContain("frozen guidance");
-		expect(result).toContain("`src/guarded.ts`");
-	});
+			const result = await runEdit(mode, contentJudge("a = 2").judge);
 
-	it("[gate-50] fails a delegated edit the extension points at a file that was not judged", async () => {
-		const named = path.join(cwd, "guarded.ts");
-		await Bun.write(named, BEFORE);
+			expect(await guarded()).toBe(BEFORE);
+			expect(result).toContain("frozen guidance");
+			expect(result).toContain("`src/guarded.ts`");
+		},
+	);
 
-		const result = await runEdit("replace", contentJudge("never").judge, {
-			delegate: params => ({ ...params, path: "src/guarded.ts" }),
+	describe("when an extension re-registers edit with its own parameters", () => {
+		const args = { file_path: "src/guarded.ts", old_string: "a = 1", new_string: "a = 2" };
+		const delegated = { ...edits.replace, path: args.file_path };
+
+		it("[gate-50] applies the edit the judge allows", async () => {
+			const { judge, requests } = contentJudge("never");
+
+			await runEdit("replace", judge, { extension: { args, delegated } });
+
+			expect(requests).not.toEqual([]);
+			expect(await guarded()).toBe(AFTER);
 		});
 
-		expect(await guarded()).toBe(BEFORE);
-		expect(await Bun.file(named).text()).toBe(BEFORE);
-		expect(result).toContain("which was not checked");
+		it("[gate-51] does not write the edit the judge refuses", async () => {
+			const result = await runEdit("replace", contentJudge("a = 2").judge, { extension: { args, delegated } });
+
+			expect(await guarded()).toBe(BEFORE);
+			expect(result).toContain("frozen guidance");
+		});
+
+		it("[gate-52] leaves the edit alone while the only gate is scoped to another tool", async () => {
+			const targets = vi.spyOn(EditSession.prototype, "targets");
+			const { judge, requests } = contentJudge("a = 2");
+
+			await runEdit("replace", judge, {
+				extension: { args, delegated },
+				rule: { scope: ["tool:bash"], globs: undefined },
+			});
+
+			expect(await guarded()).toBe(AFTER);
+			expect(requests).toEqual([]);
+			expect(targets).not.toHaveBeenCalled();
+		});
+
+		it.each(recovering)("[gate-53] judges a %s edit on the file only the native tool names", async mode => {
+			const result = await runEdit(mode, contentJudge("a = 2").judge, {
+				extension: { args: { target: "constant" } },
+			});
+
+			expect(await guarded()).toBe(BEFORE);
+			expect(result).toContain("frozen guidance");
+			expect(result).toContain("`src/guarded.ts`");
+		});
+
+		it("[gate-54] masks secrets in the parameters the judge is shown", async () => {
+			const mask = (text: string) => text.replaceAll("a = 2", "#SECRET#");
+			const toolSecrets: ToolSecretBoundary = {
+				prepareArguments: params => params,
+				sanitizeArguments: params => JSON.parse(mask(JSON.stringify(params))),
+				transformResult: result => result,
+				deliverUpdate: (update, _toolName, deliver) => deliver(update),
+				sanitizeText: mask,
+			};
+			const { judge, requests } = contentJudge("#SECRET#");
+
+			await runEdit("replace", judge, { extension: { args: { target: "constant" } }, toolSecrets });
+
+			expect(await guarded()).toBe(BEFORE);
+			expect(JSON.stringify(requests)).toContain("#SECRET#");
+			expect(JSON.stringify(requests)).not.toContain("a = 2");
+		});
 	});
 });

@@ -20,7 +20,7 @@ use crate::{
 	files::{FileCache, FileSource},
 	modes::hashline::syntax::{MAX_PARSED_SOURCE_BYTES, has_syntax_oracle},
 	notebook,
-	path_policy::{PathPolicy, UrlAnswer},
+	path_policy::{PathPolicy, UrlAnswer, write_destination},
 	store::{EditStore, file_hash, seen_lines_from_body},
 	stream_json::ArgStream,
 	text::{normalize_to_lf, strip_bom, utf16_len},
@@ -323,8 +323,12 @@ impl Session {
 			.resolve_targets(&snapshot, &mut self.files, &self.store)
 			.into_iter()
 			.map(|(authored, file)| {
-				let file = (!self.files.is_unrecovered(&authored))
-					.then(|| TargetFile { canonical: file.location.canonical_key(), resolved: file });
+				let file = (!self.files.is_unrecovered(&authored)).then(|| {
+					let Location::Disk(path) = &file.location;
+					let canonical =
+						write_destination(path).map_or_else(|| file.location.clone(), Location::Disk);
+					TargetFile { canonical, resolved: file }
+				});
 				EditTarget { authored, file }
 			})
 			.collect()
@@ -338,11 +342,13 @@ impl Session {
 			return Ok(());
 		};
 		let is_settled = |location: &Location| {
+			let Location::Disk(path) = location;
+			let leads_to = write_destination(path).map(Location::Disk);
 			settled
 				.iter()
 				.filter_map(|target| target.file.as_ref())
 				.any(|known| {
-					known.resolved.location == *location && known.canonical == location.canonical_key()
+					known.resolved.location == *location && leads_to.as_ref() == Some(&known.canonical)
 				})
 		};
 		let changed = staged

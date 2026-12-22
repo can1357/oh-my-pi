@@ -345,6 +345,28 @@ fn physical_path(path: &Path) -> Option<PathBuf> {
 	}
 }
 
+/// Where a write to `path` lands, symlinks followed, also ones whose
+/// destination does not exist yet. `None` when it cannot be told (a link loop,
+/// an unreadable entry).
+pub(crate) fn write_destination(path: &Path) -> Option<PathBuf> {
+	// As many links as Linux follows in one lookup.
+	const MAX_LINKS: usize = 40;
+	let mut path = Cow::Borrowed(path);
+	for _ in 0..MAX_LINKS {
+		if let Some(real) = physical_path(&path) {
+			return Some(real);
+		}
+		let link = path
+			.ancestors()
+			.find(|entry| std::fs::symlink_metadata(entry).is_ok())?;
+		let parent = std::fs::canonicalize(link.parent()?).ok()?;
+		let target = parent.join(std::fs::read_link(link).ok()?);
+		let tail = path.strip_prefix(link).ok()?;
+		path = Cow::Owned(lexical_normalize(&target.join(tail)));
+	}
+	None
+}
+
 /// The directories authored paths resolve against.
 #[derive(Debug, Clone, Copy)]
 pub struct PathRoots<'a> {

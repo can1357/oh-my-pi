@@ -959,10 +959,10 @@ returns its result, including the native tool's own side effects and internal bo
 By default it inherits the outer call's abort signal, progress callback, and tool/provider
 metadata; explicit `signal` / `onUpdate` options override those channels. It is
 present only when a native built-in of that name exists — `ctx.invokeTool` is `undefined` for a
-net-new tool that shadows no built-in. The native call is not re-gated, since it is the same tool you
-are already approved as, and delegation depth is guarded against accidental self-recursion. While a
-`gate: before` rule is active, a delegated `edit` can change only the files the model's own call named
-(internal URLs excepted), since the rules were judged on those; an edit of any other file fails.
+net-new tool that shadows no built-in. The native call is not approved again, since it is the same tool
+you are already approved as, and delegation depth is guarded against accidental self-recursion. A
+delegated `edit` is judged by the active `gate: before` rules on the parameters you pass, after they
+judged the model's own call; a refusal rejects `ctx.invokeTool` with the rule's text.
 
 Template:
 

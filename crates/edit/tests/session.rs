@@ -857,3 +857,43 @@ async fn settled_edit_does_not_follow_a_link_retargeted_since() {
 		}
 	}
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settled_edit_does_not_create_the_new_destination_of_a_dangling_link() {
+	use std::os::unix::fs::symlink;
+
+	let args = serde_json::json!({
+		"input": "*** Begin Patch\n*** Add File: link.ts\n+new\n*** End Patch"
+	});
+	for (first, then, applies) in [
+		("src/x.ts", "src/x.ts", true),
+		("src/x.ts", "src/y.ts", false),
+		("src/x.ts", "link.ts", false),
+	] {
+		let ws = Workspace::new(EditMode::ApplyPatch);
+		let link = ws.cwd().join("link.ts");
+		ws.write("src/kept.ts", "");
+		let session_of = || {
+			let mut session = ws.session();
+			session.set_args_json(&args.to_string());
+			session.finish();
+			session
+		};
+		symlink(first, &link).unwrap();
+		let settled = session_of().targets();
+		assert_eq!(
+			settled[0].file.as_ref().unwrap().canonical,
+			ws.cwd().join(first).into(),
+			"a dangling link is reported with the file it would create"
+		);
+		std::fs::remove_file(&link).unwrap();
+		symlink(then, &link).unwrap();
+		let mut session = session_of();
+		session.settle_targets(settled);
+		let writer = DiskWriter::default();
+		let result = session.apply(ApplyRequest::default(), &writer).await;
+		assert_eq!(!writer.requests.lock().is_empty(), applies, "{then}");
+		assert_eq!(result.is_ok(), applies, "{then}");
+	}
+}

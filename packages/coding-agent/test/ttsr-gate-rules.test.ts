@@ -326,12 +326,12 @@ describe("TTSR gate rules", () => {
 	});
 
 	it.each([
-		{ found: "a blocking rule", tool: "bash", stuck: false },
-		{ found: "no rule", tool: "edit", stuck: false },
-		{ found: "nothing yet", tool: "bash", stuck: true },
-	])("[gate-23] neither refuses nor runs a call aborted while prefiltering finds $found", async ({ tool, stuck }) => {
+		{ found: "a blocking rule", scope: "tool:bash", stuck: false },
+		{ found: "no rule", scope: "tool:bash(*.env)", stuck: false },
+		{ found: "nothing yet", scope: "tool:bash", stuck: true },
+	])("[gate-23] neither refuses nor runs a call aborted while prefiltering finds $found", async ({ scope, stuck }) => {
 		const settings = Settings.isolated();
-		const rule = gateRule("no-rm", { onJudgeError: "block", scope: [`tool:${tool}`] });
+		const rule = gateRule("no-rm", { onJudgeError: "block", scope: [scope] });
 		const { coordinator, manager, events } = setup([rule], undefined, settings);
 		const controller = new AbortController();
 		const prefilter = manager.gateCandidates.bind(manager);

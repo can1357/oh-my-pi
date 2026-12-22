@@ -1056,6 +1056,17 @@ export class TtsrManager {
 		return this.#settings.enabled && this.#hasGateRules;
 	}
 
+	/** Whether a gate rule is scoped to a tool of any of `names` (lowercase), path globs aside. */
+	gatesTool(names: readonly string[]): boolean {
+		if (!this.hasGateRules()) return false;
+		for (const { gate, scope } of this.#rules.values()) {
+			if (!gate) continue;
+			if (scope.allowAnyTool) return true;
+			if (scope.toolScopes.some(({ toolName }) => !toolName || names.includes(toolName))) return true;
+		}
+		return false;
+	}
+
 	/**
 	 * Judged rules to ask about one completed output: in scope, inside the rule's
 	 * path globs, past the repeat gate, and — when the rule also declares

@@ -4,6 +4,7 @@
  * outputs. Shared by the live {@link TtsrCoordinator} and `/omfg`, which
  * validates generated rules against conversation history the same way.
  */
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
@@ -230,22 +231,25 @@ export class TtsrToolInspector {
 	}
 
 	/**
-	 * `output` once the call's `targets` are known: one about a path the edit recovers to another file also matches as
-	 * that file, which its subject then names, masked by `sanitizeText`. With `whole`, the output is about the whole
-	 * call, and so about every target, whether or not its context names the path.
+	 * `output` once the call's `targets` are known: one about a path that is recovered to another file, or that is a
+	 * link to one, also matches as that file, which its subject then names, masked by `sanitizeText`.
 	 */
 	withTargets(
 		{ output, judged }: GateOutput,
 		targets: EditTarget[],
 		sanitizeText: ((text: string) => string) | undefined,
-		whole: boolean,
 	): GateOutput {
 		const filePaths = output.context.filePaths ?? [];
 		const written = new Set<string>();
-		for (const { path, file } of targets) {
-			if (file === undefined) continue;
-			const named = this.#normalizePathCandidates(path).some(candidate => filePaths.includes(candidate));
-			if (named ? file !== path : whole) written.add(file);
+		for (const { path: named, file, location, canonical } of targets) {
+			if (file === undefined || location === undefined || canonical === undefined) continue;
+			if (!this.#normalizePathCandidates(named).some(candidate => filePaths.includes(candidate))) continue;
+			if (file !== named) written.add(file);
+			if (canonical === location) continue;
+			// The working directory's own path may go through a link, which leads to no other file.
+			const cwd = this.#cwd();
+			const inside = path.relative(fs.realpathSync(cwd), canonical);
+			if (path.resolve(cwd, inside) !== location) written.add(inside.startsWith("..") ? canonical : inside);
 		}
 		if (written.size === 0) return { output, judged };
 		const files = [...written];

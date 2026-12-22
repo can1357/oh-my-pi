@@ -47,6 +47,7 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker } from "../../tools/approval";
+import { earlierCalls, findsTargets } from "../../tools/earlier-calls";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -182,8 +183,6 @@ export interface RefusalRun {
 export interface ToolGuardCall {
 	toolCallId: string;
 	tool: AgentTool;
-	/** The native built-in of `tool`'s name, which `tool` can hand the call to when it is an extension's replacement. */
-	native?: AgentTool;
 	/** The arguments that run, secrets restored; only local checks read them. */
 	args: unknown;
 	/** What a judge may see of `args`, configured secrets masked; `args` when unset. */
@@ -956,11 +955,6 @@ export class ExtensionRunner {
 		return this.#nativeToolResolver?.(name) !== undefined;
 	}
 
-	/** The native built-in of `name`, whether or not an extension replaces it. */
-	getNativeTool(name: string): AgentTool | undefined {
-		return this.#nativeToolResolver?.(name)?.tool;
-	}
-
 	/** Guidance a same-name replacement inherits from the native `name` tool it can delegate to. */
 	getNativeDelegationGuidance(name: string): string {
 		return this.#nativeToolResolver?.(name)?.tool.delegationGuidance ?? "";
@@ -982,7 +976,8 @@ export class ExtensionRunner {
 	 * Run the native built-in of `name` with `params` and return its result — the delegation target
 	 * of a same-tool `ctx.invokeTool`. Calls the unwrapped native `execute` directly with the loop's
 	 * ordinary tool context, so it inherits the caller's already-granted approval (the caller is the
-	 * same tool) rather than re-running the gate. `depth` guards a wrapper that recurses into itself;
+	 * same tool) rather than re-running the approval gate. A native tool that finds its files on disk
+	 * is still judged by the rule gates, on `params`, which the caller's own call need not show. `depth` guards a wrapper that recurses into itself;
 	 * it is per call chain (threaded from the caller), not session-global, so concurrent independent
 	 * delegations do not interfere.
 	 */
@@ -1009,12 +1004,36 @@ export class ExtensionRunner {
 			throw new Error(`invokeTool: delegation depth exceeded 8 (recursive invokeTool for "${name}"?)`);
 		}
 		const toolCallId = `invoke-${name}-${Date.now().toString(36)}-${depth}`;
+		let context = options?.callerContext ?? resolved.makeContext();
+		if (findsTargets(resolved.tool)) {
+			const { toolCall, toolSecrets: secrets, refusalRun } = context;
+			const refusal = await this.runToolGuard(
+				{
+					// The caller's id: its own call passing the gates does not end a run of refusals.
+					toolCallId: toolCall?.toolCalls[toolCall.index]?.id ?? toolCallId,
+					tool: resolved.tool,
+					args: params,
+					judgmentArgs: secrets?.sanitizeArguments(params, name),
+					sanitizeText: secrets?.sanitizeText,
+					refusalRun,
+					tier: "write",
+					// Approval and the harm guard decided on the caller's call; only rule gates judge again.
+					prompted: true,
+					earlier: matches => earlierCalls(context, options?.signal, matches),
+					onTargets: judgedTargets => {
+						context = { ...context, judgedTargets };
+					},
+				},
+				options?.signal,
+			);
+			if (refusal !== undefined) throw new Error(refusal);
+		}
 		return (await resolved.tool.execute(
 			toolCallId,
 			params as never,
 			options?.signal,
 			options?.onUpdate as never,
-			options?.callerContext ?? resolved.makeContext(),
+			context,
 		)) as AgentToolResult<TDetails>;
 	}
 
