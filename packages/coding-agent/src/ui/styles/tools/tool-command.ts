@@ -5,7 +5,7 @@ import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { ToolCommandTerm } from "../../tools/tool-command";
 import { defaultCard, defaultCardRows, tint } from "./default";
-import { legacyPartRows } from "./legacy";
+import { paintLegacyParts } from "./legacy";
 import { statusGlyph, statusIcon, statusLine, toolIcon } from "./frame";
 import { defineToolLook, isExpanded, toolLook, toolProps } from "./look";
 
@@ -26,15 +26,15 @@ function helpRow(cx: PaintContext, term: ToolCommandTerm, width: number): string
 }
 
 /** A nested tool command card inside a shell run, at `width`. */
-export function toolCommandRows(node: UiNode, cx: PaintContext, width: number, expanded: boolean): string[] {
+export function toolCommandRows(node: UiNode, cx: PaintContext, width: number, expanded: boolean): readonly string[] {
 	const term = (node.props() as { term?: ToolCommandTerm & { tone?: string } }).term;
 	if (!term) return [];
 	if (term.mode === "help") return [helpRow(cx, term, width)];
-	if (term.mode === "legacy") return legacyPartRows(cx, term.parts ?? [], width);
+	if (term.mode === "legacy") return paintLegacyParts(cx, term.parts ?? [], width).rows;
 	const inner = term.inner && term.inner !== "default" ? toolLook(term.inner) : undefined;
 	// The wrapped tool's look at the nested card's width (getters keep reading the paint environment).
 	if (inner)
-		return [...inner.paint(node, Object.create(cx, { width: { value: Math.max(1, width), enumerable: true } })).rows];
+		return inner.paint(node, Object.create(cx, { width: { value: Math.max(1, width), enumerable: true } })).rows;
 	// Inside the shell frame the card is bare: the frame already boxes it, so no tint or pad; collapsed, one row.
 	return defaultCardRows(
 		cx.theme,
@@ -55,7 +55,7 @@ function paintToolCommand(node: UiNode, cx: PaintContext): Block {
 	const term = props.term as ToolCommandTerm | undefined;
 	if (!term) return { rows: [] };
 	if (term.mode === "help") return { rows: [helpRow(cx, term, cx.width)] };
-	if (term.mode === "legacy") return { rows: legacyPartRows(cx, term.parts ?? [], cx.width) };
+	if (term.mode === "legacy") return paintLegacyParts(cx, term.parts ?? [], cx.width);
 	const inner = term.inner && term.inner !== "default" ? toolLook(term.inner) : undefined;
 	if (inner) return inner.paint(node, cx);
 	return defaultCard(
