@@ -19,6 +19,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { BashRunner } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -63,7 +64,11 @@ import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
-import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	type AgentSession,
+	type AgentSessionEvent,
+	SESSION_DISPOSED_DROP_REASON,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type MockResponse, createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -911,6 +916,49 @@ describe("AgentSession retry fallback", () => {
 		expect(session.agent.state.systemPrompt).toEqual([`model:${SONNET}`]);
 	});
 
+	// Failure mode: dispose begins while a prompt's setup restores the primary after its cooldown (the primary's
+	// credential is looked up), and the restore goes on: it moves the closing session back to the primary and records
+	// the model change.
+	it("changes no model when dispose begins during a prompt's restore of the primary", async () => {
+		const advance = frozenClock();
+		const { session, sessionManager } = h.fallback({
+			chains: [MINI],
+			settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
+			respond: { [SONNET]: [RATE_LIMITED], [MINI]: [{ content: ["served by the fallback"] }] },
+		});
+		await turn(session, "Fall back inside the primary's cooldown");
+		expect(sel(session.model!)).toBe(MINI);
+		advance(240);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const getApiKey = h.registry.getApiKey.bind(h.registry);
+		let held = false;
+		vi.spyOn(h.registry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
+			if (sel(model) === SONNET && !held) {
+				held = true;
+				entered.resolve();
+				await release.promise;
+			}
+			return getApiKey(model, sessionId, options);
+		});
+		const reasons: string[] = [];
+		session.setPromptDropped(prompt => reasons.push(prompt.reason ?? "none"));
+		const modelChanges = () => sessionManager.getEntries().filter(entry => entry.type === "model_change").length;
+		const prompting = session.prompt("Restore the primary for this prompt").then(() => "settled", String);
+		await entered.promise;
+		const changesAtOnset = modelChanges();
+		session.beginDispose();
+		release.resolve();
+		const outcome = await prompting;
+
+		expect({ outcome, reasons, model: sel(session.model!), changes: modelChanges() - changesAtOnset }).toEqual({
+			outcome: "settled",
+			reasons: [SESSION_DISPOSED_DROP_REASON],
+			model: MINI,
+			changes: 0,
+		});
+	});
+
 	it("hops to the chain owned by a fallback that is the last entry of the chain it came from", async () => {
 		// The role chain ends at MINI, itself a chain key: reaching GPT4O re-resolves the chain for the active model.
 		const { session, requested, events } = h.fallback({
@@ -1209,6 +1257,52 @@ describe("AgentSession retry fallback", () => {
 		await prompt;
 
 		expect(requested).toEqual([]);
+	});
+
+	// Failure mode: dispose begins while a prompt's usage check walks the fallback chain (a candidate's health is
+	// fetched), and the walk goes on: it looks up the candidate's credential, asks the host to spend reserve, and moves
+	// the closing session to the fallback.
+	it("stops a prompt's usage check inside its fallback walk when dispose begins", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { checks } = spyReserveForModel(h, bundled(SONNET).id, async modelId => {
+			if (modelId !== bundled(MINI).id) return;
+			entered.resolve();
+			await release.promise;
+		});
+		const { session, sessionManager, events } = h.fallback({ chains: [MINI], settings: RESERVE_CONFIRM });
+		const confirmFallback = vi.fn(async () => true);
+		session.setUsageFallbackConfirmer(confirmFallback);
+		const reasons: string[] = [];
+		session.setPromptDropped(prompt => reasons.push(prompt.reason ?? "none"));
+		const keys = vi.spyOn(h.registry, "getApiKey");
+		const modelChanges = () => sessionManager.getEntries().filter(entry => entry.type === "model_change").length;
+		const prompting = session.prompt("Check usage, then fall back").then(() => "settled", String);
+		await entered.promise;
+		const [checksAtOnset, keysAtOnset, changesAtOnset] = [checks.length, keys.mock.calls.length, modelChanges()];
+		session.beginDispose();
+		release.resolve();
+		const outcome = await prompting;
+
+		expect({
+			outcome,
+			reasons,
+			checks: checks.length - checksAtOnset,
+			keys: keys.mock.calls.length - keysAtOnset,
+			confirmed: confirmFallback.mock.calls.length,
+			changes: modelChanges() - changesAtOnset,
+			applied: events("retry_fallback_applied").length,
+			model: sel(session.model!),
+		}).toEqual({
+			outcome: "settled",
+			reasons: [SESSION_DISPOSED_DROP_REASON],
+			checks: 0,
+			keys: 0,
+			confirmed: 0,
+			changes: 0,
+			applied: 0,
+			model: SONNET,
+		});
 	});
 
 	it.each([
@@ -1700,6 +1794,28 @@ describe("AgentSession retry fallback", () => {
 		await expect(session.prompt("No model configured")).rejects.toThrow("No model selected");
 		expect(dropped).toEqual(["No model configured"]);
 		expect(agent.state.isStreaming).toBe(false);
+	});
+
+	// Failure mode: a tree navigation supersedes a prompt's setup while it flushes pending bash results, and the setup
+	// then rejects the prompt with "No model selected" instead of handing it back.
+	it("hands back a prompt whose setup a tree navigation supersedes before its model check", async () => {
+		const agent = new Agent({ initialState: { model: undefined, systemPrompt: ["Test"], tools: [], messages: [] } });
+		const session = h.session({ agent, settings: retrySettings({}) });
+		const earlier = session.sessionManager.appendMessage({ role: "user", content: "Earlier", timestamp: Date.now() });
+		const reasons: string[] = [];
+		session.setPromptDropped(prompt => reasons.push(prompt.reason ?? "none"));
+		const flushing = Promise.withResolvers<void>();
+		const moved = Promise.withResolvers<void>();
+		vi.spyOn(BashRunner.prototype, "flushPending").mockImplementationOnce(async () => {
+			flushing.resolve();
+			await moved.promise;
+		});
+		const prompting = session.prompt("Superseded before the model check").then(() => "handed back", String);
+		await flushing.promise;
+		await session.navigateTree(earlier);
+		moved.resolve();
+
+		expect({ outcome: await prompting, reasons }).toEqual({ outcome: "handed back", reasons: ["none"] });
 	});
 
 	it("continues a startup-owned role fallback chain from the active fallback", async () => {

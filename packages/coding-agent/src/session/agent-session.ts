@@ -10070,6 +10070,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#memory.cancelLocalMemoryStartup();
 		this.#titleGenerationAbortController.abort();
+		// Onset stops the session's own setup waits and usage checks, as abort() does; the run stops in #doDispose.
+		for (const controller of this.#usagePreflightAbortControllers) controller.abort(SESSION_DISPOSED_ERROR);
+		this.#promptSetupAbortController?.abort(SESSION_DISPOSED_ERROR);
 		this.#branchSummaryAbortController?.abort();
 		this.#abortAutolearnCapture();
 		this.#irc.flushPending();
@@ -10293,6 +10296,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Dispose is a reset: a prompt still in its setup (a fallback restore, recall, judges) stops there too.
 		this.#promptSetupAbortController?.abort(abortReason);
 		this.agent.abort(abortReason);
+		// A running extension or MCP prompt command stops with the run's tools.
+		for (const controller of this.#commandAbortControllers) controller.abort(abortReason);
 		try {
 			await withTimeout(
 				postPromptDrain,
@@ -14411,6 +14416,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Memory recall searches what the user typed; a skill prompt's text is mostly the injected skill body.
 		const recallText = (message.role === "custom" && titleTextFromSkillPrompt(message)) || prompt;
 		const laps = new Laps();
+		if (!isCurrent()) return cancelled;
 		if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 		laps.lap("extensionsMs");
 		const pendingMCPDiscovery = this.startPendingMCPDiscovery();
@@ -14640,6 +14646,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#resetPromptMaintenanceState();
 			this.#recovery.setAcceptTerminalEmptyStop(options?.acceptTerminalEmptyStop === true);
 
+			if (stale()) return false;
 			// Validate model
 			const model = this.model;
 			if (!model) {
@@ -14650,7 +14657,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 			}
 
-			if (stale()) return false;
 			// Validate API key; a provider without one walks the retry fallback chain first.
 			const apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
 			if (stale()) return false;
@@ -14993,6 +14999,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#waitForPostPromptRecovery(generation);
 			}
 			return true;
+		} catch (error) {
+			// Onset aborts the setup's waits: what escapes the setup of a closing session hands the prompt back.
+			if (!this.#isDisposed || runStarted) throw error;
+			logger.debug("Prompt setup ended by dispose", {
+				error: error instanceof Error ? `${error.name}: ${error.message}` : callbackFailureText(error),
+			});
+			return false;
 		} finally {
 			if (!runStarted && takenNextTurn.length > 0 && this.#nextTurnResets === resetsAtTake) {
 				const putBack =

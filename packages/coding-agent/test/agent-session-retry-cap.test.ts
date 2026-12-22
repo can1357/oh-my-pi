@@ -1828,15 +1828,24 @@ describe("AgentSession retry delay cap", () => {
 		// A dispose-driven abort has the same empty/reasonless shape as a transient provider abort. It MUST settle
 		// the turn: a retry would schedule a continuation the disposed guard skips without resolving
 		// #retryPromise, hanging prompt() during shutdown.
+		const requestStarted = Promise.withResolvers<void>();
+		const disposing = Promise.withResolvers<void>();
 		const { session, requested, events } = retrySession({
-			replies: [
-				{ stopReason: "aborted", errorMessage: "Request was aborted" },
-				{ content: ["should not be reached after dispose"] },
-			],
+			replies: ({ n }) => {
+				if (n > 1) return { content: ["should not be reached after dispose"] };
+				requestStarted.resolve();
+				return disposing.promise.then(() => ({
+					stopReason: "aborted" as const,
+					errorMessage: "Request was aborted",
+				}));
+			},
 			settings: TRANSIENT,
 		});
+		const prompting = turn(session, "Trigger empty aborted turn while disposing");
+		await requestStarted.promise;
 		session.beginDispose();
-		await turn(session, "Trigger empty aborted turn while disposing");
+		disposing.resolve();
+		await prompting;
 
 		expect(events("auto_retry_start")).toHaveLength(0);
 		expect(requested).toHaveLength(1);

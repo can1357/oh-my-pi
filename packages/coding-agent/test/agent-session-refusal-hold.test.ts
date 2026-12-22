@@ -70,6 +70,7 @@ import { remindUntilYield } from "@oh-my-pi/pi-coding-agent/task/yield-driver";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+import * as fileMentions from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import { ImageDescriptions } from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
@@ -5399,6 +5400,38 @@ describe("held input form", () => {
 		}).toEqual({ outcome: "dropped", reasons: [SESSION_DISPOSED_DROP_REASON], published: 0, calls: 0, saved: 0 });
 	});
 
+	// Failure mode: dispose begins while a prompt's setup reads its @mentioned files, and the setup then starts the
+	// deferred MCP discovery's connection pass on the closing session.
+	it("hands back a prompt whose @mention read spans the start of dispose, starting no MCP discovery", async () => {
+		const h = startSession([answer, answer]);
+		await explicit(h.s, EARLIER);
+		const reasons: string[] = [];
+		h.s.setPromptDropped(prompt => reasons.push(prompt.reason ?? "none"));
+		let discoveries = 0;
+		h.s.setPendingMCPDiscovery(async () => {
+			discoveries++;
+		});
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		vi.spyOn(fileMentions, "generateFileMentionMessages").mockImplementationOnce(async () => {
+			reached.resolve();
+			await gate.promise;
+			return [];
+		});
+		const prompting = settledAs(h.s.prompt(`${FIRST} @notes.md`, { ...PERSON, throwOnDrop: true }));
+		await reached.promise;
+		h.s.beginDispose();
+		gate.resolve();
+		const outcome = await prompting;
+		await h.s.waitForIdle();
+
+		expect({ outcome, reasons, discoveries }).toEqual({
+			outcome: "dropped",
+			reasons: [SESSION_DISPOSED_DROP_REASON],
+			discoveries: 0,
+		});
+	});
+
 	/**
 	 * One wait of a prompt's setup, held from the moment it starts (`reached`) until `gate`; `started` counts what the
 	 * setup starts or commits after that wait. `capped` reaches the session's cost cap before the prompt.
@@ -5494,6 +5527,19 @@ describe("held input form", () => {
 				return () => armed.mock.calls.length;
 			},
 		},
+		{
+			name: "walks the credential fallback chain and finds no candidate (the missing-key error follows)",
+			hold: (h, reached, gate) => {
+				afterBashFlush(h, async () => undefined);
+				vi.spyOn(TurnRecovery.prototype, "applyMissingCredentialFallback").mockImplementationOnce(async () => {
+					reached();
+					await gate;
+					return false;
+				});
+				const armed = vi.spyOn(PrewalkCoordinator.prototype, "armPlanYoloIfNeeded");
+				return () => armed.mock.calls.length;
+			},
+		},
 	];
 
 	// Failure mode: dispose begins during one of a prompt's setup waits, and the setup goes on to start or commit the
@@ -5537,6 +5583,44 @@ describe("held input form", () => {
 		const outcome = await settledAs(h.s.prompt(FIRST, { ...PERSON, throwOnDrop: true }));
 
 		expect(outcome).toStartWith("Error: No API key found for ");
+	});
+
+	// Failure mode: an extension command still runs when dispose has finished, holding a signal nothing aborts, so it
+	// never learns the session is gone.
+	it("cancels an extension command that still runs when dispose ends", async () => {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let signal: AbortSignal | undefined;
+		const held: LoadedCustomCommand = {
+			path: "held",
+			resolvedPath: "held",
+			source: "bundled",
+			command: {
+				name: "held",
+				description: "",
+				execute: async (_args, ctx) => {
+					signal = ctx.signal;
+					entered.resolve();
+					const aborted = Promise.withResolvers<never>();
+					ctx.signal?.addEventListener("abort", () => aborted.reject(ctx.signal?.reason), { once: true });
+					await Promise.race([gate.promise, aborted.promise]);
+				},
+			},
+		};
+		const { h } = await commandSession([answer, answer], [], { config: { customCommands: [held] } });
+		const from = h.provider.requests.length;
+		const running = settledAs(h.s.prompt("/held", PERSON));
+		await entered.promise;
+		await h.s.dispose();
+		const abortedAfterDispose = signal?.aborted === true;
+		gate.resolve();
+		const outcome = await running;
+
+		expect({ abortedAfterDispose, outcome, calls: h.provider.requests.length - from }).toEqual({
+			abortedAfterDispose: true,
+			outcome: "sent",
+			calls: 0,
+		});
 	});
 
 	// Failure mode: a side turn started just before dispose begins sends its side request once its preparation ends,
@@ -5632,11 +5716,17 @@ describe("held input form", () => {
 		gate.resolve();
 		const result = await navigating.catch((error: unknown) => String(error));
 
-		expect({ result, ...treeAfter(h, sideFrom, leaf, entries) }).toEqual({
+		const movable = await h.s.awaitProjectMoveSafePoint(new AbortController().signal).then(
+			() => true,
+			(error: unknown) => String(error),
+		);
+
+		expect({ result, ...treeAfter(h, sideFrom, leaf, entries), movable }).toEqual({
 			result: { cancelled: true, aborted: true },
 			sideCalls: 0,
 			leafKept: true,
 			saved: 0,
+			movable: true,
 		});
 	});
 
@@ -5803,6 +5893,31 @@ describe("held input form", () => {
 			sideCalls: 0,
 			leafKept: true,
 			saved: 0,
+		});
+	});
+
+	// Failure mode: dispose begins while a prompt's setup waits for an image description, and the wait goes on: the
+	// prompt hangs on the closing session until the description settles, or, aborted, fails instead of being handed back.
+	it("hands back a prompt whose image-description wait spans the start of dispose, stopping the wait", async () => {
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const { h, descriptions } = await describingSession({ reached: reached.resolve, gate: gate.promise });
+		const reasons: string[] = [];
+		h.s.setPromptDropped(prompt => reasons.push(prompt.reason ?? "none"));
+		const prepared = vi.spyOn(descriptions, "prepare");
+		const prompting = settledAs(h.s.prompt(NEXT, { ...PERSON, throwOnDrop: true }));
+		await reached.promise;
+		const signal = prepared.mock.calls.at(-1)?.[2];
+		h.s.beginDispose();
+		const abortedAtOnset = signal?.aborted === true;
+		gate.resolve();
+		const outcome = await prompting;
+		await h.s.waitForIdle();
+
+		expect({ abortedAtOnset, outcome, reasons }).toEqual({
+			abortedAtOnset: true,
+			outcome: "dropped",
+			reasons: [SESSION_DISPOSED_DROP_REASON],
 		});
 	});
 

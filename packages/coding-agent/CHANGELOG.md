@@ -61,6 +61,7 @@
 - A failed reply that a retry recovers is reported recovered once, not twice, to RPC and ACP clients and extensions, and the saved recovery names the retry's reply; a failure that arrives while that recovery is being recorded is retried instead of being skipped and marking the first failure superseded ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - A peer's IRC message that arrives as a turn ends is no longer lost when the queued follow-up that turn takes next is refused or fails while its request is prepared; it waits for your next message when a refusal stands, and is sent with the next turn otherwise ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Cancelling a tree navigation's branch summary (the interrupt key, RPC `abort_branch_summary` or `abortBranchSummary()`) no longer saves the summary and moves to the selected entry when the model's reply, or an extension's `session_before_tree` summary, arrives after the cancel ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- An extension or MCP prompt command still running when the session is disposed is now cancelled ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.5] - 2026-12-20
 
