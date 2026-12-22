@@ -1,3 +1,4 @@
+import { claudeBillingHeaderPrefix } from "@oh-my-pi/pi-ai/providers/claude-code-fingerprint";
 import {
 	extractOpenAIWireCacheRoot,
 	type OpenAICursorRole,
@@ -46,11 +47,25 @@ export function isGuardedWireApi(api: string): api is GuardedWireApi {
 	);
 }
 
+function stripAnthropicBillingHeader(system: unknown): unknown {
+	if (!Array.isArray(system)) return system;
+	return system.filter(
+		block =>
+			!(
+				typeof block === "object" &&
+				block !== null &&
+				typeof (block as { text?: unknown }).text === "string" &&
+				(block as { text: string }).text.startsWith(claudeBillingHeaderPrefix)
+			),
+	);
+}
+
 function extractWireCacheRoot(api: GuardedWireApi, body: Readonly<Record<string, unknown>>): Record<string, unknown> {
 	if (api !== "anthropic-messages") return extractOpenAIWireCacheRoot(body);
 	const root: Record<string, unknown> = {};
 	for (const [key, value] of Object.entries(body)) {
-		if (!ANTHROPIC_NON_CACHE_ROOT_KEYS[key] && value !== undefined) root[key] = value;
+		if (ANTHROPIC_NON_CACHE_ROOT_KEYS[key] || value === undefined) continue;
+		root[key] = key === "system" ? stripAnthropicBillingHeader(value) : value;
 	}
 	return root;
 }

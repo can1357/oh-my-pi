@@ -222,9 +222,13 @@ describe("PrefixEpochGuard", () => {
 			{ name: "read", input_schema: { type: "object" } },
 			{ name: "bash", input_schema: { type: "object" }, cache_control: { type: "ephemeral" } },
 		];
+		const billing = (turn: string) => ({
+			type: "text",
+			text: `x-anthropic-billing-header: cc_version=2.1.0; cc_entrypoint=cli; cch=${turn};`,
+		});
 		const baseAnthropic = {
 			model: "claude-sonnet-4-6",
-			system: [{ type: "text", text: "sys v1", cache_control: { type: "ephemeral" } }],
+			system: [billing("00001"), { type: "text", text: "sys v1", cache_control: { type: "ephemeral" } }],
 			tools: fullTools,
 			thinking: { type: "adaptive" },
 			tool_choice: { type: "auto" },
@@ -264,6 +268,7 @@ describe("PrefixEpochGuard", () => {
 			epoch: 1,
 			body: {
 				...baseAnthropic,
+				system: [billing("00002"), { type: "text", text: "sys v1", cache_control: { type: "ephemeral" } }],
 				max_tokens: 16384,
 				metadata: { user_id: "u2" },
 				output_config: { effort: "medium", task_budget: { total: 50000, remaining: 42000 } },
