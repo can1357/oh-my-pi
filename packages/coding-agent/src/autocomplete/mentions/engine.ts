@@ -114,9 +114,9 @@ export class UnifiedMentionEngine {
 		this.#sourceMetas = sources.map(s => ({ id: s.id, label: s.label }));
 	}
 
-	/** Pre-warm background caches (cwd dir listing, VCS snapshot, GitHub index). */
-	warm(): void {
-		for (const source of this.#sources) source.warm?.();
+	/** Pre-warm background caches (cwd dir listing, VCS snapshot, GitHub index); `signal` as in {@link MentionSource.warm}. */
+	warm(signal: AbortSignal): void {
+		for (const source of this.#sources) source.warm?.(signal);
 	}
 
 	/**

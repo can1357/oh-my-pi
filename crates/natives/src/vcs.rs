@@ -670,6 +670,23 @@ fn repo_blocking<T: Send + 'static + ToNapiValue + TypeName>(
 		catch_panic(tag, || f(&repo))
 	})
 }
+/// [`blocking`] for a read that runs git: the abort also reaches the git
+/// runner, which kills a git already running instead of letting it finish.
+fn cancellable_blocking<H: Send + 'static, T: Send + 'static + ToNapiValue + TypeName>(
+	tag: &'static str,
+	handle: H,
+	signal: Option<Unknown>,
+	f: impl FnOnce(&H, &CancellationToken) -> omp_vcs::Result<T> + Send + 'static,
+) -> Promise<T> {
+	let ct = task::CancelToken::new(None, signal);
+	task::blocking_mapped(tag, ct, rich_error, canceled_error, move |ct| {
+		if ct.heartbeat().is_err() {
+			return Err(omp_vcs::Error::Canceled);
+		}
+		let stop = ct.cancellation();
+		catch_panic(tag, || f(&handle, stop.token()))
+	})
+}
 
 /// Backend-agnostic repository handle for portable VCS reads.
 #[napi]
@@ -778,8 +795,8 @@ impl VcsRepo {
 	/// Status counts.
 	#[napi]
 	pub fn status_summary(&self, signal: Option<Unknown>) -> Promise<VcsStatusSummary> {
-		repo_blocking("vcs.statusSummary", self.inner.clone(), signal, |repo| {
-			repo.status_summary().map(Into::into)
+		cancellable_blocking("vcs.statusSummary", self.inner.clone(), signal, |repo, cancel| {
+			repo.status_summary(cancel).map(Into::into)
 		})
 	}
 
@@ -791,12 +808,20 @@ impl VcsRepo {
 		signal: Option<Unknown>,
 	) -> Promise<String> {
 		let options = core::StatusOptions::try_from(options);
-		repo_blocking("vcs.statusPorcelain", self.inner.clone(), signal, move |repo| {
-			repo.status_porcelain(&options.map_err(|error| omp_vcs::Error::Backend {
-				context: "vcs status options",
-				message: error.to_string(),
-			})?)
-		})
+		cancellable_blocking(
+			"vcs.statusPorcelain",
+			self.inner.clone(),
+			signal,
+			move |repo, cancel| {
+				repo.status_porcelain(
+					&options.map_err(|error| omp_vcs::Error::Backend {
+						context: "vcs status options",
+						message: error.to_string(),
+					})?,
+					cancel,
+				)
+			},
+		)
 	}
 
 	/// Render a patch.
@@ -1032,19 +1057,22 @@ impl VcsGitRepo {
 		signal: Option<Unknown>,
 	) -> Promise<String> {
 		let options = core::StatusOptions::try_from(options);
-		blocking("vcs.statusPorcelain", self.inner.clone(), signal, move |r| {
-			r.status_porcelain(&options.map_err(|error| omp_vcs::Error::Backend {
-				context: "git status options",
-				message: error.to_string(),
-			})?)
+		cancellable_blocking("vcs.statusPorcelain", self.inner.clone(), signal, move |r, cancel| {
+			r.status_porcelain(
+				&options.map_err(|error| omp_vcs::Error::Backend {
+					context: "git status options",
+					message: error.to_string(),
+				})?,
+				cancel,
+			)
 		})
 	}
 
 	/// Status counts.
 	#[napi]
 	pub fn status_summary(&self, signal: Option<Unknown>) -> Promise<VcsStatusSummary> {
-		blocking("vcs.statusSummary", self.inner.clone(), signal, |r| {
-			r.status_summary().map(Into::into)
+		cancellable_blocking("vcs.statusSummary", self.inner.clone(), signal, |r, cancel| {
+			r.status_summary(cancel).map(Into::into)
 		})
 	}
 

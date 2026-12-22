@@ -220,7 +220,7 @@ impl GitRepo {
 	/// `true`.
 	pub fn is_dirty(&self) -> Result<bool> {
 		self
-			.status_porcelain_capped(&StatusOptions::default(), DIRTY_PROBE_CAPTURE_LIMIT)
+			.status_porcelain_capped(&StatusOptions::default(), DIRTY_PROBE_CAPTURE_LIMIT, None)
 			.map(|status| !status.is_empty())
 	}
 
@@ -301,14 +301,26 @@ impl GitRepo {
 	///
 	/// Neither path runs a program the repository's config names; see
 	/// [`passive`](super::passive).
-	pub fn status_porcelain(&self, options: &StatusOptions) -> Result<String> {
-		self.status_porcelain_capped(options, super::cli::OUTPUT_LIMIT_BYTES)
+	///
+	/// `cancel` kills a running git with everything it started and returns
+	/// [`Error::Canceled`].
+	pub fn status_porcelain(
+		&self,
+		options: &StatusOptions,
+		cancel: &CancellationToken,
+	) -> Result<String> {
+		self.status_porcelain_capped(options, super::cli::OUTPUT_LIMIT_BYTES, Some(cancel))
 	}
 
 	/// [`Self::status_porcelain`] with an explicit retention cap for the
 	/// subprocess capture. The in-process fallback ignores the cap: it builds
 	/// the rendering itself and has nothing to drain.
-	fn status_porcelain_capped(&self, options: &StatusOptions, limit: usize) -> Result<String> {
+	fn status_porcelain_capped(
+		&self,
+		options: &StatusOptions,
+		limit: usize,
+		cancel: Option<&CancellationToken>,
+	) -> Result<String> {
 		let mut args = vec!["status".to_owned(), "--porcelain".to_owned()];
 		args.push(match options.untracked {
 			UntrackedMode::No => "--untracked-files=no".to_owned(),
@@ -328,7 +340,7 @@ impl GitRepo {
 				args.extend(options.pathspecs.iter().cloned());
 			}
 			let timeout = deadline.saturating_duration_since(Instant::now());
-			Ok(super::cli::run_status(self.root(), &args, &guard.overrides, timeout, limit)?
+			Ok(super::cli::run_status(self.root(), &args, &guard.overrides, timeout, limit, cancel)?
 				.into_checked(&args)?
 				.stdout)
 		});
@@ -466,12 +478,13 @@ impl GitRepo {
 		Ok(out)
 	}
 
-	/// Count staged, unstaged, and untracked status entries.
-	pub fn status_summary(&self) -> Result<StatusSummary> {
-		let text = self.status_porcelain(&StatusOptions {
-			untracked: UntrackedMode::Normal,
-			..Default::default()
-		})?;
+	/// Count staged, unstaged, and untracked status entries; `cancel` as in
+	/// [`Self::status_porcelain`].
+	pub fn status_summary(&self, cancel: &CancellationToken) -> Result<StatusSummary> {
+		let text = self.status_porcelain(
+			&StatusOptions { untracked: UntrackedMode::Normal, ..Default::default() },
+			cancel,
+		)?;
 		let mut summary = StatusSummary::default();
 		for line in text.lines().filter(|line| line.len() >= 2) {
 			let bytes = line.as_bytes();
@@ -2247,7 +2260,7 @@ mod tests {
 		// DIRTY_PROBE_CAPTURE_LIMIT, so the answer has to survive a capture that
 		// was cut short rather than depend on reading the whole listing.
 		untracked_fixture(root, 150)?;
-		let full = repo.status_porcelain(&StatusOptions::default())?;
+		let full = repo.status_porcelain(&StatusOptions::default(), &CancellationToken::new())?;
 		assert!(
 			full.len() > DIRTY_PROBE_CAPTURE_LIMIT,
 			"fixture must outgrow the probe cap, got {} bytes",
@@ -2383,10 +2396,10 @@ mod tests {
 				"x\n",
 			)?;
 		}
-		let text = repo.status_porcelain(&StatusOptions {
-			untracked: UntrackedMode::All,
-			..Default::default()
-		})?;
+		let text = repo.status_porcelain(
+			&StatusOptions { untracked: UntrackedMode::All, ..Default::default() },
+			&CancellationToken::new(),
+		)?;
 		assert_eq!(text.lines().count(), 3000);
 		Ok(())
 	}
@@ -2415,17 +2428,62 @@ mod tests {
 		// entries for empty scaffold dirs).
 		fs::create_dir_all(dir.path().join("empty").join("nested"))?;
 		let expected = git(dir.path(), &["status", "--porcelain", "--untracked-files=normal"])?;
-		let actual = repo.status_porcelain(&StatusOptions::default())?;
+		let actual = repo.status_porcelain(&StatusOptions::default(), &CancellationToken::new())?;
 		assert_eq!(actual.as_bytes(), expected.as_bytes());
 		// The in-process gitoxide fallback (hosts without a git binary) must
 		// render the same bytes as the CLI-first public path.
 		let fallback = repo.status_porcelain_gix(&StatusOptions::default())?;
 		assert_eq!(fallback.as_bytes(), expected.as_bytes());
-		assert_eq!(repo.status_summary()?, StatusSummary {
+		assert_eq!(repo.status_summary(&CancellationToken::new())?, StatusSummary {
 			staged:    2,
 			unstaged:  2,
 			untracked: 2,
 		});
+		Ok(())
+	}
+
+	/// Cancelling a porcelain read stops its git. Git blocks opening its
+	/// excludes file, a FIFO nothing writes, so a read that never saw the token
+	/// would wait out the five-minute deadline.
+	#[cfg(unix)]
+	#[test]
+	fn read_status_porcelain_cancel_stops_a_blocked_git() -> TestResult {
+		use std::{os::unix::fs::OpenOptionsExt, sync::mpsc, time::Duration};
+
+		let (dir, repo) = repo()?;
+		let excludes = dir.path().join(".git").join("held-excludes");
+		assert!(Command::new("mkfifo").arg(&excludes).status()?.success(), "mkfifo failed");
+		git(dir.path(), &[
+			"config",
+			"core.excludesFile",
+			excludes.to_str().ok_or("non-UTF-8 path")?,
+		])?;
+		let cancel = CancellationToken::new();
+		let (sender, outcomes) = mpsc::channel();
+		let reader = {
+			let cancel = cancel.clone();
+			std::thread::spawn(move || {
+				let _ = sender.send(repo.status_porcelain(&StatusOptions::default(), &cancel));
+			})
+		};
+		// Whether git reaches the FIFO before the cancel lands does not matter:
+		// the runner checks the token while git runs, wherever git waits.
+		cancel.cancel();
+		let outcome = outcomes.recv_timeout(Duration::from_secs(10));
+		// A non-blocking write open fails with ENXIO only while no process waits
+		// to read the FIFO. Opening it also releases a git still waiting there,
+		// so the thread ends either way.
+		let probe = fs::OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&excludes);
+		let no_reader = probe
+			.as_ref()
+			.is_err_and(|err| err.raw_os_error() == Some(libc::ENXIO));
+		drop(probe);
+		reader.join().expect("status thread");
+		assert!(matches!(outcome, Ok(Err(Error::Canceled))), "{outcome:?}");
+		assert!(no_reader, "a git still waits on the FIFO");
 		Ok(())
 	}
 

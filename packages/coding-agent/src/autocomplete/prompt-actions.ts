@@ -200,8 +200,8 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 				: undefined);
 	}
 
-	warmMentions(): void {
-		this.#unifiedMentions?.warm();
+	warmMentions(signal: AbortSignal): void {
+		this.#unifiedMentions?.warm(signal);
 	}
 
 	invalidateSecrets(): void {

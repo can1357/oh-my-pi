@@ -457,7 +457,7 @@ pub(crate) fn run_sync_write(
 	input: &SyncWrite<'_>,
 ) -> Result<CliOutput> {
 	let argv = hardened_args(args, Access::Write);
-	run_sync_impl(cwd, &argv, timeout, OUTPUT_LIMIT_BYTES, Some(input))
+	run_sync_impl(cwd, &argv, timeout, OUTPUT_LIMIT_BYTES, Some(input), None)
 }
 
 /// [`run_sync`] with an explicit retention cap. The cap is a parameter rather
@@ -470,20 +470,22 @@ pub(crate) fn run_sync_capped(
 	timeout: Duration,
 	limit: usize,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, &hardened_args(args, Access::Read), timeout, limit, None)
+	run_sync_impl(cwd, &hardened_args(args, Access::Read), timeout, limit, None, None)
 }
 
 /// [`run_sync_capped`] for `git status`, under the `overrides` of its
-/// [`StatusGuard`](super::passive::StatusGuard).
+/// [`StatusGuard`](super::passive::StatusGuard). A triggered `cancel` kills
+/// git and everything it started, and returns [`Error::Canceled`].
 pub(crate) fn run_status(
 	cwd: &Path,
 	args: &[String],
 	overrides: &[String],
 	timeout: Duration,
 	limit: usize,
+	cancel: Option<&CancellationToken>,
 ) -> Result<CliOutput> {
 	let argv = hardened_args(args, Access::Status(overrides));
-	run_sync_impl(cwd, &argv, timeout, limit, None)
+	run_sync_impl(cwd, &argv, timeout, limit, None, cancel)
 }
 
 /// Shared synchronous runner for a hardened `argv`: read-only when `write` is
@@ -494,6 +496,7 @@ fn run_sync_impl(
 	timeout: Duration,
 	limit: usize,
 	write: Option<&SyncWrite<'_>>,
+	cancel: Option<&CancellationToken>,
 ) -> Result<CliOutput> {
 	let mut cmd = std::process::Command::new("git");
 	cmd.args(argv)
@@ -540,7 +543,7 @@ fn run_sync_impl(
 				return Err(Error::backend("git spawn stdin writer", err));
 			}
 		}
-		wait_sync(argv, child, stdout, stderr, timeout)
+		wait_sync(argv, child, stdout, stderr, timeout, cancel)
 	})
 }
 
@@ -551,15 +554,20 @@ fn wait_sync(
 	stdout: Option<SyncReader>,
 	stderr: Option<SyncReader>,
 	timeout: Duration,
+	cancel: Option<&CancellationToken>,
 ) -> Result<CliOutput> {
 	let deadline = std::time::Instant::now() + timeout;
 	let status = loop {
 		match child.try_wait()? {
-			Some(status) => break Some(status),
+			Some(status) => break Ok(status),
+			None if cancel.is_some_and(CancellationToken::is_cancelled) => {
+				kill_group(&mut child);
+				break Err(Error::Canceled);
+			},
 			None if std::time::Instant::now() >= deadline => {
 				let _ = child.kill();
 				let _ = child.wait();
-				break None;
+				break Err(Error::CliTimeout { command: format!("git {}", argv.join(" ")) });
 			},
 			None => std::thread::sleep(Duration::from_millis(10)),
 		}
@@ -586,10 +594,23 @@ fn wait_sync(
 			reader.output.lock().unwrap().take()
 		})
 	});
-	let Some(status) = status else {
-		return Err(Error::CliTimeout { command: format!("git {}", argv.join(" ")) });
-	};
-	Ok(CliOutput { exit_code: status.code().unwrap_or(-1), stdout, stderr })
+	Ok(CliOutput { exit_code: status?.code().unwrap_or(-1), stdout, stderr })
+}
+
+/// Kill `child` with everything it started, then reap it. On unix
+/// [`detach_from_terminal`] made `child` the leader of its own process group,
+/// so killing `child` alone would orphan its helpers in a group no signal from
+/// the host reaches.
+fn kill_group(child: &mut std::process::Child) {
+	#[cfg(unix)]
+	// SAFETY: kill(2) on the group `child` leads; `child` is not reaped yet, so
+	// its pid, which is the group id, cannot have been reused.
+	unsafe {
+		libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+	}
+	#[cfg(not(unix))]
+	let _ = child.kill();
+	let _ = child.wait();
 }
 
 struct SyncReader {
@@ -923,7 +944,7 @@ mod tests {
 			let stderr = spawn_sync_reader("git-cli-stderr", child.stderr.take(), OUTPUT_LIMIT_BYTES)
 				.expect("stderr reader");
 			captures.extend([Arc::clone(&stdout.output), Arc::clone(&stderr.output)]);
-			let out = wait_sync(&args, child, Some(stdout), Some(stderr), SYNC_TIMEOUT)
+			let out = wait_sync(&args, child, Some(stdout), Some(stderr), SYNC_TIMEOUT, None)
 				.expect("wait for alias");
 			assert_eq!(out.exit_code, 0, "alias failed: {out:?}");
 			assert_eq!(out.stdout, "out\n");
@@ -977,6 +998,61 @@ mod tests {
 		assert!(reader.thread.is_finished(), "reader thread survived output collection");
 		reader.thread.join().expect("reader finished");
 		drop(write);
+	}
+
+	/// A cancelled status must not leave git's helpers running: git leads its
+	/// own process group, which nothing else signals. The helper here holds
+	/// the write end of a FIFO whose read end the test keeps, so the read sees
+	/// EOF only once every process git started has exited.
+	#[cfg(unix)]
+	#[test]
+	fn cancelled_status_kills_git_and_everything_it_started() {
+		use std::{io::Read, os::unix::fs::OpenOptionsExt};
+
+		let fixture = PipeHolder::new();
+		let dir = fixture.0.path();
+		let alive = dir.join("alive");
+		let made = std::process::Command::new("mkfifo")
+			.arg(&alive)
+			.status()
+			.expect("spawn mkfifo");
+		assert!(made.success(), "mkfifo failed");
+		let mut probe = std::fs::OpenOptions::new()
+			.read(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&alive)
+			.expect("open FIFO");
+		// `sleep.pid` is written after the helper opened the FIFO, and lets
+		// `PipeHolder` kill a helper the runner left behind.
+		let args = [
+			"-c".to_owned(),
+			r"alias.hold=!sh -c 'echo $$ > sleep.pid; exec sleep 30' > alive & wait".to_owned(),
+			"hold".to_owned(),
+		];
+		let cancel = CancellationToken::new();
+		let result = std::thread::scope(|scope| {
+			let read = scope.spawn(|| {
+				run_status(dir, &args, &[], Duration::from_secs(30), OUTPUT_LIMIT_BYTES, Some(&cancel))
+			});
+			let deadline = std::time::Instant::now() + Duration::from_secs(10);
+			while !std::fs::read_to_string(dir.join("sleep.pid")).is_ok_and(|pid| pid.ends_with('\n'))
+				&& std::time::Instant::now() < deadline
+			{
+				std::thread::sleep(Duration::from_millis(10));
+			}
+			cancel.cancel();
+			read.join().expect("runner thread")
+		});
+		assert!(matches!(result, Err(Error::Canceled)), "{result:?}");
+		let deadline = std::time::Instant::now() + Duration::from_secs(5);
+		let closed = loop {
+			match probe.read(&mut [0u8; 1]) {
+				Ok(0) => break true,
+				_ if std::time::Instant::now() >= deadline => break false,
+				_ => std::thread::sleep(Duration::from_millis(10)),
+			}
+		};
+		assert!(closed, "a process git started still holds the FIFO");
 	}
 
 	#[cfg(unix)]

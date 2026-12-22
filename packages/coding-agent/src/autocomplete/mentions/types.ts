@@ -154,8 +154,8 @@ export interface MentionPart {
 		signal: AbortSignal,
 		onPartial: (result: MentionSourceResult) => void,
 	): Promise<MentionSourceResult | null>;
-	/** Optional non-blocking background cache warm. */
-	warm?(): void;
+	/** Optional non-blocking background cache warm. `signal` aborts when the owner stops: a warm that started a process ends it then. */
+	warm?(signal: AbortSignal): void;
 }
 
 /** Pluggable mention source participating in the unified selector. */

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a `git status` started for @-mention suggestions or the status line continuing to run for up to 5 minutes after the session closed
+
 ## [19.8.10] - 2026-12-22
 
 ### Added

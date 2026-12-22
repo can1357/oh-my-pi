@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `statusPorcelain` and `statusSummary` letting a running `git status` finish after their abort signal fired; the abort now kills git and every process it started
+
 ## [19.8.10] - 2026-12-22
 
 ### Fixed

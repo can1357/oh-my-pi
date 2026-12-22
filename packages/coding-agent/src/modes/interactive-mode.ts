@@ -1525,7 +1525,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#eventBus;
 	}
 	readonly #extensionUiController: ExtensionUiController;
-	/** Settles pending `cfg://` approvals when the mode stops; stays aborted so queued ones deny. Refreshed by `init`. */
+	/** Aborted when the mode stops: settles pending `cfg://` approvals (it stays aborted so queued ones deny) and ends startup warm-ups. Refreshed by `init`. */
 	#dialogLifetime = new AbortController();
 	#cancelStartupBackground: (() => void) | undefined;
 	readonly #inputController: InputController;
@@ -2845,7 +2845,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.statusLine.finishStartup();
 			this.#predictStatusForNextLaunch();
 			work?.();
-			this.composer.warmAutocomplete();
+			this.composer.warmAutocomplete(this.#dialogLifetime.signal);
 			this.session.prewarmModelConnection();
 			if (!$env.PI_NO_TITLE && !this.sessionManager.getSessionName()) this.#inputController.prewarmTinyTitleModel();
 			this.#selectorController

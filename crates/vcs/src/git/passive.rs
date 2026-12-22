@@ -283,6 +283,7 @@ mod tests {
 	use std::{fs, path::Path, process::Command, time::SystemTime};
 
 	use tempfile::TempDir;
+	use tokio_util::sync::CancellationToken;
 
 	use super::*;
 	use crate::types::StatusOptions;
@@ -354,7 +355,7 @@ mod tests {
 		let (_dir, repo, marker) = poisoned(poison);
 		assert_poison_works(repo.root(), &marker);
 		let status = repo
-			.status_porcelain(&StatusOptions::default())
+			.status_porcelain(&StatusOptions::default(), &CancellationToken::new())
 			.expect("status");
 		assert!(!marker.exists(), "status ran the repository's command");
 		assert_eq!(status, expected);
@@ -456,7 +457,9 @@ mod tests {
 		});
 		assert_poison_works(repo.root(), &marker);
 		assert!(
-			repo.status_porcelain(&StatusOptions::default()).is_err(),
+			repo
+				.status_porcelain(&StatusOptions::default(), &CancellationToken::new())
+				.is_err(),
 			"the tree is gone, so status cannot answer"
 		);
 		assert!(!marker.exists(), "status ran the repository's transport command");
@@ -469,7 +472,11 @@ mod tests {
 			assign_filter(&root.join(".git"), "a=b");
 		});
 		assert_poison_works(repo.root(), &marker);
-		assert!(repo.status_porcelain(&StatusOptions::default()).is_err());
+		assert!(
+			repo
+				.status_porcelain(&StatusOptions::default(), &CancellationToken::new())
+				.is_err()
+		);
 		assert!(!marker.exists(), "status ran the repository's command");
 	}
 
@@ -509,7 +516,7 @@ mod tests {
 			args.to_vec()
 		};
 		let out =
-			cli::run_status(repo.root(), &args, &guard.overrides, cli::COMMAND_TIMEOUT, 1 << 20)
+			cli::run_status(repo.root(), &args, &guard.overrides, cli::COMMAND_TIMEOUT, 1 << 20, None)
 				.expect("status");
 		assert_eq!(out.exit_code, 0, "{}", out.stderr);
 		Some(out.stdout)

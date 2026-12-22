@@ -1390,9 +1390,9 @@ export class Composer {
 		if (provider && this.#text() && (!this.#vim || this.#vim.mode() === "insert")) this.#afterEdit("", false);
 	}
 
-	/** Warm the current completion provider without reopening the command or mention picker. */
-	warmAutocomplete(): void {
-		this.#autocomplete?.warmMentions?.();
+	/** Warm the current completion provider without reopening the command or mention picker; `signal` ends its reads. */
+	warmAutocomplete(signal: AbortSignal): void {
+		this.#autocomplete?.warmMentions?.(signal);
 	}
 
 	/**

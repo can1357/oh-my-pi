@@ -262,13 +262,13 @@ export class GitRefsMentionPart implements MentionPart {
 	}
 
 	/** Kick off a non-blocking background warm of branches, commits, tags, and dirty status. */
-	warm(): void {
+	warm(signal: AbortSignal): void {
 		const cwd = this.#getCwd();
 		const repo = vcs.git(cwd);
 		if (!repo) return;
 		const { key } = headCacheKey(repo);
 		if (this.#isFresh(cwd, key)) return;
-		void this.#refresh(cwd, repo, key);
+		void this.#refresh(cwd, repo, key, signal);
 	}
 
 	#isFresh(cwd: string, headKey: string): boolean {
@@ -278,7 +278,7 @@ export class GitRefsMentionPart implements MentionPart {
 		return Date.now() - snap.loadedAt < SNAPSHOT_TTL_MS;
 	}
 
-	#refresh(cwd: string, repo: VcsGitRepo, headKey: string): Promise<VcsSnapshot | undefined> {
+	#refresh(cwd: string, repo: VcsGitRepo, headKey: string, signal?: AbortSignal): Promise<VcsSnapshot | undefined> {
 		if (this.#inflight?.cwd === cwd) return this.#inflight.promise;
 		const { promise, resolve } = Promise.withResolvers<VcsSnapshot | undefined>();
 		this.#inflight = { cwd, promise };
@@ -288,9 +288,14 @@ export class GitRefsMentionPart implements MentionPart {
 					repo.listBranches(false).catch(() => [] as string[]),
 					repo.logOnelines(COMMIT_LOG_COUNT).catch(() => [] as string[]),
 					listGitTags(repo).catch(() => [] as string[]),
-					repo.statusPorcelain({}).catch(() => ""),
+					repo.statusPorcelain({}, signal).catch(() => ""),
 					repo.defaultBranch().catch(() => null),
 				]);
+				// An aborted status read reports no dirty files, which is not the worktree's state.
+				if (signal?.aborted) {
+					resolve(this.#snapshot);
+					return;
+				}
 				const latest = headCacheKey(repo);
 				const snapshot: VcsSnapshot = {
 					cwd,

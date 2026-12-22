@@ -50,8 +50,8 @@ export class GitMentionSource implements MentionSource {
 		this.#parts = [refs, new GithubMentionPart(getCwd)];
 	}
 
-	warm(): void {
-		for (const part of this.#parts) part.warm?.();
+	warm(signal: AbortSignal): void {
+		for (const part of this.#parts) part.warm?.(signal);
 	}
 
 	querySync(q: MentionQuery): MentionSourceResult {
