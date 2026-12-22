@@ -132,6 +132,12 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { type Theme } from "@oh-my-pi/pi-tui/theme/contract";
 
 const MAX_RENAME_PAIRS = 1000;
+/** Minimum remaining call budget kept for `textDocument/codeAction` after an optional diagnostics wait. */
+const CODE_ACTION_REQUEST_RESERVE_MS = 1_000;
+
+function isStaleDiagnosticsVersion(version: number | null | undefined, expectedVersion: number | undefined): boolean {
+	return version !== undefined && version !== null && expectedVersion !== undefined && version < expectedVersion;
+}
 
 interface FileRenamePair {
 	oldUri: string;
@@ -430,6 +436,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		);
 		const timeoutSec = budget.call;
 		const waitMs = budget.wait * 1000;
+		const callDeadline = Date.now() + timeoutSec * 1000;
 		const timeoutSignal = AbortSignal.timeout(timeoutSec * 1000);
 		const callerSignal = signal;
 		signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
@@ -1775,15 +1782,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				case "code_actions": {
 					const openVersion = client.openFiles.get(uri)?.version;
 					const cachedDiagnostics = client.diagnostics.get(uri);
-					const hasStaleVersion =
-						cachedDiagnostics !== undefined &&
-						cachedDiagnostics.version !== null &&
-						openVersion !== undefined &&
-						cachedDiagnostics.version < openVersion;
+					const hasStaleVersion = isStaleDiagnosticsVersion(cachedDiagnostics?.version, openVersion);
 					const missingDiagnostics =
 						cachedDiagnostics === undefined &&
 						(supportsDocumentDiagnostics(client) || client.publishedDiagnostics.has(uri));
-					let diagnostics = cachedDiagnostics?.diagnostics ?? [];
+					let diagnostics = hasStaleVersion ? [] : (cachedDiagnostics?.diagnostics ?? []);
 					// A reconcile, refresh (such as after apply=true), or reopen drops cached
 					// diagnostics and pushes a didChange (or reopens a document closed for
 					// idleness); the server re-publishes (or a pull answers) asynchronously,
@@ -1792,22 +1795,30 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					// older than the open document version, or when missing on a pull server
 					// or a URI that has previously published diagnostics.
 					// Non-diagnostic actions (refactors, source actions) still return if the
-					// wait cannot complete, so a diagnostics failure never breaks code_actions.
+					// wait cannot complete, so leave part of the call deadline for codeAction.
 					if (reconciledFromDisk || hasStaleVersion || missingDiagnostics) {
-						try {
-							const reported = await waitForDiagnostics(client, uri, {
-								timeoutMs: Math.min(
-									isProjectAwareLspServer(serverConfig) ? waitMs : SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
-									timeoutSec * 1000,
-								),
-								signal,
-								expectedDocumentVersion: client.openFiles.get(uri)?.version,
-							});
-							// No fresh report: the cached one belongs to an older document version.
-							diagnostics = reported ?? [];
-						} catch (err) {
-							if (err instanceof ToolAbortError || signal?.aborted) throw err;
-							diagnostics = hasStaleVersion ? [] : (client.diagnostics.get(uri)?.diagnostics ?? []);
+						const remainingCallMs = callDeadline - Date.now();
+						const diagnosticsWaitMs = Math.min(
+							isProjectAwareLspServer(serverConfig) ? waitMs : SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
+							remainingCallMs - CODE_ACTION_REQUEST_RESERVE_MS,
+							Math.floor(remainingCallMs / 2),
+						);
+						if (diagnosticsWaitMs > 0) {
+							try {
+								const reported = await waitForDiagnostics(client, uri, {
+									timeoutMs: diagnosticsWaitMs,
+									signal,
+									expectedDocumentVersion: client.openFiles.get(uri)?.version,
+								});
+								// No fresh report: the cached one belongs to an older document version.
+								diagnostics = reported ?? [];
+							} catch (err) {
+								if (err instanceof ToolAbortError || signal?.aborted) throw err;
+								const fallback = client.diagnostics.get(uri);
+								diagnostics = isStaleDiagnosticsVersion(fallback?.version, client.openFiles.get(uri)?.version)
+									? []
+									: (fallback?.diagnostics ?? []);
+							}
 						}
 					}
 					const contextDiagnostics = codeActionDiagnostics(
