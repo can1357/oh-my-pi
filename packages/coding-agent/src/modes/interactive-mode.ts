@@ -2573,7 +2573,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		this.#inputController.setupKeyHandlers();
 		this.#inputController.setupEditorSubmitHandler();
-		this.#frame.releaseStartupInput({ replay: true });
 		if (this.#eventBus) {
 			this.#observerRegistry.subscribeToEventBus(this.#eventBus, this.#subagentEventBus ?? this.#eventBus);
 		}
@@ -2808,8 +2807,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#syncHeaderExtras();
 		this.#refreshSlashCommandIcons();
 
-		// Everything is wired: lift the bootstrap submit gate set in the constructor.
+		// Everything is wired: lift the bootstrap submit gate set in the constructor, then release the
+		// prepaint's held input. The replay must wait for the lifted gate — a replayed Enter while
+		// submit is still disabled lands in the composer as a newline instead of submitting (#23766).
 		this.composer.setDisableSubmit(false);
+		this.#frame.releaseStartupInput({ replay: true });
 		this.#idleMaintenanceActivity.ready = true;
 		if (!options.suppressWelcomeIntro) this.playWelcomeIntro();
 		this.syncIdleMaintenanceView();

@@ -401,6 +401,22 @@ describe("startup prepaint frame", () => {
 		expect(mode.composer.text()).toBe("");
 	});
 
+	it("submits the Return that follows a bracketed paste once the composer is ready", async () => {
+		const lease = await prepaint();
+		const { mode, session } = await adopt(lease);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		// The queued submission: a bracketed paste and its Return sent while the prepaint frame holds
+		// input; the replay must submit once the interactive pipeline exists, not drop the Return.
+		term.feed("\x1b[200~ready after paste\x1b[201~\r");
+		await term.settle();
+		expect(lease.frame.composer.text()).toBe("");
+
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.waitFor(() => prompt.mock.calls.length > 0);
+		expect(prompt).toHaveBeenCalledWith("ready after paste", expect.objectContaining({ streamingBehavior: "steer" }));
+		expect(mode.composer.text()).toBe("");
+	});
+
 	it("keeps submit gated during initialization, then dispatches with steer", async () => {
 		const lease = await prepaint();
 		const { mode, session } = await adopt(lease);
