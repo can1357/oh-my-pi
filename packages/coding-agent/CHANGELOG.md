@@ -16,6 +16,8 @@
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
 - Opening a folder that came with its own `.git` (an unpacked archive, a shared drive) no longer runs commands set in that repository's git config ([#23864](https://github.com/can1357/oh-my-pi/issues/23864)).
 - Ollama and Ollama Cloud decision models such as Clef now work as the `judge` role without a `models.yml` entry, instead of failing with HTTP 400 and falling back to the next judge ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
+- Setting `live.apiKey` to an unset environment variable name now fails with a clear error instead of sending the name as a bearer token ([#23881](https://github.com/can1357/oh-my-pi/pull/23881) by [@j0ltdevv](https://github.com/j0ltdevv)).
+- Custom `live.endpoint` servers whose `Location` header carries the call ID in a `call_id` query parameter now connect with the right ID, and bare Realtime route paths fail clearly instead of using `realtime` as the call ID ([#23881](https://github.com/can1357/oh-my-pi/pull/23881) by [@j0ltdevv](https://github.com/j0ltdevv)).
 
 ## [19.8.9] - 2026-12-22
 

@@ -4,7 +4,7 @@ import { CODEX_BASE_URL, getCodexAccountId, OPENAI_HEADERS } from "@oh-my-pi/pi-
 import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
 import { STENCIL_PROVIDER, stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { LiveWebRtcPeer } from "@oh-my-pi/pi-natives";
-import { $env, CLIENT_IDENTITY, isRecord, logger, toError, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { $env, $envExact, CLIENT_IDENTITY, isRecord, logger, toError, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { STENCIL_CLIENT_HEADER, STENCIL_SESSION_HEADER } from "@oh-my-pi/pi-wire";
 import type { ScopeLike } from "../config/registry";
 import { resolveConfigValue } from "../config/resolve-config-value";
@@ -55,6 +55,10 @@ const LIVE_CALL_ID_PATTERN = /^rtc_[\w-]+$/;
 /** Proxy scope of a custom live endpoint: `PI_PROXY_LIVE`, else `PI_PROXY`, else the standard variables. */
 const LIVE_ENDPOINT_PROXY = "live";
 const MAX_ENDPOINT_REDIRECTS = 5;
+/** Shape of an environment variable name, e.g. `GEMINI_API_KEY`. */
+const ENV_VAR_NAME_PATTERN = /^[A-Z][A-Z0-9_]*$/;
+/** Path segments of the Realtime routes themselves, never a call ID. */
+const ENDPOINT_ROUTE_SEGMENTS: Record<string, true> = { realtime: true, calls: true };
 
 type Lifecycle = "idle" | "connecting" | "connected" | "closing" | "closed";
 
@@ -140,6 +144,12 @@ export async function resolveLiveEndpoint(scope: ScopeLike): Promise<LiveEndpoin
 	if (!keyConfig) return { baseUrl };
 	const apiKey = await resolveConfigValue(keyConfig);
 	if (!apiKey) throw new Error("live.apiKey resolved to no key: its command failed or printed nothing");
+	if (!$envExact(keyConfig) && ENV_VAR_NAME_PATTERN.test(keyConfig)) {
+		throw new Error(
+			`live.apiKey looks like an environment variable name, but ${keyConfig} is not set. ` +
+				"Set that variable, or configure the literal key or a !command that prints it.",
+		);
+	}
 	return { baseUrl, apiKey };
 }
 
@@ -274,14 +284,26 @@ export function liveEndpointSidebandUrl(baseUrl: string, callId: string): string
 	return url.toString();
 }
 
-/** Extracts the call ID a custom endpoint names as the last path segment of its Location header. */
+/**
+ * Extracts the call ID a custom endpoint names in its Location header: its `call_id` query parameter
+ * when present, else the last path segment (`/v1/realtime/calls/rtc_123` → `rtc_123`). Route segments
+ * themselves (`realtime`, `calls`) are never a call ID.
+ */
 export function parseLiveEndpointCallId(location: string | null): string | undefined {
-	const segment = location
-		?.split(/[?#]/, 1)[0]
-		?.split("/")
+	if (!location) return undefined;
+	let url: URL;
+	try {
+		url = new URL(location, "http://localhost");
+	} catch {
+		return undefined;
+	}
+	const queryId = url.searchParams.get("call_id")?.trim();
+	if (queryId) return queryId;
+	const segment = url.pathname
+		.split("/")
 		.filter(part => part.length > 0)
 		.at(-1);
-	if (!segment) return undefined;
+	if (!segment || ENDPOINT_ROUTE_SEGMENTS[segment]) return undefined;
 	try {
 		return decodeURIComponent(segment) || undefined;
 	} catch {
