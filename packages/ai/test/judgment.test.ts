@@ -109,6 +109,7 @@ const proxiedClef = model(
 const d1 = model("d1.1", "liquid-systemone", "liquid", "https://api.liquid.ai");
 const drex = model("drex-max-v1.1", "nace-systemone", "nace", "https://console.nace.ai");
 const subq = model("subq-snap-1.3", "subq-systemone", "subq", "https://api.subq.ai");
+const ollamaClef = model("clef-2:35b-a3b", "ollama-systemone", "ollama-cloud", "https://ollama.com");
 
 const request = {
 	state: "Help! My payouts have been failing for 3 days.",
@@ -1498,6 +1499,50 @@ describe("NativeJudge Workers AI, Liquid AI and Nace Drex dialects", () => {
 		expect(result.answers.urgent.noul).toBe(0.98);
 		expect(result.usage).toMatchObject({ input: 12, totalTokens: 12 });
 	});
+
+	it("posts Ollama decision models with padded bare base64 images", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+
+		const result = await createNativeJudge(ollamaClef, { apiKey: "ollama-key", fetch }).judge({
+			state,
+			questions: URGENT,
+			images: [...IMAGE_REFS, { type: "image", data: "AQ", mimeType: "image/webp" }],
+		});
+
+		expect(sent[0].url).toBe("https://ollama.com/v1/systemone");
+		expect(sent[0].headers.get("authorization")).toBe("Bearer ollama-key");
+		expect(sent[0].body).toEqual({
+			state,
+			model: "clef-2:35b-a3b",
+			questions: URGENT,
+			images: ["AQID", "BAUG", "AQ=="],
+		});
+		expect(result.answers.urgent.noul).toBe(0.98);
+	});
+
+	it("sends Ollama question ids its cloud refuses by position and answers under the caller's ids", async () => {
+		const { sent, fetch } = recorder(() => answered({ q0: { type: "noul", noul: 0.7 } }));
+
+		const result = await createNativeJudge(ollamaClef, { apiKey: "ollama-key", fetch }).judge({
+			state,
+			questions: { "src/a.ts: ok?": URGENT.urgent },
+		});
+
+		expect(sent[0].body).toEqual({ state, model: "clef-2:35b-a3b", questions: { q0: URGENT.urgent } });
+		expect(result.answers["src/a.ts: ok?"].noul).toBe(0.7);
+	});
+
+	it.each(["http://127.0.0.1:11434/v1", "https://ollama.com/api/", "https://ollama.com"])(
+		"posts an Ollama judge with base URL %s to the server root's System One route",
+		async baseUrl => {
+			const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+			const judge = model("clef", "ollama-systemone", "ollama", baseUrl);
+
+			await createNativeJudge(judge, { apiKey: "k", fetch }).judge({ state, questions: URGENT });
+
+			expect(sent[0].url).toBe(`${new URL(baseUrl).origin}/v1/systemone`);
+		},
+	);
 
 	it("omits the SubQ images field for a text-only judgment", async () => {
 		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
