@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Git diff statistics (`numstat`) use less memory for large text changes, especially added and deleted files ([#23027](https://github.com/can1357/oh-my-pi/pull/23027) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
@@ -16,10 +20,6 @@
 - The embedded shell’s `ls -C` and `ls -x` lay out large directories faster at typical terminal widths ([#23040](https://github.com/can1357/oh-my-pi/pull/23040) by [@itskaism](https://github.com/itskaism)).
 - Built-in `sed` uses less memory for substitutions on UTF-8 text ([#23039](https://github.com/can1357/oh-my-pi/pull/23039) by [@itskaism](https://github.com/itskaism)).
 - `diffLines` and `structuredPatchHunks` use less memory when files begin with many unchanged lines ([#23012](https://github.com/can1357/oh-my-pi/pull/23012) by [@itskaism](https://github.com/itskaism)).
-
-### Changed
-
-- Git diff statistics (`numstat`) use less memory for large text changes, especially added and deleted files ([#23027](https://github.com/can1357/oh-my-pi/pull/23027) by [@itskaism](https://github.com/itskaism)).
 
 ### Fixed
 
