@@ -4,6 +4,8 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { PrefixEpochGuard } from "../../src/session/prefix-epoch-guard";
 import { cfgTextVerbosity } from "../../src/session/settings";
 import { useSessionHarness } from "../helpers/agent-session-9";
+import { compact, type CompactionPreparation } from "@oh-my-pi/pi-agent-core";
+import * as ai from "@oh-my-pi/pi-ai";
 
 describe("PrefixEpochGuard", () => {
 	const baseBody = {
@@ -308,6 +310,138 @@ describe("AgentSession.prepareConversationRequest PrefixEpochGuard wiring", () =
 			{ sessionId: session.sessionId },
 		);
 		expect(turn7NewEpoch.options.textVerbosity).toBe("high");
+	});
+
+	test("end-to-end AgentSession epoch lifecycle: main -> compact -> forceHeadFold -> main -> compact inherits each epoch root", async () => {
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const { session, model: baseModel } = createResponsesSession();
+		cfgTextVerbosity.set(session.settings, "low");
+		const captured: Array<Record<string, unknown>> = [];
+		const sseBody = (events: Array<{ type: string }>) =>
+			events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+		const fetchImpl: ai.FetchImpl = async (_url, init) => {
+			const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+			captured.push(body);
+			const lastInput = Array.isArray(body.input) ? body.input.at(-1) : undefined;
+			const isCompact =
+				lastInput !== null &&
+				typeof lastInput === "object" &&
+				"type" in lastInput &&
+				lastInput.type === "compaction_trigger";
+			const events = isCompact
+				? [
+						{
+							type: "response.output_item.done",
+							output_index: 0,
+							item: { type: "compaction", encrypted_content: `enc-${captured.length}` },
+						},
+						{
+							type: "response.completed",
+							response: {
+								id: `resp_c_${captured.length}`,
+								status: "completed",
+								output: [{ type: "compaction", encrypted_content: `enc-${captured.length}` }],
+							},
+						},
+					]
+				: [
+						{
+							type: "response.output_item.done",
+							output_index: 0,
+							item: {
+								type: "message",
+								id: `msg_${captured.length}`,
+								role: "assistant",
+								status: "completed",
+								content: [{ type: "output_text", text: "ok", annotations: [] }],
+							},
+						},
+						{
+							type: "response.completed",
+							response: { id: `resp_${captured.length}`, status: "completed", output: [] },
+						},
+					];
+			return new Response(sseBody(events), { status: 200, headers: { "content-type": "text/event-stream" } });
+		};
+		const model: ai.Model<"openai-responses"> = {
+			...baseModel,
+			preferWebsockets: false,
+			remoteCompaction: { enabled: true, api: "openai-responses", v2StreamingEnabled: true },
+			compat: { ...baseModel.compat, officialEndpoint: true },
+		};
+		const messages: ai.Message[] = [{ role: "user", content: "hello", timestamp: 1 }];
+		const makePrep = (): CompactionPreparation => ({
+			messagesToSummarize: messages,
+			turnPrefixMessages: [],
+			recentMessages: [],
+			isSplitTurn: false,
+			tokensBefore: 1000,
+			firstKeptEntryId: "1",
+			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+			settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
+		});
+
+		// Epoch 1: main turn pins verbosity=low and commits liveRoot.
+		const req1 = session.prepareConversationRequest(
+			model,
+			{ systemPrompt: ["epoch-1 prompt"], messages },
+			{
+				apiKey: "test-key",
+				fetch: fetchImpl,
+				sessionId: session.sessionId,
+				providerSessionState: session.providerSessionState,
+			},
+		);
+		const r1 = await ai.streamSimple(model, req1.context, req1.options).result();
+		expect(r1.stopReason).toBe("stop");
+
+		// Mid-epoch setting toggle holds verbosity=low; V2 compaction inherits Epoch 1 root.
+		cfgTextVerbosity.set(session.settings, "high");
+		await compact(makePrep(), model, "test-key", undefined, undefined, {
+			fetch: fetchImpl,
+			sessionId: session.sessionId,
+			promptCacheKey: session.getPromptCacheKeyForModel(model),
+			providerSessionState: session.providerSessionState,
+			preferWebsockets: false,
+			textVerbosity: session.conversationTextVerbosity(model),
+			remoteSystemPrompt: ["cold mismatch"],
+		});
+		const c1 = captured.at(-1)!;
+		expect(c1.instructions).toBe("epoch-1 prompt");
+		expect(c1.text).toMatchObject({ verbosity: "low" });
+
+		// Sanctioned fold advances epoch -> main turn commits Epoch 2 root (verbosity=high).
+		await session.forceHeadFold();
+		const req2 = session.prepareConversationRequest(
+			model,
+			{ systemPrompt: ["epoch-2 prompt"], messages },
+			{
+				apiKey: "test-key",
+				fetch: fetchImpl,
+				sessionId: session.sessionId,
+				providerSessionState: session.providerSessionState,
+			},
+		);
+		const r2 = await ai.streamSimple(model, req2.context, req2.options).result();
+		expect(r2.stopReason).toBe("stop");
+
+		await compact(makePrep(), model, "test-key", undefined, undefined, {
+			fetch: fetchImpl,
+			sessionId: session.sessionId,
+			promptCacheKey: session.getPromptCacheKeyForModel(model),
+			providerSessionState: session.providerSessionState,
+			preferWebsockets: false,
+			textVerbosity: session.conversationTextVerbosity(model),
+			remoteSystemPrompt: ["cold mismatch"],
+		});
+		const c2 = captured.at(-1)!;
+		expect(c2.instructions).toBe("epoch-2 prompt");
+		expect(c2.text).toMatchObject({ verbosity: "high" });
+
+		const driftWarnings = warnSpy.mock.calls.filter(c =>
+			String(c[0]).includes("Unsanctioned wire prefix root mutation"),
+		);
+		expect(driftWarnings).toHaveLength(0);
 	});
 
 	test("handles forced-tool turn 1 with early fork, tool-less to tooled drift, and forced-tool drift without clobbering baseline tools", () => {

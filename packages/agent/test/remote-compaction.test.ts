@@ -1303,9 +1303,171 @@ describe("requestCompactionV2Streaming", () => {
 			expect(v2.instructions).toBe(main.instructions);
 			expect(v2.text).toEqual(main.text);
 			expect(requests[1]?.headers.get("x-openai-internal-codex-responses-lite")).toBe("true");
+
+			// Failed Codex main turn (HTTP 400) must not overwrite Turn 1's accepted livePrefix or responsesLite.
+			const failedCodexTurn = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["rejected codex prompt"], messages },
+					{
+						apiKey: "test-key",
+						fetch: async () => new Response('{"error":{"message":"bad request"}}', { status: 400 }),
+						sessionId,
+						providerSessionState,
+						preferWebsockets: false,
+						cursorRole: "main",
+						textVerbosity: "high",
+					},
+				)
+				.result();
+			expect(failedCodexTurn.stopReason).toBe("error");
+
+			await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+				fetch,
+				sessionId,
+				providerSessionState,
+				preferWebsockets: false,
+				textVerbosity: "high",
+				remoteSystemPrompt: ["mismatched codex prompt"],
+			});
+			const v2AfterFailure = requests.at(-1)!;
+			expect(v2AfterFailure.body.instructions).toBe(main.instructions);
+			expect(v2AfterFailure.body.text).toEqual(main.text);
+			expect(v2AfterFailure.headers.get("x-openai-internal-codex-responses-lite")).toBe("true");
 		} finally {
 			if (previous === undefined) delete Bun.env.PI_CODEX_RESPONSES_LITE;
 			else Bun.env.PI_CODEX_RESPONSES_LITE = previous;
+			for (const state of providerSessionState.values()) state.close?.();
+		}
+	});
+
+	test("openai-responses liveRoot inherits the accepted effort after an effort-fallback retry", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const sessionId = "responses-effort-fallback-liveroot";
+		const requests: Array<{ body: Record<string, unknown> }> = [];
+		let attempt = 0;
+		const fetch: FetchImpl = async (_url, init) => {
+			attempt++;
+			const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+			requests.push({ body });
+			if (attempt === 1) {
+				return new Response(
+					JSON.stringify({
+						error: {
+							type: "invalid_request_error",
+							code: "unsupported_value",
+							param: "reasoning.effort",
+							message:
+								"Unsupported value: 'high' is not supported with this model. Supported values are: 'low', 'medium'.",
+						},
+					}),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				);
+			}
+			if (attempt === 2) {
+				return sseResponse(assistantTextEvents("accepted at high", "resp_effort_high"));
+			}
+			return compactionSse("enc-effort-high");
+		};
+		const model = makeModel("openai-responses", {
+			id: "gpt-6-luna",
+			baseUrl: "https://responses.example/v1",
+			preferWebsockets: false,
+			remoteCompaction: { enabled: true, api: "openai-responses", v2StreamingEnabled: true },
+		});
+		const messages = [{ role: "user" as const, content: "hello", timestamp: 1 }];
+		try {
+			const reply = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live effort prompt"], messages },
+					{
+						apiKey: "test-key",
+						fetch,
+						sessionId,
+						providerSessionState,
+						preferWebsockets: false,
+						cursorRole: "main",
+						reasoning: ai.Effort.High,
+					},
+				)
+				.result();
+			expect(reply.stopReason).toBe("stop");
+			expect(attempt).toBe(2);
+			expect(requests[0]!.body.reasoning).toMatchObject({ effort: "high" });
+			expect(requests[1]!.body.reasoning).toMatchObject({ effort: "medium" });
+
+			await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+				fetch,
+				sessionId,
+				providerSessionState,
+				preferWebsockets: false,
+				thinkingLevel: ThinkingLevel.High,
+				remoteSystemPrompt: ["mismatched prompt"],
+			});
+			const v2 = requests.at(-1)!.body;
+			expect(Array.isArray(v2.input) ? v2.input.at(-1) : undefined).toEqual({ type: "compaction_trigger" });
+			expect(v2.instructions).toBe("live effort prompt");
+			expect(v2.reasoning).toMatchObject({ effort: "medium" });
+		} finally {
+			for (const state of providerSessionState.values()) state.close?.();
+		}
+	});
+
+	test("local summarization fallback under isolateCompactionTransport passes cursorRole=fork and preferWebsockets=false", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const sessionId = "local-fallback-isolated";
+		const observedOptions: Array<{ cursorRole?: string; preferWebsockets?: boolean }> = [];
+		const model = makeModel("openai-responses", {
+			id: "gpt-6-luna",
+			baseUrl: "https://responses.example/v1",
+			preferWebsockets: true,
+			remoteCompaction: { enabled: false },
+		});
+		const messages = [{ role: "user" as const, content: "summarize me", timestamp: 1 }];
+		try {
+			await compact(
+				v2Preparation({
+					messagesToSummarize: messages,
+					settings: { enabled: true, keepRecentTokens: 20000, remoteEnabled: false },
+				}),
+				model,
+				"test-key",
+				undefined,
+				undefined,
+				{
+					sessionId,
+					providerSessionState,
+					preferWebsockets: true,
+					isolateCompactionTransport: true,
+					completeImpl: async (_m, _ctx, opts) => {
+						observedOptions.push({ cursorRole: opts?.cursorRole, preferWebsockets: opts?.preferWebsockets });
+						return {
+							role: "assistant",
+							content: [{ type: "text", text: "## Goal\nDone" }],
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							usage: {
+								input: 10,
+								output: 5,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 15,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: "stop",
+							timestamp: Date.now(),
+						};
+					},
+				},
+			);
+			expect(observedOptions.length).toBeGreaterThanOrEqual(1);
+			for (const call of observedOptions) {
+				expect(call.cursorRole).toBe("fork");
+				expect(call.preferWebsockets).toBe(false);
+			}
+		} finally {
 			for (const state of providerSessionState.values()) state.close?.();
 		}
 	});
@@ -2421,6 +2583,99 @@ describe("Responses Lite remote compaction", () => {
 		);
 	});
 
+	test("isolated background Codex V2 compaction cleans up on open failure without disturbing the live main WebSocket", async () => {
+		let upgradeCount = 0;
+		const connections: Array<Array<Record<string, unknown>>> = [];
+		const closedIndexes = new Set<number>();
+		let liveCount = 0;
+		const server = Bun.serve<{ index: number }>({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, srv) {
+				if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+					if (upgradeCount === 0) {
+						upgradeCount++;
+						if (!srv.upgrade(request, { data: { index: 0 }, headers: { "x-codex-turn-state": "live-0" } })) {
+							return new Response("no upgrade", { status: 400 });
+						}
+						connections.push([]);
+						return undefined;
+					}
+					upgradeCount++;
+					return new Response("ws unavailable", { status: 503 });
+				}
+				return new Response('{"error":{"message":"sse rejected"}}', { status: 400 });
+			},
+			websocket: {
+				message(socket, message) {
+					const payload = JSON.parse(String(message)) as Record<string, unknown>;
+					connections[socket.data.index]?.push(payload);
+					for (const event of assistantTextEvents("live", `resp_live_failopen_${++liveCount}`)) {
+						socket.send(JSON.stringify(event));
+					}
+				},
+				close(socket) {
+					closedIndexes.add(socket.data.index);
+				},
+			},
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		try {
+			const sessionId = "codex-bg-open-failure";
+			const model = makeCodexLiteModel({ preferWebsockets: true, baseUrl: `${server.url.origin}/backend-api` });
+			const transport = { sessionId, preferWebsockets: true, providerSessionState };
+
+			const turn1 = await ai
+				.streamSimple(
+					model,
+					{ messages: [{ role: "user", content: "turn 1", timestamp: 1 }] },
+					{ apiKey: "test-key", ...transport, cursorRole: "main" },
+				)
+				.result();
+			expect(turn1.stopReason).toBe("stop");
+
+			const bgReq = buildCompactionV2Request(
+				model,
+				{ model: model.id, instructions: "sys", input: [{ role: "user", content: "turn 1" }] },
+				{ sessionId },
+			);
+			await expect(
+				requestCompactionV2Streaming(model, "test-key", bgReq, undefined, {
+					...transport,
+					isolateCompactionTransport: true,
+					codexCompaction: TEST_CODEX_COMPACTION,
+				}),
+			).rejects.toThrow();
+
+			expect(upgradeCount).toBeGreaterThanOrEqual(2);
+			expect(closedIndexes.has(0)).toBe(false);
+			expect(getOpenAICodexTransportDetails(model, { sessionId, providerSessionState })).toMatchObject({
+				websocketConnected: true,
+				canAppend: true,
+			});
+
+			// Live socket 0 continues serving main turns over WebSocket with zero disruption.
+			const turn2 = await ai
+				.streamSimple(
+					model,
+					{
+						messages: [
+							{ role: "user", content: "turn 1", timestamp: 1 },
+							turn1,
+							{ role: "user", content: "turn 2", timestamp: 2 },
+						],
+					},
+					{ apiKey: "test-key", ...transport, cursorRole: "main" },
+				)
+				.result();
+			expect(turn2.stopReason).toBe("stop");
+			expect(connections[0]).toHaveLength(2);
+		} finally {
+			closeSessions(providerSessionState);
+			await server.stop(true);
+		}
+	});
+
 	test("Codex transport stamps do not mutate request.prefix.root and honor construction-time responsesLite even if env toggles before send", async () => {
 		const previous = Bun.env.PI_CODEX_RESPONSES_LITE;
 		Bun.env.PI_CODEX_RESPONSES_LITE = "1";
@@ -2678,6 +2933,35 @@ describe("Responses Lite remote compaction", () => {
 			expect(received).toBe(1);
 			expect(imageFetch.requests).toHaveLength(0);
 
+			// 1b. With input_file in message content: post-send WS drop must also refuse HTTP replay.
+			const fileFetch = recordFetch(() => compactionSse("should-not-replay-file"));
+			const fileReq = buildCompactionV2Request(
+				model,
+				{
+					model: model.id,
+					instructions: "sys",
+					input: [
+						{
+							type: "message",
+							role: "user",
+							content: [
+								{ type: "input_file", filename: "doc.pdf", file_data: "data:application/pdf;base64,AA==" },
+							],
+						},
+					],
+				},
+				{ sessionId: "responses-ws-postsend-file" },
+			);
+			await expect(
+				requestCompactionV2Streaming(model, "test-key", fileReq, undefined, {
+					fetch: fileFetch.fetch,
+					preferWebsockets: true,
+					providerSessionState,
+				}),
+			).rejects.toThrow(/websocket closed/i);
+			expect(received).toBe(2);
+			expect(fileFetch.requests).toHaveLength(0);
+
 			// 2. Text-only history (no images/files): post-send WS drop replays cleanly over HTTP for UX.
 			const textFetch = recordFetch(() => compactionSse("enc-http-replayed"));
 			const textReq = buildCompactionV2Request(
@@ -2690,7 +2974,7 @@ describe("Responses Lite remote compaction", () => {
 				preferWebsockets: true,
 				providerSessionState,
 			});
-			expect(received).toBe(2);
+			expect(received).toBe(3);
 			expect(textFetch.requests).toHaveLength(1);
 			expect(replayed.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc-http-replayed" });
 		} finally {
