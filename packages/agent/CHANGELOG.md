@@ -11,7 +11,7 @@
 ## [19.8.7] - 2026-12-21
 ### Fixed
 
-- Compaction file lists and stale-read pruning now recognize the read tool's tail (`:-60`, `:1-12,-15`), image (`:img`), and per-chunk raw (`:1-3:raw,9:raw`) selectors, so such reads dedupe with plain reads of the same file instead of being listed or pruned as separate files ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Compaction file lists and stale-read pruning now recognize the read tool's tail (`:-60`, `:1-12,-15`), image (`:img`), and per-chunk raw (`:1-3:raw,9:raw`) selectors, so such reads dedupe with plain reads of the same file instead of being listed or pruned as separate files ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat))
 
 ### Breaking Changes
 
