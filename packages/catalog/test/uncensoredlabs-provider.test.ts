@@ -15,12 +15,12 @@ import { mergePreviousSnapshotModels } from "../scripts/generate-models";
 
 const BASE_URL = "https://uncensoredlabs.dev/v1";
 
-/** Rows mirror `GET https://uncensoredlabs.dev/v1/models` (2026-12-06). */
+/** Rows mirror `GET https://uncensoredlabs.dev/v1/models` (2026-12-22). */
 const DEEPSEEK_ABLITERATED_ROW = {
-	id: "deepseek-v4.1-flash-1017-abliterated",
+	id: "deepseek-v4.1-flash-1214-abliterated",
 	object: "model",
 	owned_by: "DeepSeek",
-	name: "DeepSeek V4.1 Flash 1017 Abliterated",
+	name: "DeepSeek V4.1 Flash 1214 Abliterated",
 	classification: "abliterated",
 	context_length: 1048576,
 	max_output_tokens: 131072,
@@ -84,7 +84,7 @@ const QWEN_ABLITERATED_ROW = {
 		output_nano_per_million: "120000000",
 	},
 	capabilities: ["text", "streaming", "tools", "images"],
-	reasoning_efforts: ["low", "high", "max"],
+	reasoning_efforts: ["none", "low", "high", "max"],
 	status: "available",
 };
 
@@ -171,7 +171,7 @@ describe("UncensoredLabs provider", () => {
 		expect(models.map(model => model.id)).not.toContain("non-text-model");
 
 		expect(models.find(model => model.id === DEEPSEEK_ABLITERATED_ROW.id)).toMatchObject({
-			name: "DeepSeek V4.1 Flash 1017 Abliterated",
+			name: "DeepSeek V4.1 Flash 1214 Abliterated",
 			input: ["text", "image"],
 			supportsTools: true,
 			contextWindow: 1048576,
@@ -278,10 +278,11 @@ describe("UncensoredLabs provider", () => {
 		expect((await captureWireBody(mediumMax, { reasoning: Effort.XHigh })).reasoning_effort).toBe("max");
 	});
 
-	test("Qwen emits OpenAI reasoning_effort on the wire and DeepSeek disables with none", async () => {
-		const { models } = await discover([QWEN_ABLITERATED_ROW, DEEPSEEK_ABLITERATED_ROW]);
+	test("Qwen emits OpenAI reasoning_effort on the wire and disables with none, while GLM fails closed to low", async () => {
+		const { models } = await discover([QWEN_ABLITERATED_ROW, DEEPSEEK_ABLITERATED_ROW, GLM_ABLITERATED_ROW]);
 		const qwen = models.find(model => model.id === QWEN_ABLITERATED_ROW.id)!;
 		const deepseek = models.find(model => model.id === DEEPSEEK_ABLITERATED_ROW.id)!;
+		const glm = models.find(model => model.id === GLM_ABLITERATED_ROW.id)!;
 
 		const qwenHigh = await captureWireBody(qwen, { reasoning: Effort.High });
 		const qwenOff = await captureWireBody(qwen, { disableReasoning: true });
@@ -290,13 +291,16 @@ describe("UncensoredLabs provider", () => {
 			expect(body.chat_template_kwargs).toBeUndefined();
 		}
 		expect(qwenHigh.reasoning_effort).toBe("high");
-		expect(qwenOff.reasoning_effort).toBe("low");
+		expect(qwenOff.reasoning_effort).toBe("none");
 
 		const deepseekOff = await captureWireBody(deepseek, { disableReasoning: true });
 		expect(deepseekOff.reasoning_effort).toBe("none");
+
+		const glmOff = await captureWireBody(glm, { disableReasoning: true });
+		expect(glmOff.reasoning_effort).toBe("low");
 	});
 
-	test("offline seeded fallbacks disable mandatory models with low and DeepSeek with none, and never probe without a key", async () => {
+	test("offline seeded fallbacks disable mandatory models with low and optional-reasoning seeds with none, and never probe without a key", async () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-uncensoredlabs-offline-"));
 		const requests: { url: string; authorization: string | null }[] = [];
 		const keylessOptions = uncensoredlabsModelManagerOptions({
@@ -310,16 +314,18 @@ describe("UncensoredLabs provider", () => {
 		);
 		expect(requests).toEqual([]);
 
-		for (const id of ["glm-5.3-abliterated", "qwen4-35b-a3b-abliterated", "kimi-k3.1-pro", "minimax-m3.1-flash"]) {
+		for (const id of ["glm-5.3-abliterated", "mistral-5-nano-abliterated", "kimi-k3.1-pro", "minimax-m3.1-flash"]) {
 			const seeded = models.find(model => model.id === id)!;
 			expect(seeded.thinking?.requiresEffort).toBe(true);
 			const offBody = await captureWireBody(seeded, { disableReasoning: true });
 			expect(offBody.reasoning_effort).toBe("low");
 		}
 
-		const seededDeepseek = models.find(model => model.id === DEEPSEEK_ABLITERATED_ROW.id)!;
-		const deepseekOff = await captureWireBody(seededDeepseek, { disableReasoning: true });
-		expect(deepseekOff.reasoning_effort).toBe("none");
+		for (const id of [DEEPSEEK_ABLITERATED_ROW.id, "deepseek-v4.1-flash-1214", "qwen4-35b-a3b-abliterated"]) {
+			const seeded = models.find(model => model.id === id)!;
+			const offBody = await captureWireBody(seeded, { disableReasoning: true });
+			expect(offBody.reasoning_effort).toBe("none");
+		}
 	});
 
 	test("live discovery overrides a paid text-only seed with updated limits, zero pricing, and vision", async () => {
@@ -361,14 +367,14 @@ describe("UncensoredLabs provider", () => {
 		const source = (model: string) => ({ provider: "uncensoredlabs", api: "openai-completions", model });
 
 		expect(
-			carriesReasoning(source("deepseek-v4.1-flash-fast"), {
+			carriesReasoning(source("deepseek-v4.1-flash-1214"), {
 				provider: "deepseek",
 				api: "openai-completions",
 				id: "deepseek-v4.1-flash",
 			}),
 		).toBe(true);
 		expect(
-			carriesReasoning(source("deepseek-v4.1-flash-1017-abliterated"), {
+			carriesReasoning(source("deepseek-v4.1-flash-1214-abliterated"), {
 				provider: "deepseek",
 				api: "openai-completions",
 				id: "deepseek-v4.1-flash",
