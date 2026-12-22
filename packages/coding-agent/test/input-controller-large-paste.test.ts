@@ -346,6 +346,29 @@ describe("InputController rich paste over the large-paste threshold", () => {
 		]);
 	});
 
+	it.each([
+		["a deleted chip still holds its undo slot", 1, 0, 1],
+		["a deleted chip stood before one the draft keeps", 2, 0, 2],
+		["the paste replaces the selected chip", 1, 1, 1],
+	])("numbers its image markers as their chips are when %s", async (_case, chips, select, expected) => {
+		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rich-paste-test-"));
+		const t = createContext({ threshold: 50, choice: "Attach as local file", artifactsDir: dir, wired: true });
+		t.editor.attachImage({ type: "image", data: picture, mimeType: "image/png" });
+		const firstChip = t.editor.text().length;
+		if (chips === 2) t.editor.attachImage({ type: "image", data: picture, mimeType: "image/png" });
+		if (select) t.editor.field.fieldSelection!.anchor = 0;
+		else t.editor.replaceRange(0, firstChip, "");
+		const attached = nextCall(vi.spyOn(t.editor, "attachImage"));
+		pasteHtml(t);
+		await attached;
+
+		const images = t.editor.richText().filter(part => typeof part !== "string" && part.type === "image");
+		expect(images.at(-1)).toMatchObject({ n: expected });
+		expect(await Bun.file(path.join(dir, "local", "paste-1.md")).text()).toBe(
+			`${head}\n[image ${expected}]\n${tail}`,
+		);
+	});
+
 	it("lets a paste reach the secret-naming dialog its own rich paste opened", async () => {
 		const credential = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
 		const t = createContext({ threshold: 50, wired: true });

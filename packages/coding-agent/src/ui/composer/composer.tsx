@@ -899,6 +899,17 @@ export class Composer {
 		return { document: updated.document, cursor: updated.offset(cursor) };
 	}
 
+	/**
+	 * How many of {@link pendingImages} stay when the next insertion replaces the selection. A deleted
+	 * chip keeps its slot for undo until an attached image compacts the slots.
+	 */
+	keptImageCount(): number {
+		const selection = this.field.fieldSelection!.range(this.#cursor());
+		const document = this.#document.peek();
+		const kept = selection ? document.applyEdit(selection.from, selection.to, "", selection.from).document : document;
+		return compactImageAtoms(kept.toRichText(), this.pendingImages)?.keep.length ?? this.pendingImages.length;
+	}
+
 	/** Insert structured text at the caret, replacing the selection. */
 	insertRichText(
 		rich: RichText,

@@ -9,6 +9,7 @@
 ### Fixed
 
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- Large rich-text pastes now number their `[image N]` markers like the attached image chips after an earlier image was deleted from the prompt or is replaced by the paste.
 
 ## [19.8.10] - 2026-12-22
 

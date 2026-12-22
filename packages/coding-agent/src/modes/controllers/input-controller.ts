@@ -3505,8 +3505,8 @@ export class InputController {
 				return;
 			}
 			if (destination === "composer") {
-				// Numbered as the composer will number their chips, after the draft's own images.
-				let n = this.ctx.composer.pendingImages.length;
+				// Numbered as the composer will number their chips, after the images the draft keeps.
+				let n = this.ctx.composer.keptImageCount();
 				const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
 				const lineCount = text.split("\n").length;
 				if (
