@@ -17,7 +17,7 @@
 
 ### Fixed
 
-- Fixed `browser.open` refusing to borrow a running Chrome when its launcher script execs a second wrapper by absolute path (as `/usr/bin/google-chrome-stable` does), reporting the profile as held by another browser.
+- Fixed `browser.open` refusing to borrow a running Chrome when its launcher script execs a second wrapper by absolute path (as `/usr/bin/google-chrome-stable` does), reporting the profile as held by another browser ([#23907](https://github.com/can1357/oh-my-pi/pull/23907) by [@Maziar123](https://github.com/Maziar123)).
 - In Tern, mid-turn asides no longer show a "/btw answer ready" message when they finish.
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
 - Opening a folder that came with its own `.git` (an unpacked archive, a shared drive) no longer runs commands set in that repository's git config ([#23864](https://github.com/can1357/oh-my-pi/issues/23864)).
