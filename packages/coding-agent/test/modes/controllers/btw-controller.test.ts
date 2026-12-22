@@ -8,7 +8,9 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BTW_INJECT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { BtwController, type BtwSpanMessage } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import { flattenRichText, type RichText } from "@oh-my-pi/pi-wire";
-import { cfgBtwInject } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgBtwInject, cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { Composer } from "../../../src/ui/composer/composer";
+import { actionKey } from "../../../src/ui/keys/hints";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/btw-inject";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
@@ -23,7 +25,7 @@ import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "@oh-my-pi/pi-coding-agent/ui/styles/messages/index";
-import { KITTY } from "../../ui/transcript/figures/harness";
+import { KITTY } from "../../ui/transcript/messages/harness";
 import {
 	btwShellMembers,
 	historySheet,
@@ -1159,6 +1161,42 @@ describe("BtwController while working", () => {
 		expect(heldCard(ctx)).not.toContain("first question");
 		// Nothing went to main: the rail keeps the accent.
 		expect(heldTone(ctx)).toBeUndefined();
+	});
+
+	it("minimizes the open aside with Tab only while the composer has no use for it and asides are on", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.resolve(reply("Still on the tests.")));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session, { steeringTarget: "aside" });
+		const composer = new Composer();
+		Object.assign(ctx, { composer });
+		const controller = track(new BtwController(ctx));
+		expect(controller.handleTabKey()).toBe(false);
+		expect(await controller.askWhileWorking(said("how is it going"))).toBe(true);
+		await controller.flush();
+		await drain();
+		const tabHint = `${actionKey("tui.input.tab", ctx.keybindings)} minimize`;
+		const foldHint = `${actionKey("app.btw.fold", ctx.keybindings)} minimize`;
+		expect(heldCard(ctx)).toContain(tabHint);
+
+		// A draft or a shown prediction keeps Tab, and the hint names the other key.
+		composer.setText("src/");
+		expect(controller.handleTabKey()).toBe(false);
+		expect(heldCard(ctx)).toContain(foldHint);
+		composer.setText("");
+		composer.setPredictions({ choices: () => ["run the tests"], shown: () => {}, accepted: () => {} });
+		expect(controller.handleTabKey()).toBe(false);
+		expect(heldCard(ctx)).toContain(foldHint);
+		composer.setPredictions(undefined);
+		cfgSteeringTarget.override(ctx.settings, "steer");
+		expect(controller.handleTabKey()).toBe(false);
+		cfgSteeringTarget.override(ctx.settings, "aside");
+		expect(heldCard(ctx)).toContain("Still on the tests.");
+
+		// It only minimizes: the next Tab is the composer's again.
+		expect(controller.handleTabKey()).toBe(true);
+		expect(heldCard(ctx)).not.toContain("Still on the tests.");
+		expect(controller.handleTabKey()).toBe(false);
+		expect(heldCard(ctx)).not.toContain("Still on the tests.");
 	});
 
 	it("minimizes an answered aside to one line when another comes in or main finishes, unless the user opened it", async () => {

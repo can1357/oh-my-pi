@@ -542,11 +542,9 @@ class "anthropic" {
 				}
 			}
 		}
-		// Anthropic's /v1/models omits token limits and pricing for the
-		// Fable/Mythos generation; pin the model-card values. It omits
-		// reasoning and vision too, so a row models.dev has not catalogued yet
-		// (Fable 5.2 at launch) would materialize text-only and non-reasoning;
-		// every Fable/Mythos model thinks adaptively and reads images.
+		// Anthropic's /v1/models omits pricing for the Fable/Mythos generation;
+		// pin the model-card values, limits included. Every Fable/Mythos model
+		// thinks adaptively and reads images.
 		family "fable" {
 			thinking-upgrade-neutral #true
 			input-modalities "text" "image"
@@ -589,10 +587,9 @@ class "anthropic" {
 				max-tokens 128000
 			}
 		}
-		// /v1/models reports neither reasoning, vision, pricing nor limits for
-		// Haiku 5.5, so a discovered row would materialize as a text-only,
-		// unpriced, non-reasoning model; pin the model card. Prompts over 100K
-		// input tokens bill the whole request at the long-context rates.
+		// /v1/models reports no pricing for Haiku 5.5, so a discovered row would
+		// materialize unpriced; pin the model card. Prompts over 100K input
+		// tokens bill the whole request at the long-context rates.
 		// https://platform.claude.com/docs/en/models/haiku-5-5/overview
 		family "haiku" {
 			revision ">=5.5 <6" {

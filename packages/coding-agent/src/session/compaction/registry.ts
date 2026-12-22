@@ -9,6 +9,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { canCacheMidTurnSideTurn, canCacheTurnEndSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import type { CompactionSettings } from "../context-settings";
 import { COMPACTION_LABELS, isCompactionMethod } from "./labels";
 import type {
@@ -193,7 +194,7 @@ export function isCompactionMethodUsable(
 		case "snapcompact":
 			return !excludeMedia && model !== undefined && sendsImageInputOnWire(model);
 		case "handoff":
-			return reason !== "overflow";
+			return reason !== "overflow" && (reason !== "idle" || model === undefined || canCacheTurnEndSideTurn(model));
 		case "spotlight":
 			return availability?.spotlightAvailable !== false;
 		case "shake":
@@ -259,6 +260,7 @@ export function resolveSpeculationMethod(
 			spotlightAvailable,
 		});
 		if (!available) continue;
+		if (candidate === "handoff" && model != null && !canCacheMidTurnSideTurn(model)) return undefined;
 		return candidate === "remote" || candidate === "handoff" || candidate === "soft" ? candidate : undefined;
 	}
 	return undefined;

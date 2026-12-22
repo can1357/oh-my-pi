@@ -12,8 +12,61 @@
 	border-left-color: var(--tc);
 }
 
-/* A /btw note's tools sit at the end of its head, whatever the question's length. */
-[data-role="omp.btw.aside.tools"] {
+/* A /btw note's head takes clicks, and Tern fits such a row to its content: span the answer, so its tools line up. */
+.sf-row[data-role="omp.btw.aside.head"] {
+	align-self: stretch;
+}
+
+/* The tools sit at the end of the head, whatever the question's length, and show while the pointer is on the answer. */
+.sf-row[data-role="omp.btw.aside.tools"] {
 	flex: none;
+	gap: 4px;
+	height: 20px;
 	margin-left: auto;
+	opacity: 0;
+	transition: opacity 0.1s var(--ease) 0.3s;
+}
+[data-role="omp.btw.aside.tools"] > * {
+	pointer-events: none;
+}
+[data-role="omp.btw.aside"]:hover .sf-row[data-role="omp.btw.aside.tools"],
+.sf-row[data-role="omp.btw.aside.tools"]:focus-within {
+	opacity: 1;
+	transition: opacity 0.18s var(--out);
+}
+[data-role="omp.btw.aside"]:hover [data-role="omp.btw.aside.tools"] > *,
+[data-role="omp.btw.aside.tools"]:focus-within > * {
+	pointer-events: auto;
+}
+
+/* Each tool is dim until the pointer is on it. */
+.sf-icon[data-role="omp.btw.aside.tool"] {
+	display: grid;
+	place-items: center;
+	width: 20px;
+	height: 20px;
+	border-radius: 5px;
+	color: var(--t3);
+	transition:
+		color 0.15s var(--ease),
+		background-color 0.15s var(--ease);
+}
+.sf-icon[data-role="omp.btw.aside.tool"] .ico {
+	width: 13px;
+	height: 13px;
+}
+.sf-icon[data-role="omp.btw.aside.tool"]:hover {
+	color: var(--t1);
+	background: var(--fill-2);
+	transition-duration: 0s;
+}
+
+/* So is the minimized line's chevron, until the pointer is on the line. */
+[data-role="omp.btw.aside.folded"] > .sf-icon {
+	color: var(--t3);
+	transition: color 0.15s var(--ease);
+}
+[data-role="omp.btw.aside.folded"]:hover > .sf-icon {
+	color: var(--t1);
+	transition-duration: 0s;
 }
