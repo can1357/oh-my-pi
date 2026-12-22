@@ -731,8 +731,8 @@ interface ResponsesAttemptContext {
 	providerSessionState?: OpenAIResponsesProviderSessionState;
 }
 
-function isPreSendTransportFallback(error: unknown, signal: AbortSignal): boolean {
-	if (signal.aborted || !(error instanceof ResponsesWebSocketTransportError)) return false;
+function isPreSendTransportFallback(error: unknown, signal?: AbortSignal): boolean {
+	if (signal?.aborted || !(error instanceof ResponsesWebSocketTransportError)) return false;
 	if (error.status !== undefined) return [404, 405, 426, 501].includes(error.status);
 	return (
 		error.reason === "closed" ||
@@ -2326,4 +2326,103 @@ export function convertTools(
 		} as OpenAITool);
 	}
 	return out;
+}
+
+export interface OpenAIResponsesCompactionStreamOptions {
+	endpoint: string;
+	headers: Record<string, string>;
+	sessionId?: string;
+	providerSessionState?: Map<string, ProviderSessionState>;
+	preferWebsockets?: boolean;
+	signal?: AbortSignal;
+	callerSignal?: AbortSignal;
+	timeoutMs?: number;
+}
+
+/**
+ * Open an isolated ephemeral WebSocket stream for `openai-responses` V2 compaction.
+ * Returns `undefined` when WebSocket is disabled, sticky SSE-only, or fails pre-send
+ * so the caller falls back to HTTP POST. Post-send transport failures mark the scope
+ * SSE-only and reject without hidden HTTP replay.
+ */
+export async function openOpenAIResponsesCompactionEventStream(
+	model: Model<"openai-responses">,
+	body: Record<string, unknown>,
+	options: OpenAIResponsesCompactionStreamOptions,
+): Promise<AsyncGenerator<Record<string, unknown>> | undefined> {
+	if (model.provider === "stencil" || !resolveResponsesWebSocketPreference(model, options.preferWebsockets)) {
+		return undefined;
+	}
+	const providerSessionState = getOpenAIResponsesProviderSessionState(model, options.providerSessionState);
+	const endpointUrl = new URL(options.endpoint);
+	const scope = {
+		url: endpointUrl.href,
+		modelId: model.id,
+		sessionId: providerSessionState ? normalizeOpenAIPromptCacheKey(options.sessionId) : undefined,
+	};
+	let transportSessions = providerSessionState?.transports;
+	if (transportSessions?.isSseOnly(scope)) return undefined;
+
+	transportSessions ??= new OpenAIResponsesTransportSessions();
+	if (providerSessionState) providerSessionState.transports = transportSessions;
+	const wsHeaders: Record<string, string> = {};
+	for (const [key, value] of Object.entries(options.headers)) {
+		if (key.toLowerCase() !== "content-type") wsHeaders[key] = value;
+	}
+	const lease = transportSessions.acquire({
+		scope,
+		headers: wsHeaders,
+		proxy: getProxyForUrl(model.provider, endpointUrl),
+		connectTimeoutMs: Math.min(30_000, options.timeoutMs ?? 30_000),
+		retainConnection: false,
+		isolated: true,
+	});
+	try {
+		await lease.session.connection.connect(options.signal);
+	} catch (error) {
+		const upgrade = error instanceof ResponsesWebSocketTransportError ? error : undefined;
+		try {
+			if (!isPreSendTransportFallback(error, options.signal)) {
+				if (upgrade?.status !== undefined && !options.signal?.aborted) {
+					throw new AIError.ProviderHttpError(upgrade.message, upgrade.status, {
+						headers: upgrade.headers,
+						cause: upgrade,
+					});
+				}
+				throw error;
+			}
+			if (upgrade?.status !== undefined) lease.markSseOnly();
+			else lease.recordConnectFailure();
+			return undefined;
+		} finally {
+			lease.release();
+		}
+	}
+
+	const streamSignal = options.signal ?? new AbortController().signal;
+	return (async function* (): AsyncGenerator<Record<string, unknown>> {
+		try {
+			for await (const event of lease.session.events(body as unknown as ResponseCreateParamsStreaming, {
+				signal: streamSignal,
+				chain: false,
+				supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
+			})) {
+				yield event as unknown as Record<string, unknown>;
+			}
+		} catch (error) {
+			if (isPostSendTransportFailure(error) && !options.signal?.aborted) {
+				lease.markSseOnly();
+			} else if (options.signal?.aborted && !options.callerSignal?.aborted) {
+				lease.markSseOnly();
+				throw new ResponsesWebSocketTransportError(
+					"timeout",
+					"stream",
+					"OpenAI responses WebSocket compaction timed out after send",
+				);
+			}
+			throw error;
+		} finally {
+			lease.release();
+		}
+	})();
 }

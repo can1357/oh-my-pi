@@ -122,6 +122,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | -------------------------------- | ----------------------------------------------------------------------------------- |
 | `abliteration`                   | `ABLITERATION_API_KEY`, then `ABLIT_KEY`                                            |
 | `arkanecloud`                    | `ARKANECLOUD_API_KEY`                                                               |
+| `neuralwatt`                     | `NEURALWATT_API_KEY`, then `NW_API_KEY`                                             |
 | `aiand`                          | `AIAND_API_KEY`                                                                     |
 | `cerebras`                       | `CEREBRAS_API_KEY`                                                                  |
 | `alibaba-token-plan`             | `ALIBABA_TOKEN_PLAN_API_KEY`, then `BAILIAN_TOKEN_PLAN_API_KEY`                     |
@@ -189,6 +190,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `cline-pass`                     | `CLINE_API_KEY`                                                                     |
 | `stencil`                        | `STENCIL_API_KEY` (`sk-omp-…`) or `/login stencil`; optional `STENCIL_CLOUD_URL`    |
 | `firepass`                       | `FIREPASS_API_KEY`                                                                  |
+| `fireworks-nexus`                | `FIREWORKS_NEXUS_API_KEY`, or `/login fireworks-nexus` (browser sign-in)            |
 | `wafer-serverless`               | `WAFER_SERVERLESS_API_KEY`                                                          |
 | `xiaomi`                         | `XIAOMI_API_KEY`                                                                    |
 | `xiaomi-token-plan-ams`          | `XIAOMI_TOKEN_PLAN_AMS_API_KEY`                                                     |

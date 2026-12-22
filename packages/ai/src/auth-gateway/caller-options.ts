@@ -31,6 +31,7 @@ const OPTION_TIERS = {
 	hideThinkingSummary: "client",
 	reasoningSummary: "client",
 	thinkingProgressUpdates: "client",
+	thinkingTitles: "client",
 	thinkingBudgets: "client",
 	toolChoice: "client",
 	taskBudget: "client",
