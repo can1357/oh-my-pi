@@ -5921,11 +5921,9 @@ version = "19.8.9"
 dependencies = [
  "anyhow",
  "ast-grep-core",
- "async-trait",
  "futures",
  "omp-vfs",
  "omp-xfs",
- "parking_lot",
  "phf 0.14.0",
  "serde",
  "tokio",
