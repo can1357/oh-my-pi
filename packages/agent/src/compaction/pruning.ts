@@ -362,7 +362,8 @@ interface NewerResults {
  * whose paired call resolves a supersede key, a LATER successful result of the
  * same key supersedes it, as does its `"\u0000"`-prefix parent key when that
  * key's newest successful result is complete. A failed result supersedes only
- * older failed results; an older failed result is superseded by any later
+ * older failed results. Notice-only results that opt out via `canSupersede`
+ * count as failures here. An older failed result is superseded by any later
  * result of its key or a later successful result of its parent key.
  */
 function collectSupersededResults(
@@ -390,11 +391,13 @@ function collectSupersededResults(
 		const separator = key.indexOf("\u0000");
 		const sameKey = newerByKey.get(key);
 		const parent = separator >= 0 ? newerByKey.get(key.slice(0, separator)) : undefined;
-		const superseded = message.isError
+		const details = message.details as { canSupersede?: boolean } | undefined;
+		const success = !message.isError && details?.canSupersede !== false;
+		const superseded = !success
 			? sameKey !== undefined || parent?.success === true
 			: sameKey?.success === true || parent?.complete === true;
 		const newer = sameKey ?? { success: false, complete: false };
-		if (!message.isError && !newer.success) {
+		if (success && !newer.success) {
 			newer.success = true;
 			newer.complete = supersedeComplete?.(message) ?? true;
 		}

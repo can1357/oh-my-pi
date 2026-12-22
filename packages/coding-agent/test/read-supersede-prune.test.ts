@@ -103,6 +103,30 @@ function readEntries(id: string, readPath: string, result: AgentToolResult<ReadT
 
 describe("real read results through the supersede pass", () => {
 	test.each([
+		["a beyond-EOF notice preserves the earlier range", "80-81", 0],
+		["all ranges beyond EOF preserve the earlier ranges", "70-71,80-81", 0],
+		["a reread with source lines still supersedes despite a skipped range", "1,80-81", 1],
+	])("%s", async (_label, ranges, pruned) => {
+		const file = path.join(cwd, "ledger.txt");
+		const selector = `ledger.txt:${ranges}`;
+		await Bun.write(file, Array.from({ length: 90 }, (_, i) => `row ${i + 1}`).join("\n"));
+		const original = await reader.execute("original", { path: selector });
+		expect(original.content.some(block => block.type === "text" && block.text.includes("row 80"))).toBe(true);
+		await Bun.write(file, "row 1\nrow 2");
+		const notice = await reader.execute("notice", { path: selector });
+		expect(notice.content.some(block => block.type === "text" && block.text.includes("beyond end of file"))).toBe(true);
+
+		const entries = [...readEntries("original", selector, original), ...readEntries("notice", selector, notice)];
+		const result = pruneSupersededToolResults(entries, new Tokenizer(), {
+			supersedeKey: readToolSupersedeKey,
+			supersedeComplete: isCompleteReadResult,
+			protectedTools: [],
+		});
+		expect(result.prunedCount).toBe(pruned);
+	});
+
+	test.each([
+		["an identical successful range replaces the earlier read", "notes.txt:2-5", "notes.txt:2-5", 1],
 		["a code summary keeps an earlier range", "code.ts:10-40", "code.ts", 0],
 		["a complete bare read replaces an earlier range", "notes.txt:2-5", "notes.txt", 1],
 		["a profile summary keeps an earlier range of the report", "demo.sample.txt:6-8", "demo.sample.txt", 0],
