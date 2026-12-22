@@ -1,7 +1,7 @@
 // Provider-wire compat for "anthropic"; regenerated from the frozen census using deployment contract selectors.
 
 provider "anthropic" {
-	default-model "claude-opus-5-5"
+	default-model "claude-opus-5-6"
 	env "ANTHROPIC_API_KEY"
 	discovery label="Anthropic"
 	web-search "anthropic"
@@ -158,6 +158,10 @@ provider "anthropic" {
 			server-side-fallback-models "claude-opus-5"
 		}
 		family "opus" {
+			// https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#fallback-models
+			revision "=5.6" {
+				fallback-credit-targets "claude-opus-4-8" "claude-opus-5" "claude-opus-5-5"
+			}
 			revision "=5.5" {
 				fallback-credit-targets "claude-opus-4-8" "claude-opus-5"
 			}
@@ -166,6 +170,10 @@ provider "anthropic" {
 			}
 		}
 		family "sonnet" {
+			// https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/reference/fallback-models
+			revision "=5.6" {
+				fallback-credit-targets "claude-sonnet-5" "claude-sonnet-5-5"
+			}
 			revision "=5.5" {
 				fallback-credit-targets "claude-sonnet-5"
 			}
