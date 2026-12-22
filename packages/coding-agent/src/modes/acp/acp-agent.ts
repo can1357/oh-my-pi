@@ -59,7 +59,6 @@ import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
 import { formatModelStringWithRouting, resolveExactModelIdentity } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
-import { cfgAcpAsyncJobTurns } from "./settings";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
 	type ExtensionFormDialogResult,
@@ -1079,7 +1078,6 @@ export class AcpAgent implements Agent {
 	#cleanupRegistered = false;
 	#clientCapabilities: ClientCapabilities | undefined;
 	#airTasks = false;
-	#asyncJobTurns = false;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
 
@@ -1096,7 +1094,6 @@ export class AcpAgent implements Agent {
 	async initialize(params: InitializeRequest): Promise<InitializeResponse> {
 		this.#registerConnectionCleanup();
 		this.#clientCapabilities = params.clientCapabilities;
-		const settings = await Settings.current;
 		const vendor = params.clientCapabilities?._meta?.jetbrains as
 			| { air?: { version?: number; capabilities?: unknown } }
 			| undefined;
@@ -1107,8 +1104,6 @@ export class AcpAgent implements Agent {
 			air.version >= 1 &&
 			Array.isArray(air.capabilities) &&
 			air.capabilities.includes("asyncTasks");
-		this.#asyncJobTurns =
-			this.#airTasks && settings !== null && cfgAcpAsyncJobTurns.get(settings.grantAuthority()) === true;
 		const authMethods: AuthMethod[] = [
 			{
 				id: "agent",
@@ -1307,79 +1302,6 @@ export class AcpAgent implements Agent {
 		return { configOptions: this.#buildConfigOptions(record.session) };
 	}
 
-	#openPromptTurn(record: ManagedSessionRecord): PromptTurnState {
-		const pendingPrompt = Promise.withResolvers<PromptResponse>();
-		const turn: PromptTurnState = {
-			abortController: new AbortController(),
-			cancelRequested: false,
-			settled: false,
-			settlementHandler: undefined,
-			latestTerminalOutcome: undefined,
-			promptEventHandlers: new Set(),
-			errorTextDelivery: undefined,
-			cleanup: undefined,
-			publishedToolCalls: new Map(),
-			usageBaseline: this.#cloneUsageStatistics(record.session.sessionManager.getUsageStatistics()),
-			unsubscribe: undefined,
-			resolve: pendingPrompt.resolve,
-			reject: pendingPrompt.reject,
-			promise: pendingPrompt.promise,
-		};
-
-		record.promptTurn = turn;
-		turn.unsubscribe = record.session.subscribe(event => {
-			this.#trackPromptEvent(record, event);
-		});
-		return turn;
-	}
-
-	#beginAsyncJobTurn(record: ManagedSessionRecord): ((error: unknown) => void) | undefined {
-		if (
-			!this.#asyncJobTurns ||
-			!record.lifetimeUpdatesReady ||
-			this.#connection.signal.aborted ||
-			record.closedError ||
-			record.promptTurn ||
-			record.pendingPromptDispatches.length ||
-			this.#sessions.get(record.protocolSessionId) !== record
-		)
-			return;
-
-		const turn = this.#openPromptTurn(record);
-		const sessionId = record.protocolSessionId;
-		const asyncTaskId = `autonomous-turn-${crypto.randomUUID()}`;
-		const send = (update: Record<string, unknown>) =>
-			this.#connection.notify("session/update", {
-				sessionId,
-				update: { ...update, asyncTaskId },
-			});
-		this.#trackLifetimeDelivery(
-			record,
-			"async_task_spawned",
-			send({
-				sessionUpdate: "async_task_spawned",
-				name: "OMP is working",
-				taskType: "turn",
-				description: "Background job result",
-				showInTranscript: false,
-				canStop: false,
-			}),
-		);
-		const finish = (state: string) =>
-			this.#trackLifetimeDelivery(
-				record,
-				"async_task_state_update",
-				send({ sessionUpdate: "async_task_state_update", state }),
-			);
-		void turn.promise.then(
-			response => finish(response.stopReason === "cancelled" ? "stopped" : "completed"),
-			() => finish("failed"),
-		);
-		return error => {
-			if (this.#ownsSettlement(record, turn)) this.#finishPrompt(record, undefined, error);
-		};
-	}
-
 	async prompt(params: PromptRequest): Promise<PromptResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
 		this.#activateLifetimeUpdates(record);
@@ -1432,14 +1354,34 @@ export class AcpAgent implements Agent {
 				this.#throwIfRecordClosed(record);
 
 				const converted = this.#convertPromptBlocks(params.prompt);
-				const pendingPrompt = this.#openPromptTurn(record);
+				const pendingPrompt = Promise.withResolvers<PromptResponse>();
+				record.promptTurn = {
+					abortController: new AbortController(),
+					cancelRequested: false,
+					settled: false,
+					settlementHandler: undefined,
+					latestTerminalOutcome: undefined,
+					promptEventHandlers: new Set(),
+					errorTextDelivery: undefined,
+					cleanup: undefined,
+					publishedToolCalls: new Map(),
+					usageBaseline: this.#cloneUsageStatistics(record.session.sessionManager.getUsageStatistics()),
+					unsubscribe: undefined,
+					resolve: pendingPrompt.resolve,
+					reject: pendingPrompt.reject,
+					promise: pendingPrompt.promise,
+				};
+
+				record.promptTurn.unsubscribe = record.session.subscribe(event => {
+					this.#trackPromptEvent(record, event);
+				});
 
 				// Cancelled before the turn ever started (dispatch window or
 				// queued behind a cancelled predecessor): settle the wire
 				// response cancelled instead of starting a run the client
 				// has already stopped.
 				if (cancellation.cancelled) {
-					const cleanup = this.#beginCancelCleanup(record, pendingPrompt);
+					const cleanup = this.#beginCancelCleanup(record, record.promptTurn);
 					// Observe the cleanup barrier: an abort that hangs past the timeout
 					// closes the managed session instead of surfacing an unhandled rejection
 					// (mirrors cancel() and the implicit-cancel guard above).
@@ -1458,7 +1400,7 @@ export class AcpAgent implements Agent {
 				// flight on the session still lands on AgentSession's busy guard. Type that
 				// failure for the wire instead of letting transport.ts wrap it as a generic
 				// -32603 internal error.
-				const owningTurn = pendingPrompt;
+				const owningTurn = record.promptTurn;
 				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
 					if (!this.#ownsSettlement(record, owningTurn)) {
 						logger.debug("ACP prompt run rejected after cancel/supersede", { error });
@@ -2170,7 +2112,6 @@ export class AcpAgent implements Agent {
 						)
 					: false;
 			},
-			beginAsyncJobTurn: () => this.#beginAsyncJobTurn(record),
 			get deferAgentInitiatedTurns() {
 				const promptTurn = record.promptTurn;
 				return !promptTurn || promptTurn.settled || promptTurn.cancelRequested;
@@ -2306,7 +2247,10 @@ export class AcpAgent implements Agent {
 			);
 		const publish = () => {
 			// Keep the same task live until the result has reached the session.
-			const ids = new Set(manager.getRunningJobs(filter).map(job => job.id));
+			const ids = new Set<string>();
+			for (const job of manager.getAllJobs(filter)) {
+				if (job.status === "running" || job.waveHeldUntil !== undefined) ids.add(job.id);
+			}
 			for (const id of manager.getDeliveryState(filter).pendingJobIds) ids.add(id);
 			for (const id of ids) {
 				if (active.has(id)) continue;
@@ -2337,6 +2281,11 @@ export class AcpAgent implements Agent {
 		record.lifetimeUnsubscribe = () => {
 			stopJobs();
 			stopDeliveries();
+			if (!this.#connection.signal.aborted) {
+				for (const asyncTaskId of active.values())
+					send({ sessionUpdate: "async_task_state_update", asyncTaskId, state: "stopped" });
+			}
+			active.clear();
 			unsubscribe?.();
 		};
 		publish();

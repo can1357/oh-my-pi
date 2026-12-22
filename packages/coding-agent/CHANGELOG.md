@@ -4,7 +4,7 @@
 
 ### Added
 
-- ACP clients using JetBrains Air `asyncTasks` can track background jobs through delivery. Enable `acp.asyncJobTurns` to let late waking results start a follow-up turn ([#23912](https://github.com/can1357/oh-my-pi/pull/23912) by [@Phoenix-](https://github.com/Phoenix-)).
+- ACP clients using JetBrains Air `asyncTasks` can track background jobs through delivery, including passive jobs ([#23912](https://github.com/can1357/oh-my-pi/pull/23912) by [@Phoenix-](https://github.com/Phoenix-)).
 - With Steering Target set to `aside`, `Tab` on an empty prompt minimizes the open aside above it; a shown prediction still takes `Tab` first
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 - Added a hidden `--resume-prefix '<json argv array>'` flag so launchers that wrap omp are kept when a terminal restores the session ([#21064](https://github.com/can1357/oh-my-pi/pull/21064) by [@Dangerboi](https://github.com/Dangerboi))

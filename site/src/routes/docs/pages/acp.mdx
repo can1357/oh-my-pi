@@ -186,7 +186,7 @@ Advertise `asyncTasks` in `initialize.clientCapabilities._meta.jetbrains.air` wi
 
 Track each `async_task_spawned` by session and `asyncTaskId` until an `async_task_state_update` reports `completed`, `failed`, or `stopped`. A job can outlive `session/prompt`. Keep the process alive through result delivery, including for passive jobs. These events describe observed work and do not guarantee a complete inventory after reconnecting.
 
-To allow late waking job results to start a new model turn, set `acp.asyncJobTurns` to `true` globally or in a config file passed with `--config`. This is off by default. A project setting cannot enable it. With Air negotiated, an autonomous turn has its own task ID and `taskType: "turn"`. Use `session/cancel` to interrupt that turn. Passive jobs never trigger a turn on their own.
+Observing jobs leaves the existing prompt and wake behavior unchanged. Closing a session stops tracking its remaining tasks.
 
 ## Related
 

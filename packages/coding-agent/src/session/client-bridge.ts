@@ -74,8 +74,6 @@ export interface ClientBridge {
 	readonly capabilities: ClientBridgeCapabilities;
 	/** ACP v1 clients cannot show server-initiated turns as busy after prompt response. */
 	readonly deferAgentInitiatedTurns?: boolean;
-	/** Claim a visible turn for an idle waking job. Undefined keeps the result for the next prompt. */
-	beginAsyncJobTurn?(): ((error: unknown) => void) | undefined;
 	/** Whether this tool call start was delivered to the ACP client in the current turn. */
 	isToolCallPublished?(
 		toolCallId: string,

@@ -1936,7 +1936,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		for (const member of this.#waveMembers(settled)) {
 			if (member.waveHeldUntil === undefined) continue;
 			member.waveHeldUntil = undefined;
-			this.#notifyJobsChanged(member.id);
 			const consumed = this.#consumedJobResults.has(member.id);
 			const deliverable = (member.status === "completed" || member.status === "failed") && !consumed;
 			if (deliverable && !this.isDeliveryPending(member.id)) {
@@ -1945,6 +1944,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					member.status === "completed" ? (member.resultText ?? "") : (member.errorText ?? ""),
 				);
 			}
+			// Observers must see the held result move directly into pending delivery.
+			this.#notifyJobsChanged(member.id);
 			// A job whose settle path is still running arms its own eviction.
 			if ((settledRunning && member === settled) || member.endTime === undefined) continue;
 			// An unspilled shell-child tail keeps full retention once consumed.
