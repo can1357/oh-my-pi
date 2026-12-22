@@ -31,7 +31,10 @@ const noCodexLogin = {
 const callbacks = { onEvent: () => {}, onLevels: () => {} };
 
 /** A local OpenAI Realtime WebRTC-shaped server recording what it receives. */
-function realtimeServer(onMessage?: (type: string, send: (event: object) => void, close: () => void) => void) {
+function realtimeServer(
+	onMessage?: (type: string, send: (event: object) => void, close: () => void) => void,
+	location = "/v1/realtime/calls/rtc_local",
+) {
 	const calls: Request[] = [];
 	const offers: string[] = [];
 	const upgrades: Request[] = [];
@@ -44,7 +47,7 @@ function realtimeServer(onMessage?: (type: string, send: (event: object) => void
 			if (request.method === "POST" && url.pathname === "/v1/realtime/calls") {
 				calls.push(request);
 				offers.push(await request.text());
-				return new Response("v=0 answer", { status: 201, headers: { Location: "/v1/realtime/calls/rtc_local" } });
+				return new Response("v=0 answer", { status: 201, headers: { Location: location } });
 			}
 			if (url.pathname === "/v1/realtime" && srv.upgrade(request)) {
 				upgrades.push(request);
@@ -120,6 +123,14 @@ describe("live endpoint URLs", () => {
 		expect(parseLiveEndpointCallId("/")).toBeUndefined();
 	});
 
+	test("takes a call_id query parameter over the path, and rejects bare route paths", () => {
+		expect(parseLiveEndpointCallId("/v1/realtime/calls?call_id=rtc_query")).toBe("rtc_query");
+		expect(parseLiveEndpointCallId("http://127.0.0.1:8080/v1/realtime/calls?call_id=rtc_query")).toBe("rtc_query");
+		expect(parseLiveEndpointCallId("/v1/realtime")).toBeUndefined();
+		expect(parseLiveEndpointCallId("/v1/realtime/calls")).toBeUndefined();
+		expect(parseLiveEndpointCallId("/v1/realtime/calls/")).toBeUndefined();
+	});
+
 	test("leaves the Codex sideband URL unchanged", () => {
 		expect(buildLiveSidebandUrl("rtc_1")).toBe("wss://api.openai.com/v1/live/rtc_1");
 	});
@@ -144,6 +155,17 @@ describe("live endpoint credentials", () => {
 		}
 		const literal = Settings.isolated({ "live.endpoint": "http://127.0.0.1:8080/v1", "live.apiKey": "sk-local" });
 		expect(await resolveLiveEndpoint(literal)).toEqual({ baseUrl: "http://127.0.0.1:8080/v1", apiKey: "sk-local" });
+	});
+
+	test("fails loudly when live.apiKey names an unset environment variable", async () => {
+		delete process.env.OMP_LIVE_ENDPOINT_UNSET_KEY;
+		const settings = Settings.isolated({
+			"live.endpoint": "http://127.0.0.1:8080/v1",
+			"live.apiKey": "OMP_LIVE_ENDPOINT_UNSET_KEY",
+		});
+		await expect(resolveLiveEndpoint(settings)).rejects.toThrow(
+			"live.apiKey looks like an environment variable name, but OMP_LIVE_ENDPOINT_UNSET_KEY is not set",
+		);
 	});
 });
 
@@ -226,6 +248,30 @@ describe("live transport on a custom endpoint", () => {
 				expectNoCodexHeaders(request);
 			}
 			expect(JSON.parse(await local.firstMessage)).toEqual(buildLiveSessionUpdate("Be brief.", { voice: "marin" }));
+		} finally {
+			await transport.close();
+			local.server.stop(true);
+		}
+	});
+
+	test("uses a call_id query parameter from Location for the sideband", async () => {
+		const local = realtimeServer(undefined, "/v1/realtime/calls?call_id=rtc_query");
+		const transport = endpointTransport({ baseUrl: `http://127.0.0.1:${local.server.port}/v1`, apiKey: "local-key" });
+		try {
+			await transport.connect();
+			expect(new URL(local.upgrades[0]!.url).searchParams.get("call_id")).toBe("rtc_query");
+		} finally {
+			await transport.close();
+			local.server.stop(true);
+		}
+	});
+
+	test("refuses a Location that names only a Realtime route", async () => {
+		const local = realtimeServer(undefined, "/v1/realtime");
+		const transport = endpointTransport({ baseUrl: `http://127.0.0.1:${local.server.port}/v1`, apiKey: "local-key" });
+		try {
+			await expect(transport.connect()).rejects.toThrow("returned no call ID in Location");
+			expect(local.upgrades).toEqual([]);
 		} finally {
 			await transport.close();
 			local.server.stop(true);
