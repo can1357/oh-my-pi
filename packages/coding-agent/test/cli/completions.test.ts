@@ -27,6 +27,7 @@ const spec: CompletionSpec = {
 			flag("resume", "Resume", { kind: "sessions" }, { char: "r" }),
 			flag("print", "Print", { kind: "flag" }, { char: "p" }),
 			flag("extension", "Ext", { kind: "file" }, { char: "e", repeatable: true }),
+			flag("trusted-extension", "Trusted", { kind: "file", absolute: true }, { repeatable: true }),
 			flag("session-dir", "Dir", { kind: "dir" }),
 		],
 		args: [],
@@ -150,6 +151,40 @@ printf '%s\\n' "\${COMPREPLY[@]}"
 		expect(result.exitCode, result.stderr.toString()).toBe(0);
 		expect(result.stdout.toString()).toBe(`${expected}\n`);
 	});
+
+	it("limits absolute file flags to absolute and tilde-home path candidates", async () => {
+		await using dir = await TempDir.create("omp-bash-absolute-completion-");
+		const absolute = dir.join("absolute.ts");
+		await Bun.write(absolute, "");
+		await Bun.write(dir.join("relative.ts"), "");
+		await Bun.write(dir.join("~rel.ts"), "");
+		const script = `${completion}
+compopt() { :; }
+COMP_WORDS=(omp --trusted-extension "$1")
+COMP_CWORD=2
+_omp
+for candidate in "\${COMPREPLY[@]}"; do printf '%s\\n' "$candidate"; done
+`;
+		// Interactive mode initializes readline's tilde expansion inside `compgen -f`.
+		const complete = (prefix: string) =>
+			Bun.spawnSync(["bash", "--noprofile", "--norc", "-i", "-c", script, "bash", prefix], {
+				cwd: dir.path(),
+				env: { ...process.env, BASH_ENV: "", HOME: dir.path(), HISTFILE: "" },
+			});
+
+		const absoluteResult = complete(`${dir.path()}/absolute`);
+		expect(absoluteResult.exitCode, absoluteResult.stderr.toString()).toBe(0);
+		expect(absoluteResult.stdout.toString()).toBe(`${absolute}\n`);
+		const homeResult = complete("~/absolute");
+		expect(homeResult.exitCode, homeResult.stderr.toString()).toBe(0);
+		expect(homeResult.stdout.toString()).toBe("~/absolute.ts\n");
+		const relativeResult = complete("relative");
+		expect(relativeResult.exitCode, relativeResult.stderr.toString()).toBe(0);
+		expect(relativeResult.stdout.toString()).toBe("");
+		const literalTildeResult = complete("~rel");
+		expect(literalTildeResult.exitCode, literalTildeResult.stderr.toString()).toBe(0);
+		expect(literalTildeResult.stdout.toString()).toBe("");
+	});
 });
 
 const hasZsh = process.platform !== "win32" && $which("zsh") !== null;
@@ -178,6 +213,25 @@ describe.skipIf(!hasZsh)("zsh action helper under _arguments' calling convention
 		// zsh calls `fn <compadd options> <expl> <kind>`; valueless flags and option/value pairs precede the kind.
 		expect(argv).toContain("__complete sessions --");
 		expect(argv).not.toContain("__complete -n");
+	});
+
+	it("allows absolute and tilde-home prefixes in _omp_absolute_files", async () => {
+		const script = generateCompletion("zsh", spec);
+		const start = script.indexOf("_omp_absolute_files() {");
+		expect(start).toBeGreaterThanOrEqual(0);
+		const fn = script.slice(start, script.indexOf("\n}\n", start) + 3);
+
+		await using dir = await TempDir.create("omp-zsh-absolute-");
+		const harness = `${fn}
+_files() { printf 'CALL:%s\\n' "$PREFIX"; }
+for PREFIX in "$@"; do
+	_omp_absolute_files
+done
+`;
+		const prefixes = ["/abs/ext", "~", "~/ext", "~user/ext", "relative", "~rel.ts", ""];
+		const result = Bun.spawnSync(["zsh", "-f", "-c", harness, "zsh", ...prefixes], { cwd: dir.path() });
+		expect(result.exitCode, result.stderr.toString()).toBe(0);
+		expect(result.stdout.toString()).toBe(["/abs/ext", "~", "~/ext", "~user/ext"].map(p => `CALL:${p}\n`).join(""));
 	});
 });
 
@@ -241,4 +295,44 @@ it("live zsh completion reflects the registered commands and flags", async () =>
 	// Hidden/default commands must not surface as completable subcommands.
 	expect(stdout).not.toContain("_omp_cmd_launch");
 	expect(stdout).not.toContain("_omp_cmd___complete");
+}, 30_000);
+
+it("live completions expose every launch flag and its dynamic values", async () => {
+	const bash = await generateLiveCompletion("bash");
+	const zsh = await generateLiveCompletion("zsh");
+	const fish = await generateLiveCompletion("fish");
+	for (const name of [
+		"fork",
+		"session",
+		"plugin-dir",
+		"trusted-extension",
+		"provider-session-id",
+		"prompt-cache-key",
+	]) {
+		expect(bash).toContain(`--${name})`);
+		expect(zsh).toContain(`--${name}[`);
+		expect(fish).toContain(`-l ${name} `);
+	}
+
+	for (const name of ["fork", "session"]) {
+		expect(bash).toContain(`--${name})\n\t\t\tCOMPREPLY=( $(compgen -W "$(command omp __complete sessions`);
+		const zshLine = zsh.split("\n").find(line => line.includes(`--${name}[`));
+		expect(zshLine).toContain(":session:_omp_call sessions");
+		const fishLine = fish.split("\n").find(line => line.includes(`-l ${name} `));
+		expect(fishLine).toContain("-x");
+		expect(fishLine).toContain("command omp __complete sessions");
+	}
+
+	expect(bash).toContain("--plugin-dir)\n\t\t\t_omp_path -d; return 0");
+	const zshDir = zsh.split("\n").find(line => line.includes("--plugin-dir["));
+	expect(zshDir).toContain(":dir:_files -/");
+	const fishDir = fish.split("\n").find(line => line.includes("-l plugin-dir "));
+	expect(fishDir).toContain("__fish_complete_directories");
+	expect(bash).toContain("--trusted-extension)\n\t\t\t_omp_path -f absolute; return 0");
+	const zshTrusted = zsh.split("\n").find(line => line.includes("--trusted-extension["));
+	expect(zshTrusted).toContain(":file:_omp_absolute_files");
+	const fishTrusted = fish.split("\n").find(line => line.includes("-l trusted-extension "));
+	expect(fishTrusted).toContain("-r -f -a");
+	expect(fishTrusted).toContain("__fish_complete_path");
+	expect(fishTrusted).toContain('string match -r -e "^(/|~[^/]*/)"');
 }, 30_000);
