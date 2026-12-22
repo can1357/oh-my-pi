@@ -485,9 +485,13 @@ export function parseSearchQuery(raw: string): StructuredQuery {
 			if (!value) {
 				const next = tokens[idx + 1];
 				if (next && (next.quoted || !isReservedToken(next.text))) {
-					// Prose such as "Agent host: tgrep" is not a site filter: adopt a
-					// space-separated site value only when it looks like a hostname.
-					if (field === "site" && !looksLikeSite(next.text)) {
+					// In prose such as "Agent host: tgrep" or "Retry after: 5 seconds" the next word is
+					// not a value for the directive, so both words stay search terms.
+					const fits =
+						field === "site"
+							? looksLikeSite(next.text)
+							: (field !== "before" && field !== "after") || parseDateValue(next.text) !== undefined;
+					if (!fits) {
 						pushTerm(tok.text, false);
 						continue;
 					}
@@ -506,8 +510,6 @@ export function parseSearchQuery(raw: string): StructuredQuery {
 				case "after": {
 					const iso = parseDateValue(value);
 					if (!iso) {
-						// A space-separated word that is not a date (`Retry after: 5 seconds`) stays in the query.
-						if (!match[3].trim()) idx--;
 						pushTerm(tok.text, false);
 						continue;
 					}
