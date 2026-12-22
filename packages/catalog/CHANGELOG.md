@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `/login neuralwatt` now opens the Neuralwatt API key page before asking for a key.
+
 ## [19.8.10] - 2026-12-22
 
 ### Added
