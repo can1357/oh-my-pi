@@ -2383,30 +2383,35 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (earlier) await earlier;
 		const inner = await this.#executeInner(toolCallId, effectiveParams, signal, onUpdate, toolContext);
 		const innerDetails: ReadDetailsWithWindow | undefined = inner.details;
+		// A program parses the result: Spotlight's markers, cut lines, and repeat-read notice would corrupt it.
+		const programmatic = toolContext?.programmatic === true;
 		const list = innerDetails?.[kReadList];
-		const result = list
-			? await this.#shapeList(toolCallId, effectiveParams, inner, list, signal)
-			: await shapeToolResult(
-					this.session,
-					toolCallId,
-					{
-						tool: "read",
-						source: `read ${effectiveParams.path}`,
-						path: effectiveParams.path,
-						raw: innerDetails?.raw,
-						read: innerDetails?.[kSpotlightWindow],
-					},
-					inner,
-					signal,
-					{
-						plain: innerDetails?.[kSpotlightWide]
-							? () => this.#executeInner(toolCallId, effectiveParams, signal, undefined, toolContext, true)
-							: undefined,
-					},
-				);
+		let result = inner;
+		if (!programmatic) {
+			result = list
+				? await this.#shapeList(toolCallId, effectiveParams, inner, list, signal)
+				: await shapeToolResult(
+						this.session,
+						toolCallId,
+						{
+							tool: "read",
+							source: `read ${effectiveParams.path}`,
+							path: effectiveParams.path,
+							raw: innerDetails?.raw,
+							read: innerDetails?.[kSpotlightWindow],
+						},
+						inner,
+						signal,
+						{
+							plain: innerDetails?.[kSpotlightWide]
+								? () => this.#executeInner(toolCallId, effectiveParams, signal, undefined, toolContext, true)
+								: undefined,
+						},
+					);
+		}
 		const displayTarget = InternalUrlRouter.instance().locateSync(effectiveParams.path);
 		if (displayTarget && result.details) result.details.displayTarget = displayTarget;
-		appendRepeatReadHint(this.session, effectiveParams.path, result);
+		if (!programmatic) appendRepeatReadHint(this.session, effectiveParams.path, result);
 		return result;
 	}
 
@@ -3295,6 +3300,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					// the file up to the summarizer's own caps instead of one page; the shaped text then goes
 					// through the inline cap and spill like any result.
 					const wholeFileShaping =
+						!programmatic &&
 						offset === undefined &&
 						limit === undefined &&
 						!rawSelector &&
@@ -3739,7 +3745,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 					content = [{ type: "text", text: outputText }];
 					const experiment = shapingExperiment(this.session);
-					if (experiment && collectedLines.length) {
+					if (experiment && !programmatic && collectedLines.length) {
 						const shown = rawSelector
 							? displayLines
 							: displayLines.map((line, i) =>
