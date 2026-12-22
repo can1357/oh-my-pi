@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Thinking blocks keep the provider stream's reasoning time when reasoning-markup healing re-emits them, so a signed reasoning block that arrives whole no longer shows a near-zero duration
+
 ## [19.8.10] - 2026-12-22
 
 ### Added

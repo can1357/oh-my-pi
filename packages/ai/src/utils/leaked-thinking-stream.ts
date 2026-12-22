@@ -293,6 +293,7 @@ class LeakedThinkingProjector {
 		}
 		this.#appendThinkingTail(index, source);
 		adoptThinkingState(this.#partial.content[index] as ThinkingContent, source);
+		this.#copyThinkingDuration(index, srcIndex, source);
 		if (!this.#pendingThinkingEnds.delete(index)) return;
 		if (this.#thinking?.index === index) this.#thinking = undefined;
 		this.#emitThinkingEnd(index);
@@ -314,6 +315,7 @@ class LeakedThinkingProjector {
 		this.#thinkingBlocks.set(srcIndex, index);
 		this.#out.push({ type: "thinking_start", contentIndex: index, partial: this.#partial });
 		this.#appendThinkingTail(index, source);
+		this.#copyThinkingDuration(index, srcIndex, source);
 		this.#emitThinkingEnd(index);
 	}
 
@@ -325,6 +327,17 @@ class LeakedThinkingProjector {
 		const delta = source.thinking.slice(block.thinking.length);
 		block.thinking += delta;
 		this.#out.push({ type: "thinking_delta", contentIndex: index, delta, partial: this.#partial });
+	}
+
+	#copyThinkingDuration(index: number, srcIndex: number, source: ThinkingContent | undefined): void {
+		const block = this.#partial.content[index] as ThinkingContent;
+		if (
+			source?.duration !== undefined &&
+			this.#sourceAnchors.get(block) === srcIndex &&
+			block.thinking === source.thinking
+		) {
+			block.duration = source.duration;
+		}
 	}
 
 	/** Forward a completed native image after releasing held text. */
