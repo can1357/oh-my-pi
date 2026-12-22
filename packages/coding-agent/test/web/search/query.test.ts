@@ -127,6 +127,10 @@ describe("parseSearchQuery", () => {
 		expect(q.before).toBeUndefined();
 		expect(q.hasConstraints).toBe(false);
 		expect(q.terms.map(t => t.text)).toEqual(["release", "before:soon"]);
+		// A space-separated word that is not a date stays in the query instead of being dropped.
+		const spaced = parseSearchQuery("Retry after: 5 seconds");
+		expect(spaced.after).toBeUndefined();
+		expect(spaced.terms.map(t => t.text)).toEqual(["Retry", "after:", "5", "seconds"]);
 	});
 
 	it("groups OR/pipe alternatives, treats AND as conjunction and NOT as negation", () => {
