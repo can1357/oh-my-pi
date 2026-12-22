@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { jsx } from "@oh-my-pi/pi-tui";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
@@ -12,8 +12,13 @@ describe("text-mode command reports on a real terminal core", () => {
 	const h = useModeHarness({ terminal: { columns: 120, rows: ROWS }, settingsOverrides: { "git.enabled": false } });
 
 	async function mountTranscript(rows: number): Promise<string> {
+		// init() defers startup work (status bar finish, prewarms) behind a quiet timer that ends with the
+		// model-connection prewarm. Let it land first, or its status repaint falls between a baseline and its check.
+		const startupRan = Promise.withResolvers<void>();
+		vi.spyOn(h.session, "prewarmModelConnection").mockImplementation(() => startupRan.resolve());
 		await h.mode.init({ suppressWelcomeIntro: true });
 		void h.mode.getUserInput();
+		await startupRan.promise;
 		await h.term.settle();
 		for (let i = 0; i < rows; i++) h.mode.present(() => jsx("text", { text: `TRANSCRIPT ${i}` }));
 		const last = `TRANSCRIPT ${rows - 1}`;

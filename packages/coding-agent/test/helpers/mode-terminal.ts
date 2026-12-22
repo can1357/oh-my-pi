@@ -19,6 +19,9 @@ const kittyModule = loadModuleSync(Bun.resolveSync("kitty-vt-wasm/kitty-vt.wasm"
 /** How long the output must hold still before {@link ModeTerminal.settle} returns. */
 const STABLE_MS = 40;
 
+/** How many 5 ms polls {@link ModeTerminal.settle} makes before it throws. */
+const SETTLE_POLLS = 200;
+
 export interface ModeTerminalOptions {
 	readonly columns?: number;
 	readonly rows?: number;
@@ -54,7 +57,10 @@ export interface ModeTerminal {
 	/** A mouse event at a viewport cell (0-based). */
 	mouse(event: MouseEventSpec): void;
 	resize(columns: number, rows: number): void;
-	/** Resolves once the renderer owes no frame and has stopped writing for a short real-time window. */
+	/**
+	 * Resolves once the renderer has presented a frame showing every change made before the call and has
+	 * then stopped writing for a short real-time window; throws when that takes more than {@link SETTLE_POLLS} polls.
+	 */
 	settle(): Promise<void>;
 	/** Resolves once `ready` holds for the viewport rows (polled as frames arrive); throws with the screen after `timeoutMs`. */
 	waitFor(ready: (screen: string[]) => boolean, timeoutMs?: number): Promise<void>;
@@ -105,13 +111,17 @@ export function createModeTerminal(options: ModeTerminalOptions = {}): ModeTermi
 			memory.resize(nextColumns, nextRows);
 		},
 		async settle() {
+			// A change's frame waits on a timer for up to 1000 / tui.maxFps ms. The next frame the renderer
+			// presents shows every change made before this call: a request while one is owed joins that frame.
+			let drawn = false;
+			void frame.shell.nextFrame().then(() => {
+				drawn = true;
+			});
 			let bytes = -1;
-			let stableSince = Bun.nanoseconds() / 1e6;
-			for (let round = 0; round < 200; round++) {
+			let stableSince = 0;
+			for (let poll = 0; poll < SETTLE_POLLS; poll++) {
 				await Bun.sleep(5);
-				// A change's frame waits on a timer for up to 1000 / tui.maxFps ms: present it, so quiet output
-				// means no frame is owed.
-				frame.shell.host?.presentNow();
+				if (!drawn) continue;
 				const now = Bun.nanoseconds() / 1e6;
 				if (memory.bytes() !== bytes) {
 					bytes = memory.bytes();
@@ -120,6 +130,8 @@ export function createModeTerminal(options: ModeTerminalOptions = {}): ModeTermi
 					return;
 				}
 			}
+			const waiting = drawn ? "the renderer kept writing" : "the renderer never presented the frame it owes";
+			throw new Error(`settle(): ${waiting} within ${SETTLE_POLLS} polls; viewport:\n${screen().join("\n")}`);
 		},
 		async waitFor(ready, timeoutMs = 5000) {
 			const deadline = Bun.nanoseconds() / 1e6 + timeoutMs;
