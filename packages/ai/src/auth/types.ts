@@ -1418,6 +1418,12 @@ export interface UsageApi {
 		background?: boolean;
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
+		/**
+		 * Called when the store's aggregate fetch (an auth broker) failed. The
+		 * result may still carry lent-login and block-derived reports, so it
+		 * cannot say this on its own.
+		 */
+		onStoreFetchFailed?: () => void;
 	}): Promise<UsageReport[] | null>;
 	/**
 	 * Ingest provider usage limits from response headers into the report of the
