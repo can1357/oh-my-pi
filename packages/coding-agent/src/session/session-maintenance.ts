@@ -624,6 +624,7 @@ export interface SessionMaintenanceHost {
 	obfuscatePreparationForProvider(preparation: CompactionPreparation): CompactionPreparation;
 	/** Gated cache identity: the agent's explicit key, else the Task family key when `model` opts in. */
 	getPromptCacheKeyForModel(model: CatalogPolicyInputs | undefined): string | undefined;
+	conversationTextVerbosity?(model: Model): "low" | "medium" | "high" | undefined;
 	/** Reasoning switches the live turns send on `model`; native compaction re-issues the turn with them. */
 	conversationReasoningPolicy(model: Model): { forceReasoningOff: boolean; omitDemotedReasoning: boolean };
 	closeCodexProviderSessionsForHistoryRewrite(): void;
@@ -4907,7 +4908,7 @@ export class SessionMaintenance {
 			remotePromptCacheKey: this.#host.getPromptCacheKeyForModel(remoteCompactionPolicyModel(candidate)),
 			providerSessionState: this.#host.providerSessionState,
 			preferWebsockets: this.#host.preferWebsockets(candidate),
-			textVerbosity: cfgTextVerbosity.get(this.#host.settings),
+			textVerbosity: this.#host.conversationTextVerbosity?.(candidate) ?? cfgTextVerbosity.get(this.#host.settings),
 			codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 		};
 	}
@@ -6799,9 +6800,16 @@ export class SessionMaintenance {
 		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
 		const fallbackFromShake = options.fallbackFromShake === true;
 		const inlineShake = !armedSpec && (method === "shake" || method === "spotlight") ? method : undefined;
-		const tryNextMethod = () =>
+		// A shake/spotlight that falls back has already trimmed history, so the rest of
+		// the chain measures against the trigger figure minus what it freed.
+		const tryNextMethod = (tokensFreed = 0) =>
 			this.runAutoCompaction(reason, willRetry, {
 				...options,
+				...(reason === "threshold" &&
+					tokensFreed > 0 &&
+					options.triggerContextTokens !== undefined && {
+						triggerContextTokens: Math.max(0, options.triggerContextTokens - tokensFreed),
+					}),
 				methodIndex: methodIndex + 1,
 				fallbackFromShake: fallbackFromShake || inlineShake !== undefined,
 				fallbackFromMethod: options.fallbackFromMethod ?? armedSpec?.method ?? method,
@@ -6825,8 +6833,8 @@ export class SessionMaintenance {
 				options.idleTrigger,
 				options.fallbackFromMethod,
 			);
-			if (outcome !== "fallback") return outcome;
-			return await tryNextMethod();
+			if (!("tokensFreed" in outcome)) return outcome;
+			return await tryNextMethod(outcome.tokensFreed);
 		}
 
 		// Smolscan uses the @smol model to extract and mark key turns verbatim.
@@ -8165,7 +8173,7 @@ export class SessionMaintenance {
 		followupQuery?: string,
 		idleTrigger?: IdleCompactionTrigger,
 		fallbackFromMethod?: CompactionMethod,
-	): Promise<CompactionCheckResult | "fallback"> {
+	): Promise<CompactionCheckResult | { tokensFreed: number }> {
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
@@ -8276,7 +8284,7 @@ export class SessionMaintenance {
 					},
 					detachPostCommit,
 				);
-				return "fallback";
+				return { tokensFreed: result.tokensFreed };
 			}
 			await emitAuto(
 				{
@@ -8349,7 +8357,7 @@ export class SessionMaintenance {
 				detachPostCommit,
 			);
 			// Overflow still needs recovery even if shake threw.
-			return reason === "overflow" ? "fallback" : COMPACTION_CHECK_NONE;
+			return reason === "overflow" ? { tokensFreed: 0 } : COMPACTION_CHECK_NONE;
 		} finally {
 			if (this.#autoCompactionAbortController === controller) {
 				this.#autoCompactionAbortController = undefined;
