@@ -851,6 +851,33 @@ describe("ModelRegistry runtime provider registration", () => {
 		});
 	}
 
+	for (const { setting, extra, header, value } of [
+		{ setting: "provider header", extra: { headers: { "x-project": "a" } }, header: "x-project", value: "a" },
+		{ setting: "authHeader", extra: { authHeader: true }, header: "Authorization", value: "Bearer RUNTIME_KEY" },
+	]) {
+		for (const calls of ["one call", "separate calls"]) {
+			test(`source replacement drops a removed ${setting} from a live row built on a static one, registered in ${calls}`, async () => {
+				const provider = "static-reference-provider";
+				// The live id finds the static row by case-folded lookup and inherits its headers,
+				// but the static row does not replace it in the catalog.
+				const registrations = (settings: ProviderConfigInput) => {
+					const fixed = { models: [spec("Acme-Large")], ...settings };
+					const dynamic = { fetchDynamicModels: async () => [spec("acme-large")] };
+					const configs = calls === "one call" ? [{ ...fixed, ...dynamic }] : [fixed, dynamic];
+					return configs.map(config => ({ name: provider, config: runtime(config), sourceId: "ext://runtime" }));
+				};
+				for (const { config } of registrations(extra)) register(provider, config);
+				await registry.refreshRuntimeProviders("online");
+				expect(ids(provider)).toContain("acme-large");
+				await expectHeader(provider, header, value);
+
+				await registry.replaceSourceRegistrations(["ext://runtime"], registrations({}));
+				expect(ids(provider)).toContain("acme-large");
+				await expectHeader(provider, header, undefined);
+			});
+		}
+	}
+
 	test("source replacement drops live rows built from a different endpoint", async () => {
 		const provider = "moved-provider";
 		const fetchDynamicModels = async () => [spec("with-headers", { headers: { "x-model": "secret" } })];

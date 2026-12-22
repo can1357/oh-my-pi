@@ -637,9 +637,9 @@ export class ModelRegistry {
 	#cachedAuthoritativeProviders: Set<string> = new Set();
 	#runtimeDiscoveredModels: Model<Api>[] = [];
 	#runtimeAuthoritativeProviders: Set<string> = new Set();
-	// The models.yml entry each provider's discovered rows were last landed under. A static
-	// reload can keep the rows while the entry changes, so the loaded entry cannot stand in.
-	#landedProviderConfigs: Map<string, ConfiguredProviderEntry | undefined> = new Map();
+	// What each provider's discovered rows were last built from. A static reload or a later
+	// registration can change these while the rows stay, so the current ones cannot stand in.
+	#landedRowSources: Map<string, DiscoveredRowSources> = new Map();
 	// Providers whose cache-backed rows a discovery pass replaced since the last static reload.
 	#replacedCacheProviders: Set<string> = new Set();
 	#catalogMetrics = new CatalogMetricsIndex();
@@ -2051,6 +2051,16 @@ export class ModelRegistry {
 	/** `provider`'s entry in the models.yml load the current overrides and custom models come from. */
 	#configuredProviderEntry(provider: string): ConfiguredProviderEntry | undefined {
 		return this.#publishedModelsLoad?.value?.providers?.[provider];
+	}
+
+	/** What a discovery landing for `provider` builds its rows from now. */
+	#discoveredRowSources(provider: string): DiscoveredRowSources {
+		return {
+			configured: this.#configuredProviderEntry(provider),
+			fixed: this.#runtimeRegistrations.findLast(change => change.name === provider && change.config.models?.length)
+				?.config,
+			dynamic: this.#runtimeModelManagers.get(provider)?.config,
+		};
 	}
 
 	#publishModelsFileWarnings(result: LoadResult<ModelsConfig>): void {
@@ -3770,7 +3780,7 @@ export class ModelRegistry {
 		);
 		this.#runtimeDiscoveredModels.push(...discoveredModels);
 		for (const provider of touchedProviders) {
-			this.#landedProviderConfigs.set(provider, this.#configuredProviderEntry(provider));
+			this.#landedRowSources.set(provider, this.#discoveredRowSources(provider));
 			// An older pass can land after a newer pass recorded its discovery
 			// state. Invalidate the state's landing witness even in that order.
 			const state = this.#providerDiscoveryStates.get(provider);
@@ -6147,7 +6157,7 @@ export class ModelRegistry {
 	 * Rebind extension sources without exposing an empty dynamic catalog: the
 	 * registrations change in one synchronous step, in which a provider its source
 	 * registers again unchanged keeps its live rows, unless its models.yml entry
-	 * changed since they landed. The promise then covers
+	 * or static models changed since they landed. The promise then covers
 	 * hydrating the other runtime providers from the cache. Sources/providers
 	 * omitted from the replacement are removed. A mirror leaves registrations to
 	 * its owner and only waits for the owner's offline runtime hydration.
@@ -6183,14 +6193,14 @@ export class ModelRegistry {
 		const configuredProviders = new Set(this.#discoverableProviders.map(provider => provider.provider));
 		const providersWithRows = new Set(rows.map(row => row.provider));
 		const kept = new Set<string>();
-		for (const [provider, { config, sourceId }] of this.#runtimeModelManagers) {
-			const previous = managers.get(provider);
+		for (const [provider, { sourceId }] of this.#runtimeModelManagers) {
+			const landed = this.#landedRowSources.get(provider);
 			if (
-				previous?.sourceId === sourceId &&
+				managers.get(provider)?.sourceId === sourceId &&
 				providersWithRows.has(provider) &&
 				!configuredProviders.has(provider) &&
-				sameDynamicRowInputs(previous.config, config) &&
-				Bun.deepEquals(this.#landedProviderConfigs.get(provider), this.#configuredProviderEntry(provider), true)
+				landed !== undefined &&
+				sameDiscoveredRowSources(landed, this.#discoveredRowSources(provider))
 			) {
 				kept.add(provider);
 			}
@@ -6947,17 +6957,39 @@ export interface ProviderRegistration {
 	sourceId: string;
 }
 
-/** Whether two registrations bake the same provider settings into their dynamic rows. */
-function sameDynamicRowInputs(a: ProviderConfigInput, b: ProviderConfigInput): boolean {
+/** The provider settings baked into the rows a discovery landed. */
+interface DiscoveredRowSources {
+	/** The provider's models.yml entry. */
+	configured: ConfiguredProviderEntry | undefined;
+	/** The registration of its static models, which can be another call than the dynamic one. */
+	fixed: ProviderConfigInput | undefined;
+	/** The registration that fetches its rows. */
+	dynamic: ProviderConfigInput | undefined;
+}
+
+function sameDiscoveredRowSources(a: DiscoveredRowSources, b: DiscoveredRowSources): boolean {
+	// The dynamic registration's headers and authHeader stay off its rows: projection applies
+	// the current ones. A static model bakes them in, and hands them to the rows built on it.
 	return (
-		a.baseUrl === b.baseUrl &&
-		a.api === b.api &&
-		a.type === b.type &&
-		a.apiKey === b.apiKey &&
-		a.transport === b.transport &&
-		Bun.deepEquals(a.compat, b.compat) &&
-		Bun.deepEquals(a.remoteCompaction, b.remoteCompaction) &&
-		Bun.deepEquals(a.rules, b.rules) &&
-		Bun.deepEquals(a.models, b.models)
+		Bun.deepEquals(a.configured, b.configured, true) &&
+		sameRowSettings(a.dynamic, b.dynamic) &&
+		sameRowSettings(a.fixed, b.fixed) &&
+		a.fixed?.authHeader === b.fixed?.authHeader &&
+		Bun.deepEquals(a.fixed?.headers, b.fixed?.headers) &&
+		Bun.deepEquals(a.fixed?.models, b.fixed?.models)
+	);
+}
+
+/** Whether two registrations bake the same provider settings, headers aside, into their rows. */
+function sameRowSettings(a: ProviderConfigInput | undefined, b: ProviderConfigInput | undefined): boolean {
+	return (
+		a?.baseUrl === b?.baseUrl &&
+		a?.api === b?.api &&
+		a?.type === b?.type &&
+		a?.apiKey === b?.apiKey &&
+		a?.transport === b?.transport &&
+		Bun.deepEquals(a?.compat, b?.compat) &&
+		Bun.deepEquals(a?.remoteCompaction, b?.remoteCompaction) &&
+		Bun.deepEquals(a?.rules, b?.rules)
 	);
 }
