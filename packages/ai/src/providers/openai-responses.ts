@@ -73,6 +73,7 @@ import {
 } from "../utils/tool-choice";
 import { wireGrammarDefinition } from "./grammar";
 import {
+	applyEffortFallbackToControlState,
 	type OpenAIEffortControlState,
 	planStableOpenAIEffort,
 	releaseOpenAIEffortControlSession,
@@ -86,6 +87,7 @@ import {
 	getOpenAIReasoningEffortFallback,
 	type OpenAIReasoningEffortFallback,
 	type OpenAIReasoningEffortFallbackState,
+	readOpenAIReasoningEffort,
 	rememberOpenAIReasoningEffortFallback,
 	resolveOpenAIReasoningEffortFallback,
 } from "./openai-reasoning-fallback";
@@ -895,7 +897,9 @@ const streamOpenAIResponsesOnce = (
 			}
 			const requestReasoningEffortFallbacks = new Map<string, OpenAIReasoningEffortFallback>();
 			const attemptedReasoningEffortFallbacks = new Set<string>();
-			let pendingReasoningEffortFallback: { key: string; fallback: OpenAIReasoningEffortFallback } | undefined;
+			let pendingReasoningEffortFallback:
+				| { key: string; fallback: OpenAIReasoningEffortFallback; rejectedEffort: string | undefined }
+				| undefined;
 			let activeReasoningEffortFallbackKey: string | undefined;
 			let activeRequestParams: OpenAIResponsesSamplingParams | undefined;
 			const applyReasoningEffortFallbackForRequest = (requestParams: OpenAIResponsesSamplingParams): string => {
@@ -1185,6 +1189,19 @@ const streamOpenAIResponsesOnce = (
 										pendingReasoningEffortFallback.key,
 										pendingReasoningEffortFallback.fallback,
 									);
+									if (routingSessionId !== undefined && providerSessionState) {
+										const controlState = providerSessionState.effortControls.get(
+											`${model.baseUrl ?? ""}\u0000${model.id}\u0000${routingSessionId}`,
+										);
+										if (controlState) {
+											const fb = pendingReasoningEffortFallback.fallback;
+											applyEffortFallbackToControlState(
+												controlState,
+												pendingReasoningEffortFallback.rejectedEffort,
+												typeof fb === "string" && isResponsesStableEffort(fb) ? fb : null,
+											);
+										}
+									}
 								}
 								pendingReasoningEffortFallback = undefined;
 							}
@@ -1202,6 +1219,7 @@ const streamOpenAIResponsesOnce = (
 								const retryMarker = `${activeReasoningEffortFallbackKey}:${String(reasoningEffortFallback)}`;
 								if (attemptedReasoningEffortFallbacks.has(retryMarker)) throw error;
 								attemptedReasoningEffortFallbacks.add(retryMarker);
+								const rejectedEffort = readOpenAIReasoningEffort(activeRequestParams);
 								requestReasoningEffortFallbacks.set(activeReasoningEffortFallbackKey, reasoningEffortFallback);
 								applyOpenAIReasoningEffortFallback(chained.params, reasoningEffortFallback);
 								applyOpenAIReasoningEffortFallback(activeParams, reasoningEffortFallback);
@@ -1210,6 +1228,7 @@ const streamOpenAIResponsesOnce = (
 								pendingReasoningEffortFallback = {
 									key: activeReasoningEffortFallbackKey,
 									fallback: reasoningEffortFallback,
+									rejectedEffort,
 								};
 								continue;
 							}
@@ -2169,6 +2188,16 @@ function applyResponsesStableEffort(
 	if (effort === undefined || effort === null || effort === "none") return;
 	const sessionId = getOpenAIResponsesRoutingSessionId(options);
 	if (!sessionId) return;
+	const fallbackBaseUrl = (model.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
+	const rememberedFallback = getOpenAIReasoningEffortFallback(
+		providerSessionState,
+		createOpenAIReasoningEffortFallbackKey(
+			"responses",
+			fallbackBaseUrl,
+			typeof params.model === "string" ? params.model : model.id,
+		),
+	);
+	if (rememberedFallback === null) return;
 	const state = resolveOpenAIEffortControlState(
 		providerSessionState.effortControls,
 		id => `${model.baseUrl ?? ""}\u0000${model.id}\u0000${id}`,
