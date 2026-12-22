@@ -18,7 +18,7 @@
 
 ### Fixed
 
-- The handoff document now honors `compaction.summaryMaxTokens` instead of a hardcoded 16,384-token cap ([#23916](https://github.com/can1357/oh-my-pi/issues/23916)).
+- The handoff document now honors `compaction.summaryMaxTokens` (16,384 when unset) instead of a hardcoded cap ([#23916](https://github.com/can1357/oh-my-pi/issues/23916), [#23918](https://github.com/can1357/oh-my-pi/pull/23918) by [@zhaob1n](https://github.com/zhaob1n)).
 - In Tern, mid-turn asides no longer show a "/btw answer ready" message when they finish.
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
 - Opening a folder that came with its own `.git` (an unpacked archive, a shared drive) no longer runs commands set in that repository's git config ([#23864](https://github.com/can1357/oh-my-pi/issues/23864)).

@@ -242,27 +242,32 @@ export const COMPACTION_RECOVERY_BAND = 0.8;
 export const MAX_SUMMARY_TOKENS = DEFAULT_RESERVE_TOKENS;
 
 /**
+ * A configured output budget rounded down, or undefined when it yields no positive token count
+ * (unset, non-finite, or below one token).
+ */
+function configuredOutputBudget(summaryMaxTokens: number | undefined): number | undefined {
+	if (summaryMaxTokens === undefined || !Number.isFinite(summaryMaxTokens)) return undefined;
+	const requested = Math.floor(summaryMaxTokens);
+	return requested > 0 ? requested : undefined;
+}
+
+/**
  * Output budget for one regular history summary. The default is the reserve
  * fraction under {@link MAX_SUMMARY_TOKENS}; a positive configured
  * `summaryMaxTokens` replaces it, bounded by the summarizer's output limit.
  */
 function regularSummaryMaxTokens(model: Model, reserveTokens: number, summaryMaxTokens: number | undefined): number {
-	if (summaryMaxTokens === undefined || !Number.isFinite(summaryMaxTokens) || summaryMaxTokens <= 0) {
-		return Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS);
-	}
-	const requested = Math.floor(summaryMaxTokens);
+	const requested = configuredOutputBudget(summaryMaxTokens);
+	if (requested === undefined) return Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS);
 	return model.maxTokens && model.maxTokens > 0 ? Math.min(requested, model.maxTokens) : requested;
 }
 
 /**
- * Output budget for the handoff document: unset keeps {@link MAX_SUMMARY_TOKENS}, a configured
- * value is clamped to the model's output limit.
+ * Output budget for the handoff document: {@link MAX_SUMMARY_TOKENS} unless configured, always
+ * bounded by the model's output limit.
  */
 function handoffSummaryMaxTokens(model: Model, summaryMaxTokens: number | undefined): number {
-	if (summaryMaxTokens === undefined || !Number.isFinite(summaryMaxTokens) || summaryMaxTokens <= 0) {
-		return MAX_SUMMARY_TOKENS;
-	}
-	const requested = Math.floor(summaryMaxTokens);
+	const requested = configuredOutputBudget(summaryMaxTokens) ?? MAX_SUMMARY_TOKENS;
 	return model.maxTokens && model.maxTokens > 0 ? Math.min(requested, model.maxTokens) : requested;
 }
 
