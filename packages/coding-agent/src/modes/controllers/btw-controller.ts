@@ -1,6 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
-import { jsx, type KeyEvent, type PasteEvent, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
+import { jsx, type JSXNode, type KeyEvent, type PasteEvent, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "../../utils/text-width";
 import type { RichTextPart, TspMenuEntry } from "@oh-my-pi/pi-wire";
 import { logger, Snowflake, toError, withTimeout } from "@oh-my-pi/pi-utils";
@@ -90,6 +90,10 @@ interface BtwAsideView {
 	readonly turn: Signal<BtwAsideTurn>;
 	readonly delivery: Signal<BtwAsideDelivery | undefined>;
 	readonly handBack: Signal<BtwAsideHandBack | undefined>;
+	/** Minimized to one line (plus the request main got). */
+	readonly folded: Signal<boolean>;
+	/** The user folded or opened it: it no longer folds on its own. */
+	userFolded?: boolean;
 	/** Its transcript block once placed; undefined while it is held at the transcript's end. */
 	block?: TranscriptBlock;
 	/** The transcript's last block when the message was sent (none: an empty transcript): placed right after it. */
@@ -211,8 +215,10 @@ export class BtwController {
 	#span: BtwSpan | undefined;
 	/** Topics drawn as transcript cards (span topics): never also drawn as notes. */
 	readonly #asideTopics = new Map<string, BtwAsideView[]>();
-	/** The latest span message's card, held at the transcript's end (`btwAside`) until main yields or a newer one comes. */
+	/** The latest span message's card, held at the transcript's end (`btwAside`) until main yields or a newer aside or /btw note comes. */
 	#heldAside: BtwAsideView | undefined;
+	/** The newest aside card or /btw note: the one the fold key acts on. */
+	readonly #latestEntry = signal<BtwAsideView | BtwNoteView | undefined>(undefined);
 	/** Placed cards' blocks: a card placed at the same spot later goes after them, keeping send order. */
 	readonly #asideBlocks = new WeakSet<TranscriptBlock>();
 
@@ -463,6 +469,8 @@ export class BtwController {
 			};
 		}
 		const span = this.#span;
+		// A newer message minimizes the answers before it; one still streaming stays open to be read.
+		for (const view of span.asides) if (view.turn.peek().status !== "running") this.#autoFoldAside(view);
 		message.aside = this.#presentAside(message);
 		span.asides.push(message.aside);
 		if (span.answering) {
@@ -512,6 +520,7 @@ export class BtwController {
 				view.handBack.set("editor");
 			}
 		}
+		for (const view of span.asides) this.#autoFoldAside(view);
 		if (span.sessionId === this.ctx.sessionManager.getSessionId()) this.#placeHeldAside();
 		else if (this.#heldAside) this.#dropAside(this.#heldAside);
 	}
@@ -564,12 +573,55 @@ export class BtwController {
 			turn: signal<BtwAsideTurn>({ question: message.question, answer: "", status: "running" }),
 			delivery: signal<BtwAsideDelivery | undefined>(undefined),
 			handBack: signal<BtwAsideHandBack | undefined>(undefined),
+			folded: signal(false),
 			anchor: untrack(this.ctx.shell.transcript.blocks).at(-1),
 		};
 		this.#placeHeldAside();
 		this.#heldAside = view;
-		this.ctx.shell.dock.slot("btwAside").set(() => BtwAside(view));
+		this.#latestEntry.set(view);
+		this.ctx.shell.dock.slot("btwAside").set(() => this.#asideCard(view));
 		return view;
+	}
+
+	#asideCard(view: BtwAsideView): JSXNode {
+		return BtwAside({
+			turn: view.turn,
+			delivery: view.delivery,
+			handBack: view.handBack,
+			folded: view.folded,
+			foldKey: () => (this.#latestEntry() === view ? actionKey("app.btw.fold", this.ctx.keybindings) : ""),
+			native: () => this.ctx.shell.native(),
+			toggle: () => this.#toggleAside(view),
+		});
+	}
+
+	#toggleAside(view: BtwAsideView): void {
+		view.userFolded = true;
+		view.folded.set(!view.folded.peek());
+	}
+
+	/** Minimizes a card unless the user folded or opened it. */
+	#autoFoldAside(view: BtwAsideView): void {
+		if (!view.userFolded) view.folded.set(true);
+	}
+
+	/** The fold key: minimizes the newest aside or /btw note on screen, or opens it again. */
+	handleFoldKey(): boolean {
+		const view = this.#latestEntry.peek();
+		if (view && "record" in view) {
+			const { id } = view.record.peek();
+			if (this.#notes.get(id) === view) {
+				const fold = !view.folded.peek();
+				view.folded.set(fold);
+				// A folded note no longer takes the composer's drafts.
+				if (fold && this.#focus.peek() === id) this.#focus.set(undefined);
+				return true;
+			}
+		} else if (view && this.#cardShown(view)) {
+			this.#toggleAside(view);
+			return true;
+		}
+		return this.#hint("No aside or /btw answer to minimize");
 	}
 
 	/**
@@ -589,7 +641,7 @@ export class BtwController {
 			while (at < blocks.length && this.#asideBlocks.has(blocks[at]!)) at++;
 			before = blocks[at];
 		}
-		view.block = this.ctx.present(() => BtwAside(view), { live: true, ...(before ? { before } : {}) });
+		view.block = this.ctx.present(() => this.#asideCard(view), { live: true, ...(before ? { before } : {}) });
 		this.#asideBlocks.add(view.block);
 	}
 
@@ -1142,7 +1194,14 @@ export class BtwController {
 			if (note) {
 				note.record.set(request.record);
 				note.folded.set(false);
-			} else if (native && !previous && !spanTurn) this.#mountNote(this.#createNote(request.record, false));
+			} else if (native && !previous && !spanTurn) {
+				// The held aside was sent before this question: it takes its place above the note. A focused
+				// agent's transcript is not the one it belongs to.
+				if (!this.ctx.focusedAgentId) this.#placeHeldAside();
+				const created = this.#createNote(request.record, false);
+				this.#latestEntry.set(created);
+				this.#mountNote(created);
+			}
 			if (spanTurn) {
 				spanTurn.span.record = request.record;
 				const views = this.#asideTopics.get(request.record.id) ?? [];

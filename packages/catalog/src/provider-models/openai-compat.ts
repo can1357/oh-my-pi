@@ -73,6 +73,7 @@ import { isXiaomiTokenPlanKey } from "../wire/xiaomi-token-plan";
 import { type AdvertisedReasoning, stripBorrowedEffortCompat, withAdvertisedEfforts } from "./advertised-reasoning";
 import { bedrockRuntimeReference } from "./amazon-bedrock";
 import { bedrockFoundationName, bedrockProfileName } from "./bedrock-profiles";
+import { ollamaJudgeSpec } from "./ollama";
 import { createBundledReferenceMap, createReferenceResolver, toModelSpec } from "./bundled-references";
 import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
 import { readCatalogCopy, writeCatalogCopy } from "./catalog-copy";
@@ -545,11 +546,14 @@ function normalizeOllamaBaseUrl(baseUrl?: string): string {
 	return toAnthropicDiscoveryBaseUrl(normalizeAnthropicBaseUrl(baseUrl, "http://127.0.0.1:11434"));
 }
 
+/** A local Ollama row: a chat model, or a decision model served as a judge. */
+type OllamaModelSpec = ModelSpec<"openai-responses"> | ModelSpec<"ollama-systemone">;
+
 async function fetchOllamaNativeModels(
 	baseUrl: string,
 	resolveMetadata: (modelId: string) => Promise<OllamaResolvedMetadata>,
 	fetchImpl: FetchImpl = discoveryFetch(),
-): Promise<ModelSpec<"openai-responses">[] | null> {
+): Promise<OllamaModelSpec[] | null> {
 	let response: Response;
 	try {
 		response = await fetchImpl(`${withoutV1Suffix(baseUrl)}/api/tags`, {
@@ -562,11 +566,11 @@ async function fetchOllamaNativeModels(
 	if (!response.ok) return null;
 	const payload = (await response.json()) as { models?: Array<{ name?: string; model?: string }> };
 	const resolved = await Promise.all(
-		(payload.models ?? []).map(async (entry): Promise<ModelSpec<"openai-responses"> | null> => {
+		(payload.models ?? []).map(async (entry): Promise<OllamaModelSpec | null> => {
 			const id = entry.model ?? entry.name;
 			if (!id) return null;
 			const metadata = await resolveMetadata(id);
-			return {
+			const model: ModelSpec<"openai-responses"> = {
 				id,
 				name: entry.name ?? id,
 				api: "openai-responses",
@@ -578,10 +582,11 @@ async function fetchOllamaNativeModels(
 				contextWindow: metadata.contextWindow,
 				maxTokens: metadata.maxTokens,
 			};
+			return metadata.capabilities?.includes("decision") ? ollamaJudgeSpec(model, withoutV1Suffix(baseUrl)) : model;
 		}),
 	);
 	return resolved
-		.filter((m): m is ModelSpec<"openai-responses"> => m !== null)
+		.filter((m): m is OllamaModelSpec => m !== null)
 		.sort((left, right) => left.id.localeCompare(right.id));
 }
 
@@ -1807,6 +1812,121 @@ export function firepassModelManagerOptions(_config?: ProviderConfig): ModelMana
 	return { providerId: "firepass" };
 }
 
+/** `/v1/serverless/models` prices a row per SKU, in USD per 1M tokens; undefined when the row lists no token price. */
+function fireworksSkuCost(pricing: unknown): TokenCost | undefined {
+	if (!Array.isArray(pricing)) return undefined;
+	const cost: TokenCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	for (const price of pricing) {
+		if (!isRecord(price)) continue;
+		const amount = toNumber(price.amount) ?? 0;
+		if (price.sku === "LLM input tokens (uncached)") cost.input = amount;
+		else if (price.sku === "LLM input tokens (cached)") cost.cacheRead = amount;
+		else if (price.sku === "LLM output tokens") cost.output = amount;
+	}
+	return cost.input > 0 || cost.output > 0 ? cost : undefined;
+}
+
+/** Id suffix of each Nexus serving lane → its label. Lane rows reuse the base model's display name. */
+const FIREWORKS_NEXUS_LANES: Readonly<Record<string, string>> = {
+	ultrafast: "Ultrafast",
+	fast: "Fast",
+	flex: "Flex",
+	us: "US",
+};
+
+/**
+ * The models the key's plan may call (Pro/Team: the `auto` router; Ultra/Enterprise:
+ * open models and their serving lanes too). A lane with its own router id is its own
+ * model; Priority is a request flag, so its row folds into the row sharing its id.
+ */
+async function fetchFireworksNexusModels(
+	baseUrl: string,
+	apiKey: string,
+	referenceFor: (id: string) => ModelSpec<"openai-completions"> | undefined,
+	fetch: FetchImpl | undefined,
+): Promise<ModelSpec<"openai-completions">[] | null> {
+	const origin = URL.parse(baseUrl)?.origin;
+	if (!origin) return null;
+	const priority = new Map<string, { model: ModelSpec<"openai-completions">; cost: TokenCost | undefined }>();
+	const models = await fetchOpenAICompatibleModels({
+		api: "openai-completions",
+		provider: "fireworks-nexus",
+		baseUrl: `${origin}/v1/serverless`,
+		apiKey,
+		fetch,
+		mapModel: (entry: OpenAICompatibleModelRecord & Record<string, unknown>, defaults) => {
+			// Nexus plans get 403 on the spot lanes (`spot`, `flex-spot`).
+			if (typeof entry.serverless_mode === "string" && entry.serverless_mode.endsWith("spot")) return null;
+			// Embedding, rerank and media rows cannot run on `/chat/completions`.
+			if (Array.isArray(entry.output_modalities) && !entry.output_modalities.includes("text")) return null;
+			const wireId = typeof entry.usage_identifier === "string" ? entry.usage_identifier : defaults.id;
+			const id = toFireworksPublicModelId(wireId);
+			if (isExcludedModel("fireworks-nexus", id)) return null;
+
+			const suffix = id.slice(id.lastIndexOf("-") + 1);
+			const lane = Object.hasOwn(FIREWORKS_NEXUS_LANES, suffix) ? FIREWORKS_NEXUS_LANES[suffix] : undefined;
+			const reference = referenceFor(id) ?? (lane ? referenceFor(id.slice(0, -suffix.length - 1)) : undefined);
+			const name = toModelName(entry.display_name, reference?.name ?? id);
+			const cost = fireworksSkuCost(entry.pricing);
+			const model: ModelSpec<"openai-completions"> = {
+				...defaults,
+				id,
+				...(wireId !== id && { requestModelId: wireId }),
+				name: lane && !name.endsWith(lane) && !name.endsWith(`(${lane})`) ? `${name} (${lane})` : name,
+				baseUrl,
+				// The list has no reasoning bit; an unknown model must not get a made-up effort ladder.
+				reasoning: reference?.reasoning ?? false,
+				input: Array.isArray(entry.input_modalities)
+					? entry.input_modalities.includes("image")
+						? ["text", "image"]
+						: ["text"]
+					: (reference?.input ?? defaults.input),
+				cost: cost ?? reference?.cost ?? defaults.cost,
+				contextWindow: toPositiveNumber(entry.context_length, reference?.contextWindow ?? null),
+				maxTokens: reference?.maxTokens ?? null,
+				...(reference?.tokenizer && { tokenizer: reference.tokenizer }),
+				...(toBoolean(entry.supports_tools) === false && { supportsTools: false }),
+			};
+			if (entry.service_tier !== "priority") return model;
+			priority.set(id, { model, cost });
+			return null;
+		},
+	});
+	if (!models) return null;
+	for (const model of models) {
+		const lane = priority.get(model.id);
+		if (!lane) continue;
+		priority.delete(model.id);
+		model.serviceTiers = ["priority"];
+		if (lane.cost && model.cost.input > 0) {
+			model.serviceTierCost = { priority: lane.cost.input / model.cost.input };
+		}
+	}
+	// A model served on Priority alone is already listed at its Priority price.
+	for (const { model } of priority.values()) models.push({ ...model, serviceTiers: ["priority"] });
+	return models;
+}
+
+export function fireworksNexusModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
+	const baseUrl = config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("fireworks-nexus")!;
+	const staticModels = seedModels<"openai-completions">("fireworks-nexus");
+	const referenceFor = createReferenceResolver(() => {
+		const references = createBundledReferenceMap<"openai-completions">("fireworks");
+		for (const seed of staticModels) references.set(seed.id, seed);
+		return references;
+	});
+	return {
+		providerId: "fireworks-nexus",
+		staticModels,
+		dynamicModelsAuthoritative: true,
+		cacheProviderId: resolveModelCacheProviderId("fireworks-nexus", { apiKey, baseUrl }),
+		...(apiKey && {
+			fetchDynamicModels: () => fetchFireworksNexusModels(baseUrl, apiKey, referenceFor, config?.fetch),
+		}),
+	};
+}
+
 const CLINEPASS_FALLBACK_CONTEXT_WINDOW = 128_000;
 const CLINEPASS_FALLBACK_MAX_TOKENS = 8_192;
 
@@ -2263,6 +2383,8 @@ function openCodeModelManagerOptions(
 								supportsTools: false,
 							};
 						}
+						// Media, speech, embedding, and realtime rows answer only on their own endpoints.
+						if (typeof entry.type === "string" && entry.type !== "chat") return null;
 						const api = resolveApi(defaults.id, defaults.api);
 						const baseUrl = openCodeBaseUrlForApi(api, basePath);
 						const lineage = museSparkLineageSpec(defaults.id);
@@ -2295,9 +2417,12 @@ function openCodeModelManagerOptions(
 				if (!discovered) return null;
 				// Seeds follow a configured base URL; Go's Jev row keeps its System One endpoint.
 				const defaultSystemOne = openCodeSystemOneBaseUrl(defaultBasePath);
-				const seeds = seedModels(providerId).map(seed =>
-					seed.baseUrl === defaultSystemOne ? { ...seed, baseUrl: openCodeSystemOneBaseUrl(basePath) } : seed,
-				);
+				// Chat seeds only fill the bundle: the live listing decides which chat models are served.
+				const seeds = seedModels(providerId)
+					.filter(seed => seed.api === "typesafe")
+					.map(seed =>
+						seed.baseUrl === defaultSystemOne ? { ...seed, baseUrl: openCodeSystemOneBaseUrl(basePath) } : seed,
+					);
 				const seedIds = new Set(seeds.map(seed => seed.id));
 				return [...discovered.filter(model => !seedIds.has(model.id)), ...seeds];
 			},
@@ -2313,7 +2438,9 @@ export function opencodeGoModelManagerOptions(config?: ProviderConfig): ModelMan
 	return openCodeModelManagerOptions("opencode-go", config);
 }
 
-export function ollamaModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-responses"> {
+export function ollamaModelManagerOptions(
+	config?: ProviderConfig,
+): ModelManagerOptions<"openai-responses" | "ollama-systemone"> {
 	const apiKey = config?.apiKey;
 	const baseUrl = normalizeOllamaBaseUrl(config?.baseUrl);
 	const references = createBundledReferenceMap<"openai-responses">("ollama");
@@ -2340,8 +2467,8 @@ export function ollamaModelManagerOptions(config?: ProviderConfig): ModelManager
 				fetch: config?.fetch,
 			});
 			if (openAiCompatible && openAiCompatible.length > 0) {
-				await Promise.all(
-					openAiCompatible.map(async model => {
+				return Promise.all(
+					openAiCompatible.map(async (model): Promise<OllamaModelSpec> => {
 						const metadata = await resolveMetadata(model.id);
 						model.contextWindow = metadata.contextWindow;
 						if (metadata.reasoning !== undefined) {
@@ -2350,9 +2477,11 @@ export function ollamaModelManagerOptions(config?: ProviderConfig): ModelManager
 							model.thinking = undefined;
 						}
 						if (metadata.input) model.input = metadata.input;
+						return metadata.capabilities?.includes("decision")
+							? ollamaJudgeSpec(model, withoutV1Suffix(baseUrl))
+							: model;
 					}),
 				);
-				return openAiCompatible;
 			}
 			const nativeFallback = await fetchOllamaNativeModels(baseUrl, resolveMetadata, config?.fetch);
 			return nativeFallback && nativeFallback.length > 0 ? nativeFallback : openAiCompatible;
@@ -6066,6 +6195,72 @@ function mapArkaneCloudModel(
 		contextWindow: toPositiveNumber(entry.context_length, null),
 		maxTokens: toPositiveNumber(entry.max_output_tokens, null),
 	};
+}
+
+function mapNeuralwattModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+): ModelSpec<"openai-completions"> | null {
+	const architecture = isRecord(entry.architecture) ? entry.architecture : {};
+	const outputs = architecture.output_modalities;
+	if (Array.isArray(outputs) && !outputs.includes("text")) return null;
+	const metadata = isRecord(entry.metadata) ? entry.metadata : {};
+	const limits = isRecord(metadata.limits) ? metadata.limits : {};
+	const pricing = isRecord(metadata.pricing) ? metadata.pricing : {};
+	const capabilities = isRecord(metadata.capabilities) ? metadata.capabilities : {};
+	const controls = isRecord(metadata.reasoning) ? metadata.reasoning : {};
+	const reasoning = capabilities.reasoning === true;
+	const efforts = controls.supported_efforts;
+	const canDisable = Array.isArray(efforts) && efforts.includes("none");
+	const thinking = reasoning ? toAdvertisedEffortThinking(efforts, controls.default_effort, false) : undefined;
+	// Published both ways so an identity default cannot override the row.
+	if (thinking) thinking.requiresEffort = !canDisable;
+	const contextWindow = toPositiveNumber(limits.max_context_length, toPositiveNumber(entry.max_model_len, null));
+	const inputCost = toPositiveNumber(pricing.input_per_million, 0);
+	return {
+		...defaults,
+		name: toModelName(metadata.display_name, defaults.name),
+		reasoning,
+		...(thinking && { thinking }),
+		...(reasoning && {
+			compat: thinking
+				? { reasoningDisableMode: canDisable ? "none-effort" : "lowest-effort" }
+				: { supportsReasoningEffort: false, reasoningDisableMode: "omit" },
+		}),
+		input: toInputCapabilities(architecture.input_modalities),
+		...(capabilities.tools === false && { supportsTools: false }),
+		cost: {
+			input: inputCost,
+			output: toPositiveNumber(pricing.output_per_million, 0),
+			// Without a published cache rate, cached tokens bill as ordinary input.
+			cacheRead: toNumber(pricing.cached_input_per_million) ?? inputCost,
+			cacheWrite: 0,
+		},
+		contextWindow,
+		// A null output cap means only the context window bounds the reply.
+		maxTokens: toPositiveNumber(limits.max_output_tokens, contextWindow),
+	};
+}
+
+/** Neuralwatt: `/v1/models` is the whole per-key catalog; decision models (no text output) are dropped. */
+export function neuralwattModelManagerOptions(config?: ModelManagerConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
+	const baseUrl = (config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("neuralwatt")!).replace(/\/+$/, "");
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "neuralwatt",
+		baseUrl,
+		apiKey,
+		config,
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		cacheProviderId: resolveModelCacheProviderId("neuralwatt", { apiKey, baseUrl }),
+		dynamicCostAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		dynamicModelsAuthoritative: true,
+		mapModel: mapNeuralwattModel,
+	});
 }
 
 /** ArkaneCloud: `/api/v2/models` is the whole per-key catalog; only `type: "text"` rows are kept. */

@@ -204,6 +204,45 @@ describe("side turns with read tools", () => {
 		expect(contexts).toHaveLength(1);
 	});
 
+	it("hands tools their arguments without the harness intent `i`, unless their schema declares it", async () => {
+		const received: Array<[string, unknown]> = [];
+		const record =
+			(name: string): AgentTool["execute"] =>
+			async (_id, args) => {
+				received.push([name, args]);
+				return { content: [{ type: "text", text: "ok" }] };
+			};
+		const ownsIntent: AgentTool = {
+			name: "grep",
+			label: "grep",
+			description: "grep fixture whose schema owns `i`",
+			parameters: type({ i: "string", path: "string" }),
+			execute: record("grep"),
+		};
+		const factory: AdvisorToolFactory = {
+			names: () => ["read", "grep"],
+			create: () => ({ tools: [readTool(record("read")), ownsIntent] }),
+		};
+		const { sideStreamFn } = scripted([
+			{
+				content: [
+					call("c1", "read", { i: "Check the banner", path: "banner.ts" }),
+					call("c2", "grep", { i: "insensitive", path: "src" }),
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "Done" }] },
+		]);
+		const { session } = harness.create({ config: { sideStreamFn, sideTools: factory } });
+
+		await session.runEphemeralTurn({ promptText: "Q", readTools: { names: ["read", "grep"] } });
+
+		expect(received).toEqual([
+			["read", { path: "banner.ts" }],
+			["grep", { i: "insensitive", path: "src" }],
+		]);
+	});
+
 	it("runs no tool without readTools, as before", async () => {
 		const sideRead = vi.fn<AgentTool["execute"]>(async () => ({ content: [{ type: "text", text: "x" }] }));
 		const { factory, create } = sideSlate(sideRead);

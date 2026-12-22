@@ -18,6 +18,7 @@ function registry(models: Model[], refresh: () => Promise<boolean>): ModelPicker
 		getAvailable: () => models,
 		getAll: () => models,
 		refreshIfStale: refresh,
+		onCatalogLanded: () => () => {},
 	};
 }
 
