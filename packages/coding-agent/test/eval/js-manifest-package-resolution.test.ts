@@ -105,9 +105,10 @@ describe("JS eval late-install and workspace package resolution", () => {
 		await writeJson(path.join(siblingDir, "package.json"), {
 			name: "unlinked-sibling",
 			type: "module",
-			exports: { ".": { import: "./src/index.ts" } },
+			exports: { ".": { import: "./src/index.ts" }, "./data": "./data.json" },
 		});
 		await Bun.write(path.join(siblingDir, "src", "index.ts"), "export const base = 40;\n");
+		await writeJson(path.join(siblingDir, "data.json"), { answer: 4 });
 
 		const managedDir = path.join(managed.path(), "node_modules", "managed-dep");
 		await writeJson(path.join(managedDir, "package.json"), {
@@ -125,6 +126,9 @@ describe("JS eval late-install and workspace package resolution", () => {
 		try {
 			const imported = await runtime.run('(await import("workspace-dep")).value', undefined, hooks());
 			expect(imported).toBe(42);
+			// An export that is not a source file loads from the manifest too.
+			const data = await runtime.run('(await import("unlinked-sibling/data")).default.answer', undefined, hooks());
+			expect(data).toBe(4);
 		} finally {
 			runtime.dispose();
 		}
@@ -216,6 +220,71 @@ describe("JS eval late-install and workspace package resolution", () => {
 		try {
 			const imported = await runtime.run('(await import("./entry.js")).value', undefined, hooks());
 			expect(imported).toBe(5);
+		} finally {
+			runtime.dispose();
+		}
+	});
+
+	test("loads a workspace ES module that declares its own require", async () => {
+		using root = TempDir.createSync("omp-js-own-require-");
+		await writeJson(path.join(root.path(), "package.json"), {
+			name: "workspace-root",
+			private: true,
+			workspaces: ["packages/*"],
+		});
+		const packageDir = path.join(root.path(), "packages", "own-require");
+		await writeJson(path.join(packageDir, "package.json"), { name: "own-require", main: "index.mjs" });
+		await Bun.write(
+			path.join(packageDir, "index.mjs"),
+			'#!/usr/bin/env bun\nimport { createRequire } from "node:module";\nconst require = createRequire(import.meta.url);\nexport const separator = require("node:path").posix.sep;\n',
+		);
+		await fs.promises.mkdir(path.join(root.path(), "node_modules"), { recursive: true });
+		await fs.promises.symlink(packageDir, path.join(root.path(), "node_modules", "own-require"), "junction");
+
+		const runtime = new JsRuntime({ initialCwd: root.path(), sessionId: `own-require:${crypto.randomUUID()}` });
+		try {
+			const byName = await runtime.run('(await import("own-require")).separator', undefined, hooks());
+			expect(byName).toBe("/");
+			// By path the eval loader runs the file itself.
+			const byPath = await runtime.run(
+				'(await import("./packages/own-require/index.mjs")).separator',
+				undefined,
+				hooks(),
+			);
+			expect(byPath).toBe("/");
+		} finally {
+			runtime.dispose();
+		}
+	});
+
+	test("resolves a managed package from a local file that only uses import()", async () => {
+		using project = TempDir.createSync("omp-js-dynamic-only-");
+		using managed = TempDir.createSync("omp-js-dynamic-only-managed-");
+		await writeJson(path.join(project.path(), "package.json"), { name: "local-project" });
+		const managedPkg = path.join(managed.path(), "node_modules", "managed-only");
+		await writeJson(path.join(managedPkg, "package.json"), {
+			name: "managed-only",
+			type: "module",
+			exports: { ".": { import: "./index.js" } },
+		});
+		await Bun.write(path.join(managedPkg, "index.js"), "export const value = 8;\n");
+		await Bun.write(
+			path.join(project.path(), "setup.js"),
+			'globalThis.dynamicOnlyValue = (await import("managed-only")).value;\n',
+		);
+
+		const runtime = new JsRuntime({
+			initialCwd: project.path(),
+			sessionId: `dynamic-only:${crypto.randomUUID()}`,
+			packageRoot: managed.path(),
+		});
+		try {
+			const value = await runtime.run(
+				'await import("./setup.js");\nconst value = globalThis.dynamicOnlyValue;\ndelete globalThis.dynamicOnlyValue;\nvalue',
+				undefined,
+				hooks(),
+			);
+			expect(value).toBe(8);
 		} finally {
 			runtime.dispose();
 		}

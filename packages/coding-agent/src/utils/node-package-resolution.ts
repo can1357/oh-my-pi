@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { relativePathWithinNormalizedRoot } from "@oh-my-pi/pi-utils/path";
+import { relativePathWithinNormalizedRoot } from "@oh-my-pi/pi-utils/dirs";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 
 /**
@@ -108,6 +108,17 @@ export async function resolvePackageFileTarget(packageRoot: string, targetPath: 
 	return isPathInsideRoot(realPackageRoot, resolved) ? resolved : null;
 }
 
+/**
+ * An existing file of any type (Bun loads JSON, TOML, WASM and the like natively), else a source module.
+ * The extension loader keeps to source modules: it rewrites what it loads.
+ */
+async function resolvePackageLoadableTarget(packageRoot: string, targetPath: string): Promise<string | null> {
+	const file = await resolvePackageFileTarget(packageRoot, targetPath);
+	return file && (await fs.promises.stat(file)).isFile() ? file : resolvePackageSourceTarget(packageRoot, targetPath);
+}
+
+type PackageTargetResolver = (packageRoot: string, targetPath: string) => Promise<string | null>;
+
 export type PackageImportTargetSelection = string | typeof PACKAGE_IMPORT_EXCLUDED | null;
 
 export function selectPackageImportTarget(
@@ -144,12 +155,13 @@ export async function resolvePackageTarget(
 	packageRoot: string,
 	target: string,
 	wildcard: string | null,
+	resolveTarget: PackageTargetResolver = resolvePackageSourceTarget,
 ): Promise<string | null> {
 	if (!target.startsWith("./")) {
 		return null;
 	}
 	const substituted = wildcard === null ? target : target.replaceAll("*", wildcard);
-	return resolvePackageSourceTarget(packageRoot, path.resolve(packageRoot, substituted));
+	return resolveTarget(packageRoot, path.resolve(packageRoot, substituted));
 }
 
 export function matchPackagePattern(
@@ -349,11 +361,12 @@ export async function resolveNodePackageExport(
 	subpath: string | null,
 	manifest: Record<string, unknown>,
 	conditions: ReadonlySet<string> = SUPPORTED_PACKAGE_IMPORT_CONDITIONS,
+	resolveTarget: PackageTargetResolver = resolvePackageSourceTarget,
 ): Promise<string | null> {
 	const exportsField = manifest.exports;
 	const rootTarget = subpath === null ? selectPackageImportTarget(exportsField, conditions) : null;
 	if (rootTarget !== null && rootTarget !== PACKAGE_IMPORT_EXCLUDED) {
-		return resolvePackageTarget(packageRoot, rootTarget, null);
+		return resolvePackageTarget(packageRoot, rootTarget, null, resolveTarget);
 	}
 	if (!isRecord(exportsField)) {
 		return null;
@@ -363,7 +376,7 @@ export async function resolveNodePackageExport(
 	if (Object.hasOwn(exportsField, exactKey)) {
 		const exactTarget = selectPackageImportTarget(exportsField[exactKey], conditions);
 		return exactTarget !== null && exactTarget !== PACKAGE_IMPORT_EXCLUDED
-			? resolvePackageTarget(packageRoot, exactTarget, null)
+			? resolvePackageTarget(packageRoot, exactTarget, null, resolveTarget)
 			: null;
 	}
 
@@ -371,25 +384,26 @@ export async function resolveNodePackageExport(
 	const match = matchPackagePattern(exactKey, exportsField);
 	if (!match) return null;
 	const target = selectPackageImportTarget(match.target, conditions);
-	return typeof target === "string" ? resolvePackageTarget(packageRoot, target, match.wildcard) : null;
+	return typeof target === "string" ? resolvePackageTarget(packageRoot, target, match.wildcard, resolveTarget) : null;
 }
 
 async function resolveNodePackageFallback(
 	packageRoot: string,
 	subpath: string | null,
 	manifest: Record<string, unknown>,
+	resolveTarget: PackageTargetResolver,
 ): Promise<string | null> {
 	if (subpath) {
-		return resolvePackageSourceTarget(packageRoot, path.join(packageRoot, subpath));
+		return resolveTarget(packageRoot, path.join(packageRoot, subpath));
 	}
 	for (const field of ["module", "main"]) {
 		const target = manifest[field];
 		if (typeof target === "string") {
-			const resolved = await resolvePackageSourceTarget(packageRoot, path.resolve(packageRoot, target));
+			const resolved = await resolveTarget(packageRoot, path.resolve(packageRoot, target));
 			if (resolved) return resolved;
 		}
 	}
-	return resolvePackageSourceTarget(packageRoot, path.join(packageRoot, "index"));
+	return resolveTarget(packageRoot, path.join(packageRoot, "index"));
 }
 
 /** The installed package a bare specifier names, as seen from `importerPath`: its root, manifest and subpath. */
@@ -406,18 +420,22 @@ async function findNodePackage(
 	return { packageRoot, manifest, subpath: parsed.subpath };
 }
 
-export async function resolveNodePackageDependency(specifier: string, importerPath: string): Promise<string | null> {
+export async function resolveNodePackageDependency(
+	specifier: string,
+	importerPath: string,
+	resolveTarget: PackageTargetResolver = resolvePackageSourceTarget,
+): Promise<string | null> {
 	const found = await findNodePackage(specifier, importerPath);
 	if (!found) return null;
 	const { packageRoot, manifest, subpath } = found;
 	return Object.hasOwn(manifest, "exports")
-		? resolveNodePackageExport(packageRoot, subpath, manifest)
-		: resolveNodePackageFallback(packageRoot, subpath, manifest);
+		? resolveNodePackageExport(packageRoot, subpath, manifest, SUPPORTED_PACKAGE_IMPORT_CONDITIONS, resolveTarget)
+		: resolveNodePackageFallback(packageRoot, subpath, manifest, resolveTarget);
 }
 
-/** Resolve a bare specifier's on-disk source entry as seen from the directory `baseDir`. */
+/** Resolve the on-disk file a bare specifier names, as seen from the directory `baseDir`. */
 export function resolveNodePackageDependencyFromDir(specifier: string, baseDir: string): Promise<string | null> {
-	return resolveNodePackageDependency(specifier, path.join(baseDir, "package.json"));
+	return resolveNodePackageDependency(specifier, path.join(baseDir, "package.json"), resolvePackageLoadableTarget);
 }
 
 export async function resolveNodePackageRequire(specifier: string, importerPath: string): Promise<string | null> {

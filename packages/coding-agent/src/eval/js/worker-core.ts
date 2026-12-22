@@ -329,6 +329,9 @@ export class WorkerCore {
 		let result: RunResult;
 		try {
 			const runtime = this.#ensureRuntime(snapshot, runId);
+			if (snapshot.packagesInstalled && snapshot.packageRoot) {
+				await runtime.forgetInstalledPackages(snapshot.packageRoot);
+			}
 			// An isolated worker owns its realm's modules; inline, the realm is the host's.
 			if (touchLog && this.#options.mode === "isolated") trackRun(touchLog, () => runtime.touchLog());
 			runtime.setCwd(snapshot.cwd);

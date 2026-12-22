@@ -145,6 +145,39 @@ describe("persistent JavaScript package environments", () => {
 		}
 	});
 
+	it("loads the new version after an already imported package is upgraded, keeping variables", async () => {
+		using workspace = TempDir.createSync("omp-js-upgrade-");
+		const settingsState = beginSettingsTest();
+		setAgentDir(workspace.join("agent"));
+		try {
+			managedRoots.push(resolveJsPackageEnvironment(workspace.path()).root);
+			// Both versions install to the same entry path.
+			const requirements: string[] = [];
+			for (const version of [1, 2]) {
+				const dir = workspace.join("vendor", `upgraded-v${version}`);
+				await Bun.write(
+					path.join(dir, "package.json"),
+					JSON.stringify({ name: "upgraded-pkg", version: `${version}.0.0`, main: "./index.mjs" }),
+				);
+				await Bun.write(path.join(dir, "index.mjs"), `export const version = ${version};\n`);
+				requirements.push(`file:${dir}`);
+			}
+			// A local module keeps the package it imported, so it has to be rebuilt as well.
+			await Bun.write(workspace.join("uses.ts"), 'export { version } from "upgraded-pkg";\n');
+
+			const options = evalOptions(workspace.path(), "js-upgrade");
+			const read =
+				'JSON.stringify([kept, (await import("upgraded-pkg")).version, (await import("./uses.ts")).version])';
+			expect((await executeJs("var kept = 7;", { ...options, packages: [requirements[0]] })).exitCode).toBe(0);
+			expect(JSON.parse((await executeJs(read, options)).output.trim())).toEqual([7, 1, 1]);
+
+			expect((await executeJs("", { ...options, packages: [requirements[1]] })).exitCode).toBe(0);
+			expect(JSON.parse((await executeJs(read, options)).output.trim())).toEqual([7, 2, 2]);
+		} finally {
+			restoreSettingsTestState(settingsState);
+		}
+	});
+
 	it("keeps variables when a package is installed, then loads that package without a reset", async () => {
 		using workspace = TempDir.createSync("omp-js-install-keeps-");
 		const settingsState = beginSettingsTest();

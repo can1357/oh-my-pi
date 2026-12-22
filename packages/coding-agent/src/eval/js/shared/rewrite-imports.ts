@@ -417,23 +417,6 @@ export async function rewriteImports(code: string): Promise<string> {
 
 	return applySourceEdits(code, edits);
 }
-export async function collectModuleSourceSpecifiers(code: string): Promise<string[]> {
-	const ast = await parseProgram(code);
-	if (!ast) return [];
-	const sources: string[] = [];
-	for (const node of ast.program.body) {
-		if (
-			(node.type === "ImportDeclaration" ||
-				node.type === "ExportNamedDeclaration" ||
-				node.type === "ExportAllDeclaration") &&
-			typeof (node as BabelModuleSourceDeclaration).source?.value === "string"
-		) {
-			sources.push((node as BabelModuleSourceDeclaration).source!.value);
-		}
-	}
-	return sources;
-}
-
 const STATIC_ESM_MODULE_NODE_TYPES = new Set([
 	"ImportDeclaration",
 	"ExportNamedDeclaration",
@@ -441,19 +424,82 @@ const STATIC_ESM_MODULE_NODE_TYPES = new Set([
 	"ExportAllDeclaration",
 ]);
 
-/** True when `code` has a static import or export, not only a dynamic `import()` or CommonJS assignment. */
-export async function hasStaticEsmModuleSyntax(code: string): Promise<boolean> {
-	return moduleSyntaxIncludes(code, STATIC_ESM_MODULE_NODE_TYPES);
+/** What the eval module loader needs to know about one module's source. */
+export interface ModuleAnalysis {
+	/** Specifiers of static imports and re-exports. */
+	imports: string[];
+	/** String-literal specifiers of `import()` calls. */
+	dynamicImports: string[];
+	/** Names the module binds in its own scope: imports, top-level declarations, and hoisted `var`s. */
+	bindings: Set<string>;
+	/** Has a static import or export. */
+	isEsm: boolean;
+	/** Uses the `module.exports` or `exports` globals. */
+	usesCommonJsExports: boolean;
 }
 
-async function moduleSyntaxIncludes(code: string, types: ReadonlySet<string>): Promise<boolean> {
+export async function analyzeModule(code: string): Promise<ModuleAnalysis> {
+	const analysis: ModuleAnalysis = {
+		imports: [],
+		dynamicImports: [],
+		bindings: new Set(),
+		isEsm: false,
+		usesCommonJsExports: false,
+	};
 	const ast = await parseProgram(code);
-	if (!ast) return false;
-	let found = false;
+	if (!ast) return analysis;
+
+	const nestedVars: NestedVarDeclaration[] = [];
+	for (const statement of ast.program.body) {
+		if (STATIC_ESM_MODULE_NODE_TYPES.has(statement.type)) analysis.isEsm = true;
+		const source = (statement as BabelModuleSourceDeclaration).source?.value;
+		if (typeof source === "string") analysis.imports.push(source);
+		if (statement.type === "ImportDeclaration") {
+			for (const specifier of (statement as BabelImportDeclaration).specifiers) {
+				analysis.bindings.add(specifier.local.name);
+			}
+			continue;
+		}
+		const declaration = (statement as { declaration?: BabelProgramNode | null }).declaration ?? statement;
+		if (
+			declaration.type === "VariableDeclaration" ||
+			declaration.type === "FunctionDeclaration" ||
+			declaration.type === "ClassDeclaration"
+		) {
+			for (const name of getLexicalBindingNames(declaration as BabelPublishableDecl)) analysis.bindings.add(name);
+		} else {
+			collectNestedVarDeclarations(declaration, nestedVars);
+		}
+	}
+	for (const { node } of nestedVars) {
+		for (const name of getLexicalBindingNames(node)) analysis.bindings.add(name);
+	}
+
+	const isGlobal = (value: unknown, name: string): boolean => {
+		const node = value as { type?: string; name?: string } | undefined;
+		return node?.type === "Identifier" && node.name === name && !analysis.bindings.has(name);
+	};
 	walkNodes(ast, node => {
-		if (types.has(node.type)) found = true;
+		if (node.type === "ImportExpression") {
+			const specifier = node.source as { type: string; value?: unknown };
+			if (specifier.type === "StringLiteral" && typeof specifier.value === "string") {
+				analysis.dynamicImports.push(specifier.value);
+			}
+		} else if (node.type === "MemberExpression" || node.type === "OptionalMemberExpression") {
+			const property = node.property as { type?: string; name?: string };
+			if (
+				isGlobal(node.object, "exports") ||
+				(isGlobal(node.object, "module") && !node.computed && property.name === "exports")
+			) {
+				analysis.usesCommonJsExports = true;
+			}
+		} else if (node.type === "CallExpression") {
+			if ((node.arguments as unknown[]).some(argument => isGlobal(argument, "exports"))) {
+				analysis.usesCommonJsExports = true;
+			}
+		}
 	});
-	return found;
+	return analysis;
 }
 
 function collectBindingNames(pattern: unknown, names: string[]): void {

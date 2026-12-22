@@ -155,6 +155,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			localRoots: options.localRoots,
 			packageRoot: install.environment.packageRoot,
 			packageEnvironment: install.environment.description,
+			packagesInstalled: packages.length > 0,
 			reset: options.reset,
 			code,
 			filename,

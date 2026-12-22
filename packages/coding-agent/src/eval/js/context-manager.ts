@@ -223,6 +223,8 @@ export async function executeInVmContext(options: {
 	packageRoot?: string;
 	/** Model-visible description of the selected package environment. */
 	packageEnvironment?: string;
+	/** This cell installed packages into `packageRoot`. */
+	packagesInstalled?: boolean;
 	reset?: boolean;
 	code: string;
 	filename: string;
@@ -502,6 +504,7 @@ async function runOnce(
 		localRoots?: Record<string, string>;
 		packageRoot?: string;
 		packageEnvironment?: string;
+		packagesInstalled?: boolean;
 		code: string;
 		filename: string;
 		timeoutMs?: number;
@@ -568,6 +571,7 @@ async function runOnce(
 			preludes: javascriptPreludeSources(options.session),
 			packageRoot: session.packageRoot,
 			packageEnvironment: session.packageEnvironment,
+			packagesInstalled: options.packagesInstalled,
 		};
 		session.worker.send({
 			type: "run",
