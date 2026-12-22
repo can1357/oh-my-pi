@@ -11,6 +11,8 @@ import {
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Context, Model, ModelSpec, OpenAICompat, Tool } from "@oh-my-pi/pi-ai/types";
 import { parseReasoningDetailsSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { withDefusedToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -538,6 +540,22 @@ describe("openai-completions compatibility", () => {
 		const assistant = messages.find(message => message.role === "assistant");
 		expect(assistant).toHaveProperty("reasoning_text", "inspect");
 		expect(assistant).not.toHaveProperty("reasoning_content");
+	});
+
+	it("sends Stencil Glimmer's public ID and only efforts accepted by the Muse template", async () => {
+		const model = completionsModel({
+			id: "meta/muse-glimmer-1.5",
+			provider: "stencil",
+			baseUrl: "https://cloud.example.test/v1",
+			reasoning: true,
+		});
+		expectFields(await capturePayload(model, undefined, { reasoning: "xhigh", maxTokens: 4096 }), {
+			model: "meta/muse-glimmer-1.5",
+			reasoning_effort: "xhigh",
+			max_tokens: 4096,
+		});
+		expect((await capturePayload(model, undefined, { reasoning: "max" })).reasoning_effort).toBe("xhigh");
+		expect((await capturePayload(model, undefined, { disableReasoning: true })).reasoning_effort).toBe("low");
 	});
 
 	it("maps MiMo unsupported reasoning efforts to opencode-go accepted wire values", async () => {
@@ -1700,7 +1718,13 @@ describe("DeepSeek special tokens in outgoing text", () => {
 		["mistral", "deepseek-v4-1-flash-1017", "https://api.mistral.ai/v1"],
 	])("breaks DeepSeek tokens in every replayed text field on %s", (provider, id, baseUrl) => {
 		const model = completionsModel({ id, provider, baseUrl, reasoning: true });
-		const wire = JSON.stringify(convertMessages(model, quoting(model), model.compat));
+		// The request's defusing breaks them, reasoning and call arguments included, before the adapter converts it.
+		let defused: Context | undefined;
+		withDefusedToolMarkup(model, quoting(model), sent => {
+			defused = sent;
+			return new AssistantMessageEventStream();
+		});
+		const wire = JSON.stringify(convertMessages(model, defused ?? quoting(model), model.compat));
 		expect(wire).not.toContain(IMAGE_MARKER);
 		expect(wire).not.toContain("｜DSML｜");
 		expect(wire).toContain("plan <\u200b｜deepseek_image｜>");

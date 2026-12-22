@@ -1,6 +1,7 @@
 import { judgeQuestions } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { combine, register } from "../config/registry";
+import type { Settings } from "../config/settings";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgBashEnabled } from "../exec/settings";
 import { cfgEditMode } from "../edit/settings";
@@ -541,8 +542,8 @@ export const cfgToolsRestrictedFolders = register({
 	},
 });
 
-// Tool guard: the judge role screens calls that approval allowed. Its thresholds and the user's
-// allowances are read from the operator layers (Settings.grantAuthority()), never from a project.
+// Tool guard: the judge role screens calls that approval allowed. Whether it runs, its thresholds and the
+// user's allowances are read from the operator layers (Settings.grantAuthority()), never from a project.
 export const cfgToolGuardEnabled = register({
 	id: "tools.guard.enabled",
 	type: "boolean",
@@ -555,6 +556,14 @@ export const cfgToolGuardEnabled = register({
 			"After approval allows a call that can do harm (a shell command that is not only reads, a write outside the working directory, eval, browser, MCP tools), ask the judge model what it would do and whether the user asked for it, and refuse a risky call nobody asked for. Any judge failure lets the call through.",
 	},
 });
+
+/**
+ * Whether the operator turned the tool guard on. A project layer can neither enable it (it would send session
+ * context to the judge role without the operator's consent) nor turn it off.
+ */
+export function toolGuardEnabled(settings: Settings): boolean {
+	return cfgToolGuardEnabled.get(settings.grantAuthority?.() ?? settings);
+}
 
 function validateProbability(id: string): (raw: unknown) => void {
 	return raw => {

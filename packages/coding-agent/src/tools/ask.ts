@@ -40,7 +40,7 @@ import {
 import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachments";
 import { disambiguateDisplayLabels } from "../utils/render-utils";
 import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
-import type { AskToolDetails } from "./details/ask";
+import { ASK_CONSENT_ENTRY, type AskConsent, type AskToolDetails } from "./details/ask";
 import { ToolError } from "./tool-errors";
 import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import type {
@@ -573,7 +573,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 	}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		params: AskParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
@@ -725,6 +725,16 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			...(notes ? { notes: resultNotes } : {}),
 			...(answered.timedOut ? { timedOut: true } : {}),
 		};
+		// The user's own submission, recorded here rather than read back from the result, which a `tool_result` hook
+		// can rewrite: the tool guard counts only these as consents. A form the timeout submitted is no answer.
+		if (!answered.timedOut) {
+			const consent: AskConsent = {
+				toolCallId,
+				answers: details.answers,
+				...(details.notes ? { notes: details.notes } : {}),
+			};
+			this.session.sessionManager?.appendCustomEntry(ASK_CONSENT_ENTRY, consent);
+		}
 		const text = prompt.render(askResultTemplate, {
 			timedOut: answered.timedOut,
 			json: JSON.stringify(data, null, 2),
