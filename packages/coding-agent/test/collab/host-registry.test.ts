@@ -386,9 +386,12 @@ describe("collab host guest asks", () => {
 				validate: value => typeof value === "object" && value !== null && value.fields[0] === "valid",
 			});
 			if (!answer) throw new Error("form request unavailable");
-			expect(sentTo(send, "ui-request").map(([frame, peer]) => [typeof frame === "string" ? JSON.parse(frame) : frame, peer])).toEqual([
-				[{ t: "ui-request", request: { ...form, reqId: 1 } }, 3],
-			]);
+			expect(
+				sentTo(send, "ui-request").map(([frame, peer]) => [
+					typeof frame === "string" ? JSON.parse(frame) : frame,
+					peer,
+				]),
+			).toEqual([[{ t: "ui-request", request: { ...form, reqId: 1 } }, 3]]);
 			let outcome: CollabGuestUiResult | undefined;
 			void answer.then(result => {
 				outcome = result;
@@ -532,8 +535,7 @@ describe("collab host guest asks", () => {
 		if (!answer) throw new Error("form request unavailable");
 		const sendReal = transport.send.bind(transport);
 		const send = spyOn(transport, "send").mockImplementation((frame, peer) => {
-			if (peer === 1 && (isFrame("ui-request")(frame) || isFrame("ui-request-end")(frame)))
-				return false;
+			if (peer === 1 && (isFrame("ui-request")(frame) || isFrame("ui-request-end")(frame))) return false;
 			return sendReal(frame, peer);
 		});
 		const admitting = spyOn(transport, "isAdmitting").mockReturnValue(true);
@@ -842,7 +844,6 @@ describe("collab host guest asks", () => {
 		expect(await answer).toEqual({ kind: "answered", value: "Yes" });
 	});
 
-
 	it("broadcasts a dialog end when a holder's targeted end was refused", async () => {
 		const { transport, hello, answer } = await startCaptured();
 		hello(1, "answerer");
@@ -948,11 +949,7 @@ describe("collab host guest asks", () => {
 			state.transition = undefined;
 			transition.resolve();
 			await setImmediate();
-			expect(
-				replay.mock.calls.filter(
-					([frame, peer]) => isFrame("ui-request", 1)(frame, peer),
-				),
-			).toHaveLength(1);
+			expect(replay.mock.calls.filter(([frame, peer]) => isFrame("ui-request", 1)(frame, peer))).toHaveLength(1);
 			transport.onFrame!({ t: "ui-response", reqId: 1, value: { fields: ["valid"] } }, 1);
 			expect(await answer).toEqual({ kind: "answered", value: { fields: ["valid"] } });
 		} finally {
@@ -987,11 +984,7 @@ describe("collab host guest asks", () => {
 			state.transition = undefined;
 			transition.resolve();
 			await setImmediate();
-			expect(
-				replay.mock.calls.filter(
-					([frame, peer]) => isFrame("ui-request", 2)(frame, peer),
-				),
-			).toHaveLength(1);
+			expect(replay.mock.calls.filter(([frame, peer]) => isFrame("ui-request", 2)(frame, peer))).toHaveLength(1);
 			transport.onFrame!({ t: "ui-response", reqId: 1, value: { fields: ["second"] } }, 2);
 			expect(await answer).toEqual({ kind: "answered", value: { fields: ["second"] } });
 		} finally {

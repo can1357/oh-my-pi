@@ -831,12 +831,14 @@ export class ExtensionUiController {
 	): Promise<string | undefined> {
 		return this.#raceGuest(signal, local, (host, remoteSignal) => {
 			const remote = host.requestGuestUi(request, remoteSignal, { retainOnReconnect: true });
-			return remote?.then(result => {
-				if (result.kind !== "answered") return { kind: "unavailable" as const };
-				if (typeof result.value === "string" || result.value === undefined)
-					return { kind: "answered" as const, value: result.value };
-				return { kind: "cancelled" as const };
-			}) ?? null;
+			return (
+				remote?.then(result => {
+					if (result.kind !== "answered") return { kind: "unavailable" as const };
+					if (typeof result.value === "string" || result.value === undefined)
+						return { kind: "answered" as const, value: result.value };
+					return { kind: "cancelled" as const };
+				}) ?? null
+			);
 		});
 	}
 
@@ -1303,7 +1305,12 @@ export class ExtensionUiController {
 					continue;
 				}
 				// A free-text answer on one line.
-				const typed = await this.#requestGuestAsk(host, { kind: "editor", title: question }, signal, fallback.all ? undefined : "legacy");
+				const typed = await this.#requestGuestAsk(
+					host,
+					{ kind: "editor", title: question },
+					signal,
+					fallback.all ? undefined : "legacy",
+				);
 				if (typed.kind === "unavailable") return typed;
 				const text = typed.kind === "answered" ? typed.value.replace(/[\r\n]+/g, " ") : undefined;
 				// A cancelled or blank Other answer re-shows a radio group's options, leaves a checkbox's Other unchecked.

@@ -131,8 +131,12 @@ it("advertises forms on open and rejoin while accepting an old welcome and reque
 	apply(REJOIN);
 	const hellos = sent.filter(frame => frame.t === "hello");
 	expect(hellos).toHaveLength(2);
-	expect(hellos.every(frame => frame.t === "hello" && frame.capabilities?.includes("form-v2") &&
-		!frame.capabilities?.includes("form"))).toBe(true);
+	expect(
+		hellos.every(
+			frame =>
+				frame.t === "hello" && frame.capabilities?.includes("form-v2") && !frame.capabilities?.includes("form"),
+		),
+	).toBe(true);
 	expect(sent).toContainEqual({ t: "ui-response", reqId: 10, value: "answer" });
 });
 

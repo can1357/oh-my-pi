@@ -567,7 +567,12 @@ export class CollabHost {
 	}
 
 	/** @returns the writable peers outside {@link skip} the frame was admitted for. */
-	#sendWritablePeers(frame: CollabFrame | EncodedFrame, skip?: ReadonlySet<number>, audience?: "legacy" | "form", form = false): number[] {
+	#sendWritablePeers(
+		frame: CollabFrame | EncodedFrame,
+		skip?: ReadonlySet<number>,
+		audience?: "legacy" | "form",
+		form = false,
+	): number[] {
 		const socket = this.#socket;
 		if (!socket || this.#sendSuppressed(frame)) return [];
 		const admitted: number[] = [];
@@ -1335,8 +1340,7 @@ export class CollabHost {
 		const pending = this.#pendingUi.get(reqId);
 		if (pending) {
 			if (!pending.recipients.has(fromPeer)) return;
-			const invalid =
-				pending.kind === "form" && value !== undefined && pending.validate && !pending.validate(value);
+			const invalid = pending.kind === "form" && value !== undefined && pending.validate && !pending.validate(value);
 			if (pending.responsePending) {
 				// This response did not win; re-pose the request if the winning peer leaves.
 				pending.recipients.delete(fromPeer);
@@ -1405,9 +1409,7 @@ export class CollabHost {
 				return;
 			}
 			// Re-pose only to writers not already holding it, and record who took it.
-			const hadWritable = this.#hasEligiblePeers(
-				pending.audience ?? (pending.kind === "form" ? "form" : undefined),
-			);
+			const hadWritable = this.#hasEligiblePeers(pending.audience ?? (pending.kind === "form" ? "form" : undefined));
 			const holders = new Set(pending.recipients);
 			const admitted = this.#sendWritablePeers(pending.frame, holders, pending.audience, pending.kind === "form");
 			for (const peerId of admitted) {
