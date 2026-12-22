@@ -19,6 +19,7 @@ import { BUILTIN_DEFAULTS_PROVIDER_ID, type Rule } from "../capability/rule";
 import type { Settings } from "../config/settings";
 import type { ToolGuardCall } from "../extensibility/extensions/runner";
 import {
+	type GateCandidate,
 	JUDGED_RULE_THRESHOLD,
 	judgeRuleProbabilities,
 	judgeRules,
@@ -80,6 +81,14 @@ interface TtsrContinueOptions {
 	shouldContinue?: () => boolean;
 	onSkip?: (reason: TtsrContinueSkipReason) => void;
 	onError?: () => void;
+}
+
+/** What the gate rules made of one output of a call: the first rule that refuses it, if any. */
+interface OutputVerdict {
+	output: TtsrOutput;
+	rule?: Rule;
+	unjudged?: boolean;
+	truncated?: boolean;
 }
 
 /** What a gate judges of one call: its tool, arguments and id, and the name the model called it by. */
@@ -783,9 +792,10 @@ export class TtsrCoordinator {
 	}
 
 	/**
-	 * Undefined when no gate rule covers `output`; else the first gate rule, in rule order, that refuses
-	 * it (`unjudged` when the judge gave no answer, `truncated` when it read only a prefix of `output`),
-	 * or no rule when every one allows it. Tool scopes also match `toolAliases`.
+	 * Undefined when no gate rule covers `output`; else the first gate rule that refuses it, or no rule
+	 * when every one allows it. Rules whose `astCondition` must be matched first are judged apart from
+	 * the others, so waiting for a grammar download never uses up the others' time; one still undecided
+	 * at `deadline` is left to its `onJudgeError`. Tool scopes also match `toolAliases`.
 	 */
 	async #gateOutput(
 		manager: TtsrManager,
@@ -793,10 +803,47 @@ export class TtsrCoordinator {
 		signal: AbortSignal | undefined,
 		deadline: AbortSignal,
 		toolAliases: readonly string[] | undefined,
-	): Promise<{ output: TtsrOutput; rule?: Rule; unjudged?: boolean; truncated?: boolean } | undefined> {
-		const candidates = await untilAborted(signal, () =>
-			manager.gateCandidates(output.content, output.context, toolAliases, deadline),
-		);
+	): Promise<OutputVerdict | undefined> {
+		const ready: GateCandidate[] = [];
+		const waiting: GateCandidate[] = [];
+		for (const candidate of manager.gateCandidates(output.content, output.context, toolAliases)) {
+			(candidate.astMatch ? waiting : ready).push(candidate);
+		}
+		let refused = false;
+		// One output has one language, so these all wait for the same grammar.
+		const judgeWaiting = async (): Promise<OutputVerdict | undefined> => {
+			const matches = await Promise.all(
+				waiting.map(({ astMatch }) => astMatch && untilAborted(deadline, astMatch).catch(() => true)),
+			);
+			if (refused) return undefined;
+			return this.#judgeCandidates(
+				waiting.filter((_, index) => matches[index]),
+				shown,
+				signal,
+				deadline,
+			);
+		};
+		const later = judgeWaiting();
+		// Awaited below, unless the rules judged first refuse the call or the call is aborted.
+		later.catch(() => {});
+		const verdict = await this.#judgeCandidates(ready, shown, signal, deadline);
+		if (verdict?.rule) {
+			refused = true;
+			return verdict;
+		}
+		return (await later) ?? verdict;
+	}
+
+	/**
+	 * Undefined without `candidates`; else the first one, in rule order, that refuses `shown` (`unjudged`
+	 * when the judge gave no answer, `truncated` when it read only a prefix), or no rule when all allow it.
+	 */
+	async #judgeCandidates(
+		candidates: readonly GateCandidate[],
+		shown: TtsrOutput,
+		signal: AbortSignal | undefined,
+		deadline: AbortSignal,
+	): Promise<OutputVerdict | undefined> {
 		if (candidates.length === 0) return undefined;
 		const judge = this.#host.ruleJudge();
 		let judged: RuleProbabilities | undefined;

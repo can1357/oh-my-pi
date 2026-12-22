@@ -23,11 +23,11 @@ import type {
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionTools, type SessionToolsHost } from "@oh-my-pi/pi-coding-agent/session/session-tools";
-import type { TtsrCoordinator } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
+import type { GatedCall, TtsrCoordinator } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ToolSecretBoundary } from "@oh-my-pi/pi-coding-agent/tools/context";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
-import { type GuardJudge, ToolGuard } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
+import { type GateVerdict, type GuardJudge, ToolGuard } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import * as grammars from "@oh-my-pi/pi-coding-agent/utils/grammars";
 import { assistant, fakeJudge, judgedRule, setup } from "./helpers/ttsr-judged-rules";
@@ -68,6 +68,24 @@ function contentJudge(needle: string): Judge {
 			return { api: "fake", provider: "fake", model: "fake", answers, usage: {} };
 		},
 	} as unknown as Judge;
+}
+
+/**
+ * The verdict of a gate whose timeout fires once everything not stuck has settled. Nothing here waits on
+ * I/O or a timer, so an event-loop turn is enough on either side; a gate still waiting after it hangs.
+ */
+async function gateAtDeadline(coordinator: TtsrCoordinator, call: GatedCall): Promise<GateVerdict | "hangs"> {
+	const nextTurn = () => {
+		const { promise, resolve } = Promise.withResolvers<"hangs">();
+		setImmediate(() => resolve("hangs"));
+		return promise;
+	};
+	const timeout = new AbortController();
+	vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeout.signal);
+	const gated = coordinator.gateToolCall(call);
+	await nextTurn();
+	timeout.abort();
+	return Promise.race([gated, nextTurn()]);
 }
 
 function applyPatchTool(): AgentTool {
@@ -207,20 +225,20 @@ describe("TTSR gate rules", () => {
 		expect(requests).toHaveLength(2);
 	});
 
-	it("[gate-10] registers gates only with a question, for tool calls only", async () => {
+	it("[gate-10] registers gates only with a question, for tool calls only", () => {
 		const manager = new TtsrManager({});
 		const tool = { source: "tool" as const, toolName: "bash" };
 
 		expect(manager.addRule(gateRule("no-question", { question: undefined, condition: ["rm"] }))).toBe(false);
 
 		expect(manager.addRule(gateRule("texty", { scope: ["text", "tool:bash"] }))).toBe(true);
-		expect((await manager.gateCandidates("rm", tool)).map(candidate => candidate.rule.name)).toEqual(["texty"]);
-		expect(await manager.gateCandidates("rm", { source: "text" })).toEqual([]);
+		expect(manager.gateCandidates("rm", tool).map(candidate => candidate.rule.name)).toEqual(["texty"]);
+		expect(manager.gateCandidates("rm", { source: "text" })).toEqual([]);
 
 		const bare = new TtsrManager({});
 		expect(bare.addRule(gateRule("bare", { scope: undefined }))).toBe(true);
-		expect((await bare.gateCandidates("rm", tool)).map(candidate => candidate.rule.name)).toEqual(["bare"]);
-		expect(await bare.gateCandidates("rm", { source: "text" })).toEqual([]);
+		expect(bare.gateCandidates("rm", tool).map(candidate => candidate.rule.name)).toEqual(["bare"]);
+		expect(bare.gateCandidates("rm", { source: "text" })).toEqual([]);
 		expect(bare.hasJudgedRules()).toBe(false);
 	});
 
@@ -315,9 +333,11 @@ describe("TTSR gate rules", () => {
 		const { coordinator, manager, events } = setup([rule], undefined, settings);
 		const controller = new AbortController();
 		const prefilter = manager.gateCandidates.bind(manager);
-		vi.spyOn(manager, "gateCandidates").mockImplementation(async (content, context) => {
+		vi.spyOn(manager, "gateCandidates").mockImplementation((content, context) => {
 			controller.abort();
-			return stuck ? Promise.withResolvers<never>().promise : prefilter(content, context);
+			const candidates = prefilter(content, context);
+			if (!stuck) return candidates;
+			return candidates.map(candidate => ({ ...candidate, astMatch: Promise.withResolvers<never>().promise }));
 		});
 
 		const checked = guardOver(coordinator, settings).check(
@@ -650,15 +670,18 @@ describe("TTSR gate rules", () => {
 		const args = { path: "/work/a.ts", content: "dropAll();" };
 		vi.spyOn(grammars, "ensureGrammar").mockImplementation(() => Promise.withResolvers<never>().promise);
 		const write = { ...bash, name: "write", approval: "write" } as AgentTool;
-		const refusals: (string | undefined)[] = [];
+		const verdicts: (GateVerdict | "hangs")[] = [];
 
 		for (const onJudgeError of ["block", "allow"] as const) {
 			const { coordinator } = setup([gateRule("no-drop", { ...fields, onJudgeError })], judge, settings);
-			refusals.push((await coordinator.gateToolCall({ tool: write, args, toolCallId: "call-1" })).refusal);
+			verdicts.push(await gateAtDeadline(coordinator, { tool: write, args, toolCallId: "call-1" }));
 		}
 
-		expect(refusals[0]).toContain("no-drop guidance");
-		expect(refusals[1]).toBeUndefined();
+		expect(verdicts).toEqual([
+			{ covered: true, refusal: expect.stringContaining("no-drop guidance") },
+			{ covered: true },
+		]);
+		expect(AbortSignal.timeout).toHaveBeenCalledWith(50);
 	});
 
 	it("[gate-30] scopes a file:// edit target by the path the editor writes", async () => {
@@ -671,6 +694,48 @@ describe("TTSR gate rules", () => {
 		const { refusal } = await coordinator.gateToolCall({ tool: edit, args: { input }, toolCallId: "call-1" });
 
 		expect(refusal).toContain("src-files guidance");
+	});
+
+	it("[gate-34] judges a decided rule while another rule's grammar is still downloading", async () => {
+		const settings = Settings.isolated({ "ttsr.gateTimeoutMs": 200 });
+		const { judge, requests } = fakeJudge({ [DELETES]: 0.9 });
+		vi.spyOn(grammars, "ensureGrammar").mockImplementation(() => Promise.withResolvers<never>().promise);
+		const write = { ...bash, name: "write", approval: "write" } as AgentTool;
+		const waiting = gateRule("no-drop", {
+			scope: ["tool:write"],
+			question: "Does it drop everything?",
+			astCondition: ["dropAll()"],
+		});
+		const { coordinator } = setup([waiting, gateRule("no-write", { scope: ["tool:write"] })], judge, settings);
+
+		const verdict = await gateAtDeadline(coordinator, {
+			tool: write,
+			args: { path: "/work/a.ts", content: "dropAll();" },
+			toolCallId: "call-1",
+		});
+
+		expect(verdict).toEqual({ covered: true, refusal: expect.stringContaining("no-write guidance") });
+		expect(requests.map(request => Object.values(request.questions).map(question => question.instructions))).toEqual([
+			[DELETES],
+		]);
+	});
+
+	it("[gate-35] leaves only the rule still waiting on its grammar to onJudgeError", async () => {
+		const settings = Settings.isolated({ "ttsr.gateTimeoutMs": 50 });
+		const { judge } = fakeJudge({ [DELETES]: 0 });
+		vi.spyOn(grammars, "ensureGrammar").mockImplementation(() => Promise.withResolvers<never>().promise);
+		const write = { ...bash, name: "write", approval: "write" } as AgentTool;
+		const waiting = gateRule("no-drop", { scope: ["tool:write"], astCondition: ["dropAll()"] });
+		const decided = gateRule("no-write", { scope: ["tool:write"], onJudgeError: "block" });
+		const { coordinator } = setup([waiting, decided], judge, settings);
+
+		const verdict = await gateAtDeadline(coordinator, {
+			tool: write,
+			args: { path: "/work/a.ts", content: "dropAll();" },
+			toolCallId: "call-1",
+		});
+
+		expect(verdict).toEqual({ covered: true });
 	});
 
 	it("[gate-31] shows the judge masked secrets while matching the arguments that run", async () => {
@@ -854,9 +919,9 @@ describe("TTSR gate rules", () => {
 		expect(manager.checkSnapshot(JSON.stringify(RM), context)).toEqual([]);
 	});
 
-	it("registers no gate while TTSR is off", async () => {
+	it("registers no gate while TTSR is off", () => {
 		const manager = new TtsrManager({ enabled: false });
 		expect(manager.addRule(gateRule("no-rm", {}))).toBe(false);
-		expect(await manager.gateCandidates("rm", { source: "tool", toolName: "bash" })).toEqual([]);
+		expect(manager.gateCandidates("rm", { source: "tool", toolName: "bash" })).toEqual([]);
 	});
 });

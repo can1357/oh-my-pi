@@ -14,7 +14,7 @@
 import * as path from "node:path";
 import type { Judge, JudgeOptions, NoulQuestion } from "@oh-my-pi/pi-ai";
 import { AstMatchStrictness, astMatch, truncateToTokens } from "@oh-my-pi/pi-natives";
-import { logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { logger } from "@oh-my-pi/pi-utils";
 import { countCapturingGroups, type LinearRegExp, type RegexStream } from "@oh-my-pi/pi-utils/regex";
 import { compileRuleCondition, type Rule } from "../capability/rule";
 import { ensureGrammar } from "../utils/grammars";
@@ -70,6 +70,15 @@ export interface TtsrOutput {
 export interface JudgedCandidate {
 	rule: Rule;
 	question: string;
+}
+
+/** A gate rule that covers one tool call, unless its `astCondition` turns out not to match. */
+export interface GateCandidate extends JudgedCandidate {
+	/**
+	 * Set while only the rule's `astCondition` can tell whether it covers the call. Never rejects, but
+	 * can take minutes to settle when the language's grammar is downloaded first.
+	 */
+	astMatch?: Promise<boolean>;
 }
 
 /** Yes-probability at or above which a judged rule counts as violated. */
@@ -1077,40 +1086,35 @@ export class TtsrManager {
 	 * Gate rules to ask about one tool call before it runs: in scope, inside the
 	 * rule's path globs, and past the `condition`/`astCondition` prefilter. No
 	 * repeat gate: a refused call retried unchanged is judged again. Tool scopes
-	 * match `context.toolName` or any of `toolAliases` (lowercase). A rule whose prefilter is still
-	 * undecided when `deadline` aborts is a candidate.
+	 * match `context.toolName` or any of `toolAliases` (lowercase).
 	 */
-	async gateCandidates(
-		content: string,
-		context: TtsrMatchContext,
-		toolAliases?: readonly string[],
-		deadline?: AbortSignal,
-	): Promise<JudgedCandidate[]> {
+	gateCandidates(content: string, context: TtsrMatchContext, toolAliases?: readonly string[]): GateCandidate[] {
 		if (!this.hasGateRules()) {
 			return [];
 		}
-		const candidates: JudgedCandidate[] = [];
+		const candidates: GateCandidate[] = [];
 		for (const entry of this.#rules.values()) {
 			if (
 				!entry.gate ||
 				!entry.question ||
 				!this.#matchesScope(entry, context, toolAliases) ||
-				!this.#matchesGlobalPaths(entry, context) ||
-				!(await this.#passesPrefilter(entry, content, context, deadline))
+				!this.#matchesGlobalPaths(entry, context)
 			) {
 				continue;
 			}
-			candidates.push({ rule: entry.rule, question: entry.question });
+			const passes = this.#passesPrefilter(entry, content, context);
+			if (passes === false) continue;
+			candidates.push({
+				rule: entry.rule,
+				question: entry.question,
+				astMatch: passes === true ? undefined : passes,
+			});
 		}
 		return candidates;
 	}
 
-	async #passesPrefilter(
-		entry: TtsrEntry,
-		content: string,
-		context: TtsrMatchContext,
-		deadline?: AbortSignal,
-	): Promise<boolean> {
+	/** Whether `content` passes the entry's prefilter; a promise when only its `astCondition` can tell. */
+	#passesPrefilter(entry: TtsrEntry, content: string, context: TtsrMatchContext): boolean | Promise<boolean> {
 		if (entry.conditions.length === 0 && entry.astConditions.length === 0) {
 			return true;
 		}
@@ -1124,13 +1128,7 @@ export class TtsrManager {
 		}
 		const lang = context.source === "tool" ? this.#deriveLang(context.filePaths) : undefined;
 		if (lang === undefined || entry.astConditions.length === 0) return false;
-		try {
-			// Matching can wait minutes on a grammar download.
-			return await untilAborted(deadline, () => this.#astConditionsMatch(entry.astConditions, content, lang));
-		} catch (error) {
-			if (deadline?.aborted) return true;
-			throw error;
-		}
+		return this.#astConditionsMatch(entry.astConditions, content, lang);
 	}
 
 	/**
