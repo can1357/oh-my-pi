@@ -5,9 +5,7 @@ import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../../../src/ui/styles/tools/web-search";
 import { type WebSearchResponse, webSearchPresenter } from "../../../src/ui/tools/web-search";
-import { bodyNodes, toolNode, toolScreenSuite } from "./presenter-corpus";
-
-toolScreenSuite("web_search", "web_search", webSearchPresenter);
+import { bodyNodes, toolNode } from "./screens";
 
 const URL = "https://example.com/docs";
 const EXCERPT = ["First finding", "Deuxième résultat", "3"];

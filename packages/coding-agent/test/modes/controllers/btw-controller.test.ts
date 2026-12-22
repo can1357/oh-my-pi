@@ -23,7 +23,7 @@ import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "@oh-my-pi/pi-coding-agent/ui/styles/messages/index";
-import { KITTY } from "../../ui/transcript/figures/harness";
+import { KITTY } from "../../ui/transcript/messages/harness";
 import {
 	btwShellMembers,
 	historySheet,
@@ -356,10 +356,11 @@ describe("BtwController", () => {
 			expect(followUp.p.role).toBe(role);
 			expect(ui.children(opening).some(child => child.p.role === "omp.user.images")).toBe(false);
 			const [question, previews] = ui.children(followUp);
-			expect(question?.p.text).toMatch(/^Compare .*#1$/);
+			const spans = question?.p.spans as readonly { t: string }[] | undefined;
+			expect(spans?.map(span => span.t).join("") ?? question?.p.text).toMatch(/^Compare .*#1$/);
 			expect(previews?.c).toContain(ui.node("image").id);
 		};
-		checkTurns("omp.btw.note.turn");
+		checkTurns("omp.btw.aside.turn");
 		note.press("btw-fold");
 		note.press("btw-history");
 		checkTurns("omp.btw.turn");
@@ -434,15 +435,15 @@ describe("BtwController", () => {
 
 		expect(controller.hasActiveRequest()).toBe(false);
 		// Only the head takes the click: one in the answer (reading, selecting) leaves the composer alone.
-		expect(note.clicks("btw-focus")).toEqual(["omp.btw.note.head"]);
+		expect(note.clicks("btw-focus")).toEqual(["omp.btw.aside.head"]);
 		note.press("btw-focus");
 		expect(controller.isFocused()).toBe(true);
-		expect(note.role).toBe("omp.btw.note.active");
-		expect(note.clicks("btw-focus")).toEqual(["omp.btw.note.head"]);
+		expect(note.outside).toBe("btw-blur");
+		expect(note.clicks("btw-focus")).toEqual(["omp.btw.aside.head"]);
 		expect(controller.hasActiveRequest()).toBe(true);
 		expect(controller.handleEscape()).toBe(true);
 		expect(controller.isFocused()).toBe(false);
-		expect(note.role).toBe("omp.btw.note");
+		expect(note.outside).toBeUndefined();
 		expect(turn.mock.calls[0]?.[0].signal?.aborted).toBe(false);
 
 		// Folding the note it talks to points the composer back too; a click on the line reopens both.
@@ -466,7 +467,7 @@ describe("BtwController", () => {
 		expect(note.outside).toBe("btw-blur");
 		note.press("btw-blur");
 		expect(controller.isFocused()).toBe(false);
-		expect(note.role).toBe("omp.btw.note");
+		expect(note.outside).toBeUndefined();
 		// A second press before Tern drew the first one's answer leaves it alone, unlike a click.
 		note.press("btw-blur");
 		expect(controller.isFocused()).toBe(false);
@@ -496,7 +497,7 @@ describe("BtwController", () => {
 		const session = fakeSession(answering("Because."), { prompt });
 		const { ctx, controller } = await ask({ native: true, session, question: "Why?" });
 		const note = noteIn(ctx.shell);
-		expect(note.clicks("btw-steer")).toEqual(["omp.btw.note.tool"]);
+		expect(note.clicks("btw-steer")).toEqual(["omp.btw.aside.tool"]);
 		expect(note.menu).toContain("btw-steer");
 		note.press("btw-steer");
 		note.press("btw-steer");
@@ -1091,6 +1092,7 @@ describe("BtwController while working", () => {
 		await controller.flush();
 		await drain();
 
+		expect(ctx.showStatus).not.toHaveBeenCalledWith(expect.stringContaining("answer ready"), expect.anything());
 		expect(inlineText(ctx.shell)).toBe("");
 		expect(notesIn(ctx.shell)).toHaveLength(0);
 		// Held at the transcript's end while main works; placed in the transcript once it yields.
