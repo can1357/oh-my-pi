@@ -1,7 +1,12 @@
 import type { ApiKey } from "../../auth-retry";
 import { ValidationError } from "../../error/validation";
 import type { Api, FetchImpl, Model, Usage } from "../../types";
-import { type AuthGatewayRouteOptions, buildGatewayApiKeyResolver, recordGatewayUsage } from "../dispatch";
+import {
+	type AuthGatewayRouteOptions,
+	buildGatewayApiKeyResolver,
+	recordGatewayUsage,
+	ServedCredential,
+} from "../dispatch";
 import { codedErrorResponse, gatewayResponseHeaders, json, mirrorRequestAbort, resolveClientIdentity } from "../http";
 import { abortedResponse, gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
 
@@ -69,9 +74,12 @@ export async function handleUnaryGatewayRoute<Parsed extends { modelId: string }
 		apiKey,
 	});
 
+	const served = new ServedCredential(bootOpts);
 	try {
 		const result = await route.call(model, parsed, {
-			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, route.format, peer),
+			apiKey: served.track(
+				buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, route.format, peer),
+			),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
 		});
@@ -79,7 +87,12 @@ export async function handleUnaryGatewayRoute<Parsed extends { modelId: string }
 		return json(
 			200,
 			route.encode(result, parsed),
-			gatewayResponseHeaders(model, { requestId, costUsd: result.usage.cost.total, startedAt }),
+			gatewayResponseHeaders(model, {
+				requestId,
+				costUsd: result.usage.cost.total,
+				startedAt,
+				credentialId: served.credentialId,
+			}),
 		);
 	} catch (error) {
 		// Adapter validation is a client error: the wire schema admits values the

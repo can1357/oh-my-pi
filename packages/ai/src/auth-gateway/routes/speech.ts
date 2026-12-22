@@ -1,7 +1,12 @@
 import { ValidationError } from "../../error/validation";
 import * as speechWire from "../../providers/speech-server";
 import { isSpeechApi, synthesizeSpeech } from "../../speech";
-import { type AuthGatewayRouteOptions, buildGatewayApiKeyResolver, recordGatewayUsage } from "../dispatch";
+import {
+	type AuthGatewayRouteOptions,
+	buildGatewayApiKeyResolver,
+	recordGatewayUsage,
+	ServedCredential,
+} from "../dispatch";
 import {
 	codedErrorResponse,
 	gatewayResponseHeaders,
@@ -57,9 +62,12 @@ export async function handleSpeech(bootOpts: AuthGatewayRouteOptions, req: Reque
 		apiKey,
 	});
 
+	const served = new ServedCredential(bootOpts);
 	try {
 		const result = await synthesizeSpeech(model, parsed.request, {
-			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "speech", peer),
+			apiKey: served.track(
+				buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "speech", peer),
+			),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
 		});
@@ -69,6 +77,7 @@ export async function handleSpeech(bootOpts: AuthGatewayRouteOptions, req: Reque
 			requestId,
 			costUsd: result.usage.cost.total,
 			startedAt,
+			credentialId: served.credentialId,
 		});
 		for (const name in responseHeaders) response.headers.set(name, responseHeaders[name]);
 		return response;

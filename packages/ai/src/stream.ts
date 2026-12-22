@@ -1021,6 +1021,7 @@ function streamSimpleRequest<TApi extends Api>(
 							terminalEvent: event,
 						};
 					}
+					if (!emittedReplayUnsafeEvent && event.type !== "error") credential?.onServed?.();
 					flushBuffered();
 					emittedReplayUnsafeEvent = true;
 					outer.push(event);
@@ -1031,6 +1032,9 @@ function streamSimpleRequest<TApi extends Api>(
 					const result = await inner.result();
 					if (credentialId !== undefined) result.credentialId = credentialId;
 					tagWithheldTier(result);
+					if (!emittedReplayUnsafeEvent && result.stopReason !== "error" && result.stopReason !== "aborted") {
+						credential?.onServed?.();
+					}
 					outer.end(result);
 				}
 			} catch (error) {

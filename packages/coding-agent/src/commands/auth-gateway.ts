@@ -33,6 +33,10 @@ export default class AuthGateway extends Command {
 		"trust-proxy-headers": Flags.boolean({
 			description: "Trust forwarded peer IP headers from a reverse proxy (serve); off by default.",
 		}),
+		"expose-credential-id": Flags.boolean({
+			description:
+				"Name the credential that served each response in `x-omp-credential-id` (serve); off by default because every client can then see which account answered.",
+		}),
 		clients: Flags.string({
 			description:
 				"JSON file of scoped client tokens (serve), each limited to its own models and broker accounts; re-read while serving",
@@ -49,6 +53,7 @@ export default class AuthGateway extends Command {
 		"# Boot on a non-default port\n  omp auth-gateway serve --bind=127.0.0.1:4000",
 		'# Call a configured role (`modelRoles.smol`) through a running serve gateway\n  curl http://127.0.0.1:4000/v1/chat/completions -H \'Content-Type: application/json\' -d \'{"model":"@smol","messages":[{"role":"user","content":"hi"}]}\'',
 		"# Trust client IP headers from a trusted reverse proxy\n  omp auth-gateway serve --trust-proxy-headers",
+		"# Tell clients which stored credential served each response\n  omp auth-gateway serve --expose-credential-id",
 		"# Print the gateway bearer token (creates one on first run)\n  omp auth-gateway token",
 		"# Rotate the gateway bearer token\n  omp auth-gateway token --regenerate",
 		"# Run on loopback without any bearer (anyone on this host can call)\n  omp auth-gateway serve --no-auth",
@@ -73,6 +78,7 @@ export default class AuthGateway extends Command {
 				regenerate: flags.regenerate,
 				noAuth: flags["no-auth"],
 				trustProxyHeaders: flags["trust-proxy-headers"],
+				exposeCredentialId: flags["expose-credential-id"],
 				strict: flags.strict,
 				clients: flags.clients,
 			},

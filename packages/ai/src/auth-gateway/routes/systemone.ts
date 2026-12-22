@@ -25,6 +25,7 @@ import {
 	gatewayRequestLogFields,
 	recordGatewayUsage,
 	resolveGatewayApiKey,
+	ServedCredential,
 } from "../dispatch";
 import {
 	beginGatewayJsonRequest,
@@ -90,12 +91,15 @@ export async function handleSystemOne(
 		...gatewayRequestLogFields(bootOpts, apiKey),
 	});
 
+	const served = new ServedCredential(bootOpts);
 	try {
 		// Registered models carry their configured headers (Copilot API identity, models.yml
 		// overrides) only behind `resolveHeaders`; chat routes resolve them in `stream`.
 		const { headers } = await withResolvedHeaders(model, controller.signal);
 		const judge = createNativeJudge(model, {
-			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "systemone", peer),
+			apiKey: served.track(
+				buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "systemone", peer),
+			),
 			headers,
 			fetch: bootOpts.fetch,
 		});
@@ -114,7 +118,16 @@ export async function handleSystemOne(
 		const body = systemOne.encodeResponse(result);
 		if (result.usage.cost.total === 0) calculateCost(model, result.usage);
 		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
-		return json(200, body, gatewayResponseHeaders(model, { requestId, costUsd: result.usage.cost.total, startedAt }));
+		return json(
+			200,
+			body,
+			gatewayResponseHeaders(model, {
+				requestId,
+				costUsd: result.usage.cost.total,
+				startedAt,
+				credentialId: served.credentialId,
+			}),
+		);
 	} catch (error) {
 		if (controller.signal.aborted) return aborted();
 		const message = error instanceof Error ? error.message : String(error);

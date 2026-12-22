@@ -77,6 +77,12 @@ export interface ResolvedApiKey {
 	 * without the tier instead of provoking a rejection.
 	 */
 	serviceTierUnavailable?: boolean;
+	/**
+	 * Called when a request sent with this bearer produced the response the
+	 * caller gets, never for an attempt the driver retried or failed. A stream
+	 * calls it at the first event it can no longer replay on another credential.
+	 */
+	onServed?: () => void;
 }
 
 export type ApiKeyResolution = string | ResolvedApiKey | undefined;
@@ -428,9 +434,18 @@ export async function withAuth<T>(
 
 	const resolver = key;
 	const signal = opts?.signal;
+	let resolved: ApiKeyResolution;
+	const onResolved = (next: ApiKeyResolution): void => {
+		resolved = next;
+	};
+	const attemptResolved = async (bearer: string): Promise<T> => {
+		const result = await attempt(bearer);
+		if (typeof resolved === "object") resolved.onServed?.();
+		return result;
+	};
 	let initialKey: string | undefined;
 	try {
-		initialKey = await resolveApiKeyOnce(resolver, signal);
+		initialKey = await resolveApiKeyOnce(resolver, signal, onResolved);
 	} catch (error) {
 		// A resolver that deliberately reports a missing key keeps that type.
 		if (error instanceof AIError.MissingApiKeyError) throw error;
@@ -447,7 +462,7 @@ export async function withAuth<T>(
 	let lastError: unknown;
 	let reportedError: unknown;
 	try {
-		return await attempt(initialKey);
+		return await attemptResolved(initialKey);
 	} catch (error) {
 		if (!isAuthError(error)) throw error;
 		lastError = error;
@@ -455,10 +470,10 @@ export async function withAuth<T>(
 	}
 
 	while (true) {
-		const nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal);
+		const nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal, onResolved);
 		if (nextKey === undefined) break;
 		try {
-			return await attempt(nextKey);
+			return await attemptResolved(nextKey);
 		} catch (error) {
 			if (!isAuthError(error)) throw error;
 			lastError = error;

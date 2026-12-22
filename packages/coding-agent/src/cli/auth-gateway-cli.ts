@@ -10,7 +10,7 @@
  * (device-bound providers), exactly as the CLI sees them.
  *
  * Sub-verbs:
- *   - `serve [--bind=…] [--trust-proxy-headers] [--clients=<file>]` — boots the gateway against the configured broker.
+ *   - `serve [--bind=…] [--trust-proxy-headers] [--expose-credential-id] [--clients=<file>]` — boots the gateway against the configured broker.
  *   - `stdio` — serves the same routes as JSON lines on stdin/stdout with this omp's own credentials
  *     and model roles (`auth-gateway-stdio.ts`).
  *   - `token` / `token --regenerate` — manages the gateway bearer token file.
@@ -66,6 +66,8 @@ export interface AuthGatewayCommandArgs {
 		bind?: string;
 		regenerate?: boolean;
 		trustProxyHeaders?: boolean;
+		/** `serve`: name the credential that served each response in `x-omp-credential-id`. */
+		exposeCredentialId?: boolean;
 		/**
 		 * Disable bearer-token auth on inbound requests. Useful when the gateway
 		 * is bound to loopback (the default `127.0.0.1:4000`) and you don't want
@@ -407,6 +409,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		bind,
 		bearerTokens: gatewayToken ? [gatewayToken] : [],
 		trustProxyHeaders: flags.trustProxyHeaders,
+		exposeCredentialId: flags.exposeCredentialId,
 		version: VERSION,
 		// `@role` ids read `modelRoles` / `retry.fallbackChains` from `settings` per request.
 		resolveModel: (id, options) => resolveGatewayModel(id, index, options, settings),

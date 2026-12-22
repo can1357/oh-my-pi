@@ -21,6 +21,7 @@ import { classifyGatewayError, type GatewayErrorClassification } from "../error/
 import { getProviderDefinition } from "../registry";
 import {
 	type Api,
+	type AssistantMessageEventStream,
 	type FetchImpl,
 	type Model,
 	type ServiceTier,
@@ -67,6 +68,12 @@ export interface AuthGatewayRouteOptions {
 	/** Upstream transport for every provider call; defaults to global `fetch`. Test seam. */
 	fetch?: FetchImpl;
 	/**
+	 * Name the stored credential that served each translated inference response
+	 * in `x-omp-credential-id`. It tells every client which account answered,
+	 * so it is off by default.
+	 */
+	exposeCredentialId?: boolean;
+	/**
 	 * The scoped client that sent this request, set per request by the HTTP
 	 * server: it narrows `resolveModel` / `listModels`, and every credential
 	 * lookup below resolves under its {@link AuthGatewayClientScope.credentialSessionId}.
@@ -106,6 +113,66 @@ export function normalizeClientSessionKey(clientKey: string | undefined): string
 export function resolveGatewayAccount(resolved: ResolvedApiKey): string {
 	if (resolved.credentialId !== undefined) return `credential:${resolved.credentialId}`;
 	return `key:${Bun.hash(resolved.apiKey).toString(36)}`;
+}
+
+/**
+ * How long a streaming response holds its headers for the serving credential.
+ * Matches the keepalive interval of the SSE encoders that send one: no
+ * keepalive can go out until the headers have.
+ */
+const SERVED_CREDENTIAL_HOLD_MS = 15_000;
+
+/**
+ * Follows which credential served one gateway request, for the opt-in
+ * `x-omp-credential-id` header. The credential a request starts on is not
+ * enough: the retry drivers may rotate to a sibling before one answers.
+ */
+export class ServedCredential {
+	readonly #enabled: boolean;
+	readonly #answered = Promise.withResolvers<void>();
+	#served: { credentialId: number | undefined } | undefined;
+
+	constructor(opts: Pick<AuthGatewayRouteOptions, "exposeCredentialId">) {
+		this.#enabled = opts.exposeCredentialId === true;
+	}
+
+	/** `resolver`, reporting here which of its credentials served; unchanged while the header is off. */
+	track(resolver: ApiKeyResolver): ApiKeyResolver {
+		if (!this.#enabled) return resolver;
+		return async ctx => {
+			const resolved = await resolver(ctx);
+			if (typeof resolved !== "object") return resolved;
+			return { ...resolved, onServed: () => this.#record(resolved.credentialId) };
+		};
+	}
+
+	#record(credentialId: number | undefined): void {
+		// Chunks of a split judgment, or a turn continued after a reasoning loop,
+		// may be served by different credentials: no single id is true of those.
+		const same = this.#served === undefined || this.#served.credentialId === credentialId;
+		this.#served = { credentialId: same ? credentialId : undefined };
+		this.#answered.resolve();
+	}
+
+	/** The credential that served the request; `undefined` when none did, it has no id, or several did. */
+	get credentialId(): number | undefined {
+		return this.#served?.credentialId;
+	}
+
+	/**
+	 * Wait until a stream is committed to a credential, so its headers can name
+	 * it. Gives up when the turn ends unserved or after
+	 * {@link SERVED_CREDENTIAL_HOLD_MS}; the header is then left out.
+	 */
+	async waitForStream(events: AssistantMessageEventStream): Promise<void> {
+		const { promise: expired, resolve: expire } = Promise.withResolvers<void>();
+		const timer = setTimeout(expire, SERVED_CREDENTIAL_HOLD_MS);
+		try {
+			await Promise.race([this.#answered.promise, expired, events.result().catch(() => {})]);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
 }
 
 /** Who sent a request and which stored credential it started on, for the `auth-gateway request` log line. */
