@@ -467,6 +467,48 @@ describe("workpool yields under the forced last reminder", () => {
 		expect((await send("b")).isError).toBe(false);
 	});
 
+	it("waits for a sibling still in its hook when another sibling is accepted", async () => {
+		const bReserved = Promise.withResolvers<void>();
+		const cReserved = Promise.withResolvers<void>();
+		const aReserved = Promise.withResolvers<void>();
+		const bRetired = Promise.withResolvers<void>();
+		class SignalRetire extends ScriptedYield {
+			override retireReservationOwners(id?: string): void {
+				super.retireReservationOwners(id);
+				if (id === "b") bRetired.resolve();
+			}
+		}
+		const script: YieldScript = {
+			before: id => (id === "a" ? Promise.all([bReserved.promise, cReserved.promise]).then(() => {}) : undefined),
+			reserved: id => {
+				if (id === "a") aReserved.resolve();
+				if (id === "b") bReserved.resolve();
+				if (id === "c") cReserved.resolve();
+			},
+			hook: async (id, result) => {
+				if (id === "b") await aReserved.promise;
+				if (id !== "c") return result;
+				await bRetired.promise;
+				// Lets a wrongly woken `a` finish first.
+				await Bun.sleep(10);
+				return { ...result, isError: true };
+			},
+		};
+		const { requests } = await runForced(
+			3,
+			[
+				[
+					yieldCall("a", { key: 1, data: "one" }),
+					yieldCall("b", { key: 2, data: "two" }),
+					yieldCall("c", { key: 3, data: "three" }),
+				],
+				[yieldCall("d", { key: 3, data: "three" })],
+			],
+			tools => new SignalRetire(tools, script),
+		);
+		expect(requests).toBe(2);
+	});
+
 	it("completes the pool from a bridged yield while another bridged yield is still in its hook", async () => {
 		// Cursor runs read-only tools such as yield at the same time and gives them no call context.
 		const aHook = Promise.withResolvers<void>();
@@ -498,6 +540,80 @@ describe("workpool yields under the forced last reminder", () => {
 		aHook.resolve();
 		await first;
 		expect(second.details).toMatchObject({ complete: true });
+	});
+
+	it.each([
+		["by the tool", false],
+		["before it reaches the tool", true],
+	])(
+		"keeps an accepted key reserved when a bridged call sent again under the same id is refused %s",
+		async (_where, blocked) => {
+			class BlockRepeat extends YieldTool {
+				#runs = 0;
+				override async execute(...args: Parameters<YieldTool["execute"]>) {
+					if (blocked && args[0] === "a" && ++this.#runs === 2) throw new Error("blocked by a tool_call hook");
+					return super.execute(...args);
+				}
+			}
+			const owner: { session?: AgentSession } = {};
+			const yieldTool = new BlockRepeat(toolSession(owner, 2));
+			const { session } = harness.create({ tools: [yieldTool], agent: { getToolContext: toolContext } });
+			owner.session = session;
+			const handlers = new CursorExecHandlers({
+				cwd: harness.cwd,
+				tools: new Map([["yield", yieldTool]]),
+				emitEvent: event => session.agent.emitExternalEvent(event),
+			});
+			const send = (toolCallId: string, key: number) =>
+				handlers.mcp({
+					name: "yield",
+					toolName: "yield",
+					providerIdentifier: "pi-agent",
+					toolCallId,
+					args: { key, data: "one" },
+					rawArgs: {},
+				});
+			expect((await send("a", 1)).isError).toBe(false);
+			expect((await send("a", 1)).isError).toBe(true);
+			expect((await send("b", 1)).isError).toBe(true);
+		},
+	);
+
+	it("keeps a key reserved when its bridged call is sent again while the first is still in its hook", async () => {
+		const reserved = Promise.withResolvers<void>();
+		const hook = Promise.withResolvers<void>();
+		class HoldFirst extends YieldTool {
+			override async execute(...args: Parameters<YieldTool["execute"]>) {
+				const result = await super.execute(...args);
+				reserved.resolve();
+				await hook.promise;
+				return result;
+			}
+		}
+		const owner: { session?: AgentSession } = {};
+		const yieldTool = new HoldFirst(toolSession(owner, 2));
+		const { session } = harness.create({ tools: [yieldTool], agent: { getToolContext: toolContext } });
+		owner.session = session;
+		const handlers = new CursorExecHandlers({
+			cwd: harness.cwd,
+			tools: new Map([["yield", yieldTool]]),
+			emitEvent: event => session.agent.emitExternalEvent(event),
+		});
+		const send = (toolCallId: string) =>
+			handlers.mcp({
+				name: "yield",
+				toolName: "yield",
+				providerIdentifier: "pi-agent",
+				toolCallId,
+				args: { key: 1, data: "one" },
+				rawArgs: {},
+			});
+		const first = send("a");
+		await reserved.promise;
+		expect((await send("a")).isError).toBe(true);
+		hook.resolve();
+		expect((await first).isError).toBe(false);
+		expect((await send("b")).isError).toBe(true);
 	});
 
 	function toolContext(toolCall?: ToolCallContext): AgentToolContext {
