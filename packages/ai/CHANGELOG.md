@@ -7,13 +7,13 @@
 - `/login fireworks-nexus` signs in to a Fireworks Nexus plan, and `omp usage` shows its 5-hour and monthly limits ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 - Added the `ollama-systemone` judgment API for decision models on Ollama and Ollama Cloud, with image support ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
 - Added `groupResetCreditsByClears`, which groups an account's spendable saved-reset credits by the limits they clear ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix)).
-- Claude Code's auto mode keeps its server-side safety review behind the auth gateway: `/v1/messages` sends `safeguards` to Anthropic with the caller's `anthropic-beta` value for it, for scoped clients too, and returns `safeguard_results` unchanged.
+- Claude Code's auto mode keeps its server-side safety review behind the auth gateway: `/v1/messages` sends `safeguards` to Anthropic with the caller's `anthropic-beta` value for it, for scoped clients too, and returns `safeguard_results` unchanged ([#23892](https://github.com/can1357/oh-my-pi/pull/23892) by [@beomsik-primepoint](https://github.com/beomsik-primepoint)).
 
 ### Fixed
 
 - Devin's SWE-2.1, SWE-2 and SWE-2 Flash stay selectable on Pro, Max and Teams plans after the daily or weekly quota is spent, and a quota refused on a metered model no longer blocks them ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix)).
 - `resets.redeem` no longer spends the Claude grant offered next when the target names no credit and the account holds grants that clear different limits; it returns `credit_choice_required` and spends nothing ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix)).
-- Fixed the auth gateway answering HTTP 502 to a non-streaming request the provider refused with HTTP 400.
+- Fixed the auth gateway answering HTTP 502 to a non-streaming request the provider refused with HTTP 400 ([#23892](https://github.com/can1357/oh-my-pi/pull/23892) by [@beomsik-primepoint](https://github.com/beomsik-primepoint)).
 
 ## [19.8.9] - 2026-12-22
 
