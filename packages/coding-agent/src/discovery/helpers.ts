@@ -1035,6 +1035,40 @@ export function parseClaudePluginsRegistry(content: string): ClaudePluginsRegist
 	return data;
 }
 
+const projectWalkCache = new WeakMap<
+	LoadContext,
+	{ cwd: string; home: string; repoRoot: string | null; dirs: readonly string[] }
+>();
+/**
+ * Project walk for third-party config dirs (`.agent[s]/`, `.claude/`): `ctx.cwd` and its
+ * ancestors, closest first, through `ctx.repoRoot` (or `ctx.home` without a repo).
+ *
+ * Home itself is skipped: its config dirs are user-level. Comparisons are canonical, so a
+ * `$HOME` reached through a symlink (`/home -> /var/home`) still matches a realpath cwd
+ * (issues #1116, #23128).
+ */
+export function getProjectWalkDirs(ctx: LoadContext): readonly string[] {
+	// Every provider and capability walks the same ancestors; each step realpaths, so walk once per context.
+	const cached = projectWalkCache.get(ctx);
+	if (cached && cached.cwd === ctx.cwd && cached.home === ctx.home && cached.repoRoot === ctx.repoRoot) {
+		return cached.dirs;
+	}
+	const home = normalizePathForComparison(ctx.home);
+	const stop = normalizePathForComparison(ctx.repoRoot ?? ctx.home);
+	const dirs: string[] = [];
+	let current = ctx.cwd;
+	while (true) {
+		const here = normalizePathForComparison(current);
+		if (here !== home) dirs.push(current);
+		if (here === stop) break;
+		const parent = path.dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	projectWalkCache.set(ctx, { cwd: ctx.cwd, home: ctx.home, repoRoot: ctx.repoRoot, dirs });
+	return dirs;
+}
+
 /** Project discovery never examines home or shared temporary roots, or their ancestors. */
 export function getProjectDiscoveryCeilings(): ReadonlySet<string> {
 	const ceilings = new Set<string>();
