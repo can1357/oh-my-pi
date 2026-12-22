@@ -14,6 +14,7 @@
  *   a sibling account or an API key; an empty list allows no account. When
  *   present, it is also a provider allow-list: a provider it omits is refused,
  *   so a binding can never be bypassed through another provider's accounts.
+ * - `usage`: `true` lets the client read `GET /v1/usage`, limited to the providers and accounts above.
  *
  * Chat routes drop a client's attribution, billing and transport options,
  * upstream headers included (the `gateway` tier in `caller-options.ts`). The
@@ -26,7 +27,6 @@
  * under a new session; requests the old version admitted keep resolving under
  * the old restriction until they finish, and only then is it lifted. A
  * version's requests share that session's account pin.
- * - `usage`: `true` lets the client read `GET /v1/usage`, limited to the providers and accounts above.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SessionRestrictionLease, SessionsApi } from "../auth/types";
@@ -99,7 +99,7 @@ function invalid(where: string, problem: string): Error {
 
 /**
  * Parse a clients file: a JSON object mapping each client name to
- * `{ tokenSha256, models?, accounts? }`. Any malformed entry or unknown field
+ * `{ tokenSha256, models?, accounts?, usage? }`. Any malformed entry or unknown field
  * rejects the whole file, since a misspelled `models` would otherwise allow
  * every model. Errors name the offending field, never its value.
  */

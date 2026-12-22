@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -17,6 +17,49 @@ const reportText = (reports: UsageReport[], extra: object = {}) =>
 			...extra,
 		},
 	} as never);
+const gatewaySession = (baseUrl: string) => ({
+	settings: Settings.isolated({ "usage.refreshInterval": "5m" }),
+	modelRegistry: {
+		authStorage: {} as never,
+		getAuthGatewayEndpoints: async () => [{ baseUrl, token: "t", providers: ["anthropic"] }],
+	},
+	fetchUsageReports: async (): Promise<UsageReport[]> => [{ provider: "zai", fetchedAt: 1, limits: [] }],
+});
+
+describe("requestUsageReports with an auth gateway", () => {
+	it("appends the gateway's reports to the local ones", async () => {
+		using server = Bun.serve({
+			port: 0,
+			fetch: () => Response.json({ generatedAt: 1, reports: [{ provider: "anthropic", fetchedAt: 1, limits: [] }] }),
+		});
+		const warnings: string[] = [];
+		const reports = await requestUsageReports(gatewaySession(server.url.href), message => warnings.push(message));
+		expect(reports?.map(report => report.provider)).toEqual(["zai", "anthropic"]);
+		expect(warnings).toEqual([]);
+	});
+
+	it("keeps the local reports and says why when the gateway fails, without echoing control characters", async () => {
+		using server = Bun.serve({ port: 0, fetch: () => new Response("\x1b[2Jdenied\nhere", { status: 403 }) });
+		const warnings: string[] = [];
+		const reports = await requestUsageReports(gatewaySession(server.url.href), message => warnings.push(message));
+		expect(reports?.map(report => report.provider)).toEqual(["zai"]);
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("denied here");
+		expect(warnings[0]).toContain('"usage": true');
+		expect(warnings[0]).not.toContain("\x1b");
+		expect(warnings[0]).not.toContain("\n");
+	});
+
+	it("stops waiting for a hung gateway long before the fetch's own timeout", async () => {
+		const timeout = AbortSignal.timeout.bind(AbortSignal);
+		using _spy = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => timeout(ms === 10_000 ? 20 : ms));
+		using server = Bun.serve({ port: 0, fetch: () => Promise.withResolvers<Response>().promise });
+		const warnings: string[] = [];
+		const reports = await requestUsageReports(gatewaySession(server.url.href), message => warnings.push(message));
+		expect(reports?.map(report => report.provider)).toEqual(["zai"]);
+		expect(warnings).toHaveLength(1);
+	}, 2_000);
+});
 
 describe("requestUsageReports", () => {
 	it("drops cached reports before a user-requested read only when polling is off", async () => {

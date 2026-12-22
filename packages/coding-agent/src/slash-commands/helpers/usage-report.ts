@@ -20,29 +20,38 @@ import { formatRemainingOnlyTotal } from "./usage-amounts";
 import type { Settings } from "../../config/settings";
 import { usageRefreshIntervalMs } from "../../config/model-settings";
 import type { ModelRegistry } from "../../config/model-registry";
-import { fetchGatewayUsageReports } from "../../session/gateway-usage";
+import { fetchGatewayUsageReports, formatGatewayUsageFailure } from "../../session/gateway-usage";
+
+/** How long an interactive read waits for a gateway before showing the local accounts alone. */
+const GATEWAY_USAGE_WAIT_MS = 10_000;
 
 /**
  * Usage reports for a user who asked for them (`/usage`, the dashboard's refresh). With
  * `usage.refreshInterval` off, cached reports are dropped first so the read reaches the endpoint.
  * Reports from the auth gateways the pi-native providers ride are appended; the session's own
- * snapshot (which drives auto-reset sweeps) stays local.
+ * snapshot (which drives auto-reset sweeps) stays local. A failing gateway is logged and reported
+ * to `onGatewayWarning`.
  */
-export async function requestUsageReports(session: {
-	settings: Settings;
-	modelRegistry: Pick<ModelRegistry, "authStorage" | "getAuthGatewayEndpoints">;
-	fetchUsageReports(): Promise<UsageReport[] | null>;
-}): Promise<UsageReport[] | null> {
+export async function requestUsageReports(
+	session: {
+		settings: Settings;
+		modelRegistry: Pick<ModelRegistry, "authStorage" | "getAuthGatewayEndpoints">;
+		fetchUsageReports(): Promise<UsageReport[] | null>;
+	},
+	onGatewayWarning?: (message: string) => void,
+): Promise<UsageReport[] | null> {
 	if (usageRefreshIntervalMs(session.settings) === null) await session.modelRegistry.authStorage.usage.invalidate();
 	const [local, gateway] = await Promise.all([
 		session.fetchUsageReports(),
-		fetchGatewayUsageReports(session.modelRegistry, (endpoint, error) => {
-			logger.warn("Auth gateway usage unavailable", {
-				baseUrl: endpoint.baseUrl,
-				providers: endpoint.providers,
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}),
+		fetchGatewayUsageReports(
+			session.modelRegistry,
+			(endpoint, error) => {
+				const message = formatGatewayUsageFailure(endpoint, error);
+				logger.warn(message);
+				onGatewayWarning?.(message);
+			},
+			AbortSignal.timeout(GATEWAY_USAGE_WAIT_MS),
+		),
 	]);
 	if (gateway.length === 0) return local;
 	return [...(local ?? []), ...gateway];
@@ -189,12 +198,17 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 		fetchUsageReports?: () => Promise<UsageReport[] | null>;
 		getUsageReportingModelSelectors?: (reports: readonly UsageReport[]) => string[];
 	};
+	const warnings: string[] = [];
+	const withWarnings = (text: string): string => (warnings.length > 0 ? `${text}\n\n${warnings.join("\n")}` : text);
 	if (provider.fetchUsageReports) {
-		const reports = await requestUsageReports({
-			settings: runtime.session.settings,
-			modelRegistry: runtime.session.modelRegistry,
-			fetchUsageReports: provider.fetchUsageReports.bind(provider),
-		});
+		const reports = await requestUsageReports(
+			{
+				settings: runtime.session.settings,
+				modelRegistry: runtime.session.modelRegistry,
+				fetchUsageReports: provider.fetchUsageReports.bind(provider),
+			},
+			message => warnings.push(message),
+		);
 		const currentProvider = runtime.session.model?.provider;
 		const unavailable =
 			currentProvider === "google-ai-ultra" && !reports?.some(report => report.provider === currentProvider)
@@ -212,25 +226,29 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 				usageModelSelectors,
 			);
 			const text = unavailable ? `${report}\n\n${unavailable}` : report;
-			return sessionAiuLines.length > 0 ? `${text}\n\nSession spend\n${sessionAiuLines.join("\n")}` : text;
+			return withWarnings(
+				sessionAiuLines.length > 0 ? `${text}\n\nSession spend\n${sessionAiuLines.join("\n")}` : text,
+			);
 		}
-		if (unavailable) return unavailable;
+		if (unavailable) return withWarnings(unavailable);
 	}
 
 	const stats = runtime.session.sessionManager.getUsageStatistics();
 	const orchestrationTokens = stats.orchestrationInput + stats.orchestrationOutput + stats.orchestrationCacheRead;
-	return [
-		"Usage",
-		`Input tokens: ${stats.input}`,
-		`Output tokens: ${stats.output}`,
-		`Cache read tokens: ${stats.cacheRead}`,
-		`Cache write tokens: ${stats.cacheWrite}`,
-		`Total tokens: ${stats.totalTokens}`,
-		...(orchestrationTokens > 0 ? [`Orchestration tokens: ${orchestrationTokens}`] : []),
-		`Premium requests: ${stats.premiumRequests}`,
-		...sessionAiuLines,
-		`Cost: $${stats.cost.toFixed(6)}`,
-	].join("\n");
+	return withWarnings(
+		[
+			"Usage",
+			`Input tokens: ${stats.input}`,
+			`Output tokens: ${stats.output}`,
+			`Cache read tokens: ${stats.cacheRead}`,
+			`Cache write tokens: ${stats.cacheWrite}`,
+			`Total tokens: ${stats.totalTokens}`,
+			...(orchestrationTokens > 0 ? [`Orchestration tokens: ${orchestrationTokens}`] : []),
+			`Premium requests: ${stats.premiumRequests}`,
+			...sessionAiuLines,
+			`Cost: $${stats.cost.toFixed(6)}`,
+		].join("\n"),
+	);
 }
 
 /** The session's AI credits (own calls plus subagent tree), when any call reported or missed a charge. */

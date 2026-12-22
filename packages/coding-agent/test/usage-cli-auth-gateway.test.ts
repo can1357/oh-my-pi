@@ -98,3 +98,47 @@ test("omp usage warns, rather than fails, when the gateway refuses the client to
 	expect(out.stderr).toContain("usage unavailable");
 	expect(out.stderr).toContain('"usage": true');
 });
+
+const REMOTE_PROVIDERS = ["anthropic", "openai-codex", "github-copilot"];
+
+/** Replaces the stub with one that answers every bearer with all of {@link REMOTE_PROVIDERS}. */
+async function serveEveryProvider(): Promise<void> {
+	await server!.stop(true);
+	server = Bun.serve({
+		port: 0,
+		fetch: () =>
+			Response.json({
+				generatedAt: Date.now(),
+				reports: REMOTE_PROVIDERS.map(provider => ({
+					provider,
+					fetchedAt: Date.now(),
+					limits: [],
+					resetCredits: { availableCount: 1 },
+				})),
+			}),
+	});
+}
+
+test("keeps only the providers routed through the gateway, without its saved resets", async () => {
+	await serveEveryProvider();
+	await Bun.write(
+		tmp.join("models.yml"),
+		Bun.YAML.stringify({
+			providers: { anthropic: { baseUrl: server!.url.href, apiKey: CLIENT_TOKEN, transport: "pi-native" } },
+		}),
+	);
+	const { reports } = await runUsageJson<UsageOutput>({ noExtensions: true });
+	expect(reports.map(report => report.provider)).toEqual(["anthropic"]);
+	expect(reports[0]).not.toHaveProperty("resetCredits");
+});
+
+test("lists each account once when providers reach one gateway with different bearers", async () => {
+	await serveEveryProvider();
+	const provider = (apiKey: string) => ({ baseUrl: server!.url.href, apiKey, transport: "pi-native" });
+	await Bun.write(
+		tmp.join("models.yml"),
+		Bun.YAML.stringify({ providers: { anthropic: provider("one"), "openai-codex": provider("two") } }),
+	);
+	const { reports } = await runUsageJson<UsageOutput>({ noExtensions: true });
+	expect(reports.map(report => report.provider).sort()).toEqual(["anthropic", "openai-codex"]);
+});

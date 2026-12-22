@@ -1040,11 +1040,14 @@ export class CommandController {
 				return;
 			}
 			try {
-				usageReports = await requestUsageReports({
-					settings: this.ctx.session.settings,
-					modelRegistry: this.ctx.session.modelRegistry,
-					fetchUsageReports: provider.fetchUsageReports.bind(provider),
-				});
+				usageReports = await requestUsageReports(
+					{
+						settings: this.ctx.session.settings,
+						modelRegistry: this.ctx.session.modelRegistry,
+						fetchUsageReports: provider.fetchUsageReports.bind(provider),
+					},
+					message => this.ctx.showWarning(message),
+				);
 			} catch (error) {
 				this.ctx.showError(`Failed to fetch usage data: ${error instanceof Error ? error.message : String(error)}`);
 			}
