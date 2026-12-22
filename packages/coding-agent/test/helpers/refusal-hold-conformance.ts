@@ -2606,7 +2606,7 @@ export class Conformance {
 		const sessionFile = this.session.sessionFile;
 		const event: Extract<Event, { type: "transcript-reset" }> = {
 			type: "transcript-reset",
-			kind: navigation ? "navigate-tree" : kind,
+			kind: (navigation ? "navigate-tree" : kind) as Extract<Event, { type: "transcript-reset" }>["kind"],
 			keep,
 			history,
 			...(recordHistory.length > history.length ? { recordHistory } : {}),
@@ -3088,10 +3088,11 @@ export class Conformance {
 				this.#openUnscoped(op, false);
 				this.#apply({
 					type: "refusal",
+					kind: "terminal",
+					...(failure === MEMORY_REFUSAL ? { id: this.#newRefusalId() } : { accepted: false }),
 					source: "memory",
 					target: "side",
 					sideId: op.id,
-					...(failure === MEMORY_REFUSAL ? {} : { accepted: false }),
 				});
 			} else if (!scope && failure instanceof CompactionCancelledError && this.#dispose?.begun !== undefined) {
 				// Dispose cancelled it before its entry: the operation opens unscoped,
@@ -3703,7 +3704,8 @@ export class Conformance {
 			return context;
 		});
 		agent.addBeforeModelCallHook((signal, _context, onRefusal) => this.#beforeModelCall(signal, onRefusal));
-		agent.addBeforeQueuedMessageDequeueHook((_signal, onRefusal) => this.#beforeDequeue(onRefusal));
+		// The Agent's one caller of these hooks always passes a refusal callback (agent.ts 1444).
+		agent.addBeforeQueuedMessageDequeueHook((_signal, onRefusal) => this.#beforeDequeue(onRefusal!));
 		vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementation(
 			async (signal, _confirmer, onDenial) => {
 				const usageHold = this.#usageHold;
@@ -8464,7 +8466,7 @@ export class Conformance {
 
 	/** The messages persisted entries record: messages, custom messages, compaction and branch summaries. */
 	#entryMessages(entries: readonly SessionEntry[]): { role: string }[] {
-		return entries.flatMap(entry => {
+		return entries.flatMap<{ role: string; content?: unknown; summary?: unknown }>(entry => {
 			if (entry.type === "message") return [entry.message];
 			if (entry.type === "custom_message") return [{ role: "custom", content: entry.content }];
 			if (entry.type === "compaction") return [{ role: "compactionSummary", summary: entry.summary }];

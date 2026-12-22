@@ -884,6 +884,18 @@ describe("reload aliases across a live navigation", () => {
 	});
 });
 
+// A manual compaction refused at its memory check writes no entry: its refusal reaches the model as the side
+// operation's terminal refusal, with an identity once the session accepted it.
+describe("memory-refused compaction", () => {
+	it("enter prompt,answer done,arm memory,side compact", async () => {
+		const c = await namedOrder("enter prompt,answer done,arm memory,side compact");
+		expect(failurePoint(c)).toBe("none");
+		expect(observed(c).filter(event => event.type === "refusal")).toEqual([
+			{ type: "refusal", kind: "terminal", id: "f1", source: "memory", target: "side", sideId: "op01" },
+		]);
+	});
+});
+
 /**
  * Plays `prefix`, then `reset new` aborts the open call while disconnected; with `text` the call first streams a
  * text-only partial and stays open ({@link Conformance.openTextReply}).
