@@ -16,8 +16,10 @@
 - Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
 - In `eval`, `commit` names the branch a commit went to. After a switch it named the branch of the draft ([#25363](https://github.com/can1357/oh-my-pi/pull/25363) by [@alphastorm](https://github.com/alphastorm)).
 - Coming back to a long session after a break no longer cuts what you typed out of the context. In your older messages only large fenced or XML blocks are cut, and your newest message loses one only when you run `/shake`, `/compact shake` or `/compact spotlight`, or when the usual compaction doesn't free enough room ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
+
 ### Added
 
+- Added `local/gigaam-v4-ru-en` for local dictation in Russian and English, with punctuation, from a download of about 250 MB ([#22958](https://github.com/can1357/oh-my-pi/pull/22958) by [@mttzzz](https://github.com/mttzzz)).
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
 
 ### Fixed
