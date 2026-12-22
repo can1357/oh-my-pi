@@ -14,6 +14,7 @@
 - The `slow` and `advisor` roles now default to GPT-6.3 Astra on Codex logins, and to GPT-6.2 Sol instead of GPT-5.6 Sol elsewhere. Both try Kimi K3.1 Pro before K3.
 - The `slow` role now tries Claude Opus 5.6 before Fable 5.2. `advisor` still prefers Fable 5.2, so on Claude-only logins it reviews with a different model than the default Opus 5.6.
 - The `smol` role now uses GPT-6 Luna instead of GPT-5.3 Codex Spark on OpenAI API keys and instead of GPT-5.6 Luna on Codex, and tries Gemini 3.5 Flash-Lite instead of 3.1 Flash-Lite.
+- Mistral now lists only the chat models returned for your key after a successful refresh. Offline, it uses the last roster for that key, even after it expires, or the bundled catalog if no roster is cached ([#23351](https://github.com/can1357/oh-my-pi/pull/23351) by [@wtfsayo](https://github.com/wtfsayo)).
 
 ## [19.8.9] - 2026-12-22
 
@@ -90,11 +91,6 @@
 
 - Requests through local proxies now time out if the upstream never responds. Only local serving engines still wait indefinitely for the first event ([#22092](https://github.com/can1357/oh-my-pi/pull/22092) by [@abilliontokens](https://github.com/abilliontokens)).
 - LiteLLM’s reported USD cost now takes precedence over static model pricing, including when LiteLLM reports a zero-cost request ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
-- Mistral now lists only the chat models returned for your key after a successful refresh. Offline, it uses the last roster for that key or the bundled catalog. The default is now `mistral-medium-latest`.
-
-- Mistral now lists only the chat models returned for your key after a successful refresh. Offline, it uses the last roster for that key or the bundled catalog. The default is now `mistral-medium-latest` ([#23351](https://github.com/can1357/oh-my-pi/pull/23351) by [@wtfsayo](https://github.com/wtfsayo)).
-- Mistral now lists only the chat models returned for your key after a successful refresh. Offline, it uses the last roster for that key, even after it expires, or the bundled catalog if no roster is cached ([#23351](https://github.com/can1357/oh-my-pi/pull/23351) by [@wtfsayo](https://github.com/wtfsayo)).
-- LiteLLM's reported USD cost now takes precedence over static model pricing, including for free requests ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 
 ## [19.8.2] - 2026-12-18
 
