@@ -43,7 +43,7 @@ import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
 import type { DroppedPrompt } from "../../session/agent-session-types";
-import { cfgBtwInject } from "../settings";
+import { cfgBtwInject, cfgSteeringTarget } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import { feedback } from "../view-model/chrome/status-notice";
 
@@ -589,7 +589,13 @@ export class BtwController {
 			delivery: view.delivery,
 			handBack: view.handBack,
 			folded: view.folded,
-			foldKey: () => (this.#latestEntry() === view ? actionKey("app.btw.fold", this.ctx.keybindings) : ""),
+			foldKey: () => {
+				if (this.#tabMinimizes(view)) {
+					const tab = actionKey("tui.input.tab", this.ctx.keybindings);
+					if (tab) return tab;
+				}
+				return this.#latestEntry() === view ? actionKey("app.btw.fold", this.ctx.keybindings) : "";
+			},
 			native: () => this.ctx.shell.native(),
 			toggle: () => this.#toggleAside(view),
 		});
@@ -603,6 +609,27 @@ export class BtwController {
 	/** Minimizes a card unless the user folded or opened it. */
 	#autoFoldAside(view: BtwAsideView): void {
 		if (!view.userFolded) view.folded.set(true);
+	}
+
+	/**
+	 * Whether Tab minimizes `view`: only the open card held above the composer, only while `steeringTarget` is
+	 * `aside`, and only when the composer has no use for Tab but listing files.
+	 */
+	#tabMinimizes(view: BtwAsideView): boolean {
+		return (
+			view === this.#heldAside &&
+			!view.folded() &&
+			cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
+			this.ctx.composer.tabIdle()
+		);
+	}
+
+	/** Tab in the composer: minimizes the held aside, never opens it; false leaves Tab to the composer. */
+	handleTabKey(): boolean {
+		const view = this.#heldAside;
+		if (!view || !untrack(() => this.#tabMinimizes(view))) return false;
+		this.#toggleAside(view);
+		return true;
 	}
 
 	/** The fold key: minimizes the newest aside or /btw note on screen, or opens it again. */
@@ -1444,8 +1471,8 @@ export class BtwController {
 			if (this.#isActiveRequest(request)) {
 				request.panel.setAnswer(replyText);
 				request.panel.markComplete();
-				// Tern: an answer folded away or left only in history says it is ready.
-				if (this.ctx.shell.native() && !this.#historyOverlay) {
+				// Tern: an answer folded away or left only in history says it is ready. An aside shows in its own card.
+				if (this.ctx.shell.native() && !this.#historyOverlay && !request.span) {
 					const note = this.#notes.get(request.record.id);
 					if (!note) this.ctx.showStatus("/btw answer ready · /btw to read it", feedback.hint);
 					else if (note.folded.peek()) this.ctx.showStatus("/btw answer ready", feedback.hint);
@@ -1503,6 +1530,7 @@ export class BtwController {
 					record: note.record,
 					showImages: this.#showImages,
 					folded: note.folded,
+					foldKey: () => (this.#latestEntry() === note ? actionKey("app.btw.fold", this.ctx.keybindings) : ""),
 					active: () => this.#focus() === id,
 					revision: note.revision,
 					host: this.#noteHost,
@@ -1531,7 +1559,7 @@ export class BtwController {
 		entries.push(
 			{ id: "btw-history", label: "Open in BTW history", icon: "history" },
 			"-",
-			folded ? { id: "btw-expand", label: "Expand" } : { id: "btw-fold", label: "Fold to one line" },
+			folded ? { id: "btw-expand", label: "Expand" } : { id: "btw-fold", label: "Minimize" },
 		);
 		return entries;
 	}

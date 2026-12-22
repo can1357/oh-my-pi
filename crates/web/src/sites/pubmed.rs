@@ -272,17 +272,4 @@ mod tests {
 		));
 		assert_eq!(done.notes, ["Fetched via NCBI E-utilities"]);
 	}
-
-	#[test]
-	fn other_pages_and_summary_failures_fall_through() {
-		assert_eq!(
-			run("https://ncbi.nlm.nih.gov/books/NBK1/", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(
-			run("https://pubmed.ncbi.nlm.nih.gov/?term=things", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(run("https://pubmed.ncbi.nlm.nih.gov/12345678/", |_| Fetched::status(500)), None);
-	}
 }

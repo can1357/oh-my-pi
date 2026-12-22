@@ -1691,6 +1691,7 @@ function mapOptionsForApi<TApi extends Api>(
 		providerSessionState: options?.providerSessionState,
 		thinkingCapabilityDbPath: options?.thinkingCapabilityDbPath,
 		parentSessionId: options?.parentSessionId,
+		cursorRole: options?.cursorRole,
 		parentProviderSessionState: options?.parentProviderSessionState,
 		forkEffortControls: options?.forkEffortControls,
 		minimizeEffort: options?.minimizeEffort,

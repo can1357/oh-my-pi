@@ -52,9 +52,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	DEFAULT_PRUNE_CONFIG,
-	type PruneResult,
-	pruneSupersededToolResults,
-	pruneToolOutputs,
+	planSupersededToolResults,
 	readToolSupersedeKey,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
@@ -393,15 +391,6 @@ export function createCodexCompactionContext(options: {
 }
 
 /**
- * Per-turn prune cache window. A tool result whose all-message suffix exceeds
- * this is in the warm, already-sent prompt-cache prefix: re-writing it costs the
- * cacheWrite premium on the whole suffix. Per-turn passes only reclaim inside
- * this tail (matches the supersede pass's default `suffixTokenLimit`); deeper
- * stale/age victims are left to compaction/shake, which rebuild the cache anyway.
- */
-const PRUNE_CACHE_WARM_SUFFIX_TOKENS = 8_000;
-
-/**
  * Idle gap after which the supersede pass may flush the whole sent region (the
  * provider cache is cold, so re-writing it is free). MUST exceed the maximum
  * Anthropic prompt-cache TTL — "long" retention (the OAuth default) is 1h — or a
@@ -635,6 +624,7 @@ export interface SessionMaintenanceHost {
 	obfuscatePreparationForProvider(preparation: CompactionPreparation): CompactionPreparation;
 	/** Gated cache identity: the agent's explicit key, else the Task family key when `model` opts in. */
 	getPromptCacheKeyForModel(model: CatalogPolicyInputs | undefined): string | undefined;
+	conversationTextVerbosity?(model: Model): "low" | "medium" | "high" | undefined;
 	/** Reasoning switches the live turns send on `model`; native compaction re-issues the turn with them. */
 	conversationReasoningPolicy(model: Model): { forceReasoningOff: boolean; omitDemotedReasoning: boolean };
 	closeCodexProviderSessionsForHistoryRewrite(): void;
@@ -1051,53 +1041,6 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Durably commit a prune pass, restoring the blanked results when the rewrite
-	 * fails so live context never diverges from the history its derived state
-	 * (advisor prefix, todo phases, provider sessions) was built from.
-	 */
-	/** Persists a prune (undoing it if the rewrite fails) and rebuilds the live context from the rewritten branch. */
-	async #persistPrune(result: PruneResult, advisorRebaseReason: string): Promise<void> {
-		try {
-			await this.#host.sessionManager.rewriteEntries();
-		} catch (error) {
-			result.undo();
-			throw error;
-		}
-		const sessionContext = this.#host.buildDisplaySessionContext();
-		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-		this.#host.rebaseAdvisorPrefix(advisorRebaseReason);
-		this.#host.syncTodoPhasesFromBranch();
-		this.#host.closeCodexProviderSessionsForHistoryRewrite();
-	}
-
-	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
-		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = this.#readBoundaryId(branchEntries);
-		const model = this.#host.model();
-		const result = pruneToolOutputs(
-			branchEntries,
-			this.#tokenizer,
-			this.#withPlanProtection({
-				...DEFAULT_PRUNE_CONFIG,
-				pruneUseless: this.#compactionSettings.dropUseless,
-				// Cache-stable boundary: never re-write the warm, already-sent prefix
-				// (deep stale/age victims) or summarized-away entries every turn.
-				keepBoundaryId,
-				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
-				cacheWarmSuffixTokens: model?.thinking?.prefixBinding === true ? 0 : PRUNE_CACHE_WARM_SUFFIX_TOKENS,
-				cacheLookbackPositions: model ? resolvePromptCacheLookback(model) : undefined,
-				convertToLlm: messages => convertToLlm(messages, model),
-			}),
-		);
-		if (result.prunedCount === 0) {
-			return undefined;
-		}
-
-		await this.#persistPrune(result, "prune-tool-outputs");
-		return result;
-	}
-
-	/**
 	 * Per-turn stale-result pass: prune older `read` results that a newer read
 	 * of the same file has made stale, plus results their tool flagged
 	 * contextually useless. Cache-aware (only fires when the suffix after a
@@ -1105,18 +1048,18 @@ export class SessionMaintenance {
 	 * provider prompt cache is cold), so it is cheap to run every turn. Gated
 	 * on the `compaction.supersedeReads` and `compaction.dropUseless` settings.
 	 *
-	 * Persists via `rewriteEntries` like every other history rewrite — the
-	 * session file must match the live (pruned) context or file-based forks
-	 * (`/fork`, `/tan`) and resume rebuild a divergent prefix and cold-miss the
-	 * provider prompt cache.
+	 * Appends a branch-local `shake-delta-v1` entry instead of mutating shared
+	 * ancestor entries in place, so the display transcript and sibling/rewound
+	 * branches keep the original tool outputs while this branch's model context,
+	 * forks, and resume all replay the same pruned prefix.
 	 */
 	async #pruneStaleToolResults(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
-		const branchEntries = this.#host.sessionManager.getBranchView();
+		const branchEntries = this.#host.sessionManager.getModelBranchView();
 		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const model = this.#host.model();
-		const result = pruneSupersededToolResults(
+		const plan = planSupersededToolResults(
 			branchEntries,
 			this.#tokenizer,
 			this.#withPlanProtection({
@@ -1134,12 +1077,26 @@ export class SessionMaintenance {
 				convertToLlm: messages => convertToLlm(messages, model),
 			}),
 		);
-		if (result.prunedCount === 0) {
+		if (plan.items.length === 0) {
 			return undefined;
 		}
 
-		await this.#persistPrune(result, "prune-stale-tool-results");
-		return result;
+		const delta: ShakeDelta = {
+			at: Date.now(),
+			ops: plan.items.map(item => ({
+				kind: "prune",
+				entryId: item.entryId,
+				toolCallId: item.toolCallId,
+				notice: item.notice,
+			})),
+		};
+		await this.#host.sessionManager.appendShakeDelta(delta);
+		const sessionContext = this.#host.buildDisplaySessionContext();
+		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
+		this.#host.rebaseAdvisorPrefix("prune-stale-tool-results");
+		this.#host.syncTodoPhasesFromBranch();
+		this.#host.closeCodexProviderSessionsForHistoryRewrite();
+		return { prunedCount: plan.items.length, tokensSaved: plan.tokensSaved };
 	}
 
 	/** Drop images from the active model's history without deleting them from the transcript. */
@@ -3214,6 +3171,7 @@ export class SessionMaintenance {
 					loadExtraContext: compactionPrep.loadMemoryContext,
 					remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 					codexCompaction,
+					isolateCompactionTransport: true,
 				},
 				candidates,
 				onAttempt,
@@ -4581,8 +4539,7 @@ export class SessionMaintenance {
 		// Case 4: Threshold - turn succeeded but context is getting large
 		// Skip if this was an error (non-overflow errors don't have usage data)
 		if (assistantMessage.stopReason === "error") return COMPACTION_CHECK_NONE;
-		const pruneResult = this.#usesExperimentalContextManagement() ? undefined : await this.#pruneToolOutputs();
-		const maintenanceTokensFreed = (supersedeResult?.tokensSaved ?? 0) + (pruneResult?.tokensSaved ?? 0);
+		const maintenanceTokensFreed = supersedeResult?.tokensSaved ?? 0;
 		// `errorIsFromBeforeCompaction` (computed above) is the general
 		// "this assistant message predates the latest compaction" predicate here,
 		// not just an error-specific one; alias it locally so the threshold intent
@@ -4951,7 +4908,7 @@ export class SessionMaintenance {
 			remotePromptCacheKey: this.#host.getPromptCacheKeyForModel(remoteCompactionPolicyModel(candidate)),
 			providerSessionState: this.#host.providerSessionState,
 			preferWebsockets: this.#host.preferWebsockets(candidate),
-			textVerbosity: cfgTextVerbosity.get(this.#host.settings),
+			textVerbosity: this.#host.conversationTextVerbosity?.(candidate) ?? cfgTextVerbosity.get(this.#host.settings),
 			codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 		};
 	}
@@ -6843,9 +6800,16 @@ export class SessionMaintenance {
 		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
 		const fallbackFromShake = options.fallbackFromShake === true;
 		const inlineShake = !armedSpec && (method === "shake" || method === "spotlight") ? method : undefined;
-		const tryNextMethod = () =>
+		// A shake/spotlight that falls back has already trimmed history, so the rest of
+		// the chain measures against the trigger figure minus what it freed.
+		const tryNextMethod = (tokensFreed = 0) =>
 			this.runAutoCompaction(reason, willRetry, {
 				...options,
+				...(reason === "threshold" &&
+					tokensFreed > 0 &&
+					options.triggerContextTokens !== undefined && {
+						triggerContextTokens: Math.max(0, options.triggerContextTokens - tokensFreed),
+					}),
 				methodIndex: methodIndex + 1,
 				fallbackFromShake: fallbackFromShake || inlineShake !== undefined,
 				fallbackFromMethod: options.fallbackFromMethod ?? armedSpec?.method ?? method,
@@ -6869,8 +6833,8 @@ export class SessionMaintenance {
 				options.idleTrigger,
 				options.fallbackFromMethod,
 			);
-			if (outcome !== "fallback") return outcome;
-			return await tryNextMethod();
+			if (!("tokensFreed" in outcome)) return outcome;
+			return await tryNextMethod(outcome.tokensFreed);
 		}
 
 		// Smolscan uses the @smol model to extract and mark key turns verbatim.
@@ -8209,7 +8173,7 @@ export class SessionMaintenance {
 		followupQuery?: string,
 		idleTrigger?: IdleCompactionTrigger,
 		fallbackFromMethod?: CompactionMethod,
-	): Promise<CompactionCheckResult | "fallback"> {
+	): Promise<CompactionCheckResult | { tokensFreed: number }> {
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
@@ -8320,7 +8284,7 @@ export class SessionMaintenance {
 					},
 					detachPostCommit,
 				);
-				return "fallback";
+				return { tokensFreed: result.tokensFreed };
 			}
 			await emitAuto(
 				{
@@ -8393,7 +8357,7 @@ export class SessionMaintenance {
 				detachPostCommit,
 			);
 			// Overflow still needs recovery even if shake threw.
-			return reason === "overflow" ? "fallback" : COMPACTION_CHECK_NONE;
+			return reason === "overflow" ? { tokensFreed: 0 } : COMPACTION_CHECK_NONE;
 		} finally {
 			if (this.#autoCompactionAbortController === controller) {
 				this.#autoCompactionAbortController = undefined;
