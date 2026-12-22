@@ -129,6 +129,7 @@ export class RemoteAgentLifecycle
 		has: "callSync",
 		reclaimDeadCorpse: "call",
 		isParking: "callSync",
+		isReviving: "callSync",
 		park: "call",
 		ensureLive: "call",
 		release: "call",
@@ -160,6 +161,7 @@ export class RemoteAgentLifecycle
 export class RemoteIrcBus
 	extends remoteClass<IrcBusProtocol>()({
 		send: "call",
+		sendWithGrace: "call",
 		sentSince: "callSync",
 		unansweredSends: "callSync",
 		lastMessageAt: "callSync",
