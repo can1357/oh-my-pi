@@ -326,6 +326,23 @@ export interface Usage {
 	};
 }
 
+/**
+ * Whether usage proves that no provider-side charge was reported.
+ * Unknown token, AI-credit, premium-request, and credit-meter charges do not qualify as free.
+ */
+export function isUsageUnbilled(usage: Usage): boolean {
+	return (
+		usage.cost.total === 0 &&
+		!usage.tokensMissing &&
+		!usage.aiuMissing &&
+		!usage.aiu?.nano &&
+		!usage.premiumRequests &&
+		!usage.credits?.cost &&
+		!usage.credits?.committedCost &&
+		!usage.credits?.acuCost
+	);
+}
+
 export type OpenAIReasoningFormat =
 	| "openai"
 	| "openrouter"

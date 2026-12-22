@@ -9,6 +9,7 @@
 
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
 - Opening a folder that came with its own `.git` (an unpacked archive, a shared drive) no longer runs commands set in that repository's git config ([#23864](https://github.com/can1357/oh-my-pi/issues/23864)).
+- Explicitly free models on supported endpoints can refresh a large cached prefix once per reply, even without dollar savings ([#23485](https://github.com/can1357/oh-my-pi/pull/23485) by [@anagnorisis2peripeteia](https://github.com/anagnorisis2peripeteia)).
 
 ## [19.8.9] - 2026-12-22
 
