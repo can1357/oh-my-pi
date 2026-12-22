@@ -23,7 +23,7 @@ When the server's directory holds a Python virtual environment (`.venv/` or `ven
 
 OMP never starts a language server at a filesystem root, a shared temporary directory (the OS temp directory, `TMPDIR`/`TMP`/`TEMP`, `/tmp`, `/var/tmp`), or a home directory without `.git`, including through symlinks. In a session opened in such a directory:
 
-- `lsp` calls that name a file, and diagnostics or formatting on write, use the file's nearest project (the closest directory above it with `.git`, a root marker, or an LSP config file) as the root. `rename_file` on a directory uses the project that contains the directory, even when the directory has a root marker of its own.
+- `lsp` calls that name a file, and diagnostics or formatting on write, use the file's nearest project (the closest directory above it with `.git`, a root marker, or an LSP config file) as the root. `rename_file` on a directory uses the project that contains the directory, even when the directory has a root marker of its own; the directory is its own root only when no project contains it.
 - A project inside the session directory uses its own LSP config and local binaries as usual. A project outside it gets only user-level servers resolved from `$PATH`, started without the project's Python virtual environment.
 - Workspace-wide actions such as `symbols` or `reload` with `file: "*"`, and most actions on a file in no project, fail with `Refusing LSP workspace root`. `status` still works, `rename_file` still moves such a file without rewriting imports, and file-scoped linters still report diagnostics. A `reload` that fails this way still makes the next call reread the session directory's config, so a newly installed linter is found.
 

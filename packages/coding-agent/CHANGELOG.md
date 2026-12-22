@@ -8,6 +8,7 @@
 ### Fixed
 
 - Fixed language servers indexing filesystem, temporary-directory, or non-repository home roots, including symlink aliases and later workspace-folder additions; file-targeted requests and edits from those directories now use the file's nearest project, while home-directory Git repositories remain supported ([#19920](https://github.com/can1357/oh-my-pi/pull/19920) by [@Xytronix](https://github.com/Xytronix))
+- Fixed `lsp` `rename_file` leaving imports unchanged when the language server's root marker is only in a nested directory ([#19920](https://github.com/can1357/oh-my-pi/pull/19920) by [@Xytronix](https://github.com/Xytronix))
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
 
 ## [19.8.9] - 2026-12-22

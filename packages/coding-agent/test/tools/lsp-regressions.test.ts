@@ -896,36 +896,76 @@ describe("lsp regressions", () => {
 			expect(await runLsp({ action: "capabilities", file: external }, web)).not.toContain("failed to start");
 		});
 
-		it.each([
-			{ layout: "the enclosing project has the server's marker", rootMarker: true },
-			{ layout: "only the moved directory has the server's marker", rootMarker: false },
-		])("updates importers outside a renamed directory with its own marker: $layout", async ({ rootMarker }) => {
-			const probe = { command: process.execPath, fileTypes: [".dir-probe"], rootMarkers: ["package.json"] };
-			fs.writeFileSync(path.join(os.homedir(), "lsp.json"), JSON.stringify({ servers: { probe } }));
-			if (rootMarker) fs.writeFileSync(path.join(project, "package.json"), "{}");
-			const lib = path.join(project, "lib");
-			fs.mkdirSync(lib);
-			fs.writeFileSync(path.join(lib, "package.json"), "{}");
-			fs.writeFileSync(path.join(lib, "util.dir-probe"), "probe\n");
-			const importer = path.join(project, "main.dir-probe");
-			fs.writeFileSync(importer, "lib/util\n");
-			vi.spyOn(lspClient, "waitForProjectLoaded").mockResolvedValue(undefined);
-			// Like a real server, it only knows the importers below its root.
+		/** A server that renames the leading `from` in `importer` to `to`. Like a real one, it only knows files below its root. */
+		function importRewriter(importer: string, from: string, to: string): FakeLspServer {
 			let root = "";
-			fakeServer({}, (message, server) => {
+			return fakeServer({}, (message, server) => {
 				if (message.method === "initialize") root = (message.params as { rootPath: string }).rootPath;
 				if (message.method !== "workspace/willRenameFiles") return false;
-				const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } };
+				const range = { start: { line: 0, character: 0 }, end: { line: 0, character: from.length } };
 				const changes = importer.startsWith(root + path.sep)
-					? { [fileToUri(importer)]: [{ range, newText: "lib2" }] }
+					? { [fileToUri(importer)]: [{ range, newText: to }] }
 					: {};
 				server.reply(message, { changes });
 				return true;
 			});
+		}
+
+		/** `project/lib` with the server's root marker and one file, plus `importer`, which names `lib`. */
+		function writeMarkedLib(importer: string): string {
+			const probe = { command: process.execPath, fileTypes: [".dir-probe"], rootMarkers: ["package.json"] };
+			fs.writeFileSync(path.join(os.homedir(), "lsp.json"), JSON.stringify({ servers: { probe } }));
+			const lib = path.join(project, "lib");
+			fs.mkdirSync(lib, { recursive: true });
+			fs.writeFileSync(path.join(lib, "package.json"), "{}");
+			fs.writeFileSync(path.join(lib, "util.dir-probe"), "probe\n");
+			fs.writeFileSync(importer, "lib/util\n");
+			vi.spyOn(lspClient, "waitForProjectLoaded").mockResolvedValue(undefined);
+			return lib;
+		}
+
+		it.each([
+			{ layout: "the enclosing project has the server's marker", rootMarker: true },
+			{ layout: "only the moved directory has the server's marker", rootMarker: false },
+		])("updates importers outside a renamed directory with its own marker: $layout", async ({ rootMarker }) => {
+			const importer = path.join(project, "main.dir-probe");
+			const lib = writeMarkedLib(importer);
+			if (rootMarker) fs.writeFileSync(path.join(project, "package.json"), "{}");
+			importRewriter(importer, "lib", "lib2");
 
 			await runLsp({ action: "rename_file", file: lib, new_name: "lib2" }, os.tmpdir());
 			expect(fs.existsSync(path.join(project, "lib2", "util.dir-probe"))).toBe(true);
 			expect(fs.readFileSync(importer, "utf8")).toBe("lib2/util\n");
+		});
+
+		it("updates imports inside a renamed directory with its own marker that no project encloses", async () => {
+			fs.rmSync(path.join(project, ".git"), { recursive: true });
+			const importer = path.join(project, "lib", "main.dir-probe");
+			const lib = writeMarkedLib(importer);
+			importRewriter(importer, "lib", "lib2");
+
+			await runLsp({ action: "rename_file", file: lib, new_name: "lib2" }, os.tmpdir());
+			expect(fs.readFileSync(path.join(project, "lib2", "main.dir-probe"), "utf8")).toBe("lib2/util\n");
+		});
+
+		it.each([
+			{ reload: "a file reload from a shared cwd", shared: true },
+			{ reload: "a workspace reload", shared: false },
+		])("restarts a server for a second rename of its only marked directory after $reload", async ({ shared }) => {
+			const importer = path.join(project, "main.dir-probe");
+			const lib = writeMarkedLib(importer);
+			const root = shared ? os.tmpdir() : project;
+			const first = importRewriter(importer, "lib", "lib2");
+			await runLsp({ action: "rename_file", file: lib, new_name: path.join(project, "lib2") }, root);
+			expect(fs.readFileSync(importer, "utf8")).toBe("lib2/util\n");
+
+			await runLsp({ action: "reload", file: shared ? importer : "*" }, root);
+			expect(first.messages("exit")).toHaveLength(1);
+
+			importRewriter(importer, "lib2", "lib3");
+			const moved = { file: path.join(project, "lib2"), new_name: path.join(project, "lib3") };
+			await runLsp({ action: "rename_file", ...moved }, root);
+			expect(fs.readFileSync(importer, "utf8")).toBe("lib3/util\n");
 		});
 
 		it("lists applied symbol renames and code actions relative to a shared cwd", async () => {

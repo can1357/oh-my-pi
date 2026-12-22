@@ -17,7 +17,13 @@ import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-frami
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
-import { assertSafeLspRoot, assertSafeLspWorkspaceMessage, getIdleTimeoutMs, isUnsafeLspRoot } from "./config";
+import {
+	assertSafeLspRoot,
+	assertSafeLspWorkspaceMessage,
+	getIdleTimeoutMs,
+	isCurrentServer,
+	isUnsafeLspRoot,
+} from "./config";
 import { applyWorkspaceEdit, type ExecutedWorkspaceChange, flattenWorkspaceTextEdits } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
@@ -1780,7 +1786,9 @@ export async function getOrCreateClient(
 	if (existingLock) {
 		return existingLock.promise;
 	}
-	if (invalidatedClientKeys.has(key)) {
+	// A reload stops a server that no known file activates. When a later lookup activates it from
+	// the reread config, it starts again; callers still holding the replaced config stay refused.
+	if (invalidatedClientKeys.has(key) && !isCurrentServer(cwd, config)) {
 		throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 	}
 
@@ -1801,10 +1809,11 @@ export async function getOrCreateClient(
 		}
 		const lockAfterReload = clientLocks.get(key);
 		if (lockAfterReload) return lockAfterReload.promise;
-		if (invalidatedClientKeys.has(key)) {
+		if (invalidatedClientKeys.has(key) && !isCurrentServer(cwd, config)) {
 			throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 		}
 	}
+	invalidatedClientKeys.delete(key);
 
 	// Fail fast on a recent deterministic init failure instead of re-spawning
 	// a broken server (and paying its full init wait) on every call.

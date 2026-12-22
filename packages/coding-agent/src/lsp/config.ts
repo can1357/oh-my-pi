@@ -351,7 +351,8 @@ export interface LspRoot {
  * A project outside that cwd is only touched, not opened, so it supplies neither
  * server definitions nor executables. A target about to be `moved` is served by the
  * project above it, even when it is a directory with a root marker of its own: a
- * server rooted there would not see the files elsewhere that import from it.
+ * server rooted there would not see the files elsewhere that import from it. Only a
+ * directory that no project encloses is its own root.
  */
 export async function resolveLspRoot(
 	cwd: string,
@@ -375,6 +376,7 @@ export async function resolveLspRoot(
 		const configDirs = getConfigDirPaths("", { user: false, project: true, cwd: dir });
 		if (configDirs.some(configDir => hasRootMarkers(configDir, LSP_CONFIG_FILENAMES))) return { root: dir, policy };
 	}
+	if (moved) return resolveLspRoot(cwd, targetPath, sessionPolicy);
 	throw new UnsafeLspRootError(cwd);
 }
 
@@ -879,12 +881,22 @@ export function refreshConfig(
 			for (const name of considered) projectServers(config.nested, markerDir, name);
 		}
 	}
-	const inUse: ServerConfig[] = [];
+	return { config, inUse: cachedServers(cwd) };
+}
+
+/** The servers of every config cached for `cwd`, those for projects outside it included. */
+function cachedServers(cwd: string): ServerConfig[] {
+	const servers: ServerConfig[] = [];
 	for (const cached of configCache.get(cwd)?.values() ?? []) {
-		inUse.push(...Object.values(cached.servers));
-		for (const project of cached.nested?.external.values() ?? []) inUse.push(...Object.values(project.servers));
+		servers.push(...Object.values(cached.servers));
+		for (const project of cached.nested?.external.values() ?? []) servers.push(...Object.values(project.servers));
 	}
-	return { config, inUse };
+	return servers;
+}
+
+/** Whether `server` comes from a config now cached for `cwd`, rather than from one a reload replaced. */
+export function isCurrentServer(cwd: string, server: ServerConfig): boolean {
+	return cachedServers(cwd).includes(server);
 }
 
 /**
