@@ -766,6 +766,9 @@ describe("async speculative compaction", () => {
 		expect(maintenance.speculationState).toBe("idle");
 		expect(compactSpy).toHaveBeenCalledTimes(2);
 		for (const call of compactSpy.mock.calls) expect(call[5]?.remoteSystemPrompt).toEqual(["per-turn override"]);
+		// Speculative background compaction isolates its transport socket; blocking manual compaction shares it.
+		expect(compactSpy.mock.calls[0]?.[5]?.isolateCompactionTransport).toBe(true);
+		expect(compactSpy.mock.calls[1]?.[5]?.isolateCompactionTransport).toBeUndefined();
 	});
 
 	it("defers a threshold pass that jumped past the band, then commits the armed result for free", async () => {

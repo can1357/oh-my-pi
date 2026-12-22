@@ -1196,6 +1196,8 @@ export interface InteractiveModeContext {
 	handleBtwInjectKey(): boolean;
 	/** The fold key (`app.btw.fold`, Alt+S): minimize the newest mid-turn aside or /btw note, or open it again. */
 	handleBtwFoldKey(): boolean;
+	/** Tab on an empty draft: minimize the mid-turn aside above the composer (`steeringTarget: aside`); false when Tab is the composer's. */
+	handleBtwTabKey(): boolean;
 	handleBtwBranch(
 		question: string,
 		assistantMessage: AssistantMessage,
