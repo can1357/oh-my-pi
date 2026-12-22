@@ -4,7 +4,10 @@
 use std::{
 	ffi::OsStr,
 	fs,
-	os::unix::ffi::{OsStrExt as _, OsStringExt as _},
+	os::unix::{
+		ffi::{OsStrExt as _, OsStringExt as _},
+		fs::symlink,
+	},
 	path::{Path, PathBuf},
 	process::Command,
 	thread,
@@ -14,7 +17,7 @@ use std::{
 use bstr::{BString, ByteSlice};
 use parking_lot::Mutex;
 
-use super::{Mode, Parsed, digest, is_python, parse, ready_spares};
+use super::{Job, Mode, Parsed, digest, is_python, parse, ready_spares};
 use crate::{
 	bash::{EnvView, ExitStatus, ExtProc, FdRef, SigSet, Signal, StdioSpec},
 	sys::spawn::{
@@ -394,6 +397,27 @@ fn an_install_after_the_spare_started_reaches_the_next_program() {
 	write(&site_path, "sitecustomize.py", "print('customized')\n");
 	let (outcome, _) = run(&warm, &python, Path::new("/"), &env, &pass);
 	assert_eq!(outcome.stdout, "customized\n");
+}
+
+/// A mise shim (`python3 -> mise`) picks its interpreter from the directory
+/// it starts in: a spare for it, started elsewhere, would run another
+/// version. A link to an interpreter (`python3 -> python3.13`) still gets one.
+#[test]
+fn a_link_to_a_version_manager_gets_no_spare() {
+	let dir = tempfile::tempdir().unwrap();
+	let env = env(&[]);
+	let servable = |target: &str| {
+		let bin = dir.path().join(format!("{target}-bin"));
+		fs::create_dir(&bin).unwrap();
+		write(&bin, target, "\x7fELF");
+		let link = bin.join("python3");
+		symlink(target, &link).unwrap();
+		let path = link.as_os_str().as_bytes();
+		let argv = [BString::from(path), "-c".into(), "pass".into()];
+		Job::new(path, &argv, &env, b"/").is_some()
+	};
+	assert!(!servable("mise"));
+	assert!(servable("python3.13"));
 }
 
 /// Options split as the interpreter's parser splits them, and the command

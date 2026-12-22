@@ -38,9 +38,10 @@
 //! preloaded, an import directory changed since it started (an install),
 //! arguments larger than its argument area.
 //!
-//! **Not served** (the ordinary spawn): a program not named like `python3`, or
-//! a script (a pyenv shim), interpreter options a spare cannot share (`-i`,
-//! `-v`, `-x`, `-X importtime`, long options) or their variables, child-side
+//! **Not served** (the ordinary spawn): a program not named like `python3`, a
+//! script (a pyenv shim) or a link to another program (a mise shim),
+//! interpreter options a spare cannot share (`-i`, `-v`, `-x`,
+//! `-X importtime`, long options) or their variables, child-side
 //! redirections, a controlling terminal, resource limits, any placement but
 //! a new session, Linux file-change tracking and measurement, more than
 //! [`MAX_FDS`] descriptors, and `PI_DISABLE_WARM_PYTHON`.
@@ -60,7 +61,6 @@ use std::{
 		fd::{AsRawFd, OwnedFd, RawFd},
 		unix::{ffi::OsStrExt as _, fs::MetadataExt as _, net::UnixStream},
 	},
-	path::Path,
 	sync::Arc,
 	thread,
 	time::{Duration, Instant},
@@ -699,10 +699,15 @@ fn digest(env: &EnvView) -> blake3::Hash {
 	hasher.finalize()
 }
 
-/// The identity of the interpreter at `path`; `None` for a script (`#!`),
-/// whose interpreter may depend on the directory (pyenv and asdf shims).
+/// The identity of the interpreter at `path`; `None` for a launcher, whose
+/// interpreter may depend on the directory: a script (`#!`, pyenv and asdf
+/// shims) or a link to a program not named like an interpreter (mise shims).
 fn interpreter(path: &[u8]) -> Option<FileId> {
-	let mut file = fs::File::open(Path::new(OsStr::from_bytes(path))).ok()?;
+	let target = fs::canonicalize(OsStr::from_bytes(path)).ok()?;
+	if !is_python(target.as_os_str().as_bytes()) {
+		return None;
+	}
+	let mut file = fs::File::open(target).ok()?;
 	let mut head = [0; 2];
 	file.read_exact(&mut head).ok()?;
 	if head == *b"#!" {
