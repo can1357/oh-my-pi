@@ -112,6 +112,15 @@ describe("hostCommandUrls", () => {
 			].join("\n"),
 		);
 	});
+
+	it("passes the host shell dialect when lexing URLs (dash has no ANSI-C quoting)", async () => {
+		expect(await host("echo $'a\\'; wc -l local://input", "/bin/dash")).toBe("echo $'a\\'; wc -l /host/input");
+		expect(await host("echo $'a\\'; wc -l local://input", "/bin/bash")).toBe("echo $'a\\'; wc -l local://input");
+		// Dialect must also apply to heredoc opener detection so dash preserves stdin payloads.
+		expect(await host("echo $'a\\'; cat <<EOF\nlocal://input\nEOF", "/bin/dash")).toBe(
+			"echo $'a\\'; cat <<EOF\nlocal://input\nEOF",
+		);
+	});
 });
 
 type InteractiveUi = Pick<NonNullable<AgentToolContext["ui"]>, "custom">;
