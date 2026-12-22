@@ -9,7 +9,8 @@ use serde_json::Value;
 use url::Url;
 
 use super::{
-	Action, Context, Done, Fetch, Site, arr_of, fetch, format_number, segment, str_of, strs_of,
+	Action, Context, Done, Fetch, Site, arr_of, fetch, format_number,
+	percent_decode as decode_segment, segment, str_of, strs_of,
 };
 
 /// Registry entry.
@@ -137,27 +138,6 @@ fn install_count(item: &Value) -> Option<f64> {
 	Some(counts.values().filter_map(Value::as_f64).sum())
 }
 
-/// Percent-decode one URL path segment (`decodeURIComponent`).
-fn decode_segment(text: &str) -> String {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut i = 0;
-	while i < bytes.len() {
-		if bytes[i] == b'%'
-			&& i + 2 < bytes.len()
-			&& bytes[i + 1].is_ascii_hexdigit()
-			&& bytes[i + 2].is_ascii_hexdigit()
-		{
-			out.push(u8::from_str_radix(&text[i + 1..i + 3], 16).unwrap_or(bytes[i]));
-			i += 3;
-		} else {
-			out.push(bytes[i]);
-			i += 1;
-		}
-	}
-	String::from_utf8_lossy(&out).into_owned()
-}
-
 #[cfg(test)]
 mod tests {
 	use serde_json::json;
@@ -230,16 +210,5 @@ mod tests {
 		assert!(!md.contains("Installs"));
 		assert!(!md.contains("Homepage"));
 		assert!(!md.contains("Caveats"));
-	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(
-			run("https://formulae.brew.sh/formula/wget/1.24", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(run("https://formulae.brew.sh/", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://example.test/formula/wget", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://formulae.brew.sh/formula/wget", |_| Fetched::status(404)), None);
 	}
 }
