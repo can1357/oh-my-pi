@@ -5,6 +5,44 @@
 ### Added
 
 - Added the `bf16` provider with ten bundled 1M-context models and smart routers plus live pricing and availability for the configured API key ([#22418](https://github.com/can1357/oh-my-pi/pull/22418) by [@FiendSaws](https://github.com/FiendSaws)).
+- Added the Grok Imagine Image 2.0 and Grok Imagine Image models to the Stencil provider.
+- Added Gemini Decision 2 as a judge model on Stencil Cloud, up to 1,000 questions per request.
+- Added Claude Opus 5.6 on OpenCode Console, and Claude Opus 5.6 and Sonnet 5.6 on Command Code, to the bundled catalog.
+- `decoded-audio-byte-budget` and `decoded-audio-bytes-per-second` compat axes give a model line's per-request decoded-audio limit; OpenAI's Responses models declare 60 MiB at 48,000 bytes per second ([#23115](https://github.com/can1357/oh-my-pi/pull/23115) by [@YupiG123](https://github.com/YupiG123), [#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
+
+### Changed
+
+- Changed the default model to Claude Opus 5.6 on Anthropic, Cursor, Kilo, Vercel AI Gateway, OpenCode Console, LiteLLM and Bifrost, and to Claude Sonnet 5.6 on Command Code. The `slow` role now tries Opus 5.6 before Opus 5.5.
+
+### Fixed
+
+- Refused Claude Sonnet 5.6 requests can now also use fallback credit when retried on Claude Sonnet 5.
+- Fixed Claude Opus 5.6 on Cursor being priced at $0.
+- Fixed Claude Opus 5.6 and Sonnet 5.6 on Kilo not accepting images.
+- Added Neuralwatt as a provider, with the models, prices and reasoning efforts available to your API key ([#23831](https://github.com/can1357/oh-my-pi/pull/23831) by [@dany-on-demand](https://github.com/dany-on-demand))
+
+## [19.8.8] - 2026-12-21
+
+### Fixed
+
+- Refused Claude Opus 5.6 and Sonnet 5.6 requests can now use Anthropic's fallback credit when retried on a permitted model
+- Claude Opus 5.6 and Sonnet 5.6 are now marked as unable to turn thinking off
+
+## [19.8.7] - 2026-12-21
+
+### Added
+
+- Added Sarvam Token Factory as a built-in provider with Sarvam 105B and seven serverless open-weight chat models. Sign in with `/login sarvam` or set `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam)).
+- Added Claude Opus 5.6 and Sonnet 5.6 for users with an Anthropic API key, Anthropic OAuth, or a Stencil Cloud pass.
+
+### Changed
+
+- Improved catalog lookup speed for proxy model IDs that match a catalog entry or alias ([#23038](https://github.com/can1357/oh-my-pi/pull/23038) by [@itskaism](https://github.com/itskaism)).
+
+### Fixed
+
+- Fixed HTTP 400 errors in Mistral 5 Nano and Flash side requests when reasoning effort is set ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
+- Removed non-chat models from the OpenCode Console (Zen) and OpenCode Go chat model lists so users no longer see options that fail on first use ([#23523](https://github.com/can1357/oh-my-pi/issues/23523)).
 
 ## [19.8.6] - 2026-12-20
 

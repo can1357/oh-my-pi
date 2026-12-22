@@ -28,7 +28,7 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
-import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { getModelPricingStatus, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
 	getSupportedEfforts,
 	mapEffortToAnthropicAdaptiveEffort,
@@ -44,6 +44,7 @@ import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
+import schemaEnforcementRetryTemplate from "../prompts/system/schema-enforcement-retry.md" with { type: "text" };
 import preciseModeContinueTemplate from "../prompts/system/precise-mode-continue.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
@@ -134,6 +135,8 @@ const UNEXPECTED_STOP_MAX_RETRIES = 3;
 const UNEXPECTED_STOP_TIMEOUT_MS = 15_000;
 const EMPTY_STOP_MAX_RETRIES = 3;
 const MALFORMED_FUNCTION_CALL_MAX_RETRIES = 3;
+/** Every attempt is a full billed generation, and a schema the model keeps missing rarely starts matching. */
+const SCHEMA_ENFORCEMENT_MAX_RETRIES = 3;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
@@ -324,6 +327,15 @@ type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "hand
  * to a consumer that drops a failed attempt (`--mode json`), so it does not block a replay.
  */
 export type TextOutputSink = "buffered" | "committed" | "discardable";
+
+/**
+ * Whether the model's output never matched a strict tool schema (Anthropic
+ * `schema_enforcement_failed`), so nothing in the turn may run. The reason moves
+ * to `category` when the agent loop drops an unfinished call.
+ */
+function isSchemaEnforcementFailure({ stopDetails }: AssistantMessage): boolean {
+	return stopDetails?.type === "schema_enforcement_failed" || stopDetails?.category === "schema_enforcement_failed";
+}
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
@@ -895,13 +907,15 @@ export class TurnRecovery {
 	 * rendered, so {@link isRetryableError} refuses to replay the turn and the
 	 * session stopped on a pinned error. Nothing ran and nothing needs
 	 * replaying: keep the failed turn in context so the model sees its own
-	 * output, append a corrective developer message, and resume. Bounded per
-	 * prompt; past the cap the error surfaces as before.
+	 * output, append a corrective developer message, and resume. An Anthropic
+	 * schema enforcement failure after committed text takes the same path. Bounded
+	 * per prompt; past the cap the error surfaces as before.
 	 */
 	handleMalformedFunctionCallStop(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		const id = this.#classifyRetryMessage(message);
-		if (!AIError.is(id, AIError.Flag.MalformedFunctionCall)) {
+		const schemaEnforcementFailure = isSchemaEnforcementFailure(message);
+		if (!schemaEnforcementFailure && !AIError.is(id, AIError.Flag.MalformedFunctionCall)) {
 			this.#malformedFunctionCallRetryCount = 0;
 			return false;
 		}
@@ -928,10 +942,13 @@ export class TurnRecovery {
 			content: [
 				{
 					type: "text",
-					text: prompt.render(malformedFunctionCallRetryTemplate, {
-						retryCount: this.#malformedFunctionCallRetryCount,
-						maxRetries: MALFORMED_FUNCTION_CALL_MAX_RETRIES,
-					}),
+					text: prompt.render(
+						schemaEnforcementFailure ? schemaEnforcementRetryTemplate : malformedFunctionCallRetryTemplate,
+						{
+							retryCount: this.#malformedFunctionCallRetryCount,
+							maxRetries: MALFORMED_FUNCTION_CALL_MAX_RETRIES,
+						},
+					),
 				},
 			],
 			attribution: "agent",
@@ -2837,7 +2854,8 @@ export class TurnRecovery {
 		currentSelector: string,
 		failedMessage: AssistantMessage,
 		options?: {
-			excludeProvider?: string;
+			/** Provider whose quota is spent: its priced models are skipped, its zero-rate models stay candidates. */
+			exhaustedQuotaProvider?: string;
 			pinFallback?: boolean;
 			preserveFailedTurn?: boolean;
 			wrapAround?: boolean;
@@ -2895,7 +2913,14 @@ export class TurnRecovery {
 				// sets `switchedModel`, and the retry budget is reset to 1 on every
 				// failure — an unbounded retry loop against a model that cannot work.
 				if (this.#isNoOpRetryFallback(candidate, selector)) continue;
-				if (options?.excludeProvider === candidate.provider) continue;
+				// A provider quota bills only priced models; OpenCode Go's free models keep
+				// answering once its usage limit is reached (issue #23359).
+				if (
+					options?.exhaustedQuotaProvider === candidate.provider &&
+					getModelPricingStatus(candidate) === "fixed"
+				) {
+					continue;
+				}
 				// Redeeming Anthropic fallback credit replays the refused request's frozen
 				// body; the server validates thinking blocks across the boundary itself
 				// using the credit token.
@@ -3292,10 +3317,14 @@ export class TurnRecovery {
 			message.errorStatus !== 429 &&
 			!AIError.is(id, AIError.Flag.UsageLimit) &&
 			(AIError.is(id, AIError.Flag.Transient) || AIError.is(id, AIError.Flag.Timeout));
+		// Discarded whole and resent, so its unrun calls are never preserved below.
+		const schemaEnforcementFailure = isSchemaEnforcementFailure(message);
 		const maxRetries =
 			stencilFailure || this.#isBoundedThinkingStreamClose(message)
 				? Math.min(retrySettings.maxRetries, 1)
-				: retrySettings.maxRetries;
+				: schemaEnforcementFailure
+					? Math.min(retrySettings.maxRetries, SCHEMA_ENFORCEMENT_MAX_RETRIES)
+					: retrySettings.maxRetries;
 		// The transport already spent this model's retry budget on the status:
 		// no same-model replay, but the fallback chain still gets its turn.
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
@@ -3311,7 +3340,8 @@ export class TurnRecovery {
 			requestProvider !== model.provider;
 		const preserveFailedTurn =
 			options?.preserveFailedTurn === true ||
-			((classifierRefusal || AIError.is(id, AIError.Flag.MalformedFunctionCall) || AIError.retriable(id)) &&
+			(!schemaEnforcementFailure &&
+				(classifierRefusal || AIError.is(id, AIError.Flag.MalformedFunctionCall) || AIError.retriable(id)) &&
 				this.#unexecutedToolCallsReplaySafe(message));
 		const rateLimitReason = parseRateLimitReason(errorMessage);
 		// A rate limit is a cap the next attempt on this model re-hits, so
@@ -3685,7 +3715,7 @@ export class TurnRecovery {
 					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
 				}
 				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
-					excludeProvider: longUsageLimitFallback ? currentModel.provider : undefined,
+					exhaustedQuotaProvider: longUsageLimitFallback ? currentModel.provider : undefined,
 					pinFallback: classifierRefusal,
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,
@@ -3773,12 +3803,12 @@ export class TurnRecovery {
 			? `${terminalCause}\n\nUse /handoff --local to save your task and recorded tool activity for a fresh session without another model call.`
 			: terminalCause;
 
-		// Name the fallbacks the context guard skipped, so every saga exit below
-		// shows why no fallback was tried, not only its own reason.
+		// Log the skips even when recovery waits or succeeds without a final error.
 		const fitSkipped =
 			this.#contextFitRejections.length > 0
 				? `Fallback skipped for context fit: ${this.#contextFitRejections.join(", ")}.`
 				: undefined;
+		if (fitSkipped) logger.warn(fitSkipped, { sessionId });
 		const withFitSkipped = (error: string): string => (fitSkipped ? `${error}\n\n${fitSkipped}` : error);
 		if (retryBudgetExhausted && staleUsageLimit) {
 			// The spent attempts and their backoff belong to the replaced provider.

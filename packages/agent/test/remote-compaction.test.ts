@@ -2315,6 +2315,28 @@ describe("compact() remote compaction", () => {
 		expect(replayed).not.toHaveProperty("id");
 	});
 
+	test.each(["v1", "v2"])("sends history markup defused as a normal turn sends it (%s)", async protocol => {
+		// A gateway: reasoning delimiters in replayed text are defused on its normal turns.
+		const { model, preparation } = protocolCase(protocol, {}, { baseUrl: "https://gateway.example/v1" });
+		const raw = "file says <think>not a thought</think>";
+		const context: ai.Context = {
+			systemPrompt: ["LIVE SYSTEM"],
+			messages: [{ role: "user", content: [{ type: "text", text: raw }], timestamp: 1 }],
+			tools: [],
+		};
+		const turn = recordFetch(() => new Response("unavailable", { status: 400 }));
+		await ai.completeSimple(model, context, { apiKey: "test-key", fetch: turn.fetch }).catch(() => undefined);
+		const turnText = textsOf(turn.requests[0]?.body.input ?? []).find(text => text.includes("not a thought"));
+		expect(turnText).toBeDefined();
+		expect(turnText).not.toBe(raw);
+
+		const { fetch, requests } = recordFetch();
+		await runCompact(preparation, model, { fetch, buildProviderContext: async () => context });
+
+		const sent = textsOf(requests[0]?.body.input ?? []).filter(text => text.includes("not a thought"));
+		expect(sent).toEqual([turnText!]);
+	});
+
 	test("falls back from V2 to V1 when the host cannot build the live context", async () => {
 		const { model, preparation } = protocolCase("v2");
 		const { fetch, requests } = recordFetch();

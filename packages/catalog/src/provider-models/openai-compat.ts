@@ -2268,6 +2268,8 @@ function openCodeModelManagerOptions(
 								supportsTools: false,
 							};
 						}
+						// Media, speech, embedding, and realtime rows answer only on their own endpoints.
+						if (typeof entry.type === "string" && entry.type !== "chat") return null;
 						const api = resolveApi(defaults.id, defaults.api);
 						const baseUrl = openCodeBaseUrlForApi(api, basePath);
 						const lineage = museSparkLineageSpec(defaults.id);
@@ -2300,9 +2302,12 @@ function openCodeModelManagerOptions(
 				if (!discovered) return null;
 				// Seeds follow a configured base URL; Go's Jev row keeps its System One endpoint.
 				const defaultSystemOne = openCodeSystemOneBaseUrl(defaultBasePath);
-				const seeds = seedModels(providerId).map(seed =>
-					seed.baseUrl === defaultSystemOne ? { ...seed, baseUrl: openCodeSystemOneBaseUrl(basePath) } : seed,
-				);
+				// Chat seeds only fill the bundle: the live listing decides which chat models are served.
+				const seeds = seedModels(providerId)
+					.filter(seed => seed.api === "typesafe")
+					.map(seed =>
+						seed.baseUrl === defaultSystemOne ? { ...seed, baseUrl: openCodeSystemOneBaseUrl(basePath) } : seed,
+					);
 				const seedIds = new Set(seeds.map(seed => seed.id));
 				return [...discovered.filter(model => !seedIds.has(model.id)), ...seeds];
 			},
@@ -6128,6 +6133,72 @@ function mapArkaneCloudModel(
 	};
 }
 
+function mapNeuralwattModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+): ModelSpec<"openai-completions"> | null {
+	const architecture = isRecord(entry.architecture) ? entry.architecture : {};
+	const outputs = architecture.output_modalities;
+	if (Array.isArray(outputs) && !outputs.includes("text")) return null;
+	const metadata = isRecord(entry.metadata) ? entry.metadata : {};
+	const limits = isRecord(metadata.limits) ? metadata.limits : {};
+	const pricing = isRecord(metadata.pricing) ? metadata.pricing : {};
+	const capabilities = isRecord(metadata.capabilities) ? metadata.capabilities : {};
+	const controls = isRecord(metadata.reasoning) ? metadata.reasoning : {};
+	const reasoning = capabilities.reasoning === true;
+	const efforts = controls.supported_efforts;
+	const canDisable = Array.isArray(efforts) && efforts.includes("none");
+	const thinking = reasoning ? toAdvertisedEffortThinking(efforts, controls.default_effort, false) : undefined;
+	// Published both ways so an identity default cannot override the row.
+	if (thinking) thinking.requiresEffort = !canDisable;
+	const contextWindow = toPositiveNumber(limits.max_context_length, toPositiveNumber(entry.max_model_len, null));
+	const inputCost = toPositiveNumber(pricing.input_per_million, 0);
+	return {
+		...defaults,
+		name: toModelName(metadata.display_name, defaults.name),
+		reasoning,
+		...(thinking && { thinking }),
+		...(reasoning && {
+			compat: thinking
+				? { reasoningDisableMode: canDisable ? "none-effort" : "lowest-effort" }
+				: { supportsReasoningEffort: false, reasoningDisableMode: "omit" },
+		}),
+		input: toInputCapabilities(architecture.input_modalities),
+		...(capabilities.tools === false && { supportsTools: false }),
+		cost: {
+			input: inputCost,
+			output: toPositiveNumber(pricing.output_per_million, 0),
+			// Without a published cache rate, cached tokens bill as ordinary input.
+			cacheRead: toNumber(pricing.cached_input_per_million) ?? inputCost,
+			cacheWrite: 0,
+		},
+		contextWindow,
+		// A null output cap means only the context window bounds the reply.
+		maxTokens: toPositiveNumber(limits.max_output_tokens, contextWindow),
+	};
+}
+
+/** Neuralwatt: `/v1/models` is the whole per-key catalog; decision models (no text output) are dropped. */
+export function neuralwattModelManagerOptions(config?: ModelManagerConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
+	const baseUrl = (config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("neuralwatt")!).replace(/\/+$/, "");
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "neuralwatt",
+		baseUrl,
+		apiKey,
+		config,
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		cacheProviderId: resolveModelCacheProviderId("neuralwatt", { apiKey, baseUrl }),
+		dynamicCostAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		dynamicModelsAuthoritative: true,
+		mapModel: mapNeuralwattModel,
+	});
+}
+
 /** ArkaneCloud: `/api/v2/models` is the whole per-key catalog; only `type: "text"` rows are kept. */
 export function arkaneCloudModelManagerOptions(config?: ModelManagerConfig): ModelManagerOptions<"openai-completions"> {
 	const apiKey = config?.apiKey;
@@ -6146,5 +6217,82 @@ export function arkaneCloudModelManagerOptions(config?: ModelManagerConfig): Mod
 		dynamicReasoningAuthoritative: true,
 		dynamicModelsAuthoritative: true,
 		mapModel: mapArkaneCloudModel,
+	});
+}
+
+// ---------------------------------------------------------------------------
+// Sarvam
+// ---------------------------------------------------------------------------
+
+/**
+ * Sarvam's `/v2/models` reasoning block: `{ efforts, can_disable, default_effort }`. `none` is
+ * the wire off switch rather than a tier, so it never enters the ladder; the
+ * row's `can_disable` decides whether thinking-off is allowed. A row that says
+ * nothing usable leaves the KDL rules and the generic fallback in charge.
+ */
+function extractSarvamAdvertisedReasoning(value: unknown): AdvertisedReasoning | undefined {
+	if (value === false) return { kind: "none" };
+	if (!isRecord(value)) return undefined;
+	const efforts = knownEffortLadder(value.efforts);
+	if (!efforts) return undefined;
+	const defaultLevel = knownEffortLadder([value.default_effort])?.[0];
+	return {
+		kind: "ladder",
+		efforts,
+		acceptsNone: Array.isArray(value.efforts) && value.efforts.includes("none"),
+		...(defaultLevel ? { defaultLevel } : {}),
+		...(typeof value.can_disable === "boolean" ? { requiresEffort: !value.can_disable } : {}),
+	};
+}
+
+/**
+ * Sarvam model manager: OpenAI-compatible chat completions at
+ * `api.sarvam.ai/v2` (Sarvam Token Factory). `/v2/models` is public and also
+ * lists Provisioned Throughput rows, which need a dedicated deployment, and
+ * non-chat rows (decision, embedding); only serverless (`access: "standard"`)
+ * chat rows are kept, and rows that omit both fields (a plain OpenAI proxy)
+ * are kept too. The kept roster is the whole callable catalog, so a
+ * successful fetch is authoritative and prunes retired rows. Each row's
+ * `modalities.input` is authoritative for image input; the authored seed in
+ * `providers/sarvam.kdl` supplies names, prices, limits and reasoning for the
+ * rows it covers. The roster does not vary by key, so its cache is scoped by
+ * endpoint only.
+ */
+export function sarvamModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("sarvam")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "sarvam",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("sarvam", { baseUrl: config?.baseUrl ?? defaultBaseUrl }),
+		dynamicModelsAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		requireApiKey: true,
+		filterModel: (entry, model) =>
+			(entry.type === undefined || entry.type === "chat") &&
+			(entry.access === undefined || entry.access === "standard") &&
+			!isExcludedModel("sarvam", model.id),
+		mapModel: (entry, defaults, reference) => {
+			const model = mapWithBundledReference(entry, defaults, reference);
+			const modalities = isRecord(entry.modalities) ? entry.modalities : undefined;
+			const mapped: ModelSpec<"openai-completions"> = {
+				...model,
+				name: reference ? model.name : toModelName(entry.display_name, model.name),
+				input: modalities ? toInputCapabilities(modalities.input) : model.input,
+				// A Sarvam reasoning block marks a reasoning row; otherwise keep the generic
+				// parser's flag (`reasoning: true` / `supports_reasoning: true` from a proxy).
+				reasoning: reference ? model.reasoning : isRecord(entry.reasoning) || model.reasoning === true,
+			};
+			// Seeded ids keep the reviewed KDL ladder; a row the rules do not cover
+			// publishes its own ladder and off switch, so live discovery does not
+			// need a new exact-ID rule for every model.
+			if (reference || hasModelScopedEffortLadder(mapped)) return mapped;
+			return withAdvertisedEfforts(
+				mapped,
+				extractSarvamAdvertisedReasoning(entry.reasoning),
+				false,
+			) as ModelSpec<"openai-completions">;
+		},
 	});
 }

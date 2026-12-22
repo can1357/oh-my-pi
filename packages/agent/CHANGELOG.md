@@ -2,9 +2,26 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Steering that carries audio waits for the next request instead of joining the live one, so the audio counts toward the model's decoded-audio limit ([#23115](https://github.com/can1357/oh-my-pi/pull/23115) by [@YupiG123](https://github.com/YupiG123), [#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
+- `Agent.buildSideRequestContext` takes the model a request goes to, so compaction on a model other than the active one fits images and audio to that model's limits ([#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
+
+## [19.8.8] - 2026-12-21
+
+### Fixed
+
+- Anthropic server compaction at xhigh or max effort now leaves enough output room for the longer summaries Claude Opus 5.6 writes, so they are no longer cut off or missing
+
+## [19.8.7] - 2026-12-21
+
 ### Breaking Changes
 
-- `AgentState.model` is now typed `Model | undefined` (an agent can start or be put on no model), `Agent.setModel` accepts `undefined`, and `Agent.requireModel()` returns the model or throws `No model configured` ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko))
+- Agents can now start without a model, and `Agent.setModel(undefined)` clears the current model. Callers must handle `undefined` when reading `AgentState.model`, or use `Agent.requireModel()` to get the model or throw a `No model configured` error ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
+
+### Fixed
+
+- Fixed an OpenAI prompt cache miss during remote compaction when conversation history quoted reasoning tags or edit headers.
 
 ## [19.8.5] - 2026-12-20
 

@@ -63,6 +63,7 @@ export function getExtraHelpText(): string {
   OTARI_API_KEY              - Otari AI gateway (workspace models)
   OTARI_BASE_URL             - Otari API root (EU or self-hosted, e.g. https://host/api/v1)
   VERDA_INFERENCE_API_KEY    - Verda Inference models
+  SARVAM_API_KEY             - Sarvam Token Factory models
   BF16_API_KEY               - BF16 1M-context uncensored models & smart router
 
   ${chalk.dim("# Cloud Providers")}
@@ -103,9 +104,6 @@ ${renderBuiltinTools("optional")}
 
   Browser and computer use run inside eval: toggle with the browser.enabled
   (default on) and computer.enabled (default off) settings.
-
-${chalk.bold("Plugin Options:")}
-  --plugin-dir <path>        Load plugin from directory (repeatable)
 
 ${chalk.bold("Useful Commands:")}
   omp agents unpack           - Export bundled subagents to ~/.omp/agent/agents (default)
