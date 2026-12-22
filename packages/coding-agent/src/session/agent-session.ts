@@ -115,6 +115,7 @@ import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
+import { canCacheMidTurnSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -722,6 +723,7 @@ import { AutoParallelCoordinator } from "./auto-parallel";
 import { LeftoverProcessTracker } from "./leftover-processes";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE, TodoTracker, type TodoTrackerHost } from "./todo-tracker";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "./ttsr-coordinator";
+import { isGuardedWireApi, PrefixEpochGuard } from "./prefix-epoch-guard";
 
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/settings";
 import { cfgDisasmBackend } from "../disasm/active";
@@ -743,6 +745,7 @@ import {
 	cfgRetryUsageAwareFallback,
 	cfgSampling,
 	cfgSkillful,
+	cfgTextVerbosity,
 	cfgTierAdvisor,
 	cfgTierAnthropic,
 	cfgTierDevin,
@@ -1674,6 +1677,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#prefixEpoch = 0;
 	/** Sanctioned moves of one model's prefix ({@link cacheModelKey}): its head folds and provider latches. */
 	readonly #modelPrefixEpochs = new Map<string, number>();
+	readonly #prefixEpochGuard = new PrefixEpochGuard();
+	/** Maps an epoch-guard-wrapped `onPayload` back to the caller's original hook so forks can re-wrap as `"fork"`. */
+	readonly #prefixEpochGuardUpstream = new WeakMap<
+		NonNullable<SimpleStreamOptions["onPayload"]>,
+		SimpleStreamOptions["onPayload"]
+	>();
+	/** OpenAI Responses/Codex `textVerbosity` pinned per `(modelKey, sentFormEpoch)` so mid-epoch toggles hold until the next sanctioned fold. */
+	readonly #pinnedTextVerbosity = new Map<string, { epoch: number; verbosity: "low" | "medium" | "high" }>();
 	/** {@link cacheModelKey} of the model whose request captured the head and awaits its reply, which writes that head to the cache. */
 	#replyPendingFor: string | undefined;
 	/** Whether a request of this session has settled; until then a startup change (tools, MCP servers) may fold into a transcript without replies. */
@@ -3198,8 +3209,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getMnemopiSessionState: () => this.getMnemopiSessionState(),
 			takeMnemopiSessionState: () => setMnemopiSessionState(this, undefined),
 			restoreBaseSystemPromptBeforeMemoryPromotion: prompt => {
-				this.#tools.restoreBaseSystemPrompt(prompt, this.#tools.systemPromptSources);
-				this.agent.setSystemPrompt(prompt);
+				this.#tools.restoreBaseSystemPrompt(prompt, this.#tools.systemPromptSources, { apply: true });
 			},
 			proposeHeadRefresh: () => this.#tools.proposeHeadRefresh(),
 			replaceMemoryTools: tools => this.#tools.replaceMemoryTools(tools),
@@ -3900,6 +3910,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			obfuscatePreparationForProvider: preparation => this.#obfuscatePreparationForProvider(preparation),
 			getPromptCacheKeyForModel: model => this.getPromptCacheKeyForModel(model),
+			conversationTextVerbosity: model => this.conversationTextVerbosity(model),
 			conversationReasoningPolicy: model => this.conversationReasoningPolicy(model),
 			closeCodexProviderSessionsForHistoryRewrite: () => this.#closeCodexProviderSessionsForHistoryRewrite(),
 			resetCodexProviderAfterCompaction: compaction => this.#resetCodexProviderAfterCompaction(compaction),
@@ -7774,8 +7785,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A copy: `/clear` truncates the live array in place, which an alias would follow.
 		const armMessages = this.messages.slice();
 		const armRevision = historyRevision(armMessages, armMessages.length);
-		const warmingOptions = {
+		const warmingOnPayload =
+			options.onPayload && this.#prefixEpochGuardUpstream.has(options.onPayload)
+				? this.#wrapPrefixEpochGuard(model, this.#prefixEpochGuardUpstream.get(options.onPayload), "fork")
+				: options.onPayload;
+		const warmingOptions: SimpleStreamOptions = {
 			...options,
+			cursorRole: "fork",
+			onPayload: warmingOnPayload,
 			cacheRetention: options.cacheRetention ?? configuredCacheRetention(this.settings),
 		};
 		const armShape = this.#promptCacheShape(model);
@@ -7994,6 +8011,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#restartHeads(): void {
 		this.#prefixEpoch++;
+		this.#prefixEpochGuard.reset();
+		this.#pinnedTextVerbosity.clear();
 		this.#unpersistedHead = undefined;
 		this.#inFlightFold = undefined;
 		this.#lastTurnSystemPromptOverride = undefined;
@@ -8180,6 +8199,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	sentFormEpochFor(model: Model): number {
 		return this.#prefixEpoch + (this.#modelPrefixEpochs.get(cacheModelKey(model.provider, model.id)) ?? 0);
+	}
+
+	/**
+	 * Effective `textVerbosity` for `model`, pinned to its current `sentFormEpochFor(model)` so a
+	 * mid-session `/settings` change holds while the prompt cache is warm and folds at the next
+	 * sanctioned epoch move.
+	 */
+	conversationTextVerbosity(model: Model): "low" | "medium" | "high" | undefined {
+		if (model.api !== "openai-codex-responses" && model.api !== "openai-responses") return undefined;
+		const key = cacheModelKey(model.provider, model.id);
+		const epoch = this.sentFormEpochFor(model);
+		const pinned = this.#pinnedTextVerbosity.get(key);
+		if (pinned && pinned.epoch === epoch) return pinned.verbosity;
+		const verbosity = cfgTextVerbosity.get(this.settings);
+		this.#pinnedTextVerbosity.set(key, { epoch, verbosity });
+		return verbosity;
 	}
 
 	/** A forced event: every head may fold at its next use, and the prefix may move. */
@@ -12199,8 +12234,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (result?.systemPrompt !== undefined) {
 						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
 					} else {
-						this.#tools.clearTurnSystemPromptOverride();
-						this.agent.setSystemPrompt(this.#tools.baseSystemPrompt);
+						this.#tools.clearTurnSystemPromptOverride({ applyBase: true });
 					}
 					return messages;
 				},
@@ -14754,7 +14788,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#titleGenerationInFlightFor === sessionId) return false;
 		input.tried = true;
 		this.#deferredTitle = { sessionId, declined: false, replied: false, words: 0 };
-		if (this.#cardsAutoTitles() && this.model !== undefined) this.#forkTitle(input);
+		if (this.#cardsAutoTitles() && this.model !== undefined && canCacheMidTurnSideTurn(this.model))
+			this.#forkTitle(input);
 		else this.#titleWithTitleModel(input);
 		return true;
 	}
@@ -17293,19 +17328,55 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const prepared: SimpleStreamOptions = {
 			...this.observeProviderLatches(options),
 			promptCacheKey: options.promptCacheKey ?? this.getPromptCacheKeyForModel(model),
+			textVerbosity: options.textVerbosity ?? this.conversationTextVerbosity(model),
 			forceReasoningOff: policy.forceReasoningOff || options.forceReasoningOff,
 			omitDemotedReasoning: policy.omitDemotedReasoning || options.omitDemotedReasoning,
 		};
+		const parent = prepared.parentSessionId;
+		const isMain = options.cursorRole !== "fork" && (parent === undefined || parent === prepared.sessionId);
+		const role = isMain ? "main" : "fork";
+		prepared.cursorRole = role;
+		if (isGuardedWireApi(model.api)) {
+			prepared.onPayload = this.#wrapPrefixEpochGuard(model, prepared.onPayload, role);
+		}
 		const persistent = this.#persistentThinking;
 		if (!persistent) return { context, options: prepared };
-		const parent = prepared.parentSessionId;
 		return {
-			context:
-				parent === undefined || parent === prepared.sessionId
-					? persistent.transform(context, model, prepared, this.#runStartedAt)
-					: persistent.replaySideTurn(context, context.messages.findIndex(isSideRequestStart), model, parent),
+			context: isMain
+				? persistent.transform(context, model, prepared, this.#runStartedAt)
+				: persistent.replaySideTurn(context, context.messages.findIndex(isSideRequestStart), model, parent),
 			options: prepared,
 		};
+	}
+
+	#wrapPrefixEpochGuard(
+		model: Model,
+		upstreamOnPayload: SimpleStreamOptions["onPayload"],
+		role: "main" | "fork",
+	): NonNullable<SimpleStreamOptions["onPayload"]> {
+		const wrapped: NonNullable<SimpleStreamOptions["onPayload"]> = async (payload, requestModel, signal) => {
+			const replacement = upstreamOnPayload ? await upstreamOnPayload(payload, requestModel, signal) : undefined;
+			const effective = replacement ?? payload;
+			const targetModel = requestModel ?? model;
+			if (isGuardedWireApi(targetModel.api) && effective !== null && typeof effective === "object") {
+				this.#prefixEpochGuard.observe({
+					api: targetModel.api,
+					modelKey: cacheModelKey(targetModel.provider, targetModel.id),
+					epoch: this.sentFormEpochFor(targetModel),
+					body: effective as Record<string, unknown>,
+					role,
+					reasoningStable:
+						targetModel.api !== "anthropic-messages" &&
+						targetModel.compat !== undefined &&
+						"supportsConfigurationUpdate" in targetModel.compat &&
+						targetModel.compat.supportsConfigurationUpdate === true &&
+						targetModel.reasoningMode !== "pro",
+				});
+			}
+			return replacement;
+		};
+		this.#prefixEpochGuardUpstream.set(wrapped, upstreamOnPayload);
+		return wrapped;
 	}
 
 	/** Persistent-mode controls the main turns send; a clone of this conversation starts from them. */

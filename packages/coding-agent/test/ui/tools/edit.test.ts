@@ -4,27 +4,8 @@ import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../../../src/ui/styles/tools/edit";
-import type { EditToolDetails } from "../../../src/tools/details/edit";
-import type { ToolPresenter } from "../../../src/ui/tools/contract";
-import { type EditArgs, editToolPresenter } from "../../../src/ui/tools/edit";
-import { bodyNodes, toolNode } from "./presenter-corpus";
-import { toolScreenSuite } from "./screens";
-
-// The screen capture fed the renderer a spinner frame until "spinner stopped", even after
-// the args completed or while a result streamed; the transcript spins only while args stream.
-const capturePresenter: ToolPresenter<EditArgs, EditToolDetails> = {
-	...editToolPresenter,
-	call(args, state) {
-		const view = editToolPresenter.call!(args, state);
-		return view && { ...view, term: { ...view.term, spinning: true } };
-	},
-	result(result, state, args) {
-		const view = editToolPresenter.result!(result, state, args);
-		return view && state.isPartial ? { ...view, term: { ...view.term, spinning: true } } : view;
-	},
-};
-
-toolScreenSuite({ dir: "tools/edit", name: "edit", presenter: capturePresenter });
+import { editToolPresenter } from "../../../src/ui/tools/edit";
+import { bodyNodes, toolNode } from "./screens";
 
 /** The native `diff` node of an edit call's preview, as Tern receives it. */
 function previewDiffNode(argsComplete: boolean): unknown {

@@ -673,7 +673,7 @@ These affect where coding-agent stores data and which process-local settings ove
 
 ### Set for session commands
 
-Every command omp runs for a session receives the current session identity: `bash` tool calls (foreground, background, PTY, ACP client terminal, and `name`-launched services), eval `sh()`, user `!` commands, `/loop` conditions, and autoresearch runs. `bash` tool calls also receive the id of the tool call running them:
+Every command omp runs for a session receives the current session identity: `bash` tool calls (foreground, background, PTY, and `name`-launched services), eval `sh()`, user `!` commands, `/loop` conditions, and autoresearch runs. `bash` tool calls also receive the id of the tool call running them:
 
 | Variable          | Value                                                                                      |
 | ----------------- | ------------------------------------------------------------------------------------------ |
