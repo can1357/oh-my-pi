@@ -7,6 +7,7 @@
 - Added the Grok Imagine Image 2.0 and Grok Imagine Image models to the Stencil provider.
 - Added Gemini Decision 2 as a judge model on Stencil Cloud, up to 1,000 questions per request.
 - Added Claude Opus 5.6 on OpenCode Console, and Claude Opus 5.6 and Sonnet 5.6 on Command Code, to the bundled catalog.
+- `decoded-audio-byte-budget` and `decoded-audio-bytes-per-second` compat axes give a model line's per-request decoded-audio limit; OpenAI's Responses models declare 60 MiB at 48,000 bytes per second ([#23115](https://github.com/can1357/oh-my-pi/pull/23115) by [@YupiG123](https://github.com/YupiG123)).
 
 ### Changed
 
@@ -121,8 +122,6 @@
 ### Added
 
 - Added support for Xiaomi MiMo text-to-speech (`mimo-v2.5-tts`) through the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager)).
-- `decoded-audio-byte-budget` and `decoded-audio-bytes-per-second` compat axes give a model line's per-request decoded-audio limit; OpenAI's Responses models declare 60 MiB at 48,000 bytes per second ([#22686](https://github.com/can1357/oh-my-pi/issues/22686)).
-- `decoded-audio-byte-budget` and `decoded-audio-bytes-per-second` compat axes give a model line's per-request decoded-audio limit; OpenAI's Responses models declare 60 MiB at 48,000 bytes per second ([#23115](https://github.com/can1357/oh-my-pi/pull/23115) by [@YupiG123](https://github.com/YupiG123)).
 
 ## [19.7.0] - 2026-12-15
 

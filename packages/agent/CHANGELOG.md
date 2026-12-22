@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+
+### Fixed
+
+- Audio no longer piles up past the model's decoded-audio limit through Remote Compaction V2 or live steering: the user turns compaction retains keep a note naming each recording's source instead of the audio, and steering that carries audio waits for the next request ([#23115](https://github.com/can1357/oh-my-pi/pull/23115) by [@YupiG123](https://github.com/YupiG123)).
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
@@ -35,9 +40,6 @@
 - Fixed compaction cutting at or counting context-excluded messages, and allowed `$` Python executions to start retained turns ([#23370](https://github.com/can1357/oh-my-pi/pull/23370) by [@eggpeat](https://github.com/eggpeat))
 - Fixed the README quick start and examples so they use the published agent and catalog packages ([#19192](https://github.com/can1357/oh-my-pi/pull/19192) by [@eggpeat](https://github.com/eggpeat))
 - Compaction and handoff summarization now keep the provider's error classification, so a context-overflow error shrinks the summary window instead of aborting the compaction ([#23376](https://github.com/can1357/oh-my-pi/pull/23376) by [@eggpeat](https://github.com/eggpeat))
-### Fixed
-
-- Audio no longer piles up past the model's decoded-audio limit through Remote Compaction V2 or live steering: the user turns compaction retains keep a note naming each recording's source instead of the audio, and steering that carries audio waits for the next request ([#23115](https://github.com/can1357/oh-my-pi/pull/23115) by [@YupiG123](https://github.com/YupiG123)).
 
 ## [19.7.0] - 2026-12-15
 
