@@ -64,6 +64,8 @@
 - Pinned agents' live previews and model badges now follow changes to the session's settings ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
 - Running tangent notes now disappear when their jobs finish even with the Agents tray off ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
 - `omp update` now updates through mise under the tool name your mise config uses (such as the `oh-my-pi` shorthand) instead of overwriting the binary ([#23624](https://github.com/can1357/oh-my-pi/pull/23624) by [@a-glapinski](https://github.com/a-glapinski)).
+- Enabling an MCP server no longer reads project servers, or sends a project Exa key, after project MCP config is turned off ([#23768](https://github.com/can1357/oh-my-pi/pull/23768) by [@eggpeat](https://github.com/eggpeat))
+- A configured Exa MCP server now stays connected when web search cannot use Exa without your opt-in (`providers.webKeyless` off with no Exa key) or when native Exa is disabled, so Exa no longer disappears from both MCP and `web_search` ([#23768](https://github.com/can1357/oh-my-pi/pull/23768) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.7] - 2026-12-21
 
