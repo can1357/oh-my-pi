@@ -159,6 +159,55 @@ export function forkConversation(
 	}
 }
 
+/** Whether `sourceId` in `from` opens as an intact conversation store matching `sourceId`. */
+export function hasConversationStore(from: string, sourceId: string): boolean {
+	try {
+		const db = openSqliteReader(conversationStorePath(from, sourceId));
+		try {
+			assertIdentity(db, sourceId);
+			return true;
+		} finally {
+			db.close();
+		}
+	} catch {
+		return false;
+	}
+}
+
+/** Whether `sourceId` in `from` holds a recorded, intact checkpoint matching `at` that {@link forkConversation} can restore. */
+export function hasConversationCheckpoint(
+	from: string,
+	sourceId: string,
+	at: { checkpoint: AntigravityCliCheckpoint; digest: string },
+): boolean {
+	try {
+		const store = conversationStorePath(from, sourceId);
+		assertCheckpoint(at.checkpoint);
+		const fingerprint = recordedFingerprint(store, at.checkpoint, at.digest);
+		if (!DIGEST.test(at.digest) || !fingerprint) return false;
+		const db = openSqliteReader(store);
+		try {
+			return db.transaction(() => {
+				assertIdentity(db, sourceId);
+				const { checkpoint } = at;
+				const current = highWaterMarks(db);
+				if (
+					checkpoint.steps > current.steps ||
+					checkpoint.generations > current.generations ||
+					checkpoint.executions > current.executions
+				) {
+					return false;
+				}
+				return prefixFingerprint(db, checkpoint) === fingerprint;
+			})();
+		} finally {
+			db.close();
+		}
+	} catch {
+		return false;
+	}
+}
+
 /** The account directory, `geminiDir` first, then its siblings under the same agy root, that holds conversation `id`. */
 export function locateConversation(geminiDir: string, id: string): string | undefined {
 	if (existsSync(conversationStorePath(geminiDir, id))) return geminiDir;

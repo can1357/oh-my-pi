@@ -1744,6 +1744,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#projectMoveScope?: { check(): void; adopt(paths: readonly ProjectPathMove[]): void };
 	readonly #independentMoveWriter = new ProjectMoveWriter();
 	#moveJobsHeld = false;
+	#pendingAntigravityFallbackRestore = false;
 	#usagePreflightReadyForNextModelCall = false;
 	#usagePreflightReadyModel: Model | undefined;
 	#detachUsageBeforeQueueDequeue: (() => void) | undefined;
@@ -3097,8 +3098,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			configWarnings: this.configWarnings,
 			model: () => this.model,
-			contextFitsModel: (model, excludedMessage, pendingMessages) =>
-				this.#maintenance.contextFitsModel(model, excludedMessage, pendingMessages),
+			contextFitsModel: (model, excludedMessage, pendingOrOptions) =>
+				this.#maintenance.contextFitsModel(model, excludedMessage, pendingOrOptions),
 			textOutput: () => this.#textOutput,
 			thinkingLevel: () => this.thinkingLevel,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
@@ -3161,6 +3162,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		});
 		this.agent.prepareQueuedMessages = this.#prepareQueuedUserMessages;
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook(async (signal, context) => {
+				if (!this.#pendingAntigravityFallbackRestore) return;
+				this.#pendingAntigravityFallbackRestore = false;
+				if (this.#recovery.isRetrying) return;
+				await this.#recovery.maybeRestoreRetryFallbackPrimary(signal, {
+					liveMessages: context.messages,
+				});
+			}),
+		);
 		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async signal => {
 			if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
 			if (this.#usagePreflightReadyForNextModelCall) {
@@ -3272,8 +3283,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// that turn's request. Not when the next request continues this turn (after a `pause_turn`
 			// reply, a cut-off reply), nor during an open retry saga, as for an automatic-retry
 			// continuation. An abort cancels the check's wait and leaves the model as it is.
+			this.#pendingAntigravityFallbackRestore = false;
 			if (context?.willContinue && !context.continuesTurn && !this.#recovery.isRetrying) {
-				await this.#recovery.maybeRestoreRetryFallbackPrimary(signal, this.agent.peekSteeringQueue());
+				if (this.#recovery.retryFallbackPrimary()?.api === "antigravity-acp") {
+					this.#pendingAntigravityFallbackRestore = true;
+				} else {
+					await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+				}
 			}
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
@@ -3745,8 +3761,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			convertToLlmForSideRequest: (messages, reader) =>
 				this.#providerBoundary.convertToLlmForSideRequest(messages, reader),
 			effectiveServiceTier: model => this.#models.effectiveServiceTier(model),
-			resolveContextPromotionTarget: (model, contextWindow, signal) =>
-				this.#maintenance.resolveContextPromotionTarget(model, contextWindow, signal),
+			resolveContextPromotionTarget: (model, contextWindow, signal, providerSessionId) =>
+				this.#maintenance.resolveContextPromotionCandidate(model, contextWindow, signal, providerSessionId),
 			resolveCompactionModelCandidates: (model, availableModels) =>
 				this.#maintenance.resolveCompactionModelCandidates(model, availableModels),
 			resolveRetryFallbackRole: (selector, model, roleHint) =>
@@ -3795,6 +3811,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
 			model: () => this.model,
 			thinkingLevel: () => this.thinkingLevel,
+			thinkingLevelCeiling: model => this.#models.thinkingLevelCeilingFor(model),
 			isDisposed: () => this.#isDisposed,
 			modelFallbackDisabled: () => this.#disableModelFallback,
 			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
@@ -7000,16 +7017,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// for retries; the primary can still be restored on the next user
 			// prompt or after the saga terminates.
 			const isAutomaticRetry = request.options.source === "automatic-retry";
+			const deferAntigravityRestore =
+				!isAutomaticRetry && this.#recovery.retryFallbackPrimary()?.api === "antigravity-acp";
 			let reverted = false;
-			if (!isAutomaticRetry) {
-				const steering = this.agent.peekSteeringQueue();
-				const last = this.agent.state.messages.at(-1);
-				const pendingForRestore =
-					steering.length > 0 || (last !== undefined && last.role !== "assistant")
-						? steering
-						: this.agent.peekFollowUpQueue();
+			if (!isAutomaticRetry && !deferAntigravityRestore) {
 				try {
-					reverted = await this.#recovery.maybeRestoreRetryFallbackPrimary(signal, pendingForRestore);
+					reverted = await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
 				} catch (error) {
 					// The abort that cancelled the primary's key lookup ends this continuation quietly.
 					if (!signal.aborted) throw error;
@@ -7048,9 +7061,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			for (;;) {
+				const armAntigravityRestore =
+					deferAntigravityRestore &&
+					!this.agent.state.isStreaming &&
+					this.#recovery.retryFallbackPrimary()?.api === "antigravity-acp";
+				if (armAntigravityRestore) this.#pendingAntigravityFallbackRestore = true;
 				try {
 					if (!this.agent.state.isStreaming) onStart?.();
-					await this.agent.continue(signal, request.options);
+					try {
+						await this.agent.continue(signal, request.options);
+					} finally {
+						if (armAntigravityRestore) this.#pendingAntigravityFallbackRestore = false;
+					}
 					return { status: "completed" };
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;
@@ -12246,11 +12268,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSetupAbortController = setupAbort;
 		try {
 			options?.onPromptAdmitted?.();
-			const pendingForRestore =
-				options?.prependMessages?.length || this.#pendingNextTurnMessages.length > 0
-					? [...(options?.prependMessages ?? []), message, ...this.#pendingNextTurnMessages]
-					: [message];
-			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal, pendingForRestore);
+			const deferAntigravityRestore = this.#recovery.retryFallbackPrimary()?.api === "antigravity-acp";
+			if (!deferAntigravityRestore) {
+				await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
+			}
 			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			// When `escalate` can move the task to its planner, that settles first, so setup runs on the planner.
@@ -12512,6 +12533,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// session notices above it along.
 					...(sessionAgentNotice ? [sessionAgentNotice] : []),
 				);
+			}
+
+			if (deferAntigravityRestore) {
+				const queuedSteering = this.agent.peekSteeringQueue();
+				const pendingForRestore = queuedSteering.length > 0 ? [...messages, ...queuedSteering] : messages;
+				const restored = await this.#recovery.maybeRestoreRetryFallbackPrimary(
+					setupAbort.signal,
+					pendingForRestore,
+				);
+				if (this.#promptGeneration !== generation) {
+					return false;
+				}
+				if (restored && isUserTurn) {
+					const restoredRelaxed = this.#models.applyChillax(expandedText);
+					if (this.isAutoThinking && !restoredRelaxed) {
+						await this.#models.applyAutoThinkingLevel(expandedText, generation, options?.solutionSpace);
+						if (this.#promptGeneration !== generation) {
+							return false;
+						}
+					}
+				}
 			}
 
 			const agentPromptOptions = options?.toolChoice ? { toolChoice: options.toolChoice } : undefined;

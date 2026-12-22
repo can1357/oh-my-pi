@@ -3,10 +3,20 @@
  * Native Responses reasoning replays only to its producing model while its session replays native history,
  * so a different retry candidate is not charged the active model's replayed reasoning.
  */
-import { describe, expect, it } from "bun:test";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
-import { AgyHost } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
+import { constants, Database } from "bun:sqlite";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { type AssistantMessage, Effort, type Message, type Model, type ProviderSessionState } from "@oh-my-pi/pi-ai";
+import * as agyBinary from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
+import {
+	conversationStorePath,
+	deleteConversation,
+	readConversationCheckpoint,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
+import { AgyHost, type AgyConnection } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { convertCodexResponsesMessages } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
@@ -62,10 +72,22 @@ function maintenance(
 		usageTokens?: number;
 		providerSessionState?: Map<string, ProviderSessionState>;
 		sessionManager?: SessionManager;
+		tools?: AgentTool[];
+		systemPrompt?: string[];
+		thinkingLevel?: Effort;
+		cwd?: string;
 	} = {},
 ): SessionMaintenance {
-	const agent = new Agent({ initialState: { model: active, systemPrompt: [], tools: [], messages } });
-	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
+	const agent = new Agent({
+		initialState: {
+			model: active,
+			systemPrompt: options.systemPrompt ?? [],
+			tools: options.tools ?? [],
+			thinkingLevel: options.thinkingLevel,
+			messages,
+		},
+	});
+	const sessionManager = options.sessionManager ?? SessionManager.inMemory(options.cwd);
 	const host = {
 		agent,
 		settings: Settings.isolated({ "compaction.reserveTokens": 200 }),
@@ -213,6 +235,10 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		const agyCarbon = getBundledModel<"antigravity-acp">("antigravity-cli", "gemini-4-carbon");
 		const agySonnet = getBundledModel<"antigravity-acp">("antigravity-cli", "claude-sonnet-5-5");
 
+		afterEach(() => {
+			vi.restoreAllMocks();
+		});
+
 		function plainReply(producer: Model, text: string, timestamp = 1): AssistantMessage {
 			return {
 				role: "assistant",
@@ -233,39 +259,75 @@ describe("SessionMaintenance.contextFitsModel", () => {
 			};
 		}
 
-		function checkpointedAgyReply(prefix: Message[], text: string, timestamp = 1): AssistantMessage {
-			const base = plainReply(agyCarbon, text, timestamp);
-			const digest = transcriptDigest([...prefix, base]);
+		function fixtureAgentTool(name: string): AgentTool {
 			return {
-				...base,
-				providerPayload: {
-					type: "antigravityCli",
-					conversationId: "00000000-0000-4000-8000-000000000001",
-					digest,
-					checkpoint: { steps: 2, generations: 1, executions: 0 },
+				name,
+				label: name,
+				description: "tool",
+				parameters: type({}),
+				async execute() {
+					return { content: [{ type: "text", text: "ok" }], details: {} };
 				},
 			};
 		}
 
-		/** Drive one real `AgyHost.step` against an in-memory ACP stub so its live ledger holds `messages`. */
+		/** Create a persisted agy SQLite conversation store and record a turn-end checkpoint for `prefix + reply`. */
+		function createSavedCheckpointedReply(
+			geminiDir: string,
+			prefix: Message[],
+			text: string,
+			timestamp = 1,
+		): { conversationId: string; reply: AssistantMessage } {
+			const conversationId = crypto.randomUUID();
+			const file = conversationStorePath(geminiDir, conversationId);
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			const db = new Database(file);
+			db.run("PRAGMA journal_mode = wal");
+			db.run("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT)");
+			for (const table of ["steps", "parent_references", "gen_metadata", "executor_metadata"]) {
+				db.run(`CREATE TABLE ${table} (idx INTEGER PRIMARY KEY, data TEXT)`);
+				db.run(`INSERT INTO ${table} VALUES (0, '${table} 0'), (1, '${table} 1')`);
+			}
+			db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [conversationId, crypto.randomUUID()]);
+			db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+			db.close();
+
+			const base = plainReply(agyCarbon, text, timestamp);
+			const digest = transcriptDigest([...prefix, base]);
+			const checkpoint = readConversationCheckpoint(geminiDir, conversationId, digest);
+			return {
+				conversationId,
+				reply: {
+					...base,
+					providerPayload: {
+						type: "antigravityCli",
+						conversationId,
+						digest,
+						checkpoint,
+					},
+				},
+			};
+		}
+
+		/** Drive one real `AgyHost.step` against a typed in-memory ACP transport so its live ledger holds `messages`. */
 		async function seedLiveAgyHost(
 			geminiDir: string,
 			messages: Message[],
 			mode: { kind: "stop"; text: string } | { kind: "parkTool"; text: string; toolName: string },
+			stepInput: {
+				tools?: AgentTool[];
+				systemPrompt?: string[];
+				cwd?: string;
+				reasoning?: string;
+			} = {},
 		): Promise<{ host: AgyHost; output: AssistantMessage }> {
 			const abort = new AbortController();
 			const exited = Promise.withResolvers<number>();
 			let pendingPrompt: PromiseWithResolvers<PromptResponse> | undefined;
 			const host = new AgyHost({
 				schedule: () => ({ cancel: () => {} }),
-				startTransport: async input => ({
-					exited: exited.promise,
-					close: () => {
-						abort.abort();
-						pendingPrompt?.reject(new Error("closed"));
-						exited.resolve(0);
-					},
-					connection: {
+				startTransport: async input => {
+					const connection: AgyConnection = {
 						signal: abort.signal,
 						initialize: async () => ({ protocolVersion: 1 }),
 						newSession: async () => ({ sessionId: crypto.randomUUID(), configOptions: [] }),
@@ -304,27 +366,38 @@ describe("SessionMaintenance.contextFitsModel", () => {
 							});
 							return response.promise;
 						},
-					} as never,
-				}),
+					};
+					return {
+						exited: exited.promise,
+						close: () => {
+							abort.abort();
+							pendingPrompt?.reject(new Error("closed"));
+							exited.resolve(0);
+						},
+						connection,
+					};
+				},
 			});
 			const stream = new AssistantMessageEventStream();
 			const writer = new StepWriter(agyCarbon, stream);
+			const activeTools = stepInput.tools ?? (mode.kind === "parkTool" ? [fixtureAgentTool(mode.toolName)] : []);
 			await host.step(
 				agyCarbon,
 				{
 					messages,
-					tools:
-						mode.kind === "parkTool"
-							? [
-									{
-										name: mode.toolName,
-										description: "tool",
-										parameters: { type: "object", properties: {} } as never,
-									},
-								]
-							: [],
+					systemPrompt: stepInput.systemPrompt,
+					tools: activeTools.map(tool => ({
+						name: tool.name,
+						description: tool.description,
+						parameters: tool.parameters,
+					})),
 				},
-				{ geminiDir, credentialVersion: "v1" },
+				{
+					geminiDir,
+					cwd: stepInput.cwd,
+					reasoning: stepInput.reasoning,
+					credentialVersion: "v1",
+				},
 				writer,
 			);
 			return { host, output: writer.output };
@@ -338,20 +411,41 @@ describe("SessionMaintenance.contextFitsModel", () => {
 			expect(maintenance(fitting).contextFitsModel(agyCarbon)).toBe(true);
 		});
 
-		it("fits past REPLAY_TEXT_LIMIT when a matching checkpoint covers the prefix, and rejects an oversized post-checkpoint tail", () => {
-			const q1 = user("initial");
-			const checkpointed = checkpointedAgyReply([q1], "x".repeat(REPLAY_TEXT_LIMIT + 10_000), 1);
+		it("fits past REPLAY_TEXT_LIMIT only when a usable saved checkpoint store covers the prefix, and rejects once the store is missing", async () => {
+			const tempDir = await TempDir.create("agy-ckpt-fit-");
+			try {
+				const accountDir = path.join(tempDir.path(), "acct");
+				vi.spyOn(agyBinary, "agyGeminiDir").mockReturnValue(tempDir.path());
+				const q1 = user("initial");
+				const { conversationId, reply: checkpointed } = createSavedCheckpointedReply(
+					accountDir,
+					[q1],
+					"x".repeat(REPLAY_TEXT_LIMIT + 10_000),
+					1,
+				);
+				const shortTail = [q1, checkpointed, user("short follow-up", 2)];
 
-			expect(maintenance([q1, checkpointed, user("short follow-up", 2)]).contextFitsModel(agyCarbon)).toBe(true);
-			expect(
-				maintenance([
-					q1,
-					checkpointed,
-					user("next", 2),
-					plainReply(claude, "y".repeat(REPLAY_TEXT_LIMIT), 3),
-					user("again", 4),
-				]).contextFitsModel(agyCarbon),
-			).toBe(false);
+				expect(maintenance(shortTail).contextFitsModel(agyCarbon)).toBe(true);
+				expect(
+					maintenance([
+						q1,
+						checkpointed,
+						user("next", 2),
+						plainReply(claude, "y".repeat(REPLAY_TEXT_LIMIT), 3),
+						user("again", 4),
+					]).contextFitsModel(agyCarbon),
+				).toBe(false);
+
+				// Once the native store is swept or missing, metadata alone cannot discount the oversized prefix,
+				// matching AgyHost.step()'s fallback to a full fresh replay.
+				await deleteConversation(accountDir, conversationId);
+				expect(maintenance(shortTail).contextFitsModel(agyCarbon)).toBe(false);
+				await expect(seedLiveAgyHost(accountDir, shortTail, { kind: "stop", text: "never" })).rejects.toThrow(
+					"above the 150000-byte limit",
+				);
+			} finally {
+				await tempDir.remove();
+			}
 		});
 
 		it("excludes a failed turn and includes pending messages when judging antigravity-acp replay fit", () => {
@@ -374,15 +468,22 @@ describe("SessionMaintenance.contextFitsModel", () => {
 			expect(maintenance(live, { sessionManager }).contextFitsModel(agyCarbon)).toBe(false);
 		});
 
-		it("fits an oversized prefix held by the session's live AgyHost ledger, unless a parked tool turn moves models", async () => {
+		it("fits an oversized prefix held by the session's live AgyHost ledger, and rejects parked-turn invalidations across model, tools, cwd, system prompt, and effort", async () => {
 			const tempDir = await TempDir.create("agy-fit-test-");
 			try {
-				const sessionManager = SessionManager.inMemory();
+				const cwdA = path.join(tempDir.path(), "cwd-a");
+				const cwdB = path.join(tempDir.path(), "cwd-b");
+				const sessionManager = SessionManager.inMemory(cwdA);
 				const sessionKey = `antigravity-acp:${sessionManager.getSessionId()}`;
 
 				const q1 = user("start");
 				const bigReply = "a".repeat(REPLAY_TEXT_LIMIT + 5_000);
-				const stopped = await seedLiveAgyHost(tempDir.path(), [q1], { kind: "stop", text: bigReply });
+				const stopped = await seedLiveAgyHost(
+					tempDir.path(),
+					[q1],
+					{ kind: "stop", text: bigReply },
+					{ cwd: cwdA },
+				);
 				try {
 					const states = new Map<string, ProviderSessionState>([[sessionKey, stopped.host]]);
 					// Without the live host ledger, the un-checkpointed 155 KB reply overflows REPLAY_TEXT_LIMIT.
@@ -403,11 +504,19 @@ describe("SessionMaintenance.contextFitsModel", () => {
 					await stopped.host.dispose();
 				}
 
-				const parked = await seedLiveAgyHost(tempDir.path(), [q1], {
-					kind: "parkTool",
-					text: bigReply,
-					toolName: "read",
-				});
+				const readTool = fixtureAgentTool("read");
+				const writeTool = fixtureAgentTool("write");
+				const parked = await seedLiveAgyHost(
+					tempDir.path(),
+					[q1],
+					{ kind: "parkTool", text: bigReply, toolName: "read" },
+					{
+						tools: [readTool],
+						systemPrompt: ["System prompt A"],
+						cwd: cwdA,
+						reasoning: "medium",
+					},
+				);
 				try {
 					const states = new Map<string, ProviderSessionState>([[sessionKey, parked.host]]);
 					const call = parked.output.content.find(part => part.type === "toolCall");
@@ -424,12 +533,33 @@ describe("SessionMaintenance.contextFitsModel", () => {
 							timestamp: 2,
 						},
 					];
-					// Same model resumes the parked MCP call; switching model ids mid-parked-turn forces a fresh replay.
+					const matching = {
+						providerSessionState: states,
+						sessionManager,
+						tools: [readTool],
+						systemPrompt: ["System prompt A"],
+						thinkingLevel: Effort.Medium,
+					};
+					// Matching request inputs resume the parked MCP call without replaying the 155 KB prefix.
+					expect(maintenance(withResult, matching).contextFitsModel(agyCarbon)).toBe(true);
+					// Any parked-turn invalidation that forces AgyHost.step() to discard resume must fail fit.
+					expect(maintenance(withResult, matching).contextFitsModel(agySonnet)).toBe(false);
 					expect(
-						maintenance(withResult, { providerSessionState: states, sessionManager }).contextFitsModel(agyCarbon),
-					).toBe(true);
+						maintenance(withResult, { ...matching, tools: [readTool, writeTool] }).contextFitsModel(agyCarbon),
+					).toBe(false);
 					expect(
-						maintenance(withResult, { providerSessionState: states, sessionManager }).contextFitsModel(agySonnet),
+						maintenance(withResult, {
+							...matching,
+							sessionManager: SessionManager.inMemory(cwdB),
+						}).contextFitsModel(agyCarbon),
+					).toBe(false);
+					expect(
+						maintenance(withResult, { ...matching, systemPrompt: ["System prompt B"] }).contextFitsModel(
+							agyCarbon,
+						),
+					).toBe(false);
+					expect(
+						maintenance(withResult, { ...matching, thinkingLevel: Effort.High }).contextFitsModel(agyCarbon),
 					).toBe(false);
 				} finally {
 					await parked.host.dispose();

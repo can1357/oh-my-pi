@@ -590,6 +590,7 @@ export interface SessionAdvisorsHost {
 		currentModel: Model,
 		contextWindow: number,
 		signal: AbortSignal,
+		providerSessionId?: string,
 	): Promise<Model | undefined>;
 	resolveCompactionModelCandidates(preferredModel: Model | null | undefined, availableModels: Model[]): Model[];
 	resolveRetryFallbackRole(
@@ -2258,10 +2259,26 @@ export class SessionAdvisors {
 		advisor: ActiveAdvisor,
 		model: Model,
 		messages: readonly AgentMessage[] = advisor.agent.state.messages,
+		requestedThinkingLevel: ThinkingLevel | undefined = advisor.thinkingLevel,
 	): boolean {
 		if (model.api !== "antigravity-acp") return true;
 		const converted = filterProviderReplayMessages(this.#host.convertToLlmForSideRequest([...messages], model));
-		return antigravityCliReplayFits(model, converted, this.#host.providerSessionState, advisor.providerSessionId);
+		const resolvedThinkingLevel = resolveThinkingLevelForModel(model, requestedThinkingLevel);
+		return antigravityCliReplayFits(
+			model,
+			{
+				messages: converted,
+				systemPrompt: advisor.agent.state.systemPrompt,
+				tools: advisor.agent.normalizedTools(model),
+			},
+			this.#host.providerSessionState,
+			advisor.providerSessionId,
+			{
+				cwd: this.#host.sessionManager.getCwd(),
+				reasoning: toReasoningEffort(resolvedThinkingLevel),
+				disableReasoning: shouldDisableReasoning(resolvedThinkingLevel),
+			},
+		);
 	}
 
 	/** Release refusal pins so the next review may retry the configured primary. */
@@ -2308,17 +2325,6 @@ export class SessionAdvisors {
 			advisor.retryFallbackWalkTried.has(this.#advisorFallbackWalkKey(primaryModel, fallback.originalThinkingLevel))
 		)
 			return;
-		if (
-			!this.#canReplayAdvisorHistory(advisor, primaryModel) ||
-			!this.#advisorReplayFits(advisor, primaryModel, liveMessages)
-		) {
-			return;
-		}
-		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, advisor.providerSessionId, { signal });
-		if (!apiKey) return;
-		signal.throwIfAborted();
-		if (!this.#advisorReplayFits(advisor, primaryModel, liveMessages)) return;
-
 		// Rejoin the primary's live level for an auto advisor, or restore the
 		// fixed effort it had before falling back.
 		const thinkingToApply = advisor.autoThinking
@@ -2326,6 +2332,16 @@ export class SessionAdvisors {
 			: advisor.thinkingLevel === fallback.lastAppliedThinkingLevel
 				? fallback.originalThinkingLevel
 				: advisor.thinkingLevel;
+		if (
+			!this.#canReplayAdvisorHistory(advisor, primaryModel) ||
+			!this.#advisorReplayFits(advisor, primaryModel, liveMessages, thinkingToApply)
+		) {
+			return;
+		}
+		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, advisor.providerSessionId, { signal });
+		if (!apiKey) return;
+		signal.throwIfAborted();
+		if (!this.#advisorReplayFits(advisor, primaryModel, liveMessages, thinkingToApply)) return;
 		this.#setAdvisorModel(advisor, primaryModel, thinkingToApply);
 		this.#host.settings.getStorage()?.recordModelUsage(formatModelStringWithRouting(primaryModel));
 		advisor.retryFallback = undefined;
@@ -2487,19 +2503,18 @@ export class SessionAdvisors {
 				if (!candidate || modelsAreEqual(candidate, currentModel)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.agent.state.model?.provider)
 					continue;
-				if (
-					!this.#canReplayAdvisorHistory(advisor, candidate) ||
-					!this.#advisorReplayFits(advisor, candidate, retryMessages)
-				) {
-					continue;
-				}
-
 				const originalThinkingLevel = advisor.thinkingLevel;
 				// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor.
 				const requestedThinkingLevel =
 					selector.thinkingLevel === AUTO_THINKING
 						? automaticThinkingLevel(candidate, this.#autoAdvisorThinkingLevel())
 						: (selector.thinkingLevel ?? originalThinkingLevel);
+				if (
+					!this.#canReplayAdvisorHistory(advisor, candidate) ||
+					!this.#advisorReplayFits(advisor, candidate, retryMessages, requestedThinkingLevel)
+				) {
+					continue;
+				}
 				if (
 					advisor.retryFallbackWalkTried.size > 0 &&
 					(advisor.retryFallbackWalkTried.has(this.#advisorFallbackWalkKey(candidate, requestedThinkingLevel)) ||
@@ -2516,6 +2531,7 @@ export class SessionAdvisors {
 				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
 				if (!apiKey) continue;
 				signal.throwIfAborted();
+				if (!this.#advisorReplayFits(advisor, candidate, retryMessages, requestedThinkingLevel)) continue;
 				const nextThinkingLevel = this.#setAdvisorModel(advisor, candidate, requestedThinkingLevel);
 				advisor.retryFallbackWalkTried.add(leftKey);
 				if (advisor.retryFallback) {
@@ -2698,15 +2714,25 @@ export class SessionAdvisors {
 		advisor: ActiveAdvisor,
 		currentModel: Model,
 		signal: AbortSignal,
+		pendingMessages?: readonly AgentMessage[],
 	): Promise<boolean> {
 		if (!cfgContextPromotionEnabled.get(this.#host.settings)) return false;
 		const contextWindow = currentModel.contextWindow ?? 0;
 		if (contextWindow <= 0) return false;
-		const targetModel = await this.#host.resolveContextPromotionTarget(currentModel, contextWindow, signal);
+		const liveMessages =
+			pendingMessages && pendingMessages.length > 0
+				? [...advisor.agent.state.messages, ...pendingMessages]
+				: advisor.agent.state.messages;
+		const targetModel = await this.#host.resolveContextPromotionTarget(
+			currentModel,
+			contextWindow,
+			signal,
+			advisor.providerSessionId,
+		);
 		if (
 			!targetModel ||
 			!this.#canReplayAdvisorHistory(advisor, targetModel) ||
-			!this.#advisorReplayFits(advisor, targetModel)
+			!this.#advisorReplayFits(advisor, targetModel, liveMessages, advisor.thinkingLevel)
 		) {
 			return false;
 		}
@@ -2763,7 +2789,9 @@ export class SessionAdvisors {
 			}
 		}
 		const incomingTokens = agent.tokenizer.countMessage(incoming);
-		return this.#compactAdvisorContext(advisor, incomingTokens, agent.state.messages.length, "pre_turn", signal);
+		return this.#compactAdvisorContext(advisor, incomingTokens, agent.state.messages.length, "pre_turn", signal, [
+			incoming,
+		]);
 	}
 
 	/**
@@ -2825,6 +2853,7 @@ export class SessionAdvisors {
 		keepFrom: number,
 		phase: CodexCompactionContext["phase"],
 		signal: AbortSignal,
+		pendingMessages?: readonly AgentMessage[],
 	): Promise<boolean> {
 		const agent = advisor.agent;
 		const configuredCompaction = cfgCompaction.get(this.#host.settings);
@@ -2870,7 +2899,7 @@ export class SessionAdvisors {
 		}
 
 		// 1. Try promotion first
-		if (await this.#promoteAdvisorContextModel(advisor, advisorModel, signal)) {
+		if (await this.#promoteAdvisorContextModel(advisor, advisorModel, signal, pendingMessages)) {
 			// Promotion succeeded, check if new model has enough space under its own compaction point
 			const newModel = agent.requireModel();
 			compactionSettings = resolveMethodSettings(

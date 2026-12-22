@@ -259,13 +259,6 @@ export function ledgerHoldsMessages(messages: readonly Message[], ledger: Ledger
 	);
 }
 
-/** Whether `messages` resumes `ledger` or replays within {@link REPLAY_TEXT_LIMIT}. */
-export function replayFits(messages: readonly Message[], ledger: Ledger | undefined): boolean {
-	if (ledger && ledgerHoldsMessages(messages, ledger)) return true;
-	const plan = planTurn(messages, ledger);
-	return plan.kind === "resume" || replayPromptFits(plan.replay);
-}
-
 /** Supply the actual delayed result only after agy's old prompt has confirmed cancellation. */
 export function lateToolResultPrompt(result: ToolResultMessage): ContentBlock[] {
 	return [

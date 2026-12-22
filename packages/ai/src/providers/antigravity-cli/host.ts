@@ -4,6 +4,7 @@
  * prompt before releasing its MCP response; the actual late result is sent
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
+import { existsSync } from "node:fs";
 import * as path from "node:path";
 import { $which, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import {
@@ -41,6 +42,8 @@ import {
 	conversationStorePath,
 	deleteConversation,
 	forkConversation,
+	hasConversationCheckpoint,
+	hasConversationStore,
 	locateConversation,
 	readConversationCheckpoint,
 	readLedger,
@@ -54,7 +57,6 @@ import {
 	ledgerEntries,
 	ledgerHoldsMessages,
 	planTurn,
-	replayFits,
 	replayPrompt,
 	replayPromptFits,
 	toolResultDelivery,
@@ -80,6 +82,20 @@ const TRAILING_WARNING = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
+
+/** Read-only request context evaluated by {@link AgyHost.replayFits} and {@link unattachedReplayFits}. */
+export interface AgyReplayFitContext {
+	readonly messages: readonly Message[];
+	readonly systemPrompt?: readonly string[];
+	readonly tools?: readonly Tool[];
+}
+
+/** Request shape evaluated by {@link AgyHost.replayFits} and {@link unattachedReplayFits}. */
+export interface AgyReplayFitOptions {
+	geminiDir?: string;
+	cwd?: string;
+	reasoning?: string;
+}
 
 /** Per-step request settings. */
 export interface AgyStepOptions {
@@ -291,21 +307,69 @@ export class AgyHost implements ProviderSessionState {
 		return digests;
 	}
 
-	/** Whether `messages` resumes this host's live conversation or replays within `REPLAY_TEXT_LIMIT`. */
-	replayFits(model: Model, messages: readonly Message[]): boolean {
+	/** Whether `context` resumes this host's conversation or replays within `REPLAY_TEXT_LIMIT`. */
+	replayFits(model: Model, context: AgyReplayFitContext, options: AgyReplayFitOptions = {}): boolean {
+		const messages = context.messages;
+		const geminiDir = options.geminiDir || this.#geminiDir;
+		const cwd = options.cwd ?? process.cwd();
+		const tools = (context.tools ?? []).map(toMcpTool);
+		const toolsKey = stableStringifyJson(tools);
+		const systemKey = (context.systemPrompt ?? []).join("\n\n");
+		const agy = this.#process;
+		const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
+
+		let ledger = this.#ledger;
+		let conversation = this.#conversation;
+		let reattached = false;
+		if (!ledger) {
+			const id = latestConversationId(messages);
+			if (id && !(conversation?.loaded && conversation.id !== id)) {
+				try {
+					const from = resolveConversationDir(geminiDir, id);
+					const diskLedger = from && hasConversationStore(from, id) ? readLedger(from, id) : undefined;
+					if (diskLedger) {
+						ledger = diskLedger;
+						if (conversation?.id !== id) conversation = { id, systemKey: "", loaded: false };
+						reattached = true;
+					}
+				} catch {
+					// Unreadable store falls through to checkpoint or fresh planning.
+				}
+			}
+		}
+
 		const parkedTurnMoves =
 			this.#pending?.state !== "detached" &&
 			this.#pending !== undefined &&
-			this.#conversation?.model !== undefined &&
-			this.#conversation.model !== model.id;
-		const missingParkedCall =
-			this.#ledger?.pendingToolCallId !== undefined && !this.#pending && this.#conversation?.loaded === true;
-		const ledger = this.#conversation && !parkedTurnMoves && !missingParkedCall ? this.#ledger : undefined;
-		if (replayFits(messages, ledger)) return true;
-		if (this.#ledger || (this.#conversation?.loaded && this.#conversation.id !== latestConversationId(messages))) {
-			return false;
+			(processMoves ||
+				conversation?.systemKey !== systemKey ||
+				conversation.model !== model.id ||
+				conversation.requestedEffort !== options.reasoning);
+
+		if (ledger && ledgerHoldsMessages(messages, ledger)) {
+			const missingIdleParkedCall =
+				ledger.pendingToolCallId !== undefined && !this.#pending && conversation?.loaded === true;
+			if (conversation && !parkedTurnMoves && !missingIdleParkedCall) return true;
 		}
-		return reattachedReplayFits(this.#geminiDir, messages);
+
+		let plan = planTurn(messages, ledger);
+		if (reattached && plan.kind === "resume") {
+			const exact = planTurn(messages, undefined);
+			if (exact.kind === "restore" && exact.replay.length === plan.input.length + (plan.toolResult ? 1 : 0)) {
+				plan = exact;
+			}
+		}
+		if (
+			plan.kind === "resume" &&
+			(!conversation || parkedTurnMoves || (plan.toolResult && !this.#pending && conversation.loaded))
+		) {
+			plan = planTurn(messages, undefined);
+		}
+		if (plan.kind === "resume") return true;
+		if (plan.kind === "restore" && canRestoreCheckpoint(geminiDir, plan.conversationId, plan)) {
+			return replayPromptFits(plan.replay);
+		}
+		return replayPromptFits(messages);
 	}
 
 	/** Emit one assistant step, parking at a tool call or finishing at the ACP turn end. */
@@ -1320,26 +1384,29 @@ function scheduleTimer(delayMs: number, callback: () => void): AgyTimer {
 	return { cancel: () => clearTimeout(timer) };
 }
 
-/** Whether an unattached `messages` transcript reattaches to a saved ledger without exceeding `REPLAY_TEXT_LIMIT`. */
-export function reattachedReplayFits(geminiDir: string, messages: readonly Message[]): boolean {
-	const id = latestConversationId(messages);
-	if (!id) return false;
-	let ledger: Ledger | undefined;
-	try {
-		const from = locateConversation(geminiDir || path.join(agyGeminiDir(), "_"), id);
-		ledger = from ? readLedger(from, id) : undefined;
-	} catch {
-		return false;
-	}
-	if (!ledger) return false;
-	if (ledgerHoldsMessages(messages, ledger)) return true;
-	const plan = planTurn(messages, ledger);
-	if (plan.kind !== "resume") return false;
-	const exact = planTurn(messages, undefined);
-	if (exact.kind === "restore" && exact.replay.length === plan.input.length + (plan.toolResult ? 1 : 0)) {
-		return replayPromptFits(exact.replay);
-	}
-	return true;
+function resolveConversationDir(geminiDir: string, id: string): string | undefined {
+	if (geminiDir) return locateConversation(geminiDir, id);
+	const root = agyGeminiDir();
+	if (existsSync(conversationStorePath(root, id))) return root;
+	return locateConversation(path.join(root, "_"), id);
+}
+
+function canRestoreCheckpoint(
+	geminiDir: string,
+	conversationId: string,
+	at: { checkpoint: AntigravityCliCheckpoint; digest: string },
+): boolean {
+	const from = resolveConversationDir(geminiDir, conversationId);
+	return from !== undefined && hasConversationCheckpoint(from, conversationId, at);
+}
+
+/** Whether `context` reattaches to a saved ledger, restores a usable saved checkpoint, or replays within `REPLAY_TEXT_LIMIT`. */
+export function unattachedReplayFits(
+	model: Model,
+	context: AgyReplayFitContext,
+	options: AgyReplayFitOptions = {},
+): boolean {
+	return new AgyHost().replayFits(model, context, options);
 }
 
 async function withTimeout<T>(operation: Promise<T>, ms: number, message: string, schedule: AgyScheduler): Promise<T> {

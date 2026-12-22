@@ -698,17 +698,16 @@ export class Agent {
 	}
 
 	/**
-	 * Provider-bound specs of the tools the next request to the active model declares, before the
-	 * provider-context transform: the committed {@link wireTools} when they were normalized for the
-	 * active model, else the live tools. Empty without a model or under an owned dialect.
+	 * Provider-bound specs of the tools a request to `model` (the active model by default) declares,
+	 * before the provider-context transform: the committed {@link wireTools} when they were normalized
+	 * for `model`, else the live tools. Empty without a model or under an owned dialect.
 	 */
-	normalizedTools(): Tool[] {
-		const model = this.#state.model;
+	normalizedTools(model: Model | undefined = this.#state.model): Tool[] {
 		if (!model) return [];
 		const wire = this.#wireToolsFor(model);
 		if (wire) return wire.dialect ? [] : [...wire.tools];
 		if (this.#ownedDialect(model)) return [];
-		return normalizeTools(this.#toolsForModel(model), this.#toolOptions()) ?? [];
+		return normalizeTools(this.#toolsForModel(model), this.#toolOptions(undefined, model)) ?? [];
 	}
 
 	/** The committed tool head requests send, if one is pinned; see {@link commitWireTools}. */
