@@ -168,7 +168,8 @@ function noteView(block: TranscriptBlock): NoteView {
 		press(act) {
 			current().handlers.onAction?.(act, { type: "action", key: "", act, mods: [] } as never);
 		},
-		text: width => nodeText(current(), width),
+		// Resolved inside the print: the first one installs the theme, which rebuilds the note.
+		text: (width = 120) => Bun.stripANSI(printRows(current, width).join("\n")),
 	};
 }
 
