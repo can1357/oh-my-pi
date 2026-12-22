@@ -13,6 +13,7 @@ import {
 	AGENT_START,
 	agentEnd,
 	assistantMessage,
+	messageUpdate,
 	sessionEvents,
 	toolEnd,
 	toolStart,
@@ -236,6 +237,34 @@ describe("EventController run activity (the working record's msg)", () => {
 			"Running the tests",
 			"Reading the config",
 			"Querying references",
+			undefined,
+		]);
+	});
+
+	it("names main's newest thinking title until a call replaces it, and keeps it when an older call ends", () => {
+		vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const activity = vi.spyOn(runStatus, "setRunActivity").mockImplementation(() => {});
+		const { ctx, emit } = subscribedController({ focused: true });
+		ctx.unsubscribe?.();
+		const thinking = (text: string, titles?: boolean) =>
+			messageUpdate(assistantMessage([{ type: "thinking", thinking: text, titles }]));
+
+		emit(AGENT_START);
+		emit(thinking("Private reasoning"));
+		emit(thinking("Reading the config.\n", true));
+		emit(toolStart("bash-1", "bash", {}, "Running the tests"));
+		emit(toolStart("read-1", "read", {}, "Reading the log"));
+		emit(thinking("Checking the log.\nComparing the two loaders.\n", true));
+		emit(toolEnd("read-1", "read", RESULT));
+		emit(toolEnd("bash-1", "bash", RESULT));
+		emit({ type: "message_end", message: assistant("stop") });
+
+		expect(shown(activity)).toEqual([
+			undefined,
+			"Reading the config",
+			"Running the tests",
+			"Reading the log",
+			"Comparing the two loaders",
 			undefined,
 		]);
 	});
