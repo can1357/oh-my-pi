@@ -594,6 +594,10 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 	const setToolUIContextSpies: SetToolUIContextSpy[] = [];
 	const sessionFactoryOptions: AgentHarness["sessionFactoryOptions"] = [];
 	const connection = {
+		notify: async (method: string, params: SessionNotification) => {
+			expect(method).toBe("session/update");
+			updates.push(params);
+		},
 		sessionUpdate: async (notification: SessionNotification) => {
 			// Only await when a hook is configured: `await undefined` would insert a
 			// microtask before the push and perturb ordering-sensitive tests.
@@ -3230,6 +3234,52 @@ describe("ACP agent", () => {
 		} finally {
 			release.resolve();
 		}
+	});
+
+	it("requires both explicit async job turns and AIR support", async () => {
+		const jetbrains = { air: { version: 1, capabilities: ["asyncTasks"] } };
+		for (const _meta of [{ jetbrains }, { "omp/asyncJobTurns": true }]) {
+			const { session } = await openSession({ clientCapabilities: { _meta } });
+			expect(session.clientBridge?.beginAsyncJobTurn?.()).toBeUndefined();
+		}
+	});
+
+	it("brackets a late job in one autonomous AIR turn and releases the prompt slot", async () => {
+		const { harness, sessionId, session } = await openSession({
+			clientCapabilities: {
+				_meta: {
+					"omp/asyncJobTurns": true,
+					jetbrains: { air: { version: 1, capabilities: ["asyncTasks"] } },
+				},
+			},
+		});
+		await promptText(harness, sessionId, "first");
+		harness.updates.length = 0;
+		const bridge = session.clientBridge!;
+		expect(bridge.beginAsyncJobTurn?.()).toBeFunction();
+		expect(bridge.deferAgentInitiatedTurns).toBe(false);
+		expect(bridge.beginAsyncJobTurn?.()).toBeUndefined();
+		session.finishTurn();
+		await Bun.sleep(0);
+		const frames = harness.updates.map(frame => frame.update);
+		const start = frames.findIndex(frame => String(frame.sessionUpdate) === "async_task_spawned");
+		const end = frames.findIndex(frame => String(frame.sessionUpdate) === "async_task_state_update");
+		const text = frames.findIndex(frame => frame.sessionUpdate === "agent_message_chunk");
+		expect(start).toBeGreaterThanOrEqual(0);
+		expect(text).toBeGreaterThan(start);
+		expect(end).toBeGreaterThan(text);
+		expect(frames[end]).toMatchObject({ state: "completed" });
+		expect(bridge.deferAgentInitiatedTurns).toBe(true);
+		const fail = bridge.beginAsyncJobTurn?.();
+		fail?.(new Error("failed before agent_end"));
+		await Bun.sleep(0);
+		expect(harness.updates.at(-1)?.update).toMatchObject({ state: "failed" });
+		expect(bridge.beginAsyncJobTurn?.()).toBeFunction();
+		await harness.agent.cancel({ sessionId });
+		await Bun.sleep(0);
+		expect(harness.updates.at(-1)?.update).toMatchObject({ state: "stopped" });
+		expect(bridge.deferAgentInitiatedTurns).toBe(true);
+		expect((await promptText(harness, sessionId, "next")).stopReason).toBe("end_turn");
 	});
 
 	it("drains async job deliveries before completing the ACP prompt", async () => {

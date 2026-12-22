@@ -453,6 +453,7 @@ import {
 	ASYNC_PREVIEW_MAX_CHARS,
 	ASYNC_PREVIEW_TAIL_CHARS,
 	ASYNC_RESULT_MESSAGE_TYPE,
+	type AsyncResultDetails,
 	type AsyncResultEntry,
 	buildAsyncResultBatchMessage,
 	buildTanResultMessages,
@@ -3290,10 +3291,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const first = delivered[0];
 				if (!first) return;
 				const messages = this.#withPreludeGuide(delivered);
-				if (this.#clientBridge?.deferAgentInitiatedTurns) {
-					this.#recordWithoutTurn(messages);
-					return;
-				}
 				// A user interrupt is still in effect: background completions (async job
 				// results, launch completions, MCP/LSP/advisor asides) must not restart
 				// the run the user stopped. Fold them into context so the next deliberate
@@ -3307,6 +3304,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#recordWithoutTurn(messages);
 					return;
 				}
+				let failJobTurn: ((error: unknown) => void) | undefined;
+				if (this.#clientBridge?.deferAgentInitiatedTurns) {
+					// Only the async result batch can opt in. Other asides and passive jobs remain context-only.
+					if (
+						delivered.some(
+							message =>
+								message.role === "custom" &&
+								message.customType === ASYNC_RESULT_MESSAGE_TYPE &&
+								(message.details as AsyncResultDetails | undefined)?.jobs?.some(job => job.holdsRun !== false),
+						)
+					) {
+						failJobTurn = this.#clientBridge.beginAsyncJobTurn?.();
+					}
+					if (!failJobTurn) {
+						this.#recordWithoutTurn(messages);
+						return;
+					}
+				}
 				const observation =
 					this.#ircWakeTurnObserver && !this.#openTurnObservation
 						? this.#startTurnObservation(messages)
@@ -3316,6 +3331,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				try {
 					await this.agent.prompt(messages.length === 1 ? first : messages);
 				} catch (error) {
+					failJobTurn?.(error);
 					turnError = error;
 					throw error;
 				} finally {

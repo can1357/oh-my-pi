@@ -584,6 +584,29 @@ describe("AgentSession concurrent prompt guard", () => {
 		await s.waitForIdle();
 	});
 
+	it.each([true, false])("only offers waking late jobs to the ACP bridge (holdsRun=%s)", async holdsRun => {
+		const mock = doneModel();
+		const jobs = new AsyncJobManager({});
+		const s = start({ agent: mockAgent(mock), agentId: "owner", asyncJobManager: jobs });
+		await run(s);
+		const claim = vi.fn(() => () => {});
+		s.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true, beginAsyncJobTurn: claim });
+		jobs.register(
+			holdsRun ? "task" : "bash",
+			"late",
+			async () => {
+				throw new Error("late result");
+			},
+			{ ownerId: "owner", id: "late", holdsRun, ...(holdsRun ? {} : { origin: "shellChild" as const }) },
+		);
+		await jobs.waitForOwnerJobs("owner");
+		await jobs.drainDeliveries({ filter: { ownerId: "owner" } });
+		await s.waitForIdle();
+		expect(claim).toHaveBeenCalledTimes(holdsRun ? 1 : 0);
+		expect(mock.calls).toHaveLength(holdsRun ? 2 : 1);
+		if (holdsRun) expect(mentions(mock.calls[1]?.context.messages, "late result")).toBe(true);
+	});
+
 	it("queues idle ACP client-triggered custom messages instead of starting an ownerless turn", async () => {
 		const mock = doneModel();
 		const s = start({ agent: mockAgent(mock) });
