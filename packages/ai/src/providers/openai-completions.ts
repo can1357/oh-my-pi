@@ -2,6 +2,7 @@ import { resolveModelPolicy, resolveOpenAISamplingParameters } from "@oh-my-pi/p
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { toFireworksNexusPublicModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
@@ -153,6 +154,7 @@ import {
 	resolveOpenAICompletionsOutputClamp,
 	resolveOpenAIOutputTokenParam,
 	resolveOpenAIRequestSetup,
+	scaleUsageCost,
 	shouldDropAutoToolChoiceForReasoning,
 	shouldRetryWithoutStrictTools,
 	withOpenAIPromptCacheBreakpoint,
@@ -1487,6 +1489,7 @@ const streamOpenAICompletionsOnce = (
 				!copilotAiu &&
 				output.stopReason !== "error" &&
 				output.stopReason !== "aborted";
+			let servedServiceTier: string | undefined;
 			const applyUsagePayload = (rawUsage: object): void => {
 				output.usage = parseChunkUsage(
 					rawUsage,
@@ -1495,6 +1498,15 @@ const streamOpenAICompletionsOnce = (
 					output.timestamp,
 					parseFireworksCachedPromptTokens(responseHeaders),
 				);
+				if (model.provider === "fireworks-nexus" && activeRequestParams?.service_tier === "priority") {
+					if (servedServiceTier !== "default" && servedServiceTier !== "standard") {
+						output.serviceTier = "priority";
+						const multiplier = model.serviceTierCost?.priority;
+						if (multiplier !== undefined && Number.isFinite(multiplier) && multiplier > 0 && multiplier !== 1) {
+							scaleUsageCost(output.usage, multiplier);
+						}
+					}
+				}
 				if (copilotAiu) output.usage.aiu = copilotAiu;
 				sawUsagePayload = true;
 				awaitTrailingUsageDetails = !hasPositiveCacheReadTokenField(rawUsage);
@@ -1590,6 +1602,22 @@ const streamOpenAICompletionsOnce = (
 					const upstreamProvider = (chunk as ProviderAttributedChatCompletionChunk).provider;
 					output.upstreamProvider =
 						typeof upstreamProvider === "string" && upstreamProvider.length > 0 ? upstreamProvider : undefined;
+				}
+
+				if (typeof chunk.service_tier === "string" && chunk.service_tier.length > 0) {
+					servedServiceTier = chunk.service_tier;
+				}
+
+				if (model.compat.modelRouter && !output.upstreamModel) {
+					const requestedWireModel = activeRequestParams?.model ?? model.requestModelId ?? model.id;
+					const servedModel =
+						typeof chunk.model === "string" && chunk.model.length > 0 && chunk.model !== requestedWireModel
+							? chunk.model
+							: responseHeaders?.get("x-firerouter-served-model")?.trim() || undefined;
+					if (servedModel && servedModel !== requestedWireModel) {
+						output.upstreamModel =
+							model.provider === "fireworks-nexus" ? toFireworksNexusPublicModelId(servedModel) : servedModel;
+					}
 				}
 
 				if (chunk.usage) {

@@ -25,7 +25,12 @@ import {
 	withOpenAICompatibleDiscoveryTimeout,
 } from "../discovery/openai-compatible";
 import { Effort, STANDARD_EFFORTS, type StandardEffort } from "../effort";
-import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
+import {
+	FIREWORKS_FAST_SUFFIX,
+	stripFireworksNexusServingSuffix,
+	toFireworksNexusPublicModelId,
+	toFireworksPublicModelId,
+} from "../fireworks-model-id";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
 import { bareModelId } from "../identity/id";
 import { costReference, resolveModelReference } from "../identity/reference";
@@ -1674,6 +1679,58 @@ export function stripFireworksDeepSeekThinkingToggle(
 	return { ...model, compat: nextCompat };
 }
 
+/**
+ * Every row of a paginated Fireworks list route (`nextPageToken` / `next_page_token`,
+ * 25-page cap) on `baseUrl`'s origin, or null on any failure so the manager's cache survives.
+ */
+async function fetchFireworksPages(
+	baseUrl: string,
+	routePath: string,
+	query: Record<string, string>,
+	rowsKey: string,
+	apiKey: string,
+	config?: ProviderConfig,
+): Promise<Record<string, unknown>[] | null> {
+	let origin: string;
+	try {
+		origin = new URL(baseUrl).origin;
+	} catch {
+		return null;
+	}
+	const fetchImpl = discoveryFetch(config?.fetch);
+	const rows: Record<string, unknown>[] = [];
+	let pageToken = "";
+	for (let page = 0; page < 25; page++) {
+		const url = new URL(`${origin}${routePath}`);
+		for (const key in query) url.searchParams.set(key, query[key]);
+		if (pageToken) url.searchParams.set("pageToken", pageToken);
+		let payload: unknown;
+		try {
+			const response = await fetchImpl(url.toString(), {
+				method: "GET",
+				headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
+			});
+			if (!response.ok) return null;
+			payload = await response.json();
+		} catch {
+			return null;
+		}
+		if (!isRecord(payload)) return null;
+		const list = payload[rowsKey];
+		for (const record of Array.isArray(list) ? list : []) {
+			if (isRecord(record)) rows.push(record);
+		}
+		pageToken =
+			typeof payload.nextPageToken === "string"
+				? payload.nextPageToken
+				: typeof payload.next_page_token === "string"
+					? payload.next_page_token
+					: "";
+		if (!pageToken) break;
+	}
+	return rows;
+}
+
 /** Paginated control-plane `List Models` (lists on-demand models too); any failure returns null. */
 async function fetchFireworksServerlessModels(
 	baseUrl: string,
@@ -1689,59 +1746,40 @@ async function fetchFireworksServerlessModels(
 	]);
 	// models.dev keys Fireworks rows by wire id, so they are re-keyed to public ids.
 	const fireworksCosts = new Map(fireworksRows.map(model => [toFireworksPublicModelId(model.id), model.cost]));
-	let origin: string;
-	try {
-		origin = new URL(baseUrl).origin;
-	} catch {
-		return null;
-	}
-	const fetchImpl = discoveryFetch(config?.fetch);
+	const records = await fetchFireworksPages(
+		baseUrl,
+		"/v1/accounts/fireworks/models",
+		{ filter: "supports_serverless=true", pageSize: "200" },
+		"models",
+		apiKey,
+		config,
+	);
+	if (!records) return null;
 	const collected = new Map<string, ModelSpec<"openai-completions">>();
-	let pageToken = "";
-	for (let page = 0; page < 25; page++) {
-		const url = new URL(`${origin}/v1/accounts/fireworks/models`);
-		url.searchParams.set("filter", "supports_serverless=true");
-		url.searchParams.set("pageSize", "200");
-		if (pageToken) url.searchParams.set("pageToken", pageToken);
-		let payload: unknown;
-		try {
-			const response = await fetchImpl(url.toString(), {
-				method: "GET",
-				headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
-			});
-			if (!response.ok) return null;
-			payload = await response.json();
-		} catch {
-			return null;
-		}
-		if (!isRecord(payload)) return null;
-		for (const record of Array.isArray(payload.models) ? payload.models : []) {
-			if (!isRecord(record) || toBoolean(record.supportsServerless) !== true) continue;
-			if (typeof record.state === "string" && record.state !== "READY") continue;
-			// `name` is the resource name, e.g. `accounts/fireworks/models/kimi-k2p7-code`.
-			const id = typeof record.name === "string" && toFireworksPublicModelId(record.name);
-			if (!id) continue;
-			const reference = modelsDevReferences.get(id) ?? bundledReferences(id);
-			const model: ModelSpec<"openai-completions"> = {
-				...reference,
-				id,
-				name: toModelName(record.displayName, reference?.name ?? id),
-				api: "openai-completions",
-				provider: "fireworks",
-				baseUrl,
-				// No reasoning bit on the control plane; every serverless chat LLM Fireworks ships reasons.
-				reasoning: reference?.reasoning ?? true,
-				input: toBoolean(record.supportsImageInput) === true ? ["text", "image"] : (reference?.input ?? ["text"]),
-				cost: fireworksCosts.get(id) ?? reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: toPositiveNumber(record.contextLength, reference?.contextWindow ?? null),
-				// No max-output budget either; output caps are rule-owned (providers/fireworks.kdl).
-				maxTokens: reference?.maxTokens ?? null,
-				...(toBoolean(record.supportsTools) === false ? { supportsTools: false } : {}),
-			};
-			collected.set(id, stripFireworksDeepSeekThinkingToggle(model, id));
-		}
-		pageToken = typeof payload.nextPageToken === "string" ? payload.nextPageToken : "";
-		if (!pageToken) break;
+	for (const record of records) {
+		if (toBoolean(record.supportsServerless) !== true) continue;
+		if (typeof record.state === "string" && record.state !== "READY") continue;
+		// `name` is the resource name, e.g. `accounts/fireworks/models/kimi-k2p7-code`.
+		const id = typeof record.name === "string" && toFireworksPublicModelId(record.name);
+		if (!id) continue;
+		const reference = modelsDevReferences.get(id) ?? bundledReferences(id);
+		const model: ModelSpec<"openai-completions"> = {
+			...reference,
+			id,
+			name: toModelName(record.displayName, reference?.name ?? id),
+			api: "openai-completions",
+			provider: "fireworks",
+			baseUrl,
+			// No reasoning bit on the control plane; every serverless chat LLM Fireworks ships reasons.
+			reasoning: reference?.reasoning ?? true,
+			input: toBoolean(record.supportsImageInput) === true ? ["text", "image"] : (reference?.input ?? ["text"]),
+			cost: fireworksCosts.get(id) ?? reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: toPositiveNumber(record.contextLength, reference?.contextWindow ?? null),
+			// No max-output budget either; output caps are rule-owned (providers/fireworks.kdl).
+			maxTokens: reference?.maxTokens ?? null,
+			...(toBoolean(record.supportsTools) === false ? { supportsTools: false } : {}),
+		};
+		collected.set(id, stripFireworksDeepSeekThinkingToggle(model, id));
 	}
 	return Array.from(collected.values());
 }
@@ -1805,6 +1843,207 @@ export function fireworksModelManagerOptions(config?: ProviderConfig): ModelMana
 /** Fire Pass `fpk_…` keys do not authorize `/v1/models`, so the bundled catalog is canonical. */
 export function firepassModelManagerOptions(_config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	return { providerId: "firepass" };
+}
+
+function parseFireworksMoneyUsd(value: unknown): number {
+	if (typeof value === "number" && Number.isFinite(value)) return value;
+	if (typeof value === "string") {
+		const parsed = Number(value);
+		return Number.isFinite(parsed) ? parsed : 0;
+	}
+	if (isRecord(value)) {
+		const units = toNumber(value.units) ?? 0;
+		const nanos = toNumber(value.nanos) ?? 0;
+		return units + nanos / 1_000_000_000;
+	}
+	return 0;
+}
+
+/**
+ * Parse `/v1/serverless/models` `pricing` SKU entries (`amount` per `1M tokens`)
+ * into OMP `TokenCost`, or undefined when no usable input/output price is present.
+ */
+function parseFireworksSkuPricing(rawPricing: unknown): TokenCost | undefined {
+	if (!Array.isArray(rawPricing) || rawPricing.length === 0) return undefined;
+	let input = 0;
+	let legacyInput = 0;
+	let cacheRead = 0;
+	let output = 0;
+	for (const entry of rawPricing) {
+		if (!isRecord(entry) || typeof entry.sku !== "string") continue;
+		const amount = parseFireworksMoneyUsd(entry.amount);
+		switch (entry.sku) {
+			case "LLM input tokens (uncached)":
+				input = amount;
+				break;
+			case "LLM input tokens":
+				legacyInput = amount;
+				break;
+			case "LLM input tokens (cached)":
+				cacheRead = amount;
+				break;
+			case "LLM output tokens":
+				output = amount;
+				break;
+			default:
+				break;
+		}
+	}
+	if (input === 0 && legacyInput > 0) input = legacyInput;
+	if (input <= 0 && output <= 0) return undefined;
+	return { input, output, cacheRead, cacheWrite: 0 };
+}
+
+function formatFireworksNexusDisplayName(baseName: string, id: string, mode: string): string {
+	const lower = baseName.toLowerCase();
+	if ((mode === "ultrafast" || id.endsWith("-ultrafast")) && !lower.includes("ultrafast")) {
+		return `${baseName} (Ultrafast)`;
+	}
+	if ((mode === "fast" || id.endsWith("-fast")) && !lower.includes("fast")) {
+		return `${baseName} (Fast)`;
+	}
+	if ((mode === "flex" || id.endsWith("-flex")) && !lower.includes("flex")) {
+		return `${baseName} (Flex)`;
+	}
+	if (id.endsWith("-us") && !lower.includes("(us)") && !lower.endsWith(" us")) {
+		return `${baseName} (US)`;
+	}
+	return baseName;
+}
+
+/**
+ * Fireworks Nexus serves `GET /v1/serverless/models` per account: only the models
+ * the plan may call (Pro/Team: the `auto` router; Ultra/Enterprise: open models and
+ * fast/ultrafast/flex lanes too). Spot lanes (`spot`, `flex-spot`) return HTTP 403
+ * on Nexus plans and non-text output rows (embeddings, rerankers, media) cannot run
+ * on `/chat/completions`, so both are filtered out. Priority rows pair onto their
+ * standard model as `serviceTiers: ["priority"]` with `serviceTierCost`. Any failure
+ * returns null so the cached roster survives.
+ */
+async function fetchFireworksNexusModels(
+	baseUrl: string,
+	apiKey: string,
+	referenceFor: (id: string) => ModelSpec<Api> | undefined,
+	config?: ProviderConfig,
+): Promise<ModelSpec<"openai-completions">[] | null> {
+	const records = await fetchFireworksPages(baseUrl, "/v1/serverless/models", {}, "data", apiKey, config);
+	if (!records) return null;
+	const collected = new Map<string, ModelSpec<"openai-completions">>();
+	const priorityPricingById = new Map<string, TokenCost>();
+	const priorityFallbacks = new Map<string, ModelSpec<"openai-completions">>();
+	for (const record of records) {
+		const mode = typeof record.serverless_mode === "string" ? record.serverless_mode.toLowerCase() : "";
+		const serviceTier = typeof record.service_tier === "string" ? record.service_tier.toLowerCase() : "";
+		// Nexus plans cannot call spot / flex-spot routers (403 permission_denied).
+		if (mode === "spot" || mode === "flex-spot" || serviceTier === "spot") continue;
+		// Exclude embeddings, rerankers, image-gen, and audio-only rows from chat discovery.
+		if (Array.isArray(record.output_modalities) && !record.output_modalities.includes("text")) continue;
+
+		const isRouter = typeof record.kind === "string" && record.kind.toLowerCase() === "router";
+		const wireId = [record.usage_identifier, record.name, record.id].find(
+			(value): value is string => typeof value === "string" && value.length > 0,
+		);
+		if (!wireId) continue;
+
+		const id = isRouter ? wireId : toFireworksNexusPublicModelId(wireId);
+		if (!id || isExcludedModel("fireworks-nexus", id) || isExcludedModel("fireworks-nexus", wireId)) continue;
+
+		const parsedCost = parseFireworksSkuPricing(record.pricing);
+		const isPriorityRow = mode === "priority" || serviceTier === "priority";
+		if (isPriorityRow) {
+			if (parsedCost) priorityPricingById.set(id, parsedCost);
+			if (collected.has(id) || priorityFallbacks.has(id)) continue;
+		} else if (collected.has(id)) {
+			continue;
+		}
+
+		const reference = isRouter
+			? referenceFor(id)
+			: (referenceFor(id) ?? referenceFor(stripFireworksNexusServingSuffix(id)));
+		const modalities = Array.isArray(record.input_modalities) ? record.input_modalities : undefined;
+		const rawName = toModelName(record.display_name, reference?.name ?? id);
+		const name = isRouter ? rawName : formatFireworksNexusDisplayName(rawName, id, mode);
+		const model: ModelSpec<"openai-completions"> = {
+			id,
+			...(wireId !== id ? { requestModelId: wireId } : {}),
+			name,
+			api: "openai-completions",
+			provider: "fireworks-nexus",
+			baseUrl,
+			// Keep unreported reasoning capability neutral so unknown non-reasoning rows
+			// do not fabricate an effort ladder; KDL or bundled references upgrade known lines.
+			reasoning: reference?.reasoning ?? false,
+			input: modalities
+				? modalities.includes("image")
+					? ["text", "image"]
+					: ["text"]
+				: (reference?.input ?? ["text"]),
+			cost: parsedCost ?? reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: toPositiveNumber(record.context_length, reference?.contextWindow ?? null),
+			maxTokens: reference?.maxTokens ?? null,
+			...(reference?.tokenizer ? { tokenizer: reference.tokenizer } : {}),
+			...(reference?.description ? { description: reference.description } : {}),
+			...(toBoolean(record.supports_tools) === false ? { supportsTools: false } : {}),
+		};
+		const normalized = stripFireworksDeepSeekThinkingToggle(model, id);
+		if (isPriorityRow) {
+			priorityFallbacks.set(id, { ...normalized, serviceTiers: ["priority"] });
+		} else {
+			collected.set(id, normalized);
+		}
+	}
+
+	for (const [id, fallback] of priorityFallbacks) {
+		if (!collected.has(id)) collected.set(id, fallback);
+	}
+	for (const [id, priorityCost] of priorityPricingById) {
+		const model = collected.get(id);
+		if (!model) continue;
+		const multiplier =
+			model.cost.input > 0 && priorityCost.input > 0
+				? Math.round((priorityCost.input / model.cost.input) * 100) / 100
+				: undefined;
+		collected.set(id, {
+			...model,
+			serviceTiers: ["priority"],
+			...(multiplier !== undefined && multiplier > 0 && multiplier !== 1
+				? { serviceTierCost: { priority: multiplier } }
+				: {}),
+		});
+	}
+
+	return Array.from(collected.values());
+}
+
+export function fireworksNexusModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
+	const nexusReferences = createReferenceResolver(() => {
+		const bundled = createBundledReferenceMap<"openai-completions">("fireworks-nexus");
+		if (bundled.size > 0) return bundled;
+		return new Map(
+			(seedModels("fireworks-nexus") as ModelSpec<"openai-completions">[]).map(model => [model.id, model]),
+		);
+	});
+	const fireworksReferences = createReferenceResolver(() =>
+		createBundledReferenceMap<"openai-completions">("fireworks"),
+	);
+	const bundledIndex = getBundledModelReferenceIndex();
+	const referenceFor = (id: string): ModelSpec<Api> | undefined =>
+		nexusReferences(id) ?? fireworksReferences(id) ?? resolveModelReference(id, bundledIndex);
+	const baseUrl = config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("fireworks-nexus")!;
+	const hasBundledModels = getBundledModels("fireworks-nexus").length > 0;
+	return {
+		providerId: "fireworks-nexus",
+		...(!hasBundledModels
+			? { staticModels: seedModels("fireworks-nexus") as ModelSpec<"openai-completions">[] }
+			: {}),
+		// The roster is the plan's allowed list: a successful fetch replaces the seed.
+		dynamicModelsAuthoritative: true,
+		cacheProviderId: resolveModelCacheProviderId("fireworks-nexus", { apiKey, baseUrl }),
+		...(apiKey && {
+			fetchDynamicModels: () => fetchFireworksNexusModels(baseUrl, apiKey, referenceFor, config),
+		}),
+	};
 }
 
 const CLINEPASS_FALLBACK_CONTEXT_WINDOW = 128_000;

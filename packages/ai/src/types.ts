@@ -218,7 +218,7 @@ function isOpenAIServiceTierApi(api: Api | undefined): boolean {
 function excludesInferredOpenAIServiceTier(provider: Provider | undefined): boolean {
 	// Fireworks has its own priority-only control. GitHub Copilot proxies OpenAI
 	// models but rejects OpenAI's `service_tier` request field.
-	return provider === "fireworks" || provider === "github-copilot";
+	return provider === "fireworks" || provider === "fireworks-nexus" || provider === "github-copilot";
 }
 
 function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
@@ -341,7 +341,7 @@ export function shouldSendServiceTier(
 		return serviceTier === "flex" || serviceTier === "priority";
 	}
 	// Vertex realizes only priority (via header); flex has no documented control.
-	if (provider === "google-vertex" || provider === "fireworks") {
+	if (provider === "google-vertex" || provider === "fireworks" || provider === "fireworks-nexus") {
 		return serviceTier === "priority";
 	}
 	return false;

@@ -193,6 +193,9 @@ behavior {
 	// Control-plane resource ids are not accepted by the inference API.
 	exclude-models provider="fireworks" prefix="accounts/fireworks/"
 	exclude-models provider="firepass" prefix="accounts/fireworks/"
+	// Rune 26B-A4B is a System One decision model (0 output tokens) that rejects
+	// /chat/completions with 400 `unsupported_endpoint`.
+	exclude-models provider="fireworks-nexus" exact="rune" exact="accounts/fireworks/routers/rune"
 	// Text-chat transports cannot serve Xiaomi's audio-only models.
 	exclude-models provider="xiaomi" substring="-tts" substring="-asr"
 	exclude-models provider="xiaomi-token-plan-ams" substring="-tts" substring="-asr"

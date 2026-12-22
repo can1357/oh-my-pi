@@ -277,7 +277,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"prompt-cache-mode": wire("promptCacheMode", ["bedrock"], "scalar", ["none", "automatic", "explicit"]),
 
 	// ── wire: devin-agent ──
-	"model-router": wire("modelRouter", ["devin"]),
+	"model-router": wire("modelRouter", ["openai", "devin"]),
 	"supports-parallel-tool-calls": wire("supportsParallelToolCalls", ["devin"]),
 	"temperature-floor": wire("temperatureFloor", ["devin"]),
 	"trust-explicit-thinking-only": wire("trustExplicitThinkingOnly", [...OAI, "devin"]),
