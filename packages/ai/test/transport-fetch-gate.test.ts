@@ -54,3 +54,26 @@ it.each(["init", "request"])("rejects an already-aborted %s signal before admiss
 		expect(send).toHaveBeenCalledTimes(1);
 	}
 });
+
+it("runs a later admission over a fetch it already built, ahead of the built one's own, and adds each admission once", async () => {
+	const calls: string[] = [];
+	const { model, fetch, send } = transportFixture("stamped-admission", () => calls.push("own"));
+	expect(transportFetch(model, fetch)).toBe(fetch);
+	const later = () => {
+		calls.push("later");
+	};
+	const composed = transportFetch(model, fetch, later);
+	expect(transportFetch(model, composed, later)).toBe(composed);
+	expect(transportFetch(model, composed)).toBe(composed);
+	await composed(`${model.baseUrl}/chat/completions`, { method: "POST" });
+	expect(calls).toEqual(["later", "own"]);
+	expect(send).toHaveBeenCalledTimes(1);
+
+	const refusing = transportFetch(model, fetch, () => {
+		throw new Error("cache entry expired");
+	});
+	await expect(refusing(`${model.baseUrl}/chat/completions`, { method: "POST" })).rejects.toThrow(
+		"cache entry expired",
+	);
+	expect(send).toHaveBeenCalledTimes(1);
+});

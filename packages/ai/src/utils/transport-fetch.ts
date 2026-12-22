@@ -43,10 +43,14 @@ function deltaTunnelUrl(model: Model<Api>): string | undefined {
 	return resolveCatalogPolicy(model).supportsDeltaTunnel === true ? stencilCloudTunnelUrl(model.baseUrl) : undefined;
 }
 
-/** Stamped on a fetch already built by {@link transportFetch}. */
+/** Stamped on a fetch already built by {@link transportFetch}: the admissions it runs before each attempt. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
 
-type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
+type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: ReadonlySet<() => void> };
+
+function requestSignal(input: string | URL | Request, init: RequestInit | undefined): AbortSignal | null | undefined {
+	return init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
+}
 
 /**
  * The one fetch every inference request goes through. Per call it applies, in
@@ -63,10 +67,13 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
  * the provider's inference POSTs through its WebSocket delta tunnel when it has
  * one ({@link deltaTunnelUrl}); without it no socket is ever opened.
  *
- * Idempotent: the built fetch is stamped and returned as-is on later passes.
- * `streamSimple` re-enters `stream`, and `streamSimpleRequest` re-enters itself
- * on auth retries, so without the stamp each entry point would add another
- * layer (three PI_REQ_DEBUG dumps for one request).
+ * Idempotent: the built fetch is stamped and returned as-is on later passes,
+ * unless a pass brings a `beforeDispatch` it does not run yet: that admission
+ * then runs first, over the built fetch, whose own admissions, tunnel and
+ * recording stay as built. `streamSimple` re-enters `stream`, and
+ * `streamSimpleRequest` re-enters itself on auth retries, so without the stamp
+ * each entry point would add another layer (three PI_REQ_DEBUG dumps for one
+ * request).
  */
 export function transportFetch(
 	model: Model<Api>,
@@ -75,7 +82,10 @@ export function transportFetch(
 	deltaTunnel?: { sessionId?: string },
 ): FetchImpl {
 	const given = fetchImpl as TransportFetch | undefined;
-	if (given?.[TRANSPORT_FETCH]) return given;
+	const admissions = given?.[TRANSPORT_FETCH];
+	if (given && admissions) {
+		return !beforeDispatch || admissions.has(beforeDispatch) ? given : admitted(given, admissions, beforeDispatch);
+	}
 	const direct =
 		given ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
@@ -90,8 +100,7 @@ export function transportFetch(
 	const fetch: TransportFetch = async (input, init) => {
 		// A wrapper above the transport (body compression) can still be preparing
 		// when the caller aborts; a fetch that ignores the signal would send anyway.
-		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
-		signal?.throwIfAborted();
+		requestSignal(input, init)?.throwIfAborted();
 		beforeDispatch?.();
 		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
 			recordDispatchOrigin(model, input);
@@ -105,7 +114,23 @@ export function transportFetch(
 		return session.wrapResponse(await base(input, init));
 	};
 	if (base.preconnect) fetch.preconnect = base.preconnect;
-	fetch[TRANSPORT_FETCH] = true;
+	fetch[TRANSPORT_FETCH] = new Set(beforeDispatch ? [beforeDispatch] : []);
+	return fetch;
+}
+
+/** `built` behind `beforeDispatch`, which runs first on every attempt; `built` keeps its own admissions. */
+function admitted(
+	built: TransportFetch,
+	admissions: ReadonlySet<() => void>,
+	beforeDispatch: () => void,
+): TransportFetch {
+	const fetch: TransportFetch = async (input, init) => {
+		requestSignal(input, init)?.throwIfAborted();
+		beforeDispatch();
+		return built(input, init);
+	};
+	if (built.preconnect) fetch.preconnect = built.preconnect;
+	fetch[TRANSPORT_FETCH] = new Set([...admissions, beforeDispatch]);
 	return fetch;
 }
 
@@ -143,15 +168,17 @@ export function resetDispatchOriginsForTesting(): void {
 	dispatchOrigins.clear();
 }
 
-/** Options-bag form of {@link transportFetch}; returns `options` untouched when its fetch is already built. */
-export function withTransportFetch<T extends { fetch?: FetchImpl; deltaTunnel?: boolean; sessionId?: string }>(
-	model: Model<Api>,
-	options: T,
-): T {
+/**
+ * Options-bag form of {@link transportFetch}, with the request's `beforeHttpAttempt` as its admission; returns
+ * `options` untouched when its fetch is already built and runs that admission.
+ */
+export function withTransportFetch<
+	T extends { fetch?: FetchImpl; beforeHttpAttempt?: () => void; deltaTunnel?: boolean; sessionId?: string },
+>(model: Model<Api>, options: T): T {
 	const fetch = transportFetch(
 		model,
 		options.fetch,
-		undefined,
+		options.beforeHttpAttempt,
 		options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined,
 	);
 	return fetch === options.fetch ? options : { ...options, fetch };

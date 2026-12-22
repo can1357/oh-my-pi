@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `beforeHttpAttempt` stream option: it runs before every HTTP attempt of a request, retries included, and can refuse the attempt, also over a caller's `fetch` that `transportFetch` already built
+
 ## [19.8.10] - 2026-12-22
 
 ### Added

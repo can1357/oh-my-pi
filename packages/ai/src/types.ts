@@ -887,6 +887,12 @@ export interface StreamOptions {
 	maxInFlightRequests?: Record<string, number>;
 	/** Called after the provider slot is acquired, before each model dispatch; throwing refuses that attempt. */
 	beforeDispatch?: () => void;
+	/**
+	 * Called before every HTTP attempt of the request's transport fetch, retries and provider resends included,
+	 * after the provider slot and the request build; throwing refuses that attempt. It also runs over a caller's
+	 * `fetch` that `transportFetch` already built.
+	 */
+	beforeHttpAttempt?: () => void;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;
 	/**

@@ -47,7 +47,6 @@ import {
 import { getCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { claudeCacheKeepaliveHeldUntil } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { type PromptCacheRefresh, promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
@@ -692,9 +691,9 @@ export class CacheWarmer {
 			this.#stop("provider has no prompt-cache refresh");
 			return dispatched;
 		}
-		// The warmer checks the entry's expiry again as the refresh goes out, in `onPayload` and on every HTTP
-		// attempt of the transport fetch. An auth gateway (`transport: "pi-native"`) builds and sends the request
-		// on its own host, and an extension's provider stream or custom API need call neither.
+		// The warmer checks the entry's expiry again as the refresh goes out, in `onPayload` and before every HTTP
+		// attempt (`beforeHttpAttempt`). An auth gateway (`transport: "pi-native"`) builds and sends the request on
+		// its own host, and an extension's provider stream or custom API need call neither.
 		const sendChecked =
 			request.model.transport !== "pi-native" &&
 			!getProviderHooks(request.model.provider)?.stream &&
@@ -1092,12 +1091,7 @@ export class CacheWarmer {
 				...options,
 				signal: run.controller.signal,
 				// Every HTTP attempt checks as well: a provider can resolve credentials, or resend, after `onPayload`.
-				fetch: transportFetch(
-					run.model,
-					options.fetch,
-					refuseLateSend,
-					options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined,
-				),
+				beforeHttpAttempt: refuseLateSend,
 				onPayload: (payload, model, signal) => {
 					refuseLateSend();
 					run.refreshSentAt = Date.now();
