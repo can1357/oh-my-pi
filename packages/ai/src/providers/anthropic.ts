@@ -358,6 +358,8 @@ type AnthropicProviderSessionState = ProviderSessionState & { [K in (typeof LEAR
 	threads: AnthropicThreadChains;
 	/** `anthropic-beta` values the endpoint refused for this credential: withheld from every request. */
 	rejectedBetas: Set<string>;
+	/** Routing session ID → request ID of the cache-keepalive sender armed through this state. */
+	keepaliveSessions: Map<string, string>;
 	/**
 	 * Whether a request crossed the many-image threshold: the tighter cap then stays for the session so
 	 * images already sent capped never grow back (the first re-encode is reported as the `image-cap` latch).
@@ -372,9 +374,11 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 		reportedPrefixDroppedThinking: new Set(),
 		threads: new Map(),
 		rejectedBetas: new Set(),
+		keepaliveSessions: new Map(),
 		manyImageCapEngaged: false,
 		releaseSession: sessionId => {
 			state.threads.delete(sessionId);
+			state.keepaliveSessions.delete(sessionId);
 			stopClaudeCacheKeepalive(sessionId);
 		},
 		close: () => {
@@ -383,6 +387,9 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 			state.reportedPrefixDroppedThinking.clear();
 			state.threads.clear();
 			state.rejectedBetas.clear();
+			// Another state sharing the session ID may have armed a newer sender since: leave that one running.
+			for (const [sessionId, requestId] of state.keepaliveSessions) stopClaudeCacheKeepalive(sessionId, requestId);
+			state.keepaliveSessions.clear();
 			state.manyImageCapEngaged = false;
 		},
 	} as AnthropicProviderSessionState;
@@ -447,6 +454,7 @@ function getAnthropicProviderSessionState(
 		existing.cacheControlOptionsUnsupported ??= false;
 		existing.threads ??= new Map();
 		existing.rejectedBetas ??= new Set();
+		existing.keepaliveSessions ??= new Map();
 		existing.manyImageCapEngaged ??= false;
 	} else {
 		store.set(key, state);
@@ -1706,6 +1714,12 @@ const streamAnthropicOnce = (
 			const rejectedBetas = providerSessionState?.rejectedBetas ?? new Set<string>();
 			// The request advertised the cache-keepalive beta.
 			let cacheKeepalive = false;
+			// A main OAuth turn that opted in: it arms keepalive when eligible and otherwise stops the session's sender.
+			let keepaliveMainTurn = false;
+			const stopKeepalive = (sessionId: string): void => {
+				providerSessionState?.keepaliveSessions.delete(sessionId);
+				stopClaudeCacheKeepalive(sessionId);
+			};
 			// Rebuilt when a retry changes the advertised beta set.
 			const resolveClient = (): { client: AnthropicMessagesClientLike; isOAuthToken: boolean } => {
 				if (options?.client && !transport) return { client: options.client, isOAuthToken: false };
@@ -1792,12 +1806,14 @@ const streamAnthropicOnce = (
 						})
 					: undefined;
 				// Claude Code keeps only subscriber 1-hour caches alive, per session.
-				cacheKeepalive =
+				keepaliveMainTurn =
 					options?.anthropicCacheKeepalive === true &&
 					options.sessionId !== undefined &&
 					claudeCodeTurn?.requestClass === "main" &&
+					!options.prewarm;
+				cacheKeepalive =
+					keepaliveMainTurn &&
 					extendedCacheTtl &&
-					!options.prewarm &&
 					isOfficialAnthropicApiUrl(baseUrl) &&
 					isClaudeCacheKeepaliveAvailable();
 				clientArgs = {
@@ -2251,6 +2267,13 @@ const streamAnthropicOnce = (
 					isOAuthToken && client.beta
 						? client.beta.messages.create(body, requestOptions)
 						: client.messages.create(body, requestOptions);
+				if (
+					!cacheKeepalive &&
+					options?.sessionId &&
+					(options.anthropicCacheKeepalive === false || keepaliveMainTurn)
+				) {
+					stopKeepalive(options.sessionId);
+				}
 				if (options?.prewarm) {
 					// The real request's body under the same client and headers, so it lands
 					// on the same cache key; only the output cap and streaming flag differ.
@@ -2281,6 +2304,8 @@ const streamAnthropicOnce = (
 				};
 				let capture: AnthropicRefusalCapture | undefined;
 				let streamedReplayUnsafeContent = false;
+				// Settled however the attempt ends, so an errored or aborted stream cannot keep its record open.
+				let armedKeepalive: { sessionId: string; requestId: string } | undefined;
 
 				try {
 					let requestTimeout: NodeJS.Timeout | undefined;
@@ -2314,6 +2339,7 @@ const streamAnthropicOnce = (
 							response.headers.get(CACHE_KEEPALIVE_HEADER) === "active"
 						) {
 							const touchClient = client;
+							providerSessionState?.keepaliveSessions.set(keepaliveSession, requestId);
 							armClaudeCacheKeepalive(keepaliveSession, requestId, signal =>
 								touchClient.post(
 									CACHE_TOUCH_PATH,
@@ -2321,8 +2347,9 @@ const streamAnthropicOnce = (
 									{ headers: { "anthropic-beta": cacheTouchBetas }, signal, maxRetries: 0 },
 								),
 							);
+							armedKeepalive = { sessionId: keepaliveSession, requestId };
 						} else {
-							stopClaudeCacheKeepalive(keepaliveSession);
+							stopKeepalive(keepaliveSession);
 						}
 					}
 					output.requestId = requestId ?? undefined;
@@ -2695,9 +2722,6 @@ const streamAnthropicOnce = (
 						}
 					}
 
-					if (cacheKeepalive && options?.sessionId && requestId) {
-						settleClaudeCacheKeepalive(options.sessionId, requestId);
-					}
 					const localAbortError = activeAbortTracker.getLocalAbortReason();
 					if (localAbortError) throw localAbortError;
 					if (activeAbortTracker.wasCallerAbort()) throw new AIError.AbortError();
@@ -3058,6 +3082,8 @@ const streamAnthropicOnce = (
 					});
 					await waitForRetry(options?.providerRetryWait, delayMs, options?.signal);
 					resetStreamOutputState("transient");
+				} finally {
+					if (armedKeepalive) settleClaudeCacheKeepalive(armedKeepalive.sessionId, armedKeepalive.requestId);
 				}
 			}
 			const retained = settleFallbackHandoff();
