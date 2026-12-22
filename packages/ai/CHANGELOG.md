@@ -6,6 +6,10 @@
 
 - `/login fireworks-nexus` signs in to a Fireworks Nexus plan, and `omp usage` shows its 5-hour and monthly limits ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 
+### Fixed
+
+- Preserved Devin priority-lane availability through the auth gateway's `/v1/pi/models`, so gateway-served Devin models can use `/fast` again ([#23846](https://github.com/can1357/oh-my-pi/pull/23846) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
@@ -52,9 +56,6 @@
 - Fixed HTTP 400 errors when Mistral sessions continued a reasoning loop ([#23096](https://github.com/can1357/oh-my-pi/issues/23096)).
 - Provider usage checks and GitHub Copilot billing-mode detection now respect the configured provider proxy ([#22706](https://github.com/can1357/oh-my-pi/pull/22706) by [@iamSmallY](https://github.com/iamSmallY)).
 - Fixed Anthropic tool-call replay dropping literal `__proto__` keys from tool arguments containing malformed text ([#23037](https://github.com/can1357/oh-my-pi/pull/23037) by [@itskaism](https://github.com/itskaism)).
-### Fixed
-
-- Preserved Devin priority-lane availability through the auth gateway's `/v1/pi/models`, so gateway-served Devin models can use `/fast` again ([#23846](https://github.com/can1357/oh-my-pi/pull/23846) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.5] - 2026-12-20
 
