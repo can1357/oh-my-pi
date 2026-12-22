@@ -38,6 +38,24 @@ interface AsarFileNode {
 	offset: string;
 }
 
+/** A file stored inside the archive: its header node, and its `[start, end)` within the payload area. */
+export interface AsarPackedFile {
+	path: string;
+	node: Record<string, unknown>;
+	start: number;
+	end: number;
+}
+
+/** A validated ASAR header with the entries it declares. */
+export interface AsarIndex {
+	entries: ArchiveIndexEntry[];
+	header: Record<string, unknown>;
+	files: Record<string, unknown>;
+	/** Where the payload area begins; node offsets are relative to it. */
+	dataOffset: number;
+	packed: AsarPackedFile[];
+}
+
 interface AsarDirectoryNode {
 	files: Record<string, AsarNode>;
 }
@@ -175,7 +193,8 @@ class UnpackedAsarMemberSource implements MemberSource {
 	}
 }
 
-async function readAsarIndex(source: ByteSource, options: FormatReadOptions): Promise<ArchiveIndexEntry[]> {
+/** Parse and validate the whole ASAR header. */
+export async function readAsarIndex(source: ByteSource, options: FormatReadOptions): Promise<AsarIndex> {
 	if (!Number.isSafeInteger(source.size) || source.size < ASAR_JSON_OFFSET) {
 		throw invalidAsar("truncated header");
 	}
@@ -230,6 +249,7 @@ async function readAsarIndex(source: ByteSource, options: FormatReadOptions): Pr
 	}
 
 	const entries: ArchiveIndexEntry[] = [];
+	const packed: AsarPackedFile[] = [];
 	const work: AsarWorkItem[] = [];
 	let scheduled = 0;
 	const scheduleChildren = (files: Record<string, unknown>, parentPath: string, parentPathBytes: number): void => {
@@ -342,6 +362,7 @@ async function readAsarIndex(source: ByteSource, options: FormatReadOptions): Pr
 		) {
 			throw invalidAsar(`file '${entryLabel}' extends beyond archive boundary`);
 		}
+		packed.push({ path: entryPath, node: current.node, start: relativeOffset, end: relativeOffset + size });
 		entries.push({
 			path: entryPath,
 			isDirectory: false,
@@ -353,13 +374,13 @@ async function readAsarIndex(source: ByteSource, options: FormatReadOptions): Pr
 			},
 		});
 	}
-	return entries;
+	return { entries, header, files: header.files, dataOffset, packed };
 }
 
 /** Read an Electron ASAR index while keeping packed and unpacked member payloads lazy. */
 export const readAsar: FormatReader = async (source, options) => {
 	try {
-		return await readAsarIndex(source, options);
+		return (await readAsarIndex(source, options)).entries;
 	} catch (error) {
 		if (error instanceof ArchiveError) throw error;
 		throw new ArchiveError(`Failed to read ASAR archive: ${describeError(error)}`);
@@ -396,6 +417,39 @@ function writerPath(rawPath: string): string {
 		throw new ArchiveError(`Invalid ASAR member path '${formatArchivePathForError(rawPath)}'`);
 	}
 	return normalized;
+}
+
+/** Frame `header` as ASAR Pickles, followed by the payload area made of `payloads`. */
+export function frameAsar(header: object, payloads: readonly Uint8Array[]): Uint8Array {
+	const jsonBytes = ASAR_HEADER_ENCODER.encode(JSON.stringify(header));
+	const paddedJsonSize = alignAsarPayload(jsonBytes.byteLength);
+	const innerPayloadSize = 4 + paddedJsonSize;
+	const headerSize = 4 + innerPayloadSize;
+	if (jsonBytes.byteLength > 0xffffffff || headerSize > 0xffffffff) {
+		throw new ArchiveError("ASAR header is too large to encode");
+	}
+	const dataOffset = ASAR_PICKLE_PREFIX_SIZE + headerSize;
+	const archiveSize = payloads.reduce((size, payload) => size + payload.byteLength, dataOffset);
+	if (!Number.isSafeInteger(archiveSize)) {
+		throw new ArchiveError("ASAR archive is too large to encode safely");
+	}
+	let output: Uint8Array;
+	try {
+		output = new Uint8Array(archiveSize);
+	} catch {
+		throw new ArchiveError("ASAR archive is too large to encode in memory");
+	}
+	writeUInt32LE(output, 0, 4);
+	writeUInt32LE(output, 4, headerSize);
+	writeUInt32LE(output, 8, innerPayloadSize);
+	writeUInt32LE(output, 12, jsonBytes.byteLength);
+	output.set(jsonBytes, ASAR_JSON_OFFSET);
+	let offset = dataOffset;
+	for (const payload of payloads) {
+		output.set(payload, offset);
+		offset += payload.byteLength;
+	}
+	return output;
 }
 
 /** Encode file members in Electron's Pickle-framed ASAR layout. */
@@ -440,36 +494,7 @@ export async function encodeAsar(members: Iterable<readonly [string, Uint8Array]
 			payloads.push(member[1]);
 			payloadSize += member[1].byteLength;
 		}
-
-		const jsonBytes = ASAR_HEADER_ENCODER.encode(JSON.stringify(root));
-		const paddedJsonSize = alignAsarPayload(jsonBytes.byteLength);
-		const innerPayloadSize = 4 + paddedJsonSize;
-		const headerSize = 4 + innerPayloadSize;
-		if (jsonBytes.byteLength > 0xffffffff || headerSize > 0xffffffff) {
-			throw new ArchiveError("ASAR header is too large to encode");
-		}
-		const dataOffset = ASAR_PICKLE_PREFIX_SIZE + headerSize;
-		const archiveSize = dataOffset + payloadSize;
-		if (!Number.isSafeInteger(archiveSize)) {
-			throw new ArchiveError("ASAR archive is too large to encode safely");
-		}
-		let output: Uint8Array;
-		try {
-			output = new Uint8Array(archiveSize);
-		} catch {
-			throw new ArchiveError("ASAR archive is too large to encode in memory");
-		}
-		writeUInt32LE(output, 0, 4);
-		writeUInt32LE(output, 4, headerSize);
-		writeUInt32LE(output, 8, innerPayloadSize);
-		writeUInt32LE(output, 12, jsonBytes.byteLength);
-		output.set(jsonBytes, ASAR_JSON_OFFSET);
-		let offset = dataOffset;
-		for (const payload of payloads) {
-			output.set(payload, offset);
-			offset += payload.byteLength;
-		}
-		return output;
+		return frameAsar(root, payloads);
 	} catch (error) {
 		if (error instanceof ArchiveError) throw error;
 		throw new ArchiveError(`Failed to encode ASAR archive: ${describeError(error)}`);

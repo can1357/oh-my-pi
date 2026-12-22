@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `updateArchive` to replace or add one member of a zip, tar or asar archive while leaving every other member as it was.
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

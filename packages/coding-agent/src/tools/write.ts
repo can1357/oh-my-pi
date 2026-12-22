@@ -20,13 +20,14 @@ import {
 	withFileLock,
 } from "@oh-my-pi/pi-utils";
 import {
-	type ArchiveMemberContent,
 	archiveFormatFromPath,
 	assertInMemorySize,
 	DEFAULT_ARCHIVE_LIMITS,
 	isWritableArchiveFormat,
+	memoryByteSource,
+	openArchive,
 	parseArchivePathCandidates,
-	readArchiveEntries,
+	updateArchive,
 	writeArchive,
 } from "@oh-my-pi/pi-utils/ar";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
@@ -523,29 +524,53 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				signal?.throwIfAborted();
 				// A second writer may have created the archive while this one waited.
 				const exists = resolved.exists || (await statIfExists(finalPath)) !== undefined;
-				let entries: Map<string, ArchiveMemberContent> = new Map();
+				let current: { bytes: Uint8Array; mode: number } | undefined;
 				if (exists) {
 					try {
-						// A plain tar indexes lazily, so nothing upstream bounds its size; the
-						// rewrite holds every member in memory, so reject before reading any.
-						if (format === "tar") assertInMemorySize((await fs.stat(finalPath)).size, DEFAULT_ARCHIVE_LIMITS);
-						entries = await readArchiveEntries({ path: finalPath, format });
+						const { size, mode } = await fs.stat(finalPath);
+						// The update holds the whole archive in memory, so reject before reading any of it.
+						assertInMemorySize(size, DEFAULT_ARCHIVE_LIMITS);
+						current = { bytes: await Bun.file(finalPath).bytes(), mode };
 					} catch (error) {
 						throw new ToolError(errorMessage(error));
 					}
 				}
+				const readExistingMember = async (): Promise<Uint8Array | undefined> => {
+					if (!current) return undefined;
+					try {
+						const source = memoryByteSource(current.bytes);
+						const archive = await openArchive({ source, format, path: finalPath });
+						for (const entry of archive.indexEntries()) {
+							if (entry.path !== archiveSubPath || entry.isDirectory) continue;
+							return (await archive.readFile(archiveSubPath)).bytes;
+						}
+						return undefined;
+					} catch (error) {
+						throw new ToolError(errorMessage(error));
+					}
+				};
 				const writeTarget = `${resolved.archivePath}:${archiveSubPath}`;
-				const existing = entries.get(archiveSubPath);
-				await assertNotEmptySelectorWrite(writeTarget, content, () => existing === undefined);
-				await assertCompleteReadProjection(writeTarget, rawContent, content, async () =>
-					existing instanceof Uint8Array ? (decodeUtf8Text(existing) ?? undefined) : undefined,
+				await assertNotEmptySelectorWrite(
+					writeTarget,
+					content,
+					async () => (await readExistingMember()) === undefined,
 				);
-				entries.set(archiveSubPath, content);
+				await assertCompleteReadProjection(writeTarget, rawContent, content, async () => {
+					const existing = await readExistingMember();
+					return existing && (decodeUtf8Text(existing) ?? undefined);
+				});
 
 				// Publish atomically under the lock; a unique temp path avoids stale leftovers.
 				const tmpPath = `${finalPath}.tmp-${process.pid}-${Bun.randomUUIDv7()}`;
 				try {
-					await writeArchive(tmpPath, format, entries);
+					if (current) {
+						const updated = await updateArchive(format, current.bytes, archiveSubPath, content);
+						// Created owner-only: the copy must never be readable by more users than the archive is.
+						await fs.writeFile(tmpPath, updated, { mode: current.mode & 0o600, flag: "wx" });
+						await fs.chmod(tmpPath, current.mode & 0o7777);
+					} else {
+						await writeArchive(tmpPath, format, [[archiveSubPath, content]]);
+					}
 					signal?.throwIfAborted();
 					await fs.rename(tmpPath, finalPath);
 				} catch (error) {

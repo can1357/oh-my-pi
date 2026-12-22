@@ -43,6 +43,19 @@ const GNU_SPARSE_ISEXTENDED_OFFSET = 482;
 const GNU_SPARSE_CONT_ISEXTENDED_OFFSET = 504;
 const MAX_PAX_NUMERIC_BYTES = 32;
 const PAX_SPARSE_MARKER = "GNU.sparse.";
+/** Type flags of non-directory records that occupy a path, including the devices and FIFOs the index skips. */
+const PATH_TYPES = "0123467S";
+/** PAX keys describing the content, name or times of the file they were written for. */
+const REPLACED_PAX_KEYS: Readonly<Record<string, true>> = {
+	path: true,
+	linkpath: true,
+	size: true,
+	mtime: true,
+	atime: true,
+	ctime: true,
+	"SCHILY.realsize": true,
+	"LIBARCHIVE.symlinktype": true,
+};
 const TEXT_DECODER = new TextDecoder();
 const TEXT_ENCODER = new TextEncoder();
 const MAX_OCTAL_SIZE = 0o77777777777;
@@ -51,6 +64,77 @@ const MAX_OCTAL_MTIME = 0o77777777777;
 interface PendingTarLink {
 	kind: "hard link" | "symlink";
 	targetPath: string;
+}
+
+/** A half-open `[start, end)` range of byte offsets. */
+export interface ByteRange {
+	start: number;
+	end: number;
+}
+
+/** One member of an indexed tar, with the bytes a rewrite of that member replaces. */
+export interface TarRecord {
+	/** Normalized path after old-GNU renames. */
+	path: string;
+	/** Name as stored; a later old-GNU rename record refers to it. */
+	name: string;
+	isDirectory: boolean;
+	/** The member's own name/PAX metadata records, then last its header with payload. */
+	ranges: ByteRange[];
+	/** Payload of the member's PAX header. */
+	pax: Uint8Array | undefined;
+	/** Keys that global PAX headers apply to this member. */
+	globalKeys: ReadonlySet<string>;
+}
+
+/** Collects where each member is stored while {@link readTarEntriesFromBuffer} walks the headers. */
+export class TarRecordLog {
+	readonly records: TarRecord[] = [];
+	/** Where a new member goes: before the terminator, and before metadata left dangling there. */
+	appendOffset = 0;
+	/** Keys that global PAX headers apply at {@link appendOffset}. */
+	appendGlobalKeys: ReadonlySet<string> = new Set();
+	#metadata: ByteRange[] = [];
+	#pax: Uint8Array | undefined;
+	#globalKeys: ReadonlySet<string> = this.appendGlobalKeys;
+
+	block(start: number): void {
+		if (this.#metadata.length > 0) return;
+		this.appendOffset = start;
+		this.appendGlobalKeys = this.#globalKeys;
+	}
+
+	metadata(range: ByteRange, pax?: Uint8Array): void {
+		this.#metadata.push(range);
+		if (pax) this.#pax = pax;
+	}
+
+	globalPax(data: Uint8Array): void {
+		const keys = new Set(this.#globalKeys);
+		for (const { key, value } of paxRecords(data)) {
+			if (value.byteLength === 0) keys.delete(TEXT_DECODER.decode(key));
+			else keys.add(TEXT_DECODER.decode(key));
+		}
+		this.#globalKeys = keys;
+	}
+
+	rename(fromPath: string, toPath: string): void {
+		for (const record of this.records) {
+			if (record.path === fromPath || record.path.startsWith(`${fromPath}/`)) {
+				record.path = `${toPath}${record.path.slice(fromPath.length)}`;
+			}
+		}
+	}
+
+	/** Ends the current member; `path` is undefined for a record that does not place anything at a usable path. */
+	member(path: string | undefined, name: string, isDirectory: boolean, range: ByteRange): void {
+		if (path !== undefined) {
+			const ranges = [...this.#metadata, range];
+			this.records.push({ path, name, isDirectory, ranges, pax: this.#pax, globalKeys: this.#globalKeys });
+		}
+		this.#metadata = [];
+		this.#pax = undefined;
+	}
 }
 
 interface TarCursor {
@@ -276,6 +360,12 @@ function isUstarHeader(buffer: Uint8Array, offset: number): boolean {
 	);
 }
 
+function readHeaderName(header: Uint8Array): string {
+	const name = readTarString(header, NAME_OFFSET, NAME_LENGTH);
+	const prefix = isUstarHeader(header, 0) ? readTarString(header, PREFIX_OFFSET, PREFIX_LENGTH) : "";
+	return prefix ? `${prefix}/${name}` : name;
+}
+
 function readMetadataPath(data: Uint8Array, field: string, limits: ArchiveLimits): string {
 	const nul = data.indexOf(0);
 	const value = data.subarray(0, nul === -1 ? data.byteLength : nul);
@@ -349,8 +439,14 @@ function checksumMatches(buffer: Uint8Array, offset: number): boolean {
 	return stored === unsigned || stored === signed;
 }
 
-function parsePaxRecords(data: Uint8Array, limits: ArchiveLimits): Map<string, string> {
-	const attrs = new Map<string, string>();
+interface PaxRecord {
+	key: Uint8Array;
+	value: Uint8Array;
+	/** The whole `length key=value\n` record. */
+	bytes: Uint8Array;
+}
+
+function* paxRecords(data: Uint8Array): Generator<PaxRecord> {
 	let pos = 0;
 	while (pos < data.byteLength) {
 		let space = pos;
@@ -371,27 +467,36 @@ function parsePaxRecords(data: Uint8Array, limits: ArchiveLimits): Map<string, s
 		const record = data.subarray(space + 1, pos + length - 1);
 		const equals = record.indexOf(0x3d);
 		if (equals >= 0) {
-			const key = record.subarray(0, equals);
-			const value = record.subarray(equals + 1);
-			if (bytesMatchAscii(key, 0, PAX_SPARSE_MARKER)) {
-				attrs.set(PAX_SPARSE_MARKER, value.byteLength === 0 ? "" : "1");
-				if (bytesEqualAscii(key, "GNU.sparse.name")) {
-					attrs.set("GNU.sparse.name", readPaxPath(value, "PAX sparse path", limits));
-				} else if (bytesEqualAscii(key, "GNU.sparse.realsize") || bytesEqualAscii(key, "GNU.sparse.size")) {
-					if (value.byteLength > MAX_PAX_NUMERIC_BYTES) {
-						throw new ArchiveError("Invalid tar sparse real size");
-					}
-					attrs.set("GNU.sparse.realsize", TEXT_DECODER.decode(value));
-				}
-			} else if (bytesEqualAscii(key, "path") || bytesEqualAscii(key, "linkpath")) {
-				const field = bytesEqualAscii(key, "path") ? "PAX path" : "PAX link target";
-				attrs.set(field === "PAX path" ? "path" : "linkpath", readPaxPath(value, field, limits));
-			} else if (bytesEqualAscii(key, "size")) {
-				if (value.byteLength > MAX_PAX_NUMERIC_BYTES) throw new ArchiveError("Invalid tar member size");
-				attrs.set("size", TEXT_DECODER.decode(value));
-			}
+			yield {
+				key: record.subarray(0, equals),
+				value: record.subarray(equals + 1),
+				bytes: data.subarray(pos, pos + length),
+			};
 		}
 		pos += length;
+	}
+}
+
+function parsePaxRecords(data: Uint8Array, limits: ArchiveLimits): Map<string, string> {
+	const attrs = new Map<string, string>();
+	for (const { key, value } of paxRecords(data)) {
+		if (bytesMatchAscii(key, 0, PAX_SPARSE_MARKER)) {
+			attrs.set(PAX_SPARSE_MARKER, value.byteLength === 0 ? "" : "1");
+			if (bytesEqualAscii(key, "GNU.sparse.name")) {
+				attrs.set("GNU.sparse.name", readPaxPath(value, "PAX sparse path", limits));
+			} else if (bytesEqualAscii(key, "GNU.sparse.realsize") || bytesEqualAscii(key, "GNU.sparse.size")) {
+				if (value.byteLength > MAX_PAX_NUMERIC_BYTES) {
+					throw new ArchiveError("Invalid tar sparse real size");
+				}
+				attrs.set("GNU.sparse.realsize", TEXT_DECODER.decode(value));
+			}
+		} else if (bytesEqualAscii(key, "path") || bytesEqualAscii(key, "linkpath")) {
+			const field = bytesEqualAscii(key, "path") ? "PAX path" : "PAX link target";
+			attrs.set(field === "PAX path" ? "path" : "linkpath", readPaxPath(value, field, limits));
+		} else if (bytesEqualAscii(key, "size")) {
+			if (value.byteLength > MAX_PAX_NUMERIC_BYTES) throw new ArchiveError("Invalid tar member size");
+			attrs.set("size", TEXT_DECODER.decode(value));
+		}
 	}
 	return attrs;
 }
@@ -464,6 +569,7 @@ function applyOldGnuNameRecords(
 	entries: Map<string, ArchiveIndexEntry>,
 	pendingLinks: Map<ArchiveIndexEntry, PendingTarLink>,
 	limits: ArchiveLimits,
+	log: TarRecordLog | undefined,
 ): void {
 	const terminator = data.indexOf(0);
 	const end = terminator === -1 ? data.byteLength : terminator;
@@ -482,13 +588,10 @@ function applyOldGnuNameRecords(
 				"old-GNU target path",
 				limits,
 			);
-			renameOldGnuEntries(
-				entries,
-				pendingLinks,
-				normalizeOldGnuName(source, "source path", limits),
-				normalizeOldGnuName(target, "target path", limits),
-				limits,
-			);
+			const fromPath = normalizeOldGnuName(source, "source path", limits);
+			const toPath = normalizeOldGnuName(target, "target path", limits);
+			renameOldGnuEntries(entries, pendingLinks, fromPath, toPath, limits);
+			log?.rename(fromPath, toPath);
 		}
 		start = lineEnd + 1;
 	}
@@ -604,6 +707,7 @@ async function readTarEntries(
 	stream: TarCursor,
 	payload: TarPayload,
 	options: FormatReadOptions,
+	log?: TarRecordLog,
 ): Promise<ArchiveIndexEntry[]> {
 	const { limits } = options;
 	const entries = new Map<string, ArchiveIndexEntry>();
@@ -627,6 +731,8 @@ async function readTarEntries(
 		header.byteLength === BLOCK_SIZE;
 		header = await stream.read(BLOCK_SIZE)
 	) {
+		const start = stream.position - BLOCK_SIZE;
+		log?.block(start);
 		if (isZeroBlock(header, 0)) {
 			sawTerminator = true;
 			break;
@@ -634,11 +740,7 @@ async function readTarEntries(
 		if (!checksumMatches(header, 0)) throw new ArchiveError("Invalid or corrupt tar archive header");
 		const typeFlag = String.fromCharCode(header[TYPEFLAG_OFFSET] || 0x30);
 		let size = readTarSize(header, SIZE_OFFSET);
-		let name = readTarString(header, NAME_OFFSET, NAME_LENGTH);
-		if (isUstarHeader(header, 0)) {
-			const prefix = readTarString(header, PREFIX_OFFSET, PREFIX_LENGTH);
-			if (prefix) name = `${prefix}/${name}`;
-		}
+		let name = readHeaderName(header);
 		let linkName = readTarString(header, LINKNAME_OFFSET, LINKNAME_LENGTH);
 		const mtime = readTarNumeric(header, MTIME_OFFSET, MTIME_LENGTH);
 		const rawMode = readTarNumeric(header, MODE_OFFSET, MODE_LENGTH);
@@ -647,27 +749,30 @@ async function readTarEntries(
 		if (typeFlag === "L") {
 			const data = await readTarMetadata(stream, size, limits, "GNU long-name metadata");
 			longName = readMetadataPath(data, "GNU long path", limits);
+			log?.metadata({ start, end: stream.position });
 			continue;
 		}
 		if (typeFlag === "K") {
 			const data = await readTarMetadata(stream, size, limits, "GNU long-link metadata");
 			longLink = readMetadataPath(data, "GNU long link target", limits);
+			log?.metadata({ start, end: stream.position });
 			continue;
 		}
 		if (typeFlag === "N") {
 			const data = await readTarMetadata(stream, size, limits, "old-GNU name metadata");
-			applyOldGnuNameRecords(data, entries, pendingLinks, limits);
+			applyOldGnuNameRecords(data, entries, pendingLinks, limits, log);
 			continue;
 		}
 		if (typeFlag === "x" || typeFlag === "X") {
-			localPax = parsePaxRecords(await readTarMetadata(stream, size, limits, "tar PAX metadata"), limits);
+			const data = await readTarMetadata(stream, size, limits, "tar PAX metadata");
+			localPax = parsePaxRecords(data, limits);
+			log?.metadata({ start, end: stream.position }, data);
 			continue;
 		}
 		if (typeFlag === "g") {
-			applyGlobalPax(
-				globalPax,
-				parsePaxRecords(await readTarMetadata(stream, size, limits, "tar PAX metadata"), limits),
-			);
+			const data = await readTarMetadata(stream, size, limits, "tar PAX metadata");
+			applyGlobalPax(globalPax, parsePaxRecords(data, limits));
+			log?.globalPax(data);
 			continue;
 		}
 		if (typeFlag === "M") throw new ArchiveError("GNU multi-volume tar members are not supported");
@@ -704,6 +809,10 @@ async function readTarEntries(
 
 		const isDirectory = typeFlag === "5" || name.endsWith("/");
 		const normalizedPath = normalizeArchiveEntryPath(name);
+		log?.member(isDirectory || PATH_TYPES.includes(typeFlag) ? normalizedPath : undefined, name, isDirectory, {
+			start,
+			end: stream.position,
+		});
 		if (!normalizedPath) continue;
 		assertArchivePathString(normalizedPath, "member path", limits.maxPathBytes);
 		const scaledMtime = mtime * 1000;
@@ -762,9 +871,10 @@ async function readTarEntries(
 export async function readTarEntriesFromBuffer(
 	buffer: Uint8Array,
 	options: FormatReadOptions,
+	log?: TarRecordLog,
 ): Promise<ArchiveIndexEntry[]> {
 	assertInMemorySize(buffer.byteLength, options.limits);
-	return readTarEntries(new TarByteStream([buffer]), new TarBufferPayload(buffer), options);
+	return readTarEntries(new TarByteStream([buffer]), new TarBufferPayload(buffer), options, log);
 }
 
 /**
@@ -857,7 +967,8 @@ function makePaxRecord(key: string, value: string): Uint8Array {
 	return record;
 }
 
-function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
+/** Join byte ranges into one new buffer. */
+export function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
 	let length = 0;
 	for (const part of parts) {
 		length += part.byteLength;
@@ -887,24 +998,89 @@ function makeHeader(
 	writeOctal(header, 116, 8, 0);
 	writeOctal(header, SIZE_OFFSET, SIZE_LENGTH, size);
 	writeOctal(header, MTIME_OFFSET, MTIME_LENGTH, mtime);
-	header.fill(0x20, CHECKSUM_OFFSET, CHECKSUM_OFFSET + CHECKSUM_LENGTH);
 	header[TYPEFLAG_OFFSET] = typeFlag;
 	writeField(header, MAGIC_OFFSET, MAGIC.length, TEXT_ENCODER.encode(MAGIC));
 	writeField(header, VERSION_OFFSET, VERSION.length, TEXT_ENCODER.encode(VERSION));
 	writeField(header, PREFIX_OFFSET, PREFIX_LENGTH, prefix);
+	writeChecksum(header);
+	return header;
+}
+
+function writeChecksum(header: Uint8Array): void {
+	header.fill(0x20, CHECKSUM_OFFSET, CHECKSUM_OFFSET + CHECKSUM_LENGTH);
 	let checksum = 0;
 	for (const byte of header) checksum += byte;
 	const digits = checksum.toString(8).padStart(6, "0");
 	for (let index = 0; index < 6; index++) header[CHECKSUM_OFFSET + index] = digits.charCodeAt(index);
 	header[CHECKSUM_OFFSET + 6] = 0;
 	header[CHECKSUM_OFFSET + 7] = 0x20;
-	return header;
 }
 
 function appendPayload(parts: Uint8Array[], payload: Uint8Array): void {
 	parts.push(payload);
 	const padding = paddedSize(payload.byteLength) - payload.byteLength;
 	if (padding > 0) parts.push(new Uint8Array(padding));
+}
+
+function appendPaxHeader(parts: Uint8Array[], records: readonly Uint8Array[], sequence: number): void {
+	if (records.length === 0) return;
+	const paxPayload = concatBytes(records);
+	const paxName = TEXT_ENCODER.encode(`PaxHeaders/${String(sequence).padStart(8, "0")}`);
+	parts.push(makeHeader(paxName, new Uint8Array(0), paxPayload.byteLength, 0, 0o644, 0x78));
+	appendPayload(parts, paxPayload);
+}
+
+/**
+ * Encode the records of one regular file for insertion among existing ones. `replaced` is the member it
+ * takes over from (its stored header, and its PAX payload): mode and ownership are kept, except a
+ * symlink's meaningless mode. `globalKeys` are the global PAX keys in effect, which must not reach it.
+ */
+export function encodeTarMember(
+	name: string,
+	payload: Uint8Array,
+	mtime: number,
+	globalKeys: ReadonlySet<string>,
+	replaced?: { header: Uint8Array; pax: Uint8Array | undefined },
+): Uint8Array {
+	const noBytes = new Uint8Array(0);
+	const header = replaced ? new Uint8Array(replaced.header) : makeHeader(noBytes, noBytes, 0, 0, 0o644, 0x30);
+	const pax: Uint8Array[] = [];
+	if (replaced?.pax) {
+		for (const { key, bytes } of paxRecords(replaced.pax)) {
+			const keyText = TEXT_DECODER.decode(key);
+			if (REPLACED_PAX_KEYS[keyText] !== true && !keyText.startsWith(PAX_SPARSE_MARKER)) pax.push(bytes);
+		}
+	}
+	if (header[TYPEFLAG_OFFSET] === 0x32) writeOctal(header, MODE_OFFSET, MODE_LENGTH, 0o644);
+	header[TYPEFLAG_OFFSET] = 0x30;
+	header.fill(0, LINKNAME_OFFSET, LINKNAME_OFFSET + LINKNAME_LENGTH);
+	// Old-GNU headers keep access times and the sparse map where ustar has its prefix.
+	if (!isUstarHeader(header, 0)) header.fill(0, PREFIX_OFFSET);
+	let needsPaxPath = globalKeys.has("path");
+	if (readHeaderName(header) !== name) {
+		const split = splitUstarPath(TEXT_ENCODER.encode(name));
+		if (!split) needsPaxPath = true;
+		const [headerName, prefix] = split ?? [TEXT_ENCODER.encode("PaxFile/00000000"), noBytes];
+		header.fill(0, NAME_OFFSET, NAME_OFFSET + NAME_LENGTH);
+		header.fill(0, PREFIX_OFFSET, PREFIX_OFFSET + PREFIX_LENGTH);
+		writeField(header, NAME_OFFSET, NAME_LENGTH, headerName);
+		writeField(header, MAGIC_OFFSET, MAGIC.length, TEXT_ENCODER.encode(MAGIC));
+		writeField(header, VERSION_OFFSET, VERSION.length, TEXT_ENCODER.encode(VERSION));
+		writeField(header, PREFIX_OFFSET, PREFIX_LENGTH, prefix);
+	}
+	if (needsPaxPath) pax.push(makePaxRecord("path", name));
+	if (globalKeys.has("size")) pax.push(makePaxRecord("size", String(payload.byteLength)));
+	if (globalKeys.has("mtime")) pax.push(makePaxRecord("mtime", String(mtime)));
+	if (globalKeys.has("linkpath")) pax.push(makePaxRecord("linkpath", ""));
+	writeOctal(header, SIZE_OFFSET, SIZE_LENGTH, payload.byteLength);
+	writeOctal(header, MTIME_OFFSET, MTIME_LENGTH, mtime);
+	writeChecksum(header);
+
+	const parts: Uint8Array[] = [];
+	appendPaxHeader(parts, pax, 0);
+	parts.push(header);
+	appendPayload(parts, payload);
+	return concatBytes(parts);
 }
 
 function appendTarEntry(
@@ -922,12 +1098,7 @@ function appendTarEntry(
 	if (!split) paxRecords.push(makePaxRecord("path", directory ? `${archivePath}/` : archivePath));
 	if (size > MAX_OCTAL_SIZE) paxRecords.push(makePaxRecord("size", String(size)));
 	if (mtime > MAX_OCTAL_MTIME) paxRecords.push(makePaxRecord("mtime", String(mtime)));
-	if (paxRecords.length > 0) {
-		const paxPayload = concatBytes(paxRecords);
-		const paxName = TEXT_ENCODER.encode(`PaxHeaders/${String(sequence).padStart(8, "0")}`);
-		parts.push(makeHeader(paxName, new Uint8Array(0), paxPayload.byteLength, 0, 0o644, 0x78));
-		appendPayload(parts, paxPayload);
-	}
+	appendPaxHeader(parts, paxRecords, sequence);
 	const effectiveSplit = split ?? [
 		TEXT_ENCODER.encode(`PaxFile/${String(sequence).padStart(8, "0")}`),
 		new Uint8Array(0),

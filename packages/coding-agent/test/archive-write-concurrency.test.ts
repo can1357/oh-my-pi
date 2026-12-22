@@ -5,7 +5,7 @@ import { Settings } from "../src/config/settings";
 import type { ToolSession } from "../src/tools";
 import { WriteTool } from "../src/tools/write";
 import * as piUtils from "@oh-my-pi/pi-utils";
-import { readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";
+import { encodeArchive, openArchive, readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";
 
 const workerScript = path.join(import.meta.dir, "fixtures", "archive-write-worker.ts");
 const padding = "x".repeat(8 * 1024 * 1024);
@@ -72,6 +72,25 @@ const seed = (archive: string) =>
 		["b.txt", "old b"],
 		["padding", padding],
 	]);
+
+describe("archive member write to an existing archive", () => {
+	it("keeps the archive's permissions and its other members' modes", async () => {
+		const archive = path.join(root, "private.zip");
+		const bytes = Buffer.from(await encodeArchive("zip", [["run.sh", "script"]]));
+		// Unix mode in the central record's external attributes.
+		bytes.writeUInt32LE((0o100755 << 16) >>> 0, bytes.indexOf("PK\x01\x02") + 38);
+		await fs.writeFile(archive, bytes);
+		await fs.chmod(archive, 0o600);
+
+		await new WriteTool(createSession(root)).execute("add", { path: `${archive}:new.txt`, content: "new" });
+
+		const reader = await openArchive(archive);
+		expect(reader.getNode("run.sh")?.mode).toBe(0o100755);
+		expect(await new Response((await reader.readFile("new.txt")).bytes).text()).toBe("new");
+		if (process.platform !== "win32") expect((await fs.stat(archive)).mode & 0o777).toBe(0o600);
+		expect((await fs.readdir(root)).filter(name => name.includes(".tmp-"))).toEqual([]);
+	});
+});
 
 describe("concurrent archive member writes", () => {
 	it.each<[string, () => Promise<[string, string]>]>([
