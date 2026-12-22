@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the `beforeHttpAttempt` stream option: it runs before every HTTP attempt of a request, retries included, and can refuse the attempt, also over a caller's `fetch` that `transportFetch` already built
+- Added the `beforeHttpAttempt` stream option: it runs before every HTTP attempt of a request, retries included, and can refuse the attempt, also over a caller's `fetch` that `transportFetch` already built ([#23937](https://github.com/can1357/oh-my-pi/pull/23937) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.10] - 2026-12-22
 
