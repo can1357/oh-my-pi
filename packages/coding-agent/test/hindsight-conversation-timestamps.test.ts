@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
-import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
+import { type HindsightConfig, loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { extractMessages } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -10,7 +10,12 @@ import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-ent
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { hindsightConfig } from "./helpers/Ucodingagen27";
 
-function retainHarness(timestamp: string, settings = Settings.isolated(), retainTags?: string[]) {
+function retainHarness(
+	timestamp: string,
+	settings = Settings.isolated(),
+	retainTags?: string[],
+	config: Partial<HindsightConfig> = {},
+) {
 	const items: { content: string; timestamp: string; tags?: string[] }[] = [];
 	vi.spyOn(globalThis, "fetch").mockImplementation(
 		asGlobalFetch(async (_url, init) => {
@@ -29,6 +34,7 @@ function retainHarness(timestamp: string, settings = Settings.isolated(), retain
 			bankId: "personal",
 			scoping: "per-project-tagged",
 			conversationTags: loadHindsightConfig(settings).conversationTags,
+			...config,
 		}),
 		retainTags,
 		session: {
@@ -152,6 +158,38 @@ describe("Hindsight conversation source timestamps", () => {
 		expect(items[0].content).toContain(`[timestamp: ${ASSISTANT_TS}]`);
 		expect(items[1].content).toContain("same conversation, later thursday turn");
 		expect(items[1].content).not.toMatch(/internal monologue|secret tool output|<memories>/);
+	});
+
+	it("dates each last-turn window by its own first message", async () => {
+		const { entries, items, retain } = retainHarness(SESSION_START, undefined, undefined, {
+			retainMode: "last-turn",
+			retainEveryNTurns: 1,
+			retainOverlapTurns: 0,
+		});
+		await retain();
+		const resumed = "2026-08-21T15:00:00.000Z";
+		entries.push({
+			type: "message",
+			id: "u2",
+			parentId: "a1",
+			timestamp: resumed,
+			message: { role: "user", content: "resumed four days later", timestamp: Date.parse(resumed) },
+		});
+		await retain();
+		expect(items).toHaveLength(2);
+		expectSameInstant(items[0].timestamp, USER_TS);
+		expectSameInstant(items[1].timestamp, resumed);
+		expect(items[1].content).not.toContain("i stopped doing that yesterday");
+	});
+
+	it("falls back to the session start when a last-turn window has no valid message timestamp", async () => {
+		const { entries, items, retain } = retainHarness(SESSION_START, undefined, undefined, {
+			retainMode: "last-turn",
+		});
+		entries[0].timestamp = "not-a-date";
+		await retain();
+		expect(items).toHaveLength(1);
+		expectSameInstant(items[0].timestamp, SESSION_START);
 	});
 
 	it("falls back to retain time for an invalid session header timestamp", async () => {
