@@ -435,6 +435,50 @@ it("repairs a full-text index damaged under an open store on the next write, kee
 	expect(backups).toHaveLength(1);
 });
 
+/** Damages the newest `-wal` copy of `history`'s root page; an open store reads it through the shared index. */
+function damageHistoryRootInWal(dbPath: string): void {
+	const db = new Database(dbPath);
+	const { rootpage } = db
+		.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_master WHERE name = 'history'")
+		.get()!;
+	const { page_size } = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!;
+	// Another connection's commit makes the open store drop its cached pages.
+	db.run("CREATE TABLE peer (id INTEGER)");
+	db.close();
+	const wal = fs.readFileSync(`${dbPath}-wal`);
+	// A 32-byte header, then frames of a 24-byte header (page number, commit size, salts, checksums) and a page.
+	const salts = wal.subarray(16, 24);
+	let newest = -1;
+	for (let at = 32; at + 24 + page_size <= wal.length; at += 24 + page_size) {
+		if (wal.readUInt32BE(at) === rootpage && wal.subarray(at + 8, at + 16).equals(salts)) newest = at;
+	}
+	expect(newest).toBeGreaterThan(0);
+	wal.fill(0, newest + 24, newest + 24 + page_size);
+	fs.writeFileSync(`${dbPath}-wal`, wal);
+}
+
+it("salvages prompts from the main file when only the write-ahead log is damaged under an open store", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-damage-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	const peer = new Database(dbPath);
+	peer.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	peer.close();
+	await storage.add("beta prompt in the log", "/project", "session-a");
+
+	damageHistoryRootInWal(dbPath);
+
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	await storage.add("gamma prompt after damage", "/project", "session-b");
+
+	expect(failures).toEqual([]);
+	expect(storage.search("gamma", 10)).toHaveLength(1);
+	expect(storage.search("alpha", 100)).toHaveLength(30);
+	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(1);
+});
+
 it("repairs a stale chronological index on resubmission without replacing the history store", async () => {
 	tempDir = TempDir.createSync("omp-history-index-");
 	const dbPath = tempDir.join("history.db");

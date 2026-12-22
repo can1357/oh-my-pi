@@ -10,6 +10,7 @@ import {
 	openSqliteDatabaseSync,
 	postmortem,
 	readSalvageableRows,
+	registerSqliteQuarantineRelease,
 	type SqliteFileIdentity,
 	sqliteFileIdentity,
 } from "@oh-my-pi/pi-utils";
@@ -447,10 +448,13 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * repaired; the instance then reopens the store as it is, so recall keeps working.
 	 */
 	#reopenRepaired(): unknown {
-		// Closed first: Windows cannot move history.db aside while this handle holds it.
-		this.#closeConnection();
-		// Windows cannot move history.db aside while the session index holds it open.
-		closeSessionIndex();
+		// Closing the last connection checkpoints the write-ahead log, damaged pages included, over
+		// history.db. Both handles stay open until the store is copied, then close: Windows cannot
+		// move history.db aside while they hold it.
+		const unregisterRelease = registerSqliteQuarantineRelease(this.#dbPath, () => {
+			this.#closeConnection();
+			closeSessionIndex();
+		});
 		let backupPath: string | undefined;
 		try {
 			({ backupPath } = HistoryStorage.#openRecovering(this.#dbPath, db => {
@@ -461,14 +465,20 @@ ON CONFLICT(prompt) DO UPDATE SET
 				// insert; the index is derived from `history`, so rebuild it.
 				if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_fts'").get())
 					db.run("INSERT INTO history_fts(history_fts) VALUES('rebuild')");
+				this.#closeConnection();
 				this.#db = db;
 				this.#stmts = this.#attach();
 				this.#connected = true;
 			}));
 		} catch (error) {
 			logger.error("HistoryStorage could not reopen the damaged store", { error: String(error) });
+			this.#closeConnection();
 			this.#reopenUnrepaired();
 			return error;
+		} finally {
+			unregisterRelease();
+			// Another process may have replaced the store instead: the index reopens on the current file.
+			closeSessionIndex();
 		}
 		if (backupPath) this.#salvage(backupPath);
 		return undefined;
