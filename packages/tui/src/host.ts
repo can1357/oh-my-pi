@@ -160,6 +160,11 @@ export interface Host {
 	 */
 	redescribe(node: UiNode): void;
 	/**
+	 * Tern gets the main blocks it evicted over its retention budget again, those still in the
+	 * region: for a transcript cut short enough to fit (nothing in a plain terminal).
+	 */
+	restoreEvicted(): void;
+	/**
 	 * The main region shows another document from the next frame on (another session's
 	 * transcript): Tern gets its nodes under fresh wire ids and starts the view at its end instead
 	 * of holding the old reading position on whatever took the old nodes' places. Nothing in a
@@ -310,6 +315,7 @@ type Renderer = Pick<
 	| "contentInHistory"
 	| "replayHistory"
 	| "redescribe"
+	| "restoreEvicted"
 	| "renew"
 	| "releaseFirstFrame"
 	| "dispatch"
@@ -476,6 +482,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			contentInHistory: () => false,
 			replayHistory: () => {},
 			redescribe: node => backend.redescribe(node),
+			restoreEvicted: () => backend.restoreEvicted(),
 			renew: () => backend.renew(),
 			releaseFirstFrame,
 			dispatch: event => backend.dispatch(event),
@@ -553,6 +560,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			contentInHistory: node => backend.contentInHistory(node),
 			replayHistory: options => backend.replayHistory(options),
 			redescribe: () => {},
+			restoreEvicted: () => {},
 			renew: () => {},
 			releaseFirstFrame: () => {},
 			dispatch: event => backend.dispatch(event),
@@ -611,6 +619,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		contentInHistory: node => renderer.contentInHistory(node),
 		replayHistory: options => renderer.replayHistory(options),
 		redescribe: node => renderer.redescribe(node),
+		restoreEvicted: () => renderer.restoreEvicted(),
 		renew: () => renderer.renew(),
 		releaseFirstFrame: () => renderer.releaseFirstFrame(),
 		dispatch: event => renderer.dispatch(event),

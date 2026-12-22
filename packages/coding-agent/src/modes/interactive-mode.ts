@@ -4333,8 +4333,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		for (const tool of this.#eventController.takeDisplaceableComponents()) {
 			tool.seal();
 		}
+		const collapseCompactedHistory = cfgDisplayCollapseCompacted.get(settings);
 		const context = this.viewSession.buildTranscriptSessionContext({
-			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+			collapseCompactedHistory,
 			includeLiveTranscript: true,
 		});
 		const preservedLiveToolCallIds = new Set<string>();
@@ -4381,6 +4382,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				replayHistory();
 				placeUnsaved();
 			});
+			// A collapsed chat fits Tern's budget again; the full one would only have its oldest rows evicted anew.
+			if (collapseCompactedHistory) this.shell.host?.restoreEvicted();
 			this.#eventController.reconcileReadGroupAfterRebuild(live);
 			return;
 		}
