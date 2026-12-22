@@ -11,6 +11,8 @@ import {
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Context, Model, ModelSpec, OpenAICompat, Tool } from "@oh-my-pi/pi-ai/types";
 import { parseReasoningDetailsSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { withDefusedToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -69,6 +71,35 @@ describe("openai-completions compatibility", () => {
 		const model = fromGpt4oMini({ id: "gpt-5.6-luna", provider: "github-copilot" });
 		expect(model.compat.supportsSamplingParams).toBe(false);
 		expect((await capturePayload(model, undefined, { temperature: 0 })).temperature).toBeUndefined();
+	});
+
+	it.each(["mistral-5-0-nano", "mistral-5-0-flash"])(
+		"omits temperature without dropping reasoning effort for Mistral side requests to %s",
+		async id => {
+			const model = completionsModel({
+				id,
+				provider: "mistral",
+				baseUrl: "https://api.mistral.ai/v1",
+				reasoning: true,
+				thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High], requiresEffort: true },
+			});
+			const fetch = recordingFetch(deltaStream([{ content: "ok" }]));
+			await streamSimple(model, userContext(), {
+				apiKey: "test-key",
+				disableReasoning: true,
+				temperature: 0,
+				topP: 0.8,
+				fetch,
+			}).result();
+
+			expect(fetch.bodies[0]).toMatchObject({ reasoning_effort: "low", top_p: 0.8 });
+			expect(fetch.bodies[0]).not.toHaveProperty("temperature");
+		},
+	);
+
+	it("still sends temperature to Mistral Small", async () => {
+		const model = buildModel({ ...mistralSmallLatest, compat: mistralSmallLatest.compatConfig });
+		expect(await capturePayload(model, undefined, { temperature: 0 })).toHaveProperty("temperature", 0);
 	});
 
 	// Adjacent text blocks keep their byte sequence; the demoted-thinking separator is
@@ -540,6 +571,22 @@ describe("openai-completions compatibility", () => {
 		expect(assistant).not.toHaveProperty("reasoning_content");
 	});
 
+	it("sends Stencil Glimmer's public ID and only efforts accepted by the Muse template", async () => {
+		const model = completionsModel({
+			id: "meta/muse-glimmer-1.5",
+			provider: "stencil",
+			baseUrl: "https://cloud.example.test/v1",
+			reasoning: true,
+		});
+		expectFields(await capturePayload(model, undefined, { reasoning: "xhigh", maxTokens: 4096 }), {
+			model: "meta/muse-glimmer-1.5",
+			reasoning_effort: "xhigh",
+			max_tokens: 4096,
+		});
+		expect((await capturePayload(model, undefined, { reasoning: "max" })).reasoning_effort).toBe("xhigh");
+		expect((await capturePayload(model, undefined, { disableReasoning: true })).reasoning_effort).toBe("low");
+	});
+
 	it("maps MiMo unsupported reasoning efforts to opencode-go accepted wire values", async () => {
 		const spec = {
 			id: "mimo-v2.5-pro",
@@ -729,6 +776,7 @@ describe("kimi model detection via detectCompat", () => {
 	});
 
 	const kimi26 = opencodeGo("kimi-k2.6");
+	const refuselessKimi = getBundledModel<"openai-completions">("refuseless", "kimi-k3.1-pro-abliterated");
 	it.each<{
 		name: string;
 		model: Model<"openai-completions">;
@@ -746,6 +794,38 @@ describe("kimi model detection via detectCompat", () => {
 			content: [thinking("Need to read.", "reasoning")],
 			options: { reasoning: "high" },
 			assistant: { reasoning_content: "Need to read.", reasoning: undefined },
+		},
+		{
+			name: "Kimi replaying another API's readable summaries without the encrypted item or duplicate prose",
+			model: refuselessKimi,
+			content: [
+				{ type: "thinking", thinking: "Check the docs.", summary: true },
+				{ type: "text", text: "Reading now." },
+				{ type: "thinking", thinking: "Look in README.", summary: true, thinkingSignature: '{"id":"rs_prev"}' },
+			],
+			identity: { api: "openai-codex-responses", provider: "openai-codex", model: "gpt-6.3-astra" },
+			options: { reasoning: "high" },
+			assistant: {
+				reasoning_content: "Check the docs.\nLook in README.",
+				content: "Reading now.",
+				reasoning_details: undefined,
+			},
+		},
+		{
+			name: "Kimi replaying another completions model's reasoning in its own field",
+			model: refuselessKimi,
+			content: [thinking("Check README.", "reasoning")],
+			identity: { provider: "refuseless", model: "deepseek-v4.1-flash" },
+			options: { reasoning: "high" },
+			assistant: { reasoning_content: "Check README.", reasoning: undefined, content: "." },
+		},
+		{
+			name: "Kimi retaining the tool-call placeholder when only opaque state survives",
+			model: refuselessKimi,
+			content: [thinking("", '{"id":"rs_prev","encrypted_content":"opaque"}')],
+			identity: { api: "openai-codex-responses", provider: "openai-codex", model: "gpt-6.3-astra" },
+			options: { reasoning: "high" },
+			assistant: { reasoning_content: ".", reasoning_details: undefined },
 		},
 		{
 			name: "kimi demoting cross-api reasoning",
@@ -801,7 +881,7 @@ describe("kimi model detection via detectCompat", () => {
 			options: {},
 			assistant: noReasoning,
 		},
-	])("replays opencode-go tool calls for $name", async ({ model, content, options, assistant, payload, identity }) => {
+	])("replays tool calls for $name", async ({ model, content, options, assistant, payload, identity }) => {
 		const body = await capturePayload(model, toolReplay(model, content, identity), options);
 		expectFields(wireAssistant(body.messages), assistant);
 		if (payload) expectFields(body, payload);
@@ -1529,6 +1609,25 @@ describe("GitHub Copilot opaque reasoning replay", () => {
 		});
 	});
 
+	it("keeps earlier inline thinking out of the provider's opaque replay summary", async () => {
+		const model = copilotGemini();
+		const result = await streamOpenAICompletions(model, userContext(), {
+			apiKey: "test-key",
+			fetch: recordingFetch(
+				deltaStream([
+					{ content: "<think>First.</think>" },
+					{ reasoning_text: "Signed summary.", reasoning_opaque: "state", content: "Answer." },
+				]),
+			),
+		}).result();
+		const wire = await capturePayload(model, userContext("next", { messages: [result] }));
+		expect(wire.messages.find(message => message.role === "assistant")).toMatchObject({
+			content: "Answer.",
+			reasoning_text: "Signed summary.",
+			reasoning_opaque: "state",
+		});
+	});
+
 	it("drops opaque replay state from errored turns on both capture and replay", async () => {
 		const model = copilotGemini();
 		const context = userContext();
@@ -1648,7 +1747,13 @@ describe("DeepSeek special tokens in outgoing text", () => {
 		["mistral", "deepseek-v4-1-flash-1017", "https://api.mistral.ai/v1"],
 	])("breaks DeepSeek tokens in every replayed text field on %s", (provider, id, baseUrl) => {
 		const model = completionsModel({ id, provider, baseUrl, reasoning: true });
-		const wire = JSON.stringify(convertMessages(model, quoting(model), model.compat));
+		// The request's defusing breaks them, reasoning and call arguments included, before the adapter converts it.
+		let defused: Context | undefined;
+		withDefusedToolMarkup(model, quoting(model), sent => {
+			defused = sent;
+			return new AssistantMessageEventStream();
+		});
+		const wire = JSON.stringify(convertMessages(model, defused ?? quoting(model), model.compat));
 		expect(wire).not.toContain(IMAGE_MARKER);
 		expect(wire).not.toContain("｜DSML｜");
 		expect(wire).toContain("plan <\u200b｜deepseek_image｜>");

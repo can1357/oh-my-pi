@@ -107,6 +107,7 @@ export interface StatusModes {
 	plan?: boolean;
 	goal?: { enabled: boolean; paused: boolean };
 	vibe?: boolean;
+	precise?: boolean;
 	loop?: { state: "waiting" | "running" | "paused"; limit?: LoopLimitRuntime; condition?: LoopConditionConfig };
 	vim?: StatusFacts["vim"];
 	stream?: { viewers: number };
@@ -524,6 +525,7 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Merge mode and badge facts the app owns. */
 	setModes(update: Partial<StatusModes>): void {
 		this.#modes.set({ ...this.#modes.peek(), ...update });
+		this.#syncClock();
 	}
 
 	setAutoCompactEnabled(enabled: boolean): void {
@@ -816,6 +818,7 @@ export class SessionStatusLine implements StatusLineModel {
 					}
 				: {}),
 			...(modes.vibe ? { vibe: true } : {}),
+			...(modes.precise ? { precise: true } : {}),
 			...(modes.loop ? { loop: modes.loop } : {}),
 			...(modes.vim ? { vim: modes.vim } : {}),
 			...(collab ? { collab: { role: collab.role, participantCount: collab.participantCount } } : {}),
@@ -826,7 +829,9 @@ export class SessionStatusLine implements StatusLineModel {
 			...(turnStartedAt !== undefined ? { turnStartedAt } : {}),
 			...(this.#brandEdgeAt !== undefined ? { brandEdgeAt: this.#brandEdgeAt } : {}),
 			...(this.#awaiting() ? { awaitingAnswer: true } : {}),
-			...(this.#focusedAgentId === undefined ? { treePosition: this.#treePosition() } : {}),
+			...(this.#focusedAgentId === undefined && segments.includes("tree")
+				? { treePosition: this.#treePosition() }
+				: {}),
 			...(this.#quota() ? { quota: this.#quota() } : {}),
 			hooks: [...this.#hooks()].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text),
 		};

@@ -23,7 +23,6 @@ import {
 	planPriority,
 	type ApiKeyCandidate,
 	type ApiKeySelection,
-	type CredentialSelection,
 	type OAuthCandidate,
 	type OAuthSelection,
 	type RankedApiKeyCandidate,
@@ -40,7 +39,7 @@ import {
 	oauthAccountKey,
 	type StoredAuthCredential,
 } from "./types";
-import type { UsageService } from "./usage";
+import type { KnownUsageOptions, UsageService } from "./usage";
 import {
 	isUsageLimitReached,
 	normalizeUsageFraction,
@@ -124,20 +123,10 @@ function isSessionPinWarm(strategy: CredentialRankingStrategy | undefined, lastU
 	);
 }
 
-/** Picks which stored credential serves a request: ordering, usage ranking, OAuth refresh ladder. */
-/** Candidates without a usage read (the prefetch timed out), in `order`, each carrying the block `blockedUntilFor` reports. */
-function unmeasuredUsageResults<T extends AuthCredential>(
-	order: readonly number[],
-	credentials: readonly CredentialSelection<T>[],
-	blockedUntilFor: (selection: CredentialSelection<T>) => number | undefined,
-): Array<UsageRankingResult<T> | null> {
-	return order.map(idx => {
-		const selection = credentials[idx];
-		if (!selection) return null;
-		return { selection, usage: null, usageChecked: false, blockedUntil: blockedUntilFor(selection) };
-	});
-}
-
+/**
+ * Picks which stored credential serves a request: ordering, usage ranking, OAuth refresh ladder.
+ * Ranking reads only usage already known (`UsageService.known`): a request never waits on a quota fetch.
+ */
 export class CredentialSelector {
 	/** Tracks next credential index per provider:type key for round-robin distribution (non-session use). */
 	#providerRoundRobinIndex: Map<string, number> = new Map();
@@ -259,35 +248,22 @@ export class CredentialSelector {
 		const nowMs = Date.now();
 		const { strategy } = args;
 		const ranked: RankedApiKeyCandidate[] = [];
-		const blockedUntilFor = (selection: ApiKeySelection): number | undefined =>
-			this.#deps.blocks.blockedUntil(
-				args.provider,
-				args.providerKey,
-				selection.index,
-				args.blockScopes ?? args.blockScope,
-			);
-		const usagePromise: Promise<Array<UsageRankingResult<ApiKeyCredential> | null>> = Promise.all(
+		const usageResults: Array<UsageRankingResult<ApiKeyCredential> | null> = await Promise.all(
 			args.order.map(async idx => {
 				const selection = args.credentials[idx];
 				if (!selection) return null;
-				const blockedUntil = blockedUntilFor(selection);
+				const blockedUntil = this.#deps.blocks.blockedUntil(
+					args.provider,
+					args.providerKey,
+					selection.index,
+					args.blockScopes ?? args.blockScope,
+				);
 				if (blockedUntil !== undefined) {
 					return { selection, usage: null, usageChecked: false, blockedUntil };
 				}
-				const usage = await this.#deps.usage.report(args.provider, selection.credential, {
-					...args.options,
-					timeoutMs: this.#deps.usage.requestTimeoutMs,
-				});
-				return {
-					selection,
-					usage,
-					usageChecked: true,
-					blockedUntil: undefined,
-				};
+				const usage = await this.#deps.usage.known(args.provider, selection.credential, args.options);
+				return { selection, usage, usageChecked: true, blockedUntil: undefined };
 			}),
-		);
-		const usageResults = await this.#awaitUsageWithTimeout(usagePromise, () =>
-			unmeasuredUsageResults(args.order, args.credentials, blockedUntilFor),
 		);
 
 		for (let orderPos = 0; orderPos < usageResults.length; orderPos += 1) {
@@ -448,8 +424,9 @@ export class CredentialSelector {
 		selection: OAuthSelection,
 		usage: UsageReport | null,
 		tier: ServiceTierPreference,
+		credentialIndex: number,
 	): boolean | undefined {
-		if (this.#deps.blocks.isScopeBlocked(provider, providerKey, selection.index, tier.blockScope)) return false;
+		if (this.#deps.blocks.isScopeBlocked(provider, providerKey, credentialIndex, tier.blockScope)) return false;
 		const accountKey = oauthAccountKey(selection.credential);
 		const verdict = accountKey === undefined ? undefined : tier.accounts?.[accountKey];
 		return verdict ?? tier.gate?.(usage);
@@ -475,26 +452,6 @@ export class CredentialSelector {
 	}
 
 	/**
-	 * Await prefetched usage results, switching to `onTimeout` once the usage timeout elapses so slow or
-	 * rate-limited usage endpoints never stall credential selection.
-	 */
-	async #awaitUsageWithTimeout<T>(pending: Promise<T>, onTimeout: () => T): Promise<T> {
-		const timeoutSignal = Promise.withResolvers<null>();
-		// `Bun.sleep` keeps the event loop alive even after Promise.race resolves,
-		// which leaks a 7.5–15s timer per credential-selection call. Use an unref'd
-		// timer so the timeout doesn't pin the process and clear it on the happy
-		// path so memory drops immediately.
-		const timer = setTimeout(
-			() => timeoutSignal.resolve(null),
-			Math.max(5000, this.#deps.usage.requestTimeoutMs * 1.5),
-		);
-		timer.unref?.();
-		const result = await Promise.race([pending, timeoutSignal.promise]);
-		clearTimeout(timer);
-		return result === null ? onTimeout() : result;
-	}
-
-	/**
 	 * A ranked candidate's usage gate: its existing block, else a block recorded now when its scoped
 	 * limits are exhausted, plus the primary/secondary windows ranking reads. Without a strategy or a
 	 * usage report there is nothing to gate on.
@@ -504,6 +461,7 @@ export class CredentialSelector {
 		result: { selection: { index: number }; usage: UsageReport | null; blockedUntil: number | undefined },
 		strategy: CredentialRankingStrategy | undefined,
 		nowMs: number,
+		credentialIndex = result.selection.index,
 	): { blockedUntil: number | undefined; primary: UsageLimit | undefined; secondary: UsageLimit | undefined } {
 		const { usage } = result;
 		const scopedLimits = usage && strategy ? scopedUsageLimits(strategy, usage, scope.rankingContext) : undefined;
@@ -513,7 +471,7 @@ export class CredentialSelector {
 				this.#blockIfUsageExhausted(
 					scope.provider,
 					scope.providerKey,
-					result.selection.index,
+					credentialIndex,
 					scopedLimits,
 					scope.blockScope,
 					nowMs,
@@ -541,15 +499,48 @@ export class CredentialSelector {
 		return blockedUntil;
 	}
 
+	/**
+	 * One OAuth candidate's known usage for ranking. A blocked candidate is read only when a live
+	 * report could lift its block; the refresh that read starts lifts it for a later request.
+	 */
+	async #knownOAuthSelectionUsage(
+		provider: string,
+		providerKey: string,
+		credentialIds: readonly number[],
+		selection: OAuthSelection,
+		blockScopes: string | readonly string[] | undefined,
+		options?: KnownUsageOptions,
+	): Promise<UsageRankingResult<OAuthCredential> | null> {
+		const credentialId = credentialIds[selection.index];
+		if (credentialId === undefined) return null;
+		const initialIndex = this.#credentialIndexById(provider, credentialId, selection.index);
+		if (initialIndex === -1) return null;
+		const blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, initialIndex, blockScopes);
+		if (blockedUntil !== undefined && !this.#deps.blocks.canHeal(provider, providerKey, initialIndex, blockScopes)) {
+			return { selection, usage: null, usageChecked: false, blockedUntil };
+		}
+		const usage = await this.#deps.usage.known(provider, selection.credential, options);
+		// The await can lift a healable block or record a new one, and the row may
+		// have moved. Re-read at the current position so a Fast wait and the usage
+		// gate see this account, not a neighbor or a block that is already gone.
+		const currentIndex = this.#credentialIndexById(provider, credentialId, initialIndex);
+		if (currentIndex === -1) return null;
+		return {
+			selection,
+			usage,
+			usageChecked: true,
+			blockedUntil: this.#deps.blocks.blockedUntil(provider, providerKey, currentIndex, blockScopes),
+		};
+	}
+
+	/** Fetch the report one candidate's ranking reads: a heal probe when blocked, else its plain report. */
 	async #fetchOAuthSelectionUsage(
 		provider: string,
 		providerKey: string,
 		selection: OAuthSelection,
 		blockScopes: string | readonly string[] | undefined,
 		options?: AuthApiKeyOptions,
-	): Promise<UsageRankingResult<OAuthCredential>> {
-		let usage: UsageReport | null = null;
-		let usageChecked = false;
+	): Promise<void> {
 		const probed = await this.#deps.usage.probeBlocked(
 			provider,
 			providerKey,
@@ -558,19 +549,16 @@ export class CredentialSelector {
 			blockScopes,
 			options,
 		);
-		if (probed !== undefined) {
-			usage = probed;
-			usageChecked = true;
+		if (
+			probed !== undefined ||
+			this.#deps.blocks.blockedUntil(provider, providerKey, selection.index, blockScopes) !== undefined
+		) {
+			return;
 		}
-		const blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, selection.index, blockScopes);
-		if (blockedUntil === undefined && !usageChecked) {
-			usage = await this.#deps.usage.report(provider, selection.credential, {
-				...options,
-				timeoutMs: this.#deps.usage.requestTimeoutMs,
-			});
-			usageChecked = true;
-		}
-		return { selection, usage, usageChecked, blockedUntil };
+		await this.#deps.usage.report(provider, selection.credential, {
+			...options,
+			timeoutMs: this.#deps.usage.requestTimeoutMs,
+		});
 	}
 
 	/** Warm exactly the usage fetches a fresh, unpinned OAuth ranking pass needs. */
@@ -617,7 +605,9 @@ export class CredentialSelector {
 		order: number[];
 		planGate: PlanGate | undefined;
 		tier: ServiceTierPreference | undefined;
+		waitForTierUsage: boolean;
 		credentials: OAuthSelection[];
+		credentialIds: readonly number[];
 		options?: AuthApiKeyOptions;
 		strategy?: CredentialRankingStrategy;
 		defaultReservePct?: number;
@@ -629,14 +619,14 @@ export class CredentialSelector {
 		const nowMs = Date.now();
 		const { strategy } = args;
 		const ranked: RankedOAuthCandidate[] = [];
-		// Pre-fetch usage reports in parallel for non-blocked credentials.
-		const usagePromise = Promise.all(
+		const usageResults = await Promise.all(
 			args.order.map(idx => {
 				const selection = args.credentials[idx];
 				return selection
-					? this.#fetchOAuthSelectionUsage(
+					? this.#knownOAuthSelectionUsage(
 							args.provider,
 							args.providerKey,
+							args.credentialIds,
 							selection,
 							args.blockScopes ?? args.blockScope,
 							args.options,
@@ -644,15 +634,64 @@ export class CredentialSelector {
 					: null;
 			}),
 		);
-		const usageResults = await this.#awaitUsageWithTimeout(usagePromise, () =>
-			unmeasuredUsageResults(args.order, args.credentials, () => undefined),
-		);
+
+		// Ordinary routing never waits for quota I/O. For a selected service tier,
+		// join pending reports only when missing entitlement/plan data could
+		// otherwise send this request to an account that can't serve the tier.
+		const { tier, planGate } = args;
+		if (args.waitForTierUsage && tier && (tier.gate || planGate)) {
+			let pending: number[] | undefined;
+			for (const [index, result] of usageResults.entries()) {
+				if (!result || result.blockedUntil !== undefined) continue;
+				const currentIndex = this.#currentCredentialIndex(
+					args.provider,
+					args.credentialIds,
+					result.selection.index,
+				);
+				if (currentIndex === -1) continue;
+				const plan = planGate ? planGate(result.usage) : true;
+				if (plan === false) continue;
+				const offers = this.#offersServiceTier(
+					args.provider,
+					args.providerKey,
+					result.selection,
+					result.usage,
+					tier,
+					currentIndex,
+				);
+				if (offers === false) continue;
+				if (this.#gateOnUsage(args, result, strategy, nowMs, currentIndex).blockedUntil !== undefined) continue;
+				if (offers === true && plan === true) {
+					pending = undefined;
+					break;
+				}
+				if (offers === true || tier.gate) (pending ??= []).push(index);
+			}
+			if (pending) {
+				const options = { ...args.options, waitForRefresh: true };
+				await Promise.all(
+					pending.map(async index => {
+						const selection = usageResults[index]!.selection;
+						usageResults[index] = await this.#knownOAuthSelectionUsage(
+							args.provider,
+							args.providerKey,
+							args.credentialIds,
+							selection,
+							args.blockScopes ?? args.blockScope,
+							options,
+						);
+					}),
+				);
+			}
+		}
 
 		for (let orderPos = 0; orderPos < usageResults.length; orderPos += 1) {
 			const result = usageResults[orderPos];
 			if (!result) continue;
 			const { selection, usage, usageChecked } = result;
-			const { blockedUntil, primary, secondary } = this.#gateOnUsage(args, result, strategy, nowMs);
+			const currentIndex = this.#currentCredentialIndex(args.provider, args.credentialIds, selection.index);
+			if (currentIndex === -1) continue;
+			const { blockedUntil, primary, secondary } = this.#gateOnUsage(args, result, strategy, nowMs, currentIndex);
 			const blocked = blockedUntil !== undefined;
 			const remainingFraction = remainingUsageFraction(strategy, usage, args.rankingContext, nowMs);
 			const usageMeasured =
@@ -665,7 +704,7 @@ export class CredentialSelector {
 					? undefined
 					: Math.max(0, Math.min(1, reservePct / 100));
 			const serviceTierOffered = args.tier
-				? this.#offersServiceTier(args.provider, args.providerKey, selection, usage, args.tier)
+				? this.#offersServiceTier(args.provider, args.providerKey, selection, usage, args.tier, currentIndex)
 				: undefined;
 			ranked.push({
 				selection,
@@ -788,7 +827,7 @@ export class CredentialSelector {
 				: undefined;
 		const sessionPreferredCanRefreshOrUse =
 			sessionPreferredCredential !== undefined &&
-			(sessionPreferredCredential.refresh.trim().length > 0 ||
+			((sessionPreferredCredential.refresh ?? "").trim().length > 0 ||
 				Date.now() + oauthRefreshSkewMs(provider) < sessionPreferredCredential.expires);
 		// Skip ranking when the session already has a working preferred credential and its prompt
 		// cache may still be warm. Providers without a verified idle boundary retain indefinite
@@ -814,10 +853,7 @@ export class CredentialSelector {
 		// reads this same report for the pin, so it is handed on below.
 		const sessionPreferredUsage =
 			checkUsage && !rankDespitePin && !sessionPinIsExplicit && sessionPreferredCredential
-				? await this.#deps.usage.report(provider, sessionPreferredCredential, {
-						...options,
-						timeoutMs: this.#deps.usage.requestTimeoutMs,
-					})
+				? await this.#deps.usage.known(provider, sessionPreferredCredential, options)
 				: undefined;
 		const shouldRank =
 			checkUsage &&
@@ -855,8 +891,10 @@ export class CredentialSelector {
 					provider,
 					planGate,
 					tier,
+					waitForTierUsage: !sessionPinIsExplicit,
 					order: rankingOrder,
 					credentials,
+					credentialIds,
 					options,
 					strategy,
 					defaultReservePct: policyReserveEnabled ? this.#deps.policies.defaultReservePct : undefined,
@@ -869,13 +907,15 @@ export class CredentialSelector {
 					.filter((selection): selection is { credential: OAuthCredential; index: number } => Boolean(selection))
 					.map((selection): OAuthCandidate => {
 						const usage = selection.index === sessionPreferredIndex ? (sessionPreferredUsage ?? null) : null;
+						const currentIndex = this.#currentCredentialIndex(provider, credentialIds, selection.index);
 						return {
 							selection,
 							usage,
 							usageChecked: selection.index === sessionPreferredIndex && sessionPreferredUsage !== undefined,
-							serviceTierOffered: tier
-								? this.#offersServiceTier(provider, providerKey, selection, usage, tier)
-								: undefined,
+							serviceTierOffered:
+								tier && currentIndex !== -1
+									? this.#offersServiceTier(provider, providerKey, selection, usage, tier, currentIndex)
+									: undefined,
 						};
 					});
 		// Keep the candidate object: preflight may rebind its positional index
@@ -893,10 +933,21 @@ export class CredentialSelector {
 			if (AIError.retriable(AIError.classify(error))) transientRefreshFailure = error;
 		};
 
+		// Ranking awaits usage reads before preflight rebinds `selection.index`.
+		// Remember the snapshot id so a block read finds the same account either way.
+		const selectionIds = new Map<OAuthSelection, number>();
+		for (const candidate of candidates) {
+			const credentialId = credentialIds[candidate.selection.index];
+			if (credentialId !== undefined) selectionIds.set(candidate.selection, credentialId);
+		}
+		const blockedNow = (selection: OAuthSelection): boolean => {
+			const credentialId = selectionIds.get(selection);
+			if (credentialId === undefined) return true;
+			const index = this.#credentialIndexById(provider, credentialId, selection.index);
+			return index === -1 || this.#deps.blocks.isBlocked(provider, providerKey, index, blockScopes);
+		};
 		const sessionPreferredCandidate = candidates.findIndex(
-			candidate =>
-				!this.#deps.blocks.isBlocked(provider, providerKey, candidate.selection.index, blockScopes) &&
-				candidate.selection.index === sessionPreferredIndex,
+			candidate => candidate.selection.index === sessionPreferredIndex && !blockedNow(candidate.selection),
 		);
 		const preferredCandidate = sessionPreferredCandidate === -1 ? undefined : candidates[sessionPreferredCandidate];
 		// A warm automatic pin normally wins. Four policies may evict it, each only
@@ -913,7 +964,7 @@ export class CredentialSelector {
 				candidate =>
 					candidate !== preferredCandidate &&
 					!(excludePreflightFailures && preflightFailures.has(candidate)) &&
-					!this.#deps.blocks.isBlocked(provider, providerKey, candidate.selection.index, blockScopes),
+					!blockedNow(candidate.selection),
 			);
 			const pinOffersTier = preferredCandidate.serviceTierOffered === true;
 			if (
@@ -928,10 +979,7 @@ export class CredentialSelector {
 				if (excludePreflightFailures && preflightFailures.has(candidate)) return false;
 				if (candidate.serviceTierOffered !== true) {
 					if (pinOffersTier) return false;
-				} else if (
-					!pinOffersTier &&
-					!this.#deps.blocks.isBlocked(provider, providerKey, candidate.selection.index, blockScopes)
-				) {
+				} else if (!pinOffersTier && !blockedNow(candidate.selection)) {
 					return true;
 				}
 				if (
@@ -945,7 +993,7 @@ export class CredentialSelector {
 					preferredCandidate.allowanceSpent === true &&
 					candidate.usage !== null &&
 					candidate.allowanceSpent === false &&
-					!this.#deps.blocks.isBlocked(provider, providerKey, candidate.selection.index, blockScopes)
+					!blockedNow(candidate.selection)
 				);
 			});
 		};
@@ -1240,6 +1288,20 @@ export class CredentialSelector {
 		);
 	}
 
+	/** Resolve a row's current pool position, avoiding a scan when its saved position still holds. */
+	#credentialIndexById(provider: Provider, credentialId: number, savedIndex: number): number {
+		const entries = this.#deps.pool.entries(provider);
+		return entries[savedIndex]?.id === credentialId
+			? savedIndex
+			: entries.findIndex(entry => entry.id === credentialId);
+	}
+
+	/** Current pool index of the snapshot row at `savedIndex`, or -1 when that account is gone. */
+	#currentCredentialIndex(provider: Provider, credentialIds: readonly number[], savedIndex: number): number {
+		const credentialId = credentialIds[savedIndex];
+		return credentialId === undefined ? -1 : this.#credentialIndexById(provider, credentialId, savedIndex);
+	}
+
 	async #prepareOAuthCredentialForRequest(
 		provider: string,
 		selection: { credential: OAuthCredential; index: number },
@@ -1328,10 +1390,7 @@ export class CredentialSelector {
 				usage = prefetchedUsage;
 				usageChecked = true;
 			} else {
-				usage = await this.#deps.usage.report(provider, selection.credential, {
-					...options,
-					timeoutMs: this.#deps.usage.requestTimeoutMs,
-				});
+				usage = await this.#deps.usage.known(provider, selection.credential, options);
 				usageChecked = true;
 			}
 			if (rejectsUsage(usage)) return undefined;
@@ -1368,10 +1427,7 @@ export class CredentialSelector {
 			if ((checkUsage && !allowBlocked) || hasPlanRequirement) {
 				const sameAccount = selection.credential.accountId === updated.accountId;
 				if (!usageChecked || !sameAccount) {
-					usage = await this.#deps.usage.report(provider, updated, {
-						...options,
-						timeoutMs: this.#deps.usage.requestTimeoutMs,
-					});
+					usage = await this.#deps.usage.known(provider, updated, options);
 					usageChecked = true;
 				}
 				if (rejectsUsage(usage)) return undefined;

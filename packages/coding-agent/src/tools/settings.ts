@@ -1062,6 +1062,36 @@ export const cfgComputerMaxHeight = register({
 	},
 });
 
+export const cfgAgentCursorStyle = register({
+	id: "tools.agentCursorStyle",
+	type: "enum",
+	values: ["raster", "umbra"] as const,
+	default: "raster",
+	ui: {
+		tab: "tools",
+		group: "Computer",
+		label: "Agent Cursor Style",
+		description: "Arrow style for computer use and the Chrome relay, independent of the terminal theme",
+		options: [
+			{ value: "raster", label: "Raster", description: "Light arrow with a dark outline" },
+			{ value: "umbra", label: "Umbra", description: "Dark arrow with a light tip and a bright inner edge" },
+		],
+	},
+});
+
+export const cfgComputerAgentCursor = register({
+	id: "computer.agentCursor",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tools",
+		group: "Computer",
+		label: "Computer Agent Cursor",
+		description:
+			"Show a separate animated cursor where the agent points, clicks and drags (never moves your pointer; hidden from screenshots). Applies to the next desktop session",
+	},
+});
+
 export const cfgComputerTakeover = register({
 	id: "computer.takeover",
 	type: "enum",
@@ -1283,19 +1313,6 @@ export const cfgAskEnabled = register({
 		group: "Available Tools",
 		label: "Ask",
 		description: "Enable the ask tool for interactive user questions",
-	},
-});
-
-export const cfgOutEnabled = register({
-	id: "out.enabled",
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "tools",
-		group: "Available Tools",
-		label: "Out",
-		description:
-			"Let the agent reply mid-task by writing to out://, shown like a response without ending its turn. Unset: on in the interactive TUI, off in print, RPC, and ACP",
 	},
 });
 

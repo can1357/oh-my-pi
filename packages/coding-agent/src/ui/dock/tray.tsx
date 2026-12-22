@@ -21,7 +21,7 @@
  *
  * Events: `tray.peek=<ref>` opens (or, empty, closes) the closer look —
  * handled here; `tray.open`, `tray.thread`, `tray.stop`, `tray.kill`,
- * `agent.steer`, `tray.retry`, `tray.dismiss`, `fleet.tape`, `jobs.open` and
+ * `agent.steer`, `tray.retry`, `tray.dismiss`, `tray.dismiss_all`, `fleet.tape`, `jobs.open` and
  * `agents.open` (the agent hub, which the tray says it opens with `hub`, for a
  * host that shows no tray) go to {@link TrayModel.onAction}. A text terminal
  * draws nothing.
@@ -82,6 +82,8 @@ export interface TrayAgentItem extends TrayFace, TrayDoing {
 	/** Its run's length once settled. */
 	readonly duration: number | undefined;
 	readonly openable: boolean;
+	/** The agent has a live session whose model can be changed here. */
+	readonly switchModel?: boolean;
 }
 
 /** One finished agent in the done card's closer look. */
@@ -205,14 +207,14 @@ export interface TrayAct {
 
 /**
  * The actions a card offers in its state: a failure's Retry and Log, a finished agent's Result; the
- * menu adds Steer…, Stop turn and Kill while an agent is under way.
+ * menu adds Steer, Stop turn and Kill while an agent is under way.
  */
 export function cardActs(item: TrayItem): readonly TrayAct[] {
 	const ref = item.ref;
 	const thread = (text: string): TrayAct => ({ key: "thread", text, act: `tray.thread=${ref}` });
 	if (item.item === "done") return [];
 	const under: TrayAct[] = [
-		{ key: "steer", text: "Steer…", act: `agent.steer=${ref}`, menu: true },
+		{ key: "steer", text: "Steer", act: `agent.steer=${ref}`, menu: true },
 		{ key: "stop", text: "Stop turn", act: `tray.stop=${ref}`, menu: true },
 		{ key: "kill", text: "Kill", act: `tray.kill=${ref}`, tone: "error", menu: true },
 	];
@@ -290,6 +292,8 @@ function cardProps(item: TrayItem, acts: readonly TrayAct[]) {
 	const menu = acts
 		.filter(act => act.menu)
 		.map(act => ({ id: act.act, label: act.text, danger: act.tone === "error" }));
+	const switchModel = item.item === "agent" && item.switchModel;
+	if (switchModel) menu.unshift({ id: `tray.model=${item.ref}`, label: "Switch model", danger: false });
 	return {
 		role: "omp.tray.card",
 		item: item.item,
@@ -298,6 +302,7 @@ function cardProps(item: TrayItem, acts: readonly TrayAct[]) {
 		tone: trayTone(item.status),
 		...(item.item === "agent" ? { acted: item.acted } : {}),
 		...(item.item === "agent" && item.waiting ? { waiting: true } : {}),
+		...(switchModel ? { switchModel: true } : {}),
 		...(item.look ? {} : { look: false }),
 		...(item.item === "done" ? { count: item.count } : {}),
 		...(menu.length > 0 ? { actions: { menu } } : {}),
@@ -561,6 +566,7 @@ export function Tray(props: { readonly model: TrayModel; readonly now?: () => nu
 		<col
 			role="omp.tray"
 			hub
+			batch={() => model.items().length > 0 || undefined}
 			hidden={() => (model.items().length === 0 && peeked() === undefined) || undefined}
 			quiet={() => (model.items().length > 0 && model.quiet()) || undefined}
 			main={() => (model.items().length > 0 ? model.main() : undefined)}
