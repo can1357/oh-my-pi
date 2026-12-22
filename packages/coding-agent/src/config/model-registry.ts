@@ -2056,7 +2056,8 @@ export class ModelRegistry {
 			configured: this.#configuredProviderEntry(provider),
 			fixed: this.#runtimeRegistrations.findLast(change => change.name === provider && change.config.models?.length)
 				?.config,
-			dynamic: this.#runtimeModelManagers.get(provider)?.config,
+			dynamic: this.#runtimeModelManagers.get(provider),
+			roster: this.#runtimeDiscoveries.get(provider),
 		};
 	}
 
@@ -3481,8 +3482,6 @@ export class ModelRegistry {
 		// One cache connection for the whole pass: every provider manager reads
 		// (and may write) its row, which would otherwise reopen the database each time.
 		using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
-		/** The registration behind each provider whose rows an extension hook fetches in this pass. */
-		const hookSources = new Map<string, DiscoveryHook>();
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		const selectedDiscoverableProviders = (
 			providerFilter
@@ -3497,7 +3496,6 @@ export class ModelRegistry {
 						await this.#landDiscoveryPass(
 							configured,
 							builtIn,
-							hookSources,
 							{ rows: builtIn.models, replace: false },
 							undefined,
 						);
@@ -3515,7 +3513,7 @@ export class ModelRegistry {
 					return result;
 				}),
 			),
-			this.#discoverBuiltInProviderModels(strategy, hookSources, providerFilter, credentialScoped, partial),
+			this.#discoverBuiltInProviderModels(strategy, providerFilter, credentialScoped, partial),
 		]);
 		const landing = partial?.close();
 		if (landing) await landing;
@@ -3530,6 +3528,7 @@ export class ModelRegistry {
 				models: allBuiltIn.models.filter(model => pending(model.provider)),
 				authoritativeProviders: new Set([...allBuiltIn.authoritativeProviders].filter(pending)),
 				replaceRuntimeProviders: new Set([...allBuiltIn.replaceRuntimeProviders].filter(pending)),
+				hooks: allBuiltIn.hooks.filter(hook => pending(hook.provider)),
 			};
 		}
 		if (
@@ -3544,7 +3543,6 @@ export class ModelRegistry {
 		await this.#landDiscoveryPass(
 			configuredDiscoveryResults,
 			builtInDiscovery,
-			hookSources,
 			{ rows: allBuiltIn.models, replace: providerFilter === undefined },
 			startup,
 		);
@@ -3554,11 +3552,10 @@ export class ModelRegistry {
 	async #landDiscoveryPass(
 		configuredDiscoveryResults: readonly ConfiguredDiscoveryPassResult[],
 		builtInDiscovery: BuiltInDiscoveryResult,
-		hookSources: ReadonlyMap<string, DiscoveryHook>,
 		metrics: { rows: readonly Model<Api>[]; replace: boolean },
 		startup: StartupModelCachePass | undefined,
 	): Promise<void> {
-		this.#dropStaleRuntimeDiscoveries(hookSources, builtInDiscovery);
+		this.#dropStaleRuntimeDiscoveries(builtInDiscovery);
 		// A pass whose fetch finished while an earlier one still prepares lands after it,
 		// preserving the land order of fetch completion.
 		const precedingLanding = this.#discoveryLandingTail;
@@ -3580,7 +3577,7 @@ export class ModelRegistry {
 				await preparing;
 			}
 			// A provider rebound while the land waited is dropped as well.
-			this.#dropStaleRuntimeDiscoveries(hookSources, builtInDiscovery);
+			this.#dropStaleRuntimeDiscoveries(builtInDiscovery);
 			this.#landRuntimeDiscoveries(configuredDiscoveryResults, builtInDiscovery, metrics, references, startup);
 		} finally {
 			if (this.#discoveryLandingTail === landing) this.#discoveryLandingTail = undefined;
@@ -3588,35 +3585,21 @@ export class ModelRegistry {
 		}
 	}
 
-	/**
-	 * Whether results `hook` fetched for `provider` still fit its current hook: the same
-	 * source registered it, with the settings its rows are built from.
-	 */
-	#isCurrentDiscoveryHook(provider: string, hook: DiscoveryHook): boolean {
-		const current = this.#runtimeModelManagers.get(provider) ?? this.#runtimeDiscoveries.get(provider);
-		return current?.sourceId === hook.sourceId && sameRowSettings(current.config, hook.config);
-	}
-
-	/** Records what a pass learned about `provider`, unless the extension hook it asked is no longer current. */
-	#recordDiscoveryState(state: ProviderDiscoveryState, hookSources: ReadonlyMap<string, DiscoveryHook>): void {
-		const hook = hookSources.get(state.provider);
-		if (hook && !this.#isCurrentDiscoveryHook(state.provider, hook)) return;
-		this.#providerDiscoveryStates.set(state.provider, state);
+	/** Records what a manager learned about its provider, unless the extension hook it asked is no longer current. */
+	#recordDiscoveryState(state: ProviderDiscoveryState, { ownsCache }: ModelManagerOptions<Api>): void {
+		if (ownsCache?.() !== false) this.#providerDiscoveryStates.set(state.provider, state);
 	}
 
 	/**
-	 * Drops from a discovery pass every provider whose extension hook was removed,
-	 * handed to another source, or registered again with other row settings since
-	 * the pass picked it up: the old hook must not publish rows under the new
+	 * Drops from a discovery pass every provider with an extension hook that was
+	 * removed, handed to another source, or registered again with other row settings
+	 * since the pass picked it up: the old hook must not publish rows under the new
 	 * registration. A provider re-registered unchanged keeps these (fresher) results.
 	 */
-	#dropStaleRuntimeDiscoveries(
-		hookSources: ReadonlyMap<string, DiscoveryHook>,
-		builtInDiscovery: BuiltInDiscoveryResult,
-	): void {
+	#dropStaleRuntimeDiscoveries(builtInDiscovery: BuiltInDiscoveryResult): void {
 		const stale = new Set<string>();
-		for (const [provider, hook] of hookSources) {
-			if (!this.#isCurrentDiscoveryHook(provider, hook)) stale.add(provider);
+		for (const { provider, isCurrent } of builtInDiscovery.hooks) {
+			if (!isCurrent()) stale.add(provider);
 		}
 		if (stale.size === 0) return;
 		builtInDiscovery.models = builtInDiscovery.models.filter(model => !stale.has(model.provider));
@@ -4201,7 +4184,6 @@ export class ModelRegistry {
 
 	async #discoverBuiltInProviderModels(
 		strategy: ModelRefreshStrategy,
-		hookSources: Map<string, DiscoveryHook>,
 		providerFilter: ReadonlySet<string> | undefined,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 		partial: PartialDiscoveryLandings | undefined,
@@ -4213,12 +4195,11 @@ export class ModelRegistry {
 			providerFilter,
 			configuredDiscoveryProviders,
 			credentialScoped,
-			hookSources,
 		);
 		const writesBefore = getModelCacheWriteStats();
 		// Online, each provider fetches as soon as its own key resolves: an OAuth
 		// refresh can take many seconds and must not hold the others back.
-		const online = partial && (await this.#discoverBuiltInSourcesOnline(sources, strategy, hookSources, partial));
+		const online = partial && (await this.#discoverBuiltInSourcesOnline(sources, strategy, partial));
 		const managerOptions = (await Promise.all(sources.map(source => source.options))).filter(
 			options => options !== undefined,
 		);
@@ -4235,10 +4216,10 @@ export class ModelRegistry {
 			replaceRuntimeProviders.add(STENCIL_PROVIDER);
 		}
 		if (managerOptions.length === 0) {
-			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders };
+			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders, hooks: [] };
 		}
 		const discoveries =
-			online ?? (await this.#discoverBuiltInSourcesOffline(managerOptions, strategy, hookSources, credentialScoped));
+			online ?? (await this.#discoverBuiltInSourcesOffline(managerOptions, strategy, credentialScoped));
 		const writesAfter = getModelCacheWriteStats();
 		const rewrittenRows = writesAfter.payloadWrites - writesBefore.payloadWrites;
 		if (rewrittenRows > MODEL_CACHE_REWRITE_LOG_THRESHOLD) {
@@ -4254,8 +4235,10 @@ export class ModelRegistry {
 		}
 		const authoritativeProviders = new Set<string>();
 		const models: Model<Api>[] = [];
+		const hooks: BuiltInDiscoveryResult["hooks"] = [];
 		for (const discovery of discoveries) {
 			models.push(...discovery.models);
+			hooks.push(...discovery.hooks);
 			for (const provider of discovery.authoritativeProviders) {
 				authoritativeProviders.add(provider);
 			}
@@ -4263,14 +4246,13 @@ export class ModelRegistry {
 				replaceRuntimeProviders.add(provider);
 			}
 		}
-		return { models, authoritativeProviders, replaceRuntimeProviders };
+		return { models, authoritativeProviders, replaceRuntimeProviders, hooks };
 	}
 
 	/** Discovers every source concurrently, handing each provider's result to `partial` as it settles. */
 	async #discoverBuiltInSourcesOnline(
 		sources: readonly BuiltInDiscoverySource[],
 		strategy: ModelRefreshStrategy,
-		hookSources: Map<string, DiscoveryHook>,
 		partial: PartialDiscoveryLandings,
 	): Promise<BuiltInDiscoveryResult[]> {
 		const managerCounts = new Map<string, number>();
@@ -4279,13 +4261,7 @@ export class ModelRegistry {
 			sources.map(async ({ providerId, options }) => {
 				const managerOptions = await options;
 				if (!managerOptions) return undefined;
-				const discovery = await this.#discoverWithModelManager(
-					managerOptions,
-					strategy,
-					hookSources,
-					undefined,
-					undefined,
-				);
+				const discovery = await this.#discoverWithModelManager(managerOptions, strategy, undefined, undefined);
 				// Several managers of one provider form one composite, which only lands whole.
 				if (managerCounts.get(providerId) === 1) partial.addBuiltIn(providerId, discovery);
 				return discovery;
@@ -4298,7 +4274,6 @@ export class ModelRegistry {
 	#discoverBuiltInSourcesOffline(
 		managerOptions: readonly ModelManagerOptions<Api>[],
 		strategy: ModelRefreshStrategy,
-		hookSources: Map<string, DiscoveryHook>,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 	): Promise<BuiltInDiscoveryResult[]> {
 		// A provider with multiple managers (e.g. special discovery plus an
@@ -4336,7 +4311,6 @@ export class ModelRegistry {
 				this.#discoverWithModelManager(
 					options,
 					strategy,
-					hookSources,
 					snapshots,
 					launchPass && tracksLaunchHit(options) ? launchPass : undefined,
 				),
@@ -4422,7 +4396,6 @@ export class ModelRegistry {
 	#createDescriptorModelManagerOptions(
 		descriptor: ProviderDescriptor,
 		apiKey: string | undefined,
-		hookSources?: Map<string, DiscoveryHook>,
 	): ModelManagerOptions<Api> {
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
@@ -4433,24 +4406,19 @@ export class ModelRegistry {
 		};
 		const preparedConfig =
 			getProviderDefinition(descriptor.providerId)?.prepareModelDiscovery?.(discoveryConfig) ?? discoveryConfig;
-		const managerOptions = this.#withRuntimeDiscovery(
-			descriptor.createModelManagerOptions(preparedConfig),
-			apiKey,
-			hookSources,
-		);
+		const managerOptions = this.#withRuntimeDiscovery(descriptor.createModelManagerOptions(preparedConfig), apiKey);
 		const modelsDev = managerOptions.modelsDev
 			? { ...managerOptions.modelsDev, additiveOnly: true }
 			: modelsDevCatalogFallback(descriptor.providerId, this.#fetch);
 		return modelsDev ? { ...managerOptions, modelsDev } : managerOptions;
 	}
 
-	/** The model managers a discovery pass asks, each resolving its own credential; records extension hooks in `hookSources`. */
+	/** The model managers a discovery pass asks, each resolving its own credential. */
 	#builtInDiscoverySources(
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
 		configuredDiscoveryProviders: ReadonlySet<string>,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
-		hookSources: Map<string, DiscoveryHook>,
 	): BuiltInDiscoverySource[] {
 		const specialProviderDescriptors: Array<{
 			providerId: string;
@@ -4539,7 +4507,7 @@ export class ModelRegistry {
 				descriptor.dynamicModelsAuthoritative ?? false,
 			);
 			return isAuthenticated(apiKey) || this.#canUseDescriptorWithoutAuth(descriptor)
-				? this.#createDescriptorModelManagerOptions(descriptor, apiKey, hookSources)
+				? this.#createDescriptorModelManagerOptions(descriptor, apiKey)
 				: undefined;
 		};
 		const specialOptions = async (descriptor: (typeof specialProviderDescriptors)[number]) => {
@@ -4550,7 +4518,7 @@ export class ModelRegistry {
 			);
 			const key = descriptor.resolveKey(rawKey);
 			return isAuthenticated(key)
-				? this.#withRuntimeDiscovery(descriptor.createOptions(key, rawKey), key, hookSources)
+				? this.#withRuntimeDiscovery(descriptor.createOptions(key, rawKey), key)
 				: undefined;
 		};
 		const sources: BuiltInDiscoverySource[] = [];
@@ -4610,13 +4578,11 @@ export class ModelRegistry {
 		}
 
 		// Append runtime model managers registered by extensions via fetchDynamicModels.
-		for (const manager of this.#runtimeModelManagers.values()) {
-			const managerOpts = manager.options;
+		for (const { options: managerOpts } of this.#runtimeModelManagers.values()) {
 			if (
 				!configuredDiscoveryProviders.has(managerOpts.providerId) &&
 				(!providerFilter || providerFilter.has(managerOpts.providerId))
 			) {
-				hookSources.set(managerOpts.providerId, manager);
 				sources.push({ providerId: managerOpts.providerId, options: managerOpts });
 			}
 		}
@@ -4627,19 +4593,14 @@ export class ModelRegistry {
 	 * A built-in provider's discovery with an extension's `discoverModels` in place of its
 	 * roster fetch; caching, merging, and authority stay the built-in manager's.
 	 */
-	#withRuntimeDiscovery(
-		options: ModelManagerOptions<Api>,
-		apiKey: string | undefined,
-		hookSources?: Map<string, DiscoveryHook>,
-	): ModelManagerOptions<Api> {
+	#withRuntimeDiscovery(options: ModelManagerOptions<Api>, apiKey: string | undefined): ModelManagerOptions<Api> {
 		const hook = this.#runtimeDiscoveries.get(options.providerId);
 		if (!hook) return options;
 		const providerId = options.providerId;
 		const { discover } = hook;
-		hookSources?.set(providerId, hook);
 		return {
 			...options,
-			ownsCache: () => this.#isCurrentDiscoveryHook(providerId, hook),
+			ownsCache: () => isSameHook(this.#runtimeDiscoveries.get(providerId), hook),
 			fetchDynamicModels: async () => {
 				const accounts = isAuthenticated(apiKey)
 					? await resolveOAuthDiscoveryAccounts(this.authStorage, providerId, apiKey)
@@ -4676,11 +4637,13 @@ export class ModelRegistry {
 	async #discoverWithModelManager(
 		options: ModelManagerOptions<Api>,
 		strategy: ModelRefreshStrategy,
-		hookSources: Map<string, DiscoveryHook>,
 		snapshots: ReadonlyMap<string, CacheEntry<Api>> | undefined,
 		startup: StartupModelCachePass | undefined,
 	): Promise<BuiltInDiscoveryResult> {
 		const runtimeManager = startup ? this.#runtimeModelManagers.get(options.providerId)?.options : undefined;
+		const hooks: BuiltInDiscoveryResult["hooks"] = options.ownsCache
+			? [{ provider: options.providerId, isCurrent: options.ownsCache }]
+			: [];
 		let failure: string | undefined;
 		try {
 			const result = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, signal =>
@@ -4713,7 +4676,7 @@ export class ModelRegistry {
 				models: models.map(model => model.id),
 				...(failure !== undefined ? { error: failure } : {}),
 			};
-			this.#recordDiscoveryState(state, hookSources);
+			this.#recordDiscoveryState(state, options);
 			const authoritativeProviders = new Set<string>();
 			if (options.dynamicModelsAuthoritative && !result.stale) {
 				authoritativeProviders.add(options.providerId);
@@ -4731,7 +4694,7 @@ export class ModelRegistry {
 					fresh: startupModelCacheFresh(state, options),
 				});
 			}
-			return { models, authoritativeProviders, replaceRuntimeProviders };
+			return { models, authoritativeProviders, replaceRuntimeProviders, hooks };
 		} catch (error) {
 			failure = error instanceof Error ? error.message : String(error);
 			const previous = this.#providerDiscoveryStates.get(options.providerId);
@@ -4750,9 +4713,9 @@ export class ModelRegistry {
 					models: previous?.models ?? [],
 					error: failure,
 				},
-				hookSources,
+				options,
 			);
-			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders: new Set() };
+			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders: new Set(), hooks };
 		} finally {
 			if (failure !== undefined) {
 				logger.warn("model discovery failed for provider", { provider: options.providerId, error: failure });
@@ -6180,7 +6143,6 @@ export class ModelRegistry {
 		registrations: readonly ProviderRegistration[],
 	): Promise<void> {
 		for (const { name, config } of registrations) this.#validateProviderRegistration(name, config);
-		const managers = new Map(this.#runtimeModelManagers);
 		const rows = this.#runtimeDiscoveredModels;
 		const authoritativeProviders = new Set(this.#runtimeAuthoritativeProviders);
 		const states = new Map(this.#providerDiscoveryStates);
@@ -6195,10 +6157,9 @@ export class ModelRegistry {
 		const configuredProviders = new Set(this.#discoverableProviders.map(provider => provider.provider));
 		const providersWithRows = new Set(rows.map(row => row.provider));
 		const kept = new Set<string>();
-		for (const [provider, { sourceId }] of this.#runtimeModelManagers) {
+		for (const provider of this.#runtimeModelManagers.keys()) {
 			const landed = this.#landedRowSources.get(provider);
 			if (
-				managers.get(provider)?.sourceId === sourceId &&
 				providersWithRows.has(provider) &&
 				!configuredProviders.has(provider) &&
 				landed !== undefined &&
@@ -6466,7 +6427,7 @@ export class ModelRegistry {
 				staticModels: [],
 				cacheDbPath: this.#cacheDbPath,
 				dynamicModelsAuthoritative: true,
-				ownsCache: () => this.#isCurrentDiscoveryHook(providerName, hook),
+				ownsCache: () => isSameHook(this.#runtimeModelManagers.get(providerName), hook),
 				fetchDynamicModels: async () => {
 					const apiKey = await this.#peekApiKeyForProvider(providerName);
 					const resolvedKey = isAuthenticated(apiKey) ? apiKey : undefined;
@@ -6968,8 +6929,10 @@ interface DiscoveredRowSources {
 	configured: ConfiguredProviderEntry | undefined;
 	/** The registration of its static models, which can be another call than the dynamic one. */
 	fixed: ProviderConfigInput | undefined;
-	/** The registration that fetches its rows. */
-	dynamic: ProviderConfigInput | undefined;
+	/** The `fetchDynamicModels` registration. */
+	dynamic: DiscoveryHook | undefined;
+	/** The `discoverModels` registration, which can be another call as well. */
+	roster: DiscoveryHook | undefined;
 }
 
 function sameDiscoveredRowSources(a: DiscoveredRowSources, b: DiscoveredRowSources): boolean {
@@ -6977,12 +6940,18 @@ function sameDiscoveredRowSources(a: DiscoveredRowSources, b: DiscoveredRowSourc
 	// the current ones. A static model bakes them in, and hands them to the rows built on it.
 	return (
 		Bun.deepEquals(a.configured, b.configured, true) &&
-		sameRowSettings(a.dynamic, b.dynamic) &&
+		isSameHook(a.dynamic, b.dynamic) &&
+		isSameHook(a.roster, b.roster) &&
 		sameRowSettings(a.fixed, b.fixed) &&
 		a.fixed?.authHeader === b.fixed?.authHeader &&
 		Bun.deepEquals(a.fixed?.headers, b.fixed?.headers) &&
 		Bun.deepEquals(a.fixed?.models, b.fixed?.models)
 	);
+}
+
+/** Whether two hooks of one kind are interchangeable: same source, and the same settings baked into their rows. */
+function isSameHook(a: DiscoveryHook | undefined, b: DiscoveryHook | undefined): boolean {
+	return a?.sourceId === b?.sourceId && sameRowSettings(a?.config, b?.config);
 }
 
 /** Whether two registrations bake the same provider settings, headers aside, into their rows. */

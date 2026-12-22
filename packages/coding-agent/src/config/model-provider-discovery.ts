@@ -78,6 +78,8 @@ export interface BuiltInDiscoveryResult {
 	authoritativeProviders: Set<string>;
 	/** Providers whose successful endpoint refresh replaces their prior dynamic discovery slice. */
 	replaceRuntimeProviders: Set<string>;
+	/** The extension hooks asked for these results, each telling whether it is still registered. */
+	hooks: Array<{ provider: string; isCurrent: () => boolean }>;
 }
 
 export type ProviderDiscoveryStatus = "idle" | "ok" | "empty" | "cached" | "unavailable" | "unauthenticated";

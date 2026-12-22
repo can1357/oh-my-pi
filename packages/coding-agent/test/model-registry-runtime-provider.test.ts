@@ -779,6 +779,40 @@ describe("ModelRegistry runtime provider registration", () => {
 		});
 	}
 
+	for (const provider of ["openai-codex", "kiro"]) {
+		test(`${provider} lands both hooks one source registers with different settings`, async () => {
+			await authStorage.credentials.set(provider, { type: "api_key", key: "provider-key" });
+			const roster = { ...spec("roster-model"), provider, api: "openai-completions" as const, baseUrl: runtimeUrl };
+			register(provider, { discoverModels: async () => [roster] }, "ext://runtime");
+			register(provider, runtime({ fetchDynamicModels: async () => [spec("dynamic-model")] }), "ext://runtime");
+			await registry.refreshProvider(provider, "online");
+			expect(ids(provider)).toEqual(expect.arrayContaining(["roster-model", "dynamic-model"]));
+			expect(registry.getProviderDiscoveryState(provider)?.status).toBe("ok");
+		});
+	}
+
+	test("source replacement does not keep live rows of a discoverModels hook it leaves out", async () => {
+		const provider = "openai-codex";
+		await authStorage.credentials.set(provider, { type: "api_key", key: "provider-key" });
+		// The cache cannot restore per-model headers, so only kept live rows could still list this model.
+		const roster = {
+			...spec("roster-model", { headers: { "X-Roster": "old" } }),
+			provider,
+			api: "openai-completions" as const,
+			baseUrl: runtimeUrl,
+		};
+		const config = runtime({ fetchDynamicModels: async () => [spec("dynamic-model")] });
+		register(provider, { ...runtime(), discoverModels: async () => [roster] }, "ext://runtime");
+		register(provider, config, "ext://runtime");
+		await registry.refreshProvider(provider, "online");
+		expect(ids(provider)).toContain("roster-model");
+		await registry.replaceSourceRegistrations(
+			["ext://runtime"],
+			[{ name: provider, config, sourceId: "ext://runtime" }],
+		);
+		expect(ids(provider)).not.toContain("roster-model");
+	});
+
 	test("overlapping source replacements apply in call order", async () => {
 		const provider = "overlapping-provider";
 		const config = runtime({ fetchDynamicModels: async () => [baseModel] });
