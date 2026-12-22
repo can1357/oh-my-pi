@@ -180,9 +180,23 @@ describe("openai-responses parseRequest", () => {
 			temperature: null,
 			top_p: null,
 			max_output_tokens: null,
+			stream: null,
+			store: null,
+			parallel_tool_calls: null,
+			previous_response_id: null,
+			service_tier: null,
 			reasoning: { effort: "low", summary: null },
 		});
-		for (const key of ["temperature", "topP", "maxOutputTokens", "hideThinkingSummary"]) {
+		expect(parsed.stream).toBe(false);
+		for (const key of [
+			"temperature",
+			"topP",
+			"maxOutputTokens",
+			"parallelToolCalls",
+			"previousResponseId",
+			"serviceTier",
+			"hideThinkingSummary",
+		]) {
 			expect(parsed.options).not.toHaveProperty(key);
 		}
 		expect(parsed.options.reasoning).toBe(Effort.Low);

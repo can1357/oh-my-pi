@@ -598,16 +598,16 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	const summary = data.reasoning?.summary;
 	if (summary === "none") options.hideThinkingSummary = true;
 	else if (summary != null) options.reasoningSummary = summary;
-	if (data.service_tier !== undefined && isOpenAIServiceTier(data.service_tier)) {
+	if (isOpenAIServiceTier(data.service_tier)) {
 		options.serviceTier = data.service_tier;
 	}
 	if (data.presence_penalty !== undefined) options.presencePenalty = data.presence_penalty;
 	if (data.frequency_penalty !== undefined) options.frequencyPenalty = data.frequency_penalty;
-	if (data.parallel_tool_calls !== undefined) options.parallelToolCalls = data.parallel_tool_calls;
+	if (typeof data.parallel_tool_calls === "boolean") options.parallelToolCalls = data.parallel_tool_calls;
 	if (Array.isArray(data.include)) options.include = data.include.filter(isOpenAIResponseInclude);
 	const cacheKey = resolvePromptCacheKey(body, headers);
 	if (cacheKey !== undefined) options.promptCacheKey = cacheKey;
-	if (data.previous_response_id !== undefined) options.previousResponseId = data.previous_response_id;
+	if (typeof data.previous_response_id === "string") options.previousResponseId = data.previous_response_id;
 	if (data.user !== undefined) options.user = data.user;
 	if (isRecord(data.metadata)) options.metadata = data.metadata;
 	// `store` is a stateful-storage hint that omp's gateway doesn't honour;
