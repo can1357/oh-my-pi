@@ -8,10 +8,10 @@
 ### Fixed
 
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
-- Branching from a message no longer drops the conversation before a labelled entry.
-- Writing one file inside an archive no longer changes the permissions, links, timestamps or empty folders of the rest of the archive.
-- Isolated subagents with the same name in two omp processes no longer delete each other's workspace or overwrite each other's task branch.
-- Cancelled or already sent scheduled prompts no longer come back after branching, and a forked session no longer sends the same prompt twice.
+- Branching from a message no longer drops the conversation before a labelled entry ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
+- Writing one file inside an archive no longer changes the permissions, links, timestamps or empty folders of the rest of the archive ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
+- Isolated subagents with the same name in two omp processes no longer delete each other's workspace or overwrite each other's task branch ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
+- Cancelled or already sent scheduled prompts no longer come back after branching, and a forked session no longer sends the same prompt twice ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
 
 ## [19.8.9] - 2026-12-22
 
