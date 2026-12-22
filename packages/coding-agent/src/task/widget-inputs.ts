@@ -63,7 +63,7 @@ export interface TaskWidgetInputsOptions {
 
 /** Widget inputs of one background `task` job; see the module doc. */
 export function createTaskWidgetInputs(options: TaskWidgetInputsOptions): JobWidgetInputs {
-	const { manager, agentId, progress, intent } = options;
+	const { manager, agentId, intent } = options;
 	// Re-exposed sources keep their identity across calls while the child job
 	// still offers the same source object, so readers see one stable source.
 	const children = new Map<string, ChildJobSource>();
@@ -97,12 +97,16 @@ export function createTaskWidgetInputs(options: TaskWidgetInputsOptions): JobWid
 			}
 			return sources;
 		},
-		brief: (): JobWidgetBrief => ({
-			kind: "task",
-			task: progress.assignment ?? progress.task,
-			...(intent ? { intent } : {}),
-			...(progress.watch ? { watch: progress.watch } : {}),
-			...(progress.stage ? { stage: progress.stage } : {}),
-		}),
+		brief: (): JobWidgetBrief => {
+			// A wake job can move to a new turn with its own progress record.
+			const { progress } = options;
+			return {
+				kind: "task",
+				task: progress.assignment ?? progress.task,
+				...(intent ? { intent } : {}),
+				...(progress.watch ? { watch: progress.watch } : {}),
+				...(progress.stage ? { stage: progress.stage } : {}),
+			};
+		},
 	};
 }

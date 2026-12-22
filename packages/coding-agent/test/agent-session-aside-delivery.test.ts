@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, mock as bunMock, spyOn } from "bun:test";
 import * as path from "node:path";
-import { setImmediate } from "node:timers/promises";
+import * as timers from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager, type AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async";
@@ -12,7 +12,11 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	AgentSession,
+	PromptDroppedError,
+	type TurnObservationClose,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
@@ -256,7 +260,7 @@ describe("AgentSession aside delivery", () => {
 			});
 			await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
 			await session.deliverIrcMessage(ircMessage("parked-peer", "Peer", "Main", "deferred wake"));
-			await setImmediate();
+			await timers.setImmediate();
 			session.subscribe(event => {
 				if (event.type === "tool_execution_start" && event.toolName === "wait") waitStarted.resolve();
 			});
@@ -613,7 +617,7 @@ describe("AgentSession aside delivery", () => {
 
 		// newSession never rolls its generation back: the aside drops while the readiness hook is held.
 		normalize.release.resolve();
-		await setImmediate();
+		await timers.setImmediate();
 		expect(asideError).toBeInstanceOf(PromptDroppedError);
 		expect(session.isSessionTransitioning).toBe(true);
 		expect(ready).toBe(false);
@@ -783,12 +787,12 @@ describe("AgentSession aside delivery", () => {
 			ready = true;
 		});
 		normalize.release.resolve();
-		await setImmediate();
+		await timers.setImmediate();
 		expect(asideSettled).toBe(false);
 
 		failSetSessionFile.resolve();
 		await rollbackReached.promise;
-		await setImmediate();
+		await timers.setImmediate();
 		// The restored generation owns the aside again while readiness still awaits reconciliation.
 		expect(asideSettled).toBe(true);
 		expect(session.isSessionTransitioning).toBe(true);
@@ -882,6 +886,67 @@ describe("AgentSession aside delivery", () => {
 		expect(events).toEqual(["observer-start", "continuation-ran", "observer-finish"]);
 		expect(mock.calls.length).toBe(2);
 		expect(sent(mock, 1)).toContain("build ok");
+	});
+
+	it("finishes a wake turn paused on its own job as superseded when a newer wake starts a turn", async () => {
+		// Keep the idle delivery windows asynchronous without waiting a second per delivery.
+		const wait = timers.scheduler.wait.bind(timers.scheduler);
+		spyOn(timers.scheduler, "wait").mockImplementation((_delay, options) => wait(0, options));
+		const gate = Promise.withResolvers<string>();
+		const manager = new AsyncJobManager({});
+		AsyncJobManager.setInstance(manager);
+		const secondCalled = Promise.withResolvers<void>();
+		const { session, mock } = createSession({
+			responses: [
+				{ content: ["waiting on my watcher"] },
+				() => {
+					secondCalled.resolve();
+					return { content: ["still waiting"] };
+				},
+				{ content: ["watcher still running"] },
+				{ content: ["final: watcher-done"] },
+			],
+			config: { agentId: "SubAgent", ownedAsyncJobManager: manager },
+		});
+		const closes: Array<TurnObservationClose | undefined> = [];
+		let turns = 0;
+		session.setIrcWakeTurnObserver(() => {
+			if (turns++ === 0) {
+				manager.register(
+					"bash",
+					"watcher",
+					({ signal }) => untilAborted(signal, gate.promise).then(() => "watcher-done"),
+					{ id: "watcher", ownerId: "SubAgent" },
+				);
+			}
+			return (_error, close) => {
+				closes.push(close);
+			};
+		});
+
+		// The parent's message wakes the agent; its turn ends while its own job still runs.
+		await session.deliverIrcMessage(ircMessage("m1", "Parent", "SubAgent", "start your watcher"));
+		await session.waitForIdle();
+		expect(mock.calls.length).toBe(1);
+		expect(closes).toEqual([]);
+
+		// A second message starts a newer turn while the run is paused: the first turn's
+		// observation is finished as superseded, not as the end of the run.
+		await session.deliverIrcMessage(ircMessage("m2", "Parent", "SubAgent", "a second message"));
+		await secondCalled.promise;
+		await session.waitForIdle();
+		expect(closes).toEqual([{ superseded: true }]);
+
+		await session.deliverIrcMessage(ircMessage("m3", "Peer", "SubAgent", "status?"));
+		await session.waitForIdle();
+		expect(mock.calls.length).toBe(3);
+		expect(closes).toEqual([{ superseded: true }, { superseded: true }]);
+
+		gate.resolve("BUILD GREEN");
+		await session.waitForTurnObservations();
+		expect(mock.calls.length).toBe(4);
+		expect(sent(mock, 3)).toContain("watcher-done");
+		expect(closes).toEqual([{ superseded: true }, { superseded: true }, undefined]);
 	});
 
 	it("waits for a wake turn's observer to report after the session has gone idle", async () => {

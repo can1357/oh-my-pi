@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- When another message wakes a subagent waiting on background work, its parent now sees one job with current progress and the final answer ([#21148](https://github.com/can1357/oh-my-pi/pull/21148) by [@itskaism](https://github.com/itskaism)).
 - In Tern, mid-turn asides no longer show a "/btw answer ready" message when they finish.
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
 - Opening a folder that came with its own `.git` (an unpacked archive, a shared drive) no longer runs commands set in that repository's git config ([#23864](https://github.com/can1357/oh-my-pi/issues/23864)).
