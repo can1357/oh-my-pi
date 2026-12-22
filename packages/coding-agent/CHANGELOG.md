@@ -7,6 +7,7 @@
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 ### Fixed
 
+- In Tern, compaction no longer shows messages of a long chat twice for a moment when rows above them go away: rows it did not change stay in place instead of being sent again
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
 
 ## [19.8.9] - 2026-12-22

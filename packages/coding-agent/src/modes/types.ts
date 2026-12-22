@@ -1032,8 +1032,11 @@ export interface InteractiveModeContext {
 	/** Refresh the running-subagents status badge from the active local or collab registry. */
 	syncRunningSubagentBadge(): void;
 	updateEditorBorderColor(): void;
-	/** Redraw the transcript from the viewed session (the in-flight reply and its pending calls stay live in place). */
-	rebuildChatFromMessages(): void;
+	/**
+	 * Redraw the transcript from the viewed session (the in-flight reply and its pending calls stay live in
+	 * place). `reuseRows`: in Tern, keep the rows whose message and presentation did not change (a compaction).
+	 */
+	rebuildChatFromMessages(options?: { readonly reuseRows?: boolean }): void;
 	setTodos(todos: TodoItem[] | TodoPhase[]): void;
 	reloadTodos(source?: AgentViewSession): Promise<void>;
 	toggleTodoExpansion(): void;

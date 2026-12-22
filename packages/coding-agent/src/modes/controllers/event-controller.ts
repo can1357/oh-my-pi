@@ -765,9 +765,9 @@ export class EventController {
 		if (tool?.group) this.#settleClosedReadGroup(tool);
 	}
 
-	/** A rebuild may replace settled read groups while preserving groups with in-flight reads. */
-	reconcileReadGroupAfterRebuild(): void {
-		if (this.#lastReadGroup && !this.ctx.shell.transcript.blocks().includes(this.#lastReadGroup.block)) {
+	/** A rebuild replays settled read groups closed; only a group among its `live` blocks takes further reads. */
+	reconcileReadGroupAfterRebuild(live: ReadonlySet<TranscriptBlock>): void {
+		if (this.#lastReadGroup && !live.has(this.#lastReadGroup.block)) {
 			this.#resetReadGroup();
 		}
 	}
@@ -3588,7 +3588,7 @@ export class EventController {
 				this.ctx.showStatus(label("done"), feedback.state);
 			}
 		} else if (event.result) {
-			this.ctx.rebuildChatFromMessages();
+			this.ctx.rebuildChatFromMessages({ reuseRows: true });
 			this.ctx.statusLine.refresh();
 			if (event.errorMessage) this.ctx.showWarning(event.errorMessage);
 			else if (!event.skipped) this.ctx.showStatus(label("done"), feedback.state);

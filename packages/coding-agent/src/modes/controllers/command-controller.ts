@@ -2466,7 +2466,7 @@ export class CommandController {
 				const method = completedCompactionMethod(result, effectiveMode);
 				// Shakes edit only the model context and append their own divider; the transcript stays.
 				if (method !== "shake" && method !== "spotlight") {
-					this.ctx.rebuildChatFromMessages();
+					this.ctx.rebuildChatFromMessages({ reuseRows: true });
 					// Rebuilding resets the transcript's emission ledger (#12140).
 					this.ctx.shell.host?.replayHistory({ preserveDock: true });
 				}

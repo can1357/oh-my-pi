@@ -4315,7 +4315,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return title ? [{ t: title, s: "em" }] : undefined;
 	}
 
-	rebuildChatFromMessages(): void {
+	rebuildChatFromMessages(options?: { readonly reuseRows?: boolean }): void {
 		this.#uiHelpers.discardParkedView();
 		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep
 		// their live blocks in place, the replay lands above them (#3656).
@@ -4359,27 +4359,47 @@ export class InteractiveMode implements InteractiveModeContext {
 			live.delete(resolved.block);
 		}
 		this.transcriptBlocks = new WeakMap();
+		const replayHistory = () => {
+			try {
+				this.renderSessionContext(context, { preservedLiveToolCallIds });
+			} finally {
+				transcript.setInsertionPoint(undefined);
+			}
+			// `renderSessionContext` clears `pendingTools`: restore the in-flight entries so deltas route into them.
+			for (const [id, tool] of livePendingTools) this.pendingTools.set(id, tool);
+		};
+		const placeUnsaved = () => {
+			void this.#btwController.placeNotes();
+			// Before its `message_start`, the just-submitted message lives only in the optimistic row (#2372).
+			this.#replayOptimisticUserMessage();
+		};
+		if (options?.reuseRows && native && !transcript.staged) {
+			// Sending every row again would show the old and new transcript together while Tern takes the
+			// frames of a large one.
+			transcript.repairInPlace(live, () => {
+				transcript.setInsertionPoint(transcript.blocks().find(block => live.has(block)));
+				replayHistory();
+				placeUnsaved();
+			});
+			this.#eventController.reconcileReadGroupAfterRebuild(live);
+			return;
+		}
 		this.#frame.welcomeBlock = undefined;
 		// One update for the whole replay: in Tern each update walks the whole transcript.
 		batch(() => {
 			transcript.retain(live);
 			this.#headerBlocks = [];
-			const anchor = transcript.blocks()[0];
-			transcript.setInsertionPoint(anchor);
+			transcript.setInsertionPoint(transcript.blocks()[0]);
 			try {
 				if (!cfgStartupQuiet.get(settings)) this.#frame.showWelcome();
 				this.#syncHeaderExtras();
-				this.renderSessionContext(context, { preservedLiveToolCallIds });
+				replayHistory();
 			} finally {
 				transcript.setInsertionPoint(undefined);
 			}
 		});
-		// `renderSessionContext` clears `pendingTools`: restore the in-flight entries so deltas route into them.
-		for (const [id, tool] of livePendingTools) this.pendingTools.set(id, tool);
-		this.#eventController.reconcileReadGroupAfterRebuild();
-		void this.#btwController.placeNotes();
-		// Before its `message_start`, the just-submitted message lives only in the optimistic row (#2372).
-		this.#replayOptimisticUserMessage();
+		this.#eventController.reconcileReadGroupAfterRebuild(live);
+		placeUnsaved();
 	}
 
 	#replayOptimisticUserMessage(preview?: readonly RichTextPart[], display?: string): void {
