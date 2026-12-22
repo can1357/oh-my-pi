@@ -44,6 +44,7 @@ function bashToolFor(settings: Settings, resolvedShell = "/bin/bash"): BashTool 
 		shell: resolvedShell,
 		args: ["-c"],
 		env: {},
+		envRemove: [],
 		prefix: undefined,
 	});
 	return new BashTool({ settings } as unknown as ConstructorParameters<typeof BashTool>[0]);

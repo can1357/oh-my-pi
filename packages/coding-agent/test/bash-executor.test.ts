@@ -14,7 +14,11 @@ import {
 	releaseShellSessions,
 } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
-import { cfgBashDirenvLoadTimeoutMs, cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import {
+	cfgBashDeniedEnvVars,
+	cfgBashDirenvLoadTimeoutMs,
+	cfgShellPath,
+} from "@oh-my-pi/pi-coding-agent/exec/settings";
 import {
 	cfgToolsArtifactHeadBytes,
 	cfgToolsArtifactSpillThreshold,
@@ -90,6 +94,7 @@ function mockShellConfig(shell: string, env: Record<string, string>, args = ["-l
 		shell,
 		args,
 		env: { PATH: Bun.env.PATH ?? "", ...env },
+		envRemove: [],
 		prefix: undefined,
 	});
 }
@@ -765,6 +770,20 @@ describe("executeBash", () => {
 			await drainAbortedShells(other);
 			releaseShellSessions(id);
 			releaseShellSessions(other);
+		}
+	});
+
+	it("does not reuse a shell when one denied name containing a comma becomes two names", async () => {
+		const sessionKey = crypto.randomUUID();
+		const probe = () => run('printf "%s" "${OMP_DENY_LEFT-unset}"', { sessionKey });
+		try {
+			cfgBashDeniedEnvVars.set(Settings.instance, ["OMP_DENY_LEFT,OMP_DENY_RIGHT"]);
+			await run("export OMP_DENY_LEFT=sentinel", { sessionKey });
+			expect((await probe()).output).toBe("sentinel");
+			cfgBashDeniedEnvVars.set(Settings.instance, ["OMP_DENY_LEFT", "OMP_DENY_RIGHT"]);
+			expect((await probe()).output).toBe("unset");
+		} finally {
+			releaseShellSessions(sessionKey);
 		}
 	});
 

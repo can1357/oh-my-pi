@@ -91,6 +91,10 @@ pub struct PtyArgvStartOptions<'env> {
 	pub cwd:         Option<String>,
 	/// Environment variables for this command.
 	pub env:         Option<HashMap<String, String>>,
+	/// Variable names dropped from this process's environment before `env`
+	/// applies (without case on Windows), so the program and its children
+	/// inherit none of them.
+	pub env_remove:  Option<Vec<String>>,
 	/// Timeout in milliseconds before cancelling.
 	pub timeout_ms:  Option<u32>,
 	/// Abort signal for cancelling the operation.
@@ -130,11 +134,13 @@ struct Spawn<'a> {
 
 #[derive(Clone)]
 struct PtyRunConfig {
-	command: PtyCommand,
-	cwd:     Option<String>,
-	env:     Option<HashMap<String, String>>,
-	cols:    u16,
-	rows:    u16,
+	command:    PtyCommand,
+	cwd:        Option<String>,
+	env:        Option<HashMap<String, String>>,
+	/// Inherited names to drop ([`PtyArgvStartOptions::env_remove`]).
+	env_remove: Vec<String>,
+	cols:       u16,
+	rows:       u16,
 }
 
 enum ReaderEvent {
@@ -321,11 +327,12 @@ impl PtySession {
 	) -> Result<PromiseRaw<'env, PtyRunResult>> {
 		let dimensions = PtyDimensions::new(options.cols.unwrap_or(120), options.rows.unwrap_or(40));
 		let run_config = PtyRunConfig {
-			command: PtyCommand::Shell { command: options.command, shell: options.shell },
-			cwd:     options.cwd,
-			env:     options.env,
-			cols:    dimensions.cols,
-			rows:    dimensions.rows,
+			command:    PtyCommand::Shell { command: options.command, shell: options.shell },
+			cwd:        options.cwd,
+			env:        options.env,
+			env_remove: Vec::new(),
+			cols:       dimensions.cols,
+			rows:       dimensions.rows,
 		};
 		let handles = Arc::clone(&self.handles);
 		self.launch(env, "pty.start", options.timeout_ms, options.signal, move |tx, rx, ct| {
@@ -347,11 +354,15 @@ impl PtySession {
 	) -> Result<PromiseRaw<'env, PtyRunResult>> {
 		let dimensions = PtyDimensions::new(options.cols.unwrap_or(120), options.rows.unwrap_or(40));
 		let run_config = PtyRunConfig {
-			command: PtyCommand::Argv { application: options.application, args: options.args },
-			cwd:     options.cwd,
-			env:     options.env,
-			cols:    dimensions.cols,
-			rows:    dimensions.rows,
+			command:    PtyCommand::Argv {
+				application: options.application,
+				args:        options.args,
+			},
+			cwd:        options.cwd,
+			env:        options.env,
+			env_remove: options.env_remove.unwrap_or_default(),
+			cols:       dimensions.cols,
+			rows:       dimensions.rows,
 		};
 		let handles = Arc::clone(&self.handles);
 		self.launch(env, "pty.start", options.timeout_ms, options.signal, move |tx, rx, ct| {
@@ -1099,11 +1110,20 @@ fn run_pty_sync(
 		},
 		PtyCommand::Argv { application, args } => (application, args),
 	};
-	// Drop repo-location overrides before the explicit env below is applied:
-	// the terminal's `git` rediscovers the repository from `cwd`, while a
-	// caller-supplied value still wins.
+	// Drop repo-location overrides and the caller's removed names before the
+	// explicit env below is applied: the terminal's `git` rediscovers the
+	// repository from `cwd`, while a caller-supplied value still wins.
 	let mut env = env::Env::inherited();
 	env.remove(&omp_shell::shell::GIT_REPO_LOCATION_ENV_VARS);
+	if !config.env_remove.is_empty() {
+		env.remove(
+			&config
+				.env_remove
+				.iter()
+				.map(String::as_str)
+				.collect::<Vec<_>>(),
+		);
+	}
 	for (key, value) in config.env.iter().flatten() {
 		env.set(key, value);
 	}
@@ -1768,14 +1788,15 @@ mod input_wait_tests {
 		let handles = Arc::new(Mutex::new(PtyHandles::default()));
 		let (tx, rx) = flume::unbounded();
 		let config = PtyRunConfig {
-			command: PtyCommand::Argv {
+			command:    PtyCommand::Argv {
 				application: "/bin/sh".to_string(),
 				args:        vec!["-c".to_string(), script.to_string()],
 			},
-			cwd:     None,
-			env:     None,
-			cols:    80,
-			rows:    24,
+			cwd:        None,
+			env:        None,
+			env_remove: Vec::new(),
+			cols:       80,
+			rows:       24,
 		};
 		let run = {
 			let handles = Arc::clone(&handles);
@@ -1943,14 +1964,15 @@ mod zombie_repro_tests {
 			let (tx, rx) = flume::unbounded();
 			let ct = task::CancelToken::new(Some(1), None);
 			let config = PtyRunConfig {
-				command: PtyCommand::Argv {
+				command:    PtyCommand::Argv {
 					application: STORM_CHILD_COMM.to_string(),
 					args:        vec!["5".to_string()],
 				},
-				cwd:     None,
-				env:     None,
-				cols:    80,
-				rows:    24,
+				cwd:        None,
+				env:        None,
+				env_remove: Vec::new(),
+				cols:       80,
+				rows:       24,
 			};
 			// Pre-spawn heartbeats bail with `Err`, so `Ok` means this iteration
 			// reached the post-spawn cancellation path.

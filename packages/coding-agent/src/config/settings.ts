@@ -68,7 +68,7 @@ import {
 } from "./model-settings";
 import { cfgDefaultThinkingLevel } from "../session/settings";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
-import { cfgShellPath } from "../exec/settings";
+import { cfgBashDeniedEnvVars, cfgShellPath } from "../exec/settings";
 import { isLightTheme } from "../ui/theme/service";
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2145,10 +2145,13 @@ export class Settings {
 	}
 
 	/**
-	 * Get shell configuration based on settings.
+	 * Get shell configuration based on settings; its env lacks the `bash.deniedEnvVars` names.
 	 */
 	getShellConfig() {
-		return procmgr.getShellConfig(cfgShellPath.get(this), { configSource: this.#shellPathSource() });
+		return procmgr.getShellConfig(cfgShellPath.get(this), {
+			configSource: this.#shellPathSource(),
+			envRemove: cfgBashDeniedEnvVars.get(this),
+		});
 	}
 
 	/** Where the effective `shellPath` comes from, for error messages; an overlay defers to its parent. */

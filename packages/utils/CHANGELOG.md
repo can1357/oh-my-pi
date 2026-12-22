@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `getShellConfig()` now accepts `envRemove` to omit named variables. `removeEnvNames()` and the Python kernel's `DEFAULT_ENV_DENYLIST` are also available ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

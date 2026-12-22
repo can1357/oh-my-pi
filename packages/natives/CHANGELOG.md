@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Use `envRemove` in `Shell` or `PtySession.startArgv()` to drop inherited variables before applying explicit `sessionEnv` or `env` values ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
