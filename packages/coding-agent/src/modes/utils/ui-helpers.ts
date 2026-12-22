@@ -986,6 +986,8 @@ export class UiHelpers {
 						ctx.pendingTools.delete(message.toolCallId);
 						backgroundCallIds.delete(message.toolCallId);
 						if (renderToolName === "wait" && displaceableBy(pending) === "wait") {
+							// A parallel wait of the same message is still tracked: it seals in place, as live.
+							resolveWaitingPoll();
 							waitingPoll = pending;
 						} else if (renderToolName === "todo" && displaceableBy(pending) === "todo") {
 							// A successful todo result supersedes the prior live snapshot; a failed

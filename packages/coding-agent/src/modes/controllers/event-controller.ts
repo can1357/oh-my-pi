@@ -2206,6 +2206,16 @@ export class EventController {
 		return settleOpenWait(previous, nextToolName, this.ctx.shell.transcript);
 	}
 
+	/**
+	 * Track `tool`, a `wait` card its result left open, as the one the next block settles. The card
+	 * tracked before it (a parallel `wait` of the same message) seals in place: an untracked open
+	 * card would stay live and hold every later block out of terminal scrollback.
+	 */
+	#adoptOpenWait(tool: PendingTool): void {
+		this.#resolveDisplaceablePoll();
+		this.#displaceablePollComponent = tool;
+	}
+
 	/** Something visible landed below the open wait block: it closes unless it is a bare waiting poll. */
 	#closeOpenWait(): void {
 		const open = this.#displaceablePollComponent;
@@ -3028,8 +3038,12 @@ export class EventController {
 		this.#forgetToolIntent(event.toolCallId);
 		if (read) this.clearReadToolCall(event.toolCallId);
 		// Mirrors the displacement bookkeeping in `#handleToolExecutionEnd`:
-		// a successful snapshot supersedes the previous live panel.
-		if (event.toolName === "todo" && displaceableBy(component) === "todo") {
+		// an open wait is tracked until the next block settles it, and a
+		// successful snapshot supersedes the previous live panel.
+		const displaceable = displaceableBy(component);
+		if (displaceable === "wait" && event.toolName === "wait") {
+			this.#adoptOpenWait(component);
+		} else if (displaceable === "todo" && event.toolName === "todo") {
 			this.#adoptTodoSnapshot(component, event.toolCallId);
 		}
 	}
@@ -3147,8 +3161,7 @@ export class EventController {
 				this.#applyToolCompletion(component, event);
 				const displaceable = displaceableBy(component);
 				if (displaceable === "wait" && event.toolName === "wait") {
-					// Remember the waiting poll so the next `wait` call can displace it.
-					this.#displaceablePollComponent = component;
+					this.#adoptOpenWait(component);
 				} else if (displaceable === "todo" && event.toolName === "todo") {
 					// Successful todo update supersedes the prior live snapshot. A failed
 					// follow-up never reaches this branch (errored results are not
