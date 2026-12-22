@@ -36,6 +36,7 @@
 - SQLite `?q=` and `?where=` reads now keep literal `+` signs in queries such as `id+10` instead of turning them into spaces, so arithmetic and date modifiers run as written ([#23774](https://github.com/can1357/oh-my-pi/pull/23774) by [@eggpeat](https://github.com/eggpeat)).
 - Enabling an MCP server no longer reads project servers, or sends a project Exa key, after project MCP config is turned off ([#23768](https://github.com/can1357/oh-my-pi/pull/23768) by [@eggpeat](https://github.com/eggpeat)).
 - A configured Exa MCP server now stays connected when web search cannot use Exa without your opt-in (`providers.webKeyless` off with no Exa key) or when native Exa is disabled, so Exa no longer disappears from both MCP and `web_search` ([#23768](https://github.com/can1357/oh-my-pi/pull/23768) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed resuming an idle chat paying for its whole prompt cache twice when an MCP server connected during the first request
 
 ## [19.8.8] - 2026-12-21
 
