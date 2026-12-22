@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `LiveWebRtcPeer` and `LiveSocketAudio` report hardware-driven microphone mute changes through an `onMute` callback ([#23872](https://github.com/can1357/oh-my-pi/pull/23872) by [@kvndrsslr](https://github.com/kvndrsslr)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Added

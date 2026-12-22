@@ -4,6 +4,7 @@
 
 ### Added
 
+- On macOS 14+, pressing the stem on AirPods used as the live call microphone toggles microphone mute for local live voice calls (`GPT-Live` and `Grok Voice`) ([#23872](https://github.com/can1357/oh-my-pi/pull/23872) by [@kvndrsslr](https://github.com/kvndrsslr)).
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 ### Fixed
 
