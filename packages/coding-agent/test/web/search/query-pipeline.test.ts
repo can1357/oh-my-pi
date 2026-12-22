@@ -91,6 +91,13 @@ describe("web search directive pipeline", () => {
 		expect(result.content[0]?.text).toBe("No results from brave matched `site:nowhere.example`.");
 	});
 
+	it("keeps the route of an engine whose results all fell outside the scope", async () => {
+		const routed = fake("parallel", async () => ({ provider: "parallel", route: "stencil", sources: SOURCES }));
+		const result = await runSearchQuery({ query: "guide site:nowhere.example" }, await roleChain(routed));
+		expect(result.details.response).toEqual({ provider: "parallel", route: "stencil", sources: [] });
+		expect(result.content[0]?.text).toBe("No results from parallel matched `site:nowhere.example`.");
+	});
+
 	it("names an engine whose results all fell outside the scope when a later engine answers", async () => {
 		const offPath = answering("parallel", [{ title: "News", url: "https://openai.com/news/a" }]);
 		const inPath = answering("exa", [{ title: "Codex", url: "https://openai.com/index/codex" }]);
