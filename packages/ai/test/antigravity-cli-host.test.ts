@@ -982,8 +982,21 @@ describe("AgyHost on-disk conversations", () => {
 		const db = new Database(file);
 		try {
 			db.run("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT)");
-			db.run("CREATE TABLE steps (idx INTEGER PRIMARY KEY, data TEXT)");
+			for (const table of ["steps", "parent_references", "gen_metadata", "executor_metadata"]) {
+				db.run(`CREATE TABLE ${table} (idx INTEGER PRIMARY KEY, data TEXT)`);
+			}
 			db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [id, crypto.randomUUID()]);
+		} finally {
+			db.close();
+		}
+	}
+
+	function recordPromptStep(geminiDir: string, id: string, text: string): void {
+		const db = new Database(conversationStorePath(geminiDir, id));
+		try {
+			for (const table of ["steps", "gen_metadata", "executor_metadata"]) {
+				db.run(`INSERT INTO ${table} (data) VALUES (?)`, [text]);
+			}
 		} finally {
 			db.close();
 		}
@@ -1004,10 +1017,23 @@ describe("AgyHost on-disk conversations", () => {
 	const promptText = (blocks: ContentBlock[]) =>
 		blocks.map(block => (block.type === "text" ? block.text : "")).join("");
 
-	/** Records each prompt as a step, as agy does; the first prompt parks a `read` call until answered or cancelled. */
-	function toolLoop(harness: Harness, prompts: ContentBlock[][], failIn?: string) {
+	interface StorePromptContext {
+		options: AgyTransportOptions;
+		sessionId: string;
+		prompt: ContentBlock[];
+		promptIndex: number;
+		parkRead(extra?: Promise<boolean>): Promise<boolean>;
+	}
+
+	function storeTransport(
+		harness: Harness,
+		prompts: ContentBlock[][],
+		handlePrompt: (ctx: StorePromptContext) => Promise<PromptResponse>,
+		onStart?: (options: AgyTransportOptions) => void,
+	) {
 		return (options: AgyTransportOptions): Promise<AgyTransport> => {
-			const cancelled = Promise.withResolvers<void>();
+			onStart?.(options);
+			let cancelled = Promise.withResolvers<void>();
 			const connection = {
 				signal: new AbortController().signal,
 				initialize: async () => ({ protocolVersion: 1 }),
@@ -1024,33 +1050,45 @@ describe("AgyHost on-disk conversations", () => {
 				closeSession: async () => ({}),
 				setSessionConfigOption: async () => ({ configOptions: [] }),
 				prompt: async (params: { sessionId: string; prompt: ContentBlock[] }): Promise<PromptResponse> => {
-					prompts.push(params.prompt);
-					const db = new Database(conversationStorePath(options.geminiDir, params.sessionId));
-					try {
-						db.run("INSERT INTO steps (data) VALUES (?)", [promptText(params.prompt)]);
-					} finally {
-						db.close();
-					}
-					if (options.geminiDir === failIn) throw new Error("quota exhausted");
-					if (prompts.length === 1) {
-						options.onUpdate({
-							sessionId: params.sessionId,
-							update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
-						});
-						const answered = options.onCall("read", { path: "a" }, params.sessionId).then(() => true);
-						if (!(await Promise.race([answered, cancelled.promise.then(() => false)]))) {
-							return { stopReason: "cancelled" };
-						}
-					}
-					harness.emitText(options, params.sessionId, "done");
-					return { stopReason: "end_turn" };
+					const promptIndex = prompts.push(params.prompt);
+					recordPromptStep(options.geminiDir, params.sessionId, promptText(params.prompt));
+					const currentCancel = cancelled.promise;
+					return handlePrompt({
+						options,
+						sessionId: params.sessionId,
+						prompt: params.prompt,
+						promptIndex,
+						parkRead: async extra => {
+							options.onUpdate({
+								sessionId: params.sessionId,
+								update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
+							});
+							const answered = options.onCall("read", { path: "a" }, params.sessionId).then(() => true);
+							const waiters = [answered, currentCancel.then(() => false)];
+							if (extra) waiters.push(extra);
+							return Promise.race(waiters);
+						},
+					});
 				},
-				cancel: async () => cancelled.resolve(),
+				cancel: async () => {
+					cancelled.resolve();
+					cancelled = Promise.withResolvers<void>();
+				},
 			} as unknown as AgyConnection;
 			const transport = new FakeTransport(connection);
 			harness.transports.push(transport);
 			return Promise.resolve(transport);
 		};
+	}
+
+	/** Records each prompt as a step, as agy does; the first prompt parks a `read` call until answered or cancelled. */
+	function toolLoop(harness: Harness, prompts: ContentBlock[][], failIn?: string) {
+		return storeTransport(harness, prompts, async ({ options, sessionId, promptIndex, parkRead }) => {
+			if (options.geminiDir === failIn) throw new Error("quota exhausted");
+			if (promptIndex === 1 && !(await parkRead())) return { stopReason: "cancelled" };
+			harness.emitText(options, sessionId, "done");
+			return { stopReason: "end_turn" };
+		});
 	}
 
 	async function run(
@@ -1135,56 +1173,18 @@ describe("AgyHost on-disk conversations", () => {
 	it("forks the saved conversation for a side request while a tool result is pending", async () => {
 		const harness = new Harness();
 		const prompts: ContentBlock[][] = [];
-		const startTransport = (options: AgyTransportOptions): Promise<AgyTransport> => {
-			const cancelled = Promise.withResolvers<void>();
-			const connection = {
-				signal: new AbortController().signal,
-				initialize: async () => ({ protocolVersion: 1 }),
-				newSession: async () => {
-					const sessionId = crypto.randomUUID();
-					createStore(options.geminiDir, sessionId);
-					harness.sessions.push(sessionId);
-					return { sessionId, configOptions: [] };
-				},
-				loadSession: async (params: { sessionId: string }) => {
-					harness.loadSessions.push(params.sessionId);
-					return { configOptions: [] };
-				},
-				closeSession: async () => ({}),
-				setSessionConfigOption: async () => ({ configOptions: [] }),
-				prompt: async (params: { sessionId: string; prompt: ContentBlock[] }): Promise<PromptResponse> => {
-					prompts.push(params.prompt);
-					const db = new Database(conversationStorePath(options.geminiDir, params.sessionId));
-					try {
-						db.run("INSERT INTO steps (data) VALUES (?)", [promptText(params.prompt)]);
-					} finally {
-						db.close();
-					}
-					if (prompts.length === 1) {
-						harness.emitText(options, params.sessionId, "x".repeat(160_000));
-						return { stopReason: "end_turn" };
-					}
-					if (prompts.length === 2) {
-						options.onUpdate({
-							sessionId: params.sessionId,
-							update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
-						});
-						const answered = options.onCall("read", { path: "a" }, params.sessionId).then(() => true);
-						if (!(await Promise.race([answered, cancelled.promise.then(() => false)]))) {
-							return { stopReason: "cancelled" };
-						}
-						harness.emitText(options, params.sessionId, "done");
-						return { stopReason: "end_turn" };
-					}
-					harness.emitText(options, params.sessionId, "done");
-					return { stopReason: "end_turn" };
-				},
-				cancel: async () => cancelled.resolve(),
-			} as unknown as AgyConnection;
-			const transport = new FakeTransport(connection);
-			harness.transports.push(transport);
-			return Promise.resolve(transport);
-		};
+		const startTransport = storeTransport(harness, prompts, async ({ options, sessionId, promptIndex, parkRead }) => {
+			if (promptIndex === 1) {
+				harness.emitText(options, sessionId, "ok");
+				return { stopReason: "end_turn" };
+			}
+			if (promptIndex === 2) {
+				harness.emitText(options, sessionId, "x".repeat(160_000));
+				if (!(await parkRead())) return { stopReason: "cancelled" };
+			}
+			harness.emitText(options, sessionId, "done");
+			return { stopReason: "end_turn" };
+		});
 		const options = { schedule: harness.schedule, startTransport };
 		const main = new AgyHost(options);
 		const side = new AgyHost(options);
@@ -1203,13 +1203,14 @@ describe("AgyHost on-disk conversations", () => {
 			const sideAnswer = await run(side, harness, sideMessages, harness.geminiDir, "v1");
 			expect(sideAnswer.output.stopReason).toBe("stop");
 			expect(harness.loadSessions).toHaveLength(1);
-			expect(harness.loadSessions[0]).not.toBe(harness.sessions[0]);
+			const forkId = harness.loadSessions[0]!;
+			expect(forkId).not.toBe(harness.sessions[0]);
 			expect(harness.sessions).toHaveLength(sessionsBeforeSide);
-			expect(storedSteps(harness.geminiDir, harness.loadSessions[0]!).at(-1)).toContain("side question");
 			const sidePromptText = promptText(prompts.at(-1)!);
 			expect(sidePromptText).toContain("side question");
 			expect(sidePromptText).not.toContain("hello");
 			expect(sidePromptText).not.toContain("conversation-checkpoint");
+			expect(storedSteps(harness.geminiDir, forkId)).toEqual(["hello", "read a", sidePromptText]);
 			messages.push(parked.output, readResult(parked.output, "contents of a"));
 			const answer = await run(main, harness, messages, harness.geminiDir, "v1");
 			expect(answer.output.stopReason).toBe("stop");
@@ -1226,69 +1227,27 @@ describe("AgyHost on-disk conversations", () => {
 		const gate = Promise.withResolvers<void>();
 		const armed = Promise.withResolvers<void>();
 		const steer = Promise.withResolvers<void>();
-		const startTransport = (options: AgyTransportOptions): Promise<AgyTransport> => {
-			const cancelled = Promise.withResolvers<void>();
-			const connection = {
-				signal: new AbortController().signal,
-				initialize: async () => ({ protocolVersion: 1 }),
-				newSession: async () => {
-					const sessionId = crypto.randomUUID();
-					createStore(options.geminiDir, sessionId);
-					harness.sessions.push(sessionId);
-					return { sessionId, configOptions: [] };
-				},
-				loadSession: async (params: { sessionId: string }) => {
-					harness.loadSessions.push(params.sessionId);
-					return { configOptions: [] };
-				},
-				closeSession: async () => ({}),
-				setSessionConfigOption: async () => ({ configOptions: [] }),
-				prompt: async (params: { sessionId: string; prompt: ContentBlock[] }): Promise<PromptResponse> => {
-					prompts.push(params.prompt);
-					const db = new Database(conversationStorePath(options.geminiDir, params.sessionId));
-					try {
-						db.run("INSERT INTO steps (data) VALUES (?)", [promptText(params.prompt)]);
-					} finally {
-						db.close();
-					}
-					if (prompts.length === 1) {
-						harness.emitText(options, params.sessionId, "x".repeat(160_000));
-						return { stopReason: "end_turn" };
-					}
-					if (prompts.length === 2) {
-						options.onUpdate({
-							sessionId: params.sessionId,
-							update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
-						});
-						const answered = options.onCall("read", { path: "a" }, params.sessionId).then(() => true);
-						if (
-							!(await Promise.race([
-								answered,
-								cancelled.promise.then(() => false),
-								steer.promise.then(() => true),
-							]))
-						) {
-							return { stopReason: "cancelled" };
-						}
-						harness.emitText(options, params.sessionId, "done");
-						return { stopReason: "end_turn" };
-					}
-					if (prompts.length === 3) {
-						steer.resolve();
-						harness.emitText(options, params.sessionId, "partial ");
-						armed.resolve();
-						await gate.promise;
-						return { stopReason: "end_turn" };
-					}
-					harness.emitText(options, params.sessionId, "done");
-					return { stopReason: "end_turn" };
-				},
-				cancel: async () => cancelled.resolve(),
-			} as unknown as AgyConnection;
-			const transport = new FakeTransport(connection);
-			harness.transports.push(transport);
-			return Promise.resolve(transport);
-		};
+		const startTransport = storeTransport(harness, prompts, async ({ options, sessionId, promptIndex, parkRead }) => {
+			if (promptIndex === 1) {
+				harness.emitText(options, sessionId, "ok");
+				return { stopReason: "end_turn" };
+			}
+			if (promptIndex === 2) {
+				harness.emitText(options, sessionId, "x".repeat(160_000));
+				if (!(await parkRead(steer.promise.then(() => true)))) return { stopReason: "cancelled" };
+				harness.emitText(options, sessionId, "done");
+				return { stopReason: "end_turn" };
+			}
+			if (promptIndex === 3) {
+				steer.resolve();
+				harness.emitText(options, sessionId, "partial ");
+				armed.resolve();
+				await gate.promise;
+				return { stopReason: "end_turn" };
+			}
+			harness.emitText(options, sessionId, "done");
+			return { stopReason: "end_turn" };
+		});
 		const options = { schedule: harness.schedule, startTransport };
 		const main = new AgyHost(options);
 		const side = new AgyHost(options);
@@ -1313,19 +1272,143 @@ describe("AgyHost on-disk conversations", () => {
 			const sideAnswer = await run(side, harness, sideMessages, harness.geminiDir, "v1");
 			expect(sideAnswer.output.stopReason).toBe("stop");
 			expect(harness.loadSessions).toHaveLength(1);
-			expect(harness.loadSessions[0]).not.toBe(harness.sessions[0]);
+			const forkId = harness.loadSessions[0]!;
+			expect(forkId).not.toBe(harness.sessions[0]);
 			expect(harness.sessions).toHaveLength(sessionsBeforeSide);
-			expect(storedSteps(harness.geminiDir, harness.loadSessions[0]!).at(-1)).toContain("side question");
 			const sidePromptText = promptText(prompts.at(-1)!);
 			expect(sidePromptText).toContain("side question");
 			expect(sidePromptText).toContain("result-marker");
 			expect(sidePromptText).toContain("partial");
 			expect(sidePromptText).not.toContain("hello");
+			// The park checkpoint rewinds main's steered result step out of the fork so result-marker is not stored twice.
+			expect(storedSteps(harness.geminiDir, forkId)).toEqual(["hello", "read a", sidePromptText]);
+			expect(storedSteps(harness.geminiDir, harness.sessions[0]!)[2]).toContain("result-marker");
 			gate.resolve();
 			const answer = await continuation;
 			expect(answer.output.stopReason).toBe("stop");
 		} finally {
 			gate.resolve();
+			main.close();
+			side.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("falls back to turn restore or fresh replay when the parked checkpoint or store is unavailable", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const makeTransport = (onStart?: () => void) =>
+			storeTransport(
+				harness,
+				prompts,
+				async ({ options, sessionId, promptIndex, parkRead }) => {
+					if (promptIndex === 1) {
+						harness.emitText(options, sessionId, "first reply");
+						return { stopReason: "end_turn" };
+					}
+					if (promptIndex === 2 && !(await parkRead())) return { stopReason: "cancelled" };
+					harness.emitText(options, sessionId, "done");
+					return { stopReason: "end_turn" };
+				},
+				onStart,
+			);
+		const main = new AgyHost({ schedule: harness.schedule, startTransport: makeTransport() });
+		const restoreSide = new AgyHost({ schedule: harness.schedule, startTransport: makeTransport() });
+		let mainStore = "";
+		const freshSide = new AgyHost({
+			schedule: harness.schedule,
+			startTransport: makeTransport(() => fs.rmSync(mainStore, { force: true })),
+		});
+		try {
+			const messages: Message[] = [user("hello")];
+			const first = await run(main, harness, messages, harness.geminiDir, "v1");
+			messages.push(first.output, user("read a"));
+			const parked = await run(main, harness, messages, harness.geminiDir, "v1");
+			const sideMessages: Message[] = [
+				...messages,
+				parked.output,
+				{ role: "developer", content: [{ type: "text", text: "side reminder" }], timestamp: 0 },
+				user("side question"),
+			];
+			mainStore = conversationStorePath(harness.geminiDir, harness.sessions[0]!);
+
+			// Removing the store after #reattach forces locateConversation -> undefined inside #forkCheckpoint, falling back to a fresh replay.
+			const savedStore = fs.readFileSync(mainStore);
+			const replayed = await run(freshSide, harness, sideMessages, harness.geminiDir, "v1");
+			expect(replayed.output.stopReason).toBe("stop");
+			expect(harness.loadSessions).toEqual([]);
+			expect(harness.sessions).toHaveLength(2);
+			const freshPrompt = promptText(prompts.at(-1)!);
+			expect(freshPrompt).toContain("conversation-checkpoint");
+			expect(freshPrompt).toContain("hello");
+			expect(freshPrompt).toContain("first reply");
+			expect(freshPrompt).toContain("read a");
+			expect(freshPrompt).toContain("side question");
+
+			// With the store intact but the park checkpoint missing from .checkpoints, it fails over to the earlier end_turn restore.
+			fs.writeFileSync(mainStore, savedStore);
+			const checkpointsFile = `${mainStore}.checkpoints`;
+			const firstCheckpointOnly = `${fs.readFileSync(checkpointsFile, "utf8").trim().split("\n")[0]}\n`;
+			fs.writeFileSync(checkpointsFile, firstCheckpointOnly);
+			const restored = await run(restoreSide, harness, sideMessages, harness.geminiDir, "v1");
+			expect(restored.output.stopReason).toBe("stop");
+			expect(harness.loadSessions).toHaveLength(1);
+			expect(harness.sessions).toHaveLength(2);
+			const restoredPrompt = promptText(prompts.at(-1)!);
+			expect(restoredPrompt).toContain("conversation-checkpoint");
+			expect(restoredPrompt).toContain("read a");
+			expect(restoredPrompt).not.toContain("hello");
+			expect(restoredPrompt).not.toContain("first reply");
+			expect(storedSteps(harness.geminiDir, harness.loadSessions[0]!)).toEqual(["hello", restoredPrompt]);
+		} finally {
+			main.close();
+			restoreSide.close();
+			freshSide.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("replays the full transcript instead of forking when the parked ledger prefix mismatches", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const startTransport = storeTransport(harness, prompts, async ({ options, sessionId, promptIndex, parkRead }) => {
+			if (promptIndex === 1) {
+				harness.emitText(options, sessionId, "ok");
+				return { stopReason: "end_turn" };
+			}
+			if (promptIndex === 2 && !(await parkRead())) return { stopReason: "cancelled" };
+			harness.emitText(options, sessionId, "done");
+			return { stopReason: "end_turn" };
+		});
+		const options = { schedule: harness.schedule, startTransport };
+		const main = new AgyHost(options);
+		const side = new AgyHost(options);
+		try {
+			const messages: Message[] = [user("hello")];
+			const first = await run(main, harness, messages, harness.geminiDir, "v1");
+			messages.push(first.output, user("read a"));
+			const parked = await run(main, harness, messages, harness.geminiDir, "v1");
+			const mismatched: Message[] = [
+				user("edited hello"),
+				first.output,
+				user("read a"),
+				parked.output,
+				{ role: "developer", content: [{ type: "text", text: "side reminder" }], timestamp: 0 },
+				user("side question"),
+			];
+			const sideAnswer = await run(side, harness, mismatched, harness.geminiDir, "v1");
+			expect(sideAnswer.output.stopReason).toBe("stop");
+			expect(harness.loadSessions).toEqual([]);
+			expect(harness.sessions).toHaveLength(2);
+			const sidePromptText = promptText(prompts.at(-1)!);
+			expect(sidePromptText).toContain("conversation-checkpoint");
+			expect(sidePromptText).toContain("edited hello");
+			expect(sidePromptText).toContain("read a");
+			expect(sidePromptText).toContain("side question");
+			messages.push(parked.output, readResult(parked.output, "contents of a"));
+			const answer = await run(main, harness, messages, harness.geminiDir, "v1");
+			expect(answer.output.stopReason).toBe("stop");
+		} finally {
 			main.close();
 			side.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
