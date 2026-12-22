@@ -5041,9 +5041,8 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 					baseUrl: discoveryBaseUrl,
 					headers: buildAnthropicDiscoveryHeaders(apiKey, discoveryBaseUrl),
 					mapModel: (entry, defaults) => {
-						const reference = references.get(defaults.id);
-						const known = reference ?? defaults;
-						// A model released after this build has no reference row, or one without limits, until models.dev lists it.
+						// A model released after this build has no reference row, or a partial one, until models.dev completes it.
+						const known = references.get(defaults.id) ?? defaults;
 						return {
 							...known,
 							id: defaults.id,
@@ -5051,7 +5050,9 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 							api: "anthropic-messages",
 							provider: "anthropic",
 							baseUrl,
-							input: reference?.input ?? anthropicInputCapabilities(entry.capabilities),
+							input: known.input.includes("image")
+								? known.input
+								: anthropicInputCapabilities(entry.capabilities),
 							contextWindow: known.contextWindow ?? toPositiveNumber(entry.max_input_tokens, null),
 							maxTokens: known.maxTokens ?? toPositiveNumber(entry.max_tokens, null),
 						};
