@@ -1,5 +1,6 @@
 /** `o2ctl`: the embedded shell's control command, dispatching to its enabled namespaces. */
 import type { ShellCommandRequest, ShellCommandResult, ShellCommands } from "@oh-my-pi/pi-natives";
+import { toolCommandStopSignal } from "../exec/tool-command-host";
 import type { ToolSession } from "../tools";
 import { MCP_USAGE, runMcpCommand } from "./mcp";
 import { canManageServices, runServicesCommand, SERVICES_USAGE } from "./services";
@@ -27,25 +28,24 @@ export function o2ctlNamespaces(session: ToolSession): O2ctlNamespaces {
 /**
  * An embedded shell run's commands: `names` served by `tools`, plus `o2ctl` while a namespace is
  * enabled and no mounted tool of that name keeps it; undefined when there are none. `signal` is
- * the run's own.
+ * the run's own; a background job's `o2ctl` aborts with `jobSignal` instead (default `signal`).
  */
 export function shellCommandsWithO2ctl(
 	session: ToolSession,
 	names: readonly string[],
 	tools: (request: ShellCommandRequest) => Promise<ShellCommandResult>,
 	signal: AbortSignal | undefined,
+	jobSignal: AbortSignal | undefined = signal,
 ): ShellCommands | undefined {
 	const namespaces = o2ctlNamespaces(session);
 	const o2ctl = (namespaces.services || namespaces.mcp) && !names.includes(O2CTL_COMMAND);
 	if (names.length === 0 && !o2ctl) return undefined;
 	return {
 		names: o2ctl ? [...names, O2CTL_COMMAND] : [...names],
-		handler: request => {
-			const stop = request.signal ? (signal ? AbortSignal.any([signal, request.signal]) : request.signal) : signal;
-			return o2ctl && request.name === O2CTL_COMMAND
-				? runO2ctlCommand(session, request, namespaces, stop)
-				: tools(request);
-		},
+		handler: request =>
+			o2ctl && request.name === O2CTL_COMMAND
+				? runO2ctlCommand(session, request, namespaces, toolCommandStopSignal(request, signal, jobSignal))
+				: tools(request),
 	};
 }
 

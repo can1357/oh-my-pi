@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import {
 	Shell,
 	type ShellCommandRequest,
@@ -184,8 +185,8 @@ describe("Shell session commands", () => {
 					return ok("one\n");
 				}
 				// The first command's task has been dropped. Give its cancel notice a turn to arrive.
-				await new Promise(resolve => setImmediate(resolve));
-				await new Promise(resolve => setImmediate(resolve));
+				await nextTurn();
+				await nextTurn();
 				second.resolve(aborted);
 				return ok("two\n");
 			},
@@ -193,7 +194,7 @@ describe("Shell session commands", () => {
 		expect(result.exitCode).toBe(0);
 		expect(output).toContain("started");
 		expect(await second.promise).toBe(false);
-		await new Promise(resolve => setImmediate(resolve));
+		await nextTurn();
 		expect(aborted).toBe(false);
 	});
 
@@ -218,8 +219,8 @@ describe("Shell session commands", () => {
 		await started.promise;
 		const { result } = await active;
 		expect(result.timedOut).toBeTrue();
-		await new Promise(resolve => setImmediate(resolve));
-		await new Promise(resolve => setImmediate(resolve));
+		await nextTurn();
+		await nextTurn();
 		expect(aborted).toBe(true);
 	});
 

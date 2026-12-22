@@ -127,8 +127,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	const commands = live &&
 		job && {
 			names: live.names,
-			// A job's command never prompts, even when it starts before `sh()` returns.
-			handler: (request: ShellCommandRequest) => (request.backgroundJob || returned ? job : live).handler(request),
+			handler: (request: ShellCommandRequest) => (returned ? job : live).handler(request),
 		};
 	const requested = timeout ?? (session.strictJobScope ? TOOL_TIMEOUTS.bash.default : 0);
 	const seconds = maxTimeout > 0 ? Math.min(requested || maxTimeout, maxTimeout) : requested;

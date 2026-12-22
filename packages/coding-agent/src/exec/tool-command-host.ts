@@ -1,7 +1,7 @@
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
 import type { ShellCommandRequest, ShellCommandResult } from "@oh-my-pi/pi-natives";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, ptree } from "@oh-my-pi/pi-utils";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { InternalUrlRouter } from "../internal-urls";
@@ -193,6 +193,19 @@ export function backgroundJobToolContext(
 }
 
 /**
+ * What one tool command aborts with: the run's `signal`, or `jobSignal` (default `signal`) for a
+ * command a background job runs, plus the command's own `request.signal` (its job stopped, a
+ * `timeout`, the shell abandoning it).
+ */
+export function toolCommandStopSignal(
+	request: ShellCommandRequest,
+	signal: AbortSignal | undefined,
+	jobSignal: AbortSignal | undefined = signal,
+): AbortSignal | undefined {
+	return ptree.combineSignals(request.backgroundJob ? jobSignal : signal, request.signal);
+}
+
+/**
  * Per-run handler: resolves the live tool, parses argv with runToolCli, validates,
  * approves, executes, encodes image blocks as kitty graphics on stdout, and reports
  * each dispatch in order. An `mcp-<base>` MCP command first maps its subcommand
@@ -203,24 +216,19 @@ export function backgroundJobToolContext(
  * caps what reaches the display. Without a caller `context` (an SDK or extension
  * running the tool directly) dispatches run in the session's.
  */
-/** The handler signal plus this command's own cancel signal, when the shell sent one. */
-function commandSignal(signal: AbortSignal | undefined, request: ShellCommandRequest): AbortSignal | undefined {
-	const own = request.signal;
-	if (!own) return signal;
-	return signal ? AbortSignal.any([signal, own]) : own;
-}
-
 export function createToolCommandHandler(options: {
 	session: ToolSession;
 	toolCallId: string;
 	signal?: AbortSignal;
+	/** What a background job's commands abort with instead of `signal` ({@link toolCommandStopSignal}). */
+	jobSignal?: AbortSignal;
 	context?: AgentToolContext;
 	/** A dispatch finished (help or execute), in invocation order. */
 	onDispatch?: (dispatch: ToolCommandDispatch, index: number) => void;
 	/** A running dispatch reported partial details. */
 	onProgress?: (dispatch: ToolCommandDispatch, index: number) => void;
 }): (request: ShellCommandRequest) => Promise<ShellCommandResult> {
-	const { session, toolCallId, signal, onDispatch, onProgress } = options;
+	const { session, toolCallId, signal, jobSignal, onDispatch, onProgress } = options;
 	const base = options.context ?? session.getToolContext?.();
 	const context = base && { ...base, programmatic: true };
 	let invocations = 0;
@@ -287,7 +295,7 @@ export function createToolCommandHandler(options: {
 	}
 
 	return async request => {
-		const stop = commandSignal(signal, request);
+		const stop = toolCommandStopSignal(request, signal, jobSignal);
 		throwIfAborted(stop);
 		const index = invocations++;
 		const name = request.name;

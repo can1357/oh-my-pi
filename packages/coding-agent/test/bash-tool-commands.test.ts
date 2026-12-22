@@ -108,6 +108,14 @@ async function run(tool: BashTool, command: string, context?: AgentToolContext, 
 	return { result, text };
 }
 
+/** Settles once `signal` aborts; never without one. */
+function untilAborted(signal: AbortSignal | undefined): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	if (signal?.aborted) resolve();
+	else signal?.addEventListener("abort", () => resolve(), { once: true });
+	return promise;
+}
+
 describe.skipIf(process.platform === "win32")("tool commands in the bash tool", () => {
 	it("pipes an adopted service's log tail and unregisters it without stopping the process", async () => {
 		const daemon = await IsolatedDaemon.create();
@@ -346,6 +354,28 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		expect(prompts).toEqual([undefined, expect.stringContaining("background job")]);
 	});
 
+	it("records the tools of background jobs the call waits on, which may ask for approval", async () => {
+		const prompts: (string | undefined)[] = [];
+		const tool: AgentTool<typeof flagSchema> = {
+			...flagTool("fake"),
+			async execute(_id, args, _signal, _update, context) {
+				prompts.push(context?.approvalUnavailable);
+				return { content: [{ type: "text", text: `fake:${args.flag}` }] };
+			},
+		};
+		const { result, text } = await run(
+			new BashTool(bashSession([tool])),
+			"fake --flag a & fake --flag b & wait",
+			agentContext(),
+		);
+		expect(text).toContain("fake:a");
+		expect(text).toContain("fake:b");
+		expect(prompts).toEqual([undefined, undefined]);
+		const records = result.details?.toolCommands ?? [];
+		expect(records.map(record => (record.args as { flag: string }).flag).sort()).toEqual(["a", "b"]);
+		expect(records.every(record => record.tool === "fake" && record.exitCode === 0)).toBe(true);
+	});
+
 	it("keeps a background job's tool command that starts before its call returned", async () => {
 		const seen: { approvalUnavailable: string | undefined; aborted: boolean }[] = [];
 		const started = path.join(cwd, "started");
@@ -375,7 +405,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			);
 			try {
 				expect(text).not.toContain("slow:");
-				expect(seen).toEqual([{ approvalUnavailable: expect.stringContaining("background job"), aborted: false }]);
+				expect(seen).toEqual([{ approvalUnavailable: undefined, aborted: false }]);
 			} finally {
 				release.resolve();
 			}
@@ -386,8 +416,8 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			);
 			expect(await Bun.file(out).text()).toBe("slow:job\ns=0\n");
 			expect(seen).toEqual([
-				{ approvalUnavailable: expect.stringContaining("background job"), aborted: false },
-				{ approvalUnavailable: expect.stringContaining("background job"), aborted: false },
+				{ approvalUnavailable: undefined, aborted: false },
+				{ approvalUnavailable: undefined, aborted: false },
 			]);
 		} finally {
 			release.resolve();
@@ -423,7 +453,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		);
 		try {
 			expect(text).not.toContain("slow:");
-			expect(seen).toEqual([{ approvalUnavailable: expect.stringContaining("background job"), aborted: false }]);
+			expect(seen).toEqual([{ approvalUnavailable: undefined, aborted: false }]);
 		} finally {
 			release.resolve();
 		}
@@ -434,8 +464,8 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		);
 		expect(await Bun.file(out).text()).toBe("slow:job\ns=0\n");
 		expect(seen).toEqual([
-			{ approvalUnavailable: expect.stringContaining("background job"), aborted: false },
-			{ approvalUnavailable: expect.stringContaining("background job"), aborted: false },
+			{ approvalUnavailable: undefined, aborted: false },
+			{ approvalUnavailable: undefined, aborted: false },
 		]);
 	});
 
@@ -444,15 +474,8 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		const slow: AgentTool<typeof flagSchema> = {
 			...flagTool("slow"),
 			async execute(_id, _args, signal) {
-				const mark = () => {
-					aborted = true;
-				};
-				if (signal?.aborted) mark();
-				else signal?.addEventListener("abort", mark, { once: true });
-				await new Promise<void>(resolve => {
-					if (aborted) resolve();
-					else signal?.addEventListener("abort", () => resolve(), { once: true });
-				});
+				await untilAborted(signal);
+				aborted = true;
 				return { content: [{ type: "text", text: "slow:late" }] };
 			},
 		};
@@ -473,15 +496,8 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			...flagTool("slow"),
 			async execute(_id, _args, signal) {
 				await fs.writeFile(started, "");
-				const mark = () => {
-					aborted = true;
-				};
-				if (signal?.aborted) mark();
-				else signal?.addEventListener("abort", mark, { once: true });
-				await new Promise<void>(resolve => {
-					if (aborted) resolve();
-					else signal?.addEventListener("abort", () => resolve(), { once: true });
-				});
+				await untilAborted(signal);
+				aborted = true;
 				return { content: [{ type: "text", text: "slow:late" }] };
 			},
 		};
@@ -507,15 +523,8 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		const slow: AgentTool<typeof flagSchema> = {
 			...flagTool("slow"),
 			async execute(_id, _args, signal) {
-				const mark = () => {
-					aborted = true;
-				};
-				if (signal?.aborted) mark();
-				else signal?.addEventListener("abort", mark, { once: true });
-				await new Promise<void>(resolve => {
-					if (aborted) resolve();
-					else signal?.addEventListener("abort", () => resolve(), { once: true });
-				});
+				await untilAborted(signal);
+				aborted = true;
 				return { content: [{ type: "text", text: "slow:v" }] };
 			},
 		};
