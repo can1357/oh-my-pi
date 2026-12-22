@@ -499,9 +499,9 @@ interface TabPdf {
 	/** The tab reported a load since the response; a finished one at another URL means the PDF never showed. */
 	loading: boolean;
 }
-/** How long, and how many, download events wait for the next worker of a tab no worker drives. */
-const HELD_TAB_EVENT_MS = 5 * 60_000;
-const HELD_TAB_EVENTS = 50;
+/** How long, and how many, download events wait for the next worker to arm a tab no armed worker drives. */
+const HELD_DOWNLOAD_MS = 5 * 60_000;
+const HELD_DOWNLOADS = 50;
 
 /** Why the relay cannot track a browser's downloads. */
 const DOWNLOADS_OUTDATED =
@@ -614,8 +614,8 @@ export class RelayBridge {
 	readonly #namingInstances = new Set<string>();
 	/** When the last connection driving each tab went away: its downloads stay its own a while (a worker swap). */
 	readonly #tabsLetGo = new Map<string, number>();
-	/** Download events for tabs no connection drives right now, for the next worker that arms the tab. */
-	readonly #heldTabEvents = new Map<string, Array<{ method: string; params: Record<string, unknown>; at: number }>>();
+	/** `OMP.download` events no armed worker took, by tab, for the next worker that arms it. */
+	readonly #heldDownloads = new Map<string, Array<{ itemKey: string; event: Record<string, unknown>; at: number }>>();
 	/** HTTP methods of root-session document requests, by request id, until their response. */
 	readonly #documentRequests = new Map<string, string>();
 	/**
@@ -2382,6 +2382,9 @@ export class RelayBridge {
 				}
 			}
 		}
+		// The workers Chrome detached stop expecting the tab's downloads: a download that ends while they wind down
+		// waits for the worker that re-adopts the tab, whose arming takes it (#deliverDownload).
+		for (const conn of this.#conns.values()) this.#downloadOwners.arm(tabKey, conn.id, false, []);
 		// Failures of commands that were in flight are released behind the event (#forwardToTab).
 		tab.chromeDetach.resolve();
 		tab.chromeDetach = Promise.withResolvers<void>();
@@ -2985,11 +2988,13 @@ export class RelayBridge {
 			? params.frames.filter((frame): frame is string => typeof frame === "string")
 			: [];
 		this.#downloadOwners.arm(tab.tabKey, conn.id, armed, frames);
-		// A worker arming the tab listens: what came while no worker drove it is its now.
-		const held = this.#heldTabEvents.get(tab.tabKey);
+		// A worker arming the tab listens: what no armed worker took is its now. A disarm (a worker winding down,
+		// perhaps one Chrome detached) takes nothing.
+		const held = armed ? this.#heldDownloads.get(tab.tabKey) : undefined;
 		if (held) {
-			this.#heldTabEvents.delete(tab.tabKey);
-			for (const event of held) this.#emit(conn, event.method, event.params);
+			this.#heldDownloads.delete(tab.tabKey);
+			const now = Date.now();
+			for (const { event, at } of held) if (now - at < HELD_DOWNLOAD_MS) this.#emit(conn, "OMP.download", event);
 		}
 		const filename = wait && typeof params.filename === "string" && params.filename ? params.filename : undefined;
 		const named = filename === undefined ? this.#downloadNames.delete(tab.tabKey) : true;
@@ -3171,8 +3176,28 @@ export class RelayBridge {
 				});
 			}
 		}
-		if (item.state !== "in_progress") this.#downloadOwners.finished(itemKey);
-		if (owner.kind === "tab") this.#emitToTab(owner.tabKey, "OMP.download", { download: item });
+		// A change that tells the tab nothing new (a completed download's late size or end time) goes nowhere.
+		const news = this.#downloadOwners.changed(itemKey, item.state);
+		if (owner.kind === "tab" && news) this.#deliverDownload(owner.tabKey, itemKey, item);
+	}
+
+	/**
+	 * Send a change of the tab's download `itemKey` to every worker driving the tab. One that armed it (a wait or a
+	 * run in flight) takes it. Without one, the change also waits for the next worker to arm the tab: Chrome detached
+	 * the last one (for its PDF viewer), or none expects a download right now. Only the latest change of each download
+	 * waits: where it stands now, not a running state that would read as Chrome resuming it.
+	 */
+	#deliverDownload(tabKey: string, itemKey: string, item: RelayDownloadItem): void {
+		const event = { targetId: pageTargetIdFromKey(tabKey), download: item };
+		const drivers = this.#tabDrivers(tabKey);
+		for (const conn of drivers) this.#emit(conn, "OMP.download", event);
+		if (drivers.some(conn => this.#downloadOwners.holds(tabKey, conn.id))) return;
+		const now = Date.now();
+		const held = (this.#heldDownloads.get(tabKey) ?? []).filter(
+			entry => entry.itemKey !== itemKey && now - entry.at < HELD_DOWNLOAD_MS,
+		);
+		held.push({ itemKey, event, at: now });
+		this.#heldDownloads.set(tabKey, held.slice(-HELD_DOWNLOADS));
 	}
 
 	/** Answer Chrome's filename choice for new download `id`, held while its browser names downloads. */
@@ -3194,14 +3219,7 @@ export class RelayBridge {
 	 */
 	#emitToTab(tabKey: string, method: string, params: Record<string, unknown>): void {
 		const event = { targetId: pageTargetIdFromKey(tabKey), ...params };
-		const drivers = this.#tabDrivers(tabKey);
-		for (const conn of drivers) this.#emit(conn, method, event);
-		if (drivers.length > 0 || method !== "OMP.download") return;
-		// Between workers (Chrome detached the tab for its PDF viewer): the next one that arms the tab gets it.
-		const now = Date.now();
-		const held = (this.#heldTabEvents.get(tabKey) ?? []).filter(entry => now - entry.at < HELD_TAB_EVENT_MS);
-		held.push({ method, params: event, at: now });
-		this.#heldTabEvents.set(tabKey, held.slice(-HELD_TAB_EVENTS));
+		for (const conn of this.#tabDrivers(tabKey)) this.#emit(conn, method, event);
 	}
 
 	#rpc(
