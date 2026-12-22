@@ -2438,6 +2438,23 @@ describe("lsp regressions", () => {
 			expect(calls).toBe(hovers);
 		});
 
+		it("retries ContentModified on a single-root server whose state changed mid-request", async () => {
+			let hovers = 0;
+			const { server, client } = await serverClient((message, srv) => {
+				if (message.method !== "textDocument/hover") return false;
+				// Like rust-analyzer when another document is synced while it answers.
+				if (++hovers === 1) srv.send({ id: message.id, error: CONTENT_MODIFIED });
+				else srv.reply(message, { contents: "ok" });
+				return true;
+			});
+			progressRun(server, "startup");
+			await barrier(client);
+
+			const answer = await lspClient.sendRequest(client, "textDocument/hover", {}, AbortSignal.timeout(5_000));
+			expect(answer).toEqual({ contents: "ok" });
+			expect(hovers).toBe(2);
+		});
+
 		it("adds worktrees and checkouts nested in or around the session's, never one holding home", async () => {
 			const repo = path.join(cwd, "repo");
 			const worktree = path.join(repo, ".worktrees", "feature");

@@ -899,8 +899,9 @@ The response payload is:
 These tools are registered before the next model call. New non-hidden tools
 are enabled automatically; new hidden tools are registered without being enabled.
 Re-sending `set_host_tools` replaces the previous host-owned set, preserving the
-enabled state of surviving host tools. Names must be unique and cannot conflict
-with an existing non-host tool.
+enabled state of surviving host tools. Names must be unique, cannot conflict
+with an existing non-host tool, and cannot start with `mcp__` (reserved for MCP
+tools); a violating request fails without changing the registered set.
 
 Definitions also accept `hidden?: boolean`,
 `loadMode?: "essential" | "discoverable"`, and `readsSkillUris?: boolean`.
@@ -1677,7 +1678,10 @@ process exits.
 Live sessions run on the service `live.provider` picks: Codex with the session's
 ChatGPT (Codex) sign-in, or Stencil Cloud with the Stencil account, billed to the
 omp pass (`auto`, the default, uses Codex when signed in to OpenAI Codex, else
-Stencil Cloud). Set `live.endpoint` to a server's base URL (for example
+Stencil Cloud). `live.model` picks the voice model on Stencil Cloud; with
+`xai/grok-voice-3.0` only `/live` and `live_start` on this machine's own
+microphone work, since that model has no WebRTC for a peer or a remote viewer
+to connect with. Set `live.endpoint` to a server's base URL (for example
 `http://127.0.0.1:8080/v1`) to run every live session (`/live`, `live_start`,
 `live_connect`, extension `startLive`) on that server instead; no Codex or Stencil
 sign-in is needed, and offline mode (`models.offline`) allows it. Empty uses

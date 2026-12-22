@@ -123,13 +123,15 @@ it("replays compacted excerpts after journal reload without stamping full elisio
 		"first\n…\nlast",
 	);
 	item.level = "compact";
-	const raw = [entry, event("mark", "result", shakePlanDelta([item]))];
+	const delta = shakePlanDelta([item]);
+	const raw = [entry, event("mark", "result", delta)];
 	const reloaded = projectShakeBranch(JSON.parse(JSON.stringify(raw)));
 	expect(reloaded).toEqual(projectShakeBranch(raw));
 	const projected = reloaded[0];
 	if (projected.type !== "message" || projected.message.role !== "toolResult") throw new Error("Expected result");
 	expect(projected.message.content).toEqual([{ type: "text", text: "first\n…\nlast" }]);
 	expect(projected.message.prunedAt).toBeUndefined();
+	expect(projected.message.compactedAt).toBe(delta.at);
 });
 
 it("replays live plans against the clipped bytes of a persisted result and text span", () => {
