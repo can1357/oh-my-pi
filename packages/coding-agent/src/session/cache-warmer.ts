@@ -133,8 +133,6 @@ const CACHE_WARMING_EXPIRY_MARGIN_MS = 10_000;
 const BRIDGE_IN_PROGRESS_REASON = "bridge compaction in progress";
 /** Stop reason when the entry has too little lifetime left for a refresh to reach it. */
 const EXPIRY_MARGIN_REASON = "cache expiry safety margin reached";
-/** Stop reason for a request whose refresh would go out where the warmer cannot check expiry as it is sent. */
-const UNCHECKED_ROUTE_REASON = "refresh route cannot check cache expiry at send";
 
 /**
  * Prompt size from which a streaming wait may be bridged with compaction:
@@ -398,6 +396,11 @@ interface ActiveRun extends CacheWarmRequest {
 	entry: TrackedCacheEntry;
 	/** The request can be refreshed without changing its cache key ({@link isReplayable}). */
 	replayable: boolean;
+	/**
+	 * The refresh goes out through hooks that check the entry's expiry again as it is sent, so a decision may act
+	 * on a short-lived entry with less than the full expiry margin left.
+	 */
+	sendChecked: boolean;
 	/** Dollars the provider billed for this run's refreshes. */
 	spent: number;
 	/** Decisions taken so far; the "compact" strategy compacts at the first. */
@@ -689,17 +692,13 @@ export class CacheWarmer {
 			this.#stop("provider has no prompt-cache refresh");
 			return dispatched;
 		}
-		// The warmer checks the entry's expiry as the refresh goes out, in `onPayload` and on every HTTP attempt
-		// of the transport fetch. An auth gateway (`transport: "pi-native"`) builds and sends the request on its
-		// own host, and an extension's provider stream or custom API need call neither.
-		if (
-			request.model.transport === "pi-native" ||
-			getProviderHooks(request.model.provider)?.stream ||
-			getCustomApi(request.model.api)
-		) {
-			this.#stop(UNCHECKED_ROUTE_REASON);
-			return dispatched;
-		}
+		// The warmer checks the entry's expiry again as the refresh goes out, in `onPayload` and on every HTTP
+		// attempt of the transport fetch. An auth gateway (`transport: "pi-native"`) builds and sends the request
+		// on its own host, and an extension's provider stream or custom API need call neither.
+		const sendChecked =
+			request.model.transport !== "pi-native" &&
+			!getProviderHooks(request.model.provider)?.stream &&
+			!getCustomApi(request.model.api);
 		const delayMs = this.#delayFor(request.model, entry.tier);
 		if (delayMs === undefined) {
 			this.#stop("cache lifetime too short to refresh");
@@ -718,6 +717,7 @@ export class CacheWarmer {
 			nextWarmAt: 0,
 			extensionOverride: false,
 			replayable: isReplayable(request.model, request.options),
+			sendChecked,
 			spent: 0,
 			decisions: 0,
 			bridgeFailed: false,
@@ -805,11 +805,14 @@ export class CacheWarmer {
 	}
 
 	/**
-	 * Whether the run's entry has less lifetime left than a warming action needs: the expiry margin, or half of
-	 * what the schedule leaves when that is less, so a short-lived entry whose timer fires late is still refreshed.
+	 * Whether the run's entry has less lifetime left than a warming action needs: the expiry margin, or, where the
+	 * refresh is checked again as it is sent, half of what the schedule leaves when that is less, so a short-lived
+	 * entry whose timer fires late is still refreshed.
 	 */
 	#pastExpiryFloor(run: ActiveRun): boolean {
-		const floor = Math.min(CACHE_WARMING_EXPIRY_MARGIN_MS, (promptCacheTtlMs(run.model, run.tier) - run.delayMs) / 2);
+		const floor = run.sendChecked
+			? Math.min(CACHE_WARMING_EXPIRY_MARGIN_MS, (promptCacheTtlMs(run.model, run.tier) - run.delayMs) / 2)
+			: CACHE_WARMING_EXPIRY_MARGIN_MS;
 		return Date.now() > this.#expiresAt(run) - floor;
 	}
 

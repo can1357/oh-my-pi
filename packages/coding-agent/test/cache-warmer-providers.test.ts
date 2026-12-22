@@ -503,7 +503,10 @@ describe("cache warmer expiry check at the send", () => {
 			...makeModel({ api: "openai-responses", provider: UNCHECKED_PROVIDER, baseUrl: "https://example.invalid/v1" }),
 			api,
 		}) as Model;
-	test.each([
+	const routeStream = () => {
+		throw new Error("the route's own stream is not called here");
+	};
+	const uncheckedRoutes = [
 		{
 			route: "an auth gateway",
 			arrange: (): Model => {
@@ -516,44 +519,49 @@ describe("cache warmer expiry check at the send", () => {
 		{
 			route: "an extension's provider stream",
 			arrange: (): Model => {
-				setProviderHooks(UNCHECKED_PROVIDER, {
-					stream: () => {
-						throw new Error("unchecked route was sent");
-					},
-				});
+				setProviderHooks(UNCHECKED_PROVIDER, { stream: routeStream });
 				return uncheckedModel("openai-responses");
 			},
 		},
 		{
 			route: "an extension's custom API",
 			arrange: (): Model => {
-				registerCustomApi(
-					"r38-unchecked-api",
-					() => {
-						throw new Error("unchecked route was sent");
-					},
-					UNCHECKED_SOURCE,
-				);
+				registerCustomApi("r38-unchecked-api", routeStream, UNCHECKED_SOURCE);
 				return uncheckedModel("r38-unchecked-api");
 			},
 		},
-	])("refuses to warm a request sent through $route, where the send cannot be checked", async ({ arrange }) => {
-		setRuntimeProviderRule(UNCHECKED_PROVIDER, { "prompt-cache-refresh": "replay" });
-		try {
-			const stream = vi.fn((): CacheWarmStream => {
-				throw new Error("unchecked route was sent");
-			});
-			const { warmer } = startWarmer(arrange(), stream, {});
-			expect(warmer.status).toMatchObject({
-				state: "inactive",
-				reason: "refresh route cannot check cache expiry at send",
-			});
-			await advanceWarmTimer();
-			expect(stream).not.toHaveBeenCalled();
-		} finally {
-			setRuntimeProviderRule(UNCHECKED_PROVIDER, undefined);
-			setProviderHooks(UNCHECKED_PROVIDER, undefined);
-			unregisterCustomApis(UNCHECKED_SOURCE);
-		}
-	});
+	];
+	test.each([
+		...uncheckedRoutes.flatMap(route => [
+			{ ...route, late: 4_000, sent: true },
+			{ ...route, late: 6_000, sent: false },
+		]),
+		{ route: "pi-ai's Converse adapter", arrange: makeConverseModel, late: 6_000, sent: true },
+	])(
+		"a 150-second entry's refresh through $route whose timer fires $late ms late is sent: $sent",
+		async ({ arrange, late, sent }) => {
+			setRuntimeProviderRule(UNCHECKED_PROVIDER, { "prompt-cache-refresh": "replay" });
+			try {
+				const model = arrange();
+				// Due 15 s before expiry: 6 s late leaves 9 s, under the ten-second margin but over the 7.5 s floor
+				// that applies where the refresh is checked again as it is sent.
+				model.promptCache = { short: 150 };
+				const stream = vi.fn((): CacheWarmStream => ({
+					async *[Symbol.asyncIterator]() {},
+					result: () => Promise.reject(new Error("no reply")),
+				}));
+				const touchedAt = Date.now();
+				const { warmer } = startWarmer(model, stream, {});
+				vi.spyOn(Date, "now").mockReturnValue(touchedAt + 135_000 + late);
+				vi.advanceTimersByTime(135_000);
+				await drain();
+				expect(stream).toHaveBeenCalledTimes(sent ? 1 : 0);
+				if (!sent) expect(warmer.status).toMatchObject({ state: "inactive", reason: LATE_REASON });
+			} finally {
+				setRuntimeProviderRule(UNCHECKED_PROVIDER, undefined);
+				setProviderHooks(UNCHECKED_PROVIDER, undefined);
+				unregisterCustomApis(UNCHECKED_SOURCE);
+			}
+		},
+	);
 });
