@@ -61,19 +61,19 @@ export interface EvalShellResult {
 /** The command line an `sh` call runs, and the text `bashInterception` checks. */
 interface EvalShellCommand {
 	command: string;
-	/** Equal to `command` for the string form; the argv elements joined by spaces for the list form. */
-	intercepted: string;
+	/** Literal arguments for the interceptor. */
+	argv?: string[];
 }
 
 /**
  * The command line an `sh` call runs. A `command` string goes to the shell as written; an `argv`
  * list runs its first element with the rest as literal arguments, every element single-quoted so
  * the shell expands, substitutes, and splits none of them, and reads no keyword such as `time`.
- * `bashInterception` checks the unquoted elements joined by spaces, so `sh(["sed", "-i", …])`
+ * `bashInterception` checks one argv candidate with literal boundaries, so `sh(["sed", "-i", …])`
  * matches the same rules as the string form `sed -i …`.
  */
 function evalShellCommand(args: Record<string, unknown>): EvalShellCommand {
-	if (typeof args.command === "string") return { command: args.command, intercepted: args.command };
+	if (typeof args.command === "string") return { command: args.command };
 	const { argv } = args;
 	if (!Array.isArray(argv)) throw new ToolError("sh() expects a command string or an argv list");
 	if (argv.length === 0) throw new ToolError("sh() argv list must name a program");
@@ -84,7 +84,7 @@ function evalShellCommand(args: Record<string, unknown>): EvalShellCommand {
 		words.push(word);
 	}
 	if (words[0] === "") throw new ToolError("sh() argv list must name a program");
-	return { command: quotePosixArgv(words), intercepted: words.join(" ") };
+	return { command: quotePosixArgv(words), argv: words };
 }
 
 /**
@@ -95,7 +95,7 @@ function evalShellCommand(args: Record<string, unknown>): EvalShellCommand {
  */
 export async function runEvalShell(args: unknown, options: EvalShellBridgeOptions): Promise<EvalShellResult> {
 	if (!isRecord(args)) throw new ToolError("sh() expects a command string or an argv list");
-	const { command, intercepted } = evalShellCommand(args);
+	const { command, argv } = evalShellCommand(args);
 	const { timeout } = args;
 	if (timeout !== undefined && (typeof timeout !== "number" || !(timeout >= 0))) {
 		throw new ToolError("sh() timeout must be a non-negative number of seconds");
@@ -113,11 +113,12 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	// Same redirect-to-dedicated-tool guidance the bash tool gives; surfaces as a ShellError.
 	const interception = bashInterception(
 		session.settings,
-		intercepted,
-		extractLeadingCdTarget(intercepted)?.rest ?? intercepted,
+		command,
+		argv ? command : (extractLeadingCdTarget(command)?.rest ?? command),
 		undefined,
 		toolContext?.toolNames ?? [],
 		new Set(names),
+		argv,
 	);
 	if (interception) {
 		options.emitStatus?.({ op: "run", cmd: command, code: 1, output: interception, hasError: true });

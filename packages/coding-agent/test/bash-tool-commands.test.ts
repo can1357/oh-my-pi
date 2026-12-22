@@ -553,6 +553,13 @@ describe("eval sh() bash interceptor (#20033)", () => {
 		expect(result.output).not.toContain("content");
 	});
 
+	it("does not interpret commands inside a literal argv payload", async () => {
+		const body = "body=Intro\ncat README.md; cat f.txt";
+		const result = await runEvalShell({ argv: ["printf", "%s", body] }, { session: interceptedSession(true) });
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toBe(body);
+	});
+
 	it("refuses an argv list whose quoted flag matches a rule", async () => {
 		const session = bashSession([], {
 			settings: Settings.isolated({ "bashInterceptor.enabled": true }),
