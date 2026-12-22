@@ -50,10 +50,10 @@ export function applyTextEditsToString(content: string, edits: TextEdit[]): stri
 	return lines.join("\n");
 }
 
-function comparePosition(a: Position, b: Position): number {
+export function comparePosition(a: Position, b: Position): number {
 	return a.line === b.line ? a.character - b.character : a.line - b.line;
 }
-function positionsEqual(a: Position, b: Position): boolean {
+export function positionsEqual(a: Position, b: Position): boolean {
 	return a.line === b.line && a.character === b.character;
 }
 
@@ -61,7 +61,7 @@ function rangesEqual(a: Range, b: Range): boolean {
 	return positionsEqual(a.start, b.start) && positionsEqual(a.end, b.end);
 }
 
-function isEmptyRange(range: Range): boolean {
+export function isEmptyRange(range: Range): boolean {
 	return positionsEqual(range.start, range.end);
 }
 
