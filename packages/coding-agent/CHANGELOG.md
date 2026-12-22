@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A subagent that sends `wait` together with a command that finishes right away no longer blocks for up to 4 minutes on its parent, or shows up as blocked on it ([#23832](https://github.com/can1357/oh-my-pi/pull/23832) by [@rootdarkarchon](https://github.com/rootdarkarchon)).
+
 ## [19.8.10] - 2026-12-22
 
 ### Added
