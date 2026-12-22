@@ -2786,7 +2786,9 @@ export class ExtensionRunner {
 	}
 
 	/**
-	 * Emit a `tool_call` event to every subscribed extension before the tool executes.
+	 * `tool_call` handlers can revise the input and contribute passive context before approval.
+	 * `tool_call_final` handlers can only veto dispatch after approval. Each sees its own copy
+	 * of the final event; the runner ignores all non-blocking results.
 	 *
 	 * Each handler is bounded by `extensionHandlers.toolCallTimeoutMs` (default
 	 * 30s). This matches the timeout policy already applied to `emitToolResult` and every

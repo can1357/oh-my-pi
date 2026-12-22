@@ -2410,6 +2410,27 @@ describe("ExtensionRunner", () => {
 			expect(executed).toEqual([]);
 		});
 
+		for (const change of ["session", "working directory", "input"]) {
+			it(`blocks dispatch when the ${change} changes during the final tool check`, async () => {
+				const input = { command: "echo revised" };
+				const runner = bareRunner([
+					inlineExtension("rewrite", { tool_call: () => ({ input }) }),
+					inlineExtension("review", {
+						tool_call_final: async () => {
+							if (change === "session") await sessionManager.newSession();
+							else if (change === "working directory") await sessionManager.moveTo(tempDir.path());
+							else input.command = "echo changed";
+						},
+					}),
+				]);
+				const executed: unknown[] = [];
+				await expect(
+					exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
+				).rejects.toThrow(/input, session or working directory changed during the final tool check/i);
+				expect(executed).toEqual([]);
+			});
+		}
+
 		it("blocks dispatch if the final handler fails", async () => {
 			const { runner } = await setup({
 				"veto.ts": ext(`pi.on("tool_call_final", () => { throw new Error("review unavailable"); });`),

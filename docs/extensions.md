@@ -801,6 +801,7 @@ and `/new`. Commands retain their explicit prefill and session-transition action
 - `tool_call` (pre-exec, may block, revise the tool's execution `input`, or return passive `additionalContext`; for model-issued calls it fires at arg-prep time in the agent loop, so a revision is revalidated and seen by the batch's effect ordering, execution events, the persisted assistant message, and the approval gate alike; passive context from non-blocking handlers is delivered after the batch's tool results in assistant call order, before the next provider request)
 - `tool_result` (post-exec, may patch content/details/isError or return passive `additionalContext`; result context is delivered outside the tool output even when `event.isError` is true, so a failure-specific handler can guide the next model step)
 - `tool_call_final` (veto only, after input rewrites and host approval, before dispatch). A handler may return `{ block: true, reason }` but cannot revise the call or grant permission. Each handler receives its own copy of the effective `input` with named secrets masked, the call IDs, `toolName`, `approvalMode` and `masked`. Calls denied earlier never reach this event. Registering it disables speculative task launch. Check `pi.supportsFinalToolCall` before relying on this event on older hosts.
+  - The check covers the arguments OMP hands to the registered tool. If an extension replaces a built-in tool and delegates to the original through `ctx.invokeTool`, OMP does not run `tool_call_final` again on the arguments the replacement passes to the built-in.
 - `tool_execution_start` / `tool_execution_update` / `tool_execution_end` (observability)
 - `tool_approval_requested` / `tool_approval_resolved` (emitted only when an approval handler is registered and a tool call waits for approval: by `wrapper.ts` for the interactive gate, and by the ACP permission gate while `session/request_permission` is pending, without awaiting handlers before the client dialog opens or before an approved call runs; see [Answering tool approvals](#answering-tool-approvals))
 
@@ -1724,7 +1725,7 @@ Nodes are drawn by the terminal and by Tern. Rows objects are drawn by the termi
 ## Constraints and pitfalls
 
 - Session actions are unavailable during extension load; registration methods, `getFlag`, and `exec` are available.
-- `tool_call` errors and timeouts block execution (fail-closed). Its budget is `extensionHandlers.toolCallTimeoutMs` (default 30,000 ms), paused during extension UI waits.
+- If a `tool_call` or `tool_call_final` handler throws or times out, OMP blocks execution. Each handler gets `extensionHandlers.toolCallTimeoutMs` (default 30,000 ms), paused during extension UI waits.
 - Most dispatched handlers have a 30-second budget; `session_shutdown` handlers run concurrently with a 2-second budget. Timing out stops waiting and cancels handler UI, but cannot undo arbitrary extension side effects.
 - Command name conflicts with built-ins are skipped with diagnostics.
 - Reserved shortcuts are ignored (`ctrl+c`, `ctrl+d`, `ctrl+z`, `ctrl+k`, `ctrl+p`, `ctrl+l`, `ctrl+o`, `ctrl+t`, `ctrl+g`, `ctrl+q`, `alt+m`, `shift+tab`, `shift+ctrl+p`, `alt+enter`, `escape`, `enter`); `getShortcutConflict` reports them as `reserved`.

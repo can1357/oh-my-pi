@@ -698,7 +698,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					cwd !== this.runner.cwd ||
 					snapshot !== JSON.stringify(approvalArgs(privateParams, context))
 				) {
-					throw new Error("Tool input or session changed during approval");
+					throw new Error("Tool input, session or working directory changed during the final tool check");
 				}
 			} catch (error) {
 				cancelPreflight();
