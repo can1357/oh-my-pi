@@ -26,18 +26,18 @@ import {
 	parseAzureDeploymentNameMap,
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { openOpenAIResponsesCompactionEventStream } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { ResponsesWebSocketTransportError } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
+import {
+	extendOpenAIWirePrefix,
+	freezeOpenAIWirePrefix,
+	type OpenAIWirePrefix,
+} from "@oh-my-pi/pi-ai/providers/openai-wire-prefix";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
-import {
-	applyCodexResidencyHeader,
-	CODEX_BASE_URL,
-	codexRoutingHint,
-	getCodexAccountId,
-	OPENAI_HEADER_VALUES,
-	OPENAI_HEADERS,
-} from "@oh-my-pi/pi-catalog/wire/codex";
+import { applyCodexRequestHeaders, CODEX_BASE_URL, OPENAI_HEADER_VALUES } from "@oh-my-pi/pi-catalog/wire/codex";
 import { $env, isUnexpectedSocketCloseMessage, logger, ptree, stringifyJson, toError } from "@oh-my-pi/pi-utils";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
@@ -82,10 +82,12 @@ export interface ResponsesCompactionUsage {
 
 /** Provider-ready Responses body and local state needed for V2 compaction. */
 export interface CompactionV2Request {
-	body: OpenAICodexCompactionBody;
-	input: unknown[];
-	/** Serialized user-written turns to keep next to the compaction item; defaults to `input`. */
-	retainedUserItems: unknown[];
+	/** Shallowly frozen prefix snapshot extended with `compaction_trigger` at send time. */
+	readonly prefix: OpenAIWirePrefix;
+	/** Resolved once at request construction so body shape, headers, and WS pool key always agree. */
+	readonly responsesLite: boolean;
+	/** Serialized user-written turns to keep next to the compaction item; defaults to `prefix.input`. */
+	retainedUserItems: readonly unknown[];
 	retainedMessageBudget: number;
 	sessionId?: string;
 	promptCacheKey?: string;
@@ -151,6 +153,37 @@ export function isOpenAiRemoteCompactionApi(api: Api | undefined): boolean {
 function shouldUseCodexProviderTransport(model: Model): model is Model<"openai-codex-responses"> {
 	return (
 		model.api === "openai-codex-responses" &&
+		model.remoteCompaction?.v2Endpoint === undefined &&
+		model.remoteCompaction?.streamingEndpoint === undefined
+	);
+}
+
+/**
+ * True when any serialized Responses input item carries an image or file block.
+ * OpenAI encodes tool/user images differently between WebSocket and HTTP, so
+ * replaying a post-send WS drop over HTTP would bust the cached prefix when
+ * images are present; text-only histories replay over HTTP cleanly for UX.
+ */
+function compactionInputHasBinaryMedia(input: unknown): boolean {
+	if (!Array.isArray(input)) return false;
+	for (const item of input) {
+		if (item === null || typeof item !== "object") continue;
+		const record = item as Record<string, unknown>;
+		const type = record.type;
+		if (type === "input_image" || type === "input_file") return true;
+		if (Array.isArray(record.content) && compactionInputHasBinaryMedia(record.content)) return true;
+		if (Array.isArray(record.output) && compactionInputHasBinaryMedia(record.output)) return true;
+	}
+	return false;
+}
+
+function shouldUseOpenAIResponsesWebSocketTransport(model: Model): model is Model<"openai-responses"> {
+	return (
+		model.api === "openai-responses" &&
+		compactionV2Api(model) === "openai-responses" &&
+		model.provider !== "stencil" &&
+		model.provider !== "openai-codex" &&
+		!isBedrockOpenAIUrl(model.baseUrl) &&
 		model.remoteCompaction?.v2Endpoint === undefined &&
 		model.remoteCompaction?.streamingEndpoint === undefined
 	);
@@ -234,7 +267,8 @@ export function buildCompactionV2Request(
 	},
 ): CompactionV2Request {
 	const body: OpenAICodexCompactionBody = { ...turnBody };
-	if (compactionUsesResponsesLite(model)) {
+	const responsesLite = compactionUsesResponsesLite(model);
+	if (responsesLite) {
 		const reasoning = isRecord(body.reasoning) ? body.reasoning : {};
 		body.reasoning = { ...reasoning, context: "all_turns" };
 		const include = Array.isArray(body.include) ? body.include : [];
@@ -242,13 +276,17 @@ export function buildCompactionV2Request(
 			? include
 			: [...include, "reasoning.encrypted_content"];
 		applyCodexResponsesLiteShape(body);
-	} else {
+	} else if (
+		model.api !== "openai-responses" ||
+		compactionV2Api(model) !== "openai-responses" ||
+		model.provider === "openai-codex"
+	) {
 		moveCodexInstructionsToInput(body);
 	}
-	return buildCompactionV2RequestFromBody(model, body, options);
+	return buildCompactionV2RequestFromBody(model, body, { ...options, responsesLite });
 }
 
-/** Wrap a body built by the normal Codex serializer for V2 compaction transport. */
+/** Wrap a body built by the normal serializer into a frozen prefix snapshot for V2 compaction transport. */
 export function buildCompactionV2RequestFromBody(
 	model: Model,
 	body: OpenAICodexCompactionBody,
@@ -257,16 +295,27 @@ export function buildCompactionV2RequestFromBody(
 		promptCacheKey?: string;
 		retainedMessageBudget?: number;
 		retainedUserItems?: unknown[];
+		responsesLite?: boolean;
 	},
 ): CompactionV2Request {
 	const input = Array.isArray(body.input) ? body.input : [];
+	const resolvedBody: OpenAICodexCompactionBody = { ...body, model: resolveCompactionV2Model(model), input };
+	const prefix = freezeOpenAIWirePrefix(resolvedBody);
 	return {
-		body: { ...body, model: resolveCompactionV2Model(model), input },
-		input,
-		retainedUserItems: options?.retainedUserItems ?? input,
+		prefix,
+		responsesLite: options?.responsesLite ?? compactionUsesResponsesLite(model),
+		retainedUserItems: options?.retainedUserItems ?? prefix.input,
 		retainedMessageBudget: resolveCompactionV2RetainedMessageBudget(options?.retainedMessageBudget),
 		sessionId: options?.sessionId,
 		promptCacheKey: options?.promptCacheKey,
+	};
+}
+
+/** Return a new compaction request with trimmed input items on a new frozen prefix snapshot. */
+export function withCompactionV2TrimmedInput(request: CompactionV2Request, input: unknown[]): CompactionV2Request {
+	return {
+		...request,
+		prefix: freezeOpenAIWirePrefix({ ...request.prefix.root, input }),
 	};
 }
 
@@ -288,6 +337,7 @@ export async function requestCompactionV2Streaming(
 		codexCompaction?: CodexCompactionContext;
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
+		isolateCompactionTransport?: boolean;
 	},
 ): Promise<CompactionV2Response> {
 	model = await withResolvedHeaders(model, signal);
@@ -332,6 +382,9 @@ export async function requestCompactionV2Streaming(
 				codexCompaction: options?.codexCompaction,
 				preferWebsockets: options?.preferWebsockets,
 				codexAccessPrograms: options?.codexAccessPrograms,
+				isolateCompactionTransport: options?.isolateCompactionTransport === true,
+				callerSignal: signal,
+				timeoutMs: options?.timeoutMs,
 			});
 		} catch (err) {
 			const error = toError(err);
@@ -364,25 +417,24 @@ async function attemptCompactionV2Streaming(
 	fetchImpl: FetchImpl,
 	signal: AbortSignal | undefined,
 	options: {
-		codexMetadata?: OpenAICodexCompatibilityMetadata;
-		providerSessionState?: Map<string, ProviderSessionState>;
-		codexCompaction?: CodexCompactionContext;
-		preferWebsockets?: boolean;
-		codexAccessPrograms?: boolean;
+		codexMetadata: OpenAICodexCompatibilityMetadata | undefined;
+		providerSessionState: Map<string, ProviderSessionState> | undefined;
+		codexCompaction: CodexCompactionContext | undefined;
+		preferWebsockets: boolean | undefined;
+		codexAccessPrograms: boolean | undefined;
+		isolateCompactionTransport: boolean;
+		callerSignal: AbortSignal | undefined;
+		timeoutMs: number | undefined;
 	},
 ): Promise<CompactionV2Response> {
-	// Faithful to Codex: append the compaction trigger as the final input item
-	// of an otherwise-normal Responses request. `store` remains false —
-	// compaction must never persist a server-side response object.
-	const body: OpenAICodexCompactionBody = {
-		...request.body,
-		input: [...request.input, COMPACTION_TRIGGER_ITEM],
+	// Faithful to Codex: extend the frozen prefix node with the compaction trigger
+	// leaf. `store` remains false — compaction must never persist a server-side
+	// response object, and the frozen prefix root is never mutated in place.
+	const body = extendOpenAIWirePrefix<OpenAICodexCompactionBody>(request.prefix, [COMPACTION_TRIGGER_ITEM], {
 		store: false,
 		stream: true,
-	};
-	if (options.codexMetadata) {
-		body.client_metadata = options.codexMetadata.clientMetadata;
-	}
+		...(options.codexMetadata ? { client_metadata: options.codexMetadata.clientMetadata } : {}),
+	});
 
 	if (shouldUseCodexProviderTransport(model)) {
 		// The native transport is only needed when sending a Codex compaction request.
@@ -395,7 +447,8 @@ async function attemptCompactionV2Streaming(
 			providerSessionState: options.providerSessionState,
 			preferWebsockets: options.preferWebsockets,
 			codexAccessPrograms: options.codexAccessPrograms,
-			responsesLite: compactionUsesResponsesLite(model),
+			responsesLite: request.responsesLite,
+			isolateCompactionTransport: options.isolateCompactionTransport,
 			codexCompaction: createOpenAICodexCompactionRequestContext({
 				context: options.codexCompaction,
 				implementation: "responses_compaction_v2",
@@ -404,9 +457,46 @@ async function attemptCompactionV2Streaming(
 		return collectCompactionV2Events(eventStream, request);
 	}
 
+	const headers = buildCompactionV2Headers(model, apiKey, request, options.codexMetadata);
+	if (shouldUseOpenAIResponsesWebSocketTransport(model)) {
+		const eventStream = await openOpenAIResponsesCompactionEventStream(model, body, {
+			endpoint,
+			headers,
+			sessionId: request.sessionId,
+			providerSessionState: options.providerSessionState,
+			preferWebsockets: options.preferWebsockets,
+			signal,
+			callerSignal: options.callerSignal,
+			timeoutMs: options.timeoutMs,
+		});
+		if (eventStream) {
+			try {
+				return await collectCompactionV2Events(eventStream, request);
+			} catch (error) {
+				if (
+					error instanceof ResponsesWebSocketTransportError &&
+					!signal?.aborted &&
+					!options.callerSignal?.aborted &&
+					!compactionInputHasBinaryMedia(body.input)
+				) {
+					logger.warn(
+						"OpenAI Responses V2 compaction WebSocket dropped mid-stream; replaying over HTTP (no images in history)",
+						{
+							model: model.id,
+							provider: model.provider,
+							error: error.message,
+						},
+					);
+				} else {
+					throw error;
+				}
+			}
+		}
+	}
+
 	const response = await fetchImpl(endpoint, {
 		method: "POST",
-		headers: buildCompactionV2Headers(model, apiKey, request, options.codexMetadata),
+		headers,
 		body: stringifyJson(withCodexRoutingFieldsFirst(body)),
 		signal,
 	});
@@ -476,21 +566,13 @@ function buildCompactionV2Headers(
 					).headers,
 				};
 	if (api === "openai-codex-responses" || model.provider === "openai-codex") {
-		const accountId = getCodexAccountId(apiKey);
-		if (accountId) {
-			headers[OPENAI_HEADERS.ACCOUNT_ID] = accountId;
-		}
-		applyCodexResidencyHeader(headers, apiKey);
-		if (routingSessionId) {
-			headers[OPENAI_HEADERS.SESSION_ID] = routingSessionId;
-			headers["x-client-request-id"] = routingSessionId;
-		}
-		headers[OPENAI_HEADERS.ORIGINATOR] = OPENAI_HEADER_VALUES.ORIGINATOR_CODEX;
-		headers[OPENAI_HEADERS.CODEX_BETA_FEATURES] = OPENAI_HEADER_VALUES.REMOTE_COMPACTION_V2;
-		headers[OPENAI_HEADERS.ROUTING_HINT] = codexRoutingHint(request.body.model, undefined);
-		if (compactionUsesResponsesLite(model)) {
-			headers[OPENAI_HEADERS.RESPONSES_LITE] = "true";
-		}
+		applyCodexRequestHeaders(headers, {
+			accessToken: apiKey,
+			sessionId: routingSessionId,
+			routing: { model: request.prefix.modelId },
+			betaFeature: OPENAI_HEADER_VALUES.REMOTE_COMPACTION_V2,
+			responsesLite: request.responsesLite,
+		});
 	}
 	if (codexMetadata) Object.assign(headers, codexMetadata.headers);
 
@@ -698,6 +780,8 @@ function formatCompactionV2Failure(event: Record<string, unknown>, type: string)
 }
 
 function isRetryableCompactionError(error: Error): boolean {
+	// Post-send WebSocket failures must not silently replay over HTTP.
+	if (error instanceof ResponsesWebSocketTransportError) return false;
 	// The gateway's synthetic auth_unavailable is an HTTP 503, but the
 	// captured response cause classifies it as auth. Let provider fallback run
 	// immediately instead of spending the transient retry budget.
@@ -730,7 +814,7 @@ function isRetryableCompactionError(error: Error): boolean {
 
 /** Build Codex-style V2 replacement history from retention candidates plus compaction output. */
 export function buildCompactionV2ReplacementHistory(
-	input: unknown[],
+	input: readonly unknown[],
 	compactionItem: Record<string, unknown>,
 	retainedMessageBudget = V2_RETAINED_MESSAGE_TOKEN_BUDGET,
 ): { replacementHistory: Array<Record<string, unknown>>; retainedImageCount: number } {

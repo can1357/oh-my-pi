@@ -217,6 +217,28 @@ describe("InputController keybinding setup", () => {
 		expect(handled).toBe(stage === "composer" ? 1 : 0);
 	});
 
+	it("gives Tab to an open aside only on an empty draft, and to file completion otherwise", async () => {
+		const { editor, fn, press } = wired();
+		const getSuggestions = vi.fn(async () => null);
+		editor.setAutocomplete({
+			getSuggestions,
+			applyCompletion: (lines, cursorLine, cursorCol) => ({ lines, cursorLine, cursorCol }),
+		});
+		const tabCompletes = async (): Promise<boolean> => {
+			getSuggestions.mockClear();
+			press("tab");
+			// The composer asks its provider one microtask after the key.
+			await Promise.resolve();
+			await Promise.resolve();
+			return getSuggestions.mock.calls.length > 0;
+		};
+		expect(await tabCompletes()).toBe(true);
+		fn.handleBtwTabKey.mockReturnValue(true);
+		expect(await tabCompletes()).toBe(false);
+		editor.setText("src/");
+		expect(await tabCompletes()).toBe(true);
+	});
+
 	it("opens inline follow-up only with an empty focused editor and a ready BTW answer", () => {
 		const { editor, fn, press, setFocused } = wired();
 		expect(press("f")).toBe("unhandled");

@@ -91,6 +91,11 @@ export interface BashExecutorOptions {
 	backgroundJobs?: ShellJobLaunch;
 	onChunk?: (chunk: string) => void;
 	/**
+	 * Receives every output chunk as the command wrote it, unthrottled and with its escape
+	 * sequences ({@link onChunk} gets sanitized text). Only inline images are removed.
+	 */
+	onRawChunk?: (chunk: string) => void;
+	/**
 	 * Receives the sink's current inline view ({@link OutputSink.preview}: the
 	 * body the final result will carry so far) at the `onChunk` cadence. Use it
 	 * for live previews instead of re-buffering `onChunk` chunks.
@@ -381,14 +386,13 @@ export interface DirenvPreflightOptions {
 	/** `bash.direnv` setting — `"off"` skips the load entirely. */
 	direnvSetting: "auto" | "off";
 	/** Shell wrapper prefix (profiler/strace) to place *after* the unset prefix,
-	 *  matching `executeBash`'s ordering. Backends that apply their own shell
-	 *  wrapping (ACP `wrapShellLineForClientTerminal`) omit this. */
+	 *  matching `executeBash`'s ordering. */
 	commandPrefix?: string | undefined;
 }
 
 /**
  * Load the repo's direnv/devenv env and fold it into a `(command, env)` pair so
- * every bash backend (one-shot `executeBash`, ACP client terminal, PTY) exposes
+ * every bash backend (one-shot `executeBash`, PTY) exposes
  * the same devenv tools. Encapsulates: load the diff, merge `set` under the
  * caller's overlay (caller wins), and prepend a regex-gated `unset -v` for
  * variables the `.envrc` removes (skipping any the caller re-supplied).
@@ -979,13 +983,18 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const enqueueChunk = (chunk: string) => {
 		if (!acceptingChunks) return;
 		const clean = graphics.push(chunk);
-		if (clean) sink.push(clean);
+		if (!clean) return;
+		options?.onRawChunk?.(clean);
+		sink.push(clean);
 	};
 	const dump = async (notice?: string): Promise<OutputSummary & { images?: ImageContent[] }> => {
 		if (!graphicsFinished) {
 			graphicsFinished = true;
 			const tail = graphics.finish();
-			if (tail) sink.push(tail);
+			if (tail) {
+				options?.onRawChunk?.(tail);
+				sink.push(tail);
+			}
 			decodedImages = await graphics.images();
 		}
 		const summary = await sink.dump(notice);
