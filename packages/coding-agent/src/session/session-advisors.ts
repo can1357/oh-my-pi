@@ -2279,23 +2279,6 @@ export class SessionAdvisors {
 			return;
 		}
 		if (this.#host.isRetryFallbackSelectorSuppressed(originalSelector)) return;
-		// The fallback walk this batch already left is not a fresh chance: its
-		// failure was not the cooldown's, so re-entering it mid-batch only re-runs
-		// the same failed request while the next `onTurnError` resets the
-		// runtime's consecutive-failure budget. The walk set clears only when the
-		// batch ends, so the primary still rejoins on a later batch.
-		// Keyed the way #recoverAdvisorTurn recorded the left model: the level
-		// it ran at when the hop left it, not the level a restore would apply.
-		const primaryModelForWalk =
-			resolveModelOverride([originalSelector.raw], this.#host.modelRegistry, this.#host.settings).model ??
-			this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
-		if (
-			primaryModelForWalk &&
-			advisor.retryFallbackWalkTried.has(
-				this.#advisorFallbackWalkKey(primaryModelForWalk, fallback.originalThinkingLevel),
-			)
-		)
-			return;
 		const resolvedPrimary = resolveModelOverride(
 			[originalSelector.raw],
 			this.#host.modelRegistry,
@@ -2303,7 +2286,13 @@ export class SessionAdvisors {
 		);
 		const primaryModel =
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
-		if (!primaryModel || !this.#canReplayAdvisorHistory(advisor, primaryModel)) return;
+		if (!primaryModel) return;
+		if (
+			advisor.retryFallbackWalkTried.size > 0 &&
+			advisor.retryFallbackWalkTried.has(this.#advisorFallbackWalkKey(primaryModel, fallback.originalThinkingLevel))
+		)
+			return;
+		if (!this.#canReplayAdvisorHistory(advisor, primaryModel)) return;
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, advisor.providerSessionId, { signal });
 		if (!apiKey) return;
 		signal.throwIfAborted();
@@ -2459,6 +2448,10 @@ export class SessionAdvisors {
 		// The request shape this hop leaves. Captured before any swap so the
 		// applied candidate's thinking level cannot leak into the key.
 		const leftKey = this.#advisorFallbackWalkKey(currentModel, advisor.thinkingLevel);
+		const fallbackPrimarySelector =
+			advisor.retryFallback !== undefined
+				? parseRetryFallbackSelector(advisor.retryFallback.originalSelector, this.#host.modelRegistry)
+				: undefined;
 		for (const role of chainKeys) {
 			for (const selector of this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
 				if (this.#host.isRetryFallbackSelectorSuppressed(selector)) continue;
@@ -2475,31 +2468,16 @@ export class SessionAdvisors {
 					selector.thinkingLevel === AUTO_THINKING
 						? automaticThinkingLevel(candidate, this.#autoAdvisorThinkingLevel())
 						: (selector.thinkingLevel ?? originalThinkingLevel);
-				// A model this batch already left is not a fresh chance: its failure
-				// was not the cooldown's, so re-entering it only re-runs the same
-				// failed request while the switch resets the failure budget.
-				// Re-entering the fallback's own primary at the level it was
-				// recorded at (the level it ran at when the hop left it) is not a
-				// fresh chance either: the hop already collapsed the advisor's
-				// thinking level onto the fallback's, so the request the primary
-				// would run at is the one recorded, not the current level.
-				const fallbackPrimarySelector =
-					advisor.retryFallback !== undefined
-						? parseRetryFallbackSelector(advisor.retryFallback.originalSelector, this.#host.modelRegistry)
-						: undefined;
 				if (
-					advisor.retryFallbackWalkTried.has(this.#advisorFallbackWalkKey(candidate, requestedThinkingLevel)) ||
-					// A bare entry inherits the collapsed level, so the recorded
-					// level is the one that identifies the already-tried request.
-					// An explicit `:high`/`:auto` entry names its own level and is
-					// judged by the first clause alone.
-					(selector.thinkingLevel === undefined &&
-						fallbackPrimarySelector !== undefined &&
-						selector.provider === fallbackPrimarySelector.provider &&
-						selector.id === fallbackPrimarySelector.id &&
-						advisor.retryFallbackWalkTried.has(
-							this.#advisorFallbackWalkKey(candidate, advisor.retryFallback!.originalThinkingLevel),
-						))
+					advisor.retryFallbackWalkTried.size > 0 &&
+					(advisor.retryFallbackWalkTried.has(this.#advisorFallbackWalkKey(candidate, requestedThinkingLevel)) ||
+						(selector.thinkingLevel === undefined &&
+							fallbackPrimarySelector !== undefined &&
+							selector.provider === fallbackPrimarySelector.provider &&
+							selector.id === fallbackPrimarySelector.id &&
+							advisor.retryFallbackWalkTried.has(
+								this.#advisorFallbackWalkKey(candidate, advisor.retryFallback!.originalThinkingLevel),
+							)))
 				) {
 					continue;
 				}
