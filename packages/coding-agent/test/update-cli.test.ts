@@ -379,20 +379,30 @@ describe("update-cli package manager commands", () => {
 
 	it.skipIf(!miseBinary)("overrides per-tool release age during actual mise upgrade resolution", async () => {
 		const root = await makeTempDir();
-		const latest = {
-			tag_name: "v2.0.0",
+		// mise lists a release only when it has an asset. A dry run never downloads it.
+		const release = (tag: string, date: string) => ({
+			tag_name: tag,
 			draft: false,
 			prerelease: false,
-			created_at: "2026-09-09T00:00:00Z",
-			assets: [],
-		};
-		const releases = [latest, { ...latest, tag_name: "v1.0.0", created_at: "2020-01-01T00:00:00Z" }];
+			created_at: date,
+			published_at: date,
+			assets: [
+				{
+					name: "omp-linux-x64",
+					url: `https://example.invalid/${tag}/omp`,
+					browser_download_url: `https://example.invalid/${tag}/omp`,
+				},
+			],
+		});
+		// Newer than the 30-day rule below, while 1.0.0 is older, so only the override reaches 2.0.0.
+		const latest = release("v2.0.0", new Date().toISOString());
+		const releases = [latest, release("v1.0.0", "2020-01-01T00:00:00Z")];
 		using server = serveJson(pathname =>
 			pathname.endsWith("/releases/latest") ? latest : pathname.endsWith("/releases") ? releases : undefined,
 		);
 		await Bun.write(
 			path.join(root, "mise.toml"),
-			`[tools]\n"github:can1357/oh-my-pi" = { version = "1", minimum_release_age = "999y", api_url = "${server.url}" }\n`,
+			`[tools]\n"github:can1357/oh-my-pi" = { version = "1", minimum_release_age = "30d", api_url = "${server.url}" }\n`,
 		);
 		const env = { ...process.env, ...sandboxEnv(root) };
 		for (const dir of ["CACHE", "CONFIG", "DATA", "STATE"])
