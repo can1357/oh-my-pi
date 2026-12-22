@@ -402,6 +402,19 @@ describe("agent bridging across subagent workers", () => {
 		expect(worker.load).toBe(0);
 	});
 
+	it("names main's own ref of an agent a worker hands over, before the hand-over is done", async () => {
+		const { probe } = await startWorker();
+		await probe.open("Handed", {});
+		let handedOver: AgentRef | undefined;
+		await probe.adopt("Handed", {
+			onAdopting: agent => {
+				handedOver = agent;
+			},
+		});
+		expect(handedOver).toBe(AgentRegistry.global().get("Handed"));
+		expect(AgentLifecycleManager.global().has("Handed", handedOver)).toBe(true);
+	});
+
 	it("serves a worker the current global lifecycle after the one it booted under was disposed", async () => {
 		const first = AgentLifecycleManager.global();
 		const { worker, probe } = await startWorker();

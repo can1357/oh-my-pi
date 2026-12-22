@@ -37,7 +37,7 @@ import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.m
 import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-hint.md" with { type: "text" };
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { journalCompletion } from "../session/model-usage-journal";
 import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
 import type { ToolSession } from "../tools";
@@ -734,6 +734,10 @@ interface TemporaryArtifactHolds {
 	releaseResult: () => Promise<void>;
 	/** The agent, whose transcript (`<id>.jsonl`) lives there for as long as it can be revived. */
 	releaseAgent: () => Promise<void>;
+	/** Records the agent being handed to the lifecycle, which runs `releaseAgent` when it ends. */
+	handOver: (agent: AgentRef) => void;
+	/** `releaseAgent`, unless the lifecycle holds the agent handed to it. */
+	releaseUnadoptedAgent: () => Promise<void>;
 }
 
 /**
@@ -760,7 +764,20 @@ function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactHolds {
 			return removal ?? Promise.resolve();
 		};
 	};
-	return { releaseResult: holder(), releaseAgent: holder() };
+	const releaseAgent = holder();
+	let handedOver: AgentRef | undefined;
+	return {
+		releaseResult: holder(),
+		releaseAgent,
+		handOver: agent => {
+			handedOver = agent;
+		},
+		releaseUnadoptedAgent: async () => {
+			const agent = handedOver;
+			handedOver = undefined;
+			if (!agent || !AgentLifecycleManager.global().has(agent.id, agent)) await releaseAgent();
+		},
+	};
 }
 
 /**
@@ -1069,7 +1086,6 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
 	const temporaryHolds = lease.temporary ? holdTemporaryArtifacts(lease) : undefined;
-	let agentId: string | undefined;
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
 	let requiresRecoveryArtifacts = false;
@@ -1093,7 +1109,6 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			...request.identity,
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
 		});
-		agentId = id;
 		await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
 		baseOptions.onCleanupDeferred = completion => {
@@ -1103,7 +1118,10 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		baseOptions.promptCacheMember = promptCacheMember;
 		// A kept-alive agent's lifecycle calls this when it finally releases the agent (or at once when it
 		// does not keep it), so its transcript outlives the delivered result for as long as it can be revived.
-		if (temporaryHolds) baseOptions.onRelease = temporaryHolds.releaseAgent;
+		if (temporaryHolds) {
+			baseOptions.onRelease = temporaryHolds.releaseAgent;
+			baseOptions.onAdopting = temporaryHolds.handOver;
+		}
 		baseOptions.planReference = await loadPlanReference(request, policy);
 		let isolationContext: IsolationContext | null = null;
 		if (policy.isIsolated) {
@@ -1226,10 +1244,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		promptCacheMember?.leave();
 		if (temporaryHolds) {
 			// Only an agent the lifecycle adopted still holds the lease; it releases it with the agent.
-			// For a refused launch, `has` answers for the agent holding the id, not for this launch.
-			if (agentId === undefined || settled?.refused || !AgentLifecycleManager.global().has(agentId)) {
-				await temporaryHolds.releaseAgent();
-			}
+			await temporaryHolds.releaseUnadoptedAgent();
 			const shouldRetainArtifacts =
 				request.detached === true ||
 				retainSalvagedArtifact ||

@@ -86,7 +86,10 @@ export interface AgentsProbe {
 	 * Adopt `id` into the main lifecycle with a reviver that builds a fresh session here; with
 	 * `holdRelease` its release hook, with `holdRevive` its reviver, waits for {@link releaseTeardown}.
 	 */
-	adopt(id: string, options?: { holdRelease?: boolean; holdRevive?: boolean }): Promise<void>;
+	adopt(
+		id: string,
+		options?: { holdRelease?: boolean; holdRevive?: boolean; onAdopting?: (agent: AgentRef) => void },
+	): Promise<void>;
 	/** Release `id` through the worker's lifecycle proxy; resolves once its release hook has run. */
 	release(id: string): Promise<boolean>;
 	/** Held disposes, release hooks and revives waiting for {@link releaseTeardown}. */
@@ -298,6 +301,7 @@ const probe: AgentsProbe = {
 		const registry = AgentRegistry.global();
 		const ref = registry.get(id);
 		if (!ref) throw new Error(`no ref ${id}`);
+		options?.onAdopting?.(ref);
 		AgentLifecycleManager.global().adopt(
 			id,
 			{

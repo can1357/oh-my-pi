@@ -715,6 +715,7 @@ describe("structured subagent artifacts and results", () => {
 					sessionFile: transcript,
 					status: "parked",
 				});
+				options.onAdopting?.(ref);
 				AgentLifecycleManager.global().adopt(options.id, { idleTtlMs: 0, onRelease: options.onRelease }, ref);
 				return { ...result(), id: options.id };
 			});
@@ -735,12 +736,21 @@ describe("structured subagent artifacts and results", () => {
 		}
 	});
 
-	it("removes the temporary lease of a launch refused because another agent holds its id", async () => {
+	it.each<[string, (Partial<SingleResult> & { handedOver?: boolean }) | Error]>([
+		["was refused the id", { error: "id in use", refused: true }],
+		["was cancelled before it checked the id", { error: "Cancelled before start", aborted: true }],
+		["threw", new Error("launch failed")],
+		["lost the id before its adoption", { exitCode: 0, handedOver: true }],
+	])("removes the temporary lease of a launch that %s while another agent holds it", async (_name, outcome) => {
 		AgentRegistry.resetGlobalForTests();
 		AgentLifecycleManager.resetGlobalForTests();
 		try {
 			mockDiscovery();
+			let id = "";
+			let artifactsDir = "";
 			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				id = options.id;
+				artifactsDir = options.artifactsDir!;
 				const holder = AgentRegistry.global().register({
 					id: options.id,
 					displayName: "holder",
@@ -749,13 +759,17 @@ describe("structured subagent artifacts and results", () => {
 					status: "parked",
 				});
 				AgentLifecycleManager.global().adopt(options.id, { idleTtlMs: 0 }, holder);
-				return { ...result(), id: options.id, exitCode: 1, error: "id in use", refused: true };
+				if (outcome instanceof Error) throw outcome;
+				if (outcome.handedOver) options.onAdopting?.({ ...holder });
+				return { ...result(), id: options.id, exitCode: 1, ...outcome };
 			});
 
-			const settled = await settle({ retainArtifacts: false });
+			const settled = settle({ retainArtifacts: false });
+			if (outcome instanceof Error) await expect(settled).rejects.toThrow(outcome.message);
+			else await settled;
 
-			expect(AgentLifecycleManager.global().has(settled.result.id)).toBe(true);
-			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+			expect(AgentLifecycleManager.global().has(id)).toBe(true);
+			await expect(fs.stat(artifactsDir)).rejects.toThrow();
 			expect(artifactsDirsFromRegistry()).toEqual([]);
 		} finally {
 			await AgentLifecycleManager.global().dispose();
