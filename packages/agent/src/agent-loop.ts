@@ -2245,7 +2245,11 @@ function openLiveSteering(
 			const userMessages: UserMessage[] = [];
 			for (const message of converted) {
 				if (message.role !== "user") return undefined;
-				if (typeof message.content !== "string" && message.content.some(part => part.type === "image")) {
+				// Media waits for the next request: its budgets (images, decoded audio) apply to the whole context there.
+				if (
+					typeof message.content !== "string" &&
+					message.content.some(part => part.type === "image" || part.type === "audio")
+				) {
 					return undefined;
 				}
 				userMessages.push(message);

@@ -6,6 +6,7 @@
 
 - Added `thinkingTitles` to show short live titles of what Claude is working on instead of thinking summaries.
 - Image generation and editing now work through Stencil with `xai/grok-imagine-image-2.0` and `xai/grok-imagine-image`, with up to five reference images.
+- `video_read` results can carry a `note` sent to the model after their frames, such as why the soundtrack is missing ([#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
 
 ### Changed
 
@@ -18,6 +19,8 @@
 - Fixed System One judgments a provider declined to answer being reported as malformed responses instead of refusals.
 - Fixed Claude Opus 5.6 and Sonnet 5.6 requests timing out during long thinking.
 - Fixed Claude Opus 5.6 and Sonnet 5.6 on Amazon Bedrock running at medium effort with thinking off.
+- Fixed MCP tool calls being rejected with "must match pattern" when the schema's `pattern` or `patternProperties` uses Unicode escapes such as `\p{L}` ([#23838](https://github.com/can1357/oh-my-pi/issues/23838)).
+- Neuralwatt usage reports show daily free energy with its last 14 days, subscription energy, API credits and this month's metered cost ([#23831](https://github.com/can1357/oh-my-pi/pull/23831) by [@dany-on-demand](https://github.com/dany-on-demand))
 
 ## [19.8.8] - 2026-12-21
 
