@@ -7,9 +7,9 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import { type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import { findNode } from "../src/ui/node-tree";
-import { useModeHarness } from "./helpers/ucodingagen28";
+import { useModeHarness } from "./helpers/tcodingagen19";
 
-const h = useModeHarness("pi-editor-area-focus-", 24);
+const h = useModeHarness({ terminal: { columns: 120, rows: 24 }, settingsOverrides: { "git.enabled": false } });
 afterEach(() => vi.restoreAllMocks());
 
 async function start(): Promise<void> {
