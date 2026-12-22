@@ -45,13 +45,11 @@ test.skipIf(process.platform === "win32")(
 test.skipIf(process.platform === "win32")(
 	"marketplace enable changes secure the lockfile without discarding secrets",
 	async () => {
-		const installPath = dir.join("cache", "plugins", "sample___omp-commit___1.0.0");
+		const installPath = dir.join("cache", name);
 		const version = "1.0.0";
 		const id = `${name}@sample`;
 		const time = "2026-01-01T00:00:00Z";
-		await Bun.write(`${installPath}/package.json`, JSON.stringify({ name, version }));
-		await fs.mkdir(dir.join("node_modules"));
-		await fs.symlink(installPath, dir.join("node_modules", name), "dir");
+		await Bun.write(dir.join("cache", name, "package.json"), JSON.stringify({ name, version }));
 		const installedRegistryPath = dir.join("installed_plugins.json");
 		await Bun.write(
 			installedRegistryPath,

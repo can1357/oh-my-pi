@@ -72,6 +72,30 @@ export function getPublishedCacheVersion(prefix: string, cachePath: string): str
 	return isValidVersionForCache(version) ? version : undefined;
 }
 
+/** Enumerate physical copies of the specified retired logical keys, not other versions. */
+export async function listPublishedCacheCopies(prefix: string, logicalKeys: ReadonlySet<string>): Promise<string[]> {
+	if (logicalKeys.size === 0) return [];
+	const cacheDir = path.dirname(prefix);
+	try {
+		const entries = await fs.readdir(cacheDir, { withFileTypes: true });
+		const copies: string[] = [];
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			const candidate = path.resolve(cacheDir, entry.name);
+			if (
+				getPublishedCacheVersion(prefix, candidate) !== undefined &&
+				logicalKeys.has(logicalCachePath(candidate))
+			) {
+				copies.push(candidate);
+			}
+		}
+		return copies;
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
+	}
+}
+
 function* generationPaths(logicalPath: string, entries: readonly nodeFs.Dirent[]): Iterable<string> {
 	const base = path.basename(logicalPath).toLowerCase();
 	for (const entry of entries) {
@@ -120,15 +144,20 @@ async function installDeclaredDependencies(dir: string, pluginName: string): Pro
 	}
 }
 
-/** Prepare a complete sibling before publishing it. Never move the prior copy out from under a reader. */
-export async function cachePlugin(
+export interface StagedPluginCache extends AsyncDisposable {
+	readonly logicalPath: string;
+	publish(): Promise<string>;
+}
+
+/** Prepare an unpublished sibling before taking the marketplace write lock. */
+export async function stagePluginCache(
 	sourcePath: string,
 	cacheDir: string,
 	marketplace: string,
 	pluginName: string,
 	version: string,
 	prepare?: (stagingPath: string) => Promise<void>,
-): Promise<string> {
+): Promise<StagedPluginCache> {
 	const logicalPath = getCachedPluginPath(cacheDir, marketplace, pluginName, version);
 	const stagingPrefix = path.join(cacheDir, ".stage-");
 	await fs.mkdir(cacheDir, { recursive: true });
@@ -139,33 +168,56 @@ export async function cachePlugin(
 		await installDeclaredDependencies(stagingPath, pluginName);
 		await prepare?.(stagingPath);
 		if (mode !== undefined) await fs.chmod(stagingPath, mode);
-
-		let occupied = (await lstatIfPresent(logicalPath)) !== undefined;
-		if (!occupied) {
-			for (const previous of generationPaths(logicalPath, await fs.readdir(cacheDir, { withFileTypes: true }))) {
-				if ((await lstatIfPresent(previous))?.isDirectory()) {
-					occupied = true;
-					break;
-				}
-			}
-		}
-		if (!occupied) {
-			try {
-				await fs.rename(stagingPath, logicalPath);
-				return logicalPath;
-			} catch (error) {
-				// A concurrent first install can publish at the legacy path first.
-				if (!hasFsCode(error, "EEXIST") && !hasFsCode(error, "ENOTEMPTY")) throw error;
-			}
-		}
-		const targetPath = `${logicalPath}@${stagingPath.slice(stagingPrefix.length)}`;
-		if (await lstatIfPresent(targetPath)) throw new Error(`Plugin cache generation exists: ${targetPath}`);
-		await fs.rename(stagingPath, targetPath);
-		return targetPath;
 	} catch (error) {
 		await fs.rm(stagingPath, { recursive: true, force: true }).catch(() => {});
 		throw error;
 	}
+
+	let published = false;
+	return {
+		logicalPath,
+		async publish() {
+			let occupied = (await lstatIfPresent(logicalPath)) !== undefined;
+			if (!occupied) {
+				for (const previous of generationPaths(logicalPath, await fs.readdir(cacheDir, { withFileTypes: true }))) {
+					if ((await lstatIfPresent(previous))?.isDirectory()) {
+						occupied = true;
+						break;
+					}
+				}
+			}
+			if (!occupied) {
+				try {
+					await fs.rename(stagingPath, logicalPath);
+					published = true;
+					return logicalPath;
+				} catch (error) {
+					if (!hasFsCode(error, "EEXIST") && !hasFsCode(error, "ENOTEMPTY")) throw error;
+				}
+			}
+			const targetPath = `${logicalPath}@${stagingPath.slice(stagingPrefix.length)}`;
+			if (await lstatIfPresent(targetPath)) throw new Error(`Plugin cache generation exists: ${targetPath}`);
+			await fs.rename(stagingPath, targetPath);
+			published = true;
+			return targetPath;
+		},
+		async [Symbol.asyncDispose]() {
+			if (!published) await fs.rm(stagingPath, { recursive: true, force: true }).catch(() => {});
+		},
+	};
+}
+
+/** Prepare and publish a cache copy without moving any prior copy. */
+export async function cachePlugin(
+	sourcePath: string,
+	cacheDir: string,
+	marketplace: string,
+	pluginName: string,
+	version: string,
+	prepare?: (stagingPath: string) => Promise<void>,
+): Promise<string> {
+	await using staged = await stagePluginCache(sourcePath, cacheDir, marketplace, pluginName, version, prepare);
+	return await staged.publish();
 }
 
 /** Synchronous check for any published copy of the exact key. */

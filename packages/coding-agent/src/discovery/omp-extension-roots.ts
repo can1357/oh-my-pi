@@ -364,14 +364,11 @@ async function listInstalledPluginRoots(ctx: LoadContext): Promise<InjectedRoot[
 			await Promise.all(marketplaceRoots.roots.map(root => realpathOrResolved(root.path))),
 		);
 		const installedRoots = await Promise.all(
-			plugins
-				// A selected runtime link can lead its registry. Its resources still belong to the marketplace provider.
-				.filter(plugin => plugin.marketplaceId === undefined)
-				.map(async plugin => ({
-					path: plugin.path,
-					scope: plugin.scope,
-					realpath: await realpathOrResolved(plugin.path),
-				})),
+			plugins.map(async plugin => ({
+				path: plugin.path,
+				scope: plugin.scope,
+				realpath: await realpathOrResolved(plugin.path),
+			})),
 		);
 		return installedRoots
 			.filter(root => !marketplaceRealpaths.has(root.realpath))

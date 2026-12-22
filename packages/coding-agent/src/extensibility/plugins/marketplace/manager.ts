@@ -6,23 +6,31 @@
  * the real `clearClaudePluginRootsCache` while tests supply a counter stub.
  */
 
-import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { hasFsCode, isEnoent, logger, pathIsWithin, stripWindowsExtendedLengthPathPrefix } from "@oh-my-pi/pi-utils";
+import { hasFsCode, isEnoent, logger, pathIsWithin, withFileLock } from "@oh-my-pi/pi-utils";
 import { expandTilde } from "../../../tools/path-utils";
-import { publishPluginDirectoryLink, samePluginDirectoryLink } from "../directory-link";
-import { normalizePluginRuntimeConfig, writePluginRuntimeConfig } from "../runtime-config";
-import type { PluginRuntimeConfig } from "../types";
 import {
-	cachePlugin,
+	assertPluginDirectoryLinkTarget,
+	isCaseAliasOfPluginDirectoryLink,
+	publishPluginDirectoryLink,
+	readPluginDirectoryLink,
+	samePluginDirectoryTarget,
+} from "../directory-link";
+import { normalizePluginRuntimeConfig, writePluginRuntimeConfig } from "../runtime-config";
+import type { PluginRuntimeConfig, PluginRuntimeState } from "../types";
+
+import {
 	getCachedPluginPath,
 	getCachedPluginPrefix,
 	getPublishedCacheVersion,
 	isValidVersionForCache,
+	listPublishedCacheCopies,
 	logicalCachePath,
+	type StagedPluginCache,
+	stagePluginCache,
 } from "./cache";
 import {
 	classifySource,
@@ -69,78 +77,10 @@ export function assertRuntimePackageName(name: string): string {
 	return name;
 }
 
-interface RegisteredRuntimeTarget {
-	target: string;
-	version: string;
-}
-
-// A mapped target is an exact project registry match outside the current profile's cache.
-type OwnedRuntimeNames = ReadonlyMap<string, RegisteredRuntimeTarget | undefined>;
-
-interface InstallPublication {
-	packageName: string;
-	version: string;
-	previousNames: OwnedRuntimeNames;
-	shared?: { scope: "user" | "project"; registryPath: string; previousNames: OwnedRuntimeNames };
-}
-
-async function lstatIfPresent(filePath: string): Promise<BigIntStats | undefined> {
-	try {
-		return await fs.lstat(filePath, { bigint: true });
-	} catch (error) {
-		if (isEnoent(error)) return undefined;
-		throw error;
-	}
-}
-
-function sameFile(a: BigIntStats | undefined, b: BigIntStats | undefined): boolean {
-	return a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
-}
-
-async function readRuntimeLink(linkPath: string): Promise<string | undefined> {
-	try {
-		const target = stripWindowsExtendedLengthPathPrefix(await fs.readlink(linkPath));
-		if (path.isAbsolute(target)) return path.resolve(target);
-		return path.resolve(await fs.realpath(path.dirname(linkPath)), target);
-	} catch (error) {
-		if (isEnoent(error) || hasFsCode(error, "EINVAL") || hasFsCode(error, "ENOTDIR")) return undefined;
-		throw error;
-	}
-}
-
-function runtimeTargetVersion(
-	prefix: string,
-	target: string,
-	registered?: RegisteredRuntimeTarget,
-): string | undefined {
-	if (registered) return target === registered.target ? registered.version : undefined;
-	return getPublishedCacheVersion(prefix, target);
-}
-
-function publishRuntimeBeforeRegistry(
-	entries: readonly InstalledPluginEntry[] | undefined,
-	previousNames: OwnedRuntimeNames,
-): boolean {
-	if (!entries?.length) return false;
-	if (process.platform !== "win32") return true;
-
-	// Ordinary Windows installs register first because replacing a junction unlinks it.
-	// Across profiles, keep the old registration until the junction switches: if it still
-	// points outside this cache after interruption, that exact registration authorizes retry.
-	for (const registered of previousNames.values()) {
-		if (
-			registered &&
-			entries.some(
-				entry =>
-					entry.scope === "project" &&
-					entry.version === registered.version &&
-					path.resolve(entry.installPath) === registered.target,
-			)
-		) {
-			return true;
-		}
-	}
-	return false;
+/** Runtime state captured when a plugin key is removed, carried to a renamed key. */
+interface RemovedRuntimeState {
+	state?: PluginRuntimeState;
+	settings?: Record<string, unknown>;
 }
 
 // ── Options ──────────────────────────────────────────────────────────────────
@@ -434,213 +374,220 @@ export class MarketplaceManager {
 		marketplace: string,
 		options?: { force?: boolean; scope?: "user" | "project" },
 	): Promise<void> {
-		const validation = await this.#validateInstall(name, marketplace, options);
-		if (validation.sourcePath !== undefined) {
-			await this.#prepareInstallPublication(validation, name, marketplace, validation.sourcePath);
-		}
-	}
-
-	async #prepareInstallPublication(
-		validation: InstallValidation,
-		name: string,
-		marketplace: string,
-		sourcePath: string,
-		upgradeOtherScope = false,
-	): Promise<InstallPublication> {
-		const { scope, registryPath, pluginId, instReg, existing, pluginEntry } = validation;
+		const { scope, registryPath, pluginId, existing, sourcePath, instReg, pluginEntry } = await this.#validateInstall(
+			name,
+			marketplace,
+			options,
+		);
+		// `installPlugin` also rejects a runtime package name another plugin owns, a resolved version
+		// that is unsafe as a cache path, and a cache path that case-collides with another installed
+		// plugin — but only after it has resolved the source. A source already on disk needs no clone
+		// and no write for those checks, so a preview of it raises the same errors in the same order.
+		// A source the install must fetch keeps its name and its version unknown until then.
+		if (sourcePath === undefined) return;
 		const packageName = await this.#resolvePluginPackageName(sourcePath, name);
+		const previousPackageNames = await this.#resolveInstalledPackageNames(existing ?? [], name);
+		await this.#assertRuntimePackageNameAvailable(scope, packageName, instReg, pluginId, previousPackageNames);
 		const version = (await this.#resolveCatalogVersion(pluginEntry, sourcePath)) ?? "0.0.0";
-		const prefix = getCachedPluginPrefix(this.#opts.pluginsCacheDir, marketplace, name);
-		const previousNames = await this.#ownedRuntimeNames(scope, existing ?? [], name, prefix, pluginId);
-		await this.#assertRuntimePackageNameAvailable(scope, packageName, instReg, pluginId, previousNames);
-		const logicalPath = getCachedPluginPath(this.#opts.pluginsCacheDir, marketplace, name, version);
-
-		const otherScope = scope === "user" ? "project" : "user";
-		const otherPath =
-			otherScope === "project" ? this.#opts.projectInstalledRegistryPath : this.#opts.installedRegistryPath;
-		const otherReg =
-			otherPath && otherPath !== registryPath ? await readInstalledPluginsRegistry(otherPath) : undefined;
-		this.#assertCachePathAvailable(logicalPath, pluginId, otherReg ? [instReg, otherReg] : [instReg]);
-		if (otherReg && otherPath) {
-			const installed = getInstalledPlugin(otherReg, pluginId) ?? [];
-			const entries = upgradeOtherScope ? installed : installed.filter(entry => entry.version === version);
-			if (entries.length > 0) {
-				const sharedNames = await this.#ownedRuntimeNames(otherScope, entries, name, prefix, pluginId);
-				await this.#assertRuntimePackageNameAvailable(otherScope, packageName, otherReg, pluginId, sharedNames);
-				return {
-					packageName,
-					version,
-					previousNames,
-					shared: { scope: otherScope, registryPath: otherPath, previousNames: sharedNames },
-				};
-			}
-		}
-		return { packageName, version, previousNames };
+		const prospectiveCachePath = getCachedPluginPath(this.#opts.pluginsCacheDir, marketplace, name, version);
+		const otherRegistryPath =
+			scope === "user" ? this.#opts.projectInstalledRegistryPath : this.#opts.installedRegistryPath;
+		const registriesToCheck =
+			otherRegistryPath && otherRegistryPath !== registryPath
+				? [instReg, await readInstalledPluginsRegistry(otherRegistryPath)]
+				: [instReg];
+		this.#assertCachePathAvailable(prospectiveCachePath, pluginId, registriesToCheck);
 	}
 
-	installPlugin(
+	async installPlugin(
 		name: string,
 		marketplace: string,
 		options?: { force?: boolean; scope?: "user" | "project" },
 	): Promise<InstalledPluginEntry> {
-		return this.#installPlugin(name, marketplace, options);
-	}
-
-	async #installPlugin(
-		name: string,
-		marketplace: string,
-		options: { force?: boolean; scope?: "user" | "project" } | undefined,
-		upgradeOtherScope = false,
-	): Promise<InstalledPluginEntry> {
 		const validation = await this.#validateInstall(name, marketplace, options);
-		const { scope, registryPath, catalog, marketplaceClonePath, pluginEntry, pluginId } = validation;
+		const { catalog, marketplaceClonePath, pluginEntry } = validation;
+		// Resolve remote sources before taking the cache lock.
 		const { dir: sourcePath, tempCloneRoot } = await resolvePluginSource(pluginEntry, {
 			marketplaceClonePath,
 			catalogMetadata: catalog.metadata,
 			tmpDir: os.tmpdir(),
 		});
-
-		let plan: InstallPublication;
-		let cachePath: string;
 		try {
-			const instReg = await readInstalledPluginsRegistry(registryPath);
-			const current = { ...validation, instReg, existing: getInstalledPlugin(instReg, pluginId) };
-			plan = await this.#prepareInstallPublication(current, name, marketplace, sourcePath, upgradeOtherScope);
-			cachePath = await cachePlugin(
+			const version = (await this.#resolveCatalogVersion(pluginEntry, sourcePath)) ?? "0.0.0";
+			const packageName = await this.#resolvePluginPackageName(sourcePath, name);
+			await using staged = await stagePluginCache(
 				sourcePath,
 				this.#opts.pluginsCacheDir,
 				marketplace,
 				name,
-				plan.version,
+				version,
 				async staging => {
 					await this.#writeEmbeddedLspConfig(pluginEntry, staging);
 					await this.#writeEmbeddedDapConfig(pluginEntry, staging);
 				},
+			);
+			return await this.#withCacheLock(() =>
+				this.#publishInstall(name, marketplace, validation, packageName, version, staged),
 			);
 		} finally {
 			if (tempCloneRoot) {
 				await fs.rm(tempCloneRoot, { recursive: true, force: true }).catch(() => {});
 			}
 		}
+	}
 
-		const { packageName, version, previousNames, shared } = plan;
-		const prefix = getCachedPluginPrefix(this.#opts.pluginsCacheDir, marketplace, name);
+	async #withCacheLock<T>(operation: () => Promise<T>): Promise<T> {
+		await fs.mkdir(this.#opts.pluginsCacheDir, { recursive: true });
+		const cacheRoot = await fs.realpath(this.#opts.pluginsCacheDir);
+		// All marketplace packages share whole-file registries and the project index.
+		return withFileLock(path.join(cacheRoot, ".marketplace"), operation);
+	}
+
+	async #publishInstall(
+		name: string,
+		marketplace: string,
+		{ force, scope, registryPath, pluginId }: InstallValidation,
+		packageName: string,
+		version: string,
+		staged: StagedPluginCache,
+	): Promise<InstalledPluginEntry> {
+		const targetReg = await readInstalledPluginsRegistry(registryPath);
+		const existing = getInstalledPlugin(targetReg, pluginId) ?? [];
+		if (existing.length > 0 && !force) {
+			throw new Error(`Plugin "${pluginId}" is already installed. Use force option to reinstall.`);
+		}
+
+		const otherScope: "user" | "project" = scope === "user" ? "project" : "user";
+		const otherRegistryPath =
+			otherScope === "project" ? this.#opts.projectInstalledRegistryPath : this.#opts.installedRegistryPath;
+
+		const cachePrefix = getCachedPluginPrefix(this.#opts.pluginsCacheDir, marketplace, name);
+		const previousRuntimePaths = await this.#resolveInstalledRuntimePaths(existing, name);
+		await this.#verifyInstalledRuntimePaths(scope, previousRuntimePaths, name, cachePrefix);
+		await this.#assertRuntimePackageNameAvailable(
+			scope,
+			packageName,
+			targetReg,
+			pluginId,
+			previousRuntimePaths.keys(),
+		);
+		await this.#preflightRuntimeDestination(scope, packageName, previousRuntimePaths);
+		const otherReg =
+			otherRegistryPath && otherRegistryPath !== registryPath
+				? await readInstalledPluginsRegistry(otherRegistryPath)
+				: undefined;
+		this.#assertCachePathAvailable(staged.logicalPath, pluginId, otherReg ? [targetReg, otherReg] : [targetReg]);
+
+		// Only the active peer scope that shares this logical cache key follows the replacement.
+		const otherEntries = otherReg ? (getInstalledPlugin(otherReg, pluginId) ?? []) : [];
+		const sharedOtherEntries = otherEntries.filter(
+			entry => logicalCachePath(entry.installPath) === staged.logicalPath,
+		);
+		let otherRuntimePaths: Map<string, string[]> | undefined;
+		let renamePeer = false;
+		if (otherReg && sharedOtherEntries.length > 0) {
+			const paths = await this.#resolveInstalledRuntimePaths(sharedOtherEntries, name);
+			const needsRename = !paths.has(packageName) || paths.size > 1;
+			const hasManagedLink = await this.#verifyInstalledRuntimePaths(otherScope, paths, name, cachePrefix, true);
+			if (hasManagedLink !== undefined && (needsRename || hasManagedLink)) {
+				if (needsRename) {
+					await this.#assertRuntimePackageNameAvailable(otherScope, packageName, otherReg, pluginId, paths.keys());
+					await this.#preflightRuntimeDestination(otherScope, packageName, paths);
+					otherRuntimePaths = paths;
+					renamePeer = true;
+				} else {
+					const key = packageName.toLowerCase();
+					let isDependency = false;
+					for (const dependency of await this.#readRuntimeDependencyNames(otherScope)) {
+						if (dependency.toLowerCase() !== key) continue;
+						isDependency = true;
+						break;
+					}
+					if (!isDependency) otherRuntimePaths = paths;
+				}
+			}
+		}
+		const cachePath = await staged.publish();
+
+		// 6. Build and register the entry, preserving enabled state from previous install
 		const now = new Date().toISOString();
-		const current = await readInstalledPluginsRegistry(registryPath);
-		const previousEntries = getInstalledPlugin(current, pluginId);
-		const runtimeFirst = publishRuntimeBeforeRegistry(previousEntries, previousNames);
-		if (scope === "project" || shared?.scope === "project") await this.#trackProjectRegistry();
-		if (process.platform === "win32") {
-			await this.#reserveRuntimeName(scope, packageName, version, pluginId, previousNames);
-		}
-
-		if (runtimeFirst) {
-			const disabled = previousEntries?.some(entry => entry.enabled === false) ?? false;
-			await this.#registerRuntimePlugin(
-				scope,
-				packageName,
-				cachePath,
-				version,
-				disabled,
-				previousNames,
-				pluginId,
-				prefix,
-			);
-		}
-		const latest = runtimeFirst ? await readInstalledPluginsRegistry(registryPath) : current;
-		const existing = getInstalledPlugin(latest, pluginId);
-		const entryForScope = (
-			targetScope: "user" | "project",
-			previous: readonly InstalledPluginEntry[] | undefined,
-		): InstalledPluginEntry => ({
-			scope: targetScope,
+		// Carry over enabled flag from existing entry — a disabled plugin must stay disabled after upgrade
+		const wasDisabled = existing.some(e => e.enabled === false);
+		const installedEntry: InstalledPluginEntry = {
+			scope,
 			installPath: cachePath,
 			version,
 			installedAt: now,
 			lastUpdated: now,
-			...(previous?.some(entry => entry.enabled === false) ? { enabled: false } : {}),
-		});
-		const installedEntry = entryForScope(scope, existing);
-		const base = existing ? removeInstalledPlugin(latest, pluginId) : latest;
-		await writeInstalledPluginsRegistry(registryPath, addInstalledPlugin(base, pluginId, installedEntry));
-		if (!runtimeFirst) {
-			await this.#registerRuntimePlugin(
-				scope,
-				packageName,
-				cachePath,
-				version,
-				installedEntry.enabled === false,
-				previousNames,
-				pluginId,
-				prefix,
-			);
-		}
-		// Retire only earlier versions after both scopes have switched.
-		const retired: string[] = [];
-		for (const entry of existing ?? []) {
-			if (entry.version !== version) retired.push(entry.installPath);
-		}
+			...(wasDisabled ? { enabled: false } : {}),
+		};
 
-		if (shared) {
-			const other = await readInstalledPluginsRegistry(shared.registryPath);
-			const entries = getInstalledPlugin(other, pluginId) ?? [];
-			const matching = upgradeOtherScope ? entries : entries.filter(entry => entry.version === version);
-			if (matching.length > 0) {
-				const registryFirst = !publishRuntimeBeforeRegistry(matching, shared.previousNames);
-				const disabled = matching.some(entry => entry.enabled === false);
-				if (process.platform === "win32") {
-					await this.#reserveRuntimeName(shared.scope, packageName, version, pluginId, shared.previousNames);
-				}
-				if (!registryFirst) {
-					await this.#registerRuntimePlugin(
-						shared.scope,
-						packageName,
-						cachePath,
-						version,
-						disabled,
-						shared.previousNames,
-						pluginId,
-						prefix,
-					);
-				}
-				const currentOther = registryFirst ? other : await readInstalledPluginsRegistry(shared.registryPath);
-				const currentEntries = getInstalledPlugin(currentOther, pluginId) ?? [];
-				const stillInstalled = upgradeOtherScope
-					? currentEntries.length > 0
-					: currentEntries.some(entry => entry.version === version);
-				if (stillInstalled) {
-					if (upgradeOtherScope) {
-						currentOther.plugins[pluginId] = [entryForScope(shared.scope, currentEntries)];
-						for (const entry of currentEntries) {
-							if (entry.version !== version && !retired.includes(entry.installPath)) {
-								retired.push(entry.installPath);
-							}
-						}
-					} else {
-						currentOther.plugins[pluginId] = currentEntries.map(entry =>
-							entry.version === version ? { ...entry, installPath: cachePath } : entry,
-						);
-					}
-					await writeInstalledPluginsRegistry(shared.registryPath, currentOther);
-					if (registryFirst) {
-						await this.#registerRuntimePlugin(
-							shared.scope,
-							packageName,
-							cachePath,
-							version,
-							disabled,
-							shared.previousNames,
-							pluginId,
-							prefix,
-						);
-					}
-				}
+		const writeRegistration = () => {
+			const base = existing.length > 0 ? removeInstalledPlugin(targetReg, pluginId) : targetReg;
+			return writeInstalledPluginsRegistry(registryPath, addInstalledPlugin(base, pluginId, installedEntry));
+		};
+		// A first install or rename registers the new runtime name before
+		// publishing its link. A same-name reinstall can swap the link first,
+		// since the existing registration already recognizes that name.
+		const registerFirst = !previousRuntimePaths.has(packageName) || previousRuntimePaths.size > 1;
+		if (scope === "project") await this.#trackProjectRegistry();
+		if (registerFirst) {
+			await this.#detachPreviousRuntimeLinks(scope, packageName, previousRuntimePaths);
+			await writeRegistration();
+		}
+		await this.#registerRuntimePlugin(
+			scope,
+			packageName,
+			cachePath,
+			version,
+			wasDisabled ? false : undefined,
+			previousRuntimePaths,
+		);
+		if (!registerFirst) await writeRegistration();
+
+		if (otherRegistryPath && otherReg && otherRuntimePaths) {
+			if (otherScope === "project") await this.#trackProjectRegistry();
+			otherReg.plugins[pluginId] = otherEntries.map(entry =>
+				sharedOtherEntries.includes(entry) ? { ...entry, installPath: cachePath } : entry,
+			);
+			if (renamePeer) {
+				await this.#detachPreviousRuntimeLinks(otherScope, packageName, otherRuntimePaths);
+				await writeInstalledPluginsRegistry(otherRegistryPath, otherReg);
+				await this.#registerRuntimePlugin(
+					otherScope,
+					packageName,
+					cachePath,
+					version,
+					sharedOtherEntries.some(entry => entry.enabled === false) ? false : undefined,
+					otherRuntimePaths,
+				);
+			} else {
+				// This scope already has the right runtime name and lock configuration.
+				await publishPluginDirectoryLink(
+					cachePath,
+					this.#runtimePackagePath(otherScope, packageName),
+					otherRuntimePaths.get(packageName) ?? [],
+				);
+				await writeInstalledPluginsRegistry(otherRegistryPath, otherReg);
 			}
 		}
 
+		// Both the registries and the verified runtime links can name departing
+		// copies after an interrupted handoff. Keep generations of the current key.
+		const retired = new Set<string>();
+		for (const paths of previousRuntimePaths.values()) {
+			for (const target of paths) retired.add(logicalCachePath(target));
+		}
+		for (const paths of otherRuntimePaths?.values() ?? []) {
+			for (const target of paths) retired.add(logicalCachePath(target));
+		}
+		retired.delete(staged.logicalPath);
+		if (retired.size > 0) {
+			await this.#removeUnreferencedCachePaths(cachePrefix, retired);
+		}
+
 		this.#clearCache();
-		// Running sessions can still hold their same-version path.
-		if (retired.length > 0) await this.#removeUnreferencedCachePaths(retired);
+
 		logger.debug("Plugin installed", { pluginId, version, cachePath });
 		return installedEntry;
 	}
@@ -757,34 +704,38 @@ export class MarketplaceManager {
 			throw new Error(`Invalid plugin ID format: "${pluginId}". Expected "name@marketplace".`);
 		}
 
-		const {
-			scope: targetScope,
-			entries: targetEntries,
-			registry: targetReg,
-		} = await this.#resolveInstalledScope(pluginId, scope, "remove");
-		const registryPath = this.#registryPath(targetScope);
+		const uninstall = async () => {
+			const {
+				scope: targetScope,
+				entries: targetEntries,
+				registry: targetReg,
+			} = await this.#resolveInstalledScope(pluginId, scope, "remove");
+			const cachePrefix = getCachedPluginPrefix(this.#opts.pluginsCacheDir, parsed.marketplace, parsed.name);
+			const runtimePaths = await this.#resolveInstalledRuntimePaths(targetEntries, parsed.name);
+			await this.#verifyInstalledRuntimePaths(targetScope, runtimePaths, parsed.name, cachePrefix);
+			if (options?.dryRun) return;
 
-		if (options?.dryRun) {
-			return;
-		}
-
-		const prefix = getCachedPluginPrefix(this.#opts.pluginsCacheDir, parsed.marketplace, parsed.name);
-		const packageNames = await this.#ownedRuntimeNames(targetScope, targetEntries, parsed.name, prefix, pluginId);
-		const retired = targetEntries.map(entry => entry.installPath);
-		for (const name of packageNames.keys()) {
-			const target = await readRuntimeLink(this.#runtimePackagePath(targetScope, name));
-			if (target !== undefined && getPublishedCacheVersion(prefix, target) !== undefined) {
-				retired.push(target);
+			// Preflight every path before any write. Leave the registration in
+			// place until the links are detached so an interrupted uninstall can retry.
+			const retired = new Set<string>();
+			const config = await this.#loadRuntimeConfig(targetScope);
+			for (const [packageName, paths] of runtimePaths) {
+				for (const target of paths) retired.add(logicalCachePath(target));
+				await this.#unlinkRuntimePlugin(targetScope, packageName);
+				delete config.plugins[packageName];
+				delete config.settings[packageName];
 			}
-		}
-		await this.#removeRuntimePlugins(targetScope, packageNames, pluginId, prefix);
-		const updatedReg = removeInstalledPlugin(targetReg, pluginId);
-		await writeInstalledPluginsRegistry(registryPath, updatedReg);
+			await this.#writeRuntimeConfig(targetScope, config);
+			const updatedReg = removeInstalledPlugin(targetReg, pluginId);
+			await writeInstalledPluginsRegistry(this.#registryPath(targetScope), updatedReg);
+			await this.#removeUnreferencedCachePaths(cachePrefix, retired);
 
-		this.#clearCache();
-		await this.#removeUnreferencedCachePaths(retired);
+			this.#clearCache();
+			logger.debug("Plugin uninstalled", { pluginId, scope: targetScope });
+		};
 
-		logger.debug("Plugin uninstalled", { pluginId, scope: targetScope });
+		if (options?.dryRun) await uninstall();
+		else await this.#withCacheLock(uninstall);
 	}
 
 	// ── Plugin state ──────────────────────────────────────────────────────────
@@ -825,72 +776,32 @@ export class MarketplaceManager {
 	}
 
 	async setPluginEnabled(pluginId: string, enabled: boolean, scope?: "user" | "project"): Promise<void> {
-		const parsed = parsePluginId(pluginId);
-		if (!parsed) throw new Error(`Invalid plugin ID format: "${pluginId}". Expected "name@marketplace".`);
-		const {
-			scope: targetScope,
-			entries,
-			registry: reg,
-		} = await this.#resolveInstalledScope(pluginId, scope, "modify");
-		const registryPath = this.#registryPath(targetScope);
+		await this.#withCacheLock(async () => {
+			const {
+				scope: targetScope,
+				entries,
+				registry: reg,
+			} = await this.#resolveInstalledScope(pluginId, scope, "modify");
+			const registryPath = this.#registryPath(targetScope);
 
-		const prefix = getCachedPluginPrefix(this.#opts.pluginsCacheDir, parsed.marketplace, parsed.name);
-		const config = await this.#loadRuntimeConfig(targetScope);
-		const owned = await this.#ownedRuntimeNames(targetScope, entries, parsed.name, prefix, pluginId, config);
-		const linked: { name: string; target: string; version: string }[] = [];
-		for (const [name, registered] of owned) {
-			const target = await readRuntimeLink(this.#runtimePackagePath(targetScope, name));
-			if (target === undefined) continue;
-			const version = runtimeTargetVersion(prefix, target, registered);
-			if (version !== undefined && (await lstatIfPresent(target))?.isDirectory()) {
-				linked.push({ name, target, version });
-			}
-		}
-		const active = linked.filter(candidate => config.plugins[candidate.name]?.enabled === true);
-		let selected = active.length === 1 ? active[0] : undefined;
-		if (!selected && linked.length > 0) {
-			for (const entry of entries) {
-				const target = path.resolve(entry.installPath);
-				const matches = linked.filter(candidate => candidate.target === target);
-				if (matches.length === 0) continue;
-				const name = await this.#resolvePluginPackageName(target, parsed.name);
-				selected =
-					matches.find(candidate => candidate.name === name) ?? (matches.length === 1 ? matches[0] : undefined);
-				if (selected) break;
-			}
-			if (!selected && linked.length === 1) selected = linked[0];
-		}
+			const updated = {
+				...reg,
+				plugins: {
+					...reg.plugins,
+					[pluginId]: entries.map(e => ({ ...e, enabled })),
+				},
+			};
+			await writeInstalledPluginsRegistry(registryPath, updated);
 
-		// Remember the verified selection before clearing its last enabled flag.
-		const updated = entries.map(entry => ({ ...entry, enabled }));
-		if (selected) {
-			const { target, version } = selected;
-			const index = updated.findIndex(entry => path.resolve(entry.installPath) === target);
-			if (index < 0) {
-				updated[0] = { ...updated[0], installPath: target, version };
-			} else if (index > 0) {
-				updated.unshift(updated.splice(index, 1)[0]);
+			const fallbackName = parsePluginId(pluginId)?.name ?? pluginId;
+			const packageNames = await this.#resolveInstalledPackageNames(entries, fallbackName);
+			for (const packageName of packageNames) {
+				await this.#setRuntimePluginEnabled(targetScope, packageName, enabled);
 			}
-		}
-		await writeInstalledPluginsRegistry(registryPath, {
-			...reg,
-			plugins: { ...reg.plugins, [pluginId]: updated },
+
+			this.#clearCache();
+			logger.debug("Plugin enabled state changed", { pluginId, enabled, scope: targetScope });
 		});
-
-		let changed = false;
-		for (const [name, registered] of owned) {
-			if (registered && !linked.some(candidate => candidate.name === name)) continue;
-			const state = config.plugins[name];
-			const runtimeEnabled = enabled && selected?.name === name;
-			if (!state || (state.enabled === runtimeEnabled && state.marketplaceId === pluginId)) continue;
-			config.plugins[name] = { ...state, enabled: runtimeEnabled, marketplaceId: pluginId };
-			changed = true;
-		}
-		if (changed) await this.#writeRuntimeConfig(targetScope, config);
-
-		this.#clearCache();
-
-		logger.debug("Plugin enabled state changed", { pluginId, enabled, scope: targetScope });
 	}
 
 	// ── Update / upgrade ─────────────────────────────────────────────────────
@@ -997,16 +908,14 @@ export class MarketplaceManager {
 	}
 
 	// Upgrade a plugin across all scopes where it is installed.
-	// Returns one entry per installed scope in project-first order.
+	// Returns one entry per scope upgraded (0–2 entries).
 	async upgradePluginAcrossScopes(pluginId: string): Promise<InstalledPluginEntry[]> {
 		const { name, marketplace, scopes } = await this.#resolveUpgradeScopes(pluginId, undefined, { across: true });
-		await this.#installPlugin(name, marketplace, { force: true, scope: scopes[0] }, scopes.length > 1);
-		const { projectEntries, userEntries } = await this.#findInBothRegistries(pluginId);
-		return scopes.map(scope => {
-			const entry = (scope === "project" ? projectEntries : userEntries)?.[0];
-			if (!entry) throw new Error(`Plugin "${pluginId}" is not installed in ${scope} scope`);
-			return entry;
-		});
+		const results: InstalledPluginEntry[] = [];
+		for (const target of scopes) {
+			results.push(await this.installPlugin(name, marketplace, { force: true, scope: target }));
+		}
+		return results;
 	}
 
 	// What `upgradePlugin(pluginId, scope)` (scope given) or `upgradePluginAcrossScopes(pluginId)`
@@ -1171,7 +1080,10 @@ export class MarketplaceManager {
 		return linkPath;
 	}
 
-	/** Compare logical keys; a physical generation does not hide a cache-key collision. */
+	/**
+	 * Reject when the prospective logical cache key case-collides with a
+	 * different installed plugin, regardless of its physical cache generation.
+	 */
 	#assertCachePathAvailable(
 		cachePath: string,
 		pluginId: string,
@@ -1197,7 +1109,7 @@ export class MarketplaceManager {
 		packageName: string,
 		registry: InstalledPluginsRegistry,
 		pluginId: string,
-		targetScopeOwnNames: OwnedRuntimeNames,
+		targetScopeOwnNames: Iterable<string>,
 	): Promise<void> {
 		const key = packageName.toLowerCase();
 
@@ -1218,29 +1130,30 @@ export class MarketplaceManager {
 			}
 		}
 
-		for (const dependency of await this.#readRuntimeDependencyNames(scope)) {
-			if (dependency.toLowerCase() === key) {
-				throw new Error(`Runtime package name "${packageName}" conflicts with installed package "${dependency}"`);
+		// Names this plugin id already owns in the target scope, so a forced reinstall
+		// — including a case-only rename of its own runtime key — is never a
+		// self-collision below. Names owned only in the other scope are excluded:
+		// that scope has a separate runtime root and node_modules, so they never
+		// alias a package in this scope's tree.
+		const owned = new Set<string>();
+		for (const ownName of targetScopeOwnNames) owned.add(ownName.toLowerCase());
+
+		// An npm dependency is independent of a marketplace registration even
+		// when it uses the same name. The runtime lock, however, also holds state
+		// for the marketplace plugin's existing or renamed key.
+		for (const dependencyName of await this.#readRuntimeDependencyNames(scope)) {
+			if (dependencyName.toLowerCase() === key) {
+				throw new Error(
+					`Runtime package name "${packageName}" conflicts with installed package "${dependencyName}"`,
+				);
 			}
 		}
 		const config = await this.#loadRuntimeConfig(scope);
-		for (const name of Object.keys(config.plugins)) {
-			if (name.toLowerCase() === key && !targetScopeOwnNames.has(name)) {
-				throw new Error(`Runtime package name "${packageName}" conflicts with installed package "${name}"`);
+		for (const runtimeName in config.plugins) {
+			const runtimeKey = runtimeName.toLowerCase();
+			if (runtimeKey === key && !owned.has(runtimeKey)) {
+				throw new Error(`Runtime package name "${packageName}" conflicts with installed package "${runtimeName}"`);
 			}
-		}
-		if (!targetScopeOwnNames.has(packageName)) {
-			const target = await lstatIfPresent(this.#runtimePackagePath(scope, packageName));
-			if (!target) return;
-			for (const ownedName of targetScopeOwnNames.keys()) {
-				if (
-					ownedName.toLowerCase() === key &&
-					sameFile(target, await lstatIfPresent(this.#runtimePackagePath(scope, ownedName)))
-				) {
-					return;
-				}
-			}
-			throw new Error(`Runtime package name "${packageName}" conflicts with installed package "${packageName}"`);
 		}
 	}
 
@@ -1270,105 +1183,107 @@ export class MarketplaceManager {
 		return packageNames;
 	}
 
-	async #ownedRuntimeNames(
-		scope: "user" | "project",
+	async #resolveInstalledRuntimePaths(
 		entries: readonly InstalledPluginEntry[],
 		fallbackName: string,
-		prefix: string,
-		pluginId: string,
-		config?: PluginRuntimeConfig,
-	): Promise<OwnedRuntimeNames> {
-		config ??= await this.#loadRuntimeConfig(scope);
-		const owned = new Map<string, RegisteredRuntimeTarget | undefined>();
-		for (const [name, state] of Object.entries(config.plugins)) {
-			if (
-				state.marketplaceId !== pluginId ||
-				name.length > MAX_RUNTIME_PACKAGE_NAME_LENGTH ||
-				!RUNTIME_PACKAGE_NAME_RE.test(name)
-			) {
-				continue;
-			}
-			const linkPath = this.#runtimePackagePath(scope, name);
-			const target = await readRuntimeLink(linkPath);
-			if (
-				target === undefined
-					? !(await lstatIfPresent(linkPath))
-					: getPublishedCacheVersion(prefix, target) !== undefined &&
-						!(await this.#linkHasForeignOwner(scope, name, pluginId, config))
-			) {
-				owned.set(name, undefined);
-			}
+	): Promise<Map<string, string[]>> {
+		const pathsByName = new Map<string, string[]>();
+		for (const { installPath } of entries) {
+			const packageName = await this.#resolvePluginPackageName(installPath, fallbackName);
+			const paths = pathsByName.get(packageName);
+			if (paths) paths.push(installPath);
+			else pathsByName.set(packageName, [installPath]);
 		}
-		// Legacy links and links into another profile's cache require the exact installed entry
-		// in this scope. That evidence grants runtime ownership, not permission to delete its target.
-		for (const entry of entries) {
-			const name = await this.#resolvePluginPackageName(entry.installPath, fallbackName);
-			const owner = config.plugins[name]?.marketplaceId;
-			if ((owner !== undefined && owner !== pluginId) || owned.has(name)) continue;
-			const target = await readRuntimeLink(this.#runtimePackagePath(scope, name));
-			if (target !== path.resolve(entry.installPath)) continue;
-			const inProfile = getPublishedCacheVersion(prefix, target) !== undefined;
-			const registeredProject =
-				scope === "project" &&
-				entry.scope === scope &&
-				path.isAbsolute(entry.installPath) &&
-				isValidVersionForCache(entry.version);
-			if ((inProfile || registeredProject) && !(await this.#linkHasForeignOwner(scope, name, pluginId, config))) {
-				owned.set(name, inProfile ? undefined : { target, version: entry.version });
-			}
-		}
-		return owned;
+		return pathsByName;
 	}
 
-	/** A foreign spelling only owns this name if both names open the very same link. */
-	async #linkHasForeignOwner(
+	async #verifyInstalledRuntimePaths(
 		scope: "user" | "project",
-		name: string,
-		pluginId: string,
-		config: PluginRuntimeConfig,
-	): Promise<boolean> {
-		const key = name.toLowerCase();
-		for (const [alias, state] of Object.entries(config.plugins)) {
-			if (
-				alias !== name &&
-				alias.toLowerCase() === key &&
-				state.marketplaceId !== undefined &&
-				state.marketplaceId !== pluginId &&
-				(await samePluginDirectoryLink(
-					this.#runtimePackagePath(scope, name),
-					this.#runtimePackagePath(scope, alias),
-				))
-			) {
-				return true;
+		pathsByName: Map<string, string[]>,
+		fallbackName: string,
+		cachePrefix: string,
+		peer = false,
+	): Promise<boolean | undefined> {
+		let hasManagedLink = false;
+		const priorCaseNames = new Map<string, string>();
+		for (const [packageName, paths] of pathsByName) {
+			const linkPath = this.#runtimePackagePath(scope, packageName);
+			const linked = await readPluginDirectoryLink(linkPath);
+			if (linked === undefined) continue;
+			if (linked === null) {
+				if (peer) return undefined;
+				throw new Error(`Runtime package path "${linkPath}" is not a symbolic link`);
 			}
+			hasManagedLink = true;
+			if (paths.some(candidate => samePluginDirectoryTarget(candidate, linked))) continue;
+			// Only an operation targeting this scope may recover a stopped handoff.
+			if (peer) return undefined;
+
+			// A stopped handoff can leave this registered runtime name pointing at
+			// another published copy of this plugin. A cache-looking name alone
+			// does not suffice: it must be a directory with a case-equivalent runtime name.
+			if (getPublishedCacheVersion(cachePrefix, linked) !== undefined) {
+				const stat = await fs.lstat(linked).catch(error => {
+					if (isEnoent(error)) return undefined;
+					throw error;
+				});
+				if (stat?.isDirectory()) {
+					const linkedName = await this.#resolvePluginPackageName(linked, fallbackName);
+					if (linkedName.toLowerCase() === packageName.toLowerCase()) {
+						paths.push(linked);
+						if (linkedName !== packageName) priorCaseNames.set(linkedName, linked);
+						continue;
+					}
+				}
+			}
+			throw new Error(`Runtime package path "${linkPath}" links to a different plugin`);
 		}
-		return false;
+		for (const [name, linked] of priorCaseNames) {
+			if (pathsByName.has(name)) continue;
+			const alias = await readPluginDirectoryLink(this.#runtimePackagePath(scope, name));
+			if (alias !== undefined && (alias === null || !samePluginDirectoryTarget(linked, alias))) {
+				throw new Error(
+					`Runtime package path "${this.#runtimePackagePath(scope, name)}" links to a different plugin`,
+				);
+			}
+			pathsByName.set(name, [linked]);
+		}
+		return hasManagedLink;
 	}
 
-	async #reserveRuntimeName(
+	async #preflightRuntimeDestination(
 		scope: "user" | "project",
 		packageName: string,
-		version: string,
-		pluginId: string,
-		previousNames: OwnedRuntimeNames,
+		previousRuntimePaths: ReadonlyMap<string, readonly string[]>,
 	): Promise<void> {
-		const config = await this.#loadRuntimeConfig(scope);
-		const names = new Set(previousNames.keys());
-		names.add(packageName);
-		let changed = false;
-		for (const name of names) {
-			const state = config.plugins[name];
-			if (state?.marketplaceId === pluginId) continue;
-			if (state?.marketplaceId !== undefined) {
-				throw new Error(`Runtime package name "${name}" conflicts with installed package "${name}"`);
+		const linkPath = this.#runtimePackagePath(scope, packageName);
+		const target = await readPluginDirectoryLink(linkPath);
+		if (target === undefined) return;
+		if (target === null) throw new Error(`Runtime package path "${linkPath}" is not a symbolic link`);
+		for (const [oldName, oldTargets] of previousRuntimePaths) {
+			if (oldName.toLowerCase() !== packageName.toLowerCase()) continue;
+			if (!oldTargets.some(candidate => samePluginDirectoryTarget(candidate, target))) continue;
+			if (
+				oldName === packageName ||
+				(await isCaseAliasOfPluginDirectoryLink(linkPath, this.#runtimePackagePath(scope, oldName)))
+			) {
+				return;
 			}
-			config.plugins[name] = {
-				...(state ?? { version, enabledFeatures: null, enabled: name !== packageName && previousNames.has(name) }),
-				marketplaceId: pluginId,
-			};
-			changed = true;
 		}
-		if (changed) await this.#writeRuntimeConfig(scope, config);
+		throw new Error(`Runtime package path "${linkPath}" links to a different plugin`);
+	}
+
+	/** Detach verified old names before advancing a renamed registry entry; leave the lock state for migration. */
+	async #detachPreviousRuntimeLinks(
+		scope: "user" | "project",
+		packageName: string,
+		previousRuntimePaths: ReadonlyMap<string, readonly string[]>,
+	): Promise<void> {
+		for (const [previousName, previousPaths] of previousRuntimePaths) {
+			if (previousName === packageName) continue;
+			await assertPluginDirectoryLinkTarget(this.#runtimePackagePath(scope, previousName), previousPaths);
+			await this.#unlinkRuntimePlugin(scope, previousName);
+		}
 	}
 
 	async #registerRuntimePlugin(
@@ -1376,126 +1291,54 @@ export class MarketplaceManager {
 		packageName: string,
 		cachePath: string,
 		version: string,
-		wasDisabled: boolean,
-		previousNames: OwnedRuntimeNames,
-		pluginId: string,
-		prefix: string,
+		enabled: boolean | undefined,
+		previousRuntimePaths: ReadonlyMap<string, readonly string[]>,
 	): Promise<void> {
+		// Update the old and new lock keys together after publishing the link.
 		const linkPath = this.#runtimePackagePath(scope, packageName);
 		await fs.mkdir(path.dirname(linkPath), { recursive: true });
-		const old = await lstatIfPresent(linkPath);
-		// A first install has no old link to keep selected. Select its key before exposing the
-		// link, so a stopped first install cannot leave a live link with a disabled reservation.
-		const selectBeforeLink =
-			old === undefined &&
-			(previousNames.size === 0 || (previousNames.size === 1 && previousNames.has(packageName)));
-		const select = async () => {
-			const config = await this.#loadRuntimeConfig(scope);
-			const previous = config.plugins[packageName];
-			let carry: typeof previous | undefined;
-			let carrySettings: PluginRuntimeConfig["settings"][string] | undefined;
-			let enabled = previous?.enabled === true;
-			for (const name of previousNames.keys()) {
-				if (name === packageName) continue;
-				const state = config.plugins[name];
-				if (state?.marketplaceId !== pluginId) continue;
-				if (!carry || (!carry.enabled && state.enabled)) {
-					carry = state;
-					carrySettings = config.settings[name];
-				}
-				enabled ||= state.enabled;
-				config.plugins[name] = { ...state, enabled: false };
-			}
-			config.plugins[packageName] = {
-				version,
-				enabledFeatures: previous?.enabledFeatures ?? carry?.enabledFeatures ?? null,
-				enabled: !wasDisabled && (enabled || selectBeforeLink),
-				marketplaceId: pluginId,
-			};
-			if (config.settings[packageName] === undefined && carrySettings !== undefined) {
-				config.settings[packageName] = carrySettings;
-			}
-			await this.#writeRuntimeConfig(scope, config);
-		};
-		await publishPluginDirectoryLink(cachePath, linkPath, old !== undefined && !old.isSymbolicLink(), async () => {
-			const registered = previousNames.get(packageName);
-			if (registered) {
-				const config = await this.#loadRuntimeConfig(scope);
-				const owner = config.plugins[packageName]?.marketplaceId;
-				if (
-					(owner !== undefined && owner !== pluginId) ||
-					(await readRuntimeLink(linkPath)) !== registered.target ||
-					(await this.#linkHasForeignOwner(scope, packageName, pluginId, config))
-				) {
-					throw new Error(`Runtime link "${packageName}" no longer points to its registered project install`);
-				}
-			}
-			if (process.platform !== "win32") {
-				await this.#reserveRuntimeName(scope, packageName, version, pluginId, previousNames);
-			}
-			if (selectBeforeLink) await select();
-		});
-		if (!selectBeforeLink) await select();
-		await this.#detachRuntimeNames(scope, previousNames, pluginId, prefix, packageName);
-	}
+		await publishPluginDirectoryLink(cachePath, linkPath, previousRuntimePaths.get(packageName) ?? []);
 
-	async #removeRuntimePlugins(
-		scope: "user" | "project",
-		names: OwnedRuntimeNames,
-		pluginId: string,
-		prefix: string,
-	): Promise<void> {
-		if (names.size === 0) return;
 		const config = await this.#loadRuntimeConfig(scope);
-		for (const [name, registered] of names) {
-			const state = config.plugins[name];
-			if (!state || registered) {
-				const target = await readRuntimeLink(this.#runtimePackagePath(scope, name));
-				const version = target === undefined ? undefined : runtimeTargetVersion(prefix, target, registered);
-				if (version === undefined) continue;
-				if (state?.marketplaceId !== undefined && state.marketplaceId !== pluginId) continue;
-				config.plugins[name] = {
-					version,
-					enabledFeatures: state?.enabledFeatures ?? null,
-					enabled: false,
-					marketplaceId: pluginId,
-				};
-			} else if (state.marketplaceId === undefined || state.marketplaceId === pluginId) {
-				config.plugins[name] = { ...state, enabled: false, marketplaceId: pluginId };
-			}
+		let carry: RemovedRuntimeState | undefined;
+		for (const previousName of previousRuntimePaths.keys()) {
+			if (previousName === packageName) continue;
+			const state = config.plugins[previousName];
+			const settings = config.settings[previousName];
+			if (state !== undefined || settings !== undefined) carry ??= { state, settings };
+			delete config.plugins[previousName];
+			delete config.settings[previousName];
+		}
+		const previous = config.plugins[packageName];
+		config.plugins[packageName] = {
+			version,
+			// Carry the renamed-from key's feature/enabled selection so a case-only
+			// rename does not silently reset them; an existing entry under the new
+			// key still wins.
+			enabledFeatures: previous?.enabledFeatures ?? carry?.state?.enabledFeatures ?? null,
+			enabled: enabled ?? previous?.enabled ?? carry?.state?.enabled ?? true,
+		};
+		if (carry?.settings !== undefined && config.settings[packageName] === undefined) {
+			config.settings[packageName] = carry.settings;
 		}
 		await this.#writeRuntimeConfig(scope, config);
-		await this.#detachRuntimeNames(scope, names, pluginId, prefix);
 	}
 
-	async #detachRuntimeNames(
-		scope: "user" | "project",
-		names: OwnedRuntimeNames,
-		pluginId: string,
-		prefix: string,
-		keep?: string,
-	): Promise<void> {
-		if (names.size === 0 || (keep !== undefined && names.size === 1 && names.has(keep))) return;
-		const config = await this.#loadRuntimeConfig(scope);
-		const live = keep === undefined ? undefined : await lstatIfPresent(this.#runtimePackagePath(scope, keep));
-		let changed = false;
-		for (const [name, registered] of names) {
-			if (name === keep) continue;
-			const state = config.plugins[name];
-			if (state?.marketplaceId !== pluginId || state.enabled) continue;
-			const filePath = this.#runtimePackagePath(scope, name);
-			const old = await lstatIfPresent(filePath);
-			if (old && !sameFile(live, old) && !(await this.#linkHasForeignOwner(scope, name, pluginId, config))) {
-				const target = await readRuntimeLink(filePath);
-				if (target === undefined || runtimeTargetVersion(prefix, target, registered) === undefined) continue;
-				await fs.rm(filePath, { recursive: true, force: true });
-			}
-			// Keep ownership until detachment. A case-only name can share the surviving link.
-			delete config.plugins[name];
-			delete config.settings[name];
-			changed = true;
+	async #unlinkRuntimePlugin(scope: "user" | "project", packageName: string): Promise<void> {
+		try {
+			await fs.unlink(this.#runtimePackagePath(scope, packageName));
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
 		}
-		if (changed) await this.#writeRuntimeConfig(scope, config);
+	}
+
+	async #setRuntimePluginEnabled(scope: "user" | "project", packageName: string, enabled: boolean): Promise<void> {
+		const config = await this.#loadRuntimeConfig(scope);
+		const previous = config.plugins[packageName];
+		if (!previous) return;
+
+		config.plugins[packageName] = { ...previous, enabled };
+		await this.#writeRuntimeConfig(scope, config);
 	}
 
 	#registryPath(scope: "user" | "project"): string {
@@ -1518,58 +1361,54 @@ export class MarketplaceManager {
 		}
 	}
 
-	/** Collect runtime links as well as registry entries before deleting a named old copy. */
-	async #collectRuntimeCacheReferences(
-		registryPath: string,
-		cacheDir: string,
-		referenced: Set<string>,
-	): Promise<boolean> {
-		const root = path.dirname(registryPath);
-		let config: PluginRuntimeConfig;
-		try {
-			config = normalizePluginRuntimeConfig(await Bun.file(path.join(root, "omp-plugins.lock.json")).json());
-		} catch (error) {
-			if (isEnoent(error)) return false;
-			throw error;
-		}
-		const modules = path.resolve(root, "node_modules");
-		let found = false;
-		for (const name of Object.keys(config.plugins)) {
-			const relativeName = path.relative(modules, path.resolve(modules, name));
-			if (
-				!relativeName ||
-				relativeName === ".." ||
-				relativeName.startsWith(`..${path.sep}`) ||
-				path.isAbsolute(relativeName)
-			) {
-				continue;
-			}
-			const link = await readRuntimeLink(path.join(modules, relativeName));
-			if (link === undefined) continue;
+	/** Inspect only package links at the root of node_modules or inside a package scope. */
+	async #collectRuntimeCachePaths(registryPath: string, cacheRoot: string, referenced: Set<string>): Promise<boolean> {
+		const readModules = async (dir: string) => {
 			try {
-				const target = await fs.realpath(link);
-				const relative = path.relative(cacheDir, target);
-				if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-					continue;
-				}
-				// A local link can name a package or subdirectory inside the candidate cache copy.
-				referenced.add(path.join(cacheDir, relative.split(path.sep, 1)[0]));
-				found = true;
+				return await fs.readdir(dir, { withFileTypes: true });
 			} catch (error) {
-				if (!isEnoent(error)) throw error;
+				if (isEnoent(error) || hasFsCode(error, "ENOTDIR")) return [];
+				throw error;
+			}
+		};
+		let linksIntoCache = false;
+		const recordLink = async (linkPath: string) => {
+			try {
+				const target = await fs.realpath(linkPath);
+				const relative = path.relative(cacheRoot, target);
+				if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
+					return;
+				const name = relative.split(path.sep, 1)[0];
+				referenced.add(path.join(cacheRoot, name));
+				linksIntoCache = true;
+			} catch (error) {
+				if (!isEnoent(error) && !hasFsCode(error, "ENOTDIR") && !hasFsCode(error, "ELOOP")) throw error;
+			}
+		};
+
+		const modules = path.join(path.dirname(registryPath), "node_modules");
+		for (const entry of await readModules(modules)) {
+			if (entry.isSymbolicLink() && RUNTIME_PACKAGE_NAME_RE.test(entry.name)) {
+				await recordLink(path.join(modules, entry.name));
+			} else if (entry.name.startsWith("@") && RUNTIME_PACKAGE_NAME_RE.test(`${entry.name}/x`)) {
+				const scope = path.join(modules, entry.name);
+				for (const pkg of await readModules(scope)) {
+					if (pkg.isSymbolicLink() && RUNTIME_PACKAGE_NAME_RE.test(pkg.name)) {
+						await recordLink(path.join(scope, pkg.name));
+					}
+				}
 			}
 		}
-		return found;
+		return linksIntoCache;
 	}
 
-	/** Delete only the named cache directories that no installed registry or runtime link still references. */
-	async #removeUnreferencedCachePaths(candidates: readonly string[]): Promise<void> {
-		if (candidates.length === 0) return;
-		const cacheDir = await fs.realpath(this.#opts.pluginsCacheDir).catch(error => {
+	/** Retire physical copies for the exact logical keys from departing registrations and verified links. */
+	async #removeUnreferencedCachePaths(cachePrefix: string, retiredKeys: ReadonlySet<string>): Promise<void> {
+		const candidates = await listPublishedCacheCopies(cachePrefix, retiredKeys);
+		const cacheRoot = await fs.realpath(this.#opts.pluginsCacheDir).catch(error => {
 			if (isEnoent(error)) return undefined;
 			throw error;
 		});
-		if (cacheDir === undefined) return;
 		const indexPath = getProjectRegistriesIndexPath(this.#opts.installedRegistryPath);
 		const indexed = await readProjectRegistriesIndex(indexPath);
 		const projectPaths = new Set(indexed);
@@ -1579,23 +1418,20 @@ export class MarketplaceManager {
 		projectPaths.delete(path.resolve(this.#opts.installedRegistryPath));
 
 		const registries = [await readInstalledPluginsRegistry(this.#opts.installedRegistryPath)];
+		const referenced = new Set<string>();
+		if (cacheRoot) await this.#collectRuntimeCachePaths(this.#opts.installedRegistryPath, cacheRoot, referenced);
 		const live: string[] = [];
 		let unreadable = false;
-		const runtimeReferences = new Set<string>();
-		try {
-			await this.#collectRuntimeCacheReferences(this.#opts.installedRegistryPath, cacheDir, runtimeReferences);
-		} catch (error) {
-			logger.warn("Unreadable user plugin runtime; keeping cached plugins", { error: String(error) });
-			return;
-		}
 		for (const registryPath of projectPaths) {
 			try {
 				const reg = await readInstalledPluginsRegistry(registryPath);
-				const hasRuntime = await this.#collectRuntimeCacheReferences(registryPath, cacheDir, runtimeReferences);
-				if (Object.keys(reg.plugins).length > 0) registries.push(reg);
-				else if (!hasRuntime) continue;
+				// A process may stop after switching the link but before writing its registry.
+				const hasCacheLinks =
+					cacheRoot && (await this.#collectRuntimeCachePaths(registryPath, cacheRoot, referenced));
+				if (Object.keys(reg.plugins).length === 0 && !hasCacheLinks) continue;
+				registries.push(reg);
 			} catch (err) {
-				logger.warn("Unreadable project plugin registry; keeping cached plugins", {
+				logger.warn("Unreadable project plugin registry or runtime links; keeping cached plugins", {
 					path: registryPath,
 					error: String(err),
 				});
@@ -1606,20 +1442,17 @@ export class MarketplaceManager {
 		if (live.length !== indexed.length || live.some((p, i) => p !== indexed[i])) {
 			await writeProjectRegistriesIndex(indexPath, live);
 		}
-		if (unreadable) return;
+		if (unreadable || !cacheRoot || candidates.length === 0) return;
 
-		const referenced = collectReferencedPaths(...registries);
-		for (const candidate of candidates) {
-			if (referenced.has(candidate) || runtimeReferences.has(path.resolve(candidate))) continue;
-			if (!(await lstatIfPresent(candidate))?.isDirectory()) continue;
-			let realPath: string;
+		for (const installPath of collectReferencedPaths(...registries)) {
 			try {
-				realPath = await fs.realpath(candidate);
+				referenced.add(await fs.realpath(installPath));
 			} catch (error) {
-				if (isEnoent(error)) continue;
-				throw error;
+				if (!isEnoent(error)) throw error;
 			}
-			if (path.dirname(realPath) === cacheDir && !runtimeReferences.has(realPath)) {
+		}
+		for (const candidate of candidates) {
+			if (!referenced.has(path.join(cacheRoot, path.basename(candidate)))) {
 				await fs.rm(candidate, { recursive: true, force: true });
 			}
 		}

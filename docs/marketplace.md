@@ -227,8 +227,9 @@ Invalid catalog JSON or invalid required top-level fields reject the catalog. An
 - `/marketplace update [name]` refreshes catalogs only; it does not reinstall plugins.
 - `omp plugin upgrade name@marketplace` reinstalls every installed scope when `--scope` is omitted. `/marketplace upgrade name@marketplace`, uninstall, and enable/disable require `--scope user|project` when the plugin exists in both scopes.
 - Upgrading all plugins compares only catalog entries that declare `version`. Semver versions must be newer; non-semver versions are treated as changed when unequal. Each installed scope is checked independently. Per-plugin failures are skipped, so an all-plugin upgrade can partially succeed. CLI `--scope` is ignored when upgrading all plugins.
-- Reinstall/upgrade preserves disabled state, feature selection, and settings. If a cache copy already exists for that version, the replacement goes into a new directory. The reinstall updates the targeted scope and any matching install in the other active scope. Older copies of the same version stay at their original paths for running sessions and other projects. On Linux and macOS, an interrupted reinstall can leave the runtime link and install registry pointing to different complete copies; rerun the reinstall to bring them back into agreement. Runtime package-name and cache-path collisions with other plugins are rejected.
-- The runtime lock records which marketplace plugin owns each link. An enabled project install takes precedence over the same marketplace plugin in user scope, even when their package names differ. A local link does not count as a marketplace install.
+- Reinstall/upgrade preserves disabled state, feature selection, and settings. Reinstalling the same version publishes a separate cache copy and switches matching managed links in the user and active project scopes to it. Earlier copies of the version stay available until that version is retired by an upgrade or uninstall. Cleanup removes only copies of retired versions that no known registry or runtime link still uses.
+- On Linux and macOS, a reinstall that keeps the runtime package name replaces its symlink without removing the name first. Windows uses junctions and can briefly leave the name unlinked. If the runtime name changes, the installer checks that the destination is available, detaches the old link, records the new copy, and then creates the new link. The name change is not atomic.
+- Installs prepare their cache copies independently. Writes to the shared cache, installed-plugin registries, and runtime links take turns across all marketplace plugins and projects using that cache. If a same-name reinstall stops after switching the link but before updating the registry, a forced reinstall can retry the switch.
 - `marketplace.autoUpdate` controls startup checks: `off`, `notify` (default), or `auto`. Catalogs older than 24 hours are refreshed best-effort before version checks. Despite its name, current `notify` mode writes update availability only to the debug log; it does not show a user-facing notification.
 - Removing a marketplace removes its registry entry and catalog cache; it does not uninstall plugins already cached and registered.
 
@@ -243,8 +244,7 @@ Invalid catalog JSON or invalid required top-level fields reject the catalog. An
     node_modules/<package>        # Symlink to the cached plugin
     cache/
       marketplaces/<name>/       # Cached marketplace clone/catalog
-      plugins/<marketplace>___<plugin>___<version>/  # First cached copy
-      plugins/<marketplace>___<plugin>___<version>@<generation>/  # Replacement copies
+      plugins/<marketplace>___<plugin>___<version>[@<generation>]/  # Cached plugin directories
 
 <project>/.omp/
   plugins/
