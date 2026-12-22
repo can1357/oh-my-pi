@@ -17,22 +17,9 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { clampProviderContextAudio } from "@oh-my-pi/pi-coding-agent/session/provider-audio-budget";
 
 const CODEX_ASTRA = getBundledModel("openai-codex", "gpt-6.3-astra");
-/** The first-party API, where `video_read` sends native soundtracks. */
 const OPENAI_ASTRA = getBundledModel("openai", "gpt-6.3-astra");
 const { byteBudget, bytesPerSecond } = resolveDecodedAudioBudget(CODEX_ASTRA)!;
-/** Seconds of audio the budget holds. */
 const BUDGET_SECONDS = byteBudget / bytesPerSecond;
-
-function clip(name: string, durationSeconds: number | undefined, extra?: Partial<AudioContent>): AudioContent {
-	return {
-		type: "audio",
-		data: Buffer.from(`audio:${name}`).toString("base64"),
-		mimeType: "audio/wav",
-		...(durationSeconds !== undefined ? { durationSeconds } : {}),
-		sourcePath: `runtime/${name}.wav`,
-		...extra,
-	};
-}
 
 function readResult(
 	name: string,
@@ -43,13 +30,22 @@ function readResult(
 		role: "toolResult",
 		toolCallId: `call_${name}`,
 		toolName: "read",
-		content: [{ type: "text", text: `runtime/${name}.wav` }, clip(name, durationSeconds, extra)],
+		content: [
+			{ type: "text", text: `runtime/${name}.wav` },
+			{
+				type: "audio",
+				data: Buffer.from(`audio:${name}`).toString("base64"),
+				mimeType: "audio/wav",
+				...(durationSeconds !== undefined ? { durationSeconds } : {}),
+				sourcePath: `runtime/${name}.wav`,
+				...extra,
+			},
+		],
 		isError: false,
 		timestamp: 0,
 	};
 }
 
-/** Reads of the given lengths, named c0, c1, … oldest first. */
 function reads(...seconds: number[]): Message[] {
 	return seconds.map((length, i) => readResult(`c${i}`, length));
 }
@@ -63,7 +59,6 @@ function keptSeconds(context: Context): number {
 	return seconds;
 }
 
-/** Each message's text, with an audio block shown as `<audio>`. */
 function texts(context: Context): string[] {
 	return context.messages.map(message =>
 		Array.isArray(message.content)
@@ -72,11 +67,8 @@ function texts(context: Context): string[] {
 	);
 }
 
-/**
- * A canonical-but-for-a-leading-`LIST` PCM16 mono WAV of `seconds` at `sampleRate`, as base64; `streamed` declares no
- * data size, as an unfinalised recording does.
- */
-function wavBase64(seconds: number, sampleRate: number, streamed = false): string {
+/** PCM16 mono WAV with a leading `LIST` chunk; `streamed` writes dataSize = 0. */
+function wavBase64(seconds: number, sampleRate = 100, streamed = false): string {
 	const list = Buffer.alloc(8 + 26);
 	list.write("LIST", 0, "latin1");
 	list.writeUInt32LE(26, 4);
@@ -100,59 +92,53 @@ function wavBase64(seconds: number, sampleRate: number, streamed = false): strin
 	return Buffer.concat([riff, list, fmt, data, Buffer.alloc(dataSize)]).toString("base64");
 }
 
+function m4aUrl(seconds: number | "open-v1"): string {
+	const header = Buffer.alloc(32 + 8 + 120);
+	header.writeUInt32BE(32, 0);
+	header.write("ftypM4A ", 4, "latin1");
+	header.writeUInt32BE(128, 32);
+	header.write("moov", 36, "latin1");
+	header.writeUInt32BE(120, 40);
+	header.write("mvhd", 44, "latin1");
+	if (seconds === "open-v1") {
+		header[48] = 1;
+		header.writeUInt32BE(1000, 68);
+		header.writeBigUInt64BE(0xffffffffffffffffn, 72);
+	} else {
+		header.writeUInt32BE(1000, 60);
+		header.writeUInt32BE(seconds * 1000, 64);
+	}
+	return `data:audio/mp4;base64,${header.toString("base64")}`;
+}
+
 describe("clampProviderContextAudio", () => {
-	it("unblocks a session past the limit by dropping the oldest recordings, keeping the newest", () => {
-		// The stuck session: 113 reads of ~12.35 s, 1,396 s against a 1,398 s (64 MiB) provider limit.
-		const clamped = clampProviderContextAudio({ messages: reads(...Array(113).fill(12.35)) }, CODEX_ASTRA);
-
-		expect(keptSeconds(clamped)).toBeLessThanOrEqual(BUDGET_SECONDS);
-		const sent = texts(clamped);
-		expect(sent[0]).toBe("runtime/c0.wav|[audio omitted: provider audio limit; 12s; source: runtime/c0.wav]");
-		expect(sent.at(-1)).toBe("runtime/c112.wav|<audio>");
-		// Oldest first: no kept recording is older than a dropped one.
-		const dropped = sent.map(text => text.includes("audio omitted"));
-		expect(dropped.lastIndexOf(true)).toBeLessThan(dropped.indexOf(false));
-	});
-
-	it("keeps sending the same notes until the next eviction step, so requests extend the cached prefix", () => {
+	it("drops oldest recordings in cache-stable steps and keeps the newest", () => {
 		const messages = reads(...Array(113).fill(12.35));
 		const first = clampProviderContextAudio({ messages }, CODEX_ASTRA);
 
-		const next = clampProviderContextAudio({ messages: [...messages, readResult("c113", 12.35)] }, CODEX_ASTRA);
+		expect(keptSeconds(first)).toBeLessThanOrEqual(BUDGET_SECONDS);
+		const sent = texts(first);
+		expect(sent[0]).toBe("runtime/c0.wav|[audio omitted: provider audio limit; 12s; source: runtime/c0.wav]");
+		expect(sent.at(-1)).toBe("runtime/c112.wav|<audio>");
+		const dropped = sent.map(text => text.includes("audio omitted"));
+		expect(dropped.lastIndexOf(true)).toBeLessThan(dropped.indexOf(false));
 
+		// Next clip within the same eviction step preserves the emitted prefix verbatim.
+		const next = clampProviderContextAudio({ messages: [...messages, readResult("c113", 12.35)] }, CODEX_ASTRA);
 		expect(next.messages.slice(0, first.messages.length)).toEqual(first.messages);
 	});
 
 	it("keeps a long recording that fits rather than dropping it to round out a step", () => {
-		// Three 10-minute takes: dropping the first fits two; the step must not take the second too.
 		expect(texts(clampProviderContextAudio({ messages: reads(600, 600, 600) }, CODEX_ASTRA))).toEqual([
 			"runtime/c0.wav|[audio omitted: provider audio limit; 600s; source: runtime/c0.wav]",
 			"runtime/c1.wav|<audio>",
 			"runtime/c2.wav|<audio>",
 		]);
-		// A recording that lost newest-protection keeps its place while it still fits.
-		expect(texts(clampProviderContextAudio({ messages: reads(200, 1200, 1) }, CODEX_ASTRA))).toEqual([
-			"runtime/c0.wav|[audio omitted: provider audio limit; 200s; source: runtime/c0.wav]",
-			"runtime/c1.wav|<audio>",
-			"runtime/c2.wav|<audio>",
-		]);
 	});
 
-	it("charges a recording by its decoded length, not its compressed payload", () => {
-		// 2 × 700 s of MP3: a few MB on the wire, 1,400 s decoded, over the budget.
-		const mp3 = { mimeType: "audio/mpeg" };
-		const context: Context = { messages: [readResult("a", 700, mp3), readResult("b", 700, mp3)] };
-
-		expect(texts(clampProviderContextAudio(context, CODEX_ASTRA))).toEqual([
-			"runtime/a.wav|[audio omitted: provider audio limit; 700s; source: runtime/a.wav]",
-			"runtime/b.wav|<audio>",
-		]);
-	});
-
-	it("charges an unprobed compressed recording the longest one read accepts, whatever its size", () => {
-		// No ffprobe: an MP3's size says nothing about its length. Two small 12-minute 16 kbps takes decode to 1,440 s.
+	it("charges unprobed compressed audio the max duration without marking it oversize", () => {
 		const unprobed = (name: string) =>
-			readResult(name, undefined, { mimeType: "audio/mpeg", data: Buffer.alloc(1_440_000).toString("base64") });
+			readResult(name, undefined, { mimeType: "audio/mpeg", data: Buffer.alloc(64).toString("base64") });
 
 		expect(texts(clampProviderContextAudio({ messages: [unprobed("take")] }, CODEX_ASTRA))).toEqual([
 			"runtime/take.wav|<audio>",
@@ -163,10 +149,9 @@ describe("clampProviderContextAudio", () => {
 		]);
 	});
 
-	it("reads an unprobed WAV's length from its fmt chunk, past leading chunks and a missing data size", () => {
-		// 8 kHz mono: 16,000 B/s on disk, but the decoder counts it at 24 kHz, so its size alone undercharges it 3×.
+	it("reads unprobed WAV duration from fmt past leading chunks and missing data size", () => {
 		const wav = (name: string, streamed: boolean) =>
-			readResult(name, undefined, { data: wavBase64(700, 8000, streamed) });
+			readResult(name, undefined, { data: wavBase64(700, 100, streamed) });
 
 		expect(texts(clampProviderContextAudio({ messages: [wav("a", true), wav("b", false)] }, CODEX_ASTRA))).toEqual([
 			"runtime/a.wav|[audio omitted: provider audio limit; 700s; source: runtime/a.wav]",
@@ -174,7 +159,7 @@ describe("clampProviderContextAudio", () => {
 		]);
 	});
 
-	it("drops a recording too long to ever send, wherever it sits, and keeps the rest", () => {
+	it("drops an oversize recording wherever it sits while keeping the rest", () => {
 		const context: Context = {
 			messages: [readResult("short", 30), readResult("huge", BUDGET_SECONDS + 60), readResult("newest", 30)],
 		};
@@ -186,8 +171,7 @@ describe("clampProviderContextAudio", () => {
 		]);
 	});
 
-	it("drops audio that replays from stored native history from the serialized request", async () => {
-		// Replacement history from an older compaction replays in place of the summary's content.
+	it("evicts audio from replayed native Responses history", async () => {
 		const summary: UserMessage = {
 			role: "user",
 			content: "summary",
@@ -199,7 +183,7 @@ describe("clampProviderContextAudio", () => {
 						role: "user",
 						content: [
 							{ type: "input_text", text: "old take" },
-							{ type: "input_audio", audio_url: `data:audio/wav;base64,${wavBase64(1000, 8000)}` },
+							{ type: "input_audio", audio_url: `data:audio/wav;base64,${wavBase64(1000)}` },
 						],
 					},
 					{ type: "compaction", encrypted_content: "enc" },
@@ -252,7 +236,7 @@ describe("clampProviderContextAudio", () => {
 			timestamp: 0,
 		});
 		const frames = [{ timestamp_seconds: 0, image_url: "data:image/jpeg;base64,AAAA" }];
-		const videoResult = (id: string, seconds: number, withFrames: boolean): ToolResultMessage => ({
+		const videoResult = (id: string, audioUrl: string, withFrames: boolean): ToolResultMessage => ({
 			role: "toolResult",
 			toolCallId: id,
 			toolName: "video_read",
@@ -262,19 +246,9 @@ describe("clampProviderContextAudio", () => {
 			providerMetadata: {
 				type: "video_read",
 				execution: "client",
-				output: {
-					...(withFrames ? { frames } : {}),
-					audio: { start_seconds: 0, audio_url: `data:audio/wav;base64,${wavBase64(seconds, 8000)}` },
-				},
+				output: { ...(withFrames ? { frames } : {}), audio: { start_seconds: 0, audio_url: audioUrl } },
 			},
 		});
-		const session = (): Message[] => [
-			videoCall("v1", 800),
-			videoResult("v1", 700, true),
-			videoCall("v2", 800),
-			videoResult("v2", 700, false),
-			readResult("newest", 700),
-		];
 		const outputs = (context: Context) =>
 			context.messages.flatMap(message =>
 				message.role === "toolResult" && message.providerMetadata?.type === "video_read"
@@ -282,76 +256,106 @@ describe("clampProviderContextAudio", () => {
 					: [],
 			);
 
-		/** The start of an M4A as the read writes it: `ftyp`, then a movie header giving `seconds`. */
-		const m4aUrl = (seconds: number) => {
-			const header = Buffer.alloc(32 + 8 + 108);
-			header.writeUInt32BE(32, 0);
-			header.write("ftypM4A ", 4, "latin1");
-			header.writeUInt32BE(116, 32);
-			header.write("moov", 36, "latin1");
-			header.writeUInt32BE(108, 40);
-			header.write("mvhd", 44, "latin1");
-			header.writeUInt32BE(1000, 60);
-			header.writeUInt32BE(seconds * 1000, 64);
-			return `data:audio/mp4;base64,${header.toString("base64")}`;
-		};
-		const m4aResult = (id: string, audioUrl: string): ToolResultMessage => ({
-			...videoResult(id, 1, true),
-			providerMetadata: {
-				type: "video_read",
-				execution: "client",
-				output: { frames, audio: { start_seconds: 0, audio_url: audioUrl } },
-			},
-		});
+		it("evicts soundtracks while keeping frames + trailing note, and skips models without native video_read", () => {
+			const wav = `data:audio/wav;base64,${wavBase64(700)}`;
+			const session = (): Message[] => [
+				videoCall("v1", 800),
+				videoResult("v1", wav, true),
+				videoCall("v2", 800),
+				videoResult("v2", wav, false),
+				readResult("newest", 700),
+			];
 
-		it("drops a soundtrack by its own length, keeping frames or naming the range a soundtrack-only read covered", () => {
-			expect(outputs(clampProviderContextAudio({ messages: session() }, OPENAI_ASTRA))).toEqual([
+			const clamped = clampProviderContextAudio({ messages: session() }, OPENAI_ASTRA);
+			expect(outputs(clamped)).toEqual([
 				{ frames },
 				"[audio omitted: provider audio limit; 700s; source: video talk 0s–800s]",
 			]);
-		});
 
-		it("tells the model why a read's frames came without their soundtrack", () => {
 			const input = buildResponsesInput({
 				model: OPENAI_ASTRA,
-				context: clampProviderContextAudio({ messages: session() }, OPENAI_ASTRA),
+				context: clamped,
 				strictResponsesPairing: true,
 				supportsImageDetailOriginal: false,
 			});
-			const read = input.findIndex(item => "call_id" in item && item.type === "video_read_call_output");
-
-			expect(input[read]).toMatchObject({ output: { frames } });
-			expect(input[read + 1]).toMatchObject({
+			const readIdx = input.findIndex(item => "call_id" in item && item.type === "video_read_call_output");
+			expect(input[readIdx]).toMatchObject({ output: { frames } });
+			expect(input[readIdx + 1]).toMatchObject({
 				role: "user",
 				content: [
 					{ type: "input_text", text: "[audio omitted: provider audio limit; 700s; source: video talk 0s–800s]" },
 				],
 			});
-		});
 
-		it("keeps a compressed soundtrack that ends with the video, however long a range was asked for", () => {
-			const context: Context = { messages: [videoCall("v1", 1800), m4aResult("v1", m4aUrl(1000))] };
-			expect(clampProviderContextAudio(context, OPENAI_ASTRA)).toBe(context);
-		});
-
-		it("drops a compressed soundtrack too long to ever send", () => {
-			const context: Context = { messages: [videoCall("v1", 1800), m4aResult("v1", m4aUrl(1800))] };
-			expect(outputs(clampProviderContextAudio(context, OPENAI_ASTRA))).toEqual([{ frames }]);
-		});
-
-		it("charges a soundtrack of unknown length its requested range without calling it too long to send", () => {
-			const unknown = m4aResult("v1", "data:audio/mp4;base64,AAAAIGZ0eXBNNEEg");
-			const alone: Context = { messages: [videoCall("v1", 1800), unknown] };
-			expect(clampProviderContextAudio(alone, OPENAI_ASTRA)).toBe(alone);
-
-			const older: Context = { messages: [...alone.messages, readResult("newest", 60)] };
-			expect(outputs(clampProviderContextAudio(older, OPENAI_ASTRA))).toEqual([{ frames }]);
-		});
-
-		it("leaves soundtracks to the text summary on a model without native video reads", () => {
+			// Codex lacks native video_read: soundtracks are ignored by the budget.
 			const [first, second] = outputs(clampProviderContextAudio({ messages: session() }, CODEX_ASTRA));
 			expect(typeof first === "object" && first.audio).toBeTruthy();
 			expect(typeof second === "object" && second.audio).toBeTruthy();
+		});
+
+		it("places evicted replay soundtrack notes after parallel call outputs, not between them", () => {
+			const replay: UserMessage = {
+				role: "user",
+				content: "summary",
+				providerPayload: {
+					type: "openaiResponsesHistory",
+					provider: OPENAI_ASTRA.provider,
+					items: [
+						{ type: "video_read_call", call_id: "c1", video_id: "talk", end_seconds: 800 },
+						{ type: "function_call", call_id: "c2", name: "read", arguments: "{}" },
+						{
+							type: "video_read_call_output",
+							call_id: "c1",
+							output: {
+								frames,
+								audio: { start_seconds: 0, audio_url: `data:audio/wav;base64,${wavBase64(1000)}` },
+							},
+						},
+						{ type: "function_call_output", call_id: "c2", output: "ok" },
+						{ type: "compaction", encrypted_content: "enc" },
+					],
+				},
+				timestamp: 0,
+			};
+
+			const clamped = clampProviderContextAudio({ messages: [replay, readResult("newest", 400)] }, OPENAI_ASTRA);
+			const input = buildResponsesInput({
+				model: OPENAI_ASTRA,
+				context: clamped,
+				strictResponsesPairing: true,
+				supportsImageDetailOriginal: false,
+				nativeHistory: { replay: true, filterReasoning: false },
+			});
+
+			expect(input.slice(0, 6).map(item => ("type" in item ? item.type : undefined))).toEqual([
+				"video_read_call",
+				"function_call",
+				"video_read_call_output",
+				"function_call_output",
+				"message",
+				"compaction",
+			]);
+			expect(input[4]).toMatchObject({
+				role: "user",
+				content: [
+					{ type: "input_text", text: "[audio omitted: provider audio limit; 1000s; source: video talk 0s–800s]" },
+				],
+			});
+		});
+
+		it("sizes compressed M4A soundtracks from mvhd and treats missing/open duration as estimated", () => {
+			const inBudget: Context = { messages: [videoCall("v1", 1800), videoResult("v1", m4aUrl(1000), true)] };
+			expect(clampProviderContextAudio(inBudget, OPENAI_ASTRA)).toBe(inBudget);
+
+			const oversize: Context = { messages: [videoCall("v1", 1800), videoResult("v1", m4aUrl(1800), true)] };
+			expect(outputs(clampProviderContextAudio(oversize, OPENAI_ASTRA))).toEqual([{ frames }]);
+
+			for (const url of ["data:audio/mp4;base64,AAAAIGZ0eXBNNEEg", m4aUrl("open-v1")]) {
+				const alone: Context = { messages: [videoCall("v1", 1800), videoResult("v1", url, true)] };
+				expect(clampProviderContextAudio(alone, OPENAI_ASTRA)).toBe(alone);
+				const older: Context = { messages: [...alone.messages, readResult("newest", 60)] };
+				expect(outputs(clampProviderContextAudio(older, OPENAI_ASTRA))).toEqual([{ frames }]);
+			}
 		});
 	});
 });

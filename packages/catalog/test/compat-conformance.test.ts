@@ -132,7 +132,8 @@ describe("compat rules conformance", () => {
 
 	test("every bundled Responses model with audio input resolves a decoded-audio budget", () => {
 		// Without one the coding agent never drops old recordings, and a long listening session ends in a provider
-		// rejection that every retry repeats (#22686). The limit is OpenAI's, so other wires are exempt. Declare the model line's budget beside its audio input.
+		// rejection that every retry repeats (#22686). The limit is OpenAI's, so other wires are exempt. Declare the
+		// model line's budget beside its audio input.
 		const offenders: string[] = [];
 		for (const provider of getBundledProviders()) {
 			for (const model of getBundledModels(provider)) {
