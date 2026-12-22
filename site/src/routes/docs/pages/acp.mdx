@@ -180,6 +180,14 @@ MCP servers are the exception. In an ACP thread the editor decides which MCP ser
 
 omp supports creating, listing, loading, resuming, forking, and closing sessions. It accepts images and embedded context in prompts, and MCP servers over stdio, HTTP, and SSE. It uses the client's file system and terminal capabilities when the client advertises them, and it requests permission through the standard permission request. Message schemas are in the [ACP specification](https://agentclientprotocol.com).
 
+### Observe background jobs
+
+Advertise `asyncTasks` in `initialize.clientCapabilities._meta.jetbrains.air` with `version: 1` and `capabilities: ["asyncTasks"]`. Check the matching declaration in `result._meta.jetbrains.air`. omp follows the [JetBrains Air async task convention](https://github.com/agentclientprotocol/claude-agent-acp/blob/main/docs/air-extensions.md#async-tasks).
+
+Track each `async_task_spawned` by session and `asyncTaskId` until an `async_task_state_update` reports `completed`, `failed`, or `stopped`. A job can outlive `session/prompt`. Keep the process alive through result delivery, including for passive jobs. These events describe observed work and do not guarantee a complete inventory after reconnecting.
+
+To allow late waking job results to start a new model turn, set `acp.asyncJobTurns` to `true` globally or in a config file passed with `--config`. This is off by default. A project setting cannot enable it. With Air negotiated, an autonomous turn has its own task ID and `taskType: "turn"`. Use `session/cancel` to interrupt that turn. Passive jobs never trigger a turn on their own.
+
 ## Related
 
 - [Tool approvals](/docs/approvals): approval modes and per-tool policies

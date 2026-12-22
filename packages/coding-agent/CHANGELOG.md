@@ -4,6 +4,7 @@
 
 ### Added
 
+- ACP clients advertising JetBrains Air `asyncTasks` can observe background jobs through result delivery, including passive jobs.
 - Set `acp.asyncJobTurns: true` globally or via `--config` to let late waking jobs start follow-up turns with ACP clients advertising JetBrains Air `asyncTasks`. The default is off. Passive jobs keep their existing behavior.
 
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).

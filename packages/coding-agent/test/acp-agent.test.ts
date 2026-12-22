@@ -11,6 +11,7 @@ import type { Message, Model } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { type ResolvedModelRoleValue, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -3243,12 +3244,59 @@ describe("ACP agent", () => {
 		}
 	});
 
+	it("keeps owned passive jobs visible through delivery without authorizing a turn", async () => {
+		const { harness, session } = await openWithFakeTimers(
+			{ clientCapabilities: { _meta: { jetbrains: { air: { version: 1, capabilities: ["asyncTasks"] } } } } },
+			false,
+		);
+		const manager = new AsyncJobManager({});
+		const done = Promise.withResolvers<string>();
+		const started = Promise.withResolvers<void>();
+		const delivered = Promise.withResolvers<void>();
+		Object.assign(session, { asyncJobManager: manager, getAgentId: () => "owner" });
+		manager.registerDeliverySink("owner", async () => {
+			started.resolve();
+			await delivered.promise;
+		});
+		const events = () =>
+			harness.updates
+				.map(frame => frame.update)
+				.filter(update => String(update.sessionUpdate).startsWith("async_task_"));
+		try {
+			manager.register("bash", "other", () => done.promise, { ownerId: "other" });
+			manager.register("bash", "own", () => done.promise, {
+				ownerId: "owner",
+				holdsRun: false,
+				origin: "shellChild",
+			});
+			await advanceBootstrapGuard();
+			expect(events()).toHaveLength(1);
+			expect(events()[0]).toMatchObject({ sessionUpdate: "async_task_spawned", taskType: "shell", canStop: false });
+			expect(session.clientBridge?.beginAsyncJobTurn?.()).toBeUndefined();
+			done.resolve("finished");
+			await started.promise;
+			expect(events()).toHaveLength(1);
+			delivered.resolve();
+			await manager.drainDeliveries();
+			expect(events()).toHaveLength(2);
+			expect(events()[1]).toMatchObject({
+				sessionUpdate: "async_task_state_update",
+				state: "completed",
+				asyncTaskId: Reflect.get(events()[0], "asyncTaskId"),
+			});
+		} finally {
+			done.resolve("done");
+			delivered.resolve();
+			await manager.dispose();
+		}
+	});
+
 	it("does not let a client authorize extra model calls", async () => {
 		const jetbrains = { air: { version: 1, capabilities: ["asyncTasks"] } };
 		const { harness, session } = await openSession({
 			clientCapabilities: { _meta: { jetbrains, "omp/asyncJobTurns": true } },
 		});
-		expect(harness.initializeMeta).toEqual({ steering: { supported: true } });
+		expect(harness.initializeMeta).toEqual({ jetbrains, steering: { supported: true } });
 		expect(session.clientBridge?.beginAsyncJobTurn?.()).toBeUndefined();
 	});
 
