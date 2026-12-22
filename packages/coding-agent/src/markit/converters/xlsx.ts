@@ -45,6 +45,17 @@ function cellValue(cell: Bun.XML.Node, shared: string[]): string {
 	}
 }
 
+/** 1-based column of an A1-style cell reference; 0 when the optional reference is missing. */
+function cellColumn(reference: string | undefined): number {
+	let column = 0;
+	for (let i = 0; reference && i < reference.length; i++) {
+		const letter = reference.charCodeAt(i) - 64;
+		if (letter < 1 || letter > 26) break;
+		column = column * 26 + letter;
+	}
+	return column;
+}
+
 export class XlsxConverter implements Converter {
 	name = "xlsx";
 
@@ -68,23 +79,27 @@ export class XlsxConverter implements Converter {
 			const worksheet = await readXmlPart(zip, sheetPath, "worksheet", NAMESPACES);
 			const rows = childElements(firstChild(worksheet, "sheetData"), "row");
 
-			const tableRows: string[][] = [];
-			let maxCols = 0;
+			// Files leave out blank cells, so a cell's reference gives its column, not its place in the row.
+			// Only columns some row uses are printed: one stray cell in column XFD must not pad every row to 16,384.
+			const tableRows: Map<number, string>[] = [];
+			const usedColumns = new Set<number>();
 			for (const row of rows) {
-				const values: string[] = [];
+				const values = new Map<number, string>();
+				let column = 0;
 				for (const cell of childElements(row, "c")) {
-					values.push(cellValue(cell, shared));
+					column = cellColumn(cell.attributes.r) || column + 1;
+					values.set(column, cellValue(cell, shared));
+					usedColumns.add(column);
 				}
-				maxCols = Math.max(maxCols, values.length);
 				tableRows.push(values);
 			}
 			if (tableRows.length === 0) continue;
 
+			const columns = [...usedColumns].sort((a, b) => a - b);
 			const lines: string[] = [];
 			for (const row of tableRows) {
-				while (row.length < maxCols) row.push("");
-				lines.push(`| ${row.join(" | ")} |`);
-				if (lines.length === 1) lines.push(`| ${row.map(() => "---").join(" | ")} |`);
+				lines.push(`| ${columns.map(column => row.get(column) ?? "").join(" | ")} |`);
+				if (lines.length === 1) lines.push(`| ${columns.map(() => "---").join(" | ")} |`);
 			}
 			sections.push(`## ${sheet.attributes.name}`, lines.join("\n"));
 		}

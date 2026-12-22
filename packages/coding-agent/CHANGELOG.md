@@ -6,6 +6,10 @@
 
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 
+### Fixed
+
+- Reading an Excel workbook now keeps each value under its own column when a row has blank cells.
+
 ## [19.8.9] - 2026-12-22
 
 ### Added

@@ -49,6 +49,30 @@ describe("XlsxConverter", () => {
 		);
 	});
 
+	it("keeps values under their own column when a row leaves out blank cells", async () => {
+		const input = await workbook(
+			[],
+			[
+				`<c r="A1"><v>1</v></c><c r="B1"><v>2</v></c><c r="C1"><v>3</v></c><c r="AA1"><v>27</v></c>`,
+				`<c r="A2"><v>10</v></c><c r="C2"><v>30</v></c><c><v>40</v></c>`,
+				`<c r="AA3"><v>270</v></c>`,
+				`<c r="XFD4"><v>5</v></c>`,
+			],
+		);
+		const { markdown } = await new XlsxConverter().convert(input, { extension: ".xlsx" });
+		expect(markdown).toBe(
+			[
+				"## Data",
+				"",
+				"| 1 | 2 | 3 |  | 27 |  |",
+				"| --- | --- | --- | --- | --- | --- |",
+				"| 10 |  | 30 | 40 |  |  |",
+				"|  |  |  |  | 270 |  |",
+				"|  |  |  |  |  | 5 |",
+			].join("\n"),
+		);
+	});
+
 	it("preserves spaces between rich text runs and pads shorter rows", async () => {
 		const input = await workbook(
 			['<si><r><t xml:space="preserve"> 001 </t></r><r><t>&amp; true</t></r></si>'],
