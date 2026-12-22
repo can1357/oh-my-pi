@@ -32,6 +32,14 @@ const LENGTH_FAILURE = () =>
 	new compactionModule.NativeCompactionError(
 		new Error("Anthropic compaction response carried no compaction block (stop reason: length)"),
 	);
+// The Anthropic Messages provider loop already retried this pre-response closure before compact() reported it.
+const RETRIED_TRANSPORT_FAILURE = () =>
+	new compactionModule.NativeCompactionError(
+		new Error(
+			"Anthropic compaction failed: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()",
+		),
+		true,
+	);
 
 function userMessage(text: string): UserMessage {
 	return { role: "user", content: [{ type: "text", text }], timestamp: Date.now() };
@@ -758,6 +766,9 @@ describe("async speculative compaction", () => {
 		expect(maintenance.speculationState).toBe("idle");
 		expect(compactSpy).toHaveBeenCalledTimes(2);
 		for (const call of compactSpy.mock.calls) expect(call[5]?.remoteSystemPrompt).toEqual(["per-turn override"]);
+		// Speculative background compaction isolates its transport socket; blocking manual compaction shares it.
+		expect(compactSpy.mock.calls[0]?.[5]?.isolateCompactionTransport).toBe(true);
+		expect(compactSpy.mock.calls[1]?.[5]?.isolateCompactionTransport).toBeUndefined();
 	});
 
 	it("defers a threshold pass that jumped past the band, then commits the armed result for free", async () => {
@@ -811,10 +822,13 @@ describe("async speculative compaction", () => {
 		expect(compactSpy).toHaveBeenCalledTimes(2);
 	});
 
-	it("speculates the next configured method after a native speculation failed for good", async () => {
+	it.each([
+		["an output-limit failure", LENGTH_FAILURE],
+		["a transport failure the provider already retried", RETRIED_TRANSPORT_FAILURE],
+	])("speculates the next configured method after %s", async (_label, failure) => {
 		useModel("anthropic", "claude-sonnet-4-6", ["remote", "soft"]);
 		const compactSpy = stubCompact();
-		compactSpy.mockRejectedValueOnce(LENGTH_FAILURE());
+		compactSpy.mockRejectedValueOnce(failure());
 
 		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
 		await maintenance.speculationCompletion();
