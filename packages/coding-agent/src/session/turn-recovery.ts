@@ -3621,6 +3621,7 @@ export class TurnRecovery {
 						baseUrl: currentModel.baseUrl,
 						signal: rotateAbortController.signal,
 						waitForSibling: rotationsRemaining > 0,
+						credentialId: message.credentialId,
 					},
 				);
 				switchedCredential = rotation.switched;
