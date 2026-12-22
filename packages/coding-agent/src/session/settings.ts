@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import type { CacheRetention } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { CACHE_RETENTION_SETTING_VALUES } from "../config/cache-retention";
 import { combine, effect, register, type ScopeLike, type Setting, type SettingValueOf } from "../config/registry";
@@ -353,6 +354,19 @@ export const cfgThinkingProgressUpdates = register({
 		label: "Progress updates instead of summaries",
 		description:
 			"Show the short progress notes a model writes between tool calls instead of thinking summaries (Claude Fable 5, Mythos 5.1+, Opus 5.5, Sonnet 5.5)",
+	},
+});
+
+export const cfgThinkingTitles = register({
+	id: "thinkingTitles",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Thinking titles instead of summaries",
+		description:
+			"Show short live titles of what the model is working on instead of thinking summaries (Claude 4 and later on the Anthropic API; beta, rejected for HIPAA-enabled organizations)",
 	},
 });
 
@@ -1441,6 +1455,15 @@ export const cfgProvidersCacheRetention = register({
 		],
 	},
 });
+
+/**
+ * `providers.cacheRetention` as a request's `cacheRetention`. `auto` leaves it
+ * unset so provider defaults and the `PI_CACHE_RETENTION` override keep working.
+ */
+export function configuredCacheRetention(scope: ScopeLike): CacheRetention | undefined {
+	const retention = cfgProvidersCacheRetention.get(scope);
+	return retention === "auto" ? undefined : retention;
+}
 
 export const cfgProvidersCacheWarming = register({
 	id: "providers.cacheWarming",

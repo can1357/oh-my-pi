@@ -2,9 +2,15 @@
 
 ## [Unreleased]
 
+## [19.8.7] - 2026-12-21
+
+### Changed
+
+- The Chrome relay keeps the pointer highlighted while the mouse button is held, fades drag trails and clears them when switching agents, and uses keycaps and arrows to show key presses and scroll directions ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
+
 ### Fixed
 
-- The side panel’s message box now receives focus when the panel opens or switches chats, and closing a menu or dialog returns focus to where you were, so you can type right away ([#23528](https://github.com/can1357/oh-my-pi/pull/23528) by [@pike00](https://github.com/pike00)).
+- Fixed a conflict with download managers such as IDM. The Chrome relay now leaves filename selection to the download manager unless an agent explicitly specifies a filename ([#23116](https://github.com/can1357/oh-my-pi/issues/23116)).
 
 ## [19.8.0] - 2026-12-17
 
