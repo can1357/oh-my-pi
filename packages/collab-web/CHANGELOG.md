@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Shared sessions and HTML exports now show which route served a Parallel web search: `Direct API`, `Stencil Cloud`, or `Public MCP` ([#23860](https://github.com/can1357/oh-my-pi/pull/23860) by [@br411](https://github.com/br411)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

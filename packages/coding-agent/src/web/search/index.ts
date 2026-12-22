@@ -397,7 +397,7 @@ async function executeSearch(
 	 * Engines that answered, but with nothing inside the query's scope directives. Also in
 	 * `failures`, so an engine that answers later names them in its fallback note.
 	 */
-	const scopeMisses: { provider: SearchProvider; error: SearchProviderError }[] = [];
+	const scopeMisses: { provider: SearchProvider; route?: string; error: SearchProviderError }[] = [];
 	// The tool result holds the text; this is the only place a search's tokens reach session totals.
 	const journal = journalCompletion(options.usageLedger, { purpose: "web-search", usageOnly: true });
 	for (const candidate of expanded) {
@@ -512,6 +512,7 @@ async function executeSearch(
 					if (filtered.sources.length === 0 && !citations?.length) {
 						const miss = {
 							provider,
+							route: response.route,
 							error: new SearchProviderError(provider.id, `no results inside \`${scope.label}\``, 204),
 						};
 						failures.push(miss);
@@ -569,7 +570,8 @@ async function executeSearch(
 			...fallbackNotes(failed, { label: searched }).map(note => `Note: ${note}`),
 			`No results from ${searched} matched \`${scope.label}\`.`,
 		].join("\n");
-		const response: SearchResponse = { provider: scopeMisses[0]!.provider.id, sources: [] };
+		const { provider, route } = scopeMisses[0]!;
+		const response: SearchResponse = { provider: provider.id, route, sources: [] };
 		return {
 			content: [{ type: "text" as const, text }],
 			details: failed.length > 0 ? { response, failures: failed } : { response },

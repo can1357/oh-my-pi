@@ -4,6 +4,12 @@ import { Badge, Badges, InvalidArg, Kv, KvGrid, Note, ResultText, Row } from "..
 import type { ToolRenderer, ToolRenderProps } from "../types";
 import { detailsRecord, isRecord, normalizeWs, num, replaceTabs, resultTextOf, str, truncate } from "../util";
 
+const ROUTE_LABELS: Record<string, string> = {
+	api: "Direct API",
+	stencil: "Stencil Cloud",
+	"public-mcp": "Public MCP",
+};
+
 function getDomain(url: string): string {
 	try {
 		return new URL(url).hostname.replace(/^www\./, "");
@@ -109,6 +115,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 	const provider = response ? str(response.provider) : null;
 	const model = response ? str(response.model) : null;
 	const authMode = response ? str(response.authMode) : null;
+	const route = response ? str(response.route) : null;
 	const sources: Record<string, unknown>[] =
 		response && Array.isArray(response.sources) ? response.sources.filter(isRecord) : [];
 	// Without a synthesized answer the result text is the model-facing numbered listing of these
@@ -116,7 +123,9 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 	const answerless = response !== null && !str(response.answer)?.trim() && sources.length > 0;
 
 	let providerInfo = model && provider ? `${model} @ ${provider}` : (model ?? provider ?? "");
-	if (providerInfo && authMode) {
+	if (providerInfo && route) {
+		providerInfo += ` (${Object.hasOwn(ROUTE_LABELS, route) ? ROUTE_LABELS[route] : route})`;
+	} else if (providerInfo && authMode) {
 		providerInfo += ` (${authMode === "oauth" ? "OAuth" : authMode === "api_key" ? "API" : authMode})`;
 	}
 

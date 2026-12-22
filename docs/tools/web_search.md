@@ -261,7 +261,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Querying: authenticated requests POST `https://api.parallel.ai/v1/search` with `objective`, one required search query, `mode:"fast"`, and `max_chars_total:100000`. Domain filters and `after:`/recency map to `advanced_settings.source_policy`; explicit `after:` wins. Keyless requests call `web_search` at `https://mcp.parallel.ai/mcp` with only `objective` and `search_queries`, retaining query operators and a recency-derived date hint; no session or model identifiers are sent. The client identifies as `omp/<version>`.
       - There is no provider fan-out here despite the name; the current adapter always sends a one-element `search_queries` array.
       - `limit` and `num_search_results` are collapsed together before dispatch, clamped to `1..40`, default `10`.
-      - Output: `sources`, `requestId`.
+      - Output: `sources`, `requestId`, and `route: "api" | "stencil" | "public-mcp"`, the route that answered. Search cards show it next to the provider; the model-facing text does not include it.
    - **Synthetic** — `packages/coding-agent/src/web/search/providers/synthetic.ts`
       - Availability: env or `agent.db` credential for `synthetic`.
       - Querying: POST `https://api.synthetic.new/v2/search` with `{ query }`.

@@ -32,6 +32,28 @@ function searchCard(
 	return toolNode("web_search", view, bodyNodes(view?.body), "done", state);
 }
 
+for (const [name, response, providerLine] of [
+	["a labeled route", { provider: "parallel", route: "stencil" }, "Parallel (Stencil Cloud)"],
+	["a route without a label", { provider: "parallel", route: "constructor" }, "Parallel (constructor)"],
+	["only an auth mode", { provider: "openai", authMode: "api_key" }, "OpenAI (API)"],
+] as const) {
+	test(`the provider names how a search with ${name} was served`, () => {
+		createRoot(dispose => {
+			try {
+				const env = staticEnvironment(currentTheme());
+				const card = searchCard({ ...response, sources: [{ url: URL }] });
+				const rows = paintNode(env, card, 100).rows.map(row => Bun.stripANSI(row));
+				expect(rows.find(row => row.includes("Provider:"))).toContain(`Provider: ${providerLine} `);
+				const native = expect(describeTree(card, env));
+				if ("route" in response) native.toHaveProperty("c.0.p.spans", [{ s: "muted", t: providerLine }]);
+				else native.not.toHaveProperty("c.0.p.spans");
+			} finally {
+				dispose();
+			}
+		});
+	});
+}
+
 test("a source card sends a muted excerpt to the native host only without a synthesized answer", () => {
 	createRoot(dispose => {
 		try {

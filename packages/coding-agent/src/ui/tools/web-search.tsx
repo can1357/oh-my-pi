@@ -37,6 +37,8 @@ export interface WebSearchResponse {
 	readonly provider?: string;
 	/** How the provider was reached (`api_key`, `oauth`). */
 	readonly authMode?: string;
+	/** Which route served the search (`api`, `stencil`, `public-mcp`). */
+	readonly route?: string;
 	readonly answer?: string;
 	readonly searchQueries?: readonly string[];
 	readonly sources?: readonly WebSearchSource[];
@@ -104,6 +106,11 @@ const PROVIDER_NAMES: Readonly<Record<string, string>> = {
 };
 
 const AUTH_MODES: Readonly<Record<string, string>> = { api_key: "API", oauth: "OAuth" };
+const ROUTE_LABELS: Readonly<Record<string, string>> = {
+	api: "Direct API",
+	stencil: "Stencil Cloud",
+	"public-mcp": "Public MCP",
+};
 
 const EXCERPT_LINES = PREVIEW_LIMITS.COLLAPSED_LINES;
 
@@ -203,8 +210,11 @@ export const webSearchPresenter: ToolPresenter<WebSearchArgs, WebSearchDetails> 
 		}
 		const sources = response.sources ?? [];
 		const usage = usageText(response.usage);
+		const routeId = response.route ? flatText(sanitizeText(response.route)) : undefined;
+		const route = routeId && Object.hasOwn(ROUTE_LABELS, routeId) ? ROUTE_LABELS[routeId] : routeId;
 		const auth = response.authMode ? AUTH_MODES[response.authMode] : undefined;
-		const reached = auth ? `${provider} (${auth})` : provider;
+		const via = route ?? auth;
+		const reached = via ? `${provider} (${via})` : provider;
 		const providerLine = response.model ? `${response.model} @ ${reached}` : reached;
 		const detail = usage ? `${providerLine}\n${usage}` : providerLine;
 		const answer = response.answer?.trimEnd();
@@ -233,6 +243,7 @@ export const webSearchPresenter: ToolPresenter<WebSearchArgs, WebSearchDetails> 
 			}),
 			tone: sources.length === 0 ? "warning" : undefined,
 			body: [
+				route && <text spans={[{ s: "muted", t: reached }]} wrap="word" role="omp.tool.stats" />,
 				answer ? (
 					<md key="answer" text={answer} title={detail} />
 				) : fallback ? (

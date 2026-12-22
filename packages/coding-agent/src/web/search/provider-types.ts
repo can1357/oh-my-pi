@@ -101,4 +101,6 @@ export interface SearchResponse {
 	requestId?: string;
 	/** Authentication mode used by the provider (e.g. oauth, api-key) */
 	authMode?: string;
+	/** Route that served the search (e.g. api, stencil, public-mcp) */
+	route?: string;
 }
