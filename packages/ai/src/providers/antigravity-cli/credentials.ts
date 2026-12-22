@@ -146,13 +146,15 @@ export function agyCredentialVersion(apiKey: string): string {
 
 /**
  * Apply ONLY to agy's subprocess, never omp or host-executed tools.
- * agy has no file-storage flag. Its native sshDetector checks SSH_TTY for a
- * nonempty value (it does not open the path), selecting file-only storage for
- * the process lifetime. This explicit headless marker prevents both reads and
- * writes of the user's global keychain, including during login and refresh.
+ * The SSH_TTY marker selects file-only storage on older agy builds: its native
+ * sshDetector checks SSH_TTY for a nonempty value (it does not open the path).
+ * agy 1.5.16+ instead completes `acp --login` against the unified token store
+ * and never writes the isolated credential file, so the explicit
+ * AGY_CLI_FORCE_FILE_TOKEN_STORAGE flag is required too. Both markers keep the
+ * subprocess off the user's global keychain, including during login and refresh.
  */
 export function agyCredentialEnv(): Record<string, string> {
-	return { SSH_TTY: "omp-agy-file-auth" };
+	return { SSH_TTY: "omp-agy-file-auth", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" };
 }
 
 /**

@@ -168,23 +168,16 @@ export async function loginAntigravityCli(ctrl: OAuthController): Promise<OAuthC
 	let exported = false;
 	try {
 		if (signal.aborted) throw new AIError.LoginCancelledError("Antigravity CLI sign-in cancelled");
-		const process = Bun.spawn(
-			[
-				binary,
-				"acp",
-				"--login",
-				"--gemini-dir",
-				directory,
-				"--app-data-dir",
-				path.join(directory, "antigravity-cli"),
-			],
-			{
-				stdin: "pipe",
-				stdout: "pipe",
-				stderr: "pipe",
-				env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
-			},
-		);
+		// No --app-data-dir: agy defaults it to the antigravity-cli subdirectory of
+		// --gemini-dir, which is where exportAgyCredentials reads the grant. An
+		// absolute --app-data-dir makes agy 1.5.16+ complete the login against the
+		// unified token store instead of writing the isolated credential file.
+		const process = Bun.spawn([binary, "acp", "--login", "--gemini-dir", directory], {
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+			env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+		});
 		child = process;
 		const onAbort = () => process.kill("SIGKILL");
 		signal.addEventListener("abort", onAbort, { once: true });
