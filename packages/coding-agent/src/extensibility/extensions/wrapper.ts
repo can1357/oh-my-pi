@@ -701,6 +701,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					toolCallId,
 					tool: this.tool,
 					args: resolvedArgs,
+					judgmentArgs: observableArgs,
+					refusalRun: context?.refusalRun,
 					tier: resolved.tier,
 					prompted,
 					name: calledName,

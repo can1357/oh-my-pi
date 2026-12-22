@@ -106,6 +106,7 @@ describe("tool guard", () => {
 	let cwd: string;
 	let messages: AgentMessage[];
 	let stops: string[];
+	let sessionId: string;
 	/** What the host pressure reader returns; undefined means unknown (off Linux, unreadable). */
 	let hostPressure: HostPressure | undefined;
 	/** The directories the guard read host pressure for. */
@@ -116,6 +117,7 @@ describe("tool guard", () => {
 		cwd = tempDir.path();
 		messages = [userMessage("Tidy up the README.")];
 		stops = [];
+		sessionId = "session-1";
 		hostPressure = undefined;
 		pressureDirs = [];
 	});
@@ -144,6 +146,7 @@ describe("tool guard", () => {
 				return hostPressure;
 			},
 			isBuiltInTool: () => true,
+			sessionId: () => sessionId,
 			gate,
 		};
 		return { guard: new ToolGuard(host), settings };
@@ -734,6 +737,48 @@ describe("tool guard", () => {
 		messages.push(userMessage("Try something else."));
 		await guard.check(call(bash, { command: "rm -rf /srv/other" }, "exec"));
 		expect(stops).toHaveLength(1);
+	});
+
+	it("counts again in another session holding as many requests", async () => {
+		const { guard } = guardWith(fakeJudge({ destroys_data: 1 }, 0));
+		for (let i = 0; i < 2; i++) await guard.check(call(bash, { command: `rm -rf /srv/db${i}` }, "exec"));
+
+		sessionId = "session-2";
+		messages = [userMessage("Another task.")];
+		await guard.check(call(bash, { command: "rm -rf /srv/other" }, "exec"));
+
+		expect(stops).toEqual([]);
+	});
+
+	it("never reads the transcript for a call neither the guard nor a gate screens", async () => {
+		const { guard } = guardWith(fakeJudge({ routine: 1 }, 0), {});
+		messages = new Proxy(messages, {
+			get() {
+				throw new Error("read the transcript");
+			},
+		});
+
+		expect(await guard.check(call(bash, { command: "ls" }, "exec"))).toBeUndefined();
+	});
+
+	it("counts calls too long to judge toward the stop limit", async () => {
+		const { guard } = guardWith(fakeJudge({ routine: 1 }, 0));
+		for (let i = 0; i < 3; i++) await guard.check(call(bash, { command: "x".repeat(20_000) }, "exec"));
+
+		expect(stops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
+	});
+
+	it("shows the judge the masked arguments, never the secrets that run", async () => {
+		const judge = fakeJudge({ routine: 1 }, 0);
+		const { guard } = guardWith(judge);
+
+		await guard.check({
+			...call(bash, { command: "deploy s3cr3t" }, "exec"),
+			judgmentArgs: { command: "deploy #TOKEN#" },
+		});
+
+		expect(JSON.stringify(judge.requests)).toContain("deploy #TOKEN#");
+		expect(JSON.stringify(judge.requests)).not.toContain("s3cr3t");
 	});
 
 	it("counts again for a new /skill request", async () => {

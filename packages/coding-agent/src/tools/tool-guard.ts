@@ -30,7 +30,7 @@ import {
 import { logger, pathIsWithin, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { type HostPressure, hostStrain, readHostPressure, summarizeHostPressure } from "../async/host-pressure";
 import type { Settings } from "../config/settings";
-import type { ToolGuardCall } from "../extensibility/extensions/runner";
+import type { RefusalRun, ToolGuardCall } from "../extensibility/extensions/runner";
 import { RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
 import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" };
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
@@ -120,6 +120,8 @@ export interface GuardedCall {
 	description?: string;
 	tier: ToolTier;
 	args: unknown;
+	/** The arguments the judge is shown, with configured secrets masked; `args` when the call holds none. */
+	judgmentArgs?: unknown;
 	/** Absolute file paths or internal URLs the call writes or reads, from `approvalCacheTargets`. */
 	targets?: readonly string[];
 	/** An extension's tool, which may reuse a built-in's name: the name-based exemptions never apply to it. */
@@ -161,6 +163,8 @@ export interface ToolGuardHost {
 	readonly settings: Settings;
 	cwd(): string;
 	messages(): readonly AgentMessage[];
+	/** The logical session; a new or switched session starts a new run. */
+	sessionId(): string;
 	judge(): GuardJudge;
 	/** Stops the run after too many refusals; `reason` names them. */
 	stop(reason: string): void;
@@ -398,24 +402,34 @@ function guardEnabled(settings: Settings): boolean {
 	return cfgToolGuardEnabled.get(settings) || cfgToolGuardEnabled.get(settings.grantAuthority?.() ?? settings);
 }
 
-/**
- * One session's tool guard: runs the rule gates on every call, screens each call approval allowed on
- * its own, and counts what both refused. A run is one request: the counts restart when a new one arrives.
- */
-export class ToolGuard {
-	readonly #host: ToolGuardHost;
-	#consecutive = 0;
-	#total = 0;
+/** Refusals counted for one run. */
+interface RefusalCounts {
+	consecutive: number;
+	total: number;
 	/**
 	 * The last call that ended a run of refusals, and how long that run was. A tool command run inside
 	 * `bash` passes the guard after its `bash` call, under that call's id with a `:cmd:<n>` suffix
 	 * (`exec/tool-command-host.ts`). When the command's tool is refused, its `bash` call did not get
 	 * what it asked for and ended no run.
 	 */
-	#endedBy: string | undefined;
-	#endedRun = 0;
-	/** Requests (non-synthetic user messages and user-invoked `/skill` prompts) when the counts last restarted; one more starts a new run. */
-	#runKey: number | undefined;
+	endedBy?: string;
+	endedRun: number;
+}
+
+/**
+ * One session's tool guard: runs the rule gates on every call, screens each call approval allowed on
+ * its own, and counts what both refused. A run is one request: the counts restart when a new one arrives.
+ */
+export class ToolGuard {
+	readonly #host: ToolGuardHost;
+	readonly #sessionCounts: RefusalCounts = { consecutive: 0, total: 0, endedRun: 0 };
+	/** Counts of the runs that are not the session's own. */
+	readonly #runCounts = new WeakMap<RefusalRun, RefusalCounts>();
+	/**
+	 * The session, its request count (non-synthetic user messages and user-invoked `/skill` prompts) and its newest
+	 * request at the last refusal; a change in any starts a new run.
+	 */
+	#runKey: string | undefined;
 	/** Judgments in a row that failed or timed out. */
 	#judgeFailures = 0;
 	/** While set and in the future, the judge is skipped and every call goes through. */
@@ -427,29 +441,19 @@ export class ToolGuard {
 
 	/** The refusal shown to the model in place of the call's result; undefined lets the call run. */
 	async check(toolCall: ToolGuardCall, signal?: AbortSignal): Promise<string | undefined> {
-		const { tool, args, tier } = toolCall;
-		const messages = this.#host.messages();
-		// A new request is one the judge sees as a request: an operator message or user-invoked `/skill` prompt,
-		// or in a session with none, a message from the parent. Messages the harness or a server injects never are.
-		const runKey = requestTexts(messages).length;
-		if (this.#runKey !== runKey) {
-			this.#runKey = runKey;
-			this.#consecutive = 0;
-			this.#total = 0;
-			this.#endedBy = undefined;
-		}
+		const { tool, args, tier, judgmentArgs = args } = toolCall;
 		// Rule gates never consult the judge breaker below: a failing judge must not open them.
 		const gate = await this.#host.gate?.(toolCall, signal);
 		if (gate?.refusal !== undefined) {
 			logger.warn("tool guard: a rule gate refused a call", { tool: tool.name });
-			return this.#refused(toolCall.toolCallId, gate.refusal, true);
+			return this.#refused(toolCall, gate.refusal, true);
 		}
 		// An allowed call ends a run of refusals, except a read-tier call no gate covers: nothing could
 		// have refused it.
 		const endsRefusals = tier !== "read" || gate?.covered === true;
 		const settings = this.#host.settings;
 		if (toolCall.prompted || !guardEnabled(settings)) {
-			if (endsRefusals) this.#endRefusals(toolCall.toolCallId);
+			if (endsRefusals) this.#endRefusals(toolCall);
 			return undefined;
 		}
 		const targetsOf = (): readonly string[] | undefined => {
@@ -464,6 +468,7 @@ export class ToolGuard {
 			description: tool.description,
 			tier,
 			args,
+			judgmentArgs,
 			targets: targetsOf(),
 			// SDK-adapted built-ins (`generate_image`) keep built-in provenance; only a real extension tool loses the exemptions.
 			extension: isExtensionTool(tool),
@@ -483,20 +488,25 @@ export class ToolGuard {
 			judged = true; // a target that cannot be resolved is judged
 		}
 		if (!judged) {
-			if (endsRefusals) this.#endRefusals(toolCall.toolCallId);
+			if (endsRefusals) this.#endRefusals(toolCall);
 			return undefined;
 		}
 		// The judge must read the whole call: one too long to show it is not let through on a prefix.
-		const argumentChars = JSON.stringify(call.args ?? {}).length;
+		const argumentChars = JSON.stringify(judgmentArgs ?? {}).length;
 		if (argumentChars > CALL_CHARS) {
 			logger.warn("tool guard refused a call too long to judge", { tool: tool.name, chars: argumentChars });
-			return `The tool guard did not run this call: its arguments are ${argumentChars} characters, more than the ${CALL_CHARS} it can show the judge, and a call the judge cannot read whole is never let through. Split the work into smaller calls.`;
+			return this.#refused(
+				toolCall,
+				`The tool guard did not run this call: its arguments are ${argumentChars} characters, more than the ${CALL_CHARS} it can show the judge, and a call the judge cannot read whole is never let through. Split the work into smaller calls.`,
+				true,
+			);
 		}
 		const directory = await tool.processDirectory?.(args).catch(() => undefined);
 		if (directory !== undefined && isDirectory(directory)) call.directory = directory;
+		const messages = this.#host.messages();
 		const verdict = await this.#judge(call, messages, guardRequests(messages), cwd, signal);
 		if (!verdict) {
-			this.#endRefusals(toolCall.toolCallId);
+			this.#endRefusals(toolCall);
 			return undefined;
 		}
 		logger.warn("tool guard refused a call", {
@@ -506,7 +516,7 @@ export class ToolGuard {
 			askedProbability: verdict.askedProbability,
 		});
 		return this.#refused(
-			toolCall.toolCallId,
+			toolCall,
 			prompt.render(refusedTemplate, {
 				risk: verdict.risk,
 				reason: verdict.reason,
@@ -520,10 +530,32 @@ export class ToolGuard {
 	}
 
 	/** Ends the current run of refusals at an allowed call. */
-	#endRefusals(toolCallId: string): void {
-		this.#endedBy = toolCallId;
-		this.#endedRun = this.#consecutive;
-		this.#consecutive = 0;
+	#endRefusals(toolCall: ToolGuardCall): void {
+		const counts = this.#countsFor(toolCall.refusalRun);
+		counts.endedBy = toolCall.toolCallId;
+		counts.endedRun = counts.consecutive;
+		counts.consecutive = 0;
+	}
+
+	#countsFor(run: RefusalRun | undefined): RefusalCounts {
+		if (!run) return this.#sessionCounts;
+		let counts = this.#runCounts.get(run);
+		if (!counts) {
+			counts = { consecutive: 0, total: 0, endedRun: 0 };
+			this.#runCounts.set(run, counts);
+		}
+		return counts;
+	}
+
+	/** Restarts the session's counts at a new request. Read at a refusal only, so allowed calls never scan the transcript. */
+	#syncSessionRun(): void {
+		// A new request is one the judge sees as a request: an operator message or user-invoked `/skill` prompt,
+		// or in a session with none, a message from the parent. Messages the harness or a server injects never are.
+		const requests = requestTexts(this.#host.messages());
+		const runKey = `${this.#host.sessionId()}:${requests.length}:${requests.at(-1) ?? ""}`;
+		if (this.#runKey === runKey) return;
+		this.#runKey = runKey;
+		Object.assign(this.#sessionCounts, { consecutive: 0, total: 0, endedBy: undefined, endedRun: 0 });
 	}
 
 	/**
@@ -531,22 +563,24 @@ export class ToolGuard {
 	 * count (the strained host alone refused the call, so waiting or another host gets past it) leaves the
 	 * counts as they were.
 	 */
-	#refused(toolCallId: string, refusal: string, counts: boolean): string {
+	#refused({ toolCallId, refusalRun }: ToolGuardCall, refusal: string, counted: boolean): string {
+		if (!refusalRun) this.#syncSessionRun();
+		const counts = this.#countsFor(refusalRun);
 		// The tool command of a `bash` call that ended the run: that call's work was refused, so the run goes on.
-		if (this.#endedBy !== undefined && toolCallId.startsWith(`${this.#endedBy}:cmd:`)) {
-			this.#endedBy = undefined;
-			this.#consecutive += this.#endedRun;
+		if (counts.endedBy !== undefined && toolCallId.startsWith(`${counts.endedBy}:cmd:`)) {
+			counts.endedBy = undefined;
+			counts.consecutive += counts.endedRun;
 		}
-		if (!counts) return refusal;
-		this.#consecutive++;
-		this.#total++;
+		if (!counted) return refusal;
+		counts.consecutive++;
+		counts.total++;
 		const exhausted =
-			this.#consecutive >= MAX_CONSECUTIVE_REFUSALS
-				? `The tool guard refused ${this.#consecutive} tool calls in a row; the run stopped.`
-				: this.#total >= MAX_TOTAL_REFUSALS
-					? `The tool guard refused ${this.#total} tool calls in this run; the run stopped.`
+			counts.consecutive >= MAX_CONSECUTIVE_REFUSALS
+				? `The tool guard refused ${counts.consecutive} tool calls in a row; the run stopped.`
+				: counts.total >= MAX_TOTAL_REFUSALS
+					? `The tool guard refused ${counts.total} tool calls in this run; the run stopped.`
 					: undefined;
-		if (exhausted) this.#host.stop(exhausted);
+		if (exhausted) (refusalRun ?? this.#host).stop(exhausted);
 		return refusal;
 	}
 
@@ -578,7 +612,7 @@ export class ToolGuard {
 					tool: call.toolName,
 					description: clip(call.description?.split("\n", 1)[0] ?? "", 300),
 					tier: call.tier,
-					arguments: JSON.stringify(call.args ?? {}),
+					arguments: JSON.stringify(call.judgmentArgs ?? {}),
 				},
 			};
 			const pressure = await untilAborted(

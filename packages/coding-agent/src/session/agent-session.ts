@@ -3418,6 +3418,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				settings: this.settings,
 				cwd: () => this.sessionManager.getCwd(),
 				messages: () => this.agent.state.messages,
+				sessionId: () => this.sessionManager.getSessionId(),
 				judge: () => {
 					const judge = resolveJudge({
 						settings: this.settings,
@@ -3669,6 +3670,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			restrictOAuthAccounts: providerSessionId => this.#accountPoolScope?.restrict(providerSessionId),
 			agentKind: () => this.#agentKind,
 			getJudge: (purpose, settingsOverride) => this.#extensionRunner?.getJudge(purpose, settingsOverride),
+			runToolGuard: async (call, signal) => this.#extensionRunner?.runToolGuard(call, signal),
 		};
 		const sharedTransformProviderContext = config.transformProviderContext;
 		this.#advisors = new SessionAdvisors(advisorsHost, {

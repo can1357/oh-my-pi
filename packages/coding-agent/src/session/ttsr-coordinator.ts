@@ -38,7 +38,7 @@ import type { GateVerdict } from "../tools/tool-guard";
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
 import type { SessionManager } from "./session-manager";
-import { TtsrToolInspector } from "./ttsr-outputs";
+import { type GateOutput, TtsrToolInspector } from "./ttsr-outputs";
 
 type TtsrContinueSkipReason =
 	| "aborted"
@@ -83,7 +83,7 @@ interface TtsrContinueOptions {
 }
 
 /** What a gate judges of one call: its tool, arguments and id, and the name the model called it by. */
-export type GatedCall = Pick<ToolGuardCall, "toolCallId" | "tool" | "args" | "name">;
+export type GatedCall = Pick<ToolGuardCall, "toolCallId" | "tool" | "args" | "judgmentArgs" | "name">;
 
 /** Capabilities the TTSR coordinator borrows from its owning session. */
 export interface TtsrCoordinatorHost {
@@ -758,7 +758,7 @@ export class TtsrCoordinator {
 		const toolAliases = wireName ? [wireName] : undefined;
 		const verdicts = await Promise.all(
 			this.#inspector
-				.gateOutputs(toolCall)
+				.gateOutputs(toolCall, call.tool, call.judgmentArgs)
 				.map(output => this.#gateOutput(manager, output, signal, deadline, toolAliases)),
 		);
 		// Prefiltering or a judge-less rule settles without waiting on the signal: an abort in
@@ -789,13 +789,13 @@ export class TtsrCoordinator {
 	 */
 	async #gateOutput(
 		manager: TtsrManager,
-		output: TtsrOutput,
+		{ output, judged: shown }: GateOutput,
 		signal: AbortSignal | undefined,
 		deadline: AbortSignal,
 		toolAliases: readonly string[] | undefined,
 	): Promise<{ output: TtsrOutput; rule?: Rule; unjudged?: boolean; truncated?: boolean } | undefined> {
 		const candidates = await untilAborted(signal, () =>
-			manager.gateCandidates(output.content, output.context, toolAliases),
+			manager.gateCandidates(output.content, output.context, toolAliases, deadline),
 		);
 		if (candidates.length === 0) return undefined;
 		const judge = this.#host.ruleJudge();
@@ -803,13 +803,13 @@ export class TtsrCoordinator {
 		if (judge) {
 			try {
 				judged = await untilAborted(deadline, () =>
-					judgeRuleProbabilities(judge, output, candidates, { signal: deadline }),
+					judgeRuleProbabilities(judge, shown, candidates, { signal: deadline }),
 				);
 			} catch (error) {
 				// A call the user aborted says nothing about the judge.
 				if (signal?.aborted) throw error;
 				logger.warn("TTSR gate judge failed; onJudgeError decides", {
-					subject: output.subject,
+					subject: shown.subject,
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
@@ -820,19 +820,19 @@ export class TtsrCoordinator {
 			// A probability outside 0..1 is no answer.
 			const answered = probability !== undefined && probability >= 0 && probability <= 1;
 			// A yes about the part the judge read refuses; a no covers only that part.
-			if (answered && probability >= JUDGED_RULE_THRESHOLD) return { rule, output, unjudged: false };
+			if (answered && probability >= JUDGED_RULE_THRESHOLD) return { rule, output: shown, unjudged: false };
 			if (answered && !truncated) continue;
-			if (rule.onJudgeError === "block") return { rule, output, unjudged: true, truncated };
+			if (rule.onJudgeError === "block") return { rule, output: shown, unjudged: true, truncated };
 			if (truncated) {
 				logger.warn("TTSR gate judge read only part of the call; running it", {
 					rule: rule.name,
-					subject: output.subject,
+					subject: shown.subject,
 				});
 			} else if (judged) {
 				logger.warn("TTSR gate judge gave no answer; running the call", { rule: rule.name });
 			}
 		}
-		return { output };
+		return { output: shown };
 	}
 
 	/**

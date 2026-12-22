@@ -407,28 +407,6 @@ interface InspectedArgs {
 	[kInspection]?: { mode: EditMode; inspection: EditInspection };
 }
 
-let warnedMissingSections = false;
-
-/**
- * Coerce a native inspection to the declared shape. The loaded native addon can
- * predate a field the TypeScript side reads: one built before
- * `EditInspection.sections` existed reports none. A missing array reads as empty,
- * so per-file gating degrades to whole-call gating instead of throwing inside the gate.
- */
-function normalizeInspection(raw: Partial<EditInspection> | null | undefined): EditInspection {
-	const sections = raw?.sections;
-	if (!Array.isArray(sections) && !warnedMissingSections) {
-		warnedMissingSections = true;
-		logger.debug("Native editInspect reports no sections; gates judge each edit call whole");
-	}
-	return {
-		paths: Array.isArray(raw?.paths) ? raw.paths : [],
-		entries: Array.isArray(raw?.entries) ? raw.entries : [],
-		fileOps: Array.isArray(raw?.fileOps) ? raw.fileOps : [],
-		sections: Array.isArray(sections) ? sections : [],
-	};
-}
-
 /** A native edit session paired with the router context its URL targets resolve with. */
 interface OpenEditSession {
 	native: EditSession;
@@ -738,11 +716,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return entries.length > 0 ? entries : undefined;
 	}
 
-	/**
-	 * Each file's section of the payload, for per-file gating. A native addon
-	 * built before `EditInspection.sections` existed reports none, and the gate
-	 * judges the whole call.
-	 */
+	/** Each file's section of the payload, for per-file gating. */
 	matcherSections(args: unknown): readonly { path: string; text: string }[] | undefined {
 		const sections = this.#inspect(args).sections;
 		return sections.length > 0 ? sections : undefined;
@@ -1009,7 +983,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		if (cached?.mode === this.mode) return cached.inspection;
 		let inspection: EditInspection;
 		try {
-			inspection = normalizeInspection(editInspect(this.mode, JSON.stringify(args ?? {})));
+			inspection = editInspect(this.mode, JSON.stringify(args ?? {}));
 		} catch {
 			inspection = { paths: [], entries: [], fileOps: [], sections: [] };
 		}

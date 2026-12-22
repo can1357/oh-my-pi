@@ -171,11 +171,22 @@ export interface ToolCallPreflight {
 	judge?: (purpose: string, settings?: Settings) => Judge | undefined;
 }
 
+/** The agent run whose refusals count together, when it is not the session's own (an advisor's review). */
+export interface RefusalRun {
+	/** Stops that run after too many refusals; `reason` names them. */
+	stop(reason: string): void;
+}
+
 /** A call the approval gate allowed, with the arguments that will run. */
 export interface ToolGuardCall {
 	toolCallId: string;
 	tool: AgentTool;
+	/** The arguments that run, secrets restored; only local checks read them. */
 	args: unknown;
+	/** What a judge may see of `args`, configured secrets masked; `args` when unset. */
+	judgmentArgs?: unknown;
+	/** The run the call belongs to; the session's own when unset. */
+	refusalRun?: RefusalRun;
 	tier: ToolTier;
 	/** The user approved this call in a prompt. */
 	prompted?: boolean;

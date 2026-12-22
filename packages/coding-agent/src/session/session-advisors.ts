@@ -42,6 +42,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
+import type { RefusalRun, ToolGuardCall } from "../extensibility/extensions/runner";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import {
 	ADVISOR_SYNC_BACKLOG_MODES,
@@ -562,6 +563,8 @@ export interface SessionAdvisorsHost {
 	planModeState(): PlanModeState | undefined;
 	clientBridge(): ClientBridge | undefined;
 	getJudge?(purpose: string, settingsOverride?: Settings): Judge | undefined;
+	/** The session's tool guard, for native Cursor frames that mutate files outside the tool wrapper. */
+	runToolGuard?(call: ToolGuardCall, signal?: AbortSignal): Promise<string | undefined>;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	sendCustomMessage(message: CustomMessagePayload, options?: AdvisorMessageDeliveryOptions): Promise<boolean>;
@@ -1522,6 +1525,7 @@ export class SessionAdvisors {
 				return {
 					...context,
 					abort: () => advisorAgent.abort(),
+					refusalRun: advisorRefusalRun,
 					toolNames: advisorAgent.state.tools.map(tool => tool.name),
 				};
 			};
@@ -1539,6 +1543,11 @@ export class SessionAdvisors {
 					// `always-ask`.
 					getToolContext: () => getAdvisorScopedToolContext(),
 					getJudge: (purpose, s) => this.#host.getJudge?.(purpose, s),
+					runToolGuard: async (tool, args, tier, signal) =>
+						this.#host.runToolGuard?.(
+							{ toolCallId: `cursor:${tool.name}`, tool, args, tier, refusalRun: advisorRefusalRun },
+							signal,
+						),
 					allowDirectFileMutation: advisorCanMutateFiles,
 					// Gated on the advisor's own grant: the factory builds a fresh
 					// tool, so handing it over unconditionally would give a roster
@@ -1640,6 +1649,14 @@ export class SessionAdvisors {
 			// Pin the advisor's own request head: its tool slate and model are final here.
 			advisorAgent.commitWireTools();
 			let advisorReviewStopped = false;
+			// One per review, so the tool guard counts each review's refusals afresh and stops only that review.
+			const createRefusalRun = (): RefusalRun => ({
+				stop: reason => {
+					advisorReviewStopped = true;
+					advisorAgent.abort(new Error(reason));
+				},
+			});
+			let advisorRefusalRun = createRefusalRun();
 			// Where the running review's messages begin; mid-review compaction moves it.
 			let advisorReviewStart = 0;
 			let advisorReviewCompacted = false;
@@ -1693,6 +1710,7 @@ export class SessionAdvisors {
 					let quarantined: string | undefined;
 					advisorLoopGuard.reset();
 					advisorReviewStopped = false;
+					advisorRefusalRun = createRefusalRun();
 					advisorReviewStart = advisorAgent.state.messages.length;
 					advisorReviewCompacted = false;
 					try {

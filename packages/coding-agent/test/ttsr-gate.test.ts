@@ -10,6 +10,7 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { createToolCommandHandler } from "@oh-my-pi/pi-coding-agent/exec/tool-command-host";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { cfgTtsrGateTimeoutMs } from "@oh-my-pi/pi-coding-agent/export/ttsr-settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -21,11 +22,14 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionTools, type SessionToolsHost } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import type { TtsrCoordinator } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { ToolSecretBoundary } from "@oh-my-pi/pi-coding-agent/tools/context";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { type GuardJudge, ToolGuard } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import * as grammars from "@oh-my-pi/pi-coding-agent/utils/grammars";
 import { assistant, fakeJudge, judgedRule, setup } from "./helpers/ttsr-judged-rules";
 
 const DELETES = "Does the command delete files outside the project?";
@@ -92,6 +96,7 @@ function guardOver(coordinator: TtsrCoordinator, settings: Settings, stops: stri
 		},
 		gate: (call, signal) => coordinator.gateToolCall(call, signal),
 		isBuiltInTool: () => true,
+		sessionId: () => "session-1",
 	});
 }
 
@@ -619,6 +624,207 @@ describe("TTSR gate rules", () => {
 		expect(
 			(await blocking.coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-3" })).refusal,
 		).toBeUndefined();
+	});
+
+	it("[gate-28] inspects the tool that runs, not the one the top-level list holds under its name", async () => {
+		const edit = applyPatchTool();
+		const rule = judgedRule("env-files", {
+			gate: "before",
+			question: "Does this call change an env file?",
+			scope: ["tool:edit"],
+			globs: ["*.env"],
+			onJudgeError: "block",
+		});
+		const call = { tool: edit, args: patchAddingLineAnd("*** Delete File: secrets.env"), toolCallId: "call-1" };
+
+		for (const listed of [[], [{ ...bash, name: "edit" } as AgentTool]]) {
+			const { coordinator } = setup([rule], failingJudge, Settings.isolated(), listed);
+			expect((await coordinator.gateToolCall(call)).refusal).toContain("env-files guidance");
+		}
+	});
+
+	it("[gate-29] bounds prefiltering by the gate timeout, then applies onJudgeError to the rules left undecided", async () => {
+		const settings = Settings.isolated({ "ttsr.gateTimeoutMs": 50 });
+		const { judge } = fakeJudge({ [DELETES]: 0 });
+		const fields = { scope: ["tool:write"], astCondition: ["dropAll()"] };
+		const args = { path: "/work/a.ts", content: "dropAll();" };
+		vi.spyOn(grammars, "ensureGrammar").mockImplementation(() => Promise.withResolvers<never>().promise);
+		const write = { ...bash, name: "write", approval: "write" } as AgentTool;
+		const refusals: (string | undefined)[] = [];
+
+		for (const onJudgeError of ["block", "allow"] as const) {
+			const { coordinator } = setup([gateRule("no-drop", { ...fields, onJudgeError })], judge, settings);
+			refusals.push((await coordinator.gateToolCall({ tool: write, args, toolCallId: "call-1" })).refusal);
+		}
+
+		expect(refusals[0]).toContain("no-drop guidance");
+		expect(refusals[1]).toBeUndefined();
+	});
+
+	it("[gate-30] scopes a file:// edit target by the path the editor writes", async () => {
+		const edit = applyPatchTool();
+		const { judge } = fakeJudge({ [DELETES]: 0.9 });
+		const rule = gateRule("src-files", { scope: ["tool:edit"], globs: ["src/my dir/*.ts"] });
+		const { coordinator } = setup([rule], judge, Settings.isolated(), [edit]);
+		const input = "*** Begin Patch\n*** Delete File: file:///work/src/my%20dir/a.ts\n*** End Patch";
+
+		const { refusal } = await coordinator.gateToolCall({ tool: edit, args: { input }, toolCallId: "call-1" });
+
+		expect(refusal).toContain("src-files guidance");
+	});
+
+	it("[gate-31] shows the judge masked secrets while matching the arguments that run", async () => {
+		const { judge, requests } = fakeJudge({ [DELETES]: 0.9 });
+		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+		const { coordinator } = setup([gateRule("no-token", { condition: ["s3cr3t"] })], judge, settings);
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			"/work",
+			SessionManager.inMemory(),
+			{} as ModelRegistry,
+		);
+		runner.setToolGuard(guardOver(coordinator, settings));
+		const swap = (from: string, to: string) => (args: Record<string, unknown>) => ({
+			...args,
+			command: String(args.command).replaceAll(from, to),
+		});
+		const toolSecrets = {
+			prepareArguments: swap("#TOKEN#", "s3cr3t"),
+			sanitizeArguments: swap("s3cr3t", "#TOKEN#"),
+			transformResult: result => result,
+			deliverUpdate: (update, _name, deliver) => deliver(update),
+			sanitizeText: text => text.replaceAll("s3cr3t", "#TOKEN#"),
+		} satisfies ToolSecretBoundary;
+		const wrapped = new ExtensionToolWrapper(bash, runner) as ExtensionToolWrapper<any>;
+
+		await expect(
+			wrapped.execute("call-1", { command: "deploy #TOKEN#" }, undefined, undefined, {
+				settings,
+				toolSecrets,
+			} as unknown as AgentToolContext),
+		).rejects.toThrow("no-token guidance");
+		expect(JSON.stringify(requests)).toContain("deploy #TOKEN#");
+		expect(JSON.stringify(requests)).not.toContain("s3cr3t");
+	});
+
+	it("[gate-32] gates the resolve command the shell runs like the top-level tool", async () => {
+		const { judge } = fakeJudge({ [DELETES]: 0.9 });
+		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+		const { coordinator } = setup([gateRule("no-apply", { scope: ["tool:resolve"] })], judge, settings);
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			"/work",
+			SessionManager.inMemory(),
+			{} as ModelRegistry,
+		);
+		runner.setToolGuard(guardOver(coordinator, settings));
+		const toolCommands: ToolCommandState = {
+			tools: new Map(),
+			mountedNames: new Set(),
+			builtInNames: new Set(),
+			isActive: () => false,
+		};
+		const host = {
+			agent: { state: { tools: [], messages: [], systemPrompt: [] }, commitWireTools: () => undefined },
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			extensionRunner: () => runner,
+			clientBridge: () => undefined,
+			evalPreludes: () => [],
+			sessionAgents: () => [],
+			model: () => undefined,
+			forcedSeq: () => 0,
+			persistedHead: () => undefined,
+		} as unknown as SessionToolsHost;
+		new SessionTools(host, {
+			baseSystemPrompt: [],
+			rebuildSystemPrompt: async () => ({ systemPrompt: ["base"] }),
+			toolRegistry: toolCommands.tools as unknown as Map<string, AgentTool>,
+			toolCommands,
+		});
+		const apply = vi.fn(async () => ({ content: [{ type: "text" as const, text: "applied" }] }));
+		const session = {
+			cwd: "/work",
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings,
+			toolCommands,
+			isToolActive: (name: string) => name === "bash",
+			peekQueueInvoker: () => apply,
+		} as unknown as ToolSession;
+		const handler = createToolCommandHandler({
+			session,
+			toolCallId: "bash-1",
+			context: { settings } as AgentToolContext,
+		});
+
+		const result = await handler({ name: "resolve", argv: ["ship it"], cwd: "/work" } as never);
+
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("no-apply guidance");
+		expect(apply).not.toHaveBeenCalled();
+	});
+
+	it("[gate-33] counts and stops an advisor's refusals on its own run, not the session's", async () => {
+		const { judge } = fakeJudge({ [DELETES]: 0.9 });
+		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+		const { coordinator } = setup([gateRule("no-rm", {})], judge, settings);
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			"/work",
+			SessionManager.inMemory(),
+			{} as ModelRegistry,
+		);
+		const sessionStops: string[] = [];
+		const advisorStops: string[] = [];
+		runner.setToolGuard(guardOver(coordinator, settings, sessionStops));
+		const wrapped = new ExtensionToolWrapper(bash, runner) as ExtensionToolWrapper<any>;
+		const refusalRun = { stop: (reason: string) => void advisorStops.push(reason) };
+		const refuse = async (id: string, context: object) => {
+			await expect(
+				wrapped.execute(id, RM, undefined, undefined, { settings, ...context } as AgentToolContext),
+			).rejects.toThrow("no-rm guidance");
+		};
+
+		await refuse("main-1", {});
+		await refuse("main-2", {});
+		for (let i = 0; i < 3; i++) await refuse(`advisor-${i}`, { refusalRun });
+		expect(sessionStops).toEqual([]);
+		expect(advisorStops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
+
+		await refuse("main-3", {});
+		expect(sessionStops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
+	});
+
+	it("gates on the raw arguments and warns the session when a matcher hook throws", async () => {
+		const edit = applyPatchTool();
+		const broken = {
+			...bash,
+			name: "edit",
+			matcherPaths: (args: unknown) => edit.matcherPaths?.(args),
+			matcherEntries: (args: unknown) => edit.matcherEntries?.(args),
+			matcherSections: () => {
+				throw new TypeError("broken hook");
+			},
+		} as AgentTool;
+		const { judge } = fakeJudge({ [DELETES]: 0.9 });
+		const { coordinator, events } = setup(
+			[gateRule("no-change", { scope: ["tool:edit"] })],
+			judge,
+			Settings.isolated(),
+		);
+
+		const first = await coordinator.gateToolCall({ tool: broken, args: patchAddingLineAnd(), toolCallId: "call-1" });
+		await coordinator.gateToolCall({ tool: broken, args: patchAddingLineAnd(), toolCallId: "call-2" });
+
+		expect(first.refusal).toContain("no-change guidance");
+		const notices = events.filter(event => event.type === "notice");
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toMatchObject({ level: "warning", source: "ttsr" });
 	});
 
 	it("asks nothing and runs a call outside the gate's scope, globs or prefilter", async () => {
