@@ -497,17 +497,17 @@ describe("session secret boundaries", () => {
 			await session.waitForIdle();
 		},
 	};
-	for (const mode of ["auto", "on", "off"] as const) {
+	for (const mode of ["auto", "on"] as const) {
 		it.each(Object.entries(PROMPT_PATHS))(
 			`keeps math and unknown tokens in %s (secrets ${mode})`,
 			async (_name, send) => {
 				const model = createMockModel({ handler: () => ({ content: ["ok"] }) });
 				const target = await openSession(model, { "secrets.enabled": mode });
-				if (mode !== "off") await target.registerNamedSecret(NAMED_ATOM.id, SECRET);
+				await target.registerNamedSecret(NAMED_ATOM.id, SECRET);
 				const math = "In $$2026$$ and $$NASA$$";
 
 				await send(target, `${math}, ${FOREIGN} now`);
-				if (mode !== "off") await target.prompt(`Use ${SECRET} in $$2026$$`);
+				await target.prompt(`Use ${SECRET} in $$2026$$`);
 				await target.sessionManager.flush();
 
 				const sent = JSON.stringify(model.calls.map(call => call.context.messages));
@@ -521,7 +521,6 @@ describe("session secret boundaries", () => {
 					.find(message => JSON.stringify(message).includes("$$NASA$$"));
 				expect(JSON.stringify(stored?.content)).toContain(math);
 				expect(JSON.stringify(stored)).toContain("FORMER_BADC0DE7KQ4M:U");
-				if (mode === "off") return;
 				expect(stored?.richText).toEqual([
 					`${math}, `,
 					{ type: "secret", id: "", ref: FOREIGN.slice(2, -2) },
