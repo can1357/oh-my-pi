@@ -8,6 +8,7 @@
 - Fixed `/login antigravity-cli` on macOS failing with "did not write its isolated credential file" after a successful Google sign-in. agy 1.5.16 and later stored the grant in the login keychain, replacing the user's own agy sign-in, and wrote its log under a doubled path; omp now asks agy for file token storage and stops passing an absolute `--app-data-dir` ([#23996](https://github.com/can1357/oh-my-pi/pull/23996) by [@shryu1994](https://github.com/shryu1994)).
 - Fixed Kiro Builder ID logins failing model discovery and usage with `HTTP 400` ("Invalid profileArn"); run `/login kiro` again to store the Builder ID profile ([#23637](https://github.com/can1357/oh-my-pi/issues/23637)).
 - Fixed large delta tunnel uploads stalling other turns during compression or decompression, and gateway sockets staying open when a request fails to decode during shutdown ([#23819](https://github.com/can1357/oh-my-pi/pull/23819) by [@joshrzemien](https://github.com/joshrzemien)).
+- QwenCloud Token Plan login rejects malformed quota Cookies and usage reporting logs re-login guidance for malformed stored Cookies ([#24002](https://github.com/can1357/oh-my-pi/pull/24002) by [@sincerefly](https://github.com/sincerefly)).
 
 ## [19.8.12] - 2026-12-23
 
