@@ -26,6 +26,7 @@
 - Display math such as `$$2026$$` no longer shows as a locked secret, and secret names keep their underscores. ([#23975](https://github.com/can1357/oh-my-pi/pull/23975) by [@Xytronix](https://github.com/Xytronix))
 - `/context` and context estimates now use the tool definitions the active model receives, including intent fields and descriptions held for prompt caching ([#23321](https://github.com/can1357/oh-my-pi/pull/23321) by [@wolfiesch](https://github.com/wolfiesch))
 - Buttons in extension-rendered tool cards now respond to terminal clicks, including when an extension overrides a built-in tool or its card is shown inside a `bash` run ([#23894](https://github.com/can1357/oh-my-pi/pull/23894) by [@Gitter09](https://github.com/Gitter09)).
+- `act` in the browser and computer tools now presses buttons named only by a symbol, such as `+` and `−` in a quantity picker, instead of refusing them as look-alikes.
 - Fixed the expanded prompt of a custom slash command showing below the reply instead of above it ([#23910](https://github.com/can1357/oh-my-pi/issues/23910)).
 - Fixed Extension Control Center search listing weak matches above better ones; results are now ranked and the best match is selected ([#23963](https://github.com/can1357/oh-my-pi/pull/23963) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - In ACP mode, `bash` calls with `pty: true` now run without a terminal and return their output instead of failing with `undefined is not an object` ([#23898](https://github.com/can1357/oh-my-pi/issues/23898)).

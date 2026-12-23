@@ -547,22 +547,30 @@ const ROLE_WORDS: Readonly<Record<string, readonly string[]>> = {
 };
 
 function words(text: string): string[] {
-	return (
-		text
-			.toLowerCase()
-			.normalize("NFKD")
-			.replace(/\p{M}/gu, "")
-			.match(/[\p{L}\p{N}]+/gu) ?? []
-	);
+	return fold(text).match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+
+/** Text without case, accents or compatibility variants. */
+function fold(text: string): string {
+	return text.toLowerCase().normalize("NFKD").replace(/\p{M}/gu, "");
+}
+
+/**
+ * The symbols of a label without {@link words} ("+", "×"), which are all it reads as; empty for any other label.
+ * Icon font glyphs and invisible characters read as nothing, like an unnamed control.
+ */
+function labelSymbols(label: string): string {
+	const symbols = fold(label).replace(/[\s\p{C}]+/gu, "");
+	return /[\p{L}\p{N}]/u.test(symbols) ? "" : symbols;
 }
 
 /**
  * The `limit` candidates `intent` points at most, best first. Each intent word scores the heaviest candidate field
  * it appears in (label and placeholder 3, near 2, the rest 1), weighted by how rare it is among the candidates, so
  * words every element shares ("tickets" on a ticket site) rank nothing; naming the candidate's role adds one. A
- * candidate whose every label word the intent names ranks above any overlap ({@link QUOTED_LABEL}), so a long
- * intent that quotes a short label ("Make" dropdown, while comparing used cars) keeps it. Ties keep document order.
- * Fewer candidates than `limit` come back as they are.
+ * candidate whose every label word the intent names, or whose symbols if it has no words ("+"), ranks above any
+ * overlap ({@link QUOTED_LABEL}), so a long intent that quotes a short label ("Make" dropdown, while comparing used
+ * cars) keeps it. Ties keep document order. Fewer candidates than `limit` come back as they are.
  */
 export function shortlistCandidates(
 	candidates: readonly ActCandidate[],
@@ -571,6 +579,7 @@ export function shortlistCandidates(
 ): ActCandidate[] {
 	if (candidates.length <= limit) return [...candidates];
 	const intentWords = words(intent).filter(word => FILLER[word] !== true);
+	const foldedIntent = fold(intent);
 	const fields = candidates.map((candidate): [string[], number][] => [
 		[words(candidate.label), 3],
 		[words(candidate.placeholder ?? ""), 3],
@@ -585,7 +594,11 @@ export function shortlistCandidates(
 	const scores = candidates.map((candidate, index) => {
 		const roleWords = ROLE_WORDS[candidate.role];
 		const labelWords = fields[index]![0]![0].filter(word => FILLER[word] !== true);
-		const quoted = labelWords.length > 0 && labelWords.every(word => named.has(word));
+		const symbols = labelSymbols(candidate.label);
+		const quoted =
+			symbols === ""
+				? labelWords.length > 0 && labelWords.every(word => named.has(word))
+				: new RegExp(`${WORD_START}${RegExp.escape(symbols)}${WORD_END}`, "u").test(foldedIntent);
 		const namesRole = roleWords !== undefined && intentWords.some(word => roleWords.includes(word));
 		const namesImage = candidate.image === true && intentWords.some(word => IMAGE_WORDS[word] === true);
 		return (quoted ? QUOTED_LABEL : 0) + (namesRole ? 1 : 0) + (namesImage ? 1 : 0);
@@ -662,7 +675,7 @@ function destinationWords(candidate: ActCandidate): string[] {
  * `/wiki/Portal:Ancient_Rome`; "edit the History section" the edit link under "History", not the one under "Early
  * history"). Links to `pick`'s own destination are not look-alikes: clicking either does the same. A judge
  * answering among look-alikes picks one with confidence it has no grounds for, so a pick with any is ambiguous
- * whatever its probability.
+ * whatever its probability. Labels without words are look-alikes only if their symbols match: "+" is not "−".
  */
 export function unresolvedLookAlikes(
 	pick: ActCandidate,
@@ -670,13 +683,14 @@ export function unresolvedLookAlikes(
 	intent: string,
 ): ActCandidate[] {
 	const label = new Set(words(pick.label));
+	const symbols = labelSymbols(pick.label);
 	const destination = destinationOf(pick);
 	const twins = candidates.filter(candidate => {
 		if (candidate === pick || (destination !== undefined && destinationOf(candidate) === destination)) return false;
 		const other = new Set(words(candidate.label));
 		if (other.size !== label.size) return false;
 		for (const word of other) if (!label.has(word)) return false;
-		return true;
+		return labelSymbols(candidate.label) === symbols;
 	});
 	if (twins.length === 0) return [];
 	const intentWords = words(intent).filter(word => FILLER[word] !== true);
