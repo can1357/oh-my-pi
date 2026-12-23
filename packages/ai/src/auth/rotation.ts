@@ -419,6 +419,8 @@ export class RateLimits implements LimitsApi {
 		// independently of whether the report extends the hint so a shorter
 		// authoritative window still counts as provider timing.
 		let reportResetAtMs: number | undefined;
+		// First of those resets, when it is earlier than the last one.
+		let earliestResetAtMs: number | undefined;
 		// The account's usage report cannot extend a model-only limit: its windows
 		// measure the whole account, which this refusal says still has quota.
 		if (target && routing.strategy && modelLimitScope === undefined) {
@@ -444,6 +446,8 @@ export class RateLimits implements LimitsApi {
 						.filter((reset): reset is number => reset !== undefined && reset > nowMs);
 					if (exhaustedLimits.length > 0 && futureResets.length === exhaustedLimits.length) {
 						reportResetAtMs = Math.max(...futureResets);
+						const first = Math.min(...futureResets);
+						if (first < reportResetAtMs) earliestResetAtMs = first;
 					}
 				}
 			}
@@ -469,6 +473,7 @@ export class RateLimits implements LimitsApi {
 			...rotation,
 			requestedBlockedUntilMs,
 			...(reportResetAtMs === undefined ? {} : { reportResetAtMs }),
+			...(earliestResetAtMs === undefined ? {} : { earliestResetAtMs }),
 		};
 	}
 	async markServiceTierUnavailable(provider: string, options: MarkServiceTierUnavailableOptions): Promise<boolean> {
