@@ -102,9 +102,9 @@ async function patchFor(repo: VcsGitRepo, change: SelectedChange, signal?: Abort
 
 /**
  * Commit the draft's selection on top of the current HEAD.
- * With `amend` or `allowEmpty`, an empty selection keeps HEAD's tree.
+ * An empty selection keeps HEAD's tree with `allowEmpty`, or with `amend` when no change awaits review.
  * @throws when a merge, cherry-pick, revert, rebase, or git am is in progress, or the index has
- * unresolved conflicts; when nothing is selected without `amend` or `allowEmpty`;
+ * unresolved conflicts; when nothing is selected, except as above;
  * on `amend` when the branch has no commit yet or HEAD moved since the draft; when HEAD moved onto
  * changes that conflict with the selection; when a hook fails; when the shared index cannot be prepared;
  * or when the checkout is colocated with Jujutsu.
@@ -118,8 +118,14 @@ export async function commitSelection(
 	},
 ): Promise<CommitOutcome> {
 	const changes = draft.selection();
-	const allowsEmptySelection = request.amend || request.allowEmpty;
-	if (changes.length === 0 && !allowsEmptySelection) {
+	const emptyAmend = request.amend === true && changes.length === 0;
+	if (emptyAmend && !request.allowEmpty && draft.needsReview) {
+		throw new Error(
+			"Nothing selected, but changes await review; take() what belongs in the amend, or allow an empty selection to change only the message.",
+		);
+	}
+	const allowsNoPatch = emptyAmend || request.allowEmpty;
+	if (changes.length === 0 && !allowsNoPatch) {
 		if (draft.paths.length > 0) throw new Error("Nothing selected; use take() first.");
 		throw new Error(
 			draft.skipped.length > 0
@@ -145,7 +151,7 @@ export async function commitSelection(
 		const patch = await patchFor(repo, change, context.signal);
 		if (patch) patches.push({ path: change.path, patch });
 	}
-	if (patches.length === 0 && !allowsEmptySelection) throw new Error("The selection matches HEAD; nothing to commit.");
+	if (patches.length === 0 && !allowsNoPatch) throw new Error("The selection matches HEAD; nothing to commit.");
 	if (request.amend && draft.head === null) throw new Error("Nothing to amend: the branch has no commits yet.");
 	const joined = vcs.joinPatches(patches.map(entry => entry.patch));
 	const indexPath = path.join(

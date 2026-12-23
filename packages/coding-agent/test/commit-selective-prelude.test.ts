@@ -94,6 +94,9 @@ describe("commit draft output in eval", () => {
 				receipt: { sha, parent: null, subject: "feat: add note", paths: ["note.txt"], indexNotes: [], remaining },
 				details: remaining,
 			});
+
+			const amend = language === "js" ? "{ amend: true }" : "amend=True";
+			expect(await run(`await d.commit("feat: reworded", ${amend})`)).toContain("message only, no changes added");
 		});
 	}
 });

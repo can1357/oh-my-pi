@@ -817,6 +817,11 @@ export class Draft {
 		return this.#files.map(file => file.path);
 	}
 
+	/** Whether {@link summary} lists unselected changes under `Review:`. */
+	get needsReview(): boolean {
+		return this.#files.some(file => this.#describeFile(file).review.length > 0);
+	}
+
 	/** Exact content to commit per path with anything selected. */
 	selection(): SelectedChange[] {
 		const changes: SelectedChange[] = [];

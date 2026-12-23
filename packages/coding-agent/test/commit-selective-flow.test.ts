@@ -1379,6 +1379,25 @@ describe("selective commit flow", () => {
 		expect(await repo.read("staged.txt")).toBe("staged\n");
 	});
 
+	it("refuses a message-only amend while changes await review, unless an empty selection is allowed", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "lib.rs": "fn a() {}\n" });
+		const tree = await repo.git("rev-parse", "HEAD^{tree}");
+		await repo.write("Main", undefined, "lib.rs", "fn a() { let  x=1; }\n");
+		// A formatter reflows the agent's line, which leaves it for review.
+		await Bun.write(repo.at("lib.rs"), "fn a() {\n    let x = 1;\n}\n");
+		await repo.journal.flush();
+		const head = await repo.head();
+
+		const amend = { subject: "feat: reworded", amend: true };
+		await expect(repo.commit(await repo.draft(), amend)).rejects.toThrow("changes await review");
+		expect(await repo.head()).toBe(head);
+
+		await repo.commit(await repo.draft(), { ...amend, allowEmpty: true });
+		expect(await repo.git("log", "-1", "--format=%s")).toBe("feat: reworded\n");
+		expect(await repo.git("rev-parse", "HEAD^{tree}")).toBe(tree);
+	});
+
 	it("still lets Git reject a message-only amend that would leave an empty commit", async () => {
 		const repo = await emptyRepo();
 		await repo.seed({ "seed.txt": "seed\n" });
