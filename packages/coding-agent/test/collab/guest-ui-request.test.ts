@@ -644,4 +644,133 @@ describe("guest HTML form race", () => {
 		await answer(guest, "editor");
 		expect(await result).toBeUndefined();
 	});
+
+	it("mirrors the form's HTML source with each request a guest answers", async () => {
+		const { controller, guest } = await openAsk();
+		const form = `<form>
+			<p>Deployed 已检查 and checked the staging box.</p>
+			<fieldset><legend>Database</legend>
+				<label><input type="radio" name="db" value="sqlite"> SQLite</label>
+				<label><input type="radio" name="db" value="postgres"> Postgres</label>
+			</fieldset>
+			<label>Workers <input type="number" name="workers" value="3"></label>
+		</form>`;
+		const result = controller.showFormDialog(form);
+		const choice = await answer(guest, "select", "SQLite");
+		expect(choice.formHtml).toBe(form);
+		expect(choice).not.toHaveProperty("cardName");
+		expect((await answer(guest, "editor", "3")).formHtml).toBe(form);
+		expect(await result).toEqual({ data: { db: "sqlite", workers: 3 } });
+	});
+
+	it("marks the one block a request's question was taken from, even when sections open alike", async () => {
+		const { controller, guest } = await openAsk();
+		const form = `<form>
+			<fieldset><legend>Setup</legend><p>Pick one.</p>
+				<label><input type="radio" name="a" value="a1"> A1</label>
+				<label><input type="radio" name="a" value="a2"> A2</label>
+			</fieldset>
+			<fieldset><legend>Teardown</legend><p>Pick one.</p>
+				<label><input type="radio" name="b" value="b1"> B1</label>
+				<label><input type="radio" name="b" value="b2"> B2</label>
+			</fieldset>
+			<p>Which database?</p>
+			<label><input type="radio" name="db" value="sqlite"> SQLite</label>
+			<label><input type="radio" name="db" value="postgres"> Postgres</label>
+			<label>Workers <input type="number" name="workers" value="3" min="1"></label>
+		</form>`;
+		const result = controller.showFormDialog(form);
+		// Context blocks in order: Setup heading 0, its text 1, Teardown heading 2, its text 3, the loose text 4.
+		const first = await answer(guest, "select", "A1");
+		expect(first.title).toBe("Pick one.");
+		expect(first.questionBlock).toBe(1);
+		expect((await answer(guest, "select", "B1")).questionBlock).toBe(3);
+		// The question of a group with no label of its own comes from its caption, in its Other editor too.
+		const db = await answer(guest, "select", "Other (type your own)");
+		expect(db.title).toBe("Which database?");
+		expect(db.questionBlock).toBe(4);
+		const other = await answer(guest, "editor", "MySQL 8");
+		expect(other.title).toBe("Which database?");
+		expect(other.questionBlock).toBe(4);
+		// A field titled by its own label has no block to hide, on a validation retry either.
+		const workers = await answer(guest, "editor", "0");
+		expect(workers).not.toHaveProperty("questionBlock");
+		const retry = await answer(guest, "editor", "2");
+		expect(retry.title).not.toBe(workers.title);
+		expect(retry).not.toHaveProperty("questionBlock");
+		expect(await result).toEqual({ data: { a: "a1", b: "b1", db: "MySQL 8", workers: 2 } });
+	});
+
+	it("marks a fieldset legend that titles the question as its source block", async () => {
+		const { controller, guest } = await openAsk();
+		const result = controller.showFormDialog(`<form>
+			<p>Intro.</p>
+			<fieldset><legend>Database</legend>
+				<label><input type="radio" name="db" value="sqlite"> SQLite</label>
+				<label><input type="radio" name="db" value="postgres"> Postgres</label>
+			</fieldset>
+		</form>`);
+		const request = await answer(guest, "select", "SQLite");
+		expect(request.title).toBe("Database");
+		expect(request.questionBlock).toBe(1);
+		expect(await result).toEqual({ data: { db: "sqlite" } });
+	});
+
+	it("identifies each deck card by name when cards share a question", async () => {
+		const { controller, guest } = await openAsk();
+		const form = `<form><booldeck><card name="fix"><p>Apply this change?</p><pre>- old()</pre></card><card name="docs"><p>Apply this change?</p><pre>+ docs()</pre></card></booldeck></form>`;
+		const result = controller.showFormDialog(form);
+		const first = await answer(guest, "select", "Yes");
+		expect(first.title).toBe("Apply this change?");
+		expect(first.formHtml).toBe(form);
+		expect(first.cardName).toBe("fix");
+		expect(first.questionBlock).toBe(0);
+		const second = await answer(guest, "select", "No");
+		expect(second.title).toBe("Apply this change?");
+		expect(second.formHtml).toBe(form);
+		expect(second.cardName).toBe("docs");
+		expect(await result).toEqual({ data: { fix: true, docs: false } });
+	});
+
+	it("sends no formHtml for a plain ask dialog", async () => {
+		const { controller, guest } = await openAsk();
+		const result = controller.showAskDialog([{ id: "q1", question: "Proceed?", options: [{ label: "Yes" }] }]);
+		const request = await answerSelect(guest, "Yes");
+		expect(request).not.toHaveProperty("formHtml");
+		expect(request).not.toHaveProperty("cardName");
+		expect(request).not.toHaveProperty("questionBlock");
+		expect(await result).toMatchObject({ kind: "submit", results: [{ id: "q1", selectedOptions: ["Yes"] }] });
+	});
+
+	it("sends no formHtml once the form source is over 64 KiB", async () => {
+		const { controller, guest } = await openAsk();
+		const form = `<form>
+			<p>${"x".repeat(64 * 1024)}</p>
+			<fieldset><legend>Database</legend>
+				<label><input type="radio" name="db" value="sqlite"> SQLite</label>
+				<label><input type="radio" name="db" value="postgres"> Postgres</label>
+			</fieldset>
+		</form>`;
+		const result = controller.showFormDialog(form);
+		const request = await answer(guest, "select", "SQLite");
+		expect(request.formHtml).toBeUndefined();
+		expect(request).not.toHaveProperty("questionBlock");
+		expect(await result).toEqual({ data: { db: "sqlite" } });
+	});
+
+	it("measures the 64 KiB formHtml cutoff in UTF-8 bytes", async () => {
+		const { controller, guest } = await openAsk();
+		const form = `<form>
+			<p>${"界".repeat(30_000)}</p>
+			<fieldset><legend>Database</legend>
+				<label><input type="radio" name="db" value="sqlite"> SQLite</label>
+				<label><input type="radio" name="db" value="postgres"> Postgres</label>
+			</fieldset>
+		</form>`;
+		expect(form.length).toBeLessThan(64 * 1024);
+		expect(Buffer.byteLength(form, "utf8")).toBeGreaterThan(64 * 1024);
+		const result = controller.showFormDialog(form);
+		expect((await answer(guest, "select", "SQLite")).formHtml).toBeUndefined();
+		expect(await result).toEqual({ data: { db: "sqlite" } });
+	});
 });

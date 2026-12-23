@@ -2,10 +2,12 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 // A leaf import, not the pi-utils root: RPC hosts bundle this module for Node, and the
 // root pulls in `bun:sqlite` and `bun:ffi`.
 import { flattenLine } from "@oh-my-pi/pi-utils/format";
+import { askContextLayout } from "./ask-context";
 import {
 	type ChoiceField,
 	type FormBlock,
 	type FormField,
+	type FormSection,
 	type HtmlForm,
 	type SwipeCard,
 	spansText,
@@ -171,23 +173,56 @@ export function defaultFormData(form: HtmlForm): HtmlFormData {
  */
 export function fieldQuestions(form: HtmlForm): Map<FormField, string> {
 	const questions = new Map<FormField, string>();
+	for (const [field, { question }] of fieldQuestionSources(form)) questions.set(field, question);
+	return questions;
+}
+
+/** A field's question ({@link fieldQuestions}) and the block or section title it was taken from, if any. */
+interface FieldQuestionSource {
+	question: string;
+	source?: FormBlock | FormSection;
+}
+
+function fieldQuestionSources(form: HtmlForm): Map<FormField, FieldQuestionSource> {
+	const questions = new Map<FormField, FieldQuestionSource>();
 	for (const section of form.sections) {
 		const title = spansText(section.title);
 		let caption = "";
+		let captionBlock: FormBlock | undefined;
 		for (const block of section.blocks) {
 			if (block.kind === "field") {
 				const field = block.field;
 				const own = spansText(field.label);
 				const lone =
 					field.kind === "choice" && field.options.length === 1 ? spansText(field.options[0]!.label) : "";
-				questions.set(field, flattenLine(own || caption || title || lone || field.name));
+				const question = flattenLine(own || caption || title || lone || field.name);
+				const source = own ? undefined : caption ? captionBlock : title ? section : undefined;
+				questions.set(field, { question, source });
 				caption = "";
+				captionBlock = undefined;
 				continue;
 			}
 			caption = block.kind === "text" ? spansText(block.spans) : "";
+			captionBlock = caption ? block : undefined;
 		}
 	}
 	return questions;
+}
+
+/**
+ * Index in `askContextBlocks` (`ask-context.ts`) of the block `field`'s question was taken from
+ * ({@link fieldQuestions}: the caption before it, else its section's title), or of the first text block of the card
+ * named `card`, which is the card's question. Undefined when the question has no block of its own: a field's label, a lone option's label, its name,
+ * a card's picture caption.
+ */
+export function askQuestionBlock(form: HtmlForm, target: FormField | { card: string }): number | undefined {
+	if (!("card" in target)) {
+		const source = fieldQuestionSources(form).get(target)?.source;
+		return source === undefined ? undefined : askContextLayout(form).indices.get(source);
+	}
+	const layout = askContextLayout(form, target.card);
+	const block = layout.card?.blocks[layout.card ? cardTitle(layout.card) : -1];
+	return block === undefined ? undefined : layout.indices.get(block);
 }
 
 /** Index of the block a card asks its question with: its first text block, or -1. */

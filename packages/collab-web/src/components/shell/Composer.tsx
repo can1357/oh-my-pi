@@ -3,6 +3,7 @@ import { SendHorizontal, Square } from "lucide-react";
 import type { KeyboardEvent, ReactNode, RefObject } from "react";
 import { memo, useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { ConnectionPhase, GuestClient } from "../../lib/client";
+import { AskContext } from "./AskContext";
 import { AskOptions } from "./AskOptions";
 
 export interface ComposerProps {
@@ -157,6 +158,13 @@ export const Composer = memo(function Composer({
 	if (uiRequest && canPrompt) {
 		return (
 			<div className="sh-composer sh-composer-ask">
+				{uiRequest.formHtml !== undefined && (
+					<AskContext
+						html={uiRequest.formHtml}
+						questionBlock={uiRequest.questionBlock}
+						cardName={uiRequest.kind === "select" ? uiRequest.cardName : undefined}
+					/>
+				)}
 				<div className="sh-ask-title">{uiRequest.title}</div>
 				{uiRequest.kind === "select" ? (
 					<AskOptions request={uiRequest} onPick={label => client.sendUiResponse(uiRequest.reqId, label)} />
