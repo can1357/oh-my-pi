@@ -273,6 +273,19 @@ describe("provider context image budgets", () => {
 		const proxied = rebase(MINIMAX_M4_MODEL, "https://minimax-proxy.example/anthropic");
 		expect(clampProviderContextImageBytes(context, proxied)).toBe(context);
 	});
+	it("drops the oldest images over Anthropic's inline-image budget for a custom api that sends Anthropic Messages", () => {
+		const fiftyMegabytes = "A".repeat(50_000_000);
+		const context = ctx(seq(3, i => user([text(`image-${i}`), image(fiftyMegabytes)], i)));
+		const relay = buildModel({
+			...toModelSpec(ANTHROPIC_MODEL),
+			api: "acme-relay-api",
+			wireApi: "anthropic-messages",
+		} as ModelSpec<Api>);
+		expect(imageData(clampProviderContextImageBytes(context, relay))).toEqual([fiftyMegabytes, fiftyMegabytes]);
+
+		const proxied = buildModel({ ...toModelSpec(relay), baseUrl: "https://anthropic-proxy.example.com" });
+		expect(clampProviderContextImageBytes(context, proxied)).toBe(context);
+	});
 
 	it.each([
 		// api.x.ai rejects a body over 50 MiB.

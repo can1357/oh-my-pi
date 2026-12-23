@@ -109,4 +109,16 @@ describe("inline-image-byte-budget", () => {
 		expect(codex("https://codex-proxy.example/backend-api")).toMatchObject({ official: false, bytes: undefined });
 		expect(codex("https://chatgpt.com/backend-api-proxy").official).toBe(false);
 	});
+
+	test("a custom api on the Anthropic API carries that wire's budgets only when its wireApi names it", () => {
+		const relay = (wireApi?: Api) => {
+			const model = buildModel(
+				spec("acme-relay-api", "anthropic", "claude-opus-5-5", { baseUrl: ANTHROPIC_API, wireApi }),
+			);
+			return [resolveInlineImageByteBudget(model, true), resolveRequestBodyByteLimit(model, true)];
+		};
+		expect(relay()).toEqual([undefined, undefined]);
+		expect(relay("anthropic-messages")).toEqual([120_000_000, 128_000_000]);
+		expect(relay()).toEqual([undefined, undefined]);
+	});
 });
