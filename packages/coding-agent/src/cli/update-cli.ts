@@ -10,6 +10,7 @@ import * as path from "node:path";
 import { applyBinaryPatch } from "@oh-my-pi/pi-natives";
 import {
 	$which,
+	$whichAll,
 	APP_NAME,
 	compareVersions,
 	formatBytes,
@@ -294,7 +295,8 @@ async function followMiseShim(ompPath: string): Promise<string> {
  * `github:`, `npm:`, an alias), so the name comes from mise rather than a fixed
  * list. mise also names the runtime (`node`) for a global package installed into
  * it; that omp belongs to the package manager, and upgrading the runtime would
- * drop it.
+ * drop it. A shim is owned only while a mise tool providing omp is active;
+ * otherwise it runs the next `omp` on PATH.
  */
 async function getMiseTool(ompPath: string, launcher: string): Promise<string | undefined> {
 	if (!$which("mise")) return undefined;
@@ -306,7 +308,7 @@ async function getMiseTool(ompPath: string, launcher: string): Promise<string | 
 	if (!isMiseShim(launcher) && ($which("npm", { PATH: binDir }) || $which("bun", { PATH: binDir }))) return undefined;
 	const which = await $`mise which ${APP_NAME} --plugin`.quiet().nothrow();
 	const active = which.exitCode === 0 ? which.text().trim() : "";
-	if (isShim) return active || MISE_TOOL;
+	if (isShim) return active || undefined;
 	// With several tools providing omp, PATH can select a different install than `mise which`.
 	for (const tool of new Set([active, MISE_SHORTHAND, MISE_TOOL])) {
 		if (!tool) continue;
@@ -619,8 +621,21 @@ export function resolveUpdateTargetFromPath(
  */
 async function resolveUpdateTarget(options: { allowPackageManagers: boolean }): Promise<UpdateTarget> {
 	const homebrewPrefix = await getHomebrewFormulaPrefix();
-	const ompPath = resolveOmpPath();
-	const launcher = ompPath && (await followMiseShim(ompPath));
+	let ompPath = resolveOmpPath();
+	let launcher = ompPath && (await followMiseShim(ompPath));
+	let miseTool = ompPath && launcher ? await getMiseTool(ompPath, launcher) : undefined;
+	// A shim with no active mise tool forwards to the next omp on PATH: update that one.
+	// With none, stay on mise; a binary update would overwrite mise through the shim.
+	if (launcher && !miseTool && $which("mise") && isMiseShim(launcher)) {
+		const next = $whichAll(APP_NAME).find(candidate => !isMiseShim(candidate));
+		if (next) {
+			ompPath = next;
+			launcher = next;
+			miseTool = await getMiseTool(next, next);
+		} else {
+			miseTool = MISE_TOOL;
+		}
+	}
 
 	// Binary-only releases skip package-manager routing, but a symlinked
 	// launcher still needs the manager bin dirs to tell a bun/npm launcher
@@ -636,7 +651,7 @@ async function resolveUpdateTarget(options: { allowPackageManagers: boolean }): 
 			allowPackageManagers: options.allowPackageManagers,
 			bunGlobalDir: probeManagers ? process.env.BUN_INSTALL_GLOBAL_DIR : undefined,
 			homebrewPrefix,
-			miseTool: await getMiseTool(ompPath, launcher),
+			miseTool,
 			npmBinDir,
 		});
 	}
@@ -1100,9 +1115,10 @@ export async function verifyInstalledVersion(expectedVersion: string): Promise<I
 	// shim takeover retires `omp.cmd` for `omp.exe`) since the target was resolved.
 	const ompPath = $which(APP_NAME, { cache: WhichCachePolicy.Fresh }) ?? undefined;
 	if (!ompPath) return { ok: false };
-	// A mise shim links to the mise executable, which is not omp.
+	// A mise shim is a symlink to mise itself, which only acts as omp when run by the
+	// shim's name: follow it to the install, or run an unresolved shim as is.
 	const launcher = await followMiseShim(ompPath);
-	const binaryPath = tryRealpath(launcher) ?? launcher;
+	const binaryPath = isMiseShim(launcher) ? launcher : (tryRealpath(launcher) ?? launcher);
 	return await verifyBinaryAtPath(binaryPath, expectedVersion);
 }
 

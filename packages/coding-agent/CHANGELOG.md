@@ -17,6 +17,7 @@
 - `python` commands in the bash tool now always run the version the current directory's `mise.toml` pins when `python` is a mise shim, instead of sometimes running mise's global version ([#23880](https://github.com/can1357/oh-my-pi/issues/23880)).
 - Truncated output from `!` commands and direct RPC `bash` is now saved to a session log, linked in the TUI and returned as `artifactId` over RPC, so the elided middle can be read without rerunning the command ([#23205](https://github.com/can1357/oh-my-pi/issues/23205), [#23622](https://github.com/can1357/oh-my-pi/pull/23622) by [@woustachemaxd](https://github.com/woustachemaxd))
 - Fixed `/live` on a custom `live.endpoint` sometimes failing at startup with `Live transport is not connected` ([#24017](https://github.com/can1357/oh-my-pi/pull/24017) by [@jackjinke](https://github.com/jackjinke)).
+- Fixed `omp update` going through mise instead of Homebrew when a mise `omp` shim with no active mise tool (leftover or inactive) forwards to a Homebrew install ([#23964](https://github.com/can1357/oh-my-pi/pull/23964) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ### Added
 
