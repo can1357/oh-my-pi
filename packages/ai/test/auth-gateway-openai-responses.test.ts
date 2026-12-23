@@ -180,9 +180,23 @@ describe("openai-responses parseRequest", () => {
 			temperature: null,
 			top_p: null,
 			max_output_tokens: null,
+			stream: null,
+			store: null,
+			parallel_tool_calls: null,
+			previous_response_id: null,
+			service_tier: null,
 			reasoning: { effort: "low", summary: null },
 		});
-		for (const key of ["temperature", "topP", "maxOutputTokens", "hideThinkingSummary"]) {
+		expect(parsed.stream).toBe(false);
+		for (const key of [
+			"temperature",
+			"topP",
+			"maxOutputTokens",
+			"parallelToolCalls",
+			"previousResponseId",
+			"serviceTier",
+			"hideThinkingSummary",
+		]) {
 			expect(parsed.options).not.toHaveProperty(key);
 		}
 		expect(parsed.options.reasoning).toBe(Effort.Low);
@@ -1092,6 +1106,26 @@ describe("auth-gateway OpenAI Responses route", () => {
 			error: { message: expect.stringContaining("require a Responses-compatible upstream model") },
 		});
 		expect(gw.mock.calls).toHaveLength(0);
+	});
+
+	it("answers null stream, store, tool-call, response-id and tier controls with a JSON response", async () => {
+		await using gw = await startMockGateway({
+			provider: "openai",
+			id: "mock/nulls",
+			responses: [{ content: ["ok"] }],
+		});
+		const response = await gw.post("/v1/responses", {
+			model: "mock/nulls",
+			input: "hi",
+			stream: null,
+			store: null,
+			parallel_tool_calls: null,
+			previous_response_id: null,
+			service_tier: null,
+		});
+		expect(response.status).toBe(200);
+		expect(response.headers.get("content-type")).toContain("application/json");
+		expect(await response.json()).toMatchObject({ object: "response", status: "completed" });
 	});
 
 	it("preserves the native computer tool, forced choice, and include in stream options", async () => {
