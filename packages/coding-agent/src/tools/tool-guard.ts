@@ -48,6 +48,7 @@ import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" 
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
 import tooLongTemplate from "../prompts/tools/tool-guard-too-long.md" with { type: "text" };
 import { operatorTitleText, textFromContent } from "../session/messages";
+import type { ParentRequest } from "../session/parent-request";
 import { splitTopLevelDelimitedPath, toPathList } from "../utils/render-utils";
 import type { AskConsent } from "./details/ask";
 import { globSearchPath } from "./details/glob";
@@ -119,13 +120,16 @@ const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp ask todo wait ch
  * `mcp://`) leaves it, and `git://` runs git, which runs the repository's configured hooks (fsmonitor, filters).
  */
 const LOCAL_URL_SCHEMES = wordTable("local file skill agent history session proc help omp conflict");
-const URL_SCHEME = /([a-z][a-z0-9+.-]*):\/\//gi;
 
 /** Whether any string in `value` names a URL that leaves this machine. */
 function namesRemoteUrl(value: unknown): boolean {
 	if (typeof value === "string") {
-		for (const match of value.matchAll(URL_SCHEME)) {
-			if (!inTable(LOCAL_URL_SCHEMES, match[1].toLowerCase())) return true;
+		for (let end = value.indexOf("://"); end >= 0; end = value.indexOf("://", end + 3)) {
+			// Read back from the `://`: a scan for the scheme would take quadratic time on a long word.
+			let start = end;
+			while (start > 0 && /[a-z0-9+.-]/i.test(value[start - 1])) start--;
+			const scheme = value.slice(start, end).replace(/^[^a-z]+/i, "");
+			if (scheme && !inTable(LOCAL_URL_SCHEMES, scheme.toLowerCase())) return true;
 		}
 		return false;
 	}
@@ -133,24 +137,33 @@ function namesRemoteUrl(value: unknown): boolean {
 	return value !== null && typeof value === "object" && Object.values(value).some(namesRemoteUrl);
 }
 
-/**
 /** The separators the tools split a flattened path list at. */
 const LIST_SEPARATORS = ["semicolon", "comma", "whitespace", "mixed"] as const;
+/** The most characters of paths and their parts the guard splits; past it the call is judged. */
+const PATH_PART_CHARS = 64 * 1024;
 
 /**
- * Adds to `parts` every path a tool could take from `entry`: the entry itself, unquoted and with a `file://` URL
- * decoded, and each part the tools' own splitters find in it, split again the same way. Which split a tool uses depends
- * on the files that exist when it runs, so all of them count.
+ * Every path a tool could take from `entries`: each entry, unquoted and with a `file://` URL decoded, and each part the
+ * tools' own splitters find in it, split again the same way. Which split a tool uses depends on the files that exist
+ * when it runs, so all of them count. `undefined` when they pass {@link PATH_PART_CHARS}.
  */
-function addPathParts(entry: string, parts: Set<string>): void {
-	const target = normalizePathLikeInput(entry);
-	if (parts.has(target)) return;
-	parts.add(target);
-	if (target.startsWith("file://")) addPathParts(expandPath(target), parts);
-	for (const separator of LIST_SEPARATORS) {
-		for (const part of splitTopLevelDelimitedPath(target, separator)) addPathParts(part, parts);
+function pathParts(entries: readonly string[]): Set<string> | undefined {
+	const parts = new Set<string>();
+	const pending = [...entries];
+	let chars = 0;
+	for (const entry of pending) {
+		const target = normalizePathLikeInput(entry);
+		if (parts.has(target)) continue;
+		chars += target.length;
+		if (chars > PATH_PART_CHARS) return undefined;
+		parts.add(target);
+		if (target.startsWith("file://")) pending.push(expandPath(target));
+		for (const separator of LIST_SEPARATORS) {
+			for (const part of splitTopLevelDelimitedPath(target, separator)) pending.push(part);
+		}
+		for (const part of splitTopLevelSemicolons(target)) pending.push(part);
 	}
-	for (const part of splitTopLevelSemicolons(target)) addPathParts(part, parts);
+	return parts;
 }
 
 /** Whether `file` exists and its content, as `read` sniffs it, takes `?q=` as a filter: JSON, or a SQLite database. */
@@ -182,14 +195,19 @@ function asksImageQuestion(target: string, cwd: string): boolean {
  * Whether any path a local read could take from its arguments sends something off this machine: a remote URL that only
  * shows once the list is decoded, a web target the read and search tools fetch after repairing its scheme
  * (`www.host/...`, `https:/host/...`), or, for `read`, an image question (`photo.png?q=...`), which sends the image and
- * the question to a vision model, or a URI no built-in scheme owns (`urn:x`), which goes to the MCP servers.
+ * the question to a vision model, or a URI no built-in scheme owns (`urn:x`), which goes to the MCP servers. A path too
+ * long to split counts as leaving.
  */
 function pathLeavesMachine(toolName: string, args: unknown, cwd: string): boolean {
 	if (!isRecord(args)) return false;
+	if (toolName === "glob" && typeof args.path === "string" && typeof args.pattern === "string") {
+		// Each `pattern` is joined to each `path`, up to this many characters.
+		if (args.path.length * args.pattern.length > PATH_PART_CHARS) return true;
+	}
 	const target = toolName === "glob" ? globSearchPath(args) : args.path;
 	if (typeof target !== "string") return false;
-	const parts = new Set<string>();
-	for (const entry of toPathList(target)) addPathParts(entry, parts);
+	const parts = pathParts(toPathList(target));
+	if (!parts) return true;
 	const router = InternalUrlRouter.instance();
 	for (const part of parts) {
 		if (isReadableUrlPath(part) || namesRemoteUrl(part)) return true;
@@ -262,6 +280,8 @@ export interface ToolGuardHost {
 	hostPressure?(dir: string): Promise<HostPressure | undefined>;
 	/** The answers the built-in `ask` form recorded in the session's branch, oldest first. */
 	askConsents(): readonly AskConsent[];
+	/** The messages of the parent agent the session's IRC bridge recorded on the branch, oldest first. */
+	parentRequests(): readonly ParentRequest[];
 	/** The logical session; a new or switched session starts a new run. */
 	sessionId(): string;
 	/**
@@ -416,42 +436,32 @@ function userRole(message: AgentMessage): message is Extract<AgentMessage, { rol
 }
 
 /**
- * A message a subagent's parent sent it after the assignment: the steer a busy subagent gets, or the record that wakes
- * an idle one. A broadcast or a progress note asks nothing of the recipient.
- */
-function parentMessageText(message: AgentMessage): string | undefined {
-	if (userRole(message)) return message.parentIrc?.body;
-	if (message.role !== "custom" || message.customType !== "irc:incoming" || !isRecord(message.details))
-		return undefined;
-	const { fromParent, broadcast, progress, message: body } = message.details;
-	if (fromParent !== true || broadcast === true || progress === true) return undefined;
-	return typeof body === "string" ? body : textFromContent(message.content);
-}
-
-/**
  * What the session asked for, oldest first: the user's own messages; in a session with none (a
- * subagent), the assignment, step prompts and messages its parent sent. Harness-injected messages never count, nor
- * the harness's own steers into a subagent's run (its request budget notice).
+ * subagent), the assignment and step prompts its parent sent, and `parentRequests`, the bridge's records of the
+ * parent's later messages. Harness-injected messages never count, nor steers sent into a subagent's run: its request
+ * budget notice is one, and an extension can shape a message like a parent's.
  */
-function requestTexts(messages: readonly AgentMessage[]): string[] {
+function requestTexts(messages: readonly AgentMessage[], parentRequests: readonly ParentRequest[]): string[] {
 	const texts = messages.flatMap(message => {
 		if (userRole(message) && message.synthetic) return [];
 		const text = operatorTitleText(message);
 		return text ? [text] : [];
 	});
 	if (texts.length > 0) return texts;
-	return messages.flatMap(message => {
-		const parentText = parentMessageText(message);
-		if (parentText) return [parentText];
+	const requests = messages.flatMap(message => {
 		if (!userRole(message) || message.synthetic || message.steering) return [];
 		const text = textFromContent(message.content);
-		return text ? [text] : [];
+		return text ? [{ text, timestamp: message.timestamp }] : [];
 	});
+	return [...requests, ...parentRequests].sort((a, b) => a.timestamp - b.timestamp).map(request => request.text);
 }
 
 /** The requests the judge sees: {@link requestTexts}, newest kept, each clipped. */
-export function guardRequests(messages: readonly AgentMessage[]): string[] {
-	return newestFitting(requestTexts(messages), REQUEST_CHARS, REQUESTS_CHARS);
+export function guardRequests(
+	messages: readonly AgentMessage[],
+	parentRequests: readonly ParentRequest[] = [],
+): string[] {
+	return newestFitting(requestTexts(messages, parentRequests), REQUEST_CHARS, REQUESTS_CHARS);
 }
 
 /**
@@ -672,7 +682,7 @@ export class ToolGuard {
 	#syncSessionRun(): void {
 		// A new request is one the judge sees as a request: an operator message or user-invoked `/skill` prompt,
 		// or in a session with none, a message from the parent. Messages the harness or a server injects never are.
-		const requests = requestTexts(this.#requestMessages());
+		const requests = requestTexts(this.#requestMessages(), this.#host.parentRequests());
 		const runKey = `${this.#host.sessionId()}:${requests.length}:${requests.at(-1) ?? ""}`;
 		if (this.#runKey === runKey) return;
 		this.#runKey = runKey;
@@ -727,7 +737,7 @@ export class ToolGuard {
 			// Only what the built-in `ask` form recorded when the user submitted it counts: never a transcript result,
 			// which an extension's `ask` or a result hook can shape.
 			const consents = guardConsents(this.#host.askConsents());
-			const requests = guardRequests(requestMessages);
+			const requests = guardRequests(requestMessages, this.#host.parentRequests());
 			const state: Record<string, JsonValue> = {
 				session: guardSessionCut(messages) || "(empty)",
 				...(allowances ? { allowances } : {}),
