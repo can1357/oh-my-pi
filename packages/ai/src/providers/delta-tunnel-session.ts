@@ -115,9 +115,11 @@ export class DeltaTunnelSession {
 	#hello = Promise.withResolvers<TunnelHello>();
 	#limits?: TunnelHello;
 	#anchor?: TunnelAnchor;
+	/** The anchor zstd is reading; whoever drops it leaves the zeroing to {@link #encode}. */
 	#encoding?: TunnelAnchor;
 	#seq = 0;
 	#state: "open" | "draining" | "closed" = "open";
+	/** Rejects the encode in progress when the session closes. */
 	#onClosed?: () => void;
 	#turnEnd?: PromiseWithResolvers<void>;
 	#turnBody?: Uint8Array;
@@ -234,57 +236,26 @@ export class DeltaTunnelSession {
 		}
 	}
 
-	#encode(
+	/**
+	 * Encodes `body` against `anchor`, rejecting as soon as the session closes. zstd reads the anchor
+	 * off this thread, so one dropped meanwhile is zeroed only once zstd settles.
+	 */
+	async #encode(
 		body: Uint8Array,
 		anchor: TunnelAnchor | undefined,
-		signal: AbortSignal | undefined,
 	): Promise<{ base: number; keep: number; payload: Uint8Array }> {
-		if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("aborted"));
-		if (this.#state === "closed") return Promise.reject(this.#closedError());
+		const closed = Promise.withResolvers<never>();
+		this.#onClosed = () => closed.reject(this.#closedError());
 		this.#encoding = anchor;
-		const result = Promise.withResolvers<{ base: number; keep: number; payload: Uint8Array }>();
-		let settled = false;
-		const cleanup = (): void => {
-			signal?.removeEventListener("abort", onAbort);
-			if (this.#onClosed === onClosed) this.#onClosed = undefined;
-		};
-		const onAbort = (): void => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			result.reject(signal?.reason ?? new Error("aborted"));
-		};
-		const onClosed = (): void => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			result.reject(signal?.aborted ? (signal.reason ?? new Error("aborted")) : this.#closedError());
-		};
-		signal?.addEventListener("abort", onAbort, { once: true });
-		this.#onClosed = onClosed;
-		void encodeTunnelDeltaAsync(body, anchor).then(
-			delta => {
-				if (this.#encoding === anchor) this.#encoding = undefined;
-				if (anchor && this.#anchor !== anchor) zeroAnchor(anchor);
-				if (settled) return;
-				settled = true;
-				cleanup();
-				if (signal?.aborted) result.reject(signal.reason ?? new Error("aborted"));
-				else result.resolve(delta);
-			},
-			error => {
-				if (this.#encoding === anchor) this.#encoding = undefined;
-				if (anchor && this.#anchor !== anchor) zeroAnchor(anchor);
-				if (settled) {
-					logger.debug("delta tunnel encode rejected after interruption", { error: String(error) });
-					return;
-				}
-				settled = true;
-				cleanup();
-				result.reject(signal?.aborted ? (signal.reason ?? error) : error);
-			},
-		);
-		return result.promise;
+		const encoded = encodeTunnelDeltaAsync(body, anchor).finally(() => {
+			this.#encoding = undefined;
+			if (anchor && this.#anchor !== anchor) zeroAnchor(anchor);
+		});
+		try {
+			return await Promise.race([closed.promise, encoded]);
+		} finally {
+			this.#onClosed = undefined;
+		}
 	}
 
 	/** How long the server keeps this socket without a request; undefined before `HELLO`. */
@@ -346,8 +317,12 @@ export class DeltaTunnelSession {
 			let anchor = options.anchors && limits.anchors ? this.#anchor : undefined;
 			for (;;) {
 				const seq = ++this.#seq;
-				const { base, keep, payload } = await this.#encode(request.body, anchor, signal);
-				if (signal?.aborted) throw signal.reason ?? new Error("aborted");
+				const { base, keep, payload } = await this.#encode(request.body, anchor).catch(error => {
+					// An abort closes the session, which is what rejected the encode.
+					signal?.throwIfAborted();
+					throw error;
+				});
+				signal?.throwIfAborted();
 				this.#assertOpenForSend();
 				// A server closes on a larger payload outright, which would leave the request ambiguous.
 				if (payload.length > limits.max_body + TUNNEL_PAYLOAD_SLACK) {
@@ -588,9 +563,7 @@ export class DeltaTunnelSession {
 		this.#state = "closed";
 		this.#dropAnchor();
 		this.connection.close("released");
-		const onClosed = this.#onClosed;
-		this.#onClosed = undefined;
-		onClosed?.();
+		this.#onClosed?.();
 	}
 }
 

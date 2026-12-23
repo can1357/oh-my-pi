@@ -95,50 +95,41 @@ export function tunnelFetch(
 				? TUNNELED_SUFFIXES.find(candidate => url.pathname.endsWith(candidate))
 				: undefined;
 		const rawBody = init.body;
-		let body: Uint8Array | undefined;
-		// The session keeps these bytes as its anchor and zeroes them later, so they must be its own.
-		if (typeof rawBody === "string") body = TEXT_ENCODER.encode(rawBody);
-		else if (rawBody instanceof Uint8Array) body = rawBody.slice();
+		if (!suffix || !(typeof rawBody === "string" || rawBody instanceof Uint8Array)) return base(input, init);
 		const headers = new Headers(init.headers);
 		const sessionId = headers.get("x-session-id") ?? target.sessionId;
-		if (!suffix || !body || !sessionId) return base(input, init);
+		if (!sessionId) return base(input, init);
 
 		const socketHeaders: Record<string, string> = {};
 		const turnHeaders: Record<string, string> = {};
+		let hopFields: string[] | undefined;
 		if (suffix === "/pi/stream") {
-			const connectionNominated = new Set<string>();
-			const connection = headers.get("connection");
-			if (connection) {
-				for (const token of connection.split(",")) {
-					const trimmed = token.trim().toLowerCase();
-					if (trimmed) connectionNominated.add(trimmed);
-				}
-			}
+			// Fields `Connection` names are hop-by-hop too (RFC 9110 §7.6.1).
+			hopFields = headers
+				.get("connection")
+				?.toLowerCase()
+				.split(",")
+				.map(field => field.trim());
 			headers.forEach((value, name) => {
 				if (
 					Object.hasOwn(TUNNEL_TURN_HEADER_NAMES, name) ||
 					Object.hasOwn(RESERVED_UPGRADE_HEADERS, name) ||
-					connectionNominated.has(name) ||
+					hopFields?.includes(name) ||
 					name.startsWith("sec-websocket-")
 				) {
 					return;
 				}
 				socketHeaders[name] = value;
 			});
-			for (const name of TUNNEL_TURN_HEADERS) {
-				if (connectionNominated.has(name)) continue;
-				const value = headers.get(name);
-				if (value !== null) turnHeaders[name] = value;
-			}
 		} else {
 			for (const name of SOCKET_HEADERS) {
 				const value = headers.get(name);
 				if (value !== null) socketHeaders[name] = value;
 			}
-			for (const name of TUNNEL_TURN_HEADERS) {
-				const value = headers.get(name);
-				if (value !== null) turnHeaders[name] = value;
-			}
+		}
+		for (const name of TUNNEL_TURN_HEADERS) {
+			const value = headers.get(name);
+			if (value !== null && !hopFields?.includes(name)) turnHeaders[name] = value;
 		}
 		const scope: DeltaTunnelScope = {
 			url: socketUrl,
@@ -151,7 +142,8 @@ export function tunnelFetch(
 		const response = await sessions.fetch(scope, {
 			path: url.pathname.slice(mount.length) + url.search,
 			headers: turnHeaders,
-			body,
+			// The session keeps these bytes as its anchor and zeroes them later, so they must be its own.
+			body: typeof rawBody === "string" ? TEXT_ENCODER.encode(rawBody) : rawBody.slice(),
 			signal: init.signal ?? undefined,
 		});
 		if (!response) return base(input, init);

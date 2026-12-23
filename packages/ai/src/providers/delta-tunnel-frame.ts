@@ -481,9 +481,12 @@ function finishDecodeDelta(
 	rest: Buffer,
 ): Uint8Array {
 	if (rest.length !== restLength) throw new TunnelDeltaError("bad_delta", "decoded size differs from len");
-	const body = new Uint8Array(header.len);
-	body.set(prefix, 0);
-	body.set(rest, header.keep);
+	let body: Uint8Array = rest;
+	if (prefix.length > 0) {
+		body = new Uint8Array(header.len);
+		body.set(prefix, 0);
+		body.set(rest, prefix.length);
+	}
 	if (tunnelBodySum(body) !== header.sum) throw new TunnelDeltaError("bad_delta", "sum mismatch");
 	return body;
 }
