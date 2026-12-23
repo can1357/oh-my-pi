@@ -202,6 +202,33 @@ export function isWithinUsageReserve(remainingFraction: number, reserveFraction:
 	return remainingFraction <= reserveFraction + RESERVE_BOUNDARY_EPSILON;
 }
 
+/** Whether a banked reset credit is still unspent and unexpired at `nowMs`. */
+export function isSpendableResetCredit(credit: UsageResetCreditDetail, nowMs = Date.now()): boolean {
+	if (credit.status === "expired" || credit.status === "redeemed" || credit.remainingCount === 0) return false;
+	const expiresAtMs = credit.expiresAt === undefined ? undefined : Date.parse(credit.expiresAt);
+	return expiresAtMs === undefined || !Number.isFinite(expiresAtMs) || expiresAtMs > nowMs;
+}
+
+/**
+ * Banked credits that can still be spent, grouped by the exact limits each clears, in
+ * listing order. Expired, redeemed and empty credits are left out. More than one group
+ * means the account holds different kinds of reset, so which one to spend is a choice.
+ */
+export function groupResetCreditsByClears<T extends UsageResetCreditDetail>(
+	credits: readonly T[],
+	nowMs = Date.now(),
+): T[][] {
+	const groups = new Map<string, T[]>();
+	for (const credit of credits) {
+		if (!isSpendableResetCredit(credit, nowMs)) continue;
+		const key = [...new Set(credit.clears ?? [])].sort().join(",");
+		const group = groups.get(key);
+		if (group) group.push(credit);
+		else groups.set(key, [credit]);
+	}
+	return [...groups.values()];
+}
+
 /**
  * One recorded usage-limit snapshot: a single limit window of one account at
  * a point in time. The usage cache itself is latest-snapshot-only; history
