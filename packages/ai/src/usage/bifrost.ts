@@ -141,6 +141,19 @@ function rateLimits(idPrefix: string, label: string, scope: UsageScope, rateLimi
 	].filter((limit): limit is UsageLimit => !!limit);
 }
 
+/** `name` without a leading `<route>/`, in any case. */
+function stripRoute(name: string, route: string): string {
+	return name.toLowerCase().startsWith(`${route.toLowerCase()}/`) ? name.slice(route.length + 1) : name;
+}
+
+/**
+ * The base model Bifrost also looks a lower-cased name up by. Its model catalog
+ * decides the real one; a client can only drop the namespace and a release date.
+ */
+function baseModel(name: string): string {
+	return name.slice(name.lastIndexOf("/") + 1).replace(/-(?:\d{4}-\d{2}-\d{2}|\d{8})$/, "");
+}
+
 /**
  * Key-wide limits are `shared`; a provider config's limits carry its Bifrost
  * provider as `scope.tier`; a model config's carry `scope.modelId` (prefixed
@@ -165,8 +178,7 @@ function quotaLimits(provider: Provider, body: Record<string, unknown>): UsageLi
 	const modelLimits = (route: string | undefined, model: Record<string, unknown>): UsageLimit[] => {
 		if (typeof model.model_name !== "string" || !model.model_name) return [];
 		// Bifrost matches a config's model with its own provider prefix stripped.
-		const modelId =
-			!route || model.model_name.startsWith(`${route}/`) ? model.model_name : `${route}/${model.model_name}`;
+		const modelId = route ? `${route}/${stripRoute(model.model_name, route)}` : model.model_name;
 		const scope: UsageScope = { provider, modelId, ...(route ? { tier: route } : {}) };
 		return [
 			...budgetLimits(`${provider}:model:${modelId}`, modelId, scope, model.budgets),
@@ -181,10 +193,8 @@ function quotaLimits(provider: Provider, body: Record<string, unknown>): UsageLi
 			...budgetLimits(`${provider}:provider:${route}`, route, scope, config.budgets),
 			...rateLimits(`${provider}:provider:${route}:rate`, route, scope, config.rate_limit),
 		);
-		for (const model of Array.isArray(config.model_budgets) ? config.model_budgets : []) {
-			if (isRecord(model)) limits.push(...modelLimits(route, model));
-		}
 	}
+	// Also holds every provider's `model_budgets`; reading both double-counts.
 	for (const model of Array.isArray(body.model_configs) ? body.model_configs : []) {
 		if (!isRecord(model)) continue;
 		limits.push(
@@ -284,26 +294,37 @@ async function fetchBifrostUsage(params: UsageFetchParams, ctx: UsageFetchContex
  * Limits that gate `modelId`: key-wide ones, its route's provider
  * config, and its model config. Without a model only key-wide limits apply,
  * so one exhausted route never reads as the whole gateway being exhausted.
+ * Like Bifrost, a provider's model config matches the model's own or base name,
+ * and a provider-less one matches every model with the same base name.
  */
-function bifrostRequestLimits(report: UsageReport, modelId?: string): UsageLimit[] {
+function bifrostRequestLimits(report: UsageReport, modelId = ""): UsageLimit[] {
+	const slash = modelId.indexOf("/");
+	const route = modelId.slice(0, Math.max(0, slash));
+	const name = stripRoute(modelId.slice(slash + 1), route).toLowerCase();
+	const base = baseModel(name);
 	return report.limits.filter(limit => {
 		const { modelId: scoped, tier } = limit.scope;
 		if (scoped === undefined && tier === undefined) return true;
-		if (!modelId) return false;
-		if (scoped !== undefined) return modelId === scoped || (tier === undefined && modelId.endsWith(`/${scoped}`));
-		return modelId.startsWith(`${tier}/`);
+		if (!name || (tier !== undefined && tier !== route)) return false;
+		if (scoped === undefined) return true;
+		if (tier === undefined) return baseModel(scoped.toLowerCase()) === base;
+		const config = scoped.slice(tier.length + 1).toLowerCase();
+		return config === name || config === base;
 	});
 }
 
 /**
  * Budgets and rate limits of the calling Bifrost virtual key, its provider
  * configs, and its model configs, from the gateway's self-service quota route.
+ * The route answers 401 to any key without the virtual-key prefix, even one
+ * inference accepts, so such a key is unsupported rather than rejected.
  * It has no ranking strategy: one would block a stored key for every route
  * once a single route's budget is spent.
  */
 export const bifrostUsageProvider: UsageProvider = {
 	id: "bifrost",
 	usesRequestKey: true,
+	supports: ({ credential }) => credential.type === "api_key" && /^\s*sk-bf-/i.test(credential.apiKey ?? ""),
 	requestLimits: bifrostRequestLimits,
 	fetchUsage: fetchBifrostUsage,
 };

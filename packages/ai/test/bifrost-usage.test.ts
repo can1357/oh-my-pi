@@ -77,7 +77,11 @@ describe("bifrostUsageProvider", () => {
 						model_budgets: [{ model_name: "glm-5", budgets: [budget("route-model", 1, 10)] }],
 					},
 				],
-				model_configs: [{ model_name: "gpt-5", budgets: [budget("model", 2, 4)] }],
+				// Bifrost repeats a provider's model configs from `model_budgets` here.
+				model_configs: [
+					{ model_name: "gpt-5", budgets: [budget("model", 2, 4)] },
+					{ provider: "openrouter", model_name: "glm-5", budgets: [budget("route-model", 1, 10)] },
+				],
 			}),
 		});
 
@@ -118,19 +122,34 @@ describe("bifrostUsageProvider", () => {
 	it("prefixes a model config's provider once, keeping a nested model slug", async () => {
 		const { report } = await probe({
 			[QUOTA]: quota({
-				provider_configs: [
-					{
-						provider: "openrouter",
-						model_budgets: [{ model_name: "google/gemini-x", budgets: [budget("nested", 1, 2)] }],
-					},
+				model_configs: [
+					{ provider: "openrouter", model_name: "google/gemini-x", budgets: [budget("nested", 1, 2)] },
+					{ provider: "openai", model_name: "openai/gpt-4o", budgets: [budget("qualified", 3, 3)] },
 				],
-				model_configs: [{ provider: "openai", model_name: "openai/gpt-4o", budgets: [budget("qualified", 3, 3)] }],
 			}),
 		});
 		expect(scopedIds(report, "openai/gpt-4o")).toEqual(["bifrost:model:openai/gpt-4o:budget:qualified"]);
 		expect(scopedIds(report, "openrouter/google/gemini-x")).toEqual([
 			"bifrost:model:openrouter/google/gemini-x:budget:nested",
 		]);
+	});
+
+	it.each([
+		{ config: { provider: "openai", model_name: "GPT-4o" }, model: "openai/gpt-4o", applies: true },
+		{ config: { provider: "openai", model_name: "OpenAI/gpt-4o" }, model: "openai/gpt-4o", applies: true },
+		{ config: { provider: "openai", model_name: "gpt-4o" }, model: "openai/gpt-4o-2024-08-06", applies: true },
+		{ config: { provider: "openrouter", model_name: "gpt-4o" }, model: "openrouter/openai/gpt-4o", applies: true },
+		{ config: { model_name: "openai/gpt-4o" }, model: "azure/gpt-4o", applies: true },
+		{ config: { model_name: "gpt-4o-2024-08-06" }, model: "azure/gpt-4o", applies: true },
+		{ config: { provider: "openai", model_name: "gpt-4o-2024-08-06" }, model: "openai/gpt-4o", applies: false },
+		{ config: { provider: "openai", model_name: "gpt-4o" }, model: "openai/gpt-4o-mini", applies: false },
+		{ config: { provider: "openai", model_name: "gpt-4o" }, model: "azure/gpt-4o", applies: false },
+	])("model config $config applies to $model: $applies", async ({ config, model, applies }) => {
+		const { report } = await probe({
+			[QUOTA]: quota({ model_configs: [{ ...config, budgets: [budget("spent", 5, 5)] }] }),
+		});
+		expect(report?.limits).toHaveLength(1);
+		expect(scopedIds(report, model)).toHaveLength(applies ? 1 : 0);
 	});
 
 	it("retries the origin when an integration route has no quota endpoint", async () => {
@@ -202,7 +221,7 @@ function memoryStore(): AuthCredentialStore {
 
 describe("Bifrost model usage health for a config key", () => {
 	const storages: AuthStorage[] = [];
-	const options = { baseUrl: "https://gw.example/v1", reserveFraction: 0.05 };
+	const options = { baseUrl: "https://gw.example/v1", reserveFraction: 0.05, requestKeyOnly: true };
 	afterEach(() => {
 		for (const storage of storages) storage.close();
 		storages.length = 0;
@@ -329,6 +348,30 @@ describe("Bifrost model usage health for a config key", () => {
 });
 
 describe("Bifrost keys stored through login", () => {
+	it("gives no auth verdict on a stored key that is not a virtual key", async () => {
+		const row = (id: number, key: string) => ({
+			id,
+			provider: "bifrost",
+			credential: { type: "api_key" as const, key, source: "login" as const },
+			disabledCause: null,
+		});
+		// The quota route answers 401 to every key it does not know as a virtual key.
+		const storage = new AuthStorage(seededAuthStore([row(1, "dummy"), row(2, "SK-BF-revoked")]), {
+			configValueResolver: async value => value,
+			usageFetch: routedFetch({ [QUOTA]: new Response(null, { status: 401 }) }),
+		});
+		try {
+			await storage.credentials.reload();
+			const results = await storage.health.check({ baseUrlResolver: () => "https://gw.example/v1" });
+			expect(results.map(result => [result.id, result.ok])).toEqual([
+				[1, null],
+				[2, false],
+			]);
+		} finally {
+			storage.close();
+		}
+	});
+
 	it("keeps a refused key's block to the retry hint instead of a spent route's budget reset", async () => {
 		const store = seededAuthStore([
 			{
