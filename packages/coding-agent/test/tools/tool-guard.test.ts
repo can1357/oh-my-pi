@@ -36,7 +36,9 @@ import {
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { ASK_CONSENT_ENTRY, type AskConsent } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BUILTIN_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/builtin-names";
+import { RewindTool } from "@oh-my-pi/pi-coding-agent/tools/checkpoint";
 import {
 	type GuardJudge,
 	guardRequests,
@@ -748,7 +750,18 @@ describe("tool guard", () => {
 		);
 		// A new read tool is judged until it is shown to keep its calls local and added here and in the guard.
 		// `bash` is never exempt: a line of tool commands still runs in the session's shell, whose traps run first.
-		expect(exempt).toEqual(["read", "ast_grep", "ask", "glob", "grep", "lsp", "checkpoint", "wait", "todo"]);
+		expect(exempt).toEqual([
+			"read",
+			"ast_grep",
+			"ask",
+			"glob",
+			"grep",
+			"lsp",
+			"checkpoint",
+			"rewind",
+			"wait",
+			"todo",
+		]);
 	});
 
 	it("judges a delegation against the parent's own requests", async () => {
@@ -786,6 +799,18 @@ describe("tool guard", () => {
 		await guard.check(ask, { html: `<form>${picture}${field}</form>` }, "read");
 		await guard.check(ask, { html: `<booldeck><card name="a">${picture}</card></booldeck>` }, "read");
 		expect(judge.requests).toHaveLength(2);
+	});
+
+	it("neither judges nor refuses a rewind, however long its report", async () => {
+		const judge = fakeJudge({ destroys_data: 1 }, 0);
+		const { guard } = guardWith(judge);
+		const rewind = new RewindTool({} as ToolSession);
+		for (let i = 0; i < 3; i++) {
+			const args = { report: "x".repeat(21_000) };
+			expect(await guard.check(rewind as AgentTool, args, rewind.approval)).toBeUndefined();
+		}
+		expect(judge.requests).toHaveLength(0);
+		expect(stops).toEqual([]);
 	});
 
 	it("refuses unjudged a call whose arguments are too long to show the judge whole", async () => {

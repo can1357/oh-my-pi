@@ -117,10 +117,10 @@ const CONSENT_CHARS = 1000;
 const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp");
 /**
  * Built-in read-tier tools whose arguments are text for the user, the parent agent or the harness: the session's
- * questions, todo list, waits, checkpoints, turns and thoughts. A URL in that text is data, never fetched, except a
+ * questions, todo list, waits, checkpoints, rewind reports, turns and thoughts. A URL in that text is data, never fetched, except a
  * picture of an `ask` form ({@link loadsRemotePicture}).
  */
-const LOCAL_TEXT_TOOLS = wordTable("ask todo wait checkpoint yield think");
+const LOCAL_TEXT_TOOLS = wordTable("ask todo wait checkpoint rewind yield think");
 /** Built-in tools that write the files they name whatever tier approval gives them: a `local://` write is `read` tier. */
 const FILE_WRITE_TOOLS = wordTable("write edit");
 /**
