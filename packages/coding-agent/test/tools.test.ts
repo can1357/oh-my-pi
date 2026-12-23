@@ -1497,6 +1497,17 @@ describe("Coding Agent Tools", () => {
 			expect(getTextOutput(result)).toContain("[timeout clamped: 0s → 7s]");
 		});
 
+		// #24003: every call without `timeout` claimed the caller had requested the 300s default.
+		it("reports no clamp when the default timeout is capped by tools.maxTimeout", async () => {
+			const cappedBash = toolWith(BashTool, { "tools.maxTimeout": 7 });
+			const result = await cappedBash.execute("bash", { command: "echo ok" });
+
+			expect(getTextOutput(result)).toContain("ok");
+			expect(getTextOutput(result)).not.toContain("timeout clamped");
+			expect(result.details?.timeoutSeconds).toBe(7);
+			expect(result.details?.requestedTimeoutSeconds).toBeUndefined();
+		});
+
 		// #21328: the schema names the configured ceiling so the model can request an attainable timeout.
 		// Assert on the wire schema the model actually receives, not the builder object.
 		it("advertises the tools.maxTimeout ceiling in the wire schema", () => {

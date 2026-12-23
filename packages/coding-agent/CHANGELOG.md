@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `bash` calls that omit `timeout` no longer report `[timeout clamped: 300s → Ns]` when `tools.maxTimeout` is below 300 ([#24003](https://github.com/can1357/oh-my-pi/issues/24003)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
