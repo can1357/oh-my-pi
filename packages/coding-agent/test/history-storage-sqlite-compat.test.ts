@@ -1086,23 +1086,6 @@ it("keeps prompts when a store with a damaged write-ahead log is copied but cann
 	expect(storage.search("alpha", 100)).toHaveLength(30);
 });
 
-it("leaves no partial copies behind when repairs of a damaged write-ahead log run out of disk space", async () => {
-	tempDir = TempDir.createSync("omp-history-wal-damage-full-");
-	const dbPath = tempDir.join("history.db");
-	const storage = await openWithDamagedLog(dbPath);
-	const failures: unknown[] = [];
-	storage.setErrorListener(error => failures.push(error));
-	failMainFileCopy(dbPath);
-	try {
-		await storage.add("gamma prompt while the disk is full", "/project", "session-b");
-		await storage.add("delta prompt while the disk is full", "/project", "session-b");
-	} finally {
-		vi.restoreAllMocks();
-	}
-	expect(failures).toHaveLength(1);
-	expect(fs.readdirSync(tempDir.path()).filter(name => name.includes(".corrupt-"))).toEqual([]);
-});
-
 it("repairs a stale chronological index on resubmission without replacing the history store", async () => {
 	tempDir = TempDir.createSync("omp-history-index-");
 	const dbPath = tempDir.join("history.db");

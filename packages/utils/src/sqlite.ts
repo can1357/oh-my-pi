@@ -236,21 +236,6 @@ function openOnce<T>(dbPath: string, initialize: (db: Database) => T, options: S
 	}
 }
 
-/** Deletes copies of a store whose originals are still in place. */
-function removeStoreCopies(backupPath: string, suffixes: readonly string[]): void {
-	for (const suffix of suffixes) {
-		try {
-			fs.unlinkSync(`${backupPath}${suffix}`);
-		} catch (error) {
-			if (isEnoent(error)) continue;
-			logger.warn("SQLite quarantine copy could not be removed", {
-				backupPath: `${backupPath}${suffix}`,
-				error: String(error),
-			});
-		}
-	}
-}
-
 function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined): string {
 	const backupPath = `${dbPath}.corrupt-${Date.now()}-${crypto.randomUUID()}`;
 	const preserved: string[] = [];
@@ -263,8 +248,6 @@ function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined):
 			preserved.push(suffix);
 		} catch (error) {
 			if (isEnoent(error) && suffix !== "") continue;
-			// The copy that failed can have left a partial file.
-			removeStoreCopies(backupPath, [...preserved, suffix]);
 			throw error;
 		}
 	}
@@ -304,7 +287,18 @@ function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined):
 		}
 		// Every original is back in place, so the copies are redundant; a caller that retries the
 		// quarantine would otherwise leave one full copy of the store per failed attempt.
-		if (restored) removeStoreCopies(backupPath, preserved);
+		if (restored) {
+			for (const suffix of preserved) {
+				try {
+					fs.unlinkSync(`${backupPath}${suffix}`);
+				} catch (cleanupError) {
+					logger.warn("SQLite quarantine copy could not be removed", {
+						backupPath: `${backupPath}${suffix}`,
+						error: String(cleanupError),
+					});
+				}
+			}
+		}
 		throw error;
 	}
 	return backupPath;

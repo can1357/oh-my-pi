@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- A damaged SQLite store that cannot be copied aside, for example on a full disk, no longer leaves partial `.corrupt-*` files behind on every attempt.
-
 ## [19.8.7] - 2026-12-21
 
 ### Added
