@@ -1821,8 +1821,14 @@ export class InteractiveMode implements InteractiveModeContext {
 					}
 					this.#handleJudgmentBatchProgress(data);
 				}),
+			);
+		}
+		// A subagent's tab reports on the bus the spawn tree shares; embedders may pass one bus for both.
+		for (const bus of new Set([eventBus, subagentEventBus])) {
+			if (!bus) continue;
+			this.#eventBusUnsubscribers.push(
 				// A cloud browser tab's live view grants control of its session: it is shown here, never to the model.
-				eventBus.on(BROWSER_LIVE_VIEW_EVENT_CHANNEL, data => {
+				bus.on(BROWSER_LIVE_VIEW_EVENT_CHANNEL, data => {
 					if (!isBrowserLiveViewEvent(data)) return;
 					// Sent once per tab, so a later status must not replace it.
 					this.showStatus(

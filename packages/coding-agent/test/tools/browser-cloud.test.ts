@@ -1196,6 +1196,33 @@ describe("browser tool on a cloud browser", () => {
 	);
 
 	itWithChromium(
+		"hands a subagent's live view to the UI on the bus its spawn tree shares",
+		async () => {
+			const steel = startSteel(headless().wsEndpoint);
+			const shared = new EventBus();
+			const shown: unknown[] = [];
+			shared.on(BROWSER_LIVE_VIEW_EVENT_CHANNEL, data => shown.push(data));
+			const tool = session(new EventBus(), { subagentEventBus: shared });
+			const prelude = createBrowserPrelude(tool);
+			try {
+				const opened = await prelude.invoke(
+					{ action: "open", name: "child", url: "about:blank", timeout: 20 },
+					{ session: tool, toolCallId: "child-open" },
+				);
+				const text = opened.content.map(part => ("text" in part ? part.text : "")).join("\n");
+				expect(text).toContain("The user has the Steel live view");
+				expect(shown).toEqual([
+					{ tab: "child", vendor: "Steel", session: "sess-1", url: "https://app.steel.dev/sessions/sess-1/live" },
+				]);
+			} finally {
+				await prelude.invoke({ action: "close", name: "child" }, { session: tool, toolCallId: "child-close" });
+				steel.server.stop(true);
+			}
+		},
+		30_000,
+	);
+
+	itWithChromium(
 		"never hands one account's session to a caller with another key, or with none",
 		async () => {
 			const steel = startSteel(headless().wsEndpoint, [API_KEY, OTHER_KEY]);

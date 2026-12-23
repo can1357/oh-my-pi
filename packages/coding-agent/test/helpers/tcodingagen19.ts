@@ -33,6 +33,8 @@ export interface ModeHarnessOptions {
 	startTerminal?: boolean;
 	/** Hand the mode a fresh `EventBus` (exposed as `eventBus`). */
 	eventBus?: boolean;
+	/** Hand the mode this bus as the one its spawn tree shares. */
+	subagentEventBus?: EventBus;
 	setToolUIContext?: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 	/** Overrides passed to `Settings.init({ inMemory: true, cwd: dir, overrides })`. */
 	settingsOverrides?: Record<string, unknown>;
@@ -86,6 +88,7 @@ export async function createModeHarness(options: ModeHarnessOptions = {}): Promi
 		undefined,
 		options.eventBus ? eventBus : undefined,
 		term.frame,
+		options.subagentEventBus,
 	);
 	return {
 		tempDir,

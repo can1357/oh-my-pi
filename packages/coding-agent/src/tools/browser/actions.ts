@@ -850,7 +850,11 @@ async function openOnKind(
 		// model only learns whether the user has it.
 		let liveView: string | undefined;
 		if (cloud && result.created) {
-			const ui = session.eventBus?.hasListeners(BROWSER_LIVE_VIEW_EVENT_CHANNEL) ? session.eventBus : undefined;
+			// A subagent's own event bus has no UI on it; the bus its spawn tree shares does. Only one bus gets the
+			// event, since the UI listens on both.
+			const ui = [session.subagentEventBus, session.eventBus].find(bus =>
+				bus?.hasListeners(BROWSER_LIVE_VIEW_EVENT_CHANNEL),
+			);
 			// The tab is open already: a lookup the deadline or a cancel cuts short only costs the link.
 			const link = await untilAborted(openSignal, () => cloud.liveView(tab.targetId)).catch(() => undefined);
 			if (link && ui) {
