@@ -51,7 +51,6 @@ import {
 	type InputOccurrence,
 	inputEventOccurrence,
 	peekInputOccurrences,
-	takeInputOccurrences,
 	terminalOccurrence,
 } from "./input-occurrences";
 import { agentPauseGate } from "./pause";
@@ -1336,13 +1335,9 @@ export class Agent {
 				additional: context,
 			});
 			this.#emitQueueChanged();
-			// Provenance rides only on the array handed to the loop, which takes it once; an array
-			// the loop never receives must not keep it, since the host may hold on to `messages`.
-			if (!additional?.length) {
-				bindInputOccurrences(messages, occurrences);
-				return messages;
-			}
-			const prepared = [...messages, ...additional];
+			// The host may keep the array it was asked to prepare, so provenance rides on a copy,
+			// which the loop takes before host code sees it.
+			const prepared = [...messages, ...(additional ?? [])];
 			bindInputOccurrences(prepared, [...occurrences, ...context]);
 			return prepared;
 		} catch (error) {
@@ -2265,12 +2260,7 @@ export class Agent {
 					dequeueSignal,
 					continuationAbortController,
 				);
-				// The `finally` below releases a batch this run no longer delivers; its provenance must
-				// not stay on an array the host may hold.
-				if (this.#abortController !== continuationAbortController) {
-					takeInputOccurrences(queuedSteering);
-					return;
-				}
+				if (this.#abortController !== continuationAbortController) return;
 				if (queuedSteering.length > 0) {
 					await this.#runLoop(queuedSteering, { skipInitialSteeringPoll: true }, signal, true);
 					return;
@@ -2281,10 +2271,7 @@ export class Agent {
 					dequeueSignal,
 					continuationAbortController,
 				);
-				if (this.#abortController !== continuationAbortController) {
-					takeInputOccurrences(queuedFollowUp);
-					return;
-				}
+				if (this.#abortController !== continuationAbortController) return;
 				if (queuedFollowUp.length > 0) {
 					await this.#runLoop(queuedFollowUp, undefined, signal, true);
 					return;
@@ -2472,7 +2459,6 @@ export class Agent {
 			if (consumerDone) return [];
 			const messages = await this.#dequeueAfterHooks(queue, signal, loopAbortController);
 			if (!consumerDone || messages.length === 0) return messages;
-			takeInputOccurrences(messages);
 			this.#restoreUndeliveredQueuedMessages(loopAbortController);
 			return [];
 		};

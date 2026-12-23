@@ -1805,8 +1805,9 @@ async function runLoopBody(
 				} finally {
 					const channel = preparedProviderCall.liveSteering;
 					if (channel) {
-						liveAccepted.push(...takeInputOccurrences(channel.accepted));
-						liveDeferred.push(...takeInputOccurrences(channel.deferred));
+						const taken = channel.takenOccurrences();
+						liveAccepted.push(...taken.accepted);
+						liveDeferred.push(...taken.deferred);
 					}
 				}
 				if (recovered) {

@@ -2182,6 +2182,63 @@ describe("queued message gate", () => {
 		},
 	);
 
+	it("a host that withdraws a batch during its delivery and prompts with the array it was asked to prepare gets that prompt recorded", async () => {
+		const { mock, agent } = readySetup();
+		const steer = user("steer");
+		let exposed: AgentMessage[] | undefined;
+		let acted = false;
+		let withdrawn: { steering: AgentMessage[]; followUp: AgentMessage[] } | undefined;
+		let second: Promise<string> | undefined;
+		agent.prepareQueuedMessages = messages => {
+			// A host may keep the array it was handed.
+			exposed = messages as AgentMessage[];
+			return undefined;
+		};
+		// Acts on the notification that follows the delivery record, before the continuation resumes.
+		agent.onQueueChange(() => {
+			if (acted || !exposed || !agent.peekDeliveringMessages().includes(steer)) return;
+			acted = true;
+			withdrawn = agent.withdrawUndeliveredQueuedMessages();
+			agent.reset();
+			const kept = exposed;
+			const { promise, resolve } = Promise.withResolvers<string>();
+			second = promise;
+			queueMicrotask(() => resolve(settled(agent.prompt(kept))));
+		});
+		const inputEvents: string[] = [];
+		const terminals: AgentMessage[][] = [];
+		agent.subscribe(event => {
+			if ((event.type === "message_start" || event.type === "message_end") && event.message === steer) {
+				inputEvents.push(event.type);
+			}
+			if (event.type === "agent_end") terminals.push([...event.messages]);
+		});
+		agent.steer(steer);
+
+		const first = await settled(agent.continue());
+		if (!second) throw new Error("the queue listener did not see the delivery");
+		const outcome = await second;
+		await agent.waitForIdle();
+
+		expect({
+			first,
+			withdrawn,
+			outcome,
+			sent: sent(mock),
+			recorded: occurrences(agent, steer),
+			inputEvents,
+			terminalCopies: terminals.map(messages => messages.filter(message => message === steer).length),
+		}).toEqual({
+			first: "resolved",
+			withdrawn: { steering: [steer], followUp: [] },
+			outcome: "resolved",
+			sent: [["steer"]],
+			recorded: 1,
+			inputEvents: ["message_start", "message_end"],
+			terminalCopies: [1],
+		});
+	});
+
 	it.each([{ context: false }, { context: true }])(
 		"a host that prompts with the batch array it was asked to prepare gets that prompt recorded (context: $context)",
 		async ({ context }) => {

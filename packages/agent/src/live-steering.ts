@@ -9,7 +9,7 @@
  */
 import type { LiveSteerClaim, LiveSteering, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
-import { appendInputOccurrences, takeInputOccurrences } from "./input-occurrences";
+import { type InputOccurrence, takeInputOccurrences } from "./input-occurrences";
 import type { AgentMessage } from "./types";
 
 /** Steering-queue access for one provider call, supplied by the agent loop. */
@@ -27,20 +27,26 @@ export interface LiveSteeringQueue {
 
 /** One provider call's {@link LiveSteering} source. */
 export class LiveSteeringChannel implements LiveSteering {
+	// The provider holds this channel, so no message array it can reach carries what the channel took.
 	/** Steering the provider delivered into the in-flight response, in queue order. */
-	readonly accepted: AgentMessage[] = [];
-	/** Steering taken from the queue but not delivered; always queued after {@link accepted}. */
-	readonly deferred: AgentMessage[] = [];
+	readonly #accepted: InputOccurrence[] = [];
+	/** Steering taken from the queue but not delivered; always queued after the accepted steering. */
+	readonly #deferred: InputOccurrence[] = [];
 	readonly #queue: LiveSteeringQueue;
 
 	constructor(queue: LiveSteeringQueue) {
 		this.#queue = queue;
 	}
 
+	/** What the provider accepted, then what it left for the boundary, for the loop to record. */
+	takenOccurrences(): { accepted: readonly InputOccurrence[]; deferred: readonly InputOccurrence[] } {
+		return { accepted: this.#accepted, deferred: this.#deferred };
+	}
+
 	wait(signal: AbortSignal): Promise<void> {
 		// Once input is deferred, later input must follow it at the boundary;
 		// delivering it live would reorder the user's messages.
-		if (this.deferred.length === 0) return this.#queue.wait(signal);
+		if (this.#deferred.length === 0) return this.#queue.wait(signal);
 		if (signal.aborted) return Promise.resolve();
 		const { promise, resolve } = Promise.withResolvers<void>();
 		signal.addEventListener("abort", () => resolve(), { once: true });
@@ -48,7 +54,7 @@ export class LiveSteeringChannel implements LiveSteering {
 	}
 
 	async claim(signal: AbortSignal): Promise<LiveSteerClaim | undefined> {
-		if (this.deferred.length > 0 || signal.aborted) return undefined;
+		if (this.#deferred.length > 0 || signal.aborted) return undefined;
 		let messages: AgentMessage[];
 		try {
 			messages = await this.#queue.take(signal);
@@ -71,7 +77,7 @@ export class LiveSteeringChannel implements LiveSteering {
 			});
 		}
 		if (!providerMessages) {
-			appendInputOccurrences(this.deferred, occurrences);
+			this.#deferred.push(...occurrences);
 			return undefined;
 		}
 		let settled = false;
@@ -80,12 +86,12 @@ export class LiveSteeringChannel implements LiveSteering {
 			accept: () => {
 				if (settled) return;
 				settled = true;
-				appendInputOccurrences(this.accepted, occurrences);
+				this.#accepted.push(...occurrences);
 			},
 			reject: () => {
 				if (settled) return;
 				settled = true;
-				appendInputOccurrences(this.deferred, occurrences);
+				this.#deferred.push(...occurrences);
 			},
 		};
 	}

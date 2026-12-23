@@ -31,12 +31,6 @@ export function peekInputOccurrences(messages: readonly AgentMessage[]): readonl
 	return batches.get(messages) ?? messages.map(message => createInputOccurrence(message));
 }
 
-export function appendInputOccurrences(target: AgentMessage[], occurrences: readonly InputOccurrence[]): void {
-	const existing = [...takeInputOccurrences(target), ...occurrences];
-	target.push(...occurrences.map(occurrence => occurrence.message));
-	batches.set(target, existing);
-}
-
 /** Lets the loop ask an agent about one exact acquisition behind its message-level `isUndeliveredQueuedMessage`. */
 export function bindUndeliveredCheck(
 	callback: (message: AgentMessage) => boolean,
