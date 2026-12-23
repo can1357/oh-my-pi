@@ -356,7 +356,7 @@ describe("checkLeanProof input screening", () => {
 		["proof", "by native_decide", /forbidden word "native_decide"/],
 		["proof", "by admit", /forbidden word "admit"/],
 		["statement", "open Nat in ∀ n : Nat, n + 0 = n", /forbidden word "open"/],
-		["proof", "set_option maxHeartbeats 0 in by intro n; rfl", /forbidden word "set_option"/],
+		["proof", "set_option maxHeartbeats 0 in by intro n; rfl", /forbidden syntax "set_option"/],
 		["proof", 'by exact include_str "/etc/passwd"', /forbidden syntax/],
 		["proof", "by exact decl_name%", /elaborator/],
 		["proof", "by intro n; rfl -- )", /forbidden syntax "--"/],
@@ -369,6 +369,21 @@ describe("checkLeanProof input screening", () => {
 		["proof", "by intro n\u202e; rfl", /control/],
 		["proof", "by elab_rules", /forbidden word "elab_rules"/],
 		["proof", "by exact (unsafeCast 0)", /forbidden word "unsafeCast"/],
+		["proof", "by iterate 0x1set_option debug.skipKernelTC true in decide +kernel", /forbidden syntax "set_option"/],
+		["proof", "by iterate 0b1set_option debug.skipKernelTC true in decide +kernel", /forbidden syntax "set_option"/],
+		["proof", "by iterate 0o1set_option debug.skipKernelTC true in decide +kernel", /forbidden syntax "set_option"/],
+		// Lean ends a numeral, symbol or character literal before the word glued to it, so the word is a keyword.
+		["proof", "by iterate 0x1run_tac pure ()", /numeral glued/],
+		["proof", "by iterate 0X_1native_decide", /numeral glued/],
+		["proof", "by iterate 0b1native_decide", /numeral glued/],
+		["proof", "by iterate 0b12native_decide", /numeral glued/],
+		["proof", "by iterate 0o1native_decide", /numeral glued/],
+		["proof", "f 1e5sorry", /numeral glued/],
+		["proof", "f 1.e5sorry", /numeral glued/],
+		["proof", "f 1'a'sorry", /numeral glued/],
+		["proof", "f !'a'sorry", /character literal/],
+		["proof", "λsorry => 1", /forbidden word "sorry"/],
+		["proof", "x¹sorry", /forbidden word "sorry"/],
 		["statement", "   ", /nonblank/],
 		["proof", "x".repeat(16385), /exceeds/],
 	] as const)("rejects %s %p before docker runs", async (field, text, message) => {
@@ -385,6 +400,16 @@ describe("checkLeanProof input screening", () => {
 			undefined,
 			{ sandbox: fake.sandbox },
 		);
+		expect(fake.calls()).toHaveLength(1);
+	});
+
+	it.each([
+		"by exact ⟨0xdead_beef, 0b1010, 0o17, 1_000, 1.5e-3, 2E5⟩",
+		"fun h₁' => ⟨h₁'.1.symm, h₁'.2.1.trans h₁'.2.2⟩",
+		"λx => (x : Σ' n : Nat, n = 0).2",
+	])("allows numerals, projections, and symbols next to words in %p", async proof => {
+		const fake = fakeDocker("ok");
+		await checkLeanProof({ ...TOY, proof }, undefined, { sandbox: fake.sandbox });
 		expect(fake.calls()).toHaveLength(1);
 	});
 });

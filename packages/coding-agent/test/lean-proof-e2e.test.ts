@@ -49,4 +49,16 @@ describe.skipIf(!enabled)("Lean proof check end to end", () => {
 			checkLeanProof({ statement: "False", proof: "by exact absurd trivial (by decide)" }, undefined, { toolchain }),
 		).rejects.toThrow(/Lean proof rejected/);
 	}, 120_000);
+
+	// Lean reads these as a numeral followed by `set_option`, and with the kernel check off it reports no axioms.
+	it.each(["0x1", "0b1", "0o1"])(
+		"rejects a proof of False that disables the kernel check behind %s",
+		async numeral => {
+			const proof = `by iterate ${numeral}set_option debug.skipKernelTC true in decide +kernel`;
+			await expect(checkLeanProof({ statement: "False", proof }, undefined, { toolchain })).rejects.toThrow(
+				/Lean proof rejected/,
+			);
+		},
+		120_000,
+	);
 });

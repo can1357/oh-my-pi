@@ -82,7 +82,6 @@ const FORBIDDEN_WORDS: Record<string, true> = {
 	end: true,
 	universe: true,
 	variable: true,
-	set_option: true,
 	theorem: true,
 	lemma: true,
 	def: true,
@@ -141,14 +140,25 @@ const FORBIDDEN_WORDS: Record<string, true> = {
 };
 const FORBIDDEN_PREFIXES = ["unsafe", "run_", "elab", "macro", "syntax", "dbg_", "native_"];
 
-const IDENTIFIER = /[\p{L}_][\p{L}\p{N}_'!?]*(?:\.[\p{L}_][\p{L}\p{N}_'!?]*)*/gu;
-const IDENTIFIER_CHAR = /[\p{L}\p{N}_'!?]/u;
+// Lean's own token rules (`isIdFirst`, `isIdRest`, `numberFnAux`). A looser scan would read `0x1sorry` or
+// `λsorry` as one harmless identifier where Lean sees a keyword.
+const ID_FIRST =
+	"A-Za-z_\\u{c0}-\\u{d6}\\u{d8}-\\u{f6}\\u{f8}-\\u{17f}\\u{391}-\\u{39f}\\u{3a1}\\u{3a2}\\u{3a4}-\\u{3a9}\\u{3b1}-\\u{3ba}\\u{3bc}-\\u{3fb}\\u{1f00}-\\u{1ffe}\\u{2100}-\\u{214f}\\u{1d49c}-\\u{1d59f}";
+const ID_REST = `${ID_FIRST}0-9'!?\\u{2080}-\\u{2089}\\u{2090}-\\u{209c}\\u{1d62}-\\u{1d6a}\\u{2c7c}`;
+const ID_PART = `[${ID_FIRST}][${ID_REST}]*`;
+const NUMERAL =
+	"0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*(?:\\.[0-9][0-9_]*)?(?:\\.?[eE][+-]?[0-9][0-9_]*)?";
+/** Tokens the screen inspects; `Σ'` is a symbol, so its prime is not a quote. */
+const TOKEN = new RegExp(
+	`(?:${NUMERAL})(?<glued>[${ID_FIRST}0-9'])?|Σ'|(?<identifier>${ID_PART}(?:\\.${ID_PART})*)|(?<quote>')|(?<elaborator>(?<=[${ID_REST}])%)|(?<bracket>[()[\\]{}⟨⟩⦃⦄⟦⟧])`,
+	"gu",
+);
 // Controls (tab included), DEL/C1, line/paragraph separators and bidi overrides.
 const FORBIDDEN_CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/u;
-// Strings, quotations, escaped names, commands/array literals, attributes, comments.
-const FORBIDDEN_SEQUENCES = ['"', "`", "«", "»", "#", "@[", "--", "/-", "-/"] as const;
+// Strings, quotations, escaped names, commands/array literals, attributes, comments. The option names are
+// refused anywhere: `debug.skipKernelTC` lets an unchecked proof report no axioms.
+const FORBIDDEN_SEQUENCES = ['"', "`", "«", "»", "#", "@[", "--", "/-", "-/", "set_option", "skipKernelTC"] as const;
 const BRACKETS: Record<string, string> = { "(": ")", "[": "]", "{": "}", "⟨": "⟩", "⦃": "⦄", "⟦": "⟧" };
-const CLOSERS: Record<string, true> = { ")": true, "]": true, "}": true, "⟩": true, "⦄": true, "⟧": true };
 
 function rejectInput(field: string, reason: string): never {
 	throw new Error(`Lean proof rejected: leanProof.${field} ${reason}.`);
@@ -162,19 +172,20 @@ function screen(field: "statement" | "proof", value: unknown, maxChars: number):
 		if (value.includes(sequence)) rejectInput(field, `contains forbidden syntax ${JSON.stringify(sequence)}`);
 	}
 	const stack: string[] = [];
-	let previous = "";
-	for (const ch of value) {
+	for (const { groups = {} } of value.matchAll(TOKEN)) {
+		const { glued, identifier, quote, elaborator, bracket } = groups;
+		// Lean ends the numeral there and reads the rest as a new token, possibly a keyword.
+		if (glued) rejectInput(field, "has a numeral glued to a word");
 		// Primes may only continue an identifier (`n'`); char literals could hide brackets.
-		if (ch === "'" && !IDENTIFIER_CHAR.test(previous)) rejectInput(field, "contains a character literal");
+		if (quote) rejectInput(field, "contains a character literal");
 		// `name%` is the shape of special elaborators such as `decl_name%`.
-		if (ch === "%" && IDENTIFIER_CHAR.test(previous)) rejectInput(field, "contains a `%` elaborator");
-		const closer = BRACKETS[ch];
-		if (closer) stack.push(closer);
-		else if (Object.hasOwn(CLOSERS, ch) && stack.pop() !== ch) rejectInput(field, "has unbalanced brackets");
-		previous = ch;
-	}
-	if (stack.length > 0) rejectInput(field, "has unbalanced brackets");
-	for (const [identifier] of value.matchAll(IDENTIFIER)) {
+		if (elaborator) rejectInput(field, "contains a `%` elaborator");
+		if (bracket) {
+			const closer = BRACKETS[bracket];
+			if (closer) stack.push(closer);
+			else if (stack.pop() !== bracket) rejectInput(field, "has unbalanced brackets");
+		}
+		if (!identifier) continue;
 		for (const component of identifier.split(".")) {
 			const forbidden =
 				Object.hasOwn(FORBIDDEN_WORDS, component) ||
@@ -182,6 +193,7 @@ function screen(field: "statement" | "proof", value: unknown, maxChars: number):
 			if (forbidden) rejectInput(field, `uses forbidden word ${JSON.stringify(component)}`);
 		}
 	}
+	if (stack.length > 0) rejectInput(field, "has unbalanced brackets");
 	return value;
 }
 
