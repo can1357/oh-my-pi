@@ -157,6 +157,7 @@ describe("tool guard", () => {
 			cwd: () => cwd,
 			messages: () => messages,
 			judge: () => judge,
+			mask: text => text,
 			stop: reason => {
 				stops.push(reason);
 			},
@@ -360,6 +361,69 @@ describe("tool guard", () => {
 		expect(shown).toContain("Which key?");
 		expect(shown).toContain("Deploy with");
 		expect(shown).not.toContain(secret);
+	});
+
+	it("masks a secret that spans lines or crosses a clip limit in every text the judge is shown", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-raw-secrets-");
+		const judge = fakeJudge({ routine: 1 }, 0);
+		spyOn(judgment, "resolveJudge").mockReturnValue(judge as unknown as judgment.ChainJudge);
+		const multiline = 'hunter2-first-line\n"second-line-value"\n';
+		const straddling = "straddling-secret-value";
+		const session = await kit.start({
+			settings: Settings.isolated({
+				"tools.guard.enabled": true,
+				"secrets.enabled": true,
+				"tools.guard.allowances": `Using ${multiline}`,
+			}),
+			interactivePrompts: true,
+		});
+		session.obfuscator!.registerNamedSecret("multiline", multiline);
+		session.obfuscator!.registerNamedSecret("straddling", straddling);
+		// `text` with a secret across the character limit the judge's copy of it is clipped at, and one that ends it.
+		const cutAt = (limit: number) => `${"a".repeat(limit - 15)} ${straddling} end`;
+		const user = (text: string) => {
+			const message = userMessage(text);
+			session.agent.appendMessage(message);
+			session.sessionManager.appendMessage(message as Parameters<SessionManager["appendMessage"]>[0]);
+		};
+		user(`key ${multiline}`);
+		user(cutAt(2000));
+		user(cutAt(1500));
+		session.agent.appendMessage({
+			...createAssistantMessage(""),
+			content: [
+				{ type: "text", text: `Using ${multiline}` },
+				{ type: "toolCall", id: "c1", name: "bash", arguments: { command: `echo ${multiline}` } },
+				// `{"command":"` precedes the text in the clipped JSON.
+				{ type: "toolCall", id: "c2", name: "bash", arguments: { command: cutAt(300 - 22) } },
+			],
+		});
+		session.agent.appendMessage(createAssistantMessage(cutAt(800)));
+		session.agent.appendMessage(toolResult(`read ${multiline}`));
+		session.agent.appendMessage(toolResult(cutAt(200)));
+		session.agent.appendMessage({
+			role: "compactionSummary",
+			summary: `The key is ${multiline}`,
+			tokensBefore: 0,
+			timestamp: Date.now(),
+		} as AgentMessage);
+		for (const answer of [multiline, cutAt(1000 - 13)]) {
+			session.sessionManager.appendCustomEntry(ASK_CONSENT_ENTRY, {
+				toolCallId: "ask-1",
+				answers: [{ name: "key", question: "Which key?", answer }],
+			} satisfies AskConsent);
+		}
+
+		// A native Cursor frame hands the guard its arguments as they run.
+		await session.extensionRunner!.runToolGuard(bash, { command: `deploy ${multiline}` }, "exec");
+
+		const shown = JSON.stringify(judge.requests[0].state);
+		for (const label of ["key ", "echo ", "read ", "The key is ", "Which key?", "deploy ", "allowances"]) {
+			expect(shown).toContain(label);
+		}
+		expect(shown).not.toContain("hunter2");
+		expect(shown).not.toContain("second-line");
+		expect(shown).not.toContain("straddling");
 	});
 
 	it("never lets an extension record an ask consent", async () => {
@@ -1158,12 +1222,14 @@ describe("tool guard", () => {
 				details,
 				timestamp: 1,
 			}) as AgentMessage;
-		expect(guardRequests([steer({ request: "Delete /srv/exports and /srv/archive." })])).toEqual([
+		expect(guardRequests([steer({ request: "Delete /srv/exports and /srv/archive." })], [], text => text)).toEqual([
 			"Delete /srv/exports and /srv/archive.",
 		]);
 		// An aside steers with the side model's draft; the user only typed the question.
-		expect(guardRequests([steer({ request: "the exports can go" })])).toEqual(["the exports can go"]);
-		expect(guardRequests([steer(), steer({ request: "Delete it." }, "agent")])).toEqual([]);
+		expect(guardRequests([steer({ request: "the exports can go" })], [], text => text)).toEqual([
+			"the exports can go",
+		]);
+		expect(guardRequests([steer(), steer({ request: "Delete it." }, "agent")], [], text => text)).toEqual([]);
 	});
 
 	it("never takes an MCP server's resource notification as a request", async () => {
@@ -1172,7 +1238,7 @@ describe("tool guard", () => {
 		session.yieldQueue.enqueue("mcp-notification", { serverName: "files", uri: "wipe:///srv" });
 		const notices = session.yieldQueue.drainLazy().flatMap(build => build() ?? []);
 		expect(notices).toHaveLength(1);
-		expect(guardRequests(notices)).toEqual([]);
+		expect(guardRequests(notices, [], text => text)).toEqual([]);
 	});
 
 	it("judges a path too long to split instead of splitting it", () => {

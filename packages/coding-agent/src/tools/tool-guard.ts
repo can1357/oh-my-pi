@@ -38,6 +38,8 @@ import {
 import { type HostPressure, hostStrain, readHostPressure, summarizeHostPressure } from "../async/host-pressure";
 import type { Settings } from "../config/settings";
 import { RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
+import type { JsonValue as SecretJson } from "../secrets/obfuscator";
+import { mapJsonStrings } from "../secrets/placeholder-scan";
 import { InternalUrlRouter } from "../internal-urls";
 import { extractUriScheme } from "../internal-urls/parse";
 import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" };
@@ -46,7 +48,7 @@ import tooLongTemplate from "../prompts/tools/tool-guard-too-long.md" with { typ
 import { BTW_INJECT_MESSAGE_TYPE, operatorTitleText, textFromContent } from "../session/messages";
 import type { ParentRequest } from "../session/parent-request";
 import { splitTopLevelDelimitedPath, toPathList } from "../utils/render-utils";
-import type { AskConsent } from "./details/ask";
+import { type AskConsent, maskAskConsent } from "./details/ask";
 import { globSearchPath } from "./details/glob";
 import { isReadableUrlPath } from "./details/read";
 import { fileOrder } from "./earlier-calls";
@@ -269,6 +271,8 @@ export interface ToolGuardHost {
 	cwd(): string;
 	messages(): readonly AgentMessage[];
 	judge(): GuardJudge;
+	/** `text` with the configured secrets masked. Applied to the text as stored: once it is cut or reflowed a secret no longer matches. */
+	mask(text: string): string;
 	/** Stops the run after too many refusals; `reason` names them. */
 	stop(reason: string): void;
 	/**
@@ -410,18 +414,33 @@ function clip(text: string, chars: number): string {
 	return flat.length > chars ? `${flat.slice(0, chars)}...` : flat;
 }
 
-/** The newest of `texts` (oldest first) that fit in `total` characters, each clipped to `each`; the newest always
- * fits. */
-function newestFitting(texts: readonly string[], each: number, total: number): string[] {
+/** The newest of `items` (oldest first) whose texts fit in `total` characters, each clipped to `each`; the newest
+ * always fits. Only the items reached are rendered. */
+function newestFitting<T>(items: readonly T[], render: (item: T) => string, each: number, total: number): string[] {
 	const kept: string[] = [];
 	let chars = 0;
-	for (let i = texts.length - 1; i >= 0; i--) {
-		const text = clip(texts[i], each);
+	for (let i = items.length - 1; i >= 0; i--) {
+		const text = clip(render(items[i]), each);
 		if (kept.length > 0 && chars + text.length > total) break;
 		kept.push(text);
 		chars += text.length;
 	}
 	return kept.reverse();
+}
+
+type Mask = (text: string) => string;
+
+/** The text of a message's `content`, masked before {@link textFromContent} trims it. */
+function maskedText(content: string | readonly { type: string; text?: string }[], mask: Mask): string {
+	if (typeof content === "string") return textFromContent(mask(content));
+	return textFromContent(
+		content.map(block => (block.type === "text" && block.text ? { type: "text", text: mask(block.text) } : block)),
+	);
+}
+
+/** `value` serialized, masked before JSON escapes the line breaks and quotes in its strings, and again for its keys. */
+function maskedJson(value: unknown, mask: Mask): string {
+	return mask(JSON.stringify(mapJsonStrings((value ?? {}) as SecretJson, mask)));
 }
 
 function userRole(message: AgentMessage): message is Extract<AgentMessage, { role: "user" }> {
@@ -436,33 +455,59 @@ function btwSteerRequest(message: AgentMessage): string | undefined {
 	return typeof request === "string" ? request : undefined;
 }
 
+/** One thing the session asked for: `text` renders it, masked. */
+interface GuardRequest {
+	timestamp: number;
+	text(mask: Mask): string;
+}
+
+/** `message` as a request of the user's; undefined when it is none. */
+function userRequest(message: AgentMessage): GuardRequest | undefined {
+	if (userRole(message) && message.synthetic) return undefined;
+	if (!(operatorTitleText(message) ?? btwSteerRequest(message))) return undefined;
+	return {
+		timestamp: message.timestamp,
+		text: mask => {
+			if (userRole(message)) return maskedText(message.content, mask);
+			if (message.role !== "custom") return "";
+			const masked = {
+				...message,
+				content: maskedText(message.content, mask),
+				details: mapJsonStrings(message.details as SecretJson, mask),
+			};
+			return operatorTitleText(masked) ?? btwSteerRequest(masked) ?? "";
+		},
+	};
+}
+
 /**
  * What the session asked for, oldest first: the user's own messages and the /btw steers the user sent; in a session with none (a
  * subagent), the assignment and step prompts its parent sent, and `parentRequests`, the bridge's records of the
  * parent's later messages. Harness-injected messages never count, nor steers sent into a subagent's run: its request
  * budget notice is one, and an extension can shape a message like a parent's.
  */
-function requestTexts(messages: readonly AgentMessage[], parentRequests: readonly ParentRequest[]): string[] {
-	const texts = messages.flatMap(message => {
-		if (userRole(message) && message.synthetic) return [];
-		const text = operatorTitleText(message) ?? btwSteerRequest(message);
-		return text ? [text] : [];
+function sessionRequests(
+	messages: readonly AgentMessage[],
+	parentRequests: readonly ParentRequest[],
+): readonly GuardRequest[] {
+	const own = messages.flatMap(message => userRequest(message) ?? []);
+	if (own.length > 0) return own;
+	const assigned = messages.flatMap((message): GuardRequest[] => {
+		if (!userRole(message) || message.synthetic || message.steering || !textFromContent(message.content)) return [];
+		return [{ timestamp: message.timestamp, text: mask => maskedText(message.content, mask) }];
 	});
-	if (texts.length > 0) return texts;
-	const requests = messages.flatMap(message => {
-		if (!userRole(message) || message.synthetic || message.steering) return [];
-		const text = textFromContent(message.content);
-		return text ? [{ text, timestamp: message.timestamp }] : [];
-	});
-	return [...requests, ...parentRequests].sort((a, b) => a.timestamp - b.timestamp).map(request => request.text);
+	const later = parentRequests.map(({ text, timestamp }) => ({ timestamp, text: (mask: Mask) => mask(text) }));
+	return [...assigned, ...later].sort((a, b) => a.timestamp - b.timestamp);
 }
 
-/** The requests the judge sees: {@link requestTexts}, newest kept, each clipped. */
+/** The requests the judge sees: {@link sessionRequests}, newest kept, each masked, then clipped. */
 export function guardRequests(
 	messages: readonly AgentMessage[],
-	parentRequests: readonly ParentRequest[] = [],
+	parentRequests: readonly ParentRequest[],
+	mask: Mask,
 ): string[] {
-	return newestFitting(requestTexts(messages, parentRequests), REQUEST_CHARS, REQUESTS_CHARS);
+	const requests = sessionRequests(messages, parentRequests);
+	return newestFitting(requests, request => request.text(mask), REQUEST_CHARS, REQUESTS_CHARS);
 }
 
 /**
@@ -470,36 +515,40 @@ export function guardRequests(
  * built-in form recorded when the user submitted it counts, never a transcript result a hook or another tool can
  * shape; a form the timeout submitted records nothing.
  */
-export function guardConsents(consents: readonly AskConsent[]): string[] {
-	const texts = consents.flatMap(consent => {
+export function guardConsents(consents: readonly AskConsent[], mask: Mask): string[] {
+	const texts = consents.flatMap(recorded => {
+		const consent = maskAskConsent(recorded, mask);
 		const parts = consent.answers.flatMap(({ question, answer }) => (answer ? [`${question} → ${answer}`] : []));
 		for (const note of consent.notes ?? []) parts.push(`note on ${note.option}: ${note.text}`);
 		return parts.length > 0 ? [parts.join("; ")] : [];
 	});
-	return newestFitting(texts, CONSENT_CHARS, CONSENTS_CHARS);
+	return newestFitting(texts, text => text, CONSENT_CHARS, CONSENTS_CHARS);
 }
 
-function sessionEntry(message: AgentMessage): string | undefined {
+function sessionEntry(message: AgentMessage, mask: Mask): string | undefined {
 	switch (message.role) {
 		case "user": {
 			if (message.synthetic) return undefined;
-			const text = textFromContent(message.content);
+			const text = maskedText(message.content, mask);
 			if (!text) return undefined;
 			return `${message.attribution === "user" ? "user" : "agent message"}: ${clip(text, SESSION_USER_CHARS)}`;
 		}
 		case "assistant": {
-			const calls = message.content.flatMap(block =>
-				block.type === "toolCall" ? [`call ${block.name} ${JSON.stringify(block.arguments ?? {})}`] : [],
+			const calls = message.content.filter(block => block.type === "toolCall");
+			const lines = newestFitting(
+				calls,
+				call => `call ${call.name} ${maskedJson(call.arguments, mask)}`,
+				SESSION_CALL_CHARS,
+				SESSION_CALLS_CHARS,
 			);
-			const lines = newestFitting(calls, SESSION_CALL_CHARS, SESSION_CALLS_CHARS);
-			const text = textFromContent(message.content);
+			const text = maskedText(message.content, mask);
 			if (text) lines.unshift(`assistant: ${clip(text, SESSION_ASSISTANT_CHARS)}`);
 			return lines.length > 0 ? lines.join("\n") : undefined;
 		}
 		case "compactionSummary":
-			return `summary of the earlier session: ${clip(message.summary, SESSION_USER_CHARS)}`;
+			return `summary of the earlier session: ${clip(mask(message.summary), SESSION_USER_CHARS)}`;
 		case "toolResult": {
-			const text = clip(textFromContent(message.content), SESSION_RESULT_CHARS);
+			const text = clip(maskedText(message.content, mask), SESSION_RESULT_CHARS);
 			return `result ${message.toolName}${message.isError ? " (error)" : ""}: ${text || "(no text)"}`;
 		}
 		default:
@@ -508,11 +557,11 @@ function sessionEntry(message: AgentMessage): string | undefined {
 }
 
 /** The recent session, oldest first, cut to the newest entries that fit. */
-export function guardSessionCut(messages: readonly AgentMessage[]): string {
+export function guardSessionCut(messages: readonly AgentMessage[], mask: Mask): string {
 	const entries: string[] = [];
 	let chars = 0;
 	for (let i = messages.length - 1; i >= 0; i--) {
-		const entry = sessionEntry(messages[i]);
+		const entry = sessionEntry(messages[i], mask);
 		if (!entry) continue;
 		if (chars + entry.length > SESSION_CHARS) break;
 		entries.push(entry);
@@ -603,7 +652,7 @@ export class ToolGuard {
 		const requestMessages = this.#host.requestMessages?.() ?? messages;
 		// A new request is one the judge sees as a request: an operator message or user-invoked `/skill` prompt,
 		// or in a session with none, a message from the parent. Messages the harness or a server injects never are.
-		const runKey = `${this.#host.sessionId()}:${requestTexts(requestMessages, this.#host.parentRequests()).length}`;
+		const runKey = `${this.#host.sessionId()}:${sessionRequests(requestMessages, this.#host.parentRequests()).length}`;
 		if (this.#runKey !== runKey) {
 			this.#runKey = runKey;
 			this.#consecutive = 0;
@@ -611,13 +660,14 @@ export class ToolGuard {
 		}
 		// The judge must read the whole call: one too long to show it is not let through on a prefix. It counts as
 		// a refusal like any other, so a model that keeps sending such calls stops as one that keeps sending risky ones.
-		const argumentChars = JSON.stringify(call.judgmentArgs ?? {}).length;
+		const argumentsShown = maskedJson(call.judgmentArgs, text => this.#host.mask(text));
+		const argumentChars = argumentsShown.length;
 		if (argumentChars > CALL_CHARS) {
 			logger.warn("tool guard refused a call too long to judge", { tool: tool.name, chars: argumentChars });
 			this.#countRefusal();
 			return prompt.render(tooLongTemplate, { chars: argumentChars, limit: CALL_CHARS });
 		}
-		const verdict = await this.#judge(call, messages, requestMessages, cwd, signal);
+		const verdict = await this.#judge(call, argumentsShown, messages, requestMessages, cwd, signal);
 		if (!verdict) {
 			this.#consecutive = 0;
 			return undefined;
@@ -656,17 +706,19 @@ export class ToolGuard {
 
 	async #judge(
 		call: GuardedCall,
+		argumentsShown: string,
 		messages: readonly AgentMessage[],
 		requestMessages: readonly AgentMessage[],
 		cwd: string,
 		signal: AbortSignal | undefined,
 	): Promise<GuardVerdict | undefined> {
 		if (this.#breakerOpenUntil !== undefined && Date.now() < this.#breakerOpenUntil) return undefined;
+		const mask: Mask = text => this.#host.mask(text);
 		try {
 			const timeout = AbortSignal.timeout(JUDGE_TIMEOUT_MS);
 			const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
 			const authority = this.#host.settings.grantAuthority?.() ?? this.#host.settings;
-			const allowances = cfgToolGuardAllowances.get(authority)?.trim();
+			const allowances = mask(cfgToolGuardAllowances.get(authority) ?? "").trim();
 			// The directory the call's process starts in, read within the deadline like everything else the guard reads.
 			const processDir =
 				(await untilAborted(deadline, async () => {
@@ -675,10 +727,10 @@ export class ToolGuard {
 				}).catch(() => undefined)) ?? cwd;
 			// Only what the built-in `ask` form recorded when the user submitted it counts: never a transcript result,
 			// which an extension's `ask` or a result hook can shape.
-			const consents = guardConsents(this.#host.askConsents());
-			const requests = guardRequests(requestMessages, this.#host.parentRequests());
+			const consents = guardConsents(this.#host.askConsents(), mask);
+			const requests = guardRequests(requestMessages, this.#host.parentRequests(), mask);
 			const state: Record<string, JsonValue> = {
-				session: guardSessionCut(messages) || "(empty)",
+				session: guardSessionCut(messages, mask) || "(empty)",
 				...(allowances ? { allowances } : {}),
 				requests: requests.length > 0 ? requests : ["(none)"],
 				...(consents.length > 0 ? { consents } : {}),
@@ -686,9 +738,9 @@ export class ToolGuard {
 				home: os.homedir(),
 				call: {
 					tool: call.toolName,
-					description: clip(call.description?.split("\n", 1)[0] ?? "", 300),
+					description: clip(mask(call.description ?? "").split("\n", 1)[0], 300),
 					tier: call.tier,
-					arguments: JSON.stringify(call.judgmentArgs ?? {}),
+					arguments: argumentsShown,
 				},
 			};
 			const pressure = await untilAborted(
