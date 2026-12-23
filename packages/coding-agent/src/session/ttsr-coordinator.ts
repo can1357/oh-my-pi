@@ -17,7 +17,6 @@ import type { AssistantMessage, Judge, ToolCall } from "@oh-my-pi/pi-ai";
 import { isRecord, logger, prompt, relativePathWithinRoot, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { BUILTIN_DEFAULTS_PROVIDER_ID, type Rule } from "../capability/rule";
 import type { Settings } from "../config/settings";
-import type { EditTarget } from "@oh-my-pi/pi-natives";
 import type { ToolGuardCall } from "../extensibility/extensions/runner";
 import {
 	type GateCandidate,
@@ -36,7 +35,7 @@ import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { t
 import ttsrProseNoticeTemplate from "../prompts/system/ttsr-prose-notice.md" with { type: "text" };
 import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" with { type: "text" };
 import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type: "text" };
-import { fileOrder, findsTargets } from "../tools/earlier-calls";
+import { fileOrder, findsTargets, type FoundTarget } from "../tools/earlier-calls";
 import type { GateVerdict } from "../tools/tool-guard";
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
@@ -766,7 +765,7 @@ export class TtsrCoordinator {
 		const names = [(call.name ?? tool.name).toLowerCase(), ...toolAliases];
 		// A call no gate can cover runs as it would without gates.
 		if (!manager?.gatesTool(names)) return { covered: false };
-		let targets: EditTarget[] = [];
+		let targets: FoundTarget[] = [];
 		if (isRecord(call.args) && findsTargets(tool)) {
 			const earlier = call.earlier?.(fileOrder("write", tool.touchedFiles(call.args)));
 			if (earlier) {

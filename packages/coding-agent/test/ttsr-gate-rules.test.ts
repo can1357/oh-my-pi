@@ -1481,6 +1481,42 @@ describe("TTSR gate rules", () => {
 			expect(await gatedWrite(newSession(), { ...args, path: "src/free.zip:a.txt" }, { fields })).toBe("written");
 		});
 
+		const members = [
+			{ kind: "a new archive", target: "src/bundle.zip:lib/a.ts", container: "src/bundle.zip" },
+			{ kind: "an existing archive", target: "src/old.zip:lib/a.ts", container: "src/old.zip" },
+			{ kind: "a compressed tar", target: "src/bundle.tar.gz:a.ts", container: "src/bundle.tar.gz" },
+			{ kind: "a hashline header", target: "[src/bundle.zip:lib/a.ts#ABCD]", container: "src/bundle.zip" },
+			{ kind: "an archive in an archive", target: "src/old.zip:in.zip:a.ts", container: "src/old.zip" },
+			{ kind: "a database", target: "src/data.db:files:a.ts", container: "src/data.db" },
+			...(process.platform === "win32"
+				? []
+				: [{ kind: "a link to an archive", target: "link.zip:lib/a.ts", container: "src/old.zip" }]),
+		];
+
+		it.each(members)(
+			"[gate-78] matches an astCondition in the language of the member, not of $kind",
+			async ({ target, container }) => {
+				await new WriteTool(newSession()).execute("make", { path: "src/old.zip:b.txt", content: "b" });
+				if (process.platform !== "win32") await fs.symlink("src/old.zip", path.join(cwd, "link.zip"));
+
+				for (const globs of [["**/*.ts"], [container], undefined]) {
+					const fields = { globs, astCondition: ["dropAll()"] };
+					const refused = await gatedWrite(newSession(), { path: target, content: "dropAll();" }, { fields });
+					expect(refused).toContain("no-write guidance");
+					const { judge, requests } = fakeJudge({ [DELETES]: 1 });
+					await gatedWrite(newSession(), { path: target, content: "keep();" }, { fields, judge });
+					expect(requests).toHaveLength(0);
+				}
+			},
+		);
+
+		it("[gate-79] does not match an astCondition on a member in a language it cannot match", async () => {
+			const fields = { globs: ["src/bundle.zip"], astCondition: ["dropAll()"] };
+			const args = { path: "src/bundle.zip:a.txt", content: "dropAll();" };
+
+			expect(await gatedWrite(newSession(), args, { fields })).toBe("written");
+		});
+
 		describe("through conflict://", () => {
 			const conflict = "<<<<<<< HEAD\ndropAll();\n=======\nkeep();\n>>>>>>> other\n";
 			const guarded = () => Bun.file(path.join(cwd, "src/guarded.ts")).text();
@@ -1597,6 +1633,26 @@ describe("TTSR gate rules", () => {
 			InternalUrlRouter.resetForTests();
 			await fs.rm(vault, { recursive: true, force: true });
 		});
+
+		it.each<Partial<Rule>>([{ globs: ["**/*.ts"] }, { astCondition: ["dropAll()"] }])(
+			"[gate-81] judges a write of an archive member behind a URL with a selector by the member's name: %j",
+			async fields => {
+				const write = new WriteTool(toolSession(vault, { enableLsp: false, settings: Settings.isolated() }));
+				const tool = write as unknown as AgentTool;
+				const rule = gateRule("no-write", { scope: ["tool:write"], onJudgeError: "block", ...fields });
+				const args = { path: "vault://Work/b.zip:src/a.ts:raw", content: "dropAll();" };
+
+				const { refusal } = await setup(
+					[rule],
+					failingJudge,
+					Settings.isolated(),
+					[tool],
+					vault,
+				).coordinator.gateToolCall({ tool, args, toolCallId: "call-1" });
+
+				expect(refusal).toContain("no-write guidance");
+			},
+		);
 
 		it.each([
 			{ url: "vault://Work/notes/a.md", covered: true, linked: false },

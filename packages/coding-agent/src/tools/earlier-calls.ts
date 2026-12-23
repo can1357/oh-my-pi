@@ -48,13 +48,19 @@ function isFileTouching(tool: unknown): tool is FileTouchingTool {
 	return typeof (tool as Partial<FileTouchingTool> | undefined)?.touchedFiles === "function";
 }
 
+/** A file a call would write now. */
+export interface FoundTarget extends EditTarget {
+	/** The member or row the call writes, when the file is the archive or database holding it. */
+	member?: string;
+}
+
 /** A {@link FileTouchingTool} whose calls can write another file than the one they name, found by looking at the disk. */
 export interface TargetFindingTool extends FileTouchingTool {
 	/**
 	 * The file the call would write now for each path it names. A guard that judged these files hands them back as the
 	 * call's `judgedTargets`, and the call then writes no other file.
 	 */
-	findTargets(args: unknown): Promise<EditTarget[]>;
+	findTargets(args: unknown): Promise<FoundTarget[]>;
 }
 
 export function findsTargets(tool: unknown): tool is TargetFindingTool {

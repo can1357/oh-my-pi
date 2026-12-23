@@ -36,6 +36,8 @@ export interface TtsrMatchContext {
 	toolName?: string;
 	/** Candidate file paths associated with the current stream chunk. */
 	filePaths?: string[];
+	/** Paths whose first extension names the content's language, when they are not `filePaths`. */
+	languagePaths?: string[];
 	/** Stable key to isolate buffering (for example a tool call ID). */
 	streamKey?: string;
 	/** The call also writes text to these files that the matched content does not hold. */
@@ -945,9 +947,9 @@ export class TtsrManager {
 		return buffer;
 	}
 
-	/** Derive an ast-grep language alias from candidate paths (bare extension, e.g. "ts"), if any. */
-	#deriveLang(filePaths: string[] | undefined): string | undefined {
-		for (const filePath of filePaths ?? []) {
+	/** Derive an ast-grep language alias from the context's paths (bare extension, e.g. "ts"), if any. */
+	#deriveLang({ filePaths, languagePaths = filePaths }: TtsrMatchContext): string | undefined {
+		for (const filePath of languagePaths ?? []) {
 			const ext = path.extname(normalizeRulePath(filePath));
 			if (ext.length > 1) {
 				return ext.slice(1).toLowerCase();
@@ -970,7 +972,7 @@ export class TtsrManager {
 			return [];
 		}
 
-		const lang = this.#deriveLang(context.filePaths);
+		const lang = this.#deriveLang(context);
 		if (!lang) {
 			return [];
 		}
@@ -1156,7 +1158,7 @@ export class TtsrManager {
 		) {
 			return true;
 		}
-		const lang = context.source === "tool" ? this.#deriveLang(context.filePaths) : undefined;
+		const lang = context.source === "tool" ? this.#deriveLang(context) : undefined;
 		if (lang === undefined || entry.astConditions.length === 0) return false;
 		return this.#astConditionsMatch(entry.astConditions, content, lang, entry.gate, context.partial);
 	}

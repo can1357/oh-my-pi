@@ -8,9 +8,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
-import type { EditTarget } from "@oh-my-pi/pi-natives";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { TtsrMatchContext, TtsrOutput } from "../export/ttsr";
+import type { FoundTarget } from "../tools/earlier-calls";
 import { resolveToCwd } from "../tools/path-utils";
 
 /** Tool surface TTSR reads: identity plus the optional matcher hooks. */
@@ -237,22 +237,28 @@ export class TtsrToolInspector {
 	 */
 	withTargets(
 		gateOutput: GateOutput,
-		targets: EditTarget[],
+		targets: FoundTarget[],
 		sanitizeText: ((text: string) => string) | undefined,
 	): GateOutput[] {
 		const { output, judged } = gateOutput;
 		const filePaths = output.context.filePaths ?? [];
-		/** By location, the names each changed file has besides `filePaths`; the last is where its links lead. */
-		const changed = new Map<string, Set<string>>();
-		for (const { path: named, file, location, canonical } of targets) {
+		/** By location, the names each changed file has besides `filePaths`, and the paths that tell its language. */
+		const changed = new Map<string, { names: Set<string>; languagePaths: string[] }>();
+		for (const { path: named, file, location, canonical, member } of targets) {
 			if (file === undefined || location === undefined || canonical === undefined) continue;
 			if (!this.#normalizePathCandidates(named).some(candidate => filePaths.includes(candidate))) continue;
-			let names = changed.get(location);
-			if (!names) {
-				names = new Set();
-				changed.set(location, names);
+			let entry = changed.get(location);
+			if (!entry) {
+				// The content is in the language of the file written, not a link's; a member's or row's own name tells
+				// its language, never the archive or database holding it.
+				const paths = member === undefined ? [canonical, location, named] : [member];
+				entry = { names: new Set(), languagePaths: paths.flatMap(name => this.#normalizePathCandidates(name)) };
+				changed.set(location, entry);
 			}
+			const { names } = entry;
 			if (file !== named) names.add(file);
+			const inner = `${file}:${member}`;
+			if (member !== undefined && inner !== named) names.add(inner);
 			if (canonical === location && !path.isAbsolute(file)) continue;
 			// The working directory's own path may go through a link, which leads to no other file; an absolute path
 			// may name a file below it by where that link leads.
@@ -262,16 +268,15 @@ export class TtsrToolInspector {
 			if (!inside.startsWith("..")) names.add(inside);
 			else if (canonical !== location) names.add(canonical);
 		}
-		const renamed = [...changed.values()].filter(names => names.size > 0);
+		const renamed = [...changed.values()].filter(({ names }) => names.size > 0);
 		// The files that only have the names the call gives them share the output as it is.
 		const plain = renamed.length === 0 || renamed.length < changed.size ? [gateOutput] : [];
-		const resolved = renamed.map(names => {
+		const resolved = renamed.map(({ names, languagePaths }) => {
 			const files = [...names];
 			const shown = files.map(file => `\`${sanitizeText?.(file) ?? file}\``).join(", ");
-			// The file written comes first, so an `astCondition` reads the content in its language, not a link's.
-			const written = files.reverse().flatMap(file => this.#normalizePathCandidates(file));
+			const written = files.flatMap(file => this.#normalizePathCandidates(file));
 			return {
-				output: { ...output, context: { ...output.context, filePaths: [...written, ...filePaths] } },
+				output: { ...output, context: { ...output.context, filePaths: [...written, ...filePaths], languagePaths } },
 				judged: { ...judged, subject: `${judged.subject} (writes ${shown})` },
 			};
 		});

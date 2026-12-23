@@ -23,7 +23,6 @@ import { ToolError } from "../../tools/tool-errors";
 const DEFAULT_PLAN_FILE_URL = "local://PLAN.md";
 export const RPC_PLAN_APPROVE_OPTION = "Approve and execute";
 export const RPC_PLAN_REFINE_OPTION = "Refine plan";
-/** Plan lines the approval title previews; the host opens the plan file for the rest. */
 
 /** The approval select the controller asks the host to show. */
 export interface RpcPlanApprovalRequest {

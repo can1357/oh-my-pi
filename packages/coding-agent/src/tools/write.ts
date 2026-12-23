@@ -29,7 +29,6 @@ import {
 	readArchiveEntries,
 	writeArchive,
 } from "@oh-my-pi/pi-utils/ar";
-import type { EditTarget } from "@oh-my-pi/pi-natives";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { readSnapshot } from "../commit/selective/journal";
 import { detectLineEnding, normalizeToLF, restoreLineEndings } from "../edit/normalize";
@@ -56,6 +55,7 @@ import {
 	earlierCalls,
 	type FileTouchingTool,
 	fileWriteOrder,
+	type FoundTarget,
 	type TargetFindingTool,
 } from "./earlier-calls";
 import { approvalTargetKey } from "./approval-targets";
@@ -335,6 +335,9 @@ function textFileConventionNote(applied: TextFileConvention, finalText: string):
 	return kept.length === 0 ? undefined : `Note: kept the replaced file's ${kept.join(" and ")}.`;
 }
 
+/** A file a write changes, as {@link FoundTarget} describes it. */
+type WrittenFile = Required<Pick<FoundTarget, "file" | "location">> & Pick<FoundTarget, "member">;
+
 interface ResolvedArchiveWritePath {
 	absolutePath: string;
 	archivePath: string;
@@ -491,28 +494,27 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	 * member or row it names, the file behind a URL, or each file a `conflict://` write resolves blocks in. None when
 	 * the path cannot be resolved, which {@link execute} then reports.
 	 */
-	async findTargets(args: unknown): Promise<EditTarget[]> {
+	async findTargets(args: unknown): Promise<FoundTarget[]> {
 		const named = this.matcherPaths(args)?.[0];
 		const rawPath = stringArg(args, "path");
 		if (named === undefined || rawPath === undefined) return [];
-		let files: { file: string; location: string }[];
+		let files: WrittenFile[];
 		try {
 			files = await this.#filesOf(recoverWriteTarget(rawPath).path, named, stringArg(args, "content") ?? "");
 		} catch {
 			return [];
 		}
 		return Promise.all(
-			files.map(async ({ file, location }) => ({
+			files.map(async file => ({
+				...file,
 				path: named,
-				file,
-				location,
-				canonical: await writeDestination(location),
+				canonical: await writeDestination(file.location),
 			})),
 		);
 	}
 
 	/** The files a write of `content` to `target` changes, resolved as {@link execute} resolves them. */
-	async #filesOf(target: string, named: string, content: string): Promise<{ file: string; location: string }[]> {
+	async #filesOf(target: string, named: string, content: string): Promise<WrittenFile[]> {
 		const router = InternalUrlRouter.instance();
 		const display = (location: string) => formatPathRelativeToCwd(location, this.session.cwd);
 		const url = router.writeTarget(target);
@@ -520,8 +522,16 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const files = await router.changedFiles(target, content, this.session);
 			return files.map(location => ({ file: display(location), location }));
 		}
-		const container = (await this.#resolveArchiveWritePath(target)) ?? (await this.#resolveSqliteWritePath(target));
-		if (container) return [{ file: display(container.absolutePath), location: container.absolutePath }];
+		const archive = await this.#resolveArchiveWritePath(target);
+		if (archive) {
+			const location = archive.absolutePath;
+			return [{ file: display(location), location, member: archive.archiveSubPath }];
+		}
+		const database = await this.#resolveSqliteWritePath(target);
+		if (database) {
+			const { absolutePath: location, table, key } = database;
+			return [{ file: display(location), location, member: key === undefined ? table : `${table}:${key}` }];
+		}
 		const location = await resolvePlanPath(this.session, target);
 		return [{ file: url ? display(location) : named, location }];
 	}
