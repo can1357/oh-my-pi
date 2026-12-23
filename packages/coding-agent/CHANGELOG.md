@@ -24,6 +24,7 @@
 - A helper session that omp starts for the current session (a `/security` scan, the agents hub's agent generator) no longer replaces the skills and rules that `skill://` and `rule://` serve to lookups that name no session, such as `skill://` completion: not when it starts, rebuilds its prompt or reloads its skills ([#23595](https://github.com/can1357/oh-my-pi/pull/23595) by [@sjawhar](https://github.com/sjawhar)).
 - Subagents spawned from an `omp acp` session now inherit the session's MCP servers (both `session/new.mcpServers` and `mcp.acpServers`) and can read `mcp://` resources instead of failing with `No MCP manager available` ([#23390](https://github.com/can1357/oh-my-pi/issues/23390), [#23522](https://github.com/can1357/oh-my-pi/pull/23522) by [@azharpratama](https://github.com/azharpratama)).
 - Large rich-text pastes now number their `[image N]` markers like the attached image chips after an earlier image was deleted from the prompt or is replaced by the paste. ([#23952](https://github.com/can1357/oh-my-pi/pull/23952) by [@Xytronix](https://github.com/Xytronix))
+- Fixed `browser.open` refusing to borrow a running Chrome when its launcher script execs a second wrapper by absolute path (as `/usr/bin/google-chrome-stable` does), reporting the profile as held by another browser ([#23907](https://github.com/can1357/oh-my-pi/pull/23907) by [@Maziar123](https://github.com/Maziar123)).
 
 ### Added
 
