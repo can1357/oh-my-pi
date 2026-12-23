@@ -17,6 +17,10 @@ describe("video selectors", () => {
 		["1:02:03", { kind: "time", seconds: 3723, raw: "1:02:03" }],
 		// Fractional seconds are a seek position, not a frame.
 		["42.5", { kind: "time", seconds: 42.5, raw: "42.5" }],
+		["1:02-1:03.5", { kind: "range", start: 62, end: 63.5 }],
+		["3s-3s", null],
+		["2s-1s", null],
+		["1s-2s-3s", null],
 		// Line-range shapes stay text selector errors.
 		["50-200", null],
 		["raw", null],
@@ -37,6 +41,7 @@ describe("video selectors", () => {
 	it.each([
 		["clip.mp4:1h5m42s", { path: "clip.mp4", sel: "1h5m42s" }],
 		["clip.mp4:412", { path: "clip.mp4", sel: "412" }],
+		["clip.mp4:3s-9s", { path: "clip.mp4", sel: "3s-9s" }],
 		["notes.txt:12", null],
 		["clip.mp4:50-200", null],
 		["clip.mp4", null],

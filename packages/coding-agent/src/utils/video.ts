@@ -3,9 +3,8 @@
  *
  * Vision models only see images, so videos enter context as a PNG contact
  * sheet (evenly spaced frames tiled into one image) plus a text block with
- * the usual metadata (resolution, codecs, duration, fps). A `:selector`
- * suffix extracts a single frame instead: a bare number is a frame index,
- * anything timestamp-shaped is a seek position.
+ * the usual metadata (resolution, codecs, duration, fps). A single selector
+ * extracts one frame. A timestamp range scopes the grid and its audio.
  */
 import * as path from "node:path";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
@@ -29,8 +28,9 @@ export function videoMimeForPath(filePath: string): string | undefined {
 	return VIDEO_MIME_BY_EXT[path.extname(filePath).toLowerCase()];
 }
 
-/** Frame (`clip.mp4:412`) or timestamp (`clip.mp4:1h5m42s`) subread selector. */
-export type VideoSelector = { kind: "frame"; frame: number } | { kind: "time"; seconds: number; raw: string };
+type VideoFrameSelector = { kind: "frame"; frame: number } | { kind: "time"; seconds: number; raw: string };
+type VideoRange = { start: number; end: number };
+export type VideoSelector = VideoFrameSelector | ({ kind: "range" } & VideoRange);
 
 const FRAME_SELECTOR_RE = /^(?:f|frame)?(\d+)$/i;
 const COLON_TIMESTAMP_RE = /^(?:(\d+):)?([0-5]?\d):([0-5]?\d(?:\.\d+)?)$/;
@@ -45,6 +45,14 @@ const BARE_SECONDS_RE = /^\d+\.\d+$/;
 export function parseVideoSelector(sel: string | undefined): VideoSelector | null {
 	if (sel === undefined || sel.length === 0) return null;
 	const trimmed = sel.trim();
+	const dash = trimmed.indexOf("-");
+	if (dash !== -1) {
+		// Require two timestamps so line ranges like :50-200 never turn into media reads.
+		const start = parseVideoTimestamp(trimmed.slice(0, dash));
+		const end = parseVideoTimestamp(trimmed.slice(dash + 1));
+		if (start === null || end === null || !Number.isFinite(end) || start >= end) return null;
+		return { kind: "range", start, end };
+	}
 	const frameMatch = FRAME_SELECTOR_RE.exec(trimmed);
 	// A bare integer is always a frame index — timestamps need a unit, a colon,
 	// or a fraction, so `:412` means frame 412 while `:42s` seeks to 42 seconds.
@@ -383,7 +391,7 @@ async function tileThumbs(
  */
 export async function extractVideoFramePng(
 	absolutePath: string,
-	selector: VideoSelector,
+	selector: VideoFrameSelector,
 	signal?: AbortSignal,
 ): Promise<VideoPng> {
 	const tmp = await TempDir.create("omp-video-frame-");
@@ -481,16 +489,17 @@ export async function buildVideoContactSheetPng(
 	absolutePath: string,
 	meta: VideoMetadata,
 	signal?: AbortSignal,
+	range?: VideoRange,
 ): Promise<ContactSheet> {
 	const thumbs = CONTACT_SHEET_THUMBS;
 	const cols = CONTACT_SHEET_COLS;
 	const rows = Math.ceil(thumbs / cols);
 	const tmp = await TempDir.create("omp-video-sheet-");
 	try {
-		const duration = meta.durationSec;
+		const duration = range ? range.end - range.start : meta.durationSec;
 		const times: number[] =
 			duration !== undefined && duration > 0
-				? Array.from({ length: thumbs }, (_, i) => (duration * (i + 0.5)) / thumbs)
+				? Array.from({ length: thumbs }, (_, i) => (range?.start ?? 0) + (duration * (i + 0.5)) / thumbs)
 				: Array.from({ length: thumbs }, (_, i) => i);
 		const thumbPaths = times.map((_, i) => tmp.join(`thumb-${i}.png`));
 		await Promise.all(

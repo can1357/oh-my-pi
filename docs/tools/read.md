@@ -173,6 +173,7 @@ Literal filesystem paths take precedence over selector interpretation, so an exi
 ### Video
 
 - Requires `ffmpeg` and `ffprobe`. Bare video reads return metadata plus a contact-sheet preview for image-capable models; text-only models receive metadata and frame-read hints.
+- Read `clip.mp4:10s-15s` to sample frames from that interval and hear the matching soundtrack on models with image and audio input. Both endpoints are timestamps. The end is exclusive and clamped to the video duration. Audio reads support up to 20 minutes at a time. Single frames and whole-file previews stay silent. Models with native `video_read` can still inspect a bare video by reference.
 - `:412` selects a frame index; `:1h5m42s`, `:90s`, or `:01:23` selects a timestamp. These are frame selectors, not text line numbers.
 - `?q=` image questions are not supported for video.
 

@@ -10,7 +10,13 @@ import type {
 	AgentToolUpdateCallback,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
-import { completeSimple, type ImageContent, type TextContent, type UserContentBlock } from "@oh-my-pi/pi-ai";
+import {
+	completeSimple,
+	type AudioContent,
+	type ImageContent,
+	type TextContent,
+	type UserContentBlock,
+} from "@oh-my-pi/pi-ai";
 import {
 	BINARY_SNIFF_BYTES,
 	type ImageMetadata,
@@ -168,7 +174,15 @@ import {
 	type VideoMetadata,
 	type VideoPng,
 } from "../utils/video";
-import { AudioError, type AudioMetadata, formatAudioDetails, prepareAudioContent, probeAudio } from "../utils/audio";
+import {
+	AudioError,
+	type AudioMetadata,
+	formatAudioDetails,
+	MAX_AUDIO_DURATION_SEC,
+	prepareAudioContent,
+	probeAudio,
+} from "../utils/audio";
+import { extractVideoReadAudio } from "../utils/video-read";
 import { audioMimeForPath, isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
 import {
@@ -1788,11 +1802,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		return videoSplit;
 	}
 
-	/**
-	 * Read a video file as a contact-sheet preview grid (bare read) or a single
-	 * frame (`:412` frame index, `:1h5m42s`/`:90s` timestamp). Both ride the
-	 * image pipeline so model context sees real pixels plus a metadata block.
-	 */
 	async #readAudioFile(
 		absolutePath: string,
 		fileSize: number,
@@ -1848,6 +1857,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 	}
 
+	/** Keep previews and single frames cheap. Only an explicit time range requests soundtrack samples. */
 	async #readVideoFile(
 		absolutePath: string,
 		sel: string | undefined,
@@ -1862,7 +1872,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const selector = parseVideoSelector(sel);
 		if (selector === null && sel !== undefined) {
 			throw new ToolError(
-				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<frame> (e.g. :412) or :<timestamp> (e.g. :1h5m42s, :90s) to extract a frame, or read without a selector for a preview grid.`,
+				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<frame> (e.g. :412), :<timestamp> (e.g. :90s), an increasing time range (e.g. :10s-15s), or no selector for a preview grid.`,
 			);
 		}
 		const applySuffix = (text: string): string =>
@@ -1945,17 +1955,36 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 		let png: VideoPng;
 		let label: string;
+		let audio: AudioContent | undefined;
 		try {
-			if (selector) {
+			if (selector && selector.kind !== "range") {
 				png = await extractVideoFramePng(absolutePath, selector, signal);
 				label =
 					selector.kind === "time"
 						? `Video frame: ${resolvedDisplayPath} @ ${selector.raw}`
 						: `Video frame: ${resolvedDisplayPath} (frame ${selector.frame})`;
 			} else {
-				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal);
+				const range = selector && {
+					start: selector.start,
+					end: Math.min(selector.end, meta.durationSec ?? selector.end),
+				};
+				const includeAudio = meta.audioCodec !== undefined && activeModel?.input.includes("audio");
+				if (range && range.start >= range.end) {
+					throw new ToolError("The requested interval is outside the video duration.");
+				}
+				if (range && includeAudio && range.end - range.start > MAX_AUDIO_DURATION_SEC) {
+					throw new ToolError(
+						`Choose a shorter interval. Audio input is limited to ${MAX_AUDIO_DURATION_SEC}s per read.`,
+					);
+				}
+				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal, range ?? undefined);
 				png = sheet.png;
-				label = `Video preview grid: ${resolvedDisplayPath} (${sheet.thumbs} frames, ${sheet.cols}x${sheet.rows})`;
+				const interval = range ? ` @ ${range.start}s–${range.end}s` : "";
+				label = `Video preview grid: ${resolvedDisplayPath}${interval} (${sheet.thumbs} frames, ${sheet.cols}x${sheet.rows})`;
+				if (includeAudio && range) {
+					audio = await extractVideoReadAudio(absolutePath, range.start, range.end, signal);
+					label += " + audio";
+				}
 			}
 		} catch (error) {
 			if (error instanceof VideoError) throw new ToolError(error.message);
@@ -1989,7 +2018,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			fileSize,
 			suffixResolution,
 		})
-			.content([{ type: "text", text }, image])
+			.content([{ type: "text", text }, image, ...(audio ? [audio] : [])])
 			.sourcePath(absolutePath)
 			.done();
 	}
