@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Fixed a canceled `ssh://` read starting a second remote request instead of stopping ([#15211](https://github.com/can1357/oh-my-pi/issues/15211), [#19944](https://github.com/can1357/oh-my-pi/pull/19944) by [@JamieJ5926](https://github.com/JamieJ5926))
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
 
