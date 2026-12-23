@@ -5,7 +5,7 @@
 ### Fixed
 
 - Fixed the process aborting when a `globalThis.queueMicrotask` getter, read during an IPC send, flushed the pending IPC writes and sent again.
-- Fixed memory growth in `bun test --isolate` and `--parallel` runs: a test file that sent over an IPC connection no longer stays in memory for the rest of the run.
+- Fixed memory growth in `bun test --isolate` and `--parallel` runs: a test file that sent over an IPC connection or created a `MessageCounter` no longer stays in memory for the rest of the run.
 
 ## [19.8.10] - 2026-12-22
 

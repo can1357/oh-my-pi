@@ -7,11 +7,11 @@
 //! decode into a stack buffer, and text borrows the scratch arena
 //! ([`js::utf16_raw`]). A read allocates nothing on the Rust side.
 
-use std::{cell::Cell, ffi::c_void, io::Write as _, ptr};
+use std::{cell::Cell, ffi::c_void, io::Write as _, marker::PhantomData, ptr};
 
 use napi::{
-	Env, JsValue, Result, ValueType,
-	bindgen_prelude::{Function, FunctionRef, Unknown},
+	Env, Result, ValueType,
+	bindgen_prelude::{Function, Unknown},
 	check_pending_exception, check_status, sys,
 	threadsafe_function::UnknownReturnValue,
 };
@@ -21,9 +21,6 @@ use crate::js;
 /// A JS callback taken from options. Hooks are called raw with one argument,
 /// so the type parameters only satisfy napi-rs.
 pub type Hook<'a> = Function<'a, Unknown<'static>, UnknownReturnValue>;
-
-/// A [`Hook`] kept alive past its constructor call.
-pub type HookRef = FunctionRef<Unknown<'static>, UnknownReturnValue>;
 
 /// Property names the walk reads.
 #[derive(Clone, Copy)]
@@ -143,7 +140,8 @@ impl Tag {
 
 /// Raw reads within one N-API callback.
 pub struct Js<'e> {
-	env:   &'e Env,
+	/// The handles below are valid only while the callback borrows its env.
+	_env:  PhantomData<&'e Env>,
 	raw:   sys::napi_env,
 	table: sys::napi_value,
 	/// Table slots read so far in this callback.
@@ -200,7 +198,12 @@ impl<'e> Js<'e> {
 		// entry or put there, so the reference is alive.
 		let status = unsafe { sys::napi_get_reference_value(raw, interned.table, &mut table) };
 		check_status!(status, "Failed to load the interned keys")?;
-		Ok(Self { env, raw, table, slots: [const { Cell::new(ptr::null_mut()) }; TABLE_LEN] })
+		Ok(Self {
+			_env: PhantomData,
+			raw,
+			table,
+			slots: [const { Cell::new(ptr::null_mut()) }; TABLE_LEN],
+		})
 	}
 
 	fn slot(&self, index: usize) -> Result<sys::napi_value> {
@@ -345,9 +348,8 @@ impl<'e> Js<'e> {
 		unsafe { js::utf16_raw(self.raw, value) }
 	}
 
-	/// `hook(arg)` with `this` undefined; a throw propagates.
-	pub fn call(&self, hook: &HookRef, arg: sys::napi_value) -> Result<sys::napi_value> {
-		let function = hook.borrow_back(self.env)?.raw();
+	/// `function(arg)` with `this` undefined; a throw propagates.
+	pub fn call(&self, function: sys::napi_value, arg: sys::napi_value) -> Result<sys::napi_value> {
 		let mut receiver = ptr::null_mut();
 		// SAFETY: `self.raw` is the live env of this callback.
 		let status = unsafe { sys::napi_get_undefined(self.raw, &mut receiver) };
@@ -458,7 +460,7 @@ fn intrinsic_prototype(env: sys::napi_env, value: sys::napi_value) -> Result<sys
 /// array literal makes. An assignment (`napi_set_element`) would run a setter
 /// that JS put on `Array.prototype` at `index`: one can drop the element, or
 /// call into the addon before the caller has finished.
-fn define_element(
+pub fn define_element(
 	env: sys::napi_env,
 	array: sys::napi_value,
 	index: u32,

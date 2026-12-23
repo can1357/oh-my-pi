@@ -35,7 +35,8 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "../native/index.js";
-import { evalScript, useTempDirs } from "./helpers/tnatives1";
+import { nativeAddonStatus } from "../native/loader-state.js";
+import { evalScript, spawnText, useTempDirs } from "./helpers/tnatives1";
 
 const addonUrl = new URL("../native/index.js", import.meta.url).href;
 const tempDir = useTempDirs();
@@ -215,6 +216,47 @@ describe("MessageCounter", () => {
 		const longer = { role: "user", content: `${output}tail` };
 		expect(instance.count(longer)).toBe(countTokens(longer.content, Encoding.O200kBase));
 	});
+
+	// The counter references its hooks weakly; its own object keeps them, frozen, under one read-only symbol key.
+	// Needs this PR's rust; PR CI loads main's newest or the published natives build.
+	it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+		"keeps its hooks through collection, under one hidden read-only key",
+		() => {
+			const { instance, exotic, toolCall } = counter();
+			expect(Object.keys(instance)).toEqual([]);
+			expect(JSON.stringify(instance)).toBe("{}");
+			const keys = Reflect.ownKeys(instance);
+			expect(keys).toHaveLength(1);
+			expect(typeof keys[0]).toBe("symbol");
+			const property = Object.getOwnPropertyDescriptor(instance, keys[0]);
+			expect(property).toMatchObject({ writable: false, enumerable: false, configurable: false });
+			expect(Object.isFrozen(property?.value)).toBe(true);
+			Bun.gc(true);
+			const value = { when: new Date(0) };
+			expect(toolCall(value)).toBe(countTokens(["edit", stringify(value)], Encoding.O200kBase));
+			expect(exotic).toEqual([value]);
+		},
+	);
+
+	// JS can put elements on `Array.prototype` at the hooks' indices. Neither a setter there while the counter is
+	// built nor a value there later may take the place of a hook it was given. In a child process: an indexed accessor
+	// on `Array.prototype` leaves that realm's arrays slow for good. Needs this PR's rust, as above.
+	it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+		"keeps the hooks it was given as its own elements, whatever Array.prototype holds at their indices",
+		async () => {
+			const addon = nativeAddonStatus()?.path;
+			if (!addon) throw new Error("the addon did not load");
+			const probe = path.join(import.meta.dir, "fixtures", "counter-hooks-probe.ts");
+			const { stdout, stderr, exitCode } = await spawnText([process.execPath, probe, addon], {
+				killAfterMs: 25_000,
+			});
+			if (exitCode !== 0) throw new Error(`probe exited with ${exitCode}\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+			const { tokens, expected, ...hooks } = JSON.parse(stdout);
+			expect(tokens).toBe(expected);
+			expect(hooks).toEqual({ jsonHook: [true], replacement: 0, elements: ["0", "1", "2", "3", "4"] });
+		},
+		30_000,
+	);
 });
 
 describe("omp-natives", () => {

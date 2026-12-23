@@ -37,4 +37,12 @@ describe.skipIf(unmeasured)("a test file's realm under bun test --isolate", () =
 		},
 		TIMEOUT_MS,
 	);
+
+	test(
+		"is collected once a later file counts a message, though its module state keeps a MessageCounter",
+		async () => {
+			expect(await realmsAfterLaterFiles("count-message.ts")).toEqual({ checkSeen: true, fixtureAlive: false });
+		},
+		TIMEOUT_MS,
+	);
 });
