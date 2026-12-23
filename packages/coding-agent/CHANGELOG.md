@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Images in a collab guest's prompt or a `/btw` send are resized when the session is idle, as they already were during a running turn.
+- Images in a collab guest's prompt or a `/btw` send are resized when the session is idle, as they already were during a running turn. ([#23423](https://github.com/can1357/oh-my-pi/pull/23423) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.11] - 2026-12-23
 
