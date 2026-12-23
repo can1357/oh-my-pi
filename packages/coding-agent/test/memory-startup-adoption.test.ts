@@ -469,8 +469,8 @@ describe("startup memory adoption", () => {
 		}
 	});
 
-	// Failure mode: the snapshot record is appended after the new prompt was committed; when the append throws (a
-	// session file frozen for a project move), the prompt, the cache and the advisors carry a summary no record holds.
+	// Failure mode: the snapshot record is appended after the head started to change; when the append throws (a
+	// session file frozen for a project move), the prompt, the pinned tools, the cache or the advisors move without it.
 	it("adopts nothing of a summary whose snapshot record cannot be written", async () => {
 		using dir = TempDir.createSync("@memory-startup-adoption-");
 		const f = await fixture(dir);
@@ -483,13 +483,87 @@ describe("startup memory adoption", () => {
 				}
 				return append(customType, data);
 			});
+			const release = Promise.withResolvers<void>();
+			const summaryRead = holdRenderOf(localBackend, SUMMARY, release.promise);
 			f.startStartup();
+			expect(await reachedBeforeEnd(summaryRead, f)).toBe(true);
+			const pinnedTools = f.session.agent.wireTools;
+			release.resolve();
 			await f.startupEnded;
+			expect(f.session.agent.wireTools).toBe(pinnedTools);
 			await f.session.prompt("first");
 			expect(f.prompts[0]).not.toContain(SUMMARY);
 			expect((await sessionMemory(f)) ?? "").not.toContain(SUMMARY);
 			expect(snapshotRecords(f)).not.toContain(SUMMARY);
 			expect(f.advisorMemory.join("\n")).not.toContain(SUMMARY);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	// Failure mode: `/memory clear` runs while the adoption renders; the adoption then commits the summary it read
+	// before the clear, after the clear's empty record, and the clear's own rebuild puts it back in the prompt.
+	it("keeps a memory clear that ran while the adoption rendered", async () => {
+		using dir = TempDir.createSync("@memory-startup-adoption-");
+		const f = await fixture(dir);
+		try {
+			await writeSummary(f);
+			const release = Promise.withResolvers<void>();
+			const summaryRead = holdRenderOf(localBackend, SUMMARY, release.promise);
+			f.startStartup();
+			expect(await reachedBeforeEnd(summaryRead, f)).toBe(true);
+			// What `/memory clear` does: clear the backend's memory, then force a prompt rebuild.
+			await localBackend.clear(f.agentDir, f.cwd, f.session);
+			const clearRebuild = f.session.forceHeadFold();
+			release.resolve();
+			await f.startupEnded;
+			await clearRebuild;
+			await f.session.prompt("first");
+			expect(f.prompts[0]).not.toContain(SUMMARY);
+			expect((await sessionMemory(f)) ?? "").not.toContain(SUMMARY);
+			expect((await resumedMemory(f)) ?? "").not.toContain(SUMMARY);
+			expect(f.advisorMemory.at(-1) ?? "").not.toContain(SUMMARY);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	// Failure mode: the head commit fails after the adoption published its record and cache entry (here the live tool
+	// head carries a schema value JSON cannot encode, so hashing the head throws), leaving a summary the prompt lacks.
+	it("adopts nothing of a summary whose prompt commit fails", async () => {
+		using dir = TempDir.createSync("@memory-startup-adoption-");
+		const f = await fixture(dir);
+		try {
+			await writeSummary(f);
+			const release = Promise.withResolvers<void>();
+			const summaryRead = holdRenderOf(localBackend, SUMMARY, release.promise);
+			let unserializable = false;
+			const liveWireTools = f.session.agent.liveWireTools.bind(f.session.agent);
+			vi.spyOn(f.session.agent, "liveWireTools").mockImplementation(() => {
+				const wire = liveWireTools();
+				if (!unserializable || !wire) return wire;
+				const big = {
+					name: "big_default",
+					description: "",
+					parameters: { type: "object", properties: { n: { type: "integer", default: 2n ** 64n } } },
+				};
+				return { ...wire, tools: [...wire.tools, big as never] };
+			});
+			f.startStartup();
+			expect(await reachedBeforeEnd(summaryRead, f)).toBe(true);
+			const pinnedTools = f.session.agent.wireTools;
+			unserializable = true;
+			release.resolve();
+			await f.startupEnded;
+			unserializable = false;
+			expect(f.session.agent.state.systemPrompt.join("\n")).not.toContain(SUMMARY);
+			expect(snapshotRecords(f)).not.toContain(SUMMARY);
+			expect((await sessionMemory(f)) ?? "").not.toContain(SUMMARY);
+			expect(f.advisorMemory.join("\n")).not.toContain(SUMMARY);
+			// The tool half of the head stays as it was too.
+			expect(f.session.agent.wireTools).toBe(pinnedTools);
+			await f.session.prompt("first");
+			expect(f.prompts[0]).not.toContain(SUMMARY);
 		} finally {
 			await f.dispose();
 		}

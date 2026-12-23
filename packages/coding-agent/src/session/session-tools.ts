@@ -2029,11 +2029,6 @@ export class SessionTools {
 		for (const name of names) mountedNames.add(name);
 	}
 
-	#setBasePromptToolCommandNames(names: readonly string[] | undefined): void {
-		this.#basePromptToolCommandNames = new Set(names);
-		this.#basePromptRoutedToolCommandNames = this.#routedSummaryToolCommandNames();
-	}
-
 	/** Mounted MCP commands the live route projection lists with their catalog summary. */
 	#routedSummaryToolCommandNames(): ReadonlySet<string> {
 		if (!this.#toolCommands) return new Set();
@@ -2102,12 +2097,14 @@ export class SessionTools {
 	 * Publishes a rendered head (or, without a renderer, the live tools alone) as the committed
 	 * head for the current model: base prompt, pinned wire tools, the surface the notices diff
 	 * against, and the advisors' memory block the render carries. The only writer of a fold.
+	 * `onCommit` publishes the caller's state with the head, after every other step that can throw;
+	 * a throw from it puts the previous tool pin back and changes nothing else.
 	 *
 	 * `toolsOnly` moves just the tool half, on a model whose API carries mid-conversation tool
 	 * changes ({@link carriesToolChanges}: Anthropic tool controls, OpenAI `additional_tools`): declared tools keep
 	 * their pinned specs, and the prompt, the held drift and the fold sequence stay as they are.
 	 */
-	#commitHead(rendered: RenderedHead | undefined, cause: string, toolsOnly = false): void {
+	#commitHead(rendered: RenderedHead | undefined, cause: string, toolsOnly = false, onCommit?: () => void): void {
 		const model = this.#host.model();
 		const previous = model ? this.#heads.get(wireModelKey(model)) : undefined;
 		if (toolsOnly) {
@@ -2127,13 +2124,29 @@ export class SessionTools {
 			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause });
 			return;
 		}
+		// The route projection, the hash of the newly pinned tools (a schema JSON cannot encode) and
+		// `onCommit` run before any field changes; a throw from the hash or the hook puts the old pin back.
+		const routedToolCommandNames = rendered
+			? this.#routedSummaryToolCommandNames()
+			: this.#basePromptRoutedToolCommandNames;
+		const pinned = this.#host.agent.wireTools;
+		const wire = this.#host.agent.commitWireTools();
+		let hashes: { promptHash: string; toolsHash: string };
+		try {
+			hashes = headHashes(rendered?.built.systemPrompt ?? this.#baseSystemPrompt, wire);
+			onCommit?.();
+		} catch (error) {
+			this.#host.agent.setWireTools(pinned);
+			throw error;
+		}
 		if (rendered) {
 			const { built } = rendered;
 			this.#baseSystemPrompt = built.systemPrompt;
 			this.#systemPromptSources = built.sources;
 			this.#promptSurface = rendered.candidate;
 			this.#headSignature = rendered.signature;
-			this.#setBasePromptToolCommandNames(built.toolCommandCatalogNames);
+			this.#basePromptToolCommandNames = new Set(built.toolCommandCatalogNames);
+			this.#basePromptRoutedToolCommandNames = routedToolCommandNames;
 			this.#host.clearMemoryPromotionSnapshot();
 			if (built.advisorMemory) this.#host.setAdvisorMemoryPrompt?.(built.advisorMemory.prompt);
 		}
@@ -2142,9 +2155,14 @@ export class SessionTools {
 			this.#promptSkills = this.#skills;
 		}
 		this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
-		const wire = this.#host.agent.commitWireTools();
 		invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-		const head = this.#recordCommittedHead(wire, rendered?.activeToolNames ?? this.getActiveToolNames(), false);
+		const head = this.#recordCommittedHead(
+			wire,
+			rendered?.activeToolNames ?? this.getActiveToolNames(),
+			false,
+			undefined,
+			hashes,
+		);
 		if (!head) return;
 		// Only a replaced head some request sent can have moved sent bytes; a model's first head has
 		// nothing to differ from (a model switch retires the inherited key on its own).
@@ -2183,6 +2201,7 @@ export class SessionTools {
 		activeToolNames: readonly string[],
 		sent: boolean,
 		restored?: { foldedAtSeq: number; parameterHashes: Readonly<Record<string, string>> | undefined },
+		hashes = headHashes(this.#baseSystemPrompt, wire),
 	): CommittedHead | undefined {
 		const model = this.#host.model();
 		if (!model) return undefined;
@@ -2203,7 +2222,7 @@ export class SessionTools {
 				: this.#liveParameterHashes(),
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
 			sent,
-			...headHashes(this.#baseSystemPrompt, wire),
+			...hashes,
 		};
 		this.#heads.set(head.modelKey, head);
 		this.#headModelKey = head.modelKey;
@@ -3256,8 +3275,8 @@ export class SessionTools {
 	 * change is held for the next allowed fold. A request may capture the head while this renders,
 	 * so the fold is checked again at the commit. `commitIf`, also tested at the commit, lets an
 	 * asynchronous producer discard a render whose inputs were superseded. `onCommit` runs only when
-	 * this render becomes the committed head, just before it does, so state published with the head
-	 * is written first: a throw from it leaves the head as it was.
+	 * this render becomes the committed head, after every other step of that commit that can throw:
+	 * a throw from it puts the previous tool pin back and leaves the prompt and the head as they were.
 	 */
 	proposeHeadRefresh(commitIf?: () => boolean, onCommit?: () => void): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
@@ -3268,8 +3287,7 @@ export class SessionTools {
 			// Without a prompt renderer the head is the fixed prompt plus the live tools.
 			if (!this.#rebuildSystemPrompt) {
 				if (this.#host.isDisposed() || (commitIf && !commitIf())) return;
-				onCommit?.();
-				this.#commitHead(undefined, "refresh");
+				this.#commitHead(undefined, "refresh", false, onCommit);
 				return;
 			}
 			const prepared = await this.#prepareBaseSystemPrompt(undefined, onCommit);
@@ -3334,7 +3352,7 @@ export class SessionTools {
 		return live.promptHash !== head.promptHash || live.toolsHash !== head.toolsHash;
 	}
 
-	/** Renders the base prompt for the live tools; committing it runs `onCommit`, then folds the head. */
+	/** Renders the base prompt for the live tools; committing it folds the head, running `onCommit` in that fold. */
 	async #prepareBaseSystemPrompt(
 		isCurrent?: () => boolean,
 		onCommit?: () => void,
@@ -3363,8 +3381,7 @@ export class SessionTools {
 				// handler may have folded while this preparation awaited its commit.
 				if (this.#host.isDisposed() || isCurrent?.() === false) return false;
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
-				onCommit?.();
-				this.#commitHead(rendered, "refresh");
+				this.#commitHead(rendered, "refresh", false, onCommit);
 				return true;
 			},
 		};

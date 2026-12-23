@@ -9946,11 +9946,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Proposes a head re-render for the live state: folds when allowed, else holds it (see
 	 * `SessionTools.proposeHeadRefresh`). `commitIf` discards a stale asynchronous render;
-	 * `onCommit` runs just before the render becomes the committed head, and a throw from it
-	 * leaves the head as it was.
+	 * `onCommit` runs as the render becomes the committed head, after every other step that can
+	 * throw, and a throw from it leaves the prompt, the tool pin and the head as they were.
 	 */
 	proposeHeadRefresh(commitIf?: () => boolean, onCommit?: () => void): Promise<void> {
 		return this.#tools.proposeHeadRefresh(commitIf, onCommit);
+	}
+
+	/** States that {@link proposeHeadRefresh} runs `onCommit`, for callers that publish state with the head. */
+	get headRefreshCommitHook(): true {
+		return true;
 	}
 
 	/** Whether a request bound the prompt: it captured or sent a head, or the transcript holds a reply. */
