@@ -61,7 +61,9 @@ describe("browser relay install registry", () => {
 		const dir = path.dirname(registryFile);
 		const other = home.join("other omp's", "cli.ts");
 		await Bun.write(other, "");
-		const [manifest] = await writeRelayNativeHost([], { dir, home: home.path(), command: [process.execPath, other] });
+		const {
+			manifests: [manifest],
+		} = await writeRelayNativeHost([], { dir, home: home.path(), command: [process.execPath, other] });
 		expect(manifest).toBeDefined();
 		const launcher = path.join(dir, process.platform === "win32" ? "native-host.cmd" : "native-host");
 		const original = await Bun.file(launcher).text();

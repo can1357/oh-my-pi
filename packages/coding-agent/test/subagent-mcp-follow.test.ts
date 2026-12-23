@@ -9,7 +9,7 @@ import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as taskExecutor from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -170,8 +170,11 @@ describe("subagent session MCP tools follow the shared manager", () => {
 		const runSubprocessSpy = spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => {
 			spawnedDeferred.resolve(options);
 			return {
+				index: options.index,
+				requests: 0,
 				id: options.id ?? "sub-1",
 				agent: "task",
+				agentSource: "bundled",
 				task: "check",
 				exitCode: 0,
 				output: "ok",
@@ -287,7 +290,7 @@ describe("subagent session MCP tools follow the shared manager", () => {
 			const reviver = await factory(ref);
 			if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
 			const revived = await reviver(ref);
-			if (!("getToolByName" in revived)) throw new Error("Expected an in-process revived session");
+			if (!(revived instanceof AgentSession)) throw new Error("Expected an in-process revived session");
 			sessions.push(revived);
 			const readTool = revived.getToolByName("read");
 			if (!readTool) throw new Error("read tool missing on revived session");

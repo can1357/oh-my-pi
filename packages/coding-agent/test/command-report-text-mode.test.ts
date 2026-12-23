@@ -99,7 +99,7 @@ describe("text-mode command reports on a real terminal core", () => {
 	});
 
 	it("lists a server force-enabled by the user allowlist as active", async () => {
-		const projectDir = h.dir.path();
+		const projectDir = h.dir;
 		const originalProjectDir = getProjectDir();
 		const originalAgentDir = getAgentDir();
 		const agentDir = path.join(projectDir, "agent");
