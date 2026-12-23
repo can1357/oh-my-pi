@@ -28,6 +28,7 @@
 - Headless browser tabs on a non-`en-US` host now report `Intl` (dates, numbers, cross-site frames) in `en-US`, matching the `navigator.languages` they claim, and `tab.emulate({ locale: null })` returns to `en-US` instead of the host locale ([#22507](https://github.com/can1357/oh-my-pi/issues/22507))
 - A browser tab, JavaScript eval or computer worker that receives a close while it is still starting answers it and stops; the tab and eval workers crashed instead.
 - `bash` calls that omit `timeout` no longer report `[timeout clamped: 300s → Ns]` when `tools.maxTimeout` is below 300 ([#24003](https://github.com/can1357/oh-my-pi/issues/24003)).
+- Interrupted-turn restore now reports an unknown outcome in `proc://` for unfinished background Bash jobs started with `&`, Eval’s `sh()`, or Eval’s `tool.bash()` ([#23566](https://github.com/can1357/oh-my-pi/issues/23566)).
 
 ### Added
 
