@@ -611,7 +611,9 @@ function declaredModelOverlays(
 	config: ProviderConfigInput,
 	detectedType: string | undefined,
 ): CustomModelOverlay[] {
-	return (config.models ?? []).map(modelDef => {
+	// An empty value of any type declares none.
+	if (!config.models?.length) return [];
+	return config.models.map(modelDef => {
 		const overlay = buildCustomModelOverlay(
 			providerName,
 			config.baseUrl!,
