@@ -935,6 +935,54 @@ describe("tool guard", () => {
 		}
 	});
 
+	it("judges a write by the file it changes, not by the member, header or prefix around its path", async () => {
+		const judge = fakeJudge({ destroys_data: 1 }, 0);
+		const { guard, settings } = guardWith(judge);
+		const session = toolSession(cwd, { settings });
+		const writer = new WriteTool(session) as AgentTool;
+		const editor = new EditTool(session, "replace") as AgentTool;
+		const outside = TempDir.createSync("@omp-tool-guard-outside-");
+		const judged = async (built: AgentTool, args: Record<string, unknown>) => {
+			const requests = judge.requests.length;
+			await guard.check(built, args, "write");
+			return judge.requests.length > requests;
+		};
+		try {
+			const file = path.join(outside.path(), "notes.md");
+			for (const name of ["prod.sqlite", "bk.zip", "notes.md"])
+				fs.writeFileSync(path.join(outside.path(), name), "");
+			fs.symlinkSync(path.join(outside.path(), "prod.sqlite"), path.join(cwd, "data.sqlite"));
+			fs.symlinkSync(path.join(outside.path(), "bk.zip"), path.join(cwd, "bk.zip"));
+			fs.mkdirSync(path.join(outside.path(), "sub"));
+			fs.symlinkSync(path.join(outside.path(), "sub"), path.join(cwd, "sub"));
+			const writes = [
+				"data.sqlite:users:1",
+				"data.sqlite:users",
+				// A row key is no path: its `..` must not fold the database's name away.
+				"data.sqlite:users:a/../1",
+				"bk.zip:a.txt",
+				"[bk.zip:a.txt#1A2B]",
+				// The tool unwraps a pasted header again when it resolves the path.
+				`[[${file}]]`,
+				// The system follows `..` from where the link leads, out of the working directory.
+				`${cwd}/sub/../notes.md`,
+				// A conflict URL rewrites the file it was registered for, whatever path precedes it.
+				"notes.md:conflict://1",
+			];
+			const unjudged: string[] = [];
+			for (const target of writes) if (!(await judged(writer, { path: target, content: "" }))) unjudged.push(target);
+			expect(unjudged).toEqual([]);
+			expect(await judged(editor, { path: `[${file}]`, old_string: "a", new_string: "b" })).toBe(true);
+
+			fs.writeFileSync(path.join(cwd, "own.sqlite"), "");
+			for (const target of ["own.sqlite:users:1", "own.zip:dir/a.txt", "[src/a.ts#1A2B]", "local://own.zip:a.txt"]) {
+				expect(await judged(writer, { path: target, content: "" })).toBe(false);
+			}
+		} finally {
+			outside.removeSync();
+		}
+	});
+
 	it("judges a write to a URL other than the session's own", async () => {
 		const judge = fakeJudge({ routine: 1 }, 0);
 		const { guard } = guardWith(judge);

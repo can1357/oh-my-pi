@@ -34,6 +34,7 @@ import {
 	prompt,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
+import { parseArchivePathCandidates } from "@oh-my-pi/pi-utils/ar";
 import type { Settings } from "../config/settings";
 import { RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
 import type { JsonValue as SecretJson } from "../secrets/obfuscator";
@@ -51,6 +52,7 @@ import { type AskConsent, maskAskConsent } from "./details/ask";
 import { globSearchPath } from "./details/glob";
 import { isReadableUrlPath } from "./details/read";
 import { fileOrder } from "./earlier-calls";
+import { unwrapHashlineHeaderPath } from "./hashline-header-path";
 import { parseHtmlForm } from "./html-form/parse";
 import { expandPath, normalizePathLikeInput, resolveToCwd } from "./path-utils";
 import { splitTopLevelSemicolons } from "./read";
@@ -247,6 +249,8 @@ export interface GuardedCall {
 	judgmentArgs?: unknown;
 	/** Absolute file paths or internal URLs the call writes or reads, from `approvalCacheTargets`. */
 	targets?: readonly string[];
+	/** The paths a write names, as written: a cache key can fold away the link or the member selector in one. */
+	paths?: readonly string[];
 	/** An extension's tool, which may reuse a built-in's name: the name-based exemptions never apply to it. */
 	extension?: boolean;
 }
@@ -322,7 +326,7 @@ export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 	const writes = call.tier === "write" || (call.tier === "read" && inTable(FILE_WRITE_TOOLS, call.toolName));
 	if (writes && !call.extension) {
 		const targets = call.targets ?? [];
-		return targets.length === 0 || targets.some(target => !staysInside(target, cwd));
+		return targets.length === 0 || [...targets, ...(call.paths ?? [])].some(target => !staysInside(target, cwd));
 	}
 	return true;
 }
@@ -357,16 +361,41 @@ function followsDanglingLink(file: string): boolean {
 	}
 }
 
+/** `target` without the `[path#TAG]` headers around it: `write` unwraps one when it reads the path and one when it resolves it. */
+function unwrapHeaders(target: string): string {
+	for (;;) {
+		const inner = unwrapHashlineHeaderPath(target);
+		if (inner === target) return target;
+		target = inner;
+	}
+}
+
+/** Whether the file a write to `name` changes lies inside `cwd` once symlinks are followed. */
+function fileStaysInside(name: string, cwd: string): boolean {
+	let file = resolveToCwd(name, cwd);
+	// An absolute path keeps its `..`, which the system follows from where a link before it leads.
+	if (file.split(/[\\/]/).includes("..")) {
+		file = path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file));
+	}
+	return pathIsWithin(cwd, file, { throughMissing: true }) && !followsDanglingLink(file);
+}
+
 /**
  * Whether a write to `target` stays in the session: a {@link SESSION_URL}, or a file inside `cwd` once symlinks
  * are followed, through the deepest existing ancestor for a file not yet there. A write through a dangling symlink and
- * any other URL (`https://`, `ssh://`) are judged.
+ * any other URL (`https://`, `ssh://`, `conflict://` behind a path) are judged. Which split of `a.zip:b.db:c` is the
+ * archive or database depends on the files that exist, so every container the path could name must stay inside too.
  */
 function staysInside(target: string, cwd: string): boolean {
-	if (SESSION_URL.test(target)) return true;
-	if (target.includes("://")) return false;
-	const file = resolveToCwd(target, cwd);
-	return pathIsWithin(cwd, file, { throughMissing: true }) && !followsDanglingLink(file);
+	const name = InternalUrlRouter.instance().normalize(unwrapHeaders(target));
+	if (SESSION_URL.test(name)) return true;
+	if (name.replace(/^file:\/\//i, "").includes("://")) return false;
+	const files = [
+		name,
+		...parseArchivePathCandidates(name).map(candidate => candidate.archivePath),
+		...parseSqlitePathCandidates(name).map(candidate => candidate.sqlitePath),
+	];
+	return files.every(file => fileStaysInside(file, cwd));
 }
 
 /** How far a judge's distribution may sum from 1 through rounding before the answer counts as malformed. */
@@ -625,6 +654,14 @@ export class ToolGuard {
 	): Promise<string | undefined> {
 		const settings = this.#host.settings;
 		if (!toolGuardEnabled(settings)) return undefined;
+		const pathsOf = (): readonly string[] | undefined => {
+			try {
+				if (tool.approvalTargets) return tool.approvalTargets(args);
+			} catch {
+				return undefined;
+			}
+			return isRecord(args) && typeof args.path === "string" ? [args.path] : undefined;
+		};
 		const targetsOf = (): readonly string[] | undefined => {
 			try {
 				return tool.approvalCacheTargets?.(args);
@@ -639,6 +676,7 @@ export class ToolGuard {
 			args,
 			judgmentArgs,
 			targets: targetsOf(),
+			paths: pathsOf(),
 			// SDK-adapted built-ins (`generate_image`) keep built-in provenance; only a real extension tool loses the exemptions.
 			extension: isExtensionTool(tool),
 		};
