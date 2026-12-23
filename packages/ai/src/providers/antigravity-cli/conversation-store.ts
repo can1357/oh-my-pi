@@ -68,6 +68,41 @@ export async function sweepConversations(root: string, now = Date.now()): Promis
 	}
 }
 
+/**
+ * Whether `id` in `geminiDir` is still cleanly at `at.checkpoint` with no later rows written after it
+ * (neither subsequent turns nor trailing input from an interrupted prompt), so resuming in place matches
+ * rewinding to `at.checkpoint` without minting a new `cascade_id`.
+ */
+export function isConversationAtCheckpoint(
+	geminiDir: string,
+	id: string,
+	at: { checkpoint: AntigravityCliCheckpoint; digest: string },
+): boolean {
+	try {
+		assertCheckpoint(at.checkpoint);
+		const store = conversationStorePath(geminiDir, id);
+		const fingerprint = recordedFingerprint(store, at.checkpoint, at.digest);
+		if (!DIGEST.test(at.digest) || !fingerprint) return false;
+		const db = openSqliteReader(store);
+		try {
+			return db.transaction(() => {
+				assertIdentity(db, id);
+				const marks = highWaterMarks(db);
+				return (
+					marks.steps === at.checkpoint.steps &&
+					marks.generations === at.checkpoint.generations &&
+					marks.executions === at.checkpoint.executions &&
+					prefixFingerprint(db, at.checkpoint) === fingerprint
+				);
+			})();
+		} finally {
+			db.close();
+		}
+	} catch {
+		return false;
+	}
+}
+
 /** Read and record a nonempty turn-end checkpoint bound to this exact transcript digest. */
 export function readConversationCheckpoint(geminiDir: string, id: string, digest: string): AntigravityCliCheckpoint {
 	if (!DIGEST.test(digest)) throw new Error("Invalid Antigravity CLI transcript digest");
@@ -228,7 +263,12 @@ export function locateConversation(geminiDir: string, id: string): string | unde
 
 /** Record that the conversation holds `ledger`, whose entries before `at` were already recorded. */
 export function appendLedger(geminiDir: string, id: string, ledger: Ledger, at: number): void {
-	const record = { at, entries: ledger.entries.slice(at), pending: ledger.pendingToolCallId };
+	const record = {
+		at,
+		entries: ledger.entries.slice(at),
+		pending: ledger.pendingToolCallId,
+		...(ledger.ownerSessionId ? { sessionId: ledger.ownerSessionId } : {}),
+	};
 	// Leading newline: a record never joins a torn one left by an interrupted append.
 	appendFileSync(`${conversationStorePath(geminiDir, id)}.ledger`, `\n${JSON.stringify(record)}\n`, {
 		mode: 0o600,
@@ -245,6 +285,7 @@ export function readLedger(geminiDir: string, id: string): Ledger | undefined {
 		throw error;
 	}
 	let ledger: Ledger | undefined;
+	let ownerSessionId: string | undefined;
 	for (const line of records.split("\n")) {
 		if (!line) continue;
 		let record: unknown;
@@ -259,7 +300,13 @@ export function readLedger(geminiDir: string, id: string): Ledger | undefined {
 		if (typeof at !== "number" || !Number.isSafeInteger(at) || at < 0 || at > entries.length) break;
 		entries.length = at;
 		for (const entry of record.entries as LedgerEntry[]) entries.push(entry);
-		ledger = { entries, pendingToolCallId: typeof record.pending === "string" ? record.pending : undefined };
+		if (typeof record.sessionId === "string" && record.sessionId.length > 0) ownerSessionId = record.sessionId;
+		else if (at === 0) ownerSessionId = undefined;
+		ledger = {
+			entries,
+			pendingToolCallId: typeof record.pending === "string" ? record.pending : undefined,
+			...(ownerSessionId !== undefined ? { ownerSessionId } : {}),
+		};
 	}
 	return ledger;
 }

@@ -4,6 +4,7 @@ import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-cor
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
@@ -496,5 +497,19 @@ describe("AgentSession /precise mode stop handling", () => {
 		expect(sm.buildSessionContext().mode).toBe("precise");
 		sm.appendModeChange("none");
 		expect(sm.buildSessionContext().mode).toBe("none");
+	});
+
+	it("skips ephemeral prediction when side-turn-cache is never", async () => {
+		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
+		const harness = createHarness([{ content: ["Diagnosed only."], stopReason: "stop" }], { preciseEnabled: true });
+		const pred = mockEphemeralPrediction(harness.session, ["fix it"]);
+		setRuntimeProviderRule(harness.session.model!.provider, { "side-turn-cache": "never" });
+		try {
+			await harness.session.prompt("why?");
+			await harness.session.waitForIdle();
+			expect(pred).not.toHaveBeenCalled();
+		} finally {
+			setRuntimeProviderRule(harness.session.model!.provider, undefined);
+		}
 	});
 });

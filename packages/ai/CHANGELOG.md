@@ -5,6 +5,12 @@
 ### Added
 
 - Added `antigravityCliReplayFits` to check whether a conversation can resume, restore a saved checkpoint, or replay within Antigravity CLI's 150 KB prompt limit before switching models ([#23802](https://github.com/can1357/oh-my-pi/pull/23802) by [@eggpeat](https://github.com/eggpeat)).
+## [19.8.11] - 2026-12-23
+
+### Fixed
+
+- Resuming an `antigravity-cli` session at a clean turn-end checkpoint now reloads the existing conversation in place instead of forking to a new `cascade_id`, preserving prompt cache reuse across `omp --resume` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932)).
+- Fixed handoffs and other capped requests failing with HTTP 400 on `pi-native` gateways whose models declare `omit-max-output-tokens` ([#23946](https://github.com/can1357/oh-my-pi/issues/23946)).
 
 ## [19.8.10] - 2026-12-22
 

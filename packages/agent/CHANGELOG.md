@@ -5,6 +5,11 @@
 ### Changed
 
 - `Agent.normalizedTools` now accepts an optional target model so callers can inspect the tool declarations a candidate model would receive ([#23802](https://github.com/can1357/oh-my-pi/pull/23802) by [@eggpeat](https://github.com/eggpeat)).
+## [19.8.11] - 2026-12-23
+
+### Fixed
+
+- Restored `prompt_cache_key` on V2 OpenAI/Codex remote compaction requests that inherit a live wire prefix, preventing WebSocket prompt-cache misses in normal sessions while still keeping explicit family-key gating intact.
 
 ## [19.8.9] - 2026-12-22
 
