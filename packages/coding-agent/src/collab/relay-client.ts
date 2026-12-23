@@ -101,6 +101,8 @@ interface PendingSend {
 	head?: CollabFrame | string;
 	/** Supersession key from {@link CollabSocket.sendLatest}; a newer send under it cancels this one while queued. */
 	key?: string;
+	/** Runs once, deferred, if this entry is discarded while still queued; never for one that was written or refused. */
+	onDropped?: () => void;
 }
 
 export interface CollabSocketOptions {
@@ -245,7 +247,13 @@ export class CollabSocket {
 		return this.#sendOne(frame, 0, key);
 	}
 
-	#sendOne(frame: CollabFrame | EncodedFrame, targetPeer: number, key?: string, advisory = false): boolean {
+	#sendOne(
+		frame: CollabFrame | EncodedFrame,
+		targetPeer: number,
+		key?: string,
+		advisory = false,
+		onDropped?: () => void,
+	): boolean {
 		if (this.#closed) return false;
 		let serialized: string;
 		try {
@@ -271,6 +279,7 @@ export class CollabSocket {
 			eager: true,
 			onPrepared,
 			key,
+			onDropped,
 		});
 		if (admitted && !done) this.#preparing.add(prepared.promise);
 		return admitted;
@@ -297,9 +306,15 @@ export class CollabSocket {
 		});
 	}
 
-	/** Broadcast carrying no replica state; dropped rather than shedding a peer or ending the room. */
-	broadcastAdvisory(frame: CollabFrame | EncodedFrame): boolean {
-		return this.#sendOne(frame, 0, undefined, true);
+	/**
+	 * Broadcast carrying no replica state; dropped rather than shedding a peer or ending the room.
+	 *
+	 * @param onDropped runs once, after the call that displaced the frame has returned, if the frame was admitted and
+	 * then discarded before it was written: a replica-bearing broadcast needed its room. A frame refused at admission
+	 * returns false instead, and one that is written never runs it.
+	 */
+	broadcastAdvisory(frame: CollabFrame | EncodedFrame, onDropped?: () => void): boolean {
+		return this.#sendOne(frame, 0, undefined, true, onDropped);
 	}
 
 	/**
@@ -319,6 +334,7 @@ export class CollabSocket {
 	#discardWhere(match: (pending: PendingSend) => boolean): number {
 		if (this.#pendingSends.length === 0) return 0;
 		const keep: PendingSend[] = [];
+		const dropped: (() => void)[] = [];
 		for (const pending of this.#pendingSends) {
 			if (!match(pending)) {
 				keep.push(pending);
@@ -328,9 +344,12 @@ export class CollabSocket {
 			pending.onPrepared?.();
 			pending.onPrepared = undefined;
 			pending.frames.return?.(undefined);
+			if (pending.onDropped) dropped.push(pending.onDropped);
 		}
 		const discarded = this.#pendingSends.length - keep.length;
 		this.#pendingSends = keep;
+		// Deferred like `onPeerOverload`: the owner's reaction must not re-enter the admission that made the room.
+		for (const onDropped of dropped) queueMicrotask(onDropped);
 		return discarded;
 	}
 

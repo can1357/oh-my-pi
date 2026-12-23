@@ -63,6 +63,7 @@ import {
 } from "./registry";
 import { CollabSocket } from "./relay-client";
 import {
+	boundQueuedMessages,
 	COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
 	copyForReplication,
 	MAX_REPLICATED_PAYLOAD_BYTES,
@@ -88,6 +89,7 @@ const STATE_TRIGGER_EVENTS: Record<string, true> = {
 	manual_compaction_start: true,
 	auto_retry_start: true,
 	auto_retry_end: true,
+	queue_update: true,
 };
 
 const STATE_DEBOUNCE_MS = 100;
@@ -311,6 +313,13 @@ export class CollabHost {
 	#uiReqSeq = 0;
 	#pendingUi = new Map<number, PendingCollabUiRequest>();
 	#lastStateJson = "";
+	/**
+	 * The bounded queue the next `state` carries; read from the session again only after a `queue_update`, not on
+	 * every poll. The session announces every change to its displayable queue, one made while it was detached from
+	 * its agent (during a foreground compaction, say) included, once it reconnects, and re-announces at that
+	 * reconnect if the queue was read meanwhile: a welcome that sampled an intermediate queue cannot keep it.
+	 */
+	#queuedMessages: CollabSessionState["queuedMessages"];
 	#stateDebounce: Timer | null = null;
 	/** An end edge was seen whose settled snapshot has not gone out yet; see `#scheduleStateBroadcast`. */
 	#compactionEndSeen = false;
@@ -884,11 +893,12 @@ export class CollabHost {
 	/**
 	 * @param advisory the frame carries no replica state, so the queue drops it under
 	 * pressure instead of shedding a peer.
+	 * @param onDropped for an advisory frame: runs if the queue admitted it and later displaced it unsent.
 	 * @returns whether the queue admitted the frame.
 	 */
-	#broadcast(frame: CollabFrame, advisory = false): boolean {
+	#broadcast(frame: CollabFrame, advisory = false, onDropped?: () => void): boolean {
 		if (this.#stopped || !this.#socket || this.#sendSuppressed(frame)) return false;
-		return advisory ? this.#socket.broadcastAdvisory(frame) : this.#socket.send(frame);
+		return advisory ? this.#socket.broadcastAdvisory(frame, onDropped) : this.#socket.send(frame);
 	}
 
 	/**
@@ -1456,6 +1466,7 @@ export class CollabHost {
 			isCompacting: session.isCompacting,
 			isRetrying: session.isRetrying,
 			queuedMessageCount: session.queuedMessageCount,
+			queuedMessages: (this.#queuedMessages ??= boundQueuedMessages(session.getQueuedMessageTexts())),
 			sessionName: session.sessionName,
 			cwd: this.#ctx.sessionManager.getCwd(),
 			model: session.model,
@@ -1472,6 +1483,7 @@ export class CollabHost {
 
 	#onEventForState(event: AgentSessionEvent): void {
 		if (!STATE_TRIGGER_EVENTS[event.type]) return;
+		if (event.type === "queue_update") this.#queuedMessages = undefined;
 		// A new start supersedes an unsettled end: its own end settles the guest, and the
 		// snapshot stays unchanged meanwhile, so polling for the flag to fall would only spin.
 		if (event.type === "auto_compaction_start" || event.type === "manual_compaction_start") {
@@ -1667,8 +1679,9 @@ export class CollabHost {
 			const retrySettled = this.#retryEndSeen && !state.isRetrying;
 			const json = JSON.stringify(state);
 			if (json !== this.#lastStateJson || compactionSettled || retrySettled) {
-				// A dropped `state` is retried and never becomes the dedupe baseline.
-				if (!this.#broadcast({ t: "state", state }, true)) {
+				// A `state` the queue refuses is retried and never becomes the dedupe baseline; one it admits and later
+				// displaces unsent is reported to #stateDropped, which forgets the baseline.
+				if (!this.#broadcast({ t: "state", state }, true, () => this.#stateDropped())) {
 					this.#scheduleStateBroadcast();
 					return;
 				}
@@ -1679,6 +1692,15 @@ export class CollabHost {
 			// The end event can precede its flag falling: poll until the settled snapshot goes out.
 			if (this.#compactionEndSeen || this.#retryEndSeen) this.#scheduleStateBroadcast();
 		}, STATE_DEBOUNCE_MS);
+	}
+
+	/**
+	 * The queue displaced a `state` it had admitted, so no guest got it. It cannot stand as the dedupe baseline: forget
+	 * it, or a change it carried (a queue that emptied, say) stays missing from an idle host's guests until the next one.
+	 */
+	#stateDropped(): void {
+		this.#lastStateJson = "";
+		this.#scheduleStateBroadcast();
 	}
 
 	#updateStatusSegment(): void {
