@@ -44,7 +44,7 @@ import { getConfigRootDir, getProjectDir, logger, VERSION } from "@oh-my-pi/pi-u
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
 import { dropRegistrations } from "../config/provider-trial";
-import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
+import { cfgAuthGatewayExtensions, cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
 import { resolveExplicitModelRole, resolveProviderModelReference, resolveRoleChain } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
@@ -210,8 +210,10 @@ export async function loadGatewayExtensionProviders(
 	settings: Settings,
 	flags: AuthServiceExtensionFlags,
 ): Promise<void> {
+	const allowDiscovery = cfgAuthGatewayExtensions.get(settings);
+	if ((!allowDiscovery || flags.noExtensions) && !flags.extensions?.length) return;
 	await loadCliExtensionProviders(registry, settings, getProjectDir(), {
-		...authServiceExtensionDiscovery(flags),
+		...authServiceExtensionDiscovery(flags, allowDiscovery),
 		discoverModels: false,
 	});
 }

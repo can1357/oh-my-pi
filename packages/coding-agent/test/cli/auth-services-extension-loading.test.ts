@@ -120,17 +120,51 @@ test("the gateway registry skips an extension provider that declares models with
 	}
 });
 
-test("the broker skips configured extensions with --no-extensions but loads --extension files", async () => {
+test("the broker skips configured extensions by default and with --no-extensions, discovering them only when auth.broker.extensions is enabled", async () => {
 	using dir = TempDir.createSync("omp-broker-no-ext-");
 	const configured = await writeProviderExtension(dir, CONFIGURED_PROVIDER);
 	const explicit = await writeProviderExtension(dir);
+	// Default (auth.broker.extensions: false): skips configured extensions, still loads explicit -e files.
 	await loadBrokerExtensionProviders(Settings.isolated({ extensions: [configured] }), {
 		extensions: [explicit],
-		noExtensions: true,
 	});
-	const ids = getOAuthProviders().map(provider => provider.id);
-	expect(ids).toContain(PROVIDER);
-	expect(ids).not.toContain(CONFIGURED_PROVIDER);
+	expect(getOAuthProviders().map(provider => provider.id)).toContain(PROVIDER);
+	expect(getOAuthProviders().map(provider => provider.id)).not.toContain(CONFIGURED_PROVIDER);
+
+	// Enabled via config.yml, overridden by --no-extensions.
+	unregisterOAuthProvider(PROVIDER);
+	await loadBrokerExtensionProviders(
+		Settings.isolated({ extensions: [configured], "auth.broker.extensions": true }),
+		{ extensions: [explicit], noExtensions: true },
+	);
+	expect(getOAuthProviders().map(provider => provider.id)).toContain(PROVIDER);
+	expect(getOAuthProviders().map(provider => provider.id)).not.toContain(CONFIGURED_PROVIDER);
+
+	// Enabled via config.yml without --no-extensions: discovers configured extensions.
+	await loadBrokerExtensionProviders(
+		Settings.isolated({ extensions: [configured], "auth.broker.extensions": true }),
+		{},
+	);
+	expect(getOAuthProviders().map(provider => provider.id)).toContain(CONFIGURED_PROVIDER);
+});
+
+test("the gateway skips configured extensions unless auth.gateway.extensions is enabled", async () => {
+	using dir = TempDir.createSync("omp-gateway-toggle-");
+	const configured = await writeProviderExtension(dir, CONFIGURED_PROVIDER);
+	const storage = await AuthStorage.create(":memory:");
+	try {
+		const off = await gatewayRegistry(storage, Settings.isolated({ extensions: [configured] }), {});
+		expect(gatewayRoutableModels(off).map(model => model.provider)).not.toContain(CONFIGURED_PROVIDER);
+
+		const on = await gatewayRegistry(
+			storage,
+			Settings.isolated({ extensions: [configured], "auth.gateway.extensions": true }),
+			{},
+		);
+		expect(gatewayRoutableModels(on).map(model => model.provider)).toContain(CONFIGURED_PROVIDER);
+	} finally {
+		storage.close();
+	}
 });
 
 test.skipIf(skipPermissionTests)("the broker skips an extension path it cannot read and loads the rest", async () => {
