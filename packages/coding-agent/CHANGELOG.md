@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Prompts keep math such as `$$2026$$` when secrets are on, instead of losing it before the model sees it.
+- Prompts keep math such as `$$2026$$` when secrets are on, instead of losing it before the model sees it. ([#23984](https://github.com/can1357/oh-my-pi/pull/23984) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.11] - 2026-12-23
 
