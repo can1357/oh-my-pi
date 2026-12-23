@@ -60,9 +60,9 @@ describe("side-turn-cache gating", () => {
 		expect(neverIdle.warmPrefixMethods).toEqual([]);
 		expect(neverIdle.coldResumeMethods).toEqual(["shake"]);
 
-		// The live session stays warm where forks never are: idle handoff arms, and a threshold pass keeps it.
+		// A live handoff keeps the turn-end threshold pass; idle passes fork, so they stay gated.
 		setRuntimeProviderRule(neverProvider, { "side-turn-cache": "never", "handoff-session": "live" });
-		expect(resolveIdleCompactionPlan(neverModel, handoffSettings).warmPrefixMethods).toEqual(["handoff"]);
+		expect(resolveIdleCompactionPlan(neverModel, handoffSettings).warmPrefixMethods).toEqual([]);
 		expect(resolveSpeculationMethod(neverModel, handoffSettings)).toBeUndefined();
 	});
 

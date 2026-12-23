@@ -1242,8 +1242,9 @@ export interface HandoffFromContextOptions {
 	 */
 	conversationShaped?: boolean;
 	/**
-	 * The request runs on the conversation's own provider session. An auto-only `tool_choice` rejection
-	 * then fails the handoff: a retry that may call tools would act inside the live conversation.
+	 * The request runs on the conversation's own provider session, so it is sent once. After a failed
+	 * attempt that session may already hold the handoff turn: a resend would no longer match it and replay
+	 * cold, and the auto-`tool_choice` retry could call tools inside the live conversation.
 	 */
 	liveSession?: boolean;
 }
@@ -1287,7 +1288,7 @@ export async function generateHandoffFromContext(
 		telemetry: options.telemetry,
 		oneshotKind: "handoff",
 		completeImpl: options.completeImpl,
-		retry: {},
+		retry: options.liveSession ? undefined : {},
 	});
 	if (response.stopReason === "error" && !options.liveSession && shouldRetryHandoffWithAutoToolChoice(response)) {
 		response = await instrumentedCompleteSimple(
