@@ -44,6 +44,7 @@ import {
 } from "../tools/settings";
 import { type HostPressure, hostStrain, summarizeHostPressure } from "./host-pressure";
 import type { AsyncJob } from "./job-manager";
+import { jobOutputSources, primaryOutputSource } from "./job-output";
 
 const QUESTIONS = judgeQuestions(questionFile);
 
@@ -72,6 +73,8 @@ const LOOK_TIMEOUT_MS = 30_000;
 const LAST_OUTPUT_LINES = 3;
 /** Characters kept of each of those lines. */
 const LAST_OUTPUT_LINE_CHARS = 200;
+/** Newest output lines read from a job's streams, enough that a secret above the shown lines is still masked whole. */
+const OUTPUT_READ_LINES = 200;
 /** Characters of a command shown to the judge and in the notice. */
 const COMMAND_CHARS = 400;
 
@@ -91,8 +94,8 @@ export interface ProcessWatchHost {
 	settings: Settings;
 	/** The session's unsettled background jobs, queued ones included. */
 	runningJobs(): AsyncJob[];
-	/** Calls `listener` whenever one of the jobs `ids` changes; returns the unsubscribe. */
-	onJobsChanged(listener: () => void, ids: readonly string[]): () => void;
+	/** Calls `listener` whenever one of the session's jobs starts to run in the background; returns the unsubscribe. */
+	onJobStarted(listener: () => void): () => void;
 	/** The judge for one look; resolved per look so role and credential changes apply. */
 	judge(): Judge;
 	/** The session's recent conversation, already masked, shown to the judge beside the jobs. */
@@ -123,19 +126,19 @@ interface ShownJob {
 	lastOutput?: string;
 }
 
-/** Watches one session's background jobs; `poke` it whenever a job may have started. */
+/** Watches one session's background jobs from their start; `poke` it when its settings may have changed. */
 export class ProcessWatch {
 	readonly #host: ProcessWatchHost;
-	/** How many looks each running job has had, by job id. */
-	readonly #looks = new Map<string, number>();
+	/** How many looks each running job has had, by generation: a later job can take the id of one that is gone. */
+	readonly #looks = new Map<number, number>();
 	#timer: NodeJS.Timeout | undefined;
 	#inFlight: AbortController | undefined;
-	/** The queued jobs whose start re-arms the timer. */
-	#queued: { ids: readonly string[]; unsubscribe: () => void } | undefined;
+	readonly #unsubscribe: () => void;
 	#disposed = false;
 
 	constructor(host: ProcessWatchHost) {
 		this.#host = host;
+		this.#unsubscribe = host.onJobStarted(() => this.poke());
 	}
 
 	/** Watch the jobs running now: (re)arm the timer for the next look due. */
@@ -151,7 +154,7 @@ export class ProcessWatch {
 		this.#timer = undefined;
 		this.#inFlight?.abort();
 		this.#inFlight = undefined;
-		this.#followQueued([]);
+		this.#unsubscribe();
 		this.#looks.clear();
 	}
 
@@ -159,10 +162,7 @@ export class ProcessWatch {
 		clearTimeout(this.#timer);
 		this.#timer = undefined;
 		if (this.#disposed) return;
-		if (!cfgAsyncProcessWatchEnabled.get(this.#host.settings)) {
-			this.#followQueued([]);
-			return;
-		}
+		if (!cfgAsyncProcessWatchEnabled.get(this.#host.settings)) return;
 		const jobs = this.#running();
 		if (jobs.length === 0) return;
 		// A delay past the timer limit would run at once: cut it short, and #look re-arms when nothing is due yet.
@@ -171,27 +171,12 @@ export class ProcessWatch {
 		this.#timer.unref?.();
 	}
 
-	/** Jobs that have started, following the queued ones and forgetting the looks of jobs that are gone. */
+	/** Jobs that have started, forgetting the looks of jobs that are gone. */
 	#running(): AsyncJob[] {
-		const jobs: AsyncJob[] = [];
-		const queued: string[] = [];
-		for (const job of this.#host.runningJobs()) {
-			if (job.status !== "running") continue;
-			if (job.queued) queued.push(job.id);
-			else jobs.push(job);
-		}
-		this.#followQueued(queued);
-		const ids = new Set(jobs.map(job => job.id));
-		for (const id of this.#looks.keys()) if (!ids.has(id)) this.#looks.delete(id);
+		const jobs = this.#host.runningJobs().filter(job => job.status === "running" && !job.queued);
+		const live = new Set(jobs.map(job => job.generation));
+		for (const generation of this.#looks.keys()) if (!live.has(generation)) this.#looks.delete(generation);
 		return jobs;
-	}
-
-	/** Poke the watch when one of these jobs starts: no tool call does, and with nothing running no timer is set. */
-	#followQueued(ids: readonly string[]): void {
-		if (ids.join("\n") === (this.#queued?.ids.join("\n") ?? "")) return;
-		this.#queued?.unsubscribe();
-		this.#queued =
-			ids.length > 0 ? { ids, unsubscribe: this.#host.onJobsChanged(() => this.poke(), ids) } : undefined;
 	}
 
 	/** Age, in ms, at which a job's look number `n` (from 0) is due; 0 before the first. */
@@ -209,7 +194,7 @@ export class ProcessWatch {
 		const now = Date.now();
 		let wait = Number.POSITIVE_INFINITY;
 		for (const job of jobs) {
-			wait = Math.min(wait, this.#dueMs(this.#looks.get(job.id) ?? 0) - (now - startedAt(job)));
+			wait = Math.min(wait, this.#dueMs(this.#looks.get(job.generation) ?? 0) - (now - startedAt(job)));
 		}
 		return wait;
 	}
@@ -218,14 +203,14 @@ export class ProcessWatch {
 	#advance(jobs: readonly AsyncJob[]): void {
 		const now = Date.now();
 		for (const job of jobs) {
-			let n = this.#looks.get(job.id) ?? 0;
+			let n = this.#looks.get(job.generation) ?? 0;
 			let previous = this.#dueMs(n - 1);
 			let due = this.#dueMs(n);
 			while (due - (due - previous) * DUE_SLACK <= now - startedAt(job)) {
 				previous = due;
 				due = this.#dueMs(++n);
 			}
-			this.#looks.set(job.id, n);
+			this.#looks.set(job.generation, n);
 		}
 	}
 
@@ -260,16 +245,22 @@ export class ProcessWatch {
 			if (!this.#disposed) {
 				// Count the look only for the jobs it judged: a job that started while
 				// it was in flight keeps its own schedule.
-				const running = new Set(this.#running().map(job => job.id));
-				this.#advance(jobs.filter(job => running.has(job.id)));
+				const running = new Set(this.#running().map(job => job.generation));
+				this.#advance(jobs.filter(job => running.has(job.generation)));
 				this.#arm();
 			}
 		}
 	}
 
 	async #check(jobs: readonly AsyncJob[], signal: AbortSignal): Promise<void> {
+		// Read inside the look's deadline; a failed read only leaves that part out.
+		const [pressure, outputs] = await Promise.all([
+			this.#host.hostPressure ? untilAborted(signal, this.#host.hostPressure()).catch(() => undefined) : undefined,
+			Promise.all(jobs.map(job => untilAborted(signal, readStreams(job)).catch(() => undefined))),
+		]);
+		if (signal.aborted) return;
 		const now = Date.now();
-		const shown = jobs.map(job => describe(job, now, text => this.#host.mask(text)));
+		const shown = jobs.map((job, i) => describe(job, outputs[i], now, text => this.#host.mask(text)));
 		const questions: Record<string, (typeof QUESTIONS)["check"]> = {};
 		for (const [i, entry] of shown.entries()) {
 			// Named by id only: the command sits in `state.processes`, which the judge
@@ -280,11 +271,6 @@ export class ProcessWatch {
 				quiet: entry.quietMs === undefined ? undefined : formatDuration(entry.quietMs),
 			});
 		}
-		// Read inside the look's deadline; a failed read only leaves `host` out.
-		const pressure = this.#host.hostPressure
-			? await untilAborted(signal, this.#host.hostPressure()).catch(() => undefined)
-			: undefined;
-		if (signal.aborted) return;
 		const state = {
 			recent: this.#host.recent(),
 			...(pressure ? { host: summarizeHostPressure(pressure) } : {}),
@@ -344,8 +330,31 @@ function startedAt(job: AsyncJob): number {
 	return job.dequeuedAt ?? job.startTime;
 }
 
-function describe(job: AsyncJob, now: number, mask: (text: string) => string): ShownJob {
-	// A `/tan` label is a cut preview of its request, so the request is what can still be masked.
+/** What a job's output streams hold: the newest lines, and when any stream was last written. */
+interface StreamOutput {
+	text?: string;
+	modified?: number;
+}
+
+/** Reads the streams of a job that reported no progress text, as one started with `cmd &` never does. */
+async function readStreams(job: AsyncJob): Promise<StreamOutput | undefined> {
+	if (job.progressText || !job.outputs) return undefined;
+	const sources = await jobOutputSources(job);
+	let modified: number | undefined;
+	for (const source of sources) {
+		if (source.modified !== undefined) modified = Math.max(modified ?? source.modified, source.modified);
+	}
+	const page = await primaryOutputSource(sources, () => 0)?.readLines(1, OUTPUT_READ_LINES, { newest: true });
+	return { text: page?.lines.join("\n"), modified };
+}
+
+function describe(
+	job: AsyncJob,
+	streams: StreamOutput | undefined,
+	now: number,
+	mask: (text: string) => string,
+): ShownJob {
+	// A `/tan` label is a cut preview of its request, so the request is what shows the work whole.
 	const source = job.process?.command ?? (job.request === undefined ? job.label : `/tan ${job.request}`);
 	const command = truncate(
 		mask(source)
@@ -353,14 +362,16 @@ function describe(job: AsyncJob, now: number, mask: (text: string) => string): S
 			.replace(/\s*\r?\n\s*/g, " "),
 		COMMAND_CHARS,
 	);
-	const lastOutput = job.progressText ? lastLines(mask(job.progressText)) : undefined;
+	const output = job.progressText || streams?.text;
+	const lastOutput = output ? lastLines(mask(output)) : undefined;
+	const lastOutputAt = streams?.modified ?? job.lastProgressAt;
 	return {
 		job,
 		id: mask(job.id),
 		command,
 		...(job.intent ? { intent: mask(job.intent) } : {}),
 		ageMs: Math.max(0, now - startedAt(job)),
-		...(job.lastProgressAt === undefined ? {} : { quietMs: Math.max(0, now - job.lastProgressAt) }),
+		...(lastOutputAt === undefined ? {} : { quietMs: Math.max(0, now - lastOutputAt) }),
 		...(lastOutput ? { lastOutput } : {}),
 	};
 }

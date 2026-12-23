@@ -177,6 +177,7 @@ export type AsyncJobManagerProtocol = {
 	onJobSettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
 	onDeliverySettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
 	onJobsChanged: RpcMethod<[listener: WireCallback<[]>, ids: readonly string[] | undefined], WireUnsubscribe>;
+	onJobStarted: RpcMethod<[ownerId: string, listener: WireCallback<[]>], WireUnsubscribe>;
 	register: RpcMethod<
 		[type: AsyncJobType, label: string, run: WireJobRun, options: WireRegisterOptions | undefined],
 		Pick<AsyncJob, "id" | "generation">

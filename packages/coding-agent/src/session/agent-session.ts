@@ -3653,7 +3653,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#processWatch = new ProcessWatch({
 				settings: this.settings,
 				runningJobs: () => manager.getRunningJobs({ ownerId }),
-				onJobsChanged: (listener, ids) => manager.onJobsChanged(listener, ids),
+				// A job can start in another agent's async context: the look belongs to this session's.
+				onJobStarted: listener => manager.onJobStarted(ownerId, () => this.#inLogContext(listener)),
 				judge: () => {
 					const judge = resolveJudge({
 						settings: this.settings,
@@ -7397,7 +7398,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#synchronouslyTerminatedYieldToolCallIds.add(ctx.toolCall.id);
 			this.agent.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
 		}
-		// A tool call may have started or backgrounded a job: watch it.
+		// Job starts reach the watch by themselves; this picks up its settings changed while jobs run.
 		this.#processWatch?.poke();
 		return this.#ttsr.afterToolCall(ctx);
 	}

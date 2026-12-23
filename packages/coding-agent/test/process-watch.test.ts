@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { type Judge, type JudgmentRequest, type JudgmentResult, tokenUsage } from "@oh-my-pi/pi-ai";
 import { type AsyncJob, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { HostPressure } from "@oh-my-pi/pi-coding-agent/async/host-pressure";
+import { LineJournal, runJobOutputs } from "@oh-my-pi/pi-coding-agent/async/job-output";
 import { ProcessWatch, registerProcessWatchDelivery } from "@oh-my-pi/pi-coding-agent/async/process-watch";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { YieldQueue } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
@@ -51,11 +52,13 @@ class FakeJudge implements Judge {
 	}
 }
 
+let generation = 0;
+
 function job(id: string, command: string, output?: string): AsyncJob {
 	const now = Date.now();
 	return {
 		id,
-		generation: 0,
+		generation: ++generation,
 		type: "bash",
 		status: "running",
 		startTime: now,
@@ -104,7 +107,7 @@ describe("ProcessWatch", () => {
 		watch = new ProcessWatch({
 			settings,
 			runningJobs: () => jobs,
-			onJobsChanged: () => () => {},
+			onJobStarted: () => () => {},
 			mask: text => text,
 			judge: () => judge,
 			recent: () => [{ role: "user", text: "run the integration suite" }],
@@ -384,6 +387,81 @@ describe("ProcessWatch", () => {
 		expect(drain(queue)).toHaveLength(0);
 	});
 
+	it("reads the last output and quiet time of a job that reports no progress from its output streams", async () => {
+		const journal = new LineJournal();
+		jobs = [{ ...job("bg1", "bun run dev &"), outputs: runJobOutputs(journal, undefined) }];
+		judge.answer = () => ({ failing: 1 });
+		start();
+
+		await advance(20);
+		journal.push("starting\nerror: port in use\nrestarting\nerror: port in use\n");
+		await advance(10);
+		expect(judge.requests[0]!.state).toMatchObject({
+			processes: [{ quiet_for: "10.0s", last_output: "error: port in use\nrestarting\nerror: port in use" }],
+		});
+		expect(drain(queue)[0]!.content).toContain("port in use");
+	});
+
+	it.each<[string, (manager: AsyncJobManager, run: () => Promise<string>) => void]>([
+		["is registered", (manager, run) => manager.register("task", "Helper", run, { id: "Helper", ownerId: "Lead" })],
+		[
+			"is promoted from a foreground call",
+			(manager, run) =>
+				manager.backgroundJob(manager.register("bash", "bun test", run, { ownerId: "Lead", foreground: true })),
+		],
+		[
+			"is handed over by a finishing subagent",
+			(manager, run) => {
+				manager.register("bash", "bun test", run, { ownerId: "Helper" });
+				manager.transferJobs("Helper", "Lead");
+			},
+		],
+	])("looks on schedule at a job that %s while no tool call ends", async (_how, startJob) => {
+		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const done = Promise.withResolvers<string>();
+		try {
+			judge = new FakeJudge(() => manager.getRunningJobs({ ownerId: "Lead" }));
+			watch = new ProcessWatch({
+				settings: Settings.isolated({ "async.processWatch.enabled": true }),
+				runningJobs: () => manager.getRunningJobs({ ownerId: "Lead" }),
+				onJobStarted: listener => manager.onJobStarted("Lead", listener),
+				mask: text => text,
+				judge: () => judge,
+				recent: () => [],
+				notify: () => {},
+			});
+			// The last tool call ends with nothing running.
+			watch.poke();
+			await advance(1);
+
+			startJob(manager, () => done.promise);
+			await advance(29);
+			expect(judge.requests).toHaveLength(0);
+			await advance(1);
+			expect(judge.requests).toHaveLength(1);
+		} finally {
+			done.resolve("done");
+			await flush();
+			watch.dispose();
+			vi.useRealTimers();
+			await manager.dispose();
+		}
+	});
+
+	it("gives a job that takes the id of a finished one its own first look", async () => {
+		jobs = [job("Helper", "Helper")];
+		start();
+		await advance(30);
+		await advance(30);
+		expect(judge.requests).toHaveLength(2);
+
+		// The first job ended and the agent was woken again under the same id before the watch looked.
+		jobs = [job("Helper", "Helper")];
+		watch.poke();
+		await advance(30);
+		expect(judge.requests).toHaveLength(3);
+	});
+
 	it("leaves a queued job out and gives it the first look at the first age after it starts", async () => {
 		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
 		const slot = Promise.withResolvers<void>();
@@ -408,7 +486,7 @@ describe("ProcessWatch", () => {
 					"async.processWatch.everySeconds": 100,
 				}),
 				runningJobs: () => manager.getRunningJobs({ ownerId: "Lead" }),
-				onJobsChanged: (listener, ids) => manager.onJobsChanged(listener, ids),
+				onJobStarted: listener => manager.onJobStarted("Lead", listener),
 				mask: text => text,
 				judge: () => judge,
 				recent: () => [],

@@ -335,6 +335,10 @@ export class RemoteAsyncJobManager
 		return localUnsubscribe(this.#remote.callSync("onDeliverySettled", listener));
 	}
 
+	onJobStarted(ownerId: string, listener: () => void): () => void {
+		return localUnsubscribe(this.#remote.callSync("onJobStarted", ownerId, listener));
+	}
+
 	onJobsChanged(listener: () => void, ids?: readonly string[]): () => void {
 		return localUnsubscribe(this.#remote.callSync("onJobsChanged", listener, ids));
 	}

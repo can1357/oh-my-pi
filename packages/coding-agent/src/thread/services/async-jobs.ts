@@ -266,6 +266,11 @@ function serveManager(
 				threadId,
 				manager.onDeliverySettled(() => ignoreSettle(listener())),
 			),
+		onJobStarted: (manager, ownerId, listener) =>
+			subscriptions.track(
+				threadId,
+				manager.onJobStarted(ownerId, () => ignoreSettle(listener())),
+			),
 		onJobsChanged: (manager, listener, ids) =>
 			subscriptions.track(
 				threadId,

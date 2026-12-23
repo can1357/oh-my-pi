@@ -514,6 +514,12 @@ export interface AsyncJobManagerApi {
 	 * background, had its result consumed, or was evicted. Pass ids to watch only those jobs.
 	 */
 	onJobsChanged(listener: () => void, ids?: readonly string[]): () => void;
+	/**
+	 * Calls `listener` whenever a job of `ownerId` starts to run in the background: it was
+	 * registered running, left the queue, was promoted from a foreground call, or was handed
+	 * over by another owner. Returns the unsubscribe.
+	 */
+	onJobStarted(ownerId: string, listener: () => void): () => void;
 	/** Start tracking `run` as a job; returns its id. */
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string;
 	/** Deliver an already-completed result without consuming a running-job slot. */
@@ -676,6 +682,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #settleListeners = new Set<() => void>();
 	readonly #deliverySettleListeners = new Set<() => void>();
 	readonly #changeListeners = new Set<(id: string) => void>();
+	readonly #startListeners = new Set<{ ownerId: string; listener: () => void }>();
 
 	/**
 	 * Calls `listener` whenever a job settles (completed, failed or cancelled), so
@@ -718,6 +725,31 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return () => {
 			this.#changeListeners.delete(notify);
 		};
+	}
+
+	onJobStarted(ownerId: string, listener: () => void): () => void {
+		const entry = { ownerId, listener };
+		this.#startListeners.add(entry);
+		return () => {
+			this.#startListeners.delete(entry);
+		};
+	}
+
+	/** Tell the owner's start listeners about a job that now runs in the background; any other state is not a start. */
+	#notifyJobStarted(jobId: string): void {
+		const job = this.#jobs.get(jobId);
+		if (job?.status !== "running" || job.queued || job.foreground) return;
+		for (const { ownerId, listener } of this.#startListeners) {
+			if (ownerId !== job.ownerId) continue;
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("Async job start listener failed", {
+					jobId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 	}
 
 	#notifyJobsChanged(jobId: string): void {
@@ -906,6 +938,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 						job.queued = false;
 						job.dequeuedAt = Date.now();
 						this.#notifyJobsChanged(id);
+						this.#notifyJobStarted(id);
 					},
 				});
 				if (this.#jobs.get(id) !== job) return;
@@ -958,6 +991,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		})();
 
 		this.#notifyJobsChanged(id);
+		this.#notifyJobStarted(id);
 		return id;
 	}
 
@@ -1097,6 +1131,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#enqueueDelivery(jobId, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
 		}
 		this.#notifyJobsChanged(jobId);
+		this.#notifyJobStarted(jobId);
 		return true;
 	}
 
@@ -1256,7 +1291,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#watchedJobs.delete(job.id);
 			moved.push({ id: job.id, label: job.label, deadlineAt: job.deadlineAt, observeOnly: job.holdsRun === false });
 		}
-		for (const job of moved) this.#notifyJobsChanged(job.id);
+		for (const { id } of moved) {
+			this.#notifyJobsChanged(id);
+			this.#notifyJobStarted(id);
+		}
 		return moved;
 	}
 
