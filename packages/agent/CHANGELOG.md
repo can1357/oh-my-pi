@@ -6,6 +6,9 @@
 
 - `ShakeConfig.thinkingSavings` can return `undefined` to keep a turn's thinking; returning `0` now drops it when shake rewrites that turn's text or tool calls ([#23979](https://github.com/can1357/oh-my-pi/issues/23979)).
 
+### Fixed
+
+- Compaction and branch summaries no longer leave an Antigravity CLI process and its conversation files running after finishing ([#23786](https://github.com/can1357/oh-my-pi/pull/23786) by [@eggpeat](https://github.com/eggpeat))
 ## [19.8.11] - 2026-12-23
 
 ### Fixed

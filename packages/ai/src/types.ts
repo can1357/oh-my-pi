@@ -1010,6 +1010,13 @@ export interface StreamOptions {
 	fetch?: FetchImpl;
 	/** Current session working directory for providers that need workspace-scoped discovery. */
 	cwd?: string;
+	/**
+	 * This request will not be continued. Antigravity CLI runs it on a
+	 * disposable host so the finished process is stopped and its conversation
+	 * files are deleted when the request ends, even when `sessionId` is set.
+	 * Other providers ignore this flag.
+	 */
+	oneOff?: boolean;
 
 	/** Cursor exec/MCP tool handlers (cursor-agent only). */
 	execHandlers?: CursorExecHandlers;

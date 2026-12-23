@@ -971,6 +971,7 @@ export async function runSmolscanCompaction(options: RunSmolscanOptions): Promis
 			apiKey: options.apiKey,
 			reasoning: options.reasoning,
 			signal: options.signal,
+			oneOff: true,
 		},
 	);
 	options.onAttempt?.(reply);
