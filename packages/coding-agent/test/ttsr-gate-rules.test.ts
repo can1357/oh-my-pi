@@ -116,6 +116,7 @@ function guardOver(coordinator: TtsrCoordinator, settings: Settings, stops: stri
 		},
 		gate: (call, signal) => coordinator.gateToolCall(call, signal),
 		askConsents: () => [],
+		parentRequests: () => [],
 		sessionId: () => "session-1",
 	});
 }
