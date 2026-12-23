@@ -12,6 +12,7 @@
 - Fixed `textVerbosity` not reaching the model through the auth gateway for both ordinary and scoped pi-native callers ([#23818](https://github.com/can1357/oh-my-pi/pull/23818) by [@joshrzemien](https://github.com/joshrzemien)).
 - An OpenAI Responses turn that `max_output_tokens` cuts inside a function call now ends with `length` when the call's `arguments.done` carries arguments that do not parse, as the auth gateway sends for a cut call, instead of running the call with a JSON error ([#23460](https://github.com/can1357/oh-my-pi/pull/23460) by [@sjawhar](https://github.com/sjawhar))
 - `transport: pi-native` delta tunnel upgrades now forward configured provider `headers` (matching HTTP `POST /v1/pi/stream`), and multiple `pi-native` providers sharing one gateway URL within a session keep separate tunnel sockets so switching providers does not discard each other's delta anchors ([#23391](https://github.com/can1357/oh-my-pi/pull/23391) by [@joshrzemien](https://github.com/joshrzemien)).
+- Fixed Codex WebSocket connections reusing a prewarmed socket on the wrong prompt-cache route ([#23836](https://github.com/can1357/oh-my-pi/pull/23836) by [@shoucandanghehe](https://github.com/shoucandanghehe)).
 
 ## [19.8.12] - 2026-12-23
 

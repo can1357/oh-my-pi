@@ -7049,6 +7049,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						await logger.time("prewarmOpenAICodexResponses", prewarmOpenAICodexResponses, codexModel, {
 							apiKey: codexPrewarmApiKey,
 							sessionId: providerSessionId,
+							cacheAffinitySessionId: session.forkCacheAffinitySessionId(codexModel),
+							cacheRetention: configuredCacheRetention(settings),
 							preferWebsockets: session.preferWebsockets,
 							providerSessionState: session.providerSessionState,
 							captureResponseHeaders: extensionRunner.hasHandlers("after_provider_response"),

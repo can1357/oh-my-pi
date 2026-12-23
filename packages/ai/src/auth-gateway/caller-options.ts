@@ -93,6 +93,7 @@ const OPTION_TIERS = {
 	thinkingCapabilityDbPath: "server",
 	providerRetryWait: "server",
 	onDiscardedAttempt: "server",
+	cacheAffinitySessionId: "server",
 	parentSessionId: "server",
 	cursorRole: "server",
 	parentProviderSessionState: "server",
