@@ -535,7 +535,7 @@ export class TermBackend {
 	readonly #emitted = new Map<UiNode, Emitted>();
 	/** Main nodes with rows of their own in terminal history: a separator alone does not count. */
 	readonly #withContent = new Set<UiNode>();
-	/** Covering or `fittable` dock nodes composed at a fixed height while the dock overflowed, with the block composed (absent: natural). */
+	/** Covering, `fittable` or yielding dock nodes composed at a fixed height while the dock overflowed, with the block composed (absent: natural). */
 	readonly #dockFit = new WeakMap<UiNode, { readonly height: number; readonly block: Block }>();
 	/** The next frame is the shutdown flush (see {@link flush}). */
 	#flushing = false;
@@ -943,15 +943,18 @@ export class TermBackend {
 	 * The dock's blocks at `width`, first painted at their remembered heights. A covering or
 	 * `fittable` block keeps its natural height while the dock fits; when it would not, the block
 	 * gets the rows every other block actually takes (a fixed `cx.height`), so earlier ones shrink
-	 * first. A fitted block whose room or contents changed is measured at its natural height again.
-	 * Every height change repaints the subtree, so the painter's last run is the block composed on
-	 * screen.
+	 * first. A `yields` block is fittable too while some dock block `claims`. A fitted block whose
+	 * room or contents changed is measured at its natural height again. Every height change repaints
+	 * the subtree, so the painter's last run is the block composed on screen.
 	 */
 	#paintDock(width: number, height: number): Block[] {
 		const nodes = this.#surface.dock();
 		const blocks = nodes.map(node => this.#paint(node, width, this.#dockFit.get(node)?.height));
 		let total = blocks.reduce((sum, block) => sum + block.rows.length, 0);
-		const fittable = (candidate: Block) => Boolean(candidate.covering || candidate.fittable);
+		// The flag, not the claimant's rows: a claimant fitted to nothing must not bring the yielders back.
+		const claimed = blocks.some(block => block.claims);
+		const fittable = (candidate: Block) =>
+			Boolean(candidate.covering || candidate.fittable || (claimed && candidate.yields));
 		for (let i = 0; i < blocks.length; i++) {
 			const node = nodes[i]!;
 			const block = blocks[i]!;
@@ -960,7 +963,12 @@ export class TermBackend {
 			if (!fittable(block) && fit === undefined) continue;
 			// 0 when the rest of the dock fills the screen: a painter must draw nothing rather than a clipped row.
 			const room = Math.max(0, height - (total - block.rows.length));
-			if (fit === undefined ? block.rows.length <= room : room === fit.height && block === fit.block) continue;
+			if (
+				fit === undefined
+					? block.rows.length <= room
+					: fittable(block) && room === fit.height && block === fit.block
+			)
+				continue;
 			let next = block;
 			if (fit !== undefined) {
 				releasePaintTree(node);
