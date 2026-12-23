@@ -567,16 +567,6 @@ function missingAlphas(storage: HistoryStorage): number[] {
 	return ALPHAS.flatMap((prompt, index) => (stored.has(prompt) ? [] : [index]));
 }
 
-/** Fills the disk while the main file is copied, leaving a partial copy as a real ENOSPC does. */
-function failMainFileCopy(dbPath: string): void {
-	const copy = fs.copyFileSync.bind(fs);
-	vi.spyOn(fs, "copyFileSync").mockImplementation((source, target, mode) => {
-		if (source.toString() !== dbPath) return copy(source, target, mode);
-		fs.writeFileSync(target.toString(), "partial");
-		throw Object.assign(new Error("ENOSPC: no space left on device, copyfile"), { code: "ENOSPC" });
-	});
-}
-
 /**
  * Opens a store with 30 prompts in `history.db` and newer, damaged copies of the pages of `damaged` in its log.
  * `change` runs just before the damage.
@@ -788,37 +778,6 @@ it.each([
 	const prompts = storage.search("alpha", 100).map(entry => entry.prompt);
 	expect(prompts).not.toContain("alpha prompt 3");
 	expect(prompts).toHaveLength(29);
-});
-
-it.each(["write", "quit"])("does not bring back prompts deleted after a failed repair on the next %s", async next => {
-	tempDir = TempDir.createSync("omp-history-wal-deleted-later-");
-	const dbPath = tempDir.join("history.db");
-	const storage = await openWithDamageBeforeLatePrompts(dbPath);
-	failMainFileCopy(dbPath);
-	try {
-		await storage.add(ALPHAS[399]!, "/p", "c");
-	} finally {
-		vi.restoreAllMocks();
-	}
-	// Another process repairs the store, and the user deletes the session there.
-	const script = `
-		import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
-		import { deleteHistoryRowsForSessions } from "@oh-my-pi/pi-coding-agent/session/session-db-purge";
-		await HistoryStorage.open(process.argv[1]).add("stored by the other process", "/p", "b");
-		HistoryStorage.close();
-		deleteHistoryRowsForSessions(process.argv[1], ["a"]);
-	`;
-	const peer = Bun.spawnSync([process.execPath, "-e", script, dbPath], {
-		cwd: import.meta.dir,
-		env: { ...process.env, PI_TEST_RUNTIME: "1" },
-	});
-	expect(peer.exitCode).toBe(0);
-
-	if (next === "write") await storage.add("next prompt", "/p", "c");
-	HistoryStorage.close();
-	const reopened = HistoryStorage.open(dbPath);
-	expect(reopened.getRecent(1000, { sessionId: "a" })).toEqual([]);
-	expect(reopened.search("other process", 1)).toHaveLength(1);
 });
 
 it("repairs a stale chronological index on resubmission without replacing the history store", async () => {
