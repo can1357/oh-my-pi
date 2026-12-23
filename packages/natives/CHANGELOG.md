@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.12] - 2026-12-23
+
 ### Added
 
 - `msysTmpAlias(path)` in `@oh-my-pi/pi-natives/path` returns the temp-dir path a POSIX `/tmp/x` names on Windows, matching the embedded shell ([#23611](https://github.com/can1357/oh-my-pi/pull/23611) by [@c-w-z](https://github.com/c-w-z)).
@@ -2387,18 +2389,4 @@
 - Fixed native `grep` `filesWithMatches` mode so `totalMatches` reports the number of matching files rather than line-match totals
 - Fixed native `grep` count-mode limits applying to files instead of matches, and restored timeout/abort cancellation checks for small native filesystem scans.
 
-## [14.7.0] - 2026-05-04
-
-### Added
-
-- Added `summarizeCode` function to expose native code summarization with `kind`, `startLine`, `endLine`, and optional `text` segments plus parse/elision metadata
-- Added `minBodyLines` and `minCommentLines` options to `summarizeCode` to control when function/body and multiline comment elision is applied
-- Added `SummaryOptions` and `SummaryResult` TypeScript definitions for typed `summarizeCode` input and output
-
-## [14.6.1] - 2026-05-02
-
-### Changed
-
-- Changed the native package loader from CommonJS analyzer-visible assignments to a template-rendered ESM entry point with explicit named exports
-
-Older entries are archived in [packages/natives/CHANGELOG.md@1d46703e634e](https://github.com/can1357/oh-my-pi/blob/1d46703e634e634afedf5b23247d302022f27837/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@0bf5d691e740](https://github.com/can1357/oh-my-pi/blob/0bf5d691e740451cc370cce765b5dc1f41259e97/packages/natives/CHANGELOG.md).
