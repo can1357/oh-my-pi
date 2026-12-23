@@ -34,6 +34,7 @@
 - `/vibe` worker cards and job progress now show the worker's completion estimate and stage, and follow-up turns sent with `vibe_send` get estimates too ([#23750](https://github.com/can1357/oh-my-pi/issues/23750))
 - Ratchet requests a `rerun` when a candidate lacks a target or guardrail metric present in the matching reference row ([#23733](https://github.com/can1357/oh-my-pi/pull/23733) by [@mattmireles](https://github.com/mattmireles))
 - Extension and hook `tool_result` handlers can now read a `write` result's `details` (such as `resolvedPath`) with types ([#23648](https://github.com/can1357/oh-my-pi/pull/23648) by [@Mouriya-Emma](https://github.com/Mouriya-Emma)).
+- Reading a version-specific PyPI project URL now shows that release instead of the latest version ([#23575](https://github.com/can1357/oh-my-pi/issues/23575), [#23644](https://github.com/can1357/oh-my-pi/pull/23644) by [@holny](https://github.com/holny)).
 
 ### Added
 
