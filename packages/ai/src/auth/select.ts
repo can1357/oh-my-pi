@@ -129,7 +129,8 @@ function isSessionPinWarm(strategy: CredentialRankingStrategy | undefined, lastU
 
 /**
  * Picks which stored credential serves a request: ordering, usage ranking, OAuth refresh ladder.
- * Ranking reads only usage already known (`UsageService.known`): a request never waits on a quota fetch.
+ * Ranking reads usage already known (`UsageService.known`): a request waits on a quota fetch only when a
+ * service tier lacks the data to route it, or a hard reserve would decide on a missing or expired report.
  */
 export class CredentialSelector {
 	/** Tracks next credential index per provider:type key for round-robin distribution (non-session use). */
@@ -645,6 +646,9 @@ export class CredentialSelector {
 		let heldUntil: number | undefined;
 		// Stays "unmeasured" when no candidate was measured or blocked, so none is known to be out of quota.
 		let refusal: "held" | "unmeasured" = "unmeasured";
+		// A hard reserve refuses on what it reads, so a missing or expired report is refreshed first, up
+		// to the usage timeout; the last known one stands in only when that fails.
+		const usageOptions = args.hardReservePct === undefined ? args.options : { ...args.options, waitForRefresh: true };
 		const usageResults = await Promise.all(
 			args.order.map(idx => {
 				const selection = args.credentials[idx];
@@ -655,7 +659,7 @@ export class CredentialSelector {
 							args.credentialIds,
 							selection,
 							args.blockScopes ?? args.blockScope,
-							args.options,
+							usageOptions,
 						)
 					: null;
 			}),

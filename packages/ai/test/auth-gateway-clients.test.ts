@@ -630,6 +630,29 @@ describe("auth-gateway scoped clients", () => {
 			expect(closed.headers.get("retry-after")).toBeNull();
 		});
 
+		it("waits for an expired report to refresh instead of serving from it", async () => {
+			await reportingStorage();
+			windows.set("acc-b", [{ used: 0.1, resetInMs: 2 * HOUR }]);
+			await boot([servedBy], [{ ...BOTH, accounts: { mock: ["account:acc-b"] } }]);
+			expect((await chat(CI_TOKEN, "mock/granted")).status).toBe(200);
+			servedBy.reset();
+
+			windows.set("acc-b", [{ used: 0.96, resetInMs: 2 * HOUR }]);
+			vi.spyOn(Date, "now").mockReturnValue(NOW + HOUR / 5);
+			const fetchUsage = usageProvider.fetchUsage;
+			vi.spyOn(usageProvider, "fetchUsage").mockImplementation(async (...args) => {
+				// Answer on a later event-loop turn, as a network fetch does.
+				for (let turn = 0; turn < 3; turn++) {
+					const { promise, resolve } = Promise.withResolvers<void>();
+					setImmediate(resolve);
+					await promise;
+				}
+				return fetchUsage(...args);
+			});
+			expect((await chat(CI_TOKEN, "mock/granted")).status).toBe(429);
+			expect(servedBy.calls).toHaveLength(0);
+		});
+
 		it("does not serve an account that replaced the measured one while the request was prepared", async () => {
 			storage.close();
 			const store = await SqliteAuthCredentialStore.open(":memory:");
