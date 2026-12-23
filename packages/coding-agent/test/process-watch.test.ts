@@ -273,6 +273,32 @@ describe("ProcessWatch", () => {
 		expect(messages[0]!.details?.hostStrain).toEqual(["memory pressure"]);
 	});
 
+	it("leaves host strain out once the stalled job it explains has ended", async () => {
+		jobs = [job("bg1", "cargo build"), job("bg2", "bun run dev")];
+		judge.answer = id => (id === "bg1" ? { stalled: 1 } : { ready: 1 });
+		const calm = { some: { avg10: 0, avg60: 0 } };
+		start(
+			{},
+			{
+				cpu: calm,
+				memory: { ...calm, full: { avg10: 90, avg60: 90 } },
+				io: calm,
+				memTotalBytes: 16,
+				memAvailableBytes: 8,
+				swapTotalBytes: 0,
+				swapFreeBytes: 0,
+				diskTotalBytes: 200,
+				diskFreeBytes: 120,
+			},
+		);
+
+		await advance(30);
+		jobs = jobs.filter(running => running.id === "bg2");
+		const details = drain(queue)[0]!.details;
+		expect(details?.jobs.map(flag => flag.jobId)).toEqual(["bg2"]);
+		expect(details?.hostStrain).toBeUndefined();
+	});
+
 	it("honors a configured threshold", async () => {
 		jobs = [job("bg1", "cargo build")];
 		judge.answer = () => ({ stalled: 0.3, failing: 0.2, progressing: 0.5 });

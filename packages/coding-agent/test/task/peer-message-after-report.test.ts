@@ -2,14 +2,15 @@
  * An IRC message that reaches a message-result subagent from anyone but its
  * parent (or as a broadcast) during or right after its final report turn is
  * answered in its own wake turn: the report stays the run's result, and a
- * direct sender still gets the reply.
+ * direct sender still gets the reply. A process-watch notice pending then does
+ * not replace the report either.
  */
 import { afterEach, beforeEach, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { Context } from "@oh-my-pi/pi-ai";
+import { type Context, tokenUsage } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
@@ -19,9 +20,11 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { PROCESS_WATCH_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
@@ -127,6 +130,7 @@ async function startRun(options: {
 	structured?: boolean;
 	skills?: Skill[];
 	extension?: ExtensionFactory;
+	settings?: Record<string, unknown>;
 }) {
 	const cwd = path.join(root, "home", "work");
 	const artifactsDir = path.join(root, "artifacts");
@@ -175,7 +179,9 @@ async function startRun(options: {
 			"todo.reminders": false,
 			"advisor.enabled": false,
 			modelRoles: { default: "mock/mock-model" },
+			...options.settings,
 		}),
+		backgroundLifecycle: "interactive",
 		enableLsp: false,
 		enableMCP: false,
 		enableIrc: true,
@@ -612,4 +618,36 @@ it("still shows a peer message to the agent within the run when it arrives while
 	// The run's second request already carried the peer's message.
 	expect(JSON.stringify(child.mock.calls[1]?.context.messages)).toContain(PEER_BODY);
 	expect(child.mock.calls).toHaveLength(2);
+});
+
+it("keeps the report of a run and of its follow-up when a process-watch notice is pending as each ends", async () => {
+	vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(async request => {
+		const answer = { type: "choice", choice: "ready", probabilities: { ready: 1 }, confidence: 1 };
+		const answers = Object.fromEntries(Object.keys(request.questions).map(id => [id, answer])) as never;
+		return { api: "fake", provider: "fake", model: "judge", answers, usage: tokenUsage(0, 0) };
+	});
+	const server = Promise.withResolvers<string>();
+	cleanups.push(() => server.resolve("stopped"));
+	const { run, followUp, mock } = await startRun({
+		idleTtlMs: 60_000,
+		settings: { "async.processWatch.enabled": true, "async.processWatch.schedule": [0.01] },
+		beforeResponse: async n => {
+			if (n > 2) return;
+			const { yieldQueue } = localSession(AgentRegistry.global().get(AGENT_ID)!.session!);
+			manager.register("bash", "bun run dev", () => server.promise, {
+				id: `server-${n}`,
+				ownerId: AGENT_ID,
+				holdsRun: false,
+			});
+			for (let i = 0; i < 1000 && !yieldQueue.hasDeliverable(PROCESS_WATCH_MESSAGE_TYPE); i++) await Bun.sleep(5);
+			expect(yieldQueue.hasDeliverable(PROCESS_WATCH_MESSAGE_TYPE)).toBe(true);
+		},
+		respond: n => ({ content: [n <= 2 ? `${REPORT} ${n}` : "The dev server is still up."] }),
+	});
+
+	const first = await run;
+	expect(first.output).toContain(`${REPORT} 1`);
+	expect(first.handedOffJobs?.map(job => job.id)).toEqual(["server-1"]);
+	expect((await followUp()).output).toContain(`${REPORT} 2`);
+	expect(mock.calls).toHaveLength(2);
 });

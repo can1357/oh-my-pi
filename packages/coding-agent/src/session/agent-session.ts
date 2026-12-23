@@ -814,6 +814,7 @@ import {
 } from "../utils/title-settings";
 import {
 	cfgArchiveEnabled,
+	cfgAsyncProcessWatchEnabled,
 	cfgCommitEnabled,
 	cfgComputerEnabled,
 	cfgRatchetEnabled,
@@ -3401,20 +3402,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// boundary injection would drain them. Foreground tools are unaffected.
 		this.agent.hasQueuedAsides = () => this.#irc.hasAsides();
 		this.agent.setAsideMessageProvider(boundary => {
-			// A passive result or process-watch notice not yet presented when the final answer is
-			// ready belongs to explicit wait/proc inspection, not another model call at the stop boundary.
+			// A passive result not yet presented when the final answer is ready belongs
+			// to explicit wait/proc inspection, not another model call at the stop boundary.
 			if (boundary === "stop" && this.backgroundLifecycle === "externalHost" && !this.#wakeSources()) {
 				this.#closePassiveDeliveries();
-				this.yieldQueue.clear(PROCESS_WATCH_MESSAGE_TYPE);
 			}
 			// A subagent whose messages get turns of their own (its run holds them,
 			// or its wake observer answers them) never extends a finished turn with
 			// one: that turn's text is its result.
 			const keepPeerMessages =
 				boundary === "stop" && (this.#ircWakeHolds > 0 || this.#ircWakeTurnObserver !== undefined);
+			// Nor does a process-watch notice extend a turn whose text a parent or an external host
+			// takes as the result. It waits for a later tool batch, as one queued between runs does.
+			const keepProcessWatch =
+				boundary === "stop" && (this.#agentKind === "sub" || this.backgroundLifecycle === "externalHost");
 			let hasDelivery = false;
 			const queued: AsideMessage[] = this.#irc.drainPending({ keepPeerMessages }).map(record => () => record);
-			queued.push(...this.yieldQueue.drainLazy());
+			queued.push(...this.yieldQueue.drainLazy(keepProcessWatch ? PROCESS_WATCH_MESSAGE_TYPE : undefined));
 			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
 			if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
 			// A description that settled after its image was sent rides the next model call.
@@ -3690,8 +3694,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				mask,
 				hostPressure: () => readHostPressure(this.sessionManager.getCwd()),
 				notify: registerProcessWatchDelivery(this.yieldQueue, (jobId, generation) => {
+					if (!cfgAsyncProcessWatchEnabled.get(this.settings)) return false;
 					const job = manager.getJob(jobId);
-					return job?.status === "running" && job.generation === generation;
+					return job?.status === "running" && job.generation === generation && job.ownerId === ownerId;
 				}),
 			});
 		}

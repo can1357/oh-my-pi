@@ -453,23 +453,25 @@ function worst(answer: ChoiceAnswer): FlaggedVerdict {
  * wake an idle agent at every look. Every completed look replaces the notice
  * not yet delivered: a look that flags nothing withdraws it, so a verdict the
  * latest look ruled out never reaches the agent. A notice names only the jobs
- * `isRunning` still reports running, by id and generation, when it is injected;
- * once every flagged job ended it is dropped.
+ * `isWatched` still reports, by id and generation, as running, owned by the
+ * session and watched when it is injected; with none left it is dropped.
  */
 export function registerProcessWatchDelivery(
 	queue: YieldQueue,
-	isRunning: (jobId: string, generation: number) => boolean,
+	isWatched: (jobId: string, generation: number) => boolean,
 ): (look: ProcessWatchLook) => void {
 	queue.register<ProcessWatchLook>(PROCESS_WATCH_MESSAGE_TYPE, {
 		skipIdleFlush: true,
-		isStale: look => !look.jobs.some(({ flag, generation }) => isRunning(flag.jobId, generation)),
+		isStale: look => !look.jobs.some(({ flag, generation }) => isWatched(flag.jobId, generation)),
 		build: looks => {
 			const latest = looks[looks.length - 1];
 			if (!latest) return null;
-			const running = latest.jobs.filter(({ flag, generation }) => isRunning(flag.jobId, generation));
+			const running = latest.jobs.filter(({ flag, generation }) => isWatched(flag.jobId, generation));
+			// Strain is told as the cause of a stall: it goes with the last stalled job.
+			const stalled = running.some(({ flag }) => flag.verdict === "stalled");
 			return buildMessage(
 				running.map(({ flag }) => flag),
-				latest.hostStrain,
+				stalled ? latest.hostStrain : undefined,
 			);
 		},
 	});
