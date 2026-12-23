@@ -1241,6 +1241,11 @@ export interface HandoffFromContextOptions {
 	 * instead of resolving the effort from {@link thinkingLevel}.
 	 */
 	conversationShaped?: boolean;
+	/**
+	 * The request runs on the conversation's own provider session. An auto-only `tool_choice` rejection
+	 * then fails the handoff: a retry that may call tools would act inside the live conversation.
+	 */
+	liveSession?: boolean;
 }
 
 /**
@@ -1284,7 +1289,7 @@ export async function generateHandoffFromContext(
 		completeImpl: options.completeImpl,
 		retry: {},
 	});
-	if (response.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(response)) {
+	if (response.stopReason === "error" && !options.liveSession && shouldRetryHandoffWithAutoToolChoice(response)) {
 		response = await instrumentedCompleteSimple(
 			model,
 			context,
