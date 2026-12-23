@@ -778,14 +778,19 @@ describe("MarketplaceManager", () => {
 		expect((await pluginManager.doctor()).filter(check => /csharp|ruby/.test(check.name))).toEqual([]);
 	});
 
-	it("reinstall requires force, and force keeps the install path and enabled state", async () => {
+	it("reinstall requires force, and force keeps the old copy and enabled state", async () => {
 		const [first] = await installHelloIn("user");
 		await expect(installHello()).rejects.toThrow(/already installed/);
 		await manager.setPluginEnabled(HELLO, false);
 
 		const second = await installHello({ force: true });
-		expect(second.installPath).toBe(first.installPath);
+		expect(second.installPath).not.toBe(first.installPath);
+		expect(await Bun.file(path.join(first.installPath, "package.json")).json()).toMatchObject({
+			name: "hello-plugin",
+		});
 		expect(fs.existsSync(second.installPath)).toBe(true);
+		expect((await registered("user"))?.[0]?.installPath).toBe(second.installPath);
+		expect(realLink("hello-plugin")).toBe(fs.realpathSync(second.installPath));
 		expect((await lock()).plugins["hello-plugin"].enabled).toBe(false);
 		expect(await installedIds()).toEqual([HELLO]);
 	});
@@ -807,7 +812,7 @@ describe("MarketplaceManager", () => {
 	// ── Scopes ────────────────────────────────────────────────────────────
 
 	it("a plugin in both scopes needs an explicit scope; user-scope uninstall keeps the shared cache", async () => {
-		const [userEntry] = await installHelloIn("user", "project");
+		await installHelloIn("user", "project");
 		// Each mutating op refuses the ambiguous target before touching any state.
 		for (const run of [
 			() => manager.uninstallPlugin(HELLO),
@@ -827,8 +832,13 @@ describe("MarketplaceManager", () => {
 
 		await manager.uninstallPlugin(HELLO, "user");
 		expect(await registered("user")).toBeUndefined();
-		expect((await registered("project"))?.[0].scope).toBe("project");
-		expect(fs.existsSync(userEntry.installPath)).toBe(true);
+		const project = (await registered("project"))?.[0];
+		if (!project) throw new Error("Project install disappeared after user uninstall");
+		expect(project.scope).toBe("project");
+		expect(fs.existsSync(project.installPath)).toBe(true);
+		expect(fs.realpathSync(path.join(root, "project", "node_modules", "hello-plugin"))).toBe(
+			fs.realpathSync(project.installPath),
+		);
 		await expect(manager.uninstallPlugin(HELLO, "user", { dryRun: true })).rejects.toThrow(
 			/not installed in user scope/,
 		);

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux and macOS, marketplace plugins remain available to new sessions when a same-version reinstall is interrupted ([#23862](https://github.com/can1357/oh-my-pi/pull/23862) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

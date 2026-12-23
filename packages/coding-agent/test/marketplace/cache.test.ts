@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
@@ -11,7 +11,7 @@ import {
 	isValidVersionForCache,
 	removeCachedPlugin,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
-import { isEnoent, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
 describe("isValidVersionForCache", () => {
 	it("accepts up to 128 chars without path separators or traversal", () => {
@@ -64,32 +64,38 @@ describe("plugin cache", () => {
 		await expect(removeCachedPlugin(cacheDir, "HexRaysSA", "p", "1.0.0")).resolves.toBeUndefined();
 	});
 
-	it("re-caching the same version drops stale files and deletes the old copy only after the new one is in place", async () => {
+	it("re-caching the same version publishes only the replacement files and keeps old copies readable", async () => {
 		const { source, cached } = await cacheSource("p");
 		const staleFile = path.join(cached, "stale.txt");
-		await fsp.writeFile(staleFile, "stale");
-		await fsp.writeFile(path.join(source, "plugin.json"), "rebuilt");
-		// A running session reads the cached plugin at any moment of a same-version reinstall.
-		const readAfterRemoval: string[] = [];
-		const rm = fsp.rm;
-		const rmSpy = spyOn(fsp, "rm").mockImplementation(async (target, options) => {
-			await rm(target, options);
-			try {
-				readAfterRemoval.push(await Bun.file(path.join(cached, "plugin.json")).text());
-			} catch (err) {
-				if (!isEnoent(err)) throw err;
-				readAfterRemoval.push("missing");
-			}
-		});
-		try {
-			await cachePlugin(source, cacheDir, "HexRaysSA", "p", "1.0.0");
-		} finally {
-			rmSpy.mockRestore();
-		}
+		await fsp.writeFile(staleFile, "old only");
 
-		expect(readAfterRemoval).toEqual(["rebuilt"]);
-		expect(fs.existsSync(staleFile)).toBe(false);
-		expect(fs.readdirSync(cacheDir)).toEqual(["HexRaysSA___p___1.0.0"]);
+		await fsp.writeFile(path.join(source, "plugin.json"), "second");
+		const second = await cachePlugin(source, cacheDir, "HexRaysSA", "p", "1.0.0");
+		await fsp.writeFile(path.join(source, "plugin.json"), "third");
+		const third = await cachePlugin(source, cacheDir, "HexRaysSA", "p", "1.0.0");
+
+		expect(new Set([cached, second, third]).size).toBe(3);
+		expect(await Bun.file(staleFile).text()).toBe("old only");
+		expect(await Bun.file(path.join(cached, "plugin.json")).json()).toEqual({ name: "p" });
+		expect(await Bun.file(path.join(second, "plugin.json")).text()).toBe("second");
+		expect(await Bun.file(path.join(third, "plugin.json")).text()).toBe("third");
+		expect(await Bun.file(path.join(third, "stale.txt")).exists()).toBe(false);
+	});
+
+	it("removes only the legacy cache path and still finds a published generation", async () => {
+		const { source, cached } = await cacheSource("p");
+		const manifest = { name: "p", marker: "published replacement" };
+		await fsp.writeFile(path.join(source, "plugin.json"), JSON.stringify(manifest));
+		const generation = await cachePlugin(source, cacheDir, "HexRaysSA", "p", "1.0.0");
+		expect(generation).not.toBe(cached);
+		expect((await fsp.lstat(generation)).isDirectory()).toBe(true);
+		expect(await Bun.file(path.join(generation, "plugin.json")).json()).toEqual(manifest);
+
+		await removeCachedPlugin(cacheDir, "HexRaysSA", "p", "1.0.0");
+		expect(fs.existsSync(cached)).toBe(false);
+		expect(isCached(cacheDir, "HexRaysSA", "p", "1.0.0")).toBe(true);
+		await expect(removeCachedPlugin(cacheDir, "HexRaysSA", "p", "1.0.0")).resolves.toBeUndefined();
+		expect(await Bun.file(path.join(generation, "plugin.json")).json()).toEqual(manifest);
 	});
 
 	it("cleanOrphanedCache removes entries not in installedPaths", async () => {
