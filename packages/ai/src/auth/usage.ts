@@ -387,6 +387,7 @@ export class UsageService implements UsageApi {
 	async #fetchUsageUncached(
 		request: UsageRequestDescriptor,
 		timeoutMs?: number,
+		onRefresh?: (credential: UsageCredential) => void,
 	): Promise<UsageReport | 401 | 403 | null> {
 		const providerImpl = this.providerFor(request.provider);
 		if (!providerImpl) return null;
@@ -427,6 +428,7 @@ export class UsageService implements UsageApi {
 						refreshedCredential,
 						refreshableCredentialId,
 					);
+					onRefresh?.(refreshedCredential);
 					params = {
 						...request,
 						credential: refreshedCredential,
@@ -606,7 +608,10 @@ export class UsageService implements UsageApi {
 		const refreshEpoch = this.#deps.cache.refreshEpoch(request.provider);
 		const recoveryEpoch = this.#deps.cache.recoveryEpoch(request.provider);
 		const promise = (async () => {
-			const result = await this.#fetchUsageUncached(request, timeoutMs);
+			let probed = request.credential;
+			const result = await this.#fetchUsageUncached(request, timeoutMs, refreshed => {
+				probed = refreshed;
+			});
 			// Block marks bump the generation too: a report racing a fresh 429 may
 			// predate it, so it answers this probe but is neither cached nor used
 			// to heal blocks.
@@ -655,7 +660,7 @@ export class UsageService implements UsageApi {
 			if (recoveryEpoch === this.#deps.cache.recoveryEpoch(request.provider)) {
 				// The cooldown owns its reason. A subsequent process can explain a cached
 				// rejection without resolving the stored reference again for display.
-				const secret = request.credential.accessToken ?? request.credential.apiKey ?? "";
+				const secret = probed.accessToken ?? probed.apiKey ?? "";
 				const secretHash = Bun.hash(secret).toString(16);
 				let rejection = result;
 				// A transient failure says nothing about auth: keep this secret's rejection

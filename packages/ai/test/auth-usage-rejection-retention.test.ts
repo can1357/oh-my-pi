@@ -36,14 +36,14 @@ describe("usage auth rejection across later probes (#23723)", () => {
 		store.close();
 	});
 
-	async function login(access: string): Promise<void> {
+	async function login(access: string, lifetimeMs = 9 * 24 * 60 * 60_000): Promise<void> {
 		const storage = new AuthStorage(store);
 		await storage.credentials.reload();
 		await storage.credentials.set(provider, {
 			type: "oauth",
 			access,
 			refresh: `${access}-refresh`,
-			expires: now + 9 * 24 * 60 * 60_000,
+			expires: now + lifetimeMs,
 			accountId: "account-1",
 			email: "user@example.com",
 		});
@@ -57,6 +57,11 @@ describe("usage auth rejection across later probes (#23723)", () => {
 		const storage = new AuthStorage(store, {
 			usageProviderResolver: name => (name === provider ? openaiCodexUsageProvider : undefined),
 			usageFetch: fetchUsage as typeof fetch,
+			refreshOAuthCredential: async (_provider, _id, credential) => ({
+				...credential,
+				access: "access-refreshed",
+				expires: now + 9 * 24 * 60 * 60_000,
+			}),
 		});
 		await storage.credentials.reload();
 		const before = probes;
@@ -92,6 +97,12 @@ describe("usage auth rejection across later probes (#23723)", () => {
 		expect(await run(401)).toBe(401);
 		expect(await run(403)).toBe(403);
 		expect(await run("timeout")).toBe(403);
+	});
+
+	it("keeps the rejection of a token the probe had just refreshed", async () => {
+		await login("access-1", 0);
+		expect(await run(401)).toBe(401);
+		expect(await run("timeout")).toBe(401);
 	});
 
 	it("reports no rejection for a timeout with none before it", async () => {
