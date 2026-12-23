@@ -414,11 +414,16 @@ function isQuarantinedStore(name: string): boolean {
 	return name.startsWith("history.db.corrupt-") && !name.endsWith("-wal") && !name.endsWith("-shm");
 }
 
+/** Adds 30 prompts in one flush; awaiting them one at a time would wait out the flush delay 30 times. */
+async function addAlphaPrompts(storage: HistoryStorage): Promise<void> {
+	await Promise.all(Array.from({ length: 30 }, (_, i) => storage.add(`alpha prompt ${i}`, "/project", "session-a")));
+}
+
 it("repairs a full-text index damaged under an open store on the next write, keeping every prompt", async () => {
 	tempDir = TempDir.createSync("omp-history-fts-damage-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
-	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	await addAlphaPrompts(storage);
 
 	zeroFtsRootPage(dbPath);
 
@@ -461,7 +466,7 @@ it("salvages prompts from the main file when only the write-ahead log is damaged
 	tempDir = TempDir.createSync("omp-history-wal-damage-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
-	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	await addAlphaPrompts(storage);
 	const peer = new Database(dbPath);
 	peer.run("PRAGMA wal_checkpoint(TRUNCATE)");
 	peer.close();
@@ -483,7 +488,7 @@ it("salvages prompts on a later write when the first repair of a damaged write-a
 	tempDir = TempDir.createSync("omp-history-wal-damage-uncopied-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
-	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	await addAlphaPrompts(storage);
 	const peer = new Database(dbPath);
 	peer.run("PRAGMA wal_checkpoint(TRUNCATE)");
 	peer.close();
@@ -555,7 +560,7 @@ it("salvages a store whose stale unique index let a prompt in twice, merging the
 	tempDir = TempDir.createSync("omp-history-unique-index-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
-	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	await addAlphaPrompts(storage);
 	retargetUniqueIndexKey(dbPath, "alpha prompt 7", "alpha prompt 6");
 	const db = new Database(dbPath);
 	try {
@@ -586,7 +591,7 @@ it("rebuilds a full-text index whose damage passes quick_check, so writes resume
 	tempDir = TempDir.createSync("omp-history-fts-averages-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
-	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	await addAlphaPrompts(storage);
 	hideFtsAveragesRecord(dbPath);
 
 	const failures: unknown[] = [];
@@ -625,7 +630,7 @@ it("keeps recall working when a damaged store cannot be moved aside, and repairs
 	tempDir = TempDir.createSync("omp-history-fts-damage-held-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
-	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	await addAlphaPrompts(storage);
 
 	zeroFtsRootPage(dbPath);
 
@@ -660,7 +665,7 @@ it("skips a delete while a damaged store cannot be reopened, and repairs it on a
 	tempDir = TempDir.createSync("omp-history-damage-unreachable-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
-	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	await addAlphaPrompts(storage);
 	// An undecodable row atop the recent window makes reopening the damaged store as it is fail too.
 	const peer = new Database(dbPath);
 	peer.run("INSERT INTO history (prompt, created_at) VALUES ('undecodable', 'not a time')");
