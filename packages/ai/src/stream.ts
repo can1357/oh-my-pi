@@ -668,12 +668,14 @@ function streamDispatch<TApi extends Api>(
 		model,
 		requestOptions as StreamOptions,
 	);
+	const apiKey = preparedOptions.apiKey || getEnvApiKey(providerModel.provider);
+	// A supplied credential (option or env) beats ADC; the sentinels are not credentials.
 	const explicitResponsesBearer =
 		providerModel.api === "openai-responses" &&
-		typeof preparedOptions.apiKey === "string" &&
-		preparedOptions.apiKey.trim() !== "" &&
-		preparedOptions.apiKey !== AUTHENTICATED_SENTINEL &&
-		preparedOptions.apiKey !== "vertex-adc";
+		typeof apiKey === "string" &&
+		apiKey.trim() !== "" &&
+		apiKey !== AUTHENTICATED_SENTINEL &&
+		apiKey !== "vertex-adc";
 	const explicitAuthorization =
 		providerModel.api === "openai-responses" &&
 		authorizationBearer(
@@ -685,7 +687,6 @@ function streamDispatch<TApi extends Api>(
 		) !== undefined;
 	const vertexAuthenticated = isGoogleVertexAuthenticatedModel(providerModel);
 	const explicitVertexCredential = vertexAuthenticated && (explicitResponsesBearer || explicitAuthorization);
-	const apiKey = preparedOptions.apiKey || getEnvApiKey(providerModel.provider);
 	if (!apiKey && !explicitVertexCredential) {
 		throw new AIError.MissingApiKeyError(providerModel.provider);
 	}

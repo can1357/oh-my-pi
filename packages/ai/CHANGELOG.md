@@ -5,7 +5,7 @@
 ### Fixed
 
 - Google Vertex `openai-responses` ADC auth now applies only to Vertex AI hosts, so a custom proxy on a `/publishers/meta/v1` or `/publishers/openai/v1` path no longer receives the ADC Bearer token ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Google Vertex `openai-responses` models on the `/publishers/meta/v1` and `/publishers/openai/v1` Responses URLs now attach the ADC Bearer token ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Google Vertex `openai-responses` models on the `/publishers/meta/v1` and `/publishers/openai/v1` Responses URLs now attach the ADC Bearer token, unless you supply a credential (`apiKey`, an `Authorization` header, or `GOOGLE_CLOUD_API_KEY`), which is sent instead ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.8.12] - 2026-12-23
 
