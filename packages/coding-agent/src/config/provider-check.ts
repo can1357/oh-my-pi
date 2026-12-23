@@ -51,7 +51,7 @@ export function createProviderCheck(): ProviderCheck {
 			rules: rules ?? previous?.rules,
 			overlays: overlays.length > 0 ? overlays : (previous?.overlays ?? []),
 		};
-		if (rules || overlays.length > 0) checkModelsBuild(name, next);
+		if (rules || overlays.length > 0) checkModelsBuild(name, next, declared);
 		declared.set(name, next);
 		return takeover;
 	};
@@ -122,17 +122,59 @@ function declaredModelOverlays(name: string, config: ProviderConfigInput): Custo
 	});
 }
 
-/** Builds the provider's bundled and declared models under its rules, as the catalog will. */
-function checkModelsBuild(name: string, { rules, overlays }: DeclaredProvider): void {
+/**
+ * Builds every known model the registration affects, as the catalog will: the provider's bundled and declared models,
+ * and the declared models of accepted providers whose endpoint type is this provider and so resolve its rules.
+ */
+function checkModelsBuild(
+	name: string,
+	{ rules, overlays }: DeclaredProvider,
+	declared: ReadonlyMap<string, DeclaredProvider>,
+): void {
 	withRuntimeProviderRule(name, rules, () => {
-		const built = new Map<string, Model<Api>>();
-		for (const model of getBundledModelSlice(name)) {
-			built.set(model.id, rules ? buildModel(toModelSpec(model)) : model);
+		if (rules) {
+			checkRulePrices(name);
+			for (const [other, { overlays: dependents }] of declared) {
+				if (other !== name && dependents[0]?.providerType === name) {
+					buildDeclaredModels(dependents, getBundledModelSlice(other));
+				}
+			}
 		}
-		for (const overlay of overlays) {
-			const existing = built.get(overlay.id) ?? finalizeCustomModel(overlay, { useDefaults: true });
-			// Any definition can replace a row of its id: a bundled one, a repeated one, or one discovered later.
-			built.set(overlay.id, replaceModelDefinition(existing, overlay));
-		}
+		const bundled = getBundledModelSlice(name);
+		const rows = rules ? bundled.map(model => buildModel(toModelSpec(model))) : bundled;
+		// One registration's models share an endpoint type. The broker installs no rules, so apply that type's here.
+		const type = overlays[0]?.providerType ?? name;
+		if (type === name) buildDeclaredModels(overlays, rows);
+		else withRuntimeProviderRule(type, declared.get(type)?.rules, () => buildDeclaredModels(overlays, rows));
 	});
+}
+
+/**
+ * Builds a free and a priced row under the provider's rule. Cached and discovered rows, which are not known yet,
+ * resolve it too, and whether its price cards conflict can depend on the row's own price.
+ */
+function checkRulePrices(provider: string): void {
+	for (const rate of [0, 1]) {
+		buildModel({
+			id: "rule-check",
+			name: "rule-check",
+			api: "openai-completions",
+			provider,
+			baseUrl: "",
+			input: ["text"],
+			cost: { input: rate, output: rate, cacheRead: rate, cacheWrite: rate },
+			contextWindow: null,
+			maxTokens: null,
+		});
+	}
+}
+
+function buildDeclaredModels(overlays: readonly CustomModelOverlay[], bundled: readonly Model<Api>[]): void {
+	if (overlays.length === 0) return;
+	const built = new Map(bundled.map(model => [model.id, model]));
+	for (const overlay of overlays) {
+		const existing = built.get(overlay.id) ?? finalizeCustomModel(overlay, { useDefaults: true });
+		// Any definition can replace a row of its id: a bundled one, a repeated one, or one discovered later.
+		built.set(overlay.id, replaceModelDefinition(existing, overlay));
+	}
 }

@@ -224,6 +224,39 @@ async function takeoverLogins(calls: string[][]): Promise<{ broker?: string; gat
 	}
 }
 
+test.each([
+	["before", 0],
+	["after", 1],
+])("both services skip a bad rule on an endpoint type registered %s a provider of that type", async (_label, index) => {
+	const typed = await writeExtension(
+		dir.join("typed.ts"),
+		PROVIDER,
+		`{ baseUrl: "http://127.0.0.1:9/v1", type: "vllm", apiKey: "sk-acme", models: [{ id: "chat" }], ${LOGIN("Typed")} }`,
+	);
+	const bad = await writeExtension(
+		dir.join("bad.ts"),
+		"vllm",
+		`{ ${BAD_PRICES}, ${LOGIN("Skipped")}, stream: () => { throw new Error("the skipped provider served a request"); } }`,
+	);
+	const extensions = [typed];
+	extensions.splice(index, 0, bad);
+	const names = () => getOAuthProviders().map(provider => provider.name);
+	try {
+		expect(await gatewayModels(extensions)).toContain(`${PROVIDER}/chat`);
+		expect(getProviderHooks("vllm")).toBeUndefined();
+		expect(names()).not.toContain("Skipped");
+
+		unregisterOAuthProvider(PROVIDER);
+		await brokerLogins(extensions);
+		expect(names()).toContain("Typed");
+		expect(names()).not.toContain("Skipped");
+	} finally {
+		setProviderHooks("vllm", undefined);
+		setRuntimeProviderRule("vllm", undefined);
+		unregisterOAuthProvider("vllm");
+	}
+});
+
 const CHAT = `${ACME}, models: [{ id: "chat" }]`;
 
 test.each([
@@ -238,9 +271,9 @@ test.each([
 		"First",
 	],
 	[
-		"models its earlier rule cannot price",
+		"valid models that follow a skipped rule of the same extension",
 		[[`${BAD_PRICES}, ${LOGIN("First")}`, `${CHAT}, ${LOGIN("Second")}`]],
-		"First",
+		"Second",
 	],
 	[
 		"a valid takeover from a provider with such a rule",
