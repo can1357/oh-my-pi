@@ -2773,6 +2773,8 @@ export class InteractiveMode implements InteractiveModeContext {
 						aborted: event.message.stopReason === "aborted" || event.message.stopReason === "error",
 					});
 				}
+				// Background work can keep a stopped run open: its unjudged messages return without waiting for that.
+				if (event.type === "agent_pause" && this.session.stoppedByUser) this.returnAsides();
 				// A terminal provider failure is not a loop yield: resubmitting would only append turns.
 				if (event.type === "agent_end") {
 					const last = event.messages.findLast(message => message.role === "assistant");
@@ -5906,7 +5908,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Drain paused: a queued message must not restart on the still-live vibe tools (#8326).
 		let killed = 0;
 		await this.session.withQueueDrainPaused(async () => {
-			if (this.session.isStreaming) await this.session.abort();
+			if (this.session.isStreaming) {
+				this.returnAsides();
+				await this.session.abort();
+			}
 			killed = await VibeSessionRegistry.global().killAll(this.#vibeParentSession(), this.#vibeModeOwnerScope);
 			await this.session.deactivateVibeTools(this.#vibeModePreviousTools ?? []);
 			this.session.setVibeModeState(undefined);
@@ -6882,6 +6887,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#cancelLoopAutoSubmit();
 		this.cancelGoalContinuation();
 		try {
+			this.returnAsides();
 			await this.session.abort();
 			await this.#liveCommandController.stop();
 		} catch (err) {

@@ -115,6 +115,35 @@ describe("undecided asides return to the prompt once", () => {
 		return { entered: () => h.term.waitFor(() => lookup.mock.calls.length > 0), answer: key.resolve };
 	}
 
+	/** Holds every `event`; for `session_stop`, a run stays open past its last message until `release`. */
+	async function heldHook(event: "session_stop" | "session_before_compact") {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		extensions.push(
+			await loadExtensionFromFactory(
+				pi => {
+					const hold = async () => {
+						entered.resolve();
+						await gate.promise;
+					};
+					if (event === "session_stop") pi.on("session_stop", hold);
+					else pi.on("session_before_compact", hold);
+				},
+				h.dir,
+				h.eventBus,
+				new ExtensionRuntime(),
+			),
+		);
+		return { entered: entered.promise, release: () => gate.resolve() };
+	}
+
+	/** Presses Esc and waits until it reached the session: the terminal holds a lone Esc back for a moment. */
+	async function pressEsc(): Promise<void> {
+		const abort = vi.spyOn(h.session, "abort");
+		h.term.press("escape");
+		await h.term.waitFor(() => abort.mock.calls.length > 0);
+	}
+
 	/** Registers `/skill:foo`. */
 	async function addSkill(): Promise<void> {
 		const filePath = path.join(h.dir, "SKILL.md");
@@ -200,6 +229,30 @@ describe("undecided asides return to the prompt once", () => {
 			job.resolve("done");
 		});
 
+		it("when Esc comes after the last message, while a session_stop hook keeps the run open", async () => {
+			const hook = await heldHook("session_stop");
+			const { finish } = await working();
+			await ask(draft);
+			finish();
+			await hook.entered;
+			const sent = vi.spyOn(h.session, "prompt");
+			await pressEsc();
+			hook.release();
+			await idle();
+			expect(h.mode.composer.text()).toBe(returned);
+			expect(sent).not.toHaveBeenCalled();
+
+			// The next run neither returns nor sends them again, and its own asides go to the agent.
+			h.mode.composer.setText("");
+			const next = await working();
+			await ask("", ["third aside"]);
+			next.finish();
+			await h.term.waitFor(() => sent.mock.calls.length === 2);
+			await h.term.settle();
+			expect(sent.mock.calls.map(([text]) => text)).toEqual(["Long task", "third aside"]);
+			expect(h.mode.composer.text()).toBe("");
+		});
+
 		it.each(["stopped", "refused"])("when the turn being prepared is %s", async how => {
 			const setup = heldSetup();
 			const prompted = h.session.prompt("Long task").catch(() => {});
@@ -264,6 +317,127 @@ describe("undecided asides return to the prompt once", () => {
 			await h.term.settle();
 			expect(h.mode.composer.text()).toBe(joined("do this too", draft));
 		});
+	});
+
+	it("once when a job started by the hook resumes the run after Esc", async () => {
+		const hook = await heldHook("session_stop");
+		const { finish } = await working();
+		await ask("my draft");
+		finish();
+		await hook.entered;
+		const job = Promise.withResolvers<string>();
+		jobs.register("bash", "build", () => job.promise, { ownerId: "Main" });
+		const sent = vi.spyOn(h.session, "prompt");
+		await pressEsc();
+		hook.release();
+		await h.term.waitFor(() => !h.session.isStreaming && h.session.wakeSources !== undefined);
+		await h.term.settle();
+		expect(h.session.isRunActive).toBe(true);
+		expect(h.mode.composer.text()).toBe(joined("first aside", "second aside", "my draft"));
+
+		// The job's result still wakes the agent, and an aside sent to that turn is not a stopped one.
+		const next = Promise.withResolvers<MockResponse>();
+		mainReply = next.promise;
+		job.resolve("done");
+		await h.term.waitFor(() => h.session.agent.state.isStreaming);
+		await ask("my draft", ["third aside"]);
+		mainReply = undefined;
+		next.resolve({ content: ["Done."] });
+		await h.term.waitFor(() => sent.mock.calls.length === 1);
+		await h.term.settle();
+		expect(sent.mock.calls.map(([text]) => text)).toEqual(["third aside"]);
+		expect(h.mode.composer.text()).toBe("my draft");
+	});
+
+	it("when Esc cancels the compaction after the last message", async () => {
+		const hook = await heldHook("session_before_compact");
+		const reply = Promise.withResolvers<MockResponse>();
+		mainReply = reply.promise;
+		void h.session.prompt("Long task").catch(() => {});
+		await h.term.waitFor(() => h.session.isRunActive);
+		await ask("my draft");
+		reply.resolve({ content: ["Done."], usage: { input: 199_000, output: 10, totalTokens: 199_010 } });
+		await hook.entered;
+		const sent = vi.spyOn(h.session, "prompt");
+		const cancel = vi.spyOn(h.session, "abortCompaction");
+		h.term.press("escape");
+		await h.term.waitFor(() => cancel.mock.calls.length > 0);
+		hook.release();
+		await idle();
+		expect(h.mode.composer.text()).toBe(joined("first aside", "second aside", "my draft"));
+		expect(sent).not.toHaveBeenCalled();
+	});
+
+	it("when a fork from a message stops a run past its last message", async () => {
+		await h.session.sessionManager.ensureOnDisk();
+		const hook = await heldHook("session_stop");
+		const { finish } = await working();
+		await ask("my draft");
+		finish();
+		await hook.entered;
+		const sent = vi.spyOn(h.session, "prompt");
+		const abort = vi.spyOn(h.session, "abort");
+		const left = h.session.sessionManager.getSessionId();
+		const user = h.session.messages.find(message => message.role === "user")!;
+		const forking = new SelectorController(h.mode).runTurnAction("fork", { role: "user", at: user.timestamp });
+		await h.term.waitFor(() => abort.mock.calls.length > 0);
+		hook.release();
+		await forking;
+		await idle();
+		expect(h.session.sessionManager.getSessionId()).not.toBe(left);
+		expect(h.mode.composer.text()).toBe(joined("first aside", "second aside", "my draft"));
+		expect(sent).not.toHaveBeenCalled();
+	});
+
+	it("but stay with the turn whose setup they were sent in, once it starts", async () => {
+		const setup = heldSetup();
+		const reply = Promise.withResolvers<MockResponse>();
+		mainReply = reply.promise;
+		void h.session.prompt("Long task").catch(() => {});
+		await setup.entered();
+		await ask("my draft");
+		const sent = vi.spyOn(h.session, "prompt");
+		setup.answer("test-key");
+		await h.term.waitFor(() => h.session.isRunActive);
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe("my draft");
+		mainReply = undefined;
+		reply.resolve({ content: ["Done."] });
+		await h.term.waitFor(() => sent.mock.calls.length === 2);
+		await h.term.settle();
+		expect(sent.mock.calls.map(([text]) => text)).toEqual(["first aside", "second aside"]);
+		expect(h.mode.composer.text()).toBe("my draft");
+	});
+
+	it("but go to the agent when a slow session_stop hook ends without Esc", async () => {
+		const hook = await heldHook("session_stop");
+		const { finish } = await working();
+		await ask("my draft");
+		finish();
+		await hook.entered;
+		const sent = vi.spyOn(h.session, "prompt");
+		hook.release();
+		await h.term.waitFor(() => sent.mock.calls.length === 2);
+		await h.term.settle();
+		expect(sent.mock.calls.map(([text]) => text)).toEqual(["first aside", "second aside"]);
+		expect(h.mode.composer.text()).toBe("my draft");
+	});
+
+	it("but go to the agent when the stop only hurried a queued message along", async () => {
+		await working();
+		await ask("my draft");
+		await h.session.steer("Do this now");
+		const next = Promise.withResolvers<MockResponse>();
+		mainReply = next.promise;
+		await h.session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true });
+		await h.term.waitFor(() => h.session.agent.state.isStreaming);
+		const sent = vi.spyOn(h.session, "prompt");
+		mainReply = undefined;
+		next.resolve({ content: ["Done."] });
+		await h.term.waitFor(() => sent.mock.calls.length === 2);
+		await h.term.settle();
+		expect(sent.mock.calls.map(([text]) => text)).toEqual(["first aside", "second aside"]);
+		expect(h.mode.composer.text()).toBe("my draft");
 	});
 
 	it("for the first of two with the same text, when only its request is refused", async () => {

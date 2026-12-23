@@ -127,6 +127,8 @@ interface BtwSpan {
 	record: BtwHistoryRecord | undefined;
 	/** A turn of the topic is starting or answering; new messages queue. */
 	answering: boolean;
+	/** Opened while main's turn was still in its setup, before its run. */
+	beforeRun: boolean;
 	/** The message `#start` is in flight for: a hand-back waits for it, so that message keeps its place. */
 	starting?: BtwSpanMessage;
 	readonly queue: BtwSpanMessage[];
@@ -472,6 +474,7 @@ export class BtwController {
 			if (this.#span && this.#heldAside) this.#dropAside(this.#heldAside);
 			this.#span = {
 				sessionId,
+				beforeRun: !this.ctx.session.isRunActive,
 				record: undefined,
 				answering: false,
 				queue: [],
@@ -574,8 +577,15 @@ export class BtwController {
 		return returned;
 	}
 
-	/** Main started a run: a span left by a run that ended without `agent_end` (a transition) is handed back as stopped. */
+	/**
+	 * Main started a run: a span opened during its setup goes on with it; one left by a run that ended without
+	 * `agent_end` (a transition) is handed back as stopped.
+	 */
 	beginWorkingRun(): void {
+		if (this.#span?.beforeRun) {
+			this.#span.beforeRun = false;
+			return;
+		}
 		this.endWorkingSpan("stopped");
 	}
 

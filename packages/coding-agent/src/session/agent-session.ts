@@ -1506,6 +1506,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  completions may wake the session again. Separate from the suppression latch, which
 	 *  still holds the user's own queued follow-up until they resume deliberately. */
 	#turnSettledSinceUserInterrupt = false;
+	/** See {@link stoppedByUser}. */
+	#runStoppedByUser = false;
 	#queuedMessageDrainScheduled = false;
 	/** A single model-only notebook reminder queued for the current prompt generation. */
 	#experimentalContextNotesReminder: { prompt: string; generation: number } | undefined;
@@ -4739,12 +4741,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#agentInitiatedTurnsSuppressed(): boolean {
 		if (this.#projectMoveInput || this.#clientBridge?.deferAgentInitiatedTurns) return true;
-		return this.stoppedByUser;
+		return this.#advisors.autoResumeSuppressed && !this.#turnSettledSinceUserInterrupt;
 	}
 
-	/** A user interrupt stopped the latest run, even one whose last message had ended normally (a paused run). */
+	/**
+	 * A user interrupt stopped the latest run, at any point before it closed, and neither the user nor a new
+	 * model loop has resumed work since. Unlike {@link #agentInitiatedTurnsSuppressed}, this includes a stop after
+	 * the last message had settled, when background results may still wake the session.
+	 */
 	get stoppedByUser(): boolean {
-		return this.#advisors.autoResumeSuppressed && !this.#turnSettledSinceUserInterrupt;
+		return this.#runStoppedByUser && this.#advisors.autoResumeSuppressed;
 	}
 
 	/**
@@ -6147,6 +6153,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// so every subscriber sees it before the next loop.
 			if (this.#loopEnd) this.#pauseLoop(this.#loopEnd);
 			this.#loopEnd = undefined;
+			this.#runStoppedByUser = false;
 			this.#openRun();
 			this.#runEpoch++;
 			this.#maintenance.noteTurnStarted();
@@ -15227,7 +15234,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptDropped = handler;
 	}
 
-	/** Install the host hook called once a turn of any origin settled without a run open or another turn starting.
+	/** Install the host hook called once a turn of any origin settled without a run open or another turn in flight.
 	 *  Its prompt, when reported, came first ({@link setPromptDropped}); its sender sees the outcome after. */
 	setTurnDropped(handler: (() => void) | undefined): void {
 		this.#turnDropped = handler;
@@ -15295,6 +15302,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const pausedRun = this.#runActive && !this.isStreaming;
 		if (userInterrupt && (this.isStreaming || this.agent.hasQueuedMessages() || pausedRun)) {
 			this.#advisors.autoResumeSuppressed = true;
+			// An interrupt that sends queued input redirects the run instead of stopping it.
+			this.#runStoppedByUser = this.#runActive && !options?.deliverQueuedMessages;
 			// The post-turn unwind (`isStreaming` without a live loop) already settled its turn.
 			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || pausedRun) {
 				this.#turnSettledSinceUserInterrupt = false;

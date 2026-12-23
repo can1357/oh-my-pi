@@ -1237,6 +1237,8 @@ export class InputController {
 			const viewSession = this.ctx.viewSession;
 			let aborted = false;
 			if (viewSession.isCompacting || this.ctx.session.isBackgroundCompacting) {
+				// No model loop goes on after it: the run may end here, and must not send its unjudged asides.
+				if (!this.ctx.session.state.isStreaming) this.ctx.returnAsides();
 				safeAbort("compaction", () => viewSession.abortCompaction());
 				aborted = true;
 			}

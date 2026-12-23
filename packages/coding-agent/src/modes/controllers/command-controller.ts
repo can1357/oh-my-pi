@@ -1584,7 +1584,10 @@ export class CommandController {
 
 		// An in-place fork moves this process onto the new file; a running turn
 		// would finish there and leave the original transcript cut mid-turn.
-		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
+		if (this.ctx.session.isStreaming) {
+			this.ctx.returnAsides();
+			await this.ctx.session.abort();
+		}
 		this.ctx.clearWorking();
 
 		// After a `/fork`, the current session ID is changed to the forked one,

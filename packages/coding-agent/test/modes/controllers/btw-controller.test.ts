@@ -1478,7 +1478,11 @@ describe("BtwController while working", () => {
 
 	it("drops a span left by a run that ended without agent_end: the next run's message opens a new topic", async () => {
 		const turn = vi.fn(async (_args: SpanTurnArgs) => reply("Fine."));
-		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const session = fakeSession(turn as unknown as Turn, {
+			prompt: mainPrompt(),
+			isStreaming: true,
+			isRunActive: true,
+		});
 		const ctx = makeCtx(session);
 		Object.assign(ctx, { composer: fakeComposer() });
 		const controller = track(new BtwController(ctx));

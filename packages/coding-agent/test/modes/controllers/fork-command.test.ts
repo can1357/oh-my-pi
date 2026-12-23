@@ -92,6 +92,7 @@ function createContext(options: ContextOptions = {}) {
 			getConfigFiles: () => options.configFiles ?? [],
 		},
 		clearWorking: vi.fn(() => false),
+		returnAsides: () => [],
 		statusLine: { refresh: vi.fn() },
 		present: vi.fn(),
 		showStatus: vi.fn(),

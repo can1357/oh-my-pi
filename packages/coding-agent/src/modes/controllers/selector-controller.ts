@@ -2026,7 +2026,10 @@ export class SelectorController {
 	/** Fork from here: the session moves onto a new file holding the conversation up to `entryId`. */
 	async #forkAt(entryId: string): Promise<void> {
 		// An entry fork requires an idle session; stop the running turn first.
-		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
+		if (this.ctx.session.isStreaming) {
+			this.ctx.returnAsides();
+			await this.ctx.session.abort();
+		}
 		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;
 		// The fork keeps a prefix of the history on screen: drop only what it leaves out, as a rewind does.
 		const shown = this.ctx.transcriptMessages();
