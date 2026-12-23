@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { createNativeJudge } from "@oh-my-pi/pi-ai/judgment";
+import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
@@ -41,6 +42,17 @@ import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings"
 import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { saveEnv } from "./helpers/t-coding-agen-41";
+
+/** With either half of these set, Vertex rows are addressable and the catalog skips its URL check. */
+const VERTEX_ENV = [
+	"GOOGLE_CLOUD_PROJECT",
+	"GCP_PROJECT",
+	"GCLOUD_PROJECT",
+	"GOOGLE_VERTEX_LOCATION",
+	"GOOGLE_CLOUD_LOCATION",
+	"VERTEX_LOCATION",
+];
 
 type Json = Record<string, unknown>;
 interface FetchCall {
@@ -779,6 +791,92 @@ describe("ModelRegistry runtime discovery", () => {
 			"acct-lent": { serviceTiers: ["priority", "ultrafast"] },
 		});
 		expect(auth(fetch.to(CODEX_MODELS)).filter(header => header === "Bearer lent-codex")).toHaveLength(1);
+	});
+
+	describe("with an extension hook that breaks on models listed for a stored account", () => {
+		const sourceId = "ext://acme-breaking";
+		const login = (accountId: string) => ({
+			type: "oauth" as const,
+			access: `${accountId}-access`,
+			refresh: `${accountId}-refresh`,
+			expires: Date.now() + 3_600_000,
+			accountId,
+		});
+		const codexRoutes = () =>
+			routes({
+				[`${CODEX_MODELS}*`]: {
+					models: [
+						{
+							slug: "gpt-6.1-sol",
+							display_name: "gpt-6.1-sol",
+							context_window: 272_000,
+							supported_in_api: true,
+							input_modalities: ["text"],
+						},
+					],
+				},
+			});
+		let broken: boolean;
+
+		/** A registry whose `acme` hook returns a baseUrl that is no string for account-tagged rows while `broken`. */
+		async function breakingRegistry(fetch: RoutedFetch): Promise<ModelRegistry> {
+			for (const key of VERTEX_ENV) delete process.env[key];
+			broken = true;
+			await authStorage.credentials.set("acme", login("acme-account"));
+			await authStorage.credentials.set("openai-codex", login("acct-first"));
+			const registry = newRegistry(fetch);
+			registry.registerProvider(
+				"acme",
+				{
+					baseUrl: "http://127.0.0.1:9/v1",
+					api: "openai-completions",
+					models: [{ id: "chat" }] as never,
+					oauth: {
+						name: "Acme",
+						login: async () => "unused",
+						modifyModels: models =>
+							models.map(model => (broken && model.accountAccess ? { ...model, baseUrl: 5 as never } : model)),
+					},
+				},
+				sourceId,
+			);
+			return registry;
+		}
+
+		let restoreVertexEnv: () => void;
+		beforeEach(() => {
+			restoreVertexEnv = saveEnv(VERTEX_ENV);
+		});
+		afterEach(() => {
+			unregisterOAuthProvider("acme");
+			restoreVertexEnv();
+		});
+
+		test("the account coverage check reports the failure instead of raising it uncaught", async () => {
+			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const registry = await breakingRegistry(codexRoutes());
+			await registry.refresh("online").catch(() => {});
+			await Bun.sleep(0);
+			expect(warn.mock.calls.map(([message]) => message)).toContain("Discovery account coverage check failed");
+
+			broken = false;
+			expect(registry.find("openai-codex", "gpt-6.1-sol")?.accountAccess).toHaveProperty("acct-first");
+		});
+
+		test("a disposed registry no longer discovers models for added accounts", async () => {
+			const fetch = codexRoutes();
+			const registry = await breakingRegistry(fetch);
+			broken = false;
+			await registry.refresh("online");
+			await Bun.sleep(0);
+			const before = fetch.to(CODEX_MODELS).length;
+			expect(before).toBeGreaterThan(0);
+
+			registry.dispose();
+			await authStorage.credentials.set("openai-codex", [login("acct-first"), login("acct-second")]);
+			await Bun.sleep(20);
+			expect(fetch.to(CODEX_MODELS)).toHaveLength(before);
+		});
 	});
 
 	test("configured discovery suppresses built-in special OAuth discovery", async () => {
