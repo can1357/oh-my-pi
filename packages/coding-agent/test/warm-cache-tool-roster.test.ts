@@ -564,10 +564,8 @@ describe("tool roster changes against a warm prompt cache", () => {
 		});
 	});
 
-	it.each([
-		["Anthropic tool controls", { supportsMidConversationToolChanges: true }],
-		["OpenAI additional_tools", { supportsAdditionalTools: true }],
-	] as const)("carries a held tool addition through %s while the prompt stays held", async (_label, compat) => {
+	it("carries a held tool addition through OpenAI additional_tools while the prompt stays held", async () => {
+		const compat = { supportsAdditionalTools: true };
 		const harness = await firstTurn();
 		const model = harness.session.agent.state.model!;
 		// The catalog endpoint, as additional_tools carry requires.
@@ -666,6 +664,40 @@ describe("tool roster changes against a warm prompt cache", () => {
 		await harness.session.prompt("second");
 
 		expect(notices(harness).at(-1)).toMatchObject({ details: { changed: ["bash"] } });
+	});
+	/** A session on a model with Anthropic tool controls, after its first turn with `tools`. */
+	async function anthropicFirstTurn(tools: string[]) {
+		const harness = fixture();
+		const model = harness.session.agent.state.model!;
+		harness.session.agent.setModel({
+			...model,
+			compat: { ...model.compat, supportsMidConversationToolChanges: true },
+		} as typeof model);
+		await roster(harness, tools);
+		await harness.session.prompt("first");
+		return harness;
+	}
+
+	it("holds a tool the head never declared on Anthropic tool controls, where declaring it loses the cache", async () => {
+		const harness = await anthropicFirstTurn(READ);
+		await roster(harness);
+		await harness.session.prompt("second");
+
+		expect(harness.wireTools[1]).toEqual(READ);
+		expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
+		expect(requestText(harness)).toContain(ADDED_NOTICE);
+	});
+
+	it("carries a withdrawn tool and its return through Anthropic tool controls", async () => {
+		const harness = await anthropicFirstTurn(BOTH);
+		await roster(harness, READ);
+		await harness.session.prompt("second");
+		await roster(harness);
+		await harness.session.prompt("third");
+
+		expect(harness.wireTools.slice(1)).toEqual([READ, BOTH]);
+		expect(harness.systemPrompts[2]).toEqual(harness.systemPrompts[0]);
+		expect(notices(harness)).toHaveLength(0);
 	});
 
 	it("holds only a refresh that changes the head, and lets one changed back go", async () => {
@@ -974,15 +1006,16 @@ describe("tool roster changes against a warm prompt cache", () => {
 	});
 
 	it.each([
-		["a persistent cache folds it at once", PERSISTENT_MODEL, BOTH],
-		["a lifetime cache holds it", FIRST_MODEL, READ],
-	] as const)("on a warm model a roster change: %s", async (_label, model, declared) => {
+		["persistent", PERSISTENT_MODEL],
+		["lifetime", FIRST_MODEL],
+	] as const)("holds a roster change on a warm %s cache", async (_label, model) => {
 		const harness = await firstTurn({ model });
 
 		await roster(harness);
 		await harness.session.prompt("second");
 
-		expect(harness.wireTools[1]).toEqual(declared);
+		expect(harness.wireTools[1]).toEqual(READ);
+		expect(requestText(harness)).toContain(ADDED_NOTICE);
 	});
 
 	it("moves no other model's sent-form epoch on a round trip to a second model", async () => {

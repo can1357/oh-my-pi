@@ -647,6 +647,9 @@ function copyPresetModelRoles(roles: unknown, target: Record<string, string | nu
 	}
 }
 
+/** What moved a setting's effective value (see {@link Settings.changeOrigin}). */
+export type SettingChangeOrigin = "write" | "reload";
+
 /** Receives the setting whose effective value changed (see {@link Settings.onEffectiveChange}). */
 type SettingChangeListener = (setting: AnySetting) => void;
 
@@ -1581,10 +1584,27 @@ export class Settings {
 	 */
 	#fireChangesSince(previous: readonly unknown[]): void {
 		const settings = allSettings();
-		for (let i = 0; i < previous.length; i++) {
-			const setting = settings[i];
-			if (!settingValuesEqual(setting.get(this), previous[i])) this.#notifyChange(setting);
+		const nested = this.#notifyingReload;
+		this.#notifyingReload = true;
+		try {
+			for (let i = 0; i < previous.length; i++) {
+				const setting = settings[i];
+				if (!settingValuesEqual(setting.get(this), previous[i])) this.#notifyChange(setting);
+			}
+		} finally {
+			this.#notifyingReload = nested;
 		}
+	}
+
+	#notifyingReload = false;
+
+	/**
+	 * Where the change being notified came from; meaningful only inside a synchronous
+	 * {@link onEffectiveChange} listener. `reload`: layers re-read as a whole (config files edited by
+	 * anyone, a project re-scope). `write`: one setting written through this instance or a parent.
+	 */
+	get changeOrigin(): SettingChangeOrigin {
+		return this.#notifyingReload || this.#parent?.changeOrigin === "reload" ? "reload" : "write";
 	}
 
 	/**

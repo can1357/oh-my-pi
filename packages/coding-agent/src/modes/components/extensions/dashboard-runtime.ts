@@ -27,7 +27,7 @@ export function createExtensionDashboardRuntime(options: {
 	/** The session's credentials, for the same MCP discovery decisions startup makes. */
 	authStorage?: AuthStorage;
 	eventBus?: EventBus;
-	onMcpToolsChanged?: (tools: CustomTool[]) => Promise<void> | void;
+	onMcpToolsChanged?: (tools: CustomTool[], options?: { userServers?: readonly string[] }) => Promise<void> | void;
 	browserMcpFilterEnabled?: () => boolean;
 }): ExtensionDashboardRuntime {
 	const {

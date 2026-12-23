@@ -708,6 +708,7 @@ import {
 	type HeadFold,
 	type PersistedHead,
 	type PersistedHeadData,
+	securityKey,
 	persistedHeadOf,
 	SessionTools,
 	type SessionToolsHost,
@@ -2985,7 +2986,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			reconcileBuiltinTools: async () => {
 				if (this.restrictToolNames) return;
 				try {
-					await this.reconcileBuiltinTools();
+					await this.reconcileBuiltinTools({ userInitiated: true });
 				} catch (error) {
 					this.emitNotice("error", `Prewalk: failed to update the todo tool: ${error}`, "prewalk");
 				}
@@ -3499,7 +3500,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			forcedSeq: () => this.#forcedHeadSeq,
 			headFoldAllowed: (modelKey, foldedAtSeq) =>
 				foldedAtSeq < this.#forcedHeadSeq ||
-				this.#promptCachePersistentFor(modelKey) ||
 				(!this.#promptCacheWarmFor(modelKey) && !this.#promptCacheBeingWritten(modelKey)),
 			onHeadFolded: fold => this.#onHeadFolded(fold),
 			persistedHead: model => this.#persistedHeadFor(model),
@@ -4258,9 +4258,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (next.enabled !== previous.enabled) this.setAdvisorEnabled(next.enabled);
 			else if (this.isAdvisorEnabled()) this.setAdvisorEnabled(true);
 		});
-		cfgExternalThinking.listen(this, async () => {
+		cfgExternalThinking.listen(this, async (_enabled, _previous, origin) => {
 			try {
-				await this.#tools.reconcileThinkTool();
+				await this.#tools.reconcileThinkTool({ userInitiated: origin === "write" && this.#agentKind === "main" });
 			} catch (error) {
 				this.emitNotice("error", `Failed to apply external thinking: ${error}`);
 			}
@@ -8135,16 +8135,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether `modelKey`'s model keeps its prompt cache without a lifetime: holding a change would wait
-	 * for a cold cache that never comes, so its head changes always fold at once.
-	 */
-	#promptCachePersistentFor(modelKey: string): boolean {
-		const [provider = "", modelId = ""] = modelKey.split("\u0000");
-		const model = this.#modelRegistry.find(provider, modelId);
-		return model !== undefined && isPromptCachePersistent(model);
-	}
-
-	/**
 	 * Whether a request to `modelKey`'s model still awaits its reply, which writes the cache under the
 	 * head it captured. Not during the first request of a transcript without replies: tools and
 	 * MCP servers arriving at startup may still fold into the next request, which rewrites little more
@@ -8247,6 +8237,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			systemPrompt: [...fold.systemPrompt],
 			wire: fold.wire,
 			parameterHashes: fold.parameterHashes,
+			security: securityKey(this.settings),
 		};
 		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
 	}
@@ -9924,7 +9915,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * SDK runs it whenever a gating setting changes; other runtime owners may call it
 	 * after changing an input the gate reads.
 	 */
-	reconcileBuiltinTools(options?: { refreshPrompt?: boolean }): Promise<void> {
+	reconcileBuiltinTools(options?: { refreshPrompt?: boolean; userInitiated?: boolean }): Promise<void> {
 		return this.#tools.reconcileBuiltinTools(options);
 	}
 
@@ -10060,9 +10051,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * (goal mode, the `/guided-goal` interview) whose tools the next request must declare: like entering
 	 * plan or vibe mode it is a forced event, so the head folds even while the prompt cache is warm.
 	 */
-	setActiveToolsByName(toolNames: string[], options?: { modeSwitch?: boolean }): Promise<void> {
+	setActiveToolsByName(
+		toolNames: string[],
+		options?: { modeSwitch?: boolean; userSelected?: readonly string[] },
+	): Promise<void> {
 		if (options?.modeSwitch) this.#forceHeadEvent();
-		return this.#tools.setActiveToolsByName(toolNames);
+		return this.#tools.setActiveToolsByName(toolNames, options);
 	}
 
 	/** Restores an exact top-level versus tool command partition. */
@@ -10171,8 +10165,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Replaces connected MCP tools, enabling new names without changing existing selections. */
-	refreshMCPTools(mcpTools: CustomTool[]): Promise<void> {
-		return this.#tools.refreshMCPTools(mcpTools);
+	refreshMCPTools(mcpTools: CustomTool[], options?: { userServers?: readonly string[] }): Promise<void> {
+		return this.#tools.refreshMCPTools(mcpTools, options);
 	}
 
 	/**

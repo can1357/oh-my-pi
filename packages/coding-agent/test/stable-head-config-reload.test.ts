@@ -10,6 +10,9 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgFindEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { YAML } from "bun";
+import { MCPCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/mcp-command-controller";
+import { getMCPConfigPath, getProjectDir, setProjectDir } from "@oh-my-pi/pi-utils";
+import { createInteractiveModeContext, createMcpManagerStub } from "./helpers/interactive-mode-context";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 function bundled(provider: "anthropic" | "openai-codex" | "openai", id: string): Model {
@@ -251,6 +254,37 @@ describe("config file edits under a running session", () => {
 		await session.refreshMCPTools([mcpTool("background"), mcpTool("slow")]);
 		await session.prompt("fourth");
 		expect(sent.at(-1)!.toolNames).toContain("mcp__slow_lookup");
+	});
+
+	it("declares a user server revealed by removing the project server of the same name", async () => {
+		const { session, sent } = await start(CODEX);
+		await session.setActiveToolsByName(["read"]);
+		await session.newSession();
+		await session.prompt("fresh");
+		const original = getProjectDir();
+		const dir = kits[0]!.dir.path();
+		try {
+			setProjectDir(dir);
+			await Bun.write(
+				getMCPConfigPath("project", dir),
+				JSON.stringify({ mcpServers: { docs: { command: "project-docs" } } }),
+			);
+			const manager = createMcpManagerStub({
+				getServerConfig: name => (name === "docs" ? { type: "stdio", command: "user-docs" } : undefined),
+				getTools: () => [mcpTool("docs")],
+			});
+			const controller = new MCPCommandController(
+				createInteractiveModeContext({
+					session: { refreshMCPTools: session.refreshMCPTools.bind(session) },
+					mcpManager: manager,
+				}),
+			);
+			await controller.handle("/mcp remove docs --scope project");
+			await session.prompt("after removal");
+			expect(sent.at(-1)!.toolNames).toContain("mcp__docs_lookup");
+		} finally {
+			setProjectDir(original);
+		}
 	});
 
 	it("forgets a pending server when the transcript changes", async () => {

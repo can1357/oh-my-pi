@@ -103,7 +103,7 @@ describe("/mcp reload picks up external mcp.json edits", () => {
 		expect(mcpManager.disconnectAll).toHaveBeenCalledTimes(1);
 		expect(setMCPPromptCommands).toHaveBeenCalledWith([]);
 		expect(mcpManager.discoverAndConnect).toHaveBeenCalledTimes(1);
-		expect(refreshMCPTools).toHaveBeenCalledWith([]);
+		expect(refreshMCPTools).toHaveBeenCalledWith([], { userServers: [] });
 		expect(discoveredCommands).toContain("new-cmd");
 		expect(discoveredCommands).not.toContain("old-cmd");
 	});

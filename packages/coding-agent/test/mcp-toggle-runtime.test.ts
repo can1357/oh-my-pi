@@ -21,7 +21,7 @@ test.each([false, true])("toggles a live server and refreshes session tools (ena
 	const loadConfigs = mock(async (_cwd: string, _options: unknown) => ({ configs, sources: {}, exaApiKeys: [] }));
 	const connectServers = mock(async (_configs: unknown) => ({ errors: new Map() }));
 	const disconnectServer = mock(async (_name: string) => {});
-	const refreshMCPTools = mock((_tools: CustomTool[]) => {});
+	const refreshMCPTools = mock((_tools: CustomTool[], _options?: { userServers?: readonly string[] }) => {});
 	await applyMcpToggleRuntime({
 		name: "github",
 		enabled,
@@ -39,7 +39,7 @@ test.each([false, true])("toggles a live server and refreshes session tools (ena
 	expect(disconnectServer.mock.calls).toEqual(enabled ? [] : [["github"]]);
 	expect(connectServers.mock.calls.map(([servers]) => servers)).toEqual(enabled ? [configs] : []);
 	expect(loadConfigs.mock.calls).toEqual(enabled ? [["/tmp/project", discovery]] : []);
-	expect(refreshMCPTools.mock.calls).toEqual([[tools]]);
+	expect(refreshMCPTools.mock.calls).toEqual([enabled ? [tools, { userServers: ["github"] }] : [tools]]);
 });
 
 test("does not connect a requested server excluded by discovery", async () => {
