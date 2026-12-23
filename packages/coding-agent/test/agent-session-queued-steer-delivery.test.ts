@@ -195,6 +195,30 @@ describe("AgentSession queued steer delivery", () => {
 		);
 	}
 
+	it("only attaches a delivery callback when queued input needs thinking changes", async () => {
+		const { session } = createSession([]);
+		cfgMagicKeywordsEnabled.set(session.settings, true);
+		cfgMagicKeyword.chillax.set(session.settings, true);
+		const prepare = session.agent.prepareQueuedMessages!;
+		const signal = new AbortController().signal;
+		const message = (content: string): AgentMessage => ({
+			role: "custom",
+			customType: COLLAB_PROMPT_TYPE,
+			content,
+			display: true,
+			attribution: "user",
+			timestamp: Date.now(),
+		});
+
+		const ordinary = await prepare([message("continue")], signal, "steering");
+		expect(ordinary?.onDelivered).toBeUndefined();
+		const chillax = await prepare([message("chillax")], signal, "steering");
+		expect(chillax?.onDelivered).toBeDefined();
+		cfgMagicKeyword.chillax.set(session.settings, false);
+		const disabled = await prepare([message("chillax")], signal, "steering");
+		expect(disabled?.onDelivered).toBeUndefined();
+	});
+
 	function pauseCollabPreparation(target: AgentSession, text: string) {
 		const prepare = target.agent.prepareQueuedMessages;
 		if (!prepare) throw new Error("Expected queued message preparation");
@@ -450,7 +474,6 @@ describe("AgentSession queued steer delivery", () => {
 				label: "Pause",
 				description: "Wait for the queued steer",
 				parameters: schema,
-				concurrency: "exclusive",
 				interruptible: false,
 				async execute(_id, params) {
 					started.resolve();

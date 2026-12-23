@@ -12036,6 +12036,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					queue === "steering" ? "ultrathink-only" : "classify",
 				)
 			: undefined;
+		// The delivery callback re-gates the request, so queued input that cannot change thinking or effort carries none.
+		const needsDelivery =
+			commitThinking !== undefined ||
+			prepared.onDelivered !== undefined ||
+			(this.#magicKeywordEnabled("chillax") && containsMagicKeyword(promptText, "chillax"));
 		return {
 			commit: () => {
 				const additional = prepared.commit();
@@ -12050,12 +12055,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#promptPreludes.set(notice, false);
 				return [...additional, notice];
 			},
-			onDelivered: (deliverySignal, batch) => {
-				prepared.onDelivered?.(deliverySignal, batch);
-				if (this.#models.applyChillax(promptText) || !commitThinking) return;
-				if (!forceUltrathink && batch && this.#ultrathinkDeliveryBatches.has(batch)) return;
-				if (commitThinking(deliverySignal) && forceUltrathink && batch) this.#ultrathinkDeliveryBatches.add(batch);
-			},
+			onDelivered: needsDelivery
+				? (deliverySignal, batch) => {
+						prepared.onDelivered?.(deliverySignal, batch);
+						if (this.#models.applyChillax(promptText) || !commitThinking) return;
+						if (!forceUltrathink && batch && this.#ultrathinkDeliveryBatches.has(batch)) return;
+						if (commitThinking(deliverySignal) && forceUltrathink && batch)
+							this.#ultrathinkDeliveryBatches.add(batch);
+					}
+				: undefined,
 		};
 	}
 
