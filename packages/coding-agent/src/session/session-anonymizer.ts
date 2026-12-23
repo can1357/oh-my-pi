@@ -95,7 +95,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"liveSteered",
 		"userInitiated",
 		"credentialId",
-		"gatewayCredential",
+		"viaGateway",
 		"isError",
 		"useless",
 		"noop",

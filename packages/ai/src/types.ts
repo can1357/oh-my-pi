@@ -1927,8 +1927,11 @@ export interface AssistantMessage {
 	model: string;
 	/** Stored credential row that produced this turn; absent for external or unknown keys. */
 	credentialId?: number;
-	/** `credentialId` names a row in the auth gateway that served this turn, not in this process's store. */
-	gatewayCredential?: true;
+	/**
+	 * An auth gateway served this turn on an account of its own. `credentialId` is then the gateway's
+	 * row or this process's login to the gateway, never a local account that was spent.
+	 */
+	viaGateway?: true;
 	contextSnapshot?: ContextSnapshot;
 	retryRecovery?: AssistantRetryRecovery;
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one

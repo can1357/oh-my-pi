@@ -154,7 +154,12 @@ describe("credential pins", () => {
 		if (sticky === "account-b") expect(active?.lastUsedAtMs).toBe(pinTime + Math.max(0, delta));
 	});
 
-	test("a turn served through a gateway is not credited to a local account with the same row id", async () => {
+	test.each([
+		// The gateway's row id collides with the local account's.
+		{ bearer: "a configured token", oauth: false },
+		// The local login to the gateway replaces the gateway's row id on the message.
+		{ bearer: "a stored OAuth login", oauth: true },
+	])("a turn served through a gateway with $bearer is not credited to a local account", async ({ oauth }) => {
 		await storage.credentials.set("corp", mintOAuthCredential("local"));
 		const [local] = storage.credentials.list("corp");
 		const settings = Settings.isolated({ "compaction.enabled": false });
@@ -165,7 +170,11 @@ describe("credential pins", () => {
 			fetch() {
 				// The provider leaves the roster while its request is in flight.
 				registry.unregisterProvider("corp");
-				const message = { ...assistantMessage("corp", Date.now()), model: "m", credentialId: local?.id };
+				const message = {
+					...assistantMessage("corp", Date.now()),
+					model: "m",
+					credentialId: oauth ? 17 : local?.id,
+				};
 				return new Response(
 					`data: ${JSON.stringify({ type: "done", reason: "stop", message })}\n\ndata: [DONE]\n\n`,
 					{
@@ -176,7 +185,9 @@ describe("credential pins", () => {
 		});
 		registry.registerProvider("corp", {
 			baseUrl: `http://127.0.0.1:${gateway.port}`,
-			apiKey: "gateway-token",
+			...(oauth
+				? { oauth: { name: "Corp", login: async () => "", getApiKey: credentials => credentials.access } }
+				: { apiKey: "gateway-token" }),
 			api: "openai-completions",
 			transport: "pi-native",
 			models: [
@@ -196,7 +207,7 @@ describe("credential pins", () => {
 		const observe = vi.spyOn(storage.usage, "observe");
 		const session = new AgentSession({
 			agent: new Agent({
-				getApiKey: () => "gateway-token",
+				getApiKey: target => (oauth ? registry.resolver(target) : "gateway-token"),
 				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 			}),
 			sessionManager: SessionManager.inMemory(),
@@ -206,6 +217,7 @@ describe("credential pins", () => {
 		try {
 			await session.prompt("hi");
 			await session.waitForIdle();
+			expect(session.messages.at(-1)).toMatchObject({ role: "assistant", credentialId: local?.id });
 			expect(observe.mock.calls.map(([entry]) => [entry.provider, entry.credentialId])).toEqual([
 				["corp", undefined],
 			]);
