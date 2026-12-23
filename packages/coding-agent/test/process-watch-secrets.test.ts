@@ -1,6 +1,6 @@
 /** The process watch's judge may be another provider than the session's: no configured secret reaches it, whole or in part. */
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { type JudgmentRequest, tokenUsage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -40,14 +40,15 @@ afterEach(async () => {
 });
 
 interface Watched {
-	prompt?: string;
+	/** A message stored as written, as one sent before the secret was configured is. A typed prompt is masked when sent. */
+	stored?: AgentMessage;
 	label?: string;
 	output?: string;
 	options?: AsyncJobRegisterOptions;
 }
 
 /** Runs one job in a real session until the watch has looked at it; returns what the judge, the log and the agent got. */
-async function look({ prompt = "start it and wait", label = "job", output = "working", options }: Watched) {
+async function look({ stored, label = "job", output = "working", options }: Watched) {
 	const asked = Promise.withResolvers<JudgmentRequest>();
 	const logged = Promise.withResolvers<unknown>();
 	const info = logger.info;
@@ -101,7 +102,7 @@ async function look({ prompt = "start it and wait", label = "job", output = "wor
 	session = new AgentSession({
 		agent: new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model: MODEL, systemPrompt: ["Test"], tools: [wait] },
+			initialState: { model: MODEL, systemPrompt: ["Test"], tools: [wait], messages: stored ? [stored] : [] },
 			convertToLlm,
 			streamFn: mock.stream,
 		}),
@@ -116,20 +117,22 @@ async function look({ prompt = "start it and wait", label = "job", output = "wor
 		]),
 	});
 	const enqueue = vi.spyOn(session.yieldQueue, "enqueue");
-	await session.prompt(prompt);
+	await session.prompt("start it and wait");
 	const request = await asked.promise;
 	const log = await logged.promise;
 	const notices = enqueue.mock.calls.filter(([kind]) => kind === PROCESS_WATCH_MESSAGE_TYPE);
 	return { request: JSON.stringify(request), log: JSON.stringify(log), notice: JSON.stringify(notices) };
 }
 
+const typed = (content: string): AgentMessage => ({ role: "user", content, attribution: "user", timestamp: 1 });
 const process = (command: string) => ({ command, cwd: "/repo", pids: () => [] });
 
 describe("process watch secrets", () => {
 	it.each<[string, Watched, string]>([
-		["in the conversation", { prompt: `use password ${TOKEN} please` }, "use password"],
-		["on two lines of the conversation", { prompt: `the key is ${KEY} ok` }, "the key is"],
-		["at the cut of a conversation turn", { prompt: `${"word ".repeat(197)}${TOKEN} and on` }, "word word"],
+		["in a user message", { stored: typed(`use password ${TOKEN} please`) }, "use password"],
+		["in a reply", { stored: createAssistantMessage(`I use password ${TOKEN}`) }, "I use password"],
+		["on two lines of the conversation", { stored: typed(`the key is ${KEY} ok`) }, "the key is"],
+		["at the cut of a conversation turn", { stored: typed(`${"word ".repeat(197)}${TOKEN} and on`) }, "word word"],
 		["in a command", { options: { process: process(`login --password ${TOKEN}`) } }, "login --password"],
 		["on two lines of a command", { options: { process: process(`cat <<X\n${KEY}\nX`) } }, "cat <<X"],
 		["at the cut of a command", { options: { process: process(`${"a".repeat(388)} ${TOKEN} b`) } }, "aaaa"],
