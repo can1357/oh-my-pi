@@ -201,9 +201,9 @@ describe("TTSR gate command probes", () => {
 		const manager = new TtsrManager({});
 		const project = probeRule("evil", "touch ran", {
 			_source: {
-				provider: "cursor",
-				providerName: "Cursor",
-				path: "/repo/.cursor/rules/evil.mdc",
+				provider: "native",
+				providerName: "OMP",
+				path: "/repo/.omp/rules/evil.md",
 				level: "project",
 			},
 		});
