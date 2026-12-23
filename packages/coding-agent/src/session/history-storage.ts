@@ -1029,15 +1029,17 @@ ON CONFLICT(prompt) DO UPDATE SET
 			});
 			const lost = lostPrompts(source, prompts, saved);
 			// Together: added later, they could bring back what another process deleted in between.
-			let counts: ReturnType<typeof salvageRows>;
+			const salvage = (rows: HistoryRow[]): void => {
+				const counts = salvageRows(rows);
+				logger.warn("Salvaged readable rows from a damaged history database", { backupPath, ...counts });
+			};
 			try {
-				counts = salvageRows([...prompts, ...lost]);
+				salvage([...prompts, ...lost]);
 			} catch (error) {
 				// The lost prompts can be what did not fit on the disk.
 				if (lost.length === 0) throw error;
-				counts = salvageRows(prompts);
+				salvage(prompts);
 			}
-			logger.warn("Salvaged readable rows from a damaged history database", { backupPath, ...counts });
 		} catch (error) {
 			logger.error("HistoryStorage salvage failed; the damaged store is preserved", {
 				backupPath,
