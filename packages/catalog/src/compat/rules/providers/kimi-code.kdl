@@ -2,6 +2,7 @@
 
 provider "kimi-code" {
 	default-model "kimi-for-coding"
+	native-tool-calls #true
 	dynamic-models-authoritative #true
 	// KIMI_API_KEY sits on the provider (not inside `discovery`) so runtime
 	// credential resolution and usage probing see it; discovery still inherits

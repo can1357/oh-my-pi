@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { createNativeJudge } from "@oh-my-pi/pi-ai/judgment";
+import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
@@ -41,6 +42,17 @@ import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings"
 import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { saveEnv } from "./helpers/t-coding-agen-41";
+
+/** With either half of these set, Vertex rows are addressable and the catalog skips its URL check. */
+const VERTEX_ENV = [
+	"GOOGLE_CLOUD_PROJECT",
+	"GCP_PROJECT",
+	"GCLOUD_PROJECT",
+	"GOOGLE_VERTEX_LOCATION",
+	"GOOGLE_CLOUD_LOCATION",
+	"VERTEX_LOCATION",
+];
 
 type Json = Record<string, unknown>;
 interface FetchCall {
@@ -779,6 +791,92 @@ describe("ModelRegistry runtime discovery", () => {
 			"acct-lent": { serviceTiers: ["priority", "ultrafast"] },
 		});
 		expect(auth(fetch.to(CODEX_MODELS)).filter(header => header === "Bearer lent-codex")).toHaveLength(1);
+	});
+
+	describe("with an extension hook that breaks on models listed for a stored account", () => {
+		const sourceId = "ext://acme-breaking";
+		const login = (accountId: string) => ({
+			type: "oauth" as const,
+			access: `${accountId}-access`,
+			refresh: `${accountId}-refresh`,
+			expires: Date.now() + 3_600_000,
+			accountId,
+		});
+		const codexRoutes = () =>
+			routes({
+				[`${CODEX_MODELS}*`]: {
+					models: [
+						{
+							slug: "gpt-6.1-sol",
+							display_name: "gpt-6.1-sol",
+							context_window: 272_000,
+							supported_in_api: true,
+							input_modalities: ["text"],
+						},
+					],
+				},
+			});
+		let broken: boolean;
+
+		/** A registry whose `acme` hook returns a baseUrl that is no string for account-tagged rows while `broken`. */
+		async function breakingRegistry(fetch: RoutedFetch): Promise<ModelRegistry> {
+			for (const key of VERTEX_ENV) delete process.env[key];
+			broken = true;
+			await authStorage.credentials.set("acme", login("acme-account"));
+			await authStorage.credentials.set("openai-codex", login("acct-first"));
+			const registry = newRegistry(fetch);
+			registry.registerProvider(
+				"acme",
+				{
+					baseUrl: "http://127.0.0.1:9/v1",
+					api: "openai-completions",
+					models: [{ id: "chat" }] as never,
+					oauth: {
+						name: "Acme",
+						login: async () => "unused",
+						modifyModels: models =>
+							models.map(model => (broken && model.accountAccess ? { ...model, baseUrl: 5 as never } : model)),
+					},
+				},
+				sourceId,
+			);
+			return registry;
+		}
+
+		let restoreVertexEnv: () => void;
+		beforeEach(() => {
+			restoreVertexEnv = saveEnv(VERTEX_ENV);
+		});
+		afterEach(() => {
+			unregisterOAuthProvider("acme");
+			restoreVertexEnv();
+		});
+
+		test("the account coverage check reports the failure instead of raising it uncaught", async () => {
+			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const registry = await breakingRegistry(codexRoutes());
+			await registry.refresh("online").catch(() => {});
+			await Bun.sleep(0);
+			expect(warn.mock.calls.map(([message]) => message)).toContain("Discovery account coverage check failed");
+
+			broken = false;
+			expect(registry.find("openai-codex", "gpt-6.1-sol")?.accountAccess).toHaveProperty("acct-first");
+		});
+
+		test("a disposed registry no longer discovers models for added accounts", async () => {
+			const fetch = codexRoutes();
+			const registry = await breakingRegistry(fetch);
+			broken = false;
+			await registry.refresh("online");
+			await Bun.sleep(0);
+			const before = fetch.to(CODEX_MODELS).length;
+			expect(before).toBeGreaterThan(0);
+
+			registry.dispose();
+			await authStorage.credentials.set("openai-codex", [login("acct-first"), login("acct-second")]);
+			await Bun.sleep(20);
+			expect(fetch.to(CODEX_MODELS)).toHaveLength(before);
+		});
 	});
 
 	test("configured discovery suppresses built-in special OAuth discovery", async () => {
@@ -2419,6 +2517,62 @@ describe("ModelRegistry runtime discovery", () => {
 			compat: { supportsReasoningEffort: true },
 		});
 		expect(await sentReasoningEffort(advertised!, { reasoning: Effort.High })).toBe("high");
+	});
+
+	test.each(["openai-models-list", "proxy"] as const)(
+		"%s discovery sends both minimal and max when a custom route advertises them",
+		async type => {
+			const levels = ["max", "low", "none", "minimal", "high"];
+			const [flat, nested] = await discoverRows(
+				[
+					{ id: "acme-flat", supported_reasoning_levels: levels, default_reasoning_level: "minimal" },
+					{ id: "acme-nested", reasoning: { supported_efforts: levels, default_effort: "minimal" } },
+				],
+				type,
+			);
+
+			for (const model of [flat, nested]) {
+				expect(model.thinking).toMatchObject({
+					efforts: [Effort.Minimal, Effort.Low, Effort.High, Effort.Max],
+					defaultLevel: Effort.Minimal,
+				});
+				expect(await sentReasoningEffort(model, { reasoning: Effort.Minimal }, true)).toBe("minimal");
+				expect(await sentReasoningEffort(model, { reasoning: Effort.Max }, true)).toBe("max");
+				expect(await sentReasoningEffort(model, { disableReasoning: true })).toBe("none");
+			}
+		},
+	);
+
+	test("discovery respects model-specific minimal support across GPT generations", async () => {
+		const [classic, ...restricted] = await discoverRows(
+			["gpt-5.1", "gpt-5.2", "gpt-5.4", "gpt-5.6", "openai/gpt-6.1-sol"].map(id => ({
+				id,
+				supported_reasoning_levels: ["minimal", "low", "high"],
+				default_reasoning_level: "minimal",
+				reasoning_effort_map: { medium: "minimal" },
+			})),
+		);
+		expect(classic.thinking?.defaultLevel).toBe(Effort.Minimal);
+		expect(await sentReasoningEffort(classic, { reasoning: Effort.Minimal }, true)).toBe("minimal");
+		expect(restricted).toHaveLength(4);
+		for (const model of restricted) {
+			expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
+			expect(model.thinking?.defaultLevel).not.toBe(Effort.Minimal);
+			expect(model.thinking?.effortMap?.medium).toBeUndefined();
+			expect(await sentReasoningEffort(model, { reasoning: Effort.Minimal }, true)).toBe("low");
+		}
+	});
+
+	test("discovery only maps requests to efforts advertised by the route", async () => {
+		const [model] = await discoverRows([
+			{
+				id: "acme-limited",
+				supported_reasoning_levels: ["low", "high"],
+				reasoning_effort_map: { medium: "max", xhigh: "high" },
+			},
+		]);
+		expect(model.thinking?.effortMap).toEqual({ xhigh: "high" });
+		expect(await sentReasoningEffort(model, { reasoning: Effort.Medium }, true)).not.toBe("max");
 	});
 
 	test("openai-models-list discovery reads advertised reasoning ladders from the reasoning object shape", async () => {
