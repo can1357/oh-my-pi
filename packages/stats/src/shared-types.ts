@@ -29,7 +29,8 @@ export interface AggregatedStats {
 	 * Cache reads ÷ (uncached input + cache reads) (0-1). Cache writes are excluded,
 	 * so this is not the share of all prompt tokens served from cache; use
 	 * {@link totalCacheWriteTokens} to derive that. The status line's `cache_hit`
-	 * segment includes writes and reads lower when there are any.
+	 * segment counts cache writes in its denominator, so it shows a lower rate when
+	 * there are any.
 	 */
 	cacheRate: number;
 	/**
