@@ -100,66 +100,93 @@ it.skipIf(process.platform !== "linux")(
 	},
 	30_000,
 );
-it.skipIf(process.platform !== "linux")(
-	"dispose never kills a replacement for a tracked process or revisits retired identities",
-	async () => {
-		const daemon = await IsolatedDaemon.create();
-		let old: Bun.Subprocess | undefined;
-		let replacement: Bun.Subprocess | undefined;
-		try {
-			old = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 60_000)"], {
-				stdio: ["ignore", "ignore", "ignore"],
-			});
-			replacement = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 60_000)"], {
-				stdio: ["ignore", "ignore", "ignore"],
-			});
-			const oldPid = old.pid;
-			const replacementPid = replacement.pid;
-			const fromPid = Process.fromPid.bind(Process);
-			let tracked: Process | null = null;
-			let recycled = false;
-			using _pin = spyOn(Process, "fromPid").mockImplementation(pid => {
-				if (pid !== oldPid) return fromPid(pid);
-				if (recycled) return fromPid(replacementPid);
-				tracked = fromPid(pid);
-				return tracked;
-			});
-			daemon.track(oldPid, process.pid);
-			old.kill("SIGKILL");
-			await old.exited;
-			recycled = true;
-			const kill = process.kill.bind(process);
-			let numericSignals = 0;
-			using _kill = spyOn(process, "kill").mockImplementation((pid, signal) => {
-				if (pid === oldPid) {
-					numericSignals++;
-					return kill(replacementPid, signal);
+for (const retrack of ["repeated tracking", "shutdown probe"] as const) {
+	it.skipIf(process.platform !== "linux")(
+		`dispose never kills a replacement through ${retrack} or revisits retired identities`,
+		async () => {
+			const daemon = await IsolatedDaemon.create();
+			let old: Bun.Subprocess | undefined;
+			let replacement: Bun.Subprocess | undefined;
+			try {
+				old = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 60_000)"], {
+					stdio: ["ignore", "ignore", "ignore"],
+				});
+				replacement = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 60_000)"], {
+					stdio: ["ignore", "ignore", "ignore"],
+				});
+				if (retrack === "shutdown probe") {
+					daemon.track((await daemonClients.daemonClient()).welcome.daemon.pid);
 				}
-				return kill(pid, signal);
-			});
-			const status = Process.prototype.status;
-			let trackedChecks = 0;
-			using _status = spyOn(Process.prototype, "status").mockImplementation(function (this: Process) {
-				if (this === tracked) trackedChecks++;
-				return status.call(this);
-			});
-			await daemon.dispose();
-			const firstChecks = trackedChecks;
-			expect(firstChecks).toBeGreaterThan(0);
-			await daemon.dispose();
-			expect(fromPid(replacementPid)?.status()).toBe(ProcessStatus.Running);
-			expect(numericSignals).toBe(0);
-			expect(trackedChecks).toBe(firstChecks);
-		} finally {
-			old?.kill("SIGKILL");
-			replacement?.kill("SIGKILL");
-			await old?.exited;
-			await replacement?.exited;
-			await daemon.dispose();
-		}
-	},
-	30_000,
-);
+				const oldPid = old.pid;
+				const replacementPid = replacement.pid;
+				const fromPid = Process.fromPid.bind(Process);
+				let tracked: Process | null = null;
+				let recycled = false;
+				using _pin = spyOn(Process, "fromPid").mockImplementation(pid => {
+					if (pid !== oldPid) return fromPid(pid);
+					if (recycled) return fromPid(replacementPid);
+					tracked = fromPid(pid);
+					return tracked;
+				});
+				daemon.track(oldPid, process.pid);
+				old.kill("SIGKILL");
+				await old.exited;
+				recycled = true;
+				if (retrack === "repeated tracking") daemon.track(oldPid);
+				const probeDaemon = daemonClients.probeDaemon;
+				let probed = false;
+				using _probe = spyOn(daemonClients, "probeDaemon").mockImplementationOnce(async options => {
+					const probe = await probeDaemon(options);
+					if (retrack === "shutdown probe") {
+						if (!probe) throw new Error("The shutdown probe did not reach the real daemon");
+						probed = true;
+						probe.welcome.daemon.pid = oldPid;
+					}
+					return probe;
+				});
+				const kill = process.kill.bind(process);
+				let numericSignals = 0;
+				using _kill = spyOn(process, "kill").mockImplementation((pid, signal) => {
+					if (pid === oldPid) {
+						numericSignals++;
+						return kill(replacementPid, signal);
+					}
+					return kill(pid, signal);
+				});
+				const status = Process.prototype.status;
+				let trackedChecks = 0;
+				using _status = spyOn(Process.prototype, "status").mockImplementation(function (this: Process) {
+					if (this === tracked) trackedChecks++;
+					return status.call(this);
+				});
+				const signal = Process.prototype.signal;
+				let signaledReplacement = false;
+				using _signal = spyOn(Process.prototype, "signal").mockImplementation(function (this: Process, value) {
+					const delivered = signal.call(this, value);
+					if (this.pid === replacementPid && delivered) signaledReplacement = true;
+					return delivered;
+				});
+				await daemon.dispose();
+				if (signaledReplacement) await replacement.exited;
+				const firstChecks = trackedChecks;
+				expect(fromPid(replacementPid)?.status()).toBe(ProcessStatus.Running);
+				expect(firstChecks).toBeGreaterThan(0);
+				expect(probed).toBe(retrack === "shutdown probe");
+				await daemon.dispose();
+				expect(fromPid(replacementPid)?.status()).toBe(ProcessStatus.Running);
+				expect(numericSignals).toBe(0);
+				expect(trackedChecks).toBe(firstChecks);
+			} finally {
+				old?.kill("SIGKILL");
+				replacement?.kill("SIGKILL");
+				await old?.exited;
+				await replacement?.exited;
+				await daemon.dispose();
+			}
+		},
+		30_000,
+	);
+}
 
 for (const phase of ["environment read", "signal"] as const) {
 	it.skipIf(process.platform !== "linux")(

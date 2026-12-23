@@ -108,7 +108,7 @@ export class IsolatedDaemon {
 	/** Processes to kill on teardown if they are still alive (daemon, units). */
 	track(...pids: number[]): void {
 		for (const pid of pids) {
-			if (pid === process.pid) continue;
+			if (pid === process.pid || this.#tracked.has(pid)) continue;
 			const target = Process.fromPid(pid);
 			if (target && target.status() === "running") this.#tracked.set(pid, target);
 		}
