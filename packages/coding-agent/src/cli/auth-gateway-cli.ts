@@ -411,6 +411,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// discovery skips disabled providers too.
 	let registry = createGatewayModelRegistry(storage, settings);
 	let index = indexModelsByRequestId([], new Set());
+	let routedProviders = new Set<string>();
 	// Rebuild the served catalog (a `registry.refresh()` pass, then re-index
 	// against the current credential set). Credential-triggered rebuilds force
 	// `online` discovery: an account added to or removed from an
@@ -419,6 +420,8 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// default `online-if-uncached` pass would skip the fetch and miss the change
 	// for up to a cache TTL. Periodic rebuilds stay cached.
 	const rebuildCatalog = createSerializedRebuilder(async force => {
+		// Before the refresh, so a failed one waits for the next change or periodic pass.
+		routedProviders = gatewayRoutableProviders(storage, settings);
 		await registry.refresh(force ? "online" : "online-if-uncached");
 		index = indexModelsByRequestId(
 			gatewayRoutableModels(registry),
@@ -492,7 +495,11 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	const credentialSync = setInterval(() => {
 		void (async () => {
 			try {
-				if (await storage.credentials.poll()) await rebuildCatalog(true);
+				const changed = await storage.credentials.poll();
+				// The poll does not see a login that an extension's credential source lends or withdraws.
+				if (changed || !Bun.deepEquals(gatewayRoutableProviders(storage, settings), routedProviders)) {
+					await rebuildCatalog(true);
+				}
 			} catch (error) {
 				logger.warn("auth-gateway credential sync failed", {
 					error: error instanceof Error ? error.message : String(error),

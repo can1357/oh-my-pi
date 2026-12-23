@@ -178,6 +178,40 @@ test("the broker drops an extension's usage hook when another extension takes ov
 	}
 });
 
+test("the broker neither runs nor sends a command an extension gives as its usage key", async () => {
+	using dir = TempDir.createSync("omp-broker-usage-command-");
+	const [extension, ran, probed] = [dir.join("command.ts"), dir.join("ran"), dir.join("probed")];
+	// A built-in id: the offline refresh of the trial catalog reads its key.
+	await Bun.write(
+		extension,
+		`import * as fs from "node:fs";
+export default pi => pi.registerProvider("litellm", {
+	baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", models: [{ id: "chat" }],
+	apiKey: ${JSON.stringify(`!echo run >> ${ran}; echo key`)},
+	usage: { id: "litellm", fetchUsage: async ({ credential }) => {
+		fs.appendFileSync(${JSON.stringify(probed)}, (credential.apiKey ?? credential.accessToken) + "\\n");
+		return null;
+	} },
+});\n`,
+	);
+	const storage = await AuthStorage.create(":memory:");
+	try {
+		await loadBrokerExtensionProviders(Settings.isolated(), { extensions: [extension], noExtensions: true }, storage);
+		await storage.usage.reports();
+		await storage.credentials.set("litellm", {
+			type: "oauth",
+			access: "stored-token",
+			refresh: "stored-refresh",
+			expires: Date.now() + 3_600_000,
+		});
+		await storage.usage.reports();
+		expect(await fs.readFile(probed, "utf8")).toBe("stored-token\n");
+		expect(await Bun.file(ran).exists()).toBe(false);
+	} finally {
+		storage.close();
+	}
+});
+
 test("the gateway serves the rest beside a provider that lists a model it cannot build", async () => {
 	using dir = TempDir.createSync("omp-gateway-listing-");
 	const listing = dir.join("listing.ts");

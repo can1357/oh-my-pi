@@ -11,6 +11,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { logger } from "@oh-my-pi/pi-utils";
 import { ModelRegistry, type ProviderConfigInput } from "./model-registry";
+import { isCommandConfigValue, resolveConfigValue } from "./resolve-config-value";
 import type { Settings } from "./settings";
 
 interface ProviderRegistration {
@@ -70,6 +71,8 @@ async function tryRegistrations(
 			settings,
 			fetch: () => Promise.reject(new Error("no requests in a trial")),
 		});
+		// The offline refresh reads the providers' keys, and a trial runs no `!command`.
+		storage.keys.setResolver(async key => (isCommandConfigValue(key) ? "trial" : resolveConfigValue(key)));
 		for (const { name, config, sourceId } of registrations) {
 			// A credential source starts listing logins once registered.
 			registry.registerProvider(

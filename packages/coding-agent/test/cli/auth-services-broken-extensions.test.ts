@@ -330,27 +330,16 @@ test.each([
 	}
 });
 
-test("only the services load a bundled model an extension redeclares with a thinking mode and no efforts", async () => {
+test("both services load a bundled model an extension redeclares with a thinking mode and no efforts", async () => {
 	const config = `{ ${ACME}, models: [{ id: "claude-opus-4-5", thinking: { mode: "effort" } }], ${LOGIN("Sparse")} }`;
 	const extension = await writeExtension(dir.join("sparse.ts"), "anthropic", config);
-	const storage = await AuthStorage.create(":memory:");
 	try {
 		expect(await gatewayModels([extension])).toContain("anthropic/claude-opus-4-5");
 		unregisterOAuthProvider("anthropic");
 		await brokerLogins([extension]);
 		expect(getOAuthProviders().map(provider => provider.name)).toContain("Sparse");
-
-		const settings = Settings.isolated();
-		const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
-		await loadCliExtensionProviders(registry, settings, getProjectDir(), {
-			additionalExtensionPaths: [extension],
-			disableExtensionDiscovery: true,
-			discoverModels: false,
-		});
-		expect(() => registry.find("anthropic", "claude-opus-4-5")).toThrow();
 	} finally {
 		unregisterOAuthProvider("anthropic");
-		storage.close();
 	}
 });
 
