@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Frontier chart price axes are labeled "List $/M (3:1 blend)" so the blended list price is no longer mistaken for the subscription cost ([#22685](https://github.com/can1357/oh-my-pi/issues/22685), [#23124](https://github.com/can1357/oh-my-pi/pull/23124) by [@PohpeDJH](https://github.com/PohpeDJH)).
 ### Added
 
 - Automatic handoffs between turns can reuse the conversation's warm cache on providers that opt in with `"handoff-session": "live"` ([#23945](https://github.com/can1357/oh-my-pi/issues/23945)).

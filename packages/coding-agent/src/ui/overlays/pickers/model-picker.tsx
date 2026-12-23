@@ -683,7 +683,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 								frontier="up-left"
 								xLog
 								xUnit="$"
-								xLabel="$/M"
+								xLabel="List $/M (3:1 blend)"
 								yLabel="Int"
 								points={() => frontierChart().points}
 								selected={() => {
