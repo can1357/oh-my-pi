@@ -4,7 +4,10 @@
 use std::{
 	ffi::OsStr,
 	fs,
-	os::unix::ffi::{OsStrExt as _, OsStringExt as _},
+	os::unix::{
+		ffi::{OsStrExt as _, OsStringExt as _},
+		fs::symlink,
+	},
 	path::{Path, PathBuf},
 	process::Command,
 	thread,
@@ -394,6 +397,54 @@ fn an_install_after_the_spare_started_reaches_the_next_program() {
 	write(&site_path, "sitecustomize.py", "print('customized')\n");
 	let (outcome, _) = run(&warm, &python, Path::new("/"), &env, &pass);
 	assert_eq!(outcome.stdout, "customized\n");
+}
+
+/// A version manager's shim (mise) starts the interpreter the directory it
+/// starts in asks for: a spare for it, started elsewhere, would run another
+/// version. Such an interpreter reports an executable that is not the program
+/// the spawn named, here through `argv[0]`. A plain link still gets a spare.
+#[test]
+fn a_version_managers_shim_gets_no_spare() {
+	let Some(python) = python() else {
+		return;
+	};
+	let _spares = SPARES.lock();
+	let dir = tempfile::tempdir().unwrap();
+	let env = env(&[]);
+	let spawner = spawner(true);
+	let link = |name: &str| {
+		let bin = dir.path().join(name);
+		fs::create_dir(&bin).unwrap();
+		let link = bin.join("python3");
+		symlink(OsStr::from_bytes(&python), &link).unwrap();
+		BString::from(link.as_os_str().as_bytes())
+	};
+	let chosen = write(dir.path(), "python3", "");
+	let chosen = chosen.to_str().unwrap();
+
+	let (direct, shim) = (link("direct"), link("shim"));
+	run(&spawner, &direct, dir.path(), &env, &Case { args: &["-c", "pass"], ..Case::default() });
+	let of = |path: &BString| ready_spares().iter().any(|(_, key)| key.path == *path);
+	let deadline = Instant::now() + Duration::from_secs(30);
+	while !of(&direct) {
+		assert!(Instant::now() < deadline, "no spare for a link to an interpreter");
+		thread::sleep(Duration::from_millis(10));
+	}
+
+	let case = Case { argv0: Some(chosen), args: &["-c", "pass"], ..Case::default() };
+	let refused = || {
+		super::POOL
+			.lock()
+			.broken
+			.iter()
+			.any(|(path, _)| *path == shim)
+	};
+	while !refused() {
+		run(&spawner, &shim, dir.path(), &env, &case);
+		assert!(!of(&shim), "a spare for a shim became ready");
+		assert!(Instant::now() < deadline, "the shim is still tried");
+		thread::sleep(Duration::from_millis(10));
+	}
 }
 
 /// Options split as the interpreter's parser splits them, and the command
