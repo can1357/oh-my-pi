@@ -300,6 +300,30 @@ test.each([
 	expect(await brokerLogins([extension])).toContain(PROVIDER);
 });
 
+test("a session registers a provider whose rule both services skip", async () => {
+	const extension = await writeExtension(dir.join("rule.ts"), "anthropic", `{ ${BAD_PRICES}, ${LOGIN("Rule")} }`);
+	const names = () => getOAuthProviders().map(provider => provider.name);
+	const storage = await AuthStorage.create(":memory:");
+	try {
+		await brokerLogins([extension]);
+		await gatewayModels([extension]);
+		expect(names()).not.toContain("Rule");
+
+		const settings = Settings.isolated();
+		const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+		await loadCliExtensionProviders(registry, settings, getProjectDir(), {
+			additionalExtensionPaths: [extension],
+			disableExtensionDiscovery: true,
+			discoverModels: false,
+		});
+		expect(names()).toContain("Rule");
+	} finally {
+		setRuntimeProviderRule("anthropic", undefined);
+		unregisterOAuthProvider("anthropic");
+		storage.close();
+	}
+});
+
 test("the gateway serves a declared model whose optional fields are null", async () => {
 	const nulls = `{ ${ACME}, models: [{ id: "chat", name: null, baseUrl: null, input: null, cost: null }], fetchDynamicModels: async () => [] }`;
 	const extension = await writeExtension(dir.join("nulls.ts"), "acme-nulls", nulls);

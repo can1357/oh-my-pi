@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import { AuthStorage, getOAuthProviders } from "@oh-my-pi/pi-ai";
 import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
-import { TempDir, getProjectDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { loadBrokerExtensionProviders } from "../../src/cli/auth-broker-cli";
 import {
 	createGatewayModelRegistry,
@@ -11,9 +11,6 @@ import {
 	indexModelsByRequestId,
 	resolveGatewayModel,
 } from "../../src/cli/auth-gateway-cli";
-import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
-import { ModelRegistry } from "../../src/config/model-registry";
-import { loadCliExtensionProviders } from "../../src/sdk";
 import { Settings } from "../../src/config/settings";
 
 const PROVIDER = "acme-login";
@@ -168,37 +165,6 @@ test("the broker drops an extension's usage hook when another extension takes ov
 		await loadBrokerExtensionProviders(settings, { extensions: [first, second], noExtensions: true }, storage);
 		expect(storage.usage.providerFor(PROVIDER)).toBeUndefined();
 	} finally {
-		storage.close();
-	}
-});
-
-test("a session registers a provider whose rule both services skip", async () => {
-	using dir = TempDir.createSync("omp-session-rule-");
-	const extension = dir.join("rule.ts");
-	const rules = `{ "cost-patch": { "effective-rates": "2026-01-01" } }`;
-	await Bun.write(
-		extension,
-		`export default pi => pi.registerProvider("anthropic", { rules: ${rules}, oauth: { name: "Rule login", login: async () => { throw new Error("unused"); } } });\n`,
-	);
-	const flags = { extensions: [extension], noExtensions: true };
-	const names = () => getOAuthProviders().map(provider => provider.name);
-	const storage = await AuthStorage.create(":memory:");
-	try {
-		const settings = Settings.isolated();
-		await loadBrokerExtensionProviders(settings, flags);
-		await createGatewayModelRegistry(storage, settings, flags);
-		expect(names()).not.toContain("Rule login");
-
-		const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
-		await loadCliExtensionProviders(registry, settings, getProjectDir(), {
-			additionalExtensionPaths: [extension],
-			disableExtensionDiscovery: true,
-			discoverModels: false,
-		});
-		expect(names()).toContain("Rule login");
-	} finally {
-		setRuntimeProviderRule("anthropic", undefined);
-		unregisterOAuthProvider("anthropic");
 		storage.close();
 	}
 });
