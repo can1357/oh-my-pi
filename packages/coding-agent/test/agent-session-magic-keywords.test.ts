@@ -101,7 +101,8 @@ describe("AgentSession magic keyword settings", () => {
 			details: { sender: "guest-1" },
 			attribution: "user",
 		});
-		const messages = promptSpy.mock.calls[0]![0] as AgentMessage[];
+		const [messages] = promptSpy.mock.calls[0]!;
+		if (!Array.isArray(messages)) throw new Error("Expected the queued turn messages");
 		expect(noticeTypes(messages)).toEqual(["orchestrate-notice", "workflow-notice", COLLAB_PROMPT_MESSAGE_TYPE]);
 		expect(messages.at(-1)).toMatchObject({
 			content: "orchestrate workflowz review this",
