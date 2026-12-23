@@ -104,6 +104,8 @@ export type AgentSessionEvent =
 	| { type: "advisor_catchup_start"; advisors: string[] }
 	| { type: "advisor_catchup_end" }
 	| { type: "ttsr_triggered"; rules: Rule[] }
+	/** A TTSR rewind ended without its rerun (cancelled or skipped): the rewound request was the turn's last. */
+	| { type: "ttsr_rewind_cancelled" }
 	| { type: "todo_reminder"; todos: TodoItem[]; attempt: number; maxAttempts: number }
 	| { type: "todo_auto_clear" }
 	// The list was committed outside the native `todo` tool result path (eval cell, Cursor todo sync, `/todo`, RPC `set_todos`); live only, never persisted.

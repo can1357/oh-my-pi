@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a stream rule (TTSR) rewind dropping or splitting the turn's usage line; RPC clients get a new `ttsr_rewind_cancelled` event when a rewind does not rerun ([#21607](https://github.com/can1357/oh-my-pi/pull/21607) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

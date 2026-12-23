@@ -4528,6 +4528,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#ttsr.abortPending;
 	}
 
+	/** Timestamp of the reply a pending TTSR abort interrupted (the reply its rerun replaces). */
+	get ttsrAbortTarget(): number | undefined {
+		return this.#ttsr.abortTarget;
+	}
+
 	/** Whether an expected internal plan-mode abort is pending. Consumed by
 	 *  `#handleAgentEvent` to stamp `SILENT_ABORT_MARKER` on the next aborted
 	 *  assistant message_end; callers clear it in `finally`. */

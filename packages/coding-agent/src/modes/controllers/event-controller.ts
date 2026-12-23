@@ -89,7 +89,7 @@ import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../ut
 import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
-import { presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
+import { presentKeyedRow, presentUsageRow, recapBlock, turnUsageTarget } from "./event-blocks";
 import { usageMetrics } from "../../ui/overlays/panels/usage-row";
 import type { WaitRun } from "../../ui/tools/wait";
 import { StreamingRevealController } from "./streaming-reveal";
@@ -559,6 +559,10 @@ export class EventController {
 	// keeps working — the WeakSet makes the coalesced path speak each delta exactly
 	// once instead of twice.
 	#vocalizedMessageUpdates = new WeakSet<object>();
+	// Whether a pending TTSR rewind interrupted each aborted reply, decided as the session emits it: the session
+	// does not await the view, so by the time the serialized handler runs, a rerun may have cleared the pending
+	// rewind or a newer response may have set it.
+	readonly #rewoundAtEmit = new WeakMap<AgentMessage, boolean>();
 	/**
 	 * The newest standalone usage row's step and the signal that captions it (`display.stepSummaries`), set
 	 * where the row is presented and taken at `turn_end`.
@@ -652,6 +656,7 @@ export class EventController {
 			retry_fallback_applied: e => this.#handleRetryFallbackApplied(e),
 			retry_fallback_succeeded: async () => {},
 			ttsr_triggered: e => this.#handleTtsrTriggered(e),
+			ttsr_rewind_cancelled: async () => this.#turnUsage.settleRewound(),
 			todo_reminder: e => this.#handleTodoReminder(e),
 			todo_auto_clear: e => this.#handleTodoAutoClear(e),
 			// The panel refreshes itself: from `todo` and `eval` tool results, and directly on `/todo`.
@@ -1563,6 +1568,7 @@ export class EventController {
 	 * snapshot first so ordering is preserved.
 	 */
 	async dispatchSessionEvent(event: AgentSessionEvent, subscription?: { readonly live: boolean }): Promise<void> {
+		this.noteEmitted(this.ctx.viewSession, event);
 		if (event.type === "message_update") {
 			this.#enqueueMessageUpdate(event);
 			return;
@@ -1571,6 +1577,20 @@ export class EventController {
 			if (subscription && !subscription.live) return;
 			await this.handleEvent(event);
 		});
+	}
+
+	/**
+	 * Record, as `session` emits `event`, whether a pending TTSR rewind interrupted the reply it ends. Call it
+	 * synchronously from the session listener, before queueing the event behind in-flight handlers.
+	 */
+	noteEmitted(session: AgentViewSession, event: AgentSessionEvent): void {
+		if (
+			event.type === "message_end" &&
+			event.message.role === "assistant" &&
+			event.message.stopReason === "aborted"
+		) {
+			this.#rewoundAtEmit.set(event.message, session.isTtsrAbortPending);
+		}
 	}
 
 	/**
@@ -2336,8 +2356,8 @@ export class EventController {
 			this.#readToolCallArgs = anchors.readArgs;
 			this.#readToolCallAssistantComponents = anchors.readAssistants;
 		} else {
-			// An idle view hands no clock on to the next run, as an idle replay does.
-			anchors.turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
+			// An idle view hands no clock on to the next run, as an idle replay does; a pending rewind's rerun keeps it.
+			if (!this.ctx.viewSession.isTtsrAbortPending) anchors.turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
 			anchors.todo?.seal();
 		}
 		this.markBackgroundCalls(anchors.backgroundCallIds);
@@ -2759,7 +2779,7 @@ export class EventController {
 			} else {
 				// The turn ended without running these calls. What happens next
 				// decides whether their cards should vanish or stay:
-				//   • TTSR rewind — known NOW via `isTtsrAbortPending` — re-runs the
+				//   • TTSR rewind (known at emit time, see noteEmitted) re-runs the
 				//     turn and re-streams fresh cards, so retract the uncommitted
 				//     never-run cards here and swallow the synthetic completions
 				//     agent-loop emits for them, else the call renders twice (#6879).
@@ -2771,7 +2791,8 @@ export class EventController {
 				//     failure stays visible; `#handleAutoRetryStart` removes them only
 				//     if a retry actually supersedes them (Codex review on #6881).
 				const supersededByRewind =
-					this.ctx.streamingMessage.stopReason === "aborted" && this.ctx.viewSession.isTtsrAbortPending;
+					this.ctx.streamingMessage.stopReason === "aborted" &&
+					(this.#rewoundAtEmit.get(event.message) ?? this.ctx.viewSession.isTtsrAbortPending);
 				if (supersededByRewind) {
 					streaming.rewound.set(true);
 					for (const [toolCallId, tool] of Array.from(this.ctx.pendingTools.entries())) {
@@ -2813,7 +2834,12 @@ export class EventController {
 			}
 			const lastAssistant = lastPostToolAssistantComponent ?? streaming;
 			this.#lastAssistantComponent = lastAssistant;
-			const turnUsage = this.#turnUsage.add(event.message);
+			// A TTSR rewind re-runs the request: the turn goes on, so its usage carries into the
+			// rerun's tally instead of closing the turn on the rewound fragment.
+			const turnUsage = this.#turnUsage.add(
+				event.message,
+				streaming.rewound.peek() ? { target: turnUsageTarget(this.ctx, lastAssistant) } : undefined,
+			);
 			if (turnUsage) lastAssistant.turnUsage.set(turnUsage);
 			const request = assistantUsageIsBilled(event.message.usage)
 				? requestUsage(event.message, this.#turnUsage.startedAt, usageItems(settings))

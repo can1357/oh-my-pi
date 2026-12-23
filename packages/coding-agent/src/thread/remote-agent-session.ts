@@ -229,6 +229,7 @@ function emptyViewState(): SessionViewState {
 		isRetryRequestInFlight: false,
 		retryAttempt: 0,
 		isTtsrAbortPending: false,
+		ttsrAbortTarget: undefined,
 		hasInterruptibleInput: false,
 		autoResolvedThinkingLevel: undefined,
 		configuredThinkingLevel: undefined,
@@ -562,6 +563,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get isTtsrAbortPending(): boolean {
 		return this.#view.isTtsrAbortPending;
+	}
+
+	get ttsrAbortTarget(): number | undefined {
+		return this.#view.ttsrAbortTarget;
 	}
 
 	get hasInterruptibleInput(): boolean {

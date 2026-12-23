@@ -5035,6 +5035,29 @@ func (v TtsrTriggeredEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"ttsr_triggered"`, nil)
 }
 
+// A TTSR rewind ended without re-running the request (cancelled or skipped), so the rewound request was the last of its turn.
+type TtsrRewindCancelledEvent struct{}
+
+func (v *TtsrRewindCancelledEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "TtsrRewindCancelledEvent", v.decodeFrom)
+}
+
+func (v *TtsrRewindCancelledEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out TtsrRewindCancelledEvent
+	d := fieldDecoder{raw: raw, owner: "TtsrRewindCancelledEvent"}
+	d.constant("type", "ttsr_rewind_cancelled")
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v TtsrRewindCancelledEvent) MarshalJSON() ([]byte, error) {
+	type plain TtsrRewindCancelledEvent
+	return encodeObject(plain(v), `"type":"ttsr_rewind_cancelled"`, nil)
+}
+
 type TodoReminderEvent struct {
 	Todos       []TodoItem `json:"todos"`
 	Attempt     int64      `json:"attempt"`
@@ -5297,6 +5320,7 @@ func (AdvisorYieldedEvent) isRpcAgentEvent()         {}
 func (AdvisorCatchupStartEvent) isRpcAgentEvent()    {}
 func (AdvisorCatchupEndEvent) isRpcAgentEvent()      {}
 func (TtsrTriggeredEvent) isRpcAgentEvent()          {}
+func (TtsrRewindCancelledEvent) isRpcAgentEvent()    {}
 func (TodoReminderEvent) isRpcAgentEvent()           {}
 func (TodoAutoClearEvent) isRpcAgentEvent()          {}
 func (TodoUpdatedEvent) isRpcAgentEvent()            {}
@@ -5382,6 +5406,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[AdvisorCatchupEndEvent](raw)
 	case "ttsr_triggered":
 		value, err = decodeVariant[TtsrTriggeredEvent](raw)
+	case "ttsr_rewind_cancelled":
+		value, err = decodeVariant[TtsrRewindCancelledEvent](raw)
 	case "todo_reminder":
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
@@ -7655,6 +7681,7 @@ func (AdvisorYieldedEvent) isRpcNotification()          {}
 func (AdvisorCatchupStartEvent) isRpcNotification()     {}
 func (AdvisorCatchupEndEvent) isRpcNotification()       {}
 func (TtsrTriggeredEvent) isRpcNotification()           {}
+func (TtsrRewindCancelledEvent) isRpcNotification()     {}
 func (TodoReminderEvent) isRpcNotification()            {}
 func (TodoAutoClearEvent) isRpcNotification()           {}
 func (TodoUpdatedEvent) isRpcNotification()             {}
@@ -7781,6 +7808,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[AdvisorCatchupEndEvent](raw)
 	case "ttsr_triggered":
 		value, err = decodeVariant[TtsrTriggeredEvent](raw)
+	case "ttsr_rewind_cancelled":
+		value, err = decodeVariant[TtsrRewindCancelledEvent](raw)
 	case "todo_reminder":
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
@@ -7875,6 +7904,7 @@ func (AdvisorYieldedEvent) isRpcServerFrame()          {}
 func (AdvisorCatchupStartEvent) isRpcServerFrame()     {}
 func (AdvisorCatchupEndEvent) isRpcServerFrame()       {}
 func (TtsrTriggeredEvent) isRpcServerFrame()           {}
+func (TtsrRewindCancelledEvent) isRpcServerFrame()     {}
 func (TodoReminderEvent) isRpcServerFrame()            {}
 func (TodoAutoClearEvent) isRpcServerFrame()           {}
 func (TodoUpdatedEvent) isRpcServerFrame()             {}
@@ -8011,6 +8041,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[AdvisorCatchupEndEvent](raw)
 	case "ttsr_triggered":
 		value, err = decodeVariant[TtsrTriggeredEvent](raw)
+	case "ttsr_rewind_cancelled":
+		value, err = decodeVariant[TtsrRewindCancelledEvent](raw)
 	case "todo_reminder":
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":

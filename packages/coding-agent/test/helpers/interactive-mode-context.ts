@@ -149,6 +149,7 @@ export function createSessionStub(
 		hasPostPromptWork: false,
 		queuedMessageCount: 0,
 		isTtsrAbortPending: false,
+		ttsrAbortTarget: undefined,
 		retryAttempt: 0,
 		messages: [],
 		modelMentions: [],

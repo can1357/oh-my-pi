@@ -8,6 +8,7 @@ import type {
 	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type RichTextPart } from "@oh-my-pi/pi-wire";
 import type { BranchSummaryMessage, CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { OutputMeta } from "../../tools/output-meta-format";
@@ -58,6 +59,12 @@ export const DEFAULT_CUSTOM_MESSAGE_TYPE = "custom-message";
 
 /** Custom message carrying a coding request delegated by the live voice model. */
 export const LIVE_DELEGATION_MESSAGE_TYPE = "live-delegation";
+
+/**
+ * Hidden record, outside LLM context, that a TTSR rewind ended without its rerun: transcript replay closes the
+ * turn on the rewound reply there, as the live `ttsr_rewind_cancelled` event does.
+ */
+export const TTSR_REWIND_CANCELLED_MESSAGE_TYPE = "ttsr-rewind-cancelled";
 
 /** One finished turn of a live voice conversation; `assistant` is what the voice model said aloud. */
 export interface LiveTurn {
@@ -410,6 +417,24 @@ export function isUserTurnInitiator(message: CustomMessage): boolean {
 		((message.customType === COLLAB_PROMPT_MESSAGE_TYPE || message.customType === BTW_INJECT_MESSAGE_TYPE) &&
 			message.attribution === "user")
 	);
+}
+
+/**
+ * What `message`, saved after an aborted reply, says of whether a stream rule (TTSR) rewound that reply: true for
+ * the rewind's own reminder, undefined for a record to look past, false for any other (the turn ended there).
+ * Only the rewind's reminder carries `matched` without a `deliveryId`: a judged rule warning (`rules` only) or a
+ * deferred notice (`deliveryId`) can follow a reply the user aborted. Looked past are the interrupted calls'
+ * results, same-turn reminders, and rows outside the model's context or hidden records saved while the rerun
+ * waits (a voice turn, a background dispatch breadcrumb, a background job's result), but not a saved cancellation.
+ */
+export function ttsrRewindEvidence(message: AgentMessage): boolean | undefined {
+	if (message.role === "toolResult" || message.role === "developer") return undefined;
+	if (message.role !== "custom") return false;
+	if (message.customType === "ttsr-injection") {
+		return isRecord(message.details) && "matched" in message.details && !("deliveryId" in message.details);
+	}
+	if (message.customType === TTSR_REWIND_CANCELLED_MESSAGE_TYPE || isUserTurnInitiator(message)) return false;
+	return message.excludeFromContext === true || !message.display ? undefined : false;
 }
 
 /** Advisor note severities, weakest first; ranks severity thresholds such as `advisor.continueSeverity`. */
