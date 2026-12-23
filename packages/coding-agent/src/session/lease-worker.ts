@@ -33,11 +33,21 @@ function disconnect(error: unknown): void {
 	} satisfies LeaseWorkerEvent);
 }
 
-async function call(request: LeaseRequest): Promise<boolean | boolean[] | null | undefined> {
-	if (lost) throw new Error("Session lease daemon connection was lost");
-	if (!daemon) {
-		if (performance.now() < nextProbeAt) return null;
-		daemon = await probeDaemon({
+/** Tell the host one preamble step finished, so a waiting claim is given more time. */
+function stepDone(): void {
+	Atomics.add(state, 3, 1);
+}
+
+// The prewarm and the first requests arrive together; each preamble step runs once for all of them.
+let connecting: Promise<DaemonClient | undefined> | undefined;
+let listening: Promise<DaemonClient | undefined> | undefined;
+
+/** The daemon client, probing for one if none is cached; undefined while no usable daemon runs. */
+function connect(): Promise<DaemonClient | undefined> {
+	if (daemon) return Promise.resolve(daemon);
+	connecting ??= (async () => {
+		if (performance.now() < nextProbeAt) return undefined;
+		const client = await probeDaemon({
 			strict: true,
 			capability: SESSION_LEASES_CAPABILITY,
 			onHandoff: waitMs => Atomics.store(state, 2, waitMs),
@@ -45,16 +55,31 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 			// not know this connection's listener anyway.
 			awaitRestart: false,
 		});
-		if (!daemon) {
+		if (!client) {
 			// A legacy daemon can stay up for hours; don't handshake on every append.
 			nextProbeAt = performance.now() + PROBE_RETRY_MS;
-			return null;
+			return undefined;
 		}
-	}
-	if (request.method === "claim" && !listener) {
-		const channel = await daemon.call<string>(SESSION_LEASES_KIND, "listen", {});
-		const { unit } = await daemon.open({ kind: SESSION_LEASES_KIND, scope: { kind: "global" }, key: "room" });
-		listener = await daemon.attach(unit.id, channel);
+		daemon = client;
+		stepDone();
+		return client;
+	})().finally(() => {
+		connecting = undefined;
+	});
+	return connecting;
+}
+
+/** {@link connect}, then attach the control listener once; only claims (and the prewarm) need it. */
+function listen(): Promise<DaemonClient | undefined> {
+	if (listener) return Promise.resolve(daemon);
+	listening ??= (async () => {
+		const client = await connect();
+		if (!client) return undefined;
+		const channel = await client.call<string>(SESSION_LEASES_KIND, "listen", {});
+		stepDone();
+		const { unit } = await client.open({ kind: SESSION_LEASES_KIND, scope: { kind: "global" }, key: "room" });
+		stepDone();
+		listener = await client.attach(unit.id, channel);
 		const decoder = new JsonLineDecoder();
 		listener.start(chunk => {
 			try {
@@ -66,8 +91,18 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 				disconnect(error);
 			}
 		}, disconnect);
-	}
-	const result = await daemon.call<unknown>(SESSION_LEASES_KIND, request.method, request.params);
+		return client;
+	})().finally(() => {
+		listening = undefined;
+	});
+	return listening;
+}
+
+async function call(request: LeaseRequest): Promise<boolean | boolean[] | null | undefined> {
+	if (lost) throw new Error("Session lease daemon connection was lost");
+	const client = request.method === "claim" ? await listen() : await connect();
+	if (!client) return null;
+	const result = await client.call<unknown>(SESSION_LEASES_KIND, request.method, request.params);
 	if (request.method === "release" || request.method === "updateOwner") return undefined;
 	if (request.method === "claim" && typeof result === "boolean") return result;
 	if (
@@ -116,6 +151,10 @@ function receive(data: unknown): void {
 			process.env[DAEMON_DIR_ENV] = message.dir;
 			if (message.tcp) process.env[DAEMON_TCP_ENV] = message.tcp;
 			else delete process.env[DAEMON_TCP_ENV];
+			return;
+		case "prewarm":
+			// No claim rides on this; a request that needs the failed step shares or repeats it and reports it.
+			void listen().catch(() => {});
 			return;
 		case "request":
 			void request(message);

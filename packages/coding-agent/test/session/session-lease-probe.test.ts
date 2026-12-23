@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as path from "node:path";
 import {
 	FileSessionStorage,
@@ -11,7 +12,7 @@ import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
 import { daemonEndpoint } from "../../src/daemon/paths";
-import { DAEMON_PROTOCOL_VERSION, type DaemonWelcome } from "../../src/daemon/protocol";
+import { DAEMON_PROTOCOL_VERSION, DAEMON_TCP_ENV, type DaemonWelcome } from "../../src/daemon/protocol";
 import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
@@ -231,6 +232,41 @@ describe("session lease bridge", () => {
 		const next = tryAcquireSessionLease(id);
 		expect(next).not.toBeNull();
 		next!.release();
+	}, 30_000);
+
+	it("gives up on a silent daemon quickly, keeps writers offline and refuses GC reservations", async () => {
+		await using _daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-silent-");
+		const storage = new FileSessionStorage();
+		// Accepts and never answers the hello. The accept runs on this thread, which the claim blocks,
+		// but the kernel completes the connection without it.
+		const sockets = new Set<net.Socket>();
+		const server = net.createServer(socket => {
+			sockets.add(socket);
+			socket.on("data", () => {});
+		});
+		const listening = Promise.withResolvers<void>();
+		server.once("error", listening.reject);
+		server.listen(0, "127.0.0.1", listening.resolve);
+		await listening.promise;
+		const address = server.address();
+		if (typeof address !== "object" || address === null) throw new Error("Silent listener has no port");
+		process.env[DAEMON_TCP_ENV] = `127.0.0.1:${address.port}`;
+		try {
+			const started = performance.now();
+			const writer = storage.claimSession(Bun.randomUUIDv7(), dir.join("draft.jsonl"), { draftCwd: dir.path() });
+			expect(performance.now() - started).toBeLessThan(6_000);
+			expect(writer).not.toBeNull();
+			expect(tryAcquireSessionLease(Bun.randomUUIDv7())).toBeNull();
+			expect(probeSessionLeases(["elsewhere"])).toEqual({ held: [], unknown: ["elsewhere"] });
+			writer!();
+		} finally {
+			delete process.env[DAEMON_TCP_ENV];
+			for (const socket of sockets) socket.destroy();
+			const closing = Promise.withResolvers<void>();
+			server.close(() => closing.resolve());
+			await closing.promise;
+		}
 	}, 30_000);
 
 	it("keeps writing through a claim whose daemon died, and claims it again from the next daemon", async () => {

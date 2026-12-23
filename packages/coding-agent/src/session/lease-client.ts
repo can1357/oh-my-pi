@@ -18,15 +18,27 @@ export type LeaseRequest =
 export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { error: string };
 export type LeaseWorkerInput =
 	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
+	| { type: "prewarm" }
 	| ({ type: "request" } & LeaseRequest)
 	| { type: "ack"; id: string; error?: string };
 export type LeaseWorkerEvent = { type: "control"; id: string; control: MoveControl } | { type: "lost"; error: string };
+
+/**
+ * How long the host waits synchronously for each method before it goes on without the daemon. A claim also
+ * covers connecting and attaching the listener, so it gets the same again after each such step that finished.
+ */
+const BUDGET_MS: Record<LeaseRequest["method"], number> = {
+	claim: 3_000,
+	release: 3_000,
+	probe: 1_000,
+	updateOwner: 1_000,
+};
 
 // Storage is synchronous. Only this worker runs the asynchronous daemon client; its
 // dedicated reply port and futex do not pump user code inside a storage mutation.
 class LeaseBridge {
 	readonly #worker: Worker;
-	readonly #state = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT)); // [reply counter, connection lost, handoff wait ms]
+	readonly #state = new Int32Array(new SharedArrayBuffer(4 * Int32Array.BYTES_PER_ELEMENT)); // [reply counter, connection lost, handoff wait ms, preamble steps done]
 	readonly #replies: MessagePort;
 	#controls: Promise<void> = Promise.resolve();
 	#closed = false;
@@ -54,6 +66,8 @@ class LeaseBridge {
 			{ type: "init", replies: port2, state: this.#state, dir, tcp } satisfies LeaseWorkerInput,
 			[port2],
 		);
+		// Connect and attach the control listener now, whichever method the first request turns out to be.
+		this.#worker.postMessage({ type: "prewarm" } satisfies LeaseWorkerInput);
 	}
 
 	async #apply(id: string, control: MoveControl): Promise<void> {
@@ -106,21 +120,32 @@ class LeaseBridge {
 	/**
 	 * One synchronous request. A daemon that does not answer in time stalls the endpoint (see
 	 * {@link stalled}); a connection lost before or during the request does not. Either way the bridge
-	 * closes, a probe throws, and anything else gets the offline answer. A refusal on a live connection throws.
+	 * closes, a probe throws (as does an owner update left unanswered), and anything else gets the offline
+	 * answer. A refusal on a live connection throws.
 	 */
 	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
 		if (this.lost) return this.#offline(request);
 		const seen = Atomics.load(this.#state, 0);
+		let steps = Atomics.load(this.#state, 3);
 		Atomics.store(this.#state, 2, 0);
 		this.#worker.postMessage({ type: "request", ...request } satisfies LeaseWorkerInput);
-		if (!waitPast(this.#state, seen, 10_000)) {
+		const budget = BUDGET_MS[request.method];
+		let answered = waitPast(this.#state, seen, budget);
+		while (!answered && request.method === "claim" && Atomics.load(this.#state, 3) !== steps) {
+			steps = Atomics.load(this.#state, 3);
+			answered = waitPast(this.#state, seen, budget);
+		}
+		if (!answered) {
 			const handoff = Atomics.load(this.#state, 2);
 			if (!handoff || !waitPast(this.#state, seen, handoff)) {
 				// A claim the daemon still grants on this connection stays this process's to take back.
 				this.close();
 				const delayMs = Math.min((stalls.get(this.endpoint)?.delayMs ?? STALL_MIN_MS / 2) * 2, STALL_MAX_MS);
 				stalls.set(this.endpoint, { retryAt: Date.now() + delayMs, delayMs });
-				if (request.method === "probe") throw new Error("Session lease probe timed out");
+				// An owner update the daemon may still apply cannot be answered for it either.
+				if (request.method === "probe" || request.method === "updateOwner") {
+					throw new Error(`Session lease ${request.method} timed out`);
+				}
 				logger.warn("Session lease request timed out; continuing without the daemon", {
 					method: request.method,
 					retryInMs: delayMs,
@@ -310,7 +335,8 @@ export function claimLease(
 		const client = enrolledBridge(target);
 		assertProfile(profile);
 		const granted = client?.request({ method: "claim", params: { profile, key, session } });
-		if (granted === false) return null;
+		// A GC reservation fails closed while the daemon is not answering: the session may be held.
+		if (granted === false || (!share && stalled(target.endpoint))) return null;
 		held = { key, profile, session, client: granted === true ? client : undefined, refs: 1, rawHolders: 0, share };
 		heldKeys.set(key, held);
 		if (!held.client && (key.startsWith("session:") || managed)) watchOffline(held, target.endpoint);
@@ -353,7 +379,19 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 		enrolledBridge();
 		assertProfile(profile);
 	}
-	held.client?.request({ method: "updateOwner", params: { profile, key, session } });
+	const client = held.client;
+	try {
+		client?.request({ method: "updateOwner", params: { profile, key, session } });
+	} catch (error) {
+		// Unanswered, not refused: the daemon may apply it although the caller now aborts the location
+		// change, so this writer must not go on.
+		if (client?.lost) {
+			offline.delete(held);
+			stopEmptyRetry();
+			failEnrollment(held, error);
+		}
+		throw error;
+	}
 	held.session = session;
 }
 
@@ -385,6 +423,7 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 			const client = enrolledBridge();
 			const result = client?.request({ method: "probe", params: { profile, ids } });
 			if (Array.isArray(result)) remote = result;
+			else if (client) failed = true;
 		} catch {
 			failed = true;
 		}
