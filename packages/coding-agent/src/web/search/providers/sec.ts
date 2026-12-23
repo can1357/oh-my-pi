@@ -31,8 +31,12 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  */
 const EDGAR_QUERY_SYNTAX: QuerySyntax = { phrases: true, negation: true, or: "ungrouped" };
 
-/** A `site:` value inside one filer's archive directory; captures the CIK. */
-const FILER_SITE_PATTERN = /^(?:www\.)?sec\.gov\/archives\/edgar\/data\/(\d{1,10})(?:\/|$)/;
+/** A `site:` value inside one filer's archive directory; captures the CIK and, inside one filing's, the accession number's parts. */
+const FILER_SITE_PATTERN =
+	/^(?:www\.)?sec\.gov\/archives\/edgar\/data\/(\d{1,10})(?:\/(\d{10})(\d{2})(\d{6}))?(?:\/|$)/;
+
+/** A `site:` value that filings can be inside of. */
+const FILINGS_SITE_PATTERN = /^(?:www\.)?sec\.gov(?:\/archives(?:\/|$)|$)/;
 
 /** One hit of the full-text search API, as far as omp reads it. */
 interface EdgarHit {
@@ -49,18 +53,23 @@ interface EdgarHit {
 		file_description?: string | null;
 		file_date?: string | null;
 		period_ending?: string | null;
+		/** Per filer, `""` for one without a location; some filings leave those out, so the list can be shorter than `ciks`. */
 		biz_locations?: string[] | null;
 	} | null;
 }
 
 interface EdgarResponse {
 	error?: string | null;
-	hits?: { hits?: EdgarHit[] | null } | null;
+	hits?: {
+		/** All matches, of which `hits` is one page; `gte` marks a count capped at 10000. */
+		total?: { value: number; relation?: string } | null;
+		hits?: EdgarHit[] | null;
+	} | null;
 }
 
 /**
  * Keyword query: terms plus `intitle:`/`intext:`/`inurl:` values, since the
- * index matches document text. `site:` is never query text (see {@link filerCiks}).
+ * index matches document text. `site:` is never query text (see {@link archiveScope}).
  */
 function edgarQuery(parsed: StructuredQuery): string {
 	const scoped = [...parsed.inTitle, ...parsed.inText, ...parsed.inUrl].map(text => ({ text }));
@@ -68,15 +77,21 @@ function edgarQuery(parsed: StructuredQuery): string {
 	return terms.length > 0 ? formatQuery({ ...parsed, terms }, EDGAR_QUERY_SYNTAX) : "";
 }
 
-/** Zero-padded CIKs, as the API spells them, when every `site:` is inside a filer's archive directory; else empty. */
-function filerCiks(parsed: StructuredQuery): string[] {
+/**
+ * What EDGAR can filter on when every `site:` is inside a filer's archive
+ * directory: the zero-padded CIKs, as the API spells them, and the accession
+ * number when all of them name the same filing.
+ */
+function archiveScope(parsed: StructuredQuery): { ciks: string[]; accession?: string } {
 	const ciks: string[] = [];
+	const accessions = new Set<string | undefined>();
 	for (const site of parsed.sites) {
-		const cik = FILER_SITE_PATTERN.exec(site)?.[1];
-		if (!cik) return [];
-		ciks.push(cik.padStart(10, "0"));
+		const match = FILER_SITE_PATTERN.exec(site);
+		if (!match) return { ciks: [] };
+		ciks.push(match[1]!.padStart(10, "0"));
+		accessions.add(match[2] && `${match[2]}-${match[3]}-${match[4]}`);
 	}
-	return ciks;
+	return { ciks, accession: accessions.size === 1 ? [...accessions][0] : undefined };
 }
 
 /**
@@ -106,6 +121,7 @@ function toSource(hit: EdgarHit, ciks: readonly string[]): SearchSource | undefi
 	const filer = Math.max(0, source?.ciks?.findIndex(cik => ciks.includes(cik)) ?? 0);
 	const url = documentUrl(hit, filer);
 	if (!url || !source) return undefined;
+	const locations = source.biz_locations;
 	const form = source.form ?? source.file_type ?? "Filing";
 	const document = source.file_type && source.file_type !== form ? ` ${source.file_type}` : "";
 	// `Apple Inc.  (AAPL)  (CIK 0000320193)` → `Apple Inc. (AAPL)`.
@@ -114,7 +130,7 @@ function toSource(hit: EdgarHit, ciks: readonly string[]): SearchSource | undefi
 		normalizeSearchText(source.file_description),
 		source.period_ending ? `period ending ${source.period_ending}` : undefined,
 		source.file_date ? `filed ${source.file_date}` : undefined,
-		source.biz_locations?.[filer],
+		locations?.length === source.ciks?.length ? locations?.[filer] : undefined,
 	];
 	return {
 		title: name ? `${name}: ${form}${document}` : `${form}${document}`,
@@ -130,8 +146,9 @@ function toSource(hit: EdgarHit, ciks: readonly string[]): SearchSource | undefi
  *
  * # Errors
  * {@link SearchProviderError} on a query without keywords, a non-2xx
- * response, a rejected query (EDGAR answers those with a 200 `error`), or an
- * unparsable body; transport failures and timeouts propagate from `fetch`.
+ * response, a rejected query (EDGAR answers those with a 200 `error`), an
+ * unparsable body, or a page without a hit inside the query's scope while
+ * EDGAR has more matches; transport failures and timeouts propagate from `fetch`.
  */
 export async function searchSecEdgar(params: SearchParams): Promise<SearchResponse> {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
@@ -140,8 +157,12 @@ export async function searchSecEdgar(params: SearchParams): Promise<SearchRespon
 	);
 	const q = edgarQuery(parsed);
 	if (!q) throw new SearchProviderError("sec", "SEC EDGAR full-text search needs keywords.", 400);
-	const ciks = filerCiks(parsed);
-	const search = new URLSearchParams({ q, ...dateParams(parsed, params.recency) });
+	const { ciks, accession } = archiveScope(parsed);
+	// EDGAR turns the first accession number in `q` into a filing filter and searches for any further one as text.
+	const search = new URLSearchParams({
+		q: accession && !q.includes(accession) ? `"${accession}" ${q}` : q,
+		...dateParams(parsed, params.recency),
+	});
 	if (ciks.length > 0) search.set("ciks", ciks.join(","));
 
 	// SEC asks automated clients to declare who they are: `SEC_EDGAR_USER_AGENT`
@@ -169,11 +190,21 @@ export async function searchSecEdgar(params: SearchParams): Promise<SearchRespon
 	const data = tryParseJson<EdgarResponse>(await readLimitedText(response, "sec", MAX_RESPONSE_BYTES));
 	if (!data) throw new SearchProviderError("sec", "SEC EDGAR search returned invalid JSON", 502);
 	if (data.error) throw new SearchProviderError("sec", `SEC EDGAR rejected the query: ${data.error}`, 400);
-	const sources = (data.hits?.hits ?? []).flatMap(hit => toSource(hit, ciks) ?? []);
+	const hits = data.hits?.hits ?? [];
+	const sources = hits.flatMap(hit => toSource(hit, ciks) ?? []);
 	// Scope the page before cutting it to `count`, so hits outside the scope do not
 	// use up the slots. With none inside, the search pipeline reports the miss.
 	const scope = scopeConstraints(parsed);
 	const inScope = scope ? sources.filter(scope.matches) : sources;
+	const total = data.hits?.total;
+	const coversFilings = parsed.sites.length === 0 || parsed.sites.some(site => FILINGS_SITE_PATTERN.test(site));
+	if (scope && inScope.length === 0 && coversFilings && total && total.value > hits.length) {
+		throw new SearchProviderError(
+			"sec",
+			`SEC EDGAR search is incomplete: none of the first ${hits.length} of ${total.value}${total.relation === "gte" ? "+" : ""} matches is in scope, and the rest were not checked. Narrow the query by filer, filing, or filing date.`,
+			204,
+		);
+	}
 	return { provider: "sec", sources: (inScope.length > 0 ? inScope : sources).slice(0, count) };
 }
 

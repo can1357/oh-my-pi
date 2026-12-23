@@ -244,7 +244,94 @@ describe("SEC EDGAR full-text search provider", () => {
 		]);
 	});
 
-	it("fills the requested count from hits inside a filing's directory", async () => {
+	it("finds a filing outside its filer's first page of hits", async () => {
+		const accession = "0000320193-24-000123";
+		// EDGAR reads the first accession number in `q` as a filing filter, a repeated one as text no filing contains.
+		const respond = (url: URL) => {
+			const matches = url.searchParams.get("q")!.split(accession).length - 1;
+			const hit = (_id: string, form: string) => ({
+				_id,
+				_source: {
+					ciks: ["0000320193"],
+					display_names: ["Apple Inc.  (AAPL)  (CIK 0000320193)"],
+					adsh: _id.split(":")[0],
+					form,
+				},
+			});
+			if (matches === 0) {
+				return {
+					hits: { total: { value: 521, relation: "eq" }, hits: [hit("0001193125-10-012096:dex993.htm", "8-K")] },
+				};
+			}
+			const hits = matches === 1 ? [hit(`${accession}:aapl-20240928.htm`, "10-K")] : [];
+			return { hits: { total: { value: hits.length, relation: "eq" }, hits } };
+		};
+		const fetchMock: FetchImpl = input => Promise.resolve(Response.json(respond(new URL(input.toString()))));
+		const site = "site:sec.gov/Archives/edgar/data/320193/000032019324000123";
+
+		for (const query of [`revenue ${site}`, `revenue ${accession} ${site}`]) {
+			const result = await searchSecEdgar(makeParams(query, fetchMock));
+			expect(result.sources.map(source => source.url)).toEqual([
+				"https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/aapl-20240928.htm",
+			]);
+		}
+	});
+
+	it("reports an incomplete search when none of the page is in scope but EDGAR has more matches", async () => {
+		const page = (value: number) =>
+			captureFetch({
+				hits: {
+					total: { value, relation: "eq" },
+					hits: [
+						{
+							_id: "0001193125-10-012096:dex993.htm",
+							_source: { ciks: ["0000320193"], adsh: "0001193125-10-012096", form: "8-K" },
+						},
+					],
+				},
+			}).fetchMock;
+		const filings =
+			"revenue site:sec.gov/Archives/edgar/data/320193/000032019324000123 site:sec.gov/Archives/edgar/data/320193/000032019323000106";
+
+		await expect(searchSecEdgar(makeParams(filings, page(521)))).rejects.toMatchObject({
+			provider: "sec",
+			message: expect.stringContaining("none of the first 1 of 521 matches is in scope"),
+		});
+		// Every match was checked, or no filing can match: a plain miss for the pipeline to report.
+		await expect(searchSecEdgar(makeParams(filings, page(1)))).resolves.toMatchObject({ provider: "sec" });
+		await expect(searchSecEdgar(makeParams("revenue site:sec.gov/rules", page(521)))).resolves.toMatchObject({
+			provider: "sec",
+		});
+	});
+
+	it("leaves out the location when EDGAR does not list one per filer", async () => {
+		const capture = captureFetch({
+			hits: {
+				hits: [
+					{
+						_id: "0001298500-04-000001:edgar.xml",
+						_source: {
+							ciks: ["0001298500", "0000002488"],
+							display_names: [
+								"LYMAN KEVIN H  (CIK 0001298500)",
+								"ADVANCED MICRO DEVICES INC  (AMD)  (CIK 0000002488)",
+							],
+							adsh: "0001298500-04-000001",
+							form: "3",
+							file_date: "2004-08-02",
+							biz_locations: ["Sunnyvale, CA"],
+						},
+					},
+				],
+			},
+		});
+
+		const result = await searchSecEdgar(makeParams("shares", capture.fetchMock));
+
+		expect(result.sources).toMatchObject([{ title: "LYMAN KEVIN H: 3", snippet: "filed 2004-08-02" }]);
+	});
+
+	it("fills the requested count from hits inside the filings' directories", async () => {
 		const hit = (accession: string, document: string) => ({
 			_id: `${accession}:${document}`,
 			_source: { ciks: ["0000000001"], adsh: accession, form: "8-K" },
@@ -254,7 +341,10 @@ describe("SEC EDGAR full-text search provider", () => {
 		});
 
 		const result = await searchSecEdgar({
-			...makeParams("merger site:sec.gov/Archives/edgar/data/1/000000000126000002", capture.fetchMock),
+			...makeParams(
+				"merger site:sec.gov/Archives/edgar/data/1/000000000126000002 site:sec.gov/Archives/edgar/data/1/000000000126000003",
+				capture.fetchMock,
+			),
 			limit: 1,
 		});
 
