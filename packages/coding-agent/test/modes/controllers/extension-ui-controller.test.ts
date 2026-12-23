@@ -20,7 +20,6 @@ import type { ExtensionRows } from "../../../src/extensibility/extensions/render
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
-import { buildApprovalPrompt } from "../../../src/tools/approval";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -665,49 +664,36 @@ describe("ExtensionUiController tool approval", () => {
 		return { h, pending };
 	}
 
-	it.each(["terminal", "Tern"])(
-		"shows the reviewer once in the %s approval before and after expansion",
-		async face => {
-			const reviewed = await buildApprovalPrompt(
-				{
-					name: "write",
-					formatApprovalDetails: () => `Content:\nSummary line\nFull-only detail\n${"Body line\n".repeat(20)}`,
-				},
-				{},
-				{ reason: "File update requested" },
-			);
-			const h = makeHarness();
-			const native = nativeRendering();
-			const abort = new AbortController();
-			setNativeRenderingForTest(face === "Tern");
-			try {
-				const pending = h.controller.showCollabAwareApproval(
-					{ ...reviewed, review: "The destination needs a human check." },
-					{ signal: abort.signal },
-				);
-				const text = () =>
-					face === "Tern"
-						? JSON.stringify(describeTree(h.ctx.shell.focused()!, corpusEnvironment("dark")))
-						: h.screen();
-				const reviewer = "Reviewer: The destination needs a human check.";
-				const compact = text();
-				expect(compact.split(reviewer)).toHaveLength(2);
-				expect(compact).toContain("Summary line");
-				expect(compact).not.toContain("Full-only detail");
+	it.each(["terminal", "Tern"])("%s shows the reviewer's reason once, before and after expansion", async face => {
+		const native = nativeRendering();
+		setNativeRenderingForTest(face === "Tern");
+		const { h, pending } = approving({
+			compact: "Allow tool: write\nReason: Protected path\nSummary line",
+			full: "Allow tool: write\nReason: Protected path\nSummary line\nFull-only detail",
+			review: "The destination needs a check.",
+		});
+		const shown = () =>
+			face === "Tern" ? JSON.stringify(describeTree(h.ctx.shell.focused()!, corpusEnvironment("dark"))) : h.screen();
+		try {
+			const compact = shown();
+			expect(compact.split("Reviewer: The destination needs a check.")).toHaveLength(2);
+			expect(compact).toContain("Summary line");
+			expect(compact).not.toContain("Full-only detail");
 
-				h.press("ctrl+o");
-				const expanded = text();
-				expect(expanded.split(reviewer)).toHaveLength(2);
-				expect(expanded).toContain("Full-only detail");
-				h.press("escape");
-				expect(await pending).toBe("deny");
-			} finally {
-				abort.abort();
-				setNativeRenderingForTest(native);
-				h.term.dispose();
-			}
-		},
-	);
+			h.press("ctrl+o");
+			const expanded = shown();
+			expect(expanded.split("Reviewer: The destination needs a check.")).toHaveLength(2);
+			expect(expanded).toContain("Full-only detail");
+
+			h.press("ctrl+o");
+			expect(shown()).toBe(compact);
+			h.press("escape");
+			expect(await pending).toBe("deny");
+		} finally {
+			setNativeRenderingForTest(native);
+			h.term.dispose();
+		}
+	});
 
 	it("lists the choices over the live composer: the arrows and Enter take the session approval", async () => {
 		const { h, pending } = approving({ session: "Approve bash for this session" });

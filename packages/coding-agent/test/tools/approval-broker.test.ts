@@ -9,7 +9,6 @@ import {
 	type ApprovalAnswerer,
 	ApprovalBroker,
 	type ApprovalRequestSubject,
-	type ResolvedApproval,
 } from "@oh-my-pi/pi-coding-agent/tools/approval";
 
 const prompt = { full: "Allow tool: probe", compact: "Allow tool: probe", session: "Approve probe for this session" };
@@ -22,7 +21,7 @@ const subject = (approvalId: string): ApprovalRequestSubject => ({
 	approvalMode: "always-ask",
 	safetyChecks: false,
 });
-const resolved: ResolvedApproval = { policy: "prompt", tier: "exec", override: false, source: "mode" };
+const resolved = { policy: "prompt", tier: "exec", override: false, source: "mode" } as const;
 /** A broker reporting to no handlers and a throwaway journal. */
 const newBroker = () => {
 	const journal = SessionManager.inMemory();

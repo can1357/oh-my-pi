@@ -20,10 +20,8 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import type { InteractiveModeContext, InteractiveSelectorDialogOptions } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { MAX_AUTO_REJOINS } from "@oh-my-pi/pi-wire";
-import { setNative } from "../helpers/btw-ui";
-import { attachTerminal, createInteractiveModeContext } from "../helpers/interactive-mode-context";
+import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 import {
 	defer,
 	guestContext,
@@ -405,50 +403,6 @@ function askContext(): InteractiveModeContext {
 	});
 }
 
-it.each(["terminal", "Tern"])("shows the handoff reason once at the start of a long %s guest approval", async face => {
-	const ctx = askContext();
-	Object.assign(ctx.session, {
-		agent: new Agent(),
-		getQueuedMessages: () => ({ steering: [], followUp: [], liveSteered: 0 }),
-	});
-	const host = await startHost(ctx);
-	const guestUi = createInteractiveModeContext();
-	if (face === "Tern") setNative(guestUi.shell, true);
-	const guestController = new ExtensionUiController(guestUi);
-	const term = attachTerminal(guestUi);
-	const guest = new CollabGuestLink(
-		guestContext({ showHookSelector: guestController.showHookSelector.bind(guestController) }),
-	);
-	const abort = new AbortController();
-	try {
-		await guest.join(host.link);
-		const pending = new ExtensionUiController(ctx).showCollabAwareApproval(
-			{
-				full: `Allow tool: write\nPath: notes.txt\n${"Pending content\n".repeat(30)}End of content`,
-				compact: "Allow tool: write\nPath: notes.txt · Pending content…",
-				review: "The destination needs a human check.",
-			},
-			{ signal: abort.signal },
-		);
-		await waitFor(() => guestUi.hookSelector !== undefined, "guest did not open the approval");
-		term.render();
-		const screen =
-			face === "Tern"
-				? JSON.stringify(describeTree(guestUi.hookSelector!.node, corpusEnvironment("dark")))
-				: term.screen().join("\n");
-		const reviewer = "Reviewer: The destination needs a human check.";
-		expect(screen.split(reviewer)).toHaveLength(2);
-		expect(screen).toContain("Path: notes.txt");
-		expect(screen.indexOf(reviewer)).toBeLessThan(screen.indexOf("Path: notes.txt"));
-		term.press("enter");
-		expect(await pending).toBe("once");
-	} finally {
-		abort.abort();
-		await guest.leave("test done");
-		term.dispose();
-	}
-});
-
 async function openAsk() {
 	const ctx = askContext();
 	const host = await startHost(ctx);
@@ -468,6 +422,24 @@ async function answerSelect(guest: RawGuest, value: string) {
 	guest.send({ t: "ui-response", reqId: request.reqId, value });
 	return request;
 }
+
+it("tells a guest why the reviewer handed the call on right below the heading, before any long details", async () => {
+	const { ctx, controller, guest } = await openAsk();
+	const getQueuedMessages = () => ({ steering: [], followUp: [], liveSteered: 0 });
+	Object.assign(ctx.session, { agent: new Agent(), getQueuedMessages });
+	const details = `Path: notes.txt\n${"Pending content\n".repeat(30)}End of content`;
+	const advice = `a human check. ${"Confirm the destination. ".repeat(20)}End of review.`;
+
+	const pending = controller.showCollabAwareApproval({
+		full: `Allow tool: write\n${details}`,
+		compact: "Allow tool: write\nPath: notes.txt",
+		review: `The destination needs ${advice}`,
+	});
+
+	const { title } = await answerSelect(guest, "Approve");
+	expect(title).toBe(`Allow tool: write\nReviewer: The destination needs ${advice}\n${details}`);
+	expect(await pending).toBe("once");
+});
 
 describe("guest ask host reconnect", () => {
 	it.each(["guest", "host"])("lets a writer answer an open ask after a %s disconnect", async disconnect => {

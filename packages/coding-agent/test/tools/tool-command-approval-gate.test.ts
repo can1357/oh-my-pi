@@ -199,7 +199,7 @@ describe("ACP tool-command approval inside a bash run", () => {
 		const runner = runnerWith(sessionManager, async () => undefined);
 		runner.acpToolApprovals = createAcpToolApprovals(
 			{
-				agent: { getInterruptMode: () => "immediate" },
+				agent: { getInterruptMode: () => "immediate" } as never,
 				steeringArrivalSignal: () => new AbortController().signal,
 				steeringArrivalPromote: () => false,
 				waitForUser: dialog => dialog(),
