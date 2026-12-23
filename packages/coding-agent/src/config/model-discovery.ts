@@ -10,6 +10,7 @@ import { classifyNetworkCause } from "@oh-my-pi/pi-ai/error";
 import { getAppleFoundationModelsAvailability } from "@oh-my-pi/pi-ai/providers/apple-foundation-models";
 import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
+import { hasModelScopedEffortLadder, resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
 	getBundledModelReferenceIndex,
@@ -1024,9 +1025,8 @@ function collectModalities(values: readonly unknown[]): Set<string> {
 /**
  * Read image-input support from an OpenAI-compatible `/v1/models` row. Handles
  * direct `input` arrays, Synthetic-style top-level `input_modalities`, and
- * OpenRouter-style `architecture.input_modalities`; Radiance-style rows may
- * send `capabilities.image: true` when no modality list supplies input.
- * False and array-form capabilities leave the reference fallback intact.
+ * OpenRouter-style `architecture.input_modalities`; returns undefined when none
+ * is present so the bundled reference (or the `["text"]` default) can take over.
  */
 function extractOpenAIModelsListInputCapabilities(item: {
 	input?: unknown;
@@ -1045,8 +1045,6 @@ function extractOpenAIModelsListInputCapabilities(item: {
 		metadata?.input_modalities,
 	]);
 	if (modalities.size === 0) {
-		// Radiance-style `capabilities.image` boolean: image support advertised
-		// without any modality array.
 		if (capabilities?.image === true) return ["text", "image"];
 		return undefined;
 	}
@@ -1102,39 +1100,23 @@ function extractOpenAIModelsListOutputTask(item: {
 			return undefined;
 	}
 }
-/**
- * Reasoning tiers omp can send as `reasoning_effort` on OpenAI-compatible
- * chat routes. `none` is the wire off-switch rather than an effort tier,
- * `minimal` is rejected upstream by the GPT-6 generation, and `ultra` has no
- * omp effort equivalent (it fans out to subagents). Persistent is a Codex
- * mode, not a compatible chat effort. Drop all four from these ladders.
- */
-const ADVERTISED_REASONING_EFFORTS: readonly Effort[] = [
-	Effort.Low,
-	Effort.Medium,
-	Effort.High,
-	Effort.XHigh,
-	Effort.Max,
-];
 
-function advertisedReasoningEffort(value: unknown): Effort | undefined {
+function advertisedReasoningEffort(value: unknown, efforts: readonly StandardEffort[]): StandardEffort | undefined {
 	if (typeof value !== "string") return undefined;
 	const normalized = value.toLowerCase();
-	return (ADVERTISED_REASONING_EFFORTS as readonly string[]).includes(normalized) ? (normalized as Effort) : undefined;
+	return efforts.find(effort => effort === normalized);
 }
 
-function extractReasoningLevels(value: unknown): Effort[] | undefined {
-	if (!Array.isArray(value)) return undefined;
-	const efforts: Effort[] = [];
-	for (const entry of value) {
-		const effort = isRecord(entry) ? advertisedReasoningEffort(entry.effort) : advertisedReasoningEffort(entry);
-		if (effort !== undefined && !efforts.includes(effort)) efforts.push(effort);
-	}
-	if (efforts.length === 0) return undefined;
-	// Report the canonical least-to-most order regardless of wire order.
-	efforts.sort(
-		(left, right) => ADVERTISED_REASONING_EFFORTS.indexOf(left) - ADVERTISED_REASONING_EFFORTS.indexOf(right),
-	);
+function extractReasoningLevels(entries: string[], spec: ModelSpec<Api>): StandardEffort[] {
+	if (!entries.length) return [];
+	// Keep the canonical order and exclude switches like `none` and modes like `persistent`.
+	const efforts = STANDARD_EFFORTS.filter(effort => entries.includes(effort));
+	if (efforts[0] !== Effort.Minimal || !hasModelScopedEffortLadder(spec)) return efforts;
+
+	// Only a model-specific rule can veto minimal. Do not intersect the whole
+	// advertised ladder with provider defaults or an inherited reference.
+	const policy = resolveModelPolicy({ ...spec, reasoning: true, thinking: undefined });
+	if (policy.thinking?.efforts.includes(Effort.Minimal) === false) efforts.shift();
 	return efforts;
 }
 
@@ -1155,13 +1137,10 @@ function advertisedReasoningEnabled(providerConfig: DiscoveryProviderConfig): bo
  * other gateways may advertise the same fields top-level, along with
  * `reasoning_effort_map` (where an unserved request lands) and
  * `reasoning_required`. OpenRouter-style rows carry the ladder as an object,
- * `reasoning: { supported_efforts, default_effort, mandatory }`. Radiance-style
- * rows nest `reasoning: true|false` and `reasoning_efforts: [...]` under
- * `capabilities`; that ladder is read only where the recognized top-level
- * fields and the OpenRouter object are absent. Array-form `capabilities` is
- * ignored, leaving reference resolution unchanged.
- * A row sending both ladder shapes keeps the flat ladder and ignores the
- * object, and each default applies only to the ladder of its own shape.
+ * `reasoning: { supported_efforts, default_effort, mandatory }`. A row sending
+ * both shapes keeps the flat ladder and ignores the object, and each default
+ * applies only to the ladder of its own shape. Returns undefined when the row
+ * says nothing usable about reasoning.
  *
  * An explicit non-reasoning declaration is reported as `{ kind: "none" }`
  * rather than `undefined`: the caller must be able to tell "this endpoint says
@@ -1169,20 +1148,20 @@ function advertisedReasoningEnabled(providerConfig: DiscoveryProviderConfig): bo
  * reference) from "the endpoint is silent" (which leaves the reference in
  * charge). A stray ladder beside `reasoning: false` is ignored.
  */
-function extractAdvertisedReasoning(item: {
-	metadata?: unknown;
-	pricing?: unknown;
-	supported_reasoning_levels?: unknown;
-	default_reasoning_level?: unknown;
-	reasoning?: unknown;
-	reasoning_effort_map?: unknown;
-	reasoning_required?: unknown;
-	capabilities?: unknown;
-}): AdvertisedReasoning | undefined {
+function extractAdvertisedReasoning(
+	spec: ModelSpec<Api>,
+	item: {
+		metadata?: unknown;
+		pricing?: unknown;
+		supported_reasoning_levels?: unknown;
+		default_reasoning_level?: unknown;
+		reasoning?: unknown;
+		reasoning_effort_map?: unknown;
+		reasoning_required?: unknown;
+		capabilities?: unknown;
+	},
+): AdvertisedReasoning | undefined {
 	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
-	// Radiance-style nested `capabilities`: `reasoning` flag and
-	// `reasoning_efforts` ladder, read only where the recognized top-level
-	// fields are absent so existing precedence stays intact.
 	const capabilities = isRecord(item.capabilities) ? item.capabilities : undefined;
 	const capabilitiesReasoning =
 		capabilities?.reasoning === true || capabilities?.reasoning === false ? capabilities.reasoning : undefined;
@@ -1204,8 +1183,9 @@ function extractAdvertisedReasoning(item: {
 		metadata?.reasoning_required ??
 		item.reasoning_required ??
 		(reasoningObject?.mandatory === true ? true : undefined);
-	const efforts = extractReasoningLevels(raw);
-	if (efforts === undefined) {
+	const entries = advisoryEffortEntries(raw);
+	const efforts = extractReasoningLevels(entries, spec);
+	if (efforts.length === 0) {
 		if (reasoning === true) return { kind: "native" };
 		return reasoningObject?.mandatory === true && typeof requiresEffort === "boolean"
 			? { kind: "native", requiresEffort }
@@ -1214,8 +1194,8 @@ function extractAdvertisedReasoning(item: {
 	const rawDefault = reasoningObject
 		? reasoningObject.default_effort
 		: (metadata?.default_reasoning_level ?? item.default_reasoning_level);
-	const defaultLevel = advertisedReasoningEffort(rawDefault);
-	const effortMap = extractReasoningEffortMap(metadata?.reasoning_effort_map ?? item.reasoning_effort_map);
+	const defaultLevel = advertisedReasoningEffort(rawDefault, efforts);
+	const effortMap = extractReasoningEffortMap(metadata?.reasoning_effort_map ?? item.reasoning_effort_map, efforts);
 	return {
 		kind: "ladder",
 		efforts,
@@ -1223,8 +1203,8 @@ function extractAdvertisedReasoning(item: {
 		// `efforts`; remembering that the endpoint listed it is what lets a
 		// thinking-off request send `reasoning_effort: "none"` instead of being
 		// clamped to the lowest tier.
-		acceptsNone: advisoryEffortEntries(raw).includes("none"),
-		...(defaultLevel !== undefined && efforts.includes(defaultLevel) ? { defaultLevel } : {}),
+		acceptsNone: entries.includes("none"),
+		...(defaultLevel !== undefined ? { defaultLevel } : {}),
 		...(effortMap !== undefined ? { effortMap } : {}),
 		// An explicit `false` is kept so it outranks an identity default that locks reasoning on.
 		...(typeof requiresEffort === "boolean" ? { requiresEffort } : {}),
@@ -1244,13 +1224,16 @@ function advisoryEffortEntries(value: unknown): string[] {
  * A row's requested → served aliases (`{"medium": "high"}` for a low/high/max
  * route). Any ordinary depth may be requested; served values must be ladder tiers.
  */
-function extractReasoningEffortMap(value: unknown): Partial<Record<Effort, Effort>> | undefined {
+function extractReasoningEffortMap(
+	value: unknown,
+	efforts: readonly StandardEffort[],
+): Partial<Record<Effort, Effort>> | undefined {
 	if (!isRecord(value)) return undefined;
 	let effortMap: Partial<Record<Effort, Effort>> | undefined;
 	for (const [rawRequested, rawServed] of Object.entries(value)) {
-		const requested = rawRequested.toLowerCase() as StandardEffort;
-		const served = advertisedReasoningEffort(rawServed);
-		if (served !== undefined && STANDARD_EFFORTS.includes(requested)) (effortMap ??= {})[requested] = served;
+		const requested = advertisedReasoningEffort(rawRequested, STANDARD_EFFORTS);
+		const served = advertisedReasoningEffort(rawServed, efforts);
+		if (requested !== undefined && served !== undefined) (effortMap ??= {})[requested] = served;
 	}
 	return effortMap;
 }
@@ -1416,13 +1399,6 @@ export async function discoverOpenAIModelsList(
 				? resolveLiteLLMApi(item, id, providerConfig.api)
 				: providerConfig.api;
 		const contextWindow = reportedContextWindow ?? DISCOVERY_DEFAULT_CONTEXT_WINDOW;
-		// A row that advertises its own reasoning ladder (codex-lb `metadata`
-		// fields, or the top-level equivalents) is authoritative for its route:
-		// ids absent from the bundled catalog would otherwise stay non-reasoning
-		// and never send `reasoning_effort`.
-		const advertisedReasoning = advertisedReasoningEnabled(providerConfig)
-			? extractAdvertisedReasoning(item)
-			: undefined;
 		// Relays in front of the Codex backend republish its per-model tier list
 		// (bare ids or codex-rs `{ id }` objects; codex-lb nests it under
 		// `metadata`). It is what lets Ultrafast reach an advertising relay row.
@@ -1466,9 +1442,12 @@ export async function discoverOpenAIModelsList(
 					: {}),
 			},
 		} as ModelSpec<Api>;
-		const prepared = skipAmbiguousModel(providerConfig.provider, id, () =>
-			withAdvertisedEfforts(spec, advertisedReasoning, api === "anthropic-messages"),
-		);
+		const prepared = skipAmbiguousModel(providerConfig.provider, id, () => {
+			const advertised = advertisedReasoningEnabled(providerConfig)
+				? extractAdvertisedReasoning(spec, item)
+				: undefined;
+			return withAdvertisedEfforts(spec, advertised, api === "anthropic-messages");
+		});
 		if (prepared) specs.push(prepared);
 	}
 	const built: Model<Api>[] = [];
@@ -1636,12 +1615,6 @@ export async function discoverProxyModels(
 			"supportsReasoningEffort" in reference.compat
 				? reference.compat.supportsReasoningEffort
 				: undefined;
-		// A proxy that dispatches with its own catalog advertises the ladder it
-		// accepts for each row. That ladder is authoritative over the reference
-		// guess: cross-provider references carry no thinking at all, so rows whose
-		// ids are absent from the bundled catalog would otherwise stay
-		// non-reasoning and never send `reasoning_effort`.
-		const advertised = advertisedReasoningEnabled(providerConfig) ? extractAdvertisedReasoning(item) : undefined;
 		const discoveryName = typeof item.name === "string" ? item.name.trim() : "";
 		const displayName =
 			(discoveryName && discoveryName !== id ? discoveryName : undefined) ??
@@ -1696,9 +1669,12 @@ export async function discoverProxyModels(
 						...(referenceEffortSupport !== undefined ? { supportsReasoningEffort: referenceEffortSupport } : {}),
 					},
 		} as ModelSpec<Api>;
-		const model = skipAmbiguousModel(providerConfig.provider, id, () =>
-			buildProviderModel(providerConfig, withAdvertisedEfforts(spec, advertised, isAnthropic)),
-		);
+		const model = skipAmbiguousModel(providerConfig.provider, id, () => {
+			const advertised = advertisedReasoningEnabled(providerConfig)
+				? extractAdvertisedReasoning(spec, item)
+				: undefined;
+			return buildProviderModel(providerConfig, withAdvertisedEfforts(spec, advertised, isAnthropic));
+		});
 		if (model) discovered.push(model);
 	}
 	return discovered;
