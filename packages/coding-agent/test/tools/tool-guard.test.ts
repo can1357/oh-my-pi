@@ -864,6 +864,28 @@ describe("tool guard", () => {
 		expect(stops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
 	});
 
+	it("lets calls too long to judge through when no judge is available", async () => {
+		const { guard } = guardWith({ ...fakeJudge({ routine: 1 }, 0), available: () => false });
+		for (let i = 0; i < 3; i++) {
+			expect(await guard.check(bash, { command: `echo ${"x".repeat(20_000)}` }, "exec")).toBeUndefined();
+		}
+		expect(stops).toEqual([]);
+	});
+
+	it("lets calls too long to judge through while a failing judge is no longer asked", async () => {
+		const failing: GuardJudge = {
+			judge: async () => {
+				throw new Error("judge unavailable");
+			},
+		};
+		const { guard } = guardWith(failing);
+		for (let i = 0; i < 3; i++) await guard.check(bash, { command: "ls" }, "exec");
+		for (let i = 0; i < 3; i++) {
+			expect(await guard.check(bash, { command: `echo ${"x".repeat(20_000)}` }, "exec")).toBeUndefined();
+		}
+		expect(stops).toEqual([]);
+	});
+
 	it("judges every bash call, since the session's shell can make any name run something else", async () => {
 		const judge = fakeJudge({ routine: 1 }, 0);
 		const { guard } = guardWith(judge);

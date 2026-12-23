@@ -4971,6 +4971,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 								: request;
 						return withCredentialRedaction(redact, () => judge.judge(masked, options));
 					},
+					available: () => judge.hasCandidate(),
 				};
 			},
 			mask: text => this.#obfuscator?.obfuscate(text) ?? text,

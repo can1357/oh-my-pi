@@ -278,6 +278,8 @@ export interface GuardThresholds {
 /** The judge seam: answers typed questions; the session's judge role chain in production. */
 export interface GuardJudge {
 	judge<Q extends Questions>(request: JudgmentRequest<Q>, options?: JudgeOptions): Promise<JudgmentResult<Q>>;
+	/** Whether any judge model could answer now; a judge without this always can. */
+	available?(): boolean;
 }
 
 /** The agent a guard screens: the session's own, or an advisor or side loop beside it. */
@@ -724,9 +726,15 @@ export class ToolGuard {
 		}
 		// The judge must read the whole call: one too long to show it is not let through on a prefix. It counts as
 		// a refusal like any other, so a model that keeps sending such calls stops as one that keeps sending risky ones.
+		// With no judge to read any call, it goes through like the rest.
 		const argumentsShown = maskedJson(call.judgmentArgs, text => this.#host.mask(text));
 		const argumentChars = argumentsShown.length;
 		if (argumentChars > CALL_CHARS) {
+			if (this.#breakerOpen() || this.#host.judge().available?.() === false) {
+				logger.debug("tool guard: no judge, long call allowed", { tool: tool.name, chars: argumentChars });
+				this.#endRefusals();
+				return undefined;
+			}
 			logger.warn("tool guard refused a call too long to judge", { tool: tool.name, chars: argumentChars });
 			this.#countRefusal(batchId);
 			return prompt.render(tooLongTemplate, { chars: argumentChars, limit: CALL_CHARS });
@@ -771,6 +779,11 @@ export class ToolGuard {
 		if (exhausted) this.#host.stop(exhausted);
 	}
 
+	/** Whether the judge is skipped after failing repeatedly. */
+	#breakerOpen(): boolean {
+		return this.#breakerOpenUntil !== undefined && Date.now() < this.#breakerOpenUntil;
+	}
+
 	async #judge(
 		call: GuardedCall,
 		argumentsShown: string,
@@ -779,7 +792,7 @@ export class ToolGuard {
 		cwd: string,
 		signal: AbortSignal | undefined,
 	): Promise<GuardVerdict | undefined> {
-		if (this.#breakerOpenUntil !== undefined && Date.now() < this.#breakerOpenUntil) return undefined;
+		if (this.#breakerOpen()) return undefined;
 		const failuresBefore = this.#judgeFailures;
 		const mask: Mask = text => this.#host.mask(text);
 		try {
