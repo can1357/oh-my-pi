@@ -31,6 +31,7 @@
 - Interrupted-turn restore now reports an unknown outcome in `proc://` for unfinished background Bash jobs started with `&`, Eval’s `sh()`, or Eval’s `tool.bash()` ([#23566](https://github.com/can1357/oh-my-pi/issues/23566)).
 - Writing to `local://` no longer fails with a containment error when a session's temp directory is reached through a symlink (e.g. macOS `/var`) and two writers start at once ([#23450](https://github.com/can1357/oh-my-pi/pull/23450) by [@asuffield](https://github.com/asuffield)).
 - `lsp reload <file>` picks up moved or removed server binaries instead of keeping the old executable path ([#23811](https://github.com/can1357/oh-my-pi/issues/23811)).
+- `/vibe` worker cards and job progress now show the worker's completion estimate and stage, and follow-up turns sent with `vibe_send` get estimates too ([#23750](https://github.com/can1357/oh-my-pi/issues/23750))
 
 ### Added
 
