@@ -10,6 +10,20 @@ VENDORED SOURCE AND DATA
 ========================
 
 -------------------------------------------------------------------------------
+Main-content extraction — crates/web/src/select
+
+================================================================================
+Trafilatura 2.0.0 (https://github.com/adbar/trafilatura), Apache-2.0
+--------------------------------------------------------------------------------
+Covers: article-body and comment-section selectors and the backup rule for
+discard passes, adapted from Python (XPath/lxml) to Rust DOM traversal.
+
+  Copyright (c) 2024 Adrien Barbaresi
+
+Licensed under the Apache License, Version 2.0; the full license text appears
+below under "Apache License 2.0".
+
+-------------------------------------------------------------------------------
 Command-line utilities — crates/builtins
 
 ================================================================================
