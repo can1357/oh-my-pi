@@ -9,6 +9,7 @@
 ### Fixed
 
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- Steady-state local embedding requests now time out on the client after 120 seconds instead of waiting indefinitely if the embedding daemon wedges ([#12276](https://github.com/can1357/oh-my-pi/issues/12276), [#22915](https://github.com/can1357/oh-my-pi/pull/22915) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.8.10] - 2026-12-22
 
