@@ -1712,7 +1712,10 @@ export type TspQuery =
 	| { q: "live-offer"; call: string; endpoint: string }
 	| { q: "live-answer"; call: string; sdp: string }
 	| { q: "live-mute"; call: string; muted: boolean }
-	| { q: "live-close"; call: string };
+	| { q: "live-close"; call: string }
+	/** `mic-stream`: record only the active viewer, with that user's permission. */
+	| { q: "mic-open"; stream: string; endpoint: string; rate?: number }
+	| { q: "mic-close"; stream: string };
 
 /** A remote viewer that can host a pane's live audio (`audio-endpoints`). */
 export interface TspAudioEndpoint {
@@ -1720,6 +1723,8 @@ export interface TspAudioEndpoint {
 	id: string;
 	/** Human label, e.g. `can@macbook`. */
 	label: string;
+	/** Supports microphone-only recording (`mic-stream`), not necessarily authorized. */
+	mic?: boolean;
 }
 
 /** Verb `r`. */
@@ -1746,7 +1751,10 @@ export type TspReply =
 	| { r: "live-answer"; call: string; error?: string }
 	| { r: "live-mute"; call: string; error?: string }
 	/** Always replies, even when the owner is gone. */
-	| { r: "live-close"; call: string };
+	| { r: "live-close"; call: string }
+	| { r: "mic-open"; stream: string; rate?: number; error?: string }
+	/** The viewer has sent even the last partial packet. */
+	| { r: "mic-close"; stream: string };
 
 /**
  * An encoded picture a terminal hands back (an annotated `image`): standard base64 `data` of a
@@ -1775,11 +1783,14 @@ export type TspEvent =
 	 * devices and are not listed); `active` is the remote viewer whose user last typed into the pane.
 	 * Sent after the `hello` handshake and on every change.
 	 */
-	| { ev: "audio-endpoints"; endpoints: readonly TspAudioEndpoint[]; active?: string }
+	| { ev: "audio-endpoints"; endpoints: readonly TspAudioEndpoint[]; active?: string; remote?: boolean }
 	/** The owner viewer's microphone and speaker RMS levels in [0, 1], at most 20 Hz. */
 	| { ev: "live-levels"; call: string; input: number; output: number }
 	/** The owner's media ended: its peer failed, the viewer disconnected, or it closed. A tab or window switch keeps the call. */
 	| { ev: "live-ended"; call: string; error?: string }
+	/** Up to 50 ms of mono signed 16-bit little-endian PCM in standard base64, with RMS level. */
+	| { ev: "mic-audio"; stream: string; pcm: string; level: number }
+	| { ev: "mic-ended"; stream: string; error: string }
 	| { ev: "toggle"; sf: string; id: string; key?: string; collapsed: boolean }
 	/** Menu opening/closing; a toggle of a named sub-item also reports its id. */
 	| { ev: "toggle"; sf: string; id: string; open: boolean; item?: string }

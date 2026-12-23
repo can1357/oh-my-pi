@@ -104,11 +104,15 @@ export interface TspConnectOptions extends TspHelloOptions {
 
 type EventListener = (event: TspEvent) => void;
 type ReplyListener = (reply: TspReply) => void;
+/** Gives up a resource the terminal holds for the program; a promise settles once the terminal is done with it. */
+type ReleaseListener = () => void | Promise<void>;
 
 /** The remote viewers that can host this pane's live audio (the latest `audio-endpoints` event). */
 export interface TspAudioEndpoints {
 	readonly endpoints: readonly TspAudioEndpoint[];
 	readonly active?: string;
+	/** The last typist was remote, even if that viewer has no audio endpoint. */
+	readonly remote?: boolean;
 }
 
 /**
@@ -146,7 +150,7 @@ export class TspConnection {
 	/** The window reads and shows this pane's checkout itself (the `checkout` event): no git or pull-request read here. */
 	readonly checkout: Signal<boolean>;
 	/**
-	 * The latest `audio-endpoints` event (sent once the program lists `live-audio`), kept so a reader
+	 * The latest `audio-endpoints` event (for `live-audio` or `mic-stream`), kept so a reader
 	 * that starts after it arrived still sees it; undefined before any.
 	 */
 	readonly audioEndpoints: Signal<TspAudioEndpoints | undefined>;
@@ -154,6 +158,7 @@ export class TspConnection {
 	readonly #reader = new TspChunkReader();
 	readonly #listeners = new Set<EventListener>();
 	readonly #replyListeners = new Set<ReplyListener>();
+	readonly #releasing = new Set<ReleaseListener>();
 	readonly #helloListeners = new Set<(confirmed: boolean) => void>();
 	#hello: TspHelloReply;
 	#apcLimit: number;
@@ -341,8 +346,29 @@ export class TspConnection {
 		return this.#held.has(id);
 	}
 
+	/**
+	 * `listener` runs once, before the program gives up the terminal ({@link release}), while the link
+	 * can still send a last query. A promise it returns must settle by itself: a suspend waits for it.
+	 */
+	onRelease(listener: ReleaseListener): () => void {
+		this.#releasing.add(listener);
+		return () => this.#releasing.delete(listener);
+	}
+
+	/** Run the {@link onRelease} listeners; the promise, if any, settles once the terminal sends nothing more for them. */
+	release(): Promise<unknown> | undefined {
+		const pending: Promise<void>[] = [];
+		for (const listener of this.#releasing) {
+			const settled = listener();
+			if (settled) pending.push(settled);
+		}
+		this.#releasing.clear();
+		return pending.length > 0 ? Promise.all(pending) : undefined;
+	}
+
 	/** Stop reading the terminal's messages. */
 	close(): void {
+		void this.release();
 		this.#unfollow?.();
 		this.#unfollow = undefined;
 		this.#helloListeners.clear();
@@ -449,6 +475,7 @@ export class TspConnection {
 				this.audioEndpoints.set({
 					endpoints: event.endpoints,
 					...(event.active === undefined ? {} : { active: event.active }),
+					...(event.remote === undefined ? {} : { remote: event.remote }),
 				});
 				break;
 			case "gone":

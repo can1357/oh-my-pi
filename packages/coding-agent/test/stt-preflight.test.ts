@@ -6,6 +6,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as asrClient from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
+import { cfgSttSubmitTrigger } from "@oh-my-pi/pi-coding-agent/stt/settings";
 import { STTController, type STTControllerDependencies } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
 import { getTinyModelsCacheDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
@@ -100,6 +101,7 @@ describe("STTController preflight", () => {
 			start: () => target.start(editor, notifications),
 			toggle: () => target.toggle(editor, notifications),
 			audioError: (error: Error) => onAudio?.(error, new Float32Array()),
+			samples: (audio: Float32Array) => onAudio?.(null, audio),
 		};
 	}
 
@@ -216,6 +218,48 @@ describe("STTController preflight", () => {
 		expect(notifications.showWarning).toHaveBeenCalledWith(
 			"Dictation model missing/model not found; using the built-in local model",
 		);
+	});
+
+	it("delivers audio still in flight when the key comes up before stopping streaming recognition", async () => {
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
+		warmup();
+		const { target, stop, start, samples } = setup();
+		const seen: number[] = [];
+		const finish = vi.fn(async () => seen.join(","));
+		vi.spyOn(asrClient.sttClient, "startStream").mockReturnValue({
+			pushAudio: data => seen.push(...data),
+			stop: finish,
+			cancel: vi.fn(),
+		});
+		const drain = Promise.withResolvers<void>();
+		stop.mockReturnValue(drain.promise);
+		await start();
+		samples(new Float32Array([0.5]));
+		const stopping = target.stop();
+		samples(new Float32Array([-0.25]));
+		expect(finish).not.toHaveBeenCalled();
+		drain.resolve();
+		await stopping;
+		expect(seen).toEqual([0.5, -0.25]);
+		expect(finish).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not send live dictation whose end was lost after the key came up", async () => {
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
+		warmup();
+		cfgSttSubmitTrigger.set(settings, "release");
+		const { target, stop, start, editor, notifications } = setup();
+		vi.spyOn(asrClient.sttClient, "startStream").mockReturnValue({
+			pushAudio: vi.fn(),
+			stop: async () => "delete the old logs",
+			cancel: vi.fn(),
+		});
+		stop.mockReturnValue(Promise.reject(new Error("device disconnected")));
+		await start();
+		await target.stop();
+		expect(notifications.showWarning).toHaveBeenCalledWith("device disconnected");
+		expect(editor.commitVolatileText).toHaveBeenCalledWith("delete the old logs");
+		expect(editor.submit).not.toHaveBeenCalled();
 	});
 
 	it("stops recording and surfaces asynchronous microphone failures", async () => {

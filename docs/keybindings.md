@@ -94,6 +94,8 @@ While speech-to-text is enabled, non-printable keys and chords assigned to `app.
 
 With `stt.enabled` on, the native composer shows a microphone beside Send. Click it to start recording without holding a key. While the speech model loads, the button shows **Starting…**; click it again to cancel. Once it changes to **Recording · Stop**, click it to stop, then wait for **Transcribing…** to finish.
 
+When omp runs on another machine, dictation from the button or push-to-talk records at the device you last typed or clicked in, not at the omp machine. Enable **Remote dictation** first in that device's Tern settings, under **Agents › Chat**. Speech is still recognized on the machine running omp. If the device cannot record, omp shows why and records nothing. A Tern version without this support records on the omp machine as before. Opening an external editor or suspending omp ends a remote recording with a warning.
+
 Dictation started with this button stays in the draft, regardless of `stt.submitTrigger`. Review or edit the text, then press Enter or click Send. While dictation is recording or transcribing into the draft, Enter and Send do nothing.
 
 For live English transcription, select **Nemotron 0.6B (live streaming, English)** in `omp setup speech`, or set `modelRoles.dictation` to `local/nemotron-streaming-en-0.6b`. Words appear in the draft while you speak. The first recording waits for the model to load before opening the microphone; start speaking when the button says **Recording · Stop**. Later recordings reuse the loaded model. See [local speech models](local-models.md#speech-to-text) for download and language details.

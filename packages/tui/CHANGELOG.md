@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Programs using the native Tern connection can receive remote microphone audio through the `mic-stream` feature ([#24082](https://github.com/can1357/oh-my-pi/pull/24082) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.7] - 2026-12-21
 
 ### Added
