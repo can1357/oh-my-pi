@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type AuthCredentialStore, AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { UsageFetchParams, UsageReport } from "@oh-my-pi/pi-ai/usage";
-import { bifrostRankingStrategy, bifrostUsageProvider } from "@oh-my-pi/pi-ai/usage/bifrost";
+import { bifrostUsageProvider } from "@oh-my-pi/pi-ai/usage/bifrost";
+import { seededAuthStore } from "./helpers/uai1";
 
 type Routes = Record<string, Response | Promise<Response> | undefined>;
 
@@ -52,7 +53,7 @@ function quota(body: Record<string, unknown>) {
 }
 
 function scopedIds(report: UsageReport | null, modelId?: string) {
-	return report ? bifrostRankingStrategy.scopeLimits!(report, { modelId }).map(limit => limit.id) : [];
+	return report ? bifrostUsageProvider.requestLimits!(report, { modelId }).map(limit => limit.id) : [];
 }
 
 describe("bifrostUsageProvider", () => {
@@ -324,5 +325,47 @@ describe("Bifrost model usage health for a config key", () => {
 		const health = await storage.health.model("bifrost", { ...options, modelId: "openai/gpt-5" });
 		expect(health.state).toBe("healthy");
 		expect(health.accounts[0]?.remainingFraction).toBeCloseTo(0.9);
+	});
+});
+
+describe("Bifrost keys stored through login", () => {
+	it("keeps a refused key's block to the retry hint instead of a spent route's budget reset", async () => {
+		const store = seededAuthStore([
+			{
+				id: 1,
+				provider: "bifrost",
+				credential: { type: "api_key", key: "sk-bf-login", source: "login" },
+				disabledCause: null,
+			},
+		]);
+		const storage = new AuthStorage(store, {
+			configValueResolver: async value => value,
+			usageFetch: routedFetch({
+				[QUOTA]: quota({
+					provider_configs: [
+						{ provider: "openai", budgets: [budget("openai", 10, 10)] },
+						{ provider: "anthropic", budgets: [budget("anthropic", 0, 10)] },
+					],
+				}),
+			}),
+		});
+		try {
+			await storage.credentials.reload();
+			const baseUrl = "https://gw.example/v1";
+			const anthropic = { modelId: "anthropic/y", baseUrl, reserveFraction: 0.05 };
+			expect((await storage.health.model("bifrost", anthropic)).state).toBe("unknown");
+
+			const result = await storage.limits.markReached("bifrost", undefined, {
+				apiKey: "sk-bf-login",
+				modelId: "openai/x",
+				retryAfterMs: 60_000,
+				baseUrl,
+			});
+
+			expect(result.blockedUntilMs).toBeLessThanOrEqual(Date.now() + 60_000);
+			expect((await storage.health.model("bifrost", anthropic)).state).toBe("unknown");
+		} finally {
+			storage.close();
+		}
 	});
 });

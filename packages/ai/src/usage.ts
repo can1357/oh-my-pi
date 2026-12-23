@@ -510,6 +510,19 @@ export interface UsageProvider {
 	 * auth cascade) instead of every stored credential.
 	 */
 	usesRequestKey?: boolean;
+	/**
+	 * For a `usesRequestKey` adapter: the limits of `report` that can refuse the
+	 * described request. Read only for the health of a static key, never to rank
+	 * or block stored credentials. Defaults to every limit.
+	 */
+	requestLimits?(report: UsageReport, context: RequestLimitContext): UsageLimit[];
+}
+
+/** The request a {@link UsageProvider.requestLimits} hook selects limits for. */
+export interface RequestLimitContext {
+	modelId?: string;
+	/** The provider reports the model as free of charge. */
+	freeModel?: boolean;
 }
 
 /** Request context used when ranking usage for a specific model. */

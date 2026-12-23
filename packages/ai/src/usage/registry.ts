@@ -1,7 +1,7 @@
 import type { Provider } from "../types";
 import type { CredentialRankingStrategy, UsageProvider } from "../usage";
 import { alibabaTokenPlanRankingStrategy, alibabaTokenPlanUsageProvider } from "./alibaba-token-plan";
-import { bifrostRankingStrategy, bifrostUsageProvider } from "./bifrost";
+import { bifrostUsageProvider } from "./bifrost";
 import { charmHyperUsageProvider } from "./charm-hyper";
 import { claudeRankingStrategy, claudeUsageProvider } from "./claude";
 import { clinePassUsageProvider } from "./cline-pass";
@@ -84,7 +84,6 @@ const DEFAULT_RANKING_STRATEGIES = new Map<Provider, CredentialRankingStrategy>(
 	["kiro", kiroRankingStrategy],
 	["devin", devinRankingStrategy],
 	["fireworks-nexus", fireworksNexusRankingStrategy],
-	["bifrost", bifrostRankingStrategy],
 ]);
 
 /** Built-in ranking strategy for `provider`. */

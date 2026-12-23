@@ -489,6 +489,8 @@ export interface ModelUsageHealth {
 /** Requested model, session, and reserve threshold for usage health. */
 export interface ModelUsageHealthOptions {
 	modelId?: string;
+	/** The provider reports the model as free of charge, so a spent budget may not refuse it. */
+	freeModel?: boolean;
 	sessionId?: string;
 	baseUrl?: string;
 	reserveFraction: number;

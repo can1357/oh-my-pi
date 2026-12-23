@@ -3,8 +3,7 @@ import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { ProviderHttpError } from "../error";
 import type { Provider } from "../types";
 import type {
-	CredentialRankingContext,
-	CredentialRankingStrategy,
+	RequestLimitContext,
 	UsageFetchContext,
 	UsageFetchParams,
 	UsageLimit,
@@ -287,8 +286,7 @@ async function fetchBifrostUsage(params: UsageFetchParams, ctx: UsageFetchContex
  * config, and its model config. Without a model only key-wide limits apply,
  * so one exhausted route never reads as the whole gateway being exhausted.
  */
-function scopeBifrostLimits(report: UsageReport, context?: CredentialRankingContext): UsageLimit[] {
-	const modelId = context?.modelId;
+function bifrostRequestLimits(report: UsageReport, { modelId }: RequestLimitContext): UsageLimit[] {
 	return report.limits.filter(limit => {
 		const { modelId: scoped, tier } = limit.scope;
 		if (scoped === undefined && tier === undefined) return true;
@@ -298,23 +296,15 @@ function scopeBifrostLimits(report: UsageReport, context?: CredentialRankingCont
 	});
 }
 
-export const bifrostRankingStrategy: CredentialRankingStrategy = {
-	findWindowLimits(report, context) {
-		const limits = scopeBifrostLimits(report, context)
-			.filter(limit => limit.window?.durationMs !== undefined)
-			.sort((a, b) => (a.window?.durationMs ?? 0) - (b.window?.durationMs ?? 0));
-		return { primary: limits[0], secondary: limits[1] };
-	},
-	scopeLimits: scopeBifrostLimits,
-	windowDefaults: { primaryMs: HOUR_MS, secondaryMs: DAY_MS },
-};
-
 /**
  * Budgets and rate limits of the calling Bifrost virtual key, its provider
  * configs, and its model configs, from the gateway's self-service quota route.
+ * It has no ranking strategy: one would block a stored key for every route
+ * once a single route's budget is spent.
  */
 export const bifrostUsageProvider: UsageProvider = {
 	id: "bifrost",
 	usesRequestKey: true,
+	requestLimits: bifrostRequestLimits,
 	fetchUsage: fetchBifrostUsage,
 };

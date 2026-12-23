@@ -4,10 +4,11 @@ import type { Provider } from "../types";
 import { isWithinUsageReserve, resolveUsedFraction } from "../usage";
 import type {
 	CredentialRankingContext,
-	CredentialRankingStrategy,
 	UsageCredential,
 	UsageFetchContext,
 	UsageFetchParams,
+	UsageLimit,
+	UsageProvider,
 	UsageReport,
 } from "../usage";
 import type { RankingStrategyResolver } from "../usage/registry";
@@ -106,7 +107,7 @@ export class CredentialHealth implements HealthApi {
 		if (!origin) return { state: "unknown", accounts: [] };
 		if (origin.kind !== "oauth" && origin.kind !== "api_key") {
 			if (usageProvider?.usesRequestKey !== true) return { state: "unknown", accounts: [] };
-			return this.#requestKeyHealth(provider, strategy, reserveFraction, options);
+			return this.#requestKeyHealth(provider, usageProvider, reserveFraction, options);
 		}
 		if (options.requestKeyOnly || (strategy === undefined && (origin.kind !== "oauth" || !canFetchOAuthUsage))) {
 			return { state: "unknown", accounts: [] };
@@ -193,7 +194,11 @@ export class CredentialHealth implements HealthApi {
 				return {
 					credentialId: entry.id,
 					credentialType,
-					...reportAccountHealth(report, strategy, rankingContext, resolveReserveFraction(entry), nowMs),
+					...limitsHealth(
+						reserveUsageLimits(strategy, report, rankingContext),
+						resolveReserveFraction(entry),
+						nowMs,
+					),
 				};
 			}),
 		);
@@ -220,7 +225,7 @@ export class CredentialHealth implements HealthApi {
 	 */
 	async #requestKeyHealth(
 		provider: Provider,
-		strategy: CredentialRankingStrategy | undefined,
+		usageProvider: UsageProvider,
 		reserveFraction: number,
 		options: ModelUsageHealthOptions,
 	): Promise<ModelUsageHealth> {
@@ -241,15 +246,15 @@ export class CredentialHealth implements HealthApi {
 			if (options.signal?.aborted) throw error;
 			report = null;
 		}
-		const rankingContext: CredentialRankingContext = { modelId: options.modelId };
-		if (strategy?.planGate?.(rankingContext)?.(report) === false) return { state: "depleted", accounts: [] };
+		const limits =
+			report && usageProvider.requestLimits
+				? usageProvider.requestLimits(report, { modelId: options.modelId, freeModel: options.freeModel })
+				: report?.limits;
 		const account: ModelUsageAccountHealth = {
 			credentialId: STATIC_KEY_CREDENTIAL_ID,
 			credentialType: "api_key",
 			selected: true,
-			...(report
-				? reportAccountHealth(report, strategy, rankingContext, reserveFraction, Date.now())
-				: { state: "unknown" }),
+			...(limits ? limitsHealth(limits, reserveFraction, Date.now()) : { state: "unknown" }),
 		};
 		return { state: account.state, accounts: [account] };
 	}
@@ -449,16 +454,13 @@ export class CredentialHealth implements HealthApi {
 	}
 }
 
-/** One account's usage state from its report, against the limits that gate the requested model. */
-function reportAccountHealth(
-	report: UsageReport,
-	strategy: CredentialRankingStrategy | undefined,
-	rankingContext: CredentialRankingContext,
+/** One account's usage state from the limits of its report that gate the request. */
+function limitsHealth(
+	limits: readonly UsageLimit[],
 	reserveFraction: number,
 	nowMs: number,
 ): Pick<ModelUsageAccountHealth, "state" | "remainingFraction" | "resetsAt"> {
 	// `known` already dropped limits whose window reset after the report was fetched.
-	const limits = reserveUsageLimits(strategy, report, rankingContext);
 	if (limits.length === 0) return { state: "unknown" };
 	const activeExhausted = limits.filter(limit => isUsageLimitExhausted(limit));
 	if (activeExhausted.length > 0) {
