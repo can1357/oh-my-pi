@@ -6,6 +6,7 @@ import * as AIError from "../../error";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
+	AntigravityCliPayload,
 	DeveloperMessage,
 	ImageContent,
 	Message,
@@ -40,6 +41,8 @@ export interface LedgerEntry {
 export interface Ledger {
 	entries: LedgerEntry[];
 	pendingToolCallId?: string;
+	/** Owning omp session id recorded when the ledger was written; only that session may resume in place. */
+	ownerSessionId?: string;
 }
 
 /** New user-side input for agy. */
@@ -76,21 +79,36 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 			return { kind: "resume", toolResult, input };
 		}
 	}
-	for (let index = messages.length - 1; index >= 0; index--) {
+
+	// Hash only through the last checkpoint. Finalize copies so later prefixes retain the earlier bytes.
+	let hash: Bun.CryptoHasher | undefined;
+	let hashed = 0;
+	let latest: AntigravityCliPayload | undefined;
+	let replayStart = 0;
+	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index];
 		if (message?.role !== "assistant") continue;
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
-		if (transcriptDigest(messages.slice(0, index + 1)) !== payload.digest) continue;
-		return {
-			kind: "restore",
-			conversationId: payload.conversationId,
-			digest: payload.digest,
-			checkpoint: payload.checkpoint,
-			replay: messages.slice(index + 1),
-		};
+		hash ??= new Bun.CryptoHasher("sha256");
+		while (hashed <= index) updateTranscriptHash(hash, messages[hashed++]!);
+		if (hash.copy().digest("hex") !== payload.digest) continue;
+		latest = payload;
+		replayStart = hashed;
 	}
-	return { kind: "fresh", replay: [...messages] };
+	if (!latest?.checkpoint) return { kind: "fresh", replay: [...messages] };
+	return {
+		kind: "restore",
+		conversationId: latest.conversationId,
+		digest: latest.digest,
+		checkpoint: latest.checkpoint,
+		replay: messages.slice(replayStart),
+	};
+}
+
+function updateTranscriptHash(hash: Bun.SHA256 | Bun.CryptoHasher, message: Message): void {
+	hash.update(stableStringifyJson(messageContent(message)));
+	hash.update("\n");
 }
 
 /** The agy conversation the newest Antigravity CLI step ran in. */
@@ -107,10 +125,7 @@ export function latestConversationId(messages: readonly Message[]): string | und
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
 export function transcriptDigest(messages: readonly Message[]): string {
 	const hash = new Bun.SHA256();
-	for (const message of messages) {
-		hash.update(stableStringifyJson(messageContent(message)));
-		hash.update("\n");
-	}
+	for (const message of messages) updateTranscriptHash(hash, message);
 	return hash.digest("hex");
 }
 
@@ -142,6 +157,7 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 		if (!result || message.toolCallId !== result.id) return false;
 		if (message.prunedAt !== undefined) return true;
 		if (message.toolName !== result.name || message.isError !== result.isError) return false;
+		if (message.compactedAt !== undefined) return true;
 	}
 	if (entry.digest === transcriptDigest([message])) return true;
 	if (!entry.parts) return false;

@@ -2,12 +2,15 @@
 
 ## [Unreleased]
 
+## [19.8.7] - 2026-12-21
+
 ### Added
 
 - `prompt.blocks(source)` lists the `{% block %}` and `{% slot %}` anchor names a template declares
 - `getLeanToolchainDir()` returns the managed Lean 4 toolchain cache directory (`~/.omp/cache/lean4`) ([#23200](https://github.com/can1357/oh-my-pi/pull/23200) by [@Xytronix](https://github.com/Xytronix)).
 - `extractArchive()` takes `select` (pick members, their output paths and permission bits) and `signal` (stop between members) ([#23200](https://github.com/can1357/oh-my-pi/pull/23200) by [@Xytronix](https://github.com/Xytronix)).
 - `parseJsonlLenient()` passes the skipped record's text to `onMalformedRecord` ([#23200](https://github.com/can1357/oh-my-pi/pull/23200) by [@Xytronix](https://github.com/Xytronix)).
+- Added `prompt.blocks(source)` to list the names of all `{% block %}` and `{% slot %}` anchors declared in a template.
 
 ## [19.8.3] - 2026-12-19
 
