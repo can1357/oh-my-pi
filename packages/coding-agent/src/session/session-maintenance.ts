@@ -1299,8 +1299,7 @@ export class SessionMaintenance {
 		const config = this.#withPlanProtection<ShakeConfig>({
 			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
 			keepBoundaryId: this.#readBoundaryId(branchEntries),
-			// A natively replayed turn measures 0 and keeps its thinking, as `/shake thinking` keeps it.
-			thinkingSavings: message => this.#thinkingSavings(message, wire) ?? 0,
+			thinkingSavings: message => this.#thinkingSavings(message, wire),
 		});
 
 		// Pre-check candidate eligibility before paying for Spotlight ranking or artifact allocation.

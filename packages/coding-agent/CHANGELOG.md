@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed sessions getting stuck on repeated HTTP 500s after a shake with proxies that check signed history, such as Gemini behind an Anthropic-compatible bridge: shortening a reply now also drops its signed thinking when the thinking text is empty ([#23979](https://github.com/can1357/oh-my-pi/issues/23979)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

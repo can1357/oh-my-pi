@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `ShakeConfig.thinkingSavings` can return `undefined` to keep a turn's thinking; returning `0` now drops it when shake rewrites that turn's text or tool calls ([#23979](https://github.com/can1357/oh-my-pi/issues/23979)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Fixed
