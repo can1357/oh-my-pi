@@ -1628,8 +1628,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#ircWakeHolds = 0;
 	/** IRC wakes waiting out a context replacement (see {@link #startIrcWake}). */
 	readonly #ircWakesAwaitingCompaction = new Set<readonly AgentMessage[]>();
-	/** Asides prompts queued that no run has read yet (see {@link unreadAside}). */
-	readonly #unreadAsides = new Set<AgentMessage>();
+	/** Messages prompts queued, or an abort recorded, that no run has read yet (see {@link unreadMessage}). */
+	readonly #unreadMessages = new Set<AgentMessage>();
+	#unreadSettled: (() => void) | undefined;
 	/** Signal of the task that closes the open idle delivery window (see {@link #openIdleDeliveryWindow}). */
 	#idleDeliveryWindow: AbortSignal | undefined;
 	/** The yield queue's pending idle flush, run as the window closes unless an IRC wake takes its deliveries. */
@@ -3411,7 +3412,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				boundary === "stop" && (this.#ircWakeHolds > 0 || this.#ircWakeTurnObserver !== undefined);
 			let hasDelivery = false;
 			const records = this.#irc.drainPending({ keepPeerMessages });
-			for (const record of records) this.#unreadAsides.delete(record);
+			for (const record of records) this.#unreadMessages.delete(record);
 			const queued: AsideMessage[] = records.map(record => () => record);
 			queued.push(...this.yieldQueue.drainLazy());
 			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
@@ -6140,8 +6141,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// so every subscriber sees it before the next loop.
 			if (this.#loopEnd) this.#pauseLoop(this.#loopEnd);
 			this.#loopEnd = undefined;
-			// This run reads every aside that already left the queue for its prompt or the transcript.
-			for (const aside of this.#unreadAsides) if (!this.#isAsideQueued(aside)) this.#unreadAsides.delete(aside);
+			// This run reads every message that already left the queue for its prompt or the transcript.
+			for (const message of this.#unreadMessages) {
+				if (!this.#isAsideQueued(message)) this.#unreadMessages.delete(message);
+			}
 			this.#openRun();
 			this.#runEpoch++;
 			this.#maintenance.noteTurnStarted();
@@ -7546,9 +7549,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Re-check the open run on the next microtask; triggers coalesce. */
+	/** Re-check the open run, or the messages no run has read, on the next microtask; triggers coalesce. */
 	#scheduleRunCheck(): void {
-		if (this.#runCheckScheduled || !this.#runActive) return;
+		if (this.#runCheckScheduled || (!this.#runActive && this.#unreadMessages.size === 0)) return;
 		this.#runCheckScheduled = true;
 		queueMicrotask(() => {
 			this.#runCheckScheduled = false;
@@ -7571,14 +7574,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A source that goes away without waking the run (a cancelled job, a delivery
 	 * that started no turn, a child that finished without writing) therefore ends
 	 * it here.
+	 *
+	 * With no run open, the same quiet moment tells the host that no run is coming for a
+	 * message recorded without one ({@link setUnreadSettled}).
 	 */
 	#checkRun(): void {
-		if (!this.#runActive || this.#isDisposed) return;
+		if (this.#isDisposed) return;
 		if (this.isStreaming || this.#postPromptTasks.size > 0 || this.#abortUnwinds.size > 0) return;
 		if (this.#admittedSubmissionCount > 0 || this.#settleCallbackFlushes > 0) return;
 		// Transitions and `/compact` detach the agent while they abort and rebuild; the
 		// reconnect re-checks.
 		if (this.#unsubscribeAgent === undefined) return;
+		if (!this.#runActive) {
+			if (!this.#wakeSources()) this.#unreadSettled?.();
+			return;
+		}
 		// The live loop ended while the agent was detached, so its `agent_end` never routed.
 		this.#loopEnd ??= {
 			event: { type: "agent_end", messages: [] },
@@ -7607,6 +7617,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the settle): nothing polls the queue any more, so it starts the next run.
 		this.#drainStrandedQueuedMessages();
 		void this.#notifyExtensionsLoopEnd(end.activeMessages);
+		this.#scheduleRunCheck();
 	}
 
 	/** Whether the latest model turn ended on its own with an answer: no error, abort, or stop mid-tool-use. */
@@ -13237,7 +13248,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
 			this.#irc.queueAside(records);
-			this.#unreadAsides.add(userMessage);
+			this.#unreadMessages.add(userMessage);
 			options?.onPromptQueued?.(records);
 			options?.onPromptAdmitted?.();
 			// The awaits above (image normalization) can span the run's
@@ -13847,7 +13858,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// entry, so no drain-retry latch and no idle-queue drain scheduling.
 			const records = [...prependMessages, normalizedAppMessage];
 			this.#irc.queueAside(records);
-			this.#unreadAsides.add(normalizedAppMessage);
+			this.#unreadMessages.add(normalizedAppMessage);
 			onPromptQueued?.(records);
 			onPromptAdmitted?.();
 			// The image-normalization await above can span the run's settle, so the run may
@@ -15275,6 +15286,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptDropped = handler;
 	}
 
+	/** Install the host hook called when the session is quiet with no run open and none about to start
+	 *  while a message may still be `recorded` ({@link unreadMessage}): no run is coming to read it. */
+	setUnreadSettled(handler: (() => void) | undefined): void {
+		this.#unreadSettled = handler;
+	}
+
+	/** Repeat the {@link setUnreadSettled} check after the host gave up a turn it was about to start. */
+	recheckUnread(): void {
+		this.#scheduleRunCheck();
+	}
+
 	/** Stop work owned by the abandoned conversation before a transcript edit or retry. */
 	async abortForRewind(): Promise<void> {
 		await this.withQueueDrainPaused(async () => {
@@ -15431,7 +15453,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Requeued as ordinary work: a later abort must not take it out again.
 					this.#interruptWithdrawnMessages.delete(message);
 					this.agent.followUp(message);
-				} else this.#recordWithoutTurn([message]);
+				} else {
+					this.#unreadMessages.add(message);
+					this.#recordWithoutTurn([message]);
+				}
 			}
 		} finally {
 			this.#abortInProgress = false;
@@ -17238,12 +17263,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Where a prompt's aside is while no run has read it: `queued`, or `recorded` once it left the queue
-	 * for the transcript or a wake that has not started. Undefined once a run read it.
+	 * Where a prompt's message is while no run has read it: `queued` as an aside, or `recorded` once it left
+	 * the queue for the transcript or a wake that has not started. Undefined once a run read it.
 	 */
-	unreadAside(message: AgentMessage): "queued" | "recorded" | undefined {
+	unreadMessage(message: AgentMessage): "queued" | "recorded" | undefined {
 		if (this.#isAsideQueued(message)) return "queued";
-		return this.#unreadAsides.has(message) ? "recorded" : undefined;
+		return this.#unreadMessages.has(message) ? "recorded" : undefined;
 	}
 
 	#isAsideQueued(message: AgentMessage): boolean {

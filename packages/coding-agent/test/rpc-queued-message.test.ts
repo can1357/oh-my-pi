@@ -32,7 +32,10 @@ describe("RPC queued-message editing", () => {
 		| "paused-job"
 		| "until-aside"
 		| "fail-on-aside"
-		| "agent-run";
+		| "agent-run"
+		| "setup-hold"
+		| "setup-no-key"
+		| "setup-until-aside";
 	function createClient(script?: FirstCallScript): RpcClient {
 		return new RpcClient({
 			command: [process.execPath, path.join(import.meta.dir, "fixtures", "queued-message-rpc-agent.ts")],
@@ -365,6 +368,72 @@ describe("RPC queued-message editing", () => {
 			},
 			30_000,
 		);
+
+		test.each([
+			["an abort drops that prompt", "setup-hold", "abort", "aborted", "aborted", ["custom"]],
+			["abort_and_restore_queue drops that prompt", "setup-hold", "restore", "aborted", "aborted", ["custom"]],
+			["that prompt's setup fails", "setup-no-key", undefined, "error", "aborted", ["custom"]],
+			[
+				"that prompt's run reads it",
+				"setup-until-aside",
+				undefined,
+				"completed",
+				"completed",
+				["custom", "user", "assistant"],
+			],
+		] as const)(
+			"an aside sent while another prompt is in turn setup reports once when %s",
+			async (_label, script, stop, promptStatus, asideStatus, roles) => {
+				client = createClient(script);
+				await client.start();
+				const results: RpcPromptResultFrame[] = [];
+				const bothReported = Promise.withResolvers<void>();
+				const unsubscribe = client.onPromptResult(result => {
+					results.push(result);
+					if (results.length === 2) bothReported.resolve();
+				});
+				try {
+					const promptId = await client.prompt("start a turn");
+					const asideId = await client.prompt("check the build", undefined, "aside", supervisor);
+					if (stop === "abort") await client.abort();
+					else if (stop === "restore") await client.abortAndRestoreQueue();
+					await withTimeout(bothReported.promise, 10_000, "Prompts never reported their results");
+					await client.waitForSettled(10_000);
+					const byId = (a: RpcPromptResultFrame, b: RpcPromptResultFrame) =>
+						String(a.id).localeCompare(String(b.id), "en", { numeric: true });
+					expect(results.toSorted(byId)).toMatchObject([
+						{ id: promptId, status: promptStatus },
+						{ id: asideId, status: asideStatus, agentInvoked: true },
+					]);
+				} finally {
+					unsubscribe();
+				}
+				expect((await client.getMessages()).map(message => message.role)).toEqual([...roles]);
+			},
+			30_000,
+		);
+
+		test("an aside sent while another prompt is in turn setup reports the run of the prompt that replaces it", async () => {
+			client = createClient("setup-hold");
+			await client.start();
+			const results: RpcPromptResultFrame[] = [];
+			const unsubscribe = client.onPromptResult(result => results.push(result));
+			let asideId: string | undefined;
+			try {
+				await client.prompt("start a turn");
+				const result = await promptResultOf(async () => {
+					asideId = await client.prompt("check the build", undefined, "aside", supervisor);
+					await client.abortAndPrompt("do this instead");
+					return asideId;
+				});
+				expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+				await client.waitForSettled(10_000);
+			} finally {
+				unsubscribe();
+			}
+			expect(results.filter(result => result.id === asideId)).toHaveLength(1);
+			expect((await client.getMessages()).map(message => message.role)).toEqual(["custom", "user", "assistant"]);
+		}, 30_000);
 
 		test("on an idle session it starts a turn with that agent's message and never runs it as a command", async () => {
 			await client.start();

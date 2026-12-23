@@ -35,6 +35,10 @@ const asideQueued = async (signal: AbortSignal | undefined): Promise<void> => {
 // - "fail-on-aside": streams until an aside is queued, then fails, so the run ends without reading it.
 // - "agent-run": the agent starts a run on its own (no client prompt) at startup; its call
 //   answers once a submission is admitted while it streams.
+// The "setup-" scripts hold the first prompt in turn setup, before its run starts:
+// - "setup-hold": until aborted.
+// - "setup-no-key": until an aside is queued; the prompt then fails for want of an API key.
+// - "setup-until-aside": until an aside is queued; the prompt then runs.
 const firstCall: Record<string, MockHandler> = {
 	hold: held,
 	"hold-then-fail": held,
@@ -79,6 +83,20 @@ const failOnFollowUp: MockHandler = async (_context, options) => {
 	return { stopReason: "error", errorMessage: "invalid request" };
 };
 const script = Bun.env.QUEUED_RPC_SCRIPT ?? "";
+const heldSetup = script.startsWith("setup-");
+if (heldSetup) {
+	// The usage preflight is a real await of turn setup, and an abort cancels it.
+	let first = true;
+	authStorage.health.model = async (_provider, { signal }) => {
+		if (first) {
+			first = false;
+			if (script === "setup-hold") await delay(600_000, undefined, { signal });
+			else await asideQueued(signal);
+		}
+		return { state: "unknown", accounts: [] };
+	};
+}
+if (script === "setup-no-key") modelRegistry.getApiKey = async () => undefined;
 const mock = createMockModel({
 	responses: [firstCall[script] ?? started, ...(script === "hold-then-fail" ? [failOnFollowUp] : [])],
 	handler: { content: ["Handled queued request"] },
@@ -96,7 +114,7 @@ const jobs = Bun.env.QUEUED_RPC_SCRIPT === "paused-job" ? new AsyncJobManager({}
 const session = new AgentSession({
 	agent,
 	sessionManager: SessionManager.inMemory(process.cwd()),
-	settings: Settings.isolated({ "compaction.enabled": false }),
+	settings: Settings.isolated({ "compaction.enabled": false, "retry.usageAwareFallback": heldSetup }),
 	modelRegistry,
 	...(jobs ? { agentId: "Main", ownedAsyncJobManager: jobs } : {}),
 	skills: [

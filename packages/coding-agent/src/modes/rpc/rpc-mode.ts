@@ -1885,7 +1885,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (loop === null) goalController.continuationUnblocked();
 		},
 		onNotice: (level, message) => output({ type: "notice", level, message, source: "loop" }),
-		onIterationDropped: () => void settleWatcher.check(),
+		onIterationDropped: () => recheckSettled(),
 		prepare: async (prompt, stale) => {
 			// A skill loop prompt is built (its file read) before the send, so the send itself admits at once.
 			const invocation = resolveRpcSkillInvocation(session, prompt);
@@ -1901,7 +1901,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// An active loop owns the next turn, so goal continuation waits for it to end.
 	const goalController = new RpcGoalController(
 		session,
-		() => void settleWatcher.check(),
+		() => recheckSettled(),
 		() => loopController.enabled,
 	);
 	// A scheduled or held goal continuation, or a scheduled loop iteration, will start a turn: every settle
@@ -1918,11 +1918,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			session.agent.peekSteeringQueue().includes(message) ||
 			session.agent.peekFollowUpQueue().includes(message) ||
 			session.heldQueuedMessages.has(message) ||
-			session.unreadAside(message) === "queued",
-		isRecordedUnread: message => session.unreadAside(message) === "recorded",
+			session.unreadMessage(message) === "queued",
+		isRecordedUnread: message => session.unreadMessage(message) === "recorded",
 		sessionSettled: () => settleWatcher.isSettled(),
-		settledWithoutRun: () => void settleWatcher.check(),
+		settledWithoutRun: () => recheckSettled(),
 	});
+	session.setUnreadSettled(() => promptResults.reportUnread());
+	// A prompt or scheduled turn given up starts no run: nothing else re-checks settlement or the messages it would have read.
+	const recheckSettled = (): void => {
+		session.recheckUnread();
+		void settleWatcher.check();
+	};
 	const sessionEvents = new RpcSessionEventForwarder(output);
 
 	const pendingExtensionRequests = new RpcPendingExtensionRequests();
@@ -2687,8 +2693,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// dequeued but never recorded) before aborting, so neither the aborted turn nor
 				// abort()'s stranded-queue drain can run it.
 				const restored = promptResults.withdraw(() => session.clearQueue({ forInterrupt: true }));
-				// Only the agent messages the abort records in the transcript without a turn are still queued.
-				const kept = [...session.agent.peekSteeringQueue(), ...session.agent.peekFollowUpQueue()];
 				goalController.stopForHostAbort();
 				loopController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
@@ -2696,7 +2700,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					reason: USER_INTERRUPT_LABEL,
 					detachTools: restored.steering.length + restored.followUp.length > 0,
 				});
-				promptResults.recordedByAbort(kept);
 				return fitAbortAndRestoreQueueResponse(id, restored, frameEncoder.maxIntactFrameBytes);
 			}
 
@@ -2730,8 +2733,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				goalController.stopForHostAbort();
 				loopController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
-				await session.abort({ reason: USER_INTERRUPT_LABEL });
-				const ticket = promptResults.begin(id);
+				// Accepted before the abort: the replacement's run reads what the abort records.
+				const replacement = promptResults.begin(undefined);
+				let ticket: RpcPromptTicket;
+				try {
+					await session.abort({ reason: USER_INTERRUPT_LABEL });
+					ticket = promptResults.begin(id);
+				} finally {
+					promptResults.discard(replacement);
+				}
 				void dispatchOrderedUserInput(command, ticket).then(
 					outcome => {
 						if (outcome === "cancelled") promptResults.dropped(ticket);
