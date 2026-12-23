@@ -30,6 +30,9 @@
 ### Fixed
 
 - `--model provider/id:level` now works for models an extension registers, instead of failing with `Model "…" not found` ([#23987](https://github.com/can1357/oh-my-pi/issues/23987)).
+### Fixed
+
+- Fixed sessions getting stuck on repeated HTTP 500s after a shake with proxies that check signed history, such as Gemini behind an Anthropic-compatible bridge: shortening a reply now also drops its signed thinking when the thinking text is empty ([#23979](https://github.com/can1357/oh-my-pi/issues/23979)).
 
 ## [19.8.11] - 2026-12-23
 
