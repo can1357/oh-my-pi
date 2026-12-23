@@ -1,5 +1,6 @@
 import { logger, parseSpillUrl, spillUrl } from "@oh-my-pi/pi-utils";
 import type { SessionManager } from "../session/session-manager";
+import type { SpotlightDetails } from "../tools/details/spotlight";
 import type { ShapedTool, ShapeSink } from "./types";
 
 /**
@@ -19,6 +20,20 @@ export async function readArtifactText(
 		logger.debug("spotlight: artifact unreadable", { id, error: String(error) });
 		return null;
 	}
+}
+
+/** Whether both sides of a shaped result's comparison can still be read: its original and, held back, its would-be text. */
+export async function spotlightAvailable(
+	sessionManager: Pick<SessionManager, "getArtifactPath">,
+	spotlight: SpotlightDetails,
+): Promise<boolean> {
+	const { original } = spotlight;
+	if (!original) return false;
+	const refs = spotlight.holdout || spotlight.gated ? [original.url, original.shapedUrl] : [original.url];
+	for (const ref of refs) {
+		if (ref === undefined || !(await sessionManager.getArtifactPath(String(parseSpillUrl(ref) ?? ref)))) return false;
+	}
+	return true;
 }
 
 /**

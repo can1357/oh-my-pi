@@ -188,7 +188,7 @@ import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../
 import { createTodoHudStateData, getTodoHudVisibility, TODO_HUD_STATE_CUSTOM_TYPE } from "../tools/todo";
 import { isClosedTodo, type TodoItem, type TodoPhase } from "../tools/details/todo";
 import type { SpotlightDetails } from "../tools/details/spotlight";
-import { readArtifactText } from "../spotlight/sink";
+import { readArtifactText, spotlightAvailable } from "../spotlight/sink";
 import { hasSpotlightOriginal } from "./view-model/overlays/spotlight-sheet";
 import { vocalizer } from "../tts/vocalizer";
 
@@ -509,6 +509,7 @@ import { PLAN_SAVE_SHEET, PlanSave } from "../ui/overlays/panels/plan-save";
 import { SESSION_INFO_SHEET, SessionInfo } from "../ui/overlays/panels/session-info";
 import { JOBS_SHEET, JobsPanel } from "../ui/overlays/pickers/jobs-panel";
 import { hasExtensionLinks, LinkBrowser, type LinkReply } from "../ui/overlays/pickers/link-browser";
+import { type SpotlightGroupItem, spotlightRunSummary } from "../ui/transcript/figures/spotlight";
 import { showSheet } from "../ui/overlays/sheet";
 import {
 	type BlockOptions,
@@ -1915,6 +1916,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			linkTargets: () => getAssistantMessageLinkTargets(this),
 			obfuscator,
 			openSpotlight: (spotlight, reduced) => void this.#showSpotlightSheet(spotlight, reduced),
+			openSpotlightGroup: items => this.#showSpotlightGroup(items),
+			openSpotlightRun: items => void this.#showSpotlightRun(items),
+			spotlightAvailable: spotlight => spotlightAvailable(this.viewSession.sessionManager, spotlight),
 			onAssistantAction: (act, message, copyText) => this.#onTranscriptAction(act, message, copyText),
 			messages: this.#messageEnv,
 		});
@@ -7307,20 +7311,37 @@ export class InteractiveMode implements InteractiveModeContext {
 		for (const item of pending) this.present(item.factory, item.options);
 	}
 
-	/** The Spotlight sheet of a shaped tool result: the original beside the text the model saw (or would have). */
-	async #showSpotlightSheet(spotlight: SpotlightDetails, reduced: string): Promise<void> {
+	/**
+	 * The Spotlight sheet of a shaped tool result: the original beside the text the model saw (or would have).
+	 * `onDone` runs once the sheet closes, or at once when it cannot open (its original or would-be text gone).
+	 */
+	async #showSpotlightSheet(spotlight: SpotlightDetails, reduced: string, onDone?: () => void): Promise<void> {
 		if (this.#spotlightSheetHandle || !hasSpotlightOriginal(spotlight)) return;
-		const sessionManager = this.viewSession.sessionManager;
-		const original = await readArtifactText(sessionManager, spotlight.original.url);
-		if (original === null) {
-			this.showWarning(`The original of this result is gone (${spotlight.original.url}).`);
+		const session = this.viewSession;
+		const { url, shapedUrl } = spotlight.original;
+		const heldOut = spotlight.holdout || spotlight.gated;
+		let original: string | null;
+		let shaped: string | null = null;
+		try {
+			original = await readArtifactText(session.sessionManager, url);
+			if (original !== null && heldOut && shapedUrl)
+				shaped = await readArtifactText(session.sessionManager, shapedUrl);
+		} catch (error) {
+			// The connection to a session on a worker dropped.
+			if (this.viewSession !== session) return;
+			this.showWarning(`The original of this result cannot be read: ${errorMessage(error)}`);
+			onDone?.();
 			return;
 		}
-		if (spotlight.holdout || spotlight.gated) {
-			const shapedUrl = spotlight.original.shapedUrl;
-			const shaped = shapedUrl ? await readArtifactText(sessionManager, shapedUrl) : null;
+		if (original === null) {
+			this.showWarning(`The original of this result is gone (${url}).`);
+			onDone?.();
+			return;
+		}
+		if (heldOut) {
 			if (shaped === null) {
 				this.showWarning(`The would-be text of this held-out result is gone (${shapedUrl ?? "never saved"}).`);
+				onDone?.();
 				return;
 			}
 			reduced = shaped;
@@ -7331,8 +7352,54 @@ export class InteractiveMode implements InteractiveModeContext {
 			spotlightOverlay(spotlight),
 			() =>
 				jsx(SpotlightSheet, { spotlight, original, reduced, onClose: () => this.#spotlightSheetHandle?.close() }),
-			{ onClose: () => this.#onSheetClosed("spotlight") },
+			{
+				onClose: () => {
+					this.#onSheetClosed("spotlight");
+					onDone?.();
+				},
+			},
 		);
+	}
+
+	/**
+	 * Choose among a read group's shaped files, or a run's results under its `summary`; closing the chosen one's sheet
+	 * returns here with it selected (unless a dialog took the composer's place meanwhile: the picker never displaces one).
+	 */
+	#showSpotlightGroup(items: readonly SpotlightGroupItem[], selected?: string, summary?: string): void {
+		if (this.#spotlightSheetHandle) return;
+		this.#selectorController.showSpotlightPicker(
+			items,
+			selected,
+			item => {
+				void this.#showSpotlightSheet(item.spotlight, item.reduced, () =>
+					this.#showSpotlightGroup(items, item.toolCallId, summary),
+				);
+			},
+			summary,
+		);
+	}
+
+	/** Open the shaped results of a whole work run: the only one with an original left, or a choice among several. */
+	async #showSpotlightRun(items: readonly SpotlightGroupItem[]): Promise<void> {
+		const session = this.viewSession;
+		let available: boolean[];
+		try {
+			available = await Promise.all(items.map(item => spotlightAvailable(session.sessionManager, item.spotlight)));
+		} catch (error) {
+			// The connection to a session on a worker dropped.
+			if (this.viewSession === session)
+				this.showWarning(`The originals of this run's results cannot be read: ${errorMessage(error)}`);
+			return;
+		}
+		if (this.viewSession !== session) return;
+		const listed = items.filter((_, i) => available[i]);
+		const only = listed[0];
+		if (!only) this.showWarning("The originals of this run's results are gone.");
+		else if (listed.length === 1) await this.#showSpotlightSheet(only.spotlight, only.reduced);
+		else {
+			const unlisted = items.filter((_, i) => !available[i]);
+			this.#showSpotlightGroup(listed, undefined, spotlightRunSummary(items, unlisted));
+		}
 	}
 
 	showSessionInfo(info: string, context?: ContextUsage): void {

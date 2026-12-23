@@ -1,0 +1,292 @@
+import { describe, expect, it, vi } from "bun:test";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { RpcClosedError } from "@oh-my-pi/pi-coding-agent/thread/rpc";
+import type { SpotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
+import type { TspEvent, TspPickerProps } from "@oh-my-pi/pi-wire";
+import { type NativeNode, type NativeSurface, nativeShell } from "../helpers/native-shell";
+import { useModeHarness } from "../helpers/tcodingagen19";
+
+/** What these tests use of a `nativeShell`. */
+interface NativeUi {
+	readonly sf: string;
+	surface(): NativeSurface;
+	node(kind: string, key?: string): NativeNode;
+	send(event: TspEvent): void;
+	type(data: string): void;
+}
+
+/** Wait until `done` holds (the originals' lookups and the sheets open after file reads). */
+async function until(done: () => boolean): Promise<void> {
+	for (const end = Date.now() + 10_000; !done(); await Bun.sleep(5))
+		if (Date.now() > end) throw new Error(`never: ${done}`);
+}
+
+/** The chooser and the comparison a click on a work run's Spotlight total opens. */
+describe("Spotlight results of a work run", () => {
+	const harness = useModeHarness({ setToolUIContext: () => {}, terminal: { columns: 120, rows: 32 } });
+
+	/** A trace saving `saved` tokens; `original` keeps its text in the session, else names a spill that is gone. */
+	async function shaped(saved: number, original: string | null, extra: Partial<SpotlightDetails> = {}) {
+		const id = original === null ? "999" : await harness.session.sessionManager.saveArtifact(original);
+		const spotlight: SpotlightDetails = {
+			tool: "bash",
+			steps: ["window"],
+			inChars: 4_000,
+			outChars: 400,
+			inTokens: 1_000,
+			outTokens: 1_000 - saved,
+			savedTokens: saved,
+			original: { url: `local://${id}.log`, lines: 2, start: 1, heat: "19", kept: [[1, 1]] },
+			...extra,
+		};
+		return spotlight;
+	}
+
+	function call(
+		name: string,
+		id: string,
+		args: Record<string, unknown>,
+		spotlight: SpotlightDetails | undefined,
+	): void {
+		const card = harness.mode.presentToolCall({ name, args, tool: undefined, id, cwd: "/" });
+		card.updateResult(
+			{ content: [{ type: "text", text: `${id} reduced` }], details: spotlight ? { spotlight } : {} },
+			false,
+			id,
+		);
+		card.seal();
+	}
+
+	function reads(items: readonly (readonly [id: string, path: string, spotlight: SpotlightDetails])[]): void {
+		const group = harness.mode.presentReadGroup();
+		for (const [id, path] of items) group.updateArgs({ path }, id);
+		for (const [id, , spotlight] of items)
+			group.updateResult({ content: [{ type: "text", text: `${id} reduced` }], details: { spotlight } }, false, id);
+		group.seal();
+	}
+
+	/** The run's notes as Tern holds them. */
+	function notes(ui: NativeUi) {
+		return ui.surface().main.filter(node => node.p.role === "omp.tool.spotlight");
+	}
+
+	/** Click the total of the run of `run`: Tern names its notes from the first one that takes the click. */
+	function clickTotal(ui: NativeUi, run = notes(ui)): void {
+		const act = (node: (typeof run)[number]) => (node.p.actions as { run?: string } | undefined)?.run;
+		const from = run.find(node => act(node) !== undefined);
+		if (!from) throw new Error("no note takes a click for its run");
+		ui.send({
+			ev: "action",
+			sf: ui.sf,
+			id: from.id,
+			act: act(from)!,
+			value: JSON.stringify(run.map(node => node.p.key)),
+		});
+	}
+
+	const overlays = (ui: NativeUi) => ui.surface().layer.map(node => node.p.role ?? node.k);
+	const shows = (ui: NativeUi, overlay: string) => until(() => overlays(ui).includes(overlay));
+	const picker = (ui: NativeUi) => ui.node("picker").p as unknown as TspPickerProps;
+	const rows = (ui: NativeUi) => (picker(ui).items ?? []).map(item => [item.label, item.detail]);
+
+	/** Show a session that stores its spills in `sessionManager` instead of the main one. */
+	function viewAnother(sessionManager: SessionManager): void {
+		const viewed = new Proxy(harness.session, {
+			get: (target, name) => {
+				if (name === "sessionManager") return sessionManager;
+				const value: unknown = Reflect.get(target, name, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		vi.spyOn(harness.mode, "viewSession", "get").mockReturnValue(viewed);
+	}
+
+	/** A spill lookup of a session whose worker is gone. */
+	const dropped = async (): Promise<never> => {
+		throw new RpcClosedError("worker link closed");
+	};
+
+	it("lists every tool's results in order under totals that add up, and returns to the one viewed", async () => {
+		const { mode } = harness;
+		call("bash", "c1", { command: "make test" }, await shaped(400, "one\ntwo"));
+		reads([
+			["r1", "src/a.ts:1-5;src/b.ts:1-5", await shaped(65, "a\nb", { tool: "read" })],
+			["r2", "src/c.ts", await shaped(90, "c\nd", { tool: "read" })],
+		]);
+		call("grep", "c2", { pattern: "retry", path: "src" }, await shaped(-30, "x\ny", { tool: "grep" }));
+		call("bash", "c3", { command: "ls" }, undefined);
+		call("bash", "c4", { command: "make lint" }, await shaped(200, null));
+		const held = await shaped(300, "p\nq");
+		const wouldBe = await harness.session.sessionManager.saveArtifact("p");
+		call(
+			"bash",
+			"c5",
+			{ command: "make doc" },
+			{
+				...held,
+				holdout: true,
+				original: { ...held.original!, shapedUrl: `local://${wouldBe}.log` },
+			},
+		);
+		await using ui = await nativeShell(mode.shell);
+
+		clickTotal(ui);
+		await shows(ui, "picker");
+		expect(rows(ui)).toEqual([
+			["bash · make test", "saved 400 toks"],
+			["src/a.ts:1-5;src/b.ts:1-5", "saved 65 toks"],
+			["src/c.ts", "saved 90 toks"],
+			["grep · retry · src", "reshaped, +30 toks"],
+			["bash · make doc", "held out · would save 300 toks"],
+		]);
+		expect(picker(ui).subtitle).toBe(
+			"saved 725 toks in all · 1 held back, would save 300 toks · 1 not listed, original gone (saved 200 toks)",
+		);
+
+		ui.send({ ev: "activate", sf: ui.sf, id: ui.node("picker").id, item: "r2" });
+		await shows(ui, "omp.overlay.spotlight");
+		expect(overlays(ui)).toHaveLength(1);
+		ui.type("\x1b");
+		await shows(ui, "picker");
+		expect(picker(ui).selected).toBe("r2");
+		expect(rows(ui)).toHaveLength(5);
+		ui.type("\x1b");
+		await until(() => overlays(ui).length === 0);
+	});
+
+	it("names each note with its exact count, which Tern adds up", async () => {
+		call("bash", "c1", { command: "make" }, await shaped(1_549, null));
+		reads([
+			["r1", "a.ts", await shaped(1_000, null)],
+			["r2", "b.ts", await shaped(-2_234, null)],
+		]);
+		await using ui = await nativeShell(harness.mode.shell);
+		expect(notes(ui).map(note => note.p.aria)).toEqual([
+			"spotlight: saved 1,549 toks",
+			"spotlight: reshaped, +1,234 toks",
+		]);
+	});
+
+	it("opens the only result with an original at once", async () => {
+		call("bash", "c1", { command: "make" }, await shaped(200, null));
+		call("grep", "c2", { pattern: "x" }, await shaped(100, "one\ntwo", { tool: "grep" }));
+		await using ui = await nativeShell(harness.mode.shell);
+		clickTotal(ui);
+		await shows(ui, "omp.overlay.spotlight");
+		expect(overlays(ui)).toEqual(["omp.overlay.spotlight"]);
+	});
+
+	it("takes no click for the run when no original is left", async () => {
+		call("bash", "c1", { command: "make" }, await shaped(200, null));
+		const { original: _, ...bare } = await shaped(100, null);
+		call("bash", "c2", { command: "ls" }, { ...bare, holdout: true });
+		await using ui = await nativeShell(harness.mode.shell);
+		expect(notes(ui)).toHaveLength(2);
+		const offers = (note: { readonly p: Record<string, unknown> }) => "run" in ((note.p.actions as object) ?? {});
+		await until(() => !notes(ui).some(offers));
+	});
+
+	it("keeps to the run clicked when another turn's call has the same id", async () => {
+		call("bash", "c1", { command: "old" }, await shaped(500, "old\nrun"));
+		call("bash", "c1", { command: "new" }, await shaped(100, "one\ntwo"));
+		call("bash", "c2", { command: "next" }, await shaped(50, "three\nfour"));
+		await using ui = await nativeShell(harness.mode.shell);
+		clickTotal(ui, notes(ui).slice(1));
+		await shows(ui, "picker");
+		expect(rows(ui).map(([label]) => label)).toEqual(["bash · new", "bash · next"]);
+	});
+
+	it("reads the originals of the subagent in view", async () => {
+		const { mode, dir } = harness;
+		const sessionManager = SessionManager.create(dir, `${dir}/agent`);
+		viewAnother(sessionManager);
+		const trace = await shaped(100, null);
+		const own = async (text: string): Promise<SpotlightDetails> => ({
+			...trace,
+			original: { ...trace.original!, url: `local://${await sessionManager.saveArtifact(text)}.log` },
+		});
+		call("bash", "c1", { command: "one" }, await own("one\ntwo"));
+		call("bash", "c2", { command: "two" }, await own("three\nfour"));
+		await using ui = await nativeShell(mode.shell);
+		clickTotal(ui);
+		await shows(ui, "picker");
+		expect(rows(ui).map(([label]) => label)).toEqual(["bash · one", "bash · two"]);
+	});
+
+	it("warns when the viewed session's connection drops during the lookup", async () => {
+		const { mode, session } = harness;
+		call("bash", "c1", { command: "one" }, await shaped(100, "one\ntwo"));
+		call("bash", "c2", { command: "two" }, await shaped(50, "three\nfour"));
+		await using ui = await nativeShell(mode.shell);
+		const warned = vi.spyOn(mode, "showWarning");
+		vi.spyOn(session.sessionManager, "getArtifactPath").mockImplementation(dropped);
+		clickTotal(ui);
+		await until(() => warned.mock.calls.length > 0);
+		expect(warned.mock.calls).toEqual([["The originals of this run's results cannot be read: worker link closed"]]);
+		expect(overlays(ui)).toEqual([]);
+	});
+
+	it("stays quiet when the connection drops after the view moved on", async () => {
+		const { mode, session } = harness;
+		call("bash", "c1", { command: "one" }, await shaped(100, "one\ntwo"));
+		call("bash", "c2", { command: "two" }, await shaped(50, "three\nfour"));
+		await using ui = await nativeShell(mode.shell);
+		const warned = vi.spyOn(mode, "showWarning");
+		const link = Promise.withResolvers<string | null>();
+		const lookup = vi.spyOn(session.sessionManager, "getArtifactPath").mockImplementation(() => link.promise);
+		clickTotal(ui);
+		await until(() => lookup.mock.calls.length > 0);
+		viewAnother(session.sessionManager);
+		link.reject(new RpcClosedError("worker link closed"));
+		// One event-loop turn: a rejection nothing handles surfaces in it and fails the test.
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+		expect(warned).not.toHaveBeenCalled();
+		expect(overlays(ui)).toEqual([]);
+	});
+
+	it("warns when the connection drops before the only result opens", async () => {
+		const { mode, session } = harness;
+		call("bash", "c1", { command: "one" }, await shaped(100, "one\ntwo"));
+		await using ui = await nativeShell(mode.shell);
+		const warned = vi.spyOn(mode, "showWarning");
+		vi.spyOn(session.sessionManager, "getArtifactPath")
+			.mockImplementation(dropped)
+			.mockImplementationOnce(async () => "/still/there");
+		clickTotal(ui);
+		await until(() => warned.mock.calls.length > 0);
+		expect(warned.mock.calls).toEqual([["The original of this result cannot be read: worker link closed"]]);
+		expect(overlays(ui)).toEqual([]);
+	});
+
+	it("warns and returns to the list when the connection drops before the chosen result opens", async () => {
+		const { mode, session } = harness;
+		call("bash", "c1", { command: "one" }, await shaped(100, "one\ntwo"));
+		call("bash", "c2", { command: "two" }, await shaped(50, "three\nfour"));
+		await using ui = await nativeShell(mode.shell);
+		clickTotal(ui);
+		await shows(ui, "picker");
+		const warned = vi.spyOn(mode, "showWarning");
+		vi.spyOn(session.sessionManager, "getArtifactPath").mockImplementation(dropped);
+		ui.send({ ev: "activate", sf: ui.sf, id: ui.node("picker").id, item: "c2" });
+		await until(() => warned.mock.calls.length > 0);
+		expect(warned.mock.calls).toEqual([["The original of this result cannot be read: worker link closed"]]);
+		await shows(ui, "picker");
+		expect(picker(ui).selected).toBe("c2");
+	});
+
+	it("leaves a question in the composer's place alone", async () => {
+		const { mode } = harness;
+		call("bash", "c1", { command: "one" }, await shaped(500, "one\ntwo"));
+		call("bash", "c2", { command: "two" }, await shaped(50, "three\nfour"));
+		await using ui = await nativeShell(mode.shell);
+		const answer = mode.showHookSelector("Continue?", ["Yes", "No"]);
+		clickTotal(ui);
+		// Long enough for the originals' lookups, after which the chooser would open.
+		await Bun.sleep(100);
+		expect(() => ui.node("picker")).toThrow("No picker");
+		ui.type("\r");
+		expect(await answer).toBe("Yes");
+	});
+});

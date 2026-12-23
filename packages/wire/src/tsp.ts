@@ -204,6 +204,12 @@ export interface TspCommonProps {
 	actions?: {
 		click?: TspAction;
 		dblclick?: TspAction;
+		/**
+		 * On `omp.tool.spotlight`: what a click on the total in the work fold's head runs. The event comes from the
+		 * run's first note carrying it, its `value` a JSON array of the `key`s of all the run's Spotlight notes, in
+		 * order. A terminal that does not know it draws the total without a click.
+		 */
+		run?: TspAction;
 		menu?: readonly TspMenuEntry[];
 		hold?: readonly TspMenuEntry[];
 		/** Runs on a press outside the node and the dock composer. Inputs and editors use a completed outside click, including in the composer. */

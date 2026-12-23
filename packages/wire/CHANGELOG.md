@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `actions.run` to `TspCommonProps`: what a click on the Spotlight total of a whole work run sends to the program. ([#24042](https://github.com/can1357/oh-my-pi/pull/24042) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.7] - 2026-12-21
 
 ### Added
