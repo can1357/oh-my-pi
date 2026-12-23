@@ -26,6 +26,7 @@ import {
 	completeSimple,
 	type Model,
 	type OAuthRequestIdentity,
+	oauthAccountKey,
 } from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient, openAuthCredentialStore, type SnapshotResponse } from "@oh-my-pi/pi-ai/auth-broker";
 import {
@@ -237,13 +238,16 @@ export function gatewayRoutableProviders(storage: AuthStorage, settings: Setting
 
 /**
  * Row id and account identity of the logins behind {@link gatewayRoutableProviders}. A rotated token changes neither, so
- * the set changes only when an account comes, goes or replaces another under the same lent key.
+ * the set changes only when an account comes, goes or replaces another under the same lent key. The identity key alone
+ * can be just the email, which several accounts share, so the account key that discovery uses is part of it.
  */
 function gatewayAccounts(storage: AuthStorage, settings: Settings): Set<string> {
 	const disabled = new Set(cfgDisabledProviders.get(settings));
 	const accounts = new Set<string>();
 	for (const entry of storage.credentials.snapshot().credentials) {
-		if (!disabled.has(entry.provider)) accounts.add(`${entry.id} ${entry.identityKey}`);
+		if (disabled.has(entry.provider)) continue;
+		const accountKey = entry.credential.type === "oauth" ? oauthAccountKey(entry.credential) : undefined;
+		accounts.add(`${entry.id} ${entry.identityKey} ${accountKey}`);
 	}
 	return accounts;
 }
