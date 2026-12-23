@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import type { AsyncJobRegisterOptions, AsyncJobRunResult } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import {
+	AsyncJobManager,
+	type AsyncJobRegisterOptions,
+	type AsyncJobRunResult,
+} from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -13,6 +17,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
@@ -308,6 +313,27 @@ describe("TanCommandController", () => {
 		expect(harness.ctx.showStatus).toHaveBeenCalledWith(`Dispatched background tan ${harness.agentId}`, {
 			kind: "state",
 		});
+	});
+
+	it("keeps every part of a configured secret out of the job's label and the id derived from it", async () => {
+		const harness = createContext();
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: "hunterfront-hunterback-pw" }]);
+		Object.assign(harness.session, { obfuscator });
+		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		try {
+			await new TanCommandController(harness.ctx).start(
+				"hunterfront-hunterback-pw is the staging password, check it",
+			);
+			const [, label, , options] = harness.register.mock.calls[0]!;
+			const id = manager.register("task", label, async () => "done", options);
+
+			expect(label).toContain("is the staging password");
+			expect(label).not.toContain("hunter");
+			expect(id).toStartWith("tan-");
+			expect(id).not.toContain("hunter");
+		} finally {
+			await manager.dispose();
+		}
 	});
 
 	it("names the clone from the small model's title of its request and the parent's latest turns", async () => {

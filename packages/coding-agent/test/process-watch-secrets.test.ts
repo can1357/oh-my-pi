@@ -5,20 +5,25 @@ import { type JudgmentRequest, tokenUsage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager, type AsyncJobRegisterOptions } from "@oh-my-pi/pi-coding-agent/async";
+import { LineJournal, runJobOutputs } from "@oh-my-pi/pi-coding-agent/async/job-output";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { startExtensionJob } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/async-jobs";
 import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
 import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { PROCESS_WATCH_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type } from "@oh-my-pi/omptype";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { finishedVibeRun, vibeParent } from "./helpers/Ucodingagen20";
 
 const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const TOKEN = "hunterfront-hunterback-pw";
@@ -37,6 +42,8 @@ afterEach(async () => {
 	auth?.close();
 	session = manager = auth = undefined;
 	AsyncJobManager.resetForTests();
+	VibeSessionRegistry.resetGlobalForTests();
+	AgentRegistry.resetGlobalForTests();
 });
 
 interface Watched {
@@ -45,10 +52,12 @@ interface Watched {
 	label?: string;
 	output?: string;
 	options?: AsyncJobRegisterOptions;
+	/** Starts the job once the turn has ended, as a woken subagent does, rather than in a tool call. */
+	late?: boolean;
 }
 
 /** Runs one job in a real session until the watch has looked at it; returns what the judge, the log and the agent got. */
-async function look({ stored, label = "job", output = "working", options }: Watched) {
+async function look({ stored, label = "job", output = "working", options, late }: Watched) {
 	const asked = Promise.withResolvers<JudgmentRequest>();
 	const logged = Promise.withResolvers<unknown>();
 	const info = logger.info;
@@ -65,23 +74,25 @@ async function look({ stored, label = "job", output = "working", options }: Watc
 
 	manager = new AsyncJobManager({ onJobComplete: async () => {} });
 	const jobs = manager;
+	const startJob = () =>
+		jobs.register(
+			"bash",
+			label,
+			async ({ signal, reportProgress }) => {
+				await reportProgress(output);
+				const ended = Promise.withResolvers<string>();
+				signal.addEventListener("abort", () => ended.resolve("stopped"), { once: true });
+				return await ended.promise;
+			},
+			{ id: "bg1", ownerId: "Lead", ...options },
+		);
 	const wait: AgentTool = {
 		name: "hold",
 		label: "Hold",
 		description: "Starts the job",
 		parameters: type({}),
 		execute: async () => {
-			jobs.register(
-				"bash",
-				label,
-				async ({ signal, reportProgress }) => {
-					await reportProgress(output);
-					const ended = Promise.withResolvers<string>();
-					signal.addEventListener("abort", () => ended.resolve("stopped"), { once: true });
-					return await ended.promise;
-				},
-				{ id: "bg1", ownerId: "Lead", ...options },
-			);
+			if (!late) startJob();
 			return { content: [{ type: "text", text: "started" }] };
 		},
 	};
@@ -118,6 +129,7 @@ async function look({ stored, label = "job", output = "working", options }: Watc
 	});
 	const enqueue = vi.spyOn(session.yieldQueue, "enqueue");
 	await session.prompt("start it and wait");
+	if (late) startJob();
 	const request = await asked.promise;
 	const log = await logged.promise;
 	const notices = enqueue.mock.calls.filter(([kind]) => kind === PROCESS_WATCH_MESSAGE_TYPE);
@@ -125,6 +137,12 @@ async function look({ stored, label = "job", output = "working", options }: Watc
 }
 
 const typed = (content: string): AgentMessage => ({ role: "user", content, attribution: "user", timestamp: 1 });
+/** Output streams holding `text`, as a job started with `cmd &` has instead of progress text. */
+function streams(text: string) {
+	const journal = new LineJournal();
+	journal.push(text);
+	return runJobOutputs(journal, undefined);
+}
 const process = (command: string) => ({ command, cwd: "/repo", pids: () => [] });
 
 describe("process watch secrets", () => {
@@ -146,6 +164,16 @@ describe("process watch secrets", () => {
 		["in the output", { output: `token ${TOKEN}` }, "token"],
 		["on two output lines, one above the last three", { output: `key\n${KEY}\ntail one` }, "tail one"],
 		["at the cut of an output line", { output: `${"b".repeat(188)} ${TOKEN} c` }, "bbbb"],
+		[
+			"at the cut of an output line read from a stream",
+			{ output: "", options: { outputs: streams(`${"b".repeat(188)} ${TOKEN} c\n`) } },
+			"bbbb",
+		],
+		[
+			"on two output lines read from a stream",
+			{ output: "", options: { outputs: streams(`key\n${KEY}\ntail one\n`) } },
+			"tail one",
+		],
 	])("never sends a secret %s", async (_where, watched, kept) => {
 		const seen = await look(watched);
 
@@ -155,6 +183,33 @@ describe("process watch secrets", () => {
 		expect(seen.log).not.toMatch(LEAK);
 		expect(seen.notice).toContain("bg1");
 		expect(seen.notice).not.toMatch(LEAK);
+	});
+
+	it("looks at a job that starts after the session's last tool call ended", async () => {
+		const seen = await look({ late: true, options: { process: process("bun run dev") } });
+
+		expect(seen.request).toContain("bun run dev");
+		expect(seen.notice).toContain("bg1");
+	});
+
+	it("masks a vibe turn's message and worker name before the job label and id are cut", async () => {
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: TOKEN }]);
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => finishedVibeRun(options));
+		manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const parent = vibeParent(manager, { getAgentId: () => "Lead", obfuscate: text => obfuscator.obfuscate(text) });
+
+		const spawned = await VibeSessionRegistry.global().spawn(parent, {
+			cli: "fast",
+			name: `${"W".repeat(36)}${TOKEN}`,
+			prompt: `Log in to the staging admin panel with password ${TOKEN} and check it`,
+		});
+		const job = manager.getJob(spawned.jobId)!;
+		await job.promise;
+
+		expect(job.label).toContain("Log in to the staging");
+		expect(job.label).not.toMatch(LEAK);
+		expect(job.id).toContain("WWWW");
+		expect(job.id).not.toMatch(LEAK);
 	});
 
 	it("masks an extension job's label and intent before they are cut to one line", () => {

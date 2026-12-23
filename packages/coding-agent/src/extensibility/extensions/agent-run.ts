@@ -101,7 +101,7 @@ export async function startExtensionAgent(
 	const model = (spec.model && extensionJobText(spec.model)) || undefined;
 
 	await host.outputManager.reserve(registry.list().map(ref => ref.id));
-	const id = await host.outputManager.allocate(spec.name);
+	const id = await host.outputManager.allocate(spec.name && (host.mask?.(spec.name) ?? spec.name));
 	const ownerSessionFile = host.sessionManager.getSessionFile();
 	// Where a spawned subagent's transcript goes: the owner's session folder.
 	const sessionFile = ownerSessionFile ? path.join(ownerSessionFile.slice(0, -6), `${id}.jsonl`) : null;

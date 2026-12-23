@@ -842,7 +842,8 @@ export class VibeSessionRegistry {
 		const reservedIds = this.#persistedIds(session, scope);
 		for (const ref of AgentRegistry.global().list()) reservedIds.add(ref.id);
 		await session.agentOutputManager.reserve(reservedIds);
-		const id = await session.agentOutputManager.allocate(args.name);
+		// The id and the job label are cut to length, after which a secret in them can no longer be masked.
+		const id = await session.agentOutputManager.allocate(args.name && (session.obfuscate?.(args.name) ?? args.name));
 		const parentSessionFile = scope.parentSessionFile;
 		const childSessionName = `${id}.jsonl`;
 		const childSessionFile = parentSessionFile
@@ -1442,7 +1443,7 @@ export class VibeSessionRegistry {
 
 		const jobId = manager.register(
 			"task",
-			`vibe ${record.cli} ${record.id}: ${firstLine(message, 60)}`,
+			`vibe ${record.cli} ${record.id}: ${firstLine(session.obfuscate?.(message) ?? message, 60)}`,
 			async ({ jobId: ownJobId, signal }) => {
 				record.state = "running";
 				record.turnCount = turnIndex;

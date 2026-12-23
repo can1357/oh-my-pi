@@ -226,7 +226,8 @@ export class TanCommandController {
 		const settings = createSubagentSettings(this.ctx.settings);
 		const enableLsp = cfgTaskEnableLsp.get(this.ctx.settings) !== false;
 		const agentRegistry = AgentRegistry.global();
-		const label = `/tan ${previewWork(trimmedWork)}`;
+		// Masked before the label is cut and the job id derived from it: neither can be masked afterwards.
+		const label = `/tan ${previewWork(session.obfuscator?.obfuscate(trimmedWork) ?? trimmedWork)}`;
 		const naming = generateTanName(session, trimmedWork);
 		// Tern draws the card now, its name pending; the job keeps the dispatch's clock.
 		const startTime = Date.now();

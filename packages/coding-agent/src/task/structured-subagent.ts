@@ -700,7 +700,9 @@ export async function reserveStructuredSubagentId(
 			settings: session.settings,
 		});
 	session.agentOutputManager ??= manager;
-	return manager.allocate(identity?.label);
+	const label = identity?.label;
+	// Masked before the id is cut to length: a part of a secret can no longer be masked.
+	return manager.allocate(label && (session.obfuscate?.(label) ?? label));
 }
 
 interface ArtifactLease {
