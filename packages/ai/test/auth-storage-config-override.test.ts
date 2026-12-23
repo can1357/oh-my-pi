@@ -135,3 +135,23 @@ test.each([
 		sources.close();
 	}
 });
+
+test("a login listed before a malformed entry is lent once the source lists it again", async () => {
+	const valid = { key: "a", credential: { access: "token-a", expires: Date.now() + 3_600_000 } };
+	let listing = [valid, null as never];
+	const sources = new CredentialSources();
+	let changes = 0;
+	try {
+		sources.onChange(() => changes++);
+		sources.set("acme-lent", { list: async () => listing, fetch: async () => null });
+		await sources.sync();
+		expect(sources.active("acme-lent")).toEqual([]);
+		expect(changes).toBe(0);
+		listing = [valid];
+		await sources.sync();
+		expect(sources.active("acme-lent")).toHaveLength(1);
+		expect(changes).toBe(1);
+	} finally {
+		sources.close();
+	}
+});
