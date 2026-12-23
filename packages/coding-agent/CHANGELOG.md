@@ -12,6 +12,7 @@
 
 - Automatic threshold compaction now skips `handoff` in favor of the next usable method when the handoff would miss the model's prompt cache ([#23947](https://github.com/can1357/oh-my-pi/issues/23947)).
 - Automatic forked side turns (`title-fork`, subagent completion probes, speculative/bridge/idle `handoff`, composer and precise predictions, and idle recaps) now respect each model's `side-turn-cache` capability, avoiding cold full-transcript replays on stateful transports such as `antigravity-acp` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932), [#21841](https://github.com/can1357/oh-my-pi/issues/21841)).
+- Bash shell visualization traces are stored compressed in the blob store instead of the session file and loaded when their card is drawn, so session files are smaller and sessions resume faster ([#22734](https://github.com/can1357/oh-my-pi/pull/22734) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed
 

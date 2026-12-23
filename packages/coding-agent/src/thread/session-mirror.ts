@@ -65,6 +65,7 @@ import type { RequestTraceState } from "../session/request-trace";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
+import { lazyShellTraceRef } from "../session/session-persistence";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { TokenRateSnapshot } from "../utils/token-rate";
@@ -615,9 +616,12 @@ function wire(value: unknown): unknown {
 	let copy: Record<string, unknown> | undefined = plain ? undefined : {};
 	for (const key in value) {
 		if (!Object.hasOwn(value, key)) continue;
-		const item: unknown = Reflect.get(value, key);
-		const next = wire(item);
-		if (next !== item && !copy) {
+		// A shell trace still in its blob pack crosses as its `blobpack:` ref, not read through its accessor;
+		// the receiving mirror installs the accessor again.
+		const packed = key === "trace" ? lazyShellTraceRef(value) : undefined;
+		const item: unknown = packed ?? Reflect.get(value, key);
+		const next = packed ?? wire(item);
+		if ((next !== item || packed !== undefined) && !copy) {
 			copy = {};
 			for (const prior in value) {
 				if (prior === key) break;

@@ -132,7 +132,7 @@ export default class Session extends Command {
 					const result = await packSession(await this.#resolveSession(source), args.output);
 					if (result.missingBlobs.length > 0) {
 						process.stderr.write(
-							`${chalk.yellow(`warning: ${result.missingBlobs.length} referenced blob(s) are missing from the local blob store and were not packed; those images will not load after unpacking.`)}\n`,
+							`${chalk.yellow(`warning: ${result.missingBlobs.length} referenced blob(s) are missing from the local blob store and were not packed; those images and shell traces will not load after unpacking.`)}\n`,
 						);
 					}
 					process.stdout.write(`${result.archivePath}\n`);
