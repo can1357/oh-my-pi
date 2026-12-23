@@ -142,6 +142,69 @@ async fn a_missed_find_does_not_suggest_replacing_an_unrelated_unicode_border() 
 	assert!(!message.contains("@@:open a.txt"), "{message}");
 }
 
+/// The literal region labeled `LITERAL_REGION_LABEL`: everything after the
+/// label up to the correction note.
+fn literal_block(message: &str) -> &str {
+	let label = "usable verbatim in @@:find):";
+	let start = message.find(label).expect("literal region label") + label.len() + 1;
+	let rest = &message[start..];
+	let end = rest.find("\nNo copy-ready correction").expect("correction note");
+	&rest[..end]
+}
+
+#[tokio::test]
+async fn no_match_literal_block_is_verbatim_pastable() {
+	let workspace = Workspace::new(EditMode::Sloppy);
+	workspace.write("a.txt", "const RUNNER = compute(1);\nkeep();\n");
+	let input = "@@:open a.txt\n@@:find\nzzzz totally unrelated needle text\n@@:rep\nnew\n";
+	let message = workspace
+		.apply_json(&json!({ "input": input }), &DiskWriter::default())
+		.await
+		.expect_err("the needle is absent")
+		.to_string();
+	assert!(
+		message.contains("No copy-ready correction"),
+		"expected the fuzzy-only path: {message}"
+	);
+	let block = literal_block(&message);
+	assert!(
+		block.starts_with("const RUNNER = compute(1);"),
+		"the block carries no line-number gutter: {block}"
+	);
+	let row = block.lines().find(|line| *line == "keep();").expect("a file row");
+	let retry = format!("@@:open a.txt\n@@:find\n{row}\n@@:rep\nkept();\n");
+	workspace
+		.apply_json(&json!({ "input": retry }), &DiskWriter::default())
+		.await
+		.expect("a row of the literal block applies as @@:find");
+	assert_eq!(workspace.read("a.txt").unwrap(), "const RUNNER = compute(1);\nkept();\n");
+}
+
+#[tokio::test]
+async fn no_match_literal_block_escapes_control_rows() {
+	let workspace = Workspace::new(EditMode::Sloppy);
+	workspace.write("a.txt", "alpha\n@@:find\nomega\n");
+	// The Find holds the file's `@@:find` row quoted, so the pattern parses;
+	// the missing fragment keeps it from matching.
+	let input = "@@:open a.txt\n@@:find\nalpha\n\\@@:find\nzzz\n@@:rep\nx\n";
+	let message = workspace
+		.apply_json(&json!({ "input": input }), &DiskWriter::default())
+		.await
+		.expect_err("zzz is absent")
+		.to_string();
+	assert!(
+		message.contains("\\@@:find\n"),
+		"a control row of the file is backslash-quoted in the literal block: {message}"
+	);
+	let block = literal_block(&message);
+	let retry = format!("@@:open a.txt\n@@:find\n{block}\n@@:rep\nx\n");
+	workspace
+		.apply_json(&json!({ "input": retry }), &DiskWriter::default())
+		.await
+		.expect("the escaped rows decode back to file text");
+	assert_eq!(workspace.read("a.txt").unwrap(), "x");
+}
+
 #[tokio::test]
 async fn a_failed_fragment_echoes_copied_headers_defused() {
 	let workspace = Workspace::new(EditMode::Sloppy);

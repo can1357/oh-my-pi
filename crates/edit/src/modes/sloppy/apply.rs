@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::{
-	parse::{defuse_row_start_headers, operation_payload, parse_section},
+	parse::{defuse_row_start_headers, emit_rows, operation_payload, parse_section},
 	types::{
 		BlockGap, Candidate, CandidateResult, EdgeGaps, MAX_CANDIDATES, MAX_COMBINATIONS,
 		NormalizedText, Occurrence, Operation, OperationRewrite, PARSE_FAILURE_NOTICE, ParsedPattern,
@@ -754,20 +754,40 @@ fn line_number_at(content: &str, offset: usize) -> usize {
 }
 
 fn numbered_preview(content: &str, offset: usize) -> String {
+	grounding_preview(content, offset).0
+}
+
+/// Label heading the unnumbered copy of the window, shared by every site
+/// that renders it.
+const LITERAL_REGION_LABEL: &str = "Same region as literal text (no line-number gutter; usable \
+     verbatim in @@:find):";
+
+/// Numbered rows orient the model; the unnumbered copy is safe to paste into
+/// a literal `@@:find`, where a `N: ` gutter would be an instant 0-occurrence.
+/// Rows that are themselves control rows are backslash-quoted exactly as
+/// `operation_payload` quotes them, so the block stays verbatim-pastable.
+/// Both halves come from one window pass.
+fn grounding_preview(content: &str, offset: usize) -> (String, String) {
 	let lines = content.split('\n').collect::<Vec<_>>();
 	let anchor = line_number_at(content, offset.min(content.len())) - 1;
 	let mut start = anchor.saturating_sub(4);
 	if lines.len().saturating_sub(start) < 10 {
 		start = lines.len().saturating_sub(10);
 	}
-	lines
+	let window = &lines[start..(start + 10).min(lines.len())];
+	let numbered = window
 		.iter()
-		.skip(start)
-		.take(10)
 		.enumerate()
 		.map(|(index, line)| format!("{}: {line}", start + index + 1))
 		.collect::<Vec<_>>()
-		.join("\n")
+		.join("\n");
+	let mut literal = String::new();
+	emit_rows(&mut literal, &window.join("\n"));
+	let literal = match literal.strip_suffix('\n') {
+		Some(stripped) => stripped.to_owned(),
+		None => literal,
+	};
+	(numbered, literal)
 }
 
 fn display_fragment(text: &str) -> String {
@@ -887,9 +907,10 @@ fn no_match_error(
 		 region above and rebuild the old side from the exact current text."
 			.to_owned()
 	};
+	let (numbered, literal) = grounding_preview(content, offset);
 	EditError::matched(format!(
-		"{first}\nCurrent file content near the closest match (no re-read needed):\n{}\n{correction}",
-		numbered_preview(content, offset)
+		"{first}\nCurrent file content near the closest match (no re-read \
+		 needed):\n{numbered}\n{LITERAL_REGION_LABEL}\n{literal}\n{correction}"
 	))
 }
 
@@ -1442,12 +1463,12 @@ fn no_op_error(
 		preview
 			.filter(|_| !noop.pass.streaming())
 			.map_or_default(|(content, offset)| {
+				let (numbered, literal) = grounding_preview(content, offset);
 				format!(
 					"\nYour rewrite normalized to text identical to these lines. Indentation-only \
 					 changes are applied verbatim; adjust the authored @@:rep if another whitespace \
 					 change was intended.\nCurrent file content near the closest match (no re-read \
-					 needed):\n{}",
-					numbered_preview(content, offset)
+					 needed):\n{numbered}\n{LITERAL_REGION_LABEL}\n{literal}"
 				)
 			});
 	let hint = hint.map_or_default(|hint| format!("\n{hint}"));
