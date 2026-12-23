@@ -5,7 +5,7 @@ import { isEnoent, logger, sanitizeText, tryAcquireFileLock, withFileLock } from
 import type { MemoryWriteScope } from "../memory-backend/global-scope";
 import { redactMemorySecrets } from "../memory-backend/redact";
 import { writeFileAtomically } from "../utils/atomic-file";
-import { type HindsightClientApi, HindsightError } from "./client";
+import { type HindsightClientApi, HindsightError, type RetainResponse } from "./client";
 
 const QUARANTINE_DIR = "quarantine";
 /** Undelivered events older than this are quarantined, so a destination no session drains anymore cannot keep them forever. */
@@ -114,6 +114,8 @@ export interface HindsightOutboxOptions {
 	apiToken: string | null;
 	client: HindsightClientApi;
 	ensureBank: () => Promise<void>;
+	/** Records async operation handles from a 2xx retain response before the delivered events are deleted. */
+	onAccepted?: (response: RetainResponse) => Promise<void>;
 }
 
 interface Pending {
@@ -125,7 +127,7 @@ interface Pending {
 	published: number;
 }
 
-type SendOutcome = "accepted" | "rejected" | { error: string };
+type SendOutcome = { accepted: RetainResponse } | "rejected" | { error: string };
 
 /**
  * Durable queue of tool-initiated retains and session-end transcript snapshots: one file per
@@ -157,6 +159,11 @@ export class HindsightOutbox {
 	/** Where refused, malformed, and expired events go for review. */
 	get quarantineDir(): string {
 		return path.join(this.#root, QUARANTINE_DIR);
+	}
+
+	/** Directory holding this destination's outbox state. */
+	get destinationDir(): string {
+		return this.#dir;
 	}
 
 	/**
@@ -451,7 +458,8 @@ export class HindsightOutbox {
 		const batch = await this.#current(read);
 		if (batch.length === 0) return true;
 		const outcome = await this.#send(batch);
-		if (outcome === "accepted") {
+		if (typeof outcome !== "string" && "accepted" in outcome) {
+			await this.#options.onAccepted?.(outcome.accepted);
 			await this.#acknowledge(batch);
 			result.delivered += batch.length;
 			return true;
@@ -488,7 +496,7 @@ export class HindsightOutbox {
 
 	async #send(batch: Pending[]): Promise<SendOutcome> {
 		try {
-			await this.#options.client.retainBatch(
+			const response = await this.#options.client.retainBatch(
 				this.#options.bankId,
 				batch.map(({ event }) => ({
 					content: event.content,
@@ -501,7 +509,7 @@ export class HindsightOutbox {
 				})),
 				{ async: true },
 			);
-			return "accepted";
+			return { accepted: response };
 		} catch (error) {
 			if (error instanceof HindsightError && REJECTED_PAYLOAD_STATUSES.has(error.statusCode ?? 0)) return "rejected";
 			return { error: error instanceof Error ? error.message : String(error) };

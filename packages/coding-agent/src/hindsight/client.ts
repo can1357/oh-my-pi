@@ -69,6 +69,18 @@ export interface ReflectResponse {
 }
 
 export interface RetainResponse {
+	operation_id?: string | null;
+	operation_ids?: string[] | null;
+	[key: string]: unknown;
+}
+
+export type OperationStatus = "pending" | "processing" | "completed" | "failed" | "cancelled" | "not_found" | string;
+
+export interface OperationStatusResponse {
+	operation_id: string;
+	status: OperationStatus;
+	operation_type?: string | null;
+	error_message?: string | null;
 	[key: string]: unknown;
 }
 
@@ -262,6 +274,11 @@ export interface HindsightClientApi {
 	getDocument(bankId: string, documentId: string): Promise<DocumentResponse | null>;
 	updateDocument(bankId: string, documentId: string, options: UpdateDocumentOptions): Promise<DocumentResponse>;
 	deleteDocument(bankId: string, documentId: string): Promise<boolean>;
+	getOperation(
+		bankId: string,
+		operationId: string,
+		options?: HindsightRequestOptions,
+	): Promise<OperationStatusResponse | null>;
 	listMentalModels(bankId: string, options?: ListMentalModelsOptions): Promise<MentalModelListResponse>;
 	getMentalModel(
 		bankId: string,
@@ -476,6 +493,20 @@ export class HindsightApi implements HindsightClientApi {
 			{ allow404: true },
 		);
 		return result !== null;
+	}
+
+	/** Fetch the status of an asynchronous operation. Returns `null` on 404. */
+	async getOperation(
+		bankId: string,
+		operationId: string,
+		options?: HindsightRequestOptions,
+	): Promise<OperationStatusResponse | null> {
+		return this.#request<OperationStatusResponse | null>(
+			"GET",
+			`/v1/default/banks/${encodeURIComponent(bankId)}/operations/${encodeURIComponent(operationId)}`,
+			"getOperation",
+			{ allow404: true, signal: options?.signal },
+		);
 	}
 
 	/**

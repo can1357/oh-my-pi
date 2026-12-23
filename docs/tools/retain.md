@@ -9,6 +9,7 @@
 - Hindsight collaborators:
    - `packages/coding-agent/src/hindsight/state.ts` — per-session queue, flush scheduling, auto-retain.
    - `packages/coding-agent/src/hindsight/outbox.ts` — durable on-disk outbox for tool retains and its delivery.
+   - `packages/coding-agent/src/hindsight/operations.ts` — persistent handles for accepted async retains and their status checks.
    - `packages/coding-agent/src/hindsight/backend.ts` — session bootstrap, prompt injection, subagent aliasing.
    - `packages/coding-agent/src/hindsight/bank.ts` — bank id derivation, tag scoping, first-use bank/mission setup.
    - `packages/coding-agent/src/hindsight/client.ts` — HTTP `retain` / `retainBatch` calls.
@@ -71,7 +72,7 @@ Mnemopi:
    - each event id hashes the session id, tool call id, item index, scope, context and content. It becomes the server `document_id` with `update_mode: "replace"`, so a retried call or a resend after an ambiguous response replaces the same document, while a reused tool call id with different content is a new one;
    - each event also records a `sequence`, one past the highest pending event's, taken under the destination's queue lock, so publication order follows the calls and their items across sessions and processes, and never a file time or the directory's listing order. Events an older release wrote have no sequence and sort before every sequenced one, by modification time; while an older release still runs beside this one, an event it writes after a sequenced one therefore sorts first;
    - the queue flushes immediately once 16 new events are pending, otherwise after a `RETAIN_FLUSH_INTERVAL_MS` debounce; primary-state installation also flushes, delivering events earlier processes left for the same API URL and bank;
-   - a flush takes the destination's drain lease (an OS lock released when its process exits; a busy lease defers to the holder and retries after the debounce), best-effort ensures the bank exists, and sends async `retainBatch(...)` requests of up to 16 events per tag set in publication order, tag sets in the order of their first event: project items carry their captured tags, global items none. Each tag set gets its own request, because Hindsight tags a request's generated documents with the union of its items' tags and document-level re-tags cascade to every memory in it. A 2xx response deletes the events; it means server acceptance, not completed extraction.
+   - a flush takes the destination's drain lease (an OS lock released when its process exits; a busy lease defers to the holder and retries after the debounce), best-effort ensures the bank exists, and sends async `retainBatch(...)` requests of up to 16 events per tag set in publication order, tag sets in the order of their first event: project items carry their captured tags, global items none. Each tag set gets its own request, because Hindsight tags a request's generated documents with the union of its items' tags and document-level re-tags cascade to every memory in it. A 2xx response deletes the events after recording its async operation ids; it means server acceptance, not completed extraction. The current or a later session polls those operations and emits a warning when Hindsight reports a failure or cancellation.
 
 ## Modes / Variants
 

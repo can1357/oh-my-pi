@@ -6,6 +6,7 @@ import { Settings } from "../src/config/settings";
 import { hindsightBackend } from "../src/hindsight/backend";
 import { HindsightApi } from "../src/hindsight/client";
 import { loadHindsightConfig } from "../src/hindsight/config";
+import { HindsightOperationTracker } from "../src/hindsight/operations";
 import type { OutboxEvent } from "../src/hindsight/outbox";
 import { HindsightSessionState } from "../src/hindsight/state";
 import type { AgentSession, AgentSessionEventListener } from "../src/session/agent-session";
@@ -29,6 +30,9 @@ let accepted: WireItem[];
 let status: number | ((items: WireItem[]) => number);
 let gate: Promise<void> | undefined;
 let onRequest: (() => void) | undefined;
+let operationId: string | undefined;
+let operationStatus: { status: string; error_message?: string } | undefined;
+let operationChecks: string[];
 let server: Bun.Server<undefined>;
 const states: HindsightSessionState[] = [];
 
@@ -39,18 +43,27 @@ beforeEach(() => {
 	status = 202;
 	gate = undefined;
 	onRequest = undefined;
+	operationId = undefined;
+	operationStatus = undefined;
+	operationChecks = [];
 	server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
 		async fetch(request) {
+			const url = new URL(request.url);
 			if (request.method === "PUT") return Response.json({});
+			if (request.method === "GET" && url.pathname.includes("/operations/")) {
+				const checked = decodeURIComponent(url.pathname.slice(url.pathname.lastIndexOf("/") + 1));
+				operationChecks.push(checked);
+				return Response.json({ operation_id: checked, ...(operationStatus ?? { status: "completed" }) });
+			}
 			const body = (await request.json()) as { items: WireItem[] };
 			requests.push(body.items);
 			onRequest?.();
 			if (gate) await gate;
 			const code = typeof status === "function" ? status(body.items) : status;
 			if (code < 300) accepted.push(...body.items);
-			return Response.json({ operation_id: "op" }, { status: code });
+			return Response.json(operationId ? { operation_id: operationId } : {}, { status: code });
 		},
 	});
 });
@@ -76,6 +89,7 @@ function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a
 	});
 	vi.spyOn(settings, "getAgentDir").mockReturnValue(temp.path());
 	const notices: string[] = [];
+	const notified = Promise.withResolvers<void>();
 	let current: HindsightSessionState | undefined;
 	const session = {
 		sessionId,
@@ -88,7 +102,10 @@ function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a
 			if (next) states.push(next);
 			return previous;
 		},
-		emitNotice: (_level: string, message: string) => notices.push(message),
+		emitNotice: (_level: string, message: string) => {
+			notices.push(message);
+			notified.resolve();
+		},
 		subscribe: (_listener: AgentSessionEventListener) => () => {},
 		proposeHeadRefresh: async () => {},
 	};
@@ -108,7 +125,16 @@ function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a
 	const tool = new MemoryRetainTool(toolSession);
 	const retain = (id: string, ...contents: string[]) =>
 		tool.execute(id, { items: contents.map(content => ({ content })) });
-	return { state, settings, session, notices, tool, retain, drain: () => state.flushRetainQueue() };
+	return {
+		state,
+		settings,
+		session,
+		notices,
+		notified: notified.promise,
+		tool,
+		retain,
+		drain: () => state.flushRetainQueue(),
+	};
 }
 
 const outboxDir = () => path.join(temp.path(), "hindsight-outbox");
@@ -868,6 +894,45 @@ describe("Hindsight retain outbox", () => {
 		await drain();
 		expect(await eventFiles()).toEqual([]);
 		expect(requests).toHaveLength(0);
+	});
+
+	it("records accepted operation ids before deleting the outbox event", async () => {
+		operationId = "11111111-1111-4111-8111-111111111111";
+		const remainingAtRecord: number[] = [];
+		const record = HindsightOperationTracker.prototype.record;
+		vi.spyOn(HindsightOperationTracker.prototype, "record").mockImplementation(async function (
+			this: HindsightOperationTracker,
+			response,
+		) {
+			remainingAtRecord.push((await eventFiles()).length);
+			return record.call(this, response);
+		});
+		const { retain, drain } = fixture();
+
+		await retain("order", "keep the event until its operation is durable");
+		await drain();
+
+		expect(remainingAtRecord).toEqual([1]);
+		expect(await events()).toEqual([]);
+	});
+
+	it("reports an accepted async retain whose Hindsight operation later fails", async () => {
+		vi.useFakeTimers();
+		try {
+			operationId = "11111111-1111-4111-8111-111111111111";
+			operationStatus = { status: "failed", error_message: "extraction failed" };
+			const { retain, drain, notices, notified, state } = fixture();
+			await retain("tracked", "remember this");
+			await drain();
+
+			vi.advanceTimersByTime(1_000);
+			await notified;
+			expect(operationChecks).toEqual([operationId]);
+			expect(notices).toEqual(["Hindsight memory retention failed: extraction failed"]);
+			state.dispose();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("fails the tool call before acknowledging when the outbox is unwritable", async () => {

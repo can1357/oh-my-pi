@@ -1,0 +1,138 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import type { OperationStatusResponse } from "@oh-my-pi/pi-coding-agent/hindsight/client";
+import { HindsightOperationTracker } from "@oh-my-pi/pi-coding-agent/hindsight/operations";
+
+let temp: TempDir;
+
+const destinationDir = () => path.join(temp.path(), "hindsight-outbox", "destination");
+
+function operation(operationId: string, status: string, errorMessage?: string): OperationStatusResponse {
+	return {
+		operation_id: operationId,
+		status,
+		...(errorMessage === undefined ? {} : { error_message: errorMessage }),
+	};
+}
+
+function tracker(getOperation: (bankId: string, operationId: string) => Promise<OperationStatusResponse | null>) {
+	return new HindsightOperationTracker({ dir: destinationDir(), bankId: "bank", client: { getOperation } });
+}
+
+beforeEach(() => {
+	temp = TempDir.createSync("hindsight-operations-");
+});
+
+afterEach(async () => {
+	await temp.remove();
+});
+
+describe("Hindsight operation tracking", () => {
+	it("persists operation ids from retain responses for later sessions", async () => {
+		const first = tracker(async () => null);
+		expect(await first.record({ operation_id: "op-1", operation_ids: ["op-1", "op-2"] })).toBe(true);
+		expect(await first.record({})).toBe(false);
+
+		const seen: string[] = [];
+		const second = tracker(async (bankId, operationId) => {
+			seen.push(`${bankId}:${operationId}`);
+			return operation(operationId, "pending");
+		});
+		expect(await second.hasPending()).toBe(true);
+		expect(await second.poll()).toEqual({ failures: [], pending: 2 });
+		expect(seen).toEqual(["bank:op-1", "bank:op-2"]);
+	});
+
+	it("reports failed and cancelled operations once and drops completed or missing ones", async () => {
+		const statuses: Record<string, OperationStatusResponse | null> = {
+			failed: operation("failed", "failed", "extraction failed"),
+			cancelled: operation("cancelled", "cancelled"),
+			done: operation("done", "completed"),
+			missing: null,
+		};
+		const tracked = tracker(async (_bankId, operationId) => statuses[operationId] ?? null);
+		await tracked.record({ operation_ids: ["failed", "cancelled", "done", "missing"] });
+
+		const first = await tracked.poll();
+		expect(first.failures).toEqual([
+			{ operationId: "failed", errorMessage: "extraction failed" },
+			{ operationId: "cancelled", errorMessage: "operation was cancelled" },
+		]);
+		expect(first.pending).toBe(0);
+		expect(await tracked.hasPending()).toBe(false);
+		expect((await tracked.poll()).failures).toEqual([]);
+	});
+
+	it("keeps an operation pending when its status request fails", async () => {
+		let fail = true;
+		const tracked = tracker(async (_bankId, operationId) => {
+			if (fail) throw new Error("network down");
+			return operation(operationId, "completed");
+		});
+		await tracked.record({ operation_id: "op-1" });
+		expect(await tracked.poll()).toEqual({ failures: [], pending: 1 });
+		expect(await tracked.hasPending()).toBe(true);
+
+		fail = false;
+		expect(await tracked.poll()).toEqual({ failures: [], pending: 0 });
+		expect(await tracked.hasPending()).toBe(false);
+	});
+
+	it("leaves a failure on disk when the poller cannot report it", async () => {
+		const statuses: Record<string, OperationStatusResponse> = {
+			op: operation("op", "failed", "extraction failed"),
+		};
+		const first = tracker(async (_bankId, operationId) => statuses[operationId] ?? null);
+		await first.record({ operation_id: "op" });
+		expect(await first.poll({ reportFailures: () => false })).toEqual({ failures: [], pending: 1 });
+
+		const second = tracker(async (_bankId, operationId) => statuses[operationId] ?? null);
+		expect(await second.poll()).toEqual({
+			failures: [{ operationId: "op", errorMessage: "extraction failed" }],
+			pending: 0,
+		});
+	});
+
+	it("keeps an old operation after an unconfirmed check and accepts its later completion", async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+			let mode: "error" | "processing" | "completed" = "error";
+			const tracked = tracker(async (_bankId, operationId) => {
+				if (mode === "error") throw new Error("network down");
+				return operation(operationId, mode);
+			});
+			await tracked.record({ operation_id: "op-1" });
+			vi.setSystemTime(Date.now() + 8 * 24 * 60 * 60 * 1000);
+
+			expect(await tracked.poll()).toEqual({ failures: [], pending: 1 });
+			mode = "processing";
+			expect(await tracked.poll()).toEqual({ failures: [], pending: 1 });
+			mode = "completed";
+			expect(await tracked.poll()).toEqual({ failures: [], pending: 0 });
+			expect(await tracked.hasPending()).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("lets only one of two concurrent pollers report an operation failure", async () => {
+		const bothQueried = Promise.withResolvers<void>();
+		let queried = 0;
+		const client = {
+			async getOperation(_bankId: string, operationId: string) {
+				queried++;
+				if (queried === 2) bothQueried.resolve();
+				await bothQueried.promise;
+				return operation(operationId, "failed", "extraction failed");
+			},
+		};
+		const first = new HindsightOperationTracker({ dir: destinationDir(), bankId: "bank", client });
+		const second = new HindsightOperationTracker({ dir: destinationDir(), bankId: "bank", client });
+		await first.record({ operation_id: "op-1" });
+
+		const [a, b] = await Promise.all([first.poll(), second.poll()]);
+		expect(a.failures.length + b.failures.length).toBe(1);
+	});
+});

@@ -26,6 +26,29 @@ describe("HindsightApi", () => {
 		expect(requestSignal?.reason).toBe(caller.signal.reason);
 	});
 
+	it("reads an async operation's status and treats a missing one as gone", async () => {
+		const requested: string[] = [];
+		stubFetch(async input => {
+			const url = String(input);
+			requested.push(url);
+			if (url.endsWith("/operations/op-1")) {
+				return Response.json({ operation_id: "op-1", status: "failed", error_message: "extraction failed" });
+			}
+			return new Response(null, { status: 404 });
+		});
+		const client = new HindsightApi({ baseUrl: "https://hindsight.example" });
+
+		expect(await client.getOperation("bank 1", "op-1")).toEqual({
+			operation_id: "op-1",
+			status: "failed",
+			error_message: "extraction failed",
+		});
+		expect(await client.getOperation("bank 1", "missing")).toBeNull();
+		expect(requested).toEqual([
+			"https://hindsight.example/v1/default/banks/bank%201/operations/op-1",
+			"https://hindsight.example/v1/default/banks/bank%201/operations/missing",
+		]);
+	});
 	it("reports the effective per-op deadline, falling back to the request default", async () => {
 		stubFetch(async () => {
 			throw new DOMException("The operation timed out.", "TimeoutError");
