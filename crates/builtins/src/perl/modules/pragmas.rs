@@ -382,12 +382,12 @@ fn lib_change(i: &mut Interp<'_>, a: &[Sv], on: bool) -> PResult<Ret> {
 	for sv in a.iter().skip(1) {
 		let value = sv.get();
 		let path = i.stringify(&value)?;
-		let rendered = String::from_utf8_lossy(&path.bytes);
+		let rendered = path.native_lossy();
 		if rendered.is_empty() { i.warn("Empty compile time value given to use lib"); }
 		let arch = super::archname();
 		for sub in [format!("5.34.1/{arch}"), "5.34.1".to_owned(), arch] {
 			let child = Path::new(rendered.as_ref()).join(sub);
-			let path = PStr::from_bytes(child.to_string_lossy().as_bytes());
+			let path = PStr::from_native(&child.to_string_lossy());
 			let resolved = i.resolve_path(&path.bytes);
 			if !on || i.host().fs().metadata(&resolved).is_ok_and(|m| m.is_dir()) { paths.push(path); }
 		}

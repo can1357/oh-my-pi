@@ -249,7 +249,7 @@ impl<'h> Interp<'h> {
 				let hash = g.hash.borrow();
 				let mut entries = hash.entries_mut();
 				// Bytes, like every other string from the host.
-				entries.extend(self.host.env().map(|(k, v)| (HKey::from_pstr(PStr::from_bytes(k.as_bytes())), new_sv(Value::bytes(v.as_bytes())))));
+				entries.extend(self.host.env().map(|(k, v)| (HKey::from_pstr(PStr::from_native(k)), new_sv(Value::native(v)))));
 			},
 			"main::^UTF8LOCALE" => if let Some(g) = self.startup_host.locale.take().and_then(|w| w.upgrade()) {
 				g.scalar.borrow().set(Value::Int(i64::from(utf8_locale(self.host))));

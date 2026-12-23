@@ -254,6 +254,7 @@ async fn perl_source_paths_keep_native_bytes() {
 	fs::write(cwd.path().join("lïb/Bö.pm"), b"sub source_paths { (__FILE__, (caller)[1]) } 1;\n").unwrap();
 	fs::write(cwd.path().join("lïb/Cö.pm"), b"sub from_env { 'env path' } 1;\n").unwrap();
 	fs::write(cwd.path().join("café.pl"), r#"
+binmode STDOUT;
 require "Bö.pm";
 my @paths = ($0, __FILE__, source_paths(), $INC{"Bö.pm"});
 print join(':', map { length($_), utf8::is_utf8($_) ? 1 : 0 } @paths), "\n";
