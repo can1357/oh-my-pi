@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { type SessionOptions, stubTool, useSessionHarness } from "./helpers/agent-session-9";
+import { assistantMessage, type SessionOptions, sonnet, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
 const CALL_ID = "toolu_running";
 const h = useSessionHarness();
@@ -95,6 +95,57 @@ it("keeps the interrupted tool's result in the old session on /new and on a sess
 	await switched.session.switchSession(target.getSessionFile()!);
 	expect(await switched.persisted()).toEqual(["assistant", "toolResult"]);
 	expect(switched.sessionManager.getSessionFile()).toBe(target.getSessionFile());
+});
+
+// Failure mode: saves still queued when /compact commits land after the compaction entry: the live context lacks those
+// messages, and a resumed session replays them after the summary.
+it("lands the saves still queued at /compact before the compaction entry", async () => {
+	const sessionManager = SessionManager.create(h.dir.path(), h.dir.join("sessions"));
+	const extensionRunner = await h.extensions(pi => {
+		pi.on("session_before_compact", async event => ({
+			compaction: {
+				summary: "compacted",
+				shortSummary: undefined,
+				firstKeptEntryId: event.preparation.firstKeptEntryId,
+				tokensBefore: event.preparation.tokensBefore,
+				details: {},
+			},
+		}));
+	}, sessionManager);
+	const { session } = h.create({
+		settings: { "compaction.keepRecentTokens": 1, "compaction.autoContinue": false },
+		sessionManager,
+		extensionRunner,
+	});
+	await session.prompt("first request");
+	// Saves run one after another, so most of a burst is still queued when compaction starts in the same job.
+	for (let row = 1; row <= 50; row++) {
+		const message = assistantMessage(sonnet(), [{ type: "text", text: `burst row ${row}` }]);
+		session.agent.emitExternalEvent({ type: "message_end", message });
+	}
+	await session.compact();
+	await session.settleInFlightMessagePersistence();
+	await sessionManager.flush();
+
+	const resumed = await SessionManager.open(sessionManager.getSessionFile()!, h.dir.join("sessions"));
+	try {
+		const [live, persisted] = [session.agent.state.messages, resumed.buildSessionContext().messages].map(messages =>
+			messages.map(message => `${message.role} ${JSON.stringify("content" in message ? message.content : "")}`),
+		);
+		expect(live).toEqual(persisted);
+		// Agreement alone also holds when the queued saves are dropped from both; the last one must be in the file.
+		const lastRow = resumed
+			.getBranch()
+			.filter(
+				entry =>
+					entry.type === "message" &&
+					"content" in entry.message &&
+					JSON.stringify(entry.message.content).includes("burst row 50"),
+			);
+		expect(lastRow).toHaveLength(1);
+	} finally {
+		await resumed.close();
+	}
 });
 
 /**

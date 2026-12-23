@@ -603,6 +603,11 @@ export interface SessionMaintenanceHost {
 	drainStrandedQueuedMessages(): void;
 	/** The stored context as `model` reads it (the active model when omitted). */
 	buildDisplaySessionContext(model?: Model): SessionContext;
+	/**
+	 * Land every queued message save in the transcript it was shown in, then start a new save generation. Awaited right
+	 * before the live history is rebuilt from the session file, so no save of an earlier message commits after the rebuild.
+	 */
+	landQueuedMessageSaves(): Promise<void>;
 	/** Adopt a {@link buildDisplaySessionContext} result as the live history, persisting any snapshot it appended. */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void;
 	/** The eval runtime snapshot to append at a history rewrite boundary for replay; `undefined` when there is none. */
@@ -1091,6 +1096,7 @@ export class SessionMaintenance {
 			})),
 		};
 		await this.#host.sessionManager.appendShakeDelta(delta);
+		await this.#host.landQueuedMessageSaves();
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAdvisorPrefix("prune-stale-tool-results");
@@ -1143,6 +1149,7 @@ export class SessionMaintenance {
 					contextSnapshot: this.#host.shakeAnchorSnapshot(anchor.message, removed),
 				};
 		});
+		await this.#host.landQueuedMessageSaves();
 		// Once durable, the edit belongs to its branch even if its caller was cancelled.
 		// Never deliver it to a session or fork selected during publication.
 		if (
@@ -3339,6 +3346,7 @@ export class SessionMaintenance {
 		advisorResetReason: string;
 		detachExtensionEmit?: boolean;
 	}): Promise<CompactionEntry | undefined> {
+		await this.#host.landQueuedMessageSaves();
 		// Built before the append so `tokensAfter` counts the snapshot appended after the entry: a later
 		// correction of the entry would rewrite the whole session file.
 		const evalStateContext = this.#host.evalStateContextMessage();
@@ -6036,6 +6044,7 @@ export class SessionMaintenance {
 		// archive's text reads; an unknown window cannot show that.
 		if ((rebuilt.frames.length === 0 || readsText) && (band === undefined || tokensAfter > band)) return undefined;
 
+		await this.#host.landQueuedMessageSaves();
 		const rebuiltEntryId = this.#host.sessionManager.appendCompaction(
 			result.summary,
 			result.shortSummary,

@@ -174,26 +174,48 @@ describe("AgentSession.newSession boundary", () => {
 		}
 	});
 
-	// Failure mode: a save still queued when a transition replaces the transcript lands in the replacement: in the new
-	// session after `/new`, or past the boundary after `/clear`, where the next model context picks it up again.
-	it.each(["new", "reset"] as const)(
-		"keeps saves still queued at %s out of the replaced transcript",
+	// Failure mode: a save still queued when a transition replaces the transcript is lost from the transcript its message
+	// was shown in, or lands in the replacement: the new session after `/new` or a switch, or past the boundary after
+	// `/clear`, where the next model context picks it up again.
+	it.each(["new", "switch", "reset"] as const)(
+		"saves the rows still queued at %s in the transcript they were shown in",
 		async transition => {
 			const { agent, session, sessionManager } = await createHarness();
+			const shownIn = sessionManager.getSessionFile();
+			if (!shownIn) throw new Error("Expected a session file");
+			let switchTarget: string | undefined;
+			if (transition === "switch") {
+				const target = SessionManager.create(sessionManager.getCwd(), sessionManager.getSessionDir());
+				target.appendMessage({ role: "user", content: "other session", timestamp: 1 });
+				switchTarget = target.getSessionFile();
+				await target.close();
+			}
 			const transitions = {
 				new: () => session.newSession(),
+				switch: () => session.switchSession(switchTarget!),
 				reset: async () => (await session.resetSessionContext()) !== undefined,
 			};
+			const rows = Array.from({ length: 50 }, (_, index) => `previous conversation row ${index + 1}`);
 			// Saves run one after another, so most of a burst is still queued when a transition starts in the same job.
-			for (let row = 1; row <= 50; row++) {
-				agent.emitExternalEvent({ type: "message_end", message: assistantMsg(`previous conversation row ${row}`) });
-			}
+			for (const row of rows) agent.emitExternalEvent({ type: "message_end", message: assistantMsg(row) });
 			expect(await transitions[transition]()).toBe(true);
 			await session.settleInFlightMessagePersistence();
+			await sessionManager.flush();
 
 			expect(JSON.stringify(sessionManager.buildSessionContext().messages)).not.toContain(
 				"previous conversation row",
 			);
+			const reopened = await SessionManager.open(shownIn);
+			try {
+				const entries = reopened.getEntries();
+				const boundary = entries.findIndex(entry => entry.type === "reset_boundary");
+				const shownEntries = boundary === -1 ? entries : entries.slice(0, boundary);
+				expect(texts(shownEntries.flatMap(entry => (entry.type === "message" ? [entry.message] : [])))).toEqual(
+					rows,
+				);
+			} finally {
+				await reopened.close();
+			}
 		},
 	);
 

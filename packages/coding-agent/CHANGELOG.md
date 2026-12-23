@@ -12,6 +12,7 @@
 - Switching to an agent whose turn just ended on a refused response now shows every message that turn added, such as background job reports, instead of leaving some out of the transcript ([#23960](https://github.com/can1357/oh-my-pi/pull/23960) by [@sjawhar](https://github.com/sjawhar)).
 - Closing a session while a slow disk is still saving a model refusal's report no longer drops the messages that arrived after the refusal from the saved session ([#23971](https://github.com/can1357/oh-my-pi/pull/23971) by [@sjawhar](https://github.com/sjawhar)).
 - Stopping a turn as its reply arrives, as a subagent's request budget does, no longer leaves that reply out of the saved session, so a resumed or revived session keeps it.
+- Messages that arrive just before you start a new session, switch sessions, clear the conversation, compact, fork, branch, ask a `/btw` question or move in the session tree now stay in the saved session they appeared in instead of being dropped from it.
 
 ## [19.8.10] - 2026-12-22
 
