@@ -48,10 +48,12 @@ import tooLongTemplate from "../prompts/tools/tool-guard-too-long.md" with { typ
 import { BTW_INJECT_MESSAGE_TYPE, operatorTitleText, textFromContent } from "../session/messages";
 import type { ParentRequest } from "../session/parent-request";
 import { splitTopLevelDelimitedPath, toPathList } from "../utils/render-utils";
+import { recoverAskHtml } from "./ask";
 import { type AskConsent, maskAskConsent } from "./details/ask";
 import { globSearchPath } from "./details/glob";
 import { isReadableUrlPath } from "./details/read";
 import { fileOrder } from "./earlier-calls";
+import { parseHtmlForm } from "./html-form/parse";
 import { expandPath, normalizePathLikeInput, resolveToCwd } from "./path-utils";
 import { splitTopLevelSemicolons } from "./read";
 import { isJsonQueryHeader, splitJsonQueryTarget } from "./read-json";
@@ -110,11 +112,17 @@ const CONSENTS_CHARS = 4000;
 const CONSENT_CHARS = 1000;
 
 /**
- * Built-in read-tier tools whose calls stay on this machine: files, the language server, the user, and the session's
- * own todo list, waits, checkpoints and turns. Any other read (`web_search`, `find`'s query to a judge model,
+ * Built-in read-tier tools whose calls stay on this machine unless an argument names a target elsewhere: files and the
+ * language server. Any other read outside {@link LOCAL_TEXT_TOOLS} (`web_search`, `find`'s query to a judge model,
  * `recall`, MCP and extension tools) sends its arguments elsewhere and is judged.
  */
-const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp ask todo wait checkpoint yield think");
+const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp");
+/**
+ * Built-in read-tier tools whose arguments are text for the user, the parent agent or the harness: the session's
+ * questions, todo list, waits, checkpoints, turns and thoughts. A URL in that text is data, never fetched, except a
+ * picture of an `ask` form ({@link loadsRemotePicture}).
+ */
+const LOCAL_TEXT_TOOLS = wordTable("ask todo wait checkpoint yield think");
 /** Built-in tools that write the files they name whatever tier approval gives them: a `local://` write is `read` tier. */
 const FILE_WRITE_TOOLS = wordTable("write edit");
 /**
@@ -191,6 +199,16 @@ function asksImageQuestion(target: string, cwd: string): boolean {
 	}
 	const names = [query.jsonPath, ...parseSqlitePathCandidates(query.jsonPath).map(candidate => candidate.sqlitePath)];
 	return !names.some(name => takesFilter(resolveToCwd(name, cwd)));
+}
+
+/** Whether opening an `ask` form fetches a picture from the web: the form loads each `<img>` before anyone answers. */
+function loadsRemotePicture(args: unknown): boolean {
+	const html = recoverAskHtml(args);
+	if (html === undefined) return false;
+	const { sections, cards } = parseHtmlForm(html);
+	return [...sections, ...cards].some(({ blocks }) =>
+		blocks.some(block => block.kind === "image" && /^https?:/i.test(block.src)),
+	);
 }
 
 /**
@@ -300,8 +318,9 @@ export interface ToolGuardHost extends ToolGuardAgent {
 
 /**
  * Whether a call can do harm the approval layer does not judge, so the judge should see it. A read is skipped only
- * when its tool keeps the call on this machine ({@link LOCAL_READ_TOOLS}), no argument names a remote URL or a
- * `git://` one, and no path it could take names a web target (nor, for `read`, an image question or an MCP resource).
+ * when its tool only takes text for the user, the parent or the harness ({@link LOCAL_TEXT_TOOLS}), or keeps the call
+ * on this machine ({@link LOCAL_READ_TOOLS}) and no argument names a remote URL or a `git://` one, and no path it
+ * could take names a web target (nor, for `read`, an image question or an MCP resource).
  * Every `bash` call is judged, a line of tool commands included: its persistent shell can redefine any name the
  * command uses (a function, an alias, `PATH`), run a trap before each
  * command, and carry environment and git config the guard cannot see, so no command text is safe on its own. A
@@ -310,8 +329,11 @@ export interface ToolGuardHost extends ToolGuardAgent {
  * approval-cache keys, no proof that its `execute()` touches nothing else.
  */
 export function needsJudgement(call: GuardedCall, cwd: string): boolean {
-	if (!call.extension && call.tier === "read" && inTable(LOCAL_READ_TOOLS, call.toolName)) {
-		return namesRemoteUrl(call.args) || pathLeavesMachine(call.toolName, call.args, cwd);
+	if (!call.extension && call.tier === "read") {
+		if (inTable(LOCAL_TEXT_TOOLS, call.toolName)) return call.toolName === "ask" && loadsRemotePicture(call.args);
+		if (inTable(LOCAL_READ_TOOLS, call.toolName)) {
+			return namesRemoteUrl(call.args) || pathLeavesMachine(call.toolName, call.args, cwd);
+		}
 	}
 	const writes = call.tier === "write" || (call.tier === "read" && inTable(FILE_WRITE_TOOLS, call.toolName));
 	if (writes && !call.extension) {
