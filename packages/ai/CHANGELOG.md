@@ -9,6 +9,7 @@
 - Fixed Kiro Builder ID logins failing model discovery and usage with `HTTP 400` ("Invalid profileArn"); run `/login kiro` again to store the Builder ID profile ([#23637](https://github.com/can1357/oh-my-pi/issues/23637)).
 - Fixed large delta tunnel uploads stalling other turns during compression or decompression, and gateway sockets staying open when a request fails to decode during shutdown ([#23819](https://github.com/can1357/oh-my-pi/pull/23819) by [@joshrzemien](https://github.com/joshrzemien)).
 - QwenCloud Token Plan login rejects malformed quota Cookies and usage reporting logs re-login guidance for malformed stored Cookies ([#24002](https://github.com/can1357/oh-my-pi/pull/24002) by [@sincerefly](https://github.com/sincerefly)).
+- Fixed `textVerbosity` not reaching the model through the auth gateway for both ordinary and scoped pi-native callers ([#23818](https://github.com/can1357/oh-my-pi/pull/23818) by [@joshrzemien](https://github.com/joshrzemien)).
 
 ## [19.8.12] - 2026-12-23
 
