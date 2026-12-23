@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Replacing, clearing or moving an agent's queues (`replaceQueues`, `replaceQueue`, `clearSteeringQueue`, `clearFollowUpQueue`, `clearAllQueues`, `moveFollowUpsToSteering`) no longer drops input the run has already taken: it is sent and stays listed until the transcript records it, or goes back to its queue if the run is aborted first.
+
 ## [19.8.11] - 2026-12-23
 
 ### Fixed

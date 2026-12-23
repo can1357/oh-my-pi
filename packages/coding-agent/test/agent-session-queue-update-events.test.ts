@@ -3,10 +3,11 @@
  * whenever the displayable steering/follow-up queue actually changes, and never repeats an unchanged snapshot.
  */
 import { afterEach, describe, expect, it } from "bun:test";
-import type { Context, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { Context, Message, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { MockHandler, MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 interface QueueSnapshot {
@@ -20,13 +21,29 @@ const EMPTY: QueueSnapshot = { steering: [], followUp: [], liveSteered: 0 };
 afterEach(disposeTestSessions);
 
 function create(responses: MockHandler[], followUpMode: "all" | "one-at-a-time" = "one-at-a-time") {
-	const { session } = createTestSession({ responses, agent: { convertToLlm, followUpMode } });
+	const { session, mock } = createTestSession({ responses, agent: { convertToLlm, followUpMode } });
 	const updates: QueueSnapshot[] = [];
 	session.subscribe(event => {
 		if (event.type !== "queue_update") return;
 		updates.push({ steering: [...event.steering], followUp: [...event.followUp], liveSteered: event.liveSteered });
 	});
-	return { target: session, updates };
+	return { target: session, updates, mock };
+}
+
+/** User messages that mention `text`. */
+const mentions = (messages: readonly (AgentMessage | Message)[], text: string) =>
+	messages.filter(message => message.role === "user" && JSON.stringify(message.content).includes(text)).length;
+
+/** A session whose first turn's yield queues the follow-up `later`; the request that carries it waits in a
+ *  before-model-call hook until `request.release()`. */
+function heldFollowUp(responses: MockHandler[]) {
+	const session = create(responses, "all");
+	const request = hold();
+	session.target.agent.addBeforeModelCallHook(async () => {
+		if (session.target.agent.peekDeliveringMessages("followUp").length) await request.wait();
+	});
+	onFirstYield(session.target, () => session.target.followUp("later"));
+	return { ...session, request };
 }
 
 /** One-shot gate: `wait()` (or the mock `response`) signals `reached`, then blocks until `release()`. */
@@ -222,5 +239,53 @@ describe("AgentSession queue_update events", () => {
 		await running;
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 		expect(recordedWhenUnlisted).toEqual([true]);
+	});
+
+	it.each<{ name: string; edit: (target: AgentSession) => unknown }>([
+		{ name: "takeQueuedMessage", edit: target => target.takeQueuedMessage("other", "followUp") },
+		{ name: "popLastQueuedMessage", edit: target => target.popLastQueuedMessage() },
+		{ name: "promoteQueuedMessage", edit: target => target.promoteQueuedMessage("other") },
+		{ name: "clearQueue", edit: target => target.clearQueue() },
+	])("$name on another queued message still sends a delivered follow-up once", async ({ edit }) => {
+		const { target, mock, request } = heldFollowUp([
+			{ content: ["turn one"] },
+			{ content: ["turn two"] },
+			{ content: ["turn three"] },
+		]);
+
+		const running = target.prompt("hello");
+		await request.reached;
+		await target.followUp("other");
+		edit(target);
+		request.release();
+		await running;
+
+		expect({
+			sent: mentions(mock.calls[1]!.context.messages, "later"),
+			recorded: mentions(target.agent.state.messages, "later"),
+		}).toEqual({ sent: 1, recorded: 1 });
+	});
+
+	it("keeps a delivered follow-up listed through another queue edit and queues it again when an interrupt stops its request", async () => {
+		const { target, updates, request } = heldFollowUp([{ content: ["turn one"] }, { content: ["turn two"] }]);
+
+		const running = target.prompt("hello");
+		await request.reached;
+		await target.followUp("other");
+		target.takeQueuedMessage("other", "followUp");
+		const interrupted = target.abort({ reason: USER_INTERRUPT_LABEL });
+		request.release();
+		await interrupted;
+		await running;
+
+		expect({
+			followUpUpdates: updates.map(update => update.followUp),
+			recorded: mentions(target.agent.state.messages, "later"),
+			queued: target.getQueuedMessages(),
+		}).toEqual({
+			followUpUpdates: [["later"], ["later", "other"], ["later"]],
+			recorded: 0,
+			queued: expect.objectContaining({ steering: [], followUp: ["later"], liveSteered: 0 }),
+		});
 	});
 });

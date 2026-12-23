@@ -446,7 +446,9 @@ export class Agent {
 	 */
 	#liveSteered: LiveSteeredEntry[] = [];
 	/** Dequeued originals remain recoverable until their transcript events arrive. `additional` is
-	 *  the context preparation appended after them, which the transcript records with them. */
+	 *  the context preparation appended after them, which the transcript records with them. A queue
+	 *  edit leaves these alone: the run has taken them, so they are sent, or requeued if it aborts
+	 *  first. To take them back, call {@link withdrawUndeliveredQueuedMessages} and then abort. */
 	#queuedMessageDeliveries = new Set<{
 		queue: QueuedMessageQueue;
 		controller: AbortController | undefined;
@@ -1314,11 +1316,6 @@ export class Agent {
 	}
 
 	#cancelQueuedMessagePreparation(queue: QueuedMessageQueue, restore = false): void {
-		if (!restore) {
-			for (const delivery of this.#queuedMessageDeliveries) {
-				if (delivery.queue === queue) this.#queuedMessageDeliveries.delete(delivery);
-			}
-		}
 		const claim = this.#queuedMessageClaims[queue];
 		if (!claim) return;
 		delete this.#queuedMessageClaims[queue];
@@ -1641,8 +1638,11 @@ export class Agent {
 	 * The caller's snapshot comes from {@link peekSteeringQueue} /
 	 * {@link peekFollowUpQueue}, which prepend the live claimed batch. Installing
 	 * it while that claim is still live would commit a removed message anyway and
-	 * deliver the surviving claimed prefix twice, so the claim and its pending
-	 * delivery are dropped here exactly as {@link replaceQueues} does.
+	 * deliver the surviving claimed prefix twice, so the claim is dropped here
+	 * exactly as {@link replaceQueues} does. Input whose delivery is already
+	 * recorded is not in that snapshot and stays on its way
+	 * ({@link peekDeliveringMessages}); to take it back, call
+	 * {@link withdrawUndeliveredQueuedMessages} and then abort.
 	 */
 	replaceQueue(queue: "steering" | "followUp", messages: readonly AgentMessage[]): void {
 		if (queue === "steering") {
@@ -1659,8 +1659,9 @@ export class Agent {
 	/**
 	 * Install `followUp` as the pending follow-up queue (same claim handling as
 	 * {@link replaceQueue}) and append `promoted` to the steering queue, then notify
-	 * queue listeners once. A live steering claim is left alone. Listeners never
-	 * observe the moved messages in both queues or in neither.
+	 * queue listeners once. A live steering claim is left alone, and so is input
+	 * already on its way. Listeners never observe the moved messages in both queues
+	 * or in neither.
 	 */
 	moveFollowUpsToSteering(followUp: readonly AgentMessage[], promoted: readonly AgentMessage[]): void {
 		this.#followUpQueue = followUp.slice();
@@ -1755,7 +1756,6 @@ export class Agent {
 	clearAllQueues() {
 		this.#steeringQueue = [];
 		this.#followUpQueue = [];
-		this.#liveSteered = [];
 		this.#cancelQueuedMessagePreparation("steering");
 		this.#cancelQueuedMessagePreparation("followUp");
 		this.#notifySteeringWaiters();
@@ -2005,6 +2005,9 @@ export class Agent {
 		this.#state.streamMessage = null;
 		this.#state.pendingToolCalls.clear();
 		this.#state.error = undefined;
+		// Reset does not wait for the run to end, and at its end that run would requeue the input it took.
+		this.#queuedMessageDeliveries.clear();
+		this.#liveSteered = [];
 		this.clearAllQueues();
 	}
 

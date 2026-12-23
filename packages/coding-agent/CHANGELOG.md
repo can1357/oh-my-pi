@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Removing, popping, promoting or clearing queued messages while a steer or follow-up is already on its way no longer hides it from the queue display, and an interrupt before its request goes out no longer adds it to the transcript unanswered (Esc returns it to the editor).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
