@@ -1026,7 +1026,9 @@ export interface StreamOptions {
 	 * This request will not be continued. Antigravity CLI runs it on a
 	 * disposable host so the finished process is stopped and its conversation
 	 * files are deleted when the request ends, even when `sessionId` is set.
-	 * Other providers ignore this flag.
+	 * Other built-in providers ignore this flag. Providers registered by
+	 * extensions receive it too: a stateful one should answer on a throwaway
+	 * session, since `sessionId` can name the live conversation.
 	 */
 	oneOff?: boolean;
 

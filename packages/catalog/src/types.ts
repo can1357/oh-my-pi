@@ -245,7 +245,7 @@ export interface Usage {
 	totalTokens: number;
 	/** Occupied context tokens, independent of the billable input/output buckets. */
 	contextTokens?: number;
-	/** Whether `contextTokens` was reported by the server or estimated locally. */
+	/** Whether `contextTokens` was reported by the server (the default when omitted) or estimated locally. */
 	contextTokensSource?: "server" | "estimate";
 	/** Provider-side orchestration tokens, billed but not part of the conversation prompt/cache buckets. */
 	orchestration?: {

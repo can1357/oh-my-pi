@@ -1173,7 +1173,7 @@ export class CacheWarmer {
 		const economicsAvailable = promptTokens > 0 && (cacheHitCost > 0 || cacheMissCost > 0);
 		const expectedSavings = continuationProbability * missCost - warmCost;
 		const compactCost =
-			run.phase === "streaming" && economicsAvailable ? this.#compactCost(run, promptTokens) : undefined;
+			run.phase === "streaming" && promptTokens > 0 ? this.#compactCost(run, promptTokens) : undefined;
 		const deadline = this.#compactDeadline(run);
 		const compactNow = compactCost !== undefined && deadline !== undefined && decisionAt <= deadline;
 		const decision: CacheWarmingDecision = {

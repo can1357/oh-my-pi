@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Local compaction summaries no longer interrupt the active conversation on stateful providers such as Antigravity ACP ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
 ### Changed
 
 - `ShakeConfig.thinkingSavings` can return `undefined` to keep a turn's thinking; returning `0` now drops it when shake rewrites that turn's text or tool calls ([#23979](https://github.com/can1357/oh-my-pi/issues/23979)).

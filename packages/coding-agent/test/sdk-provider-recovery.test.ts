@@ -61,7 +61,7 @@ describe("SDK provider-directed recovery", () => {
 
 	async function create(
 		options: {
-			replies?: readonly (number | "hard-error" | "success")[];
+			replies?: readonly (number | "success")[];
 			beforeReply?: (session: AgentSession, call: number) => void | Promise<void>;
 			stopHook?: "continue" | "block";
 			compaction?: boolean;
@@ -128,15 +128,11 @@ describe("SDK provider-directed recovery", () => {
 					};
 					void Promise.resolve(options.beforeReply?.(session, call)).then(() => {
 						const reply = options.replies?.[call];
-						if (typeof reply === "number" || reply === "hard-error") {
-							message.content =
-								typeof reply === "number" && options.errorText
-									? [{ type: "text", text: options.errorText }]
-									: [];
+						if (typeof reply === "number") {
+							message.content = options.errorText ? [{ type: "text", text: options.errorText }] : [];
 							message.stopReason = "error";
-							message.errorMessage =
-								typeof reply === "number" ? seedError(reply) : "The endpoint rejected the request.";
-							if (typeof reply === "number") message.errorRequiresCompaction = true;
+							message.errorMessage = seedError(reply);
+							message.errorRequiresCompaction = true;
 							stream.push({ type: "error", reason: "error", error: message });
 						} else {
 							stream.push({ type: "start", partial: message });
@@ -242,7 +238,7 @@ describe("SDK provider-directed recovery", () => {
 				notices.push(event.message);
 			}
 		});
-		return { session, sessionManager, modelRegistry, requests, stopErrors, compactions, notices };
+		return { session, sessionManager, requests, stopErrors, compactions, notices };
 	}
 
 	it("recovers an exact 429-step rejection on the same model without promotion or transport retry", async () => {
@@ -253,30 +249,6 @@ describe("SDK provider-directed recovery", () => {
 		expect(compactions).toEqual(["overflow"]);
 		expect(requests.map(request => request.model)).toEqual([primary, primary]);
 		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
-	});
-
-	it("keeps a real fallback selected when the primary's cooldown expires during compaction recovery", async () => {
-		const realNow = Date.now.bind(Date);
-		let wallClockOffset = 0;
-		vi.spyOn(Date, "now").mockImplementation(() => realNow() + wallClockOffset);
-		const selector = `${provider}/${primary}`;
-		const { session, modelRegistry, requests, compactions } = await create({
-			replies: ["hard-error", 429],
-			history: true,
-			beforeReply: (_session, call) => {
-				if (call !== 1) return;
-				expect(modelRegistry.isSelectorSuppressed(selector)).toBe(true);
-				wallClockOffset = 60 * 60 * 1000;
-				expect(modelRegistry.isSelectorSuppressed(selector)).toBe(false);
-			},
-		});
-		await session.prompt(rejectedPrompt);
-		await session.waitForIdle();
-
-		expect(compactions).toEqual(["overflow"]);
-		expect(requests.map(request => request.model)).toEqual([primary, fallback, fallback]);
-		await session.prompt("Start a fresh task");
-		expect(requests.at(-1)?.model).toBe(primary);
 	});
 
 	it.each([
@@ -305,6 +277,23 @@ describe("SDK provider-directed recovery", () => {
 		expect(providerFailures(session.agent.state.messages)).toEqual([]);
 		expect(stopErrors).toEqual([]);
 		expect(notices).toEqual([expect.stringContaining("2 attempts")]);
+	});
+
+	it("keeps recovering in one run when delivered turns separate the rejections", async () => {
+		const { session, requests, compactions, notices } = await create({
+			replies: [429, "success", 500, "success", 503],
+			history: true,
+			keepRecentTokens: 512,
+			// Every attempt leaves history for the next compaction to reclaim.
+			beforeReply: (session, call) => (call < 5 ? session.steer("Add this clarification. ".repeat(200)) : undefined),
+		});
+		await session.prompt(rejectedPrompt);
+		await session.waitForIdle();
+
+		expect(compactions).toEqual(["overflow", "overflow", "overflow"]);
+		expect(new Set(requests.map(request => request.model))).toEqual(new Set([primary]));
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+		expect(notices).toEqual([]);
 	});
 
 	it("caps at two attempts even when errorRequiresCompaction carries text content", async () => {

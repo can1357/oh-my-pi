@@ -7023,11 +7023,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// that just failed — an unbounded loop. Skip the cooldown-expiry revert
 			// for retries; the primary can still be restored on the next user
 			// prompt or after the saga terminates.
-			const isAutomaticRetry =
-				request.options.source === "automatic-retry" ||
-				request.options.source === "compaction-retry" ||
-				request.options.source === "shake-retry" ||
-				request.options.source === "experimental-context-rollover-retry";
+			const isAutomaticRetry = request.options.source === "automatic-retry";
 			let reverted = false;
 			if (!isAutomaticRetry) {
 				try {

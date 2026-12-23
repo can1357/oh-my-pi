@@ -424,7 +424,11 @@ export class SessionStatsTracker {
 		return { usedTokens, anchored };
 	}
 
-	/** Resolve the newest persisted assistant after the last compaction or reset, never a pending snapshot. */
+	/**
+	 * Resolve the newest persisted server report after the last compaction or reset, never a pending snapshot.
+	 * Aborted and failed turns carry no report, so they count as additions after the previous one. A newer
+	 * estimate, another model's turn, or a rejection demanding a shorter history voids it instead.
+	 */
 	getServerManagedOccupancy(
 		model: Pick<Model, "provider" | "id">,
 		pendingMessages?: readonly AgentMessage[],
@@ -435,6 +439,12 @@ export class SessionStatsTracker {
 			if (entry.type === "compaction" || entry.type === "reset_boundary") break;
 			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 			const anchorMessage = entry.message;
+			if (
+				anchorMessage.stopReason === "aborted" ||
+				(anchorMessage.stopReason === "error" && anchorMessage.errorRequiresCompaction !== true)
+			) {
+				continue;
+			}
 			if (!isAuthoritativeServerAnchor(anchorMessage, model)) return undefined;
 			const snapshot = anchorMessage.contextSnapshot;
 			// A reopened session's process-local epoch restarts at zero.

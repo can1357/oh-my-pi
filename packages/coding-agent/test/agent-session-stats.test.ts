@@ -144,44 +144,67 @@ describe("AgentSession session stats", () => {
 		);
 	});
 
-	it.each(["estimate", "billing only", "foreign model", "compaction", "reset", "pending snapshot"] as const)(
-		"rejects %s as server occupancy rather than reusing older usage",
-		mode => {
-			const model = sonnet();
-			const anchor = reply("Earlier server response", {
-				usage: usage(50_000, 0, { contextTokens: 50_000 }),
-			});
-			const sessionManager = seeded(mode === "pending snapshot" ? [] : [anchor]);
-			switch (mode) {
-				case "estimate":
-					sessionManager.appendMessage(
-						reply("Estimated", {
-							timestamp: 2,
-							usage: usage(1_000, 0, { contextTokens: 1_000, contextTokensSource: "estimate" }),
-						}),
-					);
-					break;
-				case "billing only":
-					sessionManager.appendMessage(reply("Billed", { timestamp: 2, usage: usage(1_000) }));
-					break;
-				case "foreign model":
-					sessionManager.appendMessage({ ...anchor, model: "other-model", timestamp: 2 });
-					break;
-				case "compaction":
-					sessionManager.appendCompaction("Summary", undefined, sessionManager.getLeafId()!, 50_000);
-					break;
-				case "reset":
-					sessionManager.appendResetBoundary();
-					break;
-			}
-			const { session, agent, modelRegistry } = createTestSession({ model, sessionManager });
-			const tracker = new SessionStatsTracker({ session, agent, modelRegistry, sessionManager, model: () => model });
-			if (mode === "pending snapshot") {
-				tracker.setPendingSnapshot({ promptTokens: 10_000, nonMessageTokens: 0, cutoffCount: 0 });
-			}
-			expect(tracker.getServerManagedOccupancy(model)).toBeUndefined();
-		},
-	);
+	it.each(["aborted", "error"] as const)("keeps the last server report across an %s turn", stopReason => {
+		const model = sonnet();
+		const anchor = reply("Answer", { usage: usage(0, 0, { contextTokens: 50_000 }) });
+		const prompt: Message = { role: "user", content: "Keep going", timestamp: 2 };
+		const cut = reply("Partial answer", { timestamp: 3, stopReason, usage: usage(0) });
+		const sessionManager = seeded([anchor, prompt, cut]);
+		const { session, agent, modelRegistry } = createTestSession({ model, sessionManager });
+		const tracker = new SessionStatsTracker({ session, agent, modelRegistry, sessionManager, model: () => model });
+
+		// The rebuilt context leaves the cut turn out, so only the prompt is new to the server.
+		expect(tracker.getServerManagedOccupancy(model)?.tokens).toBe(50_000 + agent.tokenizer.countMessage(prompt));
+	});
+
+	it.each([
+		"estimate",
+		"billing only",
+		"foreign model",
+		"compaction demand",
+		"compaction",
+		"reset",
+		"pending snapshot",
+	] as const)("rejects %s as server occupancy rather than reusing older usage", mode => {
+		const model = sonnet();
+		const anchor = reply("Earlier server response", {
+			usage: usage(50_000, 0, { contextTokens: 50_000 }),
+		});
+		const sessionManager = seeded(mode === "pending snapshot" ? [] : [anchor]);
+		switch (mode) {
+			case "estimate":
+				sessionManager.appendMessage(
+					reply("Estimated", {
+						timestamp: 2,
+						usage: usage(1_000, 0, { contextTokens: 1_000, contextTokensSource: "estimate" }),
+					}),
+				);
+				break;
+			case "billing only":
+				sessionManager.appendMessage(reply("Billed", { timestamp: 2, usage: usage(1_000) }));
+				break;
+			case "foreign model":
+				sessionManager.appendMessage({ ...anchor, model: "other-model", timestamp: 2 });
+				break;
+			case "compaction demand":
+				sessionManager.appendMessage(
+					reply("", { timestamp: 2, stopReason: "error", errorRequiresCompaction: true, usage: usage(0) }),
+				);
+				break;
+			case "compaction":
+				sessionManager.appendCompaction("Summary", undefined, sessionManager.getLeafId()!, 50_000);
+				break;
+			case "reset":
+				sessionManager.appendResetBoundary();
+				break;
+		}
+		const { session, agent, modelRegistry } = createTestSession({ model, sessionManager });
+		const tracker = new SessionStatsTracker({ session, agent, modelRegistry, sessionManager, model: () => model });
+		if (mode === "pending snapshot") {
+			tracker.setPendingSnapshot({ promptTokens: 10_000, nonMessageTokens: 0, cutoffCount: 0 });
+		}
+		expect(tracker.getServerManagedOccupancy(model)).toBeUndefined();
+	});
 
 	it("treats legacy assistant messages without usage as zero-cost history", async () => {
 		// Written before assistant messages carried usage (or provider/model).
