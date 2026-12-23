@@ -120,7 +120,7 @@
 /* Clickable steer offer action inside a drafted `<inject>` block. */
 [data-role="omp.btw.inject.action"] {
 	cursor: pointer;
-	width: fit-content;
+	align-self: flex-start;
 	padding: 2px 6px;
 	margin-left: -6px;
 	border-radius: 3px;
