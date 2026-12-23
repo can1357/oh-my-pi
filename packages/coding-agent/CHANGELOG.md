@@ -5,6 +5,7 @@
 ### Fixed
 
 - `commit.draft()` no longer uses gigabytes of memory in sessions that edited and committed the same large file many times ([#24011](https://github.com/can1357/oh-my-pi/pull/24011) by [@rmagur1203](https://github.com/rmagur1203)).
+- Handoffs and compaction summaries now list files changed by `edit` even when the call names them only inside the patch ([#23429](https://github.com/can1357/oh-my-pi/pull/23429) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Added
 

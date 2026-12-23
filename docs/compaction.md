@@ -396,11 +396,12 @@ When `compaction.handoffSaveToDisk` is enabled, an **automatically triggered** h
 
 ### File-operation context in summaries
 
-Compaction tracks cumulative file activity using assistant tool calls:
+Compaction tracks cumulative file activity using tool calls and edit results:
 
 - `read(path)` → read set
 - `write(path)` → modified set
 - `edit(path)` → modified set
+- `edit(input)` → applied files enter the modified set, including the original paths of moved or deleted files, even when other operations in the same call failed
 
 Cumulative behavior:
 
