@@ -12,6 +12,7 @@
 - `/context` and context estimates now use the tool definitions the active model receives, including intent fields and descriptions held for prompt caching ([#23321](https://github.com/can1357/oh-my-pi/pull/23321) by [@wolfiesch](https://github.com/wolfiesch))
 - Buttons in standalone extension-rendered tool cards now respond to terminal clicks, including when an extension overrides a built-in tool ([#23894](https://github.com/can1357/oh-my-pi/pull/23894) by [@Gitter09](https://github.com/Gitter09)).
 - Fixed the expanded prompt of a custom slash command showing below the reply instead of above it ([#23910](https://github.com/can1357/oh-my-pi/issues/23910)).
+- Fixed Extension Control Center search listing weak matches above better ones; results are now ranked and the best match is selected ([#23963](https://github.com/can1357/oh-my-pi/pull/23963) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ### Added
 
