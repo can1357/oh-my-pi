@@ -1910,7 +1910,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		() => goalController.continuationPending || loopController.iterationPending,
 		() => settleWatcher,
 	);
-	const settleWatcher = new RpcSessionSettleWatcher(session, output, scheduledTurn);
+	// An unread message of an open prompt still starts a turn or reports `aborted`; that report re-checks settlement.
+	const settleWatcher = new RpcSessionSettleWatcher(
+		session,
+		output,
+		() => scheduledTurn() || promptResults.hasUnread(),
+	);
 	const promptResults = new RpcPromptResults(session, output, scheduledTurn, {
 		costCapRefusal: () => session.costCapRefusal,
 		// A follow-up an IRC wake parks off the queue is put back after the wake turn, which never read it.

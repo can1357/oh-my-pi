@@ -243,6 +243,14 @@ export class RpcPromptResults {
 		return result;
 	}
 
+	/** Whether an open prompt's own message is still queued, or left its queue with no run having read it yet. */
+	hasUnread(): boolean {
+		for (const { queuedMessage } of this.#open.values()) {
+			if (queuedMessage && (this.#isQueued?.(queuedMessage) || this.#isRecordedUnread?.(queuedMessage))) return true;
+		}
+		return false;
+	}
+
 	/**
 	 * The session is quiet with no run open: every open prompt whose message left its queue without a
 	 * run reading it reports `aborted`. A turn the host scheduled, or an accepted prompt still on its

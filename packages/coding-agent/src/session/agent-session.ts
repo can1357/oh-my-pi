@@ -15350,11 +15350,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Latch only when the interrupt stops something; an idle Esc would otherwise fold
 		// every later background completion for the rest of the session. A paused run counts:
 		// stopping it ends the wait, so the jobs it awaited fold their results into context.
-		const pausedRun = this.#runActive && !this.isStreaming;
-		if (userInterrupt && (this.isStreaming || this.agent.hasQueuedMessages() || pausedRun)) {
+		// So does an aside waiting to start a turn: it is recorded without one.
+		const stopsWaitingWork =
+			!this.isStreaming &&
+			(this.#runActive || this.#unreadMessages.values().some(message => this.#isAsideQueued(message)));
+		if (userInterrupt && (this.isStreaming || this.agent.hasQueuedMessages() || stopsWaitingWork)) {
 			this.#advisors.autoResumeSuppressed = true;
 			// The post-turn unwind (`isStreaming` without a live loop) already settled its turn.
-			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || pausedRun) {
+			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || stopsWaitingWork) {
 				this.#turnSettledSinceUserInterrupt = false;
 			}
 		}

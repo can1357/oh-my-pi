@@ -35,7 +35,8 @@ describe("RPC queued-message editing", () => {
 		| "agent-run"
 		| "setup-hold"
 		| "setup-no-key"
-		| "setup-until-aside";
+		| "setup-until-aside"
+		| "no-key-after-aside";
 	function createClient(script?: FirstCallScript): RpcClient {
 		return new RpcClient({
 			command: [process.execPath, path.join(import.meta.dir, "fixtures", "queued-message-rpc-agent.ts")],
@@ -536,6 +537,50 @@ describe("RPC queued-message editing", () => {
 			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom"]);
 			expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
 		}, 30_000);
+
+		test.each([
+			["starts its own turn", false, "completed", ["custom", "assistant"]],
+			["is recorded without a turn by a host abort", true, "aborted", ["custom"]],
+		] as const)(
+			"an aside left waiting by a prompt that failed keeps the session unsettled until it %s",
+			async (_label, abort, status, roles) => {
+				client = createClient("no-key-after-aside");
+				await client.start();
+				const frames: unknown[] = [];
+				const failed = Promise.withResolvers<void>();
+				const settled = Promise.withResolvers<void>();
+				const unsubscribes = [
+					client.onPromptResult(result => {
+						frames.push({ id: result.id, status: result.status, sessionSettled: result.sessionSettled });
+						failed.resolve();
+					}),
+					client.onSessionSettled(() => {
+						frames.push("session_settled");
+						settled.resolve();
+					}),
+				];
+				try {
+					const promptId = await client.prompt("start a turn");
+					const asideId = await client.prompt("check the build", undefined, "aside", supervisor);
+					await withTimeout(failed.promise, 10_000, "The first prompt never failed");
+					// Inside the idle delivery window: no run is open, and the aside's turn has not started.
+					if (abort) await client.abort();
+					else expect((await client.getState()).isSettled).toBe(false);
+					await withTimeout(settled.promise, 10_000, "The session never settled");
+					expect(frames).toEqual([
+						{ id: promptId, status: "error", sessionSettled: false },
+						{ id: asideId, status, sessionSettled: true },
+						"session_settled",
+					]);
+				} finally {
+					for (const unsubscribe of unsubscribes) unsubscribe();
+				}
+				const messages = await client.getMessages();
+				expect(messages.map(message => message.role)).toEqual([...roles]);
+				expect(messages[0]).toMatchObject(fromSupervisor("check the build"));
+			},
+			30_000,
+		);
 
 		test("a follow-up an abort holds reports aborted when abort_and_restore_queue records it", async () => {
 			await startStreamingTurn();

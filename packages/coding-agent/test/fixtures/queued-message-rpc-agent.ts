@@ -39,6 +39,8 @@ const asideQueued = async (signal: AbortSignal | undefined): Promise<void> => {
 // - "setup-hold": until aborted.
 // - "setup-no-key": until an aside is queued; the prompt then fails for want of an API key.
 // - "setup-until-aside": until an aside is queued; the prompt then runs.
+// - "no-key-after-aside": holds the first prompt's API key lookup, after its setup took pending asides along,
+//   until an aside is queued; that prompt then fails for want of a key.
 const firstCall: Record<string, MockHandler> = {
 	hold: held,
 	"hold-then-fail": held,
@@ -97,6 +99,12 @@ if (heldSetup) {
 	};
 }
 if (script === "setup-no-key") modelRegistry.getApiKey = async () => undefined;
+if (script === "no-key-after-aside") {
+	modelRegistry.getApiKey = async () => {
+		await asideQueued(undefined);
+		return undefined;
+	};
+}
 const mock = createMockModel({
 	responses: [firstCall[script] ?? started, ...(script === "hold-then-fail" ? [failOnFollowUp] : [])],
 	handler: { content: ["Handled queued request"] },
