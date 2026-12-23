@@ -78,7 +78,7 @@ import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
 import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
-import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
+import type { BashInteractiveResult } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
 import { bashInterception } from "./bash-interceptor";
@@ -512,11 +512,11 @@ const SERVICE_NAME = type(/^(?:\s*|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$/).describe(
 );
 
 const SERVICE_READY = type({
-	"log?": type("string").describe("regex an output line matches once the service is ready"),
-	"port?": type("number").describe("TCP port the service accepts connections on once ready"),
+	"log?": "string",
+	"port?": "number",
 	"host?": type("string").describe("host for the port probe; default localhost (127.0.0.1 and ::1)"),
-	"timeout?": type("number").describe("seconds to wait for readiness; default 30"),
-}).describe("service readiness; needs log or port");
+	"timeout?": "number",
+});
 
 const bashSchemaBase = type({
 	command: "string",
@@ -1338,6 +1338,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const board: { entry?: BoardEntry } = {};
 		try {
 			if (source !== undefined) await fs.promises.writeFile(source, script, { mode: 0o600 });
+			// Intentional latency boundary: keeps the PTY console UI overlay graph out of bash.ts & sdk.ts.
+			const { runInteractiveBashPty } = await import("./bash-interactive");
 			return await runInteractiveBashPty(ui, {
 				command: run.sanitizeOutput?.(run.command) ?? run.command,
 				...shellProcessCommand({ command: run.command, source, cwd: run.urlCwd }),

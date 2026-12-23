@@ -4202,6 +4202,12 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 					child
 						.lineage
 						.set(crate::bash::Lineage { background: true, ..*child.lineage }, run);
+					let inherited = |std| {
+						child
+							.fds
+							.iter()
+							.find_map(|(_, f)| (f.std_output() == Some(std)).then_some(f))
+					};
 					let admission = cx.host.unit_started(&UnitStart {
 						parent: vp.lineage.unit,
 						run,
@@ -4209,14 +4215,8 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						job,
 						text: BStr::new(&text),
 						detached: child.lineage.detached,
-						std_out: child
-							.fds
-							.iter()
-							.any(|(_, f)| f.std_output() == Some(StdFd::Stdout)),
-						std_err: child
-							.fds
-							.iter()
-							.any(|(_, f)| f.std_output() == Some(StdFd::Stderr)),
+						std_out: inherited(StdFd::Stdout),
+						std_err: inherited(StdFd::Stderr),
 					});
 					match admission {
 						UnitAdmission::Untracked => {},
