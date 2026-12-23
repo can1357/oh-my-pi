@@ -530,7 +530,15 @@ ON CONFLICT(prompt) DO UPDATE SET
 		}
 		// Read now, through the log index this connection keeps alive: another process can replace the
 		// store as soon as the lock is released. A new connection, as `#db` can have good pages cached.
-		if (this.#snapshot) this.#snapshot.lost = lostPrompts(this.#snapshot.path, this.#dbPath) ?? this.#snapshot.lost;
+		if (this.#snapshot) {
+			const compared = lostPrompts(this.#snapshot.path, this.#dbPath);
+			if (compared) this.#snapshot.lost = compared.ids;
+			// A copy with nothing to add back would take the disk space the quarantine needs for its own.
+			if (compared?.ids.size === 0 && !compared.undecided) {
+				removeSqliteStoreCopy(this.#snapshot.path);
+				this.#snapshot = undefined;
+			}
+		}
 		// Windows cannot move history.db aside while this handle holds it.
 		this.#closeConnection(true);
 	}

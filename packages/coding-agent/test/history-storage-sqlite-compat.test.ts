@@ -828,6 +828,33 @@ it.each([
 	expect(prompts).not.toContain("alpha prompt 3");
 	expect(prompts).toHaveLength(kept);
 	expect(reopened.search("gamma", 10)).toHaveLength(1);
+	// With prompts missing, the store as it was found stays next to the one moved aside.
+	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(2);
+});
+
+it("keeps the copy of a store whose damaged log overwrites session recaps", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-damage-recaps-");
+	const dbPath = tempDir.join("history.db");
+	const { storage, seed, insert } = openSeeded(dbPath);
+	insert("zeta");
+	seed.run("INSERT INTO session_recaps (session_id, cwd, recap) VALUES ('b', '/p', 'recap')");
+	seed.close();
+	damageLastLeavesInWal(dbPath, ["sqlite_autoindex_history_1", "session_recaps"]);
+	await storage.add("zeta trigger", "/p", "c");
+
+	expect(missingAlphas(storage)).toEqual([]);
+	const recaps = fs
+		.readdirSync(tempDir.path())
+		.filter(isQuarantinedStore)
+		.map(name => {
+			using db = new Database(tempDir!.join(name), { readonly: true });
+			try {
+				return db.query<{ n: number }, []>("SELECT count(*) AS n FROM session_recaps NOT INDEXED").get()!.n;
+			} catch {
+				return 0;
+			}
+		});
+	expect(Math.max(...recaps)).toBe(2);
 });
 
 it("does not bring back a deleted prompt that an outdated page of the unique index still lists", async () => {
@@ -905,6 +932,44 @@ function failMainFileCopy(dbPath: string): void {
 		throw Object.assign(new Error("ENOSPC: no space left on device, copyfile"), { code: "ENOSPC" });
 	});
 }
+
+it("repairs a damaged history.db with an intact log when the disk has room for one copy of it", async () => {
+	tempDir = TempDir.createSync("omp-history-main-damage-one-copy-");
+	const dir = tempDir.path();
+	const dbPath = tempDir.join("history.db");
+	const { storage, seed } = openSeeded(dbPath);
+	await addLatePrompts(storage);
+	const { page_size } = rootPage(seed, "history");
+	const page = edgeLeaf(seed, "history", "first");
+	seed.close();
+	commitFromPeer(dbPath);
+	const bytes = fs.readFileSync(dbPath);
+	bytes.fill(0, (page - 1) * page_size, page * page_size);
+	fs.writeFileSync(dbPath, bytes);
+	expect(fs.statSync(`${dbPath}-wal`).size).toBeGreaterThan(0);
+
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	const copy = fs.copyFileSync.bind(fs);
+	vi.spyOn(fs, "copyFileSync").mockImplementation((source, target, mode) => {
+		if (source.toString() === dbPath && fs.readdirSync(dir).some(isQuarantinedStore)) {
+			fs.writeFileSync(target.toString(), "partial");
+			throw Object.assign(new Error("ENOSPC: no space left on device, copyfile"), { code: "ENOSPC" });
+		}
+		copy(source, target, mode);
+	});
+	try {
+		await storage.add(ALPHAS[0]!, "/p", "c");
+	} finally {
+		vi.restoreAllMocks();
+	}
+
+	expect(failures).toEqual([]);
+	expect(storage.search(ALPHAS[0]!, 1)).toMatchObject([{ sessionId: "c" }]);
+	expect(storage.search(ALPHAS[399]!, 1)).toHaveLength(1);
+	expect(storage.search("aardvark", 100)).toHaveLength(10);
+	expect(fs.readdirSync(dir).filter(isQuarantinedStore)).toHaveLength(1);
+});
 
 it("keeps prompts across a restart when omp quits after a repair that could not copy the store", async () => {
 	tempDir = TempDir.createSync("omp-history-wal-damage-quit-");

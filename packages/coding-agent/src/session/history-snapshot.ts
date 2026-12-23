@@ -21,19 +21,52 @@ function chronologicalIds(db: Database): Set<number> | undefined {
 	}
 }
 
+/** Tables of the session index, whose lost rows cannot be told from deleted ones, with a column that identifies a row. */
+const SESSION_TABLES = [
+	["session_titles", "session_id"],
+	["session_recaps", "session_id"],
+	["composer_prediction_offers", "session_id"],
+	["composer_prediction_accepts", "offer_id"],
+] as const;
+
+/** The rows of `table` that can be read, by rowid and `column`; none when the store has no such table. */
+function readableRows(db: Database, table: string, column: string): Set<string> {
+	if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)) return new Set();
+	const rows = readSalvageableRows<{ id: number; value: unknown }>(db, table, `rowid AS id, ${column} AS value`);
+	return new Set(rows.map(row => `${row.id} ${row.value}`));
+}
+
+/** Whether `copy` holds rows of the session index that `damaged` lacks. */
+function lacksSessionRows(copy: Database, damaged: Database): boolean {
+	return SESSION_TABLES.some(([table, column]) => {
+		const kept = readableRows(damaged, table, column);
+		for (const row of readableRows(copy, table, column)) if (!kept.has(row)) return true;
+		return false;
+	});
+}
+
+/** What a comparison of the damaged store with an older copy found. */
+export interface LostPrompts {
+	/** Ids of the prompts to add back from the copy. */
+	ids: ReadonlySet<number>;
+	/** Whether the copy holds other rows the damaged store lacks, and nothing tells whether they were lost or deleted. */
+	undecided: boolean;
+}
+
 /**
- * Ids of the prompts in the copy at `copyPath` that the damaged store at `damagedPath` lost with their table page.
+ * The prompts in the copy at `copyPath` that the damaged store at `damagedPath` lost with their table page.
  * The unique, chronological and full-text indexes change in the same transaction as the table. A prompt counts
  * as lost only when one of them still lists it and none that can be read lacks it: with none readable it may
  * as well have been deleted, and a deleted prompt must not come back. Undefined when the two cannot be compared.
  */
-export function lostPrompts(copyPath: string, damagedPath: string): ReadonlySet<number> | undefined {
+export function lostPrompts(copyPath: string, damagedPath: string): LostPrompts | undefined {
 	let copy: Database | undefined;
 	let damaged: Database | undefined;
 	try {
 		copy = new Database(copyPath, { readonly: true });
 		damaged = new Database(damagedPath, { readonly: true });
-		const lost = new Set<number>();
+		const ids = new Set<number>();
+		let undecided = lacksSessionRows(copy, damaged);
 		// Read once, for the first prompt that needs it.
 		let chronological: { ids: Set<number> | undefined } | undefined;
 		for (const row of readSalvageableRows<{ id: number; prompt: unknown }>(copy, "history", "id, prompt")) {
@@ -54,9 +87,12 @@ export function lostPrompts(copyPath: string, damagedPath: string): ReadonlySet<
 				chronological.ids?.has(id),
 				inFullText === undefined ? undefined : inFullText !== null,
 			];
-			if (evidence.includes(true) && !evidence.includes(false)) lost.add(row.id);
+			const present = evidence.includes(true);
+			const absent = evidence.includes(false);
+			if (present && !absent) ids.add(row.id);
+			else if (present === absent) undecided = true;
 		}
-		return lost;
+		return { ids, undecided };
 	} catch (error) {
 		logger.error("Could not compare a copy of the history store with the damaged one", {
 			copyPath,
