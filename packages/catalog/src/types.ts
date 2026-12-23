@@ -243,8 +243,10 @@ export interface Usage {
 	cacheWrite: number;
 	/** Sum of input + output + cacheRead + cacheWrite plus provider-side orchestration tokens when reported. */
 	totalTokens: number;
-	/** Provider-reported occupied context tokens when the value is authoritative but not a billable input/output bucket. */
+	/** Occupied context tokens, independent of the billable input/output buckets. */
 	contextTokens?: number;
+	/** Whether `contextTokens` was reported by the server (the default when omitted) or estimated locally. */
+	contextTokensSource?: "server" | "estimate";
 	/** Provider-side orchestration tokens, billed but not part of the conversation prompt/cache buckets. */
 	orchestration?: {
 		/** Non-cached orchestration input tokens. */
@@ -1979,6 +1981,13 @@ export interface Model<TApi extends Api = Api> {
 	 * from the upstream provider.
 	 */
 	omitMaxOutputTokens?: boolean;
+	/**
+	 * `side-turn-cache` of this model as its gateway, extension, or `models.yml`
+	 * states it, ahead of the rules. Read through `compat/side-turn-cache.ts`.
+	 */
+	sideTurnCache?: "always" | "turn-end" | "never";
+	/** `handoff-session` as the gateway serving this row reports it, ahead of the local rules. */
+	handoffSession?: "fork" | "live";
 	headers?: Record<string, string>;
 	/**
 	 * Materialize config-backed headers immediately before a request. Catalog

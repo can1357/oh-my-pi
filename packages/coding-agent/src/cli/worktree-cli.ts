@@ -97,7 +97,7 @@ export async function addWorktree(options: AddWorktreeOptions): Promise<void> {
 			);
 		}
 	}
-	if (result.cloneError) {
+	if (result.cloneError && !options.quiet) {
 		console.error(chalk.dim(`warning: worktree clone fell back to plain checkout: ${result.cloneError}`));
 	}
 	const hook = await vcs.runPostCheckoutHook(worktreePath, commit.sha);
