@@ -65,6 +65,7 @@ import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-comm
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { drive, elapse } from "./helpers/fake-clock";
 
 /** Extension source: `body` runs inside the default export with `pi` in scope. */
 const ext = (body: string) => `export default function(pi) {\n${body}\n}\n`;
@@ -2769,20 +2770,20 @@ describe("ExtensionRunner", () => {
 
 		it("stops queueing a stalled extension's events behind each other after one handler budget", async () => {
 			const budgetMs = 100;
+			vi.useFakeTimers();
 			testSetExtensionHandlerTimeoutMs(budgetMs);
-			const entered: number[] = [];
+			let entered = 0;
 			const runner = bareRunner([
 				inlineExtension("stalled-updates", {
 					tool_execution_update: async () => {
-						entered.push(performance.now());
+						entered++;
 						await Promise.withResolvers().promise;
 					},
 				}),
 			]);
 			const errors = collectErrors(runner);
 
-			const emittedAt = performance.now();
-			await Promise.all(
+			const emissions = Promise.all(
 				Array.from({ length: 4 }, (_, i) =>
 					runner.emit({
 						type: "tool_execution_update",
@@ -2793,10 +2794,15 @@ describe("ExtensionRunner", () => {
 					}),
 				),
 			);
+			await elapse(budgetMs - 1);
+			// Within the budget the later updates still wait behind the first.
+			expect(entered).toBe(1);
+			await elapse(1);
+			// Served one after another, each update would wait for the one before it to time out and release its
+			// turn, so the fourth would start only after three budgets.
+			expect(entered).toBe(4);
+			await drive(emissions);
 			expect(errors).toHaveLength(4);
-			// Served one after another the fourth update would start after three full budgets.
-			expect(entered).toHaveLength(4);
-			expect(Math.max(...entered) - emittedAt).toBeLessThan(2 * budgetMs);
 		});
 
 		it("stops waiting behind an extension's earlier event when the queued event's signal aborts", async () => {
