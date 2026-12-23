@@ -17,6 +17,6 @@ rust_binary(
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = all_crate_deps(normal = True) + [
-        "//crates/natives:pi_natives",
+        "//crates/natives:pi_natives_rlib",
     ],
 )
