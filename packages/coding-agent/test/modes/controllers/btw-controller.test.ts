@@ -149,6 +149,7 @@ function makeCtx(session: Session, settings: Readonly<Record<string, unknown>> =
 		},
 		showStatus: vi.fn(),
 		showError: vi.fn(),
+		composer: { tabIdle: () => false },
 		handleBtwBranch: vi.fn(async () => {}),
 		handleImagePaste: vi.fn(async () => false),
 		handleImagePathPaste: vi.fn(async () => {}),
