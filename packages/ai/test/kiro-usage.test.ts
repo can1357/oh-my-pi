@@ -5,6 +5,7 @@ import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import type { UsageFetchContext, UsageFetchParams, UsageReport } from "../src/usage";
 import { kiroRankingStrategy, kiroUsageProvider, parseKiroUsage } from "../src/usage/kiro";
+import { enrichReportWithPace } from "../src/usage/pace";
 
 const PROFILE_ARN = "arn:aws:codewhisperer:us-east-1:123456789012:profile/test-profile";
 const RESET_S = 1796083200;
@@ -106,6 +107,18 @@ describe("kiroUsageProvider", () => {
 		});
 		// Overage disabled: no overage row; the account email never leaves the response.
 		expect(JSON.stringify(report)).not.toContain("someone@example.com");
+	});
+
+	it("claims no pace for the plan month, whose real length the API does not report", () => {
+		// 4% spent 1.5 days into a 31-day December lasts to the reset; a 30-day month would project a false run-out.
+		const payload = livePayload({ used: 4, limit: 100 });
+		payload.usageBreakdownList[0]!.nextDateReset = Date.parse("2027-01-01T00:00:00Z") / 1000;
+		const fetchedAt = Date.parse("2026-12-02T12:00:00Z");
+		const report = parseKiroUsage(payload, fetchedAt);
+		if (!report) throw new Error("expected a usage report");
+		const plan = enrichReportWithPace(report, fetchedAt).limits.find(limit => limit.id === "kiro:credits");
+		expect(plan?.window?.resetsAt).toBe(Date.parse("2027-01-01T00:00:00Z"));
+		expect(plan?.pace).toBeUndefined();
 	});
 
 	it("marks a spent plan exhausted only when no bonus or overage remains, and flags paid overage", () => {

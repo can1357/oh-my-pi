@@ -114,7 +114,7 @@ export function parseKiroUsage(payload: unknown, fetchedAt = Date.now()): UsageR
 	const title = isRecord(payload.subscriptionInfo) ? text(payload.subscriptionInfo.subscriptionTitle) : undefined;
 	// `KIRO PRO` → `Kiro Pro`.
 	const planName = title ? title.toLowerCase().replace(/\b\w/g, char => char.toUpperCase()) : "Kiro";
-	const monthly: UsageWindow = { id: "monthly", label: "Monthly", durationMs: MONTH_MS };
+	const monthly: UsageWindow = { id: "monthly", label: "Monthly", durationMs: MONTH_MS, durationApproximate: true };
 	const resetsAt = parsePositiveTimestamp(credit.nextDateReset) ?? parsePositiveTimestamp(payload.nextDateReset);
 	if (resetsAt !== undefined) monthly.resetsAt = resetsAt;
 
@@ -204,6 +204,7 @@ export function parseKiroUsage(payload: unknown, fetchedAt = Date.now()): UsageR
 
 export const kiroUsageProvider: UsageProvider = {
 	id: PROVIDER_ID,
+	cacheVersion: 1,
 
 	supports(params) {
 		return params.provider === PROVIDER_ID && usageRoute(params.credential) !== undefined;

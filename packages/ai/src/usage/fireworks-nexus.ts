@@ -60,7 +60,7 @@ async function resolveUser(
 
 function parseWindow(
 	raw: unknown,
-	window: { id: string; label: string; durationMs: number },
+	window: { id: string; label: string; durationMs: number; durationApproximate?: boolean },
 	label: string,
 	accountId: string,
 ): UsageLimit | null {
@@ -132,7 +132,7 @@ async function fetchFireworksNexusUsage(params: UsageFetchParams, ctx: UsageFetc
 			),
 			parseWindow(
 				usage.monthly,
-				{ id: "monthly", label: "Monthly", durationMs: MONTH_MS },
+				{ id: "monthly", label: "Monthly", durationMs: MONTH_MS, durationApproximate: true },
 				"Monthly limit",
 				resource,
 			),
@@ -156,6 +156,7 @@ async function fetchFireworksNexusUsage(params: UsageFetchParams, ctx: UsageFetc
 
 export const fireworksNexusUsageProvider: UsageProvider = {
 	id: PROVIDER,
+	cacheVersion: 1,
 	fetchUsage: fetchFireworksNexusUsage,
 	supports: ({ provider, credential }) =>
 		provider === PROVIDER && Boolean(credential.type === "oauth" ? credential.accessToken : credential.apiKey),

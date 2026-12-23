@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageFetchContext, UsageFetchParams, UsageReport } from "@oh-my-pi/pi-ai/usage";
+import { enrichReportWithPace } from "@oh-my-pi/pi-ai/usage/pace";
 import { zaiRankingStrategy, zaiUsageProvider } from "@oh-my-pi/pi-ai/usage/zai";
 
 const API_KEY: UsageFetchParams["credential"] = { type: "api_key", apiKey: "zai-test-key" };
@@ -61,6 +62,21 @@ describe("zai usage provider", () => {
 		]);
 		expect(report.limits[0]?.scope.tier).toBe("zread");
 		expect(report.limits.map(limit => limit.window?.durationMs)).toEqual([30 * 24 * HOUR, 5 * HOUR, 7 * 24 * HOUR]);
+	});
+
+	it("paces hour and week windows but not months, whose real length is unknown", async () => {
+		const now = Date.now();
+		const report = await fetchLimits([
+			{ type: "TOKENS_LIMIT", percentage: 40, nextResetTime: now + 2 * HOUR, unit: 3, number: 5 },
+			{ type: "TOKENS_LIMIT", percentage: 40, nextResetTime: now + 72 * HOUR, unit: 6, number: 1 },
+			{ type: "TOKENS_LIMIT", percentage: 40, nextResetTime: now + 20 * 24 * HOUR, unit: 5, number: 1 },
+		]);
+		const paced = enrichReportWithPace(report, now).limits;
+		expect(paced.map(limit => [limit.scope.windowId, limit.pace !== undefined])).toEqual([
+			["5h", true],
+			["1w", true],
+			["1mo", false],
+		]);
 	});
 
 	it("keeps distinct Z.AI quota windows without known durations", async () => {

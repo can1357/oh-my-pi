@@ -34,15 +34,18 @@ const RESET_EPSILON_MS = 1e-3;
 
 /**
  * Linear pace for a limit at `atMs`, or undefined unless it has a known used fraction and
- * a full-reset window: `durationMs` plus a future `resetsAt` inside that duration. Windows
- * whose `resetLabel` names an incremental step (regen ticks, rolling expiry) never reset
- * the whole allowance at `resetsAt`, so they get no pace.
+ * a full-reset window: an exact `durationMs` plus a future `resetsAt` inside that duration.
+ * A nominal month (`durationApproximate`) hides when the window opened, and windows whose
+ * `resetLabel` names an incremental step (regen ticks, rolling expiry) never reset the whole
+ * allowance at `resetsAt`, so neither gets a pace.
  */
 export function computeUsagePace(limit: UsageLimit, atMs: number): UsagePace | undefined {
 	const window = limit.window;
 	if (!window || (window.resetLabel !== undefined && window.resetLabel !== "resets")) return undefined;
 	const { durationMs, resetsAt } = window;
-	if (durationMs === undefined || resetsAt === undefined || !(durationMs > 0)) return undefined;
+	if (durationMs === undefined || window.durationApproximate || resetsAt === undefined || !(durationMs > 0)) {
+		return undefined;
+	}
 	const untilResetMs = resetsAt - atMs;
 	if (!(untilResetMs > 0) || untilResetMs > durationMs) return undefined;
 	const fraction = resolveUsedFraction(limit);
