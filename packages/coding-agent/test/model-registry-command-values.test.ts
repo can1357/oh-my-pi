@@ -6,7 +6,7 @@ import { streamSimple } from "@oh-my-pi/pi-ai";
 import { withAuth } from "@oh-my-pi/pi-ai/auth-retry";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { invalidateAllCommandConfigs, resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -412,5 +412,33 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 		expect(await header()).toEqual(["stale-dynamic", "1"]);
 		await registry.refreshProvider("dyn-proxy", "online", { refreshCommandCredentials: true });
 		expect(await header()).toEqual(["fresh-dynamic", "11"]);
+	});
+
+	test("a credential refresh still re-runs a kept row's header command after its source is rebound", async () => {
+		const headerFile = file("rebound-header.txt", "stale-dynamic");
+		const registry = registryWith({});
+		let offline = false;
+		const config: ProviderConfigInput = {
+			baseUrl: "https://dyn.example.com/v1",
+			api: "openai-completions",
+			apiKey: "literal-key",
+			fetchDynamicModels: async () => {
+				if (offline) throw new Error("endpoint down");
+				return [dynModel({ "x-model-token": tokenCommand(headerFile) })];
+			},
+		};
+		registry.registerProvider("dyn-proxy", config, "ext://dyn");
+		await registry.refreshProvider("dyn-proxy", "online");
+		const header = async () => {
+			const model = registry.find("dyn-proxy", "dyn-model");
+			return model && (await registry.resolveModelHeaders(model))?.["x-model-token"];
+		};
+		expect(await header()).toBe("stale-dynamic");
+
+		await registry.replaceSourceRegistrations(["ext://dyn"], [{ name: "dyn-proxy", config, sourceId: "ext://dyn" }]);
+		fs.writeFileSync(headerFile, "fresh-dynamic");
+		offline = true;
+		await registry.refreshProvider("dyn-proxy", "online", { refreshCommandCredentials: true });
+		expect(await header()).toBe("fresh-dynamic");
 	});
 });
