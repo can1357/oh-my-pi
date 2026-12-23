@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `actions.run` to `TspCommonProps`: what a click on the Spotlight total of a whole work run sends to the program.
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

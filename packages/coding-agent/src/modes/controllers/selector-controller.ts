@@ -810,19 +810,21 @@ export class SelectorController {
 	}
 
 	/**
-	 * Choose among a read group's shaped files (`selected` first, the one last viewed); `onPick` gets the chosen
-	 * one once the picker closed.
+	 * Choose among a read group's shaped files, or a whole run's results under its `summary` (`selected` first, the
+	 * one last viewed); `onPick` gets the chosen one once the picker closed.
 	 */
 	showSpotlightPicker(
 		items: readonly SpotlightGroupItem[],
 		selected: string | undefined,
 		onPick: (item: SpotlightGroupItem) => void,
+		summary?: string,
 	): void {
 		// The picker takes the composer's place, which would close the dialog holding it unanswered.
 		if (this.ctx.editorAreaDialogOpen()) return;
 		this.#showInEditorArea(done =>
 			SpotlightPicker({
 				items,
+				summary,
 				selected,
 				onPick: item => {
 					done();

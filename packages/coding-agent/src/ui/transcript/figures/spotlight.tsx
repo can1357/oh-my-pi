@@ -10,10 +10,14 @@
  * A read group draws one notice for all its shaped reads
  * ({@link GroupedSpotlightNotice}) and, natively, a compact mark on each
  * shaped read's row ({@link SpotlightMark}) opening that read's own sheet.
+ *
+ * Tern totals a run's notices on its work fold's head. A click there comes
+ * back through one of them as {@link SPOTLIGHT_RUN_ACT}, naming all the
+ * run's notices by key ({@link spotlightKey}).
  */
-import { formatNumber } from "@oh-my-pi/pi-utils";
+import { formatNumber, tryParseJson } from "@oh-my-pi/pi-utils";
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
-import type { TspPropNode, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import type { TspCommonProps, TspPropNode, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import {
 	type SpotlightDetails,
 	type SpotlightOriginal,
@@ -23,6 +27,8 @@ import {
 
 /** The notice's action: open the result's Spotlight sheet. */
 const SPOTLIGHT_ACT = "spotlight";
+/** The notice's `run` action: open the shaped results of the whole work run it belongs to. */
+const SPOTLIGHT_RUN_ACT = "spotlight.run";
 /** Bars at most in the hover card's chart; a longer original's lines share bars. */
 const CARD_BARS = 120;
 /** Heat digit from which a line counts as hot. */
@@ -124,34 +130,74 @@ function starSpan(saved: number): TspSpan {
 	return { t: saved > SHOOTING_STAR_TOKENS ? SHOOTING_STAR : STAR, s: "icon", fx: "pulse" };
 }
 
+/**
+ * The accessible name of an applied notice: its words with the exact count. Tern adds a run's notes up from it, so
+ * its total does not drift from the chooser's by the notes' rounding.
+ */
+function exactAria(net: number): string {
+	const count = Math.abs(net).toLocaleString("en-US");
+	return net > 0 ? `spotlight: saved ${count} toks` : `spotlight: reshaped, +${count} toks`;
+}
+
 /** The notice line. */
 function noticeSpans(spotlight: SpotlightDetails): TspSpan[] {
 	const words: TspSpan = { t: `spotlight: ${spotlightOutcome(spotlight)}` };
 	return heldBackOf(spotlight) ? [words] : [starSpan(savingOf(spotlight)), words];
 }
 
+/** The wire key of the notice whose first (or only) result is `toolCallId`'s. */
+export function spotlightKey(toolCallId: string): string {
+	return `spotlight:${toolCallId}`;
+}
+
+/** What a notice offers for the whole work run it belongs to. */
+export interface SpotlightRunProps {
+	/** Whether the notice has an original left to open from its run's total. */
+	readonly inRun?: Reactive<boolean>;
+	/** Open the results of the run whose notices have `keys`, in order. */
+	readonly onRun?: (keys: readonly string[]) => void;
+}
+
+/** A notice's `actions` and their handler: `open` its own results, and its run's. */
+function noticeActions(open: (() => void) | undefined, props: SpotlightRunProps) {
+	return {
+		actions: (): TspCommonProps["actions"] => {
+			const run = props.onRun !== undefined && read(props.inRun) === true;
+			if (!open && !run) return undefined;
+			return { ...(open ? { click: SPOTLIGHT_ACT } : {}), ...(run ? { run: SPOTLIGHT_RUN_ACT } : {}) };
+		},
+		onAction: (act: string, event: { readonly value?: string }): void => {
+			if (act === SPOTLIGHT_ACT) open?.();
+			else if (act === SPOTLIGHT_RUN_ACT && event.value !== undefined) {
+				const keys = tryParseJson(event.value);
+				if (Array.isArray(keys)) props.onRun?.(keys.filter(key => typeof key === "string"));
+			}
+		},
+	};
+}
+
 /** The notice of one shaped result. */
-export function SpotlightNotice(props: {
-	readonly toolCallId: string;
-	readonly spotlight: SpotlightDetails;
-	readonly hidden?: Reactive<boolean | undefined>;
-	/** Open the result's Spotlight sheet: a notice with an original activates it (click, Enter). */
-	readonly onOpen?: () => void;
-}): JSXNode {
+export function SpotlightNotice(
+	props: SpotlightRunProps & {
+		readonly toolCallId: string;
+		readonly spotlight: SpotlightDetails;
+		readonly hidden?: Reactive<boolean | undefined>;
+		/** Open the result's Spotlight sheet: a notice with an original activates it (click, Enter). */
+		readonly onOpen?: () => void;
+	},
+): JSXNode {
 	const spotlight = props.spotlight;
 	const heldBack = heldBackOf(spotlight);
 	return (
 		<text
 			role="omp.tool.spotlight"
-			propKey={`spotlight:${props.toolCallId}`}
+			propKey={spotlightKey(props.toolCallId)}
 			tone={spotlight.original && !heldBack ? "accent" : "muted"}
 			spans={noticeSpans(spotlight)}
+			aria={heldBack ? undefined : exactAria(savingOf(spotlight))}
 			hovercard={spotlight.original ? heatCard(spotlight.original, heldBack) : undefined}
 			hidden={() => (read(props.hidden) ? true : undefined)}
-			actions={spotlight.original && props.onOpen ? { click: SPOTLIGHT_ACT } : undefined}
-			onAction={act => {
-				if (act === SPOTLIGHT_ACT) props.onOpen?.();
-			}}
+			{...noticeActions(spotlight.original && props.onOpen, props)}
 		/>
 	);
 }
@@ -231,6 +277,11 @@ function compactSpans(items: readonly SpotlightGroupItem[]): TspSpan[] {
 	return spans;
 }
 
+/** Applied results' net savings in words (`saved 1.2K toks`, `reshaped, +40 toks`). */
+function netOutcome(net: number): string {
+	return net > 0 ? `saved ${formatNumber(net)} toks` : `reshaped, +${formatNumber(-net)} toks`;
+}
+
 /**
  * The grouped notice line: exactly one amount, the applied results' net savings, in a single notice's words
  * (`spotlight: saved 1.2K toks`, or `spotlight: reshaped, +40 toks` when they cost more than they saved). Held back
@@ -243,8 +294,27 @@ function groupSpans(items: readonly SpotlightGroupItem[]): TspSpan[] {
 		const why = items.every(item => item.spotlight.gated) ? "kept whole for editing" : "held out";
 		return [{ t: `spotlight: ${why}` }];
 	}
-	const outcome = net > 0 ? `saved ${formatNumber(net)} toks` : `reshaped, +${formatNumber(-net)} toks`;
-	return [starSpan(net), { t: `spotlight: ${outcome}` }];
+	return [starSpan(net), { t: `spotlight: ${netOutcome(net)}` }];
+}
+
+/**
+ * What a run's chooser says over its list, so the results add up to the total clicked: all its applied results' net
+ * savings, what its held-back ones would save, and the share of the `unlisted` ones, which have no original left.
+ */
+export function spotlightRunSummary(
+	items: readonly SpotlightGroupItem[],
+	unlisted: readonly SpotlightGroupItem[],
+): string {
+	const { applied, held, net, wouldSave } = totalsOf(items);
+	const parts: string[] = [];
+	if (applied > 0) parts.push(`${netOutcome(net)} in all`);
+	if (held > 0) parts.push(`${held.toLocaleString("en-US")} held back, would save ${formatNumber(wouldSave)} toks`);
+	if (unlisted.length > 0) {
+		const lost = totalsOf(unlisted);
+		const share = lost.applied > 0 ? ` (${netOutcome(lost.net)})` : "";
+		parts.push(`${unlisted.length.toLocaleString("en-US")} not listed, original gone${share}`);
+	}
+	return parts.join(" · ");
 }
 
 /** The hover card's totals: the notice's words, then what the held-back files would save. */
@@ -288,10 +358,11 @@ function indicatorCard(items: readonly SpotlightGroupItem[]): TspPropNode {
  * Activating it opens the only result with an original through `onOpen`, or hands several to `onChoose`.
  */
 export function GroupedSpotlightNotice(
-	props: SpotlightOpeners & {
-		readonly items: readonly SpotlightGroupItem[];
-		readonly hidden?: Reactive<boolean | undefined>;
-	},
+	props: SpotlightOpeners &
+		SpotlightRunProps & {
+			readonly items: readonly SpotlightGroupItem[];
+			readonly hidden?: Reactive<boolean | undefined>;
+		},
 ): JSXNode {
 	const first = props.items[0];
 	if (!first) return undefined;
@@ -303,21 +374,21 @@ export function GroupedSpotlightNotice(
 				spotlight={first.spotlight}
 				hidden={props.hidden}
 				onOpen={open}
+				inRun={props.inRun}
+				onRun={props.onRun}
 			/>
 		);
 	const applied = props.items.some(item => !heldBackOf(item.spotlight));
 	return (
 		<text
 			role="omp.tool.spotlight"
-			propKey={`spotlight:${first.toolCallId}`}
+			propKey={spotlightKey(first.toolCallId)}
 			tone={applied ? "accent" : "muted"}
 			spans={groupSpans(props.items)}
+			aria={applied ? exactAria(totalsOf(props.items).net) : undefined}
 			hovercard={indicatorCard(props.items)}
 			hidden={() => (read(props.hidden) ? true : undefined)}
-			actions={open ? { click: SPOTLIGHT_ACT } : undefined}
-			onAction={act => {
-				if (act === SPOTLIGHT_ACT) open?.();
-			}}
+			{...noticeActions(open, props)}
 		/>
 	);
 }

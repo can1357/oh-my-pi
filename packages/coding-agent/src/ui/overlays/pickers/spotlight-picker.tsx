@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The Spotlight picker: a read group's shaped files with an original, each with its outcome; picking one opens
- * its Spotlight sheet (its own original beside its own reduced text).
+ * The Spotlight picker: the shaped results with an original of a read group or a whole work run, each with its
+ * outcome; picking one opens its Spotlight sheet (its own original beside its own reduced text).
  */
 import { type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import type { TspPickerItem } from "@oh-my-pi/pi-wire";
@@ -10,7 +10,9 @@ import { SelectSheet } from "./select-sheet";
 
 export interface SpotlightPickerProps {
 	readonly items: readonly SpotlightGroupItem[];
-	/** The file selected at open (the one last viewed); default the first. */
+	/** A whole run's totals, over the list; absent for a read group's files. */
+	readonly summary?: string;
+	/** The result selected at open (the one last viewed); default the first. */
 	readonly selected?: string;
 	onPick(item: SpotlightGroupItem): void;
 	onCancel(): void;
@@ -28,8 +30,9 @@ export function SpotlightPicker(props: SpotlightPickerProps): JSXNode {
 	return (
 		<SelectSheet
 			title="Spotlight"
+			subtitle={props.summary}
 			icon="star"
-			noun="files"
+			noun={props.summary === undefined ? "files" : "results"}
 			items={items}
 			selected={signal<string | null>(initial ?? null)}
 			confirmLabel="Open"

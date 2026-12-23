@@ -188,7 +188,7 @@ import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../
 import { createTodoHudStateData, getTodoHudVisibility, TODO_HUD_STATE_CUSTOM_TYPE } from "../tools/todo";
 import { isClosedTodo, type TodoItem, type TodoPhase } from "../tools/details/todo";
 import type { SpotlightDetails } from "../tools/details/spotlight";
-import { readArtifactText } from "../spotlight/sink";
+import { readArtifactText, spotlightAvailable } from "../spotlight/sink";
 import { hasSpotlightOriginal } from "./view-model/overlays/spotlight-sheet";
 import { vocalizer } from "../tts/vocalizer";
 
@@ -509,7 +509,7 @@ import { PLAN_SAVE_SHEET, PlanSave } from "../ui/overlays/panels/plan-save";
 import { SESSION_INFO_SHEET, SessionInfo } from "../ui/overlays/panels/session-info";
 import { JOBS_SHEET, JobsPanel } from "../ui/overlays/pickers/jobs-panel";
 import { hasExtensionLinks, LinkBrowser, type LinkReply } from "../ui/overlays/pickers/link-browser";
-import type { SpotlightGroupItem } from "../ui/transcript/figures/spotlight";
+import { type SpotlightGroupItem, spotlightRunSummary } from "../ui/transcript/figures/spotlight";
 import { showSheet } from "../ui/overlays/sheet";
 import {
 	type BlockOptions,
@@ -1917,6 +1917,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			obfuscator,
 			openSpotlight: (spotlight, reduced) => void this.#showSpotlightSheet(spotlight, reduced),
 			openSpotlightGroup: items => this.#showSpotlightGroup(items),
+			openSpotlightRun: items => void this.#showSpotlightRun(items),
+			spotlightAvailable: spotlight => spotlightAvailable(this.viewSession.sessionManager, spotlight),
 			onAssistantAction: (act, message, copyText) => this.#onTranscriptAction(act, message, copyText),
 			messages: this.#messageEnv,
 		});
@@ -7348,16 +7350,38 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/**
-	 * Choose among a read group's shaped files; closing the chosen file's sheet returns here with it selected
-	 * (unless a dialog took the composer's place meanwhile: the picker never displaces one).
+	 * Choose among a read group's shaped files, or a run's results under its `summary`; closing the chosen one's sheet
+	 * returns here with it selected (unless a dialog took the composer's place meanwhile: the picker never displaces one).
 	 */
-	#showSpotlightGroup(items: readonly SpotlightGroupItem[], selected?: string): void {
+	#showSpotlightGroup(items: readonly SpotlightGroupItem[], selected?: string, summary?: string): void {
 		if (this.#spotlightSheetHandle) return;
-		this.#selectorController.showSpotlightPicker(items, selected, item => {
-			void this.#showSpotlightSheet(item.spotlight, item.reduced, () =>
-				this.#showSpotlightGroup(items, item.toolCallId),
-			);
-		});
+		this.#selectorController.showSpotlightPicker(
+			items,
+			selected,
+			item => {
+				void this.#showSpotlightSheet(item.spotlight, item.reduced, () =>
+					this.#showSpotlightGroup(items, item.toolCallId, summary),
+				);
+			},
+			summary,
+		);
+	}
+
+	/** Open the shaped results of a whole work run: the only one with an original left, or a choice among several. */
+	async #showSpotlightRun(items: readonly SpotlightGroupItem[]): Promise<void> {
+		const session = this.viewSession;
+		const available = await Promise.all(
+			items.map(item => spotlightAvailable(session.sessionManager, item.spotlight)),
+		);
+		if (this.viewSession !== session) return;
+		const listed = items.filter((_, i) => available[i]);
+		const only = listed[0];
+		if (!only) this.showWarning("The originals of this run's results are gone.");
+		else if (listed.length === 1) await this.#showSpotlightSheet(only.spotlight, only.reduced);
+		else {
+			const unlisted = items.filter((_, i) => !available[i]);
+			this.#showSpotlightGroup(listed, undefined, spotlightRunSummary(items, unlisted));
+		}
 	}
 
 	showSessionInfo(info: string, context?: ContextUsage): void {
