@@ -518,6 +518,65 @@ it("salvages prompts on a later write when the first repair of a damaged write-a
 	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(1);
 });
 
+/** Opens a store with 30 prompts in `history.db` and a newer, damaged copy of their root page in its log. */
+async function openWithDamagedLog(dbPath: string): Promise<HistoryStorage> {
+	const storage = HistoryStorage.open(dbPath);
+	await addAlphaPrompts(storage);
+	const peer = new Database(dbPath);
+	peer.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	peer.close();
+	await storage.add("beta prompt in the log", "/project", "session-a");
+	damageHistoryRootInWal(dbPath);
+	return storage;
+}
+
+/** Fills the disk while the main file is copied, leaving a partial copy as a real ENOSPC does. */
+function failMainFileCopy(dbPath: string): void {
+	const copy = fs.copyFileSync.bind(fs);
+	vi.spyOn(fs, "copyFileSync").mockImplementation((source, target, mode) => {
+		if (source.toString() !== dbPath) return copy(source, target, mode);
+		fs.writeFileSync(target.toString(), "partial");
+		throw Object.assign(new Error("ENOSPC: no space left on device, copyfile"), { code: "ENOSPC" });
+	});
+}
+
+it("keeps prompts when a store with a damaged write-ahead log is copied but cannot be moved aside", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-damage-held-");
+	const dbPath = tempDir.join("history.db");
+	const storage = await openWithDamagedLog(dbPath);
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	holdStoreFiles(dbPath, [""]);
+	try {
+		await storage.add("gamma prompt while held", "/project", "session-b");
+	} finally {
+		vi.restoreAllMocks();
+	}
+	expect(failures).toHaveLength(1);
+
+	await storage.add("delta prompt after release", "/project", "session-c");
+	expect(failures).toHaveLength(1);
+	expect(storage.search("delta", 10)).toHaveLength(1);
+	expect(storage.search("alpha", 100)).toHaveLength(30);
+});
+
+it("leaves no partial copies behind when repairs of a damaged write-ahead log run out of disk space", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-damage-full-");
+	const dbPath = tempDir.join("history.db");
+	const storage = await openWithDamagedLog(dbPath);
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	failMainFileCopy(dbPath);
+	try {
+		await storage.add("gamma prompt while the disk is full", "/project", "session-b");
+		await storage.add("delta prompt while the disk is full", "/project", "session-b");
+	} finally {
+		vi.restoreAllMocks();
+	}
+	expect(failures).toHaveLength(1);
+	expect(fs.readdirSync(tempDir.path()).filter(name => name.includes(".corrupt-"))).toEqual([]);
+});
+
 it("repairs a stale chronological index on resubmission without replacing the history store", async () => {
 	tempDir = TempDir.createSync("omp-history-index-");
 	const dbPath = tempDir.join("history.db");
@@ -695,9 +754,9 @@ it("skips a delete while a damaged store cannot be reopened, and repairs it on a
 	expect(storage.search("alpha", 100)).toHaveLength(30);
 });
 
-/** Makes unlinking the store at `dbPath` fail as on Windows while another process holds its files open. */
-function holdStoreFiles(dbPath: string): void {
-	const held = new Set(["", "-wal", "-shm", "-journal"].map(suffix => `${dbPath}${suffix}`));
+/** Makes unlinking the store's files fail as on Windows while another process holds them open. */
+function holdStoreFiles(dbPath: string, suffixes = ["", "-wal", "-shm", "-journal"]): void {
+	const held = new Set(suffixes.map(suffix => `${dbPath}${suffix}`));
 	const unlink = fs.unlinkSync.bind(fs);
 	vi.spyOn(fs, "unlinkSync").mockImplementation(file => {
 		if (held.has(file.toString())) {

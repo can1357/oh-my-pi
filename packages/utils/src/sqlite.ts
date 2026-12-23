@@ -236,6 +236,44 @@ function openOnce<T>(dbPath: string, initialize: (db: Database) => T, options: S
 	}
 }
 
+/**
+ * Keeps the write-ahead log of `dbPath` out of the main file while the caller closes its connections:
+ * closing the last one checkpoints the log, damaged pages included. The returned read-only connection
+ * must close last; it cannot write the main file, and the next open drops log frames that fail their
+ * checksum. Returns undefined when the store could not be held.
+ */
+export function holdSqliteCheckpoint(dbPath: string): Database | undefined {
+	let db: Database | undefined;
+	try {
+		db = new Database(dbPath, { readonly: true });
+		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
+		// The first read attaches the connection to the log.
+		db.query("SELECT 1 FROM sqlite_master LIMIT 1").get();
+		return db;
+	} catch (error) {
+		// Reading a damaged schema page fails only after the connection attached to the log.
+		if (db && isSqliteCorruptionError(error)) return db;
+		db?.close();
+		logger.warn("SQLite store could not be held against a checkpoint", { path: dbPath, error: String(error) });
+		return undefined;
+	}
+}
+
+/** Deletes a quarantine's copies of a store whose originals are all still in place. */
+function removeQuarantineCopies(backupPath: string, suffixes: readonly string[]): void {
+	for (const suffix of suffixes) {
+		try {
+			fs.unlinkSync(`${backupPath}${suffix}`);
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			logger.warn("SQLite quarantine copy could not be removed", {
+				backupPath: `${backupPath}${suffix}`,
+				error: String(error),
+			});
+		}
+	}
+}
+
 function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined): string {
 	const backupPath = `${dbPath}.corrupt-${Date.now()}-${crypto.randomUUID()}`;
 	const preserved: string[] = [];
@@ -248,16 +286,25 @@ function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined):
 			preserved.push(suffix);
 		} catch (error) {
 			if (isEnoent(error) && suffix !== "") continue;
+			// The copy that failed can have left a partial file.
+			removeQuarantineCopies(backupPath, [...preserved, suffix]);
 			throw error;
 		}
 	}
-	const releases = quarantineReleases.get(corruptHandleKey(dbPath));
-	if (releases) for (const release of releases) release();
-	db?.close();
-	// Only Windows refuses to unlink a file another handle still holds. Elsewhere
-	// each peer must keep its own handle until it closes it after adopting the
-	// replacement; closing it here races the peer's recovery on POSIX.
-	if (process.platform === "win32") closePeerCorruptHandles(dbPath, db);
+	// If the originals cannot be removed below, they must still be what was copied.
+	const hasWal = preserved.includes("-wal");
+	const hold = hasWal ? holdSqliteCheckpoint(dbPath) : undefined;
+	try {
+		const releases = quarantineReleases.get(corruptHandleKey(dbPath));
+		if (releases) for (const release of releases) release();
+		db?.close();
+		// Only Windows refuses to unlink a file another handle still holds. Elsewhere
+		// each peer must keep its own handle until it closes it after adopting the
+		// replacement; closing it here races the peer's recovery on POSIX.
+		if (process.platform === "win32") closePeerCorruptHandles(dbPath, db);
+	} finally {
+		hold?.close();
+	}
 
 	const removed: string[] = [];
 	try {
@@ -272,7 +319,8 @@ function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined):
 			}
 		}
 	} catch (error) {
-		let restored = true;
+		// Without the hold, closing may have checkpointed the log over the main file.
+		let restored = !hasWal || hold !== undefined;
 		for (const suffix of removed) {
 			try {
 				fs.copyFileSync(`${backupPath}${suffix}`, `${dbPath}${suffix}`, fs.constants.COPYFILE_EXCL);
@@ -287,18 +335,7 @@ function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined):
 		}
 		// Every original is back in place, so the copies are redundant; a caller that retries the
 		// quarantine would otherwise leave one full copy of the store per failed attempt.
-		if (restored) {
-			for (const suffix of preserved) {
-				try {
-					fs.unlinkSync(`${backupPath}${suffix}`);
-				} catch (cleanupError) {
-					logger.warn("SQLite quarantine copy could not be removed", {
-						backupPath: `${backupPath}${suffix}`,
-						error: String(cleanupError),
-					});
-				}
-			}
-		}
+		if (restored) removeQuarantineCopies(backupPath, preserved);
 		throw error;
 	}
 	return backupPath;
