@@ -11904,6 +11904,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return true;
 			}
 		}
+		// A client's prompt is explicit input, so it resumes what a user interrupt held, as #noteUserTurn
+		// does for a typed prompt. An aside into a live run leaves the interrupt in force.
+		if (options?.clientPrompt && (options.streamingBehavior !== "aside" || !this.isStreaming)) {
+			this.#advisors.autoResumeSuppressed = false;
+		}
 		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
 		const onPromptQueuedAdmitted = followUps
 			? () => {

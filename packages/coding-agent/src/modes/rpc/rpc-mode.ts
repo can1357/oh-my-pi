@@ -2687,6 +2687,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// dequeued but never recorded) before aborting, so neither the aborted turn nor
 				// abort()'s stranded-queue drain can run it.
 				const restored = promptResults.withdraw(() => session.clearQueue({ forInterrupt: true }));
+				// Only the agent messages the abort records in the transcript without a turn are still queued.
+				const kept = [...session.agent.peekSteeringQueue(), ...session.agent.peekFollowUpQueue()];
 				goalController.stopForHostAbort();
 				loopController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
@@ -2694,6 +2696,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					reason: USER_INTERRUPT_LABEL,
 					detachTools: restored.steering.length + restored.followUp.length > 0,
 				});
+				promptResults.recordedByAbort(kept);
 				return fitAbortAndRestoreQueueResponse(id, restored, frameEncoder.maxIntactFrameBytes);
 			}
 

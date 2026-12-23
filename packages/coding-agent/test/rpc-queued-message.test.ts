@@ -25,6 +25,7 @@ describe("RPC queued-message editing", () => {
 	/** Selects the fixture's first model call (QUEUED_RPC_SCRIPT). */
 	type FirstCallScript =
 		| "hold"
+		| "hold-then-fail"
 		| "until-steer"
 		| "internal-steer"
 		| "live-steer"
@@ -465,6 +466,40 @@ describe("RPC queued-message editing", () => {
 			const messages = await client.getMessages();
 			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom"]);
 			expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
+		}, 30_000);
+
+		test("a follow-up an abort holds reports aborted when abort_and_restore_queue records it", async () => {
+			await startStreamingTurn();
+			const result = await promptResultOf(async () => {
+				const id = await client.prompt("check the build", undefined, "followUp", supervisor);
+				await client.abort();
+				expect((await client.getState()).queuedMessageCount).toBe(1);
+				expect(await client.abortAndRestoreQueue()).toEqual({ steering: [], followUp: [] });
+				return id;
+			});
+			expect(result).toMatchObject({ agentInvoked: true, status: "aborted" });
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom"]);
+			expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
+		}, 30_000);
+
+		test("after a host abort, a follow-up its failed run never read still takes the next turn", async () => {
+			await startStreamingTurn("hold-then-fail");
+			await client.abort();
+			await client.prompt("check the build", undefined, undefined, supervisor);
+			await promptResultOf(() => client.prompt("then run the tests", undefined, "followUp", supervisor));
+			await client.waitForSettled(10_000);
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual([
+				"user",
+				"assistant",
+				"custom",
+				"assistant",
+				"custom",
+				"assistant",
+			]);
+			expect(messages[4]).toMatchObject(fromSupervisor("then run the tests"));
+			expect(messages[5]).toMatchObject({ stopReason: "stop" });
 		}, 30_000);
 
 		test("reads a null streamingBehavior or source as omitted", async () => {

@@ -21,8 +21,10 @@ const held: MockResponse = { content: ["Started"], delayMs: 600_000 };
 const asideQueued = async (signal: AbortSignal | undefined): Promise<void> => {
 	while (!(await agent.hasQueuedAsides?.())) await delay(10, undefined, { signal });
 };
-// QUEUED_RPC_SCRIPT varies only the first model call, which otherwise answers at once:
+// QUEUED_RPC_SCRIPT varies the first model call, which otherwise answers at once:
 // - "hold": streams until aborted.
+// - "hold-then-fail": streams until aborted; the second call streams until a follow-up is queued, then
+//   fails, so that run ends without reading it.
 // - "until-steer": streams until a steer is queued (e.g. a follow-up promoted mid-turn), then
 //   answers without taking it, so the steer runs as the next turn.
 // - "internal-steer": queues a non-user (agent-attributed) steer as the call starts, then holds.
@@ -35,6 +37,7 @@ const asideQueued = async (signal: AbortSignal | undefined): Promise<void> => {
 //   answers once a submission is admitted while it streams.
 const firstCall: Record<string, MockHandler> = {
 	hold: held,
+	"hold-then-fail": held,
 	"until-steer": async (_context, options) => {
 		const live = options?.liveSteering;
 		const signal = options?.signal;
@@ -71,8 +74,13 @@ const firstCall: Record<string, MockHandler> = {
 		return started;
 	},
 };
+const failOnFollowUp: MockHandler = async (_context, options) => {
+	while (agent.peekFollowUpQueue().length === 0) await delay(10, undefined, { signal: options?.signal });
+	return { stopReason: "error", errorMessage: "invalid request" };
+};
+const script = Bun.env.QUEUED_RPC_SCRIPT ?? "";
 const mock = createMockModel({
-	responses: [firstCall[Bun.env.QUEUED_RPC_SCRIPT ?? ""] ?? started],
+	responses: [firstCall[script] ?? started, ...(script === "hold-then-fail" ? [failOnFollowUp] : [])],
 	handler: { content: ["Handled queued request"] },
 });
 const agent = new Agent({

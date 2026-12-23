@@ -241,6 +241,22 @@ export class RpcPromptResults {
 		return result;
 	}
 
+	/**
+	 * An abort took `messages` off the queue to record them without a run (`abort_and_restore_queue`).
+	 * Every open prompt that owns one reports `aborted`, unless the abort queued it again for a run
+	 * that started meanwhile.
+	 */
+	recordedByAbort(messages: readonly AgentMessage[]): void {
+		let recorded = false;
+		for (const [ticket, open] of this.#open) {
+			const message = open.queuedMessage;
+			if (!message || !messages.includes(message) || this.#isQueued?.(message)) continue;
+			this.#report(ticket, true, { status: "aborted" });
+			recorded = true;
+		}
+		if (recorded) this.#settledWithoutRun?.();
+	}
+
 	/** Track run boundaries; call after the event has been written so `prompt_result` follows its yield. */
 	observe(event: AgentSessionEvent): void {
 		if (event.type === "agent_start") {
