@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed recall failing for concurrent calls when the local embedding model could not load: they now fall back to full-text recall, as `noEmbeddings` does, instead of throwing ([#10241](https://github.com/can1357/oh-my-pi/issues/10241), [#19971](https://github.com/can1357/oh-my-pi/pull/19971) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.7] - 2026-12-21
 
 ### Changed
