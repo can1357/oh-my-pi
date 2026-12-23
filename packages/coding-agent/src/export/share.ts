@@ -336,8 +336,9 @@ function redactShareEntry(
 						: entry.systemPrompt.map(block => o.obfuscate(block, sharedRegexSecretValues)),
 				task: o.obfuscate(entry.task, sharedRegexSecretValues),
 				outputSchema: undefined,
-				// Revival-only state; its item ids can carry user text.
+				// Revival-only state; its item ids and Lean proposition can carry user text.
 				workPoolYieldItems: undefined,
+				workerResult: undefined,
 			};
 		case "label":
 			return {

@@ -188,6 +188,19 @@ describe("buildShareSnapshot", () => {
 		expect(init).toHaveProperty("workPoolYieldItems");
 	});
 
+	test("does not share the Lean proposition of a subagent's worker report request", () => {
+		const secret = "SuperSecretToken12345";
+		const init = entry("si", {
+			type: "session_init",
+			systemPrompt: [`prove ∀ ${secret} : Nat, ${secret} = ${secret}`],
+			task: `prove it for ${secret}`,
+			tools: ["yield"],
+			workerResult: { lean4: `∀ ${secret} : Nat, ${secret} = ${secret}` },
+		});
+		expect(snapshot([init], redactor(secret))).not.toContain(secret);
+		expect(init).toHaveProperty("workerResult.lean4", `∀ ${secret} : Nat, ${secret} = ${secret}`);
+	});
+
 	test("redacts tool calls, errors, and bash metadata and drops opaque provider replay", () => {
 		const secret = "asst-secret-ABCDE";
 		const entries = [
