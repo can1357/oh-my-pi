@@ -198,7 +198,7 @@ const DATE = new RegExp(
  * Month names a day-first date writes, as whole words: English, Polish, German and French, full and abbreviated. Polish
  * takes the genitive a dated day uses (`9 października`).
  */
-const DAY_FIRST_MONTHS = [
+export const DAY_FIRST_MONTHS = [
 	"january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec", // English
 	"sty|lut|kwi|maj|cze|lip|sie|wrz|paź|lis|gru|stycznia|lutego|marca|kwietnia|maja|czerwca|lipca|sierpnia|września|października|listopada|grudnia", // Polish
 	"januar|februar|märz|mai|juni|juli|oktober|dezember|mär|okt|dez", // German

@@ -2,6 +2,7 @@ import { compareVersions } from "@oh-my-pi/pi-utils";
 import {
 	type Cell,
 	cellStatus,
+	DAY_FIRST_MONTHS,
 	type Dimension,
 	isMonotonic,
 	isNumber,
@@ -505,6 +506,17 @@ const SEQUENCE_LABEL =
 
 const MONTH = new RegExp(`^${MONTH_NAME}`, "i");
 
+/** Month names of row labels that {@link DAY_FIRST_MONTHS} leaves out. */
+const OTHER_MONTHS = [
+	"januari|februari|augusti|maart|mrt|mei|augustus|marts|desember", // Swedish, Dutch, Danish and Norwegian
+	"enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre", // Spanish
+	"gennaio|febbraio|aprile|maggio|giugno|luglio|settembre|ottobre|dicembre", // Italian
+	"janeiro|fevereiro|março|maio|junho|julho|setembro|outubro|novembro|dezembro", // Portuguese
+].join("|");
+
+/** Row labels starting with a month's name as a whole word (`Juni`, `maj 2026`), not a word it starts (`Market`). */
+const MONTH_ROW = new RegExp(`^(?:${DAY_FIRST_MONTHS}|${OTHER_MONTHS})(?![\\p{L}\\p{N}_])`, "iu");
+
 /** Headers naming a period: a year (`2024`, `FY2024`, `FY24`) or a half (`H1`, `H2 2025`). */
 const PERIOD_HEADER = /^(?:(?:fy\s?)?(?:19|20)\d\d|fy\s?\d\d|h[12])\b/i;
 
@@ -529,8 +541,8 @@ function stepKind(header: string): string | undefined {
 	return undefined;
 }
 
-/** A month step's name and the day after it, when it writes one (`Jan 3` in `Jan 3 2026`). */
-const MONTH_DAY = /^[a-z]+\.?(?:\s+(\d{1,2})\b)?/i;
+/** A month step's name and the day after it, when it writes one (`Jan 3` in `Jan 3 2026`, not the `7` of `Jan 7-day`). */
+const MONTH_DAY = /^[a-z]+\.?(?:\s+(\d{1,2})\b(?!\p{Pd}\p{L}))?/iu;
 
 /** A year a step header writes (`2026` in `Q1 2026`, `FY2026`, `FY26`), placing its month, quarter or half. */
 const STEP_YEAR = /\b(?:fy\s?)?((?:19|20)\d\d)\b|\bfy\s?(\d\d)\b/i;
@@ -591,7 +603,7 @@ function stepMeasure(header: string, kind: string): string {
  * month when it writes none) in the year it writes (`Jan 31 | Feb 1` one day apart, like `Jan 30 | Jan 31`), else
  * in a leap year when `leap` and a common year otherwise; its quarter or half as a month of the year it writes
  * (`Q1 2026` after `Q4 2025`); its date and time, its year, its version (`19.6.2`, ordered by {@link stepOrder}) or
- * its run's number; undefined when it writes nothing to place it by.
+ * its run's number (a version too past two parts, `Phase 1.1.2`); undefined when it writes nothing to place it by.
  */
 function stepPosition(header: string, kind: string, leap: boolean): number | string | undefined {
 	if (kind === "date") {
@@ -618,10 +630,11 @@ function stepPosition(header: string, kind: string, leap: boolean): number | str
 	// so that year places it first: steps of two years stay in order, and a run crossing a year draws an uneven gap
 	// rather than a false neighbor.
 	const label = SEQUENCE_LABEL.exec(step)?.[0];
-	const run = label && /\d+(?:\.\d+)?/.exec(label);
+	const run = label && /\d+(?:\.\d+)*/.exec(label)?.[0];
 	if (!run) return undefined;
 	const besides = STEP_YEAR.exec(step.slice(label.length));
-	return 1000 * (besides ? Number(besides[1] ?? `20${besides[2]}`) : 0) + Number(run[0]);
+	const runYear = besides ? Number(besides[1] ?? `20${besides[2]}`) : 0;
+	return run.split(".").length > 2 ? `${runYear}.${run}` : 1000 * runYear + Number(run);
 }
 
 /** How step position `a` ({@link stepPosition}) falls against `b`: negative before it, positive after it. */
@@ -681,7 +694,8 @@ function stepRun(
 	const cycle = kind !== "month" ? 12 : leap ? 366 : 365;
 	const positions = measures.map(column => stepPosition(column.header, kind, leap));
 	const placed = positions.filter(position => position !== undefined);
-	const backs = placed.filter((position, at) => at > 0 && stepOrder(position, placed[at - 1]!) < 0).length;
+	// A step level with the one before it, or that cannot be compared with it, is not after it.
+	const backs = placed.filter((position, at) => at > 0 && !(stepOrder(position, placed[at - 1]!) > 0)).length;
 	const forward =
 		placed.length === positions.length &&
 		(backs === 0 || (yearless && backs === 1 && stepOrder(placed.at(-1)!, placed[0]!) <= 0));
@@ -5904,7 +5918,7 @@ function axisOrder(
 	const names = table.rows.map(row => label.cells[row]!.text);
 	const mostly = (pattern: RegExp) => names.filter(name => pattern.test(name)).length >= names.length * 0.8;
 	if (mostly(SEQUENCE_LABEL)) return "sequence";
-	if (mostly(MONTH)) return "temporal";
+	if (mostly(MONTH_ROW)) return "temporal";
 	const values = columnValues(label, table.rows);
 	if (values.length === names.length && values.length >= 3 && isMonotonic(values)) return "numeric";
 	return undefined;

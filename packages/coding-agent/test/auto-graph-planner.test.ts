@@ -125,6 +125,10 @@ describe("local guess", () => {
 		expect(lines(["Region", ...windows.map(window => `${window} retention`)], retention)).toBe(false);
 		const weekly = ["Q1", "Q2", "Q3", "Q4"].map(quarter => `${quarter} 7-day retention`);
 		expect(lines(["Region", ...weekly], retention)).toBe(true);
+		const growing = ["Jan 7-day", "Feb 14-day", "Mar 21-day", "Apr 28-day"].map(window => `${window} retention`);
+		expect(lines(["Region", ...growing], retention)).toBe(false);
+		const monthly = ["Jan", "Feb", "Mar", "Apr"].map(month => `${month} 7-day retention`);
+		expect(lines(["Region", ...monthly], retention)).toBe(true);
 		const arrows = [
 			["North", "10", "12 → 18", "15", "17"],
 			["South", "8", "9", "11", "12"],
@@ -219,6 +223,10 @@ describe("local guess", () => {
 		const versions = ["v19.6.0", "v19.6.1", "v19.6.2", "v19.6.10"];
 		expect(lines(["Region", ...versions], sales)).toBe(true);
 		expect(lines(["Region", versions[0]!, versions[2]!, versions[1]!, versions[3]!], sales)).toBe(false);
+		const phases = ["Phase 1.1.1", "Phase 1.1.2", "Phase 1.1.3", "Phase 1.1.10"];
+		expect(lines(["Region", ...phases], sales)).toBe(true);
+		expect(lines(["Region", phases[0]!, phases[2]!, phases[1]!, phases[3]!], sales)).toBe(false);
+		expect(lines(["Region", "Phase 1.1.1", "Phase 1.1.2", "Phase 1.1", "Phase 1.2"], sales)).toBe(false);
 		const yearFirst = ["Q1", "Q2", "Q3", "Q4"].map(quarter => `2026 ${quarter} Revenue`);
 		expect(lines(["Region", ...yearFirst], sales)).toBe(true);
 		expect(lines(["Region", yearFirst[0]!, yearFirst[2]!, yearFirst[1]!, yearFirst[3]!], sales)).toBe(false);
@@ -237,6 +245,22 @@ describe("local guess", () => {
 			["South", "90", "110", "140", "180", "200"],
 		];
 		expect(lines(["Region", ...months], filledMarch)).toBe(true);
+	});
+
+	it("draws a line down rows of month names in other languages, not of words that start like one", () => {
+		const kind = (names: string[]) =>
+			planChart(
+				analyzeTable(
+					["Name", "Umsatz"],
+					names.map((name, at) => [name, `${[120, 180, 150, 210][at % 4]! + at}`]),
+				),
+			)?.kind;
+		expect(kind(["Juni", "Juli", "August", "September"])).toBe("line");
+		expect(kind(["März", "April", "Mai", "Juni"])).toBe("line");
+		const swedish = "januari februari mars april maj juni juli augusti september oktober november december";
+		expect(kind(swedish.split(" "))).toBe("line");
+		expect(kind(["mayo", "junio", "julio", "agosto"])).toBe("line");
+		expect(kind(["Market 1", "Market 2", "Market 3", "Market 4"])).not.toBe("line");
 	});
 
 	it("keeps rows a status column badges or a focus highlights in a chart of the rows", () => {
