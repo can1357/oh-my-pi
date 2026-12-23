@@ -1196,9 +1196,14 @@ describe("TTSR gate rules", () => {
 			file: string,
 			judge: Judge,
 			meanwhile?: () => Promise<void>,
+			fields?: Partial<Rule>,
 		) => {
 			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
-			const rule = gateRule("no-write", { scope: ["tool:delete", "tool:write"], globs: ["src/guarded.ts"] });
+			const rule = gateRule("no-write", {
+				scope: ["tool:delete", "tool:write"],
+				globs: ["src/guarded.ts"],
+				...fields,
+			});
 			const { coordinator } = setup([rule], judge, settings, [], cwd);
 			const handlers = new CursorExecHandlers({
 				cwd,
@@ -1250,6 +1255,24 @@ describe("TTSR gate rules", () => {
 
 				expect(error).toContain("which was not checked");
 				expect(await guarded().text()).toBe("keep");
+			},
+		);
+
+		it.each<Partial<Rule>>([{ condition: ["dropAll"] }, { astCondition: ["dropAll()"] }])(
+			"[gate-82] judges a download whose text its arguments do not hold as if %j matched",
+			async prefilter => {
+				const fields: Partial<Rule> = { ...prefilter, onJudgeError: "block" };
+
+				expect(await send("download", "src/guarded.ts", failingJudge, undefined, fields)).toContain(
+					"no-write guidance",
+				);
+				expect(await guarded().text()).toBe("keep");
+				expect(
+					await send("download", "src/guarded.ts", fakeJudge({ [DELETES]: 0 }).judge, undefined, fields),
+				).toBeUndefined();
+				expect(await guarded().text()).toBe("overwrite");
+				// A delete writes no text, so there the prefilter still decides.
+				expect(await send("delete", "src/guarded.ts", failingJudge, undefined, fields)).toBeUndefined();
 			},
 		);
 

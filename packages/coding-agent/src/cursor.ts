@@ -40,7 +40,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
 import { type } from "@oh-my-pi/omptype";
 import { editDiffString, type EditTarget } from "@oh-my-pi/pi-natives";
-import { isEnoent, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { cfgJudgmentAttemptTimeoutMs } from "./config/model-settings";
 import type { Settings } from "./config/settings";
 import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./cursor-replace-args";
@@ -503,7 +503,7 @@ async function refuseByWritePolicy(
 	options: CursorExecBridgeOptions,
 	toolName: string,
 	pathArg: string,
-	{ location, destination }: FrameTarget,
+	{ location, destination, writesText }: FrameTarget,
 	signal?: AbortSignal,
 ): Promise<{ refusal?: string; judged?: EditTarget[] }> {
 	const context = options.getToolContext?.();
@@ -567,6 +567,11 @@ async function refuseByWritePolicy(
 		approval: "write",
 		approvalCacheTargets: () => [resolveToCwd(pathArg, cwd)],
 		touchedFiles,
+		// The path comes from `args`, not `pathArg`: the judge is shown this for arguments with secrets masked.
+		matcherSections: args =>
+			writesText && isRecord(args) && typeof args.path === "string"
+				? [{ path: args.path, text: JSON.stringify(args), partial: true }]
+				: undefined,
 		findTargets: async () => {
 			let absolutePath: string;
 			try {
@@ -592,6 +597,8 @@ async function refuseByWritePolicy(
 interface FrameTarget {
 	location: () => string;
 	destination: (filePath: string) => Promise<string | undefined>;
+	/** The frame writes text its arguments do not hold, so no rule prefilter can rule the file out. */
+	writesText: boolean;
 }
 
 /** What the native frames that mutate the filesystem directly do, as the tool guard's judge reads them. */
@@ -618,7 +625,7 @@ async function executeDelete(
 	// different question from "does the user's policy allow this call" — without
 	// this, a configured `deny` or an `always-ask` session still lost the file.
 	const location = () => resolveToCwd(pathArg, options.getCwd?.() ?? options.cwd);
-	const target: FrameTarget = { location, destination: removalDestination };
+	const target: FrameTarget = { location, destination: removalDestination, writesText: false };
 	const { refusal, judged } = await refuseByWritePolicy(options, toolName, pathArg, target, signal);
 	if (refusal) {
 		return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(refusal), true);
@@ -1172,7 +1179,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			}
 			// The path as `confineToWorkspace` resolves it below.
 			const location = () => path.resolve(this.options.getCwd?.() ?? this.options.cwd, downloadPath);
-			const target: FrameTarget = { location, destination: writeDestination };
+			const target: FrameTarget = { location, destination: writeDestination, writesText: true };
 			const screened = await refuseByWritePolicy(this.options, "write", downloadPath, target, frame?.signal);
 			if (screened.refusal) throw new Error(screened.refusal);
 			judged = screened.judged;
