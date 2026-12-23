@@ -2005,9 +2005,11 @@ export class InputController {
 				// `steeringTarget: aside`: a plain message goes to the run's /btw side conversation, which
 				// answers without interrupting and steers the agent only with what it must act on.
 				// Commands, `/loop` bodies, audio (a side turn cannot hear it), and a message no side
-				// turn took steer as usual.
+				// turn took steer as usual. So does one sent while an approval or a question waits: it answers that.
 				if (
 					cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
+					!this.ctx.approvalOwnsComposer &&
+					!this.ctx.isAskWaiting &&
 					submittedMode !== "loop" &&
 					!inputAudios?.length &&
 					!text.startsWith("/") &&

@@ -38,6 +38,7 @@
 - GitHub code search labels file object IDs as blob SHAs rather than commits ([#23571](https://github.com/can1357/oh-my-pi/issues/23571), [#23643](https://github.com/can1357/oh-my-pi/pull/23643) by [@holny](https://github.com/holny)).
 - The resume picker's all-projects scope lists every project under a `--session-dir` override instead of always scanning the default sessions store, and a custom root's loose top-level transcripts join its project buckets.
 - The all-projects resume picker no longer lists subagent transcripts under a custom `--session-dir` (per-session artifact dirs are not project buckets), and the in-session picker keeps the launch's `--session-dir` scope after a cross-project resume instead of narrowing to the resumed session's bucket; with `--no-session`, its all-projects listing falls back to the default store instead of scanning the working directory.
+- Fixed a message typed while a tool approval or a question waits opening an aside with Steering Target `aside`; it now goes to the agent and closes the prompt. ([#24021](https://github.com/can1357/oh-my-pi/pull/24021) by [@Xytronix](https://github.com/Xytronix))
 
 ### Added
 
