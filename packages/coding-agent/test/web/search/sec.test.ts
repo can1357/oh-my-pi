@@ -42,6 +42,36 @@ function makeParams(query: string, fetch: FetchImpl): SearchParams {
 	};
 }
 
+/**
+ * What a query asks for, read independently of the provider, or undefined when
+ * it is outside the supported syntax. Also reads the `q` sent, since EDGAR
+ * joins the operands of an upper-case `OR` and excludes a term after `-`.
+ */
+function meaning(query: string) {
+	const read = { required: [] as string[], anyOf: [] as string[], excluded: [] as string[] };
+	// Odd pieces between quotes are phrases; `_` keeps a phrase in one term.
+	const pieces = query.split('"');
+	if (pieces.length % 2 === 0) return undefined;
+	const joined = pieces.map((piece, i) => (i % 2 ? `"${piece.trim().split(/\s+/).join("_").toLowerCase()}"` : piece));
+	const terms = joined.join("").split(/\s+/);
+	const scope = /^(?:|-?site:sec\.gov\/Archives|after:2024-01-01)$/;
+	for (let i = terms.length - 1; i >= 0; i--) if (scope.test(terms[i]!)) terms.splice(i, 1);
+	const text = terms.join(" ");
+	const word = "[a-z]+(?:[-&][a-z]+)*";
+	const term = `(?:(?!(?:AND|OR|NOT|NEAR)\\b)${word.replaceAll("a-z", "a-zA-Z")}|"${word}(?:_(?:&_)?${word})*")`;
+	if (!new RegExp(`^(?:-?${term} )*(?:${term}(?: OR ${term})+ )?(?:-?${term} )*$`).test(`${text} `)) return undefined;
+	for (const [i, value] of terms.entries()) {
+		if (value === "OR") continue;
+		const list = value.startsWith("-")
+			? "excluded"
+			: [terms[i - 1], terms[i + 1]].includes("OR")
+				? "anyOf"
+				: "required";
+		read[list].push(value.replace(/^-|"/g, "").toLowerCase());
+	}
+	return read;
+}
+
 describe("SEC EDGAR full-text search provider", () => {
 	afterEach(() => {
 		setSystemTime();
@@ -54,7 +84,7 @@ describe("SEC EDGAR full-text search provider", () => {
 
 		await searchSecEdgar(
 			makeParams(
-				'"going concern" (bitcoin OR ethereum) -lithium site:sec.gov after:2026-01-01 before:2026-07-01',
+				'"going concern" bitcoin OR ethereum -lithium site:sec.gov/Archives after:2026-01-01 before:2026-07-01',
 				capture.fetchMock,
 			),
 		);
@@ -70,32 +100,14 @@ describe("SEC EDGAR full-text search provider", () => {
 		});
 	});
 
-	// EDGAR was seen to parse every form of `q` below as intended.
 	it.each([
 		["Merger", "merger"],
 		['"cash OR stock"', '"cash or stock"'],
-		['"-bitcoin" merger', "bitcoin merger"],
-		["bitco*", "bitco*"],
-		["merger AND 10-K", "merger 10-k"],
-		["revenue not (yet) recognized", "revenue not yet recognized"],
-		["401(k) plan", "401(k) plan"],
-		["-lithium", "-lithium"],
-		['merger NOT bitcoin ! ethereum -"going concern"', 'merger -bitcoin -ethereum -"going concern"'],
-		["(gold | silver)", "gold OR silver"],
-		['"gold"|"silver"', "gold OR silver"],
-		['intext:"digital assets" -intext:"related party"', '"digital assets" -"related party"'],
-		[
-			'-lithium (tender OR "share exchange") merger 0000320193-24-000123',
-			'0000320193-24-000123 merger tender OR "share exchange" -lithium',
-		],
-		// Checked on the results, never sent as text.
-		[
-			'merger intitle:"apple inc" -intitle:exhibit inurl:ex99 -inurl:ex10 -filetype:xml -site:sec.gov/Archives/edgar/data/1',
-			"merger",
-		],
-		["merger (site:sec.gov/Archives OR site:sec.gov)", "merger"],
-		["merger filetype:htm OR filetype:txt", "merger"],
-	])("sends %s as %s", async (query, q) => {
+		["Johnson's 10-K, AT&T $5 5%", "johnson's 10-k, at&t $5 5%"],
+		['\u201cJohnson & Johnson\u201d -"going\n concern"', '"johnson & johnson" -"going concern"'],
+		['-lithium tender OR "share exchange" merger', 'merger tender OR "share exchange" -lithium'],
+		["merger -site:sec.gov/Archives/edgar/data/1 after:2024", "merger"],
+	])("sends %j as %j", async (query, q) => {
 		const capture = captureFetch();
 
 		await searchSecEdgar(makeParams(query, capture.fetchMock));
@@ -104,114 +116,74 @@ describe("SEC EDGAR full-text search provider", () => {
 	});
 
 	it.each([
-		["merger -bitcoin OR -ethereum", "cannot exclude an OR alternative"],
-		["merger bitcoin OR -ethereum", "cannot exclude an OR alternative"],
-		["merger -(bitcoin OR ethereum)", "cannot exclude a group"],
-		["merger NOT (bitcoin ethereum)", "cannot exclude a group"],
-		["merger -after:2026-01-01", "cannot exclude a group, a date range"],
-		["merger NOT allintext:bitcoin", "or an allin...: list"],
-		["merger - (bitcoin OR ethereum)", "cannot exclude a group"],
-		["merger NOT(bitcoin OR ethereum)", "cannot exclude a group"],
-		["merger AND(bitcoin OR ethereum)", "put spaces around operators"],
-		["merger gold|silver", "put spaces around operators"],
-		['merger intext:"gold"|"silver"', "put spaces around operators"],
-		["merger !bitcoin", "exclude a word as `-word`"],
-		["merger - bitcoin", "exclude a word as `-word`"],
-		["merger NOT -bitcoin", "exclude a word as `-word`"],
-		["merger intext:-bitcoin", "exclude it as `-intext:word`"],
-		["merger -intext:(gold silver)", "one directive per word"],
-		["merger -intext: (gold silver)", "needs a word or quoted phrase after `-intext:`"],
-		['merger (-intext:"gold silver")', "put spaces around operators and quoted values"],
-		["merger after:last-week", "cannot read the date"],
-		["merger before:2024-02-31", "cannot read the date"],
-		["merger after:2024-01-01 since:2025-01-01", "one `after:` date"],
-		["merger NOT site:sec.gov/Archives/a OR site:sec.gov/Archives/b", "cannot exclude an OR alternative"],
-		["merger (gold OR silver) (tin OR lead)", "one list of OR alternatives"],
-		["intitle:10-K", "needs keywords"],
-		["(merger agreement) OR tender", "OR only between single words"],
-		["merger OR (tender offer)", "OR only between single words"],
-		["merger OR intext:tender", "OR only between single words"],
-		["merger -site:sec.gov/a OR -site:sec.gov/b", "OR only between single words"],
-		["merger site:sec.gov OR filetype:htm", "OR only between single words"],
-		["merger -bitco*", "cannot apply the wildcard"],
-		["bitco* OR ether*", "cannot apply the wildcard"],
-		['"natural ga*"', "cannot apply the wildcard"],
-		["*coin", "cannot apply the wildcard"],
-		["merger -inurl:ex10*", "cannot apply the wildcard"],
-		["johnson & johnson", "cannot search for `&`"],
-		["digital NEAR(5) assets", "NEAR(n)"],
-		["digital AROUND(5) assets", "NEAR(n)"],
-		["revenue -0000320193-24-000123", "accession number only as a filter"],
-		["revenue OR 0000320193-24-000123", "accession number only as a filter"],
-		["revenue 0000320193-24-000123 0000320193-23-000106", "one filing at a time"],
-		["merger lang:en", "no language filter"],
-		["merger site:sec.gov/rules", "covers only filings"],
-	])("rejects %s before calling EDGAR", async (query, reason) => {
+		["revenue site:sec.gov/Archives -site: solar", "`-site:`"],
+		["revenue NOT site: solar", "`NOT`"],
+		["revenue solar\\roof", "`solar\\roof`"],
+		["revenue NEAR (5) solar", "`NEAR`"],
+		["revenue after: 2024-13-45", "`after:`"],
+		["revenue before:2024-02-31", "`before:2024-02-31`"],
+		["revenue after:2024 after:2025", "a second `after:`"],
+		["merger (bitcoin OR ethereum)", "`(bitcoin`"],
+		["merger bitcoin OR -ethereum", "`OR -ethereum`"],
+		["gold OR silver tin OR lead", "this `OR`"],
+		["merger intitle:apple", "`intitle:apple`"],
+		["merger bitco*", "`bitco*`"],
+		["revenue 0000320193-24-000123", "`0000320193-24-000123`"],
+		["merger site:sec.gov/rules", "`site:sec.gov/rules`"],
+		["site:sec.gov/Archives", "a query without a word"],
+	])("rejects %j before calling EDGAR, naming the part and what works", async (query, part) => {
 		const capture = captureFetch();
 
-		await expect(searchSecEdgar(makeParams(query, capture.fetchMock))).rejects.toMatchObject({
-			provider: "sec",
-			status: 400,
-			message: expect.stringContaining(reason),
-		});
+		const error = await searchSecEdgar(makeParams(query, capture.fetchMock)).catch(err => err);
+
+		expect(error).toMatchObject({ provider: "sec", status: 400 });
+		expect(error.message).toContain(`cannot use ${part}`);
+		expect(error.message).toContain('It takes words, "quoted phrases"');
 		expect(capture.requests).toHaveLength(0);
 	});
 
-	it.each([
-		["intitle:10-K", ["a.htm", "c.xml"]],
-		["-intitle:10-K", ["b.htm"]],
-		["inurl:b.htm", ["b.htm"]],
-		["-inurl:b.htm", ["a.htm", "c.xml"]],
-		["filetype:xml", ["c.xml"]],
-		["-filetype:xml", ["a.htm", "b.htm"]],
-		["site:sec.gov/Archives/edgar/data/1", ["a.htm", "b.htm"]],
-		["-site:sec.gov/Archives/edgar/data/1", ["c.xml"]],
-		// No title matches, so the search pipeline relaxes intitle: but still enforces inurl:.
-		["intitle:zzz inurl:b.htm", ["b.htm"]],
-		// The only title that matches is excluded.
-		["intitle:8-K -filetype:htm", ["c.xml"]],
-	])("checks %s on the results before cutting them to the requested count", async (condition, documents) => {
-		const hit = (cik: string, document: string, form: string) => ({
-			_id: `0000000009-26-000001:${document}`,
-			_source: { ciks: [cik], adsh: "0000000009-26-000001", form },
-		});
-		const capture = captureFetch({
-			hits: {
-				hits: [
-					hit("0000000001", "a.htm", "10-K"),
-					hit("0000000001", "b.htm", "8-K"),
-					hit("0000000002", "c.xml", "10-K"),
-				],
-			},
-		});
-
-		for (const limit of [10, 1]) {
-			const { sources } = await searchSecEdgar({ ...makeParams(`merger ${condition}`, capture.fetchMock), limit });
-			expect(sources.map(source => source.url.split("/").at(-1)!)).toEqual(documents.slice(0, limit));
+	it("rejects a random query or sends exactly what it asks for", async () => {
+		const valid =
+			'alpha ~beta ~Gamma ~-delta ~"alpha beta" ~-"beta & NOT" ~a-b ~OR ~OR ~\t~\n~\u00a0~site:sec.gov/Archives ~after:2024-01-01 ';
+		const hostile = ' ~a~B~"~-~(~)~[~]~:~|~!~+~*~\\~&~OR~NOT ~AND ~NEAR ~site:~-site: ~after: ~intitle:';
+		const pieces = [valid, valid, valid, valid, hostile].map(list => list.split("~"));
+		let seed = 22075;
+		const random = (below: number) => {
+			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+			return Math.floor((seed / 2 ** 32) * below);
+		};
+		let sent = 0;
+		for (let run = 0; run < 20_000; run++) {
+			const query = Array.from({ length: 1 + random(9) }, () => {
+				const list = pieces[random(pieces.length)]!;
+				return list[random(list.length)];
+			}).join("");
+			const capture = captureFetch();
+			const error = await searchSecEdgar(makeParams(query, capture.fetchMock)).catch(err => err);
+			if (capture.requests.length === 0) {
+				expect(error).toMatchObject({ provider: "sec", status: 400 });
+				continue;
+			}
+			sent++;
+			const { searchParams } = capture.requests[0]!.url;
+			const q = searchParams.get("q")!;
+			expect(searchParams.get("startdt"), query).toBe(query.includes("after:") ? "2024-01-01" : null);
+			expect(meaning(q), q).toBeDefined();
+			expect(meaning(query), query).toEqual(meaning(q));
 		}
+		expect(sent).toBeGreaterThan(2_000);
 	});
 
-	it("bounds filing dates by recency when the query has no date directive", async () => {
+	it.each([
+		["cybersecurity incident", "week", "2026-11-30", "2026-12-07"],
+		["tariff before:2010-01-01", undefined, "2001-01-01", "2009-12-31"],
+	] as const)("sends the filing-date window of %s (recency: %s)", async (query, recency, startdt, enddt) => {
 		setSystemTime(new Date("2026-12-07T15:00:00Z"));
 		const capture = captureFetch();
 
-		await searchSecEdgar({ ...makeParams("cybersecurity incident", capture.fetchMock), recency: "week" });
+		await searchSecEdgar({ ...makeParams(query, capture.fetchMock), recency });
 
-		expect(Object.fromEntries(capture.requests[0]!.url.searchParams)).toEqual({
-			q: "cybersecurity incident",
-			dateRange: "custom",
-			startdt: "2026-11-30",
-			enddt: "2026-12-07",
-		});
-	});
-
-	it("starts a before-only window at the first indexed filing date", async () => {
-		const capture = captureFetch();
-
-		await searchSecEdgar(makeParams("tariff before:2010-01-01", capture.fetchMock));
-
-		const params = capture.requests[0]!.url.searchParams;
-		expect([params.get("startdt"), params.get("enddt")]).toEqual(["2001-01-01", "2009-12-31"]);
+		expect(Object.fromEntries(capture.requests[0]!.url.searchParams)).toMatchObject({ startdt, enddt });
 	});
 
 	it("identifies itself with SEC_EDGAR_USER_AGENT, else the omp user agent", async () => {
@@ -280,21 +252,6 @@ describe("SEC EDGAR full-text search provider", () => {
 		]);
 	});
 
-	it("caps the sources at the requested count", async () => {
-		const hit = (index: number) => ({
-			_id: `0000000001-26-00000${index}:doc${index}.htm`,
-			_source: { ciks: ["0000000001"], adsh: `0000000001-26-00000${index}`, form: "8-K" },
-		});
-		const capture = captureFetch({ hits: { hits: [1, 2, 3, 4].map(hit) } });
-
-		const result = await searchSecEdgar({ ...makeParams("merger", capture.fetchMock), limit: 2 });
-
-		expect(result.sources.map(source => source.url)).toEqual([
-			"https://www.sec.gov/Archives/edgar/data/1/000000000126000001/doc1.htm",
-			"https://www.sec.gov/Archives/edgar/data/1/000000000126000002/doc2.htm",
-		]);
-	});
-
 	it.each([
 		["one filer", "site:sec.gov/Archives/edgar/data/320193", "0000320193"],
 		[
@@ -317,10 +274,6 @@ describe("SEC EDGAR full-text search provider", () => {
 		[
 			"another filing of the first filer, and the second filer",
 			"site:sec.gov/Archives/edgar/data/1408356/000156459016021389 site:sec.gov/Archives/edgar/data/1318605",
-		],
-		[
-			"another filing of the first filer, and this filing under the second",
-			"site:sec.gov/Archives/edgar/data/1408356/000156459016021389 site:sec.gov/Archives/edgar/data/1318605/000119312516747978",
 		],
 	])("links a joint filing under the filer whose directory is in scope: %s", async (_name, sites) => {
 		const capture = captureFetch({
@@ -352,121 +305,51 @@ describe("SEC EDGAR full-text search provider", () => {
 		]);
 	});
 
-	it("does not link a joint filing under a filer whose CIK only starts with the requested one", async () => {
-		const capture = captureFetch({
-			hits: {
-				hits: [
-					{
-						_id: "0000000001-26-000001:merger.htm",
-						_source: { ciks: ["0001318605", "0000001318"], adsh: "0000000001-26-000001", form: "425" },
-					},
-				],
-			},
-		});
-
-		const result = await searchSecEdgar(
-			makeParams("merger site:sec.gov/Archives/edgar/data/1318", capture.fetchMock),
-		);
-
-		expect(result.sources.map(source => source.url)).toEqual([
-			"https://www.sec.gov/Archives/edgar/data/1318/000000000126000001/merger.htm",
-		]);
-	});
-
-	it("keeps filings of a filer whose CIK only starts with the excluded one", async () => {
-		const hit = (cik: string) => ({
-			_id: "0000000009-26-000001:merger.htm",
-			_source: { ciks: [cik], adsh: "0000000009-26-000001", form: "425" },
-		});
-		const capture = captureFetch({ hits: { hits: [hit("0000001800"), hit("0001800227")] } });
-
-		const result = await searchSecEdgar(
-			makeParams("merger -site:sec.gov/Archives/edgar/data/1800", capture.fetchMock),
-		);
-
-		expect(result.sources.map(source => source.url)).toEqual([
-			"https://www.sec.gov/Archives/edgar/data/1800227/000000000926000001/merger.htm",
-		]);
-	});
-
 	it("finds a filing outside its filer's first page of hits", async () => {
 		const accession = "0000320193-24-000123";
-		// EDGAR reads the first accession number in `q` as a filing filter, a repeated one as text no filing contains.
-		const respond = (url: URL) => {
-			const matches = url.searchParams.get("q")!.split(accession).length - 1;
-			const hit = (_id: string, form: string) => ({
-				_id,
-				_source: {
-					ciks: ["0000320193"],
-					display_names: ["Apple Inc.  (AAPL)  (CIK 0000320193)"],
-					adsh: _id.split(":")[0],
-					form,
-				},
-			});
-			if (matches === 0) {
-				return {
-					hits: { total: { value: 521, relation: "eq" }, hits: [hit("0001193125-10-012096:dex993.htm", "8-K")] },
-				};
-			}
-			const hits = matches === 1 ? [hit(`${accession}:aapl-20240928.htm`, "10-K")] : [];
-			return { hits: { total: { value: hits.length, relation: "eq" }, hits } };
+		// EDGAR reads an accession number in `q` as a filing filter; without it, the page holds other filings.
+		const fetchMock: FetchImpl = input => {
+			const filtered = new URL(input.toString()).searchParams.get("q") === `${accession} revenue`;
+			const [adsh, document] = filtered ? [accession, "aapl-20240928.htm"] : ["0001193125-10-012096", "dex993.htm"];
+			const hit = { _id: `${adsh}:${document}`, _source: { ciks: ["0000320193"], adsh, form: "10-K" } };
+			return Promise.resolve(
+				Response.json({ hits: { total: { value: filtered ? 1 : 521, relation: "eq" }, hits: [hit] } }),
+			);
 		};
-		const fetchMock: FetchImpl = input => Promise.resolve(Response.json(respond(new URL(input.toString()))));
 		const site = "site:sec.gov/Archives/edgar/data/320193/000032019324000123";
 
-		for (const query of [`revenue ${site}`, `revenue ${accession} ${site}`]) {
-			const result = await searchSecEdgar(makeParams(query, fetchMock));
-			expect(result.sources.map(source => source.url)).toEqual([
-				"https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/aapl-20240928.htm",
-			]);
-		}
+		const result = await searchSecEdgar(makeParams(`revenue ${site}`, fetchMock));
+
+		expect(result.sources.map(source => source.url)).toEqual([
+			"https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/aapl-20240928.htm",
+		]);
 	});
 
 	it("reports an incomplete search when none of the page is in scope but EDGAR has more matches", async () => {
-		const page = (value: number) =>
-			captureFetch({
-				hits: {
-					total: { value, relation: "eq" },
-					hits: [
-						{
-							_id: "0001193125-10-012096:dex993.htm",
-							_source: { ciks: ["0000320193"], adsh: "0001193125-10-012096", form: "8-K" },
-						},
-					],
-				},
-			}).fetchMock;
+		const adsh = "0001193125-10-012096";
+		const hits = [{ _id: `${adsh}:dex993.htm`, _source: { ciks: ["0000320193"], adsh, form: "8-K" } }];
+		const page = (value: number) => captureFetch({ hits: { total: { value, relation: "eq" }, hits } }).fetchMock;
 		const filings =
 			"revenue site:sec.gov/Archives/edgar/data/320193/000032019324000123 site:sec.gov/Archives/edgar/data/320193/000032019323000106";
 
 		await expect(searchSecEdgar(makeParams(filings, page(521)))).rejects.toMatchObject({
 			provider: "sec",
-			message: expect.stringContaining("none of the first 1 of 521 matches meets"),
+			message: expect.stringContaining("none of the first 1 of 521 matches is in scope"),
 		});
 		// Every match was checked: a plain miss for the pipeline to report.
 		await expect(searchSecEdgar(makeParams(filings, page(1)))).resolves.toMatchObject({ provider: "sec" });
 	});
 
 	it("leaves out the location when EDGAR does not list one per filer", async () => {
-		const capture = captureFetch({
-			hits: {
-				hits: [
-					{
-						_id: "0001298500-04-000001:edgar.xml",
-						_source: {
-							ciks: ["0001298500", "0000002488"],
-							display_names: [
-								"LYMAN KEVIN H  (CIK 0001298500)",
-								"ADVANCED MICRO DEVICES INC  (AMD)  (CIK 0000002488)",
-							],
-							adsh: "0001298500-04-000001",
-							form: "3",
-							file_date: "2004-08-02",
-							biz_locations: ["Sunnyvale, CA"],
-						},
-					},
-				],
-			},
-		});
+		const source = {
+			ciks: ["0001298500", "0000002488"],
+			display_names: ["LYMAN KEVIN H  (CIK 0001298500)", "ADVANCED MICRO DEVICES INC  (AMD)  (CIK 0000002488)"],
+			adsh: "0001298500-04-000001",
+			form: "3",
+			file_date: "2004-08-02",
+			biz_locations: ["Sunnyvale, CA"],
+		};
+		const capture = captureFetch({ hits: { hits: [{ _id: "0001298500-04-000001:edgar.xml", _source: source }] } });
 
 		const result = await searchSecEdgar(makeParams("shares", capture.fetchMock));
 

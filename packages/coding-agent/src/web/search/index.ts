@@ -359,12 +359,14 @@ async function executeSearch(
 	}
 	const parsedQuery = parseSearchQuery(params.query);
 	// efts.sec.gov serves only EDGAR's search API, never a result page: the filings it finds are in the archives.
-	// Archive URLs spell a filer's CIK without the leading zeros EDGAR pads it with elsewhere.
-	const unpadCik = (site: string) => site.replace(/^((?:www\.)?sec\.gov\/archives\/edgar\/data\/)0+(?=\d)/, "$1");
+	// Archive URLs spell a filer's CIK without the leading zeros EDGAR pads it with elsewhere; the closing slash
+	// keeps the directory from matching longer CIKs.
+	const archiveSite = (site: string) =>
+		site.replace(/^((?:www\.)?sec\.gov\/archives\/edgar\/data\/)0*(\d+)(?=\/|$)\/?/, "$1$2/");
 	parsedQuery.sites = parsedQuery.sites.map(site =>
-		site.split("/", 1)[0] === "efts.sec.gov" ? "sec.gov/archives" : unpadCik(site),
+		site.split("/", 1)[0] === "efts.sec.gov" ? "sec.gov/archives" : archiveSite(site),
 	);
-	parsedQuery.excludedSites = parsedQuery.excludedSites.map(unpadCik);
+	parsedQuery.excludedSites = parsedQuery.excludedSites.map(archiveSite);
 	let expanded = rankXAIProviders(
 		candidates.flatMap(candidate => expandHostedCandidate(candidate, options.sessionModel, pool)),
 		candidate => candidate.model,

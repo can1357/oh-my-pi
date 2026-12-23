@@ -183,29 +183,15 @@ describe("web search directive pipeline", () => {
 		expect(response.sources.map(source => source.url)).toEqual([filing.url]);
 	});
 
-	it("keeps a filer's filings when the query pads the CIK in the archive path with zeros", async () => {
-		const filing = { title: "Filing", url: "https://www.sec.gov/Archives/edgar/data/1/000000000126000001/a.htm" };
-		const context = await roleChain(answering("brave"), [answering("sec", [filing])]);
-		const { response } = (
-			await runSearchQuery({ query: "merger site:sec.gov/Archives/edgar/data/0000000001" }, context)
-		).details;
-		expect(response.provider).toBe("sec");
-		expect(response.sources.map(source => source.url)).toEqual([filing.url]);
-	});
-
-	it("drops an excluded filer's filings when the query pads the CIK in the archive path with zeros", async () => {
-		const filing = (cik: number) => ({
-			title: "Filing",
-			url: `https://www.sec.gov/Archives/edgar/data/${cik}/000000000126000001/a.htm`,
-		});
-		const context = await roleChain(answering("brave"), [answering("sec", [filing(1), filing(2)])]);
-		const { response } = (
-			await runSearchQuery(
-				{ query: "merger site:sec.gov/Archives -site:sec.gov/Archives/edgar/data/0000000001" },
-				context,
-			)
-		).details;
-		expect(response.sources.map(source => source.url)).toEqual([filing(2).url]);
+	it.each([
+		["site:sec.gov/Archives/edgar/data/0000000001", 1],
+		["site:sec.gov/Archives -site:sec.gov/Archives/edgar/data/0000000001", 12],
+	])("matches a filer's archive directory by its whole CIK, with or without zeros: %s", async (scope, cik) => {
+		const url = (filer: number) => `https://www.sec.gov/Archives/edgar/data/${filer}/000000000126000001/a.htm`;
+		const filings = [1, 12].map(filer => ({ title: "Filing", url: url(filer) }));
+		const context = await roleChain(answering("brave"), [answering("sec", filings)]);
+		const { response } = (await runSearchQuery({ query: `merger ${scope}` }, context)).details;
+		expect(response.sources.map(source => source.url)).toEqual([url(cik)]);
 	});
 
 	it("skips an engine that answered 429 on later calls instead of paying the rate limit again", async () => {

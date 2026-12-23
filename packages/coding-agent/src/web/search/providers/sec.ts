@@ -6,16 +6,7 @@
  * routes queries scoped to `site:sec.gov/Archives` or `site:efts.sec.gov` here first.
  */
 import { $env, tryParseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
-import {
-	applyQueryConstraints,
-	isReservedToken,
-	matchesQueryConstraints,
-	parseDateValue,
-	parseSearchQuery,
-	scopeConstraints,
-	type StructuredQuery,
-	tokenize,
-} from "../query";
+import { parseSearchQuery, scopeConstraints, type StructuredQuery } from "../query";
 import { SearchProviderError, type SearchResponse, type SearchSource } from "../types";
 import { clampNumResults, dateToAgeSeconds, recencyAfterDate } from "../utils";
 import type { SearchParams } from "./base";
@@ -33,18 +24,24 @@ const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_ERROR_BYTES = 8 * 1024;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** Accession number, which names one filing. */
+/** Accession number, which names one filing. EDGAR reads the first one in `q` as a filter, whatever is around it. */
 const ACCESSION_PATTERN = /\d{10}-\d{2}-\d{6}/;
 
 /** A `site:` value inside one filer's archive directory; captures the CIK and, inside one filing's, the accession number's parts. */
 const FILER_SITE_PATTERN =
 	/^(?:www\.)?sec\.gov\/archives\/edgar\/data\/(\d{1,10})(?:\/(\d{10})(\d{2})(\d{6}))?(?:\/|$)/;
 
-/** A `site:` value that filings can be inside of. */
-const FILINGS_SITE_PATTERN = /^(?:(?:www\.)?sec\.)?gov(?:\/archives(?:\/|$)|$)/;
-
-/** Directives whose repeated values are any-of, so `OR` between two of them changes nothing. */
-const ANY_OF_DIRECTIVES = [/^(?:site|domain|host):./i, /^(?:filetype|ext):./i];
+/** Space-separated parts of a query; a quoted span belongs to the part it touches. */
+const PART_PATTERN = /(?:["\u201c\u201d][^"\u201c\u201d]*["\u201c\u201d]|\S)+/g;
+const WORD = "\\$?[\\p{L}\\p{N}\\p{M}]+(?:[.,'\u2019&/-][\\p{L}\\p{N}\\p{M}]+)*[.,%'\u2019]*";
+/** `word`, `"a phrase"`, or either after `-`; captures the sign, the word, and the phrase. */
+const TERM_PATTERN = new RegExp(
+	`^(-?)(?:(${WORD})|["\u201c\u201d]\\s*(${WORD}(?:\\s+(?:&\\s+)?${WORD})*)\\s*["\u201c\u201d])$`,
+	"u",
+);
+const OPERATOR_PATTERN = /^-?(?:AND|OR|NOT|NEAR|AROUND)\b/;
+const SITE_PATTERN = /^(?:-?site:(?:https?:\/\/)?(?:www\.)?sec\.gov\/archives|site:efts\.sec\.gov)(?:\/[\w./-]*)?$/i;
+const DATE_PATTERN = /^(after|before):((?:19|20)\d{2}(?:-\d{2}(?:-\d{2})?)?)$/i;
 
 /** One hit of the full-text search API, as far as omp reads it. */
 interface EdgarHit {
@@ -75,178 +72,65 @@ interface EdgarResponse {
 	} | null;
 }
 
-function unsupported(problem: string): SearchProviderError {
-	return new SearchProviderError("sec", `SEC EDGAR full-text search ${problem}.`, 400);
-}
-
-/**
- * `text` as one search term EDGAR takes literally. It ignores case, but reads
- * upper-case `OR`, `NOT`, and `AND` as operators and a leading `-` as an
- * exclusion, both even inside quotes. `prefix` allows a trailing `*`, which
- * EDGAR honours only on a required single word.
- */
-function edgarTerm(text: string, prefix = false): string {
-	const term = text.toLowerCase().replace(/^[-\s]+/, "");
-	if (!/[\p{L}\p{N}]/u.test(term))
-		throw unsupported(`cannot search for \`${text}\`: it indexes words only, so quote the phrase it belongs to`);
-	if (/^(?:NEAR|AROUND)\(/.test(text)) {
-		throw unsupported("is not offered with NEAR(n) or AROUND(n): use a quoted phrase");
-	}
-	if (term.includes("*") && !(prefix && /^[\p{L}\p{N}]+\*$/u.test(term))) {
-		throw unsupported(`cannot apply the wildcard in \`${text}\`: \`*\` works only at the end of one required word`);
-	}
-	if (ACCESSION_PATTERN.test(term)) {
-		throw unsupported(
-			"reads an accession number only as a filter: it cannot be excluded, an OR alternative, or part of a phrase",
-		);
-	}
-	return /\s/.test(term) ? `"${term}"` : term;
-}
-
-/** Whether every `(` in `text` is closed in it, and nothing else is. */
-function hasBalancedParens(text: string): boolean {
-	let depth = 0;
-	for (const char of text) {
-		if (char === "(") depth++;
-		else if (char === ")" && --depth < 0) return false;
-	}
-	return depth === 0;
-}
-
-/**
- * Reject what the query's author wrote as an operator or directive but the
- * lenient parser reads as text, applies to one word of several, or drops.
- * Walks the parser's own tokens, so quoted text is never taken for syntax.
- */
-function rejectLostOperators(parsed: StructuredQuery): void {
-	const tokens = tokenize(parsed.raw);
-	const bare = (index: number) => (tokens[index]?.quoted ? undefined : tokens[index]?.text);
-	const excludedGroup = () =>
-		unsupported("cannot exclude a group, a date range, or an allin...: list: exclude each word on its own");
-	const strayOr = () => unsupported("takes OR only between single words and quoted phrases");
-	const bounds = new Set<string>();
-	let ors = 0;
-
-	for (const [index, { text, quoted, quotedValue, gluedText }] of tokens.entries()) {
-		if (quoted || text === "(" || text === ")" || text === "AND" || text === "&&") continue;
-		const previous = bare(index - 1);
-		const next = bare(index + 1);
-
-		if (text === "OR" || text === "|" || text === "||") {
-			if (previous === ")" || next === "(") throw strayOr();
-			const anyOf = ANY_OF_DIRECTIVES.some(kind => kind.test(previous ?? "") && kind.test(next ?? ""));
-			if (!anyOf) ors++;
-			else if (/^(?:NOT|!)$/.test(bare(index - 2) ?? "")) throw unsupported("cannot exclude an OR alternative");
-			continue;
-		}
-		if (/^(?:NOT|!|-|\+)$/.test(text)) {
-			if (tokens[index + 1]?.quoted) continue;
-			if (next === "(" && text !== "+") throw excludedGroup();
-			// The parser skips a lone sign, and reads two negations as one.
-			if (text === "-" || text === "+" || !next || /^(?:[-!)|]|&&|(?:OR|AND|NOT)$)/.test(next)) {
-				throw unsupported(`cannot tell what \`${text}\` applies to: exclude a word as \`-word\``);
-			}
-			continue;
-		}
-
-		if (/^(?:-|!|NOT)\(/.test(text)) throw excludedGroup();
-		if (/^(?:[!\u2010-\u2015\u2212]|[-+][-+!])/.test(text)) {
-			throw unsupported(`cannot read the operator in \`${text}\`: exclude a word as \`-word\``);
-		}
-		if (gluedText || (!quotedValue && /\||&&|^(?:AND|OR)\(/.test(text))) {
-			throw unsupported(`would search for \`${text}\` as text: put spaces around operators and quoted values`);
-		}
-
-		const [, sign, name, value] = /^([-+]?)([a-z]+):(.*)$/i.exec(text) ?? [];
-		const directive = name !== undefined && isReservedToken(`${name}:`) ? name.toLowerCase() : undefined;
-		if (
-			text.startsWith("(") ||
-			(!quotedValue && (!hasBalancedParens(text) || (directive && value?.startsWith("("))))
-		) {
-			throw unsupported(
-				`cannot apply the parentheses in \`${text}\`: write one directive per word or quoted phrase, and put spaces around a group`,
-			);
-		}
-		if (!directive) continue;
-
-		const list = directive.startsWith("allin");
-		const bound = /^(?:before|until)$/.test(directive)
-			? "before"
-			: /^(?:after|since)$/.test(directive)
-				? "after"
-				: undefined;
-		if ((list || bound) && (sign === "-" || previous === "NOT" || previous === "!")) throw excludedGroup();
-		if (!value) {
-			// The parser takes the next word as the value, and drops the directive when there is none.
-			const missing =
-				next === undefined ? !tokens[index + 1] : !list && (isReservedToken(next) || /^[-!]/.test(next));
-			if (missing || quotedValue) throw unsupported(`needs a word or quoted phrase after \`${text}\``);
-		} else if (!quotedValue && /^[-+!]/.test(value)) {
-			throw unsupported(`cannot read the operator in \`${text}\`: exclude it as \`-${name}:word\``);
-		}
-		if (bound) {
-			const date = parseDateValue(value || (tokens[index + 1]?.text ?? ""));
-			// `Date` rolls a day the month does not have over into the next month.
-			const day = date ? new Date(date) : undefined;
-			if (day ? Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== date : value) {
-				throw unsupported(`cannot read the date in \`${text}\`: write it as YYYY-MM-DD`);
-			}
-			if (date && bounds.has(bound)) throw unsupported(`takes one \`${bound}:\` date`);
-			if (date) bounds.add(bound);
-		}
-	}
-
-	const grouped = parsed.terms.filter(term => term.group !== undefined);
-	const honoured = grouped.length - new Set(grouped.map(term => term.group)).size;
-	if (ors > honoured) throw strayOr();
-}
-
-/**
- * The query text: required terms, one any-of list, then exclusions. EDGAR has
- * no grouping, merges every `OR` operand into that one list, and searches for
- * a `-` in it as text. `accession` limits the search to that filing: EDGAR
- * makes the first accession number a filter and the next one search text.
- *
- * `intitle:`, `inurl:`, `filetype:`, `site:`, and their exclusions are not
- * text of a document; {@link searchSecEdgar} checks them on the results.
- */
-function edgarQuery(parsed: StructuredQuery, accession: string | undefined): string {
-	rejectLostOperators(parsed);
-	if (parsed.lang) throw unsupported("has no language filter");
-	const checked = parsed.sites.concat(
-		parsed.inUrl,
-		parsed.inTitle,
-		parsed.filetypes,
-		parsed.excludedSites,
-		parsed.excludedInUrl,
-		parsed.excludedInTitle,
-		parsed.excludedFiletypes,
+function unsupported(part: string): SearchProviderError {
+	return new SearchProviderError(
+		"sec",
+		`SEC EDGAR full-text search cannot use ${part}. It takes words, "quoted phrases", -word and -"phrase", one list of words or phrases joined by OR, after: and before: with a date (YYYY-MM-DD), and site: or -site: with a sec.gov/Archives path.`,
+		400,
 	);
-	const wildcard = checked.find(value => value.includes("*"));
-	if (wildcard)
-		throw unsupported(`cannot apply the wildcard in \`${wildcard}\`: directive values are compared as text`);
-	const accessions = new Set(accession ? [accession] : []);
+}
+
+/** Whether `part` is a directive EDGAR's request can carry or its results can be checked against. */
+function isScopePart(part: string): boolean {
+	const date = DATE_PATTERN.exec(part)?.[2];
+	if (!date) return SITE_PATTERN.test(part);
+	// `Date` rolls a day the month does not have over into the next month.
+	const day = new Date(date);
+	return !Number.isNaN(day.getTime()) && day.toISOString().startsWith(date);
+}
+
+/**
+ * The text EDGAR searches for: required terms, one any-of list, exclusions.
+ *
+ * Reads the raw query, since the lenient parser keeps unknown operators as
+ * text, and refuses every part that is not listed in {@link unsupported}.
+ * EDGAR has no grouping, searches for a `-` next to `OR` as text, and obeys
+ * upper-case operators even inside quotes, so terms are sent in lower case.
+ */
+function edgarQuery(raw: string): string {
 	const required: string[] = [];
-	const addRequired = (text: string) => {
-		if (ACCESSION_PATTERN.exec(text)?.[0] === text) accessions.add(text);
-		else required.push(edgarTerm(text, true));
-	};
 	const anyOf: string[] = [];
 	const excluded: string[] = [];
-	const groups = new Set<number>();
-	for (const { text, negated, group } of parsed.terms) {
-		if (group !== undefined) {
-			if (negated) throw unsupported("cannot exclude an OR alternative: exclude each word on its own, without OR");
-			groups.add(group);
-			anyOf.push(edgarTerm(text));
-		} else if (negated) excluded.push(`-${edgarTerm(text)}`);
-		else addRequired(text);
+	const bounds = new Set<string>();
+	let last: "required" | "anyOf" | "or" | undefined;
+	for (const part of raw.match(PART_PATTERN) ?? []) {
+		if (part === "OR") {
+			if (last === "required" && anyOf.length === 0) anyOf.push(required.pop()!);
+			else if (last !== "anyOf") throw unsupported("this `OR`");
+			last = "or";
+			continue;
+		}
+		const [, sign, word, phrase] = TERM_PATTERN.exec(part) ?? [];
+		const text = word ?? (phrase && `"${phrase.replace(/\s+/g, " ")}"`);
+		if (text ? OPERATOR_PATTERN.test(part) || ACCESSION_PATTERN.test(text) : !isScopePart(part)) {
+			throw unsupported(`\`${part}\``);
+		}
+		if (last === "or" && (!text || sign)) throw unsupported(`\`OR ${part}\``);
+		const bound = DATE_PATTERN.exec(part)?.[1]?.toLowerCase();
+		if (bound && bounds.has(bound)) throw unsupported(`a second \`${bound}:\``);
+		if (bound) bounds.add(bound);
+		if (!text || sign) {
+			if (text) excluded.push(`-${text.toLowerCase()}`);
+			last = undefined;
+		} else {
+			last = last === "or" ? "anyOf" : "required";
+			(last === "anyOf" ? anyOf : required).push(text.toLowerCase());
+		}
 	}
-	if (groups.size > 1) throw unsupported("takes one list of OR alternatives: it would merge several into one");
-	parsed.inText.forEach(addRequired);
-	for (const text of parsed.excludedInText) excluded.push(`-${edgarTerm(text)}`);
-	if (accessions.size > 1) throw unsupported("can search one filing at a time, not several accession numbers");
-	return [...accessions, ...required, anyOf.join(" OR "), ...excluded].filter(Boolean).join(" ");
+	if (last === "or") throw unsupported("this `OR`");
+	const q = [...required, anyOf.join(" OR "), ...excluded].filter(Boolean).join(" ");
+	if (!q) throw unsupported("a query without a word or phrase");
+	return q;
 }
 
 /**
@@ -313,27 +197,12 @@ function toSource(hit: EdgarHit, filer: number): SearchSource | undefined {
 }
 
 /**
- * The hit as one filer's document: a joint filing is archived under each of
- * its filers, so prefer one that meets all of the query's conditions, then one
- * inside its scope.
- */
-function toLinkedSource(hit: EdgarHit, parsed: StructuredQuery): SearchSource | undefined {
-	const sources = (hit._source?.ciks ?? []).flatMap((_cik, filer) => toSource(hit, filer) ?? []);
-	const scope = scopeConstraints(parsed);
-	return (
-		sources.find(source => matchesQueryConstraints(source, parsed)) ??
-		sources.find(source => scope?.matches(source)) ??
-		sources[0]
-	);
-}
-
-/**
  * Search the text of SEC EDGAR filings and exhibits by relevance.
  *
  * # Errors
- * {@link SearchProviderError} on a query without keywords or with a condition
- * EDGAR cannot honour (both before any request), a non-2xx response, a rejected query (EDGAR answers those with a 200 `error`), an
- * unparsable body, or a page without a hit that meets the query's conditions while
+ * {@link SearchProviderError} on a query outside the supported syntax (before
+ * any request), a non-2xx response, a rejected query (EDGAR answers those with
+ * a 200 `error`), an unparsable body, or a page without a hit in scope while
  * EDGAR has more matches; transport failures and timeouts propagate from `fetch`.
  */
 export async function searchSecEdgar(params: SearchParams): Promise<SearchResponse> {
@@ -341,12 +210,9 @@ export async function searchSecEdgar(params: SearchParams): Promise<SearchRespon
 	const count = Math.floor(
 		clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS),
 	);
-	if (parsed.sites.length > 0 && !parsed.sites.some(site => FILINGS_SITE_PATTERN.test(site))) {
-		throw unsupported("covers only filings, which are under sec.gov/Archives");
-	}
+	const terms = edgarQuery(parsed.raw);
 	const { ciks, accession } = archiveScope(parsed);
-	const q = edgarQuery(parsed, accession);
-	if (!q) throw unsupported("needs keywords: intitle:, inurl:, and filetype: are only checked on its results");
+	const q = accession ? `${accession} ${terms}` : terms;
 	const search = new URLSearchParams({ q, ...dateParams(parsed, params.recency) });
 	if (ciks.length > 0) search.set("ciks", ciks.join(","));
 
@@ -376,22 +242,24 @@ export async function searchSecEdgar(params: SearchParams): Promise<SearchRespon
 	if (!data) throw new SearchProviderError("sec", "SEC EDGAR search returned invalid JSON", 502);
 	if (data.error) throw new SearchProviderError("sec", `SEC EDGAR rejected the query: ${data.error}`, 400);
 	const hits = data.hits?.hits ?? [];
-	// Check the page before cutting it to `count`, so hits that fail do not use up
-	// the slots. The search pipeline repeats the check on what is returned, which
-	// notes a relaxed `intitle:` or `filetype:`, or reports that nothing is in scope.
-	const sources = hits.flatMap(hit => toLinkedSource(hit, parsed) ?? []);
 	const scope = scopeConstraints(parsed);
+	// A joint filing is archived under each of its filers: link it under one in scope.
+	const sources = hits.flatMap(hit => {
+		const linked = (hit._source?.ciks ?? []).flatMap((_cik, filer) => toSource(hit, filer) ?? []);
+		return linked.find(source => scope?.matches(source)) ?? linked[0] ?? [];
+	});
+	// Scope the page before cutting it to `count`, so hits outside the scope do not
+	// use up the slots. With none inside, the search pipeline reports the miss.
 	const inScope = scope ? sources.filter(scope.matches) : sources;
-	const { sources: kept, dropped } = applyQueryConstraints(inScope, parsed);
 	const total = data.hits?.total;
-	if ((kept.length === 0 || dropped.length > 0) && total && total.value > hits.length) {
+	if (scope && inScope.length === 0 && total && total.value > hits.length) {
 		throw new SearchProviderError(
 			"sec",
-			`SEC EDGAR search is incomplete: none of the first ${hits.length} of ${total.value}${total.relation === "gte" ? "+" : ""} matches meets the query's site, URL, title, and file type conditions, and the rest were not checked. Narrow the query by filer, filing, or filing date.`,
+			`SEC EDGAR search is incomplete: none of the first ${hits.length} of ${total.value}${total.relation === "gte" ? "+" : ""} matches is in scope, and the rest were not checked. Narrow the query by filer, filing, or filing date.`,
 			204,
 		);
 	}
-	return { provider: "sec", sources: (kept.length > 0 ? kept : sources).slice(0, count) };
+	return { provider: "sec", sources: (inScope.length > 0 ? inScope : sources).slice(0, count) };
 }
 
 /** Search provider for SEC EDGAR filing text (EDGAR full-text search, no API key). */
