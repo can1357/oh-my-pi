@@ -1197,9 +1197,9 @@ export interface InteractiveModeContext {
 	handleBtwFollowUpKey(): boolean;
 	/** The inject key (`app.btw.inject`, Alt+I): steer the main session with the completed /btw answer's `<inject>` block (`btw.inject`). */
 	handleBtwInjectKey(): boolean;
-	/** The fold key (`app.btw.fold`, Alt+S): minimize the newest mid-turn aside or /btw note, or open it again. */
+	/** The fold key (`app.btw.fold`, Alt+S): fold the newest mid-turn aside or /btw note, or open it again. */
 	handleBtwFoldKey(): boolean;
-	/** Tab on an empty draft: minimize the mid-turn aside above the composer (`steeringTarget: aside`); false when Tab is the composer's. */
+	/** Tab on an empty draft: fold the mid-turn aside above the composer (`steeringTarget: aside`); false when Tab is the composer's. */
 	handleBtwTabKey(): boolean;
 	/** Fold and park a settled held aside at its query anchor (e.g. before ask/approval takes the tail). */
 	retireHeldAside?(): void;
