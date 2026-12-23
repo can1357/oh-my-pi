@@ -91,9 +91,10 @@ export class CredentialHealth implements HealthApi {
 	 * Pool aggregation is deliberately conservative: one healthy sibling makes
 	 * the model healthy, while any unknown sibling prevents a depleted/reserve
 	 * conclusion. Static runtime/config/env credentials bypass the managed
-	 * account pool, so they return unknown unless the provider's usage adapter
-	 * reads the quota of exactly the key inference sends (`usesRequestKey`):
-	 * that key is then the one implicit account.
+	 * account pool, so they return unknown unless `requestKeyOnly` asks for them
+	 * and the provider's usage adapter reads the quota of exactly the key
+	 * inference sends (`usesRequestKey`): that key is then the one implicit
+	 * account.
 	 */
 	async model(provider: Provider, options: ModelUsageHealthOptions): Promise<ModelUsageHealth> {
 		options.signal?.throwIfAborted();
@@ -106,7 +107,8 @@ export class CredentialHealth implements HealthApi {
 			: this.#deps.policies.defaultReservePct / 100;
 		if (!origin) return { state: "unknown", accounts: [] };
 		if (origin.kind !== "oauth" && origin.kind !== "api_key") {
-			if (usageProvider?.usesRequestKey !== true) return { state: "unknown", accounts: [] };
+			if (!options.requestKeyOnly || usageProvider?.usesRequestKey !== true)
+				return { state: "unknown", accounts: [] };
 			return this.#requestKeyHealth(provider, usageProvider, reserveFraction, options);
 		}
 		if (options.requestKeyOnly || (strategy === undefined && (origin.kind !== "oauth" || !canFetchOAuthUsage))) {

@@ -493,7 +493,11 @@ export interface ModelUsageHealthOptions {
 	baseUrl?: string;
 	reserveFraction: number;
 	signal?: AbortSignal;
-	/** Evaluate only a static key whose own quota the usage adapter reads; a stored account pool reads as unknown. */
+	/**
+	 * Evaluate only a static key whose own quota the usage adapter reads
+	 * (`usesRequestKey`); a stored account pool reads as unknown. Without it a
+	 * static key reads as unknown.
+	 */
 	requestKeyOnly?: boolean;
 }
 
@@ -1513,8 +1517,7 @@ export interface HealthApi {
 	 * Pool aggregation is deliberately conservative: one healthy sibling makes
 	 * the model healthy, while any unknown sibling prevents a depleted/reserve
 	 * conclusion. Static runtime/config/env credentials bypass the managed
-	 * account pool, so they return unknown unless the provider's usage adapter
-	 * reads the quota of exactly the key inference sends (`usesRequestKey`).
+	 * account pool, so they return unknown unless `requestKeyOnly` asks for them.
 	 */
 	model(provider: Provider, options: ModelUsageHealthOptions): Promise<ModelUsageHealth>;
 	/**

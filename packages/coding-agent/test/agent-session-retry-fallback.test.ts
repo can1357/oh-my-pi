@@ -765,6 +765,35 @@ describe("AgentSession retry fallback", () => {
 		}
 	});
 
+	it("sends the turn on a gateway model whose key is out of quota, even under a fail-closed reserve policy", async () => {
+		const baseUrl = "https://litellm.example.net/v1";
+		const usageFetch = Object.assign(async () => Response.json({ info: { spend: 50, max_budget: 50 } }), {
+			preconnect: fetch.preconnect,
+		});
+		using dir = TempDir.createSync("omp-preflight-gateway-");
+		const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"), { usageFetch });
+		try {
+			const config = await writeLitellmConfig(dir, "gateway-models.json", {
+				baseUrl,
+				apiKey: "sk-gateway",
+				models: [{ id: "gateway-model", contextWindow: 200_000, maxTokens: 32_000 }],
+			});
+			h.registry = new ModelRegistry(auth, config);
+			await auth.usage.reports({ provider: "litellm", baseUrlResolver: () => baseUrl });
+			const { session, requested } = h.fallback({
+				model: h.registry.find("litellm", "gateway-model"),
+				settings: FAIL_CLOSED,
+			});
+
+			await turn(session, "Use the configured gateway key");
+
+			expect(requested).toEqual(["litellm/gateway-model"]);
+			await session.dispose();
+		} finally {
+			auth.close();
+		}
+	});
+
 	it("walks past a LiteLLM model priced at zero by the cost map once the key's budget is spent", async () => {
 		const baseUrl = "https://litellm.example.net/v1";
 		const zeroPrice = { input_cost_per_token: 0, output_cost_per_token: 0 };

@@ -425,11 +425,10 @@ describe("AuthStorage model usage health", () => {
 		storages.push(storage);
 		storage.keys.setConfig("litellm", "sk-gateway");
 		await storage.usage.reports({ provider: "litellm", baseUrlResolver: () => "https://gw.example/v1" });
-		const health = await storage.health.model("litellm", {
-			modelId: "gpt-5",
-			baseUrl: "https://gw.example/v1",
-			reserveFraction: 0.1,
-		});
+		const model = { modelId: "gpt-5", baseUrl: "https://gw.example/v1", reserveFraction: 0.1 };
+		// Callers that did not ask for the static key, such as the preflight, get no verdict on it.
+		expect(await storage.health.model("litellm", model)).toEqual({ state: "unknown", accounts: [] });
+		const health = await storage.health.model("litellm", { ...model, requestKeyOnly: true });
 		expect(health.state).toBe("depleted");
 		expect(health.accounts).toMatchObject([
 			{ credentialType: "api_key", state: "depleted", resetsAt: Date.UTC(2030, 0, 31) },
