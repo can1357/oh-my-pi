@@ -2447,7 +2447,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			 ORDER BY recorded_at DESC LIMIT 1`,
 		);
 		const merge = this.#db.query(
-			`UPDATE client_usage SET recorded_at = ?, requests = requests + ?, input_tokens = input_tokens + ?,
+			`UPDATE client_usage SET recorded_at = MAX(recorded_at, ?), requests = requests + ?, input_tokens = input_tokens + ?,
 				output_tokens = output_tokens + ?, cache_read_tokens = cache_read_tokens + ?,
 				cache_write_tokens = cache_write_tokens + ?, cost_usd = cost_usd + ? WHERE id = ?`,
 		);

@@ -28,37 +28,52 @@ function entry(overrides: Partial<UsageHistoryEntry>): UsageHistoryEntry {
 }
 
 describe("SqliteAuthCredentialStore client usage", () => {
-	it("keeps a continuously active client's older requests out of a recent summary", () => {
-		const db = new Database(":memory:");
-		const store = new SqliteAuthCredentialStore(db);
-		try {
-			// One request every 3 minutes for an hour: never idle for a whole 5-minute bucket.
-			for (let minute = 0; minute <= 60; minute += 3) {
-				store.recordClientUsage({
-					installId: "install-1",
-					entries: [
-						{
-							at: T0 + minute * 60_000,
-							provider: "anthropic",
-							model: "claude-opus-4-5",
-							requests: 1,
-							inputTokens: 10,
-							outputTokens: 0,
-							cacheReadTokens: 0,
-							cacheWriteTokens: 0,
-							costUsd: 0,
-						},
-					],
-				});
-			}
+	let db: Database;
+	let store: SqliteAuthCredentialStore;
 
-			expect(store.getClientUsageSummary(T0).clients[0]?.providers[0]?.requests).toBe(21);
-			expect(store.getClientUsageSummary(T0 + 30 * 60_000).clients[0]?.providers[0]?.requests).toBe(11);
-			// Requests sharing a 5-minute bucket still merge: 21 requests, 13 buckets.
-			expect(db.query("SELECT COUNT(*) AS n FROM client_usage").get()).toEqual({ n: 13 });
-		} finally {
-			store.close();
-		}
+	beforeEach(() => {
+		db = new Database(":memory:");
+		store = new SqliteAuthCredentialStore(db);
+	});
+
+	afterEach(() => {
+		store.close();
+	});
+
+	function recordRequestAt(minute: number): void {
+		store.recordClientUsage({
+			installId: "install-1",
+			entries: [
+				{
+					at: T0 + minute * 60_000,
+					provider: "anthropic",
+					model: "claude-opus-4-5",
+					requests: 1,
+					inputTokens: 10,
+					outputTokens: 0,
+					cacheReadTokens: 0,
+					cacheWriteTokens: 0,
+					costUsd: 0,
+				},
+			],
+		});
+	}
+
+	it("keeps a continuously active client's older requests out of a recent summary", () => {
+		// One request every 3 minutes for an hour: never idle for a whole 5-minute bucket.
+		for (let minute = 0; minute <= 60; minute += 3) recordRequestAt(minute);
+
+		expect(store.getClientUsageSummary(T0).clients[0]?.providers[0]?.requests).toBe(21);
+		expect(store.getClientUsageSummary(T0 + 30 * 60_000).clients[0]?.providers[0]?.requests).toBe(11);
+		// Requests sharing a 5-minute bucket still merge: 21 requests, 13 buckets.
+		expect(db.query("SELECT COUNT(*) AS n FROM client_usage").get()).toEqual({ n: 13 });
+	});
+
+	it("adds a late report to its own bucket without moving that bucket's time back", () => {
+		for (const minute of [4, 5, 1]) recordRequestAt(minute);
+
+		expect(store.getClientUsageSummary(T0 + 5 * 60_000).clients[0]?.providers[0]?.requests).toBe(1);
+		expect(store.getClientUsageSummary(T0 + 4 * 60_000).clients[0]?.providers[0]?.requests).toBe(3);
 	});
 });
 
