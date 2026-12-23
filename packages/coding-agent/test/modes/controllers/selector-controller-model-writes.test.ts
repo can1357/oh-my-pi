@@ -546,6 +546,34 @@ describe("SelectorController model selector writes", () => {
 		expect(failure?.message).toBe("Storing the API key for cloudflare-workers-ai failed.");
 	});
 
+	it("refuses to store an xai-oauth key that a borrowed XAI_API_KEY would outrank", async () => {
+		const settings = await Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path() });
+		const { controller } = start(settings, model("claude-sonnet-4-5"));
+		const callbacks = openModelHub(controller);
+		const saved = { XAI_API_KEY: Bun.env.XAI_API_KEY, XAI_OAUTH_TOKEN: Bun.env.XAI_OAUTH_TOKEN };
+		try {
+			Bun.env.XAI_API_KEY = "borrowed-key";
+			delete Bun.env.XAI_OAUTH_TOKEN;
+			const judge = { ...model("claude-sonnet-4-5"), provider: "xai-oauth" };
+			const failure = await callbacks.onSaveNativeJudgeCredential!(judge, { token: "ignored-key" }).then(
+				() => undefined,
+				(error: Error) => error,
+			);
+			expect(callbacks.nativeJudgeKeySource!("xai-oauth")).toBe("the environment key for xai-oauth");
+			expect(failure?.message).toContain("a stored key would be ignored");
+			expect(authStorage.credentials.list("xai-oauth")).toEqual([]);
+			// The precedence the refusal reports is the one requests follow.
+			await authStorage.credentials.upsert("xai-oauth", { type: "api_key", key: "stored-key" });
+			expect(await authStorage.keys.get("xai-oauth")).toBe("borrowed-key");
+		} finally {
+			for (const key in saved) {
+				const value = saved[key as keyof typeof saved];
+				if (value === undefined) delete Bun.env[key];
+				else Bun.env[key] = value;
+			}
+		}
+	});
+
 	it("names the key that outranks a stored one and refuses to store a key that would be ignored", async () => {
 		const settings = await Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path() });
 		const { controller } = start(settings, model("claude-sonnet-4-5"));

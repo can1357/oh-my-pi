@@ -340,7 +340,8 @@ export function focusActiveEditorArea(ctx: InteractiveModeContext): void {
  * a key stored by `/login`, and the provider's environment variable all outrank a plain stored key.
  */
 function nativeJudgeKeySource(authStorage: AuthStorage, provider: string): string | undefined {
-	const source = authStorage.keys.source(provider);
+	// Requests also borrow another provider's variable (xai-oauth: XAI_API_KEY) ahead of a plain stored key.
+	const source = authStorage.keys.source(provider, { env: "aliases" });
 	switch (source?.kind) {
 		case "runtime":
 			return "the --api-key flag";
