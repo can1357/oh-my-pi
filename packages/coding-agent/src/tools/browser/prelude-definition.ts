@@ -12,6 +12,7 @@ import { isActEnabled } from "../act/decide";
 import { withPreludeArguments } from "../prelude-arguments";
 import browserJavascript from "./prelude.js" with { type: "text" };
 import browserPython from "./prelude.py" with { type: "text" };
+import { cloudProviderLabel } from "./cloud";
 import type { BrowserKind } from "./registry";
 import { isLoopbackRelayUrl } from "./relay/kind";
 import { cfgBrowserCdpUrl, cfgBrowserEnabled, cfgBrowserRelayUrl } from "./settings";
@@ -80,6 +81,8 @@ export function createBrowserPreludeDefinition(
 						only: mode.mode === "only",
 						// The block reaches the model provider: never echo userinfo or token params.
 						cdpUrl: fallback?.kind === "connected" ? redactUrlForLog(fallback.cdpUrl) : undefined,
+						cloud: fallback?.kind === "cloud" ? cloudProviderLabel(fallback.provider) : undefined,
+						cloudProfile: fallback?.kind === "cloud" && fallback.profile !== undefined,
 						tern: fallback?.kind === "tern",
 						cmux: fallback?.kind === "cmux",
 					}),

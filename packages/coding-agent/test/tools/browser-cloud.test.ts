@@ -796,6 +796,14 @@ describe("cloud browser selection", () => {
 		);
 		expect(operator).toEqual({ kind: "cloud", provider: "browserbase", profile: undefined });
 	});
+
+	it('names the cloud browser as what app: "auto" opens while the relay is on', async () => {
+		const tool = await sessionWith("", { "browser.relay": true, "browser.provider": "steel" });
+		const guidance = createBrowserPrelude(tool).guidance ?? "";
+		expect(guidance).toContain("Browser Relay");
+		expect(guidance).toContain("Steel");
+		expect(guidance).not.toContain('`app: "auto"` for a throwaway managed browser');
+	});
 });
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
