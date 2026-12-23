@@ -143,7 +143,7 @@ describe("browser prelude relay guidance", () => {
 				settings: { "browser.cdpUrl": "http://user:pw@127.0.0.1:9333/?token=s3cret" },
 				env: {},
 				kind: "connected",
-				says: "open in the browser at `browser.cdpUrl` (http://127.0.0.1:9333/?token=%5Bredacted%5D) instead",
+				says: "open in the browser at `browser.cdpUrl` (http://127.0.0.1:9333) instead",
 			},
 			{
 				settings: {},
@@ -255,6 +255,16 @@ describe("relay-only sessions (PI_BROWSER_RELAY=only)", () => {
 				"This session drives the user's Chrome through the omp extension and has no other browser",
 			);
 		}
+	});
+
+	it("names a refused endpoint without its credentials", async () => {
+		const app = "wss://user:s3cret@browser.example/s3cret?token=s3cret";
+		const failure = await resolveBrowserKind({ action: "open", app }, sessionAt(0), only).catch(
+			(error: unknown) => error,
+		);
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain("wss://browser.example");
+		expect((failure as Error).message).not.toContain("s3cret");
 	});
 
 	it("tells the model the user's Chrome is the only browser", () => {

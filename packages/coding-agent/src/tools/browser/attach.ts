@@ -8,6 +8,7 @@ import type { Socket } from "bun";
 import type { Browser, Page, Target } from "puppeteer-core";
 import { throwIfAborted } from "../tool-errors";
 import { ToolError } from "../tool-errors";
+import { displayCdpUrl } from "./cdp-url";
 import { isPuppeteerTimeout, privateTargetId } from "./launch";
 
 const ATTACH_TARGET_SKIP_PATTERN =
@@ -176,7 +177,7 @@ export async function waitForCdp(cdpUrl: string, timeoutMs: number, signal?: Abo
 	}
 	throwIfAborted(signal);
 	throw new ToolError(
-		`Timed out waiting for CDP endpoint ${cdpUrl}${lastStatus !== null ? `: HTTP ${lastStatus}` : ""}`,
+		`Timed out waiting for CDP endpoint ${displayCdpUrl(cdpUrl)}${lastStatus !== null ? `: HTTP ${lastStatus}` : ""}`,
 	);
 }
 
@@ -665,6 +666,23 @@ export function describeCdpTargets(targets: readonly CdpTarget[], source: string
 	return `${source} (adopt one with target set to its URL or a title substring):\n${list}`;
 }
 
+/**
+ * Whether `cdpUrl` names a browser websocket (`ws://host:port/devtools/browser/<id>`, a cloud browser's `wss://` URL)
+ * rather than an HTTP CDP discovery endpoint. Such an endpoint may serve no `/json` routes at all: Chrome's and
+ * Edge's built-in remote debugging (`chrome://inspect/#remote-debugging`) answers only the websocket.
+ */
+export function isCdpWebSocketUrl(cdpUrl: string): boolean {
+	return /^wss?:\/\//i.test(cdpUrl);
+}
+
+/**
+ * The CDP endpoint omp connects to for a configured URL. An HTTP discovery endpoint loses its trailing slashes; a browser
+ * websocket ({@link isCdpWebSocketUrl}) is dialed as given, since a `/` can end its path or a token.
+ */
+export function normalizeConnectedCdpUrl(rawCdpUrl: string): string {
+	return isCdpWebSocketUrl(rawCdpUrl) ? rawCdpUrl : rawCdpUrl.replace(/\/+$/, "");
+}
+
 /** The pages of the CDP browser at `cdpUrl` (its HTTP discovery endpoint, the relay's included) `target` can adopt. */
 export async function listCdpTargets(cdpUrl: string, signal?: AbortSignal): Promise<CdpTarget[]> {
 	return (await listCdpTargetEntries(cdpUrl, signal)).map(entry => entry.target);
@@ -676,7 +694,8 @@ export async function listCdpTargetEntries(
 	signal?: AbortSignal,
 ): Promise<Array<{ id: string; target: CdpTarget }>> {
 	const entries = await fetchRelayEntries(cdpUrl, signal);
-	if (!entries) throw new ToolError(`The browser at ${cdpUrl} did not list its pages (GET /json failed).`);
+	if (!entries)
+		throw new ToolError(`The browser at ${displayCdpUrl(cdpUrl)} did not list its pages (GET /json failed).`);
 	return cdpTargetEntries(entries);
 }
 

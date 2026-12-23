@@ -3,7 +3,8 @@ import type { ToolSession } from "../registry";
 import { resolveToCwd } from "../path-utils";
 import { ToolError } from "../tool-errors";
 import type { BrowserParams } from "./actions";
-import { normalizeAppArgs } from "./attach";
+import { isCdpWebSocketUrl, normalizeAppArgs, normalizeConnectedCdpUrl } from "./attach";
+import { displayCdpUrl } from "./cdp-url";
 import { resolveCmuxKind } from "./cmux/rpc";
 import type { BrowserKind, PuppeteerBrowserKind } from "./registry";
 import { isRelayOnly, resolveRelayEndpoint, selectRelayKind } from "./relay/kind";
@@ -49,15 +50,16 @@ export function selectBrowserKind(
 	const app = params.app;
 	if (isRelayOnly(env)) {
 		if (app !== undefined && app !== "relay") {
+			const shown = URL_SCHEME.test(app) ? displayCdpUrl(app) : app;
 			throw new ToolError(
-				`This session drives the user's Chrome through the omp extension and has no other browser; app: ${JSON.stringify(app)} is unavailable. Omit app or pass app: "relay".`,
+				`This session drives the user's Chrome through the omp extension and has no other browser; app: ${JSON.stringify(shown)} is unavailable. Omit app or pass app: "relay".`,
 			);
 		}
 		const relayKind = selectRelayKind({ url: configuredRelayUrl(session, env) }, env);
 		if (relayKind) return relayKind;
 	}
 	if (app !== undefined && URL_SCHEME.test(app)) {
-		return { kind: "connected", cdpUrl: app.replace(/\/+$/, "") };
+		return { kind: "connected", cdpUrl: normalizeConnectedCdpUrl(app) };
 	}
 	if (app && !APP_KEYWORDS.includes(app)) {
 		const exe = resolveToCwd(app, session.cwd);
@@ -106,7 +108,7 @@ export function selectBrowserKind(
 		if (relayKind) return relayKind;
 	}
 	const configuredCdpUrl = cfgBrowserCdpUrl.get(session.settings)?.trim();
-	if (configuredCdpUrl) return { kind: "connected", cdpUrl: configuredCdpUrl.replace(/\/+$/, "") };
+	if (configuredCdpUrl) return { kind: "connected", cdpUrl: normalizeConnectedCdpUrl(configuredCdpUrl) };
 	// Tern and cmux show the tab beside the omp drawn in that terminal. An omp started from that
 	// session's commands inherited the pane env, and its tabs would float over the other session's
 	// work. A subagent has no pane either (its tabs would pile over the parent's), so it skips both
@@ -136,8 +138,14 @@ export async function resolveBrowserKind(
 	const kind = selectBrowserKind(params, session, env);
 	if (kind.kind === "relay") return resolveRelayEndpoint(kind);
 	// A running relay's URL as `app` drives that relay (one runs per Chrome profile with the
-	// extension), not a bare CDP attach; PI_BROWSER_RELAY=0 leaves it a browser to attach to.
-	if (kind.kind === "connected" && params.app !== undefined && URL_SCHEME.test(params.app)) {
+	// extension), not a bare CDP attach; PI_BROWSER_RELAY=0 leaves it a browser to attach to. A browser websocket
+	// (`ws://…/devtools/browser/<id>`) names a browser to attach to, never a relay.
+	if (
+		kind.kind === "connected" &&
+		params.app !== undefined &&
+		URL_SCHEME.test(params.app) &&
+		!isCdpWebSocketUrl(kind.cdpUrl)
+	) {
 		// The endpoint as discovery spells it, so `localhost:<port>` names the same browser as `targets()` and `relay`.
 		const endpoint = await relayEndpointFor(kind.cdpUrl, cfgBrowserRelayUrl.get(session.settings));
 		const relay = endpoint && selectRelayKind({ settingEnabled: true, url: endpoint }, env);

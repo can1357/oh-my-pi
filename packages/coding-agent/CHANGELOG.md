@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added attaching the browser tool to a `ws://` or `wss://` browser websocket (`app` or `browser.cdpUrl`), as Chrome's and Edge's built-in remote debugging exposes without `/json` routes ([#22065](https://github.com/can1357/oh-my-pi/pull/22065) by [@Xytronix](https://github.com/Xytronix))
+
+### Changed
+
+- Browser results and errors no longer show credentials from a CDP endpoint's URL: user info, query and unknown path segments are left out ([#22065](https://github.com/can1357/oh-my-pi/pull/22065) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
