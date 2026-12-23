@@ -17,6 +17,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { isWaitingOnOwnWork } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { BROWSER_LIVE_VIEW_EVENT_CHANNEL } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/live-view";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMessage } from "../../helpers/tcodingagen17";
@@ -195,10 +196,12 @@ function createContext(overrides: ContextOptions = {}) {
 		adoptArtifactManager: vi.fn(),
 	} as unknown as SessionManager;
 	const eventBus = new EventBus();
+	const subagentEventBus = new EventBus();
 	const ctx = {
 		session,
 		sessionManager,
 		eventBus,
+		subagentEventBus,
 		settings: Settings.isolated({ "task.enableLsp": true }),
 		showStatus: vi.fn(),
 		showWarning: vi.fn(),
@@ -209,6 +212,7 @@ function createContext(overrides: ContextOptions = {}) {
 	const fork = vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(cloneManager);
 	return {
 		eventBus,
+		subagentEventBus,
 		tempDir,
 		parentFile,
 		parentArtifactsDir,
@@ -556,6 +560,17 @@ describe("TanCommandController", () => {
 		}
 		expect((await result).text).toBe("done");
 		expect(observers.getSession(tan.harness.agentId!)?.status).toBe("completed");
+	});
+
+	// Regression: the clone got a private bus, so a live view link from its cloud browser tab reached nobody.
+	it("lets the clone's session reach the UI listening on the bus subagents share", async () => {
+		const tan = await dispatch("sign in and read the invoice");
+		const shown: unknown[] = [];
+		tan.harness.subagentEventBus.on(BROWSER_LIVE_VIEW_EVENT_CHANNEL, data => shown.push(data));
+		await tan.run();
+		const link = { tab: "main", vendor: "Steel", session: "sess-1", url: "https://live.example/tan" };
+		tan.created()?.subagentEventBus?.emit(BROWSER_LIVE_VIEW_EVENT_CHANNEL, link);
+		expect(shown).toEqual([link]);
 	});
 
 	// Regression: a finished tan never wrote `<id>.md`, so `agent://<id>` showed its progress

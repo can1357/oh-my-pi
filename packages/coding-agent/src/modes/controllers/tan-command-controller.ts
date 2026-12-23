@@ -324,6 +324,8 @@ export class TanCommandController {
 								parentAgentId: ownerId,
 								// The clone's own spawns join the owner's subagent tree, as their transcripts nest in it.
 								rootSessionId: parentLocalSessionId,
+								// The UI listens here for what the clone and its spawns show the user, such as a live view link.
+								subagentEventBus,
 								agentRegistry,
 								disableExtensionDiscovery: true,
 								// `[]` is truthy and would make the child pick bindPreparedExtensions([])
