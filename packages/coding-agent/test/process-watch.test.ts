@@ -150,6 +150,25 @@ describe("ProcessWatch", () => {
 		expect(judge.requests).toHaveLength(2);
 	});
 
+	it("keeps the repeat interval fixed on a long run, sharing each ask between jobs started moments apart", async () => {
+		jobs = [job("bg1", "bun run train")];
+		start();
+		await advance(2);
+		jobs = [...jobs, job("bg2", "bun run dev")];
+		watch.poke();
+		await advance(8);
+
+		const lookAges: number[] = [];
+		for (let age = 20; age <= 36_000; age += 10) {
+			const before = judge.requests.length;
+			await advance(10);
+			if (judge.requests.length > before) lookAges.push(age);
+		}
+		const repeats = Array.from({ length: 19 }, (_, i) => 960 + 1800 * (i + 1));
+		expect(lookAges).toEqual([30, 60, 120, 240, 480, 960, ...repeats]);
+		expect(judge.requests).toHaveLength(25);
+	});
+
 	it("tells the agent once, at the next turn boundary, about a job judged stalled above the threshold", async () => {
 		jobs = [job("bg1", "npm install", "fetching metadata\nretrying registry"), job("bg2", "bun test", "12 pass")];
 		judge.answer = id => (id === "bg1" ? { stalled: 0.7, progressing: 0.3 } : { progressing: 0.9, stalled: 0.1 });

@@ -16,7 +16,7 @@
  * reach `async.processWatch.threshold` are handed to the host as one notice,
  * which the session delivers at the agent's next turn boundary (ending a
  * `wait`), never by starting a turn between runs. There is no counter: a job
- * that stays stuck is told again at its next look, each further apart.
+ * that stays stuck is told again at its next look.
  * Nothing here stops a job, and a judge that is unavailable, times out or
  * errors changes nothing.
  *
@@ -54,8 +54,9 @@ const FLAGGED = ["stalled", "failing", "ready"] as const satisfies readonly Proc
 type FlaggedVerdict = (typeof FLAGGED)[number];
 
 /**
- * A look due within this share of a job's age counts as come at a check, so
- * two jobs that started moments apart share one judgment rather than two.
+ * A look due within this share of the gap since the look before it counts as
+ * come at a check, so two jobs that started moments apart share one judgment
+ * rather than two.
  */
 const DUE_SLACK = 0.1;
 
@@ -159,11 +160,11 @@ export class ProcessWatch {
 		return jobs;
 	}
 
-	/** Age, in ms, at which a job's next look is due. */
-	#dueMs(jobId: string): number {
+	/** Age, in ms, at which a job's look number `n` (from 0) is due; 0 before the first. */
+	#dueMs(n: number): number {
+		if (n < 0) return 0;
 		const schedule = cfgAsyncProcessWatchSchedule.get(this.#host.settings);
 		const every = cfgAsyncProcessWatchEverySeconds.get(this.#host.settings);
-		const n = this.#looks.get(jobId) ?? 0;
 		const last = schedule[schedule.length - 1] ?? 0;
 		const seconds = n < schedule.length ? schedule[n]! : last + every * (n - schedule.length + 1);
 		return seconds * 1000;
@@ -173,7 +174,9 @@ export class ProcessWatch {
 	#untilDue(jobs: readonly AsyncJob[]): number {
 		const now = Date.now();
 		let wait = Number.POSITIVE_INFINITY;
-		for (const job of jobs) wait = Math.min(wait, this.#dueMs(job.id) - (now - job.startTime));
+		for (const job of jobs) {
+			wait = Math.min(wait, this.#dueMs(this.#looks.get(job.id) ?? 0) - (now - job.startTime));
+		}
 		return wait;
 	}
 
@@ -181,9 +184,14 @@ export class ProcessWatch {
 	#advance(jobs: readonly AsyncJob[]): void {
 		const now = Date.now();
 		for (const job of jobs) {
-			while (this.#dueMs(job.id) * (1 - DUE_SLACK) <= now - job.startTime) {
-				this.#looks.set(job.id, (this.#looks.get(job.id) ?? 0) + 1);
+			let n = this.#looks.get(job.id) ?? 0;
+			let previous = this.#dueMs(n - 1);
+			let due = this.#dueMs(n);
+			while (due - (due - previous) * DUE_SLACK <= now - job.startTime) {
+				previous = due;
+				due = this.#dueMs(++n);
 			}
+			this.#looks.set(job.id, n);
 		}
 	}
 
