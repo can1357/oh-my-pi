@@ -499,6 +499,11 @@ export interface ModelUsageHealthOptions {
 
 /** Options controlling model, base URL, cancellation, and forced OAuth refresh in KeysApi.get. */
 export type AuthApiKeyOptions = {
+	/**
+	 * No request is behind this per-account lookup ({@link OAuthApi.accessAll}, {@link OAuthApi.accessById}): a login
+	 * that refreshes only on use resolves with the token it has, and fails once that expired.
+	 */
+	background?: boolean;
 	baseUrl?: string;
 	modelId?: string;
 	/**

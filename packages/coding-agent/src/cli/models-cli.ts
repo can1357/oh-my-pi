@@ -263,6 +263,10 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
 		modelRegistry.clearSourceRegistrations(new Set(activeSources));
 		for (const { name, config, sourceId } of runtime.pendingProviderRegistrations) {
 			modelRegistry.registerProvider(name, config, sourceId);
+			// An explicit refresh uses the login, so models that need a key to list can be listed again.
+			if (action === "refresh" && (await modelRegistry.hasIdleLogin(name))) {
+				await modelRegistry.getApiKeyWithCredentialForProvider(name).catch(() => undefined);
+			}
 		}
 		runtime.pendingProviderRegistrations = [];
 		// Discover runtime (extension) provider catalogs now that they are registered.

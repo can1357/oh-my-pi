@@ -4,7 +4,12 @@ import type { ApiKeyResolver, CredentialSource, FetchImpl, ResolvedApiKey, Usage
 import { type AuthApiKeyOptions, type AuthPeekOptions, oauthAccountKey } from "@oh-my-pi/pi-ai/auth-storage";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { getProviderHooks, type ProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
-import { registerOAuthProvider, unregisterOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import {
+	refreshesOnUseOnly,
+	registerOAuthProvider,
+	unregisterOAuthProvider,
+	unregisterOAuthProviders,
+} from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
@@ -1327,6 +1332,8 @@ export class ModelRegistry {
 	async #probeEndpointType(provider: string, target: EndpointProbeTarget): Promise<boolean> {
 		try {
 			const headers: Record<string, string> = { ...(await resolveConfigHeaders(target.headers)) };
+			// Without a token the endpoint may answer 401, which would be cached as undetected.
+			if (await this.hasIdleLogin(provider)) return false;
 			const apiKey = await this.getApiKeyForProvider(provider);
 			if (isDiscoveryBearerApiKey(apiKey)) headers.Authorization = `Bearer ${apiKey}`;
 			const detection = await probeEndpointType(this.#discoveryFetch(provider), target.baseUrl, headers);
@@ -4278,6 +4285,8 @@ export class ModelRegistry {
 		if (oauthCredentials.length === 0) {
 			return peekedKey;
 		}
+		// An idle login is listed from the cache (see #discoveryStrategy), whose row the expired token still names.
+		if (await this.hasIdleLogin(providerId)) return this.#peekApiKeyForProvider(providerId, { includeExpired: true });
 		// Authoritative providers prune bundled models only when their manager is
 		// actually constructed, which needs an authenticated key. A fresh cache does
 		// not let us skip the refresh here: with an expired OAuth token peekedKey is
@@ -4565,6 +4574,21 @@ export class ModelRegistry {
 		return false;
 	}
 
+	/**
+	 * An idle login has no token to list with, and a keyless answer would replace the models its account listed, so its
+	 * provider is read from the cache. An extension's own listing still runs when nothing is cached.
+	 */
+	async #discoveryStrategy(
+		options: ModelManagerOptions<Api>,
+		strategy: ModelRefreshStrategy,
+	): Promise<ModelRefreshStrategy> {
+		const { providerId, cacheProviderId = providerId } = options;
+		if (strategy === "offline" || !(await this.hasIdleLogin(providerId))) return strategy;
+		if (this.#runtimeModelManagers.get(providerId)?.options !== options) return "offline";
+		const cache = readModelCache<Api>(cacheProviderId, DEFAULT_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
+		return cache?.models.length ? "offline" : strategy;
+	}
+
 	async #discoverWithModelManager(
 		options: ModelManagerOptions<Api>,
 		strategy: ModelRefreshStrategy,
@@ -4574,6 +4598,7 @@ export class ModelRegistry {
 		const runtimeManager = startup ? this.#runtimeModelManagers.get(options.providerId)?.options : undefined;
 		let failure: string | undefined;
 		try {
+			strategy = await this.#discoveryStrategy(options, strategy);
 			const result = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, signal =>
 				resolveProviderModels({ ...options, cacheDbPath: this.#cacheDbPath }, strategy, snapshots, signal),
 			);
@@ -5834,6 +5859,10 @@ export class ModelRegistry {
 	 * `authStorage.keys.get`); request paths use
 	 * {@link getApiKeyWithCredentialForProvider}, which surfaces it.
 	 *
+	 * No request is behind this lookup, so a login that refreshes only on use
+	 * resolves with the token it has, or `undefined` while it is idle
+	 * ({@link hasIdleLogin}).
+	 *
 	 * `options.forceRefresh` re-mints the session-sticky OAuth token even when
 	 * the cached copy still looks valid. `options.signal` is threaded into any
 	 * broker-bound refresh.
@@ -5843,12 +5872,21 @@ export class ModelRegistry {
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
 	): Promise<string | undefined> {
+		if (refreshesOnUseOnly(provider)) {
+			return this.#isProviderDisabled(provider) ? undefined : this.#peekApiKeyForProvider(provider);
+		}
 		try {
 			return (await this.getApiKeyWithCredentialForProvider(provider, sessionId, options))?.apiKey;
 		} catch (error) {
 			if (error instanceof OAuthRefreshUnavailableError) return undefined;
 			throw error;
 		}
+	}
+
+	/** Whether `provider` is signed in with a login that refreshes only on use and has no unexpired token now. */
+	async hasIdleLogin(provider: string): Promise<boolean> {
+		if (!refreshesOnUseOnly(provider) || this.#isProviderDisabled(provider)) return false;
+		return this.authStorage.credentials.hasOAuth(provider) && !(await this.#peekApiKeyForProvider(provider));
 	}
 
 	/**

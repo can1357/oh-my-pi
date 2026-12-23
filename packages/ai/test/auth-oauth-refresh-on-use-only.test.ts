@@ -203,3 +203,21 @@ test("a health check refreshes a login that refreshes only on use only for a com
 	expect(probed).toEqual(["fresh-pooled"]);
 	expect(probeable?.completion).toEqual({ ok: true });
 });
+
+test("an account lookup with no request behind it leaves an expired on-use-only account alone", async () => {
+	const storage = await openStorage();
+	for (const provider of [ON_USE, EAGER]) {
+		await storage.credentials.set(provider, [
+			login("live", Date.now() + HOUR_MS),
+			login("idle", Date.now() - HOUR_MS),
+		]);
+	}
+	const tokens = async (provider: string, background: boolean) =>
+		(await storage.oauth.accessAll(provider, { background })).map(access => access.ok && access.accessToken);
+
+	expect(await tokens(ON_USE, true)).toEqual(["stale-live", false]);
+	expect(exchanges).toEqual([]);
+	expect(await tokens(EAGER, true)).toEqual(["stale-live", "fresh-idle"]);
+	expect(await tokens(ON_USE, false)).toEqual(["stale-live", "fresh-idle"]);
+	expect(exchanges).toEqual([`${EAGER}:idle`, `${ON_USE}:idle`]);
+});

@@ -127,7 +127,7 @@ export async function resolveOAuthDiscoveryAccounts(
 	provider: string,
 	resolvedKey: string,
 ): Promise<OAuthDiscoveryAccount[] | null> {
-	const accesses = await authStorage.oauth.accessAll(provider);
+	const accesses = await authStorage.oauth.accessAll(provider, { background: true });
 	const accounts: OAuthDiscoveryAccount[] = [];
 	for (const access of accesses) {
 		if (!access.ok) return null;

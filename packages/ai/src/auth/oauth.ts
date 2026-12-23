@@ -2,7 +2,7 @@ import { providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getProviderDefinition, PASTE_CODE_LOGIN_PROVIDERS } from "../registry";
-import { assertProviderEnabled, getOAuthProvider, loginRiskWarning } from "../registry/oauth";
+import { assertProviderEnabled, getOAuthProvider, loginRiskWarning, refreshesOnUseOnly } from "../registry/oauth";
 import type { OAuthProviderId } from "../registry/oauth/types";
 import { type CredentialBlocks, providerTypeKey } from "./blocks";
 import type { SessionAffinity } from "./affinity";
@@ -232,14 +232,20 @@ export class OAuthAccounts implements OAuthApi {
 				index = this.#deps.pool.entries(provider).findIndex(entry => entry.id === selection.credentialId);
 				if (index === -1) throw new Error(`OAuth credential ${selection.credentialId} was removed during refresh`);
 			}
-			const resolved = await this.#deps.selector.tryOAuth(
-				provider,
-				{ credential: selection.credential, index },
-				providerKey,
-				undefined,
-				options,
-				{ checkUsage: false, allowBlocked: true, allowFallback: false },
-			);
+			const { credential: held } = selection;
+			const resolved =
+				options?.background && refreshesOnUseOnly(provider)
+					? held.expires > Date.now()
+						? { credential: held, apiKey: getOAuthProvider(provider)?.getApiKey?.(held) ?? held.access }
+						: undefined
+					: await this.#deps.selector.tryOAuth(
+							provider,
+							{ credential: held, index },
+							providerKey,
+							undefined,
+							options,
+							{ checkUsage: false, allowBlocked: true, allowFallback: false },
+						);
 			if (!resolved) {
 				return {
 					ok: false,
