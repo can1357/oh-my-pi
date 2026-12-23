@@ -122,6 +122,7 @@ Fallback limitations:
 
 - Providers are ordered by priority descending.
 - Dedup is first-wins: first encountered rule name is kept; later same-name items are marked `_shadowed` in `all` and excluded from `items`.
+- Exception: a user-level `gate: before` rule with a `command` keeps its name. A project rule with the same name is shadowed whatever its priority; another user-level rule still replaces it by the order above.
 
 Effective rule provider order is currently:
 

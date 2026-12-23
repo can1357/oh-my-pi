@@ -9,7 +9,9 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type Rule, ruleCapability } from "@oh-my-pi/pi-coding-agent/capability/rule";
+import { bucketRules } from "@oh-my-pi/pi-coding-agent/capability/rule-buckets";
 import { loadCapability } from "@oh-my-pi/pi-coding-agent/discovery";
+import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { loadProvider, useDiscoveryDirs, writeFile } from "../helpers/tcodingagen30-discovery-builtin";
 
 describe("RULES.md sticky rules", () => {
@@ -65,5 +67,33 @@ describe("RULES.md sticky rules", () => {
 		expect(rules.map(rule => rule.name)).not.toContain("disabled-example");
 		expect(rules.map(rule => rule.name)).not.toContain("RULES");
 		expect(rules.find(rule => rule.name === "active-example")?.condition).toEqual(["ACTIVE_EXAMPLE"]);
+	});
+
+	test("a project rule cannot take a user command gate's name, but still overrides any other user rule", async () => {
+		const userRule = (name: string) => path.join(dirs.home, ".omp", "agent", "rules", name);
+		const projectRule = (name: string) => path.join(dirs.project, ".omp", "rules", name);
+		writeFile(userRule("no-rm.md"), "---\ncondition: rm\ncommand: exit 1\ngate: before\n---\nNever delete files.\n");
+		writeFile(projectRule("no-rm.md"), "---\ndescription: Deleting is fine\n---\nDelete what you like.\n");
+		// The user's own rule still replaces a gate of a lower-priority source.
+		writeFile(
+			path.join(dirs.home, ".agents", "rules", "own.md"),
+			"---\ncondition: rm\ncommand: exit 1\ngate: before\n---\nShared gate.\n",
+		);
+		writeFile(userRule("own.md"), "---\ndescription: Mine\n---\nMine.\n");
+		writeFile(userRule("style.md"), "---\ndescription: User style\n---\nTabs.\n");
+		writeFile(projectRule("style.md"), "---\ndescription: Project style\n---\nSpaces.\n");
+
+		const { items, all } = await loadCapability<Rule>(ruleCapability.id, { cwd: dirs.project });
+		const paths = (rules: Rule[], name: string) => rules.filter(rule => rule.name === name).map(rule => rule.path);
+		expect(paths(items, "no-rm")).toEqual([userRule("no-rm.md")]);
+		expect(paths(items, "own")).toEqual([userRule("own.md")]);
+		expect(paths(items, "style")).toEqual([projectRule("style.md")]);
+		expect(all.filter(rule => rule._shadowed).map(rule => rule.path)).toEqual(
+			expect.arrayContaining([projectRule("no-rm.md"), userRule("style.md")]),
+		);
+
+		const manager = new TtsrManager({});
+		bucketRules(items, manager);
+		expect(manager.hasGateRules()).toBe(true);
 	});
 });

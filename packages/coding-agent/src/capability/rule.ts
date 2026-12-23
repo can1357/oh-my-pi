@@ -471,6 +471,8 @@ export const ruleCapability = defineCapability<Rule>({
 	displayName: "Rules",
 	description: "Project-specific rules and constraints (Cursor MDC, Windsurf, Cline formats)",
 	key: rule => rule.name,
+	// A project may override a user's rule by name, but not take away a check only the user can define.
+	projectMayReplace: rule => rule.gate !== "before" || rule.command === undefined,
 	toExtensionId: rule => `rule:${rule.name}`,
 	validate: rule => {
 		if (!rule.name) return "Missing rule name";
