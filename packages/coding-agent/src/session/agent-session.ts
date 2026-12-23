@@ -17365,6 +17365,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					epoch: this.sentFormEpochFor(targetModel),
 					body: effective as Record<string, unknown>,
 					role,
+					reasoningStable:
+						targetModel.api !== "anthropic-messages" &&
+						targetModel.compat !== undefined &&
+						"supportsConfigurationUpdate" in targetModel.compat &&
+						targetModel.compat.supportsConfigurationUpdate === true &&
+						targetModel.reasoningMode !== "pro",
 				});
 			}
 			return replacement;
