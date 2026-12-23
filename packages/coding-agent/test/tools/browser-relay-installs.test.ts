@@ -274,6 +274,25 @@ describe("Chrome native host install", () => {
 		});
 	}
 
+	it("refreshes the other browsers' manifests when one cannot be updated, and reports that one", async () => {
+		const options = {
+			platform: "darwin" as const,
+			home: home.path(),
+			dir: home.join(".omp/browser-relay"),
+			command: [process.execPath],
+		};
+		await writeRelayNativeHost([], options);
+		const support = home.join("Library/Application Support");
+		const chrome = path.join(support, "Google/Chrome/NativeMessagingHosts", MANIFEST);
+		const brave = path.join(support, "BraveSoftware/Brave-Browser/NativeMessagingHosts", MANIFEST);
+		await fs.rm(brave);
+		await fs.mkdir(brave);
+
+		const id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+		expect((await refreshRelayNativeHost([id], options)).map(failure => failure.manifest)).toEqual([brave]);
+		expect((await Bun.file(chrome).json()).allowed_origins).toEqual([`chrome-extension://${id}/`]);
+	});
+
 	// Root ignores directory permissions, so the unwritable location cannot be staged.
 	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		"registers the other browsers when one browser's location cannot be written, and fails only when none can",
