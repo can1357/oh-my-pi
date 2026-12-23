@@ -82,8 +82,9 @@ const TEXT_FORM: Partial<Record<ChartSpec["kind"], true>> = {
 export function textChartProps(spec: ChartSpec, theme: Theme): TspChartProps | undefined {
 	const { kind, series, categories, x } = spec;
 	if (!TEXT_FORM[kind] || series.length > TEXT_SERIES) return undefined;
-	// Shares of each bar's own total, a stated whole the parts do not fill, and columns or rows shaded on scales of
-	// their own would turn into raw lengths on one scale.
+	// A stack's shares of its own total, a stated whole its parts do not fill, and columns or rows shaded on scales of
+	// their own would turn into raw lengths on one scale; a histogram's shares would replace the table's counts with
+	// percentages no line explains.
 	if (
 		spec.normalized ||
 		(kind === "stacked" && spec.whole) ||
