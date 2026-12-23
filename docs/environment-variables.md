@@ -50,6 +50,7 @@ Plain provider credential names come from `env` entries in `packages/catalog/src
 | `CEREBRAS_API_KEY`                    | Cerebras auth                                      | Using Cerebras models                                          |                                                                                                                                              |
 | `FIREWORKS_API_KEY`                   | Fireworks auth                                     | Using Fireworks models                                         |                                                                                                                                              |
 | `FIREPASS_API_KEY`                    | Fire Pass auth                                     | Using Fire Pass models                                         |                                                                                                                                              |
+| `FIREWORKS_NEXUS_API_KEY`             | Fireworks Nexus auth                               | Using `fireworks-nexus` models                                 | `/login fireworks-nexus` signs in through the browser instead (keys expire after 7 days)                                                     |
 | `TOGETHER_API_KEY`                    | Together auth                                      | Using `together` provider                                      |                                                                                                                                              |
 | `MODULAR_API_KEY`                     | Modular auth                                       | Using `modular` provider                                       | Also configured via the interactive API-key login (`/login modular`)                                                                         |
 | `ABLITERATION_API_KEY` / `ABLIT_KEY`  | Abliteration auth                                  | Using `abliteration` provider                                  | `ABLITERATION_API_KEY` wins                                                                                                                  |
@@ -672,7 +673,7 @@ These affect where coding-agent stores data and which process-local settings ove
 
 ### Set for session commands
 
-Every command omp runs for a session receives the current session identity: `bash` tool calls (foreground, background, PTY, ACP client terminal, and `name`-launched services), eval `sh()`, user `!` commands, `/loop` conditions, and autoresearch runs. `bash` tool calls also receive the id of the tool call running them:
+Every command omp runs for a session receives the current session identity: `bash` tool calls (foreground, background, PTY, and `name`-launched services), eval `sh()`, user `!` commands, `/loop` conditions, and autoresearch runs. `bash` tool calls also receive the id of the tool call running them:
 
 | Variable          | Value                                                                                      |
 | ----------------- | ------------------------------------------------------------------------------------------ |

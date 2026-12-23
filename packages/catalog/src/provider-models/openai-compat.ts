@@ -73,6 +73,7 @@ import { isXiaomiTokenPlanKey } from "../wire/xiaomi-token-plan";
 import { type AdvertisedReasoning, stripBorrowedEffortCompat, withAdvertisedEfforts } from "./advertised-reasoning";
 import { bedrockRuntimeReference } from "./amazon-bedrock";
 import { bedrockFoundationName, bedrockProfileName } from "./bedrock-profiles";
+import { ollamaJudgeSpec } from "./ollama";
 import { createBundledReferenceMap, createReferenceResolver, toModelSpec } from "./bundled-references";
 import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
 import { readCatalogCopy, writeCatalogCopy } from "./catalog-copy";
@@ -436,11 +437,17 @@ function buildAnthropicDiscoveryHeaders(apiKey: string, baseUrl: string): Record
 	};
 }
 
+/** Input modalities from a `/v1/models` row's `capabilities`. */
+function anthropicInputCapabilities(capabilities: unknown): ("text" | "image")[] {
+	const imageInput = isRecord(capabilities) ? capabilities.image_input : undefined;
+	return isRecord(imageInput) && imageInput.supported === true ? ["text", "image"] : ["text"];
+}
+
 function buildAnthropicReferenceMap(
 	modelsDevModels: readonly ModelSpec<"anthropic-messages">[],
 ): Map<string, ModelSpec<"anthropic-messages">> {
 	const merged = new Map(modelsDevModels.map(model => [model.id, model]));
-	// /v1/models carries no token limits: bundled metadata stays canonical; models.dev fills new ids.
+	// Bundled metadata stays canonical; models.dev fills new ids.
 	for (const model of getBundledModels("anthropic")) {
 		if (model.api === "anthropic-messages") merged.set(model.id, toModelSpec(model as Model<"anthropic-messages">));
 	}
@@ -550,11 +557,14 @@ function normalizeOllamaBaseUrl(baseUrl?: string): string {
 	return toAnthropicDiscoveryBaseUrl(normalizeAnthropicBaseUrl(baseUrl, "http://127.0.0.1:11434"));
 }
 
+/** A local Ollama row: a chat model, or a decision model served as a judge. */
+type OllamaModelSpec = ModelSpec<"openai-responses"> | ModelSpec<"ollama-systemone">;
+
 async function fetchOllamaNativeModels(
 	baseUrl: string,
 	resolveMetadata: (modelId: string) => Promise<OllamaResolvedMetadata>,
 	fetchImpl: FetchImpl = discoveryFetch(),
-): Promise<ModelSpec<"openai-responses">[] | null> {
+): Promise<OllamaModelSpec[] | null> {
 	let response: Response;
 	try {
 		response = await fetchImpl(`${withoutV1Suffix(baseUrl)}/api/tags`, {
@@ -567,11 +577,11 @@ async function fetchOllamaNativeModels(
 	if (!response.ok) return null;
 	const payload = (await response.json()) as { models?: Array<{ name?: string; model?: string }> };
 	const resolved = await Promise.all(
-		(payload.models ?? []).map(async (entry): Promise<ModelSpec<"openai-responses"> | null> => {
+		(payload.models ?? []).map(async (entry): Promise<OllamaModelSpec | null> => {
 			const id = entry.model ?? entry.name;
 			if (!id) return null;
 			const metadata = await resolveMetadata(id);
-			return {
+			const model: ModelSpec<"openai-responses"> = {
 				id,
 				name: entry.name ?? id,
 				api: "openai-responses",
@@ -583,10 +593,11 @@ async function fetchOllamaNativeModels(
 				contextWindow: metadata.contextWindow,
 				maxTokens: metadata.maxTokens,
 			};
+			return metadata.capabilities?.includes("decision") ? ollamaJudgeSpec(model, withoutV1Suffix(baseUrl)) : model;
 		}),
 	);
 	return resolved
-		.filter((m): m is ModelSpec<"openai-responses"> => m !== null)
+		.filter((m): m is OllamaModelSpec => m !== null)
 		.sort((left, right) => left.id.localeCompare(right.id));
 }
 
@@ -1812,6 +1823,121 @@ export function firepassModelManagerOptions(_config?: ProviderConfig): ModelMana
 	return { providerId: "firepass" };
 }
 
+/** `/v1/serverless/models` prices a row per SKU, in USD per 1M tokens; undefined when the row lists no token price. */
+function fireworksSkuCost(pricing: unknown): TokenCost | undefined {
+	if (!Array.isArray(pricing)) return undefined;
+	const cost: TokenCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	for (const price of pricing) {
+		if (!isRecord(price)) continue;
+		const amount = toNumber(price.amount) ?? 0;
+		if (price.sku === "LLM input tokens (uncached)") cost.input = amount;
+		else if (price.sku === "LLM input tokens (cached)") cost.cacheRead = amount;
+		else if (price.sku === "LLM output tokens") cost.output = amount;
+	}
+	return cost.input > 0 || cost.output > 0 ? cost : undefined;
+}
+
+/** Id suffix of each Nexus serving lane → its label. Lane rows reuse the base model's display name. */
+const FIREWORKS_NEXUS_LANES: Readonly<Record<string, string>> = {
+	ultrafast: "Ultrafast",
+	fast: "Fast",
+	flex: "Flex",
+	us: "US",
+};
+
+/**
+ * The models the key's plan may call (Pro/Team: the `auto` router; Ultra/Enterprise:
+ * open models and their serving lanes too). A lane with its own router id is its own
+ * model; Priority is a request flag, so its row folds into the row sharing its id.
+ */
+async function fetchFireworksNexusModels(
+	baseUrl: string,
+	apiKey: string,
+	referenceFor: (id: string) => ModelSpec<"openai-completions"> | undefined,
+	fetch: FetchImpl | undefined,
+): Promise<ModelSpec<"openai-completions">[] | null> {
+	const origin = URL.parse(baseUrl)?.origin;
+	if (!origin) return null;
+	const priority = new Map<string, { model: ModelSpec<"openai-completions">; cost: TokenCost | undefined }>();
+	const models = await fetchOpenAICompatibleModels({
+		api: "openai-completions",
+		provider: "fireworks-nexus",
+		baseUrl: `${origin}/v1/serverless`,
+		apiKey,
+		fetch,
+		mapModel: (entry: OpenAICompatibleModelRecord & Record<string, unknown>, defaults) => {
+			// Nexus plans get 403 on the spot lanes (`spot`, `flex-spot`).
+			if (typeof entry.serverless_mode === "string" && entry.serverless_mode.endsWith("spot")) return null;
+			// Embedding, rerank and media rows cannot run on `/chat/completions`.
+			if (Array.isArray(entry.output_modalities) && !entry.output_modalities.includes("text")) return null;
+			const wireId = typeof entry.usage_identifier === "string" ? entry.usage_identifier : defaults.id;
+			const id = toFireworksPublicModelId(wireId);
+			if (isExcludedModel("fireworks-nexus", id)) return null;
+
+			const suffix = id.slice(id.lastIndexOf("-") + 1);
+			const lane = Object.hasOwn(FIREWORKS_NEXUS_LANES, suffix) ? FIREWORKS_NEXUS_LANES[suffix] : undefined;
+			const reference = referenceFor(id) ?? (lane ? referenceFor(id.slice(0, -suffix.length - 1)) : undefined);
+			const name = toModelName(entry.display_name, reference?.name ?? id);
+			const cost = fireworksSkuCost(entry.pricing);
+			const model: ModelSpec<"openai-completions"> = {
+				...defaults,
+				id,
+				...(wireId !== id && { requestModelId: wireId }),
+				name: lane && !name.endsWith(lane) && !name.endsWith(`(${lane})`) ? `${name} (${lane})` : name,
+				baseUrl,
+				// The list has no reasoning bit; an unknown model must not get a made-up effort ladder.
+				reasoning: reference?.reasoning ?? false,
+				input: Array.isArray(entry.input_modalities)
+					? entry.input_modalities.includes("image")
+						? ["text", "image"]
+						: ["text"]
+					: (reference?.input ?? defaults.input),
+				cost: cost ?? reference?.cost ?? defaults.cost,
+				contextWindow: toPositiveNumber(entry.context_length, reference?.contextWindow ?? null),
+				maxTokens: reference?.maxTokens ?? null,
+				...(reference?.tokenizer && { tokenizer: reference.tokenizer }),
+				...(toBoolean(entry.supports_tools) === false && { supportsTools: false }),
+			};
+			if (entry.service_tier !== "priority") return model;
+			priority.set(id, { model, cost });
+			return null;
+		},
+	});
+	if (!models) return null;
+	for (const model of models) {
+		const lane = priority.get(model.id);
+		if (!lane) continue;
+		priority.delete(model.id);
+		model.serviceTiers = ["priority"];
+		if (lane.cost && model.cost.input > 0) {
+			model.serviceTierCost = { priority: lane.cost.input / model.cost.input };
+		}
+	}
+	// A model served on Priority alone is already listed at its Priority price.
+	for (const { model } of priority.values()) models.push({ ...model, serviceTiers: ["priority"] });
+	return models;
+}
+
+export function fireworksNexusModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
+	const baseUrl = config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("fireworks-nexus")!;
+	const staticModels = seedModels<"openai-completions">("fireworks-nexus");
+	const referenceFor = createReferenceResolver(() => {
+		const references = createBundledReferenceMap<"openai-completions">("fireworks");
+		for (const seed of staticModels) references.set(seed.id, seed);
+		return references;
+	});
+	return {
+		providerId: "fireworks-nexus",
+		staticModels,
+		dynamicModelsAuthoritative: true,
+		cacheProviderId: resolveModelCacheProviderId("fireworks-nexus", { apiKey, baseUrl }),
+		...(apiKey && {
+			fetchDynamicModels: () => fetchFireworksNexusModels(baseUrl, apiKey, referenceFor, config?.fetch),
+		}),
+	};
+}
+
 const CLINEPASS_FALLBACK_CONTEXT_WINDOW = 128_000;
 const CLINEPASS_FALLBACK_MAX_TOKENS = 8_192;
 
@@ -2323,7 +2449,9 @@ export function opencodeGoModelManagerOptions(config?: ProviderConfig): ModelMan
 	return openCodeModelManagerOptions("opencode-go", config);
 }
 
-export function ollamaModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-responses"> {
+export function ollamaModelManagerOptions(
+	config?: ProviderConfig,
+): ModelManagerOptions<"openai-responses" | "ollama-systemone"> {
 	const apiKey = config?.apiKey;
 	const baseUrl = normalizeOllamaBaseUrl(config?.baseUrl);
 	const references = createBundledReferenceMap<"openai-responses">("ollama");
@@ -2350,8 +2478,8 @@ export function ollamaModelManagerOptions(config?: ProviderConfig): ModelManager
 				fetch: config?.fetch,
 			});
 			if (openAiCompatible && openAiCompatible.length > 0) {
-				await Promise.all(
-					openAiCompatible.map(async model => {
+				return Promise.all(
+					openAiCompatible.map(async (model): Promise<OllamaModelSpec> => {
 						const metadata = await resolveMetadata(model.id);
 						model.contextWindow = metadata.contextWindow;
 						if (metadata.reasoning !== undefined) {
@@ -2360,9 +2488,11 @@ export function ollamaModelManagerOptions(config?: ProviderConfig): ModelManager
 							model.thinking = undefined;
 						}
 						if (metadata.input) model.input = metadata.input;
+						return metadata.capabilities?.includes("decision")
+							? ollamaJudgeSpec(model, withoutV1Suffix(baseUrl))
+							: model;
 					}),
 				);
-				return openAiCompatible;
 			}
 			const nativeFallback = await fetchOllamaNativeModels(baseUrl, resolveMetadata, config?.fetch);
 			return nativeFallback && nativeFallback.length > 0 ? nativeFallback : openAiCompatible;
@@ -5034,19 +5164,31 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 					.then(payload => mapAnthropicModelsDev(payload, baseUrl))
 					.catch(() => []);
 				const references = buildAnthropicReferenceMap(modelsDevModels);
+				const bundledIds = new Set(getBundledModels("anthropic").map(model => model.id));
 				return fetchOpenAICompatibleModels({
 					api: "anthropic-messages",
 					provider: "anthropic",
 					baseUrl: discoveryBaseUrl,
 					headers: buildAnthropicDiscoveryHeaders(apiKey, discoveryBaseUrl),
-					mapModel: (entry, defaults) => ({
-						...(references.get(defaults.id) ?? defaults),
-						id: defaults.id,
-						name: typeof entry.display_name === "string" ? entry.display_name : defaults.name,
-						api: "anthropic-messages",
-						provider: "anthropic",
-						baseUrl,
-					}),
+					mapModel: (entry, defaults) => {
+						// A model released after this build has no reference row, or a partial one, until models.dev completes it.
+						const known = references.get(defaults.id) ?? defaults;
+						return {
+							...known,
+							id: defaults.id,
+							name: typeof entry.display_name === "string" ? entry.display_name : defaults.name,
+							api: "anthropic-messages",
+							provider: "anthropic",
+							baseUrl,
+							// A bundled row states its modalities; models.dev may have left them out.
+							input:
+								bundledIds.has(defaults.id) || known.input.includes("image")
+									? known.input
+									: anthropicInputCapabilities(entry.capabilities),
+							contextWindow: known.contextWindow ?? toPositiveNumber(entry.max_input_tokens, null),
+							maxTokens: known.maxTokens ?? toPositiveNumber(entry.max_tokens, null),
+						};
+					},
 					fetch: config?.fetch,
 				});
 			},

@@ -254,6 +254,12 @@ function expiry(node: KdlNodeView): CompiledCredentialExpiry {
 			if (fallback !== undefined) result.fallbackMs = fallback;
 			return result;
 		}
+		case "timestamp": {
+			if (propString(node, "from") !== undefined || propInt(node, "fallback-ms") !== undefined) malformed(node);
+			const path = propString(node, "path");
+			if (!path) malformed(node);
+			return { mode, path, skewMs };
+		}
 		case "never":
 			if (node.props.length > 0) malformed(node);
 			return { mode };

@@ -96,6 +96,7 @@ const CREDENTIAL_SCOPED_PROVIDERS = new Set([
 	"neuralwatt",
 	"bf16",
 	"devin",
+	"fireworks-nexus",
 	"sambanova",
 	"subq",
 	"stencil",
