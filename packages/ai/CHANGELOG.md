@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed Antigravity CLI losing its live conversation when a rebuilt transcript drops plan, vibe, prewalk or continuation instructions that were never saved ([#22908](https://github.com/can1357/oh-my-pi/pull/22908) by [@JamieJ5926](https://github.com/JamieJ5926); fixes #22793).
 - Resuming an `antigravity-cli` session at a clean turn-end checkpoint now reloads the existing conversation in place instead of forking to a new `cascade_id`, preserving prompt cache reuse across `omp --resume` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932)).
 - Fixed handoffs and other capped requests failing with HTTP 400 on `pi-native` gateways whose models declare `omit-max-output-tokens` ([#23946](https://github.com/can1357/oh-my-pi/issues/23946)).
 

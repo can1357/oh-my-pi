@@ -13,6 +13,9 @@ import {
 	type CustomMessage,
 	LIVE_DELEGATION_MESSAGE_TYPE,
 	LIVE_ENDED_MESSAGE_TYPE,
+	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+	PREWALK_PLAN_MESSAGE_TYPE,
+	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 	type LiveDelegationDetails,
 	type HookMessage,
 	type FileMentionMessage,
@@ -71,6 +74,7 @@ import {
 import { convertMessageToLlm } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type {
 	AssistantMessage,
+	DeveloperMessage,
 	ImageContent,
 	Message,
 	Model,
@@ -79,7 +83,11 @@ import type {
 	UserMessage,
 	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai";
-import { copyPerCallContextMessage, copySideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import {
+	copyPerCallContextMessage,
+	copySideRequestStart,
+	kTransientControl,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type RichText } from "@oh-my-pi/pi-wire";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
@@ -1233,6 +1241,41 @@ function liveDelegationConversation(details: unknown): LiveDelegationDetails["co
 	return turns;
 }
 
+function transientControlKind(message: AgentMessage): DeveloperMessage[typeof kTransientControl] {
+	if (message.role === "developer") return message[kTransientControl];
+	if (message.role !== "custom") return undefined;
+	if (message.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE) return "plan";
+	if (message.customType === VIBE_MODE_CONTEXT_MESSAGE_TYPE) return "vibe";
+	if (message.customType === PREWALK_PLAN_MESSAGE_TYPE) return "prewalk";
+	return undefined;
+}
+
+/**
+ * A prune changes tool results, not the active mode. Keep live-only controls at their
+ * original boundaries; all durable rows (including any new eval snapshot) come from
+ * the rebuild. A branch switch or reload must never inherit these controls.
+ */
+export function retainPruneControls(live: readonly AgentMessage[], rebuilt: AgentMessage[]): AgentMessage[] {
+	let merged: AgentMessage[] | undefined;
+	let index = 0;
+	for (const message of live) {
+		if (transientControlKind(message)) {
+			merged ??= rebuilt.slice(0, index);
+			merged.push(message);
+			continue;
+		}
+		// A rebuild can omit other live rows, e.g. an empty error turn.
+		const row = rebuilt[index];
+		if (row && row.role === message.role && row.timestamp === message.timestamp) {
+			merged?.push(row);
+			index++;
+		}
+	}
+	if (!merged) return rebuilt;
+	while (index < rebuilt.length) merged.push(rebuilt[index++]!);
+	return merged;
+}
+
 /** Convert one message to its LLM fragment. `interruptedNext` is true only for an
  *  assistant turn immediately followed by its interrupted-thinking marker. */
 function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: SecretObfuscator): Message[] {
@@ -1349,6 +1392,8 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 			const split = convertImageBearingCustomMessage(m);
 			if (split) return split;
 			const converted = convertMessageToLlm(m);
+			const control = transientControlKind(m);
+			if (control && converted?.role === "developer") converted[kTransientControl] = control;
 			return converted ? [converted] : [];
 		}
 		case "hookMessage": {
