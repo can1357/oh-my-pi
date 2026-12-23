@@ -1044,6 +1044,30 @@ it.each(["write", "quit"])("adds rescued prompts back on the next %s when the re
 	expect(recalled.search("aardvark", 100)).toHaveLength(10);
 });
 
+// Windows cannot move a store aside while a handle holds it.
+it.skipIf(process.platform === "win32")(
+	"adds rescued prompts to the store at its path when another process replaced it before the quit",
+	async () => {
+		tempDir = TempDir.createSync("omp-history-wal-restore-replaced-");
+		const dbPath = tempDir.join("history.db");
+		const { storage, trigger } = await openWithDamageBeforeLatePrompts(dbPath, "history");
+		const restore = failNextRestore();
+		try {
+			await storage.add(trigger, "/p", "c");
+		} finally {
+			vi.restoreAllMocks();
+		}
+		expect(restore.failed()).toBe(true);
+		const lost = missingAlphas(storage);
+		expect(lost).not.toEqual([]);
+		for (const suffix of ["", "-wal", "-shm"]) fs.renameSync(dbPath + suffix, `${dbPath}.moved${suffix}`);
+
+		HistoryStorage.close();
+		const missing = missingAlphas(HistoryStorage.open(dbPath));
+		expect(lost.filter(index => missing.includes(index))).toEqual([]);
+	},
+);
+
 it("keeps rescued prompts for the quit when a write succeeds on a store that is still damaged", async () => {
 	tempDir = TempDir.createSync("omp-history-wal-unrepaired-write-");
 	const dbPath = tempDir.join("history.db");

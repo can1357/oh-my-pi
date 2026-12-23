@@ -381,7 +381,6 @@ ON CONFLICT(prompt) DO UPDATE SET
 		// before the checkpoint and before their statement is finalized, including
 		// in process.on("exit").
 		void this.#drain.flush();
-		if (this.#restorePending) this.#restore(this.#lost);
 		if (this.#lost.length > 0) this.#reopenRepaired();
 		if (!this.#connected) return;
 		checkpointWal(this.#db);
