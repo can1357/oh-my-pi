@@ -3822,6 +3822,10 @@
 					"items": {
 						"$ref": "#/$defs/SlashSubcommand"
 					}
+				},
+				"icon": {
+					"type": "string",
+					"description": "Icon name the terminal's slash menu draws next to the command; clients map names they do not know to a generic icon."
 				}
 			},
 			"required": [

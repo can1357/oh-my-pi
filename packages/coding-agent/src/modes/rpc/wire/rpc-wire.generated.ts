@@ -870,6 +870,8 @@ export interface AvailableSlashCommand {
 	description?: string;
 	input?: SlashCommandInput;
 	subcommands?: SlashSubcommand[];
+	/** Icon name the terminal's slash menu draws next to the command; clients map names they do not know to a generic icon. */
+	icon?: string;
 }
 
 /** OMP-native session entries in append order. */

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- RPC `get_available_commands` and `available_commands_update` name each slash command's `icon`, the one the terminal's slash menu draws next to it, so a GUI client can draw the same palette ([#22969](https://github.com/can1357/oh-my-pi/pull/22969) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

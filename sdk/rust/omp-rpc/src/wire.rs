@@ -3795,6 +3795,9 @@ pub struct AvailableSlashCommand {
 	pub input: Option<SlashCommandInput>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub subcommands: Option<Vec<SlashSubcommand>>,
+	/// Icon name the terminal's slash menu draws next to the command; clients map names they do not know to a generic icon.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub icon: Option<String>,
 }
 
 /// OMP-native session entries in append order.

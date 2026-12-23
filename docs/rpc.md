@@ -1121,7 +1121,13 @@ run.
 `get_available_commands` returns `{ commands }`, and the same array is pushed
 in `available_commands_update` frames at startup and after command metadata
 changes. Each command has `name`, `source`, and optional `aliases`,
-`description`, `input.hint`, and `subcommands`.
+`description`, `input.hint`, `subcommands`, and `icon`. `icon` names the icon
+the terminal's slash menu draws next to the command, so a GUI can draw the same
+palette: a builtin's own (`action` when it has none), or `skill`, `extension`,
+`mcp` (MCP prompts), or `prompt` (custom and file commands). The names are those
+of `SlashCommandIconName`
+(`packages/coding-agent/src/modes/view-model/theme/symbols.ts`), and new
+commands can add new ones: map names you do not know to a generic icon.
 
 Command discovery is intentionally an OMP dialect: Pi's `get_commands` (a
 `RpcSlashCommand[]` projection over extensions → prompt templates → skills) is

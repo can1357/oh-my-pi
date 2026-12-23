@@ -155,7 +155,12 @@ import {
 	type WorktreeExitPlan,
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
-import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
+import { SLASH_COMMAND_KIND_ICONS } from "../slash-commands/available-commands";
+import {
+	BUILTIN_SLASH_COMMAND_RESERVED_NAMES,
+	buildTuiBuiltinSlashCommands,
+	builtinSlashCommandIcon,
+} from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
@@ -2880,14 +2885,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			(name, argument) => void this.#inputController.runInlineBuiltin(name, argument),
 		).map(cmd => ({
 			...cmd,
-			...slashIconFields(cmd.icon ?? "action"),
+			...slashIconFields(builtinSlashCommandIcon(cmd)),
 		}));
 		const hookCommands: SlashCommand[] = (
 			this.session.extensionRunner?.getRegisteredCommands(BUILTIN_SLASH_COMMAND_RESERVED_NAMES) ?? []
 		).map(cmd => ({
 			name: cmd.name,
 			description: cmd.description ?? "(hook command)",
-			...slashIconFields("extension"),
+			...slashIconFields(SLASH_COMMAND_KIND_ICONS.extension),
 			getArgumentCompletions: cmd.getArgumentCompletions,
 		}));
 		const customCommands: SlashCommand[] = this.session.customCommands.map(loaded => {
@@ -2895,14 +2900,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			return {
 				name: loaded.command.name,
 				description: `${loaded.command.description} (${loaded.source})`,
-				...slashIconFields(loaded.path.startsWith("mcp:") ? "mcp" : "prompt"),
+				...slashIconFields(SLASH_COMMAND_KIND_ICONS[loaded.path.startsWith("mcp:") ? "mcp_prompt" : "custom"]),
 				getArgumentCompletions: complete && (prefix => complete(prefix, this.sessionManager.getCwd())),
 			};
 		});
 		this.skillCommands.clear();
 		const skillCommandList: SlashCommand[] = [];
 		if (this.session.skillsSettings?.enableSkillCommands !== false) {
-			const icon = slashIconFields("skill");
+			const icon = slashIconFields(SLASH_COMMAND_KIND_ICONS.skill);
 			for (const skill of this.session.skills) {
 				const name = `skill:${skill.name}`;
 				this.skillCommands.set(name, skill);
@@ -2933,7 +2938,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#pendingSlashCommands = this.#buildPendingSlashCommands();
 		const fileCommands = this.session.slashCommands;
 		this.fileSlashCommands = new Set(fileCommands.map(cmd => cmd.name));
-		const promptIcon = slashIconFields("prompt");
+		const promptIcon = slashIconFields(SLASH_COMMAND_KIND_ICONS.file);
 		const fileSlashCommands: SlashCommand[] = fileCommands.map(cmd => {
 			const argumentHint = cmd.argumentHint ? replaceTabs(cmd.argumentHint).replace(/[\r\n]+/g, " ") : undefined;
 			return {
