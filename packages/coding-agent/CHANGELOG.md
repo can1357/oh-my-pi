@@ -47,11 +47,11 @@
 - `/mcp list` now shows servers force-enabled via `/mcp enable` or `enabledServers` as active instead of inactive, and servers listed in `disabledServers` as inactive. `/mcp test`, `/mcp reauth` and server-name completion follow the same rule, instead of refusing a force-enabled server as disabled ([#23373](https://github.com/can1357/oh-my-pi/issues/23373), [#23467](https://github.com/can1357/oh-my-pi/pull/23467) by [@azharpratama](https://github.com/azharpratama)).
 - Codex forks now reuse the parent's prompt-cache route for turns and compaction while keeping their own response history ([#23836](https://github.com/can1357/oh-my-pi/pull/23836) by [@shoucandanghehe](https://github.com/shoucandanghehe)).
 - An aside card ("Passed to the agent") settles once its answer and request are final, so the next long reply no longer keeps its earlier rows out of the terminal's scrollback ([#23338](https://github.com/can1357/oh-my-pi/issues/23338), [#23371](https://github.com/can1357/oh-my-pi/pull/23371) by [@azharpratama](https://github.com/azharpratama)).
+- A failed `tool.<name>()` call in eval now sets `isError` instead of `hasError`; rename the check in your own cells and tools. In Python, `result.isError` is `False` on success ([#24099](https://github.com/can1357/oh-my-pi/pull/24099) by [@alphastorm](https://github.com/alphastorm)).
 
 ### Changed
 
 - A mid-turn aside now folds when you click its first line, which also shows whether its request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron after the question instead of a minimize button.
-- A failed `tool.<name>()` call in eval now sets `isError` instead of `hasError`, and `result.isError` is `False` on success in Python ([#24099](https://github.com/can1357/oh-my-pi/pull/24099) by [@alphastorm](https://github.com/alphastorm)).
 
 ### Added
 
