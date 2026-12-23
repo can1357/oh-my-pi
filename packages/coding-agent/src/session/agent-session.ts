@@ -14503,6 +14503,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#heldQueuedMessages;
 	}
 
+	/** Whether `message` is queued, held, or on its way to the model: it can still reach the transcript. */
+	isQueuedMessage(message: AgentMessage): boolean {
+		return (
+			this.agent.peekSteeringQueue().includes(message) ||
+			this.agent.peekFollowUpQueue().includes(message) ||
+			this.agent.peekUndeliveredQueuedMessages().includes(message) ||
+			this.#heldQueuedMessages.has(message)
+		);
+	}
+
 	/**
 	 * Remove one queued user-authored message, by identity, together with its hidden companions
 	 * from whichever queue holds it, or keep its holder from putting it back (the editor took it

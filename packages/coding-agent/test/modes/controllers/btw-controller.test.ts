@@ -82,7 +82,7 @@ function held() {
 
 type FakeSession = Session & {
 	queuedMessages: unknown[];
-	emitMessageEnd(message: unknown): void;
+	emit(event: { type: string; message?: unknown }): void;
 };
 
 function fakeSession(runEphemeralTurn: Turn, extra: object = {}): FakeSession {
@@ -98,11 +98,11 @@ function fakeSession(runEphemeralTurn: Turn, extra: object = {}): FakeSession {
 				listeners.add(listener);
 				return () => listeners.delete(listener);
 			},
-			emitMessageEnd(message: unknown) {
-				if (!(session.messages as unknown[]).includes(message)) session.messages.push(message as Message);
-				for (const listener of Array.from(listeners)) listener({ type: "message_end", message });
+			emit(event: { type: string; message?: unknown }) {
+				for (const listener of Array.from(listeners)) listener(event);
 			},
 			queuedMessages,
+			isQueuedMessage: (message: unknown) => queuedMessages.includes(message),
 			/** A `btw → main` message reaches the same `prompt` mock, its type in the options. */
 			promptCustomMessage(
 				this: { prompt?: (text: unknown, options?: object) => Promise<boolean>; isStreaming?: boolean },
@@ -137,7 +137,15 @@ function fakeSession(runEphemeralTurn: Turn, extra: object = {}): FakeSession {
 function consumeQueued(session: FakeSession): void {
 	const message = session.queuedMessages.shift();
 	if (message === undefined) throw new Error("No queued message to consume");
-	session.emitMessageEnd(message);
+	session.messages.push(message as Message);
+	session.emit({ type: "message_end", message });
+}
+
+/** The user takes the queue back (Esc, Alt+Up): what it held never reaches main's transcript. */
+async function takeQueueBack(session: FakeSession): Promise<void> {
+	session.queuedMessages.length = 0;
+	session.emit({ type: "queue_update" });
+	await drain();
 }
 
 /** A focused subagent's session; subagents adopt the parent's artifacts directory. */
@@ -1321,13 +1329,38 @@ describe("BtwController while working", () => {
 		expect(isSettled(firstCard()!.node)).toBe(false);
 		expect(nodeText(firstCard()!.node)).not.toContain("Passed to the agent");
 
+		// A stop that leaves the queue alone (a provider failure) can still deliver it.
 		controller.endWorkingSpan("stopped");
 		await drain();
+		expect(nodeText(firstCard()!.node)).not.toContain("Back in the editor");
+		expect(isSettled(firstCard()!.node)).toBe(false);
+
+		await takeQueueBack(session);
 		const card = nodeText(firstCard()!.node);
 		expect(card).toContain("Back in the editor");
 		expect(card).not.toContain("Passed to the agent");
 		expect(isSettled(firstCard()!.node)).toBe(true);
 		second.resolve(reply("Second done."));
+	});
+
+	it("keeps following a queued request through a history open, and settles its card when main takes it", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.resolve(reply("<inject>First request.</inject> Done.")));
+		const prompt = mainPrompt();
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session);
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.askWhileWorking(said("first question"))).toBe(true);
+		await until(() => prompt.mock.calls.length === 1);
+		controller.endWorkingSpan("finished");
+		// Opening another view's history closes this one's; the session stays.
+		await controller.dispose();
+		const card = ctx.shell.transcript.blocks().find(block => nodeText(block.node).includes("first question"))!;
+		expect(isSettled(card.node)).toBe(false);
+
+		consumeQueued(session);
+		expect(isSettled(card.node)).toBe(true);
+		expect(nodeText(card.node)).not.toContain("Back in the editor");
 	});
 
 	it("keeps a placed handed-back card live on a finished run until its verbatim send is refused", async () => {
@@ -1739,6 +1772,7 @@ describe("BtwController while working", () => {
 		expect(heldTone(ctx)).not.toBe("success");
 
 		// Esc withdrew it from main's queue before the next step: it never reached main's transcript.
+		await takeQueueBack(session);
 		controller.endWorkingSpan("stopped");
 		const card = transcriptCards(ctx, "also update the changelog")[0]!;
 		expect(card).toContain("Back in the editor");
