@@ -3505,16 +3505,17 @@ export class InputController {
 				return;
 			}
 			if (destination === "composer") {
-				// Numbered as the composer will number their chips, after the images the draft keeps.
-				let n = this.ctx.composer.keptImageCount();
-				const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
-				const lineCount = text.split("\n").length;
-				if (
-					collapsesPaste(text) &&
-					(this.#savesLargePasteToFile(text, lineCount) || this.#largePasteOpensMenu(lineCount))
-				) {
-					await this.#pasteLargeRichText(text, lineCount, images, hold);
-					return;
+				// Markers add no lines, so the text alone tells whether the menu or a file is in reach.
+				const unmarked = parts.filter(part => typeof part === "string").join("");
+				const lineCount = unmarked.split("\n").length;
+				if (this.#savesLargePasteToFile(unmarked, lineCount) || this.#largePasteOpensMenu(lineCount)) {
+					// Numbered as the composer will number their chips, after the images the draft keeps.
+					let n = this.ctx.composer.keptImageCount();
+					const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
+					if (collapsesPaste(text)) {
+						await this.#pasteLargeRichText(text, lineCount, images, hold);
+						return;
+					}
 				}
 			}
 			await this.#routeImagePaste(

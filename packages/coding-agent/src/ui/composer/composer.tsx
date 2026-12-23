@@ -904,6 +904,7 @@ export class Composer {
 	 * chip keeps its slot for undo until an attached image compacts the slots.
 	 */
 	keptImageCount(): number {
+		if (this.pendingImages.length === 0) return 0;
 		const selection = this.field.fieldSelection!.range(this.#cursor());
 		const document = this.#document.peek();
 		const kept = selection ? document.applyEdit(selection.from, selection.to, "", selection.from).document : document;

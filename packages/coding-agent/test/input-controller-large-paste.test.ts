@@ -369,6 +369,19 @@ describe("InputController rich paste over the large-paste threshold", () => {
 		);
 	});
 
+	it("places a rich paste under the threshold without scanning the draft for its images", async () => {
+		const t = createContext({ threshold: 50, wired: true });
+		t.editor.attachImage({ type: "image", data: picture, mimeType: "image/png" });
+		const scan = vi.spyOn(t.editor, "keptImageCount");
+		const attached = nextCall(vi.spyOn(t.editor, "attachImage"));
+		pasteHtml(t, { head: "before", tail: "after" });
+		await attached;
+
+		expect(scan).not.toHaveBeenCalled();
+		expect(t.editor.text()).toContain("before");
+		expect(t.editor.richText()).toEqual(expect.arrayContaining([expect.objectContaining({ type: "image", n: 2 })]));
+	});
+
 	it("lets a paste reach the secret-naming dialog its own rich paste opened", async () => {
 		const credential = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
 		const t = createContext({ threshold: 50, wired: true });
