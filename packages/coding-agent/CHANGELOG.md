@@ -20,6 +20,7 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- A run whose reasoning-only `length` stops are separated by completed tool calls now keeps recovering instead of giving up ([#23861](https://github.com/can1357/oh-my-pi/issues/23861)).
 
 ## [19.8.10] - 2026-12-22
 

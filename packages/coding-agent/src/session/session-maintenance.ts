@@ -969,6 +969,16 @@ export class SessionMaintenance {
 		this.#host.queueExperimentalContextNotesReminder(experimentalContextNotesReminderPrompt);
 	}
 
+	/**
+	 * Ends the length-stop streak as soon as any turn delivers, including the
+	 * mid-run tool-call turns {@link checkCompaction} never sees. Signed
+	 * reasoning alone does not count, or a model burning every budget on thinking
+	 * retries forever.
+	 */
+	noteAssistantTurn(message: AssistantMessage): void {
+		if (assistantTurnDelivered(message)) this.#incompleteRecoveryAttempts = 0;
+	}
+
 	/** Clears per-prompt recovery counters when a new user prompt starts. */
 	resetForNewPrompt(): void {
 		this.#incompleteRecoveryAttempts = 0;
@@ -4077,11 +4087,6 @@ export class SessionMaintenance {
 		if (AIError.isSignedContentRejection(this.#model?.api, assistantMessage)) return COMPACTION_CHECK_NONE;
 		const contextWindow = this.#model?.contextWindow ?? 0;
 		const generation = this.#host.promptGeneration();
-		// A delivered turn means the incomplete-recovery loop broke through: clear
-		// the counter so a later isolated `length` stop starts fresh rather than
-		// inheriting a stale count from an earlier loop. Signed reasoning alone does
-		// not count, or a model burning every budget on thinking retries forever.
-		if (assistantTurnDelivered(assistantMessage)) this.#incompleteRecoveryAttempts = 0;
 		// Skip overflow check if the message came from a different model.
 		// This handles the case where user switched from a smaller-context model (e.g. opus)
 		// to a larger-context model (e.g. codex) - the overflow error from the old model
@@ -4453,8 +4458,8 @@ export class SessionMaintenance {
 				// otherwise, persisting an empty assistant turn each pass (#10594). Count
 				// no-progress incomplete recoveries; past the cap, drop the dead turn,
 				// surface an actionable error, and stop scheduling continuations. Any
-				// turn that produced actionable output already reset the counter at the
-				// top of checkCompaction, so a genuinely truncated turn that resumes
+				// turn that produced actionable output already reset the counter
+				// (noteAssistantTurn), so a genuinely truncated turn that resumes
 				// after compaction is never cut short.
 				if (this.#incompleteRecoveryAttempts >= INCOMPLETE_RECOVERY_MAX_RETRIES) {
 					const attempts = this.#incompleteRecoveryAttempts;
