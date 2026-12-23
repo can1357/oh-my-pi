@@ -8,6 +8,7 @@ import {
 	type AgentTool,
 	type QueuedMessageGate,
 } from "@oh-my-pi/pi-agent-core";
+import { LiveSteeringChannel } from "@oh-my-pi/pi-agent-core/live-steering";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createAssistantMessage, createUserMessage as user } from "./helpers";
@@ -2074,6 +2075,72 @@ describe("queued message gate", () => {
 			terminalCopies: [1],
 		});
 	});
+
+	it.each([{ which: "accepted" as const }, { which: "deferred" as const }])(
+		"a provider that prompts with its live steering source's $which array after a withdrawal, an abort and a reset gets that prompt recorded",
+		async ({ which }) => {
+			const [taken, declined] = [user("taken live"), user("declined live")];
+			const prompted = which === "accepted" ? taken : declined;
+			const mock = createMockModel({ handler: { content: ["done"] } });
+			let calls = 0;
+			let arrays: { accepted: AgentMessage[]; deferred: AgentMessage[] } | undefined;
+			let withdrawn: { steering: AgentMessage[]; followUp: AgentMessage[] } | undefined;
+			let second: Promise<string> | undefined;
+			const agent = new Agent({
+				initialState: { model: mock.model },
+				streamFn: async (model, context, options) => {
+					if (++calls > 1) return mock.stream(model, context, options);
+					const live = options?.liveSteering;
+					const signal = options?.signal;
+					if (!(live instanceof LiveSteeringChannel) || !signal) throw new Error("live steering was not offered");
+					await live.wait(signal);
+					(await live.claim(signal))?.accept();
+					(await live.claim(signal))?.reject();
+					arrays = { accepted: live.accepted, deferred: live.deferred };
+					withdrawn = agent.withdrawUndeliveredQueuedMessages();
+					// Aborted, the old run sends no further request that could also carry the steering.
+					agent.abort();
+					agent.reset();
+					const held = live[which];
+					if (Array.isArray(held)) second = settled(agent.prompt(held));
+					return mock.stream(model, context, options);
+				},
+			});
+			const inputEvents: string[] = [];
+			const terminals: AgentMessage[][] = [];
+			agent.subscribe(event => {
+				if ((event.type === "message_start" || event.type === "message_end") && event.message === prompted) {
+					inputEvents.push(event.type);
+				}
+				if (event.type === "agent_end") terminals.push([...event.messages]);
+			});
+
+			const first = settled(agent.prompt("start"));
+			agent.steer(taken);
+			agent.steer(declined);
+			await first;
+			const outcome = second ? await second : "not prompted";
+			await agent.waitForIdle();
+
+			expect({
+				arrays,
+				withdrawn,
+				outcome,
+				sent: sent(mock).filter(texts => texts.includes(userTexts([prompted])[0])).length,
+				recorded: occurrences(agent, prompted),
+				inputEvents,
+				terminalCopies: terminals.map(messages => messages.filter(message => message === prompted).length),
+			}).toEqual({
+				arrays: { accepted: [taken], deferred: [declined] },
+				withdrawn: { steering: [taken, declined], followUp: [] },
+				outcome: "resolved",
+				sent: 1,
+				recorded: 1,
+				inputEvents: ["message_start", "message_end"],
+				terminalCopies: [1],
+			});
+		},
+	);
 
 	it.each<{
 		path: string;

@@ -76,7 +76,7 @@ import {
 	takeInputOccurrences,
 	undeliveredCheck,
 } from "./input-occurrences";
-import { LiveSteeringChannel } from "./live-steering";
+import { LiveSteeringChannel, type LiveSteeringQueue } from "./live-steering";
 import { agentPauseGate } from "./pause";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
@@ -1803,11 +1803,10 @@ async function runLoopBody(
 						continue;
 					}
 				} finally {
-					const channel = preparedProviderCall.liveSteering;
-					if (channel) {
-						const taken = channel.takenOccurrences();
-						liveAccepted.push(...taken.accepted);
-						liveDeferred.push(...taken.deferred);
+					const live = preparedProviderCall.liveSteering;
+					if (live) {
+						liveAccepted.push(...live.accepted);
+						liveDeferred.push(...live.deferred);
 					}
 				}
 				if (recovered) {
@@ -2206,9 +2205,18 @@ interface PreparedProviderCall {
 	promptToolWireTools: Context["tools"];
 	ownedDialect: Dialect | undefined;
 	/** Steering source offered to the provider for this call. */
-	liveSteering?: LiveSteeringChannel;
+	liveSteering?: LiveSteeringCall;
 	/** Preparation phases of the call, when the loop times it ({@link RequestPreparation}). */
 	laps?: Laps;
+}
+
+/** A provider call's live steering source, with the occurrences behind the steering it took. */
+interface LiveSteeringCall {
+	channel: LiveSteeringChannel;
+	/** Accepted by the provider, in queue order. */
+	accepted: InputOccurrence[];
+	/** Taken but not delivered; always queued after {@link accepted}. */
+	deferred: InputOccurrence[];
 }
 
 /** Request preparation that took at least this long logs at warn, so a slow step shows without debug logs. */
@@ -2271,15 +2279,32 @@ function openLiveSteering(
 	config: AgentLoopConfig,
 	loopSignal: AbortSignal | undefined,
 	prepared: PreparedProviderCall,
-): LiveSteeringChannel | undefined {
+): LiveSteeringCall | undefined {
 	const { getSteeringMessages, waitForSteeringMessages } = config;
 	if (!getSteeringMessages || !waitForSteeringMessages || prepared.ownedDialect) return undefined;
 	const bound = (signal: AbortSignal): AbortSignal => (loopSignal ? AbortSignal.any([signal, loopSignal]) : signal);
-	return new LiveSteeringChannel({
+	// Each batch's provenance, from its take until the provider accepts or defers that batch. A host
+	// may hand the same array to several takes in flight, so each array queues its takes in order.
+	const pending = new Map<readonly AgentMessage[], (readonly InputOccurrence[])[]>();
+	const accepted: InputOccurrence[] = [];
+	const deferred: InputOccurrence[] = [];
+	const settle = (messages: readonly AgentMessage[], into: InputOccurrence[]): void => {
+		const takes = pending.get(messages);
+		const occurrences = takes?.shift();
+		if (occurrences) into.push(...occurrences);
+		if (takes?.length === 0) pending.delete(messages);
+	};
+	const queue: LiveSteeringQueue = {
 		wait: signal => waitForSteeringMessages(bound(signal)),
 		take: async signal => {
 			const messages = await getSteeringMessages(bound(signal));
-			if (messages.length > 0) config.onLiveSteeringTaken?.(messages);
+			if (messages.length === 0) return messages;
+			config.onLiveSteeringTaken?.(messages);
+			// Provenance leaves the batch array before host code (`toProvider`) can keep that array.
+			const occurrences = takeInputOccurrences(messages);
+			const takes = pending.get(messages);
+			if (takes) takes.push(occurrences);
+			else pending.set(messages, [occurrences]);
 			return messages;
 		},
 		toProvider: async (messages, signal) => {
@@ -2304,7 +2329,12 @@ function openLiveSteering(
 			}
 			return userMessages.length > 0 ? userMessages : undefined;
 		},
+	};
+	const channel = new LiveSteeringChannel(queue, {
+		accepted: messages => settle(messages, accepted),
+		deferred: messages => settle(messages, deferred),
 	});
+	return { channel, accepted, deferred };
 }
 
 async function prepareProviderCall(
@@ -2576,7 +2606,7 @@ async function streamAssistantResponse(
 				signal: finalRequestSignal,
 				onResponse: captureOnResponse,
 				cursorOnToolResult: collectCursorToolResult,
-				liveSteering: providerCall.liveSteering,
+				liveSteering: providerCall.liveSteering?.channel,
 			});
 			if (promptToolWireTools && ownedDialect) {
 				// Re-materialize in-band tool-call text as native toolCall content blocks

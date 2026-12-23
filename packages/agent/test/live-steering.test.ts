@@ -47,6 +47,8 @@ interface SteeredRunOptions {
 	first?: MockResponse;
 	tools?: AgentTool[];
 	getToolContext?: AgentLoopConfig["getToolContext"];
+	/** Replaces the default host queue, which hands out a new array per poll. */
+	getSteeringMessages?: AgentLoopConfig["getSteeringMessages"];
 }
 
 /**
@@ -75,7 +77,7 @@ async function runSteered(
 	const config: AgentLoopConfig = {
 		model: mock.model,
 		convertToLlm,
-		getSteeringMessages: async () => queue.splice(0),
+		getSteeringMessages: setup.getSteeringMessages ?? (async () => queue.splice(0)),
 		waitForSteeringMessages: async () => {},
 		getToolContext: setup.getToolContext,
 	};
@@ -158,6 +160,39 @@ describe("agent loop live steering", () => {
 		expect(contexts[1]).toEqual(["<user>start</user>", "first", "<user>use tabs</user>", "<user>also lint</user>"]);
 		expect(contexts).toHaveLength(2);
 		expect(liveSteeredTexts(transcript)).toEqual([]);
+	});
+
+	it("records both of two claims in flight that the host answered with the same steering array", async () => {
+		const steer = createUserMessage("use tabs");
+		const batch = [steer];
+		let offering = false;
+		const { contexts, transcript, events } = await runSteered(
+			async live => {
+				offering = true;
+				const signal = new AbortController().signal;
+				const claims = await Promise.all([live.claim(signal), live.claim(signal)]);
+				offering = false;
+				for (const claim of claims) claim?.accept();
+			},
+			{ getSteeringMessages: async () => (offering ? batch : []) },
+		);
+
+		const copies = (messages: readonly AgentMessage[]) => messages.filter(message => message === steer).length;
+		expect({
+			continuation: contexts[1],
+			recorded: copies(transcript),
+			inputEvents: events
+				.filter(
+					event => (event.type === "message_start" || event.type === "message_end") && event.message === steer,
+				)
+				.map(event => event.type),
+			terminalCopies: events.flatMap(event => (event.type === "agent_end" ? [copies(event.messages)] : [])),
+		}).toEqual({
+			continuation: ["<user>start</user>", "first", "<user>use tabs</user>", "<user>use tabs</user>"],
+			recorded: 2,
+			inputEvents: ["message_start", "message_end", "message_start", "message_end"],
+			terminalCopies: [2],
+		});
 	});
 
 	it("keeps steering whose provider view is not a user message out of the live response", async () => {

@@ -9,7 +9,6 @@
  */
 import type { LiveSteerClaim, LiveSteering, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
-import { type InputOccurrence, takeInputOccurrences } from "./input-occurrences";
 import type { AgentMessage } from "./types";
 
 /** Steering-queue access for one provider call, supplied by the agent loop. */
@@ -25,28 +24,34 @@ export interface LiveSteeringQueue {
 	toProvider(messages: AgentMessage[], signal: AbortSignal): Promise<UserMessage[] | undefined>;
 }
 
+/**
+ * Hears each batch as it joins {@link LiveSteeringChannel.accepted} or
+ * {@link LiveSteeringChannel.deferred}, with the array {@link LiveSteeringQueue.take} returned for it.
+ * The provider can read those public arrays, so the loop keeps what it tracks per batch here instead.
+ */
+export interface LiveSteeringSink {
+	accepted(messages: readonly AgentMessage[]): void;
+	deferred(messages: readonly AgentMessage[]): void;
+}
+
 /** One provider call's {@link LiveSteering} source. */
 export class LiveSteeringChannel implements LiveSteering {
-	// The provider holds this channel, so no message array it can reach carries what the channel took.
 	/** Steering the provider delivered into the in-flight response, in queue order. */
-	readonly #accepted: InputOccurrence[] = [];
-	/** Steering taken from the queue but not delivered; always queued after the accepted steering. */
-	readonly #deferred: InputOccurrence[] = [];
+	readonly accepted: AgentMessage[] = [];
+	/** Steering taken from the queue but not delivered; always queued after {@link accepted}. */
+	readonly deferred: AgentMessage[] = [];
 	readonly #queue: LiveSteeringQueue;
+	readonly #sink: LiveSteeringSink | undefined;
 
-	constructor(queue: LiveSteeringQueue) {
+	constructor(queue: LiveSteeringQueue, sink?: LiveSteeringSink) {
 		this.#queue = queue;
-	}
-
-	/** What the provider accepted, then what it left for the boundary, for the loop to record. */
-	takenOccurrences(): { accepted: readonly InputOccurrence[]; deferred: readonly InputOccurrence[] } {
-		return { accepted: this.#accepted, deferred: this.#deferred };
+		this.#sink = sink;
 	}
 
 	wait(signal: AbortSignal): Promise<void> {
 		// Once input is deferred, later input must follow it at the boundary;
 		// delivering it live would reorder the user's messages.
-		if (this.#deferred.length === 0) return this.#queue.wait(signal);
+		if (this.deferred.length === 0) return this.#queue.wait(signal);
 		if (signal.aborted) return Promise.resolve();
 		const { promise, resolve } = Promise.withResolvers<void>();
 		signal.addEventListener("abort", () => resolve(), { once: true });
@@ -54,7 +59,7 @@ export class LiveSteeringChannel implements LiveSteering {
 	}
 
 	async claim(signal: AbortSignal): Promise<LiveSteerClaim | undefined> {
-		if (this.#deferred.length > 0 || signal.aborted) return undefined;
+		if (this.deferred.length > 0 || signal.aborted) return undefined;
 		let messages: AgentMessage[];
 		try {
 			messages = await this.#queue.take(signal);
@@ -66,8 +71,6 @@ export class LiveSteeringChannel implements LiveSteering {
 			return undefined;
 		}
 		if (messages.length === 0) return undefined;
-		// Provenance leaves the batch array before host code (`toProvider`) can keep that array.
-		const occurrences = takeInputOccurrences(messages);
 		let providerMessages: UserMessage[] | undefined;
 		try {
 			providerMessages = await this.#queue.toProvider(messages, signal);
@@ -77,7 +80,8 @@ export class LiveSteeringChannel implements LiveSteering {
 			});
 		}
 		if (!providerMessages) {
-			this.#deferred.push(...occurrences);
+			this.deferred.push(...messages);
+			this.#sink?.deferred(messages);
 			return undefined;
 		}
 		let settled = false;
@@ -86,12 +90,14 @@ export class LiveSteeringChannel implements LiveSteering {
 			accept: () => {
 				if (settled) return;
 				settled = true;
-				this.#accepted.push(...occurrences);
+				this.accepted.push(...messages);
+				this.#sink?.accepted(messages);
 			},
 			reject: () => {
 				if (settled) return;
 				settled = true;
-				this.#deferred.push(...occurrences);
+				this.deferred.push(...messages);
+				this.#sink?.deferred(messages);
 			},
 		};
 	}
