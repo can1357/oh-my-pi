@@ -201,7 +201,15 @@ struct Stream {
 unsafe impl Send for Stream {}
 
 impl Stream {
-	fn open(config: DeviceConfig, callback: Callback) -> VoiceResult<Self> {
+	/// A failure hands the context back: its callback can own another device,
+	/// so the caller must drop it outside the session lock.
+	fn open(
+		config: DeviceConfig,
+		callback: Callback,
+	) -> Result<Self, (String, Option<Box<Context>>)> {
+		let capture = matches!(callback, Callback::Capture(_));
+		let mut context =
+			Box::new(Context { unit: ptr::null_mut(), callback, stopped: AtomicBool::new(false) });
 		let desc = ComponentDescription {
 			kind:       u32::from_be_bytes(*b"auou"),
 			subtype:    u32::from_be_bytes(*b"rioc"),
@@ -212,25 +220,23 @@ impl Stream {
 		// SAFETY: Null starts enumeration, with a valid component description.
 		let component = unsafe { AudioComponentFindNext(ptr::null_mut(), &raw const desc) };
 		if component.is_null() {
-			return Err("iOS RemoteIO is unavailable".to_owned());
+			return Err(("iOS RemoteIO is unavailable".to_owned(), Some(context)));
 		}
-		let mut unit = ptr::null_mut();
 		// SAFETY: `component` is Apple's RemoteIO and `unit` is writable.
-		status("creation", unsafe { AudioComponentInstanceNew(component, &raw mut unit) })?;
-		let capture = matches!(callback, Callback::Capture(_));
-		let context =
-			Box::into_raw(Box::new(Context { unit, callback, stopped: AtomicBool::new(false) }));
-		let stream = Self { unit, context };
+		let created = unsafe { AudioComponentInstanceNew(component, &raw mut context.unit) };
+		if let Err(error) = status("creation", created) {
+			return Err((error, Some(context)));
+		}
+		let unit = context.unit;
+		let stream = Self { unit, context: Box::into_raw(context) };
 		if let Err(error) = stream.configure(config, capture) {
-			stream.dispose();
-			return Err(error);
+			return Err((error, stream.dispose().1));
 		}
 		// SAFETY: The initialized unit has its callback and live boxed context.
 		if let Err(error) = status("start", unsafe { AudioOutputUnitStart(unit) }) {
 			// SAFETY: The unit initialized but failed to start.
 			unsafe { AudioUnitUninitialize(unit) };
-			stream.dispose();
-			return Err(error);
+			return Err((error, stream.dispose().1));
 		}
 		Ok(stream)
 	}
@@ -359,7 +365,48 @@ impl Drop for Device {
 
 #[cfg(test)]
 mod tests {
+	use std::{
+		sync::{Arc, mpsc},
+		time::Duration,
+	};
+
 	use super::*;
+
+	/// Stopping the owned speaker takes the session lock, so a failed open
+	/// must not still hold it when it drops the callback.
+	#[test]
+	fn failed_open_stops_the_device_its_callback_owns() {
+		let (tx, rx) = mpsc::channel();
+		std::thread::spawn(move || {
+			let speaker = Arc::new(());
+			let held = Arc::clone(&speaker);
+			let owned = Device::start_playback(
+				DeviceConfig { sample_rate: 48_000, period_ms: 20 },
+				None,
+				Box::new(move |samples| {
+					let _ = &held;
+					samples.fill(0.0);
+				}),
+			)
+			.expect("the speaker opens");
+			// RemoteIO rejects this rate when its stream format is set.
+			let opened = Device::start_playback(
+				DeviceConfig { sample_rate: u32::MAX, period_ms: 0 },
+				None,
+				Box::new(move |samples| {
+					let _ = &owned;
+					samples.fill(0.0);
+				}),
+			);
+			let _ = tx.send((opened.err(), Arc::strong_count(&speaker)));
+		});
+		let (error, owners) = rx
+			.recv_timeout(Duration::from_secs(10))
+			.expect("a failed open returns");
+		let error = error.expect("the rate is rejected");
+		assert!(error.starts_with("RemoteIO"), "{error}");
+		assert_eq!(owners, 1, "the owned speaker released its callback");
+	}
 
 	/// A route can request less than one logical period. Never write past
 	/// that slice or send the previous buffer's audio after stop.

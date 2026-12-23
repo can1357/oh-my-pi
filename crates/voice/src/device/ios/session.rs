@@ -221,10 +221,13 @@ pub(super) fn start(config: DeviceConfig, callback: Callback) -> VoiceResult<Str
 				active.units.push(stream.unit);
 				Ok(stream)
 			},
-			Err(error) => {
+			Err((error, context)) => {
 				if active.units.is_empty() {
 					*state = None;
 				}
+				// As in `stop`, drop the callback outside the control lock.
+				drop(state);
+				drop(context);
 				Err(error)
 			},
 		}
