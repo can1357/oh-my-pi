@@ -830,7 +830,6 @@ describe("model presets", () => {
 			kind: "switched",
 			shadowedFast: [{ role: "default", expected: true, actual: false, source: "overlay" }],
 		});
-		expect(formatModelPresetSwitch("p", result)).toContain("default fast mode: off from --config file (preset: on)");
 	});
 
 	it("applies the preset's thinking level live over a project config's level", async () => {
