@@ -15793,6 +15793,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Work admitted during the hook or flush awaits would be copied mid-flight.
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		let advisorRecordersDetached = false;
+		// Bash spill claims wait until the spills are copied: one landing first would shadow a copied id.
+		const resumeSpillClaims = this.#bash.pauseSpillClaims();
 		try {
 			advisorRecordersDetached = true;
 			// Fork keeps the conversation, but still needs a quiet artifact boundary:
@@ -15822,7 +15824,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.reanchorServedAttribution(previousSessionId);
 			this.#carrySubagentTree(previousSessionId);
 
-			await copySessionArtifacts(forkResult.oldSessionFile, forkResult.newSessionFile);
+			// A running command's spill belongs to the session that records its result, not the fork.
+			await copySessionArtifacts(
+				forkResult.oldSessionFile,
+				forkResult.newSessionFile,
+				await this.#bash.settledOpenSpills(),
+			);
+			resumeSpillClaims();
 
 			// Update agent session ID
 			this.#freshProviderSessionId = undefined;
@@ -15849,6 +15857,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			return true;
 		} finally {
+			resumeSpillClaims();
 			if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
 		}
 	}
@@ -18572,15 +18581,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
 
-		const bashTransition = this.#bash.beginSessionTransition();
-		this.#cancelOwnAsyncJobs();
-		this.#maintenance.cancelSpeculation();
-		this.#abortAutolearnCapture();
-		await this.#drainAutolearnCapture();
-
+		// A branch that copies this session's spills holds bash artifact writes until its background
+		// copy is done, so no spill lands in the source mid-copy and arrives half-written.
+		const resumeSpillClaims = leafId && options.copyArtifacts ? this.#bash.pauseSpillClaims() : undefined;
 		let sessionTransitioned = false;
 		let advisorRecordersDetached = false;
 		try {
+			const bashTransition = this.#bash.beginSessionTransition();
+			this.#cancelOwnAsyncJobs();
+			this.#maintenance.cancelSpeculation();
+			this.#abortAutolearnCapture();
+			await this.#drainAutolearnCapture();
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
@@ -18606,10 +18617,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const origin = isAutomaticForkTrigger(options.trigger)
 						? await this.sessionManager.resolveBranchOrigin(leafId)
 						: undefined;
+					const skipArtifacts = resumeSpillClaims && (await this.#bash.settledOpenSpills());
 					this.sessionManager.createBranchedSession(leafId, {
 						trigger: options.trigger,
 						origin,
 						copyArtifacts: options.copyArtifacts,
+						skipArtifacts,
 						subagentTree,
 					});
 					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
@@ -18623,6 +18636,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				await this.#finishBashTransition(bashTransition, sessionTransitioned);
 			}
+			// Before the branch hooks: one may run a command that needs the pause released.
+			if (resumeSpillClaims) void this.sessionManager.waitForArtifactCopy().then(resumeSpillClaims);
 			this.#prunedTerminalFailure = undefined;
 			this.#clearSessionScopedToolState();
 			this.#rehydrateCheckpointRewindState();
@@ -18659,6 +18674,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#reconcileModeAfterTransition();
 			return true;
 		} finally {
+			if (resumeSpillClaims) void this.sessionManager.waitForArtifactCopy().then(resumeSpillClaims);
 			if (advisorRecordersDetached) {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();
