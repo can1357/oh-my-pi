@@ -5,6 +5,10 @@
 ### Fixed
 
 - Shell commands now keep internal URLs intact for omp, including through launchers, without skipping URL resolution when `omp` is just an argument. ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat)).
+### Changed
+
+- A mid-turn aside now folds when you click its first line, which also shows whether its request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron after the question instead of a minimize button.
+
 ### Added
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
