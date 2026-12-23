@@ -22,7 +22,7 @@ import {
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
-import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
 import type { StatusPrediction } from "../src/modes/interactive/status-prediction";
 import { initTheme } from "../src/ui/theme/service";
@@ -106,6 +106,10 @@ describe("outer startup collaboration gate", () => {
 		const originalIsTTY = process.stdin.isTTY;
 		resetSettingsForTest();
 		await initTheme();
+		// The in-memory session takes the project dir as its cwd, and interactive startup reads that tree's git state
+		// in the background: set the project dir first, or startup reads the checkout running the tests.
+		const project = TempDir.createSync("omp-startup-gate-");
+		setProjectDir(project.path());
 		const testSession = await createTestSession({
 			inMemory: true,
 			settingsOverrides: {
@@ -114,8 +118,7 @@ describe("outer startup collaboration gate", () => {
 				"collab.webUrl": "https://collab.example",
 			},
 		});
-		setProjectDir(testSession.tempDir);
-		const activeSettings = await Settings.init({ inMemory: true, cwd: testSession.tempDir });
+		const activeSettings = await Settings.init({ inMemory: true, cwd: project.path() });
 		for (const flag of [cfgStartupCheckUpdate, cfgStartupSetupWizard, cfgStartupShowSplash])
 			flag.override(activeSettings, false);
 		cfgStartupChangelogMode.override(activeSettings, "hidden");
@@ -273,9 +276,10 @@ describe("outer startup collaboration gate", () => {
 			vi.restoreAllMocks();
 			uninstallInMemoryRelay();
 			authStorage.close();
-			// setProjectDir chdir'd into tempDir; Windows cannot delete the process cwd.
+			// setProjectDir chdir'd into the project dir; Windows cannot delete the process cwd.
 			setProjectDir(originalProject);
 			await testSession.cleanup();
+			project.removeSync();
 			resetSettingsForTest();
 			Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
 		}
@@ -289,8 +293,15 @@ describe("startup prepaint frame", () => {
 	let exit: Mock<(code: number) => void>;
 	let cleanup: (() => Promise<void>) | undefined;
 	let mode: InteractiveMode | undefined;
+	let originalProject: string;
+	let project: TempDir;
 
 	beforeEach(async () => {
+		// Adopted sessions take the project dir as their cwd, and the status line, the mention warm-up and settings
+		// discovery read that tree: a temp dir keeps them off the checkout running the tests.
+		originalProject = getProjectDir();
+		project = TempDir.createSync("omp-startup-prepaint-");
+		setProjectDir(project.path());
 		resetSettingsForTest();
 		initTheme();
 		settings = await Settings.init({ inMemory: true });
@@ -306,15 +317,22 @@ describe("startup prepaint frame", () => {
 	});
 
 	afterEach(async () => {
-		stopPendingStartupComposer();
-		mode?.stop();
-		await mode?.shell.stop();
-		mode = undefined;
-		await cleanup?.();
-		cleanup = undefined;
-		vi.restoreAllMocks();
-		term?.dispose();
-		resetSettingsForTest();
+		// Restore in `finally`: a failed teardown must not leave later test files in this process in the temp dir.
+		try {
+			stopPendingStartupComposer();
+			mode?.stop();
+			await mode?.shell.stop();
+			mode = undefined;
+			await cleanup?.();
+			cleanup = undefined;
+			vi.restoreAllMocks();
+			term?.dispose();
+			resetSettingsForTest();
+		} finally {
+			// setProjectDir chdir'd into the project dir; Windows cannot delete the process cwd.
+			setProjectDir(originalProject);
+			project.removeSync();
+		}
 	});
 
 	/** Start the prepaint frame on an in-memory terminal (`columns`×`rows`) and take its lease. */
