@@ -1459,6 +1459,13 @@ export const cfgAsyncProcessWatchEverySeconds = register({
 	},
 });
 
+/** What decides when a running job is next due for a process-watch look. */
+export const cfgAsyncProcessWatchTiming = combine({
+	enabled: cfgAsyncProcessWatchEnabled,
+	schedule: cfgAsyncProcessWatchSchedule,
+	everySeconds: cfgAsyncProcessWatchEverySeconds,
+});
+
 /**
  * `wait.idleTimeout`: how long a wait on the caller's own background jobs or services blocks with
  * nothing new before it returns a still-running snapshot. `ladder` uses the wait tool's built-in

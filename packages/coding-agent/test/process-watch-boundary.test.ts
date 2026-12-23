@@ -5,7 +5,7 @@ import { tokenUsage } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import type { AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async";
-import { cfgAsyncProcessWatchEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgAsyncProcessWatchEnabled, cfgAsyncProcessWatchSchedule } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -49,6 +49,7 @@ async function noticeQueued(session: AgentSession): Promise<void> {
 async function start(
 	respond: (n: number) => Promise<MockResponse> | MockResponse,
 	options: Partial<CreateAgentSessionOptions> = {},
+	overrides: Record<string, unknown> = {},
 ) {
 	let requests = 0;
 	const model = createMockModel({ handler: () => respond(++requests) });
@@ -58,6 +59,7 @@ async function start(
 		"async.processWatch.enabled": true,
 		"async.processWatch.schedule": [0.01],
 		"async.processWatch.everySeconds": 3600,
+		...overrides,
 	});
 	const session = await kit.start({ model, settings, toolNames: ["read"], ...options });
 	const sawNotice = () => model.calls.map(call => JSON.stringify(call.context.messages).includes(NOTICE));
@@ -145,4 +147,39 @@ it("drops a pending notice when the setting is turned off", async () => {
 
 	cfgAsyncProcessWatchEnabled.override(settings, false);
 	expect(pending(session)).toBe(false);
+});
+
+it.each<[string, Record<string, unknown>, (settings: Settings) => void]>([
+	[
+		"the watch is turned on",
+		{ "async.processWatch.enabled": false },
+		settings => cfgAsyncProcessWatchEnabled.override(settings, true),
+	],
+	[
+		"its schedule is shortened",
+		{ "async.processWatch.schedule": [3600] },
+		settings => cfgAsyncProcessWatchSchedule.override(settings, [0.01]),
+	],
+])("a wait with no window ends on a flagged job once %s during it", async (_what, before, change) => {
+	const { session, settings, sawNotice } = await start(
+		n => {
+			if (n > 1) return { content: ["done"] };
+			leaveRunning(session.asyncJobManager, session.getAgentId()!);
+			return { content: [{ type: "toolCall", name: "wait", arguments: {} }] };
+		},
+		{ backgroundLifecycle: "interactive", toolNames: ["wait"] },
+		{ "wait.idleTimeout": "none", ...before },
+	);
+	const waiting = Promise.withResolvers<void>();
+	session.subscribe(event => {
+		if (event.type === "tool_execution_start" && event.toolName === "wait") waiting.resolve();
+	});
+
+	const run = session.prompt("watch the dev server");
+	await waiting.promise;
+	change(settings);
+	await run;
+	await session.waitForIdle();
+
+	expect(sawNotice()).toEqual([false, true]);
 });

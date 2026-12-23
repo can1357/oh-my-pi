@@ -815,6 +815,7 @@ import {
 import {
 	cfgArchiveEnabled,
 	cfgAsyncProcessWatchEnabled,
+	cfgAsyncProcessWatchTiming,
 	cfgCommitEnabled,
 	cfgComputerEnabled,
 	cfgRatchetEnabled,
@@ -3699,6 +3700,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return job?.status === "running" && job.generation === generation && job.ownerId === ownerId;
 				}),
 			});
+			// A `wait` can block with no job starting and no tool call ending: a change applies at once.
+			cfgAsyncProcessWatchTiming.listen(this, () => this.#inLogContext(() => this.#processWatch?.poke()));
 		}
 		// Wake sources that change without a session event: a job settling (cancelled ones
 		// deliver nothing), a delivery ending without starting a turn (stale, suppressed, folded)
@@ -7407,8 +7410,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#synchronouslyTerminatedYieldToolCallIds.add(ctx.toolCall.id);
 			this.agent.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
 		}
-		// Job starts reach the watch by themselves; this picks up its settings changed while jobs run.
-		this.#processWatch?.poke();
 		return this.#ttsr.afterToolCall(ctx);
 	}
 	/**
