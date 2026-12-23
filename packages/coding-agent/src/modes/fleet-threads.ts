@@ -136,17 +136,15 @@ const FULL_OUTPUT = /<preview\b[^>]*\bfull-output="([^"]+)"/;
 const ENVELOPE_NEXT = String.raw`(?=<(?:output|preview|handed-off-jobs|merge-summary)\b|</task-result>|$)`;
 
 /**
- * The lines inside the first of `tags` that holds text in a task result's
- * envelope (`<output>`, `<preview>`, `<error>`: `task-summary.md`); none when
- * `text` is no envelope. A block ends at its last closing line the envelope
- * continues after, so a report quoting `</output>` keeps its rest.
+ * The block of `tags` that opens first in a task result's envelope (`<output>`,
+ * `<preview>`, `<error>`: `task-summary.md`) and the lines inside it; no lines
+ * when it is blank or `text` is no envelope. A later block of `tags` is one the
+ * first quotes. A block ends at its last closing line the envelope continues
+ * after, so a report quoting `</output>` keeps its rest.
  */
-function envelope(text: string, tags: readonly string[]): string[] {
-	for (const tag of tags) {
-		const body = new RegExp(String.raw`<${tag}\b[^>]*>([\s\S]*)\n?</${tag}>\s*${ENVELOPE_NEXT}`).exec(text)?.[1];
-		if (body?.trim()) return body.split("\n");
-	}
-	return [];
+function envelope(text: string, tags: readonly string[]): { tag?: string; lines: string[] } {
+	const block = new RegExp(String.raw`<(${tags.join("|")})\b[^>]*>([\s\S]*)\n?</\1>\s*${ENVELOPE_NEXT}`).exec(text);
+	return block?.[2]?.trim() ? { tag: block[1], lines: block[2].split("\n") } : { lines: [] };
 }
 
 /** The background job a tool card's result started, if any (`details.async.jobId`). */
@@ -728,8 +726,8 @@ export class FleetThreads<Block> implements FleetView {
 		const why = this.#agentItem(agent)?.why ?? "";
 		// Its report leads with what it did; the newest output lines (newest first) stand in without one.
 		const text = sanitizeText(job.resultText ?? job.errorText ?? "");
-		const report = envelope(text, ["output", "preview"]);
-		const error = envelope(text, ["error"]);
+		const { tag: reportTag, lines: report } = envelope(text, ["output", "preview"]);
+		const error = envelope(text, ["error"]).lines;
 		// Structured output reads as JSON: the summary names its fields, the card pretty-prints it.
 		const data = job.structured?.data;
 		const structured = typeof data === "object" && data !== null ? data : structuredReport(report.join("\n"));
@@ -747,7 +745,7 @@ export class FleetThreads<Block> implements FleetView {
 					reportLine(text.split("\n"));
 		// A report cut to its preview points at the agent's full output; a whole `<output>` may quote a
 		// preview of its own, which names no output of this run.
-		const fullOutput = envelope(text, ["output"]).length === 0 ? FULL_OUTPUT.exec(text)?.[1] : undefined;
+		const fullOutput = reportTag !== "output" ? FULL_OUTPUT.exec(text)?.[1] : undefined;
 		const textBody = (status === "failed" && error.length > 0 ? error : report).join("\n").trim() || text.trim();
 		const body = structured
 			? JSON.stringify(structured, null, 2)
