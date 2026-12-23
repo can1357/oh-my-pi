@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { deleteHistoryRowsForSessions } from "@oh-my-pi/pi-coding-agent/session/session-db-purge";
 import { salvageSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
-import { isFileLockHeld, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { readTableSql } from "./helpers/sqlite-inspect";
 
 const LEGACY_TIMESTAMP = 1_700_000_000;
@@ -717,8 +717,7 @@ it("salvages prompts from the main file when only the write-ahead log is damaged
 	expect(failures).toEqual([]);
 	expect(storage.search("gamma", 10)).toHaveLength(1);
 	expect(storage.search("alpha", 100)).toHaveLength(30);
-	// The store as it was found, and the one moved aside after its log was written into it.
-	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(2);
+	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(1);
 });
 
 it("salvages prompts on a later write when the first repair of a damaged write-ahead log cannot copy the store", async () => {
@@ -744,8 +743,7 @@ it("salvages prompts on a later write when the first repair of a damaged write-a
 	expect(failures).toHaveLength(1);
 	expect(storage.search("delta", 10)).toHaveLength(1);
 	expect(storage.search("alpha", 100)).toHaveLength(30);
-	// The store as it was found, and the one moved aside after its log was written into it.
-	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(2);
+	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(1);
 });
 
 /**
@@ -829,32 +827,7 @@ it.each([
 	expect(prompts).toHaveLength(kept);
 	expect(reopened.search("gamma", 10)).toHaveLength(1);
 	// With prompts missing, the store as it was found stays next to the one moved aside.
-	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(2);
-});
-
-it("keeps the copy of a store whose damaged log overwrites session recaps", async () => {
-	tempDir = TempDir.createSync("omp-history-wal-damage-recaps-");
-	const dbPath = tempDir.join("history.db");
-	const { storage, seed, insert } = openSeeded(dbPath);
-	insert("zeta");
-	seed.run("INSERT INTO session_recaps (session_id, cwd, recap) VALUES ('b', '/p', 'recap')");
-	seed.close();
-	damageLastLeavesInWal(dbPath, ["sqlite_autoindex_history_1", "session_recaps"]);
-	await storage.add("zeta trigger", "/p", "c");
-
-	expect(missingAlphas(storage)).toEqual([]);
-	const recaps = fs
-		.readdirSync(tempDir.path())
-		.filter(isQuarantinedStore)
-		.map(name => {
-			using db = new Database(tempDir!.join(name), { readonly: true });
-			try {
-				return db.query<{ n: number }, []>("SELECT count(*) AS n FROM session_recaps NOT INDEXED").get()!.n;
-			} catch {
-				return 0;
-			}
-		});
-	expect(Math.max(...recaps)).toBe(2);
+	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(1);
 });
 
 it("does not bring back a deleted prompt that an outdated page of the unique index still lists", async () => {
@@ -877,29 +850,6 @@ it("does not bring back a deleted prompt that an outdated page of the unique ind
 	const prompts = storage.search("alpha", 100).map(entry => entry.prompt);
 	expect(prompts).not.toContain("alpha prompt 3");
 	expect(prompts).toHaveLength(29);
-});
-
-it("lets no other process replace the store while the repair copies it", async () => {
-	tempDir = TempDir.createSync("omp-history-wal-damage-locked-");
-	const dbPath = tempDir.join("history.db");
-	const { storage, trigger } = await openWithDamageBeforeLatePrompts(dbPath, "history", store =>
-		store.delete(1, ALPHAS[0]!),
-	);
-	const copy = fs.copyFileSync.bind(fs);
-	let held: boolean | undefined;
-	vi.spyOn(fs, "copyFileSync").mockImplementation((source, target, mode) => {
-		// Every quarantine takes this lock before it moves the store aside.
-		held ??= isFileLockHeld(`${dbPath}.recovery`);
-		copy(source, target, mode);
-	});
-	try {
-		await storage.add(trigger, "/p", "c");
-	} finally {
-		vi.restoreAllMocks();
-	}
-	expect(held).toBe(true);
-	expect(missingAlphas(storage)).toEqual([0]);
-	expect(storage.search("aardvark", 100)).toHaveLength(10);
 });
 
 it("deletes the selected prompt when the log damaged both its page and the unique index", async () => {
@@ -933,21 +883,36 @@ function failMainFileCopy(dbPath: string): void {
 	});
 }
 
-it("repairs a damaged history.db with an intact log when the disk has room for one copy of it", async () => {
-	tempDir = TempDir.createSync("omp-history-main-damage-one-copy-");
-	const dir = tempDir.path();
+it("stores new prompts when damage that needs no copy meets a full disk", async () => {
+	tempDir = TempDir.createSync("omp-history-fts-averages-full-");
 	const dbPath = tempDir.join("history.db");
-	const { storage, seed } = openSeeded(dbPath);
-	await addLatePrompts(storage);
-	const { page_size } = rootPage(seed, "history");
-	const page = edgeLeaf(seed, "history", "first");
-	seed.close();
+	const storage = HistoryStorage.open(dbPath);
+	await addAlphaPrompts(storage);
+	hideFtsAveragesRecord(dbPath);
 	commitFromPeer(dbPath);
-	const bytes = fs.readFileSync(dbPath);
-	bytes.fill(0, (page - 1) * page_size, page * page_size);
-	fs.writeFileSync(dbPath, bytes);
 	expect(fs.statSync(`${dbPath}-wal`).size).toBeGreaterThan(0);
 
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	failMainFileCopy(dbPath);
+	try {
+		await storage.add("beta prompt on a full disk", "/project", "session-b");
+	} finally {
+		vi.restoreAllMocks();
+	}
+	expect(failures).toEqual([]);
+	expect(storage.search("beta", 10)).toHaveLength(1);
+	expect(storage.search("alpha", 100)).toHaveLength(30);
+	expect(fs.readdirSync(tempDir.path()).filter(name => name.includes(".corrupt-"))).toEqual([]);
+});
+
+it("restores the prompts of a damaged log page when the disk has room for one copy of the store", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-one-copy-");
+	const dir = tempDir.path();
+	const dbPath = tempDir.join("history.db");
+	const { storage, trigger } = await openWithDamageBeforeLatePrompts(dbPath, "history", store =>
+		store.delete(1, ALPHAS[0]!),
+	);
 	const failures: unknown[] = [];
 	storage.setErrorListener(error => failures.push(error));
 	const copy = fs.copyFileSync.bind(fs);
@@ -959,17 +924,42 @@ it("repairs a damaged history.db with an intact log when the disk has room for o
 		copy(source, target, mode);
 	});
 	try {
-		await storage.add(ALPHAS[0]!, "/p", "c");
+		await storage.add(trigger, "/p", "c");
 	} finally {
 		vi.restoreAllMocks();
 	}
 
 	expect(failures).toEqual([]);
-	expect(storage.search(ALPHAS[0]!, 1)).toMatchObject([{ sessionId: "c" }]);
-	expect(storage.search(ALPHAS[399]!, 1)).toHaveLength(1);
+	expect(missingAlphas(storage)).toEqual([0]);
 	expect(storage.search("aardvark", 100)).toHaveLength(10);
 	expect(fs.readdirSync(dir).filter(isQuarantinedStore)).toHaveLength(1);
 });
+
+// Windows cannot move a store aside while a handle holds it.
+it.skipIf(process.platform === "win32")(
+	"deletes no other prompt when writing the queue first finds the store replaced",
+	async () => {
+		tempDir = TempDir.createSync("omp-history-delete-replaced-");
+		const dbPath = tempDir.join("history.db");
+		const storage = HistoryStorage.open(dbPath);
+		await storage.add("selected prompt", "/project", "session-a");
+		const [selected] = storage.getRecent(1);
+		HistoryStorage.close();
+		const replacement = HistoryStorage.open(`${dbPath}.new`);
+		await replacement.add("prompt of the other process", "/project", "session-b");
+		HistoryStorage.close();
+
+		const reopened = HistoryStorage.open(dbPath);
+		void reopened.add("queued prompt", "/project", "session-a");
+		for (const suffix of ["", "-wal", "-shm"]) {
+			if (fs.existsSync(dbPath + suffix)) fs.renameSync(dbPath + suffix, `${dbPath}.moved${suffix}`);
+			if (fs.existsSync(`${dbPath}.new${suffix}`)) fs.renameSync(`${dbPath}.new${suffix}`, dbPath + suffix);
+		}
+		reopened.delete(selected!.id, selected!.prompt);
+
+		expect(reopened.search("other process", 10)).toHaveLength(1);
+	},
+);
 
 it("keeps prompts across a restart when omp quits after a repair that could not copy the store", async () => {
 	tempDir = TempDir.createSync("omp-history-wal-damage-quit-");

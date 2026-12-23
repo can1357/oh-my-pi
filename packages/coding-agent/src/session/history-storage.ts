@@ -9,14 +9,10 @@ import {
 	logger,
 	openSqliteDatabaseSync,
 	postmortem,
-	readSalvageableRows,
-	removeSqliteStoreCopy,
 	type SqliteFileIdentity,
-	snapshotSqliteStore,
 	sqliteFileIdentity,
-	withFileLockSync,
 } from "@oh-my-pi/pi-utils";
-import { lostPrompts } from "./history-snapshot";
+import { readablePrompts, rescuePrompts, type SalvagedPrompt } from "./history-rescue";
 import { matchingExcerpt, type WordQuery, wordQuery } from "./search-query";
 import { closeSessionIndex, salvageSessionIndex } from "./session-index";
 import { inWindow, type TimeWindow } from "./time-window";
@@ -216,15 +212,6 @@ function reindexHistory(db: Database): void {
 	}
 }
 
-/** A copy of the damaged store made before its log was checkpointed. */
-interface StoreSnapshot {
-	path: string;
-	/** The file that was copied. */
-	identity: SqliteFileIdentity;
-	/** Ids of the prompts the damaged store lost; undefined when unknown. */
-	lost?: ReadonlySet<number>;
-}
-
 /** Statements prepared on one connection; replaced together when the store is repaired. */
 interface HistoryStatements {
 	upsertRow: Statement;
@@ -252,10 +239,8 @@ export class HistoryStorage {
 	readonly #dbPath: string;
 	/** Whether `#db` and `#stmts` are open; false after a repair that could not reattach to any store. */
 	#connected = false;
-	/** Whether the store was found damaged and is not repaired yet. */
-	#damaged = false;
-	/** Kept until its lost prompts are salvaged or the store turns out to need none. */
-	#snapshot: StoreSnapshot | undefined;
+	/** Prompts a damaged log replaced in history.db, until a repair succeeds and adds them back. */
+	#lost: SalvagedPrompt[] = [];
 	/** The file `#db` was opened on; another process's quarantine replaces the file behind `#dbPath`. */
 	#identity: SqliteFileIdentity = undefined;
 
@@ -391,15 +376,14 @@ ON CONFLICT(prompt) DO UPDATE SET
 		// before the checkpoint and before their statement is finalized, including
 		// in process.on("exit").
 		void this.#drain.flush();
-		// If the store still cannot be copied, the checkpoint below keeps the prompts in its log.
-		if (this.#damaged) this.#reopenRepaired();
+		if (this.#lost.length > 0) this.#reopenRepaired();
 		if (!this.#connected) return;
 		checkpointWal(this.#db);
 		this.#closeConnection();
 	}
 
-	/** Finalizes the prepared statements and closes the connection, if one is open; `writeLog` checkpoints the log first. */
-	#closeConnection(writeLog = false): void {
+	/** Finalizes the prepared statements and closes the connection, if one is open. */
+	#closeConnection(): void {
 		if (!this.#connected) return;
 		this.#connected = false;
 		for (const stmt of this.#scanStmts.values()) stmt.finalize();
@@ -409,14 +393,6 @@ ON CONFLICT(prompt) DO UPDATE SET
 		this.#stmts.search.finalize();
 		this.#stmts.sessionMatches.finalize();
 		this.#stmts.row.finalize();
-		if (writeLog) {
-			try {
-				// Closing alone checkpoints only when no other process has the store open.
-				this.#db.run("PRAGMA wal_checkpoint(TRUNCATE)");
-			} catch (error) {
-				logger.warn("HistoryStorage could not checkpoint the damaged store", { error: String(error) });
-			}
-		}
 		this.#db.close();
 	}
 
@@ -433,10 +409,13 @@ ON CONFLICT(prompt) DO UPDATE SET
 		this.#queued = [];
 		// Another process quarantined the store and recreated it at the same path (POSIX keeps this
 		// handle on the moved-aside file): writing there would lose the batch.
-		if (this.#connected && this.#replacedByPeer()) {
-			this.#closeConnection();
-			this.#reopenUnrepaired();
-			if (this.#connected) this.#settleRepair();
+		if (this.#connected) {
+			const identity = sqliteFileIdentity(this.#dbPath);
+			if (identity !== undefined && this.#identity !== undefined && identity !== this.#identity) {
+				this.#closeConnection();
+				this.#reopenUnrepaired();
+				if (this.#connected) this.#restore(this.#lost);
+			}
 		}
 		// A store left without a connection by a failed repair is repaired again, like a damaged one.
 		let error = this.#connected ? this.#tryInsertBatch(rows) : undefined;
@@ -469,22 +448,16 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * full-text index. Reopens it through the open-time recovery, made to run an
 	 * integrity check first: a damaged store is quarantined and its readable rows
 	 * are copied into the replacement. Returns the error when the store could not be
-	 * repaired; the instance then stays on the store as it is, so recall keeps working.
+	 * repaired; the instance then reopens the store as it is, so recall keeps working.
 	 */
 	#reopenRepaired(): unknown {
-		this.#damaged = true;
+		// Read first: closing the connection can write a damaged page of the log over a good one.
+		const rescued = rescuePrompts(this.#dbPath);
+		if (rescued) this.#lost = this.#lost.concat(rescued.lost);
+		// Closed first: Windows cannot move history.db aside while this handle holds it.
+		this.#closeConnection();
 		// Windows cannot move history.db aside while the session index holds it open.
 		closeSessionIndex();
-		if (this.#connected) {
-			try {
-				// The lock every quarantine takes: no other process may move the store aside between the copy
-				// and the comparison with it.
-				withFileLockSync(`${this.#dbPath}.recovery`, () => this.#detachDamaged());
-			} catch (error) {
-				logger.error("HistoryStorage could not copy the damaged store", { error: String(error) });
-				return error;
-			}
-		}
 		let backupPath: string | undefined;
 		try {
 			({ backupPath } = HistoryStorage.#openRecovering(this.#dbPath, db => {
@@ -504,54 +477,9 @@ ON CONFLICT(prompt) DO UPDATE SET
 			this.#reopenUnrepaired();
 			return error;
 		}
-		if (backupPath) this.#salvage(backupPath);
-		this.#settleRepair();
+		if (backupPath) this.#salvage(backupPath, rescued?.deleted);
+		this.#restore((rescued?.logged ?? []).concat(this.#lost));
 		return undefined;
-	}
-
-	/** Whether another process quarantined the store and `#dbPath` no longer leads to the file `#db` has open. */
-	#replacedByPeer(): boolean {
-		const identity = sqliteFileIdentity(this.#dbPath);
-		return identity !== undefined && this.#identity !== undefined && identity !== this.#identity;
-	}
-
-	/** Closes the damaged store with its whole log in history.db, after copying it as it was found. */
-	#detachDamaged(): void {
-		if (this.#replacedByPeer()) {
-			this.#closeConnection();
-			return;
-		}
-		// Only the open connections can read the log past a damaged frame: a new one stops there. So the
-		// whole log goes into history.db before they close. That can put a damaged page over a good one,
-		// and such a page can still decode, as rows of another table, so the store is always copied first.
-		if (!this.#snapshot && fs.statSync(`${this.#dbPath}-wal`, { throwIfNoEntry: false })?.size) {
-			const { backupPath } = snapshotSqliteStore(this.#dbPath);
-			this.#snapshot = { path: backupPath, identity: this.#identity };
-		}
-		// Read now, through the log index this connection keeps alive: another process can replace the
-		// store as soon as the lock is released. A new connection, as `#db` can have good pages cached.
-		if (this.#snapshot) {
-			const compared = lostPrompts(this.#snapshot.path, this.#dbPath);
-			if (compared) this.#snapshot.lost = compared.ids;
-			// A copy with nothing to add back would take the disk space the quarantine needs for its own.
-			if (compared?.ids.size === 0 && !compared.undecided) {
-				removeSqliteStoreCopy(this.#snapshot.path);
-				this.#snapshot = undefined;
-			}
-		}
-		// Windows cannot move history.db aside while this handle holds it.
-		this.#closeConnection(true);
-	}
-
-	/** Ends a repair: the store now open gets the lost prompts back, and one repaired in place needs no copy after that. */
-	#settleRepair(): void {
-		this.#damaged = false;
-		const snapshot = this.#snapshot;
-		this.#snapshot = undefined;
-		if (!snapshot?.lost) return;
-		const restored = snapshot.lost.size === 0 || this.#salvage(snapshot.path, snapshot.lost);
-		if (restored && snapshot.identity !== undefined && snapshot.identity === this.#identity)
-			removeSqliteStoreCopy(snapshot.path);
 	}
 
 	/** Reattaches to the store left in place by a failed repair, as {@link open} would. */
@@ -630,19 +558,21 @@ ON CONFLICT(prompt) DO UPDATE SET
 			return;
 		}
 		try {
-			if (id >= 0) this.#db.query("DELETE FROM history WHERE id = ?").run(id);
-			else this.#deletePrompt(prompt);
+			this.#deleteRow(id, prompt);
 		} catch (error) {
 			if (!isSqliteCorruptionError(error)) throw error;
 			const unrepaired = this.#reopenRepaired();
-			// The repaired store can hold another prompt under this id.
-			if (unrepaired === undefined) this.#deletePrompt(prompt);
+			// The repaired store can hold the prompt under another id.
+			if (unrepaired === undefined) this.#deleteRow(-1, prompt);
 			else logger.warn("HistoryStorage delete skipped: the store is damaged", { id, error: String(unrepaired) });
 		}
 	}
 
-	#deletePrompt(prompt: string): void {
-		this.#db.query("DELETE FROM history WHERE prompt = ?").run(prompt);
+	/** Deletes `prompt`, only from row `id` unless that is provisional: another process can have recreated the store. */
+	#deleteRow(id: number, prompt: string): void {
+		if (id >= 0) this.#db.query("DELETE FROM history WHERE id = ? AND prompt = ?").run(id, prompt);
+		else this.#db.query("DELETE FROM history WHERE prompt = ?").run(prompt);
+		this.#lost = this.#lost.filter(row => row.prompt !== prompt);
 	}
 
 	/** Returns unique prompts ordered by their most recent submission. */
@@ -1004,30 +934,14 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * Copies every prompt, session title, recap, and prediction the quarantined store at
 	 * `backupPath` can still decode into this replacement. Runs once per
 	 * quarantine; a peer that wrote to the replacement first keeps its rows, and
-	 * a prompt both hold merges like a resubmission. Best-effort: the backup
-	 * stays on disk whatever happens here.
-	 *
-	 * With `only`, `backupPath` is an older copy of a store already salvaged into this one. It supplies
-	 * just the prompts with those ids, and what this store holds wins over them. Session rows have no such
-	 * check for deletions, so none are copied. Returns whether the copying succeeded.
+	 * a prompt both hold merges like a resubmission. Prompts in `deleted` are
+	 * skipped. Best-effort: the backup stays on disk whatever happens here.
 	 */
-	#salvage(backupPath: string, only?: ReadonlySet<number>): boolean {
+	#salvage(backupPath: string, deleted?: ReadonlySet<number>): void {
 		let source: Database | undefined;
 		try {
 			source = new Database(backupPath, { readonly: true });
-			const prompts = readSalvageableRows<Record<keyof HistoryRow, unknown>>(
-				source,
-				"history",
-				"id, prompt, created_at, cwd, session_id, use_count",
-			).filter(
-				row =>
-					Number.isSafeInteger(row.id) &&
-					typeof row.prompt === "string" &&
-					row.prompt.trim() !== "" &&
-					Number.isSafeInteger(row.created_at) &&
-					Number.isSafeInteger(row.use_count) &&
-					(!only || only.has(row.id as number)),
-			);
+			const prompts = readablePrompts(source).filter(row => !deleted?.has(row.id));
 			let sequence: number | undefined;
 			try {
 				sequence = source
@@ -1039,43 +953,51 @@ ON CONFLICT(prompt) DO UPDATE SET
 				using insert = target.prepare(`
 INSERT INTO history (id, prompt, created_at, cwd, session_id, use_count)
 VALUES (CASE WHEN EXISTS (SELECT 1 FROM history WHERE id = ?1) THEN NULL ELSE ?1 END, ?2, ?3, ?4, ?5, ?6)
-ON CONFLICT(prompt) DO ${
-					only
-						? "NOTHING"
-						: `UPDATE SET
+ON CONFLICT(prompt) DO UPDATE SET
 	use_count = history.use_count + excluded.use_count,
 	created_at = max(history.created_at, excluded.created_at),
 	cwd = iif(excluded.created_at > history.created_at, excluded.cwd, history.cwd),
-	session_id = iif(excluded.created_at > history.created_at, excluded.session_id, history.session_id)`
-				}
+	session_id = iif(excluded.created_at > history.created_at, excluded.session_id, history.session_id)
 				`);
 				for (const row of prompts) {
-					insert.run(
-						row.id as number,
-						row.prompt as string,
-						row.created_at as number,
-						typeof row.cwd === "string" ? row.cwd : null,
-						typeof row.session_id === "string" ? row.session_id : null,
-						row.use_count as number,
-					);
+					insert.run(row.id, row.prompt, row.created_at, row.cwd, row.session_id, row.use_count);
 				}
 				// Keep ids above every id the damaged store handed out: the prediction
 				// daemon's cursor reads `id > cursor` and would skip lower new ids.
 				if (Number.isSafeInteger(sequence)) {
 					target.run("UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'history'", [sequence as number]);
 				}
-				return { prompts: prompts.length, ...(only ? {} : salvageSessionIndex(source as Database, target)) };
+				return { prompts: prompts.length, ...salvageSessionIndex(source as Database, target) };
 			})();
 			logger.warn("Salvaged readable rows from a damaged history database", { backupPath, ...counts });
-			return true;
 		} catch (error) {
 			logger.error("HistoryStorage salvage failed; the damaged store is preserved", {
 				backupPath,
 				error: String(error),
 			});
-			return false;
 		} finally {
 			source?.close();
+		}
+	}
+
+	/** Adds the rescued `prompts` that the repaired store does not hold. */
+	#restore(prompts: SalvagedPrompt[]): void {
+		this.#lost = [];
+		if (prompts.length === 0) return;
+		try {
+			const target = this.#db;
+			target.transaction(() => {
+				using insert = target.prepare(`
+INSERT INTO history (id, prompt, created_at, cwd, session_id, use_count)
+VALUES (CASE WHEN EXISTS (SELECT 1 FROM history WHERE id = ?1) THEN NULL ELSE ?1 END, ?2, ?3, ?4, ?5, ?6)
+ON CONFLICT(prompt) DO NOTHING
+				`);
+				for (const row of prompts) {
+					insert.run(row.id, row.prompt, row.created_at, row.cwd, row.session_id, row.use_count);
+				}
+			})();
+		} catch (error) {
+			logger.error("HistoryStorage could not add rescued prompts back", { error: String(error) });
 		}
 	}
 

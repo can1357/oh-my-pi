@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-
-- Added `snapshotSqliteStore(dbPath)` to copy a damaged SQLite store and its write-ahead log aside while leaving the originals in place, and `removeSqliteStoreCopy(backupPath)` to delete such a copy.
-
 ### Fixed
 
 - A damaged SQLite store that cannot be copied aside, for example on a full disk, no longer leaves partial `.corrupt-*` files behind on every attempt.

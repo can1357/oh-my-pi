@@ -236,9 +236,9 @@ function openOnce<T>(dbPath: string, initialize: (db: Database) => T, options: S
 	}
 }
 
-/** Deletes the copy of a store at `backupPath` with its sidecars; a file that cannot be deleted is logged. */
-export function removeSqliteStoreCopy(backupPath: string): void {
-	for (const suffix of SQLITE_STORE_SUFFIXES) {
+/** Deletes copies of a store whose originals are still in place. */
+function removeStoreCopies(backupPath: string, suffixes: readonly string[]): void {
+	for (const suffix of suffixes) {
 		try {
 			fs.unlinkSync(`${backupPath}${suffix}`);
 		} catch (error) {
@@ -251,13 +251,11 @@ export function removeSqliteStoreCopy(backupPath: string): void {
 	}
 }
 
-/**
- * Copies a store and its sidecars next to it and leaves the originals in place. Returns the path of
- * the copy and the suffixes copied; a failed copy leaves no files behind.
- */
-export function snapshotSqliteStore(dbPath: string): { backupPath: string; preserved: string[] } {
+function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined): string {
 	const backupPath = `${dbPath}.corrupt-${Date.now()}-${crypto.randomUUID()}`;
 	const preserved: string[] = [];
+	// Closing a failed WAL connection can truncate its WAL. Copy evidence
+	// before closing, and remove originals only after every copy succeeds.
 	for (const suffix of SQLITE_STORE_SUFFIXES) {
 		try {
 			fs.chmodSync(`${dbPath}${suffix}`, 0o600);
@@ -266,17 +264,10 @@ export function snapshotSqliteStore(dbPath: string): { backupPath: string; prese
 		} catch (error) {
 			if (isEnoent(error) && suffix !== "") continue;
 			// The copy that failed can have left a partial file.
-			removeSqliteStoreCopy(backupPath);
+			removeStoreCopies(backupPath, [...preserved, suffix]);
 			throw error;
 		}
 	}
-	return { backupPath, preserved };
-}
-
-function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined): string {
-	// Closing a failed WAL connection can truncate its WAL. Copy evidence
-	// before closing, and remove originals only after every copy succeeds.
-	const { backupPath, preserved } = snapshotSqliteStore(dbPath);
 	const releases = quarantineReleases.get(corruptHandleKey(dbPath));
 	if (releases) for (const release of releases) release();
 	db?.close();
@@ -313,7 +304,7 @@ function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined):
 		}
 		// Every original is back in place, so the copies are redundant; a caller that retries the
 		// quarantine would otherwise leave one full copy of the store per failed attempt.
-		if (restored) removeSqliteStoreCopy(backupPath);
+		if (restored) removeStoreCopies(backupPath, preserved);
 		throw error;
 	}
 	return backupPath;
