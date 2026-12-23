@@ -19,6 +19,7 @@ import type { TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-detail
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import * as streamingOutput from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { createSessionDefaults } from "../helpers/session-defaults";
 import { fakeSession, taskAgent } from "../helpers/ucodingagen9";
 afterEach(() => vi.restoreAllMocks());
 
@@ -120,19 +121,16 @@ describe("subagent lifecycle settlement and running-state accuracy", () => {
 				| undefined;
 			const listeners = new Set<(event: AgentSessionEvent) => void>();
 			const session = {
+				...createSessionDefaults(),
 				setIrcWakeTurnObserver(fn: typeof observerCallback) {
 					observerCallback = fn;
 				},
-				getToolByName: () => undefined,
 				trackIrcReply: () => {},
 				subscribe(fn: (event: AgentSessionEvent) => void) {
 					listeners.add(fn);
 					return () => listeners.delete(fn);
 				},
-				getLastAssistantMessage: () => undefined,
-				isParentIrcSteer: () => false,
 				asyncJobManager: undefined,
-				isAdvisorActive: () => false,
 				agent: { state: { messages: [] } },
 				getActiveToolNames: () => [],
 				model: undefined,
