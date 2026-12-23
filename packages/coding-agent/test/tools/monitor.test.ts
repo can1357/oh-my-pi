@@ -657,6 +657,46 @@ describe("monitor delete and list", () => {
 		expect(failed.text).toStartWith("Failed: exa");
 	});
 
+	it("does not call a full account or monitor empty when the last Firecrawl page was exactly full", async () => {
+		process.env.FIRECRAWL_API_KEY = "fc-key";
+		const monitors = Array.from({ length: 20 }, (_, index) => ({ id: `fc-${index}`, status: "active" }));
+		const checks = Array.from({ length: 10 }, (_, index) => ({ id: `check-${index}`, status: "completed" }));
+		const paged = setup(url => {
+			const offset = Number(url.searchParams.get("offset"));
+			const all = url.pathname.endsWith("/checks") ? checks : monitors;
+			return Response.json({
+				success: true,
+				data: all.slice(offset, offset + Number(url.searchParams.get("limit"))),
+			});
+		});
+		const empty = setup(() => Response.json({ success: true, data: [] }));
+		for (const params of [
+			{ op: "list", provider: "firecrawl" },
+			{ op: "events", id: firecrawlId },
+		]) {
+			const first = await paged.run(params);
+			expect(first.details.nextCursor).toBeString();
+			const last = await paged.run({ ...params, cursor: first.details.nextCursor });
+			expect(last.details.nextCursor).toBeUndefined();
+			expect(last.text).toMatch(/no more/i);
+			expect((await empty.run(params)).text).not.toMatch(/no more/i);
+		}
+	});
+
+	it("does not claim the end of the events when an empty page still has a next cursor", async () => {
+		process.env.PARALLEL_API_KEY = "par-key";
+		// Parallel events without a detected change are skipped, which can empty a page.
+		const harness = setup(() =>
+			Response.json({ events: [{ event_type: "completion", event_id: "e1" }], next_cursor: "c3" }),
+		);
+		for (const cursor of [undefined, "c2"]) {
+			const { text, details } = await harness.run({ op: "events", id: "monitor_abc", cursor });
+			expect(details).toMatchObject({ events: [], nextCursor: "c3" });
+			expect(text).not.toMatch(/no more|yet/i);
+			expect(text).toContain('"c3"');
+		}
+	});
+
 	it("tells how to page a provider that has more monitors when listing all providers", async () => {
 		process.env.PARALLEL_API_KEY = "par-key";
 		process.env.EXA_API_KEY = "exa-key";

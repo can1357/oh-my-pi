@@ -76,6 +76,12 @@ function withCursor(text: string, cursor: string | undefined): string {
 	return cursor ? `${text}\n\nMore results: pass cursor "${cursor}".` : text;
 }
 
+/** Only an empty first page with no next page means there is nothing at all. */
+function emptyPage(subject: string, none: string, cursor: string | undefined, hasMore: boolean): string {
+	if (hasMore) return `This page has no ${subject}.`;
+	return cursor ? `No more ${subject}.` : none;
+}
+
 /** Recurring web watches on Parallel Monitor, Firecrawl monitoring and Exa Monitors; results are polled, not pushed. */
 export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolDetails> {
 	readonly name = "monitor";
@@ -201,7 +207,10 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 				});
 				if (params.provider && errors.length) throw new ToolError(errors[0]!);
 				const blocks = monitors.length ? [monitors.map(formatMonitor).join("\n")] : [];
-				if (!monitors.length && answered.length) blocks.push(`No monitors on ${answered.join(", ")}.`);
+				if (!monitors.length && answered.length) {
+					const subject = `monitors on ${answered.join(", ")}`;
+					blocks.push(emptyPage(subject, `No ${subject}.`, params.cursor, Boolean(nextCursor || more.length)));
+				}
 				blocks.push(...more);
 				if (errors.length) blocks.push(`Failed: ${errors.join("; ")}`);
 				const text = blocks.join("\n\n");
@@ -227,9 +236,15 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 					limit: pageLimit(params.limit, 10),
 					cursor: params.cursor,
 				});
+				const owner = `${provider} monitor ${id}`;
 				const text = page.items.length
 					? page.items.map(formatEvent).join("\n\n")
-					: `No events yet for ${provider} monitor ${id}.`;
+					: emptyPage(
+							`events for ${owner}`,
+							`No events yet for ${owner}.`,
+							params.cursor,
+							Boolean(page.nextCursor),
+						);
 				return {
 					content: [{ type: "text", text: withCursor(text, page.nextCursor) }],
 					details: { op: "events", provider, events: page.items, nextCursor: page.nextCursor },
