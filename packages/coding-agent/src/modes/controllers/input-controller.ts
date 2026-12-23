@@ -2005,9 +2005,11 @@ export class InputController {
 				// `steeringTarget: aside`: a plain message goes to the run's /btw side conversation, which
 				// answers without interrupting and steers the agent only with what it must act on.
 				// Commands, `/loop` bodies, audio (a side turn cannot hear it), and a message no side
-				// turn took steer as usual.
+				// turn took steer as usual. So does one sent while an approval or a question waits: it answers that.
 				if (
 					cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
+					!this.ctx.approvalOwnsComposer &&
+					!this.ctx.isAskWaiting &&
 					submittedMode !== "loop" &&
 					!inputAudios?.length &&
 					!text.startsWith("/") &&
@@ -3505,16 +3507,17 @@ export class InputController {
 				return;
 			}
 			if (destination === "composer") {
-				// Numbered as the composer will number their chips, after the draft's own images.
-				let n = this.ctx.composer.pendingImages.length;
-				const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
-				const lineCount = text.split("\n").length;
-				if (
-					collapsesPaste(text) &&
-					(this.#savesLargePasteToFile(text, lineCount) || this.#largePasteOpensMenu(lineCount))
-				) {
-					await this.#pasteLargeRichText(text, lineCount, images, hold);
-					return;
+				// Markers add no lines, so the text alone tells whether the menu or a file is in reach.
+				const unmarked = parts.filter(part => typeof part === "string").join("");
+				const lineCount = unmarked.split("\n").length;
+				if (this.#savesLargePasteToFile(unmarked, lineCount) || this.#largePasteOpensMenu(lineCount)) {
+					// Numbered as the composer will number their chips, after the images the draft keeps.
+					let n = this.ctx.composer.keptImageCount();
+					const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
+					if (collapsesPaste(text)) {
+						await this.#pasteLargeRichText(text, lineCount, images, hold);
+						return;
+					}
 				}
 			}
 			await this.#routeImagePaste(

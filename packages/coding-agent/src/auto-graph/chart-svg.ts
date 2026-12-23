@@ -1712,7 +1712,7 @@ function drawStacked(spec: ChartSpec): Layer {
 		const local = (set: Iterable<number>) =>
 			new Set([...set].flatMap(at => (at >= first && at < last ? [at - first] : [])));
 		const bandStrong = local(strong);
-		const column = categoryLayout(view, bandStrong);
+		const column = categoryLayout(view, bandStrong, MAX_LABEL_COLUMN, categories.length <= MAX_WRAP_ROWS);
 		const rule = valueAxisInk(scale, left, right);
 		const labels = refitValueLabels(view, column, bandStrong, index => {
 			const at = first + index;
@@ -2940,9 +2940,11 @@ function drawCalendar(spec: ChartSpec): Layer {
 function drawGrid(spec: ChartSpec, style: "heat" | "bars"): Layer {
 	const { series } = spec;
 	const heat = style === "heat";
-	const left = PAD + labelColumnWidth(spec) + 10;
+	const strong = strongCategories(spec);
+	const layout = categoryLayout(spec, strong);
+	const left = PAD + layout.width + 10;
 	const count = spec.categories.length;
-	const rowHeight = labelRow(spec, heat ? (count <= 8 ? 26 : count <= 16 ? 22 : 20) : count <= 8 ? 24 : 20);
+	const rowHeight = fittedLabelRow(layout, heat ? (count <= 8 ? 26 : count <= 16 ? 22 : 20) : count <= 8 ? 24 : 20);
 	const perSeries = spec.shading === "series";
 	const parts: string[] = [];
 	// Heat cells split the width evenly; small multiples fit each column to its figures.
@@ -2981,7 +2983,7 @@ function drawGrid(spec: ChartSpec, style: "heat" | "bars"): Layer {
 		shade(series.flatMap(entry => (entry.points[row] ? [entry.points[row]!.value] : []))),
 	);
 	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
-	parts.push(categoryLabels(spec, tops, rowHeight, strongCategories(spec)));
+	parts.push(categoryLabels(spec, tops, rowHeight, strong, layout));
 	// Whether any column printed factors of a reference row, which the header then names.
 	let factorNoted = false;
 	series.forEach((entry, index) => {
@@ -5162,14 +5164,12 @@ function categoryLines(spec: ChartSpec): string[][] {
 	return labelLines(names, spec.categories.length <= MAX_WRAP_ROWS);
 }
 
-/** `row` grown to {@link WRAP_ROW} where a category's name wraps, so both lines fit its row. */
-function labelRow(spec: ChartSpec, row: number): number {
-	return row < WRAP_ROW && categoryLines(spec).some(lines => lines.length > 1) ? WRAP_ROW : row;
-}
-
-/** Row height after the names of a horizontal value plot have been fitted to its marks. */
+/** Row height after the names and group heads of a horizontal value plot have been fitted to its marks. */
 function fittedLabelRow(layout: CategoryLayout, row: number): number {
-	return row < WRAP_ROW && layout.lines.some(lines => lines.length > 1) ? WRAP_ROW : row;
+	return row < WRAP_ROW &&
+		(layout.lines.some(lines => lines.length > 1) || layout.heads.some(lines => lines.length > 1))
+		? WRAP_ROW
+		: row;
 }
 
 /** A label's lines from `x`, centred on `y` as a block: one at {@link LABEL_SIZE}, two at {@link WRAP_SIZE}. */
@@ -5361,7 +5361,12 @@ interface CategoryLayout {
 }
 
 /** Fit the group and member names before sizing the label column, so neither can crowd out the plot. */
-function categoryLayout(spec: ChartSpec, strong: ReadonlySet<number>, maxWidth = MAX_LABEL_COLUMN): CategoryLayout {
+function categoryLayout(
+	spec: ChartSpec,
+	strong: ReadonlySet<number>,
+	maxWidth = MAX_LABEL_COLUMN,
+	wrap = spec.categories.length <= MAX_WRAP_ROWS,
+): CategoryLayout {
 	const { groups, status } = spec;
 	const badges = status?.some(Boolean) ? STATUS_WIDTH : 0;
 	const matrix = matrixColumns(spec).reduce((sum, column) => sum + column.width, 0);
@@ -5379,18 +5384,21 @@ function categoryLayout(spec: ChartSpec, strong: ReadonlySet<number>, maxWidth =
 	}
 
 	const headNames = groups?.map(group => group.name) ?? [];
-	const clipped = groups && !scorecard ? clipNames(headNames, groupChars(groups)) : headNames;
+	const clipped = groups && !scorecard && !wrap ? clipNames(headNames, groupChars(groups)) : headNames;
 	let heads = clipped.map(name => [name]);
 	let headWidth = Math.max(0, ...clipped.map(name => measure(name, LABEL_SIZE * SEMIBOLD_WIDTH)));
 	if (headWidth + gap + widest > budget) {
 		// Split the available width when both sides are wide; let headings use space short members leave.
 		const headRoom = Math.max((budget - gap) / 2, budget - gap - widest);
 		if (headWidth > headRoom) {
-			heads = clipped.map(name =>
-				scorecard
-					? scorecardLabel(name, headRoom, true)
-					: [fitCategoryText(name, headRoom, LABEL_SIZE * SEMIBOLD_WIDTH)],
-			);
+			heads = clipped.map(name => {
+				if (scorecard) return scorecardLabel(name, headRoom, true);
+				const size = LABEL_SIZE * SEMIBOLD_WIDTH;
+				if (measure(name, size) <= headRoom) return [name];
+				return wrap
+					? wrapLabel(name, headRoom, WRAP_SIZE * SEMIBOLD_WIDTH)
+					: [fitCategoryText(name, headRoom, size)];
+			});
 			headWidth = Math.max(
 				0,
 				...heads.flatMap(lines =>
