@@ -520,17 +520,20 @@ export class Composer {
 	/**
 	 * Placeholders of attachments still loading ({@link beginAttachment} / {@link beginAudioAttachment}),
 	 * each holding its chip's place among {@link pendingImages} or {@link pendingAudios}, with how far along
-	 * it is (0–1, undefined while unknown).
+	 * it is (0–1, undefined while unknown) and what gives it up.
 	 */
-	readonly #loads = new Map<DraftImage | AudioContent, Signal<number | undefined>>();
+	readonly #loads = new Map<
+		DraftImage | AudioContent,
+		{ readonly progress: Signal<number | undefined>; readonly fail: () => void }
+	>();
 	/** Bumped when an attachment starts or stops loading. */
 	readonly #loadsRevision = signal(0);
 	/** Work held until the draft's attachments are in ({@link afterAttachments}), in order. */
 	readonly #afterLoads: (() => void)[] = [];
 	/** Settles once nothing waits for the draft's attachments ({@link whenAttached}). */
 	#attached: PromiseWithResolvers<void> | undefined;
-	/** Pastes holding submissions until their parts are placed ({@link reserveAttachments}). */
-	#reservations = 0;
+	/** Pastes holding submissions until their parts are placed ({@link reserveAttachments}), by their release. */
+	readonly #reservations = new Set<() => void>();
 	/**
 	 * Receives each submission (after atoms are expanded and the submit transform ran); replaces
 	 * the `onSubmit` option. The app's input loop sets it.
@@ -1063,12 +1066,9 @@ export class Composer {
 	beginAudioAttachment(): AudioAttachmentLoad {
 		const placeholder: AudioContent = { type: "audio", data: "", mimeType: "" };
 		const progress = signal<number | undefined>(undefined);
-		this.#loads.set(placeholder, progress);
-		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
-		this.attachAudio(placeholder);
-		return {
+		const load: AudioAttachmentLoad = {
 			progress: fraction => {
-				if (this.#loads.get(placeholder) === progress) progress.set(fraction);
+				if (this.#loads.has(placeholder)) progress.set(fraction);
 			},
 			land: (audio, duration, link, waveform) => {
 				if (!this.#loads.delete(placeholder)) return;
@@ -1110,6 +1110,10 @@ export class Composer {
 				this.#settled();
 			},
 		};
+		this.#loads.set(placeholder, { progress, fail: load.fail });
+		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
+		this.attachAudio(placeholder);
+		return load;
 	}
 
 	/** Attach an image or a video's preview at the caret. */
@@ -1131,12 +1135,9 @@ export class Composer {
 	beginAttachment(kind: "image" | "video"): AttachmentLoad {
 		const placeholder: LoadingDraftImage = { type: "image", data: "", mimeType: "" };
 		const progress = signal<number | undefined>(undefined);
-		this.#loads.set(placeholder, progress);
-		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
-		this.attachImage(placeholder, { type: kind });
-		return {
+		const load: AttachmentLoad = {
 			progress: fraction => {
-				if (this.#loads.get(placeholder) === progress) progress.set(fraction);
+				if (this.#loads.has(placeholder)) progress.set(fraction);
 			},
 			land: (image, size, link) => {
 				if (!this.#loads.delete(placeholder)) return;
@@ -1150,6 +1151,10 @@ export class Composer {
 				this.#settled();
 			},
 		};
+		this.#loads.set(placeholder, { progress, fail: load.fail });
+		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
+		this.attachImage(placeholder, { type: kind });
+		return load;
 	}
 
 	#fill(
@@ -1204,7 +1209,7 @@ export class Composer {
 	/** Whether the draft has an attachment still loading, or a paste still preparing its parts ({@link reserveAttachments}). */
 	#hasPendingLoad(): boolean {
 		return (
-			this.#reservations > 0 ||
+			this.#reservations.size > 0 ||
 			this.#document
 				.peek()
 				.atoms.some(
@@ -1232,14 +1237,11 @@ export class Composer {
 	 * the returned release runs (once). Covers the Send action, which no input hold sees.
 	 */
 	reserveAttachments(): () => void {
-		this.#reservations++;
-		let reserved = true;
-		return () => {
-			if (!reserved) return;
-			reserved = false;
-			this.#reservations--;
-			this.#settled();
+		const release = (): void => {
+			if (this.#reservations.delete(release)) this.#settled();
 		};
+		this.#reservations.add(release);
+		return release;
 	}
 
 	/**
@@ -1250,6 +1252,20 @@ export class Composer {
 		if (!this.#hasPendingLoad()) return false;
 		this.#afterLoads.push(run);
 		return true;
+	}
+
+	/**
+	 * Give up on the draft's attachments still loading: their chips leave the draft, the rest of it
+	 * stays, and the submission held for them is dropped, never sent without them.
+	 */
+	cancelAttachments(): void {
+		this.#afterLoads.length = 0;
+		this.#reservations.clear();
+		for (const { image, audio } of this.#document.peek().atoms) {
+			const attachment = image ?? audio;
+			if (attachment) this.#loads.get(attachment)?.fail();
+		}
+		this.#releaseHeld(false);
 	}
 
 	/** Whether work waits for the draft's attachments ({@link afterAttachments}): input typed meanwhile comes after it. */
@@ -1271,8 +1287,8 @@ export class Composer {
 	attachmentProgress(atom: PositionedAtom): number | null | undefined {
 		this.#loadsRevision();
 		const key = atom.image ?? atom.audio;
-		const progress = key && this.#loads.get(key);
-		return progress ? (progress() ?? null) : undefined;
+		const load = key && this.#loads.get(key);
+		return load ? (load.progress() ?? null) : undefined;
 	}
 
 	/** Transient routing/provider projection; never use for UI display or prompt history. */
