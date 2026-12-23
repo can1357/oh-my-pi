@@ -58,12 +58,19 @@ async function contextId(
 }
 
 /**
+ * How long a session may run, in seconds. A keep alive session outlives omp's connections, so this is what ends one omp
+ * could not release (killed, host lost, create answer lost); without it the project's own default applies.
+ */
+const SESSION_TIMEOUT_SEC = 3600;
+
+/**
  * Browserbase (https://docs.browserbase.com/reference/api/create-a-session): `POST /v1/sessions` returns `connectUrl`,
  * `GET /v1/sessions/{id}/debug` the live view of each open page (`pages[].debuggerFullscreenUrl`, by CDP target id),
- * and `POST /v1/sessions/{id}` with `status: "REQUEST_RELEASE"` ends the session. A context with `persist: true` saves
- * cookies and storage when the session ends. Sessions are neither recorded nor logged: Browserbase defaults both on,
- * and its live view is where a person types a sign-in or 2FA code. `BROWSERBASE_PROJECT_ID` is optional: Browserbase
- * infers the project from the API key.
+ * and `POST /v1/sessions/{id}` with `status: "REQUEST_RELEASE"` ends the session. Without `keepAlive` a session also
+ * ends when a connection to it closes, and omp opens one for itself and one per tab. A context with `persist: true`
+ * saves cookies and storage when the session ends. Sessions are neither recorded nor logged: Browserbase defaults both
+ * on, and its live view is where a person types a sign-in or 2FA code. `BROWSERBASE_PROJECT_ID` is optional:
+ * Browserbase infers the project from the API key.
  */
 export const browserbaseProvider: CloudBrowserProvider = {
 	id: "browserbase",
@@ -77,10 +84,25 @@ export const browserbaseProvider: CloudBrowserProvider = {
 		const context = request.profile ? await contextId(request, request.profile, headers, projectId) : undefined;
 		const browserSettings: Record<string, unknown> = { recordSession: false, logSession: false };
 		if (context) browserSettings.context = { id: context, persist: true };
-		const body: Record<string, unknown> = { browserSettings };
+		const body: Record<string, unknown> = { browserSettings, keepAlive: true, timeout: SESSION_TIMEOUT_SEC };
 		if (projectId) body.projectId = projectId;
 		request.beginCreate();
-		const session = await cloudRequest(request, "Browserbase", "POST", "/v1/sessions", { headers, body });
+		let session: unknown;
+		try {
+			session = await cloudRequest(request, "Browserbase", "POST", "/v1/sessions", { headers, body });
+		} catch (err) {
+			// Browserbase documents no error code for a plan without keep alive; its message names the feature.
+			if (
+				err instanceof CloudApiError &&
+				(err.status === 402 || err.status === 403) &&
+				/keep[\s_-]?alive/i.test(err.message)
+			) {
+				throw new ToolError(
+					`omp needs a Browserbase plan with keep alive sessions (a paid plan): without keep alive, closing one tab ends the session under every other tab. Upgrade the plan, or set browser.provider to another vendor. ${err.message}`,
+				);
+			}
+			throw err;
+		}
 		const id = requireString(session, "id", "Browserbase");
 		const route = `/v1/sessions/${encodeURIComponent(id)}`;
 		const release = request.track(id, async () => {

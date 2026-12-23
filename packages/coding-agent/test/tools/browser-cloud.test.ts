@@ -21,6 +21,7 @@ import {
 	releaseBrowser,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { selectBrowserKind } from "@oh-my-pi/pi-coding-agent/tools/browser/select-kind";
+import { releaseIdleTabsForOwner, releaseTabsForOwner } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
@@ -28,6 +29,8 @@ import { chromiumAvailable } from "./chromium-probe";
 
 const API_KEY = "sk-cloud-secret-value";
 const NO_RECORDING = { recordSession: false, logSession: false };
+/** What every Browserbase session is created with. */
+const BROWSERBASE_SESSION = { keepAlive: true, timeout: 3600 };
 
 interface Call {
 	method: string;
@@ -42,6 +45,11 @@ interface FakeVendor {
 	calls: Call[];
 	fetch: (url: string, init: RequestInit) => Promise<Response>;
 	routes(): string[];
+}
+
+interface BrowserbaseHooks {
+	creating?: () => void;
+	connecting?: (connection: number) => boolean;
 }
 
 /** A vendor API answering `METHOD /path` routes with canned JSON, recording every call. */
@@ -185,6 +193,7 @@ describe("cloud browser vendors", () => {
 			expect(call.headers["x-bb-api-key"]).toBe(API_KEY);
 			expect(call.body).toEqual({
 				projectId: "proj",
+				...BROWSERBASE_SESSION,
 				browserSettings: { ...NO_RECORDING, context: { id: "ctx-1", persist: true } },
 			});
 		}
@@ -201,7 +210,22 @@ describe("cloud browser vendors", () => {
 		});
 		const session = await open("browserbase", vendor);
 		await session.release();
-		expect(vendor.calls[0].body).toEqual({ browserSettings: NO_RECORDING });
+		expect(vendor.calls[0].body).toEqual({ ...BROWSERBASE_SESSION, browserSettings: NO_RECORDING });
+	});
+
+	it("Browserbase: names the plan when keep alive is refused, and leaves other refusals as they are", async () => {
+		const refuse = async (status: number, message: string) => {
+			const vendor = fakeVendor({ "POST /v1/sessions": { status, body: { message } } });
+			const failure = await open("browserbase", vendor).catch((error: unknown) => error);
+			expect(failure).toBeInstanceOf(ToolError);
+			expect(vendor.routes()).toEqual(["POST /v1/sessions"]);
+			return (failure as Error).message;
+		};
+		const refused = await refuse(403, "Keep alive sessions are not supported on the FREE plan");
+		expect(refused).toContain("paid plan");
+		expect(refused).toContain("not supported on the FREE plan");
+		expect(await refuse(402, "Free plan browser minutes limit reached")).not.toContain("keep alive");
+		expect(await refuse(502, "upstream keep-alive connection reset")).not.toContain("paid plan");
 	});
 
 	it("Browserbase: does not reuse a recorded context from another project", async () => {
@@ -221,6 +245,7 @@ describe("cloud browser vendors", () => {
 		await session.release();
 		expect(vendor.calls.find(call => call.path === "/v1/sessions")?.body).toEqual({
 			projectId: "proj-new",
+			...BROWSERBASE_SESSION,
 			browserSettings: { ...NO_RECORDING, context: { id: "ctx-new", persist: true } },
 		});
 		expect(profiles.ids.get("browserbase:work")).toEqual(["ctx-new", "ctx-old"]);
@@ -251,8 +276,8 @@ describe("cloud browser vendors", () => {
 		await Promise.all(sessions.map(session => session.release()));
 		expect(created).toBe(1);
 		expect(vendor.calls.filter(call => call.path === "/v1/sessions").map(call => call.body)).toEqual([
-			{ browserSettings: { ...NO_RECORDING, context: { id: "ctx-1", persist: true } } },
-			{ browserSettings: { ...NO_RECORDING, context: { id: "ctx-1", persist: true } } },
+			{ ...BROWSERBASE_SESSION, browserSettings: { ...NO_RECORDING, context: { id: "ctx-1", persist: true } } },
+			{ ...BROWSERBASE_SESSION, browserSettings: { ...NO_RECORDING, context: { id: "ctx-1", persist: true } } },
 		]);
 	});
 
@@ -552,6 +577,7 @@ describe("cloud browser vendors", () => {
 		await session.release();
 		expect(profiles.ids.get("browserbase:work")?.[0]).toBe("ctx-new");
 		expect(vendor.calls.find(call => call.path === "/v1/sessions")?.body).toEqual({
+			...BROWSERBASE_SESSION,
 			browserSettings: { ...NO_RECORDING, context: { id: "ctx-new", persist: true } },
 		});
 	});
@@ -591,11 +617,15 @@ describe("cloud browser vendors", () => {
 			await session.release();
 		}
 		const sessions = vendor.calls.filter(call => call.path === "/v1/sessions");
+		const body = (context: string) => ({
+			...BROWSERBASE_SESSION,
+			browserSettings: { ...NO_RECORDING, context: { id: context, persist: true } },
+		});
 		expect(sessions.map(call => [account(call), call.body])).toEqual([
-			["a", { browserSettings: { ...NO_RECORDING, context: { id: "ctx-a", persist: true } } }],
-			["b", { browserSettings: { ...NO_RECORDING, context: { id: "ctx-b", persist: true } } }],
-			["a", { browserSettings: { ...NO_RECORDING, context: { id: "ctx-a", persist: true } } }],
-			["a", { browserSettings: { ...NO_RECORDING, context: { id: "ctx-a", persist: true } } }],
+			["a", body("ctx-a")],
+			["b", body("ctx-b")],
+			["a", body("ctx-a")],
+			["a", body("ctx-a")],
 		]);
 		expect(contexts.size).toBe(2);
 	});
@@ -774,6 +804,49 @@ describe("cloud browser vendors", () => {
 		await waiting;
 	});
 
+	it.each([
+		["a normal exit", "void postmortem.quit(0);", 0],
+		["SIGTERM", 'process.kill(process.pid, "SIGTERM");', 143],
+		["an uncaught exception", 'queueMicrotask(() => { throw new Error("crash"); });', 1],
+	])(
+		"Browserbase: releases an open session on %s",
+		async (_name, leave, exitCode) => {
+			const child = Bun.spawn(
+				[
+					process.execPath,
+					"-e",
+					`
+					import { postmortem } from "@oh-my-pi/pi-utils";
+					import { openCloudBrowserSession } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/index";
+					import { writeSync } from "node:fs";
+					import { setImmediate } from "node:timers/promises";
+					postmortem.installProcessHandlers();
+					// The open pipe keeps the process running until it is told to leave.
+					process.stdin.resume();
+					await openCloudBrowserSession("browserbase", undefined, {
+						env: { BROWSERBASE_API_KEY: "key" },
+						fetch: async (url, init) => {
+							// Answered on a later turn of the event loop, so the exit has to wait for it.
+							await setImmediate();
+							writeSync(1, "answered " + new URL(url).pathname + " " + (JSON.parse(init.body).status ?? "create") + "\\n");
+							return Response.json({ id: "bb", connectUrl: "wss://connect.browserbase.com/bb" });
+						},
+					});
+					${leave}
+					`,
+				],
+				{ stdin: "pipe", stdout: "pipe", stderr: "ignore" },
+			);
+			const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+			expect(stdout.trim().split("\n")).toEqual([
+				"answered /v1/sessions create",
+				"answered /v1/sessions/bb REQUEST_RELEASE",
+			]);
+			expect(code).toBe(exitCode);
+		},
+		30_000,
+	);
+
 	it("creates no session once omp's exit has begun", async () => {
 		// A real exit in a child process: the exit hook does not run on a cleanup the process survives.
 		const child = Bun.spawn(
@@ -871,7 +944,8 @@ const itWithChromium = it.skipIf(!CHROMIUM_AVAILABLE);
 
 describe("browser tool on a cloud browser", () => {
 	let chromium: BrowserHandle | undefined;
-	const saved = { key: process.env.STEEL_API_KEY, base: process.env.STEEL_BASE_URL };
+	const VENDOR_ENV = ["STEEL_API_KEY", "STEEL_BASE_URL", "BROWSERBASE_API_KEY", "BROWSERBASE_BASE_URL"];
+	const saved = VENDOR_ENV.map(name => [name, process.env[name]] as const);
 	const OTHER_KEY = "sk-cloud-other-account";
 
 	function headless(): PuppeteerBrowserHandle {
@@ -913,9 +987,14 @@ describe("browser tool on a cloud browser", () => {
 
 	/**
 	 * A cloud CDP gateway relaying websockets to `target`, except the ones `refuse` picks by their number (1 is omp's own
-	 * browser connection, 2 the first tab worker's). `drop` closes one connection from the vendor's side.
+	 * browser connection, 2 the first tab worker's). `drop` closes one connection from the vendor's side; `onClose` hears
+	 * of every connection that closed.
 	 */
-	function startGateway(target: string, refuse: (connection: number) => boolean = () => false) {
+	function startGateway(
+		target: string,
+		refuse: (connection: number) => boolean = () => false,
+		onClose: (connection: number) => void = () => {},
+	) {
 		let upgrades = 0;
 		const links = new Map<number, { close(): void }>();
 		const server = Bun.serve<{ connection: number; upstream?: WebSocket; queued: (string | Buffer)[] }>({
@@ -946,6 +1025,7 @@ describe("browser tool on a cloud browser", () => {
 				},
 				close(ws) {
 					ws.data.upstream?.close();
+					onClose(ws.data.connection);
 				},
 			},
 		});
@@ -954,6 +1034,88 @@ describe("browser tool on a cloud browser", () => {
 			drop: (connection: number) => links.get(connection)?.close(),
 			[Symbol.dispose]: () => void server.stop(true),
 		};
+	}
+
+	/**
+	 * Browserbase's sessions API over a gateway to the local headless Chromium, with its documented lifetime: a session
+	 * created without `keepAlive` ends when any connection to it closes. `connecting` sees each connection before it is
+	 * accepted and refuses it by returning false; `creating` runs before a create is answered.
+	 */
+	function startBrowserbase(hooks: BrowserbaseHooks = {}) {
+		const releases: string[] = [];
+		const released = Promise.withResolvers<void>();
+		const closed = new Map<number, PromiseWithResolvers<void>>();
+		const closing = (connection: number) => {
+			const entry = closed.get(connection) ?? Promise.withResolvers<void>();
+			closed.set(connection, entry);
+			return entry;
+		};
+		let keepAlive = false;
+		let created = 0;
+		let connections = 0;
+		let ended = false;
+		const end = () => {
+			ended = true;
+			for (let connection = 1; connection <= connections; connection++) gateway.drop(connection);
+		};
+		const gateway = startGateway(
+			headless().wsEndpoint,
+			connection => {
+				connections = connection;
+				return ended || hooks.connecting?.(connection) === false;
+			},
+			connection => {
+				if (!keepAlive && !ended) end();
+				closing(connection).resolve();
+			},
+		);
+		const server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			async fetch(req) {
+				const { pathname } = new URL(req.url);
+				if (req.method === "POST" && pathname === "/v1/sessions") {
+					const body: unknown = await req.json();
+					keepAlive = isRecord(body) && body.keepAlive === true;
+					created++;
+					hooks.creating?.();
+					return Response.json({ id: "bb", connectUrl: gateway.url }, { status: 201 });
+				}
+				if (req.method === "POST" && pathname === "/v1/sessions/bb") {
+					releases.push("bb");
+					released.resolve();
+					end();
+					return Response.json({ id: "bb", status: "COMPLETED" });
+				}
+				return Response.json({ pages: [] });
+			},
+		});
+		process.env.BROWSERBASE_API_KEY = API_KEY;
+		process.env.BROWSERBASE_BASE_URL = `http://127.0.0.1:${server.port}`;
+		return {
+			releases,
+			released: released.promise,
+			drop: gateway.drop,
+			created: () => created,
+			connectionClosed: (connection: number) => closing(connection).promise,
+			[Symbol.dispose]() {
+				void server.stop(true);
+				gateway[Symbol.dispose]();
+			},
+		};
+	}
+
+	function browserbaseSession(ownerId: string): ToolSession {
+		return session(undefined, {
+			getEvalKernelOwnerId: () => ownerId,
+			settings: Settings.isolated({
+				"browser.enabled": true,
+				"browser.relay": false,
+				"browser.cmux": false,
+				"browser.provider": "browserbase",
+				"tools.maxTimeout": 0,
+			}),
+		});
 	}
 
 	/** Drops omp's own connection to the cloud browser, leaving the tab workers' alone, and waits until omp noticed. */
@@ -990,10 +1152,7 @@ describe("browser tool on a cloud browser", () => {
 	});
 
 	afterEach(() => {
-		for (const [name, value] of [
-			["STEEL_API_KEY", saved.key],
-			["STEEL_BASE_URL", saved.base],
-		] as const) {
+		for (const [name, value] of saved) {
 			if (value === undefined) delete process.env[name];
 			else process.env[name] = value;
 		}
@@ -1318,6 +1477,108 @@ describe("browser tool on a cloud browser", () => {
 				await invoke({ action: "close", all: true });
 				steel.server.stop(true);
 			}
+		},
+		30_000,
+	);
+
+	itWithChromium(
+		"Browserbase: closing one tab leaves the others and omp's reconnect working, and the last one releases",
+		async () => {
+			using vendor = startBrowserbase();
+			const tool = browserbaseSession("bb-tabs");
+			const prelude = createBrowserPrelude(tool);
+			const invoke = (parameters: { action: string; [key: string]: unknown }) =>
+				prelude.invoke(parameters, { session: tool, toolCallId: "bb-tabs" });
+			const title = async () =>
+				(await invoke({ action: "run", name: "kept", code: "return await page.title()", timeout: 5 })).details;
+			try {
+				await invoke({ action: "open", name: "first", url: "about:blank", timeout: 20 });
+				await invoke({ action: "open", name: "kept", url: "data:text/html,<title>kept</title>", timeout: 20 });
+				await invoke({ action: "close", name: "first" });
+				await vendor.connectionClosed(2);
+				expect(await title()).toMatchObject({ value: "kept" });
+
+				await dropOwnConnection(vendor);
+				await invoke({ action: "open", name: "next", url: "about:blank", timeout: 20 });
+				expect(vendor.created()).toBe(1);
+				expect(await title()).toMatchObject({ value: "kept" });
+
+				await invoke({ action: "close", name: "next" });
+				expect(vendor.releases).toEqual([]);
+				await invoke({ action: "close", name: "kept" });
+				expect(vendor.releases).toEqual(["bb"]);
+			} finally {
+				await invoke({ action: "close", all: true });
+			}
+		},
+		30_000,
+	);
+
+	itWithChromium(
+		"Browserbase: releases the session when its omp session ends or its tabs sit idle",
+		async () => {
+			const leave: ((owner: string) => Promise<number>)[] = [
+				owner => releaseTabsForOwner(owner, { kill: true }),
+				owner => releaseIdleTabsForOwner(owner, { idleMs: 0 }),
+			];
+			for (const [index, reap] of leave.entries()) {
+				using vendor = startBrowserbase();
+				const owner = `bb-owner-${index}`;
+				const tool = browserbaseSession(owner);
+				const prelude = createBrowserPrelude(tool);
+				for (const name of ["one", "two"]) {
+					await prelude.invoke(
+						{ action: "open", name: `${owner}-${name}`, url: "about:blank", timeout: 20 },
+						{ session: tool, toolCallId: owner },
+					);
+				}
+				expect(vendor.releases).toEqual([]);
+				expect(await reap(owner)).toBe(2);
+				expect(vendor.releases).toEqual(["bb"]);
+			}
+		},
+		30_000,
+	);
+
+	// Connection 1 is omp's attach, 2 the tab worker's.
+	itWithChromium.each<[string, (abort: () => void) => BrowserbaseHooks]>([
+		["its attach is refused", () => ({ connecting: () => false })],
+		["its tab cannot start", () => ({ connecting: connection => connection === 1 })],
+		["the open is cancelled during the create", abort => ({ creating: abort })],
+		[
+			"the open is cancelled during the attach",
+			abort => ({
+				connecting: () => {
+					abort();
+					return true;
+				},
+			}),
+		],
+		[
+			"the open is cancelled while its tab starts",
+			abort => ({
+				connecting: connection => {
+					if (connection > 1) abort();
+					return true;
+				},
+			}),
+		],
+	])(
+		"Browserbase: releases the session when %s",
+		async (_name, hooks) => {
+			const cancel = new AbortController();
+			using vendor = startBrowserbase(hooks(() => cancel.abort()));
+			const tool = browserbaseSession("bb-failed-open");
+			const failure = await createBrowserPrelude(tool)
+				.invoke(
+					{ action: "open", name: "bb-failed-open", url: "about:blank", timeout: 20 },
+					{ session: tool, toolCallId: "bb-failed-open", signal: cancel.signal },
+				)
+				.catch((error: unknown) => error);
+			expect(failure).toBeInstanceOf(Error);
+			await vendor.released;
+			expect(vendor.created()).toBe(1);
+			expect(vendor.releases).toEqual(["bb"]);
 		},
 		30_000,
 	);
