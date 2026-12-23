@@ -81,6 +81,19 @@ export const cfgLiveVoice = register({
 	},
 });
 
+export const cfgLiveContext = register({
+	id: "live.context",
+	type: "string",
+	default: "",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Context",
+		description:
+			"Extra context appended to the bundled live instructions, such as a compact project glossary or vocabulary; empty adds nothing. Custom instructions from RPC or extensions replace the bundled prompt and this context",
+	},
+});
+
 export const cfgLiveInputDevice = register({
 	id: "live.inputDevice",
 	type: "string",
