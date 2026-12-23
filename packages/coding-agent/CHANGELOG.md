@@ -10,6 +10,10 @@
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
+### Fixed
+
+- `apply_patch` no longer drops hunk rows that look like diff headers, such as the removal of an SQL `-- comment` ([#24092](https://github.com/can1357/oh-my-pi/pull/24092) by [@alphastorm](https://github.com/alphastorm)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes
