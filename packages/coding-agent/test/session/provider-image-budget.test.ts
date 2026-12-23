@@ -37,6 +37,9 @@ const testModel = <TApi extends Api>(api: TApi, provider: string, id: string, ba
 	buildModel<TApi>({ ...SPEC_BASE, id, name: id, api, provider, baseUrl, contextWindow });
 
 const rebase = (model: Model, baseUrl: string) => buildModel({ ...toModelSpec(model), baseUrl });
+/** `model` behind an extension's own api that sends the requests `model`'s built-in api would. */
+const relayed = (model: Model) =>
+	buildModel({ ...toModelSpec(model), api: "acme-relay-api", wireApi: model.api } as ModelSpec<Api>);
 const UMANS_MODEL = testModel("anthropic-messages", "umans", "umans-glm-5.2", "https://api.code.umans.ai", 128_000);
 const OPENAI_RESPONSES_MODEL = testModel("openai-responses", "openai", "gpt-5.2", "https://api.openai.com/v1", 400_000);
 const ANTHROPIC_MODEL = testModel(
@@ -47,6 +50,7 @@ const ANTHROPIC_MODEL = testModel(
 	1_000_000,
 );
 const ANTHROPIC_PROXY_MODEL = rebase(ANTHROPIC_MODEL, "https://anthropic-proxy.example.com");
+const ANTHROPIC_RELAY_MODEL = relayed(ANTHROPIC_MODEL);
 const CODEX_MODEL = getBundledModel("openai-codex", "gpt-6.1-sol");
 const XAI_MODEL = getBundledModel("xai", "grok-4.7");
 const XAI_OAUTH_MODEL = getBundledModel("xai-oauth", "grok-4.7");
@@ -260,6 +264,15 @@ describe("provider context image budgets", () => {
 		const otherWire = { ...GOOGLE_AI_ULTRA_MODEL, api: "google-generative-ai" } as const;
 		expect(clampProviderContextImageBytes(context, otherWire)).toBe(context);
 	});
+	it("drops the oldest images over Google AI Ultra's inline-image budget for a custom api that sends Interactions", () => {
+		const fiftyMegabytes = "A".repeat(50_000_000);
+		const context = ctx(seq(3, i => user([text(`image-${i}`), image(fiftyMegabytes)], i)));
+		const relay = relayed(GOOGLE_AI_ULTRA_MODEL);
+		expect(imageData(clampProviderContextImageBytes(context, relay))).toEqual([fiftyMegabytes, fiftyMegabytes]);
+
+		const proxied = rebase(relay, "https://ultra-proxy.example/v1beta");
+		expect(clampProviderContextImageBytes(context, proxied)).toBe(context);
+	});
 	it("drops the oldest images over MiniMax's 120 MB inline-image / 128 MB body budget on official endpoints only", () => {
 		const fiftyMegabytes = "A".repeat(50_000_000);
 		const context = ctx(seq(3, i => user([text(`image-${i}`), image(fiftyMegabytes)], i)));
@@ -271,6 +284,17 @@ describe("provider context image budgets", () => {
 		expect(imageData(clampProviderContextImageBytes(context, cnAlias))).toEqual([fiftyMegabytes, fiftyMegabytes]);
 
 		const proxied = rebase(MINIMAX_M4_MODEL, "https://minimax-proxy.example/anthropic");
+		expect(clampProviderContextImageBytes(context, proxied)).toBe(context);
+	});
+	it("drops the oldest images over Anthropic's inline-image budget for a custom api that sends Anthropic Messages", () => {
+		const fiftyMegabytes = "A".repeat(50_000_000);
+		const context = ctx(seq(3, i => user([text(`image-${i}`), image(fiftyMegabytes)], i)));
+		expect(imageData(clampProviderContextImageBytes(context, ANTHROPIC_RELAY_MODEL))).toEqual([
+			fiftyMegabytes,
+			fiftyMegabytes,
+		]);
+
+		const proxied = rebase(ANTHROPIC_RELAY_MODEL, "https://anthropic-proxy.example.com");
 		expect(clampProviderContextImageBytes(context, proxied)).toBe(context);
 	});
 
@@ -578,12 +602,53 @@ describe("provider context image budgets", () => {
 			ctx([assistant([half, half]), user([text("look"), image("AAAA")], 1)]),
 			ANTHROPIC_MODEL,
 		],
+		[
+			"Anthropic file references on a custom api that sends Anthropic Messages",
+			ctx([user([{ ...half, providerFile: { provider: "anthropic", id: "file_123" } }])]),
+			{ ...DEVIN_GEMINI_MODEL, wireApi: "anthropic-messages" },
+		],
 		["another provider", overAnthropicBudget, UMANS_MODEL],
 		["an Anthropic proxy", overAnthropicBudget, ANTHROPIC_PROXY_MODEL],
 		["another API", overAnthropicBudget, { ...ANTHROPIC_MODEL, api: "openai-responses" }],
 		["a text-only model", overAnthropicBudget, { ...ANTHROPIC_MODEL, input: ["text"] }],
 	])("charges no inline image bytes for %s", (_label, context, model) => {
 		expect(clampProviderContextImageBytes(context, model)).toBe(context);
+	});
+
+	// Devin's 32 MB body limit beside two images that fit its 24 MB image budget.
+	const RELAYED_RESPONSES = { ...DEVIN_GEMINI_MODEL, wireApi: "openai-responses" as const };
+	const twoLooks = (...before: Message[]) =>
+		ctx([...before, look("A".repeat(10_000_000), 2), look("B".repeat(8_000_000), 3)]);
+
+	it("measures tool-call arguments as the JSON strings a custom api that sends Responses puts on the wire", () => {
+		// 8 MB of quotes as an object, 16 MB once the arguments are a JSON string escaped again.
+		const call = {
+			type: "toolCall" as const,
+			id: "call-q",
+			name: "read",
+			arguments: { quotes: '"'.repeat(4_000_000) },
+		};
+		const context = twoLooks(user([text("go")]), assistant([call]));
+		expect(imageData(clampProviderContextImageBytes(context, DEVIN_GEMINI_MODEL))).toHaveLength(2);
+		expect(imageData(clampProviderContextImageBytes(context, RELAYED_RESPONSES))).toEqual(["B".repeat(8_000_000)]);
+	});
+
+	it("charges the Responses history of a custom api's own turn, recorded under its own api", () => {
+		const history = {
+			type: "openaiResponsesHistory" as const,
+			items: [
+				{ type: "message", role: "assistant", content: [{ type: "output_text", text: "x".repeat(16_000_000) }] },
+			],
+		};
+		const turn = (api: Api) =>
+			assistant([text("done")], { api, provider: "devin", model: "gemini-4-carbon", providerPayload: history });
+		// Its own turn replays the payload; one recorded under the wire api is another model's and replays none.
+		expect(imageData(clampProviderContextImageBytes(twoLooks(turn("devin-agent")), RELAYED_RESPONSES))).toEqual([
+			"B".repeat(8_000_000),
+		]);
+		expect(
+			imageData(clampProviderContextImageBytes(twoLooks(turn("openai-responses")), RELAYED_RESPONSES)),
+		).toHaveLength(2);
 	});
 
 	const frame = (fill: string) => image(fill.repeat(1_600_000));
@@ -602,16 +667,21 @@ describe("provider context image budgets", () => {
 		const previous = keys.map(key => [key, Bun.env[key]] as const);
 		try {
 			for (const key of keys) delete Bun.env[key];
-			expect(clampProviderContextImageBytes(context, ANTHROPIC_MODEL)).not.toBe(context);
-			expect(capArchiveFrameBytes(context, ANTHROPIC_MODEL)).toBe(context);
+			const models = [ANTHROPIC_MODEL, ANTHROPIC_RELAY_MODEL];
+			for (const model of models) {
+				expect(clampProviderContextImageBytes(context, model)).not.toBe(context);
+				expect(capArchiveFrameBytes(context, model)).toBe(context);
+			}
 			Object.assign(Bun.env, reroute);
-			expect(clampProviderContextImageBytes(context, ANTHROPIC_MODEL)).toBe(context);
-			// The proxy's 3 MB frame budget keeps only the newest frame.
-			expect(imageData(capArchiveFrameBytes(context, ANTHROPIC_MODEL))).toEqual([
-				"C".repeat(1_600_000),
-				HALF_ANTHROPIC_IMAGE_BUDGET,
-				HALF_ANTHROPIC_IMAGE_BUDGET,
-			]);
+			for (const model of models) {
+				expect(clampProviderContextImageBytes(context, model)).toBe(context);
+				// The proxy's 3 MB frame budget keeps only the newest frame.
+				expect(imageData(capArchiveFrameBytes(context, model))).toEqual([
+					"C".repeat(1_600_000),
+					HALF_ANTHROPIC_IMAGE_BUDGET,
+					HALF_ANTHROPIC_IMAGE_BUDGET,
+				]);
+			}
 		} finally {
 			for (const [key, value] of previous) restoreEnvValue(key, value);
 		}

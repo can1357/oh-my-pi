@@ -1955,6 +1955,13 @@ export interface Model<TApi extends Api = Api> {
 	pricingStatus?: Exclude<ModelPricingStatus, "fixed">;
 	/** Premium Copilot requests charged per user-initiated request (defaults to 1). */
 	premiumMultiplier?: number;
+	/**
+	 * The built-in api whose request shape this model's requests take when its own `api` is a custom one (an
+	 * extension transport that sends Anthropic Messages, Responses, chat completions or Gemini requests). Host
+	 * code that estimates requests (token counting, image byte budgets, prompt-cache warming) picks the wire's
+	 * policy from it through {@link modelWireApi}; dispatch and recorded turns keep the model's own `api`.
+	 */
+	wireApi?: Api;
 	/** Speech runners: voice sent when the caller names none (gateways may reject a voiceless request). */
 	voice?: string;
 	/** Speech runners: the only output formats the endpoint returns; absent means any {@link SpeechFormat}. */
@@ -2107,6 +2114,11 @@ export interface Model<TApi extends Api = Api> {
 	 * transport reads it directly and validates it against AWS's limits.
 	 */
 	requestMetadata?: Record<string, string>;
+}
+
+/** The api whose request shape `model`'s requests take: {@link Model.wireApi} when set, its own `api` otherwise. */
+export function modelWireApi(model: Pick<Model, "api" | "wireApi">): Api {
+	return model.wireApi ?? model.api;
 }
 
 /**

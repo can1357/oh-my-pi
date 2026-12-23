@@ -272,6 +272,8 @@ export interface ModelPatch {
 	compactionModel?: string;
 	remoteCompaction?: RemoteCompactionConfig<Api>;
 	premiumMultiplier?: number;
+	/** Built-in api this custom-api model's requests take ({@link Model.wireApi}). */
+	wireApi?: Api;
 	voice?: string;
 	speechFormats?: Model<Api>["speechFormats"];
 }
@@ -319,6 +321,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 		result.remoteCompaction = mergeRemoteCompactionConfig(base.remoteCompaction, patch.remoteCompaction);
 	}
 	if (patch.premiumMultiplier !== undefined) result.premiumMultiplier = patch.premiumMultiplier;
+	if (patch.wireApi !== undefined) result.wireApi = patch.wireApi;
 	if (patch.voice !== undefined) result.voice = patch.voice;
 	if (patch.speechFormats !== undefined) result.speechFormats = patch.speechFormats;
 	if (patch.cost) {

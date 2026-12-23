@@ -638,6 +638,16 @@ describe("cache warmer lifecycle", () => {
 		expect(h.warmer.cacheEntry).toBeUndefined();
 	});
 
+	test("starts an OAuth seat on the 1h tier through a custom api that sends Anthropic Messages", () => {
+		const h = harness();
+		const relayed: Model = { ...makeModel(), api: "acme-relay-api", wireApi: "anthropic-messages" };
+		const sentAt = Date.now();
+		start(h, { apiKey: "sk-ant-oat01-relayed" }, relayed);
+		// No per-TTL split in the response: the entry keeps the tier the credential selected.
+		h.warmer.onResponse(replyFrom(relayed, makeMessage(makeUsage({ cacheWrite: 500 }))));
+		expect(h.warmer.cacheEntry).toEqual({ touchedAt: sentAt, tier: "long", ttlMs: 3_600_000 });
+	});
+
 	test("a failed or uncached response never publishes its entry", () => {
 		for (const response of [makeMessage(makeUsage({ cacheWrite: 500 }), "error"), makeMessage(makeUsage({}))]) {
 			const h = harness();

@@ -6793,5 +6793,7 @@ export interface ProviderConfigInput {
 		compactionModel?: string;
 		remoteCompaction?: RemoteCompactionConfig<Api>;
 		premiumMultiplier?: number;
+		/** Built-in api this custom-api model's requests take ({@link Model.wireApi}). */
+		wireApi?: Api;
 	}>;
 }

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Token counts for a custom-api model with `wireApi` match the built-in api it names ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
+
 ### Fixed
 
 - Restored `prompt_cache_key` on V2 OpenAI/Codex remote compaction requests that inherit a live wire prefix, preventing WebSocket prompt-cache misses in normal sessions while still keeping explicit family-key gating intact.
