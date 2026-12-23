@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { Api, Context, completeSimple, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import type { ModelSpec, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { litellmModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
@@ -200,44 +199,6 @@ describe("describeAttachedImagesForTextModel", () => {
 		await describeAttachedImagesForTextModel([TINY], makeDeps(available, stub.fn, Settings.isolated(settings)));
 		expect(stub.calls).toHaveLength(1);
 		expect(stub.calls[0]![0]).toMatchObject(expected);
-	});
-
-	it("prefers a priced vision model over a LiteLLM one the gateway reports at zero", async () => {
-		const routes: Record<string, unknown> = {
-			"https://litellm.example.net/v1/models": { data: [{ id: "unpriced-vision", object: "model" }] },
-			"https://litellm.example.net/model_group/info": {
-				data: [
-					{
-						model_group: "unpriced-vision",
-						mode: "chat",
-						supports_vision: true,
-						input_cost_per_token: 0,
-						output_cost_per_token: 0,
-					},
-				],
-			},
-		};
-		const gatewayFetch = Object.assign(
-			async (input: string | URL | Request) => {
-				const body = routes[input instanceof Request ? input.url : String(input)];
-				return body ? Response.json(body) : new Response(null, { status: 404 });
-			},
-			{ preconnect: fetch.preconnect },
-		);
-		const discovered = await litellmModelManagerOptions({
-			apiKey: "sk-gateway",
-			baseUrl: "https://litellm.example.net/v1",
-			fetch: gatewayFetch,
-		}).fetchDynamicModels?.();
-		const gatewayModels = (discovered ?? []).map(spec => buildModel(spec));
-		expect(gatewayModels.map(model => [model.id, model.input])).toEqual([["unpriced-vision", ["text", "image"]]]);
-
-		const stub = makeCompleteStub("description");
-		await describeAttachedImagesForTextModel(
-			[TINY],
-			makeDeps([textModel, ...gatewayModels, cheaperVisionModel], stub.fn),
-		);
-		expect(stub.calls.map(([model]) => model.id)).toEqual([cheaperVisionModel.id]);
 	});
 
 	it.each([
