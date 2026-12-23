@@ -19,6 +19,7 @@
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 - The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Set `composer.predictionModel` to a model or role to get suggestions without switching your conversation model ([#16287](https://github.com/can1357/oh-my-pi/issues/16287)) ([#24030](https://github.com/can1357/oh-my-pi/pull/24030) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Changed
 
@@ -111,7 +112,6 @@
 ### Added
 
 - `omp auth-broker` and `omp auth-gateway` accept `-e` and `--no-extensions`, as `omp usage` does ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
-- Set `composer.predictionModel` to a model or role to get suggestions without switching your conversation model ([#16287](https://github.com/can1357/oh-my-pi/issues/16287)).
 
 ### Changed
 
