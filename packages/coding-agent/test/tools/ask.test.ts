@@ -231,6 +231,35 @@ describe("AskTool form dialog", () => {
 		]);
 	});
 
+	it("records a submission with configured secrets masked", async () => {
+		const secret = "plain-named-value";
+		const recorded: unknown[] = [];
+		const sessionManager = {
+			appendCustomEntry: (_customType: string, data?: unknown) => {
+				recorded.push(data);
+				return "entry";
+			},
+		} as unknown as NonNullable<ToolSession["sessionManager"]>;
+		const tool = new AskTool(
+			createSession({ sessionManager, obfuscate: text => text.replaceAll(secret, "[deploy_key]") }),
+		);
+		const note = { name: "key", question: "Key", option: "Key", text: `not ${secret}2` };
+		await tool.execute(
+			"ask-8",
+			{ html: '<form><label>Key <input type="text" name="key"></label></form>' },
+			undefined,
+			undefined,
+			createContext({ formDialog: async () => ({ data: { key: secret }, notes: [note] }) }),
+		);
+		expect(recorded).toEqual([
+			{
+				toolCallId: "ask-8",
+				answers: [{ name: "key", question: "Key", answer: "[deploy_key]" }],
+				notes: [{ ...note, text: "not [deploy_key]2" }],
+			},
+		]);
+	});
+
 	it("tells the model a note sits on an unchosen option, keeping the note's lines", async () => {
 		const notes = [
 			{ name: "store", question: "Session store", option: "Postgres", unchosen: true, text: "too heavy\n\tfor now" },
