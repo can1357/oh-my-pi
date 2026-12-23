@@ -13,7 +13,8 @@
 //! handling), `--no-optional-locks` for reads, fsmonitor/untracked-cache
 //! disabled for writes, ambient `GIT_DIR`-family vars stripped, bounded output
 //! capture, bounded post-exit pipe draining, and deadline + SIGTERM→SIGKILL
-//! termination via tokio.
+//! termination via tokio. Reads also run no fsmonitor hook, signature checker
+//! or remote transport the repository's config names.
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd as AsRawPipe;
@@ -47,6 +48,10 @@ pub const NETWORK_TIMEOUT: Duration = Duration::from_mins(30);
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum captured bytes per stream before truncation.
 pub const OUTPUT_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+
+/// `-c` value that turns fsmonitor off. Git before 2.36 has no boolean here and
+/// would run `false` as a hook; every release takes an empty value as unset.
+pub(crate) const FSMONITOR_OFF: &str = "core.fsmonitor=";
 
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 /// Descendants can retain the pipes after git exits; do not wait for their EOF.
@@ -120,8 +125,7 @@ impl CliOutput {
 /// Options for one fallback invocation.
 #[derive(Debug, Default)]
 pub(crate) struct RunOptions {
-	/// Prefix `--no-optional-locks` instead of pinning fsmonitor/untracked-cache
-	/// off.
+	/// Run as [`Access::Read`] instead of [`Access::Write`].
 	pub read_only: bool,
 	/// Deadline; [`COMMAND_TIMEOUT`] when unset.
 	pub timeout:   Option<Duration>,
@@ -131,24 +135,47 @@ pub(crate) struct RunOptions {
 	pub cancel:    Option<CancellationToken>,
 }
 
+/// What an invocation does to the repository, which decides the config it is
+/// pinned to.
+#[derive(Debug, Clone, Copy)]
+enum Access<'a> {
+	/// Reads it, without running a program its config names.
+	Read,
+	/// Runs `git status` with the overrides of a
+	/// [`StatusGuard`](super::passive::StatusGuard).
+	Status(&'a [String]),
+	/// Reads it for an [`InertGit`], pinned like both a read and a write.
+	Inert,
+	/// Changes it on the user's behalf.
+	Write,
+}
+
 /// Build the hardened argv prefix.
 ///
 /// Reads get `--no-optional-locks`, which already keeps them from rewriting
-/// the index, so they keep the repository's fsmonitor and untracked cache: a
+/// the index, so status keeps the built-in fsmonitor and the untracked cache: a
 /// whole-worktree status on a large repo polled by every open session is far
-/// cheaper with both. Writes pin both off so a transient subprocess never
-/// mutates fsmonitor/untracked-cache state in the index.
-fn hardened_args(args: &[String], read_only: bool) -> Vec<String> {
-	let mut out = Vec::with_capacity(args.len() + 4);
-	if read_only {
-		if !args.iter().any(|arg| arg == "--no-optional-locks") {
-			out.push("--no-optional-locks".to_owned());
-		}
-	} else {
-		for pin in ["core.fsmonitor=false", "core.untrackedCache=false"] {
-			out.push("-c".to_owned());
-			out.push(pin.to_owned());
-		}
+/// cheaper with both. Other reads gain nothing from fsmonitor, so they pin it
+/// off rather than find out whether it is a hook. Writes pin both off so a
+/// transient subprocess never mutates fsmonitor/untracked-cache state in the
+/// index.
+fn hardened_args(args: &[String], access: Access<'_>) -> Vec<String> {
+	let mut out = Vec::with_capacity(args.len() + 5);
+	if !matches!(access, Access::Write) && !args.iter().any(|arg| arg == "--no-optional-locks") {
+		out.push("--no-optional-locks".to_owned());
+	}
+	let mut pin = |value: &str| out.extend(["-c".to_owned(), value.to_owned()]);
+	match access {
+		Access::Read => [FSMONITOR_OFF, "log.showSignature=false"]
+			.into_iter()
+			.for_each(pin),
+		Access::Inert => [FSMONITOR_OFF, "core.untrackedCache=false", "log.showSignature=false"]
+			.into_iter()
+			.for_each(pin),
+		Access::Status(overrides) => overrides.iter().for_each(|value| pin(value)),
+		Access::Write => [FSMONITOR_OFF, "core.untrackedCache=false"]
+			.into_iter()
+			.for_each(pin),
 	}
 	out.extend(args.iter().cloned());
 	out
@@ -194,8 +221,12 @@ impl EnvSink for tokio::process::Command {
 /// builds match a filename containing that prefix (i.e. nothing), and
 /// `GIT_ICASE_PATHSPECS=1` would match case variants the caller did not ask
 /// for. Explicit magic is only explicit once they are gone.
+///
+/// `GIT_CONFIG` redirects `git config` and no other command, so config listed
+/// under it would not be the config the next command runs with.
 fn apply_env(cmd: &mut impl EnvSink) {
 	for stripped in [
+		"GIT_CONFIG",
 		"GIT_DIR",
 		"GIT_COMMON_DIR",
 		"GIT_WORK_TREE",
@@ -222,6 +253,15 @@ fn apply_env(cmd: &mut impl EnvSink) {
 	cmd.set("GIT_EDITOR", "true");
 	cmd.set("GIT_TERMINAL_PROMPT", "0");
 	cmd.set("SSH_ASKPASS", "false");
+}
+
+/// Keep a read from fetching objects a partial clone lacks: the repository's
+/// config picks the remote and the command that connects to it
+/// (`core.sshCommand`, `remote.<name>.uploadpack`). Git before 2.45 does not
+/// know `GIT_NO_LAZY_FETCH`; allowing no protocol stops its fetch instead.
+fn deny_lazy_fetch(cmd: &mut impl EnvSink) {
+	cmd.set("GIT_NO_LAZY_FETCH", "1");
+	cmd.set("GIT_ALLOW_PROTOCOL", "");
 }
 
 /// Loose match for a UTF-8 character locale (`en_US.UTF-8`, `C.utf8`, …).
@@ -258,7 +298,12 @@ pub(crate) const fn detach_from_terminal(_cmd: &mut std::process::Command) {}
 /// Run `git` asynchronously with bounded capture and a deadline.
 /// Non-zero exits are returned in [`CliOutput`], not raised.
 pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Result<CliOutput> {
-	let argv = hardened_args(args, options.read_only);
+	let access = if options.read_only {
+		Access::Read
+	} else {
+		Access::Write
+	};
+	let argv = hardened_args(args, access);
 	let mut cmd = tokio::process::Command::new("git");
 	cmd.args(&argv)
 		.current_dir(cwd)
@@ -271,6 +316,9 @@ pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Re
 		.stderr(Stdio::piped())
 		.kill_on_drop(true);
 	apply_env(&mut cmd);
+	if options.read_only {
+		deny_lazy_fetch(&mut cmd);
+	}
 	detach_from_terminal(cmd.as_std_mut());
 	let mut child = cmd.spawn().map_err(|err| spawn_error(cwd, err))?;
 
@@ -378,10 +426,16 @@ pub(crate) fn is_dubious_ownership(err: &Error) -> bool {
 	)
 }
 
+/// Whether git rejected the command line itself (exit 129), as releases before
+/// 2.26 do with the `git config --show-scope` a guarded status starts from.
+const fn is_usage_error(err: &Error) -> bool {
+	matches!(err, Error::Cli { exit_code: 129, .. })
+}
+
 /// Whether `err` describes a CLI that could not do the work at all while the
 /// in-process gitoxide path still can.
 pub(crate) fn prefers_in_process(err: &Error) -> bool {
-	is_spawn_failure(err) || is_dubious_ownership(err)
+	is_spawn_failure(err) || is_dubious_ownership(err) || is_usage_error(err)
 }
 
 /// Synchronous bounded runner with a caller-chosen deadline; render paths pass
@@ -408,7 +462,8 @@ pub(crate) fn run_sync_write(
 	timeout: Duration,
 	input: &SyncWrite<'_>,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, args, timeout, OUTPUT_LIMIT_BYTES, SyncMode::Write(input))
+	let argv = hardened_args(args, Access::Write);
+	run_sync_impl(cwd, &argv, timeout, OUTPUT_LIMIT_BYTES, SyncMode::Write(input))
 }
 
 /// [`run_sync`] with an explicit retention cap. The cap is a parameter rather
@@ -421,7 +476,20 @@ pub(crate) fn run_sync_capped(
 	timeout: Duration,
 	limit: usize,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, args, timeout, limit, SyncMode::Read)
+	run_sync_impl(cwd, &hardened_args(args, Access::Read), timeout, limit, SyncMode::Read)
+}
+
+/// [`run_sync_capped`] for `git status`, under the `overrides` of its
+/// [`StatusGuard`](super::passive::StatusGuard).
+pub(crate) fn run_status(
+	cwd: &Path,
+	args: &[String],
+	overrides: &[String],
+	timeout: Duration,
+	limit: usize,
+) -> Result<CliOutput> {
+	let argv = hardened_args(args, Access::Status(overrides));
+	run_sync_impl(cwd, &argv, timeout, limit, SyncMode::Read)
 }
 
 /// What [`InertGit`] sets every filter driver variable to: no command, and a
@@ -506,7 +574,8 @@ impl InertGit {
 			.iter()
 			.map(|(key, value)| (key.as_str(), value.as_os_str()))
 			.collect();
-		run_sync_impl(cwd, args, timeout, limit, SyncMode::Inert(&SyncWrite { stdin, env: &env }))
+		let argv = hardened_args(args, Access::Inert);
+		run_sync_impl(cwd, &argv, timeout, limit, SyncMode::Inert(&SyncWrite { stdin, env: &env }))
 	}
 }
 
@@ -522,7 +591,8 @@ fn filter_drivers(
 		.map(str::to_owned)
 		.to_vec();
 	let input = SyncWrite { stdin: &[], env: repository };
-	let output = run_sync_impl(cwd, &args, timeout, OUTPUT_LIMIT_BYTES, SyncMode::Inert(&input))?;
+	let argv = hardened_args(&args, Access::Inert);
+	let output = run_sync_impl(cwd, &argv, timeout, OUTPUT_LIMIT_BYTES, SyncMode::Inert(&input))?;
 	// Exit status 1: no key matched.
 	if output.exit_code == 1 && output.stdout.is_empty() {
 		return Ok(BTreeSet::new());
@@ -546,39 +616,34 @@ fn filter_drivers(
 	Ok(drivers)
 }
 
-/// How [`run_sync_impl`] hardens one invocation.
+/// Environment and stdin of one [`run_sync_impl`] invocation.
 #[derive(Clone, Copy)]
 enum SyncMode<'a> {
-	/// `--no-optional-locks`.
+	/// Lazy fetches and transports refused, no stdin.
 	Read,
-	/// fsmonitor/untracked cache pinned off, with stdin and extra variables.
+	/// The input's variables set and its stdin fed.
 	Write(&'a SyncWrite<'a>),
-	/// Both, every inherited `GIT_*` variable dropped, lazy fetches and
-	/// transports refused, then the input's variables set and its stdin fed
-	/// when not empty (see [`InertGit`]).
+	/// Every inherited `GIT_*` variable dropped and lazy fetches and transports
+	/// refused, then the input's variables set and its stdin fed when not empty
+	/// (see [`InertGit`]).
 	Inert(&'a SyncWrite<'a>),
 }
 
-/// Shared synchronous runner.
+/// Shared synchronous runner for a hardened `argv`.
 fn run_sync_impl(
 	cwd: &Path,
-	args: &[String],
+	argv: &[String],
 	timeout: Duration,
 	limit: usize,
 	mode: SyncMode<'_>,
 ) -> Result<CliOutput> {
-	let argv = match mode {
-		SyncMode::Read => hardened_args(args, true),
-		SyncMode::Write(_) => hardened_args(args, false),
-		SyncMode::Inert(_) => hardened_args(&hardened_args(args, false), true),
-	};
 	let (stdin, env): (Option<&[u8]>, &[(&str, &OsStr)]) = match mode {
 		SyncMode::Read => (None, &[]),
 		SyncMode::Write(input) => (Some(input.stdin), input.env),
 		SyncMode::Inert(input) => ((!input.stdin.is_empty()).then_some(input.stdin), input.env),
 	};
 	let mut cmd = std::process::Command::new("git");
-	cmd.args(&argv)
+	cmd.args(argv)
 		.current_dir(cwd)
 		.stdin(if stdin.is_some() {
 			Stdio::piped()
@@ -596,9 +661,8 @@ fn run_sync_impl(
 	}
 	apply_env(&mut cmd);
 	detach_from_terminal(&mut cmd);
-	if let SyncMode::Inert(_) = mode {
-		cmd.env("GIT_NO_LAZY_FETCH", "1")
-			.env("GIT_ALLOW_PROTOCOL", "");
+	if !matches!(mode, SyncMode::Write(_)) {
+		deny_lazy_fetch(&mut cmd);
 	}
 	for (key, value) in env {
 		cmd.env(key, value);
@@ -629,7 +693,7 @@ fn run_sync_impl(
 				return Err(Error::backend("git spawn stdin writer", err));
 			}
 		}
-		wait_sync(&argv, child, stdout, stderr, timeout)
+		wait_sync(argv, child, stdout, stderr, timeout)
 	})
 }
 

@@ -16,6 +16,7 @@ mod discard;
 mod filter;
 mod mutate;
 mod open;
+mod passive;
 mod patch;
 mod read;
 use std::{

@@ -2573,8 +2573,8 @@ function killMatchProbes(command: ShellCommand, scope: GuardScope): KillProbe[] 
 
 /**
  * The embedded shell runs `pkill` as its own builtin, which refuses to signal this process or its
- * ancestors, so that builtin cannot reach omp. The rule still asks: a PTY or client-terminal backend
- * runs the system `pkill`, and so does a `pkill` behind a wrapper such as `sudo` or `xargs`.
+ * ancestors, so that builtin cannot reach omp. The rule still asks: a PTY runs the system
+ * `pkill`, and so does a `pkill` behind a wrapper such as `sudo` or `xargs`.
  */
 function killsHarness(command: ShellCommand, scope: GuardScope, budget: GuardProbeBudget): GuardHit | undefined {
 	const name = command.argv[0];
