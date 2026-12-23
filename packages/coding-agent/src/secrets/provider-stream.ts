@@ -20,6 +20,10 @@ type DeltaEvent = Extract<AssistantMessageEvent, { delta: string }>;
 
 const projectedStreams = new WeakSet<AssistantMessageEventStream>();
 
+// Each partial revisits completed blocks. Remember only the absence of readable details,
+// never a redaction decision: later events can reveal new secrets or replace a signature.
+const signaturesWithoutDetails = new WeakMap<Extract<Block, { type: "thinking" }>, string>();
+
 /**
  * Source growth that advances a streaming block's cut: at least this many
  * characters and a 64th of the block so far, so re-redacting the growing
@@ -557,9 +561,15 @@ export function maskAssistantMessage(
 			let projected = block;
 			switch (block.type) {
 				case "thinking": {
-					const envelope = parseReasoningDetailsSignature(block.thinkingSignature);
+					const signature = block.thinkingSignature;
+					if (!signature || signaturesWithoutDetails.get(block) === signature) break;
+					const envelope = parseReasoningDetailsSignature(signature);
+					if (!envelope?.reasoningDetails) {
+						signaturesWithoutDetails.set(block, signature);
+						break;
+					}
 					if (
-						envelope?.reasoningDetails?.some(detail =>
+						envelope.reasoningDetails.some(detail =>
 							detail.type === "reasoning.text"
 								? maskTextFields(detail, ["text"], redact) !== detail
 								: detail.type === "reasoning.summary" && maskTextFields(detail, ["summary"], redact) !== detail,
