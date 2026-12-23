@@ -439,6 +439,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"cost-patch": { key: "costPatch", set: "catalog", shape: "object" },
 	"cost-fallback": { key: "costFallback", set: "catalog", shape: "object" },
 	"voice-duration-rates": { key: "voiceDurationRates", set: "catalog", shape: "object" },
+	"voice-fallback-ids": { key: "voiceFallbackIds", set: "catalog", shape: "array" },
 	/**
 	 * The host bills cache-hit input tokens at the full input rate (no cache
 	 * discount), so the built row's `cacheRead` tracks its live `input` price.
@@ -594,6 +595,12 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		values: [true, false],
 	},
 	/**
+	 * The provider's own endpoint is known to support native tool calls, so a call its models write as text is
+	 * never run or offered. Applied only while the request reaches that endpoint (see `endpoint-hosts`).
+	 * Unassigned: unknown.
+	 */
+	"native-tool-calls": { key: "nativeToolCalls", set: "catalog", shape: "scalar", values: [true, false] },
+	/**
 	 * Supported formats and size bounds for judgment-request images; `mime-types`
 	 * is comma-separated because object payloads have no array shape.
 	 */
@@ -674,6 +681,21 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		set: "catalog",
 		shape: "scalar",
 		values: ["always", "turn-end", "never"],
+	},
+	/**
+	 * Which provider session a blocking threshold handoff between turns runs on.
+	 * "fork" (default): its own `:side:` session.
+	 * "live": the conversation's own session id, reading its warm prefix. Declares
+	 * that the host treats each request's `context` as the truth: when it no longer
+	 * matches the conversation the host holds (the handoff turn is never part of
+	 * later requests, and may have been cancelled mid-reply), the host rebuilds
+	 * from `context`. Read through `compat/side-turn-cache.ts`.
+	 */
+	"handoff-session": {
+		key: "handoffSession",
+		set: "catalog",
+		shape: "scalar",
+		values: ["fork", "live"],
 	},
 	/**
 	 * How the provider's endpoint refreshes a prompt-cache entry without a real
@@ -847,6 +869,11 @@ function directiveValue(name: string, axis: AxisDef, value: unknown): unknown {
 			if (!isRecord(value)) throw new Error(`\`${name}\` takes an object`);
 			return payloadValue(name, value, axis.verbatimKeys === true);
 	}
+}
+
+/** Whether this build knows the rule directive `name`. */
+export function isRuleDirective(name: string): boolean {
+	return Object.hasOwn(AXES, name);
 }
 
 /**
