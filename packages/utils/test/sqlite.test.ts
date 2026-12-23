@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -8,6 +8,7 @@ import {
 	openSqliteDatabaseSync,
 	readSalvageableRows,
 	SALVAGE_MAX_IMAGE_BYTES,
+	registerSqliteQuarantineRelease,
 } from "../src/sqlite";
 import { TempDir } from "../src/temp";
 
@@ -323,6 +324,48 @@ function salvagedIds(dbPath: string, columns = "id", unreadable = "SELECT count(
 }
 
 const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+
+/** A store with 50 checkpointed rows, held open by `live`, whose log has a damaged newer copy of their page. */
+function openWithDamagedLog(dbPath: string): Database {
+	const live = new Database(dbPath);
+	live.run("PRAGMA journal_mode = WAL");
+	live.run("CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT)");
+	for (let i = 0; i < 50; i++) live.run("INSERT INTO items (value) VALUES (?)", [`item ${i}`]);
+	live.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	live.run("INSERT INTO items (value) VALUES ('logged')");
+	const { page_size } = live.query<{ page_size: number }, []>("PRAGMA page_size").get()!;
+	const wal = fs.readFileSync(`${dbPath}-wal`);
+	wal.fill(0, 32 + 24, 32 + 24 + page_size);
+	fs.writeFileSync(`${dbPath}-wal`, wal);
+	return live;
+}
+
+describe("failed quarantine", () => {
+	test("keeps the copy when closing the store wrote a damaged log into the main file", () => {
+		using dir = TempDir.createSync("omp-sqlite-quarantine-held-");
+		const dbPath = dir.join("store.db");
+		const live = openWithDamagedLog(dbPath);
+		const unregister = registerSqliteQuarantineRelease(dbPath, () => live.close());
+		const unlink = fs.unlinkSync.bind(fs);
+		vi.spyOn(fs, "unlinkSync").mockImplementation(file => {
+			if (file.toString() === dbPath) throw Object.assign(new Error("EBUSY: resource busy"), { code: "EBUSY" });
+			unlink(file);
+		});
+		try {
+			expect(() =>
+				openSqliteDatabaseSync(dbPath, db => db.query("SELECT count(*) FROM items").get(), {
+					recoverCorruption: true,
+				}),
+			).toThrow("failed to preserve");
+		} finally {
+			vi.restoreAllMocks();
+			unregister();
+		}
+		const copy = fs.readdirSync(dir.path()).find(name => /\.corrupt-[^.]*$/.test(name) && !/-(wal|shm)$/.test(name))!;
+		using db = new Database(dir.join(copy), { readonly: true });
+		expect(db.query("SELECT count(*) AS n FROM items").get()).toEqual({ n: 50 });
+	});
+});
 
 describe("readSalvageableRows", () => {
 	test.each<[string, number, (leafCount: number) => number[]]>([

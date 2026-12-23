@@ -396,7 +396,7 @@ function readSalvageable<T extends object>(source: Database, table: string, colu
 /**
  * Copies readable titles, recaps, and predictions from a quarantined history.db
  * into the replacement `target`, preserving predictions' acceptance links.
- * Recaps append as-is; a title already rewritten in the replacement keeps the newer value.
+ * A recap already in the replacement is not repeated; a title already rewritten in the replacement keeps the newer value.
  */
 export function salvageSessionIndex(
 	source: Database,
@@ -420,9 +420,10 @@ ON CONFLICT(session_id) DO UPDATE SET title = excluded.title, updated_at = exclu
 WHERE excluded.updated_at > session_titles.updated_at
 	`);
 	for (const row of titles) upsertTitle.run(row.session_id as string, row.title as string, row.updated_at as number);
-	using insertRecap = target.prepare(
-		"INSERT INTO session_recaps (session_id, cwd, recap, created_at) VALUES (?, ?, ?, ?)",
-	);
+	using insertRecap = target.prepare(`
+INSERT INTO session_recaps (session_id, cwd, recap, created_at) SELECT ?1, ?2, ?3, ?4
+WHERE NOT EXISTS (SELECT 1 FROM session_recaps WHERE session_id = ?1 AND created_at = ?4 AND recap = ?3)
+	`);
 	for (const row of recaps) {
 		insertRecap.run(row.session_id as string, row.cwd as string, row.recap as string, row.created_at as number);
 	}
@@ -453,7 +454,8 @@ function salvagePredictions(
 	using insert = target.prepare<{ id: number }, [number, string, string, string, string]>(`
 INSERT INTO composer_prediction_offers (id, session_path, session_id, turn_id, text)
 VALUES (CASE WHEN EXISTS (SELECT 1 FROM composer_prediction_offers WHERE id = ?1) THEN NULL ELSE ?1 END, ?2, ?3, ?4, ?5)
-${UPSERT_PREDICTION_OFFER}
+ON CONFLICT(session_id, turn_id, text) DO UPDATE SET session_path = session_path
+RETURNING id
 	`);
 	using accept = target.prepare(ACCEPT_PREDICTION);
 	let predictionOffers = 0;

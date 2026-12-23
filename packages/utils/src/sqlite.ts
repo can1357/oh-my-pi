@@ -236,31 +236,8 @@ function openOnce<T>(dbPath: string, initialize: (db: Database) => T, options: S
 	}
 }
 
-/**
- * Keeps the write-ahead log of `dbPath` out of the main file while the caller closes its connections:
- * closing the last one checkpoints the log, damaged pages included. The returned read-only connection
- * must close last; it cannot write the main file, and the next open drops log frames that fail their
- * checksum. Returns undefined when the store could not be held.
- */
-export function holdSqliteCheckpoint(dbPath: string): Database | undefined {
-	let db: Database | undefined;
-	try {
-		db = new Database(dbPath, { readonly: true });
-		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
-		// The first read attaches the connection to the log.
-		db.query("SELECT 1 FROM sqlite_master LIMIT 1").get();
-		return db;
-	} catch (error) {
-		// Reading a damaged schema page fails only after the connection attached to the log.
-		if (db && isSqliteCorruptionError(error)) return db;
-		db?.close();
-		logger.warn("SQLite store could not be held against a checkpoint", { path: dbPath, error: String(error) });
-		return undefined;
-	}
-}
-
-/** Deletes a quarantine's copies of a store whose originals are all still in place. */
-function removeQuarantineCopies(backupPath: string, suffixes: readonly string[]): void {
+/** Deletes copies of a store whose originals are still in place. */
+function removeStoreCopies(backupPath: string, suffixes: readonly string[]): void {
 	for (const suffix of suffixes) {
 		try {
 			fs.unlinkSync(`${backupPath}${suffix}`);
@@ -274,11 +251,13 @@ function removeQuarantineCopies(backupPath: string, suffixes: readonly string[])
 	}
 }
 
-function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined): string {
+/**
+ * Copies a store and its sidecars next to it and leaves the originals in place. Returns the path of
+ * the copy and the suffixes copied; a failed copy leaves no files behind.
+ */
+export function snapshotSqliteStore(dbPath: string): { backupPath: string; preserved: string[] } {
 	const backupPath = `${dbPath}.corrupt-${Date.now()}-${crypto.randomUUID()}`;
 	const preserved: string[] = [];
-	// Closing a failed WAL connection can truncate its WAL. Copy evidence
-	// before closing, and remove originals only after every copy succeeds.
 	for (const suffix of SQLITE_STORE_SUFFIXES) {
 		try {
 			fs.chmodSync(`${dbPath}${suffix}`, 0o600);
@@ -287,24 +266,25 @@ function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined):
 		} catch (error) {
 			if (isEnoent(error) && suffix !== "") continue;
 			// The copy that failed can have left a partial file.
-			removeQuarantineCopies(backupPath, [...preserved, suffix]);
+			removeStoreCopies(backupPath, [...preserved, suffix]);
 			throw error;
 		}
 	}
-	// If the originals cannot be removed below, they must still be what was copied.
-	const hasWal = preserved.includes("-wal");
-	const hold = hasWal ? holdSqliteCheckpoint(dbPath) : undefined;
-	try {
-		const releases = quarantineReleases.get(corruptHandleKey(dbPath));
-		if (releases) for (const release of releases) release();
-		db?.close();
-		// Only Windows refuses to unlink a file another handle still holds. Elsewhere
-		// each peer must keep its own handle until it closes it after adopting the
-		// replacement; closing it here races the peer's recovery on POSIX.
-		if (process.platform === "win32") closePeerCorruptHandles(dbPath, db);
-	} finally {
-		hold?.close();
-	}
+	return { backupPath, preserved };
+}
+
+function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined): string {
+	// Closing a failed WAL connection can truncate its WAL. Copy evidence
+	// before closing, and remove originals only after every copy succeeds.
+	const copiedMtime = fs.statSync(dbPath).mtimeMs;
+	const { backupPath, preserved } = snapshotSqliteStore(dbPath);
+	const releases = quarantineReleases.get(corruptHandleKey(dbPath));
+	if (releases) for (const release of releases) release();
+	db?.close();
+	// Only Windows refuses to unlink a file another handle still holds. Elsewhere
+	// each peer must keep its own handle until it closes it after adopting the
+	// replacement; closing it here races the peer's recovery on POSIX.
+	if (process.platform === "win32") closePeerCorruptHandles(dbPath, db);
 
 	const removed: string[] = [];
 	try {
@@ -319,8 +299,8 @@ function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined):
 			}
 		}
 	} catch (error) {
-		// Without the hold, closing may have checkpointed the log over the main file.
-		let restored = !hasWal || hold !== undefined;
+		// Closing the last connection can checkpoint a damaged log over the main file: then only the copy is intact.
+		let restored = fs.statSync(dbPath).mtimeMs === copiedMtime;
 		for (const suffix of removed) {
 			try {
 				fs.copyFileSync(`${backupPath}${suffix}`, `${dbPath}${suffix}`, fs.constants.COPYFILE_EXCL);
@@ -335,7 +315,7 @@ function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined):
 		}
 		// Every original is back in place, so the copies are redundant; a caller that retries the
 		// quarantine would otherwise leave one full copy of the store per failed attempt.
-		if (restored) removeQuarantineCopies(backupPath, preserved);
+		if (restored) removeStoreCopies(backupPath, preserved);
 		throw error;
 	}
 	return backupPath;

@@ -4,11 +4,12 @@
 
 ### Added
 
-- Added `holdSqliteCheckpoint(dbPath)` to close a damaged SQLite store without writing its write-ahead log into the main file.
+- Added `snapshotSqliteStore(dbPath)` to copy a damaged SQLite store and its write-ahead log aside while leaving the originals in place.
 
 ### Fixed
 
 - A damaged SQLite store that cannot be copied aside, for example on a full disk, no longer leaves partial `.corrupt-*` files behind on every attempt.
+- When a damaged SQLite store cannot be moved aside after its write-ahead log was written into it, the copy made before that is now kept.
 
 ## [19.8.7] - 2026-12-21
 
