@@ -3,6 +3,7 @@
 
 provider "kimi-code-global" {
 	default-model "kimi-for-coding"
+	native-tool-calls #true
 	dynamic-models-authoritative #true
 	// Global Kimi Code keys are not interchangeable with mainland `KIMI_API_KEY`
 	// keys, so this provider owns a dedicated env var; runtime resolution and
