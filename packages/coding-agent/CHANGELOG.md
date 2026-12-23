@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `task` spawns accept `workerResult: "status"`: the child must yield a validated report (`completed`, `blocked`, `retryable` or `needs_parent`, with summary, evidence and requested actions), shown apart from the run status. A report never authorizes a retry or other action ([#23199](https://github.com/can1357/oh-my-pi/pull/23199) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

@@ -16,7 +16,7 @@ import type { AsyncJob, AsyncJobType } from "../async";
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
 import tanResultTemplate from "../prompts/system/tan-result.md" with { type: "text" };
 import type { StructuredSubagentOutput } from "../task/task-details";
-import { escapeHarnessTags } from "./harness-tags";
+import { escapeChildTags, escapeHarnessTags } from "./harness-tags";
 import {
 	type CustomMessage,
 	type NormalizedCustomMessagePayload,
@@ -204,7 +204,10 @@ export function buildAsyncResultBatchMessage(
 		// Job output (a command's output, or a task's `<task-result>` around a
 		// subagent's output), a subagent's payload and its validation error are
 		// text the job controls: it must not close the `<system-notice>` it renders
-		// into or open a forged harness block. Neither may the label naming it.
+		// into or open a forged harness block. Neither may the label naming it, and
+		// none of them may forge or close a `<worker-result>`; only a harness-built
+		// task summary keeps that tag (the child's text inside is already escaped).
+		const escapeResult = entry.job?.taskSummary ? escapeHarnessTags : escapeChildTags;
 		// A bash job is named by its whole command: its label truncates the tail, so parallel jobs
 		// that share a prefix would otherwise read the same in the notice that delivers them.
 		const command = entry.job?.type === "bash" ? entry.job.process?.command : undefined;
@@ -216,24 +219,24 @@ export function buildAsyncResultBatchMessage(
 			agentUrlId,
 			showAgentUrl: handles === "agent",
 			showHistoryUrl: handles === "history",
-			result: escapeHarnessTags(tail ? `${entry.result}\n${tail}` : entry.result),
+			result: escapeResult(tail ? `${entry.result}\n${tail}` : entry.result),
 			type: entry.job?.type,
 			status: entry.job?.status,
 			agentId: entry.job?.agentId,
 			label: entry.job?.label,
 			intent: entry.job?.intent,
 			exitCode: typeof exitCode === "number" ? exitCode : undefined,
-			headerLabel: headerLabel ? escapeHarnessTags(headerLabel) : undefined,
+			headerLabel: headerLabel ? escapeChildTags(headerLabel) : undefined,
 			namedByCommand: command !== undefined,
 			durationMs: entry.durationMs,
 			holdsRun: entry.job?.holdsRun,
 			meta: entry.job?.latestDetails?.meta,
 			structured,
-			structuredJson: structuredJson === undefined ? undefined : escapeHarnessTags(structuredJson),
+			structuredJson: structuredJson === undefined ? undefined : escapeChildTags(structuredJson),
 			hasStructuredData,
 			schemaStatus: structured?.status,
 			schemaStatusLabel: structured ? structuredStatusLabel(structured.status) : undefined,
-			schemaError: structured?.error === undefined ? undefined : escapeHarnessTags(structured.error),
+			schemaError: structured?.error === undefined ? undefined : escapeChildTags(structured.error),
 			schemaValid: structured?.status === "valid",
 		};
 	});

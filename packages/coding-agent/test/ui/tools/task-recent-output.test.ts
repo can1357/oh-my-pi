@@ -53,3 +53,11 @@ test("recent output keeps real bracketed assistant lines", () => {
 	expect(text).toContain("[exit code 0]");
 	expect(text).toContain("[Showing lines 1-4 of 9. Use offset=5 to continue.]");
 });
+
+test("a settled background card shows the worker report apart from the run status", () => {
+	const settled = { ...progress([]), status: "completed" as const, workerResultStatus: "blocked" as const };
+	expect(cardText(progressRows(cx, settled, [], [], 120))).toContain("Worker report: blocked");
+	expect(cardText(progressRows(cx, { ...settled, workerResultStatus: undefined }, [], [], 120))).not.toContain(
+		"Worker report",
+	);
+});

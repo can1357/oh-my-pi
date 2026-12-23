@@ -66,6 +66,7 @@ export interface AsyncJobWire {
 	readonly ownerId?: string;
 	readonly agentId?: string;
 	readonly agentOutputPublished?: boolean;
+	readonly taskSummary?: boolean;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
 	readonly deliveryGroup?: string;

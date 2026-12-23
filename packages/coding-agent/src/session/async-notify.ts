@@ -15,7 +15,7 @@ import { ASYNC_NOTIFY_MESSAGE_TYPE, type AsyncNotifyDetails, type AsyncNotifyRep
 import { NOTIFY_MAX_LINES, type NotifyBatch } from "../async/notify";
 import asyncNotifyTemplate from "../prompts/tools/async-notify.md" with { type: "text" };
 import { commandIdentity } from "./async-job-delivery";
-import { escapeHarnessTags } from "./harness-tags";
+import { escapeChildTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
 
 /** What a notice reports on: a background job, or a supervised service. */
@@ -80,14 +80,15 @@ export function buildAsyncNotifyBatchMessage(entries: AsyncNotifyEntry[]): Custo
 		report.omitted += overflow;
 	}
 	// The command, its regex and its output are text the source controls: none of
-	// it may close the `<system-notice>` it renders into or open a forged harness block.
+	// it may close the `<system-notice>` it renders into, open a forged harness block or forge a
+	// `<worker-result>`.
 	const text = prompt.render(asyncNotifyTemplate, {
 		reports: blocks.map(({ command, report }) => ({
 			...report,
 			service: report.type === "service",
-			command: command === undefined ? undefined : escapeHarnessTags(commandIdentity(command)),
-			pattern: escapeHarnessTags(report.pattern),
-			lines: report.lines.map(line => escapeHarnessTags(line)),
+			command: command === undefined ? undefined : escapeChildTags(commandIdentity(command)),
+			pattern: escapeChildTags(report.pattern),
+			lines: report.lines.map(line => escapeChildTags(line)),
 		})),
 	});
 	return {

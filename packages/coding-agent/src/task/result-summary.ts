@@ -9,7 +9,7 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import taskSummaryTemplate from "../prompts/tools/task-summary.md" with { type: "text" };
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { ASYNC_INLINE_RESULT_MAX_CHARS } from "../session/async-job-delivery";
-import { escapeHarnessTags } from "../session/harness-tags";
+import { escapeChildTags } from "../session/harness-tags";
 import { formatBytes, formatDuration } from "@oh-my-pi/pi-utils";
 import type { SingleResult } from "./task-details";
 
@@ -79,10 +79,10 @@ export function formatTaskResultSummary(
 			model: result.resolvedModel,
 			fallback: result.resolvedModelIsFallback === true,
 			duration: formatDuration(options.totalDurationMs),
-			abortReason: result.aborted ? escapeHarnessTags(result.abortReason ?? "") || undefined : undefined,
-			error: error === undefined ? undefined : escapeHarnessTags(error),
+			abortReason: result.aborted ? escapeChildTags(result.abortReason ?? "") || undefined : undefined,
+			error: error === undefined ? undefined : escapeChildTags(error),
 			resumable,
-			preview: escapeHarnessTags(truncated ? previewHead(output) : output),
+			preview: escapeChildTags(truncated ? previewHead(output) : output),
 			truncated,
 			meta: result.outputMeta
 				? {
@@ -90,10 +90,13 @@ export function formatTaskResultSummary(
 						charSize: formatBytes(result.outputMeta.charCount),
 					}
 				: undefined,
-			mergeSummary: options.mergeSummary === undefined ? "" : escapeHarnessTags(options.mergeSummary),
+			mergeSummary: options.mergeSummary === undefined ? "" : escapeChildTags(options.mergeSummary),
+			workerResult: result.workerResult
+				? { mode: result.workerResult.mode, status: result.workerResult.report.status }
+				: undefined,
 			handedOffJobs: result.handedOffJobs?.map(job => ({
 				...job,
-				label: escapeHarnessTags(job.label),
+				label: escapeChildTags(job.label),
 				deadline: job.deadlineAt !== undefined ? new Date(job.deadlineAt).toISOString() : undefined,
 			})),
 		});
