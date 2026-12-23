@@ -6268,6 +6268,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (event.type === "agent_end") {
 			this.requests.release();
+			// An interrupt after the run's last assistant `message_end` has nothing to label.
+			this.#pendingAbortErrorId = undefined;
 			// A model call the run captured but never sent leaves its head and fold as they were.
 			this.#replyPendingFor = undefined;
 			this.#tools.clearHeadInFlight();

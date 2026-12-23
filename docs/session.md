@@ -642,7 +642,7 @@ Algorithm:
    - otherwise the latest compaction emits its summary plus kept/post-compaction messages (provider-native replacement history may supply the kept model context)
    - full transcript export retains pre-reset history and renders compactions chronologically
 5. Convert `message`, `custom_message`, and `branch_summary` entries into messages. Other entry types only affect replay state or metadata.
-6. Remove dangling tool calls from replay (unless explicitly retained for a mid-turn transcript), neutralizing protected reasoning metadata on rewritten turns; drop unsafe aborted/error assistant turns and their paired tool results from model context. User-interrupted turns that have content are kept unless `/retry` superseded them; a superseded turn is dropped with its tool results.
+6. Remove dangling tool calls from replay (unless explicitly retained for a mid-turn transcript), neutralizing protected reasoning metadata on rewritten turns; drop unsafe aborted/error assistant turns and their paired tool results from model context. User-interrupted turns that have content are kept unless `/retry` discarded them: `/retry` appends a branch-local `custom` entry (`customType: "retry-discard"`, `data.entryId`), and only paths containing it drop that turn and its tool results.
 
 ## Persistence Guarantees and Failure Model
 
