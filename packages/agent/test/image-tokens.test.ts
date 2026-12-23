@@ -97,6 +97,21 @@ test("remote compaction sizes inline audio as media, not as its base64 text", ()
 	expect(noisy.fits).toBe(true);
 	expect(noisy.input).toMatchObject([{ content: [{}, { audio_url: clip(1) }] }]);
 
+	// A video_read soundtrack is the same data URL on a record with no `type`.
+	const soundtrack = (byte: number) =>
+		countResponsesHistoryTokens(
+			[
+				{
+					type: "video_read_call_output",
+					call_id: "c",
+					output: { frames: [], audio: { start_seconds: 0, audio_url: clip(byte) } },
+				},
+			],
+			new Tokenizer(model),
+		);
+	expect(soundtrack(1)).toBe(soundtrack(0));
+	expect(soundtrack(1)).toBeLessThan(1_000);
+
 	const overflow = Array.from({ length: contextWindow }, (_, index) => `word${index}`).join(" ");
 	expect(trim(overflow, clip(1)).fits).toBe(false);
 });
