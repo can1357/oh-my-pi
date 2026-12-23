@@ -2159,22 +2159,23 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const rawSelector = isRawSelector(parsed);
 
 		// ACP bridge first — the editor's in-memory buffer is source of truth.
-		const bridgePromise = allowBridge ? routeReadThroughBridge(this.session, absolutePath) : undefined;
-		if (bridgePromise !== undefined) {
+		if (allowBridge) {
 			try {
-				const bridgeText = await bridgePromise;
-				const bridgeResult = await buildInMemoryMultiRangeResult(this.session, bridgeText, ranges, {
-					details: markMarkdownContentType(
-						this.session,
-						{ resolvedPath: absolutePath, suffixResolution },
-						absolutePath,
-					),
-					sourcePath: absolutePath,
-					entityLabel: "file",
-					raw: rawSelector,
-				});
-				noteSuffixResolution(bridgeResult.content, suffixResolution);
-				return { outputText: "", columnCut: undefined, bridgeResult };
+				const bridgeText = await routeReadThroughBridge(this.session, absolutePath);
+				if (bridgeText !== undefined) {
+					const bridgeResult = await buildInMemoryMultiRangeResult(this.session, bridgeText, ranges, {
+						details: markMarkdownContentType(
+							this.session,
+							{ resolvedPath: absolutePath, suffixResolution },
+							absolutePath,
+						),
+						sourcePath: absolutePath,
+						entityLabel: "file",
+						raw: rawSelector,
+					});
+					noteSuffixResolution(bridgeResult.content, suffixResolution);
+					return { outputText: "", columnCut: undefined, bridgeResult };
+				}
 			} catch (error) {
 				logger.warn("ACP fs readTextFile failed; falling back to disk", { path: absolutePath, error });
 			}
@@ -3291,22 +3292,23 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					// Try ACP bridge first — editor's in-memory buffer is source of truth.
 					// Request full text so local range rendering keeps normal context and line numbers.
 					// Located URLs read their backing file directly, as their handlers do.
-					const bridgePromise = located ? undefined : routeReadThroughBridge(this.session, absolutePath);
-					if (bridgePromise !== undefined) {
+					if (!located) {
 						try {
-							const bridgeText = await bridgePromise;
-							const bridgeResult = await buildInMemoryTextResult(this.session, bridgeText, offset, limit, {
-								details: markMarkdownContentType(
-									this.session,
-									{ resolvedPath: absolutePath, suffixResolution },
-									absolutePath,
-								),
-								sourcePath: absolutePath,
-								entityLabel: "file",
-								raw: isRawSelector(sel),
-							});
-							noteSuffixResolution(bridgeResult.content, suffixResolution);
-							return bridgeResult;
+							const bridgeText = await routeReadThroughBridge(this.session, absolutePath);
+							if (bridgeText !== undefined) {
+								const bridgeResult = await buildInMemoryTextResult(this.session, bridgeText, offset, limit, {
+									details: markMarkdownContentType(
+										this.session,
+										{ resolvedPath: absolutePath, suffixResolution },
+										absolutePath,
+									),
+									sourcePath: absolutePath,
+									entityLabel: "file",
+									raw: isRawSelector(sel),
+								});
+								noteSuffixResolution(bridgeResult.content, suffixResolution);
+								return bridgeResult;
+							}
 						} catch (error) {
 							logger.warn("ACP fs readTextFile failed; falling back to disk", { path: absolutePath, error });
 						}

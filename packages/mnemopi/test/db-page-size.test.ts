@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { expect, it } from "bun:test";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { openDatabase } from "../src/db";
-import { closing } from "./helpers/Umnemopi2";
+import { owned as closing } from "./helpers/Umnemopi1";
 
 function pageSize(db: Database): number | undefined {
 	return db.query<{ page_size: number }, []>("PRAGMA page_size").get()?.page_size;

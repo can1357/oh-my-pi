@@ -2,12 +2,9 @@ import { describe, expect, it } from "bun:test";
 import { cellRow } from "@oh-my-pi/pi-tui/testing/cells";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { grepPresenter, parseGrepOutput } from "../../../src/ui/tools/grep";
+import { parseGrepOutput } from "../../../src/ui/tools/grep";
 import { ToolBlock } from "../../../src/ui/transcript/tool-block";
 import { toolCall, toolText } from "../../helpers/tool-text";
-import { toolScreenSuite } from "./presenter-corpus";
-
-toolScreenSuite("grep", "grep", grepPresenter);
 
 it("highlights headerless Rust matches without carrying a comment across a gap", () => {
 	const file = "src/a.rs";

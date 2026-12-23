@@ -82,6 +82,20 @@ export const DEFAULT_PRUNE_CONFIG: PruneConfig = {
 	pruneUseless: true,
 };
 
+export interface PlannedToolResultPrune {
+	entryId: string;
+	toolCallId: string;
+	notice: string;
+	tokensSaved: number;
+}
+
+export interface SupersedePrunePlan {
+	items: PlannedToolResultPrune[];
+	tokensSaved: number;
+}
+
+const NOTHING_PLANNED: SupersedePrunePlan = { items: [], tokensSaved: 0 };
+
 export interface PruneResult {
 	prunedCount: number;
 	tokensSaved: number;
@@ -454,11 +468,11 @@ function collectUselessResults(
  * Never mutates entries before `keepBoundaryId` (summarized away — not sent),
  * and never walks them unless a sent result's call lives there.
  */
-export function pruneSupersededToolResults(
+function selectSupersededCandidates(
 	entries: readonly SessionEntry[],
 	tokenizer: Tokenizer,
 	config: SupersedePruneConfig,
-): PruneResult {
+): SupersedeCandidate[] {
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
 	const toolCalls = new SentToolCalls(entries, boundaryIndex);
 	const candidates = config.supersedeKey
@@ -486,7 +500,7 @@ export function pruneSupersededToolResults(
 		}
 		candidates.sort((a, b) => a.index - b.index);
 	}
-	if (candidates.length === 0) return NOTHING_PRUNED;
+	if (candidates.length === 0) return [];
 
 	const now = config.now ?? Date.now();
 	let lastMessageTimestamp: number | undefined;
@@ -500,35 +514,70 @@ export function pruneSupersededToolResults(
 	const idle =
 		lastMessageTimestamp !== undefined && now - lastMessageTimestamp >= (config.idleFlushMs ?? DEFAULT_IDLE_FLUSH_MS);
 
-	let toPrune: SupersedeCandidate[];
 	if (idle) {
 		// Provider cache is cold (idle exceeds the retention TTL), so re-writing
 		// the sent region costs nothing. Candidates already start at the
 		// compaction boundary (summarized-away entries are never sent).
-		toPrune = candidates;
-	} else {
-		// Mutating a candidate re-writes its suffix (tokens of every message
-		// strictly after it) in the warm cache, so prune only when that suffix is
-		// small and the next request's cache lookup stays in reach. The suffix
-		// only grows walking back, so stop at the first index past either limit
-		// instead of measuring the whole branch.
-		const suffixTokenLimit = config.suffixTokenLimit ?? DEFAULT_SUFFIX_TOKEN_LIMIT;
-		const lookbackFloor = cacheLookbackFloor(
-			entries,
-			boundaryIndex,
-			config.cacheLookbackPositions,
-			config.convertToLlm ?? defaultConvertToLlm,
-		);
-		toPrune = [];
-		let suffixTokens = 0;
-		let next = candidates.length - 1;
-		for (let i = entries.length - 1; next >= 0 && suffixTokens <= suffixTokenLimit && i >= lookbackFloor; i--) {
-			while (next >= 0 && candidates[next].index === i) toPrune.push(candidates[next--]);
-			const entry = entries[i];
-			if (entry.type === "message") suffixTokens += tokenizer.countMessage(entry.message as AgentMessage);
-		}
-		toPrune.reverse();
+		return candidates;
 	}
+
+	// Mutating a candidate re-writes its suffix (tokens of every message
+	// strictly after it) in the warm cache, so prune only when that suffix is
+	// small and the next request's cache lookup stays in reach. The suffix
+	// only grows walking back, so stop at the first index past either limit
+	// instead of measuring the whole branch.
+	const suffixTokenLimit = config.suffixTokenLimit ?? DEFAULT_SUFFIX_TOKEN_LIMIT;
+	const lookbackFloor = cacheLookbackFloor(
+		entries,
+		boundaryIndex,
+		config.cacheLookbackPositions,
+		config.convertToLlm ?? defaultConvertToLlm,
+	);
+	const toPrune: SupersedeCandidate[] = [];
+	let suffixTokens = 0;
+	let next = candidates.length - 1;
+	for (let i = entries.length - 1; next >= 0 && suffixTokens <= suffixTokenLimit && i >= lookbackFloor; i--) {
+		while (next >= 0 && candidates[next].index === i) toPrune.push(candidates[next--]);
+		const entry = entries[i];
+		if (entry.type === "message") suffixTokens += tokenizer.countMessage(entry.message as AgentMessage);
+	}
+	toPrune.reverse();
+	return toPrune;
+}
+
+/**
+ * Plan superseded/useless tool result prunes without mutating any entries.
+ * Callers that persist branch-local deltas apply the returned ops against the
+ * projected model view instead of rewriting shared journal entries in place.
+ */
+export function planSupersededToolResults(
+	entries: readonly SessionEntry[],
+	tokenizer: Tokenizer,
+	config: SupersedePruneConfig,
+): SupersedePrunePlan {
+	const toPrune = selectSupersededCandidates(entries, tokenizer, config);
+	if (toPrune.length === 0) return NOTHING_PLANNED;
+
+	let tokensSaved = 0;
+	const items: PlannedToolResultPrune[] = toPrune.map(candidate => {
+		const saved = estimatePrunedSavings(candidate.tokens, candidate.notice);
+		tokensSaved += saved;
+		return {
+			entryId: candidate.entry.id,
+			toolCallId: candidate.message.toolCallId,
+			notice: candidate.notice,
+			tokensSaved: saved,
+		};
+	});
+	return { items, tokensSaved };
+}
+
+export function pruneSupersededToolResults(
+	entries: readonly SessionEntry[],
+	tokenizer: Tokenizer,
+	config: SupersedePruneConfig,
+): PruneResult {
+	const toPrune = selectSupersededCandidates(entries, tokenizer, config);
 	if (toPrune.length === 0) return NOTHING_PRUNED;
 
 	let tokensSaved = 0;

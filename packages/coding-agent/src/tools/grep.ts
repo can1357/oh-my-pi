@@ -607,11 +607,6 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					{ path: target.path, raw: isRawSelector(target.sel) },
 					signal,
 				);
-				// An error page or a blocked fetch has no content to search; "no matches" would hide why.
-				const { method, notes } = materialized.details;
-				if (method === "failed" || method === "blocked") {
-					throw new ToolError(`Cannot search ${rawPath}: ${notes.join("; ") || "the fetch failed"}`);
-				}
 				materializedExternalPaths.set(rawPath, materialized.path);
 				return { sourcePath: materialized.path, immutable: true };
 			};

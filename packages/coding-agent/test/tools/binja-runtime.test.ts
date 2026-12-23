@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { buildBinjaEnv, probeBinjaRuntime, resolveBinjaRuntime } from "@oh-my-pi/pi-coding-agent/binja/runtime";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { toolSession } from "../helpers/tcodingagen12";
+import { headlessToolSession as toolSession } from "../helpers/ucodingagen7";
 
 const PYTHON_DIR = path.join("opt", "binaryninja", "python");
 

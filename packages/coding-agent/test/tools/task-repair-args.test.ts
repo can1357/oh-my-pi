@@ -5,7 +5,7 @@ import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { repairDoubleEncodedJsonString, repairTaskParams } from "@oh-my-pi/pi-coding-agent/task/repair-args";
 import { parseFindingDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import { toolSession } from "../helpers/tcodingagen12";
+import { headlessToolSession as toolSession } from "../helpers/ucodingagen7";
 
 const ENC = "one\\ntwo\\nthree";
 const DEC = "one\ntwo\nthree";

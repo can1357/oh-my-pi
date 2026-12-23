@@ -184,10 +184,9 @@ async function readCurrentWriteSource(
 	requestedPath: string,
 	absolutePath: string,
 ): Promise<string | undefined> {
-	const bridgeRead = (await shouldRouteWriteThroughBridge(session, requestedPath, absolutePath))
-		? routeReadThroughBridge(session, absolutePath)
+	const bridged = (await shouldRouteWriteThroughBridge(session, requestedPath, absolutePath))
+		? await routeReadThroughBridge(session, absolutePath).catch(() => undefined)
 		: undefined;
-	const bridged = await bridgeRead?.catch(() => undefined);
 	if (bridged !== undefined) return bridged;
 	return Bun.file(absolutePath)
 		.text()
