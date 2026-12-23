@@ -232,6 +232,33 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		}
 	});
 
+	it("keeps the tier of a role picked while planning when the resumed plan session journaled no pre-plan model", async () => {
+		await createHarness({
+			settings: {
+				"compaction.enabled": false,
+				modelRoles: {
+					default: "anthropic/claude-sonnet-4-5",
+					smol: "anthropic/claude-opus-4-5",
+					plan: "anthropic/claude-sonnet-4-5",
+				},
+				modelRoleFast: { default: true, smol: false, plan: false },
+			},
+		});
+		// What RPC plan mode saves.
+		session.sessionManager.appendModeChange("plan", {
+			planFilePath: "local://PLAN.md",
+			prePlanServiceTier: { anthropic: "priority" },
+		});
+		await init();
+		expect(mode.planModeEnabled).toBe(true);
+
+		await session.setModel(findModel("claude-opus-4-5"), "smol", { applyRoleFast: true });
+		await mode.handlePlanModeCommand();
+		expect(mode.planModeEnabled).toBe(false);
+		expect(session.model?.id).toBe("claude-opus-4-5");
+		expect(session.serviceTierByFamily).toEqual({});
+	});
+
 	it("returns the journaled pre-plan service tiers when a plan session resumes with plan.enabled off", async () => {
 		await createHarness({
 			settings: {

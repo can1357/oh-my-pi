@@ -155,6 +155,7 @@ export class RpcPlanController {
 					reentry: previous !== undefined,
 				},
 				presentation,
+				{ keepsModel: true },
 			);
 		} catch (error) {
 			if (epoch === this.#epoch) this.#previousTools = undefined;

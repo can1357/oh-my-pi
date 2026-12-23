@@ -200,6 +200,7 @@ import {
 	isServiceTierForFamily,
 	type ModelSpeed,
 	serviceTierSettingToTier,
+	withRoleFastTier,
 } from "../config/service-tier";
 import { combine, type SettingsScope } from "../config/registry";
 import { type Settings, withActiveSettings } from "../config/settings";
@@ -1391,6 +1392,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #launchTiers: { tiers: ServiceTierByFamily; modeEntryId: string | undefined };
 	/** The service tiers plan mode's PLAN fast preference replaced, returned when it ends ({@link setPlanModeState}). */
 	#prePlanServiceTiers: ServiceTierByFamily | undefined;
+	/** Whether the model survives leaving plan mode ({@link PlanModeStateOptions.keepsModel}). */
+	#planKeepsModel = false;
 	/** What a fresh transcript starts from with `modelRoleStorage: session` ({@link #restoreLaunchModelState}). */
 	readonly #launch: {
 		modelRoles: Record<string, unknown> | undefined;
@@ -3076,6 +3079,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (selection === "explicit") this.#recovery.notePickedModel();
 			},
 			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
+			noteRoleFastApplied: (role, model) => this.#applyRoleFastToPrePlanTiers(role, model),
 			notePromptShapeChanging: () => this.#notePromptShapeChanging(),
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),
@@ -10630,6 +10634,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * A role picked while planning outlives plan mode on a host that keeps the model: the tiers leaving returns
+	 * take that role's fast preference too.
+	 */
+	#applyRoleFastToPrePlanTiers(role: string, model: Model): void {
+		const prePlan = this.#prePlanServiceTiers;
+		const fast = this.settings.getRoleSwitchFast(role);
+		if (!prePlan || !this.#planKeepsModel || fast === undefined) return;
+		const tiers = withRoleFastTier(prePlan, model, fast);
+		if (tiers === prePlan) return;
+		this.#prePlanServiceTiers = tiers;
+		this.#rejournalPrePlanServiceTiers(tiers);
+	}
+
+	/**
 	 * Plan mode's PLAN fast preference applies on entry and leaving returns the tiers it replaced; `options` sets
 	 * which pre-plan tiers that is and whether PLAN's tier is recorded ({@link PlanModeStateOptions}).
 	 */
@@ -10648,6 +10666,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// made while planning stays.
 		if (entering) {
 			this.#prePlanServiceTiers = options?.prePlanServiceTiers;
+			this.#planKeepsModel = options?.keepsModel === true;
 			const planModel = this.#models.resolveRoleModelWithThinking("plan").model;
 			if (planModel && this.settings.getRoleSwitchFast("plan") !== undefined) {
 				this.#prePlanServiceTiers ??= this.#models.serviceTierByFamily;

@@ -13,4 +13,6 @@ export interface PlanModeStateOptions {
 	prePlanServiceTiers?: ServiceTierByFamily;
 	/** `false` keeps PLAN's tier out of the transcript, for a caller that journals no plan mode a resume could leave. */
 	persistServiceTier?: boolean;
+	/** The host keeps the session's model when plan mode ends, so a role picked while planning sets the tiers returned to. */
+	keepsModel?: boolean;
 }

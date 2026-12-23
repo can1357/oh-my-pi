@@ -541,6 +541,35 @@ describe("role model fast mode", () => {
 		);
 	});
 
+	it.each([
+		["standard", { default: true, smol: false, plan: false }, {}],
+		["Priority", { default: false, smol: true, plan: false }, { openai: "priority" }],
+	] as const)(
+		"leaves RPC plan mode on the %s tier of a role picked while planning",
+		async (_name, modelRoleFast, tiers) => {
+			const settings = Settings.isolated({
+				modelRoles: { default: "openai/gpt-5.5", smol: "openai/gpt-5.4", plan: "openai/gpt-5.5" },
+				modelRoleFast,
+			});
+			await startSession(
+				{ settings, seedRoleFast: true },
+				async started => {
+					const controller = new RpcPlanController(started, async () => undefined);
+					await controller.setEnabled(true);
+					// What `set_model` with a role runs.
+					await started.setModel(bundled("openai", "gpt-5.4"), "smol", { applyRoleFast: true });
+					// A transcript closed here reopens on the picked role's tier too.
+					expect(started.journaledPrePlanServiceTiers()).toEqual(tiers);
+
+					await controller.setEnabled(false);
+					expect(started.model?.id).toBe("gpt-5.4");
+					expect(started.serviceTierByFamily).toEqual(tiers);
+				},
+				gpt(),
+			);
+		},
+	);
+
 	describe("reopening a transcript saved in plan mode outside plan mode", () => {
 		/** Plans over RPC with DEFAULT and PLAN on one model, only PLAN fast, then opens the saved transcript again. */
 		async function reopenPlan(

@@ -4953,7 +4953,11 @@ export class InteractiveMode implements InteractiveModeContext {
 					reentry: this.#planModeHasEntered,
 				},
 				snapshot,
-				{ prePlanServiceTiers: options?.prePlanServiceTiers },
+				{
+					prePlanServiceTiers: options?.prePlanServiceTiers,
+					// A plan session RPC saved journals no pre-plan model to return to.
+					keepsModel: options?.preserveRestoredModel === true && !options.previousModelState?.model,
+				},
 			);
 		} catch (error) {
 			this.#planModePreviousToolPresentation = undefined;

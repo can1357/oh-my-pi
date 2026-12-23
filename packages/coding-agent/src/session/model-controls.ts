@@ -155,6 +155,8 @@ export interface ModelControlsHost {
 	reconcileHead(): Promise<void>;
 	setModelWithProviderSessionReset(model: Model, selection?: "explicit" | "automatic"): Promise<void>;
 	clearActiveRetryFallback(): void;
+	/** Called when a role-driven switch to `model` applied `role`'s `modelRoleFast` preference. */
+	noteRoleFastApplied(role: string, model: Model): void;
 	/** Called before a thinking change lands; the next model call decides whether the inherited prompt-cache key still fits. */
 	notePromptShapeChanging(): void;
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
@@ -308,7 +310,10 @@ export class ModelControls {
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(targetModel);
 		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel), role);
-		if (options?.applyRoleFast) this.applyRoleFastMode(role);
+		if (options?.applyRoleFast) {
+			this.applyRoleFastMode(role);
+			this.#host.noteRoleFastApplied(role, targetModel);
+		}
 		if (options?.persist) {
 			this.#host.settings.setModelRole(
 				role,
