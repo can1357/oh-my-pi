@@ -264,10 +264,8 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 	const [pastSessions, setPastSessions] = useState<PastSessions | null>(null);
 
 	const composerRef = useRef<ComposerHandle | null>(null);
-	/** A new-chat handoff that waits until the destination editor is actually editable. */
-	const pendingFocus = useRef(false);
-	const pendingFocusInvoker = useRef<HTMLElement | null>(null);
-	const [focusTick, setFocusTick] = useState(0);
+	/** A new chat's claim on the focus its `invoker` holds, waiting until the destination editor is editable. */
+	const [focusHandoff, setFocusHandoff] = useState<{ readonly invoker: Element | null } | null>(null);
 	const toastSeq = useRef(0);
 	const sessionRef = useRef<PanelSession | null>(null);
 	sessionRef.current = session;
@@ -295,6 +293,11 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 		if (settings.ready) applyTheme(settings.value.theme);
 	}, [settings.ready, settings.value.theme]);
 
+	/** Put stray focus back in the composer; a control or an open layer that holds it keeps it. */
+	const focusIdleComposer = useCallback((): void => {
+		if (focusIsIdle()) composerRef.current?.focus();
+	}, []);
+
 	// Menus and sheets restore their own invoker in their passive cleanup. Only when the panel has no
 	// sheet left and focus would otherwise stay on the document does the composer inherit it.
 	const hadSheet = useRef(false);
@@ -305,17 +308,15 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 		}
 		if (!hadSheet.current) return;
 		hadSheet.current = false;
-		if (focusIsIdle()) composerRef.current?.focus();
-	}, [sheet]);
+		focusIdleComposer();
+	}, [sheet, focusIdleComposer]);
 
 	// A new-chat click hands focus to the destination's composer once it mounts and becomes editable;
 	// until then the click's invoker keeps focus and a second click can still retarget it.
 	useEffect(() => {
-		if (!pendingFocus.current || sheet !== null) return;
-		const invoker = pendingFocusInvoker.current;
-		if (!focusIsIdle(invoker)) {
-			pendingFocus.current = false;
-			pendingFocusInvoker.current = null;
+		if (focusHandoff === null || sheet !== null) return;
+		if (!focusIsIdle(focusHandoff.invoker)) {
+			setFocusHandoff(null);
 			return;
 		}
 		if (!focusReady) return;
@@ -324,10 +325,9 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 		if (!editable) return;
 		const target = composerRef.current;
 		if (target === null) return;
-		pendingFocus.current = false;
-		pendingFocusInvoker.current = null;
+		setFocusHandoff(null);
 		target.focus();
-	}, [session, focusReady, sheet, view.phase, view.readOnly, view.uiRequest, focusTick]);
+	}, [session, focusReady, sheet, view.phase, view.readOnly, view.uiRequest, focusHandoff]);
 
 	// ---- conversations (tabs + group per session) ----
 	useEffect(() => {
@@ -396,10 +396,11 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 					message: `Couldn’t attach to ${hostTitle(host)}: ${errorMessage(error)}`,
 					action: { label: "Retry", run: () => void attachHost(host) },
 				});
+				focusIdleComposer();
 				return false;
 			}
 		},
-		[worker, show],
+		[worker, show, focusIdleComposer],
 	);
 
 	const openRpc = useCallback(
@@ -432,20 +433,15 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 	const newChat = useCallback((): void => {
 		// Already on the newest omp: a new chat is then a blank panel chat, never a hop to some other terminal.
 		const host = settings.value.newChat === "attach" ? newestHost(hosts) : undefined;
-		const invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		const invoker = document.activeElement;
 		if (host !== undefined && !(attached?.kind === "collab" && attached.instanceId === host.instanceId)) {
 			void attachHost(host).then(attachedHere => {
-				if (!attachedHere) return;
-				pendingFocusInvoker.current = invoker;
-				pendingFocus.current = true;
-				setFocusTick(count => count + 1);
+				if (attachedHere) setFocusHandoff({ invoker });
 			});
 			return;
 		}
-		pendingFocusInvoker.current = invoker;
-		pendingFocus.current = true;
 		freshChat();
-		setFocusTick(count => count + 1);
+		setFocusHandoff({ invoker });
 	}, [attached, settings.value.newChat, hosts, attachHost, freshChat]);
 
 	/** Continue a past panel chat: its running session when there is one, else a new one on its file, here. */
@@ -457,11 +453,12 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 				return;
 			}
 			const title = pastTitle(past);
-			startRpc(past.cwd, title, activeTab === null ? [] : [activeTab.tabId], past.path).catch(error =>
-				setStrip({ tone: "error", message: `Couldn’t continue “${title}”: ${errorMessage(error)}` }),
-			);
+			startRpc(past.cwd, title, activeTab === null ? [] : [activeTab.tabId], past.path).catch(error => {
+				setStrip({ tone: "error", message: `Couldn’t continue “${title}”: ${errorMessage(error)}` });
+				focusIdleComposer();
+			});
 		},
-		[openRpc, startRpc, activeTab],
+		[openRpc, startRpc, activeTab, focusIdleComposer],
 	);
 
 	const refreshHosts = useCallback((): Promise<PanelCollabHost[]> => {
@@ -1084,13 +1081,11 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 				onSwitcher={setSwitcherOpen}
 				onAttach={host => void attachHost(host)}
 				onOpenRpc={openRpc}
-				onNewIn={async cwd => {
-					try {
-						await startRpc(cwd, basename(cwd), activeTab === null ? [] : [activeTab.tabId]);
-					} catch (error) {
+				onNewIn={cwd => {
+					startRpc(cwd, basename(cwd), activeTab === null ? [] : [activeTab.tabId]).catch(error => {
 						setStrip({ tone: "error", message: `Couldn’t start omp in ${cwd}: ${errorMessage(error)}` });
-						throw error;
-					}
+						focusIdleComposer();
+					});
 				}}
 				onNewChat={newChat}
 				pastSessions={pastSessions}
