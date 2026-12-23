@@ -7,7 +7,7 @@
 - Threshold handoffs between turns can reuse the conversation's warm cache on providers that opt in with `"handoff-session": "live"` ([#23948](https://github.com/can1357/oh-my-pi/issues/23948)).
 - Extensions can use new rule directives without failing on omp versions that lack them, through `optionalRules` in `registerProvider` or a `pi.supportsCatalogRule(name)` check ([#23949](https://github.com/can1357/oh-my-pi/issues/23949)).
 - `sideTurnCache` can be set per model in `models.yml` and by extensions ([#23950](https://github.com/can1357/oh-my-pi/issues/23950)).
-- Terminals that show no images now draw a table's chart under it in text cells (braille lines, horizontal bars, scatter dots), each series in its own color and marker so it reads without color too ([#22733](https://github.com/can1357/oh-my-pi/pull/22733) by [@Xytronix](https://github.com/Xytronix))
+- Terminals that show no images now draw a table's chart under it in text cells (braille lines, horizontal bars, scatter dots), each series in its own color and glyph so it reads without color too ([#22733](https://github.com/can1357/oh-my-pi/pull/22733) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 

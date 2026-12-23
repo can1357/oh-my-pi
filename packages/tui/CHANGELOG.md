@@ -4,7 +4,7 @@
 
 ### Added
 
-- The terminal `chart` painter draws `line` and `area` charts and `scatter` plots in braille, and bars of several series as grouped or stacked horizontal rows, with a value axis, a legend, and a color and marker per series ([#22733](https://github.com/can1357/oh-my-pi/pull/22733) by [@Xytronix](https://github.com/Xytronix))
+- The terminal `chart` painter draws line, area and scatter charts, and grouped or stacked bars of several series ([#22733](https://github.com/can1357/oh-my-pi/pull/22733) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.7] - 2026-12-21
 

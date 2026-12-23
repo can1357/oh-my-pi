@@ -4,7 +4,7 @@
 
 ### Added
 
-- `formatBytes` takes an optional `resolution` in bytes and writes the decimals that show a difference that small (`4.01MB` beside `4.02MB`), and an optional `base` of 1000 for decimal sizes ([#22733](https://github.com/can1357/oh-my-pi/pull/22733) by [@Xytronix](https://github.com/Xytronix))
+- `formatBytes` can print finer decimals and decimal (1000-based) units ([#22733](https://github.com/can1357/oh-my-pi/pull/22733) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.7] - 2026-12-21
 
