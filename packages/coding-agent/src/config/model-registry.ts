@@ -42,6 +42,7 @@ import {
 	collapsedVariantAliasRevision,
 	reviewedCollapseTable,
 } from "@oh-my-pi/pi-catalog/compat/collapse";
+import { compileRuleDirectives, isRuleDirective } from "@oh-my-pi/pi-catalog/compat/axes";
 import { readEndpointTypeDetection, writeEndpointTypeDetection } from "@oh-my-pi/pi-catalog/compat/endpoint-detection";
 import {
 	clampCodexContextWindow,
@@ -721,6 +722,8 @@ export class ModelRegistry {
 	/** Account keys a coverage pass fetched that discovery still does not tag (denied, or listing nothing), by provider. */
 	readonly #undiscoverableAccounts = new Map<string, Set<string>>();
 	#accountCoverageCheckQueued = false;
+	#disposed = false;
+	#unsubscribeCredentials: (() => void) | undefined;
 	/** Whether the first background discovery has settled; latches once so a late-armed waiter still resolves. */
 	#initialRefreshSettled = false;
 	/** Waiter armed before the initial background refresh starts (CLI kicks it off after the session is built, #10048). */
@@ -1033,7 +1036,9 @@ export class ModelRegistry {
 			this.authStorage.keys.setResolver(resolveConfigValue);
 			// Logins join the pool after discovery ran: a new `/login`, or the logins an
 			// extension's credential source lends, which list seconds after startup discovery.
-			this.authStorage.credentials.onGeneration(() => this.#queueAccountCoverageCheck());
+			this.#unsubscribeCredentials = this.authStorage.credentials.onGeneration(() =>
+				this.#queueAccountCoverageCheck(),
+			);
 		}
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
@@ -1057,6 +1062,18 @@ export class ModelRegistry {
 	 */
 	mirrorInputs(): ModelRegistryMirrorInputs {
 		return this.#mirrorInputs;
+	}
+
+	/** The extension source of each runtime provider, including one whose registration threw partway. */
+	get runtimeProviderSources(): ReadonlyMap<string, string> {
+		return this.#runtimeProviderSourceByName;
+	}
+
+	/** Stop reacting to credential changes. For a registry that is replaced while its {@link authStorage} lives on. */
+	dispose(): void {
+		this.#disposed = true;
+		this.#unsubscribeCredentials?.();
+		this.#unsubscribeCredentials = undefined;
 	}
 
 	/** Database shared by model discovery and request-time thinking capability probes. */
@@ -3369,11 +3386,17 @@ export class ModelRegistry {
 	}
 
 	#queueAccountCoverageCheck(): void {
-		if (this.#accountCoverageCheckQueued) return;
+		if (this.#accountCoverageCheckQueued || this.#disposed) return;
 		this.#accountCoverageCheckQueued = true;
 		queueMicrotask(() => {
 			this.#accountCoverageCheckQueued = false;
-			this.#checkDiscoveryAccountCoverage();
+			if (this.#disposed) return;
+			try {
+				this.#checkDiscoveryAccountCoverage();
+			} catch (error) {
+				// It composes the catalog, which an extension's `modifyModels` can break; nothing awaits this task.
+				logger.warn("Discovery account coverage check failed", { error: String(error) });
+			}
 		});
 	}
 
@@ -3404,26 +3427,28 @@ export class ModelRegistry {
 			const undiscoverable = this.#undiscoverableAccounts.get(provider);
 			const missing = this.#untaggedAccounts(provider, accounts).filter(key => !undiscoverable?.has(key));
 			if (missing.length === 0) continue;
+			const warn = (error: unknown) =>
+				logger.warn("Discovery for newly pooled accounts failed", { provider, error: String(error) });
 			const pass = (async () => {
 				// A refresh still fetching without these accounts would land after this pass and untag them again.
 				await this.awaitBackgroundRefresh();
+				if (this.#disposed) return;
 				if (this.#untaggedAccounts(provider, missing).length === 0) return;
 				await this.refreshDiscoverableProviders([provider], "online");
 			})()
-				.catch(error => {
-					logger.warn("Discovery for newly pooled accounts failed", { provider, error: String(error) });
-				})
-				.finally(() => {
+				.catch(warn)
+				.then(() => {
+					this.#accountCoveragePasses.delete(provider);
 					const untagged = this.#untaggedAccounts(provider, missing);
 					if (untagged.length > 0) {
 						const skipped = this.#undiscoverableAccounts.get(provider) ?? new Set<string>();
 						for (const key of untagged) skipped.add(key);
 						this.#undiscoverableAccounts.set(provider, skipped);
 					}
-					this.#accountCoveragePasses.delete(provider);
 					// Accounts pooled while this pass ran were skipped above.
 					this.#queueAccountCoverageCheck();
-				});
+				})
+				.catch(warn);
 			this.#accountCoveragePasses.set(provider, pass);
 		}
 	}
@@ -5743,10 +5768,10 @@ export class ModelRegistry {
 	 * provider-qualified selectors uses this: `getAll()` composes ~5k models
 	 * through the compat classifier, which costs ~80ms on the first paint path.
 	 */
-	getProviderModels(provider: string): Model<Api>[] {
+	getProviderModels(provider: string, kind: ModelKind | "all" = "all"): Model<Api>[] {
 		const normalizedProvider = provider.trim().toLowerCase();
 		return this.#modelsForProviderLookup(provider).filter(
-			model => model.provider.toLowerCase() === normalizedProvider,
+			model => model.provider.toLowerCase() === normalizedProvider && (kind === "all" || modelKind(model) === kind),
 		);
 	}
 
@@ -6098,6 +6123,29 @@ export class ModelRegistry {
 			},
 			"runtime-register",
 		);
+		const rules = ruleDirectives(providerName, config);
+		// Reject bad rules before anything changes: a failed takeover must leave the current owner intact.
+		if (rules) compileRuleDirectives(rules);
+
+		// A takeover drops everything the previous source registered, so it comes before this source's own state.
+		let sourceHandoff = false;
+		if (sourceId) {
+			this.#registeredProviderSources.add(sourceId);
+			const previousSourceId = this.#runtimeProviderSourceByName.get(providerName);
+			if (previousSourceId && previousSourceId !== sourceId) {
+				const previousProviders = this.#runtimeProvidersBySource.get(previousSourceId);
+				previousProviders?.delete(providerName);
+				if (previousProviders && previousProviders.size === 0) {
+					this.#runtimeProvidersBySource.delete(previousSourceId);
+				}
+				this.#clearRuntimeProviderState(providerName);
+				sourceHandoff = true;
+			}
+			const sourceProviders = this.#runtimeProvidersBySource.get(sourceId) ?? new Set<string>();
+			sourceProviders.add(providerName);
+			this.#runtimeProvidersBySource.set(sourceId, sourceProviders);
+			this.#runtimeProviderSourceByName.set(providerName, sourceId);
+		}
 
 		if (config.streamSimple && config.api) {
 			const streamSimple = config.streamSimple;
@@ -6123,27 +6171,8 @@ export class ModelRegistry {
 		if (config.webSearch) this.#runtimeWebSearches.set(providerName, config.webSearch);
 		if (config.discoverModels) this.#runtimeDiscoveries.set(providerName, config.discoverModels);
 		// Rules change how every model of the provider builds; the rebuild below re-resolves them.
-		if (config.rules) setRuntimeProviderRule(providerName, config.rules);
-
-		let sourceHandoff = false;
-		if (sourceId) {
-			this.#registeredProviderSources.add(sourceId);
-			const previousSourceId = this.#runtimeProviderSourceByName.get(providerName);
-			if (previousSourceId && previousSourceId !== sourceId) {
-				const previousProviders = this.#runtimeProvidersBySource.get(previousSourceId);
-				previousProviders?.delete(providerName);
-				if (previousProviders && previousProviders.size === 0) {
-					this.#runtimeProvidersBySource.delete(previousSourceId);
-				}
-				this.#clearRuntimeProviderState(providerName);
-				sourceHandoff = true;
-			}
-			const sourceProviders = this.#runtimeProvidersBySource.get(sourceId) ?? new Set<string>();
-			sourceProviders.add(providerName);
-			this.#runtimeProvidersBySource.set(sourceId, sourceProviders);
-			this.#runtimeProviderSourceByName.set(providerName, sourceId);
-		}
-		if (sourceHandoff || config.rules) {
+		if (rules) setRuntimeProviderRule(providerName, rules);
+		if (sourceHandoff || rules) {
 			this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
 		}
 
@@ -6683,6 +6712,17 @@ export interface ProviderDiscoveryContext {
 	fetch: FetchImpl;
 }
 
+/** The config's rules as one directive record, without the optional directives this build does not know. */
+function ruleDirectives(provider: string, config: ProviderConfigInput): Readonly<Record<string, unknown>> | undefined {
+	if (!config.optionalRules) return config.rules;
+	const directives: Record<string, unknown> = {};
+	for (const name in config.optionalRules) {
+		if (isRuleDirective(name)) directives[name] = config.optionalRules[name];
+		else logger.debug("Skipping optional provider rule this omp does not know", { provider, directive: name });
+	}
+	return Object.assign(directives, config.rules);
+}
+
 /**
  * Input type for registerProvider API (from extensions).
  */
@@ -6719,8 +6759,16 @@ export interface ProviderConfigInput {
 	discoverModels?(context: ProviderDiscoveryContext): Promise<readonly ModelSpec<Api>[] | null>;
 	/** Runs grounded web searches for this provider's models in place of their grounding backend's request. */
 	webSearch?(params: SearchParams): Promise<SearchResponse>;
-	/** Rule directives for every model of this provider, as a KDL `provider` block sets them (`{ "requires-native-tools": true }`). */
+	/**
+	 * Rule directives for every model of this provider, as a KDL `provider` block sets them
+	 * (`{ "requires-native-tools": true }`). An unknown directive fails the registration.
+	 */
 	rules?: Readonly<Record<string, unknown>>;
+	/**
+	 * Like {@link rules}, for directives an older omp may not know: unknown ones are skipped, invalid
+	 * values of known ones still fail. `rules` wins where both name a directive.
+	 */
+	optionalRules?: Readonly<Record<string, unknown>>;
 	oauth?: {
 		name: string;
 		login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials | string>;
@@ -6756,6 +6804,10 @@ export interface ProviderConfigInput {
 		/** Optional larger window selected by the extended-context policy. */
 		maxContextWindow?: number;
 		maxTokens: number;
+		/** Never send an output cap for this model; overrides an `omit-max-output-tokens` rule either way. */
+		omitMaxOutputTokens?: boolean;
+		/** When forked side turns share this model's prompt cache; overrides a `side-turn-cache` rule. */
+		sideTurnCache?: Model<Api>["sideTurnCache"];
 		promptCache?: Model<Api>["promptCache"];
 		/** WebSocket preference within catalog policy; explicit false disables transport selection. */
 		preferWebsockets?: boolean;

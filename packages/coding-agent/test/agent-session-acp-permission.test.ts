@@ -218,7 +218,7 @@ function wireBridge() {
 		{ readable: inbound.readable, writable: outbound },
 	);
 	return {
-		bridge: createAcpClientBridge(connection, "session-1", {}),
+		bridge: createAcpClientBridge(connection, "session-1", {}, () => process.cwd()),
 		frames,
 		permissions,
 		async opened(n = 1) {

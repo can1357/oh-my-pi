@@ -5,6 +5,11 @@
 ### Added
 
 - Added `updateArchive` to replace or add one member of a zip, tar or asar archive while leaving every other member as it was ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
+## [19.8.12] - 2026-12-23
+
+### Fixed
+
+- `materializeString` now keeps ASCII and Latin-1 text 8-bit instead of copying it to UTF-16, halving memory for retained truncated tool output and raw SSE debug lines ([#23526](https://github.com/can1357/oh-my-pi/pull/23526) by [@Samyazz](https://github.com/Samyazz)).
 
 ## [19.8.7] - 2026-12-21
 
