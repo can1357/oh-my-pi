@@ -18,6 +18,9 @@
 ### Fixed
 
 - Gemini models behind an Anthropic-compatible proxy no longer get stuck on HTTP 400 `missing a thought_signature` after their reasoning mentions a hidden secret ([#23977](https://github.com/can1357/oh-my-pi/issues/23977)).
+### Fixed
+
+- Sessions and auto-compactions waiting for a usage limit to reset now continue within seconds when you sign in with another usable account, including from a different omp process ([#24007](https://github.com/can1357/oh-my-pi/issues/24007)).
 
 ## [19.8.11] - 2026-12-23
 

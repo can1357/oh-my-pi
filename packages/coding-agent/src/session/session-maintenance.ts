@@ -106,6 +106,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
+import { UsageResetWait } from "./usage-reset-wait";
 import {
 	canUseRemoteCompaction,
 	type CompactionAvailabilityContext,
@@ -7645,7 +7646,15 @@ export class SessionMaintenance {
 								error: message,
 								model: `${candidate.provider}/${candidate.id}`,
 							});
-							await scheduler.wait(delayMs, { signal: autoCompactionSignal });
+							if (AIError.is(id, AIError.Flag.UsageLimit)) {
+								await new UsageResetWait(this.#host.modelRegistry.authStorage, {
+									provider: candidate.provider,
+									modelId: candidate.id,
+									sessionId: this.#host.sessionId(),
+								}).until(Date.now() + delayMs, autoCompactionSignal);
+							} else {
+								await scheduler.wait(delayMs, { signal: autoCompactionSignal });
+							}
 						}
 					}
 
