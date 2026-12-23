@@ -9,7 +9,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { FileLock } from "@oh-my-pi/pi-natives";
+import { FileLock, Process } from "@oh-my-pi/pi-natives";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import { daemonLockPath } from "../../src/daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, DAEMON_WORKER_ARG } from "../../src/daemon/protocol";
@@ -47,31 +47,30 @@ export function daemonLockHeld(): boolean {
 }
 
 /** Daemon processes, whichever client started them, whose environment names `dir`. Reads `/proc`: Linux only. */
-async function daemonProcessesOf(dir: string): Promise<number[]> {
+async function daemonProcessesOf(dir: string): Promise<Process[]> {
 	if (process.platform !== "linux") return [];
 	const marker = `${DAEMON_DIR_ENV}=${dir}`;
-	const pids: number[] = [];
+	const owners: Process[] = [];
 	for (const entry of await fs.readdir("/proc")) {
 		const pid = Number(entry);
 		if (!Number.isInteger(pid) || pid === process.pid) continue;
 		try {
-			const [cmdline, environ] = await Promise.all([
-				fs.readFile(`/proc/${pid}/cmdline`, "utf8"),
-				fs.readFile(`/proc/${pid}/environ`, "utf8"),
-			]);
-			if (cmdline.split("\0").includes(DAEMON_WORKER_ARG) && environ.split("\0").includes(marker)) pids.push(pid);
+			const owner = Process.fromPid(pid);
+			if (!owner || owner.status() !== "running" || !owner.args().includes(DAEMON_WORKER_ARG)) continue;
+			const environ = await fs.readFile(`/proc/${pid}/environ`, "utf8");
+			if (environ.split("\0").includes(marker) && owner.status() === "running") owners.push(owner);
 		} catch {
 			// Exited meanwhile, or not ours to read.
 		}
 	}
-	return pids;
+	return owners;
 }
 
 export class IsolatedDaemon {
 	readonly dir: string;
 	readonly #previousDir: string | undefined;
 	readonly #previousTcp: string | undefined;
-	readonly #pids = new Set<number>();
+	readonly #tracked = new Map<number, Process>();
 
 	private constructor(dir: string, previousDir: string | undefined, previousTcp: string | undefined) {
 		this.dir = dir;
@@ -108,7 +107,11 @@ export class IsolatedDaemon {
 
 	/** Processes to kill on teardown if they are still alive (daemon, units). */
 	track(...pids: number[]): void {
-		for (const pid of pids) this.#pids.add(pid);
+		for (const pid of pids) {
+			if (pid === process.pid) continue;
+			const target = Process.fromPid(pid);
+			if (target && target.status() === "running") this.#tracked.set(pid, target);
+		}
 	}
 
 	async dispose(): Promise<void> {
@@ -118,7 +121,7 @@ export class IsolatedDaemon {
 			// or the user's: the probe follows the env, so only probe while it is ours.
 			const probe = process.env[DAEMON_DIR_ENV] === this.dir ? await probeDaemon() : undefined;
 			if (probe) {
-				this.#pids.add(probe.welcome.daemon.pid);
+				this.track(probe.welcome.daemon.pid);
 				try {
 					await probe.request({ op: "shutdown" });
 				} catch {
@@ -133,17 +136,16 @@ export class IsolatedDaemon {
 			}
 			// A client that hears nothing from a fresh daemon within RESPAWN_MS spawns another candidate
 			// (src/daemon/client.ts). One still starting takes the lock freed above and serves this dir on.
-			for (const pid of await daemonProcessesOf(this.dir)) this.#pids.add(pid);
-			for (const pid of this.#pids) {
-				if (pid !== process.pid && isAlive(pid)) {
-					try {
-						process.kill(pid, "SIGKILL");
-					} catch {
-						// Exited meanwhile.
-					}
+			const targets = [...this.#tracked.values()];
+			this.#tracked.clear();
+			const discovered = await daemonProcessesOf(this.dir);
+			for (const target of [...targets, ...discovered]) {
+				if (target.pid !== process.pid && target.status() === "running") {
+					target.signal(os.constants.signals.SIGKILL);
 				}
 			}
 		} finally {
+			this.#tracked.clear();
 			if (process.env[DAEMON_DIR_ENV] === this.dir) {
 				if (this.#previousDir === undefined) delete process.env[DAEMON_DIR_ENV];
 				else process.env[DAEMON_DIR_ENV] = this.#previousDir;
