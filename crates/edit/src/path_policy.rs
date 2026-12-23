@@ -345,26 +345,57 @@ fn physical_path(path: &Path) -> Option<PathBuf> {
 	}
 }
 
-/// Where a write to `path` lands, symlinks followed, also ones whose
+/// Where a write to `path` lands, symlinks followed as the kernel follows them
+/// (a `..` after a link leaves the link's destination), also ones whose
 /// destination does not exist yet. `None` when it cannot be told (a link loop,
 /// an unreadable entry).
 pub(crate) fn write_destination(path: &Path) -> Option<PathBuf> {
 	// As many links as Linux follows in one lookup.
 	const MAX_LINKS: usize = 40;
-	let mut path = Cow::Borrowed(path);
-	for _ in 0..MAX_LINKS {
-		if let Some(real) = physical_path(&path) {
-			return Some(real);
-		}
-		let link = path
-			.ancestors()
-			.find(|entry| std::fs::symlink_metadata(entry).is_ok())?;
-		let parent = std::fs::canonicalize(link.parent()?).ok()?;
-		let target = parent.join(std::fs::read_link(link).ok()?);
-		let tail = path.strip_prefix(link).ok()?;
-		path = Cow::Owned(lexical_normalize(&target.join(tail)));
+	if let Some(real) = physical_path(path) {
+		return Some(real);
 	}
-	None
+	// A link on the way dangles: follow the path one component at a time.
+	let names = |path: &Path| -> Vec<OsString> {
+		path
+			.components()
+			.rev()
+			.map(|component| component.as_os_str().to_owned())
+			.collect()
+	};
+	let mut ahead = names(path);
+	let mut reached = PathBuf::new();
+	let mut links = 0;
+	while let Some(name) = ahead.pop() {
+		if name == "." {
+			continue;
+		}
+		if name == ".." {
+			reached.pop();
+			continue;
+		}
+		let entry = reached.join(name);
+		// A root or prefix, first in an absolute path, replaces what was reached.
+		if entry.file_name().is_none() {
+			reached = entry;
+			continue;
+		}
+		match std::fs::symlink_metadata(&entry) {
+			Ok(metadata) if metadata.is_symlink() => {
+				links += 1;
+				if links > MAX_LINKS {
+					return None;
+				}
+				ahead.extend(names(&std::fs::read_link(&entry).ok()?));
+			},
+			Ok(_) => reached = entry,
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => reached = entry,
+			Err(_) => return None,
+		}
+	}
+	// No link is left: this only settles the spelling (letter case, Windows
+	// short names).
+	physical_path(&reached)
 }
 
 /// The directories authored paths resolve against.

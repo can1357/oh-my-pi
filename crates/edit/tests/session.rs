@@ -859,6 +859,28 @@ async fn settled_edit_does_not_follow_a_link_retargeted_since() {
 }
 
 #[cfg(unix)]
+#[test]
+fn a_dangling_link_with_a_parent_step_after_a_link_is_reported_where_the_kernel_writes() {
+	use std::os::unix::fs::symlink;
+
+	let ws = Workspace::new(EditMode::ApplyPatch);
+	ws.write("src/sub/kept.ts", "");
+	symlink("src/sub", ws.cwd().join("a")).unwrap();
+	symlink("a/../guarded.ts", ws.cwd().join("new.ts")).unwrap();
+	let mut session = ws.session();
+	session.set_args_json(
+		&serde_json::json!({ "input": "*** Begin Patch\n*** Add File: new.ts\n+new\n*** End Patch" })
+			.to_string(),
+	);
+	session.finish();
+	let targets = session.targets();
+
+	std::fs::write(ws.cwd().join("new.ts"), "new\n").unwrap();
+	let written = std::fs::canonicalize(ws.cwd().join("src/guarded.ts")).unwrap();
+	assert_eq!(targets[0].file.as_ref().unwrap().canonical, written.into());
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn settled_edit_does_not_create_the_new_destination_of_a_dangling_link() {
 	use std::os::unix::fs::symlink;
