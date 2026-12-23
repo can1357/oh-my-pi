@@ -403,6 +403,39 @@ This matches GitHub's official local Docker image `ghcr.io/github/github-mcp-ser
 }
 ```
 
+### Claude-Mem persistent memory (local stdio or hosted OAuth)
+
+[Claude-Mem](https://github.com/thedotmack/claude-mem) adds persistent, project-scoped cross-session memory with 3-step progressive disclosure recall (`search` -> `timeline` -> `get_observations`).
+
+Local stdio requires no API key or account (Node.js 20.19+ / 22.12+ and Bun):
+
+```json
+{
+	"$schema": "https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/mcp-schema.json",
+	"mcpServers": {
+		"claude-mem": {
+			"type": "stdio",
+			"command": "npx",
+			"args": ["-y", "claude-mem@17.18.1", "mcp"]
+		}
+	}
+}
+```
+
+Or connect to the hosted Streamable HTTP endpoint (`https://cmem.ai/api/mcp`) and authorize via OAuth 2.1 PKCE + Dynamic Client Registration with `/mcp reauth claude-mem`:
+
+```json
+{
+	"$schema": "https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/mcp-schema.json",
+	"mcpServers": {
+		"claude-mem": {
+			"type": "http",
+			"url": "https://cmem.ai/api/mcp"
+		}
+	}
+}
+```
+
 ## Secrets and variable resolution
 
 This is the part that usually trips people up.
