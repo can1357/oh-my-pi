@@ -32,13 +32,16 @@ const TOLERANCE_EPSILON = 1e-9;
 /** Float slack (ms) so an exactly linear burn projects to the reset, not just before it. */
 const RESET_EPSILON_MS = 1e-3;
 const NOMINAL_MONTH_MS = 30 * 86_400_000;
+/** Share of the window (percent) that must elapse before spend, often a rounded whole percent, measures a rate. */
+const MIN_EXPECTED_PERCENT = 3;
 
 /**
  * Linear pace for a limit at `atMs`, or undefined unless it has a known used fraction and
  * a full-reset window: a `durationMs` plus a future `resetsAt` inside that duration.
  * A length in whole multiples of 30 days is usually a nominal month whose real start is unknown,
  * and windows whose `resetLabel` names an incremental step (regen ticks, rolling expiry) never
- * reset the whole allowance at `resetsAt`, so neither gets a pace.
+ * reset the whole allowance at `resetsAt`, so neither gets a pace. Nor does the start of a window,
+ * unless the allowance is already exhausted.
  */
 export function computeUsagePace(limit: UsageLimit, atMs: number): UsagePace | undefined {
 	const window = limit.window;
@@ -53,12 +56,11 @@ export function computeUsagePace(limit: UsageLimit, atMs: number): UsagePace | u
 
 	const elapsedMs = durationMs - untilResetMs;
 	const actual = Math.min(Math.max(fraction * 100, 0), 100);
-	// Spend at the very start of a window has no measurable rate.
-	if (elapsedMs === 0 && actual > 0) return undefined;
 	const exhausted = isUsageLimitExhausted(limit);
 	// A full counter the provider still accepts requests on (a rounded 100%) supports no ETA.
 	if (actual >= 100 && !exhausted) return undefined;
 	const expected = (elapsedMs / durationMs) * 100;
+	if (expected < MIN_EXPECTED_PERCENT && !exhausted) return undefined;
 	const delta = actual - expected;
 	const stage =
 		Math.abs(delta) <= ON_TRACK_TOLERANCE + TOLERANCE_EPSILON ? "on_track" : delta > 0 ? "ahead" : "behind";

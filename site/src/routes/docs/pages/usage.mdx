@@ -81,7 +81,7 @@ omp usage accounts                # OAuth identity keys for account pools (no to
 omp usage invalidate              # clear cached usage reports
 ```
 
-For limits with a known window length and reset time, `omp usage` marks with `┃` on the bar where even spending would have put you, and prints a `pace:` line below it. `ahead` means you are spending faster than that, `behind` means slower, and `on track` means within 5 percentage points. The line also says whether the allowance lasts to the reset at your current rate, or when it runs out. `omp usage --json` reports the same estimate as a `pace` object on each of those limits. Limits with a 30-day window get no pace, because some providers report every calendar month as 30 days, and `/usage` does not show pace.
+For limits with a known window length and reset time, `omp usage` marks with `┃` on the bar where even spending would have put you, and prints a `pace:` line below it. `ahead` means you are spending faster than that, `behind` means slower, and `on track` means within 5 percentage points. The line also says whether the allowance lasts to the reset at your current rate, or when it runs out. Limits with a 30-day window get no pace, because some providers report every calendar month as 30 days, and `/usage` does not show pace. Until 3% of a window has elapsed there is too little to measure a rate, so pace appears only if the limit is already exhausted.
 
 > **Note:** Usage reporting depends on what each provider exposes. Providers that do not publish quota numbers, such as pay-as-you-go API keys, do not appear in `/usage`.
 

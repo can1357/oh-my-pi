@@ -70,6 +70,26 @@ describe("computeUsagePace", () => {
 		expect(pace?.willLastToReset).toBe(false);
 	});
 
+	it.each([
+		["7-day window after 10 minutes", 7 * DAY, 10 * 60_000],
+		["5-hour window after 1 minute", 5 * HOUR, 60_000],
+		["5-hour window after 2 seconds", 5 * HOUR, 2_000],
+	] as const)("gives no projection for one rounded percent in a %s", (_name, durationMs, elapsedMs) => {
+		const early = limit(0.01, 0, { durationMs, resetsAt: NOW + durationMs - elapsedMs });
+		expect(computeUsagePace(early, NOW)).toBeUndefined();
+	});
+
+	it("starts projecting once 3% of the window has elapsed", () => {
+		const start = 0.03 * WINDOW;
+		expect(computeUsagePace(limit(0.2, start - 1_000), NOW)).toBeUndefined();
+		// 20% in 18 minutes leaves 72 minutes for the other 80%.
+		expect(computeUsagePace(limit(0.2, start + 1_000), NOW)?.etaMs).toBeCloseTo(4 * (start + 1_000));
+	});
+
+	it("still reports an allowance spent right after the window starts", () => {
+		expect(computeUsagePace(limit(1, 60_000), NOW)).toMatchObject({ etaMs: 0, willLastToReset: false });
+	});
+
 	it("treats a provider-reported exhaustion below 100% as exhausted", () => {
 		const pace = computeUsagePace({ ...limit(0.99, 9 * HOUR), status: "exhausted" }, NOW);
 		expect(pace?.etaMs).toBe(0);
