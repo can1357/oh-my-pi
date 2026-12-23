@@ -17,7 +17,7 @@ use std::{
 use bstr::{BString, ByteSlice};
 use parking_lot::Mutex;
 
-use super::{Job, Mode, Parsed, digest, is_python, parse, ready_spares};
+use super::{Mode, Parsed, digest, is_python, parse, ready_spares};
 use crate::{
 	bash::{EnvView, ExitStatus, ExtProc, FdRef, SigSet, Signal, StdioSpec},
 	sys::spawn::{
@@ -399,25 +399,52 @@ fn an_install_after_the_spare_started_reaches_the_next_program() {
 	assert_eq!(outcome.stdout, "customized\n");
 }
 
-/// A mise shim (`python3 -> mise`) picks its interpreter from the directory
-/// it starts in: a spare for it, started elsewhere, would run another
-/// version. A link to an interpreter (`python3 -> python3.13`) still gets one.
+/// A version manager's shim (mise) starts the interpreter the directory it
+/// starts in asks for: a spare for it, started elsewhere, would run another
+/// version. Such an interpreter reports an executable that is not the program
+/// the spawn named, here through `argv[0]`. A plain link still gets a spare.
 #[test]
-fn a_link_to_a_version_manager_gets_no_spare() {
+fn a_version_managers_shim_gets_no_spare() {
+	let Some(python) = python() else {
+		return;
+	};
+	let _spares = SPARES.lock();
 	let dir = tempfile::tempdir().unwrap();
 	let env = env(&[]);
-	let servable = |target: &str| {
-		let bin = dir.path().join(format!("{target}-bin"));
+	let spawner = spawner(true);
+	let link = |name: &str| {
+		let bin = dir.path().join(name);
 		fs::create_dir(&bin).unwrap();
-		write(&bin, target, "\x7fELF");
 		let link = bin.join("python3");
-		symlink(target, &link).unwrap();
-		let path = link.as_os_str().as_bytes();
-		let argv = [BString::from(path), "-c".into(), "pass".into()];
-		Job::new(path, &argv, &env, b"/").is_some()
+		symlink(OsStr::from_bytes(&python), &link).unwrap();
+		BString::from(link.as_os_str().as_bytes())
 	};
-	assert!(!servable("mise"));
-	assert!(servable("python3.13"));
+	let chosen = write(dir.path(), "python3", "");
+	let chosen = chosen.to_str().unwrap();
+
+	let (direct, shim) = (link("direct"), link("shim"));
+	run(&spawner, &direct, dir.path(), &env, &Case { args: &["-c", "pass"], ..Case::default() });
+	let of = |path: &BString| ready_spares().iter().any(|(_, key)| key.path == *path);
+	let deadline = Instant::now() + Duration::from_secs(30);
+	while !of(&direct) {
+		assert!(Instant::now() < deadline, "no spare for a link to an interpreter");
+		thread::sleep(Duration::from_millis(10));
+	}
+
+	let case = Case { argv0: Some(chosen), args: &["-c", "pass"], ..Case::default() };
+	let refused = || {
+		super::POOL
+			.lock()
+			.broken
+			.iter()
+			.any(|(path, _)| *path == shim)
+	};
+	while !refused() {
+		run(&spawner, &shim, dir.path(), &env, &case);
+		assert!(!of(&shim), "a spare for a shim became ready");
+		assert!(Instant::now() < deadline, "the shim is still tried");
+		thread::sleep(Duration::from_millis(10));
+	}
 }
 
 /// Options split as the interpreter's parser splits them, and the command
