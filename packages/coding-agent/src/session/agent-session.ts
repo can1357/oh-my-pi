@@ -3401,10 +3401,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// boundary injection would drain them. Foreground tools are unaffected.
 		this.agent.hasQueuedAsides = () => this.#irc.hasAsides();
 		this.agent.setAsideMessageProvider(boundary => {
-			// A passive result not yet presented when the final answer is ready belongs
-			// to explicit wait/proc inspection, not another model call at the stop boundary.
+			// A passive result or process-watch notice not yet presented when the final answer is
+			// ready belongs to explicit wait/proc inspection, not another model call at the stop boundary.
 			if (boundary === "stop" && this.backgroundLifecycle === "externalHost" && !this.#wakeSources()) {
 				this.#closePassiveDeliveries();
+				this.yieldQueue.clear(PROCESS_WATCH_MESSAGE_TYPE);
 			}
 			// A subagent whose messages get turns of their own (its run holds them,
 			// or its wake observer answers them) never extends a finished turn with
