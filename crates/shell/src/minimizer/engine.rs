@@ -194,7 +194,9 @@ fn chain_mutates_shell_fds(segments: &[plan::ChainSegment]) -> bool {
 ///
 /// `exec` rewires fds; `eval` / `source` / `.` can introduce that opaquely;
 /// `alias` / `unalias` change how later words in separate `run_string` calls
-/// are expanded. Resolves the simple direct case from the parsed program word
+/// are expanded; `trap` can arm an EXIT trap, which the shell fires at the end
+/// of every run, so it would fire after its own segment instead of after the
+/// chain. Resolves the simple direct case from the parsed program word
 /// first so quoted assignments such as `FOO="a b" exec >out` cannot fool the
 /// fallback whitespace scan.
 fn is_shell_fd_mutating_segment(segment: &plan::ChainSegment) -> bool {
@@ -210,7 +212,7 @@ fn is_shell_fd_mutating_segment(segment: &plan::ChainSegment) -> bool {
 }
 
 fn is_shell_state_mutating_program(program: &str) -> bool {
-	matches!(program, "exec" | "eval" | "source" | "." | "alias" | "unalias")
+	matches!(program, "exec" | "eval" | "source" | "." | "alias" | "unalias" | "trap")
 }
 
 fn command_wrapper_invokes_mutator(segment: &plan::ChainSegment) -> bool {

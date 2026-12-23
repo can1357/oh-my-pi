@@ -2494,6 +2494,172 @@ func (v *GoalResult) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// A loop bounded by a count of automatic iterations.
+type LoopIterationsLimit struct {
+	Initial   int64 `json:"initial"`
+	Remaining int64 `json:"remaining"`
+}
+
+func (v *LoopIterationsLimit) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LoopIterationsLimit", v.decodeFrom)
+}
+
+func (v *LoopIterationsLimit) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LoopIterationsLimit
+	d := fieldDecoder{raw: raw, owner: "LoopIterationsLimit"}
+	d.constant("kind", "iterations")
+	d.required("initial", &out.Initial)
+	d.required("remaining", &out.Remaining)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v LoopIterationsLimit) MarshalJSON() ([]byte, error) {
+	type plain LoopIterationsLimit
+	return encodeObject(plain(v), `"kind":"iterations"`, nil)
+}
+
+// A loop bounded by time; `deadlineMs` is epoch milliseconds.
+type LoopDurationLimit struct {
+	DurationMs int64 `json:"durationMs"`
+	DeadlineMs int64 `json:"deadlineMs"`
+}
+
+func (v *LoopDurationLimit) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LoopDurationLimit", v.decodeFrom)
+}
+
+func (v *LoopDurationLimit) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LoopDurationLimit
+	d := fieldDecoder{raw: raw, owner: "LoopDurationLimit"}
+	d.constant("kind", "duration")
+	d.required("durationMs", &out.DurationMs)
+	d.required("deadlineMs", &out.DeadlineMs)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v LoopDurationLimit) MarshalJSON() ([]byte, error) {
+	type plain LoopDurationLimit
+	return encodeObject(plain(v), `"kind":"duration"`, nil)
+}
+
+// A loop's budget, discriminated by `kind`: iterations left, or a deadline.
+type LoopLimit struct {
+	// Value holds one variant, chosen by "kind" on decode.
+	Value LoopLimitVariant
+}
+
+// LoopLimitVariant is implemented by the types LoopLimit can hold.
+type LoopLimitVariant interface {
+	isLoopLimit()
+}
+
+func (LoopIterationsLimit) isLoopLimit() {}
+func (LoopDurationLimit) isLoopLimit()   {}
+
+func (v LoopLimit) MarshalJSON() ([]byte, error) {
+	return encodeVariant("LoopLimit", v.Value)
+}
+
+func (v *LoopLimit) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LoopLimit", v.decodeFrom)
+}
+
+func (v *LoopLimit) decodeFrom(raw map[string]json.RawMessage) error {
+	tag, err := unionTag(raw, "LoopLimit", "kind")
+	if err != nil {
+		return err
+	}
+	var value LoopLimitVariant
+	switch tag {
+	case "iterations":
+		value, err = decodeVariant[LoopIterationsLimit](raw)
+	case "duration":
+		value, err = decodeVariant[LoopDurationLimit](raw)
+	default:
+		return unknownValue("LoopLimit.kind", tag)
+	}
+	if err != nil {
+		return err
+	}
+	v.Value = value
+	return nil
+}
+
+// `--while`/`--until` gate: `until` continues while the command fails, otherwise while it succeeds.
+type LoopCondition struct {
+	Command string `json:"command"`
+	Until   bool   `json:"until"`
+}
+
+func (v *LoopCondition) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LoopCondition", v.decodeFrom)
+}
+
+func (v *LoopCondition) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LoopCondition
+	d := fieldDecoder{raw: raw, owner: "LoopCondition"}
+	d.required("command", &out.Command)
+	d.required("until", &out.Until)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// Loop mode: `waiting` for its first prompt, `running` its prompt, or `paused` until the next host prompt.
+type LoopState struct {
+	State     LoopStateState `json:"state"`
+	Limit     *LoopLimit     `json:"limit,omitempty"`
+	Condition *LoopCondition `json:"condition,omitempty"`
+}
+
+func (v *LoopState) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LoopState", v.decodeFrom)
+}
+
+func (v *LoopState) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LoopState
+	d := fieldDecoder{raw: raw, owner: "LoopState"}
+	d.required("state", &out.State)
+	d.optional("limit", &out.Limit)
+	d.optional("condition", &out.Condition)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type LoopStateState string
+
+const (
+	LoopStateStateWaiting LoopStateState = "waiting"
+	LoopStateStateRunning LoopStateState = "running"
+	LoopStateStatePaused  LoopStateState = "paused"
+)
+
+func (v *LoopStateState) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "LoopStateState")
+	if err != nil {
+		return err
+	}
+	switch value := LoopStateState(s); value {
+	case LoopStateStateWaiting, LoopStateStateRunning, LoopStateStatePaused:
+		*v = value
+		return nil
+	}
+	return unknownValue("LoopStateState", s)
+}
+
 // Where `/slow` lives: persisted config shared by every session, or this session's flex tier.
 type SlowModeScope string
 
@@ -2746,6 +2912,8 @@ type SessionState struct {
 	ContextUsage *ContextUsage    `json:"contextUsage,omitempty"`
 	// Current goal mode; null when the session has no goal.
 	Goal *GoalModeState `json:"goal"`
+	// Loop mode; null when off. `/loop` switches it.
+	Loop *LoopState `json:"loop"`
 }
 
 func (v *SessionState) UnmarshalJSON(data []byte) error {
@@ -2794,6 +2962,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("dumpTools", &out.DumpTools, `[]`)
 	d.optional("contextUsage", &out.ContextUsage)
 	d.defaulted("goal", &out.Goal, `null`)
+	d.defaulted("loop", &out.Loop, `null`)
 	if d.err != nil {
 		return d.err
 	}
@@ -4946,6 +5115,32 @@ func (v TodoAutoClearEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"todo_auto_clear"`, nil)
 }
 
+// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.
+type TodoUpdatedEvent struct {
+	Phases []TodoPhase `json:"phases"`
+}
+
+func (v *TodoUpdatedEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "TodoUpdatedEvent", v.decodeFrom)
+}
+
+func (v *TodoUpdatedEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out TodoUpdatedEvent
+	d := fieldDecoder{raw: raw, owner: "TodoUpdatedEvent"}
+	d.constant("type", "todo_updated")
+	d.required("phases", &out.Phases)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v TodoUpdatedEvent) MarshalJSON() ([]byte, error) {
+	type plain TodoUpdatedEvent
+	return encodeObject(plain(v), `"type":"todo_updated"`, nil)
+}
+
 type IrcMessageEvent struct {
 	Message CustomMessage `json:"message"`
 }
@@ -5133,6 +5328,7 @@ func (AdvisorCatchupEndEvent) isRpcAgentEvent()      {}
 func (TtsrTriggeredEvent) isRpcAgentEvent()          {}
 func (TodoReminderEvent) isRpcAgentEvent()           {}
 func (TodoAutoClearEvent) isRpcAgentEvent()          {}
+func (TodoUpdatedEvent) isRpcAgentEvent()            {}
 func (IrcMessageEvent) isRpcAgentEvent()             {}
 func (NoticeEvent) isRpcAgentEvent()                 {}
 func (ThinkingLevelChangedEvent) isRpcAgentEvent()   {}
@@ -5219,6 +5415,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
+	case "todo_updated":
+		value, err = decodeVariant[TodoUpdatedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -5884,6 +6082,34 @@ func (v DictationTranscriptEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"dictation_transcript"`, nil)
 }
 
+// Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends.
+type DictationLevelsEvent struct {
+	CaptureID string  `json:"captureId"`
+	Level     float64 `json:"level"`
+}
+
+func (v *DictationLevelsEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "DictationLevelsEvent", v.decodeFrom)
+}
+
+func (v *DictationLevelsEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out DictationLevelsEvent
+	d := fieldDecoder{raw: raw, owner: "DictationLevelsEvent"}
+	d.constant("type", "dictation_levels")
+	d.required("captureId", &out.CaptureID)
+	d.required("level", &out.Level)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v DictationLevelsEvent) MarshalJSON() ([]byte, error) {
+	type plain DictationLevelsEvent
+	return encodeObject(plain(v), `"type":"dictation_levels"`, nil)
+}
+
 // Exactly one terminal frame per capture; text is the accumulated result.
 type DictationEndEvent struct {
 	CaptureID string  `json:"captureId"`
@@ -5995,6 +6221,32 @@ func (v *CommandOutputEvent) decodeFrom(raw map[string]json.RawMessage) error {
 func (v CommandOutputEvent) MarshalJSON() ([]byte, error) {
 	type plain CommandOutputEvent
 	return encodeObject(plain(v), `"type":"command_output"`, nil)
+}
+
+// Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`).
+type LoopUpdatedEvent struct {
+	Loop *LoopState `json:"loop"`
+}
+
+func (v *LoopUpdatedEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LoopUpdatedEvent", v.decodeFrom)
+}
+
+func (v *LoopUpdatedEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LoopUpdatedEvent
+	d := fieldDecoder{raw: raw, owner: "LoopUpdatedEvent"}
+	d.constant("type", "loop_updated")
+	d.nullable("loop", &out.Loop)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v LoopUpdatedEvent) MarshalJSON() ([]byte, error) {
+	type plain LoopUpdatedEvent
+	return encodeObject(plain(v), `"type":"loop_updated"`, nil)
 }
 
 // A builtin slash command changed the session title.
@@ -7395,12 +7647,14 @@ func (LiveTranscriptEvent) isRpcNotification()          {}
 func (LiveEndEvent) isRpcNotification()                 {}
 func (DictationStateEvent) isRpcNotification()          {}
 func (DictationTranscriptEvent) isRpcNotification()     {}
+func (DictationLevelsEvent) isRpcNotification()         {}
 func (DictationEndEvent) isRpcNotification()            {}
 func (BtwDeltaEvent) isRpcNotification()                {}
 func (BtwRecordEvent) isRpcNotification()               {}
 func (CommandOutputEvent) isRpcNotification()           {}
 func (SessionInfoUpdateEvent) isRpcNotification()       {}
 func (ConfigUpdateEvent) isRpcNotification()            {}
+func (LoopUpdatedEvent) isRpcNotification()             {}
 func (RpcFrameErrorEvent) isRpcNotification()           {}
 func (AgentStartEvent) isRpcNotification()              {}
 func (AgentEndEvent) isRpcNotification()                {}
@@ -7432,6 +7686,7 @@ func (AdvisorCatchupEndEvent) isRpcNotification()       {}
 func (TtsrTriggeredEvent) isRpcNotification()           {}
 func (TodoReminderEvent) isRpcNotification()            {}
 func (TodoAutoClearEvent) isRpcNotification()           {}
+func (TodoUpdatedEvent) isRpcNotification()             {}
 func (IrcMessageEvent) isRpcNotification()              {}
 func (NoticeEvent) isRpcNotification()                  {}
 func (ThinkingLevelChangedEvent) isRpcNotification()    {}
@@ -7481,6 +7736,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[DictationStateEvent](raw)
 	case "dictation_transcript":
 		value, err = decodeVariant[DictationTranscriptEvent](raw)
+	case "dictation_levels":
+		value, err = decodeVariant[DictationLevelsEvent](raw)
 	case "dictation_end":
 		value, err = decodeVariant[DictationEndEvent](raw)
 	case "btw_delta":
@@ -7493,6 +7750,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[SessionInfoUpdateEvent](raw)
 	case "config_update":
 		value, err = decodeVariant[ConfigUpdateEvent](raw)
+	case "loop_updated":
+		value, err = decodeVariant[LoopUpdatedEvent](raw)
 	case "rpc_frame_error":
 		value, err = decodeVariant[RpcFrameErrorEvent](raw)
 	case "agent_start":
@@ -7555,6 +7814,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
+	case "todo_updated":
+		value, err = decodeVariant[TodoUpdatedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -7606,12 +7867,14 @@ func (LiveTranscriptEvent) isRpcServerFrame()          {}
 func (LiveEndEvent) isRpcServerFrame()                 {}
 func (DictationStateEvent) isRpcServerFrame()          {}
 func (DictationTranscriptEvent) isRpcServerFrame()     {}
+func (DictationLevelsEvent) isRpcServerFrame()         {}
 func (DictationEndEvent) isRpcServerFrame()            {}
 func (BtwDeltaEvent) isRpcServerFrame()                {}
 func (BtwRecordEvent) isRpcServerFrame()               {}
 func (CommandOutputEvent) isRpcServerFrame()           {}
 func (SessionInfoUpdateEvent) isRpcServerFrame()       {}
 func (ConfigUpdateEvent) isRpcServerFrame()            {}
+func (LoopUpdatedEvent) isRpcServerFrame()             {}
 func (RpcFrameErrorEvent) isRpcServerFrame()           {}
 func (AgentStartEvent) isRpcServerFrame()              {}
 func (AgentEndEvent) isRpcServerFrame()                {}
@@ -7643,6 +7906,7 @@ func (AdvisorCatchupEndEvent) isRpcServerFrame()       {}
 func (TtsrTriggeredEvent) isRpcServerFrame()           {}
 func (TodoReminderEvent) isRpcServerFrame()            {}
 func (TodoAutoClearEvent) isRpcServerFrame()           {}
+func (TodoUpdatedEvent) isRpcServerFrame()             {}
 func (IrcMessageEvent) isRpcServerFrame()              {}
 func (NoticeEvent) isRpcServerFrame()                  {}
 func (ThinkingLevelChangedEvent) isRpcServerFrame()    {}
@@ -7702,6 +7966,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[DictationStateEvent](raw)
 	case "dictation_transcript":
 		value, err = decodeVariant[DictationTranscriptEvent](raw)
+	case "dictation_levels":
+		value, err = decodeVariant[DictationLevelsEvent](raw)
 	case "dictation_end":
 		value, err = decodeVariant[DictationEndEvent](raw)
 	case "btw_delta":
@@ -7714,6 +7980,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[SessionInfoUpdateEvent](raw)
 	case "config_update":
 		value, err = decodeVariant[ConfigUpdateEvent](raw)
+	case "loop_updated":
+		value, err = decodeVariant[LoopUpdatedEvent](raw)
 	case "rpc_frame_error":
 		value, err = decodeVariant[RpcFrameErrorEvent](raw)
 	case "agent_start":
@@ -7776,6 +8044,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
+	case "todo_updated":
+		value, err = decodeVariant[TodoUpdatedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":

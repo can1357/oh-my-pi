@@ -87,6 +87,26 @@ export const stateDefs = {
 		{ goal: "Goal | null", state: "GoalModeState | null" },
 		"Outcome of every `goal` op; both fields are null when the session has no goal.",
 	),
+	LoopIterationsLimit: doc(
+		{ kind: "'iterations'", initial: "number.integer", remaining: "number.integer" },
+		"A loop bounded by a count of automatic iterations.",
+	),
+	LoopDurationLimit: doc(
+		{ kind: "'duration'", durationMs: "number.integer", deadlineMs: "number.integer" },
+		"A loop bounded by time; `deadlineMs` is epoch milliseconds.",
+	),
+	LoopLimit: doc(
+		"LoopIterationsLimit | LoopDurationLimit",
+		"A loop's budget, discriminated by `kind`: iterations left, or a deadline.",
+	),
+	LoopCondition: doc(
+		{ command: "string", until: "boolean" },
+		"`--while`/`--until` gate: `until` continues while the command fails, otherwise while it succeeds.",
+	),
+	LoopState: doc(
+		{ state: "'waiting' | 'running' | 'paused'", "limit?": "LoopLimit", "condition?": "LoopCondition" },
+		"Loop mode: `waiting` for its first prompt, `running` its prompt, or `paused` until the next host prompt.",
+	),
 	SlowModeScope: doc(
 		"'session' | 'global'",
 		"Where `/slow` lives: persisted config shared by every session, or this session's flex tier.",
@@ -214,6 +234,7 @@ export const stateDefs = {
 		dumpTools: absentAs("ToolDescriptor[]", []),
 		"contextUsage?": "ContextUsage",
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
+		loop: absentAs(doc("LoopState | null", "Loop mode; null when off. `/loop` switches it."), null),
 	},
 
 	PublishedShellJob: {

@@ -11,9 +11,10 @@
 //! stack frame per operator overflows here instead of borrowing the test
 //! runner's larger stack.
 
+use super::zsh;
 use crate::{
-	bash::{ModeId, Script, ShellInit, syntax::MAX_NESTING},
-	testkit::{FakeHost, Fault, Rig, fault::skeleton_init, run_script},
+	bash::syntax::MAX_NESTING,
+	testkit::{FakeHost, Fault, run_script},
 };
 
 /// The length every "no limit but the argument list" case uses. The crash
@@ -33,18 +34,6 @@ fn bash(src: &str) -> (String, String, i32) {
 		String::from_utf8_lossy(&out.stdout).into_owned(),
 		String::from_utf8_lossy(&out.stderr).into_owned(),
 		out.status,
-	)
-}
-
-/// zsh dialect: stdout, stderr, status.
-fn zsh(src: &str) -> (String, String, i32) {
-	let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
-	let mut rig = Rig::new(FakeHost::new(), init);
-	let status = rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
-	(
-		String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned(),
-		String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned(),
-		status,
 	)
 }
 
