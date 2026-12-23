@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `omp update` going through mise instead of Homebrew when a leftover mise `omp` shim forwards to a Homebrew install ([#23828](https://github.com/can1357/oh-my-pi/issues/23828)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

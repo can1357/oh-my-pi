@@ -10,6 +10,7 @@ import * as path from "node:path";
 import { applyBinaryPatch } from "@oh-my-pi/pi-natives";
 import {
 	$which,
+	$whichAll,
 	APP_NAME,
 	compareVersions,
 	formatBytes,
@@ -277,16 +278,20 @@ async function getMiseBinDirs(tool: string): Promise<string[]> {
  * Name of the mise tool that owns the `omp` launcher at `ompPath`, or
  * `undefined` when mise does not own it. omp can be configured under any tool
  * name (the `oh-my-pi` registry shorthand, `github:`, `npm:`, an alias), so the
- * name comes from mise rather than a fixed list.
+ * name comes from mise rather than a fixed list. A shim for an omp that no mise
+ * tool provides is not owned either: it runs the next `omp` on PATH.
  */
 async function getMiseTool(ompPath: string): Promise<string | undefined> {
 	if (!$which("mise")) return undefined;
-	const dataDir = getMiseDataDir();
-	const isShim = isPathInDirectory(ompPath, path.join(dataDir, "shims"));
-	if (!isShim && !isPathInDirectory(ompPath, getMiseInstallsDir(dataDir))) return undefined;
+	const isShim = isMiseShim(ompPath);
+	if (!isShim && !isPathInDirectory(ompPath, getMiseInstallsDir(getMiseDataDir()))) return undefined;
 	const which = await $`mise which ${APP_NAME} --plugin`.quiet().nothrow();
 	const active = which.exitCode === 0 ? which.text().trim() : "";
-	if (isShim) return active || MISE_TOOL;
+	if (isShim) {
+		if (active) return active;
+		// A managed but inactive tool, or any other mise failure, stays on mise.
+		return which.stderr.toString().includes("is not a mise bin") ? undefined : MISE_TOOL;
+	}
 	// With several tools providing omp, PATH can select a different install than `mise which`.
 	for (const tool of new Set([active, MISE_SHORTHAND, MISE_TOOL])) {
 		if (!tool) continue;
@@ -294,6 +299,10 @@ async function getMiseTool(ompPath: string): Promise<string | undefined> {
 		if (dirs.some(dir => isPathInDirectory(ompPath, dir))) return tool;
 	}
 	return undefined;
+}
+
+function isMiseShim(filePath: string): boolean {
+	return isPathInDirectory(filePath, path.join(getMiseDataDir(), "shims"));
 }
 
 function getMiseInstallsDir(dataDir: string): string {
@@ -599,7 +608,19 @@ export function resolveUpdateTargetFromPath(
  */
 async function resolveUpdateTarget(options: { allowPackageManagers: boolean }): Promise<UpdateTarget> {
 	const homebrewPrefix = await getHomebrewFormulaPrefix();
-	const ompPath = resolveOmpPath();
+	let ompPath = resolveOmpPath();
+	let miseTool = ompPath ? await getMiseTool(ompPath) : undefined;
+	// A shim no mise tool backs forwards to the next omp on PATH: update that one.
+	// With none, stay on mise; a binary update would overwrite mise through the shim.
+	if (ompPath && !miseTool && $which("mise") && isMiseShim(ompPath)) {
+		const next = $whichAll(APP_NAME).find(candidate => !isMiseShim(candidate));
+		if (next) {
+			ompPath = next;
+			miseTool = await getMiseTool(next);
+		} else {
+			miseTool = MISE_TOOL;
+		}
+	}
 
 	// Binary-only releases skip package-manager routing, but a symlinked
 	// launcher still needs the manager bin dirs to tell a bun/npm launcher
@@ -615,7 +636,7 @@ async function resolveUpdateTarget(options: { allowPackageManagers: boolean }): 
 			allowPackageManagers: options.allowPackageManagers,
 			bunGlobalDir: probeManagers ? process.env.BUN_INSTALL_GLOBAL_DIR : undefined,
 			homebrewPrefix,
-			miseTool: await getMiseTool(ompPath),
+			miseTool,
 			npmBinDir,
 		});
 	}
@@ -1079,7 +1100,8 @@ export async function verifyInstalledVersion(expectedVersion: string): Promise<I
 	// shim takeover retires `omp.cmd` for `omp.exe`) since the target was resolved.
 	const ompPath = $which(APP_NAME, { cache: WhichCachePolicy.Fresh }) ?? undefined;
 	if (!ompPath) return { ok: false };
-	const binaryPath = tryRealpath(ompPath) ?? ompPath;
+	// A mise shim is a symlink to mise itself, which only acts as omp when run by the shim's name.
+	const binaryPath = isMiseShim(ompPath) ? ompPath : (tryRealpath(ompPath) ?? ompPath);
 	return await verifyBinaryAtPath(binaryPath, expectedVersion);
 }
 
