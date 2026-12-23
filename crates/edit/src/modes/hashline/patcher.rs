@@ -1062,9 +1062,7 @@ fn append_rejection_trailer(err: EditError, patch: &Patch) -> EditError {
 		// Duplicate-canonical and MV-same-destination sections fail as
 		// `Apply`; keep that kind and append the trailer to its message so
 		// a valid sibling is not mistaken for applied.
-		EditError::Apply(message) => {
-			EditError::apply(append_multi_section_trailer(message, patch))
-		},
+		EditError::Apply(message) => EditError::apply(append_multi_section_trailer(message, patch)),
 		// Keep the `InvalidUtf8` variant (and its `invalid_utf8` kind) intact:
 		// the trailer rides in its own field, displayed after the original
 		// message, instead of converting the error to `Rejected`.

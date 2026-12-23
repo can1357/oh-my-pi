@@ -814,7 +814,10 @@ async fn multi_section_rejection_names_every_section_and_says_none_applied() {
 	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
 	// Order is judged inside the trailer: the primary diagnostic already
 	// names the rejected section (b.txt) before the trailer lists both.
-	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
+	let trailer = error
+		.split("Sections not applied:")
+		.nth(1)
+		.expect("trailer");
 	assert!(
 		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
 		"{error}"
@@ -1109,7 +1112,10 @@ async fn multi_section_noop_rejection_names_every_section_and_says_none_applied(
 	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
 	// Order is judged inside the trailer: the no-change diagnostic already
 	// names the no-op section (b.txt) before the trailer lists both.
-	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
+	let trailer = error
+		.split("Sections not applied:")
+		.nth(1)
+		.expect("trailer");
 	assert!(
 		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
 		"{error}"
@@ -1145,7 +1151,10 @@ async fn multi_section_invalid_utf8_rejection_names_every_section_and_says_none_
 	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
 	// Order is judged inside the trailer: the UTF-8 diagnostic already
 	// names the undecodable section (b.txt) before the trailer lists both.
-	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
+	let trailer = error
+		.split("Sections not applied:")
+		.nth(1)
+		.expect("trailer");
 	assert!(
 		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
 		"{error}"
@@ -1153,10 +1162,7 @@ async fn multi_section_invalid_utf8_rejection_names_every_section_and_says_none_
 	assert!(error.contains("carry forward"), "{error}");
 	assert!(writer.requests.lock().is_empty(), "{error}");
 	assert_eq!(workspace.read("a.txt").as_deref(), Some("a\n"));
-	assert_eq!(
-		std::fs::read(workspace.cwd().join("b.txt")).expect("b.txt still on disk"),
-		invalid
-	);
+	assert_eq!(std::fs::read(workspace.cwd().join("b.txt")).expect("b.txt still on disk"), invalid);
 }
 
 /// Regression (f): two sections resolve to the same canonical file (`a.txt`
@@ -1174,8 +1180,8 @@ async fn multi_section_duplicate_target_rejection_names_sibling_and_keeps_apply_
 	let b_tag = workspace.snapshot("b.txt", "b\n", None);
 	let writer = common::DiskWriter::default();
 	let input = format!(
-		"[a.txt#{a_tag}]\nPUT 1.=1:\n+A\n[./a.txt#{a_tag}]\nPUT 1.=1:\n+AA\n\
-		 [b.txt#{b_tag}]\nPUT 1.=1:\n+B\n"
+		"[a.txt#{a_tag}]\nPUT 1.=1:\n+A\n[./a.txt#{a_tag}]\nPUT 1.=1:\n+AA\n[b.txt#{b_tag}]\nPUT \
+		 1.=1:\n+B\n"
 	);
 	let error = workspace
 		.apply_json(&json!({ "input": input }), &writer)
@@ -1190,7 +1196,10 @@ async fn multi_section_duplicate_target_rejection_names_sibling_and_keeps_apply_
 	// Order is judged inside the trailer: the duplicate-target diagnostic
 	// already names the rejected section (a.txt) before the trailer lists
 	// every section in input order.
-	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
+	let trailer = error
+		.split("Sections not applied:")
+		.nth(1)
+		.expect("trailer");
 	assert!(
 		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
 		"{error}"
@@ -1217,9 +1226,7 @@ async fn multi_section_unseen_lines_rejection_names_valid_sibling_and_resend_app
 	workspace.write("b.txt", "b\n");
 	let b_tag = workspace.snapshot("b.txt", "b\n", None);
 	let writer = common::DiskWriter::default();
-	let input = format!(
-		"[a.txt#{a_tag}]\nPUT 20.=20:\n+X\n[b.txt#{b_tag}]\nPUT 1.=1:\n+B\n"
-	);
+	let input = format!("[a.txt#{a_tag}]\nPUT 20.=20:\n+X\n[b.txt#{b_tag}]\nPUT 1.=1:\n+B\n");
 	let error = workspace
 		.apply_json(&json!({ "input": input }), &writer)
 		.await
@@ -1231,7 +1238,10 @@ async fn multi_section_unseen_lines_rejection_names_valid_sibling_and_resend_app
 	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
 	// Order is judged inside the trailer: the unseen-lines diagnostic already
 	// names the rejected section (a.txt) before the trailer lists both.
-	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
+	let trailer = error
+		.split("Sections not applied:")
+		.nth(1)
+		.expect("trailer");
 	assert!(
 		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
 		"{error}"
@@ -1249,7 +1259,12 @@ async fn multi_section_unseen_lines_rejection_names_valid_sibling_and_resend_app
 		.apply_json(&json!({ "input": input }), &writer)
 		.await
 		.expect("identical resend applies after the reply revealed the unseen rows");
-	assert!(workspace.read("a.txt").unwrap().contains("line 19\nX\nline 21\n"));
+	assert!(
+		workspace
+			.read("a.txt")
+			.unwrap()
+			.contains("line 19\nX\nline 21\n")
+	);
 	assert_eq!(workspace.read("b.txt").as_deref(), Some("B\n"));
 }
 
@@ -1300,7 +1315,10 @@ async fn unseen_reply_is_not_discarded_for_a_later_unresolved_url() {
 	let error = error.to_string();
 	assert!(error.contains("No file was modified"), "{error}");
 	assert!(error.contains("Sections not applied:"), "{error}");
-	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
+	let trailer = error
+		.split("Sections not applied:")
+		.nth(1)
+		.expect("trailer");
 	assert!(
 		trailer.find("a.txt").expect("a.txt named")
 			< trailer.find("local://b.md").expect("the URL section named"),
@@ -1319,15 +1337,20 @@ async fn unseen_reply_is_not_discarded_for_a_later_unresolved_url() {
 	// Enter the apply phase first (as the native caller does): a later
 	// `begin_apply` would forget this answer.
 	assert_eq!(retry.begin_apply_url_targets(), Vec::<String>::new());
-	retry.provide(
-		"local://b.md".into(),
-		UrlAnswer::Backed { path: backing.clone(), plan_writable: false },
-	);
+	retry.provide("local://b.md".into(), UrlAnswer::Backed {
+		path:          backing.clone(),
+		plan_writable: false,
+	});
 	retry
 		.apply(omp_edit::ApplyRequest::default(), &writer)
 		.await
 		.expect("resend applies once the unseen reply was returned and the URL resolved");
-	assert!(workspace.read("a.txt").unwrap().contains("line 19\nX\nline 21\n"));
+	assert!(
+		workspace
+			.read("a.txt")
+			.unwrap()
+			.contains("line 19\nX\nline 21\n")
+	);
 	assert_eq!(std::fs::read_to_string(&backing).expect("backing file"), "B\n");
 }
 
@@ -1350,10 +1373,7 @@ async fn unresolved_url_without_a_pending_reply_stays_typed() {
 		.apply(omp_edit::ApplyRequest::default(), &common::DiskWriter::default())
 		.await
 		.expect_err("the unresolved URL must reject the whole patch");
-	assert!(
-		matches!(&error, EditError::UnresolvedUrl(url) if url == "local://b.md"),
-		"{error}"
-	);
+	assert!(matches!(&error, EditError::UnresolvedUrl(url) if url == "local://b.md"), "{error}");
 	assert_eq!(error.kind(), "unresolved_url");
 	assert!(!error.to_string().contains("Sections not applied:"), "{error}");
 	assert_eq!(session.take_unresolved(), ["local://b.md"]);

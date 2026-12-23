@@ -213,7 +213,11 @@ mod tests {
 		let mut errors = vec![
 			EditError::parse("x"),
 			EditError::apply("x"),
-			EditError::InvalidUtf8 { display: "a".into(), valid_up_to: 0, trailer: String::new() },
+			EditError::InvalidUtf8 {
+				display:     "a".into(),
+				valid_up_to: 0,
+				trailer:     String::new(),
+			},
 			EditError::matched("x"),
 			EditError::Plan("x".into()),
 			EditError::UnresolvedUrl("x".into()),
