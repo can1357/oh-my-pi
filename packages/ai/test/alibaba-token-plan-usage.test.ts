@@ -66,7 +66,7 @@ describe("QwenCloud Token Plan opt-in usage", () => {
 		const gateway = china ? "bailian-cs.console.aliyun.com" : "cs-data.qwencloud.com";
 		const action = china ? "BroadScopeAspnGateway" : "IntlBroadScopeAspnGateway";
 		const secToken = china ? "cn-sec-token" : "sec-token";
-		const cookie = "session_id=test; login_aliyunid_csrf=csrf-token; locale=en-US";
+		const cookie = `session_id=test; login_aliyunid_csrf=csrf-token; locale=en-US; tfstk=${"a".repeat(1200)}`;
 		const weekly = china ? 0.7913113 : 0.5;
 		const weeklyReset = china ? 1_786_716_480_000 : 1_800_100_000_000;
 		const shortReset = 1_800_000_000_000;
@@ -155,6 +155,30 @@ describe("QwenCloud Token Plan opt-in usage", () => {
 			provider: "alibaba-token-plan",
 			errorCode: "BailianGateway.Workspace.NotAuthorised",
 		});
+	});
+
+	test("diagnoses a truncated stored Cookie without fetching or logging its contents", async () => {
+		const cookie = "tfstk=synthetic-secret…";
+		const request = params(serializeAlibabaTokenPlanCredential("sk-sp-test", cookie, ALIBABA_TOKEN_PLAN_CN_BASE_URL));
+		const fetch = mock<FetchImpl>(async (_input, init) =>
+			Response.json({ cookie: new Headers(init?.headers).get("cookie") }),
+		);
+		const warn = mock(() => {});
+
+		expect(alibabaTokenPlanUsageProvider.supports?.(request)).toBe(true);
+		expect(
+			await alibabaTokenPlanUsageProvider.fetchUsage(request, { fetch, logger: { warn, debug: () => {} } }),
+		).toBeNull();
+		expect(fetch).not.toHaveBeenCalled();
+		expect(warn).toHaveBeenCalledWith(
+			"Alibaba Token Plan usage skipped: invalid stored Cookie",
+			expect.objectContaining({
+				provider: "alibaba-token-plan",
+				reason: expect.stringContaining("appears truncated"),
+				action: expect.stringContaining("/login alibaba-token-plan"),
+			}),
+		);
+		expect(JSON.stringify(warn.mock.calls)).not.toContain("synthetic-secret");
 	});
 
 	test("does not claim quota support for API-key-only credentials", async () => {
