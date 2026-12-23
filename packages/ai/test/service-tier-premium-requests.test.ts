@@ -170,6 +170,13 @@ it.each([
 	expect(getPremiumServiceTierRequests("priority", model)).toBe(billed);
 });
 
+it("classifies a Devin model advertising priority via serviceTiers without a priorityLane", () => {
+	const gatewayDevin = { ...m("devin", "devin-agent", "claude-opus-5"), serviceTiers: ["priority"] };
+	expect(serviceTierFamily(gatewayDevin)).toBe("devin");
+	expect(realizesPriorityServiceTier("priority", gatewayDevin)).toBe(true);
+	expect(realizesPriorityServiceTier("priority", m("devin", "devin-agent", "claude-opus-5"))).toBe(false);
+});
+
 const proxy = m("claude-proxy", "anthropic-messages", "claude-opus-4-6");
 
 it.each([

@@ -1348,6 +1348,7 @@ async function completeMemoryPrompt(
 					// OpenAI chat-completions owns its transient retries in the HTTP
 					// transport; never restart that budget at the provider/oneshot layers.
 					maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
+					oneOff: true,
 				},
 			);
 		},
@@ -1543,9 +1544,10 @@ async function resolveMemoryModel(options: {
 }): Promise<Model | undefined> {
 	const { modelRegistry, session, fallbackRole } = options;
 	const provider = session.model?.provider;
-	if (cfgOffline.get(session.settings) && !provider) return undefined;
-	const models = cfgOffline.get(session.settings)
-		? modelRegistry.getAll().filter(model => model.provider === provider)
+	const offline = cfgOffline.get(session.settings);
+	if (offline && !provider) return undefined;
+	const models = offline
+		? modelRegistry.getProviderModels(provider!, "chat").filter(model => model.provider === provider)
 		: modelRegistry.getAll();
 	const requestedModel = session.settings.getModelRole(fallbackRole) || session.settings.getModelRole("default");
 	if (requestedModel) {

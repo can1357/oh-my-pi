@@ -1268,7 +1268,7 @@ export const cfgSteeringTarget = register({
 	id: "steeringTarget",
 	type: "enum",
 	values: ["steer", "aside"] as const,
-	default: "steer",
+	default: "aside",
 	ui: {
 		tab: "interaction",
 		group: "Input",
