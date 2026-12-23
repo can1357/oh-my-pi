@@ -3,6 +3,7 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import type { ImageContent, ToolExample } from "@oh-my-pi/pi-ai";
 import { formatBackgroundNotice, formatExitCodeNotice, formatTimeoutClampNotice } from "./details/bash";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { nestedCallOrigin, type ToolCallOrigin } from "./context";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
@@ -164,6 +165,8 @@ export function getEvalToolDescription(options: EvalToolDescriptionOptions = {})
 /** The single cell an eval call runs, resolved against its backend. */
 interface ResolvedEvalCell extends PreparedEvalSource {
 	toolCallId: string;
+	/** Where the calls the cell makes come from. */
+	origin: ToolCallOrigin;
 	title?: string;
 	displayCode: string;
 	/** The cell selects an environment (`%environment` etc.), committed only after success. */
@@ -424,6 +427,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const sessionAbortController = new AbortController();
 		const cell: ResolvedEvalCell = {
 			toolCallId,
+			origin: nestedCallOrigin(ctx, toolCallId),
 			title: params.title,
 			...source,
 			displayCode: params.code,
@@ -663,6 +667,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					cwd: session.cwd,
 					sessionId: session.getEvalSessionId?.() ?? defaultEvalSessionId(session),
 					parentToolCallId: cell.toolCallId,
+					origin: cell.origin,
 					sessionFile: session.getSessionFile?.() ?? undefined,
 					kernelOwnerId: session.getEvalKernelOwnerId?.() ?? undefined,
 					signal: AbortSignal.any(signals),

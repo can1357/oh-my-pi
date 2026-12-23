@@ -1554,6 +1554,7 @@ function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
 		ui: ctx.toolContext?.ui,
 		hasUI: ctx.toolContext?.hasUI,
 		toolCall: ctx.toolContext?.toolCall,
+		origin: ctx.toolContext?.origin,
 	};
 }
 

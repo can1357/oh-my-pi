@@ -1,6 +1,7 @@
 import { buildEvalUrlRoots, LocalProtocolHandler } from "../internal-urls";
 import { contextLocalProtocolOptions } from "../internal-urls/context";
 import type { ToolSession } from "../tools";
+import type { ToolCallOrigin } from "../tools/context";
 import type { BackendProbeOptions } from "./probe";
 import type { EvalLanguage, EvalStatusEvent } from "../tools/details/eval";
 import type { EvalCellResult } from "./executor-base";
@@ -12,6 +13,8 @@ export interface ExecutorBackendExecOptions {
 	sessionId: string;
 	/** ID of the eval invocation, not the session or its reusable kernel. */
 	parentToolCallId?: string;
+	/** Where the calls the cell makes come from. */
+	origin?: ToolCallOrigin;
 	sessionFile: string | undefined;
 	kernelOwnerId: string | undefined;
 	signal?: AbortSignal;

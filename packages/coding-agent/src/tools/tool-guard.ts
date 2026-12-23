@@ -633,19 +633,11 @@ function isExtensionTool(tool: AgentTool): boolean {
 	return tool instanceof RegisteredToolAdapter && tool.sourceInfo.source !== "builtin";
 }
 
-/** Refusals in a row, the parallel calls of one batch counting once: the model sees none of theirs before it sends all. */
-interface RefusalRow {
-	length: number;
-	/** The batch of the last one. */
-	batchId?: string;
-}
-
-/** `later` after `earlier`; a batch both hold refusals of counts once. */
-function joinRows(earlier: RefusalRow, later: RefusalRow): RefusalRow {
-	if (later.length === 0) return earlier;
-	const shared = earlier.length > 0 && later.batchId !== undefined && later.batchId === earlier.batchId;
-	return { length: earlier.length + later.length - (shared ? 1 : 0), batchId: later.batchId };
-}
+/**
+ * Refusals in a row, by batch: the calls of one batch count once, since the model sees none of their refusals before
+ * it has sent them all. A call outside a batch gets a key of its own.
+ */
+type RefusalRow = Set<string | symbol>;
 
 /**
  * One agent's tool guard: runs the rule gates on every call, screens each call approval allowed on
@@ -654,7 +646,7 @@ function joinRows(earlier: RefusalRow, later: RefusalRow): RefusalRow {
  */
 export class ToolGuard {
 	readonly #host: ToolGuardHost;
-	#row: RefusalRow = { length: 0 };
+	#row: RefusalRow = new Set();
 	/**
 	 * The calls that went through together and so ended a row of refusals, their batches, and that row. A tool command
 	 * run inside `bash`, a built-in an extension's tool delegates to and a call an `eval` cell makes pass the guard
@@ -800,7 +792,7 @@ export class ToolGuard {
 		const runKey = `${this.#host.sessionId()}:${requests.length}:${requests.at(-1)?.timestamp}:${approved}`;
 		if (this.#runKey === runKey) return;
 		this.#runKey = runKey;
-		this.#row = { length: 0 };
+		this.#row = new Set();
 		this.#ended = undefined;
 		this.#total = 0;
 	}
@@ -815,7 +807,7 @@ export class ToolGuard {
 			if (caller !== undefined) ended.by.delete(caller);
 			ended.by.add(toolCallId);
 			if (batchId !== undefined) ended.batches.add(batchId);
-			ended.row = joinRows(ended.row, this.#row);
+			for (const key of this.#row) ended.row.add(key);
 		} else {
 			this.#ended = {
 				by: new Set([toolCallId]),
@@ -823,39 +815,35 @@ export class ToolGuard {
 				row: this.#row,
 			};
 		}
-		this.#row = { length: 0 };
+		this.#row = new Set();
 	}
 
 	/**
-	 * The call among those that ended the row which this one runs for: its id with a `:cmd:<n>` or `:invoke:<depth>`
-	 * suffix is this one's, or this one's batch is that call itself (the calls of an `eval` cell).
+	 * The nearest call among those that ended the row which this one runs for. Not always its direct caller: a `bash`
+	 * line made only of tool commands never passes the guard itself, the `eval` cell that ran it does.
 	 */
-	#callerOf({ toolCallId, batchId }: ToolGuardCall): string | undefined {
-		for (const id of this.#ended?.by ?? []) {
-			if (batchId === id || toolCallId.startsWith(`${id}:cmd:`) || toolCallId.startsWith(`${id}:invoke:`)) return id;
-		}
-		return undefined;
+	#callerOf({ callers }: ToolGuardCall): string | undefined {
+		return callers?.findLast(id => this.#ended?.by.has(id));
 	}
 
 	/** Counts one refusal toward the run's limits, and stops the run once it reaches one. */
 	#countRefusal(call: ToolGuardCall): void {
 		this.#syncRun();
-		const { batchId } = call;
 		const ended = this.#ended;
 		const caller = this.#callerOf(call);
 		if (ended && caller !== undefined) {
 			// The call this one runs for did not get what it asked for: it ended no row.
 			ended.by.delete(caller);
 			if (ended.by.size === 0) {
-				this.#row = joinRows(ended.row, this.#row);
+				for (const key of ended.row) this.#row.add(key);
 				this.#ended = undefined;
 			}
 		}
-		this.#row = joinRows(this.#row, { length: 1, batchId });
+		this.#row.add(call.batchId ?? Symbol());
 		this.#total++;
 		const exhausted =
-			this.#row.length >= MAX_CONSECUTIVE_REFUSALS
-				? `The tool guard refused ${this.#row.length} tool calls in a row; the run stopped.`
+			this.#row.size >= MAX_CONSECUTIVE_REFUSALS
+				? `The tool guard refused ${this.#row.size} tool calls in a row; the run stopped.`
 				: this.#total >= MAX_TOTAL_REFUSALS
 					? `The tool guard refused ${this.#total} tool calls in this run; the run stopped.`
 					: undefined;

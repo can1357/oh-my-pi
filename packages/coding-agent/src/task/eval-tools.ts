@@ -9,6 +9,7 @@ import { resolvePythonKernelIdentity } from "../eval/py";
 import type { EvalToolDescriptor, EvalToolInvokeResult } from "../eval/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { ToolSession } from "../tools";
+import { nestedCallOrigin } from "../tools/context";
 import { ToolError } from "../tools/tool-errors";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
 
@@ -165,7 +166,7 @@ function evalCustomTool(owner: WeakRef<ToolSession>, descriptor: EvalToolDescrip
 		description: descriptor.description,
 		parameters: descriptor.parameters,
 		loadMode: "essential",
-		async execute(toolCallId, rawParams, _onUpdate, _ctx, signal) {
+		async execute(toolCallId, rawParams, _onUpdate, ctx, signal) {
 			const session = owner.deref();
 			if (!session) {
 				return errorResult(
@@ -176,6 +177,7 @@ function evalCustomTool(owner: WeakRef<ToolSession>, descriptor: EvalToolDescrip
 			}
 			const params = isRecord(rawParams) ? rawParams : {};
 			const args = stripHarnessIntent(params, descriptor.parameters);
+			const origin = nestedCallOrigin(ctx, toolCallId);
 			let result: EvalToolInvokeResult;
 			try {
 				if (descriptor.language === "python") {
@@ -183,12 +185,13 @@ function evalCustomTool(owner: WeakRef<ToolSession>, descriptor: EvalToolDescrip
 						...resolvePythonKernelIdentity(session),
 						toolSession: session,
 						parentToolCallId: toolCallId,
+						origin,
 						signal,
 					});
 				} else {
 					const jsResult = await invokeJsTool(
 						{ op: "call", name: descriptor.name, args },
-						{ ...resolveJsKernelIdentity(session), session, parentToolCallId: toolCallId, signal },
+						{ ...resolveJsKernelIdentity(session), session, parentToolCallId: toolCallId, origin, signal },
 					);
 					result =
 						"tools" in jsResult ? { ok: false, error: "JavaScript tool call returned a descriptor" } : jsResult;

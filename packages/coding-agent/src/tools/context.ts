@@ -20,6 +20,26 @@ export interface ToolSecretBoundary {
 	sanitizeText(text: string): string;
 }
 
+/** Where a call the model did not send itself comes from: the model's call at the top, and every call in between. */
+export interface ToolCallOrigin {
+	/** The batch of the message that holds the model's call; that call's own id when it has none (Cursor ran it). */
+	batchId: string;
+	/** The enclosing calls, outermost first. */
+	callers: readonly string[];
+}
+
+/** The origin of the calls that `toolCallId`, itself running under `context`, makes. */
+export function nestedCallOrigin(
+	context: Pick<AgentToolContext, "origin" | "toolCall"> | undefined,
+	toolCallId: string,
+): ToolCallOrigin {
+	const origin = context?.origin;
+	return {
+		batchId: origin?.batchId ?? context?.toolCall?.batchId ?? toolCallId,
+		callers: origin ? [...origin.callers, toolCallId] : [toolCallId],
+	};
+}
+
 declare module "@oh-my-pi/pi-agent-core" {
 	interface AgentToolContext extends CustomToolContext {
 		ui?: ExtensionUIContext;
@@ -63,6 +83,11 @@ declare module "@oh-my-pi/pi-agent-core" {
 		programmatic?: boolean;
 		/** Enclosing eval or `bash` invocation for a host-dispatched session tool. */
 		parentToolCallId?: string;
+		/**
+		 * The calls this one runs for (an extension tool that delegates to a built-in included) and the message they
+		 * start in; unset for a call the model sent itself.
+		 */
+		origin?: ToolCallOrigin;
 		/** Spotlight experiment: shapes the final result of each of the agent's own calls. */
 		spotlightShape?: CalledToolShaper;
 		/** The session's open approvals, so a tool's own prompt (an eval prelude's) can be answered by an extension. */

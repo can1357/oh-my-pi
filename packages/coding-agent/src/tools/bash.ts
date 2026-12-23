@@ -82,6 +82,7 @@ import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-intera
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
 import { bashInterception } from "./bash-interceptor";
+import { nestedCallOrigin } from "./context";
 import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
 import { invalidateGithubCacheForBashCommand, invalidateGithubCacheForBashResult } from "./gh-cache-invalidation";
@@ -1178,6 +1179,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		},
 	): ShellCommands | undefined {
 		const { recorder, onChange, lifetime, context, toolCallId } = options;
+		const origin = nestedCallOrigin(context, toolCallId);
 		const live = shellCommandsWithO2ctl(
 			this.session,
 			names,
@@ -1185,7 +1187,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				session: this.session,
 				toolCallId,
 				signal: lifetime.signal,
-				context: context && { ...context, parentToolCallId: toolCallId },
+				context: context && { ...context, parentToolCallId: toolCallId, origin },
 				onDispatch: (dispatch, index) => {
 					recorder.finish(dispatch, index);
 					onChange?.();
@@ -1204,7 +1206,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				session: this.session,
 				toolCallId: `${toolCallId}:job`,
 				signal: lifetime.jobSignal,
-				context: backgroundJobToolContext(this.session, context, toolCallId),
+				context: backgroundJobToolContext(this.session, context, toolCallId, origin),
 			}),
 			lifetime.jobSignal,
 		);

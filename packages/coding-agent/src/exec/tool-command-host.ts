@@ -6,6 +6,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { InternalUrlRouter } from "../internal-urls";
 import type { Tool, ToolSession } from "../tools";
+import type { ToolCallOrigin } from "../tools/context";
 import { mcpCommandTools, resolveMCPCommand } from "../tools/mcp-commands";
 import { specialToolCommands } from "../tools/resolve";
 import {
@@ -179,12 +180,14 @@ export function backgroundJobToolContext(
 	session: ToolSession,
 	context: AgentToolContext | undefined,
 	parentToolCallId: string | undefined,
+	origin: ToolCallOrigin | undefined,
 ): AgentToolContext | undefined {
 	const base = context ?? session.getToolContext?.();
 	return (
 		base && {
 			...base,
 			parentToolCallId,
+			origin,
 			approvalUnavailable: JOB_APPROVAL_UNAVAILABLE,
 			awaitingApproval: undefined,
 			awaitingVerdict: undefined,

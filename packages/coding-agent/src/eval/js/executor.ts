@@ -1,5 +1,6 @@
 import { type ArtifactAllocator, OutputSink } from "../../tools/streaming-output";
 import type { ToolSession } from "../../tools";
+import type { ToolCallOrigin } from "../../tools/context";
 import { formatTimeoutNotice } from "../../tools/details/bash";
 import { PAGE_ONLY_GLOBAL_RE } from "../../tools/browser/tab-protocol";
 import {
@@ -37,6 +38,8 @@ export interface JsExecutorOptions {
 	signal?: AbortSignal;
 	sessionId: string;
 	parentToolCallId?: string;
+	/** Where the calls the cell makes come from. */
+	origin?: ToolCallOrigin;
 	/** Logical owner identifier; scopes retained-worker cleanup. */
 	kernelOwnerId?: string;
 	reset?: boolean;
@@ -175,6 +178,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				onFileChange: options.onFileChange,
 				touchLog,
 				parentToolCallId: options.parentToolCallId,
+				origin: options.origin,
 				onText: chunk => outputSink.push(chunk),
 				onDisplay: output => {
 					if (output.type === "status") {

@@ -5,6 +5,7 @@ import { getProjectDir, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ArtifactAllocator } from "../../tools/streaming-output";
 import type { Settings } from "../../config/settings";
 import type { ToolSession } from "../../tools";
+import type { ToolCallOrigin } from "../../tools/context";
 import { formatTimeoutNotice } from "../../tools/details/bash";
 import {
 	abortReasonError,
@@ -61,6 +62,7 @@ export interface PythonToolInvokeOptions {
 	kernelOwnerId?: string;
 	toolSession: ToolSession;
 	parentToolCallId?: string;
+	origin?: ToolCallOrigin;
 	signal?: AbortSignal;
 }
 
@@ -123,6 +125,7 @@ export interface PythonExecutorOptions {
 	 */
 	toolSession?: ToolSession;
 	parentToolCallId?: string;
+	origin?: ToolCallOrigin;
 	/** Callback for status events emitted by tool bridge invocations. */
 	emitStatus?: (event: JsStatusEvent) => void;
 	/**
@@ -521,6 +524,7 @@ async function invokePythonToolRequest(
 	const unregister = registerPyToolBridge(options.sessionId, runId, {
 		toolSession: options.toolSession,
 		parentToolCallId: options.parentToolCallId,
+		origin: options.origin,
 		signal: options.signal,
 		emitStatus: undefined,
 	});

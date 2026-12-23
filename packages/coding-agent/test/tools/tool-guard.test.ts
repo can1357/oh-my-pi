@@ -37,10 +37,15 @@ import {
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { ASK_CONSENT_ENTRY, type AskConsent } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { disposeKernelSessionsByOwner } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { EditMode } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { BUILTIN_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/builtin-names";
 import { RewindTool } from "@oh-my-pi/pi-coding-agent/tools/checkpoint";
+import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import {
 	type GuardJudge,
 	guardRequests,
@@ -1475,9 +1480,13 @@ describe("tool guard", () => {
 			runner.setToolGuard(guard);
 			const wrap = (inner: AgentTool) => new ExtensionToolWrapper(inner, runner) as ExtensionToolWrapper<any>;
 			const [evalTool, bashTool] = [wrap(tool("eval", "exec")), wrap(bash)];
-			const run = (id: string, command: string, parentToolCallId: string) =>
+			const run = (id: string, command: string, ...callers: string[]) =>
 				bashTool
-					.execute(id, { command }, undefined, undefined, { settings, parentToolCallId } as AgentToolContext)
+					.execute(id, { command }, undefined, undefined, {
+						settings,
+						parentToolCallId: callers.at(-1),
+						origin: { batchId: `batch-${callers[0]}`, callers },
+					} as unknown as AgentToolContext)
 					.catch(() => {});
 			const sendCell = async (id: string, calls: (cell: string) => Promise<unknown>) => {
 				await evalTool.execute(id, { code: "" }, undefined, undefined, {
@@ -1507,7 +1516,7 @@ describe("tool guard", () => {
 			const { sendCell, run } = setup();
 			const refusedCommand = async (cell: string) => {
 				await run(`js-bash-${cell}`, "resolve", cell);
-				await run(`js-bash-${cell}:cmd:1`, "bad", `js-bash-${cell}`);
+				await run(`js-bash-${cell}:cmd:1`, "bad", cell, `js-bash-${cell}`);
 			};
 			await sendCell("outer-1", refusedCommand);
 			await sendCell("outer-2", refusedCommand);
@@ -1526,6 +1535,157 @@ describe("tool guard", () => {
 			await sendCell("outer-5", refused);
 			expect(stops).toEqual([]);
 		});
+
+		it("counts a batch once when calls of a later one are refused in between", async () => {
+			const { guard } = guardWith(fakeJudge({ destroys_data: 1 }, 0));
+			// A cell moved to the background keeps making calls while the model sends its next message.
+			for (const [i, batchId] of ["first", "second", "first", "second"].entries()) {
+				await guard.check({ ...call(bash, { command: `rm -rf /srv/db${i}` }, "exec"), batchId });
+			}
+			expect(stops).toEqual([]);
+			await guard.check({ ...call(bash, { command: "rm -rf /srv/other" }, "exec"), batchId: "third" });
+			expect(stops).toEqual([stopped]);
+		});
+
+		for (const language of ["js", "py"] as const) {
+			describe.skipIf(process.platform === "win32" || (language === "py" && Bun.env.PI_PYTHON_INTEGRATION !== "1"))(
+				`with the ${language} kernel and shell`,
+				() => {
+					const owner = `guard-cells-${language}-${crypto.randomUUID()}`;
+					let refused: number;
+
+					afterEach(async () => {
+						if (language === "js") await disposeVmContextsByOwner(owner);
+						else await disposeKernelSessionsByOwner(owner);
+					});
+
+					/** The real `eval` and `bash` tools under one guard, whose gate refuses the tool command `flagged`. */
+					function realTools() {
+						refused = 0;
+						const runner = new ExtensionRunner(
+							[],
+							new ExtensionRuntime(),
+							cwd,
+							SessionManager.inMemory(),
+							{} as ModelRegistry,
+						);
+						const { guard, settings } = guardWith(
+							fakeJudge({ routine: 1 }, 0),
+							{ "tools.approvalMode": "yolo", "eval.tools.enabled": true },
+							{
+								gate: async ({ tool }) => {
+									if (tool.name !== "flagged") return { covered: false };
+									refused++;
+									return { covered: true, refusal: "frozen" };
+								},
+							},
+						);
+						runner.setToolGuard(guard);
+						const wrap = (inner: AgentTool<any>) => new ExtensionToolWrapper<any>(inner, runner);
+						const flagged = wrap({ ...tool("flagged", "exec"), parameters: type({}) });
+						const context = { settings, hasQueuedMessages: () => false } as unknown as AgentToolContext;
+						const session: ToolSession = {
+							cwd,
+							hasUI: false,
+							settings,
+							getSessionFile: () => null,
+							getSessionSpawns: () => null,
+							getEvalSessionId: () => owner,
+							getEvalKernelOwnerId: () => owner,
+							getToolByName: name => (name === "bash" ? bashTool : undefined),
+							getToolContext: () => context,
+							toolCommands: {
+								tools: new Map([["flagged", flagged]]),
+								mountedNames: new Set(["flagged"]),
+								builtInNames: new Set(),
+								isActive: () => false,
+							},
+							isToolActive: name => name === "bash",
+						};
+						const bashTool = wrap(new BashTool(session));
+						const evalTool = wrap(new EvalTool(session));
+						/** Sends one message: a direct `bash` call per "bash", an `eval` cell per other entry. */
+						const send = async (batchId: string, ...codes: string[]) => {
+							const toolCalls = codes.map((code, index) => ({
+								id: `${batchId}-${index}`,
+								name: code === "bash" ? "bash" : "eval",
+							}));
+							for (const [index, code] of codes.entries()) {
+								const { id, name } = toolCalls[index]!;
+								const args = name === "bash" ? { command: "flagged" } : { language, code };
+								await (name === "bash" ? bashTool : evalTool)
+									.execute(id, args, undefined, undefined, {
+										...context,
+										toolCall: { batchId, index, total: codes.length, toolCalls },
+									} as AgentToolContext)
+									.catch(() => {});
+							}
+						};
+						return { send, session, context };
+					}
+
+					/** The guard judges this `bash` call and then its refused tool command. */
+					const mixed = "true; flagged";
+					/** Only the tool command of this `bash` call reaches the guard. */
+					const bare = "flagged";
+					/** A cell that runs each command in a `bash` call of its own, one after the other. */
+					const cell = (...commands: string[]) =>
+						language === "js"
+							? `for (const command of ${JSON.stringify(commands)}) await tool.bash({ command }).catch(() => {});`
+							: `for command in ${JSON.stringify(commands)}:\n    try:\n        await tool.bash({"command": command})\n    except Exception:\n        pass`;
+
+					it("counts the commands refused under several bash calls of one cell once", async () => {
+						const { send } = realTools();
+						await send("first", cell(mixed, mixed, bare, mixed));
+						expect(refused).toBe(4);
+						expect(stops).toEqual([]);
+						await send("second", cell(bare, mixed));
+						expect(stops).toEqual([]);
+						await send("third", cell(bare));
+						expect(stops).toEqual([stopped]);
+					});
+
+					it("counts a refused direct call and the refused cells beside it once", async () => {
+						const { send } = realTools();
+						await send("first", "bash");
+						await send("second", "bash", cell(mixed), cell(mixed, bare));
+						expect(refused).toBe(5);
+						expect(stops).toEqual([]);
+						await send("third", "bash");
+						expect(stops).toEqual([stopped]);
+					});
+
+					it("counts the parallel calls a subagent's message makes to a kernel-defined tool once", async () => {
+						const { send, session, context } = realTools();
+						await send(
+							"define",
+							language === "js"
+								? `tool(async function probe() { ${cell(mixed)} return "done"; });`
+								: `@tool\nasync def probe() -> str:\n    try:\n        await tool.bash({"command": "${mixed}"})\n    except Exception:\n        pass\n    return "done"`,
+						);
+						const [probe] = createEvalCustomTools(session, await describeEvalTools(session, ["probe"]));
+						const sendProbes = async (batchId: string, total: number) => {
+							const toolCalls = Array.from({ length: total }, (_, index) => ({
+								id: `${batchId}-${index}`,
+								name: "probe",
+							}));
+							for (const [index, { id }] of toolCalls.entries()) {
+								await probe!.execute(id, {}, undefined, {
+									...context,
+									toolCall: { batchId, index, total, toolCalls },
+								});
+							}
+						};
+						await sendProbes("child-1", 3);
+						expect(refused).toBe(3);
+						expect(stops).toEqual([]);
+						await sendProbes("child-2", 1);
+						await sendProbes("child-3", 1);
+						expect(stops).toEqual([stopped]);
+					});
+				},
+			);
+		}
 	});
 
 	describe("when an extension's tool delegates to the built-in it replaces", () => {

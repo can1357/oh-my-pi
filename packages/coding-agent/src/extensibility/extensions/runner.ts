@@ -47,6 +47,7 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker } from "../../tools/approval";
+import { nestedCallOrigin } from "../../tools/context";
 import { earlierCalls, findsTargets } from "../../tools/earlier-calls";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
@@ -184,10 +185,12 @@ export interface ToolGuardCall {
 	/** Masks configured secrets in other text a judge is shown about the call; unset when there are none. */
 	sanitizeText?: (text: string) => string;
 	/**
-	 * Groups calls the model sent before it saw any of their results: the parallel calls of one message, or those
-	 * one `eval` cell makes.
+	 * Groups calls the model sent before it saw any of their results: the parallel calls of one message, with every
+	 * call they make in turn (an `eval` cell's, the tool commands of a `bash` call).
 	 */
 	batchId?: string;
+	/** The calls this one runs for, outermost first; unset for a call the model sent itself. */
+	callers?: readonly string[];
 	tier: ToolTier;
 	/** The user approved this call in a prompt. */
 	prompted?: boolean;
@@ -1007,17 +1010,21 @@ export class ExtensionRunner {
 		// Numbered, since one caller can delegate more than once.
 		const toolCallId = `${options?.callerId ?? `invoke-${name}`}:invoke:${depth}:${++this.#delegations}`;
 		let context = options?.callerContext ?? resolved.makeContext();
+		if (options?.callerId !== undefined) {
+			context = { ...context, origin: nestedCallOrigin(context, options.callerId) };
+		}
 		if (findsTargets(resolved.tool)) {
-			const { toolCall, toolSecrets: secrets, toolGuard } = context;
+			const { origin, toolCall, toolSecrets: secrets, toolGuard } = context;
 			const refusal = await (toolGuard ?? { check: this.runToolGuard.bind(this) }).check(
 				{
-					// Under the caller's id: when this call is refused, the caller passing the gates ended no row of refusals.
 					toolCallId,
 					tool: resolved.tool,
 					args: params,
 					judgmentArgs: secrets?.sanitizeArguments(params, name),
 					sanitizeText: secrets?.sanitizeText,
-					batchId: toolCall?.batchId ?? context.parentToolCallId,
+					batchId: origin?.batchId ?? toolCall?.batchId,
+					// When this call is refused, the caller passing the gates ended no row of refusals.
+					callers: origin?.callers,
 					tier: "write",
 					// Approval and the harm guard decided on the caller's call; only rule gates judge again.
 					prompted: true,
@@ -2373,6 +2380,7 @@ export class ExtensionRunner {
 				ui: delegation.context.ui,
 				hasUI: delegation.context.hasUI,
 				toolCall: delegation.context.toolCall,
+				origin: delegation.context.origin,
 			},
 			invokeTool:
 				delegation !== undefined && this.hasNativeTool(delegation.toolName)
