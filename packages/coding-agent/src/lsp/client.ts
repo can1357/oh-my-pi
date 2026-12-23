@@ -18,7 +18,12 @@ import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors"
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
 import { getIdleTimeoutMs } from "./config";
-import { applyWorkspaceEdit, type ExecutedWorkspaceChange, flattenWorkspaceTextEdits } from "./edits";
+import {
+	applyWorkspaceEdit,
+	type ExecutedWorkspaceChange,
+	flattenWorkspaceTextEdits,
+	type WorkspaceEditHooks,
+} from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
 import type { DaemonTunnel } from "../daemon/protocol";
@@ -1259,16 +1264,21 @@ async function reconcileExecutedChanges(
  * `ignoreIfExists`/`ignoreIfNotExists` neither closes overlays nor notifies watchers, and
  * when the edit fails partway the already-executed prefix is still reconciled before the
  * error propagates so mutated files never keep stale overlays.
+ * Pass the session's `recordFileChange` to journal the text edits as the calling agent's.
  */
 export async function applyWorkspaceEditWithLsp(
 	edit: WorkspaceEdit,
 	cwd: string,
-	signal?: AbortSignal,
+	options: { signal?: AbortSignal; recordFileChange?: WorkspaceEditHooks["recordFileChange"] } = {},
 ): Promise<string[]> {
+	const { signal, recordFileChange } = options;
 	const executed: ExecutedWorkspaceChange[] = [];
 	let applied: string[];
 	try {
-		({ applied } = await applyWorkspaceEdit(edit, cwd, change => executed.push(change)));
+		({ applied } = await applyWorkspaceEdit(edit, cwd, {
+			onExecuted: change => executed.push(change),
+			recordFileChange,
+		}));
 	} catch (err) {
 		// Best-effort: overlays for the mutated prefix must not stay stale, but
 		// reconciliation problems must not mask the original apply failure.

@@ -60,7 +60,7 @@ export interface ChangeRecord extends JournalAgent {
 	type: "change";
 	/** Epoch ms when the write landed. */
 	at: number;
-	/** Tool that wrote (`edit`, `write`, `ast_edit`, `task`, `bash`, `eval`). */
+	/** Tool that wrote (`edit`, `write`, `ast_edit`, `lsp`, `task`, `bash`, `eval`). */
 	tool: string;
 	/** Absolute path. */
 	path: string;

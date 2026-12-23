@@ -20,6 +20,7 @@
 - Fixed `omp update` going through mise instead of Homebrew when a mise `omp` shim with no active mise tool (leftover or inactive) forwards to a Homebrew install ([#23964](https://github.com/can1357/oh-my-pi/pull/23964) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - `omp browser-relay install` no longer aborts when one browser's native host folder cannot be written (e.g. Brave's on macOS when Brave is not installed); it warns, registers the other browsers and prints the manual steps ([#23815](https://github.com/can1357/oh-my-pi/issues/23815))
 - Failed Hindsight retains now show a warning when extraction fails after the server accepts the write ([#23957](https://github.com/can1357/oh-my-pi/pull/23957) by [@rgeraskin](https://github.com/rgeraskin)).
+- Edits an `lsp` rename or applied code action writes are now recorded as the agent's own changes, so `commit.draft()` selects them instead of treating them as someone else's edits ([#23670](https://github.com/can1357/oh-my-pi/issues/23670)).
 
 ### Added
 
