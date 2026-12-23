@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `SessionToolsHost.onHeadFolded` now takes a required second argument, the branch's persisted head for the session's model (`PersistedHead | undefined`); code that calls it with only the fold must also pass `host.persistedHead(model)`
+
 ### Changed
 
 - Advisors now get a memory change only when it enters the session's system prompt; a change the session holds back to keep its prompt cache reaches them when it is applied

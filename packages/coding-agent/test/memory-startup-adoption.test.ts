@@ -7,6 +7,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -20,16 +21,18 @@ import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/typ
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
+import { COMMITTED_HEAD_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { LEAN_STARTUP } from "./helpers/sdk-lean-session";
 
 const SUMMARY = "STARTUP-ADOPTION-SUMMARY guidance";
 const OVERRIDE = "STARTUP-ADOPTION-TURN-OVERRIDE";
 const MENTAL_MODEL = "STARTUP-ADOPTION-MENTAL-MODEL prefers short answers";
+const SCHEMA_SOURCE_DOWN = "Schema source is unavailable";
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 
 const realStreamFactory = settingsStream.createSettingsAwareStreamFn;
@@ -37,6 +40,7 @@ const realStart = localBackend.start;
 const realPropose = AgentSession.prototype.proposeHeadRefresh;
 const realMutation = AgentSession.prototype.runToolRegistryMutation;
 const realNoteHeadInFlight = SessionTools.prototype.noteHeadInFlight;
+const realToolsPropose = SessionTools.prototype.proposeHeadRefresh;
 const realSetAdvisorMemory = SessionAdvisors.prototype.setMemoryPrompt;
 
 afterEach(() => {
@@ -281,6 +285,37 @@ function holdRenderOf(backend: MemoryBackend, marker: string, release: Promise<v
 	return reached.promise;
 }
 
+/** An extension tool whose live `parameters` getter throws while `schema.failing` holds, as a schema read from a source can. */
+function schemaSourceTool(): { schema: { failing: boolean }; extension: ExtensionFactory } {
+	const schema = { failing: false };
+	const parameters = type({ query: "string" });
+	const extension: ExtensionFactory = pi => {
+		pi.registerTool({
+			name: "schema_source",
+			label: "schema_source",
+			description: "Reads its parameters from a source that can fail.",
+			get parameters() {
+				if (schema.failing) throw new Error(SCHEMA_SOURCE_DOWN);
+				return parameters;
+			},
+			async execute() {
+				return { content: [{ type: "text" as const, text: "ok" }] };
+			},
+		});
+	};
+	return { schema, extension };
+}
+
+/** The session's tool state, taken from its next head refresh: the committed head is read off it. */
+function nextRefreshTools(): { tools?: SessionTools } {
+	const seen: { tools?: SessionTools } = {};
+	vi.spyOn(SessionTools.prototype, "proposeHeadRefresh").mockImplementation(function (this: SessionTools, ...args) {
+		seen.tools = this;
+		return realToolsPropose.apply(this, args);
+	});
+	return seen;
+}
+
 /** The summary reached nothing: no later request, the session's memory, its records, a resumed process or the advisors. */
 async function expectNotAdopted(f: Fixture): Promise<void> {
 	await f.session.prompt("second");
@@ -469,8 +504,9 @@ describe("startup memory adoption", () => {
 		}
 	});
 
-	// Failure mode: the snapshot record is appended after the head started to change; when the append throws (a
-	// session file frozen for a project move), the prompt, the pinned tools, the cache or the advisors move without it.
+	// Failure mode: the snapshot record is appended after the head started to change; when the append throws (a session
+	// file frozen for a project move), the prompt, the pinned tools, the recorded head, the cache or the advisors move
+	// without it.
 	it("adopts nothing of a summary whose snapshot record cannot be written", async () => {
 		using dir = TempDir.createSync("@memory-startup-adoption-");
 		const f = await fixture(dir);
@@ -483,14 +519,18 @@ describe("startup memory adoption", () => {
 				}
 				return append(customType, data);
 			});
+			const refresh = nextRefreshTools();
 			const release = Promise.withResolvers<void>();
 			const summaryRead = holdRenderOf(localBackend, SUMMARY, release.promise);
 			f.startStartup();
 			expect(await reachedBeforeEnd(summaryRead, f)).toBe(true);
 			const pinnedTools = f.session.agent.wireTools;
+			const headBefore = refresh.tools?.committedHead;
+			expect(headBefore).toBeDefined();
 			release.resolve();
 			await f.startupEnded;
 			expect(f.session.agent.wireTools).toBe(pinnedTools);
+			expect(refresh.tools?.committedHead).toEqual(headBefore);
 			await f.session.prompt("first");
 			expect(f.prompts[0]).not.toContain(SUMMARY);
 			expect((await sessionMemory(f)) ?? "").not.toContain(SUMMARY);
@@ -568,6 +608,104 @@ describe("startup memory adoption", () => {
 			await f.dispose();
 		}
 	});
+
+	/**
+	 * Runs the adoption of a fixed-prompt session whose head commit starts failing to read a schema after the render read
+	 * the summary (`arm`, which returns the switch to turn off once the startup ended), then checks that nothing of the
+	 * summary was published, that the commit's error ended the startup, and that the session keeps answering on the
+	 * prompt it had.
+	 */
+	async function expectSchemaFailureAdoptsNothing(
+		arm: (f: Fixture, schema: { failing: boolean }) => { failing: boolean } | Promise<{ failing: boolean }>,
+	) {
+		using dir = TempDir.createSync("@memory-startup-adoption-");
+		const tool = schemaSourceTool();
+		const f = await fixture(dir, { systemPrompt: ["Fixed host prompt."], extensions: [tool.extension] });
+		try {
+			expect(f.session.getActiveToolNames()).toContain("schema_source");
+			await writeSummary(f);
+			const warn = vi.spyOn(logger, "warn");
+			const refresh = nextRefreshTools();
+			const release = Promise.withResolvers<void>();
+			const summaryRead = holdRenderOf(localBackend, SUMMARY, release.promise);
+			f.startStartup();
+			expect(await reachedBeforeEnd(summaryRead, f)).toBe(true);
+			const pinnedTools = f.session.agent.wireTools;
+			const promptBefore = f.session.agent.state.systemPrompt.join("\n");
+			const headBefore = refresh.tools?.committedHead;
+			expect(headBefore).toBeDefined();
+			const failure = await arm(f, tool.schema);
+			release.resolve();
+			await f.startupEnded;
+			failure.failing = false;
+			expect(snapshotRecords(f)).not.toContain(SUMMARY);
+			expect((await sessionMemory(f)) ?? "").not.toContain(SUMMARY);
+			expect(f.advisorMemory.join("\n")).not.toContain(SUMMARY);
+			expect(f.session.agent.wireTools).toBe(pinnedTools);
+			const headAfter = refresh.tools?.committedHead;
+			expect(headAfter).toEqual(headBefore);
+			expect(headAfter?.wire).toBe(headBefore?.wire);
+			// The commit's error ends the startup, as it did when the startup wrote the summary at once.
+			expect(warn).toHaveBeenCalledWith("Memory startup failed", { error: `Error: ${SCHEMA_SOURCE_DOWN}` });
+			// The failure ends only the startup: the session answers its next prompt with the prompt it had.
+			await f.session.prompt("first");
+			expect(f.prompts).toEqual([promptBefore]);
+			expect(f.session.agent.state.messages.at(-1)?.role).toBe("assistant");
+		} finally {
+			await f.dispose();
+		}
+	}
+
+	// Failure mode: a tool's live schema getter throws when the head commit reads it for the head record, after the
+	// adoption published its record, cache entry and advisor block; they carry a summary whose head was never recorded.
+	it("adopts nothing of a summary whose head commit cannot read a tool schema", () =>
+		expectSchemaFailureAdoptsNothing((_f, schema) => {
+			schema.failing = true;
+			return schema;
+		}));
+
+	// Failure mode: the same with a schema that still reads while the commit pins the tools, and fails on a later read.
+	it("adopts nothing of a summary whose tool schema fails after the commit pinned the tools", () =>
+		expectSchemaFailureAdoptsNothing((f, schema) => {
+			const commitWireTools = f.session.agent.commitWireTools.bind(f.session.agent);
+			let armed = true;
+			vi.spyOn(f.session.agent, "commitWireTools").mockImplementation(() => {
+				const wire = commitWireTools();
+				if (armed) {
+					armed = false;
+					schema.failing = true;
+				}
+				return wire;
+			});
+			return schema;
+		}));
+
+	// Failure mode: the commit reads the branch's persisted head for its fold report after it published; when that read
+	// throws (here a committed-head entry whose tool spec getter fails), the record, cache entry, advisor block, prompt
+	// and head are published but the fold is never reported.
+	it("adopts nothing of a summary whose head commit cannot read the branch's persisted head", () =>
+		expectSchemaFailureAdoptsNothing(async f => {
+			const modelKey = f.session.agent.wireTools?.modelKey;
+			if (!modelKey) throw new Error("Expected a pinned tool head");
+			const source = { failing: false };
+			const spec = {
+				name: "persisted_tool",
+				description: "",
+				get parameters() {
+					if (source.failing) throw new Error(SCHEMA_SOURCE_DOWN);
+					return { type: "object", properties: {} };
+				},
+			};
+			f.manager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, {
+				modelKey,
+				systemPrompt: ["Persisted prompt."],
+				wire: { modelKey, tools: [spec], standby: [], intentTracing: false, pruned: false },
+			});
+			// The session file holds the entry before its getter starts failing.
+			await f.manager.flush();
+			source.failing = true;
+			return source;
+		}));
 
 	// Failure mode: only a reply or a head captured right now counts as binding the prompt, so a transcript whose
 	// request went out before the process ended, and whose reply never came, takes a summary that request did not carry.

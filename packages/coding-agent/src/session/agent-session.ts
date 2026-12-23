@@ -3456,7 +3456,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				foldedAtSeq < this.#forcedHeadSeq ||
 				this.#promptCachePersistentFor(modelKey) ||
 				(!this.#promptCacheWarmFor(modelKey) && !this.#promptCacheBeingWritten(modelKey)),
-			onHeadFolded: fold => this.#onHeadFolded(fold),
+			onHeadFolded: (fold, persisted) => this.#onHeadFolded(fold, persisted),
 			persistedHead: model => this.#persistedHeadFor(model),
 			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),
 			captureMemoryPromotionSnapshot: prompt => this.#memory.capturePromotionSnapshot(prompt),
@@ -8034,11 +8034,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return head;
 	}
 
-	/** A fold drops an inherited cache key when it changed bytes, and is persisted ahead of the next model call. */
-	#onHeadFolded(fold: HeadFold): void {
+	/**
+	 * A fold drops an inherited cache key when it changed bytes, and is persisted ahead of the next model call.
+	 * `persistedHead` is the branch's newest persisted head for the fold's model, read before the fold.
+	 */
+	#onHeadFolded(fold: HeadFold, persistedHead: PersistedHead | undefined): void {
 		if (fold.changed) this.#clearInheritedProviderPromptCacheKey();
 		// A fold that reproduced the branch's persisted head changes nothing on disk or on the wire.
-		const persisted = this.#unpersistedHead ? undefined : this.#persistedHeadFor(this.model);
+		const persisted = this.#unpersistedHead ? undefined : persistedHead;
 		if (
 			persisted?.modelKey === fold.modelKey &&
 			persisted.promptHash === fold.promptHash &&
