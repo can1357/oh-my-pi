@@ -51,6 +51,7 @@ function harness(draft = "") {
 		cancelPendingSubmission: () => false,
 		updatePendingMessagesDisplay: () => {},
 		clearTransientSessionUi: () => {},
+		returnAsides: () => [],
 		composer: {
 			text: () => editor.text,
 			richText: () => [editor.text],

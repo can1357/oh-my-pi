@@ -1358,6 +1358,7 @@ describe("BtwController while working", () => {
 		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
 		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
 		const ctx = makeCtx(session);
+		Object.assign(ctx, { composer: fakeComposer() });
 		const controller = track(new BtwController(ctx));
 		expect(controller.handleFoldKey()).toBe(false);
 
@@ -1540,7 +1541,11 @@ describe("BtwController inject", () => {
 	const question = "Write a steering prompt to stop it";
 	type InjectPrompt = (
 		text: string,
-		options?: { expandPromptTemplates?: boolean; onPromptAdmitted?: () => void },
+		options?: {
+			expandPromptTemplates?: boolean;
+			onPromptAdmitted?: () => void;
+			takeBack?: (reason?: string) => void;
+		},
 	) => Promise<boolean>;
 
 	const admitted: InjectPrompt = async (_text, options) => {
@@ -1790,23 +1795,19 @@ describe("BtwController inject", () => {
 	});
 
 	it("takes back a send the session drops, so the key is the one way to retry", async () => {
-		let reclaimed: boolean | undefined;
-		const prompt = vi.fn<InjectPrompt>(async text => {
+		const prompt = vi.fn<InjectPrompt>(async (_text, options) => {
 			// The session hands a dropped prompt to its drop handler, then rejects (`throwOnDrop`).
-			reclaimed = controller.reclaimDroppedPrompt({ text, reason: "Session cost cap reached" });
+			options?.takeBack?.("Session cost cap reached");
 			throw new Error("Prompt dropped before provider dispatch.");
 		});
 		const { ctx, controller } = await steer({ prompt });
 
 		expect(controller.handleInject()).toBe(true);
 		await drain();
-		expect(reclaimed).toBe(true);
 		expect(ctx.showError).toHaveBeenCalledTimes(1);
 		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("Session cost cap reached"));
 		expect(shown(ctx)).not.toContain(BTW_INJECTED_LABEL);
 		expect(controller.canInject()).toBe(true);
-		// Any other dropped prompt still goes back to the editor.
-		expect(controller.reclaimDroppedPrompt({ text: "a typed prompt" })).toBe(false);
 	});
 
 	it("keeps the mark when the send fails after reaching the transcript, so it is never sent twice", async () => {

@@ -157,6 +157,7 @@ import {
 import type { SessionWorktree } from "../worktree/backend";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
+import { restoreDetachedDraft } from "../slash-commands/helpers/draft";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 
@@ -2519,7 +2520,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Signals and uncaught exceptions share Ctrl+C's promise-memoized teardown: save the draft, dispose the
 		// session (session_shutdown, async jobs, kernels) instead of orphaning processes (#4080).
 		this.#signalTeardown = createSessionTeardown({
-			getDraftText: () => richTextToPlainCopy(obfuscateRichText(this.composer.richText(), this.session.obfuscator)),
+			getDraftText: () => {
+				this.#btwController.leaveSession();
+				return richTextToPlainCopy(obfuscateRichText(this.composer.richText(), this.session.obfuscator));
+			},
 			beginDispose: () => {
 				this.#closeAttempt?.abort();
 				this.session.beginDispose();
@@ -2639,6 +2643,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			}),
 			// Fork and branch adopt a new session file without retitling.
 			this.session.registerSessionChangeCallback(() => {
+				// An aside sent while the switch was under way still belongs to the session just left.
+				this.#btwController.leaveSession();
 				reportTernSession();
 				void this.#syncSessionPinned();
 			}),
@@ -2773,7 +2779,9 @@ export class InteractiveMode implements InteractiveModeContext {
 						// A stop or a provider failure gives its unjudged messages back, rather than sending them
 						// into the same failure.
 						this.#btwController.endWorkingSpan(
-							last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished",
+							last?.stopReason === "aborted" || last?.stopReason === "error" || this.session.stoppedByUser
+								? "stopped"
+								: "finished",
 						);
 					if (last?.stopReason === "error" && this.loopModeEnabled && this.loopPrompt) {
 						this.pauseLoop();
@@ -3778,14 +3786,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#working.setMessage(undefined);
 		this.clearWorking("turn");
 		this.rebuildChatFromMessages();
-		// A /btw inject keeps its own retry.
-		if (this.#btwController.reclaimDroppedPrompt(prompt)) return;
+		const hasDraft = this.composer.text().trim().length > 0;
+		// The turn it was for never opened a run, so no `agent_end` returns the asides sent during its setup.
+		if (!this.session.isRunActive) this.returnAsides();
+		if (prompt.takeBack) return prompt.takeBack(prompt.reason);
 		// The rebuild drops transient notices, including the one that refused this prompt.
 		if (prompt.reason) this.showError(prompt.reason);
 		// The drop arrives asynchronously: never clobber a draft typed meanwhile.
-		if (!this.composer.text().trim()) {
+		if (!hasDraft) {
 			const restored = recoveredPrompt(prompt);
-			this.composer.setRichText(restored.richText, restored.images, restored.links);
+			restoreDetachedDraft(this.composer, restored.richText, restored.images, restored.links);
 		}
 	}
 
@@ -8267,6 +8277,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	handleBtwFoldKey(): boolean {
 		return this.#btwController.handleFoldKey();
+	}
+
+	returnAsides(): BtwSpanMessage[] {
+		return this.#btwController.returnAsides();
 	}
 
 	retireHeldAside(): void {

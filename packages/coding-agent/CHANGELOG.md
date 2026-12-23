@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed messages sent with Steering Target `aside` getting lost or doubled when you stop a turn, switch sessions or quit; those not decided yet return to the prompt.
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

@@ -42,7 +42,6 @@ import { BTW_INJECT_LABEL, type BtwInjectState } from "../view-model/overlays/bt
 import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw-note";
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
-import type { DroppedPrompt } from "../../session/agent-session-types";
 import { cfgBtwInject, cfgSteeringTarget } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import { feedback } from "../view-model/chrome/status-notice";
@@ -128,8 +127,8 @@ interface BtwSpan {
 	record: BtwHistoryRecord | undefined;
 	/** A turn of the topic is starting or answering; new messages queue. */
 	answering: boolean;
-	/** `#start` is in flight: a hand-back waits for it, so the message it carries keeps its place. */
-	starting: boolean;
+	/** The message `#start` is in flight for: a hand-back waits for it, so that message keeps its place. */
+	starting?: BtwSpanMessage;
 	readonly queue: BtwSpanMessage[];
 	/**
 	 * The topic's settled turns as they ran (prompt, tool rounds, reply), in order: each later turn reads main's
@@ -216,11 +215,6 @@ export class BtwController {
 	 * instruction and a closed block, so older history never sends. Entries outlive session changes.
 	 */
 	readonly #injects = new Map<string, "ready" | "sending" | "sent">();
-	/**
-	 * Sends awaiting dispatch, by text (the session reports drops by text alone): a dropped prompt
-	 * comes back here instead of the editor. An idle send keeps its entry until its turn settles.
-	 */
-	readonly #droppedSends = new Map<string, (prompt: DroppedPrompt) => void>();
 	/** "Steer with this" per latest turn (`getBtwTurnKey`): absent until sent, so a new follow-up may steer again. */
 	readonly #steers = new Map<string, "sending" | "sent">();
 	/** Sends waiting for startup-deferred extensions, by key: `dispose()` runs each one's cancel. */
@@ -480,7 +474,6 @@ export class BtwController {
 				sessionId,
 				record: undefined,
 				answering: false,
-				starting: false,
 				queue: [],
 				replay: [],
 				asides: [],
@@ -513,12 +506,12 @@ export class BtwController {
 	 * interrupted it): those messages go back to the composer instead, like queued steers. A turn whose block
 	 * already went keeps answering. The next run's messages open a new topic.
 	 */
-	endWorkingSpan(outcome: "finished" | "stopped"): void {
+	endWorkingSpan(outcome: "finished" | "stopped"): BtwSpanMessage[] {
 		if (outcome === "finished") this.#autoFoldNotes();
 		const span = this.#span;
-		if (!span) return;
+		if (!span) return [];
 		this.#span = undefined;
-		this.#closeSpan(span, outcome);
+		return this.#closeSpan(span, outcome);
 	}
 
 	/**
@@ -562,9 +555,9 @@ export class BtwController {
 	 * went), marks a request main never took in (withdrawn by a stop) as back in the editor, and places its held
 	 * card: where its message was sent, or nowhere when main has moved to another session.
 	 */
-	#closeSpan(span: BtwSpan, outcome: "finished" | "stopped"): void {
+	#closeSpan(span: BtwSpan, outcome: "finished" | "stopped"): BtwSpanMessage[] {
 		span.ended = outcome;
-		this.#handBack(span);
+		const returned = this.#handBack(span);
 		const request = this.#activeRequest;
 		if (request?.span === span && isRunning(request.record)) this.handleCancel();
 		if (outcome === "stopped") {
@@ -578,6 +571,7 @@ export class BtwController {
 		for (const view of span.asides) this.#autoFoldAside(view);
 		if (span.sessionId === this.ctx.sessionManager.getSessionId()) this.#placeHeldAside();
 		else if (this.#heldAside) this.#dropAside(this.#heldAside);
+		return returned;
 	}
 
 	/** Main started a run: a span left by a run that ended without `agent_end` (a transition) is handed back as stopped. */
@@ -585,9 +579,28 @@ export class BtwController {
 		this.endWorkingSpan("stopped");
 	}
 
-	#handBack(span: BtwSpan): void {
+	/** Ends the span at once and returns the messages it had not judged, now back in the composer. */
+	returnAsides(): BtwSpanMessage[] {
+		const span = this.#span;
+		if (span?.starting) {
+			// `#start` gives up once its message is no longer the one starting.
+			if (this.#activeRequest?.spanMessage !== span.starting) span.queue.unshift(span.starting);
+			span.starting = undefined;
+		}
+		return this.endWorkingSpan("stopped");
+	}
+
+	/** Main leaves its session, or omp quits: also takes back the sends still waiting for extensions. */
+	leaveSession(): void {
+		this.returnAsides();
+		const cancels = [...this.#awaitingExtensions.values()];
+		this.#awaitingExtensions.clear();
+		for (const cancel of cancels.toReversed()) cancel();
+	}
+
+	#handBack(span: BtwSpan): BtwSpanMessage[] {
 		// `#askInSpan` hands back once `#start` settles, so the message it carries stays first.
-		if (span.starting || !span.ended) return;
+		if (span.starting || !span.ended) return [];
 		const pending: BtwSpanMessage[] = [];
 		const request = this.#activeRequest;
 		if (
@@ -600,7 +613,7 @@ export class BtwController {
 			this.handleCancel();
 		}
 		pending.push(...span.queue.splice(0));
-		if (pending.length === 0) return;
+		if (pending.length === 0) return [];
 		for (const message of pending) {
 			message.aside?.handBack.set(span.ended === "stopped" ? "editor" : "agent");
 			// A queued message never got a turn: its card stops waiting.
@@ -613,10 +626,11 @@ export class BtwController {
 			// Restored last-first: each goes in front of the draft, so the first sent ends up first.
 			for (const message of pending.toReversed()) this.#restoreDraft(message);
 			this.ctx.showStatus(`The agent stopped: ${what} went back to the editor`, feedback.hint);
-			return;
+			return pending;
 		}
 		this.ctx.showStatus(`The agent finished: sent it ${what}`, feedback.receipt);
 		void this.#sendAllToMain(pending);
+		return [];
 	}
 
 	/**
@@ -763,26 +777,29 @@ export class BtwController {
 
 	/** Sends messages to main as the user's own, each once the one before was admitted, so they keep their order. */
 	async #sendAllToMain(messages: readonly BtwSpanMessage[]): Promise<void> {
-		for (const message of messages) await this.#sendVerbatim(message);
+		for (const [index, message] of messages.entries())
+			if (!(await this.#sendVerbatim(message, messages.slice(index + 1)))) return;
 	}
 
 	/** Starts a span turn for `message`; true once it is the span's to answer (or hand back), false when no turn started. */
 	async #askInSpan(span: BtwSpan, message: BtwSpanMessage): Promise<boolean> {
 		span.answering = true;
-		span.starting = true;
+		span.starting = message;
 		let started = false;
+		let returned = false;
 		try {
 			started = await this.#start(message.question, span.record?.id, undefined, message.images, undefined, {
 				span,
 				message,
 			});
 		} finally {
-			span.starting = false;
+			returned = span.starting !== message;
+			span.starting = undefined;
 			if (!started) span.answering = false;
 		}
 		if (!span.ended) return started;
 		// Main's run ended while the turn was starting: hand back now, this message first.
-		if (!started) span.queue.unshift(message);
+		if (!started && !returned) span.queue.unshift(message);
 		this.#handBack(span);
 		return true;
 	}
@@ -821,41 +838,50 @@ export class BtwController {
 
 	/**
 	 * Sends the user's own message to main: a steer while it runs, a new turn when idle. Resolves once it was
-	 * admitted or refused, not when a turn it started ends; a refused one goes back to the composer.
+	 * admitted (true) or not (false), not when a turn it started ends. One that did not go returns to the composer,
+	 * followed by the messages `behind` it unless it had been admitted, which let them go.
 	 */
-	async #sendVerbatim(message: BtwSpanMessage): Promise<void> {
-		const settled = Promise.withResolvers<void>();
+	async #sendVerbatim(message: BtwSpanMessage, behind: readonly BtwSpanMessage[] = []): Promise<boolean> {
+		const settled = Promise.withResolvers<boolean>();
+		let admitted = false;
+		const giveBack = (): void => {
+			for (const unsent of admitted ? [message] : [message, ...behind].toReversed()) {
+				unsent.aside?.handBack.set("editor");
+				this.#restoreDraft(unsent);
+			}
+			settled.resolve(false);
+		};
 		void this.#sendToMain(
 			message.draft.text,
 			`verbatim:${Snowflake.next()}`,
 			(sent, reason) => {
-				if (!sent) {
-					message.aside?.handBack.set("editor");
-					this.#restoreDraft(message);
-					this.#hint(`Message not sent${reason ? `: ${reason}` : ""} · back in the editor`);
-				}
-				settled.resolve();
+				admitted ||= sent;
+				if (sent) return settled.resolve(true);
+				giveBack();
+				this.#hint(`Message not sent${reason ? `: ${reason}` : ""} · back in the editor`);
 			},
-			() => {
-				this.#restoreDraft(message);
-				settled.resolve();
-			},
+			giveBack,
 			{ images: message.images, richText: message.draft.richText },
 		);
-		await settled.promise;
+		return settled.promise;
 	}
 
 	/**
 	 * Delivers an `<inject>` steer block to the main session (shared by mid-turn asides and `/btw` notes/panels).
-	 * A dropped or refused send rolls back to `"ready"` so the user can retry.
+	 * A dropped or refused send rolls back to `"ready"` so the user can retry; an aside's message returns to the composer.
 	 */
 	async #deliverInject(
 		record: BtwHistoryRecord,
 		key: string,
 		text: string,
-		options?: { readonly images?: ImageContent[]; readonly aside?: BtwAsideView; readonly waitKey?: string },
+		options?: { readonly message?: BtwSpanMessage; readonly waitKey?: string },
 	): Promise<void> {
-		const aside = options?.aside;
+		const message = options?.message;
+		const aside = message?.aside;
+		const giveBack = (): void => {
+			aside?.handBack.set("editor");
+			if (message) this.#restoreDraft(message);
+		};
 		this.#injects.set(key, "sending");
 		aside?.delivery.set("sending");
 		this.#injectsChanged(record);
@@ -867,7 +893,8 @@ export class BtwController {
 				aside?.delivery.set(sent ? "sent" : "failed");
 				this.#injectsChanged(record);
 				if (sent) return;
-				if (aside) {
+				giveBack();
+				if (message) {
 					this.#error(`Aside could not steer the agent: ${reason ?? "dropped"}`);
 					return;
 				}
@@ -881,28 +908,19 @@ export class BtwController {
 			() => {
 				this.#injects.set(key, "ready");
 				aside?.delivery.set("failed");
+				giveBack();
 			},
 			undefined,
-			aside ? { images: options?.images, aside } : undefined,
+			message ? { images: message.images, aside } : undefined,
 		);
 	}
 
 	/** Steers main with the block a span turn holds, as soon as it closes; a failed send stays ready for the inject key. */
 	#steerHeld(request: BtwRequest, key: string, text: string): Promise<void> {
 		return this.#deliverInject(request.record, key, text, {
-			images: request.images,
-			aside: request.spanMessage?.aside,
+			message: request.spanMessage,
 			waitKey: `held:${key}`,
 		});
-	}
-
-	/** Takes back a dropped prompt that was a /btw send in flight, so it can be retried; returns whether it was. */
-	reclaimDroppedPrompt(prompt: DroppedPrompt): boolean {
-		const reclaim = this.#droppedSends.get(prompt.text);
-		if (!reclaim) return false;
-		this.#droppedSends.delete(prompt.text);
-		reclaim(prompt);
-		return true;
 	}
 
 	/**
@@ -985,8 +1003,7 @@ export class BtwController {
 		if (session.hasPendingDeferredExtensions) {
 			// `prompt()` would wait for deferred extensions before its own session-switch checks, so a
 			// `/new` meanwhile could land this prompt in the new session. Wait here instead: `dispose()`
-			// cancels the wait (bumping the generation), and a session move in progress drops the send.
-			const generation = this.#generation;
+			// cancels the wait, and a session move in progress drops the send.
 			const sessionId = this.ctx.sessionManager.getSessionId();
 			this.#awaitingExtensions.set(key, cancel);
 			let failure: string | undefined;
@@ -995,7 +1012,7 @@ export class BtwController {
 			} catch (error) {
 				failure = toError(error).message;
 			}
-			if (generation !== this.#generation) return;
+			if (this.#awaitingExtensions.get(key) !== cancel) return;
 			this.#awaitingExtensions.delete(key);
 			if (
 				failure !== undefined ||
@@ -1015,14 +1032,13 @@ export class BtwController {
 					message.role === "user" || (message.role === "custom" && message.customType === BTW_INJECT_MESSAGE_TYPE),
 			);
 		const userBefore = lastUserMessage();
-		const reclaim = (prompt: DroppedPrompt): void => {
-			reclaimed = true;
-			settle(false, prompt.reason);
-		};
-		this.#droppedSends.set(text, reclaim);
 		const delivery = {
 			streamingBehavior: "steer" as const,
 			throwOnDrop: true,
+			takeBack: (reason?: string) => {
+				reclaimed = true;
+				settle(false, reason);
+			},
 			onPromptQueued: (messages: readonly AgentMessage[]) => {
 				queued = true;
 				const aside = inject?.aside;
@@ -1064,8 +1080,6 @@ export class BtwController {
 			// Already in the steer queue or the transcript: it was sent, so keep the mark.
 			if (queued || lastUserMessage() !== userBefore) this.#error(message);
 			else settle(false, message);
-		} finally {
-			if (this.#droppedSends.get(text) === reclaim) this.#droppedSends.delete(text);
 		}
 	}
 
@@ -1080,19 +1094,17 @@ export class BtwController {
 		return true;
 	}
 
+	/** Main is about to leave its session, or omp to quit. */
 	async dispose(): Promise<void> {
+		this.leaveSession();
+		await this.#closeView();
+	}
+
+	/** Closes the view and its store; the span of main's run stays. */
+	async #closeView(): Promise<void> {
 		this.#generation++;
-		for (const cancel of this.#awaitingExtensions.values()) cancel();
-		this.#awaitingExtensions.clear();
 		this.#transitionCount++;
 		try {
-			// Main moved to another session mid-run (no `agent_end`): its span goes back to the composer, its held
-			// card goes away. The first history open disposes too, within the same session: the span stays.
-			const span = this.#span;
-			if (span && span.sessionId !== this.ctx.sessionManager.getSessionId()) {
-				this.#span = undefined;
-				this.#closeSpan(span, "stopped");
-			}
 			this.handleCancel();
 			// A timeout must stop the caller before it moves/deletes the old path.
 			// Keep the current view/store available until outstanding writes settle.
@@ -1157,7 +1169,7 @@ export class BtwController {
 		const artifactsDir = this.#sessionManager.getArtifactsDir() ?? undefined;
 		const scope = this.#historyScope;
 		if (this.#storeKey !== key) {
-			await this.dispose();
+			await this.#closeView();
 			if (this.#viewStoreKey() !== key) throw new Error("The session changed while opening BTW history.");
 			this.#storeKey = key;
 		}
@@ -1222,6 +1234,7 @@ export class BtwController {
 			const generation = this.#generation;
 			const stale = (): boolean =>
 				signal?.aborted === true ||
+				(spanTurn !== undefined && spanTurn.span.starting !== spanTurn.message) ||
 				generation !== this.#generation ||
 				store !== this.#store ||
 				sessionId !== this.#sessionManager.getSessionId();

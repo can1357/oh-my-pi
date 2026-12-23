@@ -4732,6 +4732,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#agentInitiatedTurnsSuppressed(): boolean {
 		if (this.#projectMoveInput || this.#clientBridge?.deferAgentInitiatedTurns) return true;
+		return this.stoppedByUser;
+	}
+
+	/** A user interrupt stopped the latest run, even one whose last message had ended normally (a paused run). */
+	get stoppedByUser(): boolean {
 		return this.#advisors.autoResumeSuppressed && !this.#turnSettledSinceUserInterrupt;
 	}
 
@@ -13325,7 +13330,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options: Pick<PromptOptions, "images" | "richText" | "synthetic"> | undefined,
+		options: Pick<PromptOptions, "images" | "richText" | "synthetic" | "takeBack"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
@@ -13337,6 +13342,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...(options?.images?.length && { images: options.images }),
 			...(reason !== undefined && { reason }),
 			...(unsent.length > 0 && { followUps: unsent }),
+			...(options?.takeBack && { takeBack: options.takeBack }),
 		});
 	}
 

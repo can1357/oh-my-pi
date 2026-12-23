@@ -549,6 +549,8 @@ export interface PromptOptions {
 	 * drops the prompt before reaching the agent (default: false).
 	 */
 	throwOnDrop?: boolean;
+	/** Set by a caller that restores a dropped prompt itself; the host's drop handler calls it instead of restoring. */
+	takeBack?: (reason?: string) => void;
 	/** Image attachments. */
 	images?: ImageContent[];
 	/** Audio recording attachments. */
@@ -624,6 +626,8 @@ export interface DroppedPrompt {
 	reason?: string;
 	/** {@link PromptOptions.followUps} that were never sent, in order. */
 	followUps?: PromptFollowUp[];
+	/** The sender's {@link PromptOptions.takeBack}: the prompt is its to restore. */
+	takeBack?: (reason?: string) => void;
 }
 
 /** One queued list item: plain SDK input or a complete structured composer draft. */

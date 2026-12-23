@@ -288,6 +288,7 @@ describe("AgentSession queued steer delivery", () => {
 			session,
 			sessionManager,
 			eventController: { resetTranscriptAnchors: () => {} },
+			returnAsides: () => [],
 			cancelPendingSubmission: () => false,
 			cancelGoalContinuation: () => {},
 		});

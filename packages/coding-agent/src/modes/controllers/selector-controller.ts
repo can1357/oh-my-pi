@@ -4,8 +4,10 @@ import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
-import type { TspSpan } from "@oh-my-pi/pi-wire";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { RichText, TspSpan } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
+import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
 	errorMessage,
@@ -1781,6 +1783,19 @@ export class SelectorController {
 			options.done?.();
 		};
 		const composer = this.ctx.composer;
+		const stops = turn !== undefined || this.ctx.session.isBusyForSnapshot;
+		// The stop below would return them too, but into a draft that is then replaced.
+		const asides = stops ? this.ctx.returnAsides() : [];
+		/** Replaces the draft with the prompt, `asides` behind it; Retry sends the prompt alone. */
+		const restorePrompt = (rich: RichText, images: readonly ImageContent[] = [], links?: (string | undefined)[]) => {
+			composer.setRichText(rich, images, links);
+			if (turn === "retry") composer.submit();
+			if (asides.length === 0) return;
+			if (turn !== "retry") composer.setRichText([], []);
+			for (const { draft, images } of asides.toReversed())
+				restoreDetachedDraft(composer, draft.richText ?? draft.text, images, draft.imageLinks);
+			if (turn !== "retry") restoreDetachedDraft(composer, rich, images, links);
+		};
 		const draft = {
 			richText: composer.richText(),
 			images: composer.pendingImages.slice(),
@@ -1789,7 +1804,7 @@ export class SelectorController {
 		let summarizing = false;
 		let removeEscape: (() => void) | undefined;
 		try {
-			if (turn || this.ctx.session.isBusyForSnapshot) {
+			if (stops) {
 				if (this.ctx.loopModeEnabled) this.ctx.pauseLoop();
 				this.ctx.cancelGoalContinuation();
 				this.ctx.cancelPendingSubmission();
@@ -1816,9 +1831,11 @@ export class SelectorController {
 				if (typeof target !== "string") {
 					// Cancelled before dispatch: there is no persisted turn to rewind past.
 					await this.#rebuildEditedTranscript();
-					if (target.richText) composer.setRichText(target.richText, target.images ?? [], target.imageLinks);
-					else composer.setDraft(target.text, target.images);
-					if (turn === "retry") this.ctx.composer.submit();
+					restorePrompt(
+						target.richText ?? legacyTextToRichText(target.text, { imageCount: target.images?.length ?? 0 }),
+						target.images,
+						target.imageLinks,
+					);
 				}
 				done();
 				return;
@@ -1939,9 +1956,7 @@ export class SelectorController {
 						[...restoredImages, ...later.images],
 						[...restoredImages.map(() => undefined), ...later.links],
 					);
-				} else if (restoredRich) composer.setRichText(restoredRich, restoredImages);
-				else composer.setDraft(result.editorText ?? "", result.editorImages);
-				if (turn === "retry") composer.submit();
+				} else restorePrompt(restoredRich ?? [], restoredImages);
 			}
 			done();
 			if (result.askReanswerCommitted) {

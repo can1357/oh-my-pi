@@ -1120,6 +1120,8 @@ export interface InteractiveModeContext {
 	/** Open the `/effort` picker over the levels the current model accepts. */
 	showThinkingSelector(): void;
 	showSessionSelector(source?: ForeignSessionSource): void;
+	/** Put the asides not decided yet back in the composer, in front of its draft; returns them. */
+	returnAsides(): BtwSpanMessage[];
 	/** Settle side requests before replacing the session or deleting its artifacts. */
 	prepareSessionSwitch(): Promise<void>;
 	handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void>;
