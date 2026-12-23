@@ -273,17 +273,37 @@ async function getMiseBinDirs(tool: string): Promise<string[]> {
 	}
 }
 
+function isMiseShim(filePath: string): boolean {
+	return isPathInDirectory(filePath, path.join(getMiseDataDir(), "shims"));
+}
+
 /**
- * Name of the mise tool that owns the `omp` launcher at `ompPath`, or
- * `undefined` when mise does not own it. omp can be configured under any tool
- * name (the `oh-my-pi` registry shorthand, `github:`, `npm:`, an alias), so the
- * name comes from mise rather than a fixed list.
+ * The launcher that `ompPath` runs: the active install's when `ompPath` is a
+ * mise shim, else `ompPath` itself. A shim mise cannot resolve is returned as is.
  */
-async function getMiseTool(ompPath: string): Promise<string | undefined> {
+async function followMiseShim(ompPath: string): Promise<string> {
+	if (!isMiseShim(ompPath) || !$which("mise")) return ompPath;
+	const which = await $`mise which ${APP_NAME}`.quiet().nothrow();
+	return (which.exitCode === 0 && which.text().trim()) || ompPath;
+}
+
+/**
+ * Name of the mise tool that owns the `omp` at `ompPath`, or `undefined` when
+ * mise does not own it. `launcher` is what `ompPath` runs ({@link followMiseShim}).
+ * omp can be configured under any tool name (the `oh-my-pi` registry shorthand,
+ * `github:`, `npm:`, an alias), so the name comes from mise rather than a fixed
+ * list. mise also names the runtime (`node`) for a global package installed into
+ * it; that omp belongs to the package manager, and upgrading the runtime would
+ * drop it.
+ */
+async function getMiseTool(ompPath: string, launcher: string): Promise<string | undefined> {
 	if (!$which("mise")) return undefined;
-	const dataDir = getMiseDataDir();
-	const isShim = isPathInDirectory(ompPath, path.join(dataDir, "shims"));
-	if (!isShim && !isPathInDirectory(ompPath, getMiseInstallsDir(dataDir))) return undefined;
+	const isShim = isMiseShim(ompPath);
+	if (!isShim && !isPathInDirectory(ompPath, getMiseInstallsDir(getMiseDataDir()))) return undefined;
+	// Only a runtime's bin dir holds npm or bun next to omp. The shims dir holds
+	// every tool, so an unresolved shim says nothing about its owner.
+	const binDir = path.dirname(launcher);
+	if (!isMiseShim(launcher) && ($which("npm", { PATH: binDir }) || $which("bun", { PATH: binDir }))) return undefined;
 	const which = await $`mise which ${APP_NAME} --plugin`.quiet().nothrow();
 	const active = which.exitCode === 0 ? which.text().trim() : "";
 	if (isShim) return active || MISE_TOOL;
@@ -600,22 +620,23 @@ export function resolveUpdateTargetFromPath(
 async function resolveUpdateTarget(options: { allowPackageManagers: boolean }): Promise<UpdateTarget> {
 	const homebrewPrefix = await getHomebrewFormulaPrefix();
 	const ompPath = resolveOmpPath();
+	const launcher = ompPath && (await followMiseShim(ompPath));
 
 	// Binary-only releases skip package-manager routing, but a symlinked
 	// launcher still needs the manager bin dirs to tell a bun/npm launcher
 	// (taken over in place) from a foreign symlink (resolved to its real
 	// binary). A plain-file install never needs the distinction, so the common
 	// case stays probe-free.
-	const probeManagers = options.allowPackageManagers || (ompPath !== undefined && isSymlinkPath(ompPath));
+	const probeManagers = options.allowPackageManagers || (launcher !== undefined && isSymlinkPath(launcher));
 	const bunBinDir = probeManagers ? await getBunGlobalBinDir() : undefined;
 	const npmBinDir = probeManagers ? await getNpmGlobalBinDir() : undefined;
 
-	if (ompPath) {
-		return resolveUpdateTargetFromPath(ompPath, bunBinDir, {
+	if (ompPath && launcher) {
+		return resolveUpdateTargetFromPath(launcher, bunBinDir, {
 			allowPackageManagers: options.allowPackageManagers,
 			bunGlobalDir: probeManagers ? process.env.BUN_INSTALL_GLOBAL_DIR : undefined,
 			homebrewPrefix,
-			miseTool: await getMiseTool(ompPath),
+			miseTool: await getMiseTool(ompPath, launcher),
 			npmBinDir,
 		});
 	}
@@ -1079,7 +1100,9 @@ export async function verifyInstalledVersion(expectedVersion: string): Promise<I
 	// shim takeover retires `omp.cmd` for `omp.exe`) since the target was resolved.
 	const ompPath = $which(APP_NAME, { cache: WhichCachePolicy.Fresh }) ?? undefined;
 	if (!ompPath) return { ok: false };
-	const binaryPath = tryRealpath(ompPath) ?? ompPath;
+	// A mise shim links to the mise executable, which is not omp.
+	const launcher = await followMiseShim(ompPath);
+	const binaryPath = tryRealpath(launcher) ?? launcher;
 	return await verifyBinaryAtPath(binaryPath, expectedVersion);
 }
 

@@ -210,6 +210,61 @@ esac
 		expect((await $`${omp} --version`.quiet()).text().trim()).toBe("omp/999.0.0");
 		expect(requests.some(request => request.url.startsWith("https://build.test/"))).toBe(false);
 	});
+
+	// mise reports its `node` tool as the provider of every global package npm puts in that Node.
+	it.skipIf(process.platform === "win32").each(["installs/node/lts/bin", "shims"])(
+		"updates a global npm install under mise's Node through npm with %s on PATH",
+		async dir => {
+			const root = await isolatePath();
+			const prefix = path.join(root, "installs/node/26.15.1");
+			const cli = path.join(prefix, "lib/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js");
+			const mise = path.join(root, "mise");
+			const npm = path.join(prefix, "bin/npm");
+			const calls = path.join(root, "calls");
+			await Bun.write(cli, "#!/bin/sh\necho omp/1.0.0\n");
+			await Bun.write(
+				npm,
+				`#!/bin/sh
+case "$1" in
+	prefix) echo "${prefix}" ;;
+	install) echo "npm $*" >> "${calls}"; printf '#!/bin/sh\\necho omp/999.0.0\\n' > "${cli}" ;;
+esac
+`,
+			);
+			await Bun.write(
+				mise,
+				`#!/bin/sh
+case "$*" in
+	"which omp") echo "${root}/installs/node/lts/bin/omp" ;;
+	"which omp --plugin") echo node ;;
+	"bin-paths node") echo "${root}/installs/node/lts/bin" ;;
+	upgrade*|install*) echo "mise $*" >> "${calls}" ;;
+	*) exit 1 ;;
+esac
+`,
+			);
+			await Promise.all([cli, npm, mise].map(file => fs.chmod(file, 0o755)));
+			await fs.symlink("26.15.1", path.join(root, "installs/node/lts"));
+			await fs.symlink("../lib/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js", path.join(prefix, "bin/omp"));
+			await fs.mkdir(path.join(root, "shims"));
+			await fs.symlink(mise, path.join(root, "shims/omp"));
+			await fs.symlink(npm, path.join(root, "shims/npm"));
+			process.env.MISE_DATA_DIR = root;
+			delete process.env.MISE_INSTALLS_DIR;
+			process.env.PATH = [path.join(root, dir), root].join(path.delimiter);
+			const logs = quiet();
+			stubFetch(() => Response.json({ version: "999.0.0", omp: { dist: "npm" } }));
+
+			const outcome = await runUpdateCommand({ force: false, check: false });
+
+			expect(outcome).toEqual({ kind: "installed", version: "999.0.0" });
+			const ran = (await Bun.file(calls).text()).trim().split("\n");
+			expect(ran).toHaveLength(1);
+			expect(ran[0]).toStartWith("npm install -g");
+			expect(ran[0]).toContain("@oh-my-pi/pi-coding-agent@999.0.0");
+			expect(logs.some(line => line.includes(`Updated to 999.0.0 at ${cli}`))).toBe(true);
+		},
+	);
 });
 
 describe("getLatestRelease on the public registry", () => {
