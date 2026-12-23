@@ -39,8 +39,9 @@ pub struct SessionConfig {
 	/// longer lines are rejected because their display may have been cut.
 	pub max_columns:        usize,
 	/// Longest line, in UTF-8 bytes, that a `:raw` read of one line shows in
-	/// full (0: no limit). An unseen hashline anchor on a longer line is
-	/// rejected with a shell recovery instead of a read request.
+	/// full (0: no limit), counted on the file's bytes between LFs, so a BOM
+	/// and a `\r` count. An unseen hashline anchor on a longer line is rejected
+	/// with a change outside the edit tool instead of a read request.
 	pub max_raw_line_bytes: usize,
 	/// The payload is not JSON (custom-format tool): the buffer is `input`.
 	pub raw_input:          bool,

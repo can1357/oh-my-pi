@@ -84,7 +84,8 @@ pub struct EditPolicy {
 	/// longer lines are rejected.
 	pub max_columns:          u32,
 	/// Longest line, in UTF-8 bytes, that a `:raw` read of one line shows in
-	/// full (0: no limit).
+	/// full (0: no limit), counted on the file's bytes between LFs, so a BOM
+	/// and a `\r` count.
 	pub max_raw_line_bytes:   u32,
 	pub block_auto_generated: bool,
 	pub plan_active:          bool,

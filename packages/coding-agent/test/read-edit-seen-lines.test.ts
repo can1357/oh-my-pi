@@ -188,7 +188,7 @@ describe("oversized line → edit seen-line guard", () => {
 		return { file, source, header, refusal: await put(header, 1, "short") };
 	}
 
-	it("refuses an oversized line without asking for another read, leaving it to an outside change", async () => {
+	it("refuses an oversized line without asking for another read", async () => {
 		const { file, source, refusal } = await refuseLongLine(DEFAULT_MAX_BYTES + 1);
 		expect(refusal).toContain(`${DEFAULT_MAX_BYTES + 1} bytes`);
 		expect(refusal).toContain(`longer than the ${DEFAULT_MAX_BYTES} bytes`);
@@ -196,9 +196,6 @@ describe("oversized line → edit seen-line guard", () => {
 		expect(refusal).not.toMatch(/\bsed\b/);
 		expect(refusal).not.toContain("long.txt:1:raw");
 		expect(await Bun.file(file).text()).toBe(source);
-
-		await Bun.write(file, (await Bun.file(file).text()).replace("x".repeat(DEFAULT_MAX_BYTES + 1), "short"));
-		expect(await Bun.file(file).text()).toBe("short\n");
 	});
 
 	// A one-line `:raw` read counts every byte between LFs, so a BOM and a `\r` count against the limit.

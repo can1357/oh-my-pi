@@ -773,6 +773,26 @@ async fn header_only_reply_records_nothing_so_the_resend_meets_the_unread_guard(
 }
 
 #[tokio::test]
+async fn unretained_oversized_line_is_not_asked_to_be_read_raw() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	// One byte over the limit only with the CR a `:raw` read counts.
+	let wide = "x".repeat(workspace.config.max_raw_line_bytes);
+	let text = format!("alpha\r\n{wide}\r\n");
+	workspace.write("a.txt", &text);
+	let current = omp_edit::store::file_hash(&text.replace("\r\n", "\n"));
+	let writer = common::DiskWriter::default();
+	let error = workspace
+		.apply_json(&json!({ "input": format!("[a.txt#{current}]\nPUT 2.=2:\n+y\n") }), &writer)
+		.await
+		.expect_err("an oversized line no read showed whole")
+		.to_string();
+	assert!(error.contains("another read will not help"), "{error}");
+	assert!(!error.contains(":2:raw"), "{error}");
+	assert!(writer.requests.lock().is_empty());
+}
+
+#[tokio::test]
 async fn placeholder_section_does_not_borrow_a_same_path_tag() {
 	let current = omp_edit::store::file_hash(UNTAGGED_TEXT);
 	for placeholder in ["AUTO", "????", ""] {

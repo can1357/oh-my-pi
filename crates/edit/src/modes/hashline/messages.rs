@@ -949,20 +949,20 @@ pub fn wide_unseen_lines_message(section_path: &str, unseen_lines: &[u32]) -> St
 }
 
 /// An unseen anchor line longer than the `max_bytes` a `:raw` read of one line
-/// can show: no read reveals it, so the reply names a shell edit instead.
+/// can show: no read reveals it, so the reply sends the change outside the edit
+/// tool.
 pub fn unshowable_line_message(
 	section_path: &str,
 	line: u32,
 	len: usize,
 	max_bytes: usize,
 ) -> String {
-	let quoted = section_path.replace('\'', r"'\''");
 	format!(
 		"Line {line} of {section_path} is {len} bytes, longer than the {max_bytes} bytes a `:raw` \
-		 read of one line can show, so it cannot be displayed in full and this edit cannot anchor \
-		 to it. Change that line with a shell command instead (escape `\\`, `/` and `&` in NEW \
-		 TEXT): `sed -i '{line}s/.*/NEW TEXT/' '{quoted}'`. Then re-read the file before editing it \
-		 again."
+		 read of one line can show, so another read will not help and this edit cannot anchor to \
+		 it. Do not retry. Change the line outside the edit tool with a short script that replaces \
+		 only the text you need and keeps the rest of the line, its line ending and any BOM, then \
+		 re-read the file."
 	)
 }
 
