@@ -2,6 +2,7 @@
  * Manage plugins (install, uninstall, list, etc.).
  */
 
+import { postmortem } from "@oh-my-pi/pi-utils";
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { pluginHelp as commandHelp } from "../cli/command-help";
 import { type PluginAction, type PluginCommandArgs, runPluginCommand } from "../cli/plugin-cli";
@@ -79,5 +80,7 @@ export default class Plugin extends Command {
 
 		initTheme();
 		await runPluginCommand(cmd);
+		// Doctor loads plugin extensions, whose timers and sockets would keep the process alive.
+		if (action === "doctor") await postmortem.quit(0);
 	}
 }
