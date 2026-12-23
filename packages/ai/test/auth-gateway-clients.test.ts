@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { type AuthGatewayClient, hashAuthGatewayToken, parseAuthGatewayClients } from "@oh-my-pi/pi-ai/auth-gateway";
-import { type AuthAccountPolicies, AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import { type AuthAccountPolicies, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { isUsageLimit, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { THINKING_BINDING_CONTROLS_BETA } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -616,11 +616,37 @@ describe("auth-gateway scoped clients", () => {
 				blockScope: "",
 				blockedUntilMs: NOW + HOUR / 6,
 			});
-			await boot([servedBy], [BOTH]);
+			const { handle } = await boot([servedBy], [BOTH]);
 			const refused = await chat(CI_TOKEN, "mock/granted");
 			expect(refused.status).toBe(429);
 			// b is never measured while blocked; its block lifts before a's window resets.
 			expect(refused.headers.get("retry-after")).toBe(String(HOUR / 6 / 1000));
+			expect(servedBy.calls).toHaveLength(0);
+
+			// No reset or lifted block brings an account above a 100% reserve.
+			handle.setClients([{ ...BOTH, reservePct: 100 }]);
+			const closed = await chat(CI_TOKEN, "mock/granted");
+			expect(closed.status).toBe(429);
+			expect(closed.headers.get("retry-after")).toBeNull();
+		});
+
+		it("does not serve an account that replaced the measured one while the request was prepared", async () => {
+			storage.close();
+			const store = await SqliteAuthCredentialStore.open(":memory:");
+			storage = new AuthStorage(
+				Object.assign(store, {
+					prepareForRequest: async (id: number) => {
+						store.updateAuthCredential(id, oauthAccount("b"));
+						return true;
+					},
+				}),
+				{ usageProviderResolver: provider => (provider === "mock" ? usageProvider : undefined) },
+			);
+			await storage.credentials.set("mock", [oauthAccount("a")]);
+			windows.set("acc-a", [{ used: 0.1, resetInMs: 2 * HOUR }]);
+			windows.set("acc-b", [{ used: 0.95, resetInMs: 3 * HOUR }]);
+			await boot([servedBy], [BOTH]);
+			expect((await chat(CI_TOKEN, "mock/granted")).ok).toBe(false);
 			expect(servedBy.calls).toHaveLength(0);
 		});
 

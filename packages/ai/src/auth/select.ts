@@ -99,6 +99,8 @@ export type TryOAuthOptions = {
 	onTransientRefreshFailure?: (error: unknown) => void;
 	/** The session's sticky when selection began; see {@link SessionAffinity.recordSelection}. */
 	sessionBasis?: SessionCredential;
+	/** The only identity key this attempt may serve: the account a hard reserve measured. */
+	measuredIdentity?: string | null;
 };
 
 /** Services consulted by CredentialSelector for policy, usage, blocks, refresh, and session affinity. */
@@ -641,8 +643,8 @@ export class CredentialSelector {
 		// Earliest reset of a window holding a candidate inside the hard reserve, by its report,
 		// or the lift of a block on a candidate that could not be measured.
 		let heldUntil: number | undefined;
-		// No candidate was measured or blocked, so none is known to be short of quota.
-		let unmeasured = true;
+		// Stays "unmeasured" when no candidate was measured or blocked, so none is known to be out of quota.
+		let refusal: "held" | "unmeasured" = "unmeasured";
 		const usageResults = await Promise.all(
 			args.order.map(idx => {
 				const selection = args.credentials[idx];
@@ -738,15 +740,15 @@ export class CredentialSelector {
 					!Number.isFinite(remainingFraction) ||
 					isWithinUsageReserve(remainingFraction, reserveFraction))
 			) {
-				// Nothing above a 100% reserve can ever be measured, so no reset releases it.
-				const resetAtMs =
-					usage && reserveFraction !== undefined && reserveFraction < 1
+				// Nothing above a 100% reserve can ever be measured, so no reset or lifted block releases it.
+				if (reserveFraction !== undefined && reserveFraction < 1) {
+					// A blocked account is never measured; it can serve again once its block lifts.
+					const releaseAtMs = usage
 						? reserveResetAtMs(strategy, usage, args.rankingContext, reserveFraction, nowMs)
-						: undefined;
-				// A blocked account is never measured; it can serve again once its block lifts.
-				const releaseAtMs = resetAtMs ?? (usage === null ? blockedUntil : undefined);
-				if (releaseAtMs !== undefined) heldUntil = Math.min(heldUntil ?? releaseAtMs, releaseAtMs);
-				if (remainingFraction !== undefined || blocked) unmeasured = false;
+						: blockedUntil;
+					if (releaseAtMs !== undefined) heldUntil = Math.min(heldUntil ?? releaseAtMs, releaseAtMs);
+				}
+				if (remainingFraction !== undefined || blocked) refusal = "held";
 				continue;
 			}
 			const serviceTierOffered = args.tier
@@ -785,7 +787,7 @@ export class CredentialSelector {
 			});
 		}
 		if (args.hardReservePct !== undefined && ranked.length === 0) {
-			throw new AIError.UsageReserveError(args.provider, args.hardReservePct, heldUntil, unmeasured);
+			throw new AIError.UsageReserveError(args.provider, args.hardReservePct, heldUntil, refusal);
 		}
 		return orderUsageRankedCandidates(ranked, args.planGate !== undefined);
 	}
@@ -982,8 +984,8 @@ export class CredentialSelector {
 			? candidates.find(candidate => candidate.selection.index === sessionPreferredIndex)
 			: undefined;
 		const preflightFailures = new Set<OAuthCandidate>();
-		// Preflight may rebind or refresh a candidate's row; under a hard reserve only the
-		// identity whose usage was measured may serve.
+		// Preflight, request preparation and refresh may each rebind a candidate's row; under a
+		// hard reserve only the identity whose usage was measured may serve.
 		const measuredIdentity =
 			hardReservePct === undefined
 				? undefined
@@ -1269,12 +1271,6 @@ export class CredentialSelector {
 			}
 			for (const candidate of pass.allowBlocked ? lastResortCandidates : candidates) {
 				if (preflightFailures.has(candidate)) continue;
-				if (
-					measuredIdentity !== undefined &&
-					resolveCredentialIdentityKey(provider, candidate.selection.credential) !==
-						measuredIdentity.get(candidate)
-				)
-					continue;
 				const candidateAccountKey = oauthAccountKey(candidate.selection.credential);
 				if (pass.enforceAccounts && (candidateAccountKey === undefined || !accountIds?.has(candidateAccountKey)))
 					continue;
@@ -1291,6 +1287,7 @@ export class CredentialSelector {
 					blockScopes,
 					onTransientRefreshFailure: recordTransientRefreshFailure,
 					sessionBasis: sessionCredential,
+					measuredIdentity: measuredIdentity?.get(candidate),
 				});
 				if (!resolved) continue;
 				// A dead grant makes `tryOAuth` re-resolve onto a sibling, whose own
@@ -1434,6 +1431,7 @@ export class CredentialSelector {
 			blockScope,
 			blockScopes,
 			allowFallback = true,
+			measuredIdentity,
 		} = usageOptions;
 		if (
 			!allowBlocked &&
@@ -1443,6 +1441,12 @@ export class CredentialSelector {
 		}
 
 		if (!(await this.#prepareOAuthCredentialForRequest(provider, selection, options))) {
+			return undefined;
+		}
+		if (
+			measuredIdentity !== undefined &&
+			resolveCredentialIdentityKey(provider, selection.credential) !== measuredIdentity
+		) {
 			return undefined;
 		}
 		if (
@@ -1520,6 +1524,9 @@ export class CredentialSelector {
 					usageChecked = true;
 				}
 				if (rejectsUsage(usage)) return undefined;
+			}
+			if (measuredIdentity !== undefined && resolveCredentialIdentityKey(provider, updated) !== measuredIdentity) {
+				return undefined;
 			}
 			this.#deps.pool.noteBearer(provider, result.apiKey, credentialId);
 			if (options?.recordAffinity !== false) {
