@@ -610,14 +610,18 @@ function isExtensionTool(tool: AgentTool): boolean {
  */
 export class ToolGuard {
 	readonly #host: ToolGuardHost;
+	/** Refusals in a row, the parallel calls of one batch counting once: the model sees none of theirs before it sends all. */
 	#consecutive = 0;
+	/** The batch whose refusal {@link #consecutive} last counted. */
+	#refusedBatch: string | undefined;
 	#total = 0;
 	/**
-	 * The session and its request count (non-synthetic user messages and user-invoked `/skill` prompts) when the
-	 * counts last restarted; one more request, or another session, starts a new run.
+	 * The session, its request count (non-synthetic user messages and user-invoked `/skill` prompts) and the newest
+	 * one's time when the counts last restarted; a new request, one sent after a rewind included, or another session
+	 * starts a new run.
 	 */
 	#runKey: string | undefined;
-	/** Judgments in a row that failed or timed out. */
+	/** Judgments in a row that failed or timed out, those that ran at the same time counting once. */
 	#judgeFailures = 0;
 	/** While set and in the future, the judge is skipped and every call goes through. */
 	#breakerOpenUntil: number | undefined;
@@ -634,6 +638,7 @@ export class ToolGuard {
 	/**
 	 * The refusal shown to the model in place of the call's result; undefined lets the call run. `args` are the
 	 * arguments that run, read for local checks; the judge is shown `judgmentArgs` (secrets masked) when given.
+	 * `batchId` names the message the call came in.
 	 */
 	async check(
 		tool: AgentTool,
@@ -642,6 +647,7 @@ export class ToolGuard {
 		signal?: AbortSignal,
 		earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined,
 		judgmentArgs: unknown = args,
+		batchId?: string,
 	): Promise<string | undefined> {
 		const settings = this.#host.settings;
 		if (!toolGuardEnabled(settings)) return undefined;
@@ -678,7 +684,7 @@ export class ToolGuard {
 			judged = true; // a target that cannot be resolved is judged
 		}
 		if (!judged) {
-			if (tier !== "read") this.#consecutive = 0;
+			if (tier !== "read") this.#endRefusals();
 			return undefined;
 		}
 		const messages = this.#host.messages();
@@ -686,10 +692,11 @@ export class ToolGuard {
 		const requestMessages = this.#host.requestMessages?.() ?? messages;
 		// A new request is one the judge sees as a request: an operator message or user-invoked `/skill` prompt,
 		// or in a session with none, a message from the parent. Messages the harness or a server injects never are.
-		const runKey = `${this.#host.sessionId()}:${sessionRequests(requestMessages, this.#host.parentRequests()).length}`;
+		const requests = sessionRequests(requestMessages, this.#host.parentRequests());
+		const runKey = `${this.#host.sessionId()}:${requests.length}:${requests.at(-1)?.timestamp}`;
 		if (this.#runKey !== runKey) {
 			this.#runKey = runKey;
-			this.#consecutive = 0;
+			this.#endRefusals();
 			this.#total = 0;
 		}
 		// The judge must read the whole call: one too long to show it is not let through on a prefix. It counts as
@@ -698,17 +705,17 @@ export class ToolGuard {
 		const argumentChars = argumentsShown.length;
 		if (argumentChars > CALL_CHARS) {
 			logger.warn("tool guard refused a call too long to judge", { tool: tool.name, chars: argumentChars });
-			this.#countRefusal();
+			this.#countRefusal(batchId);
 			return prompt.render(tooLongTemplate, { chars: argumentChars, limit: CALL_CHARS });
 		}
 		const verdict = await this.#judge(call, argumentsShown, messages, requestMessages, cwd, signal);
 		if (!verdict) {
-			this.#consecutive = 0;
+			this.#endRefusals();
 			return undefined;
 		}
 		// A refusal the strained host alone caused passes once the host calms down or on another host, so
 		// it neither counts toward nor ends a run of refusals.
-		if (!verdict.hostOnly) this.#countRefusal();
+		if (!verdict.hostOnly) this.#countRefusal(batchId);
 		logger.warn("tool guard refused a call", {
 			tool: tool.name,
 			risk: verdict.risk,
@@ -725,9 +732,16 @@ export class ToolGuard {
 		});
 	}
 
+	/** A call went through or a new run began: the next refusal is the first in a row. */
+	#endRefusals(): void {
+		this.#consecutive = 0;
+		this.#refusedBatch = undefined;
+	}
+
 	/** Counts one refusal toward the run's limits, and stops the run once it reaches one. */
-	#countRefusal(): void {
-		this.#consecutive++;
+	#countRefusal(batchId: string | undefined): void {
+		if (batchId === undefined || batchId !== this.#refusedBatch) this.#consecutive++;
+		this.#refusedBatch = batchId;
 		this.#total++;
 		const exhausted =
 			this.#consecutive >= MAX_CONSECUTIVE_REFUSALS
@@ -747,6 +761,7 @@ export class ToolGuard {
 		signal: AbortSignal | undefined,
 	): Promise<GuardVerdict | undefined> {
 		if (this.#breakerOpenUntil !== undefined && Date.now() < this.#breakerOpenUntil) return undefined;
+		const failuresBefore = this.#judgeFailures;
 		const mask: Mask = text => this.#host.mask(text);
 		try {
 			const timeout = AbortSignal.timeout(JUDGE_TIMEOUT_MS);
@@ -816,7 +831,8 @@ export class ToolGuard {
 				tool: call.toolName,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			this.#recordJudgeFailure();
+			// A failure counted since this judgment began is the same outage: parallel calls fail together.
+			if (this.#judgeFailures === failuresBefore) this.#recordJudgeFailure();
 			return undefined;
 		}
 	}

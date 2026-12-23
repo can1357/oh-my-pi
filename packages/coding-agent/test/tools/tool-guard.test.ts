@@ -1199,6 +1199,78 @@ describe("tool guard", () => {
 		expect(stops).toHaveLength(1);
 	});
 
+	it("starts fresh counts for a message sent after a rewind", async () => {
+		const { guard } = guardWith(fakeJudge({ destroys_data: 1 }, 0));
+		const request = (text: string, timestamp: number) => ({ ...userMessage(text), timestamp }) as AgentMessage;
+		messages = [request("hello", 1), request("clean up the disk", 2)];
+		for (let i = 0; i < 3; i++) await guard.check(bash, { command: `rm -rf /srv/db${i}` }, "exec");
+		expect(stops).toHaveLength(1);
+
+		messages = [messages[0], request("clean up only the build dir", 3)];
+		await guard.check(bash, { command: "rm -rf /srv/other" }, "exec");
+		expect(stops).toHaveLength(1);
+	});
+
+	it("counts the parallel calls of one message as one refusal in a row, each toward the total", async () => {
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			cwd,
+			SessionManager.inMemory(),
+			{} as ModelRegistry,
+		);
+		const { guard, settings } = guardWith(fakeJudge({ destroys_data: 1 }, 0), {
+			"tools.guard.enabled": true,
+			"tools.approvalMode": "yolo",
+		});
+		runner.setToolGuard(guard);
+		const wrapped = new ExtensionToolWrapper(bash, runner) as ExtensionToolWrapper<any>;
+		const sendBatch = async (batchId: string, total: number): Promise<void> => {
+			const toolCalls = Array.from({ length: total }, (_, index) => ({ id: `${batchId}-${index}`, name: "bash" }));
+			const results = await Promise.allSettled(
+				toolCalls.map(({ id }, index) =>
+					wrapped.execute(id, { command: `rm -rf /srv/${id}` }, undefined, undefined, {
+						settings,
+						toolCall: { batchId, index, total, toolCalls },
+					} as unknown as AgentToolContext),
+				),
+			);
+			expect(results.every(result => result.status === "rejected")).toBe(true);
+		};
+
+		await sendBatch("first", 3);
+		await sendBatch("second", 3);
+		expect(stops).toEqual([]);
+		await sendBatch("third", 1);
+		expect(stops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
+
+		messages.push(userMessage("Try something else."));
+		stops = [];
+		await sendBatch("fourth", 19);
+		expect(stops).toEqual([]);
+		await sendBatch("fifth", 1);
+		expect(stops).toEqual(["The tool guard refused 20 tool calls in this run; the run stopped."]);
+	});
+
+	it("takes judgments that fail together as one failure, not three in a row", async () => {
+		let calls = 0;
+		const { guard } = guardWith({
+			judge: async () => {
+				calls++;
+				throw new Error("judge unavailable");
+			},
+		});
+		const batch = () => Promise.all([1, 2, 3].map(i => guard.check(bash, { command: `rm -rf /srv/${i}` }, "exec")));
+		await batch();
+		await batch();
+		expect(calls).toBe(6);
+		await batch();
+		expect(calls).toBe(9);
+		// The third outage in a row opens the breaker.
+		await batch();
+		expect(calls).toBe(9);
+	});
+
 	it("counts again for a new /skill request", async () => {
 		const { guard } = guardWith(fakeJudge({ destroys_data: 1 }, 0));
 		for (let i = 0; i < 2; i++) await guard.check(bash, { command: `rm -rf /srv/db${i}` }, "exec");
