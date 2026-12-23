@@ -15261,7 +15261,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}): Promise<void> {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		const userInterrupt = isInterruptReason(options?.reason);
-		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
+		// Only a live loop emits the aborted `message_end` that consumes this id; set otherwise, it
+		// would label a later turn's abort (a TTSR discard) as the user's.
+		this.#pendingAbortErrorId =
+			userInterrupt && this.agent.state.isStreaming ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
 		// Latch only when the interrupt stops something; an idle Esc would otherwise fold
 		// every later background completion for the rest of the session. A paused run counts:
 		// stopping it ends the wait, so the jobs it awaited fold their results into context.
