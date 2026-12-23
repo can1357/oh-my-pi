@@ -5,6 +5,7 @@
 ### Added
 
 - Added `antigravityCliReplayFits` to check whether a conversation can resume, restore a saved checkpoint, or replay within Antigravity CLI's 150 KB prompt limit before switching models ([#23802](https://github.com/can1357/oh-my-pi/pull/23802) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Fixed
