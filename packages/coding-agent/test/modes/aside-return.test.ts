@@ -5,7 +5,6 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
@@ -239,19 +238,6 @@ describe("undecided asides return to the prompt once", () => {
 			expect(h.mode.composer.text()).toBe(`Long task\n${returned}`);
 		});
 
-		it("for two with the same text, when the turn the first one started is stopped", async () => {
-			const { finish } = await working();
-			await ask(draft, ["any update?", "any update?"]);
-			const setup = heldSetup();
-			finish();
-			await setup.entered();
-			await h.term.waitFor(() => h.session.agent.peekSteeringQueue().length === 1);
-			new InputController(h.mode).restoreQueuedMessagesToEditor({ abort: true });
-			setup.answer(undefined);
-			await idle();
-			expect(h.mode.composer.text()).toBe(joined("any update?", "any update?", draft));
-		});
-
 		it("for one whose text the session obfuscates, when its request is refused", async () => {
 			const { finish } = await working();
 			// Enter replaces a secret it knows; this is the text of one the session learned about later.
@@ -278,6 +264,20 @@ describe("undecided asides return to the prompt once", () => {
 			await h.term.settle();
 			expect(h.mode.composer.text()).toBe(joined("do this too", draft));
 		});
+	});
+
+	it("for the first of two with the same text, when only its request is refused", async () => {
+		const { finish } = await working();
+		await ask("", ["any update?", "any update?"]);
+		const setup = heldSetup();
+		finish();
+		await setup.entered();
+		await h.term.waitFor(() => h.session.agent.peekSteeringQueue().length === 1);
+		setup.answer(undefined);
+		// The second one stays queued, and starts the next turn.
+		await h.term.waitFor(() => h.session.isRunActive);
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe("any update?");
 	});
 
 	it("when a skill turn is sent again by retry", async () => {
