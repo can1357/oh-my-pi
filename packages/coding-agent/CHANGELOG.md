@@ -46,6 +46,7 @@
 - GLSL shader files now show syntax colors in Read and Write cards and open as GLSL instead of plaintext in configured language servers ([#23853](https://github.com/can1357/oh-my-pi/issues/23853)).
 - `/mcp list` now shows servers force-enabled via `/mcp enable` or `enabledServers` as active instead of inactive, and servers listed in `disabledServers` as inactive ([#23373](https://github.com/can1357/oh-my-pi/issues/23373), [#23467](https://github.com/can1357/oh-my-pi/pull/23467) by [@azharpratama](https://github.com/azharpratama)).
 - Codex forks now reuse the parent's prompt-cache route while keeping their own response history ([#23836](https://github.com/can1357/oh-my-pi/pull/23836) by [@shoucandanghehe](https://github.com/shoucandanghehe)).
+- An aside card ("Passed to the agent") settles once its answer and request are final, so the next long reply no longer keeps its earlier rows out of the terminal's scrollback ([#23338](https://github.com/can1357/oh-my-pi/issues/23338), [#23371](https://github.com/can1357/oh-my-pi/pull/23371) by [@azharpratama](https://github.com/azharpratama)).
 
 ### Added
 
