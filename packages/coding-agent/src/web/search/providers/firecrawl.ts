@@ -13,7 +13,14 @@ import {
 	isFirecrawlSelfHosted,
 	resolveFirecrawlUrl,
 } from "../../firecrawl";
-import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery, type QuerySyntax, type StructuredQuery } from "../query";
+import {
+	formatQuery,
+	GOOGLE_QUERY_SYNTAX,
+	matchesSite,
+	parseSearchQuery,
+	type QuerySyntax,
+	type StructuredQuery,
+} from "../query";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
@@ -245,12 +252,21 @@ export class FirecrawlProvider extends SearchProvider {
 
 const DEVELOPER_PASSAGES = 2;
 const DEVELOPER_SNIPPET_CHARS = 2_000;
-/** Repository result types; `repos` cannot scope the documentation half, so a repo-scoped search drops it. */
-const DEVELOPER_REPO_TYPES = "issue,pull_request,readme";
+/**
+ * Result types that can match a repository `site:`, by the path segment after
+ * the repository. `repos` cannot scope documentation, so a repo-scoped search drops it.
+ */
+const DEVELOPER_REPO_TYPES = new Map<string | undefined, readonly string[]>([
+	[undefined, ["issue", "pull_request", "readme"]],
+	["issues", ["issue"]],
+	["pull", ["pull_request"]],
+]);
 /** The index takes a natural-language question: quoted phrases pass through, other operators are stripped. */
 const DEVELOPER_QUERY_SYNTAX: QuerySyntax = { phrases: true };
 
 interface FirecrawlDeveloperResult {
+	/** `<type>:<reference>`, e.g. `pull_request:oven-sh/bun#19564`. */
+	id?: string | null;
 	url?: string | null;
 	title?: string | null;
 	passages?: Array<{ text?: string | null }> | null;
@@ -260,16 +276,57 @@ interface FirecrawlDeveloperResponse {
 	success?: boolean;
 	error?: string | null;
 	results?: FirecrawlDeveloperResult[] | null;
+	/** Requested repositories; `canonicalRepo` is set when the requested slug was renamed or transferred. */
+	repos?: Array<{ repo?: string | null; canonicalRepo?: string | null }> | null;
 }
 
-/** `owner/repo` slugs named by `site:github.com/<owner>/<repo>` directives. */
-function githubRepos(sites: readonly string[]): string[] {
-	const repos = new Set<string>();
+/** A `site:github.com/<owner>/<repo>[/issues|/pull]` directive the index can search natively. */
+interface DeveloperRepoScope {
+	site: string;
+	host: string;
+	repo: string;
+	types: readonly string[];
+}
+
+/**
+ * Map `site:` values to repository scopes. Sites are any-of, so one value the
+ * `repos` filter cannot express leaves the whole search unscoped (empty result)
+ * and the central `site:` filter enforces them.
+ */
+function developerRepoScopes(sites: readonly string[]): DeveloperRepoScope[] {
+	const scopes: DeveloperRepoScope[] = [];
 	for (const site of sites) {
-		const [host, owner, repo] = site.split("/");
-		if ((host === "github.com" || host === "www.github.com") && owner && repo) repos.add(`${owner}/${repo}`);
+		const [host, owner, repo, section] = site.split("/");
+		const types = DEVELOPER_REPO_TYPES.get(section);
+		if ((host !== "github.com" && host !== "www.github.com") || !owner || !repo || !types) return [];
+		scopes.push({ site, host, repo: `${owner}/${repo}`, types });
 	}
-	return [...repos];
+	return scopes;
+}
+
+/**
+ * Result URL as the requested scope spells it. The index lists pull requests
+ * under `/issues/<n>` and answers a renamed repository under its canonical slug;
+ * GitHub redirects the requested slug, and the `site:` filter only accepts that one.
+ */
+function developerResultUrl(
+	url: string,
+	id: string | null | undefined,
+	scopes: readonly DeveloperRepoScope[],
+	canonicalRepos: ReadonlyMap<string, string>,
+): string {
+	const match = /^https:\/\/github\.com\/([^/?#]+\/[^/?#]+)(.*)$/.exec(url);
+	if (!match) return url;
+	const repo = match[1].toLowerCase();
+	const path = id?.startsWith("pull_request:") ? match[2].replace(/^\/issues\//, "/pull/") : match[2];
+	const canonicalUrl = `https://github.com/${match[1]}${path}`;
+	if (scopes.some(scope => matchesSite(canonicalUrl, scope.site))) return canonicalUrl;
+	for (const scope of scopes) {
+		if ((canonicalRepos.get(scope.repo) ?? scope.repo) !== repo) continue;
+		const requestedUrl = `https://${scope.host}/${scope.repo}${path}`;
+		if (matchesSite(requestedUrl, scope.site)) return requestedUrl;
+	}
+	return canonicalUrl;
 }
 
 async function callFirecrawlDeveloper(
@@ -304,7 +361,7 @@ async function callFirecrawlDeveloper(
  * GitHub issues, merged pull requests, READMEs and curated documentation with
  * their matched passages in Markdown. Works keyless; a Firecrawl credential
  * raises the rate limit. `site:github.com/<owner>/<repo>` scopes the search to
- * that repository. The index has no date filter, so `recency` is ignored.
+ * that repository when every `site:` names one. The index has no date filter, so `recency` is ignored.
  */
 export async function searchFirecrawlDeveloper(params: SearchParams): Promise<SearchResponse> {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
@@ -314,10 +371,10 @@ export async function searchFirecrawlDeveloper(params: SearchParams): Promise<Se
 		k: String(numResults),
 		passages: String(DEVELOPER_PASSAGES),
 	});
-	const repos = githubRepos(parsed.sites);
-	if (repos.length > 0) {
-		query.set("repos", repos.join(","));
-		query.set("types", DEVELOPER_REPO_TYPES);
+	const scopes = developerRepoScopes(parsed.sites);
+	if (scopes.length > 0) {
+		query.set("repos", [...new Set(scopes.map(scope => scope.repo))].join(","));
+		query.set("types", [...new Set(scopes.flatMap(scope => scope.types))].join(","));
 	}
 
 	const { data, apiKey: resolvedKey } = await withFirecrawlKey(
@@ -327,16 +384,21 @@ export async function searchFirecrawlDeveloper(params: SearchParams): Promise<Se
 		{ hostedOnly: true },
 	);
 
+	const canonicalRepos = new Map<string, string>();
+	for (const { repo, canonicalRepo } of data.repos ?? []) {
+		if (repo && canonicalRepo) canonicalRepos.set(repo.toLowerCase(), canonicalRepo.toLowerCase());
+	}
 	const sources: SearchSource[] = [];
 	for (const result of data.results ?? []) {
 		if (!result.url) continue;
+		const url = developerResultUrl(result.url, result.id, scopes, canonicalRepos);
 		const passages = (result.passages ?? [])
 			.map(passage => passage.text?.trim())
 			.filter(Boolean)
 			.join("\n\n");
 		sources.push({
-			title: result.title?.trim() || result.url,
-			url: result.url,
+			title: result.title?.trim() || url,
+			url,
 			snippet: passages.slice(0, DEVELOPER_SNIPPET_CHARS) || undefined,
 		});
 	}

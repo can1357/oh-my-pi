@@ -7,6 +7,7 @@ import {
 	searchFirecrawl,
 	searchFirecrawlDeveloper,
 } from "@oh-my-pi/pi-coding-agent/web/search/providers/firecrawl";
+import { applyQueryConstraints, parseSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search/query";
 import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { recordingFetch, webSearchParams, withEnv } from "../helpers/Ucodingagen4";
@@ -215,7 +216,7 @@ describe("Firecrawl Developer Index provider", () => {
 		}));
 		const response = await withEnv(NO_FIRECRAWL_ENV, () =>
 			searchFirecrawlDeveloper({
-				...devParams("obsolete snapshots site:github.com/oven-sh/bun/issues", keylessAuthStorage),
+				...devParams("obsolete snapshots site:github.com/oven-sh/bun", keylessAuthStorage),
 				fetch,
 			}),
 		);
@@ -259,6 +260,89 @@ describe("Firecrawl Developer Index provider", () => {
 			passages: "2",
 		});
 		expect(response).toEqual({ provider: "firecrawl-dev", sources: [], authMode: "api_key" });
+	});
+
+	it.each<{ name: string; query: string; scope: Record<string, string>; reply: object; kept: string[] }>([
+		{
+			name: "keeps results of a renamed repository inside the requested slug",
+			query: "effect cleanup site:github.com/facebook/react",
+			scope: { repos: "facebook/react", types: "issue,pull_request,readme" },
+			reply: {
+				repos: [{ repo: "facebook/react", canonicalRepo: "React/react", indexed: true }],
+				results: [
+					{ id: "issue:react/react#24553", url: "https://github.com/react/react/issues/24553" },
+					{ id: "pull_request:react/react#14069", url: "https://github.com/react/react/issues/14069" },
+					{ id: "readme:react/react", url: "https://github.com/react/react" },
+				],
+			},
+			kept: [
+				"https://github.com/facebook/react/issues/24553",
+				"https://github.com/facebook/react/pull/14069",
+				"https://github.com/facebook/react",
+			],
+		},
+		{
+			name: "leaves canonical URLs alone when the query names both the old and the new slug",
+			query: "effect cleanup site:github.com/facebook/react OR site:github.com/react/react",
+			scope: { repos: "facebook/react,react/react", types: "issue,pull_request,readme" },
+			reply: {
+				repos: [{ repo: "facebook/react", canonicalRepo: "react/react" }, { repo: "react/react" }],
+				results: [{ id: "issue:react/react#24553", url: "https://github.com/react/react/issues/24553" }],
+			},
+			kept: ["https://github.com/react/react/issues/24553"],
+		},
+		{
+			name: "returns pull requests, which the index lists under /issues/, for a /pull scope",
+			query: "fix snapshot update site:github.com/oven-sh/bun/pull",
+			scope: { repos: "oven-sh/bun", types: "pull_request" },
+			reply: {
+				repos: [{ repo: "oven-sh/bun", indexed: true }],
+				results: [{ id: "pull_request:oven-sh/bun#19564", url: "https://github.com/oven-sh/bun/issues/19564" }],
+			},
+			kept: ["https://github.com/oven-sh/bun/pull/19564"],
+		},
+		{
+			name: "asks only for issues under an /issues scope",
+			query: "fix snapshot update site:github.com/oven-sh/bun/issues",
+			scope: { repos: "oven-sh/bun", types: "issue" },
+			reply: { results: [{ id: "issue:oven-sh/bun#1234", url: "https://github.com/oven-sh/bun/issues/1234" }] },
+			kept: ["https://github.com/oven-sh/bun/issues/1234"],
+		},
+		{
+			name: "searches unscoped when a repository is only one of several sites",
+			query: "update test snapshots (site:github.com/oven-sh/bun OR site:bun.com)",
+			scope: {},
+			reply: {
+				results: [
+					{ id: "doc:https://bun.com/docs/test/snapshots", url: "https://bun.com/docs/test/snapshots" },
+					{ id: "issue:oven-sh/bun#1234", url: "https://github.com/oven-sh/bun/issues/1234" },
+					{ id: "doc:https://jestjs.io/docs/snapshot-testing", url: "https://jestjs.io/docs/snapshot-testing" },
+				],
+			},
+			kept: ["https://bun.com/docs/test/snapshots", "https://github.com/oven-sh/bun/issues/1234"],
+		},
+		{
+			name: "searches unscoped for a repository path no repository type can satisfy",
+			query: "snapshot matcher site:github.com/oven-sh/bun/blob",
+			scope: {},
+			reply: { results: [{ id: "code:1", url: "https://github.com/oven-sh/bun/blob/main/src/test.zig" }] },
+			kept: ["https://github.com/oven-sh/bun/blob/main/src/test.zig"],
+		},
+		{
+			name: "keeps results for a www.github.com scope",
+			query: "fix snapshot update site:www.github.com/oven-sh/bun",
+			scope: { repos: "oven-sh/bun", types: "issue,pull_request,readme" },
+			reply: { results: [{ id: "issue:oven-sh/bun#1234", url: "https://github.com/oven-sh/bun/issues/1234" }] },
+			kept: ["https://www.github.com/oven-sh/bun/issues/1234"],
+		},
+	])("$name", async ({ query, scope, reply, kept }) => {
+		const { fetch, requests } = recordingFetch(() => reply);
+		const response = await searchFirecrawlDeveloper({ ...devParams(query), fetch });
+		const { query: _query, k: _k, passages: _passages, ...sent } = Object.fromEntries(requests[0].url.searchParams);
+		expect(sent).toEqual(scope);
+		// The central `site:` filter runs on whatever the provider returns.
+		const { sources } = applyQueryConstraints(response.sources, parseSearchQuery(query));
+		expect(sources.map(source => source.url)).toEqual(kept);
 	});
 
 	it("caps the joined passage snippet at 2,000 characters", async () => {
