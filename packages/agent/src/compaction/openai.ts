@@ -98,6 +98,12 @@ export const CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE = prompt.render(contextWind
 
 const REMOTE_COMPACTION_REQUEST_OVERHEAD_TOKENS = 256;
 /**
+ * Decoded audio bytes per estimated token. The wire carries no duration, so this
+ * is sample-independent: 32 tokens/s for 16 kHz mono PCM16, above OpenAI's ~10
+ * tokens/s of user audio.
+ */
+const REMOTE_AUDIO_BYTES_PER_TOKEN = 1000;
+/**
  * Per-`input_image` record estimates, tagged with the pricing tokenizer's
  * billing key; trim re-probes share untouched items by reference.
  */
@@ -111,7 +117,7 @@ const TOOL_RESULT_IMAGE_ATTACHMENT_TEXT = "Attached image(s) from tool result:";
 interface RemoteEstimateParts {
 	fragments: string[];
 	framing: string[];
-	imageTokens: number;
+	mediaTokens: number;
 }
 
 function collectRemoteCompactionEstimate(value: unknown, tokenizer: Tokenizer, parts: RemoteEstimateParts): void {
@@ -142,7 +148,7 @@ function collectRemoteCompactionEstimate(value: unknown, tokenizer: Tokenizer, p
 			};
 			remoteImageTokenCache.set(record, cached);
 		}
-		parts.imageTokens += cached.tokens;
+		parts.mediaTokens += cached.tokens;
 		return;
 	}
 	for (const key in record) {
@@ -152,33 +158,47 @@ function collectRemoteCompactionEstimate(value: unknown, tokenizer: Tokenizer, p
 		// (same policy as `MessageCountOptions.excludeEncryptedReasoning`).
 		if (item === undefined || (key === "encrypted_content" && typeof item === "string")) continue;
 		parts.framing.push(key);
+		// Inline audio is billed as audio, not as its base64 text.
+		if (
+			record.type === "input_audio" &&
+			key === "audio_url" &&
+			typeof item === "string" &&
+			item.startsWith("data:")
+		) {
+			const payloadLength = item.length - item.indexOf(",") - 1;
+			const padding = item.endsWith("==") ? 2 : item.endsWith("=") ? 1 : 0;
+			const decodedBytes = Math.floor((payloadLength * 3) / 4) - padding;
+			parts.mediaTokens += Math.ceil(decodedBytes / REMOTE_AUDIO_BYTES_PER_TOKEN);
+			continue;
+		}
 		collectRemoteCompactionEstimate(item, tokenizer, parts);
 	}
 }
 
 /**
- * Text fragments and image tokens for `value`. Strings count decoded: JSON
- * escaping inflates quote-, backslash- and newline-dense text (code,
- * disassembly) well past what the model reads.
+ * Text fragments and media (image, inline audio) tokens for `value`. Strings
+ * count decoded: JSON escaping inflates quote-, backslash- and newline-dense
+ * text (code, disassembly) well past what the model reads.
  */
 function remoteCompactionEstimateParts(
 	value: unknown,
 	tokenizer: Tokenizer,
-): { fragments: string[]; imageTokens: number } {
-	const parts: RemoteEstimateParts = { fragments: [], framing: [], imageTokens: 0 };
+): { fragments: string[]; mediaTokens: number } {
+	const parts: RemoteEstimateParts = { fragments: [], framing: [], mediaTokens: 0 };
 	collectRemoteCompactionEstimate(value, tokenizer, parts);
 	if (parts.framing.length > 0) parts.fragments.push(parts.framing.join(" "));
-	return { fragments: parts.fragments, imageTokens: parts.imageTokens };
+	return { fragments: parts.fragments, mediaTokens: parts.mediaTokens };
 }
 
 /**
- * Tokens of stored Responses replacement history. Retained `input_image` parts
- * count at their image estimate, not their base64 size. Opaque encrypted state
+ * Tokens of stored Responses replacement history. Retained `input_image` and
+ * inline `input_audio` parts count at their media estimate, not their base64
+ * size. Opaque encrypted state
  * stays excluded, matching ordinary message estimates and remote fit checks.
  */
 export function countResponsesHistoryTokens(items: unknown[], tokenizer: Tokenizer): number {
-	const { fragments, imageTokens } = remoteCompactionEstimateParts(items, tokenizer);
-	return (fragments.length === 0 ? 0 : tokenizer.countTokens(fragments)) + imageTokens;
+	const { fragments, mediaTokens } = remoteCompactionEstimateParts(items, tokenizer);
+	return (fragments.length === 0 ? 0 : tokenizer.countTokens(fragments)) + mediaTokens;
 }
 
 export interface TrimRemoteCompactionInputResult<T = Record<string, unknown>> {
@@ -188,7 +208,7 @@ export interface TrimRemoteCompactionInputResult<T = Record<string, unknown>> {
 	estimatedTokensAfter: number;
 	/**
 	 * Whether `input` may be sent; false means it must not be. True when the
-	 * full estimate fits, or when only the image estimate pushes it over (image
+	 * full estimate fits, or when only the media estimate pushes it over (media
 	 * pricing is a guess; the provider's own accounting decides).
 	 */
 	fits: boolean;
@@ -200,13 +220,13 @@ interface RemoteCompactionBudgetProbe {
 	tokens: number;
 	/** Whether the request fits the window. Always true when no window is known. */
 	fits: boolean;
-	/** Whether the request minus its image estimate fits the window. */
+	/** Whether the request minus its media estimate fits the window. */
 	textFits: boolean;
 }
 
 /**
- * Cheap-first sizing of a remote-compaction request. Images (priced from their
- * dimensions) and the request frame come off the budget rather than through
+ * Cheap-first sizing of a remote-compaction request. Media (images priced from
+ * their dimensions, audio from its byte size) and the request frame come off the budget rather than through
  * the tokenizer; opaque `encrypted_content` payloads are excluded. The decoded
  * request text is then probed with {@link Tokenizer.checkTokenBudget}, which
  * only pays for an exact count when the byte bound cannot already prove the
@@ -219,11 +239,11 @@ function probeRemoteCompactionInputBudget(
 	tools: unknown[] | undefined,
 	contextWindow: number | null | undefined,
 ): RemoteCompactionBudgetProbe {
-	const { fragments, imageTokens } = remoteCompactionEstimateParts(
+	const { fragments, mediaTokens } = remoteCompactionEstimateParts(
 		{ instructions, input, ...(tools ? { tools } : {}) },
 		tokenizer,
 	);
-	const flatTokens = imageTokens + REMOTE_COMPACTION_REQUEST_OVERHEAD_TOKENS;
+	const flatTokens = mediaTokens + REMOTE_COMPACTION_REQUEST_OVERHEAD_TOKENS;
 	if (!contextWindow || contextWindow <= 0) {
 		return { tokens: tokenizer.countTokens(fragments, "upperbound") + flatTokens, fits: true, textFits: true };
 	}
