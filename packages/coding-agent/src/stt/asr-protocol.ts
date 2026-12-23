@@ -20,6 +20,13 @@ export interface SttProgressEvent {
 	model?: string;
 }
 
+/** One word of a transcript. */
+export interface SttWord {
+	text: string;
+	/** When the word began, in ms after the capture's first audio sample. */
+	from: number;
+}
+
 export type SttWorkerInbound =
 	| { type: "ping"; id: string }
 	| { type: "transcribe"; id: string; modelKey: SttModelKey; audio: Float32Array; language?: string }
@@ -56,8 +63,9 @@ export type SttWorkerOutbound =
 	// (refreshed as more audio arrives, never appended verbatim); `segment` is a
 	// finalized segment committed once at an endpoint; `stream_done` carries the
 	// full transcript (all committed segments joined) when the session ends.
-	| { type: "partial"; id: string; text: string }
-	| { type: "segment"; id: string; index: number; text: string }
+	// `words` are the words of `text`, absent when the model does not time them.
+	| { type: "partial"; id: string; text: string; words?: SttWord[] }
+	| { type: "segment"; id: string; index: number; text: string; words?: SttWord[] }
 	| { type: "stream_done"; id: string; text: string };
 
 /**

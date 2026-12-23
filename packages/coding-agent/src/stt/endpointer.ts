@@ -72,8 +72,13 @@ export const DEFAULT_ENDPOINTER_CONFIG: EndpointerConfig = {
  * Emitted by {@link StreamEndpointer.push} / {@link StreamEndpointer.flush}.
  * `partial` is the volatile in-progress utterance (decode and show as preview,
  * never commit); `segment` is a finished utterance (decode and commit once).
+ * `from` is the absolute index of the first sample of `audio`.
  */
-export type EndpointerEvent = { kind: "partial"; audio: Float32Array } | { kind: "segment"; audio: Float32Array };
+export interface EndpointerEvent {
+	kind: "partial" | "segment";
+	from: number;
+	audio: Float32Array;
+}
 
 /** Append-growable Float32 buffer that can release its oldest samples. */
 class FloatBuffer {
@@ -173,7 +178,7 @@ export class StreamEndpointer {
 		}
 		this.#samplesSincePartial += samples.length;
 		if (this.partialsEnabled && this.#samplesSincePartial >= this.#partialInterval) {
-			events.push({ kind: "partial", audio: this.#slice(this.#onset, end) });
+			events.push({ kind: "partial", from: this.#onset, audio: this.#slice(this.#onset, end) });
 			this.#samplesSincePartial = 0;
 		}
 		return events;
@@ -194,7 +199,8 @@ export class StreamEndpointer {
 			const audio = this.#slice(from, Math.min(end, from + this.#fallbackWindow));
 			let energy = 0;
 			for (const sample of audio) energy += sample * sample;
-			if (Math.sqrt(energy / audio.length) >= this.#cfg.fallbackMinRms) events.push({ kind: "segment", audio });
+			if (Math.sqrt(energy / audio.length) >= this.#cfg.fallbackMinRms)
+				events.push({ kind: "segment", from, audio });
 		}
 		this.#committedEnd = end;
 		this.#release(end);
@@ -210,7 +216,7 @@ export class StreamEndpointer {
 			const from = Math.max(this.#committedEnd, this.#base, speech.start - this.#preRoll);
 			const to = Math.min(end, speech.start + speech.samples.length + this.#tail);
 			if (to <= from) continue;
-			events.push({ kind: "segment", audio: this.#slice(from, to) });
+			events.push({ kind: "segment", from, audio: this.#slice(from, to) });
 			this.#committedEnd = to;
 			this.#onset = -1;
 			this.#slowPartials = 0;

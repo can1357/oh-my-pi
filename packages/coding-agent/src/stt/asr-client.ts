@@ -1,6 +1,6 @@
 import { type ModelWorkerMessage, ModelWorkerHost } from "../subprocess/model-worker-host";
 import { SMOKE_TEST_TIMEOUT_MS } from "../subprocess/worker-client";
-import type { SttProgressEvent, SttWorkerInbound, SttWorkerOutbound } from "./asr-protocol";
+import type { SttProgressEvent, SttWord, SttWorkerInbound, SttWorkerOutbound } from "./asr-protocol";
 import { getSttModelSpec, type SttModelKey } from "./models";
 
 type TranscribeRequest = {
@@ -38,10 +38,10 @@ export interface SttStreamHandle {
 export interface SttStreamOptions {
 	language?: string;
 	signal?: AbortSignal;
-	/** Volatile transcript of the in-progress segment, refreshed as audio arrives. */
-	onPartial?: (text: string) => void;
-	/** A finalized segment, emitted once when the endpointer commits it. */
-	onSegment?: (text: string, index: number) => void;
+	/** Volatile transcript of the in-progress segment, refreshed as audio arrives; `words` when the worker times them. */
+	onPartial?: (text: string, words?: SttWord[]) => void;
+	/** A finalized segment, emitted once when the endpointer commits it; `words` when the worker times them. */
+	onSegment?: (text: string, index: number, words?: SttWord[]) => void;
 	/** The accelerated device failed to load the model; the worker runs on `fallbackDevice` instead. */
 	onDeviceFallback?: (fallback: SttDeviceFallback) => void;
 }
@@ -54,8 +54,8 @@ export interface SttDeviceFallback {
 
 interface StreamState {
 	modelKey: SttModelKey;
-	onPartial: ((text: string) => void) | undefined;
-	onSegment: ((text: string, index: number) => void) | undefined;
+	onPartial: SttStreamOptions["onPartial"];
+	onSegment: SttStreamOptions["onSegment"];
 	onDeviceFallback: ((fallback: SttDeviceFallback) => void) | undefined;
 	resolve: (text: string) => void;
 	reject: (error: Error) => void;
@@ -184,8 +184,8 @@ export class SttClient {
 		if (message.type === "partial" || message.type === "segment" || message.type === "stream_done") {
 			const stream = this.#streams.get(message.id);
 			if (!stream) return;
-			if (message.type === "partial") stream.onPartial?.(message.text);
-			else if (message.type === "segment") stream.onSegment?.(message.text, message.index);
+			if (message.type === "partial") stream.onPartial?.(message.text, message.words);
+			else if (message.type === "segment") stream.onSegment?.(message.text, message.index, message.words);
 			else stream.finish(() => stream.resolve(message.text));
 			return;
 		}

@@ -39,6 +39,18 @@ function sherpaProbePackages(): string[] {
 
 interface SherpaOfflineResult {
 	text?: string;
+	tokens?: string[];
+	/** When each token was spoken, in seconds after the stream's first sample. */
+	timestamps?: number[];
+}
+
+export interface SherpaOnlineResult {
+	text: string;
+	tokens?: string[];
+	/** When each token was spoken, in seconds after `start_time`. */
+	timestamps?: number[];
+	/** Where the recognizer last reset, in seconds after the stream's first sample. */
+	start_time?: number;
 }
 
 interface SherpaOfflineStream {
@@ -73,7 +85,7 @@ export interface SherpaOnlineRecognizer {
 	createStream(): SherpaOnlineStream;
 	isReady(stream: SherpaOnlineStream): boolean;
 	decode(stream: SherpaOnlineStream): void;
-	getResult(stream: SherpaOnlineStream): { text: string };
+	getResult(stream: SherpaOnlineStream): SherpaOnlineResult;
 	isEndpoint(stream: SherpaOnlineStream): boolean;
 	reset(stream: SherpaOnlineStream): void;
 }

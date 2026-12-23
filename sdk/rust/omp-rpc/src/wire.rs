@@ -4828,12 +4828,25 @@ pub struct DictationStateEvent {
 	pub state: DictationStateEventState,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DictationWord {
+	pub text: String,
+	/// When the word began, in ms after the capture's first audio sample.
+	pub from: f64,
+}
+
 /// Full accumulated draft preview; replaces the previous preview for this capture.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DictationTranscriptEvent {
 	#[serde(rename = "captureId")]
 	pub capture_id: String,
 	pub text: String,
+	/// Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub words: Option<Vec<DictationWord>>,
+	/// Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub elapsed: Option<f64>,
 }
 
 /// Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends.
@@ -4850,6 +4863,12 @@ pub struct DictationEndEvent {
 	#[serde(rename = "captureId")]
 	pub capture_id: String,
 	pub text: String,
+	/// Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub words: Option<Vec<DictationWord>>,
+	/// Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub elapsed: Option<f64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub error: Option<String>,
 }

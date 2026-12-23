@@ -26,6 +26,7 @@ import type { CacheWarmingMode } from "../../session/cache-warmer";
 import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import type { UsageLimitState } from "../../session/usage-limit";
 import type { AvailableSlashCommandSource } from "../../slash-commands/available-commands";
+import type { SttWord } from "../../stt/asr-protocol";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { AgentProgress } from "../../task/task-details";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
@@ -373,15 +374,23 @@ export interface RpcDictationStateFrame {
 	state: "starting" | "recording" | "transcribing";
 }
 
+/** When the words of a dictation frame's `text` were spoken; absent when that is unknown for any of them. */
+export interface RpcDictationTiming {
+	/** Every word of `text`, in order: joined with spaces they are `text`. */
+	words?: SttWord[];
+	/** Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`. */
+	elapsed?: number;
+}
+
 /** Full accumulated preview, replacing the previous preview for this capture. */
-export interface RpcDictationTranscriptFrame {
+export interface RpcDictationTranscriptFrame extends RpcDictationTiming {
 	type: "dictation_transcript";
 	captureId: string;
 	text: string;
 }
 
 /** Exactly one terminal frame per capture, including any failure. */
-export interface RpcDictationEndFrame {
+export interface RpcDictationEndFrame extends RpcDictationTiming {
 	type: "dictation_end";
 	captureId: string;
 	text: string;

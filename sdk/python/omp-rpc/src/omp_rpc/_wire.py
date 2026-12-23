@@ -1637,11 +1637,22 @@ class DictationStateEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class DictationWord:
+    text: str
+    from_: float
+    """When the word began, in ms after the capture's first audio sample."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class DictationTranscriptEvent:
     """Full accumulated draft preview; replaces the previous preview for this capture."""
     type: Literal["dictation_transcript"] = "dictation_transcript"
     capture_id: str
     text: str
+    words: tuple[DictationWord, ...] | None = None
+    """Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown."""
+    elapsed: float | None = None
+    """Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1658,6 +1669,10 @@ class DictationEndEvent:
     type: Literal["dictation_end"] = "dictation_end"
     capture_id: str
     text: str
+    words: tuple[DictationWord, ...] | None = None
+    """Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown."""
+    elapsed: float | None = None
+    """Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`."""
     error: str | None = None
 
 
@@ -3360,12 +3375,22 @@ def parse_dictation_state_event(value: object, path: str = "DictationStateEvent"
     )
 
 
+def parse_dictation_word(value: object, path: str = "DictationWord") -> DictationWord:
+    payload = expect_object(value, path)
+    return DictationWord(
+        text=required(payload, "text", decode_str, path),
+        from_=required(payload, "from", decode_float, path),
+    )
+
+
 def parse_dictation_transcript_event(value: object, path: str = "DictationTranscriptEvent") -> DictationTranscriptEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["dictation_transcript"]]', literal(frozenset({"dictation_transcript"}))), path)
     return DictationTranscriptEvent(
         capture_id=required(payload, "captureId", decode_str, path),
         text=required(payload, "text", decode_str, path),
+        words=optional(payload, "words", array(parse_dictation_word), path),
+        elapsed=optional(payload, "elapsed", decode_float, path),
     )
 
 
@@ -3384,6 +3409,8 @@ def parse_dictation_end_event(value: object, path: str = "DictationEndEvent") ->
     return DictationEndEvent(
         capture_id=required(payload, "captureId", decode_str, path),
         text=required(payload, "text", decode_str, path),
+        words=optional(payload, "words", array(parse_dictation_word), path),
+        elapsed=optional(payload, "elapsed", decode_float, path),
         error=optional(payload, "error", decode_str, path),
     )
 
@@ -4691,6 +4718,7 @@ __all__ = [
     "DictationLevelsEvent",
     "DictationStateEvent",
     "DictationTranscriptEvent",
+    "DictationWord",
     "EditorUiRequest",
     "Effort",
     "ExtensionError",
@@ -4908,6 +4936,7 @@ __all__ = [
     "parse_dictation_levels_event",
     "parse_dictation_state_event",
     "parse_dictation_transcript_event",
+    "parse_dictation_word",
     "parse_editor_ui_request",
     "parse_extension_error",
     "parse_extension_ui_request",

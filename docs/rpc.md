@@ -1732,9 +1732,20 @@ by `captureId` rather than response order.
 These unsolicited frames bypass `set_event_filter`:
 
 - `{ type: "dictation_state", captureId, state: "starting" | "recording" | "transcribing" }`
-- `{ type: "dictation_transcript", captureId, text }` — full accumulated preview; replace the prior preview for this capture rather than appending it.
+- `{ type: "dictation_transcript", captureId, text, words?, elapsed? }` — full accumulated preview; replace the prior preview for this capture rather than appending it.
 - `{ type: "dictation_levels", captureId, level: number }` — microphone RMS in `[0, 1]` while the capture is `recording`, at most one frame per 100 ms. Intermediate values are dropped. A value still pending when recording ends is dropped, so no level follows `transcribing` or `dictation_end`.
-- `{ type: "dictation_end", captureId, text, error? }` — exactly one terminal frame for a started capture, with its accumulated result and an optional error. The stop result and terminal frame describe the same text; insert it only once into the draft that initiated the capture.
+- `{ type: "dictation_end", captureId, text, words?, elapsed?, error? }` — exactly one terminal frame for a started capture, with its accumulated result and an optional error. The stop result and terminal frame describe the same text; insert it only once into the draft that initiated the capture.
+
+`words` tells when each word of `text` was spoken: `[{ text, from }]`, the whole
+list on every frame, where `from` is in milliseconds after the capture's first
+audio sample. Joined with spaces, the words are exactly `text`. `elapsed` is the
+time from that first sample to the moment the frame was sent, so on the client's
+clock a word began at `now - elapsed + from`. A later frame can change earlier
+words and move their times by several hundred milliseconds; `dictation_end` has
+the final ones. Both fields are absent when `text` is empty or the time of any
+of its words is unknown: local Fluid Speech Pro, Parakeet, GigaAM and Nemotron
+models time their words, Whisper and cloud models do not. Nemotron streams and
+times a word when it recognizes it, usually up to a second after it was said.
 
 Session changes stop and flush dictation before changing sessions, including
 extension-initiated transitions. A transcription failure is reported in the

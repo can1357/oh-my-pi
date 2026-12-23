@@ -6025,10 +6025,36 @@ func (v *DictationStateEventState) UnmarshalJSON(data []byte) error {
 	return unknownValue("DictationStateEventState", s)
 }
 
+type DictationWord struct {
+	Text string `json:"text"`
+	// When the word began, in ms after the capture's first audio sample.
+	From float64 `json:"from"`
+}
+
+func (v *DictationWord) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "DictationWord", v.decodeFrom)
+}
+
+func (v *DictationWord) decodeFrom(raw map[string]json.RawMessage) error {
+	var out DictationWord
+	d := fieldDecoder{raw: raw, owner: "DictationWord"}
+	d.required("text", &out.Text)
+	d.required("from", &out.From)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 // Full accumulated draft preview; replaces the previous preview for this capture.
 type DictationTranscriptEvent struct {
 	CaptureID string `json:"captureId"`
 	Text      string `json:"text"`
+	// Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown.
+	Words []DictationWord `json:"words,omitempty"`
+	// Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`.
+	Elapsed *float64 `json:"elapsed,omitempty"`
 }
 
 func (v *DictationTranscriptEvent) UnmarshalJSON(data []byte) error {
@@ -6041,6 +6067,8 @@ func (v *DictationTranscriptEvent) decodeFrom(raw map[string]json.RawMessage) er
 	d.constant("type", "dictation_transcript")
 	d.required("captureId", &out.CaptureID)
 	d.required("text", &out.Text)
+	d.optional("words", &out.Words)
+	d.optional("elapsed", &out.Elapsed)
 	if d.err != nil {
 		return d.err
 	}
@@ -6083,9 +6111,13 @@ func (v DictationLevelsEvent) MarshalJSON() ([]byte, error) {
 
 // Exactly one terminal frame per capture; text is the accumulated result.
 type DictationEndEvent struct {
-	CaptureID string  `json:"captureId"`
-	Text      string  `json:"text"`
-	Error     *string `json:"error,omitempty"`
+	CaptureID string `json:"captureId"`
+	Text      string `json:"text"`
+	// Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown.
+	Words []DictationWord `json:"words,omitempty"`
+	// Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`.
+	Elapsed *float64 `json:"elapsed,omitempty"`
+	Error   *string  `json:"error,omitempty"`
 }
 
 func (v *DictationEndEvent) UnmarshalJSON(data []byte) error {
@@ -6098,6 +6130,8 @@ func (v *DictationEndEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.constant("type", "dictation_end")
 	d.required("captureId", &out.CaptureID)
 	d.required("text", &out.Text)
+	d.optional("words", &out.Words)
+	d.optional("elapsed", &out.Elapsed)
 	d.optional("error", &out.Error)
 	if d.err != nil {
 		return d.err
