@@ -3,7 +3,14 @@ import { normalizeLiteLLMManagementBaseUrl } from "@oh-my-pi/pi-catalog/provider
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { ProviderHttpError } from "../error";
 import type { Provider } from "../types";
-import type { UsageFetchContext, UsageFetchParams, UsageLimit, UsageProvider, UsageReport } from "../usage";
+import type {
+	RequestLimitContext,
+	UsageFetchContext,
+	UsageFetchParams,
+	UsageLimit,
+	UsageProvider,
+	UsageReport,
+} from "../usage";
 import { buildUsageAmount, parseIsoTimestamp, usageStatus } from "./shared";
 
 /** LiteLLM budget durations (`30s`, `7d`, `1mo`); other values are not trusted as display labels. */
@@ -116,7 +123,12 @@ async function fetchLiteLLMUsage(params: UsageFetchParams, ctx: UsageFetchContex
 		provider: params.provider,
 		fetchedAt: Date.now(),
 		limits,
-		metadata: { endpoint: baseUrl, ...(accountId ? { accountId } : {}), ...(email ? { email } : {}) },
+		metadata: {
+			endpoint: baseUrl,
+			...(accountId ? { accountId } : {}),
+			...(email ? { email } : {}),
+			...(keyInfo?.team_id === null ? { personalKey: true } : {}),
+		},
 	};
 }
 
@@ -128,5 +140,6 @@ async function fetchLiteLLMUsage(params: UsageFetchParams, ctx: UsageFetchContex
 export const litellmUsageProvider: UsageProvider = {
 	id: "litellm",
 	usesRequestKey: true,
+	requestLimits: litellmRequestLimits,
 	fetchUsage: fetchLiteLLMUsage,
 };
