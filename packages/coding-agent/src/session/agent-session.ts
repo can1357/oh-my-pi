@@ -760,7 +760,6 @@ import {
 import { type AnthropicSlowModeLane, anthropicSlowModeLanes, formatUsageLimitLabel } from "./anthropic-slow-mode";
 import type { UsageLimitState } from "./usage-limit";
 import { limitMatchesActiveAccount, sessionActiveAccount } from "../slash-commands/helpers/active-oauth-account";
-import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
 import { isSubagentCommand, SUBAGENT_COMMAND_OUTPUT_TYPE } from "../slash-commands/subagent-commands";
 import {
@@ -12625,6 +12624,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #tryExecuteSubagentBuiltinCommand(text: string): Promise<boolean> {
 		const parsed = parseSlashCommand(text);
 		if (!parsed) return false;
+		// Intentional latency boundary: keeps the 114-module builtin slash-command registry
+		// (stats dashboard, changelog, lifecycle/session handlers) out of sdk.ts & subagent startup.
+		const { lookupBuiltinSlashCommand } = await import("../slash-commands/builtin-registry");
 		const command = lookupBuiltinSlashCommand(parsed.name);
 		if (!command?.handle) return false;
 		if (!isSubagentCommand(command.name, parsed.args)) return false;
