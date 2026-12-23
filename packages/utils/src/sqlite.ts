@@ -273,10 +273,40 @@ export function snapshotSqliteStore(dbPath: string): { backupPath: string; prese
 	return { backupPath, preserved };
 }
 
+/**
+ * Renames a store and its sidecars, which needs no disk space. The main file goes last, so `to` names
+ * a store only once it is complete. A failed move is undone.
+ */
+export function moveSqliteStore(from: string, to: string): void {
+	const moved: string[] = [];
+	try {
+		for (const suffix of SQLITE_STORE_SUFFIXES) {
+			try {
+				fs.renameSync(`${from}${suffix}`, `${to}${suffix}`);
+				moved.push(suffix);
+			} catch (error) {
+				if (!isEnoent(error) || suffix === "") throw error;
+			}
+		}
+	} catch (error) {
+		for (const suffix of moved) {
+			try {
+				fs.renameSync(`${to}${suffix}`, `${from}${suffix}`);
+			} catch (rollbackError) {
+				logger.error("SQLite store file could not be moved back", {
+					path: `${from}${suffix}`,
+					movedTo: `${to}${suffix}`,
+					error: String(rollbackError),
+				});
+			}
+		}
+		throw error;
+	}
+}
+
 function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined): string {
 	// Closing a failed WAL connection can truncate its WAL. Copy evidence
 	// before closing, and remove originals only after every copy succeeds.
-	const copiedMtime = fs.statSync(dbPath).mtimeMs;
 	const { backupPath, preserved } = snapshotSqliteStore(dbPath);
 	const releases = quarantineReleases.get(corruptHandleKey(dbPath));
 	if (releases) for (const release of releases) release();
@@ -300,7 +330,8 @@ function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined):
 		}
 	} catch (error) {
 		// Closing the last connection can checkpoint a damaged log over the main file: then only the copy is intact.
-		let restored = fs.statSync(dbPath).mtimeMs === copiedMtime;
+		// Its modification time does not tell: a checkpoint right after the copy can leave it the same.
+		let restored = fs.readFileSync(dbPath).equals(fs.readFileSync(backupPath));
 		for (const suffix of removed) {
 			try {
 				fs.copyFileSync(`${backupPath}${suffix}`, `${dbPath}${suffix}`, fs.constants.COPYFILE_EXCL);
@@ -637,6 +668,116 @@ export function openQuarantinedStoreForSalvage(backupPath: string): SalvageSourc
 		cleanup();
 		throw error;
 	}
+}
+
+const WAL_HEADER_BYTES = 32;
+const WAL_FRAME_HEADER_BYTES = 24;
+/** Header of the log index (`-shm`): two copies of 48 bytes, then the checkpoint state. */
+const WAL_INDEX_HEADER_BYTES = 136;
+/** The index is made of 32 KiB blocks, each starting with the page numbers of 4096 frames; the first also holds the header. */
+const WAL_INDEX_BLOCK_BYTES = 32768;
+const WAL_INDEX_BLOCK_FRAMES = 4096;
+
+/** One page version in a write-ahead log; `damaged` when it is not what SQLite wrote there. */
+interface LogFrame {
+	page: number;
+	data: Buffer;
+	damaged: boolean;
+}
+
+function readFileIfPresent(filePath: string): Buffer {
+	try {
+		return fs.readFileSync(filePath);
+	} catch (error) {
+		if (isEnoent(error)) return Buffer.alloc(0);
+		throw error;
+	}
+}
+
+/**
+ * The committed frames of a store's log and the page count they leave the store with. SQLite reads a log
+ * without its index only up to the first damaged frame. The index the last connections left behind also
+ * covers the frames after it, and names the page of a frame whose header is damaged.
+ */
+function readLogFrames(dbPath: string, pageSize: number): { frames: LogFrame[]; pageCount: number } {
+	const wal = readFileIfPresent(`${dbPath}-wal`);
+	if (wal.length < WAL_HEADER_BYTES || wal.readUInt32BE(8) !== pageSize) return { frames: [], pageCount: 0 };
+	const index = readFileIfPresent(`${dbPath}-shm`);
+	const salts = wal.subarray(16, 24);
+	const indexed =
+		index.length >= WAL_INDEX_HEADER_BYTES &&
+		index.subarray(0, 48).equals(index.subarray(48, 96)) &&
+		index.subarray(32, 40).equals(salts);
+	const frameBytes = WAL_FRAME_HEADER_BYTES + pageSize;
+	const stored = Math.floor((wal.length - WAL_HEADER_BYTES) / frameBytes);
+	const committed = indexed ? index.readUInt32LE(16) : stored;
+	// Checksums chain: each starts from the one stored in the frame before it.
+	const littleEndian = (wal[3]! & 1) === 0;
+	const words = new DataView(wal.buffer, wal.byteOffset, wal.length);
+	let sum0 = wal.readUInt32BE(24);
+	let sum1 = wal.readUInt32BE(28);
+	const add = (from: number, to: number): void => {
+		for (let at = from; at < to; at += 8) {
+			sum0 = (sum0 + words.getUint32(at, littleEndian) + sum1) >>> 0;
+			sum1 = (sum1 + words.getUint32(at + 4, littleEndian) + sum0) >>> 0;
+		}
+	};
+	const frames: LogFrame[] = [];
+	// Frames and page count as of the last commit seen.
+	let commit = { frames: 0, pageCount: 0 };
+	for (let n = 0; n < Math.min(stored, committed); n++) {
+		const at = WAL_HEADER_BYTES + n * frameBytes;
+		const data = wal.subarray(at + WAL_FRAME_HEADER_BYTES, at + frameBytes);
+		add(at, at + 8);
+		add(at + WAL_FRAME_HEADER_BYTES, at + frameBytes);
+		const stored0 = wal.readUInt32BE(at + 16);
+		const stored1 = wal.readUInt32BE(at + 20);
+		const damaged = sum0 !== stored0 || sum1 !== stored1 || !wal.subarray(at + 8, at + 16).equals(salts);
+		if (damaged && !indexed) break;
+		sum0 = stored0;
+		sum1 = stored1;
+		const slot = n + WAL_INDEX_HEADER_BYTES / 4;
+		const page = indexed
+			? index.readUInt32LE(
+					Math.floor(slot / WAL_INDEX_BLOCK_FRAMES) * WAL_INDEX_BLOCK_BYTES + (slot % WAL_INDEX_BLOCK_FRAMES) * 4,
+				)
+			: wal.readUInt32BE(at);
+		frames.push({ page, data, damaged });
+		const pageCount = wal.readUInt32BE(at + 4);
+		if (!damaged && pageCount > 0) commit = { frames: frames.length, pageCount };
+	}
+	if (indexed && frames.length === committed) commit = { frames: committed, pageCount: index.readUInt32LE(20) };
+	return { frames: frames.slice(0, commit.frames), pageCount: commit.pageCount };
+}
+
+/**
+ * The versions of a store that its files hold, newest first, each opened by its function: with the
+ * whole log, damaged frames included, as the connections that wrote it saw the store; without the damaged
+ * frames; and without the log. Versions that cannot differ are left out. The files are only read, so a
+ * store no connection has opened since it was set aside keeps the log index this needs.
+ */
+export function sqliteStoreVersions(dbPath: string): Array<() => Database> {
+	const main = fs.readFileSync(dbPath);
+	const encodedPageSize = main.length >= 100 ? main.readUInt16BE(16) : 0;
+	const pageSize = encodedPageSize === 1 ? 65536 : encodedPageSize;
+	const { frames, pageCount } = readLogFrames(dbPath, pageSize);
+	const open = (applied: LogFrame[]): Database => {
+		// In memory, as the damaged log cannot be read through a connection.
+		const image = Buffer.alloc(applied.length > 0 ? pageCount * pageSize : main.length);
+		main.copy(image);
+		for (const { page, data } of applied) {
+			if (page > 0 && page <= pageCount) data.copy(image, (page - 1) * pageSize);
+		}
+		// An image has no log: mark it as a rollback-journal database, or SQLite refuses to read it.
+		image.fill(1, 18, 20);
+		return Database.deserialize(image, true);
+	};
+	// SQLite reads a store without a log the same way from its file, which needs no copy in memory.
+	if (frames.length === 0) return [() => new Database(dbPath, { readonly: true })];
+	const versions = [() => open(frames)];
+	if (frames.some(frame => frame.damaged)) versions.push(() => open(frames.filter(frame => !frame.damaged)));
+	versions.push(() => open([]));
+	return versions;
 }
 
 /** Damaged regions one {@link readSalvageableRows} scan skips before abandoning the rest of the table. */
