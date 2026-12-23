@@ -1,8 +1,12 @@
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, ToolCall } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -74,7 +78,43 @@ function lastAgentMessage(session: AgentSession): AssistantMessage {
 	return message;
 }
 
-type StartOptions = Pick<AgentOptions, "getToolChoice" | "convertToLlm"> & {
+/** A reply that streams `block` (if any), then hangs until the user interrupts it. */
+function hangingReply(
+	block: "text" | "toolCall" | undefined,
+	signal: AbortSignal | undefined,
+	started: () => void,
+): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	const partial = assistant({ stopReason: "stop" });
+	stream.push({ type: "start", partial });
+	if (block === "text") {
+		partial.content.push({ type: "text", text: "DISCARDED" });
+		stream.push({ type: "text_start", contentIndex: 0, partial });
+		stream.push({ type: "text_delta", contentIndex: 0, delta: "DISCARDED", partial });
+	} else if (block === "toolCall") {
+		const toolCall: ToolCall = { type: "toolCall", id: "cut_call", name: "probe", arguments: { value: "DISCARDED" } };
+		partial.content.push(toolCall);
+		stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+		stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial });
+	}
+	signal?.addEventListener(
+		"abort",
+		() => stream.push({ type: "error", reason: "aborted", error: { ...partial, stopReason: "aborted" } }),
+		{ once: true },
+	);
+	started();
+	return stream;
+}
+
+/** What a request carries, without per-load bookkeeping. */
+const wire = (messages: AgentMessage[]) =>
+	convertToLlm(messages).map((message: Message) => ({
+		role: message.role,
+		content: message.content,
+		...(message.role === "toolResult" ? { toolCallId: message.toolCallId } : {}),
+	}));
+
+type StartOptions = Pick<AgentOptions, "getToolChoice" | "convertToLlm" | "streamFn"> & {
 	tools?: AgentTool[];
 	messages?: AgentMessage[];
 	sessionManager?: SessionManager;
@@ -416,6 +456,149 @@ describe("AgentSession manual retry", () => {
 		expect(lastAgentMessage(session).content).toContainEqual({
 			type: "text",
 			text: "recovered after session reopen",
+		});
+	});
+
+	describe("a user-interrupted reply that /retry discarded stays discarded after reopening", () => {
+		const tempDirs: string[] = [];
+
+		afterEach(async () => {
+			for (const dir of tempDirs.splice(0)) await fs.rm(dir, { recursive: true, force: true });
+		});
+
+		type Step = MockResponse | "text" | "toolCall" | "silent";
+
+		/** A file-backed session whose model calls follow `steps`; hanging steps wait for Esc. */
+		async function startScripted(steps: Step[]) {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "manual-retry-"));
+			tempDirs.push(dir);
+			const sessionManager = SessionManager.create(dir, dir);
+			const mock = createMockModel();
+			const started: Array<PromiseWithResolvers<void>> = steps.map(() => Promise.withResolvers<void>());
+			let calls = 0;
+			const session = startSession(mock, {
+				sessionManager,
+				convertToLlm,
+				tools: [
+					bareTool("probe", async () => {
+						throw new Error("probe failed");
+					}),
+				],
+				streamFn: (requested, context, options) => {
+					const index = calls++;
+					const step = steps[Math.min(index, steps.length - 1)];
+					if (typeof step === "string") {
+						return hangingReply(step === "silent" ? undefined : step, options?.signal, () =>
+							started[index]?.resolve(),
+						);
+					}
+					mock.push(step);
+					return mock.stream(requested, context, options);
+				},
+			});
+
+			async function escape(index: number, run: Promise<unknown>) {
+				await started[index]!.promise;
+				// Let the loop consume the streamed block before interrupting it.
+				await Bun.sleep(10);
+				await session.abort({ reason: USER_INTERRUPT_LABEL });
+				await run.catch(() => {});
+				await session.waitForIdle();
+			}
+
+			async function reopenedRequest() {
+				await sessionManager.flush();
+				const reopened = await SessionManager.open(sessionManager.getSessionFile()!, dir);
+				const messages = reopened.buildSessionContext().messages;
+				await reopened.close();
+				return wire(messages);
+			}
+
+			return { session, escape, reopenedRequest };
+		}
+
+		function expectDiscarded(rebuilt: ReturnType<typeof wire>, session: AgentSession) {
+			expect(JSON.stringify(rebuilt)).not.toContain("DISCARDED");
+			// Never persisted or never replayed: empty-stop reminders and contentless failed turns.
+			const live = wire(session.agent.state.messages).filter(
+				message => message.role !== "developer" && !(message.role === "assistant" && message.content.length === 0),
+			);
+			expect(rebuilt.filter(message => message.role !== "assistant" || message.content.length > 0)).toEqual(live);
+		}
+
+		it.each([
+			{ ending: "a provider refusal", response: refusal },
+			{
+				ending: "a context overflow",
+				response: { stopReason: "error", errorMessage: "prompt is too long: 300000 tokens > 200000 maximum" },
+			},
+			{
+				ending: "only empty stops",
+				response: { content: [], stopReason: "stop", usage: { output: 0, cacheRead: 100 } },
+			},
+		] satisfies Array<{ ending: string; response: MockResponse }>)(
+			"when the retry ends in $ending",
+			async ({ response }) => {
+				const { session, escape, reopenedRequest } = await startScripted(["text", response]);
+				await escape(0, session.prompt("explain"));
+				expect(JSON.stringify(session.agent.state.messages)).toContain("DISCARDED");
+
+				await expect(session.retry()).resolves.toBe(true);
+				await session.waitForIdle();
+
+				expectDiscarded(await reopenedRequest(), session);
+			},
+		);
+
+		it("when Esc lands right after /retry, before any request", async () => {
+			const { session, escape, reopenedRequest } = await startScripted(["text", "silent"]);
+			await escape(0, session.prompt("explain"));
+
+			await expect(session.retry()).resolves.toBe(true);
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await session.waitForIdle();
+
+			expectDiscarded(await reopenedRequest(), session);
+		});
+
+		it("when a second Esc cuts the retry before any reply", async () => {
+			const { session, escape, reopenedRequest } = await startScripted(["text", "silent"]);
+			await escape(0, session.prompt("explain"));
+
+			await expect(session.retry()).resolves.toBe(true);
+			await escape(1, session.waitForIdle());
+
+			expectDiscarded(await reopenedRequest(), session);
+		});
+
+		it("drops an interrupted tool call together with its result", async () => {
+			const { session, escape, reopenedRequest } = await startScripted(["toolCall", refusal]);
+			await escape(0, session.prompt("run it"));
+			expect(session.agent.state.messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
+
+			const rebuilt = await reopenedRequest();
+			expect(rebuilt.map(message => message.role)).toEqual(["user"]);
+			expectDiscarded(rebuilt, session);
+		});
+
+		it("when a tool replay is interrupted before anything follows", async () => {
+			const { session, escape, reopenedRequest } = await startScripted([
+				{ content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: {} }] },
+				"text",
+			]);
+			await escape(1, session.prompt("run it"));
+
+			await expect(session.retry()).resolves.toBe(true);
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await session.waitForIdle();
+
+			// The file still holds the failed results the replay stripped, so they return paired with their call.
+			const rebuilt = await reopenedRequest();
+			expect(rebuilt.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+			expect(JSON.stringify(rebuilt)).not.toContain("DISCARDED");
 		});
 	});
 
