@@ -104,6 +104,8 @@ import { formatSessionContinuationNotice } from "./modes/persistence-failure";
 import { claimRpcInput } from "./modes/rpc/rpc-input";
 import type { NoticeEvent } from "./modes/rpc/wire/rpc-wire.generated";
 import { CURRENT_SETUP_VERSION } from "./config/setup-version";
+import { hasPendingDefaultChanges } from "./modes/default-changes";
+import { setupWizardAllowed } from "./modes/view-model/setup/wizard";
 import type * as SetupWizardModule from "./modes/setup";
 import { invokeSkillCommandFromText, isKnownSkillCommand, submitCliPrompt } from "./modes/skill-command";
 import {
@@ -760,33 +762,30 @@ async function runInteractiveMode(
 	}
 
 	try {
-		// Cold-launch gate: the setup wizard barrel is heavy, so load it only when setup is stale,
-		// forced, or the startup splash needs its renderer.
+		// Cold-launch gate: the setup wizard barrel is heavy, so load it only when onboarding is stale
+		// or forced, an unacknowledged default change applies, or the startup splash needs its renderer.
 		const storedSetupVersion = cfgSetupVersion.get(settings);
-		const setupWizard: typeof SetupWizardModule | undefined =
-			forceSetupWizard || storedSetupVersion < CURRENT_SETUP_VERSION || showStartupSplash
-				? await import("./modes/setup")
-				: undefined;
 		const setupOptions = {
 			resuming,
 			isTTY: process.stdin.isTTY && process.stdout.isTTY,
 			setupWizardEnabled: cfgStartupSetupWizard.get(settings),
 			force: forceSetupWizard,
 		};
-		const setupScenes = setupWizard
-			? [
-					...(await setupWizard.selectSetupScenes(storedSetupVersion, setupWizard.ALL_SCENES, mode, setupOptions)),
-					...setupWizard.selectDefaultChangeScenes(storedSetupVersion, settings, setupOptions),
-				]
-			: [];
-		// Every newer scene declined to run here: record the version as seen, or every launch
+		const setupAllowed = setupWizardAllowed(setupOptions);
+		const needsOnboarding = forceSetupWizard || (storedSetupVersion < CURRENT_SETUP_VERSION && setupAllowed);
+		const needsDefaultChanges = setupAllowed && hasPendingDefaultChanges(settings);
+		const setupWizard: typeof SetupWizardModule | undefined =
+			needsOnboarding || needsDefaultChanges || showStartupSplash ? await import("./modes/setup") : undefined;
+		const onboardingScenes =
+			setupWizard && needsOnboarding
+				? await setupWizard.selectSetupScenes(storedSetupVersion, setupWizard.ALL_SCENES, mode, setupOptions)
+				: [];
+		const defaultChangeScenes =
+			setupWizard && needsDefaultChanges ? setupWizard.selectDefaultChangeScenes(settings, setupOptions) : [];
+		const setupScenes = [...onboardingScenes, ...defaultChangeScenes];
+		// Every newer onboarding scene declined to run here: record the version as seen, or every launch
 		// would load the wizard only to skip it again.
-		if (
-			setupWizard &&
-			setupScenes.length === 0 &&
-			storedSetupVersion < CURRENT_SETUP_VERSION &&
-			setupWizard.setupWizardAllowed(setupOptions)
-		) {
+		if (setupWizard && onboardingScenes.length === 0 && storedSetupVersion < CURRENT_SETUP_VERSION && setupAllowed) {
 			await setupWizard.markSetupWizardComplete(settings);
 		}
 		const playStartupSplash = showStartupSplash && setupScenes.length === 0;
@@ -830,7 +829,11 @@ async function runInteractiveMode(
 		);
 
 		if (setupWizard && playStartupSplash) await setupWizard.runStartupSplash(mode);
-		if (setupWizard && setupScenes.length > 0) await setupWizard.runSetupWizard(mode, setupScenes);
+		if (setupWizard && setupScenes.length > 0) {
+			await (onboardingScenes.length > 0
+				? setupWizard.runSetupWizard(mode, setupScenes)
+				: setupWizard.runDefaultChangePrompts(mode, defaultChangeScenes));
+		}
 
 		const checkedVersionPromise = versionCheckPromise.catch(() => undefined);
 		try {

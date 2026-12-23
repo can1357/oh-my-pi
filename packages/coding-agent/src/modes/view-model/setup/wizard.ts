@@ -28,8 +28,9 @@ export function setupWizardAllowed(options: SetupSceneSelectionOptions = {}): bo
 	);
 }
 
-/** Control completion persistence and the post-setup welcome animation. */
+/** Control completion persistence, chrome, and the post-setup welcome animation. */
 export interface RunSetupWizardOptions {
 	markComplete?: boolean;
 	playWelcomeIntro?: boolean;
+	chrome?: "onboarding" | "prompt";
 }

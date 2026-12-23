@@ -208,10 +208,10 @@ Changing the default of any setting shown in `/settings` MUST come with an entry
 - Write four short texts for the user, in terms of what they will notice: `about` (what the setting decides), `before` (what omp does under the old default), `now` (what it does under the new one), `why` (why they might want the new default). Read the code behind both values first; NEVER guess from the setting's name or copy its description.
 - `why` names a benefit for the user, not for the implementation. If the new default costs them something, say so in `now`.
 - Keep `about` to one line and the rest short: everything must fit an 80x24 terminal (a test checks).
-- Give it the next setup version no release has, canary included, and raise `CURRENT_SETUP_VERSION` to match.
-- NEVER delete or edit the entry of a released change; append another. Old entries tell omp what users who skipped releases had.
-- Changing a default again before its first change is released: update that entry's texts to the new value. The check cannot see this case.
-- Write `{ unannounced: "<reason>" }` instead of the texts only when asking would be wrong: the old default was unsafe, or its value no longer works.
+- Changed defaults are tracked per setting in `seenDefaults`, NOT through `CURRENT_SETUP_VERSION` — do not bump `CURRENT_SETUP_VERSION` for a default change.
+- NEVER delete or edit the entry of a released change; append another. Old entries let users who skipped releases get accurate copy for their value.
+- Changing a default again before its first change is released: update the unreleased entry's `now`/`why` (or append a second entry if a canary already shipped the intermediate default).
+- Write `{ unannounced: "<reason>" }` instead of the texts only when nobody should be prompted (e.g. a silent or internal change where asking would not make sense).
 - NEVER edit `packages/coding-agent/scripts/setting-defaults.json` to silence the check: it records the last release's defaults, and only the release script updates it.
 
 ## Shell Command Behavior Lives in the Builtins

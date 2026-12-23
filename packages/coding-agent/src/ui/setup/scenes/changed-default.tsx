@@ -11,30 +11,18 @@ import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import "../../styles/setup";
 import type { AnySetting } from "../../../config/registry";
 import type { SubmenuOption } from "../../../config/settings-defs";
+import type { ChangedDefaultCopy } from "../../../modes/default-changes";
 import { ActionButton } from "../../overlays/panels/common";
 import type { ChoiceCardTerm } from "../../styles/setup/changed-default";
 import type { SetupScene } from "../types";
 import css from "./changed-default.css" with { type: "text" };
 import { ChoiceModel, keyLabel } from "./choice";
 
+export type { ChangedDefaultCopy };
+
 installNativeStylesheet("omp-setup-changed-default", css);
 
 type Answer = "new" | "keep";
-
-/**
- * What the question tells the user, beyond the setting's name and values. Each is a sentence or two
- * about what they will notice, not how it works inside.
- */
-export interface ChangedDefaultCopy {
-	/** What the setting decides. */
-	readonly about: string;
-	/** What omp does under the old default: shown to users whose own value is that one. */
-	readonly before: string;
-	/** What omp does under the new one. */
-	readonly now: string;
-	/** Why someone might want the new one. */
-	readonly why: string;
-}
 
 /** The settings panel's entry for a value, when it lists one. */
 function optionOf(setting: AnySetting, value: unknown): SubmenuOption | undefined {
@@ -56,12 +44,13 @@ export function changedDefaultScene(options: {
 	readonly setting: AnySetting;
 	/** The user's own value. */
 	readonly current: unknown;
-	/** The default they last knew. */
+	/** The default being compared against. */
 	readonly previous: unknown;
 	readonly copy: ChangedDefaultCopy;
-	readonly minVersion: number;
-	/** Drop the user's own value, so the setting follows its default. */
+	/** Drop the user's own value so the setting follows its default, and mark the change seen. */
 	readonly useDefault: () => Promise<void>;
+	/** Keep the user's own value and mark the change seen (called on Keep and Escape, never Ctrl+C). */
+	readonly keep?: () => Promise<void>;
 }): SetupScene {
 	const { setting, current, previous, copy } = options;
 	const kept = Bun.deepEquals(current, previous)
@@ -84,13 +73,14 @@ export function changedDefaultScene(options: {
 		subtitle: copy.about,
 		step: name,
 		selectKeys: `${keyLabel("left")}/${keyLabel("right")}`,
-		minVersion: options.minVersion,
+		minVersion: 0,
 		mount(context) {
 			const model = new ChoiceModel<Answer>({
 				context,
 				choices: cards.map(card => ({ value: card.answer, label: card.value, detail: card.detail })),
 				initial: "keep",
-				commit: answer => (answer === "new" ? options.useDefault() : undefined),
+				commit: answer => (answer === "new" ? options.useDefault() : options.keep?.()),
+				skip: () => options.keep?.(),
 			});
 			const onKey = (key: KeyEvent): boolean => {
 				if (key.id !== "left" && key.id !== "right") return model.key(key);

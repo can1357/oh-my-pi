@@ -2,15 +2,22 @@ import { describe, expect, it } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgSetupVersion, cfgSteeringTarget, cfgTuiMotion } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import {
+	cfgSeenDefaults,
+	cfgSetupVersion,
+	cfgSteeringTarget,
+	cfgThemeDark,
+	cfgTuiMotion,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
 	ALL_SCENES,
 	CURRENT_SETUP_VERSION,
 	type DefaultChange,
+	runDefaultChangePrompts,
 	runProviderSetupWizard,
 	runSetupWizard,
-	selectDefaultChangeScenes,
 	runStartupSplash,
+	selectDefaultChangeScenes,
 } from "@oh-my-pi/pi-coding-agent/modes/setup";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { Shell } from "../src/ui/shell/shell";
@@ -238,20 +245,24 @@ describe("the setup page in Tern", () => {
 		expect(events).toEqual(["setModel parity/alpha", "intro"]);
 	});
 
-	it("picks a changed default's card on click, and applies the double-clicked one", async () => {
+	it("presents a changed default without splash, outro, or welcome intro, and applies double-click", async () => {
 		await using ui = await nativeShell();
-		const { ctx, settings } = setupContext(ui.shell);
+		const { ctx, settings, events } = setupContext(ui.shell);
 		cfgSteeringTarget.set(settings, "steer");
 		const change: DefaultChange = {
 			setting: cfgSteeringTarget,
 			previous: "steer",
-			setupVersion: 4,
 			text: { about: "About.", before: "Before.", now: "Now.", why: "Why." },
 		};
-		const scenes = selectDefaultChangeScenes(3, settings, { isTTY: true }, [change]);
-		const done = runSetupWizard(ctx, scenes);
-		ui.type(ENTER);
+		const scenes = selectDefaultChangeScenes(settings, { isTTY: true }, [change]);
+		const done = runDefaultChangePrompts(ctx, scenes);
 		await settle();
+
+		// Opens directly on the scene (no splash) with lightweight header chrome.
+		expect(screen(ui.page())).toEqual(["col:omp.setup.scene"]);
+		expect(byRole(region(ui.page(), "main"), "omp.setup.brand.label")?.p?.spans).toEqual([
+			{ s: "muted", t: "Defaults" },
+		]);
 
 		ui.click("col", "new");
 		await settle();
@@ -260,11 +271,51 @@ describe("the setup page in Tern", () => {
 		expect(settings.globalValue(cfgSteeringTarget)).toBe("steer");
 
 		ui.click("col", "new", "dblclick");
-		await settle();
-		expect(settings.globalValue(cfgSteeringTarget)).toBeUndefined();
-		expect(screen(ui.page())).toEqual(["col:omp.setup.outro"]);
-		ui.type(ENTER);
 		await done;
+		expect(ui.page()).toBeUndefined();
+		expect(settings.globalValue(cfgSteeringTarget)).toBeUndefined();
+		expect(cfgSeenDefaults.get(settings)[cfgSteeringTarget.id]).toBe("aside");
+		expect(cfgSetupVersion.get(settings)).toBe(0);
+		expect(events).toEqual([]);
+	});
+
+	it("aborts changed-default prompts on Ctrl+C without marking unseen prompts as seen", async () => {
+		await using ui = await nativeShell();
+		const { ctx, settings, events } = setupContext(ui.shell);
+		cfgSteeringTarget.set(settings, "steer");
+		cfgThemeDark.set(settings, "nord");
+		const history: DefaultChange[] = [
+			{
+				setting: cfgSteeringTarget,
+				previous: "steer",
+				text: { about: "About steering.", before: "Before.", now: "Now.", why: "Why." },
+			},
+			{
+				setting: cfgThemeDark,
+				previous: "dark",
+				text: { about: "About theme.", before: "Before.", now: "Now.", why: "Why." },
+			},
+		];
+		const scenes = selectDefaultChangeScenes(settings, { isTTY: true }, history);
+		expect(scenes).toHaveLength(2);
+		const done = runDefaultChangePrompts(ctx, scenes);
+		await settle();
+
+		// Confirm scene 1 (Keep) → marks steeringTarget seen and advances to scene 2.
+		ui.type(ENTER);
+		await settle();
+		expect(cfgSeenDefaults.get(settings)[cfgSteeringTarget.id]).toBe("aside");
+		expect(cfgSeenDefaults.get(settings)[cfgThemeDark.id]).toBeUndefined();
+
+		// Abort on scene 2 with Ctrl+C → closes immediately without marking theme.dark seen.
+		ui.type(CTRL_C);
+		await done;
+		expect(ui.page()).toBeUndefined();
+		expect(cfgSeenDefaults.get(settings)[cfgThemeDark.id]).toBeUndefined();
+		expect(selectDefaultChangeScenes(settings, { isTTY: true }, history).map(scene => scene.id)).toEqual([
+			"changed-default-theme.dark",
+		]);
+		expect(events).toEqual([]);
 	});
 
 	it("shows the startup splash on the setup page and ends it with a key", async () => {
