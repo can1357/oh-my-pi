@@ -1210,8 +1210,8 @@ describe("TTSR gate rules", () => {
 				cwd,
 				tools: new Map(),
 				getToolContext: () => ({ settings }) as AgentToolContext,
-				runToolGuard: async (tool, args) => {
-					const { refusal } = await coordinator.gateToolCall({ tool, args, toolCallId: "call-1" });
+				runToolGuard: async call => {
+					const { refusal } = await coordinator.gateToolCall(call);
 					await meanwhile?.();
 					return refusal;
 				},
@@ -1528,6 +1528,41 @@ describe("TTSR gate rules", () => {
 			expect(await gatedWrite(session, args, { fields: { condition: ["^1:one"] } })).toContain("no-write guidance");
 			expect(await gatedWrite(session, args, { fields: { condition: ["^one"] } })).toBe("written");
 			expect(await Bun.file(path.join(cwd, "src/guarded.ts")).text()).toBe("1:one\n2:two\n");
+		});
+
+		it.skipIf(process.platform === "win32").each([
+			["an archive member", "pack.zip:a.ts", ["pack.zip"]],
+			["conflict://*", "conflict://*", ["src/a.ts", "src/b.ts"]],
+		])("[probe-17] tells a command every file a write to %s changes", async (_kind, target, files) => {
+			const session = newSession();
+			for (const file of ["src/a.ts", "src/b.ts"]) {
+				await Bun.write(path.join(cwd, file), "<<<<<<< HEAD\none();\n=======\ntwo();\n>>>>>>> other\n");
+				await new ReadTool(session).execute(`read-${file}`, { path: file });
+			}
+			const tool = new WriteTool(session) as unknown as AgentTool;
+			const rule = gateRule("probed", {
+				scope: ["tool:write"],
+				question: undefined,
+				condition: ["one"],
+				command: "cat >> call.json",
+			});
+			const { coordinator } = setup(
+				[{ ...rule, _source: { ...rule._source, level: "user" } }],
+				failingJudge,
+				Settings.isolated(),
+				[tool],
+				cwd,
+			);
+			const args = { path: target, content: "one();" };
+
+			expect(await coordinator.gateToolCall({ tool, args, toolCallId: "call-1" })).toEqual({ covered: true });
+			// One object: the command ran once, whatever number of files the call changes.
+			expect(await Bun.file(path.join(cwd, "call.json")).json()).toEqual({
+				tool: "write",
+				toolCallId: "call-1",
+				arguments: args,
+				writes: files,
+			});
 		});
 
 		it("[gate-63] judges a write of an archive member on the archive it rewrites", async () => {

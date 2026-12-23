@@ -461,7 +461,7 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 		it("[gate-57] refuses a delegated edit on the parameters the native tool gets", async () => {
 			const result = await runEdit("replace", contentJudge("never").judge, { extension, rule: probeRule(1) });
 
-			expect(await probed()).toEqual({ tool: "edit", toolCallId: "edit-1", arguments: delegated });
+			expect(await probed()).toEqual({ tool: "edit", toolCallId: "edit-1:invoke:1:1", arguments: delegated });
 			expect(await guarded()).toBe(BEFORE);
 			expect(result).toContain("frozen guidance");
 		});
@@ -469,7 +469,7 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 		it("[gate-58] applies a delegated edit on the parameters the native tool gets", async () => {
 			await runEdit("replace", contentJudge("a = 2").judge, { extension, rule: probeRule(0) });
 
-			expect(await probed()).toEqual({ tool: "edit", toolCallId: "edit-1", arguments: delegated });
+			expect(await probed()).toEqual({ tool: "edit", toolCallId: "edit-1:invoke:1:1", arguments: delegated });
 			expect(await guarded()).toBe(AFTER);
 		});
 	});
