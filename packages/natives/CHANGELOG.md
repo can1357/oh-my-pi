@@ -8,6 +8,12 @@
 - Fixed live voice calls hanging on macOS, and ignoring cancel, while the microphone permission prompt is unanswered ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
 - Fixed a live voice call hung up while another microphone open was pending starting capture once that open finished.
 - Fixed the macOS agent cursor appearing over your other windows when the agent works in a window behind them ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
+## [19.8.10] - 2026-12-22
+
+### Fixed
+
+- Fixed a background job that outlives the command that started it sometimes finishing with its last output missing.
+- Fixed an EXIT trap set at the start of a `;` / `&&` command list running before the rest of the list when shell output minimization is on ([#23554](https://github.com/can1357/oh-my-pi/issues/23554), [#23741](https://github.com/can1357/oh-my-pi/pull/23741) by [@woustachemaxd](https://github.com/woustachemaxd)).
 
 ## [19.8.9] - 2026-12-22
 
@@ -2391,17 +2397,4 @@
 
 - Changed the native package loader from CommonJS analyzer-visible assignments to a template-rendered ESM entry point with explicit named exports
 
-## [14.5.13] - 2026-05-01
-
-### Changed
-
-- Stopped overriding `CARGO_TARGET_DIR` with an internal `target/napi-build/...` directory during native builds, so Cargo now uses the default or caller-provided target directory
-- Simplified native build profile suffix formatting without changing `local` and `ci` values
-- Changed the native build output behavior to avoid setting an isolated Cargo target directory automatically
-
-### Removed
-
-- Removed the host Zig CPU contract wrapper (`zig-safe-wrapper.ts`) and its `ZIG`/`PI_NATIVE_REAL_ZIG`/`PI_NATIVE_ZIG_TARGET`/`PI_NATIVE_ZIG_CPU` env handling, since the `zlob` Rust dependency that required Zig is gone
-- Removed the `ci-release-verify-natives` script and its AVX-512 marker scan from the release pipeline
-
-Older entries are archived in [packages/natives/CHANGELOG.md@966d6bc3ec8f](https://github.com/can1357/oh-my-pi/blob/966d6bc3ec8fde8e9f056b6f27f20c6fa1f0c691/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@1d46703e634e](https://github.com/can1357/oh-my-pi/blob/1d46703e634e634afedf5b23247d302022f27837/packages/natives/CHANGELOG.md).
