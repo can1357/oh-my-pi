@@ -420,7 +420,7 @@ import {
 	cfgProseOnlyThinking,
 	cfgTierAdvisor,
 } from "../session/settings";
-import { cfgComposerPredictionModel, cfgCycleOrder, cfgModelRoles } from "../config/model-settings";
+import { cfgCycleOrder, cfgModelRoles } from "../config/model-settings";
 import { showProviderIconsFrom } from "../config/provider-icons";
 import {
 	cfgExtensionAssistantTextRenderers,
@@ -569,7 +569,6 @@ const cfgLiveUiSettings = combine({
 	"recap.enabled": cfgRecapEnabled,
 	"recap.idleSeconds": cfgRecapIdleSeconds,
 	"composer.predictions": cfgComposerPredictions,
-	"composer.predictionModel": cfgComposerPredictionModel,
 	"composer.predictionAlternatives": cfgComposerPredictionAlternatives,
 	"compaction.enabled": cfgCompactionEnabled,
 	"compaction.methodOrder": cfgCompactionMethodOrder,
@@ -3896,7 +3895,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		const composerPrediction = this.#eventController.composerPrediction;
 		if (
 			(any("composer.predictions") && !next["composer.predictions"]) ||
-			any("composer.predictionModel") ||
 			// Alternatives already offered would keep their list until the next turn.
 			(any("composer.predictionAlternatives") &&
 				!next["composer.predictionAlternatives"] &&

@@ -76,6 +76,7 @@ type PredictionContext = Pick<InteractiveModeContext, "settings" | "viewSession"
  */
 export class ComposerPredictionController {
 	readonly #ctx: PredictionContext;
+	readonly #unwatchModel: () => void;
 	/** Overrides `composer.predictionTimeoutMs` for this controller; unset follows the setting live. */
 	readonly #deadlineMs: number | undefined;
 	/** Metrics sink; the global provider when unset. */
@@ -87,8 +88,14 @@ export class ComposerPredictionController {
 
 	constructor(ctx: PredictionContext, options: { deadlineMs?: number; meterProvider?: MeterProvider } = {}) {
 		this.#ctx = ctx;
+		this.#unwatchModel = cfgComposerPredictionModel.listen(ctx.settings, () => this.cancel());
 		this.#deadlineMs = options.deadlineMs;
 		this.#meterProvider = options.meterProvider;
+	}
+
+	dispose(): void {
+		this.#unwatchModel();
+		this.cancel();
 	}
 
 	/** The prediction's alternatives for the conversation as it stands now, most likely first, if one is ready. */

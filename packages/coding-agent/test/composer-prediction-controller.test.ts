@@ -10,6 +10,7 @@ import {
 	MeterProvider,
 	PeriodicExportingMetricReader,
 } from "@opentelemetry/sdk-metrics";
+import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import { ComposerPredictionController } from "@oh-my-pi/pi-coding-agent/modes/controllers/composer-prediction-controller";
@@ -232,6 +233,25 @@ describe("ComposerPredictionController", () => {
 			completion: { offered: true },
 		});
 	});
+	it("cancels a pending request and retires displayed choices when the prediction model changes", async () => {
+		const settings = Settings.isolated({ "composer.predictionModel": "@smol" });
+		const { controller, turns, reply } = harness({ settings });
+		const selector = lookup("composer.predictionModel")!;
+		controller.request();
+		selector.override(settings, "@tiny");
+		await Promise.resolve();
+		expect(turns[0]!.options.signal?.aborted).toBe(true);
+		await reply(0, "stale reply");
+		expect(controller.choices).toBeUndefined();
+		controller.request();
+		await reply(1, "new reply");
+		expect(controller.choices).toEqual(["new reply"]);
+		selector.override(settings, "@smol");
+		await Promise.resolve();
+		expect(controller.choices).toBeUndefined();
+		controller.dispose();
+	});
+
 	it("offers the reply for the conversation it was predicted from", async () => {
 		const { controller, reply, renders } = harness();
 		controller.request();
