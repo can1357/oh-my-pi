@@ -1196,38 +1196,50 @@ describe("update-cli mise shim on PATH", () => {
 	}
 
 	/**
-	 * A mise shim for `omp` first on PATH, a Homebrew `omp` after it. The fake mise
-	 * answers `which omp --plugin` as real mise does whenever the shim file exists,
-	 * whether or not a tool provides omp; run through the shim it execs the Homebrew
-	 * omp, or mise's own once `mise upgrade` has installed one. `installed` is the
-	 * one file mise has installed, relative to its installs directory.
+	 * A mise shim for `omp` first on PATH and, unless `brewOmp` is false, a Homebrew
+	 * `omp` after it. `installed` is the one file mise has installed, relative to its
+	 * installs directory. The fake mise behaves as real mise does: only when the
+	 * installed omp is `active` does `which omp --plugin` name its tool, the shim run
+	 * it and `upgrade` replace it. Otherwise `which` fails, `upgrade` reports
+	 * everything up to date and changes nothing, and the shim runs the next `omp` on
+	 * PATH, if any.
 	 */
-	async function updateThroughShim(installed: string) {
+	async function updateThroughShim(installed: string, { brewOmp = true, active = false } = {}) {
 		const root = await makeTempDir();
-		await writeScript(path.join(root, "mise-data", "installs", installed), "echo installed");
+		const installedFile = path.join(root, "mise-data", "installs", installed);
+		await writeScript(installedFile, "echo omp/1.0.0");
+		const activeFlag = active ? "1" : "";
 		const shims = path.join(root, "mise-data", "shims");
 		const brewBin = path.join(root, "brew", "bin");
 		const keg = path.join(root, "brew", "Cellar", "omp", "1.0.0");
 		const kegOmp = path.join(keg, "bin", "omp");
-		const miseOmp = path.join(root, "mise-omp");
 		const miseCalls = path.join(root, "mise-calls");
 		const brewCalls = path.join(root, "brew-calls");
 		await writeScript(kegOmp, "echo omp/1.0.0");
 		await writeScript(
 			path.join(root, "mise"),
 			`if [ "\${0##*/}" = omp ]; then
-	[ -x "${miseOmp}" ] && exec "${miseOmp}" "$@"
-	exec "${brewBin}/omp" "$@"
+	[ -n "${activeFlag}" ] && exec "${installedFile}" "$@"
+	IFS=:
+	for dir in $PATH; do
+		[ "$dir" != "${shims}" ] && [ -x "$dir/omp" ] && exec "$dir/omp" "$@"
+	done
+	echo 'mise ERROR No version is set for shim: omp' >&2
+	exit 1
 fi
 echo "$*" >> "${miseCalls}"
 case "$*" in
 	"which omp --plugin")
+		[ -n "${activeFlag}" ] && echo github:can1357/oh-my-pi && exit 0
 		echo 'mise ERROR omp is a mise bin however it is not currently active. Use \`mise use\` to activate it in this directory.' >&2
 		exit 1 ;;
 	"upgrade --help") echo --before ;;
 	"upgrade github:can1357/oh-my-pi --bump --before 0s")
-		printf '#!/bin/sh\\necho omp/999.0.0\\n' > "${miseOmp}"
-		/bin/chmod +x "${miseOmp}" ;;
+		if [ -n "${activeFlag}" ]; then
+			printf '#!/bin/sh\\necho omp/999.0.0\\n' > "${installedFile}"
+		else
+			echo 'mise All tools are up to date'
+		fi ;;
 	*) exit 1 ;;
 esac`,
 		);
@@ -1246,7 +1258,7 @@ esac`,
 		await fs.mkdir(path.join(root, "brew", "opt"), { recursive: true });
 		await fs.symlink(path.join(root, "mise"), path.join(shims, "omp"));
 		await fs.symlink(keg, path.join(root, "brew", "opt", "omp"));
-		await fs.symlink(kegOmp, path.join(brewBin, "omp"));
+		if (brewOmp) await fs.symlink(kegOmp, path.join(brewBin, "omp"));
 		process.env.MISE_DATA_DIR = path.join(root, "mise-data");
 		delete process.env.MISE_INSTALLS_DIR;
 		process.env.PI_BUILD_URL = "https://build.test";
@@ -1255,6 +1267,8 @@ esac`,
 		spyOn(console, "error").mockImplementation(() => {});
 		spyOn(cfgUpdateChannel, "get").mockReturnValue("stable");
 		spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(() => Response.json({ version: "999.0.0" })));
+
+		const miseBinary = await Bun.file(path.join(root, "mise")).text();
 
 		const outcome = await updateCli.runUpdateCommand({ force: false, check: false });
 
@@ -1265,6 +1279,7 @@ esac`,
 			mise: await calls(miseCalls),
 			brew: await calls(brewCalls),
 			output: logSpy.mock.calls.map(args => args.join(" ")).join("\n"),
+			miseIntact: (await Bun.file(path.join(shims, "omp")).text()) === miseBinary,
 		};
 	}
 
@@ -1280,13 +1295,35 @@ esac`,
 		},
 	);
 
-	it.skipIf(process.platform === "win32")("stays on mise for a managed omp that is inactive here", async () => {
-		const run = await updateThroughShim("oh-my-pi/1.0.0/bin/omp");
+	it.skipIf(process.platform === "win32")(
+		"updates through Homebrew when the mise omp is installed but inactive",
+		async () => {
+			const run = await updateThroughShim("oh-my-pi/1.0.0/bin/omp");
+
+			expect(run.outcome).toEqual({ kind: "installed", version: "999.0.0" });
+			expect(run.brew).toContain("upgrade can1357/tap/omp");
+			expect(run.mise.filter(call => /^(upgrade|install) (?!--help)/.test(call))).toEqual([]);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")("stays on mise when the mise omp is active", async () => {
+		const run = await updateThroughShim("oh-my-pi/1.0.0/bin/omp", { active: true });
 
 		expect(run.outcome).toEqual({ kind: "installed", version: "999.0.0" });
 		expect(run.mise).toContain("upgrade github:can1357/oh-my-pi --bump --before 0s");
 		expect(run.brew).not.toContain("upgrade can1357/tap/omp");
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"stays on mise, without overwriting it, when no other omp is behind the shim",
+		async () => {
+			const run = await updateThroughShim("oh-my-pi/1.0.0/bin/omp", { brewOmp: false });
+
+			expect(run.mise).toContain("upgrade github:can1357/oh-my-pi --bump --before 0s");
+			expect(run.brew).not.toContain("upgrade can1357/tap/omp");
+			expect(run.miseIntact).toBe(true);
+		},
+	);
 });
 
 describe("update-cli concurrent binary updates", () => {

@@ -278,8 +278,8 @@ async function getMiseBinDirs(tool: string): Promise<string[]> {
  * Name of the mise tool that owns the `omp` launcher at `ompPath`, or
  * `undefined` when mise does not own it. omp can be configured under any tool
  * name (the `oh-my-pi` registry shorthand, `github:`, `npm:`, an alias), so the
- * name comes from mise rather than a fixed list. A shim for an omp that no mise
- * install provides is not owned either: it runs the next `omp` on PATH.
+ * name comes from mise rather than a fixed list. A shim is owned only while a
+ * mise tool providing omp is active; otherwise it runs the next `omp` on PATH.
  */
 async function getMiseTool(ompPath: string): Promise<string | undefined> {
 	if (!$which("mise")) return undefined;
@@ -287,10 +287,7 @@ async function getMiseTool(ompPath: string): Promise<string | undefined> {
 	if (!isShim && !isPathInDirectory(ompPath, getMiseInstallsDir(getMiseDataDir()))) return undefined;
 	const which = await $`mise which ${APP_NAME} --plugin`.quiet().nothrow();
 	const active = which.exitCode === 0 ? which.text().trim() : "";
-	if (isShim) {
-		if (active) return active;
-		return (await isOmpInstalledByMise()) ? MISE_TOOL : undefined;
-	}
+	if (isShim) return active || undefined;
 	// With several tools providing omp, PATH can select a different install than `mise which`.
 	for (const tool of new Set([active, MISE_SHORTHAND, MISE_TOOL])) {
 		if (!tool) continue;
@@ -298,31 +295,6 @@ async function getMiseTool(ompPath: string): Promise<string | undefined> {
 		if (dirs.some(dir => isPathInDirectory(ompPath, dir))) return tool;
 	}
 	return undefined;
-}
-
-/**
- * Whether any mise install holds an `omp`. `mise which` cannot tell: it calls omp
- * a mise bin that is not active whenever the shim file exists, even a leftover one.
- */
-async function isOmpInstalledByMise(): Promise<boolean> {
-	const installs = getMiseInstallsDir(getMiseDataDir());
-	for (const tool of await listDir(installs)) {
-		for (const version of await listDir(path.join(installs, tool))) {
-			const dir = path.join(installs, tool, version);
-			const searchPath = [dir, path.join(dir, "bin")].join(path.delimiter);
-			if ($which(APP_NAME, { PATH: searchPath, cache: WhichCachePolicy.Bypass })) return true;
-		}
-	}
-	return false;
-}
-
-/** Entry names in `dir`; none when it is missing or not a directory. */
-async function listDir(dir: string): Promise<string[]> {
-	try {
-		return await fs.promises.readdir(dir);
-	} catch {
-		return [];
-	}
 }
 
 function isMiseShim(filePath: string): boolean {
@@ -634,7 +606,7 @@ async function resolveUpdateTarget(options: { allowPackageManagers: boolean }): 
 	const homebrewPrefix = await getHomebrewFormulaPrefix();
 	let ompPath = resolveOmpPath();
 	let miseTool = ompPath ? await getMiseTool(ompPath) : undefined;
-	// A shim no mise tool backs forwards to the next omp on PATH: update that one.
+	// A shim with no active mise tool forwards to the next omp on PATH: update that one.
 	// With none, stay on mise; a binary update would overwrite mise through the shim.
 	if (ompPath && !miseTool && $which("mise") && isMiseShim(ompPath)) {
 		const next = $whichAll(APP_NAME).find(candidate => !isMiseShim(candidate));
