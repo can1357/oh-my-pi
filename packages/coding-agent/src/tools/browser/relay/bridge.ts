@@ -121,6 +121,8 @@ class CdpConnection {
 	readonly sessions = new Map<string, SessionRef>();
 	/** Tabs this connection claimed as drive targets (`/cdp?claim=` / `Target.createTarget`). */
 	readonly claims = new Set<string>();
+	/** An opt-out protects all tabs claimed by this worker connection. */
+	preserveForeignFrames = false;
 	/** Real child session id → the session it was announced on; its events and detach go there. */
 	readonly childParents = new Map<string, string>();
 	readonly explicitChildren = new Set<string>();
@@ -1268,8 +1270,9 @@ export class RelayBridge {
 	 * Register a downstream CDP websocket; returns the connection id. `claim` is the target the connecting omp tab
 	 * worker drives (`/cdp?claim=`), claimed before puppeteer sends anything to it.
 	 */
-	cdpConnected(socket: RelaySocket, claim?: string): number {
+	cdpConnected(socket: RelaySocket, claim?: string, preserveForeignFrames = false): number {
 		const conn = new CdpConnection(++this.#connSeq, socket);
+		conn.preserveForeignFrames = preserveForeignFrames;
 		this.#conns.set(conn.id, conn);
 		this.#log("cdp client connected", { conn: conn.id });
 		const parsed = claim ? parseTargetId(claim) : null;
@@ -1593,8 +1596,10 @@ export class RelayBridge {
 		// connect already (`/cdp?claim=`); one of an older version, sharing this relay, claims only here. Never
 		// forwarded — real Chrome rejects the unknown method.
 		if (msg.method === "OMP.claimTarget") {
+			// A page-session claim may strengthen, but never weaken, the connection preference.
+			if (msg.params?.preserveForeignFrames === true) conn.preserveForeignFrames = true;
 			this.#claimTab(conn, tabKey);
-			this.#reply(conn, msg, {});
+			this.#reply(conn, msg, { acknowledged: true });
 			return true;
 		}
 		// Relay-private: what the extension hid in this tab, for the worker driving it.
@@ -1866,6 +1871,22 @@ export class RelayBridge {
 			if (conn.claims.has(tabKey)) return true;
 		}
 		return false;
+	}
+
+	/**
+	 * Whether the extension may empty other extensions' frames in `tabKey` on a refused attach or send: a claimed
+	 * tab sweeps unless a claimant asked the relay to preserve foreign frames (`browser.relayPreserveForeignFrames`),
+	 * whose opt-out wins over a claimant that did not.
+	 */
+	#clearForeignFrames(tabKey: string): boolean {
+		let claimed = false;
+		for (const conn of this.#conns.values()) {
+			if (conn.claims.has(tabKey)) {
+				claimed = true;
+				if (conn.preserveForeignFrames) return false;
+			}
+		}
+		return claimed;
 	}
 
 	/** Tab pseudo-sessions only exist to satisfy puppeteer's Target hierarchy. */
@@ -3254,7 +3275,7 @@ export class RelayBridge {
 			req.op === "attach" || req.op === "send"
 				? {
 						...req,
-						clearForeignFrames: this.#claimed(tabKeyOf(inst.code, req.tabId)),
+						clearForeignFrames: this.#clearForeignFrames(tabKeyOf(inst.code, req.tabId)),
 					}
 				: req;
 		inst.socket.send(JSON.stringify({ t: "rpc", id, ...sent } satisfies RelayToExtMessage));

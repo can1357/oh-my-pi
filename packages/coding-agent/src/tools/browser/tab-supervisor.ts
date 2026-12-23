@@ -60,6 +60,7 @@ import {
 	isMissingPageGlobal,
 	ownsPage,
 	type ReadyInfo,
+	relayWorkerEndpoint,
 	type RunErrorPayload,
 	type RunResultOk,
 	type ScreenshotLimits,
@@ -197,6 +198,8 @@ export interface WorkerTabSession extends TabSessionBase<PuppeteerBrowserHandle>
 	hiddenFrames?: HiddenFrame[];
 	/** The tab was opened with `insecure`; a replacement worker re-applies it. */
 	insecure?: boolean;
+	/** The tab was opened with `preserveForeignFrames`; a replacement worker re-applies it. */
+	preserveForeignFrames?: boolean;
 	/** Where the tab's browser window is on screen, as its worker last located it (macOS, visible browsers). */
 	nativeWindow?: NativeTabWindow;
 }
@@ -279,6 +282,11 @@ export interface AcquireTabOptions {
 	 * branches keep them, and only a relay page outlives them.
 	 */
 	persist?: boolean;
+	/**
+	 * The session set `browser.relayPreserveForeignFrames`: a relay tab's worker asks the relay to leave other
+	 * extensions' frames (a password manager's inline menu) alone instead of emptying them on a refused call.
+	 */
+	preserveForeignFrames?: boolean;
 }
 
 export interface AcquireTabResult {
@@ -962,6 +970,7 @@ async function acquireTabImpl(
 		frozen: false,
 		uploadDir: initPayload.uploadDir,
 		insecure: opts.insecure,
+		preserveForeignFrames: opts.preserveForeignFrames,
 		connectionScoped,
 		openOptions: connectionScoped
 			? {
@@ -2688,8 +2697,12 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 	}
 	return {
 		mode: "attach",
-		browserWSEndpoint:
-			page.kind === "create" ? browserWSEndpoint : adoptEndpoint(browserWSEndpoint, browser, page.targetId),
+		browserWSEndpoint: adoptEndpoint(
+			browserWSEndpoint,
+			browser,
+			page.kind === "create" ? undefined : page.targetId,
+			opts.preserveForeignFrames,
+		),
 		safeDir,
 		uploadDir,
 		page,
@@ -2700,6 +2713,7 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 		downloadsPath: opts.downloadsPath,
 		userAgent: opts.userAgent,
 		insecure: opts.insecure,
+		preserveForeignFrames: opts.preserveForeignFrames,
 		userDriven,
 		relay: browser.kind.kind === "relay",
 		frontTab: frontTabSource(browser.kind),
@@ -2712,11 +2726,14 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
  * connects, before puppeteer sends the tab anything: only in a tab omp drives does the relay's extension empty
  * another extension's frame (a password manager's inline menu) that makes Chrome refuse the debugger.
  */
-function adoptEndpoint(endpoint: string, browser: PuppeteerBrowserHandle, targetId: string): string {
+function adoptEndpoint(
+	endpoint: string,
+	browser: PuppeteerBrowserHandle,
+	targetId?: string,
+	preserveForeignFrames?: boolean,
+): string {
 	if (browser.kind.kind !== "relay") return endpoint;
-	const url = new URL(endpoint);
-	url.searchParams.set("claim", targetId);
-	return url.toString();
+	return relayWorkerEndpoint(endpoint, targetId, preserveForeignFrames);
 }
 
 /**
@@ -3052,7 +3069,7 @@ async function recycleTimedOutWorkerTab(
 		mode: "attach",
 		browserWSEndpoint: tab.connectionScoped
 			? browserWSEndpoint
-			: adoptEndpoint(browserWSEndpoint, tab.browser, tab.targetId),
+			: adoptEndpoint(browserWSEndpoint, tab.browser, tab.targetId, tab.preserveForeignFrames),
 		safeDir: getPuppeteerDir(),
 		uploadDir: tab.uploadDir,
 		page: tab.connectionScoped
@@ -3067,6 +3084,7 @@ async function recycleTimedOutWorkerTab(
 		// Unblock a wedged page (open JS dialog, hung navigation) before adopting it —
 		// otherwise init stalls, times out, and the tab gets force-killed.
 		recover: opts.recover ?? true,
+		preserveForeignFrames: tab.preserveForeignFrames,
 		userDriven: tab.kindTag === "connected" || tab.kindTag === "relay",
 		relay: tab.kindTag === "relay",
 		frontTab: frontTabSource(tab.browser.kind),

@@ -292,6 +292,7 @@ import {
 	type ObservationEntry,
 	isMissingPageGlobal,
 	ownsPage,
+	relayUpgradeRequired,
 	type ReadyInfo,
 	type RunErrorPayload,
 	type RunOutcome,
@@ -2051,6 +2052,8 @@ export class WorkerCore {
 	#uninstallRejectionGuard: () => void;
 	#mode?: WorkerInitPayload["mode"];
 	#ownsPage = false;
+	/** Only relay connections negotiate frame preservation. */
+	#preserveForeignFrames = false;
 	/** The upload route this worker's browser connection takes, and the tab's staging folder. */
 	#uploads?: UploadStaging;
 	#dialogs?: RuntimeDialogController;
@@ -2310,6 +2313,8 @@ export class WorkerCore {
 		try {
 			this.#mode = payload.mode;
 			this.#ownsPage = ownsPage(payload);
+			this.#preserveForeignFrames =
+				payload.mode === "attach" && payload.relay === true && payload.preserveForeignFrames === true;
 			this.#uploads = new UploadStaging(payload.uploadDir);
 			const puppeteer = await loadPuppeteerInWorker(payload.safeDir);
 			registerSemanticQueryHandlers(puppeteer);
@@ -2317,6 +2322,10 @@ export class WorkerCore {
 				browserWSEndpoint: payload.browserWSEndpoint,
 				defaultViewport: null,
 				protocolTimeout: BROWSER_PAGE_PROTOCOL_TIMEOUT_MS,
+			}).catch(error => {
+				// Old relays reject the preserve-only websocket before receiving a claim.
+				if (this.#preserveForeignFrames) throw relayUpgradeRequired();
+				throw error;
 			});
 			// Terminated while it connected: nothing will drop this connection later.
 			if (this.#stopped) {
@@ -2340,6 +2349,8 @@ export class WorkerCore {
 					this.#page = await createTrackedPage(this.#browser, attach, targetId => {
 						this.#transport.send({ type: "page-created", targetId });
 					});
+					// The dedicated endpoint already protected the initial attach.
+					if (this.#preserveForeignFrames) await this.#claimRelayTarget(this.#page);
 				} catch (error) {
 					if (!attach) throw error;
 					throw new ToolError(
@@ -2523,16 +2534,22 @@ export class WorkerCore {
 	 */
 	async #claimRelayTarget(page: Page): Promise<void> {
 		let session: CDPSession | undefined;
+		let result: unknown;
 		try {
 			session = await page.createCDPSession();
 			// Puppeteer's protocol map cannot express the relay-private method; the
 			// send signature is otherwise identical.
-			const raw = session as unknown as { send(method: string): Promise<unknown> };
-			await raw.send("OMP.claimTarget");
+			const raw = session as unknown as { send(method: string, params?: unknown): Promise<unknown> };
+			result = await raw.send("OMP.claimTarget", { preserveForeignFrames: this.#preserveForeignFrames });
 		} catch {
-			// Not the omp relay; nothing to claim.
+			// Non-relay CDP connections have no private claim method.
+			if (this.#preserveForeignFrames) throw relayUpgradeRequired();
+			return;
 		} finally {
 			await session?.detach().catch(() => undefined);
+		}
+		if (this.#preserveForeignFrames && (result as { acknowledged?: boolean } | null)?.acknowledged !== true) {
+			throw relayUpgradeRequired();
 		}
 	}
 
