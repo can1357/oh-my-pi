@@ -450,8 +450,8 @@ export class Reconciler {
 			this.#release(rec);
 		}
 		// Deleting even a nested child clears Tern's settle hint on the whole block, so settles go last;
-		// a block deleted this frame takes none.
-		for (const rec of this.#settles) if (!rec.released) ops.push(["settle", rec.id]);
+		// a block deleted this frame takes none, nor does a moved one that is live again.
+		for (const rec of this.#settles) if (rec.settled && !rec.released) ops.push(["settle", rec.id]);
 		// Deleted ids are free again once their `del` is out.
 		for (const rec of this.#removed) if (rec.released) this.#ids.delete(rec.id);
 		return { ops, blobs: this.#blobs };
@@ -1106,6 +1106,8 @@ export class Reconciler {
 			else if (!stable.has(i)) {
 				kid.parent = rec;
 				this.#ops.push(["move", kid.id, rec.id, before]);
+				// A move clears the terminal's settle hint, and an unsettled block stops eviction at its place.
+				if (kid.settled && this.#env.hasFeature("settle")) this.#settles.push(kid);
 			}
 			before = kid.id;
 		}
