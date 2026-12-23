@@ -1166,7 +1166,7 @@ pub fn kill_process_group(pgid: i32, signal: i32) -> bool {
 	// process group. Doing so terminates the harness along with the targets.
 	// Callers only ever hold pgids of processes they spawned (never the
 	// harness pgid); this catches any future caller that gets that wrong.
-	if pgid <= 0 || is_self_process_group(pgid) {
+	if pgid <= 1 || is_self_process_group(pgid) {
 		return false;
 	}
 	platform_kill_process_group(pgid, signal)
@@ -1490,6 +1490,10 @@ mod tests {
 		assert!(
 			!kill_process_group(0, TERM_SIGNAL),
 			"kill_process_group must reject non-positive pgids",
+		);
+		assert!(
+			!kill_process_group(1, TERM_SIGNAL),
+			"kill_process_group must reject pgid 1 because kill(-1, signal) targets all permitted processes",
 		);
 	}
 
