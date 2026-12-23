@@ -304,6 +304,23 @@ jobs:
          - name: Rustfmt
            run: bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=rustfmt //crates/...
 
+   # The iOS voice backend (crates/voice/src/device/ios.rs) is compiled out of
+   # every target above, so only an iOS build type-checks and lints it and its
+   # tests. No shipped addon targets iOS; this keeps omp-voice building for
+   # apps that embed it there. Needs Xcode's iOS SDK, hence macOS. Non-PR
+   # only, like rust_validate.
+   voice_ios:
+      name: Lint omp-voice for iOS
+      if: github.event_name != 'pull_request'
+      runs-on: macos-15
+      timeout-minutes: 30
+      steps:
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+         - name: Install the rust-toolchain.toml toolchain
+           run: rustup toolchain install
+         - name: Clippy (aarch64-apple-ios)
+           run: cargo clippy --locked --target aarch64-apple-ios -p omp-voice --all-targets --no-deps -- -D warnings
+
    # Provides the linux-x64 addon every downstream TS job installs.
    #
    # PRs never build. They restore the addon main built for the same native
