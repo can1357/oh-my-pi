@@ -186,7 +186,8 @@ export function validateProviderConfiguration(
 ): void {
 	// The order main has always used, so a caller with several errors sees the same first one.
 	validateEndpointType(providerName, config);
-	if (mode === "runtime-register") validateOptionalString(`Provider ${providerName}`, "baseUrl", config.baseUrl);
+	if (mode === "runtime-register")
+		validateOptionalString(`Provider ${providerName}`, "baseUrl", config.baseUrl ?? undefined);
 	if (config.models.length === 0) validateProviderHasSettings(providerName, config, mode);
 	else validateDeclaredModelsRoute(providerName, config, mode);
 	validateDiscoveryApi(providerName, config, mode);
@@ -284,8 +285,6 @@ function validateOptionalString(owner: string, field: string, value: unknown): v
 	if (value !== undefined && typeof value !== "string") throw new Error(`${owner}: "${field}" must be a string`);
 }
 
-const RUNTIME_MODEL_STRING_FIELDS = ["id", "name", "baseUrl", "contextPromotionTarget", "compactionModel"] as const;
-
 function validateDeclaredModel(
 	providerName: string,
 	config: ProviderValidationConfig,
@@ -304,9 +303,13 @@ function validateDeclaredModel(
 		throw new Error(`Provider ${providerName}: model missing "id"`);
 	}
 	if (mode === "runtime-register") {
-		for (const field of RUNTIME_MODEL_STRING_FIELDS) {
-			validateOptionalString(`Provider ${providerName}, model ${modelDef.id}`, field, modelDef[field]);
-		}
+		const owner = `Provider ${providerName}, model ${modelDef.id}`;
+		validateOptionalString(owner, "id", modelDef.id);
+		// A null name or baseUrl falls back like an omitted one; the selectors below have no fallback.
+		validateOptionalString(owner, "name", modelDef.name ?? undefined);
+		validateOptionalString(owner, "baseUrl", modelDef.baseUrl ?? undefined);
+		validateOptionalString(owner, "contextPromotionTarget", modelDef.contextPromotionTarget);
+		validateOptionalString(owner, "compactionModel", modelDef.compactionModel);
 	}
 	const api = modelDef.api ?? providerApi;
 	if (modelDef.kind !== undefined && api !== undefined) {
