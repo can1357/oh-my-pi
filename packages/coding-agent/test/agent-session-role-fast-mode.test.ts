@@ -694,4 +694,21 @@ describe("role model fast mode", () => {
 		const kept: ServiceTierByFamily = { openai: "ultrafast" };
 		expect(withRoleFastTier(kept, codex(["priority", "ultrafast"]), true)).toBe(kept);
 	});
+
+	it("does not run a later Anthropic model fast after a fast role whose model cannot run Fast", async () => {
+		const routed = bundled("openrouter", "anthropic/claude-opus-4.1");
+		modelRegistry.authStorage.keys.setRuntime("openrouter", "test-key");
+		try {
+			const current = createSession({
+				modelRoles: { default: "openai/gpt-5.5", slow: "openrouter/anthropic/claude-opus-4.1" },
+				modelRoleFast: { slow: true },
+			});
+			await current.applyRoleModel({ role: "slow", model: routed, explicitThinkingLevel: false });
+			await current.setModelTemporary(sonnet());
+			expect(current.isFastModeActive()).toBe(false);
+			expect(current.serviceTierByFamily).toEqual({});
+		} finally {
+			modelRegistry.authStorage.keys.removeRuntime("openrouter");
+		}
+	});
 });

@@ -326,9 +326,10 @@ export function nextFastServiceTier(model: Model, tiers: ServiceTierByFamily | u
 /**
  * `tiers` after a role's `modelRoleFast` preference lands on `model`'s family: `true` selects
  * `priority` (a fast tier already set stays when `model` can use it, so an `ultrafast` it does not
- * offer gives way to `priority`; an OpenAI-family model that does not offer `priority` is left
- * alone, as `/fast` refuses it), `false` clears `priority`/`ultrafast`. Returns `tiers` itself when
- * nothing changes.
+ * offer gives way to `priority`), `false` clears `priority`/`ultrafast`. A model `/fast` refuses
+ * leaves a `true` preference unapplied, since the family's tier would only reach a later model: one
+ * that cannot run Fast, or a fast-mode SKU, which runs Fast whatever the tier. Returns `tiers` itself
+ * when nothing changes.
  */
 export function withRoleFastTier(tiers: ServiceTierByFamily, model: Model, fast: boolean): ServiceTierByFamily {
 	const family = serviceTierFamily(model);
@@ -341,6 +342,6 @@ export function withRoleFastTier(tiers: ServiceTierByFamily, model: Model, fast:
 		return next;
 	}
 	if (current === "priority" || (current === "ultrafast" && shouldSendServiceTier(current, model))) return tiers;
-	if (family === "openai" && !shouldSendServiceTier("priority", model)) return tiers;
+	if (!realizesPriorityServiceTier("priority", model)) return tiers;
 	return { ...tiers, [family]: "priority" };
 }
