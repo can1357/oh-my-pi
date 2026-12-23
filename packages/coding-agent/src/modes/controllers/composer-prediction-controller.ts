@@ -1,5 +1,6 @@
 import { type AgentMessage, isExcludedFromContext } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { canCacheTurnEndSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MeterProvider } from "@opentelemetry/api";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -176,7 +177,14 @@ export class ComposerPredictionController {
 		// prediction), and a compaction would rewrite the history the prediction reads: skip the
 		// billed request either way.
 		const model = session.model;
-		if (!model || session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
+		if (
+			!model ||
+			!canCacheTurnEndSideTurn(model) ||
+			session.isStreaming ||
+			session.isCompacting ||
+			this.#ctx.composer.text()
+		)
+			return;
 		const abort = new AbortController();
 		this.#abort = abort;
 		const source: PredictionSource = {
