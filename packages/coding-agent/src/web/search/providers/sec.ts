@@ -125,10 +125,9 @@ function documentUrl(hit: EdgarHit, filer: number): string | undefined {
 	return `${EDGAR_ARCHIVES_URL}/${cik}/${accession}/${document}`;
 }
 
-function toSource(hit: EdgarHit, ciks: readonly string[]): SearchSource | undefined {
+/** The hit as its `filer`-th filer's document. */
+function toSource(hit: EdgarHit, filer: number): SearchSource | undefined {
 	const source = hit._source;
-	// A joint filing lists every filer and is archived under each: present it as the requested one's.
-	const filer = Math.max(0, source?.ciks?.findIndex(cik => ciks.includes(cik)) ?? 0);
 	const url = documentUrl(hit, filer);
 	if (!url || !source) return undefined;
 	const locations = source.biz_locations;
@@ -149,6 +148,26 @@ function toSource(hit: EdgarHit, ciks: readonly string[]): SearchSource | undefi
 		publishedDate: source.file_date ?? undefined,
 		ageSeconds: dateToAgeSeconds(source.file_date),
 	};
+}
+
+/**
+ * The hit as the first filer's whose document `matches` the query's scope: a
+ * joint filing is archived under each of its filers. `ciks`, when not empty,
+ * are the only filers asked for; `matches` compares URL prefixes, so it alone
+ * would take CIK 1318605 for 1318.
+ */
+function toScopedSource(
+	hit: EdgarHit,
+	ciks: readonly string[],
+	matches: (source: SearchSource) => boolean,
+): SearchSource | undefined {
+	const filers = hit._source?.ciks ?? [];
+	for (let filer = 0; filer < filers.length; filer++) {
+		if (ciks.length > 0 && !ciks.includes(filers[filer]!)) continue;
+		const source = toSource(hit, filer);
+		if (source && matches(source)) return source;
+	}
+	return undefined;
 }
 
 /**
@@ -201,11 +220,10 @@ export async function searchSecEdgar(params: SearchParams): Promise<SearchRespon
 	if (!data) throw new SearchProviderError("sec", "SEC EDGAR search returned invalid JSON", 502);
 	if (data.error) throw new SearchProviderError("sec", `SEC EDGAR rejected the query: ${data.error}`, 400);
 	const hits = data.hits?.hits ?? [];
-	const sources = hits.flatMap(hit => toSource(hit, ciks) ?? []);
 	// Scope the page before cutting it to `count`, so hits outside the scope do not
 	// use up the slots. With none inside, the search pipeline reports the miss.
 	const scope = scopeConstraints(parsed);
-	const inScope = scope ? sources.filter(scope.matches) : sources;
+	const inScope = scope ? hits.flatMap(hit => toScopedSource(hit, ciks, scope.matches) ?? []) : [];
 	const total = data.hits?.total;
 	const coversFilings = parsed.sites.length === 0 || parsed.sites.some(site => FILINGS_SITE_PATTERN.test(site));
 	if (scope && inScope.length === 0 && coversFilings && total && total.value > hits.length) {
@@ -215,7 +233,8 @@ export async function searchSecEdgar(params: SearchParams): Promise<SearchRespon
 			204,
 		);
 	}
-	return { provider: "sec", sources: (inScope.length > 0 ? inScope : sources).slice(0, count) };
+	const sources = inScope.length > 0 ? inScope : hits.flatMap(hit => toSource(hit, 0) ?? []);
+	return { provider: "sec", sources: sources.slice(0, count) };
 }
 
 /** Search provider for SEC EDGAR filing text (EDGAR full-text search, no API key). */

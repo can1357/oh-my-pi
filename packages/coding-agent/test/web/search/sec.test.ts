@@ -227,9 +227,20 @@ describe("SEC EDGAR full-text search provider", () => {
 		expect(capture.requests[0]!.url.searchParams.get("ciks")).toBe(ciks);
 	});
 
-	it("links a joint filing under the filer the query is scoped to", async () => {
+	it.each([
+		["one filer", "site:sec.gov/Archives/edgar/data/1318605"],
+		[
+			"another filing of the first filer, and the second filer",
+			"site:sec.gov/Archives/edgar/data/1408356/000156459016021389 site:sec.gov/Archives/edgar/data/1318605",
+		],
+		[
+			"another filing of the first filer, and this filing under the second",
+			"site:sec.gov/Archives/edgar/data/1408356/000156459016021389 site:sec.gov/Archives/edgar/data/1318605/000119312516747978",
+		],
+	])("links a joint filing under the filer whose directory is in scope: %s", async (_name, sites) => {
 		const capture = captureFetch({
 			hits: {
+				total: { value: 473, relation: "eq" },
 				hits: [
 					{
 						_id: "0001193125-16-747978:d273228d425.htm",
@@ -245,9 +256,7 @@ describe("SEC EDGAR full-text search provider", () => {
 			},
 		});
 
-		const result = await searchSecEdgar(
-			makeParams("merger site:sec.gov/Archives/edgar/data/1318605", capture.fetchMock),
-		);
+		const result = await searchSecEdgar(makeParams(`merger ${sites}`, capture.fetchMock));
 
 		expect(result.sources).toMatchObject([
 			{
@@ -255,6 +264,27 @@ describe("SEC EDGAR full-text search provider", () => {
 				url: "https://www.sec.gov/Archives/edgar/data/1318605/000119312516747978/d273228d425.htm",
 				snippet: "Palo Alto, CA",
 			},
+		]);
+	});
+
+	it("does not link a joint filing under a filer whose CIK only starts with the requested one", async () => {
+		const capture = captureFetch({
+			hits: {
+				hits: [
+					{
+						_id: "0000000001-26-000001:merger.htm",
+						_source: { ciks: ["0001318605", "0000001318"], adsh: "0000000001-26-000001", form: "425" },
+					},
+				],
+			},
+		});
+
+		const result = await searchSecEdgar(
+			makeParams("merger site:sec.gov/Archives/edgar/data/1318", capture.fetchMock),
+		);
+
+		expect(result.sources.map(source => source.url)).toEqual([
+			"https://www.sec.gov/Archives/edgar/data/1318/000000000126000001/merger.htm",
 		]);
 	});
 
