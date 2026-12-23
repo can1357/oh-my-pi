@@ -387,10 +387,7 @@ export async function dispatchRpcSkillPrompt(input: {
 	images?: ImageContent[];
 	isCurrent?: () => boolean | Promise<boolean>;
 	/** Lets a loop waiting for its prompt take this skill invocation (see `RpcLoopController.capture`). */
-	loopCapture?: (
-		text: string,
-		start: (onReachedAgent: () => void, giveBack: () => void) => Promise<boolean>,
-	) => Promise<boolean>;
+	loopCapture?: (text: string) => (() => void) | undefined;
 }): Promise<RpcSkillCommandResult | "cancelled" | null> {
 	const invocation = resolveRpcSkillInvocation(input.session, input.message);
 	if (!invocation) return null;
@@ -406,20 +403,18 @@ export async function dispatchRpcSkillPrompt(input: {
 		ticket: input.ticket,
 		startPrompt: onPromptAdmitted => {
 			// A skill prompt always goes to the model, so it reaches the agent when it is admitted.
-			const start = (onReachedAgent?: () => void, giveBack?: () => void) =>
-				runRpcSkillCommand(
-					input.session,
-					invocation,
-					input.streamingBehavior ?? "steer",
-					built,
-					() => {
-						onReachedAgent?.();
-						onPromptAdmitted();
-					},
-					input.images,
-					queued => input.results.queued(input.ticket, queued, giveBack),
-				);
-			return input.loopCapture ? input.loopCapture(input.message, start) : start();
+			return runRpcSkillCommand(
+				input.session,
+				invocation,
+				input.streamingBehavior ?? "steer",
+				built,
+				() => {
+					input.results.onEndedWithoutTurn(input.ticket, input.loopCapture?.(input.message));
+					onPromptAdmitted();
+				},
+				input.images,
+				queued => input.results.queued(input.ticket, queued),
+			);
 		},
 		results: input.results,
 		onError: input.onError,
@@ -2450,7 +2445,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							extensionUserMessageTracker,
 							images,
 							isCurrent,
-							loopCapture: (skillText, start) => loopController.capture(skillText, start),
+							loopCapture: skillText => loopController.capture(skillText),
 						});
 						if (skillResult === "cancelled") return "cancelled";
 						if (skillResult) return "admitted";
@@ -2573,18 +2568,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 										skipFileMentions: true,
 									},
 								)
-							: loopController.capture(text, (onPromptReachedAgent, giveBack) =>
-									session.prompt(text, {
-										images,
-										typedText,
-										streamingBehavior,
-										onPromptAdmitted,
-										onPromptReachedAgent,
-										// A queued prompt the host takes back is no longer the loop prompt.
-										onPromptQueued: queued => promptResults.queued(ticket, queued, giveBack),
-										throwOnDrop: true,
-									}),
-								),
+							: session.prompt(text, {
+									images,
+									typedText,
+									streamingBehavior,
+									onPromptAdmitted,
+									onPromptReachedAgent: () =>
+										promptResults.onEndedWithoutTurn(ticket, loopController.capture(text)),
+									onPromptQueued: queued => promptResults.queued(ticket, queued),
+									throwOnDrop: true,
+								}),
 					results: promptResults,
 					onError: onPromptError(command.id, command.type),
 					extensionUserMessageTracker,

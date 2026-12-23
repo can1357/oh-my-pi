@@ -37,7 +37,7 @@ const asideQueued = async (signal: AbortSignal | undefined): Promise<void> => {
 //   answers once a submission is admitted while it streams.
 // The "setup-" scripts hold the first prompt in turn setup, before its run starts:
 // - "setup-hold": until aborted.
-// - "setup-no-key": until an aside is queued; the prompt then fails for want of an API key.
+// - "setup-no-key": until an aside is queued; that prompt then fails for want of an API key, later ones run.
 // - "setup-until-aside": until an aside is queued; the prompt then runs.
 // - "no-key-after-aside": holds the first prompt's API key lookup, after its setup took pending asides along,
 //   until an aside is queued; that prompt then fails for want of a key.
@@ -98,7 +98,15 @@ if (heldSetup) {
 		return { state: "unknown", accounts: [] };
 	};
 }
-if (script === "setup-no-key") modelRegistry.getApiKey = async () => undefined;
+if (script === "setup-no-key") {
+	const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+	let failed = false;
+	modelRegistry.getApiKey = async (...args) => {
+		if (failed) return getApiKey(...args);
+		failed = true;
+		return undefined;
+	};
+}
 if (script === "no-key-after-aside") {
 	modelRegistry.getApiKey = async () => {
 		await asideQueued(undefined);

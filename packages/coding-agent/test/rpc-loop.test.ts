@@ -371,10 +371,7 @@ describe("RpcLoopController", () => {
 			},
 			begin: async (args, prompt) => {
 				controller.command(args);
-				await controller.capture(prompt, async onReachedAgent => {
-					onReachedAgent();
-					return true;
-				});
+				controller.capture(prompt);
 				controller.observe(agentEnd);
 			},
 		};

@@ -165,31 +165,26 @@ export class RpcLoopController {
 	}
 
 	/**
-	 * Runs a host prompt that can become the loop prompt. A loop waiting for one (just enabled, replaced or paused)
-	 * takes it once it reaches the agent, never for a prompt a local command handled, and waits again if the prompt
-	 * then fails before its turn runs. A running loop keeps its prompt: the host prompt runs once, as typed input
-	 * does in the TUI.
+	 * Offers a host prompt that reached the agent. A loop waiting for one (just enabled, replaced or paused) takes
+	 * it as its loop prompt. A running loop keeps its prompt: the host prompt runs once, as typed input does in the
+	 * TUI. Never call it for a prompt a local command handled.
 	 *
 	 * @param text the prompt text, as the loop will re-send it
-	 * @param start starts the prompt; it calls `onReachedAgent` when the prompt reaches the agent, and `giveBack`
-	 *   when the host takes the prompt back from a queue after that
-	 * @returns the prompt's own result
+	 * @returns gives the prompt back, for a prompt that then ends without a turn; nothing when the loop did not take it
 	 */
-	capture(
-		text: string,
-		start: (onReachedAgent: () => void, giveBack: () => void) => Promise<boolean>,
-	): Promise<boolean> {
-		let undo: (() => void) | undefined;
-		const giveBack = (): void => {
-			undo?.();
-			undo = undefined;
+	capture(text: string): (() => void) | undefined {
+		if (!this.#enabled || this.#prompt !== undefined) return undefined;
+		const paused = this.#paused;
+		this.#setPrompt(text);
+		const generation = this.#generation;
+		return () => {
+			// Only while nothing changed the loop since it took the prompt.
+			if (!this.#enabled || generation !== this.#generation) return;
+			this.#prompt = undefined;
+			this.#paused = paused;
+			this.#invalidate();
+			this.#emit();
 		};
-		return start(() => {
-			undo = this.#capture(text);
-		}, giveBack).catch((error: unknown) => {
-			giveBack();
-			throw error;
-		});
 	}
 
 	/**
@@ -245,27 +240,6 @@ export class RpcLoopController {
 		this.#paused = false;
 		this.#invalidate();
 		this.#emit();
-	}
-
-	/**
-	 * Takes `text` as the loop prompt when the loop waits for one.
-	 *
-	 * @param text the prompt that reached the agent
-	 * @returns how to give it back, or nothing when the loop did not take it
-	 */
-	#capture(text: string): (() => void) | undefined {
-		if (!this.#enabled || this.#prompt !== undefined) return undefined;
-		const paused = this.#paused;
-		this.#setPrompt(text);
-		const generation = this.#generation;
-		return () => {
-			// Only while nothing changed the loop since it took the prompt.
-			if (!this.#enabled || generation !== this.#generation) return;
-			this.#prompt = undefined;
-			this.#paused = paused;
-			this.#invalidate();
-			this.#emit();
-		};
 	}
 
 	#setPrompt(prompt: string): void {

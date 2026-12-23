@@ -436,6 +436,48 @@ describe("RPC queued-message editing", () => {
 			expect((await client.getMessages()).map(message => message.role)).toEqual(["custom", "user", "assistant"]);
 		}, 30_000);
 
+		test.each([
+			["another prompt's failed setup recorded", "setup-no-key"],
+			["clear_context dropped", "fail-on-aside"],
+		] as const)(
+			"a waiting loop gives back an aside that %s, and takes the next prompt",
+			async (_label, script) => {
+				client = createClient(script);
+				await client.start();
+				const failed = Promise.withResolvers<void>();
+				client.onEvent(event => {
+					if (event.type === "turn_end") failed.resolve();
+				});
+				const loops: unknown[] = [];
+				const ended = Promise.withResolvers<void>();
+				client.onLoopUpdated(loop => {
+					loops.push(loop?.state ?? null);
+					if (loop === null) ended.resolve();
+				});
+				await client.promptAndWait("/loop 1");
+				await client.prompt("check the build", undefined, undefined, supervisor);
+				const result = await promptResultOf(async () => {
+					const id = await client.prompt("task", undefined, "aside");
+					if (script === "fail-on-aside") {
+						await withTimeout(failed.promise, 10_000, "The first turn never failed");
+						// Still inside the idle delivery window, so no wake turn has taken the aside yet.
+						await client.clearContext();
+					}
+					return id;
+				});
+				expect(result).toMatchObject({ agentInvoked: true, status: "aborted" });
+				expect((await client.getState()).loop).toMatchObject({ state: "waiting" });
+				expect(loops).toEqual(["waiting", "running", "waiting"]);
+
+				await client.prompt("other");
+				await withTimeout(ended.promise, 10_000, "The loop never ended");
+				await client.waitForSettled(10_000);
+				const recorded = script === "setup-no-key" ? ["task"] : [];
+				expect(userTexts(await client.getMessages())).toEqual(turns(...recorded, "other", "other"));
+			},
+			30_000,
+		);
+
 		test("on an idle session it starts a turn with that agent's message and never runs it as a command", async () => {
 			await client.start();
 			const result = await promptResultOf(() =>
