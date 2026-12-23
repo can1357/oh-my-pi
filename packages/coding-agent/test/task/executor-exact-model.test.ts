@@ -343,6 +343,41 @@ describe("per-call runtime fallbacks", () => {
 		}
 	});
 
+	it.each([
+		{ label: "the selector's level", perCallModel: "mock/failing:high", key: "mock/failing:high", walks: true },
+		{
+			label: "the caller's effort",
+			perCallModel: "mock/failing",
+			effort: "hi",
+			key: "mock/failing:high",
+			walks: true,
+		},
+		{ label: "another level", perCallModel: "mock/failing:low", key: "mock/failing:high", walks: false },
+	] as const)(
+		"matches an effort-qualified chain key against $label",
+		async ({ perCallModel, key, walks, ...rest }) => {
+			const primary = Object.assign(
+				createMockModel({ id: "failing", reasoning: true, handler: () => ({ throw: OVERLOADED }) }),
+				{ thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] } satisfies ThinkingConfig },
+			);
+			const fallback = backup();
+			const result = await runWorker({
+				model: primary,
+				extraModels: [fallback],
+				perCallModel,
+				effort: "effort" in rest ? rest.effort : undefined,
+				settings: fallbackSettings(primary, {
+					"task.maxEffort": "high",
+					"task.perCallModelFallbacks": "runtime",
+					"retry.fallbackChains": { [key]: ["mock/backup"] },
+				}),
+			});
+			expect(primary.calls.length).toBeGreaterThan(0);
+			expect(fallback.calls.length > 0).toBe(walks);
+			expect(result.exitCode === 0).toBe(walks);
+		},
+	);
+
 	it("never adopts the main loop's default chain", async () => {
 		const primary = failing();
 		const fallback = backup();

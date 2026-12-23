@@ -430,7 +430,8 @@ function resolveSubagentInheritedRetryFallbackChain(
 
 /**
  * The chain a per-call `model` worker owns: the `retry.fallbackChains` entry the operator keyed
- * to its exact model (a model key, a provider wildcard, or a role assigned that model). The
+ * to its exact model (a model key, whose `:level` must match the effort the spawn sets, a
+ * provider wildcard, or a role assigned that model). The
  * catch-all `default` chain belongs to the main loop and is never adopted for another model.
  * Every entry is still held to the per-call grants when the worker walks it.
  */
@@ -438,6 +439,7 @@ function resolvePerCallRetryFallbackChain(
 	settings: Settings,
 	modelRegistry: ModelRegistry,
 	model: Model,
+	thinkingLevel: ConfiguredThinkingLevel | undefined,
 ): string[] | undefined {
 	// A nested worker inherits its parent's synthetic `subagent:<id>` role; that chain is the parent's
 	// (possibly the expanded `default`), never one the operator keyed to this model.
@@ -447,7 +449,7 @@ function resolvePerCallRetryFallbackChain(
 	}
 	const key = resolveRetryFallbackChainKey(
 		{ chains, getModelRole: role => settings.getModelRole(role), modelLookup: modelRegistry },
-		formatModelStringWithRouting(model),
+		formatModelSelectorValue(formatModelStringWithRouting(model), thinkingLevel),
 		model,
 	);
 	if (key === undefined) return undefined;
@@ -5898,34 +5900,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								resolvedModel,
 								inheritedSubagentServiceTiers(settings, options.parentServiceTier),
 							);
-			// A per-call worker owns only the chain keyed to its exact model, never the parent's or the
-			// default chain; it walks it only under `task.perCallModelFallbacks: runtime`.
-			const ownFallbackChain =
-				options.perCallModelGrants && model
-					? resolvePerCallRetryFallbackChain(subagentSettings, modelRegistry, model)
-					: inheritedRetryFallbackChain;
-			const retryFallbackRole = installSubagentRetryFallbackChain({
-				settings: subagentSettings,
-				id,
-				candidates: resolveSubagentRetryFallbackCandidates(modelPatterns, modelRegistry, subagentSettings).filter(
-					candidate => allowedProvider === undefined || candidate.model.provider === allowedProvider,
-				),
-				inheritedFallbackChain:
-					allowedProvider === undefined
-						? ownFallbackChain
-						: ownFallbackChain?.filter(entry => {
-								const candidate = resolveModelOverride([entry], modelRegistry, subagentSettings).model;
-								return candidate?.provider === allowedProvider;
-							}),
-				model,
-				authFallbackUsed,
-			});
-			if (retryFallbackRole) {
-				logger.debug("Configured subagent runtime model fallback chain", {
-					role: retryFallbackRole,
-					requested: modelPatterns,
-				});
-			}
 			if (model?.contextWindow && model.contextWindow > 0) {
 				progress.contextWindow = model.contextWindow;
 			}
@@ -5981,6 +5955,41 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				parentThinking === ThinkingLevel.Off
 					? ThinkingLevel.Off
 					: (effortLevel ?? (explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel)));
+			// A per-call worker owns only the chain keyed to its exact model, never the parent's or the
+			// default chain; it walks it only under `task.perCallModelFallbacks: runtime`.
+			const ownFallbackChain =
+				options.perCallModelGrants && model
+					? resolvePerCallRetryFallbackChain(
+							subagentSettings,
+							modelRegistry,
+							model,
+							effectiveThinkingLevel === AUTO_THINKING
+								? effectiveThinkingLevel
+								: clampThinkingLevelToCeiling(model, effectiveThinkingLevel, modelEffortCeiling),
+						)
+					: inheritedRetryFallbackChain;
+			const retryFallbackRole = installSubagentRetryFallbackChain({
+				settings: subagentSettings,
+				id,
+				candidates: resolveSubagentRetryFallbackCandidates(modelPatterns, modelRegistry, subagentSettings).filter(
+					candidate => allowedProvider === undefined || candidate.model.provider === allowedProvider,
+				),
+				inheritedFallbackChain:
+					allowedProvider === undefined
+						? ownFallbackChain
+						: ownFallbackChain?.filter(entry => {
+								const candidate = resolveModelOverride([entry], modelRegistry, subagentSettings).model;
+								return candidate?.provider === allowedProvider;
+							}),
+				model,
+				authFallbackUsed,
+			});
+			if (retryFallbackRole) {
+				logger.debug("Configured subagent runtime model fallback chain", {
+					role: retryFallbackRole,
+					requested: modelPatterns,
+				});
+			}
 			resolvedAt = performance.now();
 			const effectiveCwd = worktree ?? cwd;
 			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Before the transcript opens (opening
