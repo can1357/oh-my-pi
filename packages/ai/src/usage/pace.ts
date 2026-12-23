@@ -77,16 +77,6 @@ export function computeUsagePace(limit: UsageLimit, atMs: number): UsagePace | u
 	};
 }
 
-/** Bar fill fractions (0..1): what is used and, when pace is known at `atMs`, the linear expectation. */
-export function dualBarFractions(limit: UsageLimit, atMs: number): { used?: number; expected?: number } {
-	const used = resolveUsedFraction(limit);
-	const pace = computeUsagePace(limit, atMs);
-	return {
-		used: used === undefined ? undefined : Math.min(Math.max(used, 0), 1),
-		expected: pace && pace.expectedUsedPercent / 100,
-	};
-}
-
 /**
  * Pace of a limit from a report fetched at `fetchedAt`, projected at the limit's own sample
  * time (`limit.sampledAt`, else `fetchedAt`); undefined once its window has reset by `nowMs`.

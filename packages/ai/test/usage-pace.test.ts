@@ -1,11 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import {
-	computeUsagePace,
-	dualBarFractions,
-	enrichReportWithPace,
-	type UsageLimit,
-	type UsageWindow,
-} from "@oh-my-pi/pi-ai";
+import { computeUsagePace, enrichReportWithPace, type UsageLimit, type UsageWindow } from "@oh-my-pi/pi-ai";
 
 const HOUR = 3_600_000;
 const WINDOW = 10 * HOUR;
@@ -99,14 +93,6 @@ describe("computeUsagePace", () => {
 	});
 });
 
-describe("dualBarFractions", () => {
-	it("returns the used fill and the expected marker position", () => {
-		const fractions = dualBarFractions(limit(0.5, 2.5 * HOUR), NOW);
-		expect(fractions.used).toBe(0.5);
-		expect(fractions.expected).toBeCloseTo(0.25);
-	});
-});
-
 describe("enrichReportWithPace", () => {
 	it("projects each limit at the report's fetch time without mutating the input", () => {
 		const paced = limit(0.5, 2 * HOUR);
@@ -129,7 +115,6 @@ describe("enrichReportWithPace", () => {
 		const after = enrichReportWithPace({ ...before, fetchedAt: NOW + WINDOW }, NOW + WINDOW);
 
 		expect(after.limits[0]).not.toHaveProperty("pace");
-		expect(dualBarFractions(after.limits[0]!, NOW + WINDOW).expected).toBeUndefined();
 	});
 
 	it("omits pace for a cached sample whose window has reset by now", () => {
