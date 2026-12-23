@@ -3,11 +3,12 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getOverviewStats } from "@oh-my-pi/omp-stats/aggregator";
-import { initDb, insertMessageStats } from "@oh-my-pi/omp-stats/db";
+import { closeDb, initDb, insertMessageStats } from "@oh-my-pi/omp-stats/db";
 import { classifyAgentType } from "@oh-my-pi/omp-stats/parser";
 import { getUsageAttribution } from "@oh-my-pi/omp-stats/rollup";
 import type { AgentType, MessageStats } from "@oh-my-pi/omp-stats/types";
 import { getConfigRootDir, getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
+import { executedStatements } from "./helpers/executed-statements";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
 installStatsTestIsolation("pi-stats-agent-type-");
@@ -119,5 +120,43 @@ describe("agent_type migration backfill", () => {
 		await initDb();
 		const byType = new Map(getUsageAttribution().byAgentType.map(stat => [stat.agentType, stat.totalRequests]));
 		expect(Object.fromEntries(byType)).toEqual({ main: 1, subagent: 1, advisor: 1 });
+	});
+
+	// If this regresses, the first open after the upgrade rewrites a large store one statement per transcript.
+	it("reclassifies every transcript of a large store, a batch of transcripts per statement", async () => {
+		const database = await initDb();
+		const insert = database.prepare(`
+			INSERT INTO messages (
+				session_file, entry_id, folder, model, provider, api, timestamp, duration, ttft, stop_reason,
+				input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, premium_requests,
+				cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total
+			) VALUES (?, ?, '/work/pi', 'claude-sonnet-4.5', 'anthropic', 'anthropic-messages', ?, 1000, 100, 'stop',
+				100, 50, 0, 0, 150, 0, 0.01, 0.02, 0, 0, 0.03)
+		`);
+		const subagents = Array.from({ length: 600 }, (_, index) => path.join(session(), `Agent${index}.jsonl`));
+		const files = [
+			path.join(project(), "1700000000000_abc.jsonl"),
+			path.join(session(), "__advisor.jsonl"),
+			...subagents,
+		];
+		for (const [index, file] of files.entries()) insert.run(file, `e${index}`, Date.now());
+		insert.finalize();
+		database.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('agent_type_v1', 'pending')");
+		closeDb();
+
+		const updates = await executedStatements(/\bUPDATE messages SET agent_type\b/, () => initDb());
+
+		const counts = (await initDb())
+			.query<{ agent_type: string; rows: number }, []>(
+				"SELECT agent_type, COUNT(*) AS rows FROM messages GROUP BY agent_type ORDER BY agent_type",
+			)
+			.all();
+		expect(counts).toEqual([
+			{ agent_type: "advisor", rows: 1 },
+			{ agent_type: "main", rows: 1 },
+			{ agent_type: "subagent", rows: 600 },
+		]);
+		expect(updates.length).toBeGreaterThan(0);
+		expect(updates.length).toBeLessThanOrEqual(files.length / 100);
 	});
 });

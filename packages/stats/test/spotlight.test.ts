@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
-import { closeDb, initDb } from "@oh-my-pi/omp-stats/db";
+import { closeDb, initDb, upsertSpotlightNeeds } from "@oh-my-pi/omp-stats/db";
 import { handleApi, startServer } from "@oh-my-pi/omp-stats/server";
 import type { SpotlightAgentScope, SpotlightDashboardStats } from "@oh-my-pi/omp-stats/shared-types";
 import {
@@ -12,6 +12,7 @@ import {
 } from "@oh-my-pi/omp-stats/spotlight-aggregator";
 import { argumentTokens } from "@oh-my-pi/omp-stats/spotlight-ingest";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
+import { executedStatements } from "./helpers/executed-statements";
 import { type ShapeSpec, SpotlightSessionBuilder } from "./helpers/spotlight-session";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
@@ -915,5 +916,68 @@ describe("Spotlight ingest", () => {
 
 		const stats = await dashboard();
 		expect(stats.sessionList.map(s => s.sessionFile)).toEqual([freshFile]);
+	});
+});
+
+describe("Spotlight needed lines", () => {
+	const need = (sessionFile: string, toolCallId: string, file: string, reread: [number, number][]) => ({
+		sessionFile,
+		toolCallId,
+		file,
+		open: true,
+		reread,
+		edit: [] as [number, number][],
+	});
+
+	// If this regresses, a parse that reports one read's needs twice keeps only the later ones or the later file,
+	// or a fork's copy of the read takes over the parent's needs.
+	it("merges one write's needs of a call into its first file and skips another transcript's copy", async () => {
+		const database = await initDb();
+
+		const changes = upsertSpotlightNeeds([
+			need("/s/parent.jsonl", "call-1", "/repo/a.ts", [[1, 2]]),
+			need("/s/parent.jsonl", "call-1", "/repo/b.ts", [[7, 9]]),
+			need("/s/fork.jsonl", "call-1", "/repo/a.ts", [[20, 30]]),
+		]);
+
+		const rows = database
+			.query<{ session_file: string; file: string; reread: string }, []>(
+				"SELECT session_file, file, reread FROM spotlight_needs",
+			)
+			.all();
+		expect(changes).toBe(2);
+		expect(rows.map(row => [row.session_file, row.file, JSON.parse(row.reread)])).toEqual([
+			[
+				"/s/parent.jsonl",
+				"/repo/a.ts",
+				[
+					[1, 2],
+					[7, 9],
+				],
+			],
+		]);
+	});
+
+	// If this regresses, each sync of a Spotlight session reads every stored needed-lines row once per shaped read.
+	it("looks a parse's calls up through indexes, a batch of calls per statement", async () => {
+		const database = await initDb();
+		const insert = database.prepare(
+			"INSERT INTO spotlight_needs (session_file, tool_call_id, file, open, reread, edit) VALUES (?, ?, '/repo/a.ts', 0, '[]', '[]')",
+		);
+		for (let i = 0; i < 1000; i++) insert.run(`/s/${i % 100}.jsonl`, `stored-${i}`);
+		insert.finalize();
+		const needs = Array.from({ length: 300 }, (_, i) => need("/s/new.jsonl", `call-${i}`, "/repo/a.ts", [[i, i]]));
+
+		const executed = await executedStatements(/\bspotlight_needs\b/, () => upsertSpotlightNeeds(needs));
+
+		const plans = executed.flatMap(({ sql, params }) =>
+			database
+				.query<{ detail: string }, typeof params>(`EXPLAIN QUERY PLAN ${sql}`)
+				.all(...params)
+				.map(row => row.detail),
+		);
+		expect(plans.some(detail => detail.includes("INDEX idx_spotlight_needs_call (tool_call_id=?)"))).toBe(true);
+		expect(plans.filter(detail => /^SCAN (spotlight_needs|stored|other)\b/.test(detail))).toEqual([]);
+		expect(executed.length).toBeLessThanOrEqual(needs.length / 50);
 	});
 });
