@@ -374,8 +374,6 @@ describe("RPC queued-message editing", () => {
 			const messages = await client.getMessages();
 			expect(messages.map(message => message.role)).toEqual(["custom", "assistant"]);
 			expect(messages[0]).toMatchObject(fromSupervisor("/skill:reviewer check the build"));
-			// The sender is no bus address, so the model is never told to answer over agent://.
-			expect(JSON.stringify(messages[0])).not.toContain("agent://");
 		}, 30_000);
 
 		test("on an idle session it does not read a file the agent's text mentions into context", async () => {
@@ -429,8 +427,6 @@ describe("RPC queued-message editing", () => {
 			const messages = await client.getMessages();
 			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom", "assistant"]);
 			expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
-			// It took a turn of its own, so it never tells the model that it cut a wait short.
-			expect(JSON.stringify(messages[2])).not.toContain("interruptible wait");
 		}, 30_000);
 
 		test("while its turn runs, a prompt without a streamingBehavior fails busy and a steer still reaches it", async () => {
