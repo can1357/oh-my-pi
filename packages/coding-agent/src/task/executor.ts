@@ -106,6 +106,7 @@ import {
 	PromptDroppedError,
 	type PromptOptions,
 } from "../session/agent-session";
+import { retryEndRelation } from "../session/agent-session-events";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, HandedOffJob } from "../session/agent-session-types";
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
@@ -2860,11 +2861,13 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress.contextWindow = contextWindow;
 			scheduleProgress(true);
 		};
+		let newestRetrySaga: number | undefined;
 		return session.subscribe(event => {
 			emitSubagentEvent(event);
 			publishAdvisorState(session);
 			publishServingModel();
 			if (event.type === "auto_retry_start") {
+				newestRetrySaga = event.saga;
 				progress.retryState = {
 					attempt: event.attempt,
 					maxAttempts: event.maxAttempts,
@@ -2877,8 +2880,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				return;
 			}
 			if (event.type === "auto_retry_end") {
-				const attempt = progress.retryState?.attempt ?? event.attempt;
-				progress.retryState = undefined;
+				const relation = retryEndRelation(event, newestRetrySaga);
+				// The newer retry's start already replaced this saga's progress, its failure included.
+				if (relation === "older") return;
+				// An end no start named reports its failure and leaves the retry the subagent still runs.
+				const attempt = relation === "own" ? (progress.retryState?.attempt ?? event.attempt) : event.attempt;
+				if (relation === "own") progress.retryState = undefined;
 				if (!event.success) {
 					progress.retryFailure = {
 						attempt,

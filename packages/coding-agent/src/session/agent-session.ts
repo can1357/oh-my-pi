@@ -134,6 +134,8 @@ import {
 	postmortem,
 	prompt,
 	sanitizeText,
+	sleepLong,
+	sleepUntil,
 	Snowflake,
 	stringProperty,
 	toError,
@@ -700,7 +702,7 @@ import {
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import { type RetrySaga, type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -979,6 +981,9 @@ type AgentEndEvent = Extract<AgentEvent, { type: "agent_end" }>;
 /** How a model loop's routing ends it; see {@link AgentSession} `#endLoop`. */
 type LoopEndOptions = { continuing?: boolean };
 
+/** A retry saga a reply took at its `message_end`; `settling` once the success settle owns its end. */
+type AnsweredRetrySaga = { readonly saga: RetrySaga; settling: boolean };
+
 /** A model loop's end, held while its run stays open; see {@link AgentSession} `#endLoop`. */
 interface LoopEnd {
 	readonly event: AgentEndEvent;
@@ -1095,7 +1100,13 @@ type ScheduledAgentContinueOptions = AgentContinueOptions & {
 	source: string;
 	delayMs?: number;
 	generation?: number;
+	/** Admission: checked before the continuation claims the agent, and again after a busy wait. */
 	shouldContinue?: () => boolean;
+	/**
+	 * Dispatch: checked in the same step as each provider call, after any wait since admission. False skips the
+	 * continuation. Unlike `shouldContinue`, it is read while the continuation holds the session in flight.
+	 */
+	shouldDispatch?: () => boolean;
 	onSkip?: (reason: AgentContinueSkipReason) => void;
 	onError?: (error: unknown) => void;
 	/** Messages the continued turn answers, handed to the turn observer (see `#startTurnObservation`). */
@@ -3139,6 +3150,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			forceHeadFold: () => this.forceHeadFold(),
 			resetCurrentResponsesProviderSession: reason => this.#resetCurrentResponsesProviderSession(reason),
 			maybeAutoRedeemReset: activeBlockUnblockAtMs => this.#maybeAutoRedeemReset(activeBlockUnblockAtMs),
+			sleep: (delayMs, signal) => sleepLong(delayMs, signal),
+			sleepUntil: (deadlineMs, signal) => sleepUntil(deadlineMs, signal),
 			runAutoCompaction: (reason, willRetry, options) =>
 				this.#maintenance.runAutoCompaction(reason, willRetry, options),
 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
@@ -6310,9 +6323,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#processAgentEvent = async (event: AgentEvent): Promise<void> => {
+		const reply = event.type === "message_end" && event.message.role === "assistant" ? event.message : undefined;
+		// A reply with output answers the open retry saga. It takes that saga before any await, so a failure that
+		// settles while the reply is still being delivered or saved opens a retry of its own instead of joining it.
+		const answered = reply ? this.#recovery.takeRetrySagaAnsweredBy(reply) : undefined;
+		if (!reply || !answered) return this.#processAgentEventBody(event);
+		const generation = this.#promptGeneration;
+		const answer: AnsweredRetrySaga = { saga: answered, settling: false };
+		try {
+			await this.#processAgentEventBody(event, answer);
+		} finally {
+			// Every exit before the success settle still ends the taken saga: one that did not would publish no
+			// `auto_retry_end` and keep every retry waiter waiting for it.
+			if (!answer.settling) {
+				await this.#recovery.endAnsweredRetrySaga(answered, reply, this.#promptGeneration !== generation);
+			}
+		}
+	};
+
+	#processAgentEventBody = async (event: AgentEvent, answer?: AnsweredRetrySaga): Promise<void> => {
 		const eventPromptGeneration = this.#promptGeneration;
 		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
 		const loopEpoch = this.#runEpoch;
+		// Snapshot before any await too: this loop end settles only the retry saga open when it arrived. While
+		// the handler awaits, another run can start (a job result's run keeps no prompt in flight) and open a newer one.
+		const retrySaga = this.#recovery.retrySaga;
 		let interruptedThinkingMessage: CustomMessage<InterruptedThinkingDetails> | undefined;
 		try {
 			interruptedThinkingMessage = this.#trackAgentEvent(event, eventPromptGeneration);
@@ -6430,7 +6465,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#maintenance.skipPostTurnMaintenanceAssistantTimestamp = assistantMsg.timestamp;
 					this.#skippedPostTurnSpeculationCompletion = speculativeHandoff;
 				}
-				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg);
+				if (answer) answer.settling = true;
+				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg, answer?.saga);
 				// Broker deployments: report this request's burn so the broker can
 				// attribute token usage per install. No-op with a local auth store.
 				this.#modelRegistry.authStorage.usage.observe({
@@ -6679,7 +6715,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// tool_result and corrupts message history. The handler also
 			// schedules its own retry, so a real empty stop never needs the
 			// active-goal threshold pre-empt below.
-			const emptyOutputRecovery = await this.#recovery.handleEmptyAssistantStop(msg);
+			const emptyOutputRecovery = await this.#recovery.handleEmptyAssistantStop(msg, retrySaga);
 			if (emptyOutputRecovery === "continue") {
 				maintenanceRoute("empty-stop-handled");
 				endLoop({ continuing: true });
@@ -6728,7 +6764,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						continuationScheduled: compactionResult.continuationScheduled,
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
 					});
-					this.#recovery.resolveRetry();
+					this.#recovery.resolveRetry(retrySaga);
 					endLoop(compactionResult.continuationScheduled ? { continuing: true } : undefined);
 					return;
 				}
@@ -6758,7 +6794,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// continuations — except TTSR self-repair, which already scheduled a
 			// hidden retry while #ttsrAbortPending is still true.
 			if (msg.stopReason === "aborted") {
-				this.#recovery.resolveRetry();
+				this.#recovery.resolveRetry(retrySaga);
 				this.#recovery.resetPreciseCorrectionCount();
 				this.#resetSessionStopContinuationState();
 				endLoop(ttsrAbortPendingAtAgentEnd ? { continuing: true } : undefined);
@@ -6843,7 +6879,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// persisting one would replay an empty assistant turn on reload.
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 			}
-			this.#recovery.resolveRetry();
+			this.#recovery.resolveRetry(retrySaga);
 
 			if (!checkedCompaction) {
 				maintenanceRoute("bottom-checkCompaction");
@@ -6854,7 +6890,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (compactionResult.automaticContinuationBlocked && AIError.isPayloadRejection(msg)) {
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 			}
-			await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
+			await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult, retrySaga);
 			// Stop-time todo reconciliation only fires at a text-only final stop. A run
 			// that ends still mid-tool-use (deadline hit, context full, etc.) skips the
 			// reminder so we don't pile a follow-up onto an already in-flight turn.
@@ -7056,7 +7092,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			for (;;) {
 				try {
-					if (!this.agent.state.isStreaming) onStart?.();
+					// The same step as the provider call below; the skip reaches `onSkip` as an admission skip does.
+					// Checked before the turn observer as well, so it never starts observing a retry already ended.
+					if (request.options.shouldDispatch && !request.options.shouldDispatch()) {
+						return { status: "skipped", reason: "should-continue-false" };
+					}
+					if (onStart && !this.agent.state.isStreaming) {
+						onStart();
+						// The observer runs caller code, which can cancel the retry: nothing may run between this
+						// check and the provider call.
+						if (request.options.shouldDispatch && !request.options.shouldDispatch()) {
+							return { status: "skipped", reason: "should-continue-false" };
+						}
+					}
 					await this.agent.continue(signal, request.options);
 					return { status: "completed" };
 				} catch (error) {

@@ -114,6 +114,48 @@ describe("EventController run status at turn end", () => {
 		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
 	});
 
+	// Failure mode: a newer retry starts before an older retry's end arrives (a failure that settled while the older
+	// end was still recorded). The older end closes the retry window, so a run end handled before the newer retry ends
+	// reports the run as finished or failed, and a finished one requests a composer prediction, while that retry is
+	// still outstanding.
+	it.each([
+		["a reply that finished", assistant("stop")],
+		["a failure", assistant("error", "overloaded")],
+	])("reports idle for %s while a newer retry is outstanding after an older retry's end", async (_name, reply) => {
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const { controller, emit, settled } = subscribedController();
+		const prediction = vi.spyOn(controller.composerPrediction, "request").mockImplementation(() => {});
+		emit({ type: "auto_retry_start", saga: 1, attempt: 1, maxAttempts: 3, delayMs: 100, errorMessage: "overloaded" });
+		emit({ type: "auto_retry_start", saga: 2, attempt: 1, maxAttempts: 3, delayMs: 100, errorMessage: "overloaded" });
+		emit({ type: "auto_retry_end", saga: 1, success: true, attempt: 1 });
+		emit(agentEnd([reply]));
+		await settled();
+		expect({ status: report.mock.lastCall?.[0], predictions: prediction.mock.calls.length }).toEqual({
+			status: { state: "idle" },
+			predictions: 0,
+		});
+	});
+
+	// Failure mode: an empty-stop cap that capped no retry saga ends while another run's retry is outstanding. Its end,
+	// whose number no start named, closes the retry window, so a run end handled before that retry ends reports the run
+	// as finished or failed, and a finished one requests a composer prediction.
+	it.each([
+		["a reply that finished", assistant("stop")],
+		["a failure", assistant("error", "overloaded")],
+	])("reports idle for %s while a retry is outstanding after an empty-stop cap's end", async (_name, reply) => {
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const { controller, emit, settled } = subscribedController();
+		const prediction = vi.spyOn(controller.composerPrediction, "request").mockImplementation(() => {});
+		emit({ type: "auto_retry_start", saga: 1, attempt: 1, maxAttempts: 3, delayMs: 100, errorMessage: "overloaded" });
+		emit({ type: "auto_retry_end", saga: 2, success: false, attempt: 3, finalError: "empty stop after retry cap" });
+		emit(agentEnd([reply]));
+		await settled();
+		expect({ status: report.mock.lastCall?.[0], predictions: prediction.mock.calls.length }).toEqual({
+			status: { state: "idle" },
+			predictions: 0,
+		});
+	});
+
 	it("does not report an ended run as done when the next run opened before its end was handled (#17307)", async () => {
 		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
 		const { emit, state, settled } = subscribedController();

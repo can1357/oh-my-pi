@@ -1,4 +1,4 @@
-import { afterEach } from "bun:test";
+import { afterEach, vi } from "bun:test";
 import { Agent, type AgentMessage, type AgentOptions, type AgentState, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
@@ -72,12 +72,32 @@ export function useSessionHarness(keys: Record<string, string> = { anthropic: "t
 	const cleanups: Array<() => unknown> = [];
 
 	afterEach(async () => {
-		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-		registry = undefined;
-		auth?.close();
-		auth = undefined;
-		dir?.removeSync();
-		dir = undefined;
+		const pending = cleanups.splice(0).reverse();
+		pending.push(
+			() => {
+				registry = undefined;
+				const closed = auth;
+				auth = undefined;
+				closed?.close();
+			},
+			() => {
+				const removed = dir;
+				dir = undefined;
+				removed?.removeSync();
+			},
+			() => vi.restoreAllMocks(),
+		);
+		// A failing invariant must not leave spies or live sessions in the next test.
+		const errors: unknown[] = [];
+		for (const cleanup of pending) {
+			try {
+				await cleanup();
+			} catch (error) {
+				errors.push(error);
+			}
+		}
+		if (errors.length === 1) throw errors[0];
+		if (errors.length > 1) throw new AggregateError(errors, "Session harness cleanup failed");
 	});
 
 	const getDir = (): TempDir => {
