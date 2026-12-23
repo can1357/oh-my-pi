@@ -4,6 +4,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
 import type { LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
 import type { LiveRoute } from "@oh-my-pi/pi-coding-agent/live/routes";
+import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import { VoiceTransport } from "@oh-my-pi/pi-coding-agent/live/voice-transport";
 import * as natives from "@oh-my-pi/pi-natives";
 
@@ -230,6 +231,41 @@ describe("live.model on Grok Voice", () => {
 				"live.model",
 			);
 			expect(audio.closed).toBe(0);
+		} finally {
+			await controller.stop();
+			await cloud.server.stop(true);
+		}
+	});
+
+	test("switches to GPT-Live and back, one service holding the microphone at a time", async () => {
+		const audio = stubAudio();
+		const cloud = voiceCloud();
+		const webrtc: { provider?: string; open: boolean }[] = [];
+		const spy = vi.spyOn(liveTransport, "LiveTransport") as unknown as {
+			mockImplementation(implementation: (options: liveTransport.LiveTransportOptions) => object): void;
+		};
+		spy.mockImplementation(function (options) {
+			const call = { provider: options.provider, open: false };
+			webrtc.push(call);
+			return {
+				connect: async () => {
+					expect(audio.closed).toBe(audio.opened);
+					call.open = true;
+				},
+				close: async () => void (call.open = false),
+			};
+		});
+		const controller = voiceController();
+		try {
+			await controller.start();
+			await controller.switchModel("openai/gpt-live-1.1");
+			expect(controller.voiceModel).toBe("openai/gpt-live-1.1");
+			expect(webrtc).toEqual([{ provider: "stencil", open: true }]);
+
+			await controller.switchModel("xai/grok-voice-3.0");
+			expect(webrtc[0]?.open).toBe(false);
+			expect(cloud.upgrades).toHaveLength(2);
+			expect([audio.opened, audio.closed]).toEqual([2, 1]);
 		} finally {
 			await controller.stop();
 			await cloud.server.stop(true);

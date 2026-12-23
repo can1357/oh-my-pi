@@ -253,6 +253,7 @@ export function createInputContext<C extends object = object, S extends object =
 		canBranchBtw: vi.fn(() => false),
 		canCopyBtw: vi.fn(() => false),
 		handleBtwCopyKey: vi.fn(async () => true),
+		handleBtwTabKey: vi.fn(() => false),
 		canFollowUpBtw: vi.fn(() => false),
 		handleBtwFollowUpKey: vi.fn(() => true),
 		hasActiveOmfg: vi.fn(() => false),

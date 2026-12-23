@@ -525,6 +525,7 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Merge mode and badge facts the app owns. */
 	setModes(update: Partial<StatusModes>): void {
 		this.#modes.set({ ...this.#modes.peek(), ...update });
+		this.#syncClock();
 	}
 
 	setAutoCompactEnabled(enabled: boolean): void {

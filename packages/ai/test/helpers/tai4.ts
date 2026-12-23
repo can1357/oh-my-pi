@@ -15,17 +15,11 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { sse, textEvents } from "../fixtures/openai-responses-server";
+import { emptyUsage } from "./uai5";
 
 export type WireItem = Record<string, unknown>;
 
-export const ZERO_USAGE: AssistantMessage["usage"] = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
+export const ZERO_USAGE: AssistantMessage["usage"] = emptyUsage();
 
 /** A GPT-5 `openai-responses` model on api.openai.com; `spec` overrides any field. */
 export function responsesModel<TApi extends Api = "openai-responses">(

@@ -382,7 +382,7 @@ describe("sheets Tern draws", () => {
 		expect(mode.shell.overlays.open()).toBe(false);
 	});
 
-	it("mounts the interactive console as the full Console sheet and forwards keys to the program", async () => {
+	it("floats the interactive console at the pane's top and forwards keys to the program", async () => {
 		await using ui = await nativeShell(mode.shell);
 		const input: string[] = [];
 		const kill = vi.fn();
@@ -401,9 +401,11 @@ describe("sheets Tern draws", () => {
 			}));
 		});
 
-		expectLayout(ui, "console", "full", "bottom", "Console");
-		// The screen is fixed to the PTY grid, which leaves the sheet's padding free.
-		expect(ui.node("ansi").p.cols).toBe(mode.shell.size().columns - 8);
+		// Modal: nothing under the card may take the program's keys.
+		expect(sheetOf(ui).props).toMatchObject({ role: "omp.overlay.console", anchor: "top", modal: true });
+		// The card is as wide as the PTY grid, which leaves its margins free.
+		const cols = Math.min(100, mode.shell.size().columns - 8);
+		expect(ui.node("ansi").p).toMatchObject({ cols, min: { w: `${cols}ch` } });
 		expect(ui.node("button", "kill").p).toMatchObject({ title: "Force kill  esc", actions: { click: "kill" } });
 
 		ui.type("y");

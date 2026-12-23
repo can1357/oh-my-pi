@@ -32,7 +32,7 @@ import { OUTPUT_RELEASE_MS, OutputActivity } from "./output-activity";
 import { listHostAudioDevices } from "./devices";
 import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio";
 import { defaultLiveRoute, describeLiveRoute, type HostAudioDevices, type LiveRoute } from "./routes";
-import { STENCIL_LIVE_MODEL } from "./public-protocol";
+import { LIVE_VOICE_MODELS, type LiveVoiceModel } from "./models";
 import {
 	cfgLiveIdleStopMinutes,
 	cfgLiveModel,
@@ -124,6 +124,8 @@ export interface LiveSessionCallbacks {
 	onTerminal(error?: Error): void;
 	/** Reports the media route once the call connects and after each switch or fallback. */
 	onRoute?(route: LiveRoute): void;
+	/** Reports the voice model the call connects on, at its start and on each switch; never for a custom endpoint. */
+	onVoiceModel?(model: LiveVoiceModel): void;
 }
 
 /** Dependencies and presentation callbacks for a live session. */
@@ -231,12 +233,10 @@ export class LiveSessionController {
 	readonly #sdpOffer: string | undefined;
 
 	#transport: LiveCall | undefined;
-	/** Whether the call runs on a voice model whose audio travels over omp's own socket, not WebRTC. */
-	#socketAudio = false;
-	/** The custom server set by `live.endpoint`, resolved at start; unset uses {@link #provider}. */
+	/** The custom server set by `live.endpoint`, resolved at start; unset uses {@link #voiceModel}. */
 	#endpoint: LiveEndpoint | undefined;
-	/** The service running the call without a custom endpoint (`live.provider`), resolved at start. */
-	#provider: LiveProvider | undefined;
+	/** The voice model of a call without a custom endpoint, resolved at start and moved by {@link switchModel}. */
+	#voiceModel: LiveVoiceModel | undefined;
 	readonly #transportAbort = new AbortController();
 	/**
 	 * Aborts a remote viewer's pending `live-offer` when the call stops. (The native peer's own
@@ -253,13 +253,13 @@ export class LiveSessionController {
 	#route: LiveRoute | undefined;
 	/** The remote viewer's media connection token while the route is remote. */
 	#remoteCall: string | undefined;
-	/** A route switch is reconnecting the media. */
-	#switchingRoute = false;
-	/** Rendered live instructions, shared by every Codex call of this session. */
+	/** A route or model switch is reconnecting the media. */
+	#reconnecting = false;
+	/** Rendered live instructions, shared by every server call of this session. */
 	#instructions = "";
-	/** The session's conversation before the call, seeding each of its Codex calls. */
+	/** The session's conversation before the call, seeding each of its server calls. */
 	#priorHistory: LiveTurn[] = [];
-	/** This call's finished voice turns, seeding a route switch's new Codex call. */
+	/** This call's finished voice turns, seeding a switch's new server call. */
 	readonly #callTurns: LiveTurn[] = [];
 	#unsubscribeSession: (() => void) | undefined;
 	#sendChain: Promise<void> = Promise.resolve();
@@ -342,6 +342,11 @@ export class LiveSessionController {
 		return this.#route;
 	}
 
+	/** The voice model the call runs on; undefined until its start resolves it and on a custom endpoint, which picks its own. */
+	get voiceModel(): LiveVoiceModel | undefined {
+		return this.#voiceModel;
+	}
+
 	/** Current realtime call phase. */
 	get phase(): LivePhase {
 		return this.#phase;
@@ -382,9 +387,7 @@ export class LiveSessionController {
 
 		try {
 			this.#endpoint = await resolveLiveEndpoint(this.#session.settings);
-			if (!this.#endpoint) this.#provider = await this.#resolveProvider();
-			this.#socketAudio =
-				this.#provider === "stencil" && cfgLiveModel.get(this.#session.settings) === STENCIL_VOICE_MODEL;
+			if (!this.#endpoint) this.#voiceModel = await this.#resolveVoiceModel();
 			if (this.#socketAudio && (this.#sdpOffer !== undefined || this.#requestedRoute?.kind === "remote")) {
 				throw new Error(HOST_AUDIO_ONLY);
 			}
@@ -392,6 +395,7 @@ export class LiveSessionController {
 				throw this.#failure ?? new Error("The live session stopped while starting.");
 			}
 			this.#assertProviderAllowed();
+			if (this.#voiceModel) this.#callbacks.onVoiceModel?.(this.#voiceModel);
 			this.#unsubscribeSession = this.#session.subscribe(event =>
 				this.#guardEvent(() => this.#handleSessionEvent(event)),
 			);
@@ -458,33 +462,59 @@ export class LiveSessionController {
 	}
 
 	/**
-	 * Moves the call's microphone and speaker to `route`. The media reconnects as a new Codex call
-	 * seeded with the session's earlier conversation and this call's voice turns; requests still
-	 * pending on the old call are retired, their answers reaching the voice as updates.
+	 * Moves the call's microphone and speaker to `route` by {@link #reconnect}ing.
+	 *
+	 * Rejects, the call going on, when the call's model cannot use `route`; a failed reconnect ends the call.
 	 */
 	switchRoute(route: LiveRoute): Promise<void> {
-		return this.#switchRoute(route, "switch");
+		return this.#reconnect({ route }, "switch");
 	}
 
-	async #switchRoute(route: LiveRoute, reason: "switch" | "fallback"): Promise<void> {
+	/**
+	 * Continues the call on voice model `model` (and its service) by {@link #reconnect}ing.
+	 *
+	 * Rejects, the call going on, while the call still connects, on a custom endpoint, or when `model` cannot
+	 * use the call's route or offline mode does not reach it; a failed reconnect ends the call.
+	 */
+	switchModel(model: LiveVoiceModel): Promise<void> {
+		return this.#reconnect({ model }, "switch");
+	}
+
+	/**
+	 * Replaces the media with a new server call on `to`, seeded with the session's earlier conversation and
+	 * this call's voice turns; requests still pending on the old call are retired, their answers reaching the
+	 * voice as updates.
+	 */
+	async #reconnect(to: { route?: LiveRoute; model?: LiveVoiceModel }, reason: "switch" | "fallback"): Promise<void> {
 		if (this.#stopped) return;
 		if (!this.#started || this.#sdpOffer !== undefined) {
 			throw new Error("This live call's audio cannot move: its peer belongs to the caller");
 		}
-		if (this.#socketAudio && route.kind === "remote") throw new Error(HOST_AUDIO_ONLY);
+		if (to.model && this.#endpoint) throw new Error("The server at live.endpoint picks this call's voice model");
+		// The start records the call once its first media is up; until then there is none to replace.
+		if (to.model && !this.#callRecorded) throw new Error("This live call is still connecting");
 		// Sends already queued go out on the old call first; ones queued meanwhile wait for the new one.
 		const previous = this.#sendChain;
+		let replacing = false;
 		const switching = (async () => {
 			await previous;
 			if (this.#stopped) return;
-			this.#switchingRoute = true;
+			const route = to.route ?? this.#route;
+			const model = to.model ?? this.#voiceModel;
+			if (!route) throw new Error("This live call is still connecting");
+			if (model === STENCIL_VOICE_MODEL && route.kind === "remote") throw new Error(HOST_AUDIO_ONLY);
+			this.#assertProviderAllowed(model);
+			replacing = true;
+			this.#reconnecting = true;
 			this.#refreshAudioPhase();
 			const retired = this.#pendingDelegations.splice(0).map(entry => entry.id);
 			this.#answering = undefined;
 			this.#candidate = undefined;
-			logger.info("Live route switching", {
+			logger.info("Live call switching", {
 				from: this.#route ? describeLiveRoute(this.#route) : undefined,
 				to: describeLiveRoute(route),
+				fromModel: this.#voiceModel,
+				toModel: model,
 				reason,
 				retiredDelegations: retired,
 			});
@@ -497,7 +527,12 @@ export class LiveSessionController {
 				RECONNECT_MAX_CHARS,
 				HISTORY_TURN_MAX_CHARS,
 			);
+			if (to.model) {
+				this.#voiceModel = to.model;
+				this.#callbacks.onVoiceModel?.(to.model);
+			}
 			await this.#connectMedia(route, buildLiveInitialItems(turns));
+			this.#voiceInUse = this.#transport?.voice ?? "default";
 			this.#recordRoute(route, reason);
 		})();
 		this.#sendChain = switching.catch(() => {});
@@ -505,10 +540,10 @@ export class LiveSessionController {
 			await switching;
 		} catch (cause) {
 			const error = toError(cause);
-			if (!this.#stopped) this.#reportFailure(error);
+			if (replacing && !this.#stopped) this.#reportFailure(error);
 			throw error;
 		} finally {
-			this.#switchingRoute = false;
+			this.#reconnecting = false;
 			this.#refreshAudioPhase();
 			this.#noteActivity();
 		}
@@ -683,9 +718,8 @@ export class LiveSessionController {
 			return;
 		}
 		// A failed fallback already ended the call with its error.
-		void this.#switchRoute({ kind: "host", ...liveHostDeviceChoice(this.#session.settings) }, "fallback").catch(
-			() => {},
-		);
+		const host: LiveRoute = { kind: "host", ...liveHostDeviceChoice(this.#session.settings) };
+		void this.#reconnect({ route: host }, "fallback").catch(() => {});
 	}
 
 	/** Stops recording, closes the live session, and emits one terminal callback. */
@@ -698,7 +732,7 @@ export class LiveSessionController {
 		this.#stopped = true;
 		this.#connectAbort.abort();
 		if (this.#session.activeVoiceCall === this.#callId) this.#session.activeVoiceCall = undefined;
-		if (this.#phase === "connecting" || this.#switchingRoute || !this.#providerAllowed()) {
+		if (this.#phase === "connecting" || this.#reconnecting || !this.#providerAllowed()) {
 			this.#transportAbort.abort();
 		}
 		this.#outputActivity.dispose();
@@ -986,10 +1020,24 @@ export class LiveSessionController {
 		return await resolveLiveProvider(choice, this.#session.modelRegistry.authStorage);
 	}
 
-	/** The model the call runs: `live.model` on Stencil Cloud; Codex and custom endpoints are recorded as Codex's. */
-	#model(): string {
-		if (this.#socketAudio) return STENCIL_VOICE_MODEL;
-		return this.#provider === "stencil" ? STENCIL_LIVE_MODEL : LIVE_MODEL;
+	/** The voice model the settings pick: Codex's own, or `live.model` on Stencil Cloud. */
+	async #resolveVoiceModel(): Promise<LiveVoiceModel> {
+		return (await this.#resolveProvider()) === "codex" ? LIVE_MODEL : cfgLiveModel.get(this.#session.settings);
+	}
+
+	/** The model the call is recorded under; a custom endpoint's as Codex's. */
+	#model(): LiveVoiceModel {
+		return this.#voiceModel ?? LIVE_MODEL;
+	}
+
+	/** The service running the call; undefined on a custom endpoint. */
+	get #provider(): LiveProvider | undefined {
+		return this.#voiceModel && LIVE_VOICE_MODELS[this.#voiceModel].provider;
+	}
+
+	/** Whether the call runs on a voice model whose audio travels over omp's own socket, not WebRTC. */
+	get #socketAudio(): boolean {
+		return this.#voiceModel === STENCIL_VOICE_MODEL;
 	}
 
 	/** `text` as the appends the call takes: a voice model gets it whole, since each append is billed. */
@@ -998,13 +1046,13 @@ export class LiveSessionController {
 	}
 
 	/** Offline mode reaches only the session's provider, unless `live.endpoint` names the voice server. */
-	#providerAllowed(): boolean {
+	#providerAllowed(model = this.#voiceModel): boolean {
 		if (this.#endpoint || !cfgOffline.get(this.#session.settings)) return true;
-		return this.#provider !== undefined && liveProviderOf(this.#session.model?.provider) === this.#provider;
+		return model !== undefined && liveProviderOf(this.#session.model?.provider) === LIVE_VOICE_MODELS[model].provider;
 	}
 
-	#assertProviderAllowed(): void {
-		if (!this.#providerAllowed()) {
+	#assertProviderAllowed(model = this.#voiceModel): void {
+		if (!this.#providerAllowed(model)) {
 			throw new Error(
 				"Live audio in offline mode requires live.endpoint, or the session provider of the live service: openai-codex for Codex, stencil for Stencil Cloud.",
 			);
@@ -1224,9 +1272,9 @@ export class LiveSessionController {
 		this.#emitTranscript({ role, turn, text: normalized, final });
 	}
 
-	/** Sends `message` on the current call; during a route switch it waits for the new one. */
+	/** Sends `message` on the current call; during a switch it waits for the new one. */
 	#queueSend(message: LiveClientMessage): void {
-		if (this.#stopped || (!this.#transport && !this.#switchingRoute)) return;
+		if (this.#stopped || (!this.#transport && !this.#reconnecting)) return;
 		this.#sendChain = this.#sendChain
 			.then(async () => {
 				const transport = this.#transport;
@@ -1296,8 +1344,8 @@ export class LiveSessionController {
 			this.#armIdleTimer(deadline);
 			return;
 		}
-		// Playback and a route switch always end with a sign of use, which re-arms the timer.
-		if (this.#outputActivity.active || this.#switchingRoute) return;
+		// Playback and a switch always end with a sign of use, which re-arms the timer.
+		if (this.#outputActivity.active || this.#reconnecting) return;
 		// When the call would end: one period after the last sign of use, or later while agent work holds it.
 		let endsAt = deadline;
 		if (
@@ -1328,7 +1376,7 @@ export class LiveSessionController {
 		if (this.#stopped) return;
 		if (this.#muted) {
 			this.#emitPhase("muted");
-		} else if (this.#switchingRoute) {
+		} else if (this.#reconnecting) {
 			this.#emitPhase("connecting");
 		} else if (this.#pendingDelegations.length > 0) {
 			this.#emitPhase("working");

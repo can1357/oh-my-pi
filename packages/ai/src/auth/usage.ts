@@ -448,6 +448,12 @@ export class UsageService implements UsageApi {
 			)?.value;
 			const report = await providerImpl.fetchUsage(params, {
 				fetch: wrapFetchForProxy(this.fetch, params.provider),
+				history: sinceMs => {
+					const accountKey = usageCacheIdentity(request.credential);
+					return this.history({ provider: request.provider, sinceMs }).filter(
+						entry => entry.accountKey === accountKey,
+					);
+				},
 				logger: this.logger,
 				onRateLimit: retryAfter => this.#recordRateLimit(request, retryAfter),
 				...(previousReport ? { previousReport } : {}),
@@ -1214,6 +1220,7 @@ export class UsageService implements UsageApi {
 				this.#usageReportsInFlight.set(overrideKey, shared);
 			}
 			const fetched = await raceSignal(shared, options?.signal, "usage fetch aborted");
+			if (fetched === null) options?.onStoreFetchFailed?.();
 			const reports =
 				fetched && options?.provider !== undefined
 					? fetched.filter(report => report.provider === options.provider)

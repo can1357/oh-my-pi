@@ -80,6 +80,16 @@ provider "moonshot" {
 			cache-write 4.0
 		}
 	}
+	// Official K3.2 Flash rates (5m cache-write tier, omp's default).
+	// https://www.kimi.ai/blog/kimi-k3-2-flash
+	models "kimi-k3.2-flash" {
+		cost-patch {
+			input 0.3
+			output 1.2
+			cache-read 0.006
+			cache-write 0.3
+		}
+	}
 	// The /models roster carries no modality metadata for the named vision/vl
 	// SKUs; the bounded id token is the census signal.
 	models token="vision" {
