@@ -178,7 +178,7 @@ export function SetupWizard(props: SetupWizardProps & { readonly ref?: (model: S
 		if (model.phase().kind === "done") untrack(() => props.onDone());
 	});
 	const footer = (): string =>
-		`${keyLabel(actionKeyId("tui.select.up", "up"))}/${keyLabel(actionKeyId("tui.select.down", "down"))} select · ${keyLabel(actionKeyId("tui.select.confirm", "enter"))} confirm · ${keyLabel(actionKeyId("tui.select.cancel", "escape"))} skip · ${keyLabel("ctrl+c")} exit setup`;
+		`${model.scenes[model.index()]?.selectKeys ?? `${keyLabel(actionKeyId("tui.select.up", "up"))}/${keyLabel(actionKeyId("tui.select.down", "down"))}`} select · ${keyLabel(actionKeyId("tui.select.confirm", "enter"))} confirm · ${keyLabel(actionKeyId("tui.select.cancel", "escape"))} skip · ${keyLabel("ctrl+c")} exit setup`;
 	const onKey = (key: KeyEvent): boolean => {
 		const phase = untrack(model.phase);
 		if (phase.kind === "done") return false;
@@ -269,7 +269,7 @@ function SceneFrame(props: {
 		return {
 			title: current.title,
 			subtitle: current.subtitle || undefined,
-			step: `Setup step ${model.index() + 1} of ${model.scenes.length}`,
+			step: model.scenes.length > 1 ? `Setup step ${model.index() + 1} of ${model.scenes.length}` : "",
 			footer: props.footer(),
 			dissolve: { from: model.dissolveFrom(), ms: model.animate ? DISSOLVE_MS : 0, splashStart: model.start },
 		};
@@ -283,7 +283,7 @@ function SceneFrame(props: {
 					<text key="label" role="omp.setup.brand.label" wrap="none" spans={[{ s: "muted", t: "Setup" }]} />
 				</row>
 				<row key="steps" role="omp.setup.steps" align="center">
-					<For each={() => model.scenes.map((_, index) => index)}>
+					<For each={() => (model.scenes.length > 1 ? model.scenes.map((_, index) => index) : [])}>
 						{index => <StepMark index={index} model={model} />}
 					</For>
 				</row>

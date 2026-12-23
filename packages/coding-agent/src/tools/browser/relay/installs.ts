@@ -19,7 +19,8 @@ import {
 } from "./extension-files";
 import { discoverRelayEndpoints } from "./discovery";
 import { embeddedRelayExtensionBuild } from "./embedded-extension";
-import { refreshRelayNativeHost } from "./native-host-manifest";
+import { isSourceCheckout } from "../../../cli/managed-install";
+import { refreshRelayNativeHost, relayLauncherHeldByAnother } from "./native-host-manifest";
 import { isOlderOmpVersion, type PanelInstall, RELAY_RECHECK_PATH } from "./protocol";
 
 /** Managed extension directory and the last asset version omp wrote there. */
@@ -261,6 +262,11 @@ export async function syncRelayInstalls(options: RelayInstallSyncOptions = {}): 
 	const { registryFile, defaultDir } = resolveLocations(options);
 	const initial = await readRelayInstallRegistry(registryFile);
 	if (initial.installs.length === 0 && !(await Bun.file(path.join(defaultDir, "manifest.json")).exists())) return [];
+	// A source checkout is often temporary: merely starting omp from one must not point Chrome at it, or
+	// removing the checkout breaks the relay. `omp browser-relay install` or `sync` still hands it over.
+	if (mode === "startup" && isSourceCheckout() && (await relayLauncherHeldByAnother(path.dirname(registryFile)))) {
+		return [];
+	}
 	// Loaded at most once per sync, on the first folder written, and released when the sync returns.
 	let bundle: Promise<RelayExtensionBundle> | undefined;
 	const load = (): Promise<RelayExtensionBundle> => (bundle ??= loadRelayExtension());

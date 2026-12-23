@@ -56,6 +56,29 @@ async function startRelay() {
 }
 
 describe("browser relay install registry", () => {
+	it("leaves another omp's launcher alone on a checkout's startup, until that omp is gone or asked to sync", async () => {
+		await install("extension");
+		const dir = path.dirname(registryFile);
+		const other = home.join("other omp's", "cli.ts");
+		await Bun.write(other, "");
+		const [manifest] = await writeRelayNativeHost([], { dir, home: home.path(), command: [process.execPath, other] });
+		expect(manifest).toBeDefined();
+		const launcher = path.join(dir, process.platform === "win32" ? "native-host.cmd" : "native-host");
+		const original = await Bun.file(launcher).text();
+
+		expect(await syncRelayInstalls({ registryFile, mode: "startup" })).toEqual([]);
+		expect(await Bun.file(launcher).text()).toBe(original);
+
+		await fs.rm(other);
+		expect(await syncRelayInstalls({ registryFile, mode: "startup" })).not.toEqual([]);
+		expect(await Bun.file(launcher).text()).not.toBe(original);
+
+		await Bun.write(other, "");
+		await writeRelayNativeHost([], { dir, home: home.path(), command: [process.execPath, other] });
+		await syncRelayInstalls({ registryFile });
+		expect(await Bun.file(launcher).text()).not.toBe(original);
+	});
+
 	it("discovers a relay only when changed install files need a reload", async () => {
 		const defaultDir = home.join("extension");
 		const registry = spyOn(utils, "getBrowserRelayInstallRegistryFile").mockReturnValue(registryFile);

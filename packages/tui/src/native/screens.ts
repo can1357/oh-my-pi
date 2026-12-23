@@ -206,6 +206,11 @@ export class NativeSurfaces {
 		this.#screen?.backend.redescribe(node);
 	}
 
+	/** Describe again the evicted blocks of the inline surface (see {@link Host.restoreEvicted}). */
+	restoreEvicted(): void {
+		this.#inline.restoreEvicted();
+	}
+
 	/** Send what changed on every open surface now instead of at its frame timer (see {@link Host.presentNow}). */
 	flush(): void {
 		this.#inline.flush();

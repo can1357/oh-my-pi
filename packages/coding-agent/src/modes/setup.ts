@@ -43,6 +43,7 @@ import {
 } from "./view-model/setup/wizard";
 
 export type { SetupScene } from "../ui/setup/types";
+export * from "./default-changes";
 export { ALL_SCENES, CURRENT_SETUP_VERSION, setupWizardAllowed };
 
 /** The setup page (wizard and startup splash) as Tern draws it: a screen of its own role, all `main`. */

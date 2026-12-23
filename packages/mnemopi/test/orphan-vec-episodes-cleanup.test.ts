@@ -1,6 +1,6 @@
 import { expect, it } from "bun:test";
 import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
-import { closing } from "./helpers/Umnemopi2";
+import { owned as closing } from "./helpers/Umnemopi1";
 
 it.each(["skip", "overwrite", "replace-vector"] as const)(
 	"import %s keeps vectors consistent with the episode rowid",

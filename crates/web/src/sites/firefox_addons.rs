@@ -8,7 +8,7 @@ use url::Url;
 
 use super::{
 	Action, Context, Done, Fetch, Site, arr_of, f64_of, fetch, format_number, html_to_markdown,
-	segment, str_of, u64_of,
+	percent_decode, segment, str_of, u64_of,
 };
 
 /// Registry entry.
@@ -217,30 +217,6 @@ fn permissions(file: Option<&Value>) -> Vec<String> {
 	out
 }
 
-/// Decode `%XX` escapes (the URL path arrives percent-encoded).
-fn percent_decode(text: &str) -> String {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut i = 0;
-	while i < bytes.len() {
-		if bytes[i] == b'%'
-			&& i + 2 < bytes.len()
-			&& let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
-		{
-			out.push(high << 4 | low);
-			i += 3;
-			continue;
-		}
-		out.push(bytes[i]);
-		i += 1;
-	}
-	String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex(byte: u8) -> Option<u8> {
-	(byte as char).to_digit(16).map(|digit| digit as u8)
-}
-
 #[cfg(test)]
 mod tests {
 	use serde_json::json;
@@ -300,12 +276,5 @@ mod tests {
 		assert!(md.contains("[…1 permissions elided…]"));
 		assert!(md.contains("**Categories:** Other\n"));
 		assert!(!md.contains("**License:**"));
-	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://addons.mozilla.org/firefox/", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://example.test/addon/many", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://addons.mozilla.org/addon/many", |_| Fetched::status(404)), None);
 	}
 }

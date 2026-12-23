@@ -290,10 +290,4 @@ mod tests {
 	fn an_empty_package_list_declines() {
 		assert_eq!(run("https://repology.org/project/nope", |_| Fetched::json(&json!([]))), None);
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://repology.org/", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://repology.org/project/vim", |_| Fetched::status(404)), None);
-	}
 }

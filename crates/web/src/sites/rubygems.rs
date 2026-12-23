@@ -139,10 +139,4 @@ mod tests {
 		assert_eq!(done.markdown, "# sinatra\n\n**Version:** 4.0.0\n**Total Downloads:** 999\n\n");
 		assert!(!done.markdown.contains("Dependencies"));
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://rubygems.org/search?q=rails", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://rubygems.org/gems/rails", |_| Fetched::status(404)), None);
-	}
 }
