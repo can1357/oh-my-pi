@@ -12,6 +12,9 @@
 - `history://<id>` for a running subagent homed on another thread now shows every turn, including those compacted away, instead of only the post-compaction context ([#23772](https://github.com/can1357/oh-my-pi/pull/23772) by [@eggpeat](https://github.com/eggpeat)).
 - Fixed background groups such as `(a & b & wait) &` losing output from the commands they wait for ([#23560](https://github.com/can1357/oh-my-pi/issues/23560), [#23679](https://github.com/can1357/oh-my-pi/pull/23679) by [@shoucandanghehe](https://github.com/shoucandanghehe)).
 - Switching sessions no longer keeps a running subagent's yield payloads and nested results in memory while something still holds the subagent rows the switch dropped ([#23917](https://github.com/can1357/oh-my-pi/pull/23917) by [@sjawhar](https://github.com/sjawhar)).
+### Fixed
+
+- Secrets in `/btw` questions and answers now show as their label, as in the main transcript, instead of as math. ([#23972](https://github.com/can1357/oh-my-pi/pull/23972) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.11] - 2026-12-23
 

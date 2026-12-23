@@ -18,6 +18,7 @@ import { Composer } from "../../../src/ui/composer/composer";
 import { actionKey } from "../../../src/ui/keys/hints";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/btw-inject";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
@@ -901,6 +902,97 @@ describe("BtwController", () => {
 			await controller.start("");
 			expect(historySheet(ctx.shell).text(100)).not.toContain("Partial answer");
 		});
+	});
+});
+
+describe("BtwController secret names", () => {
+	/** `main` and a focused `worker`, each knowing one secret by a name the other's obfuscator does not have. */
+	function views(asked: "main" | "worker", native: boolean) {
+		const { pending, turn } = held();
+		const secrets = {
+			main: new SecretObfuscator([], "M".repeat(43)),
+			worker: new SecretObfuscator([], "W".repeat(43)),
+		};
+		const token = secrets[asked].registerNamedSecret(`${asked}-login`, `invented-${asked}-value`);
+		const main = Object.assign(fakeSession(turn), { obfuscator: secrets.main });
+		const worker = Object.assign(focusedSession(turn), { obfuscator: secrets.worker });
+		Object.assign(worker.sessionManager, { getBranch: () => [{ id: "worker-leaf" }] });
+		const ctx = makeCtx(main);
+		Object.assign(ctx.sessionManager, { getBranch: () => [{ id: "leaf-1" }] });
+		if (native) setNative(ctx.shell, true);
+		const show = (view: "main" | "worker"): void => {
+			if (view === "worker") focus(ctx, worker);
+			else Object.assign(ctx, { focusedAgentId: undefined, viewSession: main });
+		};
+		show(asked);
+		return {
+			ctx,
+			controller: track(new BtwController(ctx)),
+			token,
+			label: `#${asked}-login`,
+			stream: (delta: string) => turn.mock.calls[0]![0].onTextDelta?.(delta),
+			finish: (text: string) => pending.resolve(reply(text)),
+			switchView: () => show(asked === "main" ? "worker" : "main"),
+		};
+	}
+	const named = (text: string, label: string): number => text.split(label).length - 1;
+
+	for (const asked of ["worker", "main"] as const) {
+		for (const surface of ["panel", "note", "history"] as const) {
+			it(`keeps ${asked}'s names in the ${surface} when the view switches mid-answer`, async () => {
+				const { ctx, controller, token, label, stream, finish, switchView } = views(asked, surface === "note");
+				await controller.start(`Use ${token}?`);
+				if (surface === "history") await controller.start("");
+				const text = (): string =>
+					surface === "panel"
+						? inlineText(ctx.shell)
+						: surface === "note"
+							? noteIn(ctx.shell).text()
+							: historySheet(ctx.shell).text(90);
+				// The question and the answer; the panel and the sheet may name the question once more in their head.
+				const inQuestion = named(text(), label);
+				expect(inQuestion).toBeGreaterThan(0);
+
+				stream(`First ${token}.`);
+				expect(named(text(), label)).toBe(inQuestion + 1);
+				switchView();
+				stream(` Then ${token}.`);
+				expect(named(text(), label)).toBe(inQuestion + 2);
+				finish(`First ${token}. Then ${token}. Done.`);
+				await drain();
+				expect(text()).toContain("Done.");
+				expect(named(text(), label)).toBe(inQuestion + 2);
+				expect(text()).not.toContain(`invented-${asked}-value`);
+			});
+		}
+
+		it(`puts ${asked}'s notes back with its names after a rebuild`, async () => {
+			const { ctx, controller, token, label, finish } = views(asked, true);
+			await controller.start(`Use ${token}?`);
+			finish("Done.");
+			await drain();
+			ctx.shell.transcript.clear();
+			expect(notesIn(ctx.shell)).toHaveLength(0);
+
+			await controller.placeNotes();
+			expect(noteIn(ctx.shell).text()).toContain(label);
+		});
+	}
+
+	it("names a revived subagent's secrets from its new session", async () => {
+		const { ctx, controller, finish } = views("worker", true);
+		const revived = new SecretObfuscator([], "R".repeat(43));
+		const token = revived.registerNamedSecret("revived-login", "invented-revived-value");
+		await controller.start(`Use ${token}?`);
+		finish("Done.");
+		await drain();
+		expect(noteIn(ctx.shell).text()).not.toContain("#revived-login");
+
+		// Same session id, new session object.
+		focus(ctx, Object.assign(focusedSession(answering()), { ...ctx.viewSession, obfuscator: revived }));
+		ctx.shell.transcript.clear();
+		await controller.placeNotes();
+		expect(noteIn(ctx.shell).text()).toContain("#revived-login");
 	});
 });
 
