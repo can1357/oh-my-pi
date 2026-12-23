@@ -99,6 +99,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
+import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
 import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { noteClaudeCacheActivity } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
@@ -401,6 +402,7 @@ import {
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "./agent-session-handle";
+import { renderTranscriptMessages, type TranscriptViewOptions } from "./transcript-view";
 import {
 	asyncJobSnapshot,
 	asyncJobTree,
@@ -627,6 +629,7 @@ import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import { isUserRequestEntry, userTurnDraft } from "./transcript/transcript-entry";
 import { carryDraftImageFiles, userTurnForRewind } from "./user-turn-rewind";
+import { TextToolCallConsent } from "./text-tool-call-consent";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { anonymizeSessionTranscripts } from "./session-anonymizer";
 import {
@@ -680,7 +683,12 @@ import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { lookupSessionTitle } from "./session-index";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
-import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
+import {
+	countServerOccupancyTail,
+	isAuthoritativeServerAnchor,
+	SessionStatsTracker,
+	type SessionStatsTrackerHost,
+} from "./session-stats";
 import type { AiuTotals } from "./aiu-billing";
 import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot, AgentTreeSpend } from "../modes/view-model/overlays/agent-hub-projection";
@@ -1744,6 +1752,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #disableModelFallback: boolean;
 	/** Creation-time: false when the extension UI context cannot reach a human (ACP without form elicitation). */
 	readonly #interactivePrompts: boolean;
+	/** Asks whether tool calls the model writes as text may run. */
+	readonly textToolCallConsent: TextToolCallConsent;
 	/** Newest usage reports, cached by fetchUsageReports. */
 	#usageReports: UsageReport[] | undefined;
 	#usageFallbackConfirmer: UsageFallbackConfirmer | undefined;
@@ -2842,6 +2852,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
 		this.#disableModelFallback = config.disableModelFallback === true;
 		this.#interactivePrompts = config.interactivePrompts !== false;
+		this.textToolCallConsent = new TextToolCallConsent({
+			settings: this.settings,
+			ui: () => {
+				const runner = this.#extensionRunner;
+				return this.#interactivePrompts && runner?.hasUI() ? runner.getUIContext() : undefined;
+			},
+			notice: message => this.emitNotice("warning", message, "text-tool-calls"),
+		});
 		this.#extensionRoots =
 			config.extensionRoots ??
 			(() => ({
@@ -3684,9 +3702,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#syncBranchRegistries();
 		this.#goalRuntime = new GoalRuntime({
 			getState: () => this.#goalModeState,
-			setState: state => {
-				this.#goalModeState = state;
-			},
+			setState: state => this.setGoalModeState(state),
 			getCurrentUsage: () => this.#goalUsage(),
 			emit: event => {
 				if (event.type === "goal_updated") {
@@ -3931,6 +3947,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			shakeAnchorSnapshot: (assistant, tokensRemoved) => this.#stats.shakeAnchorSnapshot(assistant, tokensRemoved),
 			getContextBreakdown: options => this.getContextBreakdown(options),
+			getServerManagedOccupancy: (model, messages) => this.#stats.getServerManagedOccupancy(model, messages),
 			getContextUsage: options => this.getContextUsage(options),
 			getPromptCacheStatus: nowMs => this.getPromptCacheStatus(nowMs),
 			isSpotlightCompactionAvailable: () => this.isSpotlightCompactionAvailable(),
@@ -6161,6 +6178,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// toolUse) assistant message and skipping settle-only work.
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			this.#lastAssistantMessage = event.message;
+			this.#maintenance.noteAssistantTurn(event.message);
 			for (const block of event.message.content) {
 				if (block.type === "toolCall") this.#runToolCallIds.add(block.id);
 			}
@@ -6716,10 +6734,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				compactionResult = await compactionTask;
 				checkedCompaction = true;
 				if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) {
-					// Early return skips the error tail; persist the terminal 413 so the JSONL records why the goal stopped (#9235).
+					// Early return skips the error tail; still record why the goal stopped.
 					if (
 						compactionResult.automaticContinuationBlocked &&
-						(AIError.isPayloadRejection(msg) || !AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0))
+						(AIError.isPayloadRejection(msg) ||
+							msg.errorRequiresCompaction === true ||
+							!AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0))
 					) {
 						await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 					}
@@ -6850,7 +6870,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#trackPostPromptTask(compactionTask);
 				compactionResult = await compactionTask;
 			}
-			if (compactionResult.automaticContinuationBlocked && AIError.isPayloadRejection(msg)) {
+			if (
+				compactionResult.automaticContinuationBlocked &&
+				(AIError.isPayloadRejection(msg) || msg.errorRequiresCompaction === true)
+			) {
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 			}
 			await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
@@ -8296,15 +8319,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#tools.proposeHeadRefresh();
 	}
 
-	/** Prompt size (input + cacheRead + cacheWrite) of the most recent real provider response. */
+	/** Prompt size (input + cacheRead + cacheWrite) of the last assistant turn, for cache-warmer pricing. */
 	lastPromptTokens(): number {
 		const messages = this.messages;
 		for (let index = messages.length - 1; index >= 0; index--) {
 			const message = messages[index];
-			if (message.role === "assistant")
-				return message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
+			if (message.role === "assistant") {
+				const usage = message.usage;
+				return usage ? usage.input + usage.cacheRead + usage.cacheWrite : 0;
+			}
 		}
 		return 0;
+	}
+
+	/** Context occupancy for cache-bridge pressure admission, falling back to billable prompt tokens. */
+	bridgeContextTokens(): number {
+		const model = this.model;
+		if (model && providerManagesServerContext(this.#providerSessionState, model, this.sessionId)) {
+			if (this.agent.state.isStreaming) {
+				const messages = this.messages;
+				const index = messages.findLastIndex(message => message.role === "assistant");
+				const assistant = messages[index];
+				if (assistant?.role === "assistant") {
+					return isAuthoritativeServerAnchor(assistant, model)
+						? assistant.usage.contextTokens + countServerOccupancyTail(this.agent.tokenizer, messages, index)
+						: this.lastPromptTokens();
+				}
+			}
+			const occupancy = this.#stats.getServerManagedOccupancy(model);
+			if (occupancy) return occupancy.tokens;
+		}
+		return this.lastPromptTokens();
 	}
 
 	/**
@@ -10408,6 +10453,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#providerBoundary.buildTranscriptSessionContext(options);
 	}
 
+	async renderTranscript(options: TranscriptViewOptions): Promise<string> {
+		await this.settleInFlightMessagePersistence();
+		const transcript = this.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
+		return renderTranscriptMessages(transcript.length > 0 ? transcript : this.messages, options).text;
+	}
+
 	#obfuscateTextForProvider(text: string | undefined): string | undefined {
 		return this.#providerBoundary.obfuscateText(text);
 	}
@@ -10596,6 +10647,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	setGoalModeState(state: GoalModeState | undefined): void {
+		const paused = state?.goal.status === "paused";
+		if (paused !== (this.#goalModeState?.goal.status === "paused")) this.#todo.setGoalPaused(paused);
 		this.#goalModeState = state;
 	}
 
@@ -12319,6 +12372,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						`Use /login, set an API key environment variable, or create ${getAgentDbPath()}\n\n` +
 						"Then use /model to select a model.",
 				);
+			}
+
+			// In-band tools are withheld while text tool calls are off, so this model would never write a call
+			// to ask about: ask up front. Its prompt has to carry the tools from this turn on, hence the fold.
+			if (
+				!this.agent.allowsTextToolCalls(model) &&
+				this.agent.state.tools.length > 0 &&
+				this.agent.configuredDialect(model) !== undefined
+			) {
+				if (await this.textToolCallConsent.ask({ kind: "dialect" }, model, setupAbort.signal)) {
+					await this.forceHeadFold();
+				}
+				if (setupAbort.signal.aborted) return false;
 			}
 
 			// Validate API key; a provider without one walks the retry fallback chain first.

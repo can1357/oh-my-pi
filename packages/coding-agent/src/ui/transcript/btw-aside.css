@@ -71,7 +71,9 @@
 [data-role="omp.btw.aside"]:has(> [data-role="omp.btw.aside.folded"]):hover {
 	opacity: 1;
 }
+/* Like the head, it takes clicks: span the transcript, so a long line ends in an ellipsis instead of running past it. */
 .sf-row[data-role="omp.btw.aside.folded"] {
+	align-self: stretch;
 	gap: 6px;
 	font-size: 0.9em;
 	line-height: 1.25;
