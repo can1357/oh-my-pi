@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed resumed or rebuilt sessions dropping interrupted replies that live requests keep, which broke the prompt cache ([#23706](https://github.com/can1357/oh-my-pi/issues/23706))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

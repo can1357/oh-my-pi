@@ -476,11 +476,13 @@ describe("AgentSession manual retry", () => {
 			const mock = createMockModel();
 			const started: Array<PromiseWithResolvers<void>> = steps.map(() => Promise.withResolvers<void>());
 			let calls = 0;
+			let probes = 0;
 			const session = startSession(mock, {
 				sessionManager,
 				convertToLlm,
 				tools: [
 					bareTool("probe", async () => {
+						probes++;
 						throw new Error("probe failed");
 					}),
 				],
@@ -514,7 +516,7 @@ describe("AgentSession manual retry", () => {
 				return wire(messages);
 			}
 
-			return { session, escape, reopenedRequest };
+			return { session, escape, reopenedRequest, requests: () => calls, toolRuns: () => probes };
 		}
 
 		function expectDiscarded(rebuilt: ReturnType<typeof wire>, session: AgentSession) {
@@ -561,6 +563,19 @@ describe("AgentSession manual retry", () => {
 			expectDiscarded(await reopenedRequest(), session);
 		});
 
+		it("when Esc lands in the same tick as /retry", async () => {
+			const { session, escape, reopenedRequest, requests } = await startScripted(["text", "silent"]);
+			await escape(0, session.prompt("explain"));
+
+			const retried = session.retry();
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await expect(retried).resolves.toBe(true);
+			await session.waitForIdle();
+
+			expect(requests()).toBe(1);
+			expectDiscarded(await reopenedRequest(), session);
+		});
+
 		it("when a second Esc cuts the retry before any reply", async () => {
 			const { session, escape, reopenedRequest } = await startScripted(["text", "silent"]);
 			await escape(0, session.prompt("explain"));
@@ -599,6 +614,23 @@ describe("AgentSession manual retry", () => {
 			const rebuilt = await reopenedRequest();
 			expect(rebuilt.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
 			expect(JSON.stringify(rebuilt)).not.toContain("DISCARDED");
+		});
+
+		it("when Esc lands in the same tick as a tool-replay /retry", async () => {
+			const { session, escape, reopenedRequest, requests, toolRuns } = await startScripted([
+				{ content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: {} }] },
+				"text",
+			]);
+			await escape(1, session.prompt("run it"));
+
+			const retried = session.retry();
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await retried;
+			await session.waitForIdle();
+
+			expect(requests()).toBe(2);
+			expect(toolRuns()).toBe(1);
+			expect(JSON.stringify(await reopenedRequest())).not.toContain("DISCARDED");
 		});
 	});
 

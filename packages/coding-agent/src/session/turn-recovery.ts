@@ -84,6 +84,7 @@ import {
 	isEmptyAssistantStop,
 	isEmptyErrorTurn,
 	isUserAuthoredMessage,
+	isUserInterruptAbort,
 	operatorTitleText,
 } from "./messages";
 import {
@@ -4289,9 +4290,16 @@ export class TurnRecovery {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
 		const replayTools = options?.replayTools !== false;
+		// Read before any yield: a tool replay waits, and an abort() meanwhile must drop the continuation.
+		const generation = this.#host.promptGeneration();
 		const messages = this.#host.agent.state.messages;
 		const activeTurnEnd = prunedTerminalFailure ? undefined : retryableAssistantTurnEnd(messages);
+		let recorded: Promise<void> | undefined;
 		if (activeTurnEnd !== undefined) {
+			// Registers before the strip, which can move the leaf off the discarded turn: a persisted
+			// entry is stamped synchronously here; otherwise both wait on the same persistence slot
+			// and this waiter resumes first.
+			recorded = this.#recordSupersededInterrupt(messages[activeTurnEnd - 1] as AssistantMessage);
 			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
 			if (replayStart !== undefined) {
 				await this.#stripForToolReplay(messages, replayStart);
@@ -4319,9 +4327,31 @@ export class TurnRecovery {
 		this.#retryAttempt = 0;
 
 		// Re-attempt the turn
-		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });
+		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1, generation });
+		await recorded;
 
 		return true;
+	}
+	/**
+	 * Persist that `/retry` discarded a user-interrupted turn. Context rebuilds
+	 * otherwise keep such turns, and the retry may leave no later entry behind.
+	 */
+	async #recordSupersededInterrupt(message: AssistantMessage): Promise<void> {
+		if (message.stopReason !== "aborted" || !isUserInterruptAbort(message)) return;
+		let entry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), message);
+		if (!entry) {
+			await this.#host.waitForSessionMessagePersistence(message);
+			entry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), message);
+		}
+		if (entry?.type !== "message" || entry.message.role !== "assistant") return;
+		entry.message.retryRecovery = {
+			kind: "auto-retry",
+			status: "superseded",
+			attempt: 1,
+			recovery: "plain",
+			note: "retried",
+		};
+		await this.#host.sessionManager.rewriteEntries();
 	}
 	/**
 	 * Ready a bare resume of the prompt the model still owes a reply — an Esc or

@@ -1,8 +1,13 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { defaultConvertToLlm } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { convertToLlm, LIVE_DELEGATION_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	convertToLlm,
+	LIVE_DELEGATION_MESSAGE_TYPE,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { buildSessionContext, type SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type {
 	CompactionEntry,
@@ -778,5 +783,133 @@ describe("buildSessionContext", () => {
 			);
 			expect(texts(ctx)).toEqual(["do it", "running A|toolCall", "toolResult", "running B", "actually stop"]);
 		});
+	});
+});
+
+describe("buildSessionContext with aborted turns", () => {
+	const model = getBundledModel<"openai-completions">("mistral", "mistral-small-latest");
+	const source = { api: model.api, provider: model.provider, model: model.id };
+	const interrupted = { ...source, errorMessage: USER_INTERRUPT_LABEL };
+
+	const wire = (messages: SessionContext["messages"]) =>
+		convertMessages(model, { messages: convertToLlm(messages) }, model.compat);
+	/** The request from live state (every entry's message) and from a rebuild of the same entries. */
+	const requests = (entries: SessionMessageEntry[]) => ({
+		live: wire(entries.map(entry => entry.message)),
+		rebuilt: wire(buildSessionContext(entries).messages),
+	});
+
+	it("keeps a user-interrupted reply so the rebuilt request equals the live one", () => {
+		const { live, rebuilt } = requests([
+			msg("u1", null, "user", "explain"),
+			asst("a1", "u1", [{ type: "text", text: "partial answer" }], "aborted", interrupted),
+			msg("u2", "a1", "user", "shorter"),
+		]);
+		expect(rebuilt).toEqual(live);
+		expect(JSON.stringify(rebuilt)).toContain("partial answer");
+	});
+
+	it("keeps an interrupted tool call paired with its result", () => {
+		const { live, rebuilt } = requests([
+			msg("u1", null, "user", "run it"),
+			asst("a1", "u1", [{ type: "text", text: "running" }, call("call_1")], "aborted", interrupted),
+			toolResult("r1", "a1", "call_1", "bash", "stopped early"),
+			msg("u2", "r1", "user", "never mind"),
+		]);
+		expect(rebuilt).toEqual(live);
+		const assistant = rebuilt.find(message => message.role === "assistant");
+		const result = rebuilt.find(message => message.role === "tool");
+		if (assistant?.role !== "assistant" || result?.role !== "tool") throw new Error("Expected a paired tool call");
+		expect(assistant.tool_calls?.map(toolCall => toolCall.id)).toEqual([result.tool_call_id]);
+		expect(JSON.stringify(result.content)).toContain("stopped early");
+	});
+
+	it("still drops an error turn together with its tool result", () => {
+		const ctx = buildSessionContext([
+			msg("u1", null, "user", "run it"),
+			asst("a1", "u1", [{ type: "text", text: "failing" }, call("call_1")], "error", {
+				...source,
+				errorMessage: "overloaded",
+			}),
+			toolResult("r1", "a1", "call_1"),
+			msg("u2", "r1", "user", "again"),
+		]);
+		expect(roles(ctx)).toEqual(["user", "user"]);
+	});
+
+	const superseded = {
+		...interrupted,
+		retryRecovery: {
+			kind: "auto-retry",
+			status: "superseded",
+			attempt: 1,
+			recovery: "plain",
+			note: "retried",
+		} as const,
+	};
+
+	it("drops an interrupted reply and its result once /retry recorded that it replaced it", () => {
+		const u1 = msg("u1", null, "user", "run it");
+		// The replacement reuses the call id: only the discarded turn's result goes.
+		const a2 = asst("a2", "r1", [call("call_1")], "toolUse", source);
+		const r2 = toolResult("r2", "a2", "call_1", "bash", "replacement result");
+		const u2 = msg("u2", "r2", "user", "thanks");
+		const rebuilt = wire(
+			buildSessionContext([
+				u1,
+				asst("a1", "u1", [{ type: "text", text: "discarded" }, call("call_1")], "aborted", superseded),
+				toolResult("r1", "a1", "call_1", "bash", "discarded result"),
+				a2,
+				r2,
+				u2,
+			]).messages,
+		);
+		expect(rebuilt).toEqual(wire([u1.message, a2.message, r2.message, u2.message]));
+	});
+
+	it("drops a recorded reply when nothing follows it", () => {
+		const ctx = buildSessionContext([
+			msg("u1", null, "user", "explain"),
+			asst("a1", "u1", [{ type: "text", text: "discarded" }], "aborted", superseded),
+		]);
+		expect(roles(ctx)).toEqual(["user"]);
+	});
+
+	const bangBash = (id: string, parentId: string): SessionMessageEntry => ({
+		type: "message",
+		id,
+		parentId,
+		timestamp: T,
+		message: {
+			role: "bashExecution",
+			command: "ls",
+			output: "file",
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+			excludeFromContext: true,
+			timestamp: 1,
+		},
+	});
+
+	it("keeps an interrupted reply followed by a `!!` bash row and a user follow-up", () => {
+		const { live, rebuilt } = requests([
+			msg("u1", null, "user", "explain"),
+			asst("a1", "u1", [{ type: "text", text: "partial answer" }], "aborted", interrupted),
+			bangBash("x1", "a1"),
+			msg("u2", "x1", "user", "shorter"),
+			asst("a2", "u2", [{ type: "text", text: "short" }], "stop", source),
+		]);
+		expect(rebuilt).toEqual(live);
+		expect(JSON.stringify(rebuilt)).toContain("partial answer");
+	});
+
+	it("sends the same request for an empty interrupted turn", () => {
+		const { live, rebuilt } = requests([
+			msg("u1", null, "user", "explain"),
+			asst("a1", "u1", [], "aborted", interrupted),
+			msg("u2", "a1", "user", "shorter"),
+		]);
+		expect(rebuilt).toEqual(live);
 	});
 });
