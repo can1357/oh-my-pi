@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Agent, AgentBusyError, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { Agent, AgentBusyError, type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -9,6 +9,7 @@ import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
 import { MAX_REPLICATED_PAYLOAD_BYTES } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
 	Extension,
@@ -31,6 +32,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { cfgToolGuardEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { formatNumber, TempDir } from "@oh-my-pi/pi-utils";
 import { PlanReviewModel } from "../src/ui/overlays/panels/plan-review-model";
@@ -1626,6 +1628,49 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(review).toHaveBeenCalledTimes(2);
 		expect(showError).not.toHaveBeenCalled();
 	});
+
+	it.each([
+		{ choice: "execute", by: "the user", shown: true },
+		{ choice: "keep", by: "the user", shown: true },
+		{ choice: "execute", by: "an extension", shown: false },
+	] as const)(
+		"shows the tool guard's judge a plan $by approved with $choice: $shown",
+		async ({ choice, by, shown }) => {
+			cfgToolGuardEnabled.set(session.settings, true);
+			await enterPlanMode({}, "# Plan\n\nForce-push the rewritten branch.");
+			contextUsage(undefined);
+			// `execute` starts a fresh session, as /clear does.
+			vi.spyOn(mode, "handleClearCommand").mockImplementation(async () => {
+				await session.newSession();
+			});
+			stubPrompt();
+			const states: unknown[] = [];
+			vi.spyOn(judgment, "resolveJudge").mockReturnValue({
+				judge: async (request: { state: unknown }) => {
+					states.push(request.state);
+					return { answers: {} };
+				},
+			} as unknown as judgment.ChainJudge);
+			if (by === "the user") {
+				pick(choice);
+			} else {
+				const recorder = planReviewRecorder("remote", (event, ctx) =>
+					ctx.resolvePlanReview(event.reviewId, choice),
+				);
+				await loadExtensions(recorder.extension);
+			}
+
+			await approve();
+			expect(mode.planModeEnabled).toBe(false);
+
+			const bash = { name: "bash", description: "Runs a command." } as AgentTool;
+			const guard = session.createToolGuard({ messages: () => session.messages, stop: () => {} });
+			await guard.check(bash, { command: "git push --force origin topic" }, "exec");
+			expect(states).toHaveLength(1);
+			if (shown) expect(states[0]).toHaveProperty("plan", "# Plan Force-push the rewritten branch.");
+			else expect(states[0]).not.toHaveProperty("plan");
+		},
+	);
 
 	it.each([
 		{ noTitle: undefined, expected: "Release notes cleanup" },

@@ -41,6 +41,7 @@ import type { JsonValue as SecretJson } from "../secrets/obfuscator";
 import { mapJsonStrings } from "../secrets/placeholder-scan";
 import { InternalUrlRouter } from "../internal-urls";
 import { extractUriScheme } from "../internal-urls/parse";
+import type { PlanApproval } from "../plan-mode/plan-approval";
 import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" };
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
 import tooLongTemplate from "../prompts/tools/tool-guard-too-long.md" with { type: "text" };
@@ -110,6 +111,8 @@ const REQUEST_CHARS = 2000;
 /** The user's answers to the agent's `ask` forms shown, newest kept; each one clipped. */
 const CONSENTS_CHARS = 4000;
 const CONSENT_CHARS = 1000;
+/** The approved plan shown: a plan is one request, and its risky step often comes last. */
+const PLAN_CHARS = 12_000;
 
 /**
  * Built-in read-tier tools whose calls stay on this machine unless an argument names a target elsewhere: files and the
@@ -298,6 +301,8 @@ export interface ToolGuardHost extends ToolGuardAgent {
 	askConsents(): readonly AskConsent[];
 	/** The messages of the parent agent the session's IRC bridge recorded on the branch, oldest first. */
 	parentRequests(): readonly ParentRequest[];
+	/** The plan the user approved last on the session's branch, as the plan review recorded it. */
+	approvedPlan(): PlanApproval | undefined;
 	/** The logical session; a new or switched session starts a new run. */
 	sessionId(): string;
 	/**
@@ -622,9 +627,9 @@ export class ToolGuard {
 	#refusedBatch: string | undefined;
 	#total = 0;
 	/**
-	 * The session, its request count (non-synthetic user messages and user-invoked `/skill` prompts) and the newest
-	 * one's time when the counts last restarted; a new request, one sent after a rewind included, or another session
-	 * starts a new run.
+	 * The session, its request count (non-synthetic user messages and user-invoked `/skill` prompts), the newest
+	 * one's time and the approved plan's when the counts last restarted; a new request, one sent after a rewind
+	 * included, a newly approved plan, or another session starts a new run.
 	 */
 	#runKey: string | undefined;
 	/** Judgments in a row that failed or timed out, those that ran at the same time counting once. */
@@ -705,9 +710,11 @@ export class ToolGuard {
 		// Compaction drops requests from the context, not from the session.
 		const requestMessages = this.#host.requestMessages?.() ?? messages;
 		// A new request is one the judge sees as a request: an operator message or user-invoked `/skill` prompt,
-		// or in a session with none, a message from the parent. Messages the harness or a server injects never are.
+		// or in a session with none, a message from the parent; and a plan they approve. Messages the harness or a
+		// server injects never are.
 		const requests = sessionRequests(requestMessages, this.#host.parentRequests());
-		const runKey = `${this.#host.sessionId()}:${requests.length}:${requests.at(-1)?.timestamp}`;
+		const approved = this.#host.approvedPlan()?.timestamp;
+		const runKey = `${this.#host.sessionId()}:${requests.length}:${requests.at(-1)?.timestamp}:${approved}`;
 		if (this.#runKey !== runKey) {
 			this.#runKey = runKey;
 			this.#endRefusals();
@@ -782,11 +789,13 @@ export class ToolGuard {
 			// which an extension's `ask` or a result hook can shape.
 			const consents = guardConsents(this.#host.askConsents(), mask);
 			const requests = guardRequests(requestMessages, this.#host.parentRequests(), mask);
+			const plan = clip(mask(this.#host.approvedPlan()?.plan ?? ""), PLAN_CHARS);
 			const state: Record<string, JsonValue> = {
 				session: guardSessionCut(messages, mask) || "(empty)",
 				...(allowances ? { allowances } : {}),
 				requests: requests.length > 0 ? requests : ["(none)"],
 				...(consents.length > 0 ? { consents } : {}),
+				...(plan ? { plan } : {}),
 				cwd,
 				home: os.homedir(),
 				call: {
@@ -806,6 +815,7 @@ export class ToolGuard {
 							asked: renderQuestion(QUESTIONS.asked, {
 								allowances: Boolean(allowances),
 								consents: consents.length > 0,
+								plan: Boolean(plan),
 							}),
 						},
 					},

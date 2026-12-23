@@ -279,6 +279,7 @@ import { parseTurnBudget } from "../modes/turn-budget";
 import { computeNonMessageTokens, type SystemPromptSources } from "./context-usage";
 import { type PlanApprovalDetails, resolveApprovedPlan } from "../plan-mode/approved-plan";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
+import { isPlanApproval, PLAN_APPROVAL_ENTRY, type PlanApproval } from "../plan-mode/plan-approval";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
 import type { PlanModeState } from "../plan-mode/state";
 import goalModeContextPrompt from "../prompts/goals/goal-mode-context.md" with { type: "text" };
@@ -5005,6 +5006,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							? [entry.data]
 							: [],
 					),
+			// The plan review's own record: the message that hands the agent the plan is the harness's.
+			approvedPlan: () => {
+				const entry = this.sessionManager
+					.getBranchView()
+					.findLast(candidate => candidate.type === "custom" && candidate.customType === PLAN_APPROVAL_ENTRY);
+				return entry?.type === "custom" && isPlanApproval(entry.data) ? entry.data : undefined;
+			},
 			sessionId: () => this.sessionManager.getSessionId(),
 			// Compaction replaces the context, not the branch: the requests stay readable there.
 			requestMessages: () =>
@@ -10788,6 +10796,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	setPlanReferencePath(path: string): void {
 		this.#planReferencePath = path;
 		this.#planReferenceApproved = true;
+	}
+
+	/**
+	 * Records a plan the user approved in a review, which the tool guard counts as what they asked for. An approval
+	 * the user did not give (`--plan-yolo`, an extension's answer) is not recorded. Configured secrets are masked.
+	 */
+	recordPlanApproval(plan: string): void {
+		const approval: PlanApproval = { plan: this.#obfuscator?.obfuscate(plan) ?? plan, timestamp: Date.now() };
+		this.sessionManager.appendCustomEntry(PLAN_APPROVAL_ENTRY, approval);
 	}
 
 	getPlanReferencePath(): string {

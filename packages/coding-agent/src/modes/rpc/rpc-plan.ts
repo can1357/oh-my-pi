@@ -49,6 +49,7 @@ export type RpcPlanSession = Pick<
 	| "setPlanProposalHandler"
 	| "setPlanReferencePath"
 	| "markPlanReferenceSent"
+	| "recordPlanApproval"
 	| "awaitUserBeforePlanDecision"
 	| "sendPlanModeContext"
 	| "getEnabledToolNames"
@@ -319,6 +320,7 @@ export class RpcPlanController {
 			// Plan mode may have ended or the call stopped during the read: the approval no longer applies.
 			if (ended() || signal?.aborted) return notApproved(ended() ? replanning() : true);
 			session.setPlanReferencePath(planFilePath);
+			session.recordPlanApproval(approvedContent);
 			await this.#exit(planFilePath);
 			session.markPlanReferenceSent();
 			await autosaveApprovedPlan({

@@ -191,6 +191,7 @@ class FakeAgentSession {
 	planModeState: PlanModeState | undefined;
 	planProposalHandler: PlanProposalHandler | undefined;
 	planReferencePath: string | undefined;
+	recordedPlans: string[] = [];
 	waitForIdleCalls = 0;
 	waitForIdleBlocker: (() => Promise<void>) | undefined;
 	asyncJobDrain: (() => Promise<boolean>) | undefined;
@@ -415,6 +416,9 @@ class FakeAgentSession {
 	}
 	setPlanReferencePath(planPath: string): void {
 		this.planReferencePath = planPath;
+	}
+	recordPlanApproval(plan: string): void {
+		this.recordedPlans.push(plan);
 	}
 	setClientBridge(bridge: ClientBridge): void {
 		this.clientBridge = bridge;
@@ -1198,6 +1202,7 @@ describe("ACP agent", () => {
 		expect(session.planModeState).toBeUndefined();
 		expect(session.planProposalHandler).toBeUndefined();
 		expect(session.planReferencePath).toBe("local://words-counter-plan.md");
+		expect(session.recordedPlans).toEqual([PLAN_TEXT]);
 		const exits = session.sessionManager
 			.getBranch()
 			.flatMap(entry => (entry.type === "mode_change" && entry.mode === "none" ? [entry.data] : []));
@@ -1224,6 +1229,7 @@ describe("ACP agent", () => {
 		expect(session.sessionManager.buildSessionContext().modeData?.planFilePath).toBe("local://words-counter-plan.md");
 
 		expect(session.planModeState?.enabled).toBe(true);
+		expect(session.recordedPlans).toEqual([]);
 		expect(elicitations).toHaveLength(0);
 		// The refusal reaches the agent only as this tool result: it must stop the agent from
 		// calling `propose` again on this client, and must not send it back into a refinement loop.

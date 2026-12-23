@@ -55,6 +55,7 @@ describe("RPC plan mode", () => {
 		let handler: PlanProposalHandler | undefined;
 		let referencePath: string | undefined;
 		let referenceSent = false;
+		const recordedPlans: string[] = [];
 		let awaitsUser = false;
 		let tools = options.writeDisabled ? ["read", "bash"] : ["read", "write", "bash"];
 		let failRestore = options.failRestore === true;
@@ -102,6 +103,9 @@ describe("RPC plan mode", () => {
 			},
 			markPlanReferenceSent: () => {
 				referenceSent = true;
+			},
+			recordPlanApproval: plan => {
+				recordedPlans.push(plan);
 			},
 			getPlanModeState: () => planState,
 			setPlanModeState: state => {
@@ -165,6 +169,7 @@ describe("RPC plan mode", () => {
 			planning: () => planState?.enabled === true,
 			reference: () => referencePath,
 			referenceSent: () => referenceSent,
+			recordedPlans,
 			awaitsUser: () => awaitsUser,
 			approvalsShown: () => approvalsShown,
 			handler: () => handler,
@@ -203,7 +208,8 @@ describe("RPC plan mode", () => {
 	});
 
 	test("approve hands the agent the plan as it is on disk when approved", async () => {
-		const { controller, lastJournal, planPath, propose, planning, reference, referenceSent } = await setup();
+		const { controller, lastJournal, planPath, propose, planning, reference, referenceSent, recordedPlans } =
+			await setup();
 		await controller.setEnabled(true);
 		const { result, approval } = await propose();
 
@@ -221,6 +227,7 @@ describe("RPC plan mode", () => {
 		expect(planning()).toBe(false);
 		expect(reference()).toBe("local://login-plan.md");
 		expect(referenceSent()).toBe(true);
+		expect(recordedPlans).toEqual(["edited step"]);
 		expect(lastJournal()).toMatchObject({ mode: "none", data: { approvedPlanFilePath: "local://login-plan.md" } });
 	});
 
