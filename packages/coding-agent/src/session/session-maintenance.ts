@@ -973,9 +973,12 @@ export class SessionMaintenance {
 	 * Ends the length-stop streak as soon as any turn delivers, including the
 	 * mid-run tool-call turns {@link checkCompaction} never sees. Signed
 	 * reasoning alone does not count, or a model burning every budget on thinking
-	 * retries forever.
+	 * retries forever. Neither do failed turns (auto-retry drops them) or
+	 * truncated tool calls (the agent loop never runs them).
 	 */
 	noteAssistantTurn(message: AssistantMessage): void {
+		if (message.stopReason === "error" || message.stopReason === "aborted") return;
+		if (message.stopReason === "length" && message.content.some(block => block.type === "toolCall")) return;
 		if (assistantTurnDelivered(message)) this.#incompleteRecoveryAttempts = 0;
 	}
 
