@@ -480,6 +480,27 @@ describe("role model fast mode", () => {
 		});
 	});
 
+	it.each([
+		["resolved by the caller", () => ({ model: sonnet(), modelRole: "slow" })],
+		["deferred", () => ({ modelPattern: "@slow" })],
+	] as const)(
+		"with session role storage, /new after a `--model @role` launch (%s) keeps that role's preference",
+		async (_name, launch) => {
+			const settings = Settings.isolated({
+				modelRoleStorage: "session",
+				modelRoles: { default: "openai/gpt-5.5", slow: "anthropic/claude-sonnet-4-5" },
+				modelRoleFast: { slow: true },
+			});
+			await startSession({ settings, seedRoleFast: true, ...launch() }, async started => {
+				expect(started.serviceTierByFamily.anthropic).toBe("priority");
+				expect(await started.newSession()).toBe(true);
+				expect(started.model?.id).toBe(sonnet().id);
+				expect(started.serviceTierByFamily.anthropic).toBe("priority");
+				expect(started.sessionManager.getLastModelChangeRole()).toBe("slow");
+			});
+		},
+	);
+
 	it("keeps an explicit tier option across /new", async () => {
 		const settings = Settings.isolated({
 			modelRoles: { default: "anthropic/claude-sonnet-4-5" },

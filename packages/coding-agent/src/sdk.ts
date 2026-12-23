@@ -6289,6 +6289,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		) {
 			await hydrateFullStartupModelCaches();
 		}
+		// A seed from settings is re-derived for each fresh transcript, never pinned as a launch choice;
+		// neither is a `--models` scope (a pattern list), whose first entry a fresh transcript takes again.
+		const launchModel =
+			hasExplicitModel && !options.modelFromSettings && !Array.isArray(options.modelPattern) ? model : undefined;
 		// Advisor spend recorded before this resume is restored off the critical
 		// path below (issue #9553): a large advisor transcript would otherwise
 		// block createAgentSession for tens of seconds while the whole file is
@@ -6306,10 +6310,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorConfigDir: agentDir,
 			agent,
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
-			// A seed from settings is re-derived for each fresh transcript, never pinned as a launch choice;
-			// neither is a `--models` scope (a pattern list), whose first entry a fresh transcript takes again.
-			launchModel:
-				hasExplicitModel && !options.modelFromSettings && !Array.isArray(options.modelPattern) ? model : undefined,
+			launchModel,
+			launchModelRole: launchModel ? aliasRole : undefined,
 			launchModelPreset: options.modelPreset,
 			launchThinkingLevel: options.thinkingLevelFromSettings ? undefined : options.thinkingLevel,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,

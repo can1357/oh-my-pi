@@ -250,6 +250,8 @@ export interface AgentSessionConfig {
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** `--model` (or an SDK `model`/`modelPattern`): the model a fresh transcript starts on with `modelRoleStorage: session`. */
 	launchModel?: Model;
+	/** The role a `--model @role` alias picked {@link launchModel} for; that fresh transcript starts on it. */
+	launchModelRole?: string;
 	/** `--preset`: the preset a fresh transcript starts on with `modelRoleStorage: session`, over `modelPreset`. */
 	launchModelPreset?: string;
 	/** `--thinking` (or an SDK `thinkingLevel`): the selector a fresh transcript starts at with `modelRoleStorage: session`. */

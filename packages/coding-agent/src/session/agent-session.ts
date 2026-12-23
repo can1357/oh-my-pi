@@ -1395,6 +1395,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #launch: {
 		modelRoles: Record<string, unknown> | undefined;
 		model: Model | undefined;
+		modelRole: string | undefined;
 		modelPreset: string | undefined;
 		thinkingLevel: ConfiguredThinkingLevel | undefined;
 	};
@@ -3085,6 +3086,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#launch = {
 			modelRoles: isRecord(launchRoles) ? { ...launchRoles } : undefined,
 			model: config.launchModel,
+			modelRole: config.launchModelRole,
 			modelPreset: config.launchModelPreset,
 			thinkingLevel: config.launchThinkingLevel,
 		};
@@ -15698,9 +15700,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// role cycling and a later resume read the same role instead of falling back to `default`. A retry
 			// fallback is still serving: record the primary it stands in for, which resume goes back to, with the
 			// thinking level captured above, while the live fallback keeps reverting by its own policy. A transcript
-			// started from the launch state (`modelRoleStorage: session`) runs the startup selection, the `default` role.
+			// started from the launch state (`modelRoleStorage: session`) runs the startup selection: the role a
+			// `--model @role` launch picked, else `default`.
 			const fallbackPrimary = this.#recovery.retryFallbackPrimary();
-			const carriedRole = fresh ? "default" : newSessionRole;
+			const carriedRole = fresh ? (this.#launch.modelRole ?? "default") : newSessionRole;
 			// Plan mode's model is transient: a transcript recording no model makes the mode reconciliation below
 			// restore the pre-plan selection, which is recorded and seeded after it.
 			const planning = this.#planModeState?.enabled === true;
