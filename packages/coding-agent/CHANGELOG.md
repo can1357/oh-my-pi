@@ -5,7 +5,6 @@
 ### Added
 
 - An opt-in tool guard (`tools.guard.enabled`) asks the judge model about risky tool calls and refuses those the user did not ask for ([#19903](https://github.com/can1357/oh-my-pi/pull/19903) by [@Xytronix](https://github.com/Xytronix)).
-- On Linux the tool guard also refuses heavy work started while the host is strained, without stopping the run ([#19903](https://github.com/can1357/oh-my-pi/pull/19903) by [@Xytronix](https://github.com/Xytronix)).
 - TTSR rules can gate tool calls before they run: a `question` rule with `gate: before` is judged on each in-scope tool call and a yes refuses it; `onJudgeError` covers judge failures, and judged-rule requests count toward the cost cap ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.11] - 2026-12-23

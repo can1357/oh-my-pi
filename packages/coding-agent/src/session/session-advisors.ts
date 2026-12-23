@@ -43,9 +43,9 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
-import type { RefusalRun, ToolGuardCall } from "../extensibility/extensions/runner";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import type { ExtensionAgentIdentity } from "../extensibility/extensions/types";
+import type { ToolGuard, ToolGuardAgent } from "../tools/tool-guard";
 import {
 	ADVISOR_SYNC_BACKLOG_MODES,
 	type AdvisorReviewMode,
@@ -581,8 +581,8 @@ export interface SessionAdvisorsHost {
 	planModeState(): PlanModeState | undefined;
 	clientBridge(): ClientBridge | undefined;
 	getJudge?(purpose: string, settingsOverride?: Settings): Judge | undefined;
-	/** The session's tool guard, for native Cursor frames that mutate files outside the tool wrapper. */
-	runToolGuard?(call: ToolGuardCall, signal?: AbortSignal): Promise<string | undefined>;
+	/** A tool guard of the advisor's own: it reads the advisor's transcript, and its refusals stop only the advisor. */
+	createToolGuard?(agent: ToolGuardAgent): ToolGuard;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	sendCustomMessage(message: CustomMessagePayload, options?: AdvisorMessageDeliveryOptions): Promise<boolean>;
@@ -1483,6 +1483,14 @@ export class SessionAdvisors {
 				config.tools === undefined ? new Set([...ADVISOR_DEFAULT_TOOL_NAMES, "recall"]) : new Set(config.tools);
 			// A fresh slate per advisor: tool state such as repeat-read counts must
 			// reflect this advisor's own reads, not its siblings' (#18834).
+			const toolGuard = this.#host.createToolGuard?.({
+				messages: () => advisorAgent.state.messages,
+				stop: reason => {
+					logger.warn("tool guard stopped an advisor review", { advisor: advisorName, reason });
+					advisorReviewStopped = true;
+					advisorAgent.abort(new Error(reason));
+				},
+			});
 			const slate = this.#advisorTools?.create(names, undefined, () => getAdvisorScopedToolContext());
 			const tools = (slate?.tools ?? []).filter(t => names.has(t.name));
 			const advisorLoopTools: AgentTool<any>[] = [adviseTool, ...tools];
@@ -1550,8 +1558,8 @@ export class SessionAdvisors {
 				return {
 					...context,
 					abort: () => advisorAgent.abort(),
-					refusalRun: advisorRefusalRun,
 					toolNames: advisorAgent.state.tools.map(tool => tool.name),
+					toolGuard,
 				};
 			};
 			const advisorCursorExecHandlers = async () => {
@@ -1569,10 +1577,7 @@ export class SessionAdvisors {
 					getToolContext: () => getAdvisorScopedToolContext(),
 					getJudge: (purpose, s) => this.#host.getJudge?.(purpose, s),
 					runToolGuard: async (tool, args, tier, signal) =>
-						this.#host.runToolGuard?.(
-							{ toolCallId: `cursor:${tool.name}`, tool, args, tier, refusalRun: advisorRefusalRun },
-							signal,
-						),
+						toolGuard?.check({ toolCallId: `cursor:${tool.name}`, tool, args, tier }, signal),
 					allowDirectFileMutation: advisorCanMutateFiles,
 					// Gated on the advisor's own grant: the factory builds a fresh
 					// tool, so handing it over unconditionally would give a roster
@@ -1676,14 +1681,6 @@ export class SessionAdvisors {
 			// Pin the advisor's own request head: its tool slate and model are final here.
 			advisorAgent.commitWireTools();
 			let advisorReviewStopped = false;
-			// One per review, so the tool guard counts each review's refusals afresh and stops only that review.
-			const createRefusalRun = (): RefusalRun => ({
-				stop: reason => {
-					advisorReviewStopped = true;
-					advisorAgent.abort(new Error(reason));
-				},
-			});
-			let advisorRefusalRun = createRefusalRun();
 			// Where the running review's messages begin; mid-review compaction moves it.
 			let advisorReviewStart = 0;
 			let advisorReviewCompacted = false;
@@ -1736,8 +1733,8 @@ export class SessionAdvisors {
 				prompt: async input => {
 					let quarantined: string | undefined;
 					advisorLoopGuard.reset();
+					toolGuard?.startRun();
 					advisorReviewStopped = false;
-					advisorRefusalRun = createRefusalRun();
 					advisorReviewStart = advisorAgent.state.messages.length;
 					advisorReviewCompacted = false;
 					try {

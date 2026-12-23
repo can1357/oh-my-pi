@@ -34,7 +34,7 @@ test("refusals of the calls an advisor's eval cell makes stop its review, not th
 	});
 	const advisor = session.getAdvisorAgent()!;
 	const code = `let refused = 0;
-for (let i = 0; i < 3; i++) await tool.bash({ command: "true" }).catch(error => { if (String(error).includes("no-bash guidance")) refused++; });
+for (let i = 0; i < 20; i++) await tool.bash({ command: "true" }).catch(error => { if (String(error).includes("no-bash guidance")) refused++; });
 print("refused " + refused);`;
 	const cell = { type: "toolCall" as const, id: "cell-1", name: "eval", arguments: { language: "js", code } };
 	advisor.streamFn = createMockModel({
@@ -48,6 +48,6 @@ print("refused " + refused);`;
 
 	expect(sessionAbort).not.toHaveBeenCalled();
 	expect(advisorAbort.mock.calls.map(([reason]) => String(reason))).toEqual([
-		"Error: The tool guard refused 3 tool calls in a row; the run stopped.",
+		"Error: The tool guard refused 20 tool calls in this run; the run stopped.",
 	]);
 });

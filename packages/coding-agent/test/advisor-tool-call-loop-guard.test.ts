@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import {
 	type Agent,
@@ -12,7 +12,12 @@ import type { AssistantMessage, Context, Model, ToolResultMessage } from "@oh-my
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { AdvisorConfig } from "@oh-my-pi/pi-coding-agent/advisor/advisor-config-types";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { finalizeSubagentLifecycle } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -96,6 +101,7 @@ describe("advisor tool-call loop guard", () => {
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		await session?.dispose();
 		session = undefined;
 		primaryToolContext = toolCall => ({ toolCall }) as AgentToolContext;
@@ -297,6 +303,71 @@ describe("advisor tool-call loop guard", () => {
 		expect(primaryAborts).toBe(0);
 		expect(advisorAborts).toHaveBeenCalled();
 		expect(seenToolNames).toEqual(["ask"]);
+	});
+
+	it("stops only the advisor when the tool guard refuses its calls, against its own transcript", async () => {
+		const states: Array<{ session: string; requests: string[] }> = [];
+		spyOn(judgment, "resolveJudge").mockReturnValue({
+			judge: async (request: { state: { session: string; requests: string[] } }) => {
+				states.push(request.state);
+				const probabilities = { destroys_data: 1 };
+				return {
+					answers: {
+						risk: { type: "choice", choice: "destroys_data", probabilities, confidence: 1 },
+						asked: { type: "noul", noul: 0 },
+					},
+				};
+			},
+		} as unknown as judgment.ChainJudge);
+		const settings = Settings.isolated({ "tools.guard.enabled": true, "tools.approvalMode": "yolo" });
+		primaryToolContext = toolCall => ({ toolCall, settings }) as unknown as AgentToolContext;
+		const { advisor } = createAdvisor({ repeats: 0, settings: { "tools.guard.enabled": true } });
+		const primaryAbort = spyOn(live(), "abort");
+		live().sessionManager.appendMessage({
+			role: "user",
+			content: "Fix the parser.",
+			attribution: "user",
+			timestamp: Date.now(),
+		});
+		const execute = vi.fn(async () => ({ content: [{ type: "text" as const, text: "ran" }] }));
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			tempDir.path(),
+			live().sessionManager,
+			{} as ModelRegistry,
+		);
+		// The runner is the primary's: a call that reached its guard would be the primary's refusal.
+		const primaryCheck = vi.fn(async () => undefined);
+		runner.setToolGuard({ check: primaryCheck });
+		const bash: AgentTool = {
+			name: "bash",
+			label: "Bash",
+			description: "Runs a command",
+			parameters: type({ command: "string" }),
+			approval: "exec",
+			execute,
+		};
+		advisor.setTools([new ExtensionToolWrapper(bash, runner) as AgentTool]);
+		const risky = (id: number) => ({
+			content: [
+				{ type: "toolCall" as const, id: `b${id}`, name: "bash", arguments: { command: `rm -rf /srv/${id}` } },
+			],
+		});
+		const model = createMockModel({
+			provider: "anthropic",
+			responses: Array.from({ length: 8 }, (_, i) => risky(i)),
+		});
+		advisor.streamFn = model.stream;
+
+		await advisor.prompt("review the current update");
+
+		expect(states).toHaveLength(3);
+		expect(states[2]!.session).toContain("rm -rf /srv/0");
+		expect(states[2]!.requests).toEqual(["Fix the parser."]);
+		expect(execute).not.toHaveBeenCalled();
+		expect(primaryCheck).not.toHaveBeenCalled();
+		expect(primaryAbort).not.toHaveBeenCalled();
 	});
 
 	it("redirects the advisor's own repeated tool call and reaches its next request", async () => {

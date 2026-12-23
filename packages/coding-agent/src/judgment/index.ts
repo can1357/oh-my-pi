@@ -666,6 +666,11 @@ export class ChainJudge implements Judge {
 		return this.#resolveCandidates()[0]?.model;
 	}
 
+	/** Whether a judgment would have any candidate to try: one resolves and no active rejection skips it. */
+	hasCandidate(): boolean {
+		return this.#resolveCandidates().some(candidate => !activeRejection(this.#deps.registry, candidate));
+	}
+
 	async withCandidate<T>(run: (judge: Judge, kind: JudgeKind) => Promise<T>, options: JudgeOptions = {}): Promise<T> {
 		return this.#withCandidate((judge, kind) => run(judge, kind), options);
 	}

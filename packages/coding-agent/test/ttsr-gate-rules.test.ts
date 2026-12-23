@@ -120,6 +120,8 @@ function guardOver(coordinator: TtsrCoordinator, settings: Settings, stops: stri
 		gate: (call, signal) => coordinator.gateToolCall(call, signal),
 		askConsents: () => [],
 		parentRequests: () => [],
+		mask: text => text,
+		approvedPlan: () => undefined,
 		sessionId: () => "session-1",
 	});
 }
@@ -1107,7 +1109,7 @@ describe("TTSR gate rules", () => {
 		const advisorStops: string[] = [];
 		runner.setToolGuard(guardOver(coordinator, settings, sessionStops));
 		const wrapped = new ExtensionToolWrapper(bash, runner) as ExtensionToolWrapper<any>;
-		const refusalRun = { stop: (reason: string) => void advisorStops.push(reason) };
+		const toolGuard = guardOver(coordinator, settings, advisorStops);
 		const refuse = async (id: string, context: object) => {
 			await expect(
 				wrapped.execute(id, RM, undefined, undefined, { settings, ...context } as AgentToolContext),
@@ -1116,7 +1118,7 @@ describe("TTSR gate rules", () => {
 
 		await refuse("main-1", {});
 		await refuse("main-2", {});
-		for (let i = 0; i < 3; i++) await refuse(`advisor-${i}`, { refusalRun });
+		for (let i = 0; i < 3; i++) await refuse(`advisor-${i}`, { toolGuard });
 		expect(sessionStops).toEqual([]);
 		expect(advisorStops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
 

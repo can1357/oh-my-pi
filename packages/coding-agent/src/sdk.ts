@@ -155,7 +155,6 @@ import {
 	type ToolDefinition,
 	wrapRegisteredTools,
 } from "./extensibility/extensions";
-import type { RefusalRun } from "./extensibility/extensions/runner";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
 import {
@@ -1846,7 +1845,6 @@ const CAPTURE_DROPPED_KEYS = [
 	"approvalTargets",
 	"bindApprovalTargets",
 	"approvalRestrictionPaths",
-	"processDirectory",
 	"renderCall",
 	"renderResult",
 ] as const satisfies readonly (keyof AgentTool)[];
@@ -7171,9 +7169,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const captureModel = captureOptions.initialState?.model;
 				const captureSessionId = captureOptions.sessionId;
 				if (!captureModel || !captureSessionId) throw new Error("Auto-learn capture identity is incomplete");
-				// The tool guard counts the capture's refusals on the capture, and stops only it.
-				const refusalRun: RefusalRun = { stop: reason => captureAgent.abort(new Error(reason)) };
-				const captureAgent = new Agent({
+				const toolGuard = session.createToolGuard({
+					messages: () => captureAgent.state.messages,
+					stop: reason => captureAgent.abort(new Error(reason)),
+				});
+				const captureAgent: Agent = new Agent({
 					...captureOptions,
 					cwd: sessionManager.getCwd(),
 					cwdResolver: () => sessionManager.getCwd(),
@@ -7195,7 +7195,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					serviceTierResolver: agent.serviceTierResolver,
 					hideThinkingSummary: agent.hideThinkingSummary,
 					maxRetryDelayMs: agent.maxRetryDelayMs,
-					getToolContext: toolCall => ({ ...toolContextStore.getContext(toolCall), refusalRun }),
+					getToolContext: toolCall => ({ ...toolContextStore.getContext(toolCall), toolGuard }),
 					// A side request over the primary's prefix: the same request shaping, cache-routed to it.
 					streamFn: (streamModel, context, streamOptions) => {
 						const request = session.prepareConversationRequest(streamModel, context, {

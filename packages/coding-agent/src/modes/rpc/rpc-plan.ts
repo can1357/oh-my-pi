@@ -9,6 +9,7 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
+import { planPreview } from "../../plan-mode/plan-approval";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../../plan-mode/plan-files";
 import { enterPlanTools, leavePlanTools, type PlanToolSnapshot, snapshotPlanTools } from "../../plan-mode/plan-tools";
@@ -23,7 +24,6 @@ const DEFAULT_PLAN_FILE_URL = "local://PLAN.md";
 export const RPC_PLAN_APPROVE_OPTION = "Approve and execute";
 export const RPC_PLAN_REFINE_OPTION = "Refine plan";
 /** Plan lines the approval title previews; the host opens the plan file for the rest. */
-const PREVIEW_LINES = 12;
 
 /** The approval select the controller asks the host to show. */
 export interface RpcPlanApprovalRequest {
@@ -49,6 +49,7 @@ export type RpcPlanSession = Pick<
 	| "setPlanProposalHandler"
 	| "setPlanReferencePath"
 	| "markPlanReferenceSent"
+	| "recordPlanApproval"
 	| "awaitUserBeforePlanDecision"
 	| "sendPlanModeContext"
 	| "getEnabledToolNames"
@@ -293,8 +294,7 @@ export class RpcPlanController {
 		if (ended()) return notApproved(replanning());
 
 		// The approval previews the plan's first lines and closes when the tool call aborts (Stop) or plan mode ends.
-		const lines = planContent.split("\n");
-		const preview = lines.slice(0, PREVIEW_LINES).join("\n") + (lines.length > PREVIEW_LINES ? "\n…" : "");
+		const preview = planPreview(planContent);
 		const review = new AbortController();
 		this.#review = review;
 		let choice: string | undefined;
@@ -319,6 +319,8 @@ export class RpcPlanController {
 			// Plan mode may have ended or the call stopped during the read: the approval no longer applies.
 			if (ended() || signal?.aborted) return notApproved(ended() ? replanning() : true);
 			session.setPlanReferencePath(planFilePath);
+			// Only what the approval showed counts as approved: not lines past the preview, nor a file changed meanwhile.
+			if (approvedContent === planContent) session.recordPlanApproval(preview);
 			await this.#exit(planFilePath);
 			session.markPlanReferenceSent();
 			await autosaveApprovedPlan({

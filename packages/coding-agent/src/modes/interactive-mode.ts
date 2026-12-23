@@ -5563,6 +5563,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			compactBeforeExecute?: boolean;
 			executionModel?: ResolvedRoleModel;
 			reviewOwner: object;
+			/** The user picked the approval of the plan they were shown, rather than an extension through `ctx.resolvePlanReview`. */
+			approvedByUser: boolean;
 		},
 	): Promise<boolean> {
 		const previousPresentation = this.#planModePreviousToolPresentation ?? snapshotPlanTools(this.session);
@@ -5593,7 +5595,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				const newLocalPath = this.#resolvePlanFilePath(options.planFilePath);
 				await fs.mkdir(path.dirname(newLocalPath), { recursive: true });
 				await fs.writeFile(newLocalPath, planContent);
-			} else if (options.compactBeforeExecute) {
+			}
+			// In the session that executes the plan, and before a compaction a queued message may run a turn in.
+			if (options.approvedByUser) this.session.recordPlanApproval(planContent);
+			if (options.compactBeforeExecute) {
 				// Distill the plan-mode transcript so the plan-approved prompt lands as a fresh cache anchor.
 				const compactionPrompt = prompt.render(planModeCompactInstructionsPrompt, {
 					planFilePath: options.planFilePath,
@@ -6536,6 +6541,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			{ slider },
 		);
+		const review = this.#planReview;
 		refreshGuestReview();
 		options?.onOpened?.();
 		// Handlers get their own copy so mutating the event cannot re-enable a refused choice.
@@ -6585,6 +6591,10 @@ export class InteractiveMode implements InteractiveModeContext {
 					compactBeforeExecute: choice === "compact",
 					executionModel,
 					reviewOwner: pending,
+					// A plan file changed behind the review is not what the user approved.
+					approvedByUser:
+						remote === undefined &&
+						(review ? [review.source(), review.content()] : [planContent]).includes(latestPlanContent),
 				});
 				if (executionDispatched) this.#planReviewAnnotationState.delete(annotationStateKey);
 			} catch (error) {

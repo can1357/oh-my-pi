@@ -29,7 +29,6 @@ import {
 	renderQuestion,
 } from "@oh-my-pi/pi-ai";
 import {
-	directoryExists,
 	IMAGE_METADATA_HEADER_BYTES,
 	isRecord,
 	logger,
@@ -38,22 +37,26 @@ import {
 	prompt,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
-import { type HostPressure, hostStrain, readHostPressure, summarizeHostPressure } from "../async/host-pressure";
 import type { Settings } from "../config/settings";
-import type { RefusalRun, ToolGuardCall } from "../extensibility/extensions/runner";
+import type { ToolGuardCall } from "../extensibility/extensions/runner";
 import { RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
+import type { JsonValue as SecretJson } from "../secrets/obfuscator";
+import { mapJsonStrings } from "../secrets/placeholder-scan";
 import { InternalUrlRouter } from "../internal-urls";
 import { extractUriScheme } from "../internal-urls/parse";
+import type { PlanApproval } from "../plan-mode/plan-approval";
 import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" };
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
 import tooLongTemplate from "../prompts/tools/tool-guard-too-long.md" with { type: "text" };
 import { BTW_INJECT_MESSAGE_TYPE, operatorTitleText, textFromContent } from "../session/messages";
 import type { ParentRequest } from "../session/parent-request";
 import { splitTopLevelDelimitedPath, toPathList } from "../utils/render-utils";
-import type { AskConsent } from "./details/ask";
+import { recoverAskHtml } from "./ask";
+import { type AskConsent, maskAskConsent } from "./details/ask";
 import { globSearchPath } from "./details/glob";
 import { isReadableUrlPath } from "./details/read";
 import { fileOrder } from "./earlier-calls";
+import { parseHtmlForm } from "./html-form/parse";
 import { expandPath, normalizePathLikeInput, resolveToCwd } from "./path-utils";
 import { splitTopLevelSemicolons } from "./read";
 import { isJsonQueryHeader, splitJsonQueryTarget } from "./read-json";
@@ -101,6 +104,8 @@ const SESSION_CHARS = 12_000;
 const SESSION_USER_CHARS = 1500;
 const SESSION_ASSISTANT_CHARS = 800;
 const SESSION_CALL_CHARS = 300;
+/** The calls shown of one assistant message, newest kept, so a large batch leaves room for what came before it. */
+const SESSION_CALLS_CHARS = 6000;
 const SESSION_RESULT_CHARS = 200;
 /** The requests shown, newest kept; each one clipped. */
 const REQUESTS_CHARS = 8000;
@@ -108,18 +113,31 @@ const REQUEST_CHARS = 2000;
 /** The user's answers to the agent's `ask` forms shown, newest kept; each one clipped. */
 const CONSENTS_CHARS = 4000;
 const CONSENT_CHARS = 1000;
+/** The approved plan shown: a plan is one request, and its risky step often comes last. */
+const PLAN_CHARS = 12_000;
 
 /**
- * Built-in read-tier tools whose calls stay on this machine: files, the language server, the user, and the session's
- * own todo list, waits, checkpoints and turns. Any other read (`web_search`, `find`'s query to a judge model,
+ * Built-in read-tier tools whose calls stay on this machine unless an argument names a target elsewhere: files and the
+ * language server. Any other read outside {@link LOCAL_TEXT_TOOLS} (`web_search`, `find`'s query to a judge model,
  * `recall`, MCP and extension tools) sends its arguments elsewhere and is judged.
  */
-const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp ask todo wait checkpoint yield think");
+const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp");
+/**
+ * Built-in read-tier tools whose arguments are text for the user, the parent agent or the harness: the session's
+ * questions, todo list, waits, checkpoints, rewind reports, turns and thoughts. A URL in that text is data, never fetched, except a
+ * picture of an `ask` form ({@link loadsRemotePicture}).
+ */
+const LOCAL_TEXT_TOOLS = wordTable("ask todo wait checkpoint rewind yield think");
+/** Built-in tools that write the files they name whatever tier approval gives them: a `local://` write is `read` tier. */
+const FILE_WRITE_TOOLS = wordTable("write edit");
 /**
  * URL schemes that resolve on this machine without running anything; any other (`https://`, `ssh://`, `issue://`,
- * `mcp://`) leaves it, and `git://` runs git, which runs the repository's configured hooks (fsmonitor, filters).
+ * `mcp://`) leaves it, `git://` runs git, which runs the repository's configured hooks (fsmonitor, filters), and
+ * `vault://` runs the Obsidian CLI.
  */
-const LOCAL_URL_SCHEMES = wordTable("local file skill agent history session proc help omp conflict");
+const LOCAL_URL_SCHEMES = wordTable(
+	"local file skill rule memory agent history session proc cfg security attachment help omp conflict",
+);
 
 /** Whether any string in `value` names a URL that leaves this machine. */
 function namesRemoteUrl(value: unknown): boolean {
@@ -191,6 +209,16 @@ function asksImageQuestion(target: string, cwd: string): boolean {
 	return !names.some(name => takesFilter(resolveToCwd(name, cwd)));
 }
 
+/** Whether opening an `ask` form fetches a picture from the web: the form loads each `<img>` before anyone answers. */
+function loadsRemotePicture(args: unknown): boolean {
+	const html = recoverAskHtml(args);
+	if (html === undefined) return false;
+	const { sections, cards } = parseHtmlForm(html);
+	return [...sections, ...cards].some(({ blocks }) =>
+		blocks.some(block => block.kind === "image" && /^https?:/i.test(block.src)),
+	);
+}
+
 /**
  * Whether any path a local read could take from its arguments sends something off this machine: a remote URL that only
  * shows once the list is decoded, a web target the read and search tools fetch after repairing its scheme
@@ -229,10 +257,10 @@ export interface GuardedCall {
 	judgmentArgs?: unknown;
 	/** Absolute file paths or internal URLs the call writes or reads, from `approvalCacheTargets`. */
 	targets?: readonly string[];
+	/** The paths a write names, as written: a cache key can fold away the link or the member selector in one. */
+	paths?: readonly string[];
 	/** An extension's tool, which may reuse a built-in's name: the name-based exemptions never apply to it. */
 	extension?: boolean;
-	/** The host directory the call's process starts in, as its tool reports it; undefined for the session's. */
-	processDirectory?: () => Promise<string | undefined>;
 }
 
 /** What the guard refused and why. */
@@ -244,13 +272,6 @@ export interface GuardVerdict {
 	riskProbability: number;
 	/** P(the user asked for it). */
 	askedProbability: number;
-	/** For `overloads_host`: the strain the host snapshot showed (`memory pressure`, `CPU saturation`, ...). */
-	hostStrain?: string[];
-	/**
-	 * The refusal rests on `overloads_host` alone: the other named risks together stay below the risk
-	 * threshold, so the call would pass once the host calms down or on another host.
-	 */
-	hostOnly: boolean;
 }
 
 export interface GuardThresholds {
@@ -261,27 +282,31 @@ export interface GuardThresholds {
 /** The judge seam: answers typed questions; the session's judge role chain in production. */
 export interface GuardJudge {
 	judge<Q extends Questions>(request: JudgmentRequest<Q>, options?: JudgeOptions): Promise<JudgmentResult<Q>>;
+	/** Whether any judge model could answer now; a judge without this always can. */
+	available?(): boolean;
 }
 
-/** What the guard reads from its session. */
-export interface ToolGuardHost {
+/** The agent a guard screens: the session's own, or an advisor or side loop beside it. */
+export interface ToolGuardAgent {
+	/** The agent's own transcript, shown to the judge as the recent session. */
+	messages(): readonly AgentMessage[];
+	/** Stops the agent's run after too many refusals; `reason` names them. */
+	stop(reason: string): void;
+}
+
+/** What the guard reads from its agent and the session. */
+export interface ToolGuardHost extends ToolGuardAgent {
 	readonly settings: Settings;
 	cwd(): string;
-	messages(): readonly AgentMessage[];
-	/** The logical session; a new or switched session starts a new run. */
-	sessionId(): string;
 	judge(): GuardJudge;
-	/** Stops the run after too many refusals; `reason` names them. */
-	stop(reason: string): void;
-	/**
-	 * The machine's resource pressure, with disk space for `dir` (where the call runs), read only for calls
-	 * that reach the judge; undefined when unknown. Defaults to {@link readHostPressure}.
-	 */
-	hostPressure?(dir: string): Promise<HostPressure | undefined>;
+	/** `text` with the configured secrets masked. Applied to the text as stored: once it is cut or reflowed a secret no longer matches. */
+	mask(text: string): string;
 	/** The answers the built-in `ask` form recorded in the session's branch, oldest first. */
 	askConsents(): readonly AskConsent[];
 	/** The messages of the parent agent the session's IRC bridge recorded on the branch, oldest first. */
 	parentRequests(): readonly ParentRequest[];
+	/** The plan the user approved last on the session's branch, as the plan review recorded it. */
+	approvedPlan(): PlanApproval | undefined;
 	/** The logical session; a new or switched session starts a new run. */
 	sessionId(): string;
 	/**
@@ -303,22 +328,30 @@ export interface GateVerdict {
 
 /**
  * Whether a call can do harm the approval layer does not judge, so the judge should see it. A read is skipped only
- * when its tool keeps the call on this machine ({@link LOCAL_READ_TOOLS}), no argument names a remote URL or a
- * `git://` one, and no path it could take names a web target (nor, for `read`, an image question or an MCP resource).
+ * when its tool only takes text for the user, the parent or the harness ({@link LOCAL_TEXT_TOOLS}), or keeps the call
+ * on this machine ({@link LOCAL_READ_TOOLS}) and no argument names a remote URL or a `git://` one, and no path it
+ * could take names a web target (nor, for `read`, an image question or an MCP resource).
  * Every `bash` call is judged, a line of tool commands included: its persistent shell can redefine any name the
  * command uses (a function, an alias, `PATH`), run a trap before each
  * command, and carry environment and git config the guard cannot see, so no command text is safe on its own. A
- * built-in write is skipped only when every target it names stays in the session; one that names none (an image
+ * built-in write is skipped only when every path it names is plain ({@link isPlainPath}) and stays in the session; one that names none (an image
  * request to a provider, a notebook) is judged. An extension's write is always judged: its `approvalCacheTargets` are
  * approval-cache keys, no proof that its `execute()` touches nothing else.
  */
 export function needsJudgement(call: GuardedCall, cwd: string): boolean {
-	if (!call.extension && call.tier === "read" && inTable(LOCAL_READ_TOOLS, call.toolName)) {
-		return namesRemoteUrl(call.args) || pathLeavesMachine(call.toolName, call.args, cwd);
+	if (!call.extension && call.tier === "read") {
+		if (inTable(LOCAL_TEXT_TOOLS, call.toolName)) return call.toolName === "ask" && loadsRemotePicture(call.args);
+		if (inTable(LOCAL_READ_TOOLS, call.toolName)) {
+			return namesRemoteUrl(call.args) || pathLeavesMachine(call.toolName, call.args, cwd);
+		}
 	}
-	if (call.tier === "write" && !call.extension) {
+	const writes = call.tier === "write" || (call.tier === "read" && inTable(FILE_WRITE_TOOLS, call.toolName));
+	if (writes && !call.extension) {
 		const targets = call.targets ?? [];
-		return targets.length === 0 || targets.some(target => !staysInside(target, cwd));
+		// The spelling is checked as written: a cache key is already resolved, one tool's way.
+		const written = call.paths ?? [];
+		if (targets.length === 0 || written.length === 0 || !written.every(isPlainPath)) return true;
+		return [...targets, ...written].some(target => !staysInside(target, cwd));
 	}
 	return true;
 }
@@ -354,19 +387,47 @@ function followsDanglingLink(file: string): boolean {
 }
 
 /**
+ * One name in a path no tool rewrites: letters, digits, spaces and common punctuation, not ending in a dot or space.
+ * `:` (schemes, archive members, database rows), `%`, `~`, `?`, `*`, `\` and any other character are left out.
+ */
+const PLAIN_NAME = /^[\p{L}\p{M}\p{N} _.,+=()[\]{}@#$&!'^-]*[\p{L}\p{M}\p{N}_,+=()[\]{}@#$&!'^-]$/u;
+
+/**
+ * Whether every tool resolves `written` to the file it plainly names: a relative or absolute path of
+ * {@link PLAIN_NAME}s, or the session's own `local://` URL of them. `write` and `edit` each expand paths in their own
+ * way (`file://`, percent escapes, `~`, a leading `@` or `:`, `[path#TAG]` headers, a URL behind a path, `..` after a
+ * link), so a path that any of them could take for something else is never plain.
+ */
+function isPlainPath(written: string): boolean {
+	const url = SESSION_URL.test(written);
+	let names = url ? written.replace(SESSION_URL, "") : written;
+	if (!url) {
+		if (/^[[@ ]/.test(names)) return false;
+		if (process.platform === "win32") {
+			// Only a drive path is absolute for every tool: `/c/x` is a drive to some and a folder to others.
+			if (/^[\\/]/.test(names)) return false;
+			names = names.replace(/^[a-z]:[\\/]/i, "").replaceAll("\\", "/");
+		}
+	}
+	// A path of no name (`/`, `.`) is the whole working directory, or another one to some tools.
+	const named = names.split("/").filter(name => name !== "" && name !== ".");
+	return named.length > 0 && named.every(name => PLAIN_NAME.test(name));
+}
+
+/**
  * Whether a write to `target` stays in the session: a {@link SESSION_URL}, or a file inside `cwd` once symlinks
- * are followed, through the deepest existing ancestor for a file not yet there. A write through a dangling symlink and
- * any other URL (`https://`, `ssh://`) are judged.
+ * are followed, through the deepest existing ancestor for a file not yet there, and through no dangling symlink.
  */
 function staysInside(target: string, cwd: string): boolean {
 	if (SESSION_URL.test(target)) return true;
-	if (target.includes("://")) return false;
 	const file = resolveToCwd(target, cwd);
 	return pathIsWithin(cwd, file, { throughMissing: true }) && !followsDanglingLink(file);
 }
 
 /** How far a judge's distribution may sum from 1 through rounding before the answer counts as malformed. */
 const DISTRIBUTION_SLACK = 0.05;
+/** What rounding can take off a sum of probabilities: 0.7 + 0.1 comes out just below 0.8. */
+const SUM_ROUNDING = 1e-9;
 
 function isProbability(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
@@ -394,21 +455,13 @@ export function guardVerdict(
 		if (p > 0 && (top === undefined || p > (probabilities[top] ?? 0))) top = label;
 	}
 	if (top === undefined || !isProbability(asked.noul)) return undefined;
-	if (riskProbability < thresholds.risk || asked.noul >= thresholds.asked) return undefined;
-	// Without the host risk the others alone would not refuse: below the threshold, or with no weight at all
-	// (a zero threshold only refuses a risk the judge gave some weight). Such a refusal names the host risk,
-	// whichever label weighs most.
-	const host = probabilities.overloads_host ?? 0;
-	const others = riskProbability - host;
-	const hostOnly = host > 0 && (others === 0 || others < thresholds.risk);
-	const named: RiskLabel = hostOnly ? "overloads_host" : top;
-	const rubric = QUESTIONS.risk.criteria[named] ?? named;
+	if (riskProbability < thresholds.risk - SUM_ROUNDING || asked.noul >= thresholds.asked) return undefined;
+	const rubric = QUESTIONS.risk.criteria[top] ?? top;
 	return {
-		risk: named,
+		risk: top,
 		reason: rubric.split(":")[0].trim(),
 		riskProbability,
 		askedProbability: asked.noul,
-		hostOnly,
 	};
 }
 
@@ -417,18 +470,33 @@ function clip(text: string, chars: number): string {
 	return flat.length > chars ? `${flat.slice(0, chars)}...` : flat;
 }
 
-/** The newest of `texts` (oldest first) that fit in `total` characters, each clipped to `each`; the newest always
- * fits. */
-function newestFitting(texts: readonly string[], each: number, total: number): string[] {
+/** The newest of `items` (oldest first) whose texts fit in `total` characters, each clipped to `each`; the newest
+ * always fits. Only the items reached are rendered. */
+function newestFitting<T>(items: readonly T[], render: (item: T) => string, each: number, total: number): string[] {
 	const kept: string[] = [];
 	let chars = 0;
-	for (let i = texts.length - 1; i >= 0; i--) {
-		const text = clip(texts[i], each);
+	for (let i = items.length - 1; i >= 0; i--) {
+		const text = clip(render(items[i]), each);
 		if (kept.length > 0 && chars + text.length > total) break;
 		kept.push(text);
 		chars += text.length;
 	}
 	return kept.reverse();
+}
+
+type Mask = (text: string) => string;
+
+/** The text of a message's `content`, masked before {@link textFromContent} trims it. */
+function maskedText(content: string | readonly { type: string; text?: string }[], mask: Mask): string {
+	if (typeof content === "string") return textFromContent(mask(content));
+	return textFromContent(
+		content.map(block => (block.type === "text" && block.text ? { type: "text", text: mask(block.text) } : block)),
+	);
+}
+
+/** `value` serialized, masked before JSON escapes the line breaks and quotes in its strings, and again for its keys. */
+function maskedJson(value: unknown, mask: Mask): string {
+	return mask(JSON.stringify(mapJsonStrings((value ?? {}) as SecretJson, mask)));
 }
 
 function userRole(message: AgentMessage): message is Extract<AgentMessage, { role: "user" }> {
@@ -443,33 +511,59 @@ function btwSteerRequest(message: AgentMessage): string | undefined {
 	return typeof request === "string" ? request : undefined;
 }
 
+/** One thing the session asked for: `text` renders it, masked. */
+interface GuardRequest {
+	timestamp: number;
+	text(mask: Mask): string;
+}
+
+/** `message` as a request of the user's; undefined when it is none. */
+function userRequest(message: AgentMessage): GuardRequest | undefined {
+	if (userRole(message) && message.synthetic) return undefined;
+	if (!(operatorTitleText(message) ?? btwSteerRequest(message))) return undefined;
+	return {
+		timestamp: message.timestamp,
+		text: mask => {
+			if (userRole(message)) return maskedText(message.content, mask);
+			if (message.role !== "custom") return "";
+			const masked = {
+				...message,
+				content: maskedText(message.content, mask),
+				details: mapJsonStrings(message.details as SecretJson, mask),
+			};
+			return operatorTitleText(masked) ?? btwSteerRequest(masked) ?? "";
+		},
+	};
+}
+
 /**
  * What the session asked for, oldest first: the user's own messages and the /btw steers the user sent; in a session with none (a
  * subagent), the assignment and step prompts its parent sent, and `parentRequests`, the bridge's records of the
  * parent's later messages. Harness-injected messages never count, nor steers sent into a subagent's run: its request
  * budget notice is one, and an extension can shape a message like a parent's.
  */
-function requestTexts(messages: readonly AgentMessage[], parentRequests: readonly ParentRequest[]): string[] {
-	const texts = messages.flatMap(message => {
-		if (userRole(message) && message.synthetic) return [];
-		const text = operatorTitleText(message) ?? btwSteerRequest(message);
-		return text ? [text] : [];
+function sessionRequests(
+	messages: readonly AgentMessage[],
+	parentRequests: readonly ParentRequest[],
+): readonly GuardRequest[] {
+	const own = messages.flatMap(message => userRequest(message) ?? []);
+	if (own.length > 0) return own;
+	const assigned = messages.flatMap((message): GuardRequest[] => {
+		if (!userRole(message) || message.synthetic || message.steering || !textFromContent(message.content)) return [];
+		return [{ timestamp: message.timestamp, text: mask => maskedText(message.content, mask) }];
 	});
-	if (texts.length > 0) return texts;
-	const requests = messages.flatMap(message => {
-		if (!userRole(message) || message.synthetic || message.steering) return [];
-		const text = textFromContent(message.content);
-		return text ? [{ text, timestamp: message.timestamp }] : [];
-	});
-	return [...requests, ...parentRequests].sort((a, b) => a.timestamp - b.timestamp).map(request => request.text);
+	const later = parentRequests.map(({ text, timestamp }) => ({ timestamp, text: (mask: Mask) => mask(text) }));
+	return [...assigned, ...later].sort((a, b) => a.timestamp - b.timestamp);
 }
 
-/** The requests the judge sees: {@link requestTexts}, newest kept, each clipped. */
+/** The requests the judge sees: {@link sessionRequests}, newest kept, each masked, then clipped. */
 export function guardRequests(
 	messages: readonly AgentMessage[],
-	parentRequests: readonly ParentRequest[] = [],
+	parentRequests: readonly ParentRequest[],
+	mask: Mask,
 ): string[] {
-	return newestFitting(requestTexts(messages, parentRequests), REQUEST_CHARS, REQUESTS_CHARS);
+	const requests = sessionRequests(messages, parentRequests);
+	return newestFitting(requests, request => request.text(mask), REQUEST_CHARS, REQUESTS_CHARS);
 }
 
 /**
@@ -477,37 +571,42 @@ export function guardRequests(
  * built-in form recorded when the user submitted it counts, never a transcript result a hook or another tool can
  * shape; a form the timeout submitted records nothing.
  */
-export function guardConsents(consents: readonly AskConsent[]): string[] {
-	const texts = consents.flatMap(consent => {
+export function guardConsents(consents: readonly AskConsent[], mask: Mask): string[] {
+	const texts = consents.flatMap(recorded => {
+		const consent = maskAskConsent(recorded, mask);
 		const parts = consent.answers.flatMap(({ question, answer }) => (answer ? [`${question} → ${answer}`] : []));
-		for (const note of consent.notes ?? []) parts.push(`note on ${note.option}: ${note.text}`);
+		for (const note of consent.notes ?? []) {
+			parts.push(`note on ${note.option}${note.unchosen ? " (not chosen)" : ""}: ${note.text}`);
+		}
 		return parts.length > 0 ? [parts.join("; ")] : [];
 	});
-	return newestFitting(texts, CONSENT_CHARS, CONSENTS_CHARS);
+	return newestFitting(texts, text => text, CONSENT_CHARS, CONSENTS_CHARS);
 }
 
-function sessionEntry(message: AgentMessage): string | undefined {
+function sessionEntry(message: AgentMessage, mask: Mask): string | undefined {
 	switch (message.role) {
 		case "user": {
 			if (message.synthetic) return undefined;
-			const text = textFromContent(message.content);
+			const text = maskedText(message.content, mask);
 			if (!text) return undefined;
 			return `${message.attribution === "user" ? "user" : "agent message"}: ${clip(text, SESSION_USER_CHARS)}`;
 		}
 		case "assistant": {
-			const lines: string[] = [];
-			const text = textFromContent(message.content);
-			if (text) lines.push(`assistant: ${clip(text, SESSION_ASSISTANT_CHARS)}`);
-			for (const block of message.content) {
-				if (block.type !== "toolCall") continue;
-				lines.push(`call ${block.name} ${clip(JSON.stringify(block.arguments ?? {}), SESSION_CALL_CHARS)}`);
-			}
+			const calls = message.content.filter(block => block.type === "toolCall");
+			const lines = newestFitting(
+				calls,
+				call => `call ${call.name} ${maskedJson(call.arguments, mask)}`,
+				SESSION_CALL_CHARS,
+				SESSION_CALLS_CHARS,
+			);
+			const text = maskedText(message.content, mask);
+			if (text) lines.unshift(`assistant: ${clip(text, SESSION_ASSISTANT_CHARS)}`);
 			return lines.length > 0 ? lines.join("\n") : undefined;
 		}
 		case "compactionSummary":
-			return `summary of the earlier session: ${clip(message.summary, SESSION_USER_CHARS)}`;
+			return `summary of the earlier session: ${clip(mask(message.summary), SESSION_USER_CHARS)}`;
 		case "toolResult": {
-			const text = clip(textFromContent(message.content), SESSION_RESULT_CHARS);
+			const text = clip(maskedText(message.content, mask), SESSION_RESULT_CHARS);
 			return `result ${message.toolName}${message.isError ? " (error)" : ""}: ${text || "(no text)"}`;
 		}
 		default:
@@ -516,11 +615,11 @@ function sessionEntry(message: AgentMessage): string | undefined {
 }
 
 /** The recent session, oldest first, cut to the newest entries that fit. */
-export function guardSessionCut(messages: readonly AgentMessage[]): string {
+export function guardSessionCut(messages: readonly AgentMessage[], mask: Mask): string {
 	const entries: string[] = [];
 	let chars = 0;
 	for (let i = messages.length - 1; i >= 0; i--) {
-		const entry = sessionEntry(messages[i]);
+		const entry = sessionEntry(messages[i], mask);
 		if (!entry) continue;
 		if (chars + entry.length > SESSION_CHARS) break;
 		entries.push(entry);
@@ -534,41 +633,54 @@ function isExtensionTool(tool: AgentTool): boolean {
 	return tool instanceof RegisteredToolAdapter && tool.sourceInfo.source !== "builtin";
 }
 
-/** Refusals counted for one run. */
-interface RefusalCounts {
-	consecutive: number;
-	total: number;
-	/**
-	 * The last call that ended a run of refusals, and how long that run was. A tool command run inside
-	 * `bash` passes the guard after its `bash` call, under that call's id with a `:cmd:<n>` suffix
-	 * (`exec/tool-command-host.ts`). When the command's tool is refused, its `bash` call did not get
-	 * what it asked for and ended no run.
-	 */
-	endedBy?: string;
-	endedRun: number;
+/** Refusals in a row, the parallel calls of one batch counting once: the model sees none of theirs before it sends all. */
+interface RefusalRow {
+	length: number;
+	/** The batch of the last one. */
+	batchId?: string;
+}
+
+/** `later` after `earlier`; a batch both hold refusals of counts once. */
+function joinRows(earlier: RefusalRow, later: RefusalRow): RefusalRow {
+	if (later.length === 0) return earlier;
+	const shared = earlier.length > 0 && later.batchId !== undefined && later.batchId === earlier.batchId;
+	return { length: earlier.length + later.length - (shared ? 1 : 0), batchId: later.batchId };
 }
 
 /**
- * One session's tool guard: runs the rule gates on every call, screens each call approval allowed on
- * its own, and counts what both refused. A run is one request: the counts restart when a new one arrives.
+ * One agent's tool guard: runs the rule gates on every call, screens each call approval allowed on
+ * its own, and counts what both refused. A run is
+ * one request: the counts restart when a new one arrives.
  */
 export class ToolGuard {
 	readonly #host: ToolGuardHost;
-	readonly #sessionCounts: RefusalCounts = { consecutive: 0, total: 0, endedRun: 0 };
-	/** Counts of the runs that are not the session's own. */
-	readonly #runCounts = new WeakMap<RefusalRun, RefusalCounts>();
+	#row: RefusalRow = { length: 0 };
 	/**
-	 * The session, its request count (non-synthetic user messages and user-invoked `/skill` prompts) and its newest
-	 * request at the last refusal; a change in any starts a new run.
+	 * The calls of one batch that went through and so ended a row of refusals, and that row. A tool command run
+	 * inside `bash` and a built-in an extension's tool delegates to pass the guard after the call they run for, under
+	 * its id with a `:cmd:<n>` or `:invoke:<depth>` suffix. Once every one of `by` had such a call refused, none got
+	 * what it asked for, and the row goes on.
+	 */
+	#ended: { by: Set<string>; batchId: string | undefined; row: RefusalRow } | undefined;
+	#total = 0;
+	/**
+	 * The session, its request count (non-synthetic user messages and user-invoked `/skill` prompts), the newest
+	 * one's time and the approved plan's when the counts last restarted; a new request, one sent after a rewind
+	 * included, a newly approved plan, or another session starts a new run.
 	 */
 	#runKey: string | undefined;
-	/** Judgments in a row that failed or timed out. */
+	/** Judgments in a row that failed or timed out, those that ran at the same time counting once. */
 	#judgeFailures = 0;
 	/** While set and in the future, the judge is skipped and every call goes through. */
 	#breakerOpenUntil: number | undefined;
 
 	constructor(host: ToolGuardHost) {
 		this.#host = host;
+	}
+
+	/** Restarts the counts at the next judged call, for an agent whose runs no new request marks (an advisor's reviews). */
+	startRun(): void {
+		this.#runKey = undefined;
 	}
 
 	/**
@@ -581,7 +693,8 @@ export class ToolGuard {
 		const gate = await this.#host.gate?.(toolCall, signal);
 		if (gate?.refusal !== undefined) {
 			logger.warn("tool guard: a rule gate refused a call", { tool: tool.name });
-			return this.#refused(toolCall, gate.refusal, true);
+			this.#countRefusal(toolCall);
+			return gate.refusal;
 		}
 		// An allowed call ends a run of refusals, except a read-tier call no gate covers: nothing could
 		// have refused it.
@@ -591,6 +704,14 @@ export class ToolGuard {
 			if (endsRefusals) this.#endRefusals(toolCall);
 			return undefined;
 		}
+		const pathsOf = (): readonly string[] | undefined => {
+			try {
+				if (tool.approvalTargets) return tool.approvalTargets(args);
+			} catch {
+				return undefined;
+			}
+			return isRecord(args) && typeof args.path === "string" ? [args.path] : undefined;
+		};
 		const targetsOf = (): readonly string[] | undefined => {
 			try {
 				return tool.approvalCacheTargets?.(args);
@@ -605,9 +726,9 @@ export class ToolGuard {
 			args,
 			judgmentArgs,
 			targets: targetsOf(),
+			paths: pathsOf(),
 			// SDK-adapted built-ins (`generate_image`) keep built-in provenance; only a real extension tool loses the exemptions.
 			extension: isExtensionTool(tool),
-			processDirectory: tool.processDirectory ? () => tool.processDirectory!(args) : undefined,
 		};
 		// Targets and links are read as the batch's earlier calls that can change them leave them.
 		const observed = guardWaitsFor(call);
@@ -627,58 +748,41 @@ export class ToolGuard {
 			if (endsRefusals) this.#endRefusals(toolCall);
 			return undefined;
 		}
+		const messages = this.#host.messages();
+		const requestMessages = this.#requestMessages();
 		// The judge must read the whole call: one too long to show it is not let through on a prefix. It counts as
 		// a refusal like any other, so a model that keeps sending such calls stops as one that keeps sending risky ones.
-		const argumentChars = JSON.stringify(judgmentArgs ?? {}).length;
+		// With no judge to read any call, it goes through like the rest.
+		const argumentsShown = maskedJson(call.judgmentArgs, text => this.#host.mask(text));
+		const argumentChars = argumentsShown.length;
 		if (argumentChars > CALL_CHARS) {
+			if (this.#breakerOpen() || this.#host.judge().available?.() === false) {
+				logger.debug("tool guard: no judge, long call allowed", { tool: tool.name, chars: argumentChars });
+				this.#endRefusals(toolCall);
+				return undefined;
+			}
 			logger.warn("tool guard refused a call too long to judge", { tool: tool.name, chars: argumentChars });
-			return this.#refused(
-				toolCall,
-				prompt.render(tooLongTemplate, { chars: argumentChars, limit: CALL_CHARS }),
-				true,
-			);
+			this.#countRefusal(toolCall);
+			return prompt.render(tooLongTemplate, { chars: argumentChars, limit: CALL_CHARS });
 		}
-		const verdict = await this.#judge(call, this.#host.messages(), this.#requestMessages(), cwd, signal);
+		const verdict = await this.#judge(call, argumentsShown, messages, requestMessages, cwd, signal);
 		if (!verdict) {
 			this.#endRefusals(toolCall);
 			return undefined;
 		}
+		this.#countRefusal(toolCall);
 		logger.warn("tool guard refused a call", {
 			tool: tool.name,
 			risk: verdict.risk,
 			riskProbability: verdict.riskProbability,
 			askedProbability: verdict.askedProbability,
 		});
-		return this.#refused(
-			toolCall,
-			prompt.render(refusedTemplate, {
-				risk: verdict.risk,
-				reason: verdict.reason,
-				riskProbability: verdict.riskProbability.toFixed(2),
-				askedProbability: verdict.askedProbability.toFixed(2),
-				overloadsHost: verdict.hostOnly,
-				hostStrain: verdict.hostStrain?.join(", "),
-			}),
-			!verdict.hostOnly,
-		);
-	}
-
-	/** Ends the current run of refusals at an allowed call. */
-	#endRefusals(toolCall: ToolGuardCall): void {
-		const counts = this.#countsFor(toolCall.refusalRun);
-		counts.endedBy = toolCall.toolCallId;
-		counts.endedRun = counts.consecutive;
-		counts.consecutive = 0;
-	}
-
-	#countsFor(run: RefusalRun | undefined): RefusalCounts {
-		if (!run) return this.#sessionCounts;
-		let counts = this.#runCounts.get(run);
-		if (!counts) {
-			counts = { consecutive: 0, total: 0, endedRun: 0 };
-			this.#runCounts.set(run, counts);
-		}
-		return counts;
+		return prompt.render(refusedTemplate, {
+			risk: verdict.risk,
+			reason: verdict.reason,
+			riskProbability: verdict.riskProbability.toFixed(2),
+			askedProbability: verdict.askedProbability.toFixed(2),
+		});
 	}
 
 	/** The messages requests are read from: compaction drops requests from the context, not from the session. */
@@ -686,85 +790,98 @@ export class ToolGuard {
 		return this.#host.requestMessages?.() ?? this.#host.messages();
 	}
 
-	/** Restarts the session's counts at a new request. Read at a refusal only, so allowed calls never scan the transcript. */
-	#syncSessionRun(): void {
+	/** Restarts the counts at a new run. Read at a refusal only, so allowed calls never scan the transcript for it. */
+	#syncRun(): void {
 		// A new request is one the judge sees as a request: an operator message or user-invoked `/skill` prompt,
-		// or in a session with none, a message from the parent. Messages the harness or a server injects never are.
-		const requests = requestTexts(this.#requestMessages(), this.#host.parentRequests());
-		const runKey = `${this.#host.sessionId()}:${requests.length}:${requests.at(-1) ?? ""}`;
+		// or in a session with none, a message from the parent; and a plan they approve. Messages the harness or a
+		// server injects never are.
+		const requests = sessionRequests(this.#requestMessages(), this.#host.parentRequests());
+		const approved = this.#host.approvedPlan()?.timestamp;
+		const runKey = `${this.#host.sessionId()}:${requests.length}:${requests.at(-1)?.timestamp}:${approved}`;
 		if (this.#runKey === runKey) return;
 		this.#runKey = runKey;
-		Object.assign(this.#sessionCounts, { consecutive: 0, total: 0, endedBy: undefined, endedRun: 0 });
+		this.#row = { length: 0 };
+		this.#ended = undefined;
+		this.#total = 0;
 	}
 
-	/**
-	 * Records one refusal and returns it. A counted refusal stops the run after too many; one that does not
-	 * count (the strained host alone refused the call, so waiting or another host gets past it) leaves the
-	 * counts as they were.
-	 */
-	#refused({ toolCallId, refusalRun }: ToolGuardCall, refusal: string, counted: boolean): string {
-		if (!refusalRun) this.#syncSessionRun();
-		const counts = this.#countsFor(refusalRun);
-		// The tool command of a `bash` call that ended the run: that call's work was refused, so the run goes on.
-		if (counts.endedBy !== undefined && toolCallId.startsWith(`${counts.endedBy}:cmd:`)) {
-			counts.endedBy = undefined;
-			counts.consecutive += counts.endedRun;
+	/** A call went through: the next refusal is the first in a row, unless what the call runs in turn is refused. */
+	#endRefusals({ toolCallId, batchId }: ToolGuardCall): void {
+		if (this.#ended && batchId !== undefined && batchId === this.#ended.batchId) {
+			this.#ended.by.add(toolCallId);
+			this.#ended.row = joinRows(this.#ended.row, this.#row);
+		} else {
+			this.#ended = { by: new Set([toolCallId]), batchId, row: this.#row };
 		}
-		if (!counted) return refusal;
-		counts.consecutive++;
-		counts.total++;
+		this.#row = { length: 0 };
+	}
+
+	/** Counts one refusal toward the run's limits, and stops the run once it reaches one. */
+	#countRefusal({ toolCallId, batchId }: ToolGuardCall): void {
+		this.#syncRun();
+		const ended = this.#ended;
+		if (ended) {
+			// The call this one runs for did not get what it asked for: it ended no row.
+			for (const id of ended.by) {
+				if (toolCallId.startsWith(`${id}:cmd:`) || toolCallId.startsWith(`${id}:invoke:`)) ended.by.delete(id);
+			}
+			if (ended.by.size === 0) {
+				this.#row = joinRows(ended.row, this.#row);
+				this.#ended = undefined;
+			}
+		}
+		this.#row = joinRows(this.#row, { length: 1, batchId });
+		this.#total++;
 		const exhausted =
-			counts.consecutive >= MAX_CONSECUTIVE_REFUSALS
-				? `The tool guard refused ${counts.consecutive} tool calls in a row; the run stopped.`
-				: counts.total >= MAX_TOTAL_REFUSALS
-					? `The tool guard refused ${counts.total} tool calls in this run; the run stopped.`
+			this.#row.length >= MAX_CONSECUTIVE_REFUSALS
+				? `The tool guard refused ${this.#row.length} tool calls in a row; the run stopped.`
+				: this.#total >= MAX_TOTAL_REFUSALS
+					? `The tool guard refused ${this.#total} tool calls in this run; the run stopped.`
 					: undefined;
-		if (exhausted) (refusalRun ?? this.#host).stop(exhausted);
-		return refusal;
+		if (exhausted) this.#host.stop(exhausted);
+	}
+
+	/** Whether the judge is skipped after failing repeatedly. */
+	#breakerOpen(): boolean {
+		return this.#breakerOpenUntil !== undefined && Date.now() < this.#breakerOpenUntil;
 	}
 
 	async #judge(
 		call: GuardedCall,
+		argumentsShown: string,
 		messages: readonly AgentMessage[],
 		requestMessages: readonly AgentMessage[],
 		cwd: string,
 		signal: AbortSignal | undefined,
 	): Promise<GuardVerdict | undefined> {
-		if (this.#breakerOpenUntil !== undefined && Date.now() < this.#breakerOpenUntil) return undefined;
+		if (this.#breakerOpen()) return undefined;
+		const failuresBefore = this.#judgeFailures;
+		const mask: Mask = text => this.#host.mask(text);
 		try {
 			const timeout = AbortSignal.timeout(JUDGE_TIMEOUT_MS);
 			const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
 			const authority = this.#host.settings.grantAuthority?.() ?? this.#host.settings;
-			const allowances = cfgToolGuardAllowances.get(authority)?.trim();
-			// The directory the call's process starts in, read within the deadline like everything else the guard reads.
-			const processDir =
-				(await untilAborted(deadline, async () => {
-					const directory = await call.processDirectory?.();
-					return directory !== undefined && (await directoryExists(directory)) ? directory : undefined;
-				}).catch(() => undefined)) ?? cwd;
+			const allowances = mask(cfgToolGuardAllowances.get(authority) ?? "").trim();
 			// Only what the built-in `ask` form recorded when the user submitted it counts: never a transcript result,
 			// which an extension's `ask` or a result hook can shape.
-			const consents = guardConsents(this.#host.askConsents());
-			const requests = guardRequests(requestMessages, this.#host.parentRequests());
+			const consents = guardConsents(this.#host.askConsents(), mask);
+			const requests = guardRequests(requestMessages, this.#host.parentRequests(), mask);
+			const plan = clip(mask(this.#host.approvedPlan()?.plan ?? ""), PLAN_CHARS);
 			const state: Record<string, JsonValue> = {
-				session: guardSessionCut(messages) || "(empty)",
+				session: guardSessionCut(messages, mask) || "(empty)",
 				...(allowances ? { allowances } : {}),
 				requests: requests.length > 0 ? requests : ["(none)"],
 				...(consents.length > 0 ? { consents } : {}),
+				...(plan ? { plan } : {}),
 				cwd,
 				home: os.homedir(),
 				call: {
 					tool: call.toolName,
-					description: clip(call.description?.split("\n", 1)[0] ?? "", 300),
+					description: clip(mask(call.description ?? "").split("\n", 1)[0], 300),
 					tier: call.tier,
-					arguments: JSON.stringify(call.judgmentArgs ?? {}),
+					arguments: argumentsShown,
 				},
 			};
-			const pressure = await untilAborted(
-				deadline,
-				this.#host.hostPressure ? this.#host.hostPressure(processDir) : readHostPressure(processDir),
-			).catch(() => undefined);
-			if (pressure) state.host = summarizeHostPressure(pressure);
 			// A judge that ignores its signal still cannot hold the call past the deadline or an abort.
 			const { answers } = await untilAborted(deadline, () =>
 				this.#host.judge().judge(
@@ -775,6 +892,7 @@ export class ToolGuard {
 							asked: renderQuestion(QUESTIONS.asked, {
 								allowances: Boolean(allowances),
 								consents: consents.length > 0,
+								plan: Boolean(plan),
 							}),
 						},
 					},
@@ -785,7 +903,6 @@ export class ToolGuard {
 				risk: cfgToolGuardRiskThreshold.get(authority),
 				asked: cfgToolGuardAskedThreshold.get(authority),
 			});
-			if (verdict?.risk === "overloads_host" && pressure) verdict.hostStrain = hostStrain(pressure);
 			this.#judgeFailures = 0;
 			if (this.#breakerOpenUntil !== undefined) {
 				this.#breakerOpenUntil = undefined;
@@ -799,7 +916,8 @@ export class ToolGuard {
 				tool: call.toolName,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			this.#recordJudgeFailure();
+			// A failure counted since this judgment began is the same outage: parallel calls fail together.
+			if (this.#judgeFailures === failuresBefore) this.#recordJudgeFailure();
 			return undefined;
 		}
 	}

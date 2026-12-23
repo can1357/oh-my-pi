@@ -173,12 +173,6 @@ export interface ToolCallPreflight {
 	judge?: (purpose: string, settings?: Settings) => Judge | undefined;
 }
 
-/** The agent run whose refusals count together, when it is not the session's own (an advisor's review). */
-export interface RefusalRun {
-	/** Stops that run after too many refusals; `reason` names them. */
-	stop(reason: string): void;
-}
-
 /** A call the approval gate allowed, with the arguments that will run. */
 export interface ToolGuardCall {
 	toolCallId: string;
@@ -189,8 +183,11 @@ export interface ToolGuardCall {
 	judgmentArgs?: unknown;
 	/** Masks configured secrets in other text a judge is shown about the call; unset when there are none. */
 	sanitizeText?: (text: string) => string;
-	/** The run the call belongs to; the session's own when unset. */
-	refusalRun?: RefusalRun;
+	/**
+	 * Groups calls the model sent before it saw any of their results: the parallel calls of one message, or those
+	 * one `eval` cell makes.
+	 */
+	batchId?: string;
 	tier: ToolTier;
 	/** The user approved this call in a prompt. */
 	prompted?: boolean;
@@ -908,6 +905,8 @@ export class ExtensionRunner {
 	#nativeToolResolver?: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined;
 	#toolCallPreflight?: ToolCallPreflight;
 	#toolGuard?: ToolCallGuard;
+	/** Native calls tools delegated to so far. */
+	#delegations = 0;
 
 	/** Wires the native-tool resolver used by {@link invokeNativeTool}. */
 	setNativeToolResolver(
@@ -988,6 +987,8 @@ export class ExtensionRunner {
 			signal?: AbortSignal;
 			onUpdate?: AgentToolUpdateCallback<TDetails>;
 			depth?: number;
+			/** The caller's tool call id; the native call runs under it with an `:invoke:<depth>` suffix. */
+			callerId?: string;
 			/**
 			 * The caller tool's own context. Reused for the native call so metadata the native tool
 			 * reads — `toolCall` (write/edit LSP batch flushing) and provider metadata /
@@ -1003,19 +1004,20 @@ export class ExtensionRunner {
 		if (depth >= 8) {
 			throw new Error(`invokeTool: delegation depth exceeded 8 (recursive invokeTool for "${name}"?)`);
 		}
-		const toolCallId = `invoke-${name}-${Date.now().toString(36)}-${depth}`;
+		// Numbered, since one caller can delegate more than once.
+		const toolCallId = `${options?.callerId ?? `invoke-${name}`}:invoke:${depth}:${++this.#delegations}`;
 		let context = options?.callerContext ?? resolved.makeContext();
 		if (findsTargets(resolved.tool)) {
-			const { toolCall, toolSecrets: secrets, refusalRun } = context;
-			const refusal = await this.runToolGuard(
+			const { toolCall, toolSecrets: secrets, toolGuard } = context;
+			const refusal = await (toolGuard ?? { check: this.runToolGuard.bind(this) }).check(
 				{
-					// The caller's id: its own call passing the gates does not end a run of refusals.
-					toolCallId: toolCall?.toolCalls[toolCall.index]?.id ?? toolCallId,
+					// Under the caller's id: when this call is refused, the caller passing the gates ended no row of refusals.
+					toolCallId,
 					tool: resolved.tool,
 					args: params,
 					judgmentArgs: secrets?.sanitizeArguments(params, name),
 					sanitizeText: secrets?.sanitizeText,
-					refusalRun,
+					batchId: toolCall?.batchId ?? context.parentToolCallId,
 					tier: "write",
 					// Approval and the harm guard decided on the caller's call; only rule gates judge again.
 					prompted: true,
@@ -2243,6 +2245,8 @@ export class ExtensionRunner {
 			toolName: string;
 			extensionPath?: string;
 			depth?: number;
+			/** The tool call id `ctx.invokeTool` delegates for. */
+			toolCallId?: string;
 			context?: AgentToolContext;
 			signal?: AbortSignal;
 			onUpdate?: AgentToolUpdateCallback;
@@ -2379,6 +2383,7 @@ export class ExtensionRunner {
 								signal: options?.signal ?? delegation.signal,
 								onUpdate: options?.onUpdate ?? delegation.onUpdate,
 								depth: (delegation.depth ?? 0) + 1,
+								callerId: delegation.toolCallId,
 								callerContext: delegation.context,
 							})
 					: undefined,
