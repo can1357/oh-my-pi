@@ -959,3 +959,147 @@ async fn settled_edit_of_an_internal_url_writes_only_the_file_it_was_settled_on(
 		assert_eq!(!writer.requests.lock().is_empty(), applies, "{judged:?}");
 	}
 }
+
+/// `alias/guarded.ts`, a link in a linked directory, with the file it leads to.
+#[cfg(unix)]
+fn linked_workspace(mode: EditMode) -> Workspace {
+	use std::os::unix::fs::symlink;
+
+	let ws = Workspace::new(mode);
+	ws.write("shared/real.ts", "one\n");
+	for dir in ["src", "other"] {
+		std::fs::create_dir(ws.cwd().join(dir)).unwrap();
+		symlink("../shared/real.ts", ws.cwd().join(dir).join("guarded.ts")).unwrap();
+	}
+	symlink("src", ws.cwd().join("alias")).unwrap();
+	ws
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settled_removal_of_a_link_is_the_entry_its_directory_leads_to() {
+	use std::os::unix::fs::symlink;
+
+	let update = "@@\n-one\n+two";
+	let envelope = |rows: &str| serde_json::json!({ "input": format!("*** Begin Patch\n{rows}\n*** End Patch") });
+	let patch =
+		|edits: serde_json::Value| serde_json::json!({ "path": "alias/guarded.ts", "edits": edits });
+	for (mode, args, moves) in [
+		(EditMode::ApplyPatch, envelope("*** Delete File: alias/guarded.ts"), false),
+		(
+			EditMode::ApplyPatch,
+			envelope("*** Update File: alias/guarded.ts\n*** Move to: moved.ts"),
+			true,
+		),
+		(
+			EditMode::ApplyPatch,
+			envelope(&format!("*** Update File: alias/guarded.ts\n*** Move to: moved.ts\n{update}")),
+			true,
+		),
+		(EditMode::Patch, patch(serde_json::json!([{ "op": "delete" }])), false),
+		(EditMode::Patch, patch(serde_json::json!([{ "rename": "moved.ts", "diff": update }])), true),
+		(EditMode::Hashline, serde_json::json!({ "input": "[alias/guarded.ts#TAG]\nREM" }), false),
+		(
+			EditMode::Hashline,
+			serde_json::json!({ "input": "[alias/guarded.ts#TAG]\nMV moved.ts" }),
+			true,
+		),
+	] {
+		for retarget in [None, Some("alias"), Some("src/guarded.ts")] {
+			let ws = linked_workspace(mode);
+			let tag = ws.snapshot("shared/real.ts", "one\n", None);
+			let session_of = || {
+				let mut session = ws.session();
+				session.set_args_json(&args.to_string().replace("#TAG]", &format!("#{tag}]")));
+				session.finish();
+				session
+			};
+			let entry = ws.cwd().join("src/guarded.ts");
+			let settled = session_of().targets();
+			assert_eq!(
+				settled[0].file.as_ref().unwrap().canonical,
+				entry.clone().into(),
+				"{mode:?}: {args}"
+			);
+			if let Some(link) = retarget {
+				// The other directory's link leads to the same file, but is another
+				// entry; the link itself then leads to another file.
+				ws.write("shared/copy.ts", "one\n");
+				let leads_to = if link == "alias" {
+					"other"
+				} else {
+					"../shared/copy.ts"
+				};
+				std::fs::remove_file(ws.cwd().join(link)).unwrap();
+				symlink(leads_to, ws.cwd().join(link)).unwrap();
+			}
+			let retarget = retarget.is_some();
+			let mut session = session_of();
+			session.settle_targets(settled);
+			let writer = DiskWriter::default();
+			let result = session.apply(ApplyRequest::default(), &writer).await;
+			if retarget {
+				let error = result.expect_err("the path leads elsewhere since");
+				// Hashline refuses a link to another file by its tag first.
+				let refusals = ["which was not checked", "Nothing was applied"];
+				assert!(
+					refusals.iter().any(|text| error.to_string().contains(text)),
+					"{mode:?}: {error}"
+				);
+				assert!(writer.requests.lock().is_empty(), "{mode:?}: {args}");
+			} else {
+				result.unwrap_or_else(|error| panic!("{mode:?}: {args}: {error}"));
+			}
+			assert_eq!(entry.symlink_metadata().is_ok(), retarget, "{mode:?}: {args}");
+			assert_eq!(ws.read("shared/real.ts").as_deref(), Some("one\n"), "{mode:?}: {args}");
+			assert_eq!(ws.read("moved.ts").is_some(), moves && !retarget, "{mode:?}: {args}");
+		}
+	}
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settled_write_through_a_link_is_the_file_it_leads_to() {
+	let update = "@@\n-one\n+two";
+	for (mode, args) in [
+		(
+			EditMode::ApplyPatch,
+			serde_json::json!({ "input": format!(
+				"*** Begin Patch\n*** Update File: alias/guarded.ts\n{update}\n*** End Patch"
+			) }),
+		),
+		(
+			EditMode::Patch,
+			serde_json::json!({ "path": "alias/guarded.ts", "edits": [{ "diff": update }] }),
+		),
+		// Applied as one write, which keeps the link.
+		(
+			EditMode::Patch,
+			serde_json::json!({
+				"path": "alias/guarded.ts",
+				"edits": [{ "op": "delete" }, { "op": "create", "diff": "two" }],
+			}),
+		),
+	] {
+		let ws = linked_workspace(mode);
+		let session_of = || {
+			let mut session = ws.session();
+			session.set_args_json(&args.to_string());
+			session.finish();
+			session
+		};
+		let settled = session_of().targets();
+		assert_eq!(
+			settled[0].file.as_ref().unwrap().canonical,
+			ws.cwd().join("shared/real.ts").into(),
+			"{args}"
+		);
+		let mut session = session_of();
+		session.settle_targets(settled);
+		session
+			.apply(ApplyRequest::default(), &DiskWriter::default())
+			.await
+			.unwrap_or_else(|error| panic!("{args}: {error}"));
+		assert_eq!(ws.read("shared/real.ts").as_deref(), Some("two\n"), "{args}");
+	}
+}

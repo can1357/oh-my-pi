@@ -4,7 +4,7 @@
 //! Threading and callbacks live in the napi layer; this type is single
 //! threaded and pure apart from file reads and the writer trait.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 
@@ -13,14 +13,14 @@ use crate::{
 		BlockContextSource, CompactDiffOptions, build_compact_diff_preview, generate_diff_string,
 	},
 	engine::{
-		EditMode, FileOp, FileOpIntent, HeaderKind, Location, ModeEngine, PreviewFile, Resolved,
-		StagedFile,
+		EditMode, FileOp, FileOpIntent, HeaderKind, Location, ModeEngine, NamedTarget, PreviewFile,
+		Resolved, StagedFile,
 	},
 	error::{EditError, EditResult},
 	files::{FileCache, FileSource},
 	modes::hashline::syntax::{MAX_PARSED_SOURCE_BYTES, has_syntax_oracle},
 	notebook,
-	path_policy::{PathPolicy, UrlAnswer, write_destination},
+	path_policy::{PathPolicy, UrlAnswer, removal_destination, write_destination},
 	store::{EditStore, file_hash, seen_lines_from_body},
 	stream_json::ArgStream,
 	text::{normalize_to_lf, strip_bom, utf16_len},
@@ -148,8 +148,24 @@ pub struct EditTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetFile {
 	pub resolved:  Resolved,
-	/// Where the location led, symlinks followed, when it was looked up.
+	/// The entry the edit changes, when it was looked up: where the location
+	/// led, symlinks followed, or for a removed file the entry removed, which
+	/// may be a link itself.
 	pub canonical: Location,
+	/// Where the location led then, every symlink followed.
+	pub followed:  Location,
+}
+
+/// The `canonical` and `followed` of a [`TargetFile`] at `path` now; `None`
+/// where that cannot be told.
+fn destinations(path: &Path, removed: bool) -> (Option<Location>, Option<Location>) {
+	let followed = write_destination(path).map(Location::Disk);
+	let changed = if removed {
+		removal_destination(path).map(Location::Disk)
+	} else {
+		followed.clone()
+	};
+	(changed, followed)
 }
 
 /// Per-call edit session.
@@ -324,8 +340,8 @@ impl Session {
 			.engine
 			.resolve_targets(&snapshot, &mut self.files, &self.store)
 			.into_iter()
-			.filter(|(_, file)| !self.files.is_mirror(&file.display))
-			.map(|(authored, mut file)| {
+			.filter(|target| !self.files.is_mirror(&target.resolved.display))
+			.map(|NamedTarget { authored, resolved: mut file, removed }| {
 				let file = (!self.files.is_unrecovered(&authored)).then(|| {
 					let policy = &self.config.policy;
 					let Location::Disk(path) = &file.location;
@@ -333,9 +349,12 @@ impl Session {
 						let shown = path.strip_prefix(&policy.cwd).unwrap_or(path);
 						file.display = shown.to_string_lossy().into_owned();
 					}
-					let canonical =
-						write_destination(path).map_or_else(|| file.location.clone(), Location::Disk);
-					TargetFile { canonical, resolved: file }
+					let (canonical, followed) = destinations(path, removed);
+					TargetFile {
+						canonical: canonical.unwrap_or_else(|| file.location.clone()),
+						followed:  followed.unwrap_or_else(|| file.location.clone()),
+						resolved:  file,
+					}
 				});
 				EditTarget { authored, file }
 			})
@@ -349,25 +368,30 @@ impl Session {
 		let Some(settled) = &self.settled else {
 			return Ok(());
 		};
-		let is_settled = |location: &Location| {
+		let is_settled = |location: &Location, removed: bool| {
 			let Location::Disk(path) = location;
-			let leads_to = write_destination(path).map(Location::Disk);
+			let (canonical, followed) = destinations(path, removed);
 			settled
 				.iter()
 				.filter_map(|target| target.file.as_ref())
 				.any(|known| {
-					known.resolved.location == *location && leads_to.as_ref() == Some(&known.canonical)
+					known.resolved.location == *location
+						&& canonical.as_ref() == Some(&known.canonical)
+						&& followed.as_ref() == Some(&known.followed)
 				})
 		};
 		let changed = staged
 			.iter()
 			.flat_map(|file| {
 				let moved = file.move_to.as_ref();
-				std::iter::once((&file.display, &file.location))
-					.chain(moved.map(|to| (&to.display, &to.location)))
+				let removed = file.op == FileOp::Delete || moved.is_some();
+				std::iter::once((&file.display, &file.location, removed))
+					.chain(moved.map(|to| (&to.display, &to.location, false)))
 			})
-			.find(|(display, location)| !self.files.is_mirror(display) && !is_settled(location));
-		let Some((display, _)) = changed else {
+			.find(|(display, location, removed)| {
+				!self.files.is_mirror(display) && !is_settled(location, *removed)
+			});
+		let Some((display, ..)) = changed else {
 			return Ok(());
 		};
 		Err(EditError::apply(format!(

@@ -25,7 +25,7 @@ use self::{
 	types::{Edit, FileOp},
 };
 use crate::{
-	engine::{EditMode, FileOpIntent, Inspection, ModeEngine, PreviewFile, Resolved, StagedFile},
+	engine::{EditMode, FileOpIntent, Inspection, ModeEngine, NamedTarget, PreviewFile, StagedFile},
 	error::EditError,
 	files::FileSource,
 	path_policy::PathRoots,
@@ -101,7 +101,7 @@ impl ModeEngine for HashlineEngine {
 		args: &ArgSnapshot,
 		files: &mut dyn FileSource,
 		store: &EditStore,
-	) -> Vec<(String, Resolved)> {
+	) -> Vec<NamedTarget> {
 		let input = args.input.as_deref().unwrap_or_default();
 		let Ok(patch) =
 			Patch::parse(input, &SplitOptions { cwd: Some(&files.policy().cwd), path: None })
@@ -118,11 +118,16 @@ impl ModeEngine for HashlineEngine {
 						let recovered = patcher::recover_target(section, &initial, files, store)?;
 						Ok(recovered.map_or(initial, |(_, resolved)| resolved))
 					})
-					.map(|resolved| (section.path.clone(), resolved));
+					.map(|resolved| NamedTarget {
+						authored: section.path.clone(),
+						resolved,
+						removed: matches!(section.file_op(), Ok(Some(FileOp::Rem | FileOp::Move { .. }))),
+					});
 				let destination = match section.file_op() {
-					Ok(Some(FileOp::Move { dest })) => {
-						files.resolve(dest, false).ok().map(|to| (dest.clone(), to))
-					},
+					Ok(Some(FileOp::Move { dest })) => files
+						.resolve(dest, false)
+						.ok()
+						.map(|resolved| NamedTarget { authored: dest.clone(), resolved, removed: false }),
 					_ => None,
 				};
 				source.ok().into_iter().chain(destination)

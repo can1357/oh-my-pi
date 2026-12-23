@@ -3146,8 +3146,14 @@ export interface EditTarget {
   file?: string
   /** Absolute path of `file`. */
   location?: string
-  /** Where `location` led, symlinks followed, when it was looked up. */
+  /**
+   * The entry the edit changes, when it was looked up: where `location` led,
+   * symlinks followed, or for a deleted or moved file the entry removed,
+   * which may be a link itself.
+   */
   canonical?: string
+  /** Where `location` led then, every symlink followed. */
+  followed?: string
 }
 
 /** Host answer for one internal URL (`resolveUrl`). */

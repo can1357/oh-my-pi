@@ -9,8 +9,8 @@ use crate::{
 		parse_apply_patch_hunks, parse_diff_hunks,
 	},
 	engine::{
-		EditMode, FileOp, FileOpIntent, HeaderKind, Inspection, ModeEngine, PreviewFile, Resolved,
-		StagedFile, resolve_each,
+		EditMode, FileOp, FileOpIntent, HeaderKind, Inspection, ModeEngine, NamedTarget, PreviewFile,
+		Resolved, StagedFile, resolve_each,
 	},
 	error::{EditError, Rejection},
 	files::{FileRead, FileSource, persist_new},
@@ -1947,7 +1947,7 @@ impl ModeEngine for PatchEngine {
 		args: &ArgSnapshot,
 		files: &mut dyn FileSource,
 		_store: &EditStore,
-	) -> Vec<(String, Resolved)> {
+	) -> Vec<NamedTarget> {
 		let Some(path) = args.path.as_ref() else {
 			return Vec::new();
 		};
@@ -1963,6 +1963,21 @@ impl ModeEngine for PatchEngine {
 			return Vec::new();
 		};
 		let mut targets = resolve_each(vec![path.clone()], op != Operation::Create, files);
+		// `stage` makes one change of all entries: a removal when the last one
+		// deletes the file or an update moves it.
+		let is_op =
+			|entry: &EditEntry, op| Operation::parse(entry.op.as_deref()).is_ok_and(|is| is == op);
+		let removed = args
+			.edits
+			.last()
+			.is_some_and(|last| is_op(last, Operation::Delete))
+			|| args
+				.edits
+				.iter()
+				.any(|entry| entry.rename.is_some() && is_op(entry, Operation::Update));
+		for source in &mut targets {
+			source.removed = removed;
+		}
 		let renames = args.edits.iter().filter_map(|entry| entry.rename.clone());
 		targets.extend(resolve_each(renames.collect(), false, files));
 		targets

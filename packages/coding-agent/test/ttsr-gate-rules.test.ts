@@ -1245,6 +1245,79 @@ describe("TTSR gate rules", () => {
 		});
 	});
 
+	describe.skipIf(process.platform === "win32")("on a link in a linked directory", () => {
+		let cwd: string;
+		const GUARDED = "alias/guarded.ts";
+		const patch = (...rows: string[]) => ({ input: ["*** Begin Patch", ...rows, "*** End Patch"].join("\n") });
+		const removals = [
+			{ kind: "delete", args: patch(`*** Delete File: ${GUARDED}`) },
+			{ kind: "move", args: patch(`*** Update File: ${GUARDED}`, "*** Move to: moved.ts") },
+		];
+
+		beforeEach(async () => {
+			cwd = await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-linked-"));
+			await Bun.write(path.join(cwd, "shared/real.ts"), "old\n");
+			await fs.mkdir(path.join(cwd, "src"));
+			await fs.symlink("../shared/real.ts", path.join(cwd, "src/guarded.ts"));
+			await fs.symlink("src", path.join(cwd, "alias"));
+		});
+
+		afterEach(() => fs.rm(cwd, { recursive: true, force: true }));
+
+		/** Runs a call past a gate on `glob` unless it is refused; the refusal, and how often the judge was asked. */
+		const run = async (tool: AgentTool, args: Record<string, unknown>, glob: string, answer: number) => {
+			const { judge, requests } = fakeJudge({ [DELETES]: answer });
+			const rule = gateRule("no-change", { scope: ["tool"], globs: [glob] });
+			let context = {} as AgentToolContext;
+			const { refusal } = await setup([rule], judge, Settings.isolated(), [tool], cwd).coordinator.gateToolCall({
+				tool,
+				args,
+				toolCallId: "call-1",
+				onTargets: judgedTargets => {
+					context = { ...context, judgedTargets };
+				},
+			});
+			if (refusal === undefined) {
+				const result = await tool.execute("call-1", args as never, undefined, undefined, context);
+				expect(result.isError).not.toBe(true);
+			}
+			return { refusal, asked: requests.length };
+		};
+		const removable = () => editTool("apply_patch", cwd);
+		const linkExists = async () => (await fs.readdir(path.join(cwd, "src"))).includes("guarded.ts");
+		const real = () => Bun.file(path.join(cwd, "shared/real.ts")).text();
+
+		it.each(removals)("[gate-72] judges a $kind on the link it removes", async ({ args }) => {
+			expect((await run(removable(), args, "src/guarded.ts", 1)).refusal).toContain("no-change guidance");
+			expect(await linkExists()).toBe(true);
+
+			expect((await run(removable(), args, "src/guarded.ts", 0)).refusal).toBeUndefined();
+			expect(await linkExists()).toBe(false);
+			expect(await real()).toBe("old\n");
+		});
+
+		it.each(removals)("[gate-73] does not ask about the file a link leads to on a $kind of it", async ({ args }) => {
+			expect(await run(removable(), args, "shared/real.ts", 1)).toEqual({ refusal: undefined, asked: 0 });
+			expect(await linkExists()).toBe(false);
+			expect(await real()).toBe("old\n");
+		});
+
+		it.each(["edit", "write"])("[gate-74] judges a plain %s through the link on the file it changes", async name => {
+			const session = toolSession(cwd, { enableLsp: false, settings: Settings.isolated() });
+			const tool = name === "edit" ? removable() : (new WriteTool(session) as unknown as AgentTool);
+			const args =
+				name === "edit"
+					? patch(`*** Update File: ${GUARDED}`, "@@", "-old", "+new")
+					: { path: GUARDED, content: "new\n" };
+
+			expect((await run(tool, args, "shared/real.ts", 1)).refusal).toContain("no-change guidance");
+			expect(await real()).toBe("old\n");
+			expect((await run(tool, args, "shared/real.ts", 0)).refusal).toBeUndefined();
+			expect(await real()).toBe("new\n");
+			expect(await linkExists()).toBe(true);
+		});
+	});
+
 	describe("on a file a write names", () => {
 		let cwd: string;
 

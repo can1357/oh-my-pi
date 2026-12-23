@@ -320,7 +320,7 @@ pub trait ModeEngine: Send + Sync {
 	}
 
 	/// The file [`Self::stage`] resolves each path it edits or moves a file to,
-	/// as `(authored, file)`, without staging or reading any. A path that fails
+	/// without staging or reading any. A path that fails
 	/// to resolve is left out; a missing one the host has not answered yet is
 	/// recorded in `files` and resolves as authored.
 	fn resolve_targets(
@@ -328,22 +328,30 @@ pub trait ModeEngine: Send + Sync {
 		args: &ArgSnapshot,
 		files: &mut dyn FileSource,
 		_store: &EditStore,
-	) -> Vec<(String, Resolved)> {
+	) -> Vec<NamedTarget> {
 		resolve_each(self.inspect(args).paths, true, files)
 	}
 }
 
-/// `(authored, file)` for each of `paths` that resolves.
+/// A path a payload names, with the file it changes there.
+pub struct NamedTarget {
+	pub authored: String,
+	pub resolved: Resolved,
+	/// The edit deletes the file or moves it away, instead of writing to it.
+	pub removed:  bool,
+}
+
+/// The files written for each of `paths` that resolves.
 pub(crate) fn resolve_each(
 	paths: Vec<String>,
 	must_exist: bool,
 	files: &mut dyn FileSource,
-) -> Vec<(String, Resolved)> {
+) -> Vec<NamedTarget> {
 	paths
 		.into_iter()
-		.filter_map(|path| {
-			let resolved = files.resolve(&path, must_exist).ok()?;
-			Some((path, resolved))
+		.filter_map(|authored| {
+			let resolved = files.resolve(&authored, must_exist).ok()?;
+			Some(NamedTarget { authored, resolved, removed: false })
 		})
 		.collect()
 }

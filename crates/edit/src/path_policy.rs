@@ -403,6 +403,15 @@ pub(crate) fn write_destination(path: &Path) -> Option<PathBuf> {
 	physical_path(&reached)
 }
 
+/// The entry a removal of `path` removes: the links of its directory followed,
+/// a link it names itself not. `None` as for [`write_destination`].
+pub(crate) fn removal_destination(path: &Path) -> Option<PathBuf> {
+	if !path.is_symlink() {
+		return write_destination(path);
+	}
+	Some(write_destination(path.parent()?)?.join(path.file_name()?))
+}
+
 /// The directories authored paths resolve against.
 #[derive(Debug, Clone, Copy)]
 pub struct PathRoots<'a> {

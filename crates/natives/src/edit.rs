@@ -662,19 +662,29 @@ pub struct EditTarget {
 	pub file:      Option<String>,
 	/// Absolute path of `file`.
 	pub location:  Option<String>,
-	/// Where `location` led, symlinks followed, when it was looked up.
+	/// The entry the edit changes, when it was looked up: where `location` led,
+	/// symlinks followed, or for a deleted or moved file the entry removed,
+	/// which may be a link itself.
 	pub canonical: Option<String>,
+	/// Where `location` led then, every symlink followed.
+	pub followed:  Option<String>,
 }
 
 impl From<session::EditTarget> for EditTarget {
 	fn from(target: session::EditTarget) -> Self {
 		let text = |Location::Disk(path): Location| path.to_string_lossy().into_owned();
-		let mut result =
-			Self { path: target.authored, file: None, location: None, canonical: None };
-		if let Some(TargetFile { resolved, canonical }) = target.file {
+		let mut result = Self {
+			path:      target.authored,
+			file:      None,
+			location:  None,
+			canonical: None,
+			followed:  None,
+		};
+		if let Some(TargetFile { resolved, canonical, followed }) = target.file {
 			result.file = Some(resolved.display);
 			result.location = Some(text(resolved.location));
 			result.canonical = Some(text(canonical));
+			result.followed = Some(text(followed));
 		}
 		result
 	}
@@ -682,10 +692,12 @@ impl From<session::EditTarget> for EditTarget {
 
 impl From<EditTarget> for session::EditTarget {
 	fn from(target: EditTarget) -> Self {
-		let file = target.file.zip(target.location).zip(target.canonical).map(
-			|((display, location), canonical)| TargetFile {
+		let destinations = target.canonical.zip(target.followed);
+		let file = target.file.zip(target.location).zip(destinations).map(
+			|((display, location), (canonical, followed))| TargetFile {
 				resolved:  Resolved { display, location: PathBuf::from(location).into() },
 				canonical: PathBuf::from(canonical).into(),
+				followed:  PathBuf::from(followed).into(),
 			},
 		);
 		Self { authored: target.path, file }

@@ -12,8 +12,8 @@ use std::{
 use super::patch::{Operation, PatchEngine, PatchInput, stage_patch};
 use crate::{
 	engine::{
-		EditMode, FileOp, FileOpIntent, Inspection, Location, ModeEngine, PreviewFile, Resolved,
-		StagedFile,
+		EditMode, FileOp, FileOpIntent, Inspection, Location, ModeEngine, NamedTarget, PreviewFile,
+		Resolved, StagedFile,
 	},
 	error::{EditError, Rejection},
 	files::{FileRead, FileSource},
@@ -872,7 +872,7 @@ impl ModeEngine for ApplyPatchEngine {
 		args: &ArgSnapshot,
 		files: &mut dyn FileSource,
 		_store: &EditStore,
-	) -> Vec<(String, Resolved)> {
+	) -> Vec<NamedTarget> {
 		let Ok(entries) = parse_apply_patch(args.input.as_deref().unwrap_or_default()) else {
 			return Vec::new();
 		};
@@ -889,7 +889,7 @@ impl ModeEngine for ApplyPatchEngine {
 					resolved.location.canonical_key(),
 					(!leaves).then(|| VirtualFile::Raw(String::new())),
 				);
-				targets.push((entry.path, resolved));
+				targets.push(NamedTarget { authored: entry.path, resolved, removed: leaves });
 			}
 			if let Some(rename) = entry.rename
 				&& let Ok(destination) = files.resolve(&rename, false)
@@ -897,7 +897,7 @@ impl ModeEngine for ApplyPatchEngine {
 				files
 					.state
 					.insert(destination.location.canonical_key(), Some(VirtualFile::Raw(String::new())));
-				targets.push((rename, destination));
+				targets.push(NamedTarget { authored: rename, resolved: destination, removed: false });
 			}
 		}
 		targets
