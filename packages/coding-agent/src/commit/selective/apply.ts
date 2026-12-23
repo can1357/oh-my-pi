@@ -31,7 +31,7 @@ export interface CommitRequest {
 	body?: string | readonly string[];
 	/** Issue references appended as `Fixes #N` lines (`123`, `"#123"`, `"owner/repo#123"`). */
 	fixes?: number | string | ReadonlyArray<number | string>;
-	/** Replace HEAD, the commit the draft was made on, with it plus this selection instead of adding a commit. */
+	/** Replace HEAD, the commit the draft was made on, with a new message and any selected changes. */
 	amend?: boolean;
 	/** Skip the `pre-commit` and `commit-msg` hooks, like `git commit --no-verify`. */
 	noVerify?: boolean;
@@ -101,9 +101,10 @@ async function patchFor(repo: VcsGitRepo, change: SelectedChange, signal?: Abort
 }
 
 /**
- * Commit the draft's selection on top of the current HEAD; with `allowEmpty`, an empty selection commits HEAD's tree.
+ * Commit the draft's selection on top of the current HEAD.
+ * With `amend` or `allowEmpty`, an empty selection keeps HEAD's tree.
  * @throws when a merge, cherry-pick, revert, rebase, or git am is in progress, or the index has
- * unresolved conflicts; when nothing is selected and `allowEmpty` is not set;
+ * unresolved conflicts; when nothing is selected without `amend` or `allowEmpty`;
  * on `amend` when the branch has no commit yet or HEAD moved since the draft; when HEAD moved onto
  * changes that conflict with the selection; when a hook fails; when the shared index cannot be prepared;
  * or when the checkout is colocated with Jujutsu.
@@ -117,7 +118,8 @@ export async function commitSelection(
 	},
 ): Promise<CommitOutcome> {
 	const changes = draft.selection();
-	if (changes.length === 0 && !request.allowEmpty) {
+	const allowsEmptySelection = request.amend || request.allowEmpty;
+	if (changes.length === 0 && !allowsEmptySelection) {
 		if (draft.paths.length > 0) throw new Error("Nothing selected; use take() first.");
 		throw new Error(
 			draft.skipped.length > 0
@@ -143,7 +145,7 @@ export async function commitSelection(
 		const patch = await patchFor(repo, change, context.signal);
 		if (patch) patches.push({ path: change.path, patch });
 	}
-	if (patches.length === 0 && !request.allowEmpty) throw new Error("The selection matches HEAD; nothing to commit.");
+	if (patches.length === 0 && !allowsEmptySelection) throw new Error("The selection matches HEAD; nothing to commit.");
 	if (request.amend && draft.head === null) throw new Error("Nothing to amend: the branch has no commits yet.");
 	const joined = vcs.joinPatches(patches.map(entry => entry.patch));
 	const indexPath = path.join(
