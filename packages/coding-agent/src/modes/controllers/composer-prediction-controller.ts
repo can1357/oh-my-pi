@@ -275,13 +275,17 @@ export class ComposerPredictionController {
 		// its timer on cancellation and settlement, even if the side turn never settles.
 		const deadline = new AbortController();
 		const cleanup = new AbortController();
-		const armDeadline = () => sleepLong(
-			this.#deadlineMs ?? cfgComposerPredictionTimeoutMs.get(this.#ctx.settings),
-			AbortSignal.any([abort.signal, cleanup.signal]),
-			{ unref: true },
-		);
+		const armDeadline = () =>
+			sleepLong(
+				this.#deadlineMs ?? cfgComposerPredictionTimeoutMs.get(this.#ctx.settings),
+				AbortSignal.any([abort.signal, cleanup.signal]),
+				{ unref: true },
+			);
 		const deadlinePromise = armDeadline().then(
-			() => deadline.abort(postmortem.markExpectedCleanupError(new DOMException("Composer prediction timed out", "TimeoutError"))),
+			() =>
+				deadline.abort(
+					postmortem.markExpectedCleanupError(new DOMException("Composer prediction timed out", "TimeoutError")),
+				),
 			() => {},
 		);
 		let outcome: PredictionOutcome = "error";

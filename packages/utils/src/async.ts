@@ -22,11 +22,7 @@ export const MAX_TIMER_DELAY_MS = 2_147_483_647;
  * exposes no `ref` option, so that path uses `timers/promises` `setTimeout`
  * with `ref: false`, which it does support.
  */
-export async function sleepLong(
-	delayMs: number,
-	signal?: AbortSignal,
-	options?: { unref?: boolean },
-): Promise<void> {
+export async function sleepLong(delayMs: number, signal?: AbortSignal, options?: { unref?: boolean }): Promise<void> {
 	signal?.throwIfAborted();
 	const unref = options?.unref === true;
 	const deadline = performance.now() + delayMs;
