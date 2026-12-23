@@ -64,10 +64,8 @@ export function sideQuestionSpans(question: string, obfuscator?: SideAnswerSecre
 
 /** Inline trailing spans for a steer passed to main on a single collapsed line. */
 export function steerSummarySpans(request: string, obfuscator?: SideAnswerSecrets): TspSpan[] {
-	return [
-		{ s: "accent", t: "  → " },
-		{ s: "muted", t: providerDisplayText(sanitizeDisplayText(request), obfuscator?.()).replace(/\s+/g, " ").trim() },
-	];
+	const shown = providerDisplayText(sanitizeDisplayText(request), obfuscator?.()).replace(/\s+/g, " ").trim();
+	return [{ s: "accent", t: "  → " }, ...topicSpans(shown).map(span => ({ s: "muted", ...span }))];
 }
 
 /** Error line shared by mid-turn asides and `/btw` notes. */
