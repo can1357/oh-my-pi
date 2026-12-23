@@ -282,17 +282,18 @@ function deleteByPath(obj: RawSettings, segments: readonly string[]): void {
 }
 
 /**
- * `value` with its records copied down to `depth` levels, so editing those leaves whatever shares them alone.
- * A record nested inside itself stays so: `ancestors` maps the records around `value` to their copies.
+ * A deep copy of `value` whose records down to `depth` levels are shared with nothing else, so they can be edited in
+ * place. `copies` maps originals to their copies: a block that contains itself, at any depth, leads back to its own
+ * copy and so still equals the file. Below `depth` it is shared between siblings, which keeps aliases there linear.
  */
-function copyRecords<T>(value: T, depth: number, ancestors: ReadonlyMap<unknown, RawSettings> = new Map()): T {
-	if (!isRecord(value)) return value;
-	const outer = ancestors.get(value);
-	if (outer) return outer as T;
-	if (depth === 0) return value;
-	const copy: RawSettings = {};
-	const path = new Map(ancestors).set(value, copy);
-	for (const key of Object.keys(value)) setOwn(copy, key, copyRecords(value[key], depth - 1, path));
+function copyRecords<T>(value: T, depth: number, copies: Map<unknown, unknown> = new Map()): T {
+	if (typeof value !== "object" || value === null) return value;
+	const known = copies.get(value);
+	if (known) return known as T;
+	const copy = (Array.isArray(value) ? [] : {}) as RawSettings;
+	const inner = depth > 0 ? new Map(copies) : copies;
+	inner.set(value, copy);
+	for (const [key, child] of Object.entries(value)) setOwn(copy, key, copyRecords(child, depth - 1, inner));
 	return copy as T;
 }
 

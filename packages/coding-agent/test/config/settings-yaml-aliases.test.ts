@@ -118,13 +118,18 @@ describe("Settings saves to a config.yml whose blocks share values", () => {
 		expect(fs.readFileSync(projectConfig, "utf8")).toContain("# keep");
 	});
 
-	it("saves beside and inside an alias that contains itself without losing it", async () => {
-		const settings = await load("# top\nretry: &loop\n  enabled: true\n  self: *loop\nextra: &extra\n  - *extra\n");
+	it("saves beside and inside an alias that contains itself without losing it or the comments", async () => {
+		const untouched = [
+			"extra: &extra\n  - *extra # itself\n",
+			"list: &list\n  k: 1 # k\n  items:\n    - *list # through a list\n",
+			"deep: &deep\n  a:\n    b:\n      self: *deep # far below\n",
+		];
+		const settings = await load(`# top\nretry: &loop\n  enabled: true # why\n  self: *loop\n${untouched.join("")}`);
 		cfgRetryEnabled.set(settings, false);
 		await settings.flush();
-		const saved = (await readYaml(box.configPath)) as { retry: any; extra: any[] };
+		const saved = (await readYaml(box.configPath)) as { retry: any };
 		expect(saved.retry.enabled).toBe(false);
 		expect(saved.retry.self.self).toBe(saved.retry.self);
-		expect(saved.extra[0]).toBe(saved.extra);
+		for (const kept of ["# top", "enabled: false # why", ...untouched]) expect(readText()).toContain(kept);
 	});
 });
