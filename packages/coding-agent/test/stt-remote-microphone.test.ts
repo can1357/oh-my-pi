@@ -173,7 +173,37 @@ describe("dictation through a Tern viewer", () => {
 		await opening;
 		p.link.close();
 		expect(p.queries()[1]).toEqual({ q: "mic-close", stream });
-		expect(p.audio.mock.calls[0]?.[0]?.message).toContain("connection closed");
+		expect(p.audio.mock.calls[0]?.[0]?.message).toContain("released the terminal");
+	});
+
+	test("a viewer that never confirms the close does not keep the terminal from being released", async () => {
+		vi.useFakeTimers();
+		const p = pane();
+		const { opening, stream } = p.start();
+		p.reply({ r: "mic-open", stream, rate: 16000 });
+		await opening;
+		let released = false;
+		const releasing = p.link.release()?.then(() => {
+			released = true;
+		});
+		await Promise.resolve();
+		expect(released).toBe(false);
+		vi.advanceTimersByTime(1_000);
+		await releasing;
+		expect(released).toBe(true);
+	});
+
+	test("releasing the terminal after key-up still delivers the last packet", async () => {
+		const p = pane();
+		const { opening, stream } = p.start();
+		p.reply({ r: "mic-open", stream, rate: 16000 });
+		const drain = (await opening).stop();
+		const releasing = p.link.release();
+		p.event({ ev: "mic-audio", stream, pcm: "AEA=", level: 0.5 });
+		p.reply({ r: "mic-close", stream });
+		await drain;
+		await releasing;
+		expect(p.audio.mock.calls.map(([error, data]) => [error, ...data])).toEqual([[null, 0.5]]);
 	});
 
 	test("a missing reply does not leave the viewer recording indefinitely", async () => {

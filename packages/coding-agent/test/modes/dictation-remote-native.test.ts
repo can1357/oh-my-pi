@@ -66,3 +66,48 @@ it.each(["button", "held key"])("records at the active viewer from its %s, last 
 	await vi.waitFor(() => expect(mode.composer.text()).toContain("spoken"));
 	expect(host).not.toHaveBeenCalled();
 });
+
+it("stops recording at the viewer before another program gets the terminal", async () => {
+	vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
+	vi.spyOn(downloader, "downloadSttModel").mockResolvedValue();
+	const heard: number[] = [];
+	vi.spyOn(asrClient.sttClient, "startStream").mockReturnValue({
+		pushAudio: data => heard.push(...data),
+		stop: async () => "",
+		cancel: vi.fn(),
+	});
+	const { mode } = harness;
+	const warned = vi.spyOn(mode, "showWarning");
+	cfgSttEnabled.set(settings, true);
+	await using ui = await nativeShell(mode.shell, { features: ["mic-stream"] });
+	const streams = (q: string) =>
+		(ui.tern.sent("q") as { q: string; stream?: string }[]).filter(m => m.q === q).map(m => m.stream!);
+	const reply = (r: TspReply) => {
+		ui.tern.input({ type: "tsp", verb: "r", params: {}, body: JSON.stringify(r) });
+		ui.tern.pump();
+	};
+	ui.send({
+		ev: "audio-endpoints",
+		endpoints: [{ id: "7", label: "user@phone", mic: true }],
+		active: "7",
+		remote: true,
+	});
+	ui.click("row", "dictation");
+	await vi.waitFor(() => expect(streams("mic-open")).toHaveLength(1));
+	const stream = streams("mic-open")[0]!;
+	reply({ r: "mic-open", stream, rate: 16000 });
+	ui.send({ ev: "mic-audio", stream, pcm: "AEA=", level: 0.5 });
+	await vi.waitFor(() => expect(heard).toEqual([0.5]));
+
+	let childRuns = false;
+	const suspended = mode.suspend(async () => {
+		childRuns = true;
+	});
+	await vi.waitFor(() => expect(streams("mic-close")).toEqual([stream]));
+	// The viewer may still be sending: its packets belong to omp until it confirms the close.
+	expect(childRuns).toBe(false);
+	reply({ r: "mic-close", stream });
+	await suspended;
+	expect(childRuns).toBe(true);
+	expect(warned).toHaveBeenCalledWith("Dictation stopped because omp released the terminal");
+});

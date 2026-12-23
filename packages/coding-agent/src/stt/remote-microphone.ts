@@ -15,6 +15,8 @@ const FEATURE = "mic-stream";
 const OPEN_MS = 20_000;
 /** How long the last packets and the `mic-close` reply may take after key-up. */
 const DRAIN_MS = 5_000;
+/** How long a suspend may wait for the viewer to confirm that it sends no more packets. */
+const RELEASE_MS = 1_000;
 
 export interface CaptureHandle {
 	/**
@@ -25,7 +27,7 @@ export interface CaptureHandle {
 }
 
 export type CaptureFactory = (onAudio: MicrophoneAudio, signal: AbortSignal) => Promise<CaptureHandle>;
-type Link = Pick<TspConnection, "confirmation" | "hasFeature" | "sendJson" | "onEvent" | "onReply" | "onClosing"> & {
+type Link = Pick<TspConnection, "confirmation" | "hasFeature" | "sendJson" | "onEvent" | "onReply" | "onRelease"> & {
 	audioEndpoints(): TspAudioEndpoints | undefined;
 };
 
@@ -100,7 +102,7 @@ function openStream(
 		offReply();
 		if (error && previous === "closing") closed.reject(error);
 		else closed.resolve();
-		offClosing();
+		offRelease();
 		if (error) {
 			if (previous === "opening") opening.reject(error);
 			else if (previous === "recording") {
@@ -124,7 +126,30 @@ function openStream(
 		}
 		return closed.promise;
 	}
-	const offClosing = link.onClosing(() => finish(new Error("The Tern connection closed"), true));
+
+	/** End the recording; resolves once no packet can follow, or the viewer took too long to say so. */
+	function release(): Promise<void> {
+		const silent = Promise.withResolvers<void>();
+		const off = link.onReply(reply => {
+			if (reply.r === "mic-close" && reply.stream === stream) silent.resolve();
+		});
+		const lost = new Error("Dictation stopped because omp released the terminal");
+		// After key-up the last packets are already on their way: keep them, within the shorter limit.
+		if (phase === "closing") clearTimeout(timer);
+		else finish(lost, true);
+		const limit = setTimeout(() => {
+			finish(lost);
+			silent.resolve();
+		}, RELEASE_MS);
+		// Nothing waits when the connection closes for good: do not hold the process open.
+		limit.unref();
+		return silent.promise.finally(() => {
+			clearTimeout(limit);
+			off();
+		});
+	}
+
+	const offRelease = link.onRelease(release);
 	const offReply = link.onReply(reply => {
 		if (reply.r === "mic-close" && reply.stream === stream && phase === "closing") finish();
 		if (reply.r !== "mic-open" || reply.stream !== stream || phase !== "opening") return;
