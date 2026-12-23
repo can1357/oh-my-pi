@@ -1067,8 +1067,17 @@ describe("browser tool on a cloud browser", () => {
 	}, 30_000);
 
 	it("releases the session when attaching to it fails, naming the session rather than its URL", async () => {
-		using refusing = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no", { status: 403 }) });
-		const steel = startSteel(`ws://127.0.0.1:${refusing.port}/session?token=tok-secret`);
+		const dialed: string[] = [];
+		using refusing = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch(req) {
+				dialed.push(req.url);
+				return new Response("no", { status: 403 });
+			},
+		});
+		// A quote does not end the URL in the error, and the trailing slash is part of the token.
+		const steel = startSteel(`ws://127.0.0.1:${refusing.port}/session?token=tok'secret/`);
 		try {
 			const tool = session();
 			const failure = await createBrowserPrelude(tool)
@@ -1080,42 +1089,47 @@ describe("browser tool on a cloud browser", () => {
 			expect(failure).toBeInstanceOf(ToolError);
 			const message = (failure as Error).message;
 			expect(message).toContain("Steel session sess-1");
-			expect(message).not.toContain("tok-secret");
+			expect(message).not.toContain("secret");
+			expect(dialed).toEqual([expect.stringMatching(/secret\/$/)]);
 			expect(steel.released).toEqual(["sess-1"]);
 		} finally {
 			steel.server.stop(true);
 		}
 	}, 30_000);
 
-	it("keeps a discovered websocket URL out of a failed attach", async () => {
-		using discovery = Bun.serve({
-			port: 0,
-			hostname: "127.0.0.1",
-			fetch(req) {
-				const { host, pathname } = new URL(req.url);
-				if (pathname !== "/json/version") return new Response("no", { status: 403 });
-				return Response.json({ webSocketDebuggerUrl: `ws://${host}/devtools/browser/tok-path?token=tok-query` });
-			},
-		});
-		const steel = startSteel(`http://127.0.0.1:${discovery.port}`);
-		try {
-			const tool = session();
-			const failure = await createBrowserPrelude(tool)
-				.invoke(
-					{ action: "open", name: "cloud-discovery-refused", timeout: 20 },
-					{ session: tool, toolCallId: "cloud-discovery-refused" },
-				)
-				.catch((error: unknown) => error);
-			expect(failure).toBeInstanceOf(ToolError);
-			const message = (failure as Error).message;
-			expect(message).toContain("Steel session sess-1");
-			expect(message).not.toContain("tok-path");
-			expect(message).not.toContain("tok-query");
-			expect(steel.released).toEqual(["sess-1"]);
-		} finally {
-			steel.server.stop(true);
-		}
-	}, 30_000);
+	it.each(["tok-path", "tok'tok-path"])(
+		"keeps a discovered websocket URL out of a failed attach: %s",
+		async id => {
+			using discovery = Bun.serve({
+				port: 0,
+				hostname: "127.0.0.1",
+				fetch(req) {
+					const { host, pathname } = new URL(req.url);
+					if (pathname !== "/json/version") return new Response("no", { status: 403 });
+					return Response.json({ webSocketDebuggerUrl: `ws://${host}/devtools/browser/${id}?token=tok-query` });
+				},
+			});
+			const steel = startSteel(`http://127.0.0.1:${discovery.port}`);
+			try {
+				const tool = session();
+				const failure = await createBrowserPrelude(tool)
+					.invoke(
+						{ action: "open", name: "cloud-discovery-refused", timeout: 20 },
+						{ session: tool, toolCallId: "cloud-discovery-refused" },
+					)
+					.catch((error: unknown) => error);
+				expect(failure).toBeInstanceOf(ToolError);
+				const message = (failure as Error).message;
+				expect(message).toContain("Steel session sess-1");
+				expect(message).not.toContain("tok-path");
+				expect(message).not.toContain("tok-query");
+				expect(steel.released).toEqual(["sess-1"]);
+			} finally {
+				steel.server.stop(true);
+			}
+		},
+		30_000,
+	);
 
 	itWithChromium(
 		"ends an open at its deadline when the vendor's live view lookup stalls, keeping the tab",

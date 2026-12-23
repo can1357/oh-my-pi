@@ -257,6 +257,16 @@ describe("relay-only sessions (PI_BROWSER_RELAY=only)", () => {
 		}
 	});
 
+	it("names a refused endpoint without its credentials", async () => {
+		const app = "wss://user:s3cret@browser.example/s3cret?token=s3cret";
+		const failure = await resolveBrowserKind({ action: "open", app }, sessionAt(0), only).catch(
+			(error: unknown) => error,
+		);
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain("wss://browser.example");
+		expect((failure as Error).message).not.toContain("s3cret");
+	});
+
 	it("tells the model the user's Chrome is the only browser", () => {
 		const saved = process.env.PI_BROWSER_RELAY;
 		process.env.PI_BROWSER_RELAY = "only";

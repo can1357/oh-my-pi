@@ -280,6 +280,16 @@ export async function loadPuppeteerInWorker(safeDir: string): Promise<typeof Pup
 	return loaded;
 }
 
+/** A refused websocket upgrade. `endpoint` is the URL the message quotes, for callers that must not show it in full. */
+export class CdpHandshakeError extends Error {
+	constructor(
+		readonly endpoint: string,
+		failure: Error,
+	) {
+		super(`WebSocket connection to '${endpoint}' failed: ${failure.message}`, { cause: failure });
+	}
+}
+
 /** Normalize transport event rejections before they cross browser or worker boundaries. */
 export async function connectPuppeteer(puppeteer: typeof Puppeteer, options: ConnectOptions): Promise<Browser> {
 	try {
@@ -298,8 +308,7 @@ export async function connectPuppeteer(puppeteer: typeof Puppeteer, options: Con
 				options.browserWSEndpoint ??
 				(options.browserURL && (await debuggerEndpointOf(options.browserURL))) ??
 				options.browserURL;
-			if (endpoint)
-				throw new Error(`WebSocket connection to '${endpoint}' failed: ${failure.message}`, { cause: failure });
+			if (endpoint) throw new CdpHandshakeError(endpoint, failure);
 		}
 		throw failure;
 	}

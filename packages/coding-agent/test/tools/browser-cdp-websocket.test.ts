@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import { createBrowserPrelude, resolveBrowserKind } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import {
 	acquireBrowser,
 	type BrowserHandle,
@@ -61,7 +61,7 @@ function startWebSocketOnlyServer(upstream: string, opts: { accept?: number } = 
 	});
 }
 
-function session(): ToolSession {
+function session(settings: Record<string, unknown> = {}): ToolSession {
 	return {
 		cwd: "/tmp",
 		hasUI: false,
@@ -72,6 +72,7 @@ function session(): ToolSession {
 			"browser.relay": false,
 			"browser.cmux": false,
 			"tools.maxTimeout": 0,
+			...settings,
 		}),
 	};
 }
@@ -165,6 +166,30 @@ async function attachFailure(cdpUrl: string): Promise<string> {
 	return failure.message;
 }
 
+describe("a browser websocket URL is dialed as given", () => {
+	// Base64 can end in `/`, and a server can tell `/session/` from `/session`.
+	it.each(["/?token=YWJjZA/", "/session/"])("%s", async suffix => {
+		const dialed: string[] = [];
+		using server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch(req) {
+				dialed.push(req.url.slice(new URL(req.url).origin.length));
+				return new Response("no", { status: 403 });
+			},
+		});
+		const url = `ws://127.0.0.1:${server.port}${suffix}`;
+		const kinds = [
+			await resolveBrowserKind({ action: "open", app: url }, session(), {}),
+			await resolveBrowserKind({ action: "open" }, session({ "browser.cdpUrl": url }), {}),
+		];
+		for (const kind of kinds) {
+			await expect(acquireBrowser(kind, { cwd: process.cwd() })).rejects.toThrow("Cannot attach");
+		}
+		expect(dialed).toEqual([suffix, suffix]);
+	});
+});
+
 describe("a failed attach names the endpoint without its credentials", () => {
 	// The vendors' documented URL forms, on a local server that refuses the websocket.
 	it.each([
@@ -190,14 +215,17 @@ describe("a failed attach names the endpoint without its credentials", () => {
 		expect(message).not.toContain("s3cret");
 	});
 
-	it("the websocket URL that HTTP discovery answered with", async () => {
+	it.each([
+		["a token in its path and query", "s3cret?jwt=s3cret"],
+		["a token holding a quote", "tok's3cret"],
+	])("the websocket URL that HTTP discovery answered with: %s", async (_form, id) => {
 		using server = Bun.serve({
 			port: 0,
 			hostname: "127.0.0.1",
 			fetch(req) {
 				const { host, pathname } = new URL(req.url);
 				if (pathname !== "/json/version") return new Response("no", { status: 403 });
-				return Response.json({ webSocketDebuggerUrl: `ws://${host}/devtools/browser/s3cret?jwt=s3cret` });
+				return Response.json({ webSocketDebuggerUrl: `ws://${host}/devtools/browser/${id}` });
 			},
 		});
 		const message = await attachFailure(`http://127.0.0.1:${server.port}`);
