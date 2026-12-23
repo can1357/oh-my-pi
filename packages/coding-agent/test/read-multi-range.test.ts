@@ -2,17 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool, SNAPSHOT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { fileToolSession, textOutput } from "./helpers/Ucodingagen26";
 
 function createSession(cwd: string, bridge?: ClientBridge): ToolSession {
@@ -145,30 +141,6 @@ describe("read tool multi-range selector", () => {
 		expect(result.details?.notes ?? []).toContain(
 			"[Range 151- stopped before line 451 at the 300-line limit (4.0MB total; not scanned to EOF). Use :raw:451- to continue]",
 		);
-	});
-
-	it("reports a programmatic line limit without changing the body", async () => {
-		await Bun.write(path.join(tmpDir, "numbered.txt"), makeNumberedContent(700));
-		const authStorage = createInMemoryAuthStorage();
-		try {
-			const context: AgentToolContext = {
-				sessionManager: SessionManager.inMemory(tmpDir),
-				modelRegistry: new ModelRegistry(authStorage, path.join(tmpDir, "models.yml")),
-				model: undefined,
-				isIdle: () => true,
-				hasQueuedMessages: () => false,
-				abort: () => {},
-				programmatic: true,
-			};
-			const tool = new ReadTool(createSession(tmpDir));
-			const read = (selector: string) =>
-				tool.execute("read", { path: `numbered.txt:${selector}` }, undefined, undefined, context);
-			const result = await read("1-5,151-");
-			expect(textOutput(result)).toBe(textOutput(await read("1-5,151-450")));
-			expect(result.details?.notes?.join("\n") ?? "").toContain("Use :451- to continue");
-		} finally {
-			authStorage.close();
-		}
 	});
 
 	it("supports +count in each range", async () => {

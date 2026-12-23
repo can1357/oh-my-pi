@@ -2149,7 +2149,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		contextMaxColumns: number,
 		/** Spill reads keep full lines and share one byte budget across ranges. */
 		spillTarget: string | undefined,
-		programmatic: boolean,
 		allowBridge = true,
 		immutable = false,
 	): Promise<{
@@ -2186,7 +2185,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const shouldAddHashLines = !rawSelector && displayMode.hashLines;
 		const shouldAddLineNumbers = rawSelector ? false : shouldAddHashLines ? false : displayMode.lineNumbers;
 		const rowPrefixes = shouldAddHashLines || shouldAddLineNumbers;
-		const details: ReadToolDetails = { rowPrefixes, raw: rawSelector || undefined };
 
 		const blocks: string[] = [];
 		const notices: string[] = [];
@@ -2211,6 +2209,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			) * 512,
 		);
 		let spillBytes = 0;
+		let displayContent: { text: string; startLine: number; lineNumbers?: Array<number | null> } | undefined;
 
 		for (let rangeIndex = 0; rangeIndex < ranges.length; rangeIndex++) {
 			const range = ranges[rangeIndex];
@@ -2299,9 +2298,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				const total = scannedToEof
 					? `${totalFileLines} lines total`
 					: `${formatBytes(fileSize)} total; not scanned to EOF`;
-				const notice = `[Range ${bound} stopped before line ${nextLine} at the ${maxLines}-line limit (${total}). Use ${selectorBase}:${rawSelector ? "raw:" : ""}${rangeBound(range, nextLine)} to continue]`;
-				if (programmatic) (details.notes ??= []).push(notice);
-				else notices.push(notice);
+				notices.push(
+					`[Range ${bound} stopped before line ${nextLine} at the ${maxLines}-line limit (${total}). Use ${selectorBase}:${rawSelector ? "raw:" : ""}${rangeBound(range, nextLine)} to continue]`,
+				);
 			}
 
 			const displayLines =
@@ -2335,7 +2334,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				{ lineText: blockContextLineText(cuts, contextMaxColumns, displayLineByNumber), blockContext: rowPrefixes },
 			);
 			const firstLine = entries.find(entry => entry.kind === "line");
-			details.displayContent = {
+			displayContent = {
 				text: lineEntriesToPlainText(entries, BRACKET_CONTEXT_ELLIPSIS),
 				startLine: firstLine?.kind === "line" ? firstLine.lineNumber : (visibleSpans[0]?.startLine ?? 1),
 				lineNumbers: entries.map(entry => (entry.kind === "line" ? entry.lineNumber : null)),
@@ -2363,6 +2362,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				}
 			}
 		}
+		const details: ReadToolDetails = {
+			...(displayContent && { displayContent }),
+			rowPrefixes,
+			raw: rawSelector || undefined,
+		};
 		if (notices.length > 0) {
 			const notice = notices.join("\n");
 			const allRangesSkipped = skippedRanges === ranges.length;
@@ -3285,7 +3289,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						undefined, // plain-file read: deterministic and fast, never abort mid-read
 						contextMaxColumns,
 						spillTarget,
-						programmatic,
 						!located, // located URLs read their backing file directly, as their handlers do
 						immutable,
 					);
