@@ -171,12 +171,14 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 					),
 				);
 				const monitors: MonitorSummary[] = [];
+				const answered: MonitorProvider[] = [];
 				const errors: string[] = [];
 				let nextCursor: string | undefined;
 				const more: string[] = [];
 				results.forEach((result, index) => {
 					const provider = providers[index]!;
 					if (result.status === "fulfilled") {
+						answered.push(provider);
 						monitors.push(...result.value.items);
 						if (params.provider) nextCursor = result.value.nextCursor;
 						else if (result.value.nextCursor) {
@@ -190,10 +192,11 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 					}
 				});
 				if (params.provider && errors.length) throw new ToolError(errors[0]!);
-				const body = monitors.length
-					? monitors.map(formatMonitor).join("\n")
-					: `No monitors on ${providers.join(", ")}.`;
-				const text = [body, ...more, ...(errors.length ? [`Failed: ${errors.join("; ")}`] : [])].join("\n\n");
+				const blocks = monitors.length ? [monitors.map(formatMonitor).join("\n")] : [];
+				if (!monitors.length && answered.length) blocks.push(`No monitors on ${answered.join(", ")}.`);
+				blocks.push(...more);
+				if (errors.length) blocks.push(`Failed: ${errors.join("; ")}`);
+				const text = blocks.join("\n\n");
 				return {
 					content: [{ type: "text", text: withCursor(text, nextCursor) }],
 					details: { op: "list", provider: params.provider, monitors, nextCursor, errors },
