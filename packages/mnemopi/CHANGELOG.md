@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed resumed embedding rebuilds overwhelming the embedding worker and repeatedly timing out without progress. Completed batches are saved before the next batch starts ([#23911](https://github.com/can1357/oh-my-pi/issues/23911)).
+- Fixed resumed embedding rebuilds overwhelming the embedding worker and repeatedly timing out without progress; completed batches are saved before the next batch starts ([#23911](https://github.com/can1357/oh-my-pi/issues/23911)).
 
 ## [19.8.7] - 2026-12-21
 

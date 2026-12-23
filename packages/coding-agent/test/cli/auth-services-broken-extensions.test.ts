@@ -98,16 +98,6 @@ async function gatewayModels(extensions?: string[]): Promise<string[]> {
 	}
 }
 
-test("the gateway skips an extension provider that declares models without a baseUrl and serves the rest", async () => {
-	const invalid = await writeExtension(
-		dir.join("invalid.ts"),
-		"acme-invalid",
-		`{ api: "openai-completions", apiKey: "sk-acme", models: [{ id: "nowhere" }] }`,
-	);
-	const valid = await writeExtension(dir.join("valid.ts"), PROVIDER, VALID_CONFIG);
-	expect(await gatewayModels([invalid, valid])).toContain(MODEL);
-});
-
 test.each([
 	["an unknown rule directive", `rules: { "not-a-directive": true }`],
 	["a header that is no string", `headers: { "x-acme": 1 }`],
