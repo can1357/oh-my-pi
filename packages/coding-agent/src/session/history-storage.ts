@@ -571,14 +571,16 @@ ON CONFLICT(prompt) DO UPDATE SET
 			if (!isSqliteCorruptionError(error)) throw error;
 			const unrepaired = this.#reopenRepaired();
 			// The repaired store can hold the prompt under another id.
-			if (unrepaired === undefined) this.#deleteRow(-1, prompt);
+			if (unrepaired === undefined) this.#deleteRow(id, prompt);
 			else logger.warn("HistoryStorage delete skipped: the store is damaged", { id, error: String(unrepaired) });
 		}
 	}
 
-	/** Deletes `prompt`, only from row `id` unless that is provisional: another process can have recreated the store. */
+	/** Deletes `prompt` from row `id`, or from the row that holds it now: another process can have recreated the store. */
 	#deleteRow(id: number, prompt: string): void {
-		if (id >= 0) this.#db.query("DELETE FROM history WHERE id = ? AND prompt = ?").run(id, prompt);
+		// Compared here, not in SQL: stored text that is not valid UTF-8 reads back as another string.
+		const stored = this.#db.query<{ prompt: unknown }, [number]>("SELECT prompt FROM history WHERE id = ?").get(id);
+		if (stored?.prompt === prompt) this.#db.query("DELETE FROM history WHERE id = ?").run(id);
 		else this.#db.query("DELETE FROM history WHERE prompt = ?").run(prompt);
 		this.#lost = this.#lost.filter(row => row.prompt !== prompt);
 	}

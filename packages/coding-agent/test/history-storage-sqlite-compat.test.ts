@@ -873,6 +873,31 @@ it("deletes the selected prompt when the log damaged the unique index", async ()
 	expect(storage.search("alpha", 100)).toHaveLength(29);
 });
 
+it.each([
+	["an intact store", false],
+	["a store whose repair keeps the row", true],
+])("deletes a selected prompt whose stored text is not valid UTF-8: %s", async (_, damaged) => {
+	tempDir = TempDir.createSync("omp-history-delete-invalid-utf8-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	await addAlphaPrompts(storage);
+	const db = new Database(dbPath);
+	db.run("INSERT INTO history (prompt, created_at) VALUES (CAST(x'61627A80' AS TEXT), 9999999999)");
+	db.close();
+	if (damaged) {
+		hideFtsAveragesRecord(dbPath);
+		commitFromPeer(dbPath);
+	}
+
+	const [selected] = storage.getRecent(1);
+	expect(selected!.prompt).toBe("abz\uFFFD");
+	storage.delete(selected!.id, selected!.prompt);
+
+	const kept = storage.getRecent(100).map(entry => entry.prompt);
+	expect(kept).not.toContain("abz\uFFFD");
+	expect(kept).toHaveLength(30);
+});
+
 /** Fills the disk while the main file is copied, leaving a partial copy as a real ENOSPC does. */
 function failMainFileCopy(dbPath: string): void {
 	const copy = fs.copyFileSync.bind(fs);
