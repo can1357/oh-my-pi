@@ -10,6 +10,10 @@
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
+### Fixed
+
+- `/review` and other explicit requests for subagents are no longer refused by GPT-6 models, whose default delegation instructions forbade starting a single subagent ([#23705](https://github.com/can1357/oh-my-pi/issues/23705)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes
