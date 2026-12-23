@@ -11801,8 +11801,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @returns true when the message is (or will be) picked up by an agent turn
 	 * — queued into a running turn, or a new turn started synchronously. A drop
 	 * rejects with {@link PromptDroppedError} under `throwOnDrop`; without it,
-	 * a drop while waiting out an agent-started run or during aside queueing resolves
-	 * `true`, and a drop during idle image preparation or turn setup resolves `false`.
+	 * a drop while waiting out an agent-started run, during image preparation or during
+	 * aside queueing resolves `true`, and a drop during turn setup resolves `false`.
 	 */
 	async promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
@@ -11946,6 +11946,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queuedNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
 		}
 
+		// An abort() while a queued message's images are prepared drops a client's prompt or an aside;
+		// any other steer or follow-up still queues.
+		const dropsOnAbort =
+			options?.throwOnDrop === true && (options.clientPrompt === true || options.streamingBehavior === "aside");
 		if (options?.queueOnly || this.isStreaming) {
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
@@ -11961,7 +11965,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
-				promptGeneration: options?.throwOnDrop ? this.#promptGeneration : undefined,
+				promptGeneration: dropsOnAbort ? this.#promptGeneration : undefined,
 			});
 			// Still held only if the message was not queued (dropped while it was prepared).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
@@ -11984,7 +11988,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(customMessage);
 		let preparedMessage = customMessage;
-		if (Array.isArray(customMessage.content) && customMessage.content.some(part => part.type === "image")) {
+		if (
+			(options?.clientPrompt || isUserInvokedSkillPrompt(customMessage)) &&
+			Array.isArray(customMessage.content) &&
+			customMessage.content.some(part => part.type === "image")
+		) {
 			const preparationGeneration = this.#promptGeneration;
 			preparedMessage = await this.#normalizeAgentMessageImages(customMessage);
 			// An agent-started run may have begun during the await above.
@@ -11995,7 +12003,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				outcome.sessionClaimed = false;
 				this.#reportDroppedCustomPrompt(message, options, followUps);
 				if (options?.throwOnDrop) throw new PromptDroppedError();
-				return false;
+				return true;
 			}
 		}
 
@@ -12016,7 +12024,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
-				promptGeneration: options?.throwOnDrop ? this.#promptGeneration : undefined,
+				promptGeneration: dropsOnAbort ? this.#promptGeneration : undefined,
 			});
 			// Still held only if the message was not queued (dropped while it was prepared).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
@@ -13815,8 +13823,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 			/**
 			 * `#promptGeneration` captured when the prompt was dispatched, as in `#queueUserMessage`: an
-			 * abort() while images are being prepared then drops the message instead of queuing it. Set
-			 * only for a caller that hears of the drop (`throwOnDrop`); others keep their message queued.
+			 * abort() while images are being prepared then drops the message instead of queuing it.
+			 * Without it the message is queued regardless.
 			 */
 			promptGeneration?: number;
 		},
