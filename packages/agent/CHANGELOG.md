@@ -5,6 +5,11 @@
 ### Fixed
 
 - Compaction and branch summaries no longer leave an Antigravity CLI process and its conversation files running after finishing ([#23786](https://github.com/can1357/oh-my-pi/pull/23786) by [@eggpeat](https://github.com/eggpeat))
+## [19.8.11] - 2026-12-23
+
+### Fixed
+
+- Restored `prompt_cache_key` on V2 OpenAI/Codex remote compaction requests that inherit a live wire prefix, preventing WebSocket prompt-cache misses in normal sessions while still keeping explicit family-key gating intact.
 
 ## [19.8.9] - 2026-12-22
 
