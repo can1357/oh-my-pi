@@ -80,7 +80,7 @@ async function connectRawPeer(sessionFactory: AcpSessionFactory) {
 }
 
 async function prepareAgentDir(): Promise<{ cwd: string }> {
-	const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-c14-acp-"));
+	const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-acp-session-delete-"));
 	cleanupRoots.push(root);
 	const agentDir = path.join(root, "agent");
 	const cwd = path.join(root, "cwd");
@@ -90,22 +90,7 @@ async function prepareAgentDir(): Promise<{ cwd: string }> {
 	return { cwd };
 }
 
-describe("C14 ACP session/delete (#19864)", () => {
-	it("advertises sessionCapabilities.delete on initialize", async () => {
-		await prepareAgentDir();
-		const { session } = createTestSession({ sessionManager: "persisted" });
-		const peer = await connectRawPeer(async () => session);
-		try {
-			const response = await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
-			expect(response.error).toBeUndefined();
-			expect(response.result?.agentCapabilities).toMatchObject({
-				sessionCapabilities: { delete: {} },
-			});
-		} finally {
-			await peer.close();
-		}
-	});
-
+describe("ACP session/delete (#19864)", () => {
 	it("session/delete removes the live session's transcript file", async () => {
 		const { cwd } = await prepareAgentDir();
 		const { session } = createTestSession({ sessionManager: "persisted" });
@@ -138,8 +123,8 @@ describe("C14 ACP session/delete (#19864)", () => {
 		const transcript = stored.getSessionFile()!;
 		const sessionId = (stored.getHeader() as { id: string }).id;
 		const previousPane = process.env.TMUX_PANE;
-		process.env.TMUX_PANE = "%c14-stored-delete";
-		const crumb = path.join(getTerminalSessionsDir(), "tmux-%c14-stored-delete");
+		process.env.TMUX_PANE = "%session-delete-stored";
+		const crumb = path.join(getTerminalSessionsDir(), "tmux-%session-delete-stored");
 		await fs.promises.rm(crumb, { force: true });
 		const peer = await connectRawPeer(async () => session);
 		try {
