@@ -40,9 +40,7 @@ import {
 import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachments";
 import { disambiguateDisplayLabels } from "../utils/render-utils";
 import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
-import { ASK_CONSENT_ENTRY, type AskConsent, type AskToolDetails } from "./details/ask";
-import type { JsonValue } from "../secrets/obfuscator";
-import { mapJsonStrings } from "../secrets/placeholder-scan";
+import { ASK_CONSENT_ENTRY, type AskConsent, type AskToolDetails, maskAskConsent } from "./details/ask";
 import { ToolError } from "./tool-errors";
 import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import type {
@@ -739,7 +737,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			const { obfuscate } = this.session;
 			this.session.sessionManager?.appendCustomEntry(
 				ASK_CONSENT_ENTRY,
-				obfuscate ? mapJsonStrings(consent as unknown as JsonValue, obfuscate) : consent,
+				obfuscate ? maskAskConsent(consent, obfuscate) : consent,
 			);
 		}
 		const text = prompt.render(askResultTemplate, {
