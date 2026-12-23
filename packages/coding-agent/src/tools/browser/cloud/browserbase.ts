@@ -16,8 +16,8 @@ import {
  * The context for `browser.cloud.profile`: the one omp created for it before while it still exists (and, with
  * `BROWSERBASE_PROJECT_ID` set, belongs to that project), else a new context named after it. Browserbase can create a
  * context by name but not look one up by name, so omp keeps the id. Lookup, create and record run under the profile
- * store's lock: two processes opening a new profile at once would otherwise both create it, and the loser's 409 would
- * call the winner's context foreign.
+ * store's lock: two processes opening a new profile at once would otherwise both create it, and the loser would fail
+ * on the taken name.
  */
 async function contextId(
 	request: CloudSessionRequest,
@@ -25,7 +25,8 @@ async function contextId(
 	headers: Record<string, string>,
 	projectId: string | undefined,
 ): Promise<string> {
-	const key = profileKey("browserbase", profile);
+	// Browserbase compares context names without regard to case: every spelling names the one context.
+	const key = profileKey("browserbase", profile.toLowerCase());
 	return await request.profiles.exclusive(async () => {
 		const known = await liveStoredId(
 			request,
@@ -46,7 +47,7 @@ async function contextId(
 		} catch (err) {
 			if (err instanceof CloudApiError && err.status === 409) {
 				throw new ToolError(
-					`Browserbase already has a context named ${JSON.stringify(profile)} that omp did not create, and Browserbase cannot look a context up by name: set browser.cloud.profile to another name, or delete that context.`,
+					`Browserbase already has a context named ${JSON.stringify(profile)} (in any letter case), but omp has no usable record of its id, and Browserbase cannot look a context up by name: set browser.cloud.profile to another name. Deleting that context would free the name, but also remove any logins saved in it.`,
 				);
 			}
 			throw err;

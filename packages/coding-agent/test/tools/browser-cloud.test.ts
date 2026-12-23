@@ -251,6 +251,40 @@ describe("cloud browser vendors", () => {
 		expect(profiles.ids.get("browserbase:work")).toEqual(["ctx-new", "ctx-old"]);
 	});
 
+	it("Browserbase: finds the context recorded under another letter case of the profile name", async () => {
+		let taken = false;
+		const vendor = fakeVendor({
+			// Context names are unique per project without regard to case.
+			"POST /v1/contexts": () => {
+				if (taken) return { status: 409, body: { message: "Context name already exists" } };
+				taken = true;
+				return { status: 201, body: { id: "ctx-1" } };
+			},
+			"GET /v1/contexts/ctx-1": { body: { id: "ctx-1" } },
+			"POST /v1/sessions": { status: 201, body: { id: "bb6", connectUrl: "wss://connect.browserbase.com/bb6" } },
+			"POST /v1/sessions/bb6": { body: {} },
+		});
+		const profiles = memoryProfiles();
+		for (const profile of ["Work", "work"]) {
+			await (await open("browserbase", vendor, { profile, profiles })).release();
+		}
+		const context = { ...NO_RECORDING, context: { id: "ctx-1", persist: true } };
+		expect(vendor.calls.filter(call => call.path === "/v1/sessions").map(call => call.body)).toEqual([
+			{ ...BROWSERBASE_SESSION, browserSettings: context },
+			{ ...BROWSERBASE_SESSION, browserSettings: context },
+		]);
+	});
+
+	it("Browserbase: warns that deleting a context whose name is taken loses its logins", async () => {
+		const vendor = fakeVendor({
+			"POST /v1/contexts": { status: 409, body: { message: "Context name already exists" } },
+		});
+		const failure = await open("browserbase", vendor, { profile: "work" }).catch((error: unknown) => error);
+		expect(failure).toBeInstanceOf(ToolError);
+		expect((failure as Error).message).not.toContain("did not create");
+		expect((failure as Error).message).toContain("remove any logins saved in it");
+	});
+
 	it("Browserbase: two omp processes opening a new profile at once create one context", async () => {
 		let created = 0;
 		const vendor = fakeVendor({
