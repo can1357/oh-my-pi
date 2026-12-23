@@ -19,8 +19,6 @@ export function outputFitHeadway(model: Model): number | undefined {
 export function supportsOutputTokenLimit(model: Model): boolean {
 	const policy = resolveCatalogPolicy(model);
 	return (
-		model.omitMaxOutputTokens !== true &&
-		policy.omitMaxOutputTokens !== true &&
-		policy.preservesMaxOutputTokens !== false
+		(model.omitMaxOutputTokens ?? policy.omitMaxOutputTokens) !== true && policy.preservesMaxOutputTokens !== false
 	);
 }
