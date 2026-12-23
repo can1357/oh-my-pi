@@ -136,7 +136,7 @@ function describeServerRuntime(runtime: McpUpstreamStatus | undefined): string {
 /**
  * Sorted union of every known MCP server name: user and project config plus runtime-discovered servers.
  * `includeDisabledOnly` covers names only in `userConfig.disabledServers` (and built-in drops);
- * `includeDisabledConfigured` covers config entries with `enabled: false`. `preloaded` skips the config re-read.
+ * `includeDisabledConfigured` covers configured servers that are off. `preloaded` skips the config re-read.
  */
 export async function collectMcpServerNames(
 	ctx: InteractiveModeContext,
@@ -156,12 +156,13 @@ export async function collectMcpServerNames(
 		]);
 	}
 
-	const names = new Set<string>(includeDisabledOnly ? (userConfig.disabledServers ?? []) : []);
+	const overrideLists = mcpServerOverrideLists(userConfig);
+	const names = new Set<string>(includeDisabledOnly ? overrideLists.disabledServers : []);
 	for (const config of [userConfig, projectConfig]) {
 		const servers = config.mcpServers ?? {};
 		for (const name in servers) {
 			const server = servers[name];
-			if (server && (includeDisabledConfigured || server.enabled !== false)) names.add(name);
+			if (server && (includeDisabledConfigured || isMcpServerEnabled(name, server, overrideLists))) names.add(name);
 		}
 	}
 	if (ctx.mcpManager) {
@@ -843,7 +844,7 @@ export class MCPCommandController {
 				return;
 			}
 			const { config } = found;
-			if (config.enabled === false) {
+			if (found.disabled) {
 				this.#ctx.showError(`Server "${name}" is disabled. Run /mcp enable ${name} first.`);
 				return;
 			}
@@ -1003,7 +1004,7 @@ export class MCPCommandController {
 				if (!options.silent) this.#ctx.showError(`Server "${name}" not found.`);
 				return;
 			}
-			if (found.config.enabled === false) {
+			if (found.disabled) {
 				if (!options.silent) this.#ctx.showError(`Server "${name}" is disabled. Run /mcp enable ${name} first.`);
 				return;
 			}
