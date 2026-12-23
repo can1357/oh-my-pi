@@ -2,12 +2,14 @@ import { describe, expect, it } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgSetupVersion, cfgTuiMotion } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgSetupVersion, cfgSteeringTarget, cfgTuiMotion } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
 	ALL_SCENES,
 	CURRENT_SETUP_VERSION,
+	type DefaultChange,
 	runProviderSetupWizard,
 	runSetupWizard,
+	selectDefaultChangeScenes,
 	runStartupSplash,
 } from "@oh-my-pi/pi-coding-agent/modes/setup";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -234,6 +236,35 @@ describe("the setup page in Tern", () => {
 		expect(ui.page()).toBeUndefined();
 		expect(cfgSetupVersion.get(settings)).toBe(CURRENT_SETUP_VERSION);
 		expect(events).toEqual(["setModel parity/alpha", "intro"]);
+	});
+
+	it("picks a changed default's card on click, and applies the double-clicked one", async () => {
+		await using ui = await nativeShell();
+		const { ctx, settings } = setupContext(ui.shell);
+		cfgSteeringTarget.set(settings, "steer");
+		const change: DefaultChange = {
+			setting: cfgSteeringTarget,
+			previous: "steer",
+			setupVersion: 4,
+			text: { about: "About.", before: "Before.", now: "Now.", why: "Why." },
+		};
+		const scenes = selectDefaultChangeScenes(3, settings, { isTTY: true }, [change]);
+		const done = runSetupWizard(ctx, scenes);
+		ui.type(ENTER);
+		await settle();
+
+		ui.click("col", "new");
+		await settle();
+		expect(ui.node("col", "new").p.tone).toBe("accent");
+		expect(ui.node("col", "keep").p.tone).toBeUndefined();
+		expect(settings.globalValue(cfgSteeringTarget)).toBe("steer");
+
+		ui.click("col", "new", "dblclick");
+		await settle();
+		expect(settings.globalValue(cfgSteeringTarget)).toBeUndefined();
+		expect(screen(ui.page())).toEqual(["col:omp.setup.outro"]);
+		ui.type(ENTER);
+		await done;
 	});
 
 	it("shows the startup splash on the setup page and ends it with a key", async () => {
