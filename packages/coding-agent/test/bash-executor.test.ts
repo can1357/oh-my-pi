@@ -37,8 +37,8 @@ import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 
-// Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
-const ARTIFACT_HEAD_BYTES_DEFAULT = 20 * 1024;
+// Schema default for `tools.artifactHeadBytes` (2.5 KB) used by the output sink.
+const ARTIFACT_HEAD_BYTES_DEFAULT = 2.5 * 1024;
 const PNG = (data: string): ImageContent => ({ type: "image", mimeType: "image/png", data });
 const IMAGE = PNG("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC");
 const unix = process.platform !== "win32";
