@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [19.8.9] - 2026-12-22
+
+### Changed
+
+- Harbor benchmarks now use Claude Sonnet 5.6 by default.
+
+## [19.8.0] - 2026-12-17
+
+### Fixed
+
+- Fixed an issue where a Docker out-of-memory event could kill the agent running an omp trial.
+- Fixed Harbor job resumption with `--resume` when trials are selected for rerun by preserving the job’s original Docker Compose overlay.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

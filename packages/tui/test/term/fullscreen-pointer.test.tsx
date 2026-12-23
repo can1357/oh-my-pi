@@ -194,6 +194,16 @@ describe("fullscreen transcript pointer", () => {
 		expect(term.backend.following).toBe(false);
 	});
 
+	it("keeps scrolling on wheel reports a multiplexer delivers after focus-out, but ignores presses until focus-in", () => {
+		mount(many, { copyOnSelect: () => false });
+		term.backend.dispatch({ type: "focus", focused: false });
+		mouse("press", 0, 0, "wheel-up");
+		expect(term.screen()[0]).toStartWith("line 14 ");
+		mouse("press", 0, 0);
+		mouse("release", 0, 5);
+		expect(term.backend.copySelection()).toBe(false);
+	});
+
 	it("accelerates discrete notches (not sub-5ms bursts or the first event after reversing) and ramps OS-accelerated input", () => {
 		const wheel = new TranscriptWheel(true);
 		expect([0, 50, 52, 72, 400].map(t => wheel.lines(-1, t, 0))).toEqual([1, 2, 1, 2, 1]);

@@ -804,12 +804,17 @@ describe("AgentSession owner-routed async delivery", () => {
 				asyncJobManager: manager,
 			}),
 		);
-		// ~109 KB: well past the sink's inline budget, so its body elides the middle.
-		const expected = `${Array.from({ length: 20_000 }, (_, index) => index + 1).join("\n")}\n`;
+		// ~550 KB: well past the sink's inline budget, and its 500-line head and tail windows still exceed the
+		// follow-up's inline limit, so the follow-up previews the elided body.
+		const pad = "x".repeat(20);
+		const expected = `${Array.from({ length: 20_000 }, (_, index) => `${index + 1}-${pad}`).join("\n")}\n`;
 		// Promote at once without the 1s floor timeout, which would also be the run's whole deadline.
 		const promote = vi.spyOn(autoBackground, "resolveAutoBackgroundWaitMs").mockReturnValue(0);
 		try {
-			const started = await bash.execute("raw-followup", { command: "seq 1 20000; exit 3", timeout: 60 });
+			const started = await bash.execute("raw-followup", {
+				command: `seq -f '%.0f-${pad}' 1 20000; exit 3`,
+				timeout: 60,
+			});
 			const jobId = started.details?.async?.jobId;
 			if (!jobId) throw new Error("Expected background job");
 			await settleOwnedJobs(manager);

@@ -12,7 +12,6 @@
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { STANDARD_EFFORTS, type StandardEffort, THINKING_EFFORTS } from "../effort";
 import { MODEL_KINDS, SAMPLING_PARAMETER_NAMES, type ThinkingControlMode } from "../types";
-import { FACTORY_DROID_UPSTREAMS } from "../wire/factory-droid";
 
 /** Value shape a directive accepts (see `rules/README.md`). */
 export type AxisShape = "scalar" | "array" | "object";
@@ -29,7 +28,6 @@ export type CompatRecordName =
 	| "devin"
 	| "google"
 	| "google-interactions"
-	| "request"
 	| "ollama";
 
 /** One axis definition: resolved key, namespace, shape, and applicability. */
@@ -99,38 +97,6 @@ function wire(
  * blocks.
  */
 export const AXES: Readonly<Record<string, AxisDef>> = {
-	// Selected-route request shaping, resolved alongside shared adapter compat.
-	"completions-reasoning-mode": wire("completionsReasoningMode", ["request"], "scalar", [
-		"none",
-		"effort",
-		"opt-in",
-		"forced-on",
-	]),
-	"completions-reasoning-history": wire("completionsReasoningHistory", ["request"], "scalar", [
-		"omit",
-		"preserved",
-		"interleaved",
-	]),
-	"completions-allow-missing-thinking": wire("completionsAllowMissingThinking", ["request"]),
-	"anthropic-thinking": wire("anthropicThinking", ["request"], "scalar", [
-		"adaptive",
-		"adaptive-summarized",
-		"budget-interleaved",
-		"budget-effort",
-	]),
-	"anthropic-tool-streaming-beta": wire("anthropicToolStreamingBeta", ["request"]),
-	"openai-platform-header": wire("openaiPlatformHeader", ["request"]),
-	"responses-cache-retention": wire("responsesCacheRetention", ["request"]),
-	"responses-verbosity": wire("responsesVerbosity", ["request"], "scalar", ["low"]),
-	"responses-service-tier": wire("responsesServiceTier", ["request"], "scalar", ["priority", "ultrafast"]),
-	"responses-parallel-tool-calls": wire("responsesParallelToolCalls", ["request"]),
-	"responses-safety-identifier": wire("responsesSafetyIdentifier", ["request"]),
-	"responses-tool-choice-auto": wire("responsesToolChoiceAuto", ["request"]),
-	"routing-session-lock": wire("routingSessionLock", ["request"]),
-	"google-thinking": wire("googleThinking", ["request"], "scalar", ["level", "level-medium"]),
-	"google-omit-sampling": wire("googleOmitSampling", ["request"]),
-	"google-pin-max-output-tokens": wire("googlePinMaxOutputTokens", ["request"]),
-	"google-native-replay": wire("googleNativeReplay", ["request"]),
 	// ── wire: OpenAI-compatible surfaces (chat completions + Responses) ──
 	"allows-synthetic-reasoning-content-for-tool-calls": wire("allowsSyntheticReasoningContentForToolCalls", OAI),
 	"always-send-max-tokens": wire("alwaysSendMaxTokens", OAI),
@@ -181,6 +147,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	]),
 	"reasoning-effort-map": wire("reasoningEffortMap", OAI, "object"),
 	"reasoning-opaque-replay": wire("reasoningOpaqueReplay", ["openai"]),
+	"encrypted-reasoning-trace": wire("encryptedReasoningTrace", ["openai"]),
 	"replay-reasoning-content": wire("replayReasoningContent", ["openai"]),
 	"synthetic-reasoning-content-fallback": wire("syntheticReasoningContentFallback", ["openai"]),
 	"requires-assistant-after-tool-result": wire("requiresAssistantAfterToolResult", ["openai"]),
@@ -202,9 +169,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-steering": wire("supportsSteering", ["openai-responses"]),
 	"uncached-instructions": wire("uncachedInstructions", ["openai-responses"]),
 	"supports-additional-tools": wire("supportsAdditionalTools", ["openai-responses"]),
-	"strip-deepseek-special-tokens": wire("stripDeepseekSpecialTokens", OAI),
 	"neutralize-deepseek-special-tokens": wire("neutralizeDeepseekSpecialTokens", ["openai"]),
-	"stream-markup-healing-pattern": wire("streamMarkupHealingPattern", OAI, "scalar", [
+	"stream-markup-healing-pattern": wire("streamMarkupHealingPattern", [...OAI, "ollama"], "scalar", [
 		"kimi",
 		"dsml",
 		"qwen",
@@ -267,16 +233,14 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"allow-anthropic-header-overrides": wire("allowAnthropicHeaderOverrides", ["anthropic"]),
 	"disable-adaptive-thinking": wire("disableAdaptiveThinking", ["anthropic"]),
 	"disable-strict-tools": wire("disableStrictTools", ["anthropic"]),
-	"between-tools-effort": wire("betweenToolsEffort", ["anthropic"], "scalar", ["low", "medium", "high"]),
 	"disabled-thinking": wire("disabledThinking", ["anthropic", "bedrock"], "scalar", [
 		"omit",
 		"disabled",
 		"adaptive",
 		"between-tools",
+		"low-effort",
 	]),
-	"effort-beta": wire("effortBeta", ["anthropic"]),
 	"escape-builtin-tool-names": wire("escapeBuiltinToolNames", ["anthropic"]),
-	"extended-cache-ttl-beta": wire("extendedCacheTtlBeta", ["anthropic"]),
 	"fast-mode": wire("fastMode", ["anthropic"]),
 	"first-party-provider": wire("firstPartyProvider", ["anthropic"]),
 	"honors-claude-code-beta-kill-switch": wire("honorsClaudeCodeBetaKillSwitch", ["anthropic"]),
@@ -298,6 +262,9 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-mid-conversation-tool-changes": wire("supportsMidConversationToolChanges", ["anthropic"]),
 	"supports-per-message-effort": wire("supportsPerMessageEffort", ["anthropic"]),
 	"supports-thinking-display-updates": wire("supportsThinkingDisplayUpdates", ["anthropic"]),
+	"supports-thinking-display-titles": wire("supportsThinkingDisplayTitles", ["anthropic"]),
+	"sends-thinking-heartbeat": wire("sendsThinkingHeartbeat", ["anthropic"]),
+	"uncapped-strict-schemas": wire("uncappedStrictSchemas", ["anthropic"]),
 	"supports-server-compaction": wire("supportsServerCompaction", ["anthropic", "bedrock"]),
 	"supports-message-threads": wire("supportsMessageThreads", ["anthropic"]),
 	"supports-between-tools-thinking": wire("supportsBetweenToolsThinking", ["anthropic"]),
@@ -310,7 +277,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"prompt-cache-mode": wire("promptCacheMode", ["bedrock"], "scalar", ["none", "automatic", "explicit"]),
 
 	// ── wire: devin-agent ──
-	"model-router": wire("modelRouter", ["devin"]),
+	"model-router": wire("modelRouter", ["openai", "devin"]),
 	"supports-parallel-tool-calls": wire("supportsParallelToolCalls", ["devin"]),
 	"temperature-floor": wire("temperatureFloor", ["devin"]),
 	"trust-explicit-thinking-only": wire("trustExplicitThinkingOnly", [...OAI, "devin"]),
@@ -358,6 +325,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"thinking-default-level": { key: "defaultLevel", set: "thinking", shape: "scalar", values: STANDARD_EFFORTS },
 	"thinking-effort-budgets": { key: "effortBudgets", set: "thinking", shape: "object" },
 	"thinking-effort-map": { key: "effortMap", set: "thinking", shape: "object" },
+	/** Alias-only `thinking-effort-map`: folds an effort the ladder does not serve; never rewrites a served one. */
+	"thinking-effort-aliases": { key: "effortAliases", set: "thinking", shape: "object" },
 	"thinking-efforts": { key: "efforts", set: "thinking", shape: "array", values: THINKING_EFFORTS, emptyArray: true },
 	"thinking-mode": {
 		key: "mode",
@@ -375,6 +344,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 
 	// ── catalog metadata ──
 	"supports-websockets": { key: "supportsWebsockets", set: "catalog", shape: "scalar", values: [true, false] },
+	/** The provider serves the `omp-tunnel.v1` WebSocket tunnel at `/v1/tunnel` of its origin; enablement is the client's. */
+	"supports-delta-tunnel": { key: "supportsDeltaTunnel", set: "catalog", shape: "scalar", values: [true, false] },
 	"apply-patch-tool-type": {
 		key: "applyPatchToolType",
 		set: "catalog",
@@ -428,6 +399,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		shape: "scalar",
 		values: [true, false],
 	},
+	/** Tokens reserved when fitting a request's output cap against the advertised window. */
+	"output-fit-headway": { key: "outputFitHeadway", set: "catalog", shape: "scalar" },
 	/**
 	 * The model's input classifier refuses requests that reproduce assistant
 	 * reasoning as quoted text (`reasoning_extraction`), so reasoning must not
@@ -602,6 +575,14 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"request-body-byte-limit": { key: "requestBodyByteLimit", set: "catalog", shape: "scalar" },
 	/**
+	 * Most decoded audio one request may carry, in bytes, across every recording in context: earlier turns, tool
+	 * results and video-read soundtracks included. Set by the model line's audio decoder, not the host, so it applies
+	 * on every route. The coding agent drops the oldest recordings past it. Unassigned: no audio budget.
+	 */
+	"decoded-audio-byte-budget": { key: "decodedAudioByteBudget", set: "catalog", shape: "scalar" },
+	/** Decoded bytes one second of audio costs against `decoded-audio-byte-budget`, whatever its rate and channels. */
+	"decoded-audio-bytes-per-second": { key: "decodedAudioBytesPerSecond", set: "catalog", shape: "scalar" },
+	/**
 	 * Opt-in: the host budgets above apply whenever the request reaches the provider's own catalog endpoint
 	 * (`endpoint-hosts`, or an unset `baseUrl`), for a hosted gateway whose compat names no official endpoint.
 	 * Unassigned: they apply only on the official endpoint (pi-ai `reachesOfficialEndpoint`).
@@ -682,10 +663,38 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"prompt-cache-persistent": { key: "promptCachePersistent", set: "catalog", shape: "scalar", values: [true, false] },
 	/**
+	 * When a forked `:side:` turn shares the live conversation's prompt cache.
+	 * "always" (default): both mid-turn and turn-end forks hit the parent's cache.
+	 * "turn-end": only forks taken after a completed turn hit cache; mid-turn forks go cold.
+	 * "never": every forked `:side:` session misses the parent's prompt cache.
+	 * Read through `compat/side-turn-cache.ts`.
+	 */
+	"side-turn-cache": {
+		key: "sideTurnCache",
+		set: "catalog",
+		shape: "scalar",
+		values: ["always", "turn-end", "never"],
+	},
+	/**
+	 * Which provider session a blocking threshold handoff between turns runs on.
+	 * "fork" (default): its own `:side:` session.
+	 * "live": the conversation's own session id, reading its warm prefix. Declares
+	 * that the host treats each request's `context` as the truth: when it no longer
+	 * matches the conversation the host holds (the handoff turn is never part of
+	 * later requests, and may have been cancelled mid-reply), the host rebuilds
+	 * from `context`. Read through `compat/side-turn-cache.ts`.
+	 */
+	"handoff-session": {
+		key: "handoffSession",
+		set: "catalog",
+		shape: "scalar",
+		values: ["fork", "live"],
+	},
+	/**
 	 * How the provider's endpoint refreshes a prompt-cache entry without a real
 	 * reply. "prewarm": a `max_tokens: 0` request reads the prompt, refreshes
 	 * the cache, and bills no output (first-party endpoint only). "replay":
-	 * re-send with a one-token output cap the wire enforces, read to terminal
+	 * re-send with the wire API's minimum output cap, read to terminal
 	 * usage. The coding agent's cache warmer reads it through
 	 * `compat/prompt-cache-refresh.ts`. Unassigned: no refresh, the entry
 	 * expires.
@@ -706,6 +715,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"remote-image-urls": { key: "remoteImageUrls", set: "catalog", shape: "scalar", values: [true, false] },
 	/** The provider reports a distinct server-side AI-credit charge on usage (`usage.aiu`); a reply without it is unknown, not free. */
 	"reports-aiu": { key: "reportsAiu", set: "catalog", shape: "scalar", values: [true, false] },
+	/** Chat Completions usage.cost is the authoritative USD charge when valid. */
+	"reports-completions-cost": {
+		key: "reportsCompletionsCost",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
 	"long-usage-limit-fallback": { key: "longUsageLimitFallback", set: "catalog", shape: "scalar" },
 	"max-context-window": { key: "maxContextWindow", set: "catalog", shape: "scalar" },
 	/**
@@ -761,70 +777,6 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	priority: { key: "priority", set: "catalog", shape: "scalar" },
 	"service-tier-cost": { key: "serviceTierCost", set: "catalog", shape: "object" },
 	"time-based-cost": { key: "timeBased", set: "catalog", shape: "object" },
-
-	// ── catalog: routed-subscription registry ──
-	// A gateway whose proxy fans one model out to several upstreams (Factory
-	// Droid). Consumed through `./factory-droid`; `api-routes` picks the wire
-	// and `quota-tiers` the billing pool.
-	/** Ordered upstream rotation; the first entry is the default `x-api-provider`. */
-	"upstream-rotation": { key: "upstreamRotation", set: "catalog", shape: "array", values: FACTORY_DROID_UPSTREAMS },
-	/**
-	 * Upstreams eligible to serve one inference region. The provider-wide rule
-	 * is the upstream serving table; a model rule replaces it (the native
-	 * region override), and a bare directive means the region never serves it.
-	 */
-	"region-upstreams-global": {
-		key: "regionUpstreamsGlobal",
-		set: "catalog",
-		shape: "array",
-		values: FACTORY_DROID_UPSTREAMS,
-		emptyArray: true,
-	},
-	"region-upstreams-us": {
-		key: "regionUpstreamsUs",
-		set: "catalog",
-		shape: "array",
-		values: FACTORY_DROID_UPSTREAMS,
-		emptyArray: true,
-	},
-	"region-upstreams-eu": {
-		key: "regionUpstreamsEu",
-		set: "catalog",
-		shape: "array",
-		values: FACTORY_DROID_UPSTREAMS,
-		emptyArray: true,
-	},
-	/** EU inference limits (`context-window`, `max-tokens`) where the region narrows the default. */
-	"region-limits-eu": { key: "regionLimitsEu", set: "catalog", shape: "object" },
-	/**
-	 * Subscription credit rates: `input` is the per-token credit weight shown
-	 * as the model's multiplier; `output` and `cache-read` multiply it. An
-	 * `effective-rates` block of dated cards overwrites them from each card's
-	 * `effective-from`, as on `cost-patch`.
-	 */
-	"credit-rates": { key: "creditRates", set: "catalog", shape: "object" },
-	/**
-	 * List price borrowed from a bundled catalog row: provider id, then the
-	 * row id when it differs from the model's own. Absent means no list price.
-	 */
-	"list-price-from": { key: "listPriceFrom", set: "catalog", shape: "array" },
-	/** Provider family whose live routing defaults apply to the model. */
-	"routing-family": {
-		key: "routingFamily",
-		set: "catalog",
-		shape: "scalar",
-		values: ["anthropic", "openai", "google", "factory", "xai"],
-	},
-	/** Other ids organization policy may use for the model. */
-	"policy-aliases": { key: "policyAliases", set: "catalog", shape: "array" },
-	/**
-	 * Account gates: `feature-flag` must be on to list the model,
-	 * `deprecation-flag` hides it once on, `requires-explicit-opt-in` hides it
-	 * without an org policy, and `base-variant` marks a fast tier of that model.
-	 */
-	entitlement: { key: "entitlement", set: "catalog", shape: "object" },
-	/** The native default when the caller picks no effort is thinking off. */
-	"default-reasoning-off": { key: "defaultReasoningOff", set: "catalog", shape: "scalar", values: [true, false] },
 };
 
 /** Records applicable to each API family; used by `resolve.ts` when applying wire axes. */
@@ -910,6 +862,11 @@ function directiveValue(name: string, axis: AxisDef, value: unknown): unknown {
 			if (!isRecord(value)) throw new Error(`\`${name}\` takes an object`);
 			return payloadValue(name, value, axis.verbatimKeys === true);
 	}
+}
+
+/** Whether this build knows the rule directive `name`. */
+export function isRuleDirective(name: string): boolean {
+	return Object.hasOwn(AXES, name);
 }
 
 /**

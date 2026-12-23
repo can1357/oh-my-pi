@@ -40,6 +40,7 @@ import {
 	runnerApiKind,
 } from "@oh-my-pi/pi-catalog/types";
 import { Effort, STANDARD_EFFORTS, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
+import { ollamaJudgeSpec } from "@oh-my-pi/pi-catalog/provider-models/ollama";
 import { parseServiceTierIds } from "@oh-my-pi/pi-catalog/utils";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ProviderDiscovery } from "./models-config-schema";
@@ -304,6 +305,8 @@ type OllamaDiscoveredModelMetadata = {
 	reasoning?: boolean;
 	/** `/api/show` `tools` capability; `undefined` when the server reports no capabilities. */
 	supportsTools?: boolean;
+	/** `/api/show` `decision` capability: answers only on System One and rejects chat. */
+	decision?: boolean;
 	input: ("text" | "image" | "audio")[];
 	contextWindow?: number;
 };
@@ -700,6 +703,7 @@ async function discoverOllamaModelMetadata(
 			return {
 				reasoning: normalized.has("thinking"),
 				supportsTools: normalized.has("tools"),
+				decision: normalized.has("decision"),
 				input: supportsVision ? ["text", "image"] : ["text"],
 				contextWindow,
 			};
@@ -714,6 +718,7 @@ async function discoverOllamaModelMetadata(
 		return {
 			reasoning: typeof capabilities.thinking === "boolean" ? capabilities.thinking : undefined,
 			supportsTools: typeof capabilities.tools === "boolean" ? capabilities.tools : undefined,
+			decision: capabilities.decision === true,
 			input: supportsVision ? ["text", "image"] : ["text"],
 			contextWindow,
 		};
@@ -755,7 +760,7 @@ export async function discoverOllamaModels(
 	);
 	return entries.map(entry => {
 		const metadata = metadataById.get(entry.id);
-		return buildProviderModel(providerConfig, {
+		const spec = {
 			id: entry.id,
 			name: entry.name,
 			api: providerConfig.api,
@@ -769,7 +774,8 @@ export async function discoverOllamaModels(
 			contextWindow: metadata?.contextWindow ?? DISCOVERY_DEFAULT_CONTEXT_WINDOW,
 			maxTokens: Math.min(metadata?.contextWindow ?? Number.POSITIVE_INFINITY, DISCOVERY_DEFAULT_MAX_TOKENS),
 			headers: providerConfig.headers,
-		} as ModelSpec<Api>);
+		} as ModelSpec<Api>;
+		return buildProviderModel(providerConfig, metadata?.decision ? ollamaJudgeSpec(spec, endpoint) : spec);
 	});
 }
 

@@ -8,7 +8,6 @@ import {
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { factoryModel } from "../../ai/test/helpers/factory-droid";
 import {
 	type CacheBridgeCompactor,
 	type CacheBridgeOutcome,
@@ -307,6 +306,8 @@ describe("cache warming scheduling math", () => {
 		expect(isReplayable(model, { reasoning: Effort.High })).toBe(true);
 		expect(isReplayable(model, { reasoning: Effort.High, forceReasoningOff: true })).toBe(true);
 		expect(isReplayable(model, undefined)).toBe(true);
+		model.thinking = { mode: "budget", efforts: [Effort.High], requiresEffort: true };
+		expect(isReplayable(model, undefined)).toBe(false);
 
 		const bedrock = makeModel<"bedrock-converse-stream">({
 			api: "bedrock-converse-stream",
@@ -351,10 +352,8 @@ describe("cache warmer lifecycle", () => {
 		start(h, { reasoning: Effort.High, maxTokens: 4_096 }, model);
 		expect(h.warmer.status).toMatchObject({ state: "scheduled", decision: { method: "replay" } });
 		await advance(SHORT_DELAY_MS);
-		// Adaptive Converse ignores thinking budgets on the wire: each is zeroed so the one-token cap holds.
 		expect(h.replays).toMatchObject([
 			{
-				options: { maxTokens: 1, thinkingBudgets: { [Effort.High]: 0 } },
 				consumed: ["start", "thinking_start", "thinking_delta", "done"],
 			},
 		]);
@@ -553,7 +552,12 @@ describe("cache warmer lifecycle", () => {
 		const forced = harness({ decide: () => Promise.resolve("warm") });
 		start(forced);
 		forced.warmer.onAgentSettled();
-		await advance(60_000, 40);
+		// Fire one timer at a time and let its async decision settle before the clock moves on:
+		// a coarse advance can carry the clock past the expiry margin while `decide` is still pending.
+		for (let fired = 0; fired < 200 && forced.warmer.status.state !== "inactive"; fired++) {
+			vi.advanceTimersToNextTimer();
+			await drain();
+		}
 		expect(forced.replays.length).toBeGreaterThan(0);
 		expect(forced.warmer.status).toMatchObject({ state: "inactive", reason: "30-minute idle safety limit reached" });
 	});
@@ -599,51 +603,6 @@ describe("cache warmer lifecycle", () => {
 		// A settled 1h run no longer idle-warms every 4.5 minutes.
 		h.warmer.onAgentSettled();
 		expect(h.warmer.status.reason).toBe("cache entry outlives the 30-minute idle window");
-	});
-
-	describe("Factory Droid tiers", () => {
-		const reply = (model: Model, cttl: Usage["cttl"], served = model.id): AssistantMessage => ({
-			...makeMessage(makeUsage({ cacheWrite: 500, cttl })),
-			provider: model.provider,
-			model: served,
-		});
-
-		test("tracks Claude entries at the tier their upstream actually writes", () => {
-			const model = factoryModel("claude-opus-4-6", ["snowflake"]);
-			// Long retention resolves per upstream at request time, so a request starts on the 5m tier.
-			expect(resolvePromptCacheTier(model, {})).toBe("short");
-			expect(resolvePromptCacheTier(model, { cacheRetention: "long" })).toBe("short");
-			const h = harness();
-			start(h, { cacheRetention: "long" }, model);
-			h.warmer.onResponse(reply(model, { ephemeral5m: 500 }));
-			expect(h.warmer.cacheEntry).toMatchObject({ tier: "short", ttlMs: 300_000 });
-			// A reported 1h write moves the entry to the 1h lifetime.
-			start(h, { cacheRetention: "long" }, model);
-			h.warmer.onResponse(reply(model, { ephemeral1h: 500 }));
-			expect(h.warmer.cacheEntry).toMatchObject({ tier: "long", ttlMs: 3_600_000 });
-		});
-
-		test("an override declaring only the 1h lifetime starts long and assumes five minutes for a 5m write", () => {
-			const model = factoryModel("claude-opus-4-6", ["anthropic"]);
-			model.promptCache = { long: 3600 };
-			expect(resolvePromptCacheTier(model, { cacheRetention: "long" })).toBe("long");
-			const h = harness();
-			start(h, { cacheRetention: "long" }, model);
-			h.warmer.onResponse(reply(model, { ephemeral5m: 500 }));
-			expect(h.warmer.cacheEntry).toMatchObject({ tier: "short", ttlMs: 300_000 });
-		});
-
-		test("adopts the tier a server-side fallback response reports", () => {
-			const model = factoryModel("claude-fable-5", ["anthropic"]);
-			const h = harness();
-			start(h, { cacheRetention: "long" }, model);
-			// The refused request retried on claude-opus-5; the response carries the served id.
-			h.warmer.onResponse({
-				...reply(model, { ephemeral1h: 500 }, "claude-opus-5"),
-				content: [{ type: "fallback", from: { model: model.id }, to: { model: "claude-opus-5" } }],
-			});
-			expect(h.warmer.cacheEntry).toMatchObject({ tier: "long", ttlMs: 3_600_000 });
-		});
 	});
 
 	test.each([

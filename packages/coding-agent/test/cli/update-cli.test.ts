@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { $ } from "bun";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -160,6 +161,55 @@ describe("runUpdateCommand version source", () => {
 			expect(run.logs.some(line => line.includes("Not downgrading to 0.0.1"))).toBe(true);
 		},
 	);
+
+	// `active` is the tool `mise which omp --plugin` reports. A direct install on PATH
+	// can belong to another tool than the active one; a shim always runs the active one.
+	it.skipIf(process.platform === "win32").each([
+		["installs/oh-my-pi/latest", "oh-my-pi", "github:can1357/oh-my-pi"],
+		["installs/github-can1357-oh-my-pi/latest", "github:can1357/oh-my-pi", "oh-my-pi"],
+		[
+			"installs/npm-oh-my-pi-pi-coding-agent/latest",
+			"npm:@oh-my-pi/pi-coding-agent",
+			"npm:@oh-my-pi/pi-coding-agent",
+		],
+		["shims", "oh-my-pi", "oh-my-pi"],
+		["shims", "github:can1357/oh-my-pi", "github:can1357/oh-my-pi"],
+		["shims", "npm:@oh-my-pi/pi-coding-agent", "npm:@oh-my-pi/pi-coding-agent"],
+	])("updates %s/omp through mise using %s (active: %s)", async (dir, tool, active) => {
+		const root = await isolatePath();
+		const bin = path.join(root, dir);
+		const omp = path.join(bin, "omp");
+		const mise = path.join(root, "mise");
+		await Bun.write(omp, "#!/bin/sh\necho omp/1.0.0\n");
+		await fs.chmod(omp, 0o755);
+		await Bun.write(
+			mise,
+			`#!/bin/sh
+case "$*" in
+	"bin-paths oh-my-pi") echo "${root}/installs/oh-my-pi/latest" ;;
+	"bin-paths github:can1357/oh-my-pi") echo "${root}/installs/github-can1357-oh-my-pi/latest" ;;
+	"bin-paths npm:@oh-my-pi/pi-coding-agent") echo "${root}/installs/npm-oh-my-pi-pi-coding-agent/latest" ;;
+	"which omp --plugin") echo "${active}" ;;
+	"upgrade --help") echo --before ;;
+	"upgrade ${tool} --bump --before 0s") ;;
+	"install --force ${tool}@999.0.0") printf '#!/bin/sh\\necho omp/999.0.0\\n' > "${omp}" ;;
+	*) exit 1 ;;
+esac
+`,
+		);
+		await fs.chmod(mise, 0o755);
+		process.env.MISE_DATA_DIR = root;
+		delete process.env.MISE_INSTALLS_DIR;
+		process.env.PATH = `${bin}${path.delimiter}${root}`;
+		quiet();
+		const requests = stubFetch(() => Response.json({ version: "999.0.0" }));
+
+		const outcome = await runUpdateCommand({ force: true, check: false });
+
+		expect(outcome).toEqual({ kind: "installed", version: "999.0.0" });
+		expect((await $`${omp} --version`.quiet()).text().trim()).toBe("omp/999.0.0");
+		expect(requests.some(request => request.url.startsWith("https://build.test/"))).toBe(false);
+	});
 });
 
 describe("getLatestRelease on the public registry", () => {

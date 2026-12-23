@@ -98,6 +98,20 @@ fn revoke_user_intervention_and_expiry_release_even_without_another_step() {
 	}
 }
 #[test]
+fn a_chorded_drag_ends_with_the_last_button_not_the_last_key() {
+	let mut j = journal(&Arc::default());
+	let left = Resource::Button(MouseButton::Left);
+	let right = Resource::Button(MouseButton::Right);
+	for resource in [Resource::Key(9), left, right] {
+		j.send(Edge::Down(resource), (2., 3.), || Ok(())).unwrap();
+	}
+	j.send(Edge::Up(left), (2., 3.), || Ok(())).unwrap();
+	assert!(j.button_held());
+	j.send(Edge::Up(right), (2., 3.), || Ok(())).unwrap();
+	assert!(!j.button_held());
+}
+
+#[test]
 fn cancellation_before_dispatch_never_releases_an_unsent_key() {
 	let s = Arc::<Surface>::default();
 	let mut j = journal(&s);

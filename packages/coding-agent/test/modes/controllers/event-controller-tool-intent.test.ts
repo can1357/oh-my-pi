@@ -30,6 +30,23 @@ describe("EventController tool intent", () => {
 		expect(ctx.setWorkingMessage).toHaveBeenLastCalledWith("Listing the working tree");
 	});
 
+	it("shows the latest thinking title until a tool intent replaces it", async () => {
+		const { controller, ctx } = fixture();
+		ctx.streaming = ctx.presentAssistant();
+		const titles = {
+			type: "thinking" as const,
+			thinking: "Reading the config.\nComparing the two loaders.\n",
+			titles: true,
+		};
+		await controller.syncAssistantMessage(assistantMessage([titles]));
+		expect(ctx.setWorkingMessage).toHaveBeenLastCalledWith("Comparing the two loaders");
+		const args = { command: "ls -la", i: "Listing the working tree: Which files have changed?" };
+		await controller.syncAssistantMessage(
+			assistantMessage([titles, { type: "toolCall", id: "tc-bash", name: "bash", arguments: args }]),
+		);
+		expect(ctx.setWorkingMessage).toHaveBeenLastCalledWith("Listing the working tree");
+	});
+
 	it("keeps the intent when tool_execution_start refreshes a streamed card", async () => {
 		const { controller, headTarget, ctx } = fixture();
 		const args = { command: "ls -la", i: "Listing the working tree: Which files have changed?" };

@@ -1506,9 +1506,12 @@ function repeatReadNotice(
 		hash = Bun.hash.wyhash(content.type, hash);
 		if (content.type === "text") {
 			hash = Bun.hash.wyhash(content.text, hash);
-		} else if (content.type === "image") {
+		} else if (content.type === "image" || content.type === "audio") {
 			hash = Bun.hash.wyhash(content.mimeType, hash);
 			hash = Bun.hash.wyhash(content.data, hash);
+		} else if (content.type === "video") {
+			// The id tracks the file's revision, so it covers the source and preview.
+			hash = Bun.hash.wyhash(content.videoId, hash);
 		}
 	}
 	const entry = tracker.get(path);
@@ -1518,7 +1521,9 @@ function repeatReadNotice(
 	}
 	entry.count++;
 	if (entry.count < REPEAT_READ_HINT_THRESHOLD) return;
-	const next = acceptsLineSelector(path) ? "use a narrower selector (path:A-B), or proceed" : "proceed";
+	const next = acceptsLineSelector(path, result.details?.contentType)
+		? "use a narrower selector (path:A-B), or proceed"
+		: "proceed";
 	return `[You have received this identical output ${entry.count} times. Re-reading '${path}' will not change it — ${next} with the edit.]`;
 }
 
@@ -1527,7 +1532,8 @@ function repeatReadNotice(
  * URLs and `lines` schemes do; selector-free schemes (`attachment://`),
  * opaque MCP resources and unregistered schemes would read the tail as part of the URL.
  */
-function acceptsLineSelector(path: string): boolean {
+function acceptsLineSelector(path: string, contentType: string | undefined): boolean {
+	if (contentType?.startsWith("audio/") || contentType?.startsWith("video/")) return false;
 	const router = InternalUrlRouter.instance();
 	if (!router.canResolve(path)) return true;
 	const scheme = extractUriScheme(router.normalize(path));
@@ -1880,7 +1886,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (supportsVideoRead && selector === null) {
 			const kept = await this.session.keepMediaFile?.(absolutePath, "video");
 			const sourcePath = kept?.url ?? absolutePath;
-			const videoId = `vid_r_${Bun.hash(sourcePath).toString(36).slice(0, 12)}`;
+			// A kept copy is content-addressed; the live path is not, so key it on the file's revision.
+			const identity = kept ? sourcePath : `${sourcePath}\0${(await fs.stat(absolutePath)).mtimeMs}\0${fileSize}`;
+			const videoId = `vid_r_${Bun.hash(identity).toString(36).slice(0, 12)}`;
 			let preview: ImageContent | undefined;
 			try {
 				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal);
@@ -2151,22 +2159,23 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const rawSelector = isRawSelector(parsed);
 
 		// ACP bridge first — the editor's in-memory buffer is source of truth.
-		const bridgePromise = allowBridge ? routeReadThroughBridge(this.session, absolutePath) : undefined;
-		if (bridgePromise !== undefined) {
+		if (allowBridge) {
 			try {
-				const bridgeText = await bridgePromise;
-				const bridgeResult = await buildInMemoryMultiRangeResult(this.session, bridgeText, ranges, {
-					details: markMarkdownContentType(
-						this.session,
-						{ resolvedPath: absolutePath, suffixResolution },
-						absolutePath,
-					),
-					sourcePath: absolutePath,
-					entityLabel: "file",
-					raw: rawSelector,
-				});
-				noteSuffixResolution(bridgeResult.content, suffixResolution);
-				return { outputText: "", columnCut: undefined, bridgeResult };
+				const bridgeText = await routeReadThroughBridge(this.session, absolutePath);
+				if (bridgeText !== undefined) {
+					const bridgeResult = await buildInMemoryMultiRangeResult(this.session, bridgeText, ranges, {
+						details: markMarkdownContentType(
+							this.session,
+							{ resolvedPath: absolutePath, suffixResolution },
+							absolutePath,
+						),
+						sourcePath: absolutePath,
+						entityLabel: "file",
+						raw: rawSelector,
+					});
+					noteSuffixResolution(bridgeResult.content, suffixResolution);
+					return { outputText: "", columnCut: undefined, bridgeResult };
+				}
 			} catch (error) {
 				logger.warn("ACP fs readTextFile failed; falling back to disk", { path: absolutePath, error });
 			}
@@ -2374,30 +2383,35 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (earlier) await earlier;
 		const inner = await this.#executeInner(toolCallId, effectiveParams, signal, onUpdate, toolContext);
 		const innerDetails: ReadDetailsWithWindow | undefined = inner.details;
+		// A program parses the result: Spotlight's markers, cut lines, and repeat-read notice would corrupt it.
+		const programmatic = toolContext?.programmatic === true;
 		const list = innerDetails?.[kReadList];
-		const result = list
-			? await this.#shapeList(toolCallId, effectiveParams, inner, list, signal)
-			: await shapeToolResult(
-					this.session,
-					toolCallId,
-					{
-						tool: "read",
-						source: `read ${effectiveParams.path}`,
-						path: effectiveParams.path,
-						raw: innerDetails?.raw,
-						read: innerDetails?.[kSpotlightWindow],
-					},
-					inner,
-					signal,
-					{
-						plain: innerDetails?.[kSpotlightWide]
-							? () => this.#executeInner(toolCallId, effectiveParams, signal, undefined, toolContext, true)
-							: undefined,
-					},
-				);
+		let result = inner;
+		if (!programmatic) {
+			result = list
+				? await this.#shapeList(toolCallId, effectiveParams, inner, list, signal)
+				: await shapeToolResult(
+						this.session,
+						toolCallId,
+						{
+							tool: "read",
+							source: `read ${effectiveParams.path}`,
+							path: effectiveParams.path,
+							raw: innerDetails?.raw,
+							read: innerDetails?.[kSpotlightWindow],
+						},
+						inner,
+						signal,
+						{
+							plain: innerDetails?.[kSpotlightWide]
+								? () => this.#executeInner(toolCallId, effectiveParams, signal, undefined, toolContext, true)
+								: undefined,
+						},
+					);
+		}
 		const displayTarget = InternalUrlRouter.instance().locateSync(effectiveParams.path);
 		if (displayTarget && result.details) result.details.displayTarget = displayTarget;
-		appendRepeatReadHint(this.session, effectiveParams.path, result);
+		if (!programmatic) appendRepeatReadHint(this.session, effectiveParams.path, result);
 		return result;
 	}
 
@@ -3247,22 +3261,23 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					// Try ACP bridge first — editor's in-memory buffer is source of truth.
 					// Request full text so local range rendering keeps normal context and line numbers.
 					// Located URLs read their backing file directly, as their handlers do.
-					const bridgePromise = located ? undefined : routeReadThroughBridge(this.session, absolutePath);
-					if (bridgePromise !== undefined) {
+					if (!located) {
 						try {
-							const bridgeText = await bridgePromise;
-							const bridgeResult = await buildInMemoryTextResult(this.session, bridgeText, offset, limit, {
-								details: markMarkdownContentType(
-									this.session,
-									{ resolvedPath: absolutePath, suffixResolution },
-									absolutePath,
-								),
-								sourcePath: absolutePath,
-								entityLabel: "file",
-								raw: isRawSelector(sel),
-							});
-							noteSuffixResolution(bridgeResult.content, suffixResolution);
-							return bridgeResult;
+							const bridgeText = await routeReadThroughBridge(this.session, absolutePath);
+							if (bridgeText !== undefined) {
+								const bridgeResult = await buildInMemoryTextResult(this.session, bridgeText, offset, limit, {
+									details: markMarkdownContentType(
+										this.session,
+										{ resolvedPath: absolutePath, suffixResolution },
+										absolutePath,
+									),
+									sourcePath: absolutePath,
+									entityLabel: "file",
+									raw: isRawSelector(sel),
+								});
+								noteSuffixResolution(bridgeResult.content, suffixResolution);
+								return bridgeResult;
+							}
 						} catch (error) {
 							logger.warn("ACP fs readTextFile failed; falling back to disk", { path: absolutePath, error });
 						}
@@ -3286,6 +3301,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					// the file up to the summarizer's own caps instead of one page; the shaped text then goes
 					// through the inline cap and spill like any result.
 					const wholeFileShaping =
+						!programmatic &&
 						offset === undefined &&
 						limit === undefined &&
 						!rawSelector &&
@@ -3729,7 +3745,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 					content = [{ type: "text", text: outputText }];
 					const experiment = shapingExperiment(this.session);
-					if (experiment && collectedLines.length) {
+					if (experiment && !programmatic && collectedLines.length) {
 						const shown = rawSelector
 							? displayLines
 							: displayLines.map((line, i) =>

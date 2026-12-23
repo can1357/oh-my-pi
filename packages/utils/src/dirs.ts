@@ -1221,6 +1221,11 @@ export function getAgentCacheDir(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "cache", "cache");
 }
 
+/** Get the models catalog copy kept between sessions (~/.omp/agent/cache/models-catalog.bin; XDG default: $XDG_CACHE_HOME/omp/cache/models-catalog.bin). */
+export function getModelCatalogCachePath(agentDir?: string): string {
+	return path.join(getAgentCacheDir(agentDir), "models-catalog.bin");
+}
+
 /** Get the tiny title model cache directory (~/.omp/agent/cache/tiny-models; XDG default: $XDG_CACHE_HOME/omp/cache/tiny-models). */
 export function getTinyModelsCacheDir(agentDir?: string): string {
 	return path.join(getAgentCacheDir(agentDir), "tiny-models");

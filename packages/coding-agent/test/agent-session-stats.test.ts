@@ -3,7 +3,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
+import { computeNonMessageTokens, estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createTestSession, disposeTestSessions, harnessDir, onDispose, sonnet } from "./helpers/t-agent-session-7";
@@ -228,6 +228,35 @@ describe("AgentSession session stats", () => {
 		expect(session.getContextUsage()?.tokens).toBe(inlineTokens - schemaTokens);
 	});
 
+	it("stops anchoring on usage billed under another tokenizer after a model switch", () => {
+		const gpt = getBundledModel("openai", "gpt-5")!;
+		const { session, agent, sessionManager, settings } = createTestSession({ model: gpt });
+		const promptTokens = 500_000;
+		const messages: Message[] = [
+			{ role: "user", content: "Summarize the benchmark logs.", timestamp: 1 },
+			reply("Done.", {
+				api: gpt.api,
+				provider: gpt.provider,
+				model: gpt.id,
+				usage: usage(promptTokens),
+				timestamp: 2,
+			}),
+		];
+		for (const message of messages) sessionManager.appendMessage(message);
+		agent.replaceMessages(messages);
+
+		// Same o200k encoding: the provider count still measures this history.
+		agent.setModel(getBundledModel("openai", "gpt-5-mini")!);
+		expect(session.getContextUsage()?.tokens).toBe(promptTokens);
+
+		// Claude's encoding counts the same history in other units: the meter recounts it locally.
+		agent.setModel(getBundledModel("anthropic", "claude-opus-5-5")!);
+		const local =
+			computeNonMessageTokens(session, agent.tokenizer, settings.revision) +
+			agent.tokenizer.countMessages(agent.state.messages);
+		expect(session.getContextUsage()?.tokens).toBe(local);
+	});
+
 	it("does not recount tool results a rebuilt Cursor turn's usage already holds (#20510)", () => {
 		// Cursor ran the turn's tools server-side, so its reported context holds the results the host stored after it.
 		const ids = Array.from({ length: 37 }, (_, i) => `t${i}`);
@@ -246,6 +275,7 @@ describe("AgentSession session stats", () => {
 			...calls.map(call => toolResult(call.id, "x".repeat(13_558), { toolName: "bash", timestamp: 2_000 })),
 		]);
 
-		expect(createTestSession({ sessionManager }).session.getContextUsage()?.tokens).toBe(183_384);
+		const model = getBundledModel("cursor", "gemini-4-neon")!;
+		expect(createTestSession({ model, sessionManager }).session.getContextUsage()?.tokens).toBe(183_384);
 	});
 });

@@ -176,6 +176,20 @@ describe("tool path arrays", () => {
 		expect(details.missingPaths).toEqual(["missing.txt"]);
 	});
 
+	it("grep keeps a missing `;` entry whole instead of re-splitting it on whitespace (#23568)", async () => {
+		const dir = await freshDir({
+			"one.md": "MARK one\n",
+			"wanted.md": "MARK root\n",
+			"notes/wanted.md": "MARK notes-wanted\n",
+			"notes/unrelated.md": "MARK notes-unrelated\n",
+		});
+		const { text, details } = await run("grep", { pattern: "MARK", path: "one.md;notes/ wanted.md" }, dir);
+		expect(text).toContain("MARK one");
+		expect(text).not.toContain("MARK root");
+		expect(text).not.toContain("MARK notes-");
+		expect(details.missingPaths).toEqual(["notes/ wanted.md"]);
+	});
+
 	it("grep recurses into directories matched by a path glob", async () => {
 		const braced = (await run("grep", { pattern: "shared-needle", path: `${tempDir}/{apps,phases}` })).text;
 		expect(braced).toContain("shared-needle apps");

@@ -27,14 +27,11 @@ import {
 	getOpenAIStreamIdleTimeoutMs,
 } from "../utils/idle-iterator";
 import { sanitizeSchemaForOllama, toolWireSchema } from "../utils/schema";
+import type { InbandScanEvent } from "../dialect/types";
 import { notifyProviderRetry } from "../utils/retry-wait";
 import { StreamingReasoning } from "../utils/streaming-reasoning";
-import {
-	getStreamMarkupHealingPattern,
-	type HealedToolCall,
-	StreamMarkupHealing,
-	type StreamMarkupHealingEvent,
-} from "../utils/stream-markup-healing";
+import { generateHealedToolCallId, MarkupHealingScanner, replyCallGrammar } from "../utils/stream-markup-healing";
+import { withDefusedToolMarkup } from "../utils/tool-markup-defuse";
 import { transformMessages } from "./transform-messages";
 import { joinTextWithImagePlaceholder, partitionVisionContent } from "./vision-guard";
 import { failStream } from "./assistant-stream";
@@ -481,10 +478,12 @@ const streamOllamaOnce = (
 		let activeThinkingIndex: number | undefined;
 		let activeTextIndex: number | undefined;
 		const activeToolIndices = new Set<number>();
-		const streamMarkupHealingPattern = getStreamMarkupHealingPattern(model);
-		const streamMarkupHealing = streamMarkupHealingPattern
-			? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern, tools: context.tools })
-			: undefined;
+		const callGrammar = replyCallGrammar(model, options.textToolCalls);
+		const streamMarkupHealing = new MarkupHealingScanner({
+			toolCallPattern: callGrammar?.pattern ?? model.compat.streamMarkupHealingPattern,
+			callsRun: callGrammar?.runs,
+			context,
+		});
 		let healedToolCallEmitted = false;
 		const endActiveTextBlock = (): void => {
 			if (activeTextIndex === undefined) return;
@@ -531,16 +530,17 @@ const streamOllamaOnce = (
 			if (!firstTokenTime) firstTokenTime = performance.now();
 			return block;
 		});
-		const emitHealedToolCall = (call: HealedToolCall): void => {
+		const emitHealedToolCall = (name: string, args: Record<string, unknown>): void => {
 			thinkingStream.boundary();
 			endActiveThinkingBlock();
 			endActiveTextBlock();
+			const partialJson = JSON.stringify(args);
 			const toolCall: InternalToolCallBlock = {
 				type: "toolCall",
-				id: call.id,
-				name: call.name,
-				arguments: parseStreamingJson<Record<string, unknown>>(call.arguments),
-				[kStreamingPartialJson]: call.arguments,
+				id: generateHealedToolCallId(),
+				name,
+				arguments: args,
+				[kStreamingPartialJson]: partialJson,
 			};
 			output.content.push(toolCall);
 			const index = output.content.length - 1;
@@ -548,27 +548,31 @@ const streamOllamaOnce = (
 			stream.push({
 				type: "toolcall_delta",
 				contentIndex: index,
-				delta: call.arguments,
+				delta: partialJson,
 				partial: output,
 			});
 			endToolCallBlock(stream, output, index);
 			healedToolCallEmitted = true;
 			if (!firstTokenTime) firstTokenTime = performance.now();
 		};
-		const emitHealingEvent = (event: StreamMarkupHealingEvent): void => {
-			if (event.type === "text") {
-				appendVisibleText(event.text);
-			} else if (event.type === "thinking") {
-				thinkingStream.push("inline", event.thinking);
-			} else if (event.type === "thinkingEnd") {
-				thinkingStream.endInline();
-			} else {
-				emitHealedToolCall(event.call);
+		/**
+		 * Healed text joins the visible channel and healed reasoning the native
+		 * `thinking` channel, which is why this provider hosts the scanner itself.
+		 * A chunk's structured `tool_calls` stand over calls healed from its text.
+		 */
+		const applyHealing = (events: readonly InbandScanEvent[], chunkHasToolCalls = false): void => {
+			for (const event of events) {
+				if (event.type === "text") appendVisibleText(event.text);
+				else if (event.type === "thinkingDelta") thinkingStream.push("inline", event.delta);
+				else if (event.type === "thinkingEnd") thinkingStream.endInline();
+				else if (event.type === "toolEnd" && !chunkHasToolCalls) emitHealedToolCall(event.name, event.arguments);
 			}
 		};
-		const drainHealedToolCalls = (): void => {
-			if (!streamMarkupHealing) return;
-			for (const call of streamMarkupHealing.drainCompleted()) emitHealedToolCall(call);
+		/** The scanner's tail, then each refused call as a failed one unless the turn made a real call. */
+		const finishHealing = (): void => {
+			applyHealing(streamMarkupHealing.flush());
+			const madeCall = output.content.some(block => block.type === "toolCall");
+			for (const call of streamMarkupHealing.refused(madeCall)) emitHealedToolCall(call.name, call.arguments);
 		};
 		try {
 			const apiKey = options.apiKey || getEnvApiKey(model.provider);
@@ -644,18 +648,7 @@ const streamOllamaOnce = (
 				if (chunk.message?.thinking) thinkingStream.push("reasoning", chunk.message.thinking);
 				const chunkContent = chunk.message?.content;
 				const structuredCalls = chunk.message?.tool_calls?.length ? chunk.message.tool_calls : undefined;
-				if (chunkContent) {
-					if (streamMarkupHealing) {
-						const healingEvents = structuredCalls
-							? streamMarkupHealing.feedEventsWithoutCalls(chunkContent)
-							: streamMarkupHealing.feedEvents(chunkContent);
-						for (const event of healingEvents) {
-							emitHealingEvent(event);
-						}
-					} else {
-						appendVisibleText(chunkContent);
-					}
-				}
+				if (chunkContent) applyHealing(streamMarkupHealing.feed(chunkContent), structuredCalls !== undefined);
 				if (structuredCalls) {
 					thinkingStream.boundary();
 					endActiveThinkingBlock();
@@ -687,12 +680,7 @@ const streamOllamaOnce = (
 					}
 				}
 				if (chunk.done) {
-					if (streamMarkupHealing) {
-						for (const event of streamMarkupHealing.flushEvents()) {
-							emitHealingEvent(event);
-						}
-						drainHealedToolCalls();
-					}
+					finishHealing();
 					endActiveThinkingBlock();
 					endActiveTextBlock();
 					for (const index of activeToolIndices) {
@@ -717,15 +705,8 @@ const streamOllamaOnce = (
 					calculateCost(model, output.usage, output.timestamp);
 				}
 			}
-			if (streamMarkupHealing) {
-				for (const event of streamMarkupHealing.flushEvents()) {
-					emitHealingEvent(event);
-				}
-				drainHealedToolCalls();
-				if (healedToolCallEmitted && output.stopReason === "stop") {
-					output.stopReason = "toolUse";
-				}
-			}
+			finishHealing();
+			if (healedToolCallEmitted && output.stopReason === "stop") output.stopReason = "toolUse";
 			endActiveThinkingBlock();
 			endActiveTextBlock();
 			for (const index of activeToolIndices) endToolCallBlock(stream, output, index);
@@ -777,6 +758,9 @@ const streamOllamaOnce = (
 
 /** Retry EOS-only Ollama completions before the agent loop sees an empty stop. */
 export const streamOllama: StreamFunction<"ollama-chat"> = (model, context, options) =>
-	withReplaySafeStreamRetry(model, context, options, streamOllamaOnce, {
-		retryEmptyCompletion: true,
-	});
+	// Defused here, where the healing scanner is built: no caller gets one without the other.
+	withDefusedToolMarkup(model, context, wire =>
+		withReplaySafeStreamRetry(model, wire, options, streamOllamaOnce, {
+			retryEmptyCompletion: true,
+		}),
+	);

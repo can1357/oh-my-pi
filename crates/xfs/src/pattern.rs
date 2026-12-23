@@ -466,8 +466,11 @@ fn expand_alts(toks: Vec<Tok>, limit: usize, drop_empty: bool) -> Option<Vec<Vec
 		let alts = match t {
 			Tok::Alt(alts) => alts,
 			t => {
-				for seq in &mut seqs {
-					append_tok(seq, t.clone());
+				if let Some((last, rest)) = seqs.split_last_mut() {
+					for seq in rest {
+						append_tok(seq, t.clone());
+					}
+					append_tok(last, t);
 				}
 				continue;
 			},

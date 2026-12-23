@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import {
 	type Agent,
 	type AgentMessage,
+	type AgentToolContext,
 	type AgentToolResult,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
@@ -18,6 +19,7 @@ import { USER_AWAIT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-awaits";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
+import { computeOwnerWake } from "@oh-my-pi/pi-coding-agent/session/owner-wake";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgWaitIdleTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
@@ -283,6 +285,31 @@ describe("wait", () => {
 		expect(report(result)).toContain("Delivery: delivered by this wait — it finished while you were waiting.");
 		expect(report(result)).not.toContain("with the rest of its wave");
 		expect(report(result)).not.toContain("not auto-delivered");
+	});
+
+	test("a wait issued from inside a job neither waits on nor watches it, so the job keeps holding the run", async () => {
+		const manager = quietManager();
+		const cell = Promise.withResolvers<string>();
+		const cellId = manager.register("eval", "cell", async () => cell.promise, {
+			ownerId: "Main",
+			toolCallId: "eval-call",
+		});
+		const subagent = runningJob(manager, "subagent");
+		// A backgrounded cell's bridged `tool.wait({})`.
+		const bridged = { parentToolCallId: "eval-call" } as AgentToolContext;
+		const waiting = new WaitTool(session(manager)).execute("bridged-wait", {}, undefined, undefined, bridged);
+		await flushMicrotasks();
+		// Watched, the cell would stop holding Main's run: once the subagent settled,
+		// `-p --wait-async` would end the run and cancel the cell.
+		expect(computeOwnerWake(manager, undefined, "Main").jobs).toContain(cellId);
+		subagent.resolve("found it");
+		const result = await waiting;
+		expect(result.details?.jobs?.map(job => job.id)).toEqual([subagent.id]);
+		expect(computeOwnerWake(manager, undefined, "Main")).toMatchObject({ jobs: [cellId], jobsWake: true });
+		// The cell's next wait has nothing left instead of blocking on the cell itself.
+		const again = new WaitTool(session(manager)).execute("bridged-wait-2", {}, undefined, undefined, bridged);
+		expect(report(await again)).toContain("Nothing to wait for");
+		cell.resolve("done");
 	});
 
 	test("a wait on a wave ends only once its last job settles, reporting the result held before the wait", async () => {
@@ -737,6 +764,7 @@ describe("wait", () => {
 		const childRun = registerChildJob(manager);
 		const result = await childWait(manager);
 		expect(result.useless).toBe(true);
+		expect(result.noop).toBe(true);
 		expect(report(result)).toContain("Nothing to wait for");
 		childRun.resolve("done");
 	});
@@ -1032,6 +1060,7 @@ describe("wait", () => {
 			const result = await interruptedWait(new AsyncJobManager({}));
 			// The interrupt is news for the model, so the loop guard must not skip this poll.
 			expect(result.useless).toBeUndefined();
+			expect(result.noop).toBeUndefined();
 			expect(report(result)).toContain("Nothing to wait for");
 		});
 	});

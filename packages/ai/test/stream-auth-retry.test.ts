@@ -179,6 +179,32 @@ describe("streamSimple resolver auth retry", () => {
 		expect(result?.credentialId).toBe(2);
 	});
 
+	it("tags each provider response with the credential that signed that attempt", async () => {
+		const attempts = provider((key, attempt) => stream => {
+			const response = { status: key === "first" ? 401 : 200, headers: { "x-attempt": String(attempt) } };
+			void (async () => {
+				await attempts[attempt - 1]?.onResponse?.(response, model);
+				if (key === "first") return stream.fail(authError());
+				const message = assistant(["ok"]);
+				stream.push({ type: "start", partial: message });
+				stream.push({ type: "done", reason: "stop", message });
+			})();
+		});
+		const seen: { attempt?: string; credentialId?: number }[] = [];
+		const stream = streamSimple(model, context, {
+			apiKey: ctx =>
+				ctx.lastChance ? { apiKey: "sibling", credentialId: 2 } : { apiKey: "first", credentialId: 1 },
+			onResponse: response => {
+				seen.push({ attempt: response.headers["x-attempt"], credentialId: response.credentialId });
+			},
+		});
+		expect((await stream.result()).content).toEqual([{ type: "text", text: "ok" }]);
+		expect(seen).toEqual([
+			{ attempt: "1", credentialId: 1 },
+			{ attempt: "2", credentialId: 2 },
+		]);
+	});
+
 	it("replays exactly once after a provider requests token refresh, then succeeds", async () => {
 		const attempts = provider((_, attempt) =>
 			attempt === 1 ? tokenRefresh("OAuth token expired before request") : "ok",

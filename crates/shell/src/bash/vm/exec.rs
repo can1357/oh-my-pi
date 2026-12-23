@@ -2056,15 +2056,15 @@ fn break_loops(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bo
 	let mut remaining = n.max(1);
 	loop {
 		let f = top_frame(vp);
-		if let Some(rec) = f.loops.last().cloned() {
+		if let Some(&LoopRec { depth, exit, cont: next, .. }) = f.loops.last() {
 			// More levels than loops: the outermost loop ends.
 			if remaining > 1 && f.loops.len() > 1 {
 				f.loops.pop();
-				truncate(vp, rec.depth);
+				truncate(vp, depth);
 				remaining -= 1;
 				continue;
 			}
-			truncate(vp, rec.depth);
+			truncate(vp, depth);
 			// The status is the builtin's: 0, or 1 for `break 0` (which
 			// leaves every loop).
 			let status = vp.status;
@@ -2074,7 +2074,7 @@ fn break_loops(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bo
 			if let Some(r) = f.loops.last_mut() {
 				r.status = status;
 			}
-			f.pc = if cont { rec.cont } else { rec.exit };
+			f.pc = if cont { next } else { exit };
 			return;
 		}
 		let crossable = matches!(
@@ -5486,30 +5486,35 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 	let mut remaining = n.min(zsh_loop_count(vp)).max(1);
 	loop {
 		let f = top_frame(vp);
-		if let Some(rec) = f.loops.last().cloned() {
-			match rec.kind {
-				LoopKind::Try { always: false, .. } => {
+		if let Some(rec) = f.loops.last() {
+			let (depth, exit, next) = (rec.depth, rec.exit, rec.cont);
+			let try_always = match rec.kind {
+				LoopKind::Try { always, .. } => Some(always),
+				_ => None,
+			};
+			match try_always {
+				Some(false) => {
 					if let Some(LoopRec { kind: LoopKind::Try { pending, .. }, .. }) = f.loops.last_mut()
 					{
 						*pending = Some(TryEnd::Break { n: remaining, cont });
 					}
-					truncate(vp, rec.depth);
-					top_frame(vp).pc = rec.exit;
+					truncate(vp, depth);
+					top_frame(vp).pc = exit;
 					return;
 				},
-				LoopKind::Try { always: true, .. } => {
+				Some(true) => {
 					f.loops.pop();
-					truncate(vp, rec.depth);
+					truncate(vp, depth);
 					continue;
 				},
-				_ if remaining > 1 => {
+				None if remaining > 1 => {
 					f.loops.pop();
-					truncate(vp, rec.depth);
+					truncate(vp, depth);
 					remaining -= 1;
 					continue;
 				},
-				_ => {
-					truncate(vp, rec.depth);
+				None => {
+					truncate(vp, depth);
 					let status = vp.status;
 					let f = top_frame(vp);
 					// `continue` ends the body with its status too: the loop's
@@ -5517,7 +5522,7 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 					if let Some(r) = f.loops.last_mut() {
 						r.status = status;
 					}
-					f.pc = if cont { rec.cont } else { rec.exit };
+					f.pc = if cont { next } else { exit };
 					return;
 				},
 			}

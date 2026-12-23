@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [19.8.7] - 2026-12-21
+
+### Changed
+
+- The Chrome relay keeps the pointer highlighted while the mouse button is held, fades drag trails and clears them when switching agents, and uses keycaps and arrows to show key presses and scroll directions ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
+- Fixed a conflict with download managers such as IDM. The Chrome relay now leaves filename selection to the download manager unless an agent explicitly specifies a filename ([#23116](https://github.com/can1357/oh-my-pi/issues/23116)).
+
+## [19.8.0] - 2026-12-17
+
+### Changed
+
+- Browser tabs that omp is working in now keep their original site icons instead of switching to the omp logo.
+
 ## [19.7.1] - 2026-12-17
 
 ### Fixed

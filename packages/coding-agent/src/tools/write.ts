@@ -81,6 +81,10 @@ import { maybeWriteSnapshotHeader, stripWriteContent } from "./write-content";
 
 const EXECUTABLE_NOTICE = "[Notice: Made executable via chmod +x]";
 const STRIPPED_NOTE = "Note: auto-stripped hashline display prefixes from content before writing.";
+const REFORMATTED_NOTE =
+	"Note: the file on disk was reformatted on write and differs from what was sent (LSP format-on-write or the editor's format-on-save); read it again before anchoring further edits on it.";
+const CHANGED_ON_DISK_NOTE =
+	"Note: the file on disk changed after write and differs from what was sent; read it again before anchoring further edits on it.";
 const URI_LIKE_WRITE_PATH_RE = /^([a-z][a-z0-9+.-]*):\/{1,2}(.*)$/i;
 /** Bytes read per step while looking for a first line break past the binary sniff window. */
 const LINE_BREAK_SCAN_BYTES = 64 * 1024;
@@ -180,10 +184,9 @@ async function readCurrentWriteSource(
 	requestedPath: string,
 	absolutePath: string,
 ): Promise<string | undefined> {
-	const bridgeRead = (await shouldRouteWriteThroughBridge(session, requestedPath, absolutePath))
-		? routeReadThroughBridge(session, absolutePath)
+	const bridged = (await shouldRouteWriteThroughBridge(session, requestedPath, absolutePath))
+		? await routeReadThroughBridge(session, absolutePath).catch(() => undefined)
 		: undefined;
-	const bridged = await bridgeRead?.catch(() => undefined);
 	if (bridged !== undefined) return bridged;
 	return Bun.file(absolutePath)
 		.text()
@@ -772,9 +775,14 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				finalContent: string,
 				bytes: number,
 				madeExecutable: boolean,
-				conventionNote?: string,
-				diagnostics?: WriteToolDetails["diagnostics"],
+				options: {
+					conventionNote?: string;
+					diagnostics?: WriteToolDetails["diagnostics"];
+					reformatted?: boolean;
+					changedOnDisk?: boolean;
+				} = {},
 			): AgentToolResult<WriteToolDetails> => {
+				const { conventionNote, diagnostics, reformatted = false, changedOnDisk = false } = options;
 				if (before) {
 					this.session.recordFileChange?.({
 						path: absolutePath,
@@ -788,6 +796,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					`Successfully wrote ${bytes} bytes to ${displayPath}`,
 					stripped ? STRIPPED_NOTE : undefined,
 					conventionNote,
+					reformatted ? REFORMATTED_NOTE : changedOnDisk ? CHANGED_ON_DISK_NOTE : undefined,
 					madeExecutable ? EXECUTABLE_NOTICE : undefined,
 				];
 				return {
@@ -813,7 +822,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				const madeExecutable = await maybeMarkExecutableForShebang(absolutePath, bridgeWrite.text);
 				const bridgeBytes =
 					bridgeWrite.text === cleanContent ? cleanBytes : Buffer.byteLength(bridgeWrite.text, "utf8");
-				return fileResult(bridgeWrite.text, bridgeBytes, madeExecutable);
+				return fileResult(bridgeWrite.text, bridgeBytes, madeExecutable, {
+					reformatted: bridgeWrite.driftedFromRequest,
+				});
 			}
 
 			const { writethrough, deferred } = this.#lspWritethrough();
@@ -825,7 +836,18 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				writeContent,
 				signal,
 				undefined,
-				batchRequest,
+				batchRequest && {
+					...batchRequest,
+					onFormatted: (formattedFrom, formatted) => {
+						if (!before) return;
+						this.session.recordFileChange?.({
+							path: absolutePath,
+							tool: "write",
+							before: formattedFrom,
+							after: formatted,
+						});
+					},
+				},
 				dst => deferred?.begin(dst),
 				async committed => {
 					madeExecutable = await maybeMarkExecutableForShebang(absolutePath, committed);
@@ -839,7 +861,14 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			// A non-final batch entry returns before the batch's formatter runs: claim nothing yet.
 			const conventionNote =
 				batchRequest?.flush === false ? undefined : textFileConventionNote(applied, finalContent);
-			return fileResult(finalContent, finalBytes, madeExecutable, conventionNote, result.diagnostics);
+			const changedOnWrite = batchRequest?.flush !== false && finalContent !== writeContent;
+			const reformatted = changedOnWrite && Boolean(result.formatted);
+			return fileResult(finalContent, finalBytes, madeExecutable, {
+				conventionNote,
+				diagnostics: result.diagnostics,
+				reformatted,
+				changedOnDisk: changedOnWrite && !reformatted,
+			});
 		});
 	}
 }

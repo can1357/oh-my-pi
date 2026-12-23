@@ -29,7 +29,13 @@ import type {
 	TspTone,
 } from "@oh-my-pi/pi-wire";
 import type { JobWidgetView } from "../../../tools/details/job-widget";
-import type { ShellStream } from "../../../tools/shell-steps";
+import {
+	FLOW_WINDOW_MS,
+	liveSource,
+	type OutputSource,
+	outputSources,
+	type ShellStream,
+} from "../../../tools/shell-steps";
 import { defaultShellVizPreferences, readShellPresentation } from "../../../tools/shell-viz";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import { buildJobTree, type JobTreeAgent, type JobTreeRow } from "../../../modes/view-model/overlays/job-tree";
@@ -124,10 +130,6 @@ const STATUS_TONE: Record<JobsPanelJob["status"], TspTone> = {
 
 const TYPE_ICON: Record<string, string> = { bash: "bash", task: "agent" };
 
-/** The run's own output among the output sources. */
-const OWN_OUTPUT = "out";
-/** A source written within this window reads as flowing. */
-const FLOW_WINDOW_MS = 1_500;
 const SOURCE_ACT = "source:";
 const TABS_KEY = "tabs";
 const STEP_ACT = "select:";
@@ -141,21 +143,6 @@ function jobTitle(job: JobsPanelJob): string {
 	return job.intent ?? job.label;
 }
 
-/** One output source: the run's own output, or a stream it writes. */
-interface OutputSource {
-	readonly id: string;
-	readonly label: string;
-	readonly detail?: string;
-	/** Nothing written to it yet. */
-	readonly empty: boolean;
-	readonly open: boolean;
-	readonly modified?: number;
-	/** Execution node that writes it (a stream's producer). */
-	readonly node?: string;
-	/** Its newest text; undefined for binary data. Read for the shown source only. */
-	tail(): string | undefined;
-}
-
 /** What the output pane shows: the source the user pinned, else the one the command writes now. */
 interface ShownOutput {
 	readonly source: OutputSource;
@@ -165,48 +152,6 @@ interface ShownOutput {
 	readonly pinned: boolean;
 	/** Execution nodes the command highlights as writing the shown source. */
 	readonly focus: readonly string[];
-}
-
-function outputSources(detail: JobsPanelDetail | undefined, running: boolean): OutputSource[] {
-	const output = detail?.output ?? "";
-	const own: OutputSource = {
-		id: OWN_OUTPUT,
-		label: "Output",
-		empty: output === "",
-		open: running,
-		modified: detail?.outputModified,
-		tail: () => output,
-	};
-	const streams = (detail?.streams ?? []).map((stream): OutputSource => ({
-		id: stream.id,
-		label: stream.kind === "file" ? stream.consumer : `${stream.producer} | ${stream.consumer}`,
-		detail: stream.kind === "file" ? `written by ${stream.producer}` : "pipe",
-		empty: stream.bytes === 0,
-		open: stream.open,
-		modified: stream.modified || undefined,
-		node: stream.node,
-		tail: () => stream.tail(),
-	}));
-	return [own, ...streams];
-}
-
-/**
- * The source the unpinned pane follows: the run's own output while it flows,
- * else the open stream written last when that is newer than the own output
- * (`make > build.log`, or `cargo build 2>&1 | tail -3` until `tail` prints).
- * With no own output at all, a finished stream with text stands in for it too.
- */
-function liveSource(sources: readonly OutputSource[], now: number): OutputSource {
-	const own = sources[0]!;
-	if (own.modified !== undefined && now - own.modified < FLOW_WINDOW_MS) return own;
-	let live: OutputSource | undefined;
-	for (let i = 1; i < sources.length; i++) {
-		const source = sources[i]!;
-		if (!source.open && (source.empty || !own.empty)) continue;
-		if (!live || (source.modified ?? 0) > (live.modified ?? 0)) live = source;
-	}
-	if (!live || (!own.empty && (live.modified ?? 0) <= (own.modified ?? 0))) return own;
-	return live;
 }
 
 /** Pin of the output pane: a source picked from the menu, or a step of the command. */
@@ -382,7 +327,9 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	const shown = computed((): ShownOutput | undefined => {
 		const job = selectedJob();
 		if (!job) return undefined;
-		return shownOutput(outputSources(detail(), job.status === "running"), pin(), snapshot().now);
+		const info = detail();
+		const own = { text: info?.output ?? "", modified: info?.outputModified, open: job.status === "running" };
+		return shownOutput(outputSources(own, info?.streams ?? []), pin(), snapshot().now);
 	});
 
 	return (

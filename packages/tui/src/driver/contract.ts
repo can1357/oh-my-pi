@@ -134,6 +134,8 @@ export interface TerminalDriver {
 	viewportRow?(screenRow: number): number | null;
 	/** Write raw bytes (protocol messages, images); bypasses frame diffing. */
 	writeRaw(data: string): void;
+	/** If output is backlogged, call `resume` once it drains and return true. Otherwise return false. */
+	deferOutput?(resume: () => void): boolean;
 	onInput(listener: (event: InputEvent) => void): () => void;
 	onResize(listener: (columns: number, rows: number) => void): () => void;
 	/** Capabilities changed (late probe replies, appearance switch). */

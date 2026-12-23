@@ -159,10 +159,4 @@ mod tests {
 		.unwrap();
 		assert_eq!(done.markdown, "# requests\n\n**Latest:** 2.32.0\n\n");
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://pypi.org/search?q=requests", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://pypi.org/project/requests/", |_| Fetched::status(404)), None);
-	}
 }

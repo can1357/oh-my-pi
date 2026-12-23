@@ -4,7 +4,8 @@
  * and the user's streaming transcript.
  */
 import { type Accessor, batch, signal } from "@oh-my-pi/pi-tui";
-import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import type { LivePhase } from "../../../modes/view-model/apps/live-visualizer";
 
@@ -65,6 +66,9 @@ export interface LiveCallModel {
 	/** Where the microphone and speaker run (device or remote viewer names); undefined before the call connects. */
 	readonly devices: Accessor<LiveCallDevices | undefined>;
 	setDevices(devices: LiveCallDevices | undefined): void;
+	/** Name of the voice model on the call; empty until the call resolves one and when its server picks it. */
+	readonly voiceModel: Accessor<string>;
+	setVoiceModel(name: string): void;
 }
 
 /** The call's microphone and speaker, as the live bar names them. */
@@ -80,9 +84,12 @@ export function createLiveCallModel(): LiveCallModel {
 	const frame = signal(0);
 	const transcript = signal("");
 	const devices = signal<LiveCallDevices | undefined>(undefined);
+	const voiceModel = signal("");
 	return {
 		devices,
 		setDevices: next => devices.set(next),
+		voiceModel,
+		setVoiceModel: name => voiceModel.set(name),
 		phase,
 		level,
 		frame,

@@ -16,16 +16,31 @@ class "deepseek" {
 		}
 	}
 	// DeepSeek V4 ladders are model properties: the wire-exact low/high/max
-	// scale holds on every host (medium/xhigh fold into high). OpenRouter's
-	// non-Flash V4 route exposes only high, except the dated -0813 SKU.
+	// scale holds on every host, and medium/xhigh fold into high instead of
+	// clamping down (medium would otherwise run at low). The folds are
+	// aliases, so a host publishing its own medium/xhigh keeps them.
+	// OpenRouter's non-Flash V4 route exposes only high, except the dated
+	// -0813 SKU.
 	family "pro" {
 		thinking-efforts "low" "high" "max"
+		thinking-effort-aliases {
+			medium "high"
+			xhigh "high"
+		}
 	}
 	family "flash" {
 		thinking-efforts "low" "high" "max"
+		thinking-effort-aliases {
+			medium "high"
+			xhigh "high"
+		}
 	}
 	family "v4" {
 		thinking-efforts "low" "high" "max"
+		thinking-effort-aliases {
+			medium "high"
+			xhigh "high"
+		}
 	}
 	family "r1" {
 		thinking-efforts "high" "max"
@@ -58,10 +73,6 @@ class "deepseek" {
 	}
 	on "alibaba-token-plan" "deepseek" {
 		supports-developer-role #false
-	}
-	// Replaces the provider-keyed leaked chat-template special-token strip.
-	on "nvidia" "deepseek" {
-		strip-deepseek-special-tokens #true
 	}
 	on "deepseek" "opencode-go" {
 		family "pro" {
@@ -109,7 +120,10 @@ class "deepseek" {
 	// DSML is the model's own tool-call grammar, not a host quirk: any server
 	// running DeepSeek's chat template without (or with a broken) tool parser
 	// leaks it into content — hosted gateways, local backends, and custom
-	// providers alike. On hosts that parse it the healer sees no markup.
+	// providers alike, DeepSeek's own API included. On hosts that parse it the
+	// healer sees no markup. Whether a healed call runs is the request's
+	// (`StreamOptions.textToolCalls`): healing cannot tell a call the model
+	// meant from one it repeats out of a file.
 	stream-markup-healing-pattern "dsml"
 	thinking-loop-guard "semantic"
 	// V4 reasoning reaches omp as its plaintext trace on every host, and the

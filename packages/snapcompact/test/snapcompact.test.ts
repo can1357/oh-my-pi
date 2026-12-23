@@ -1054,12 +1054,6 @@ describe("frame data budget", () => {
 		expect(frameDataBytesBudget(throughProxy(sol))).toBe(budget);
 		expect(frameDataBytesBudget(getBundledModel("openrouter", "anthropic/claude-opus-5.5"))).toBe(budget);
 		expect(frameDataBytesBudget(undefined)).toBe(budget);
-		// Factory Droid's own hosts carry a smaller budget; a custom gateway in front of Factory keeps the default.
-		const haiku = toModelSpec(getBundledModel("anthropic", "claude-haiku-4-5"));
-		const factory = (baseUrl: string) =>
-			buildModel({ ...haiku, api: "factory-droid-agent", provider: "factory-droid", baseUrl });
-		expect(frameDataBytesBudget(factory("https://api.factory.ai/api/llm/a"))).toBeLessThan(budget);
-		expect(frameDataBytesBudget(factory("https://factory-gateway.example/api/llm/a"))).toBe(budget);
 		// Opus's 1932px frames: 17 under the default, 352 under Anthropic's share.
 		expect(maxFramesForDataBudget(resolveShape(opus), budget)).toBe(17);
 		expect(maxFramesForDataBudget(resolveShape(opus), frameDataBytesBudget(opus))).toBe(352);
@@ -1091,12 +1085,19 @@ describe("frame data budget", () => {
 		const ramp = buildModel({ ...toModelSpec(opus), provider: "ramp" });
 		expect(providerImageBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
 		expect(providerImageBudget(undefined)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
-		expect(providerFrameBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
+		// The archive gets half the image budget, so live images have the other half.
+		expect(providerFrameBudget(ramp)).toBe(Math.floor(DEFAULT_PROVIDER_IMAGE_BUDGET / 2));
 		// The frame cap never exceeds the default frame count, even under a 600-image budget.
 		expect(providerFrameBudget(opus)).toBe(MAX_FRAMES_DEFAULT);
-		// The strictest Anthropic budget (200k-window models) still holds a full default archive.
 		const haiku = getBundledModel("anthropic", "claude-haiku-4-5");
-		expect(MAX_FRAMES_DEFAULT).toBeLessThanOrEqual(providerImageBudget(haiku));
+		expect(providerFrameBudget(haiku)).toBe(Math.floor(providerImageBudget(haiku) / 2));
+		// A one-image budget still carries one frame.
+		try {
+			setFallbackProviderImageBudget(1);
+			expect(providerFrameBudget(ramp)).toBe(1);
+		} finally {
+			setFallbackProviderImageBudget(undefined);
+		}
 	});
 
 	it("applies the configured fallback only to hosts no rule budgets", () => {

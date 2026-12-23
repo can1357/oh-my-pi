@@ -67,6 +67,12 @@ export interface HostOptions extends Pick<
 	readonly version?: string;
 	/** Features the TSP hello advertises besides {@link DEFAULT_HELLO_FEATURES} (e.g. `live-audio`). */
 	readonly features?: readonly string[];
+	/**
+	 * Natively, send nothing past the surface's opening until {@link Host.releaseFirstFrame}, at most
+	 * {@link FIRST_FRAME_HOLD_MS}: the terminal keeps showing what it shows until the app has drawn
+	 * its whole document (Tern keeps a woken pane's frozen transcript up until then).
+	 */
+	readonly holdFirstFrame?: boolean;
 	/** Keys nothing on the focus path consumed (global shortcuts). Return true when handled. */
 	readonly onKey?: (key: KeyEvent) => boolean;
 	/** Sees every decoded input event (keys, pastes, mouse, OSC replies) before routing; true consumes it. */
@@ -160,6 +166,8 @@ export interface Host {
 	 * plain terminal, where a history replay already starts at the end.
 	 */
 	renew(): void;
+	/** Send the frames {@link HostOptions.holdFirstFrame} kept back; nothing when none are held. */
+	releaseFirstFrame(): void;
 	/** Route `event` to the focused node as if the terminal sent it (a paste the app recovered itself). */
 	dispatch(event: InputEvent): void;
 	/** Whether the terminal advertises TSP feature `name` (reactive; always false in the terminal renderer). */
@@ -287,6 +295,11 @@ export const HELLO_CONFIRM_MS = 1000;
  * input runs first.
  */
 const HELLO_CONFIRM_GRACE_MS = 100;
+/**
+ * The longest {@link HostOptions.holdFirstFrame} keeps the native surface unsent: well inside the
+ * 30 s Tern gives a woken program to draw before it puts the pane back to sleep.
+ */
+export const FIRST_FRAME_HOLD_MS = 10_000;
 
 /** The renderer a host runs: the {@link Host} members that differ between native and terminal rendering. */
 type Renderer = Pick<
@@ -298,6 +311,7 @@ type Renderer = Pick<
 	| "replayHistory"
 	| "redescribe"
 	| "renew"
+	| "releaseFirstFrame"
 	| "dispatch"
 	| "feature"
 	| "checkoutShown"
@@ -420,9 +434,19 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			...(options.onKey ? { onKey: options.onKey } : {}),
 			...(options.intercept ? { intercept: options.intercept } : {}),
 			...(debug ? { onFrame: frame => debug.sent(frame) } : {}),
+			...(options.holdFirstFrame ? { held: true } : {}),
 		});
+		// A startup that asks its user something before the app releases the hold must still show it.
+		const cancelHold = options.holdFirstFrame
+			? connection.clock.setTimeout(() => backend.release(), FIRST_FRAME_HOLD_MS)
+			: undefined;
+		const releaseFirstFrame = (): void => {
+			cancelHold?.();
+			backend.release();
+		};
 		debug?.start({ surface: options.surface, driver, native: true, theme: options.theme, stop: host.stop });
 		const halt = (): void => {
+			cancelHold?.();
 			try {
 				backend.stop(false);
 			} finally {
@@ -453,6 +477,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			replayHistory: () => {},
 			redescribe: node => backend.redescribe(node),
 			renew: () => backend.renew(),
+			releaseFirstFrame,
 			dispatch: event => backend.dispatch(event),
 			feature: name => connection.hasFeature(name),
 			checkoutShown: () => connection.checkout(),
@@ -529,6 +554,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			replayHistory: options => backend.replayHistory(options),
 			redescribe: () => {},
 			renew: () => {},
+			releaseFirstFrame: () => {},
 			dispatch: event => backend.dispatch(event),
 			feature: () => false,
 			checkoutShown: () => false,
@@ -586,6 +612,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		replayHistory: options => renderer.replayHistory(options),
 		redescribe: node => renderer.redescribe(node),
 		renew: () => renderer.renew(),
+		releaseFirstFrame: () => renderer.releaseFirstFrame(),
 		dispatch: event => renderer.dispatch(event),
 		feature: name => renderer.feature(name),
 		checkoutShown: () => renderer.checkoutShown(),
