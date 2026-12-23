@@ -154,6 +154,7 @@ export function createBrokerAuthStorage(store: SqliteAuthCredentialStore): AuthS
  * to and refresh those logins and report their usage. Without them the broker fails every refresh of an extension
  * provider's login ("Unknown OAuth provider"), and its clients lose the provider once the access tokens expire.
  * No model registry: one on the vault would discover catalogs and write the model cache as its credentials change.
+ * A provider that cannot be registered is skipped with a warning.
  */
 export async function loadBrokerExtensionProviders(
 	settings: Settings,
@@ -167,8 +168,12 @@ export async function loadBrokerExtensionProviders(
 		new EventBus(),
 	);
 	for (const { name, config, sourceId } of runtime.pendingProviderRegistrations) {
-		if (config.oauth) registerOAuthProvider({ ...config.oauth, id: name, sourceId });
-		if (config.usage) storage?.usage.setProvider(name, config.usage, config.apiKey);
+		try {
+			if (config.oauth) registerOAuthProvider({ ...config.oauth, id: name, sourceId });
+			if (config.usage) storage?.usage.setProvider(name, config.usage, config.apiKey);
+		} catch (error) {
+			logger.warn("Skipping invalid extension provider", { provider: name, path: sourceId, error: String(error) });
+		}
 	}
 }
 

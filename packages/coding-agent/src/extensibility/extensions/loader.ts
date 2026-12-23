@@ -705,17 +705,26 @@ export interface PackageExtensionModule {
  * manifest, index, or one-level scan.
  *
  * @throws When a configured path exists but cannot be stat'ed (anything but ENOENT) or its directory cannot be
- * resolved, unless `skipUnreadablePaths` is set: then the path is skipped with a warning.
+ * resolved, or an installed plugin's manifest is malformed, unless `skipInvalid` is set: then the path or the
+ * plugin is skipped with a warning.
  */
 export async function listPackageExtensionModules(
 	configuredPaths: readonly string[],
 	cwd: string,
-	options: { plugins: boolean; configuredLevel?: "user" | "project"; skipUnreadablePaths?: boolean },
+	options: { plugins: boolean; configuredLevel?: "user" | "project"; skipInvalid?: boolean },
 ): Promise<PackageExtensionModule[]> {
 	const modules: PackageExtensionModule[] = [];
 	if (options.plugins) {
-		for (const plugin of await getEnabledPlugins(cwd)) {
-			for (const entry of resolvePluginExtensionPaths(plugin)) {
+		for (const plugin of await getEnabledPlugins(cwd, { skipInvalid: options.skipInvalid })) {
+			let entries: string[];
+			try {
+				entries = resolvePluginExtensionPaths(plugin);
+			} catch (err) {
+				if (!options.skipInvalid) throw err;
+				logger.warn("Skipping plugin with an invalid manifest", { path: plugin.path, error: String(err) });
+				continue;
+			}
+			for (const entry of entries) {
 				modules.push({ path: entry, level: plugin.scope, toggleable: true });
 			}
 		}
@@ -729,7 +738,7 @@ export async function listPackageExtensionModules(
 		try {
 			directoryFiles = await listConfiguredDirectory(resolved);
 		} catch (err) {
-			if (!options.skipUnreadablePaths) throw err;
+			if (!options.skipInvalid) throw err;
 			logger.warn("Skipping unreadable extension path", { path: resolved, error: String(err) });
 			continue;
 		}
@@ -773,8 +782,8 @@ export interface DiscoverExtensionPathOptions {
 	ambient?: boolean;
 	/** Include ambient hook factories. Disable for read-only catalog commands. */
 	includeAmbientHooks?: boolean;
-	/** Warn and skip a configured path that cannot be read instead of throwing. */
-	skipUnreadablePaths?: boolean;
+	/** Warn and skip an unreadable configured path or a malformed plugin manifest instead of throwing. */
+	skipInvalid?: boolean;
 }
 
 export async function discoverExtensionPaths(
@@ -849,7 +858,7 @@ export async function discoverExtensionPaths(
 	// paths. Configured file paths bypass the disabled-name filter.
 	for (const module of await listPackageExtensionModules(configuredPaths, cwd, {
 		plugins: ambient,
-		skipUnreadablePaths: options.skipUnreadablePaths,
+		skipInvalid: options.skipInvalid,
 	})) {
 		if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path))) continue;
 		await addPath(module.path);
