@@ -439,6 +439,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"cost-patch": { key: "costPatch", set: "catalog", shape: "object" },
 	"cost-fallback": { key: "costFallback", set: "catalog", shape: "object" },
 	"voice-duration-rates": { key: "voiceDurationRates", set: "catalog", shape: "object" },
+	"voice-fallback-ids": { key: "voiceFallbackIds", set: "catalog", shape: "array" },
 	/**
 	 * The host bills cache-hit input tokens at the full input rate (no cache
 	 * discount), so the built row's `cacheRead` tracks its live `input` price.
@@ -676,6 +677,21 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		values: ["always", "turn-end", "never"],
 	},
 	/**
+	 * Which provider session a blocking threshold handoff between turns runs on.
+	 * "fork" (default): its own `:side:` session.
+	 * "live": the conversation's own session id, reading its warm prefix. Declares
+	 * that the host treats each request's `context` as the truth: when it no longer
+	 * matches the conversation the host holds (the handoff turn is never part of
+	 * later requests, and may have been cancelled mid-reply), the host rebuilds
+	 * from `context`. Read through `compat/side-turn-cache.ts`.
+	 */
+	"handoff-session": {
+		key: "handoffSession",
+		set: "catalog",
+		shape: "scalar",
+		values: ["fork", "live"],
+	},
+	/**
 	 * How the provider's endpoint refreshes a prompt-cache entry without a real
 	 * reply. "prewarm": a `max_tokens: 0` request reads the prompt, refreshes
 	 * the cache, and bills no output (first-party endpoint only). "replay":
@@ -847,6 +863,11 @@ function directiveValue(name: string, axis: AxisDef, value: unknown): unknown {
 			if (!isRecord(value)) throw new Error(`\`${name}\` takes an object`);
 			return payloadValue(name, value, axis.verbatimKeys === true);
 	}
+}
+
+/** Whether this build knows the rule directive `name`. */
+export function isRuleDirective(name: string): boolean {
+	return Object.hasOwn(AXES, name);
 }
 
 /**

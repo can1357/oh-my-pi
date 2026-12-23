@@ -72,6 +72,11 @@ import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/o
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
+import {
+	canCacheMidTurnSideTurn,
+	canCacheTurnEndHandoff,
+	canCacheTurnEndSideTurn,
+} from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
@@ -101,6 +106,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
+import { UsageResetWait } from "./usage-reset-wait";
 import {
 	canUseRemoteCompaction,
 	type CompactionAvailabilityContext,
@@ -964,6 +970,19 @@ export class SessionMaintenance {
 		this.#host.queueExperimentalContextNotesReminder(experimentalContextNotesReminderPrompt);
 	}
 
+	/**
+	 * Ends the length-stop streak as soon as any turn delivers, including the
+	 * mid-run tool-call turns {@link checkCompaction} never sees. Signed
+	 * reasoning alone does not count, or a model burning every budget on thinking
+	 * retries forever. Neither do failed turns (auto-retry drops them) or
+	 * truncated tool calls (the agent loop never runs them).
+	 */
+	noteAssistantTurn(message: AssistantMessage): void {
+		if (message.stopReason === "error" || message.stopReason === "aborted") return;
+		if (message.stopReason === "length" && message.content.some(block => block.type === "toolCall")) return;
+		if (assistantTurnDelivered(message)) this.#incompleteRecoveryAttempts = 0;
+	}
+
 	/** Clears per-prompt recovery counters when a new user prompt starts. */
 	resetForNewPrompt(): void {
 		this.#incompleteRecoveryAttempts = 0;
@@ -1294,8 +1313,7 @@ export class SessionMaintenance {
 		const config = this.#withPlanProtection<ShakeConfig>({
 			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
 			keepBoundaryId: this.#readBoundaryId(branchEntries),
-			// A natively replayed turn measures 0 and keeps its thinking, as `/shake thinking` keeps it.
-			thinkingSavings: message => this.#thinkingSavings(message, wire) ?? 0,
+			thinkingSavings: message => this.#thinkingSavings(message, wire),
 		});
 
 		// Pre-check candidate eligibility before paying for Spotlight ranking or artifact allocation.
@@ -1847,6 +1865,7 @@ export class SessionMaintenance {
 			}
 
 			if (selectedMethod === "smolscan") {
+				methodAttempted = true;
 				const pathEntries = snapshot?.entries ?? manager.getModelBranch();
 				const smolResult = await this.#executeSmolscan(
 					pathEntries,
@@ -1854,6 +1873,9 @@ export class SessionMaintenance {
 					customInstructions,
 					compactionSignal,
 				);
+				if (compactionSignal.aborted) {
+					throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
+				}
 				if (!smolResult) {
 					throw new ManualCompactionNoOpError("Nothing to compact with smolscan (fewer than 2 turns)");
 				}
@@ -2199,6 +2221,7 @@ export class SessionMaintenance {
 				!compactionCommitted &&
 				!compactionSignal.aborted &&
 				!(error instanceof CompactionCancelledError) &&
+				!(error instanceof ManualCompactionNoOpError) &&
 				fallbackMethodIndex !== -1
 			) {
 				this.#host.emitNotice(
@@ -2219,6 +2242,7 @@ export class SessionMaintenance {
 				} catch (fallbackError) {
 					// The end event reports the last method's failure, not the first.
 					manualCompactionError = fallbackError;
+					rejectedAsNoOp = fallbackError instanceof ManualCompactionNoOpError;
 					throw fallbackError;
 				}
 			}
@@ -4072,11 +4096,6 @@ export class SessionMaintenance {
 		if (AIError.isSignedContentRejection(this.#model?.api, assistantMessage)) return COMPACTION_CHECK_NONE;
 		const contextWindow = this.#model?.contextWindow ?? 0;
 		const generation = this.#host.promptGeneration();
-		// A delivered turn means the incomplete-recovery loop broke through: clear
-		// the counter so a later isolated `length` stop starts fresh rather than
-		// inheriting a stale count from an earlier loop. Signed reasoning alone does
-		// not count, or a model burning every budget on thinking retries forever.
-		if (assistantTurnDelivered(assistantMessage)) this.#incompleteRecoveryAttempts = 0;
 		// Skip overflow check if the message came from a different model.
 		// This handles the case where user switched from a smaller-context model (e.g. opus)
 		// to a larger-context model (e.g. codex) - the overflow error from the old model
@@ -4448,8 +4467,8 @@ export class SessionMaintenance {
 				// otherwise, persisting an empty assistant turn each pass (#10594). Count
 				// no-progress incomplete recoveries; past the cap, drop the dead turn,
 				// surface an actionable error, and stop scheduling continuations. Any
-				// turn that produced actionable output already reset the counter at the
-				// top of checkCompaction, so a genuinely truncated turn that resumes
+				// turn that produced actionable output already reset the counter
+				// (noteAssistantTurn), so a genuinely truncated turn that resumes
 				// after compaction is never cut short.
 				if (this.#incompleteRecoveryAttempts >= INCOMPLETE_RECOVERY_MAX_RETRIES) {
 					const attempts = this.#incompleteRecoveryAttempts;
@@ -6733,6 +6752,9 @@ export class SessionMaintenance {
 		const suppressContinuation = options.suppressContinuation === true;
 		const shouldAutoContinue =
 			!suppressContinuation && options.autoContinue !== false && compactionSettings.autoContinue !== false;
+		// Only a threshold pass at a turn end may hand off on the live session. Typing cancels an idle pass, which
+		// would leave the prompt a cold session, and an incomplete reply already left the transcript behind.
+		const betweenTurns = reason === "threshold" && options.phase !== "mid_turn";
 		const bridgeSpec = options.bridgeSpeculation;
 		const startIndex = options.methodIndex ?? 0;
 		// Past the last method: a bridge commit that fails leaves the uncompacted history in place.
@@ -6772,6 +6794,23 @@ export class SessionMaintenance {
 					logger.debug("Skipping native remote compaction of history over the model's window", {
 						model: `${liveModel.provider}/${liveModel.id}`,
 						contextWindow: liveModel.contextWindow,
+					});
+					continue;
+				}
+			}
+			// A handoff that misses the prompt cache replays the whole transcript at full price, so it only
+			// runs when nothing after it can.
+			if (candidate === "handoff" && liveModel && laterMethodUsable(index)) {
+				const readsWarmPrefix = betweenTurns
+					? canCacheTurnEndHandoff
+					: options.phase === "mid_turn"
+						? canCacheMidTurnSideTurn
+						: canCacheTurnEndSideTurn;
+				if (!readsWarmPrefix(liveModel)) {
+					logger.debug("Skipping handoff that misses the prompt cache", {
+						model: `${liveModel.provider}/${liveModel.id}`,
+						reason,
+						phase: options.phase,
 					});
 					continue;
 				}
@@ -7165,6 +7204,7 @@ export class SessionMaintenance {
 				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 					model,
 					autoTriggered: true,
+					betweenTurns,
 					signal: autoCompactionSignal,
 				});
 				if (autoCompactionSignal.aborted) {
@@ -7619,7 +7659,15 @@ export class SessionMaintenance {
 								error: message,
 								model: `${candidate.provider}/${candidate.id}`,
 							});
-							await scheduler.wait(delayMs, { signal: autoCompactionSignal });
+							if (AIError.is(id, AIError.Flag.UsageLimit)) {
+								await new UsageResetWait(this.#host.modelRegistry.authStorage, {
+									provider: candidate.provider,
+									modelId: candidate.id,
+									sessionId: this.#host.sessionId(),
+								}).until(Date.now() + delayMs, autoCompactionSignal);
+							} else {
+								await scheduler.wait(delayMs, { signal: autoCompactionSignal });
+							}
 						}
 					}
 

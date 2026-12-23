@@ -3,7 +3,8 @@
  *
  * A gateway serves every model it can route as a {@link PiNativeModelSpec}:
  * the facts a client acts on locally (identity, limits, thinking ladder,
- * pricing). Routing state stays on the gateway: base URLs, headers, account
+ * pricing, whether output caps and side turns suit the backend). Routing state
+ * stays on the gateway: base URLs, headers, account
  * entitlements and provider wire profiles never cross the wire, so a client
  * learns no credential or account detail.
  *
@@ -12,6 +13,7 @@
  * `piNativeModelManagerOptions`), so models the gateway discovered at runtime
  * are selectable without being bundled in the client.
  */
+import { assignedHandoffSession, assignedSideTurnCache } from "../compat/side-turn-cache";
 import { toModelSpec } from "../provider-models/bundled-references";
 import type { Api, FetchImpl, Model, ModelSpec } from "../types";
 import { discoveryFetch, isRecord } from "../utils";
@@ -31,6 +33,9 @@ export type PiNativeModelSpec = Pick<
 	| "maxContextWindow"
 	| "contextWindowAuthoritative"
 	| "maxTokens"
+	| "omitMaxOutputTokens"
+	| "sideTurnCache"
+	| "handoffSession"
 	| "cost"
 	| "pricingStatus"
 	| "premiumMultiplier"
@@ -63,6 +68,9 @@ function pickPiNativeSpec(spec: PiNativeModelSpec): PiNativeModelSpec {
 		maxContextWindow: spec.maxContextWindow,
 		contextWindowAuthoritative: spec.contextWindowAuthoritative,
 		maxTokens: spec.maxTokens,
+		omitMaxOutputTokens: spec.omitMaxOutputTokens,
+		sideTurnCache: spec.sideTurnCache,
+		handoffSession: spec.handoffSession,
 		cost: spec.cost,
 		pricingStatus: spec.pricingStatus,
 		premiumMultiplier: spec.premiumMultiplier,
@@ -79,10 +87,18 @@ function pickPiNativeSpec(spec: PiNativeModelSpec): PiNativeModelSpec {
 /**
  * Project a gateway-served model onto the `/v1/pi/models` wire. Goes through
  * {@link toModelSpec}, so unverified thinking never reaches a client as
- * reasoning capability.
+ * reasoning capability. `side-turn-cache` and `handoff-session` rules cross as
+ * row values: the client may not have the rules.
  */
 export function toPiNativeModelSpec(model: Model<Api>): PiNativeModelSpec {
-	return pickPiNativeSpec(toModelSpec(model));
+	const spec = pickPiNativeSpec(toModelSpec(model));
+	spec.sideTurnCache = assignedSideTurnCache(model);
+	spec.handoffSession = assignedHandoffSession(model);
+	// The lane's routes stay on the gateway; clients only need to know `/fast` works.
+	if (model.priorityLane && !spec.serviceTiers?.includes("priority")) {
+		spec.serviceTiers = [...(spec.serviceTiers ?? []), "priority"];
+	}
+	return spec;
 }
 
 /** Where and as whom to read one provider's roster from a gateway. */

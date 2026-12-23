@@ -242,7 +242,11 @@ function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
  * share one `devin` knob whatever lineage they serve.
  */
 export function serviceTierFamily(model: ServiceTierModel): ServiceTierFamily | undefined {
-	if (model.api === "devin-agent") return model.priorityLane ? "devin" : undefined;
+	if (model.api === "devin-agent") {
+		return model.priorityLane !== undefined || model.serviceTiers?.includes("priority") === true
+			? "devin"
+			: undefined;
+	}
 	const provider = model.provider;
 	if (provider === "openrouter") {
 		if (model.identity.class === "anthropic") return "anthropic";
@@ -405,7 +409,7 @@ export function realizesPriorityServiceTier(
 		return anthropicSendsFastMode(model.provider, model.compat, serviceTier) && !anthropicForcesFastMode(model);
 	}
 	if (model.provider === "anthropic") return true;
-	if (model.api === "devin-agent") return model.priorityLane !== undefined;
+	if (model.api === "devin-agent") return serviceTierFamily(model) === "devin";
 	if (model.provider === "openrouter") {
 		const family = serviceTierFamily(model);
 		return family === "openai" || family === "google";
@@ -1006,6 +1010,13 @@ export interface StreamOptions {
 	fetch?: FetchImpl;
 	/** Current session working directory for providers that need workspace-scoped discovery. */
 	cwd?: string;
+	/**
+	 * This request will not be continued. Antigravity CLI runs it on a
+	 * disposable host so the finished process is stopped and its conversation
+	 * files are deleted when the request ends, even when `sessionId` is set.
+	 * Other providers ignore this flag.
+	 */
+	oneOff?: boolean;
 
 	/** Cursor exec/MCP tool handlers (cursor-agent only). */
 	execHandlers?: CursorExecHandlers;
@@ -1214,6 +1225,21 @@ export interface TextContent {
 	type: "text";
 	text: string;
 	textSignature?: string; // e.g., for OpenAI responses, message metadata (legacy id string or TextSignatureV1 JSON)
+	/**
+	 * Where `text` of a signed Anthropic Messages turn differs from what the model
+	 * wrote: it copied defused markup, which is stored restored
+	 * (`utils/tool-markup-defuse.ts`). Replay puts the spaces back, so the turn's
+	 * signature still covers its text. Never sent to a provider.
+	 */
+	restoredMarkup?: RestoredMarkup;
+}
+
+/** The zero-width spaces taken out of a {@link TextContent.text}. */
+export interface RestoredMarkup {
+	/** Length of the text they were taken out of; any other length means the text was rewritten since. */
+	length: number;
+	/** Ascending offsets into that text, one per space. */
+	offsets: number[];
 }
 
 export interface ThinkingContent {
@@ -2000,7 +2026,10 @@ export interface ToolResultMessage<TDetails = unknown> {
 	timestamp: number; // Unix timestamp in milliseconds
 }
 
-export type Message = UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage;
+export type Message = (UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage) & {
+	/** When shake rewrote this part of the prefix for subsequent turns. */
+	shakeRewriteAt?: number;
+};
 
 /** Yield every image block of the messages that can carry images (user, developer, tool result), in order. */
 export function* messageImageBlocks(messages: readonly Message[]): Generator<ImageContent> {
