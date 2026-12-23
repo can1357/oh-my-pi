@@ -6,16 +6,20 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	filterAvailableModelsByEnabledPatterns,
+	findModelByExactId,
 	findScopedModelIndex,
+	formatModelString,
 	formatModelStringWithRouting,
 	modelSelectorProviderHint,
 	normalizeModelPatternList,
+	parseModelRoleAlias,
 	resolveModelOverride,
 } from "../config/model-resolver";
-import { MODEL_ROLE_ALIAS_PREFIX } from "../config/model-roles";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import { concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import {
 	findRetryFallbackCandidates,
 	getRetryFallbackChains,
@@ -25,13 +29,20 @@ import {
 import { cfgRetryEnabled, cfgRetryModelFallback } from "./settings";
 
 // Normal role expansion inherits the default model and catalog priorities even for an unset or cyclic role.
-function configuredSelectors(selector: string, authority: Settings, visited = new Set<string>()): string[] {
-	if (!selector.startsWith(MODEL_ROLE_ALIAS_PREFIX)) return modelSelectorProviderHint(selector) ? [selector] : [];
-	const role = selector.slice(MODEL_ROLE_ALIAS_PREFIX.length);
-	if (visited.has(role)) return [];
-	visited.add(role);
-	return normalizeModelPatternList(authority.getModelRole(role)).flatMap(entry =>
-		configuredSelectors(entry, authority, visited),
+// An alias's own thinking level overrides whatever its role's entries carry.
+function configuredSelectors(
+	selector: string,
+	authority: Settings,
+	qualify: (selector: string, level: ConfiguredThinkingLevel | undefined) => string,
+	outerLevel?: ConfiguredThinkingLevel,
+	visited = new Set<string>(),
+): string[] {
+	const alias = parseModelRoleAlias(selector, authority);
+	if (!alias) return [qualify(selector, outerLevel)];
+	if (visited.has(alias.role)) return [];
+	visited.add(alias.role);
+	return normalizeModelPatternList(authority.getModelRole(alias.role)).flatMap(entry =>
+		configuredSelectors(entry, authority, qualify, outerLevel ?? alias.level, visited),
 	);
 }
 
@@ -44,15 +55,12 @@ export function* composerPredictionModels(
 ): Generator<{ model: Model; thinkingLevel?: ThinkingLevel }> {
 	const authority = settings.grantAuthority();
 	const requested = selector.trim();
-	const pending = configuredSelectors(requested, authority);
-	if (!pending.length) return;
-	const role = requested.startsWith(MODEL_ROLE_ALIAS_PREFIX)
-		? requested.slice(MODEL_ROLE_ALIAS_PREFIX.length)
-		: undefined;
-	const available = registry.getAvailable("all").filter(model => {
+	const role = parseModelRoleAlias(requested, authority)?.role;
+	const predicts = (model: Model) => {
 		const kind = modelKind(model);
 		return kind === "chat" || kind === "tiny";
-	});
+	};
+	const available = registry.getAvailable("all").filter(predicts);
 	if (!available.length) return;
 	const lookup = { getAvailable: () => available };
 	const policies = [authority, settings].map(source => {
@@ -67,6 +75,51 @@ export function* composerPredictionModels(
 			fallback: cfgRetryEnabled.get(source) && cfgRetryModelFallback.get(source),
 		};
 	});
+	let operatorPool: Model[] | undefined;
+	// Pick a bare id's provider by operator policy alone: were a project's `disabledProviders` to count,
+	// disabling the preferred provider would redirect the excerpt to another one.
+	const findBare = (id: string) => {
+		if (!operatorPool) {
+			const { disabled, offline } = policies[0]!;
+			const narrowed = policies[1]!.disabled.filter(provider => !disabled.includes(provider));
+			const hidden = narrowed.length
+				? registry
+						.getAll("all")
+						.filter(
+							model => narrowed.includes(model.provider) && predicts(model) && registry.hasConfiguredAuth(model),
+						)
+				: [];
+			const shown = available.filter(model => !narrowed.includes(model.provider));
+			operatorPool = [...shown, ...hidden].filter(
+				model => !disabled.includes(model.provider) && (!offline || model.provider === active.provider),
+			);
+			const enabled = cfgEnabledModels.get(authority);
+			if (enabled.length) operatorPool = filterAvailableModelsByEnabledPatterns(operatorPool, enabled, authority);
+		}
+		return findModelByExactId(id, operatorPool, authority);
+	};
+	const qualify = (entry: string, level: ConfiguredThinkingLevel | undefined): string => {
+		const split = splitThinkingSuffix(entry, -1, MAX_THINKING_SUFFIX_OPTIONS);
+		let base = split.base;
+		let own = split.level;
+		if (modelSelectorProviderHint(entry)) {
+			// A literal id can end in a level-shaped segment.
+			const literal = own && resolveModelOverride([entry], lookup, authority, { exactOnly: true });
+			if (literal && literal.model && !literal.explicitThinkingLevel) {
+				base = entry;
+				own = undefined;
+			}
+		} else {
+			const literal = findBare(entry);
+			if (literal) own = undefined;
+			const model = literal ?? (own && findBare(base));
+			if (!model) return entry;
+			base = formatModelString(model);
+		}
+		const effective = level ?? own;
+		return effective ? `${base}:${effective}` : base;
+	};
+	const pending = configuredSelectors(requested, authority, qualify);
 	const seen = new Set<string>();
 	const walked = new Set<string>();
 	let context: RetryFallbackResolutionContext | undefined;

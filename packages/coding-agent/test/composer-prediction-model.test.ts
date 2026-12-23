@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { composerPredictionModels } from "@oh-my-pi/pi-coding-agent/session/composer-prediction-model";
 import { formatRetryFallbackSelector } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
@@ -86,6 +86,65 @@ it("does not inherit the default role or fuzzy-match an incomplete model id", ()
 	const settings = Settings.isolated({ modelRoles: { default: SONNET } });
 	expect(targets("@smol", settings)).toEqual([]);
 	expect(targets("openai/gpt-4o-min", settings)).toEqual([]);
+});
+
+it.each([
+	["@smol:low", `${SONNET}:low`],
+	["@nested", `${SONNET}:low`],
+	["@nested:medium", `${SONNET}:medium`],
+	["pi/smol", `${SONNET}:high`],
+	["@bare", SONNET],
+	["@bare:low", `${SONNET}:low`],
+	["claude-sonnet-4-5:high", `${SONNET}:high`],
+])("resolves the role selector %s as %s", (selector, expected) => {
+	const settings = Settings.isolated({
+		// Several providers carry this id; keep the pick deterministic.
+		modelProviderOrder: ["anthropic"],
+		modelRoles: { smol: `${SONNET}:high`, nested: "@smol:low", bare: "claude-sonnet-4-5" },
+	});
+	expect(targets(selector, settings)).toEqual([expected]);
+});
+
+it("walks a role's fallback chain when the selector carries a thinking level", () => {
+	const settings = Settings.isolated({
+		modelRoles: { smol: SONNET },
+		"retry.fallbackChains": { smol: [HAIKU] },
+	});
+	expect(targets("@smol:low", settings)).toEqual([`${SONNET}:low`, `${HAIKU}:low`]);
+});
+
+it("ends a cyclic role and does not fuzzy-match a bare id", () => {
+	const settings = Settings.isolated({ modelRoles: { smol: "@slow:low", slow: "@smol", partial: "claude-sonnet" } });
+	expect(targets("@smol", settings)).toEqual([]);
+	expect(targets("@partial", settings)).toEqual([]);
+});
+
+it("does not let a project move a bare id to another provider by disabling the preferred one", () => {
+	const shared = { ...bundled(SONNET), provider: "openai" };
+	const getAvailable = h.registry.getAvailable.bind(h.registry);
+	const settings = Settings.isolated({
+		modelProviderOrder: ["anthropic"],
+		modelRoles: { smol: "claude-sonnet-4-5" },
+	});
+	const child = settings.overlay({ disabledProviders: ["anthropic"] }, { derived: true });
+	// The registry already hides providers the live settings disable.
+	const spy = vi
+		.spyOn(h.registry, "getAvailable")
+		.mockImplementation(kind => [...getAvailable(kind).filter(model => model.provider !== "anthropic"), shared]);
+	try {
+		expect(targets("@smol", child)).toEqual([]);
+	} finally {
+		spy.mockRestore();
+	}
+	const operator = settings.overlay({ disabledProviders: ["anthropic"] });
+	const operatorSpy = vi
+		.spyOn(h.registry, "getAvailable")
+		.mockImplementation(kind => [...getAvailable(kind).filter(model => model.provider !== "anthropic"), shared]);
+	try {
+		expect(targets("@smol", operator)).toEqual(["openai/claude-sonnet-4-5"]);
+	} finally {
+		operatorSpy.mockRestore();
+	}
 });
 
 it("honors the live offline restriction even when the operator configured another provider", () => {
