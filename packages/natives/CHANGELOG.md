@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The built-in `awk` accepts a slash inside a bracket expression, as in `/[/]/` ([#24095](https://github.com/can1357/oh-my-pi/pull/24095) by [@alphastorm](https://github.com/alphastorm)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Added
