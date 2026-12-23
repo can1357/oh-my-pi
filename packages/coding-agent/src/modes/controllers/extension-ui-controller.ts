@@ -12,7 +12,6 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { bubblePaste, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
-import { keepNativeFocusOn } from "@oh-my-pi/pi-tui/native/reconcile";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
@@ -157,6 +156,12 @@ function toWireSelectOptions(options: ExtensionUISelectItem[]): CollabUiSelectIt
 				? { label: option.label, description: option.description }
 				: { label: option.label },
 	);
+}
+
+/** `node`, an extension's view that takes the keys itself: a text field inside it shows no caret until it is focused. */
+function ownKeys(node: UiNode): UiNode {
+	node.ownsKeys = true;
+	return node;
 }
 
 /** Overlay focus on the first node of `kinds` (in order of preference) inside the view, else its root. */
@@ -1768,18 +1773,15 @@ export class ExtensionUiController {
 						}) ?? [],
 					);
 				if (!options?.overlay) {
-					handle = this.#showEditorAreaDialog(view);
+					handle = this.#showEditorAreaDialog(view, { focus: ownKeys });
 					return;
 				}
 				const fullscreen = options.fullscreen === true;
 				const native = this.ctx.shell.native();
 				let node: UiNode | undefined;
 				handle = this.ctx.shell.overlays.show(() => extensionOverlay((node = view()), fullscreen, native), {
-					focus: root => {
-						// A view that is its own sheet takes the keys on the screen inside it.
-						const target = node && node !== root ? node : (root.children()[0] ?? root);
-						return native ? keepNativeFocusOn(target) : target;
-					},
+					// A view that is its own sheet takes the keys on the screen inside it.
+					focus: root => ownKeys(node && node !== root ? node : (root.children()[0] ?? root)),
 					blockUnderlyingFocus: fullscreen && !native,
 					mouse: options.mouse,
 				});

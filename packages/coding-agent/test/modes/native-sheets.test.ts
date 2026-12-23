@@ -97,8 +97,8 @@ describe("sheets Tern draws", () => {
 		};
 	}
 
-	async function openCustom(factory: ExtensionCustomFactory<void>, fullscreen = false) {
-		const shown = harness.mode.showHookCustom<void>(factory, { overlay: true, fullscreen });
+	async function openCustom(factory: ExtensionCustomFactory<void>, fullscreen = false, overlay = true) {
+		const shown = harness.mode.showHookCustom<void>(factory, { overlay, fullscreen });
 		await Promise.resolve();
 		await Promise.resolve();
 		return { shown };
@@ -422,26 +422,32 @@ describe("sheets Tern draws", () => {
 		closed();
 	});
 
-	it("lets clicking a nested extension search field take focus from the sheet shortcuts", async () => {
+	it.each([
+		["a sheet", true],
+		["a view in the composer's place", false],
+	])("lets clicking a nested extension search field take focus from the shortcuts of %s", async (_where, overlay) => {
 		await using ui = await nativeShell(mode.shell);
 		const query = signal("");
 		const shortcut = vi.fn();
-		await openCustom(() =>
-			jsx("col", {
-				onKey: (key: KeyEvent) => {
-					if (key.text !== "A" || mode.shell.focused()?.kind === "input") return false;
-					shortcut();
-					return true;
-				},
-				children: jsx("row", {
-					children: jsx("input", {
-						key: "search",
-						text: query,
-						onEdit: ({ from, to, text }: TextEdit) =>
-							query.update(value => value.slice(0, from) + text + value.slice(to)),
+		await openCustom(
+			() =>
+				jsx("col", {
+					onKey: (key: KeyEvent) => {
+						if (key.text !== "A" || mode.shell.focused()?.kind === "input") return false;
+						shortcut();
+						return true;
+					},
+					children: jsx("row", {
+						children: jsx("input", {
+							key: "search",
+							text: query,
+							onEdit: ({ from, to, text }: TextEdit) =>
+								query.update(value => value.slice(0, from) + text + value.slice(to)),
+						}),
 					}),
 				}),
-			}),
+			false,
+			overlay,
 		);
 
 		const field = ui.node("input", "search");
