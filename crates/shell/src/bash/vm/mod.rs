@@ -2130,16 +2130,15 @@ impl Shell {
 			let p = &self.procs[i];
 			// A subshell exits only once its code and queued output are done,
 			// and a job's once the host forwarded what it wrote.
-			if p.transient
-				&& !p.has_work()
-				&& self.k.units.get(&p.vpid).is_none_or(|unit| {
+			if p.transient && !p.has_work() {
+				if let Some(unit) = self.k.units.get(&p.vpid) {
 					let mut tcx = std::task::Context::from_waker(&self.k.waker);
-					let flushed = cx.host.poll_unit_output(unit.token, &mut tcx).is_ready();
-					if !flushed {
-						self.flushing = Some(wakes);
+					if cx.host.poll_unit_output(unit.token, &mut tcx).is_pending() {
+						self.flushing.get_or_insert(wakes);
+						i += 1;
+						continue;
 					}
-					flushed
-				}) {
+				}
 				let p = self.procs.remove(i);
 				self.k.trace_sources.remove(&p.vpid);
 				self.k.trace_unit_origins.remove(&p.vpid);
