@@ -133,7 +133,7 @@ posixIt(
 		if (!job) throw new Error("expected a job from the fork");
 		expect(overlapping.text).toContain(`proc://${job.id}`);
 		// `$!` carries back into the session shell, the job does not: the result says so below the listing.
-		expect(overlapping.text).toMatch(/proc:\/\/[^]*\n\[jobs invisible to later calls/);
+		expect(overlapping.text).toMatch(/proc:\/\/[^]*\n\[jobs invisible to later bash calls/);
 		const pid = Number.parseInt(overlapping.text, 10);
 		try {
 			Bun.gc(true);

@@ -623,7 +623,7 @@ const NO_PIDS = (): readonly number[] => [];
  */
 const FORK_STATE_LOST_NOTICE = "[shell busy; state not kept]";
 /** Shown when such a call left background jobs running: they stay in the copy. */
-const FORK_JOBS_NOTICE = "[jobs invisible to later calls' wait, jobs and %N]";
+const FORK_JOBS_NOTICE = "[jobs invisible to later bash calls' wait, jobs and %N]";
 /**
  * Shown when `exit` or `set -e` ended the call: names the termination path
  * only. It makes no claim about what was left, since a trailing `exit` sets
