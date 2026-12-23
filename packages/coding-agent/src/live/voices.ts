@@ -64,7 +64,6 @@ export function matchLiveVoice(requested: string, voices: readonly LiveVoice[]):
 	throw new Error(`Live voice "${wanted}" is not available. Account picker voices: ${available.join(", ")}.`);
 }
 
-
 /** Voices supported by the public GPT-Live API used through Stencil Cloud. */
 export const STENCIL_GPT_LIVE_VOICES = [
 	"alloy",
