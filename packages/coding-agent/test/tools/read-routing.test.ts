@@ -123,6 +123,111 @@ describe("archive routing", () => {
 		expect(nested).not.toContain("one");
 	});
 
+	const urlArchive = async (entries: [string, string][], name = "bundle.zip") => {
+		const { root, tool } = localSession();
+		fs.mkdirSync(root, { recursive: true });
+		await ar.writeArchive(path.join(root, name), "zip", entries);
+		const urlText = async (target: string) => textOf(await tool.execute("read", { path: target }));
+		return { root, urlText };
+	};
+
+	it("prefers an existing member over a selector of the same spelling, like a filesystem path", async () => {
+		const { root, urlText } = await urlArchive([
+			["123", "member one-two-three"],
+			["0", "member zero"],
+		]);
+		const file = path.join(root, "bundle.zip");
+		for (const [member, expected] of [
+			["123", "member one-two-three"],
+			["0", "member zero"],
+			["123:raw", "member one-two-three"],
+		]) {
+			const text = await urlText(`local://bundle.zip:${member}`);
+			expect(text).toContain(expected);
+			expect(text).toBe(await readText(`${file}:${member}`));
+		}
+	});
+
+	it("keeps a numeric suffix a selector on the archive root when no member has that name", async () => {
+		const { root, urlText } = await urlArchive([
+			["a.txt", "a"],
+			["b.txt", "b"],
+			["c.txt", "c"],
+		]);
+		const text = await urlText("local://bundle.zip:2");
+		expect(text).toContain("b.txt");
+		expect(text).not.toContain("a.txt");
+		expect(text).toBe(await readText(`${path.join(root, "bundle.zip")}:2`));
+	});
+
+	it("applies a JSON query to a member whose name holds an encoded `?`", async () => {
+		const { urlText } = await urlArchive([
+			["part?v.json", '{"x":"from-query-member","y":"other"}'],
+			["lit?name.txt", "literal question"],
+		]);
+		const value = await urlText("local://bundle.zip:part%3Fv.json?q=.x");
+		expect(value).toContain("from-query-member");
+		expect(value).not.toContain("other");
+		expect(await urlText("local://bundle.zip:part%3Fv.json")).toContain("other");
+		expect(await urlText("local://bundle.zip:lit?name.txt")).toContain("literal question");
+		expect(await urlText("local://bundle.zip:lit%3Fname.txt")).toContain("literal question");
+	});
+
+	it.each(["bundle%2Ezip", "bundle.z%69p", "bundle%2e%7Aip"])(
+		"reads a member of the archive spelled `%s`",
+		async spelled => {
+			const { urlText } = await urlArchive([["notes.txt", "encoded extension"]]);
+			expect(await urlText(`local://${spelled}:notes.txt`)).toContain("encoded extension");
+		},
+	);
+
+	it("reads members and archives whose names hold encoded delimiters", async () => {
+		const { urlText } = await urlArchive(
+			[
+				["ab:1", "colon member"],
+				["h#1.txt", "hash member"],
+				["100%.txt", "percent member"],
+				["data.json", '{"x":"plain-query"}'],
+			],
+			"we#ir?d:%.zip",
+		);
+		const base = "local://we%23ir%3Fd%3A%25.zip";
+		expect(await urlText(`${base}:ab%3A1`)).toContain("colon member");
+		expect(await urlText(`${base}:h%231.txt`)).toContain("hash member");
+		expect(await urlText(`${base}:h#1.txt`)).toContain("hash member");
+		expect(await urlText(`${base}:100%25.txt:raw`)).toContain("percent member");
+		expect(await urlText(`${base}:data.json?q=.x`)).toContain("plain-query");
+	});
+
+	// Windows forbids `:` in filenames.
+	it.skipIf(process.platform === "win32")("reads a literal local:// file whose name contains `:`", async () => {
+		const { root, urlText } = await urlArchive([["notes", "member text"]]);
+		fs.writeFileSync(path.join(root, "other.zip:notes"), "literal text");
+		expect(await urlText("local://other.zip:notes")).toContain("literal text");
+		expect(await urlText("local://other.zip:notes:1-1")).toContain("literal text");
+	});
+
+	// Windows forbids `:` and `?` in filenames.
+	it.skipIf(process.platform === "win32").each([
+		["a.zip:x#", "local://a.zip:x%23/../../outside.zip:secret.txt"],
+		["a.zip:x?", "local://a.zip:x%3F/../../outside.zip:secret.txt"],
+		["a.zip:x", "local://a.zip:x/%2E%2E/%2E%2E/outside.zip:secret.txt"],
+		["a.zip:x", "local://a.zip:x%2F..%2F..%2Foutside.zip:secret.txt"],
+		["a.zip:x#", "local://a%2Ezip:x#/%2E%2E/%2E%2E/outside%2Ezip:secret.txt"],
+		["a.zip:x?", "local://a.zip:x?/%2E%2E%2F%2E%2E/outside.zip:secret.txt"],
+		["spice.lib:x?", "local://spice.lib:x?/../../secret.txt"],
+		["spice.lib:x?", "local://spice.lib:x%3F/../../secret.txt"],
+	])("refuses to leave the local root from `%s` through %s", async (directory, target) => {
+		const { root, tool } = localSession();
+		fs.mkdirSync(path.join(root, directory), { recursive: true });
+		await ar.writeArchive(path.join(root, "a.zip"), "zip", [["open.txt", "open"]]);
+		fs.writeFileSync(path.join(root, "spice.lib"), ".model diode D(Is=1e-14)\n");
+		fs.writeFileSync(path.join(path.dirname(root), "secret.txt"), "secret");
+		await ar.writeArchive(path.join(path.dirname(root), "outside.zip"), "zip", [["secret.txt", "secret"]]);
+		const outcome = await tool.execute("read", { path: target }).then(textOf, (error: Error) => error);
+		expect(outcome).toBeInstanceOf(Error);
+	});
+
 	// Windows forbids `:` and `?` in filenames.
 	it.skipIf(process.platform === "win32").each(["#", "?"])(
 		"refuses to leave the local root through a `a.zip:x%s` directory",
