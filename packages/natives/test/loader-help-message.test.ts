@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import packageJson from "../package.json" with { type: "json" };
+import { spawnText } from "./helpers/tnatives1";
 
 const packageDir = path.join(import.meta.dir, "..");
 
@@ -19,21 +20,10 @@ const packageDir = path.join(import.meta.dir, "..");
 const PROBE = `
 import * as loader from "./native/loader-state.js";
 
-let result;
-try {
-	loader.loadNative();
-	result = { ok: true };
-} catch (error) {
-	result = { ok: false, error: error instanceof Error ? error.message : String(error) };
-}
-process.stdout.write(JSON.stringify(result));
-process.exit(0);
+// The loader also probes beside the executable; keep a real install there out of the run.
+process.execPath = Bun.fileURLToPath(new URL("./omp", import.meta.url));
+loader.loadNative();
 `;
-
-interface ProbeResult {
-	ok: boolean;
-	error?: string;
-}
 
 let root = "";
 let loaderDir = "";
@@ -59,27 +49,21 @@ afterAll(async () => {
 	if (root) await fs.rm(root, { recursive: true, force: true });
 });
 
-async function failedCompiledLoad(): Promise<ProbeResult> {
-	const child = Bun.spawn([process.execPath, path.join(loaderDir, "probe.ts")], {
-		cwd: loaderDir,
-		env: { ...process.env, PI_COMPILED: "1", PI_NATIVES_DIR: natives, HOME: home, USERPROFILE: home },
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [stdout, stderr, code] = await Promise.all([
-		new Response(child.stdout).text(),
-		new Response(child.stderr).text(),
-		child.exited,
-	]);
-	if (code !== 0 || !stdout) throw new Error(`probe exited ${code}: ${stderr}`);
-	return JSON.parse(stdout) as ProbeResult;
-}
-
 describe("a compiled binary whose addon fails to load", () => {
 	it("points at the release page of the running version, not at a .node download", async () => {
-		const probe = await failedCompiledLoad();
-		expect(probe.ok).toBe(false);
-		expect(probe.error).not.toContain("/releases/latest/download/");
-		expect(probe.error).toContain(`https://github.com/can1357/oh-my-pi/releases/tag/v${packageJson.version}`);
+		const { stderr, exitCode } = await spawnText([process.execPath, path.join(loaderDir, "probe.ts")], {
+			cwd: loaderDir,
+			env: {
+				...process.env,
+				PI_COMPILED: "1",
+				PI_NATIVES_DIR: natives,
+				HOME: home,
+				USERPROFILE: home,
+				LOCALAPPDATA: home,
+			},
+		});
+		expect(exitCode).toBe(1);
+		expect(stderr).not.toContain("/releases/latest/download/");
+		expect(stderr).toContain(`https://github.com/can1357/oh-my-pi/releases/tag/v${packageJson.version}`);
 	}, 60_000);
 });
