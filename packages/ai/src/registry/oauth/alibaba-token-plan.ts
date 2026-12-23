@@ -4,7 +4,10 @@ import {
 	serializeAlibabaTokenPlanCredential,
 } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
 import * as AIError from "../../error";
-import { alibabaTokenPlanCookieError } from "../../utils/alibaba-token-plan-cookie";
+import {
+	ALIBABA_TOKEN_PLAN_COOKIE_COPY_GUIDANCE,
+	alibabaTokenPlanCookieError,
+} from "../../utils/alibaba-token-plan-cookie";
 import { validateApiKeyAgainstModelsEndpoint } from "../api-key-validation";
 import type { OAuthController } from "./types";
 
@@ -89,10 +92,7 @@ export async function loginAlibabaTokenPlan(options: OAuthController): Promise<s
 	const cookieRequestHost =
 		baseUrl === ALIBABA_TOKEN_PLAN_CN_BASE_URL ? "bailian-cs.console.aliyun.com" : "cs-data.qwencloud.com";
 	const rawCookie = await options.onPrompt({
-		message:
-			baseUrl === ALIBABA_TOKEN_PLAN_CN_BASE_URL
-				? "Optional quota reporting: open browser DevTools → Network, reload the Token Plan page, filter for api.json, and select the bailian-cs.console.aliyun.com/data/api.json request whose api query ends in /tokenplan/personal/api/v2/usage. Copy the complete Cookie value from Raw request headers (or extract it from Copy as cURL), not the truncated preview, then paste it here or press Enter to skip."
-				: "Optional quota reporting: open browser DevTools → Network, reload the Token Plan page, filter for api.json, and select the cs-data.qwencloud.com/data/api.json request whose api query ends in /tokenplan/personal/api/v2/usage. Copy the complete Cookie value from Raw request headers (or extract it from Copy as cURL), not the truncated preview, then paste it here or press Enter to skip.",
+		message: `Optional quota reporting: open browser DevTools → Network, reload the Token Plan page, filter for api.json, and select the ${cookieRequestHost}/data/api.json request whose api query ends in /tokenplan/personal/api/v2/usage. ${ALIBABA_TOKEN_PLAN_COOKIE_COPY_GUIDANCE} Paste the complete Cookie value here, or press Enter to skip.`,
 		placeholder: "name=value; name=value; ...",
 		allowEmpty: true,
 	});
