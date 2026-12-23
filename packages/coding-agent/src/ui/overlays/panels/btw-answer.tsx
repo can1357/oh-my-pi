@@ -11,7 +11,7 @@ import {
 import { formatBtwInjectText } from "../../../session/btw-history-model";
 import { type BtwInjectParts, splitBtwInject } from "../../../session/btw-inject";
 import type { SecretObfuscator } from "../../../secrets/obfuscator";
-import { providerDisplayText, providerTextView } from "../../transcript/provider-text";
+import { providerDisplayText, providerMarkdown } from "../../transcript/provider-text";
 import "../../styles/panels/btw";
 
 /** Names the secrets a side answer's text holds placeholders of; without it they show unnamed. */
@@ -26,9 +26,7 @@ export function sideMarkdown(
 	obfuscator?: SideAnswerSecrets,
 	growing?: boolean,
 ): Pick<TspMarkdownProps, "text" | "marks"> {
-	const clean = sanitizeDisplayText(text).trim();
-	const view = providerTextView(clean, obfuscator?.(), growing);
-	return view ? { text: view.text, marks: view.marks } : { text: clean };
+	return providerMarkdown(sanitizeDisplayText(text).trim(), obfuscator?.(), growing);
 }
 
 /** An answer split around its `<inject>` block: prose before, the card (a text per line, then its state/action), prose after. */
