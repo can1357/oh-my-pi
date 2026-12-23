@@ -292,8 +292,8 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	 * Authoritative when set (like {@link serviceTierResolver}): replaces {@link dialect}.
 	 */
 	dialectResolver?: (model: Model) => Dialect | undefined;
-	/** Whether text the model writes may become a tool call: healed text calls and in-band dialects. On unless `false`; not sound. */
-	textToolCalls?: boolean;
+	/** Whether text the model writes may become a tool call: healed text calls and in-band dialects. Off unless `true`; dangerous on, as injected text can become a call. */
+	textToolCalls?: boolean | ((model: Model) => boolean);
 	/**
 	 * When owned tool calling is active and the model fabricates a tool result
 	 * mid-turn: `true` (default) aborts the provider request immediately; `false`
@@ -512,7 +512,7 @@ export class Agent {
 	#dialect?: Dialect;
 	#dialectResolver?: (model: Model) => Dialect | undefined;
 	/** Whether text the model writes may become a tool call (`StreamOptions.textToolCalls`); applies from the next request. */
-	textToolCalls: boolean;
+	textToolCalls: boolean | ((model: Model) => boolean);
 	#abortOnFabricatedToolResult?: boolean;
 	#getToolChoice?: () => ToolChoiceDirective | undefined;
 	#onToolChoiceUnavailable?: () => void;
@@ -646,7 +646,7 @@ export class Agent {
 		this.#pruneToolDescriptions = opts.pruneToolDescriptions === true;
 		this.#dialect = opts.dialect;
 		this.#dialectResolver = opts.dialectResolver;
-		this.textToolCalls = opts.textToolCalls !== false;
+		this.textToolCalls = opts.textToolCalls ?? false;
 		this.#abortOnFabricatedToolResult = opts.abortOnFabricatedToolResult;
 		this.#getToolChoice = opts.getToolChoice;
 		this.#onToolChoiceUnavailable = opts.onToolChoiceUnavailable;
@@ -1030,7 +1030,16 @@ export class Agent {
 
 	#ownedDialect(model: Model): Dialect | undefined {
 		// An in-band dialect turns the model's text into calls: only with text tool calls allowed.
-		if (!this.textToolCalls) return undefined;
+		return this.allowsTextToolCalls(model) ? this.configuredDialect(model) : undefined;
+	}
+
+	/** Whether a call `model` writes as text runs. */
+	allowsTextToolCalls(model: Model): boolean {
+		return typeof this.textToolCalls === "function" ? this.textToolCalls(model) : this.textToolCalls;
+	}
+
+	/** The in-band dialect set for `model`, in use only while {@link textToolCalls} is on. */
+	configuredDialect(model: Model): Dialect | undefined {
 		return (
 			(this.#dialectResolver ? this.#dialectResolver(model) : this.#dialect) ??
 			resolveOwnedDialectFromEnv(Bun.env.PI_DIALECT)
@@ -1149,7 +1158,7 @@ export class Agent {
 			thinkingBudgets: this.#thinkingBudgets,
 			maxRetryDelayMs: this.#maxRetryDelayMs,
 			kimiApiFormat: this.#kimiApiFormat,
-			textToolCalls: this.textToolCalls,
+			textToolCalls: this.state.model !== undefined && this.allowsTextToolCalls(this.state.model),
 		};
 	}
 
@@ -1181,12 +1190,15 @@ export class Agent {
 		const wire = this.#wireToolsFor(model);
 		const ownedDialect = wire ? wire.dialect : this.#ownedDialect(model);
 		const toolOptions = this.#toolOptions(ownedDialect);
-		const tools = ownedDialect
+		// Like the main loop: no native tools for a model whose only way to call them is an in-band dialect.
+		const withoutNativeTools =
+			ownedDialect !== undefined || (model.supportsTools === false && this.configuredDialect(model) !== undefined);
+		const tools = withoutNativeTools
 			? []
 			: wire
 				? [...wire.tools]
 				: (normalizeTools(this.#toolsForModel(model), toolOptions) ?? []);
-		const standby = ownedDialect
+		const standby = withoutNativeTools
 			? undefined
 			: wire
 				? [...wire.standby]
@@ -2380,7 +2392,7 @@ export class Agent {
 			},
 			dialect: this.#dialect,
 			getDialect: this.#dialectResolver,
-			textToolCalls: this.textToolCalls,
+			getTextToolCalls: requested => this.allowsTextToolCalls(requested),
 			abortOnFabricatedToolResult: this.#abortOnFabricatedToolResult,
 			beforeToolCall: this.beforeToolCall ? (ctx, signal) => this.beforeToolCall?.(ctx, signal) : undefined,
 			afterToolCall: this.afterToolCall ? (ctx, signal) => this.afterToolCall?.(ctx, signal) : undefined,

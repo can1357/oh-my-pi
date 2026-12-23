@@ -14,6 +14,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { GrepOutputMode } from "@oh-my-pi/pi-natives";
+import * as nativePath from "@oh-my-pi/pi-natives/path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { runGrepCommand } from "../../src/cli/grep-cli";
 import { GrepTool } from "../../src/tools/grep";
@@ -72,6 +73,8 @@ async function expectBothSplits(file: string, expected: { path: string; sel?: st
 async function underWindows(run: () => Promise<void>) {
 	const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
 	Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+	// A POSIX host has no Windows addon to ask what `/tmp` names.
+	spyOn(nativePath, "msysTmpAlias").mockReturnValue(null);
 	try {
 		await run();
 	} finally {
