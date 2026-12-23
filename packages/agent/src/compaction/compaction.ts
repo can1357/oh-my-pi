@@ -23,7 +23,6 @@ import {
 	type SimpleStreamOptions,
 	standardEffort,
 	type Tool,
-	type ToolResultMessage,
 	type Usage,
 	withAuth,
 } from "@oh-my-pi/pi-ai";
@@ -124,13 +123,13 @@ export interface CompactionDetails {
 }
 
 /**
- * Extract file operations from messages and previous compaction entries.
+ * Extract file operations from the first `end` messages and the previous compaction entry.
  */
 function extractFileOperations(
 	messages: AgentMessage[],
+	end: number,
 	entries: SessionEntry[],
 	prevCompactionIndex: number,
-	toolResultsByCallId?: ReadonlyMap<string, ToolResultMessage>,
 ): snapcompact.FileOperations {
 	const fileOps = snapcompact.createFileOps();
 
@@ -142,11 +141,8 @@ function extractFileOperations(
 		}
 	}
 
-	const toolResults = toolResultsByCallId ?? collectToolResultsByCallId(messages);
-	// Extract from tool calls in messages
-	for (const msg of messages) {
-		extractFileOpsFromMessage(msg, fileOps, toolResults);
-	}
+	const toolResults = collectToolResultsByCallId(messages);
+	for (let i = 0; i < end; i++) extractFileOpsFromMessage(messages[i], fileOps, toolResults);
 
 	return fileOps;
 }
@@ -1746,16 +1742,13 @@ function prepareCompactionUnlabeled(
 		recentEntryIds.push(compactionEntries[i].id);
 	}
 
-	const toolResults = collectToolResultsByCallId(compactionMessages);
-	// Extract file operations from messages and previous compaction
-	const fileOps = extractFileOperations(messagesToSummarize, pathEntries, prevCompactionIndex, toolResults);
-
-	// Also extract file ops from turn prefix if splitting
-	if (cutPoint.isSplitTurn) {
-		for (const msg of turnPrefixMessages) {
-			extractFileOpsFromMessage(msg, fileOps, toolResults);
-		}
-	}
+	// Everything before the first kept entry: the messages to summarize, then a split turn's prefix.
+	const fileOps = extractFileOperations(
+		compactionMessages,
+		cutPoint.firstKeptEntryIndex,
+		pathEntries,
+		prevCompactionIndex,
+	);
 
 	return {
 		firstKeptEntryId,

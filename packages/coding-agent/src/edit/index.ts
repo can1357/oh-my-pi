@@ -59,6 +59,7 @@ import {
 	writeFileWithFallback,
 } from "../tools/file-write-fallback";
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
+import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
 import { type EditMode, getPatchInputMode } from "../tools/details/edit";
@@ -268,31 +269,12 @@ function mergeDiagnosticsWithWarnings(
 	};
 }
 
-// Hashline can retain a wrapped section name even after resolving the inner URL.
-function unwrapEditTarget(authored: string): string {
-	return unwrapHashlineHeaderPath(authored.trim()).replace(/^@/, "");
-}
-
-function toPerFileResult(
-	file: EditFileOutcome,
-	mode: EditMode,
-	inputSandboxRoots: readonly string[] | undefined,
-	checkoutNotice?: string,
-): EditToolPerFileResult {
+function toPerFileResult(file: EditFileOutcome, mode: EditMode, checkoutNotice?: string): EditToolPerFileResult {
 	let diagnostics = parseDiagnostics(file.diagnosticsJson);
 	if (mode === "patch" || mode === "apply_patch") {
 		diagnostics = mergeDiagnosticsWithWarnings(diagnostics, file.warnings);
 	}
 	const resultPath = file.moveTo ?? file.path;
-	const meta = outputMeta().diagnostics(diagnostics?.summary ?? "", diagnostics?.messages ?? []);
-	if (
-		inputSandboxRoots &&
-		!extractUriScheme(unwrapEditTarget(file.displayPath)) &&
-		// A move or deletion has already removed the source; its parent may be a symlink.
-		!inputSandboxRoots.some(root => pathIsWithin(root, file.path, { throughMissing: true }))
-	) {
-		meta.sourcePath(file.displayPath);
-	}
 	return {
 		path: resultPath,
 		checkoutNotice,
@@ -306,7 +288,9 @@ function toPerFileResult(
 		newText: file.newText,
 		snapshotsPruned: file.snapshotsPruned || undefined,
 		...(file.rejection ? { rejected: file.rejection } : {}),
-		meta: meta.get(),
+		meta: outputMeta()
+			.diagnostics(diagnostics?.summary ?? "", diagnostics?.messages ?? [])
+			.get(),
 	};
 }
 
@@ -317,12 +301,11 @@ function mutationKey(sourcePath: string, moveTo?: string): string {
 function aggregateDetails(
 	files: readonly EditFileOutcome[],
 	mode: EditMode,
-	inputSandboxRoots: readonly string[] | undefined,
 	checkoutNotices: ReadonlyMap<string, string>,
 ): EditToolDetails | undefined {
 	if (files.length === 0) return undefined;
 	const perFileResults = files.map(file =>
-		toPerFileResult(file, mode, inputSandboxRoots, checkoutNotices.get(mutationKey(file.path, file.moveTo))),
+		toPerFileResult(file, mode, checkoutNotices.get(mutationKey(file.path, file.moveTo))),
 	);
 	const rejections = files.filter(file => file.rejection);
 	const rejected =
@@ -444,6 +427,8 @@ interface OpenEditSession {
 	fetched: Map<string, { url: string; checksum: string }>;
 	/** Remote URLs whose previews were deferred: no mirror existed before the call ran. */
 	deferred: Set<string>;
+	/** Local files this call's internal-URL targets resolved to. */
+	urlFiles: Set<string>;
 }
 
 /** One version of an edit call's arguments, inspected and parsed. */
@@ -488,7 +473,9 @@ function deferredPlaceholder(path: string): PerFileDiffPreview {
 
 /** Whether the authored edit target `authored` names the internal URL `url` as the native engine keys it. */
 function namesUrl(authored: string, url: string): boolean {
-	const normalized = InternalUrlRouter.instance().normalize(unwrapEditTarget(authored));
+	const normalized = InternalUrlRouter.instance().normalize(
+		unwrapHashlineHeaderPath(authored.trim()).replace(/^@/, ""),
+	);
 	const authority = (value: string) => value.indexOf("://") + 3;
 	return (
 		normalized.slice(0, authority(normalized)).toLowerCase() === url.slice(0, authority(url)).toLowerCase() &&
@@ -914,14 +901,8 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			};
 		}
 
-		// Direct calls already name their path, which may differ from the display path (`[a.txt]` vs `a.txt`).
-		// Magic's internal replace calls come from a single input-only request.
-		// The sandbox can move between a streamed preview and execution.
-		const inputSandboxRoots =
-			"input" in params || this.#magic
-				? InternalUrlRouter.instance().sandboxRoots(current.resolveContext)
-				: undefined;
-		const details = aggregateDetails(outcome.files, this.mode, inputSandboxRoots, checkoutNotices);
+		const details = aggregateDetails(outcome.files, this.mode, checkoutNotices);
+		if (details) details.editedPaths = this.#editedPaths(outcome.files, current);
 		// Rejected operations beside applied ones: the result is an error,
 		// though its diff landed.
 		const result: AgentToolResult<EditToolDetails, TInput> = {
@@ -1041,14 +1022,40 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			applying: false,
 			fetched: new Map(),
 			deferred: new Set(),
+			urlFiles: new Set(),
 		};
 		const native = new EditSession(
 			getEditStore(this.session),
 			this.#policy(rawInput, resolveContext),
 			onPreview,
-			(_error, url) => this.#resolveUrl(url, call),
+			async (_error, url) => {
+				const resolution = await this.#resolveUrl(url, call);
+				if (resolution.path !== undefined) call.urlFiles.add(resolution.path);
+				return resolution;
+			},
 		);
 		return Object.assign(call, { native });
+	}
+
+	/**
+	 * The changed files among `files`, as compaction file lists name them ({@link EditToolDetails.editedPaths}): not
+	 * the ones behind internal URLs or in a sandbox, which a snapshot tag or an absolute path reaches too.
+	 */
+	#editedPaths(files: readonly EditFileOutcome[], call: EditCall): string[] {
+		// Read now: a sandbox can move between a streamed preview and execution.
+		const sandboxRoots = InternalUrlRouter.instance().sandboxRoots(call.resolveContext);
+		const listed = (file: string) =>
+			!call.urlFiles.has(file) &&
+			// A move or deletion has already removed the source; its parent may be a symlink.
+			!sandboxRoots.some(root => pathIsWithin(root, file, { throughMissing: true }));
+		const edited: string[] = [];
+		for (const file of files) {
+			// An update without a diff changed nothing: its operations were all rejected or no-ops.
+			if (!file.diff && !file.moveTo && file.op === "update") continue;
+			if (listed(file.path)) edited.push(file.displayPath);
+			if (file.moveTo && listed(file.moveTo)) edited.push(formatPathRelativeToCwd(file.moveTo, this.session.cwd));
+		}
+		return edited;
 	}
 
 	#policy(rawInput: boolean, context: ResolveContext): EditPolicy {

@@ -6,11 +6,9 @@ import type { Message, TextContent, ToolCall, ToolResultMessage } from "@oh-my-p
 import { type Dialect, getDialectDefinition } from "@oh-my-pi/pi-ai/dialect";
 import { escapeHarmonyControlTokens } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
-import { isRecord, prompt, splitPathAndSel, stringifyJson } from "@oh-my-pi/pi-utils";
+import { prompt, splitPathAndSel, stringifyJson } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import type { AgentMessage } from "../types";
-import type { SessionEntry } from "./entries";
-import { getMessageFromEntry } from "./messages";
+import type { AgentMessage, ReadTarget, ToolFileTargets } from "../types";
 import summarizationSystemPrompt from "./prompts/summarization-system.md" with { type: "text" };
 
 /** @deprecated Import these from `@oh-my-pi/snapcompact`. */
@@ -36,101 +34,38 @@ export function incompleteOutputError(prefix: string): string {
 	return `${prefix}: model output ended incomplete (stopReason: length)`;
 }
 
-/**
- * Split a read-tool path into its base path and trailing selector, using the
- * shared `splitPathAndSel` grammar in `@oh-my-pi/pi-utils` so this package
- * peels exactly the selectors the read tool peels. The file-operations list
- * strips selectors via {@link stripReadSelector}, and the supersede-prune pass
- * keys on both parts via `readToolSupersedeKey`.
- */
-export function splitReadSelector(path: string): { path: string; sel?: string } {
-	return splitPathAndSel(path);
+/** The one place a persisted result's untyped `details` are taken for the contract the `read` and `edit` tools fill. */
+function fileTargets(result: ToolResultMessage | undefined): ToolFileTargets | null | undefined {
+	return result?.details as ToolFileTargets | null | undefined;
 }
 
 /**
- * Strip a trailing read-tool selector (`:50-200`, `:raw`, `:1-50:raw`, `:conflicts`, …)
- * so the same file read with different line ranges dedupes to one `<files>` entry
- * and matches its write/edit path when computing Read/Write/RW markers.
+ * The file and selector a `read` call names: what the read tool recorded in {@link ToolFileTargets.readTarget} after
+ * probing for literal filenames, else `path` split by the shared selector grammar.
  */
-export function stripReadSelector(path: string): string {
-	return splitReadSelector(path).path;
+export function resolveReadTarget(path: string, result?: ToolResultMessage): ReadTarget {
+	return fileTargets(result)?.readTarget ?? splitPathAndSel(path);
 }
 
-/**
- * Resolve a `read` call's target file and trailing selector, preferring the
- * target and selector the read tool recorded on `result.details.readTarget`
- * after probing literal filesystem paths (so an existing literal file like
- * `notes:-60` stays `notes:-60` rather than peeling as a range of `notes`).
- * Falls back to {@link splitReadSelector} when no read-time target is present.
- */
-export function resolveReadTarget(
-	path: string,
-	result?: Pick<ToolResultMessage, "details">,
-): { path: string; sel?: string } {
-	const details = result?.details;
-	if (isRecord(details) && isRecord(details.readTarget)) {
-		const targetPath = details.readTarget.path;
-		if (typeof targetPath === "string" && targetPath.length > 0) {
-			const sel = typeof details.readTarget.sel === "string" ? details.readTarget.sel : undefined;
-			return sel !== undefined ? { path: targetPath, sel } : { path: targetPath };
-		}
-	}
-	return splitReadSelector(path);
-}
-
-/** Index `toolResult` messages by `toolCallId` so file-operation extraction can consult read-time targets. */
+/** Index `toolResult` messages by `toolCallId`, for {@link extractFileOpsFromMessage}. */
 export function collectToolResultsByCallId(messages: Iterable<AgentMessage>): Map<string, ToolResultMessage> {
 	const byCallId = new Map<string, ToolResultMessage>();
 	for (const message of messages) {
-		if (message.role === "toolResult" && typeof message.toolCallId === "string") {
-			byCallId.set(message.toolCallId, message);
-		}
+		if (message.role === "toolResult") byCallId.set(message.toolCallId, message);
 	}
 	return byCallId;
 }
 
-/** Index `toolResult` messages in `entries` (from `start` onward) by `toolCallId`. */
-export function collectToolResultsFromEntries(
-	entries: readonly SessionEntry[],
-	start = 0,
-): Map<string, ToolResultMessage> {
-	const byCallId = new Map<string, ToolResultMessage>();
-	for (let i = start; i < entries.length; i++) {
-		const message = getMessageFromEntry(entries[i]);
-		if (message?.role === "toolResult" && typeof message.toolCallId === "string") {
-			byCallId.set(message.toolCallId, message);
-		}
-	}
-	return byCallId;
-}
-
-function addEditSource(file: unknown, fileOps: snapcompact.FileOperations): void {
-	if (!isRecord(file) || file.isError || !isRecord(file.meta)) return;
-	// Rejected updates have no diff. Moves, creates and deletions can land without changing any lines.
-	if (!file.diff && !file.move && file.op !== "create" && file.op !== "delete") return;
-	// toPerFileResult in coding-agent/src/edit/index.ts stores the display path here. sourcePath is the absolute pre-move path.
-	const source = file.meta.source;
-	if (!isRecord(source) || source.type !== "path" || typeof source.value !== "string") return;
-	if (!snapcompact.isUrlSchemePath(source.value)) fileOps.edited.add(source.value);
-}
-
-/** Extract paths from tool calls and applied edits whose calls carry only an input string. */
+/**
+ * Add the files an assistant message's `read`, `write` and `edit` calls touched to `fileOps`. The
+ * {@link ToolFileTargets} on the calls' results in `toolResultsByCallId` win over the arguments; an edit that names
+ * its files only inside a patch has no others. Any other message adds nothing.
+ */
 export function extractFileOpsFromMessage(
 	message: AgentMessage,
 	fileOps: snapcompact.FileOperations,
-	toolResultsByCallId?: ReadonlyMap<string, ToolResultMessage>,
+	toolResultsByCallId: ReadonlyMap<string, ToolResultMessage>,
 ): void {
-	if (message.role === "toolResult" && message.toolName === "edit" && isRecord(message.details)) {
-		// A partial edit reports an error for the call but still returns the diffs that landed.
-		if (message.isError && !message.details.rejected) return;
-		const { perFileResults } = message.details;
-		if (Array.isArray(perFileResults)) {
-			for (const file of perFileResults) addEditSource(file, fileOps);
-		} else {
-			addEditSource(message.details, fileOps);
-		}
-		return;
-	}
 	if (message.role !== "assistant") return;
 	if (!("content" in message) || !Array.isArray(message.content)) return;
 
@@ -142,6 +77,13 @@ export function extractFileOpsFromMessage(
 		const args = block.arguments as Record<string, unknown> | undefined;
 		if (!args) continue;
 
+		const result = "id" in block && typeof block.id === "string" ? toolResultsByCallId.get(block.id) : undefined;
+		const editedPaths = block.name === "edit" ? fileTargets(result)?.editedPaths : undefined;
+		if (editedPaths) {
+			for (const edited of editedPaths) fileOps.edited.add(edited);
+			continue;
+		}
+
 		const path = typeof args.path === "string" ? args.path : undefined;
 		if (!path) continue;
 
@@ -150,12 +92,9 @@ export function extractFileOpsFromMessage(
 		if (snapcompact.isUrlSchemePath(path)) continue;
 
 		switch (block.name) {
-			case "read": {
-				const callId = "id" in block && typeof block.id === "string" ? block.id : undefined;
-				const targetPath = resolveReadTarget(path, callId ? toolResultsByCallId?.get(callId) : undefined).path;
-				if (!snapcompact.isUrlSchemePath(targetPath)) fileOps.read.add(targetPath);
+			case "read":
+				fileOps.read.add(resolveReadTarget(path, result).path);
 				break;
-			}
 			case "write":
 				fileOps.written.add(path);
 				break;

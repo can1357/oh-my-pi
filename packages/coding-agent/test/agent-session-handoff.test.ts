@@ -285,7 +285,7 @@ describe("AgentSession handoff", () => {
 		expect(lastCompaction().details).toEqual({ readFiles: [], modifiedFiles: ["one.txt", "two.txt"] });
 	});
 
-	it("lists a wrapped direct edit path only once in the handoff", async () => {
+	it("lists a wrapped direct edit path once, by its file name, in the handoff", async () => {
 		const tools = fileToolSession(tempDir.path(), Settings.isolated({ "edit.mode": "replace" }));
 		session.agent.setTools([new EditTool(tools, "replace")]);
 		await Bun.write(tempDir.join("one.txt"), "old\n");
@@ -295,10 +295,10 @@ describe("AgentSession handoff", () => {
 		expect(await Bun.file(tempDir.join("one.txt")).text()).toBe("new\n");
 		mockHandoff();
 		await session.compact(undefined, { mode: "handoff" });
-		expect(lastCompaction().details).toEqual({ readFiles: [], modifiedFiles: ["[one.txt]"] });
+		expect(lastCompaction().details).toEqual({ readFiles: [], modifiedFiles: ["one.txt"] });
 	});
 
-	it("records move-only and deleted sources in the handoff even without changed lines", async () => {
+	it("records deleted files and both ends of a move in the handoff even without changed lines", async () => {
 		const tools = fileToolSession(tempDir.path(), Settings.isolated({ "edit.mode": "apply_patch" }));
 		session.agent.setTools([new EditTool(tools, "apply_patch")]);
 		await Bun.write(tempDir.join("old.txt"), "old\n");
@@ -309,7 +309,10 @@ describe("AgentSession handoff", () => {
 		await session.prompt("Move and remove the files");
 		mockHandoff();
 		await session.compact(undefined, { mode: "handoff" });
-		expect(lastCompaction().details).toEqual({ readFiles: [], modifiedFiles: ["obsolete.txt", "old.txt"] });
+		expect(lastCompaction().details).toEqual({
+			readFiles: [],
+			modifiedFiles: ["new.txt", "obsolete.txt", "old.txt"],
+		});
 	});
 
 	it("applies the handoff before the next tool-loop request without losing its result or queued input", async () => {

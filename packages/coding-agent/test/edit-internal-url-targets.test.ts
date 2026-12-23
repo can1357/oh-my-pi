@@ -10,6 +10,7 @@ import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/route
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createFileOps } from "@oh-my-pi/snapcompact";
+import { assistantMessage } from "./helpers/agent-session-setup";
 
 let tmp: TempDir;
 let tmpDir: string;
@@ -54,18 +55,24 @@ async function registerDemoFile(singleSlashAlias?: true) {
 	return { backing, [Symbol.dispose]: () => router.unregister("demo") };
 }
 
-function editedPaths(result: AgentToolResult<unknown>): string[] {
+function editedPaths(result: AgentToolResult<unknown>, args: Record<string, unknown> = { input: "" }): string[] {
 	const files = createFileOps();
 	extractFileOpsFromMessage(
-		{
-			...result,
-			role: "toolResult",
-			toolName: "edit",
-			toolCallId: "edit",
-			isError: result.isError ?? false,
-			timestamp: 0,
-		},
+		assistantMessage([{ type: "toolCall", id: "edit", name: "edit", arguments: args }]),
 		files,
+		new Map([
+			[
+				"edit",
+				{
+					...result,
+					role: "toolResult",
+					toolName: "edit",
+					toolCallId: "edit",
+					isError: result.isError ?? false,
+					timestamp: 0,
+				},
+			],
+		]),
 	);
 	return [...files.edited];
 }
@@ -118,6 +125,26 @@ describe("EditTool internal URL targets", () => {
 		});
 		expect(await fs.exists(target)).toBe(false);
 		expect(editedPaths(result)).toEqual([]);
+	});
+
+	it("lists only the workspace end of a move whose other end an internal URL names", async () => {
+		using demo = await registerDemoFile();
+		await fs.rm(demo.backing);
+		await Bun.write(path.join(tmpDir, "old.md"), "old\n");
+		const result = await new EditTool(createSession(), "apply_patch").execute("move", {
+			input: "*** Begin Patch\n*** Update File: old.md\n*** Move to: demo://n.md\n@@\n-old\n+new\n*** End Patch",
+		});
+		expect(await Bun.file(demo.backing).text()).toBe("new\n");
+		expect(editedPaths(result)).toEqual(["old.md"]);
+	});
+
+	it("keeps a sandbox file edited through a path argument out of the file ledger", async () => {
+		const target = localFile("local://notes.md");
+		await Bun.write(target, "old\n");
+		const args = { path: target, old_string: "old", new_string: "new" };
+		const result = await new EditTool(createSession(), "replace").execute("absolute", args);
+		expect(await Bun.file(target).text()).toBe("new\n");
+		expect(editedPaths(result, args)).toEqual([]);
 	});
 
 	it("edits the single-slash local:/ spelling in the sandbox its read-tier approval describes", async () => {

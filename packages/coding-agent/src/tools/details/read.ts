@@ -1,3 +1,4 @@
+import type { ToolFileTargets } from "@oh-my-pi/pi-agent-core";
 import type { SummaryResult } from "@oh-my-pi/pi-natives";
 import { formatNumberedLine } from "../hashline-format";
 import { parseLineRanges } from "../line-ranges";
@@ -10,7 +11,7 @@ import type { ProcReadDetails } from "./proc-render";
 export type ReadTruncationStats = Omit<TruncationResult, "content">;
 
 /** Display metadata for file and URL reads. */
-export interface ReadToolDetails {
+export interface ReadToolDetails extends Pick<ToolFileTargets, "readTarget"> {
 	kind?: "file" | "url";
 	proc?: ProcReadDetails;
 	cfg?: CfgReadDetails;
@@ -26,12 +27,6 @@ export interface ReadToolDetails {
 	 */
 	mediaPath?: string;
 	suffixResolution?: { from: string; to: string; raw?: boolean };
-	/**
-	 * Filesystem target and selector resolved at read time (after literal-path
-	 * probing), used by compaction file lists and stale-read supersession so an
-	 * existing literal filename like `notes:-60` stays distinct from `notes`.
-	 */
-	readTarget?: { path: string; sel?: string };
 	/** Raw source output keeps descriptive diagnostics in details, not in the body. */
 	raw?: boolean;
 	url?: string;

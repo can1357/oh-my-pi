@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { extractFileOpsFromMessage, stripReadSelector } from "../src/compaction/utils";
+import { extractFileOpsFromMessage } from "../src/compaction/utils";
 import { createAssistantMessage } from "./helpers";
 
 const call = (name: string, path: string) => ({
@@ -14,11 +14,11 @@ const call = (name: string, path: string) => ({
 /** Extracts file ops from one assistant message issuing `calls` ([tool, path] pairs). */
 function fileListsOf(...calls: [string, string][]) {
 	const fileOps = snapcompact.createFileOps();
-	extractFileOpsFromMessage(createAssistantMessage(calls.map(([name, path]) => call(name, path))), fileOps);
+	extractFileOpsFromMessage(createAssistantMessage(calls.map(([name, path]) => call(name, path))), fileOps, new Map());
 	return { fileOps, ...snapcompact.computeFileLists(fileOps) };
 }
 
-describe("stripReadSelector", () => {
+describe("extractFileOpsFromMessage", () => {
 	it.each([
 		...[
 			"50",
@@ -42,15 +42,11 @@ describe("stripReadSelector", () => {
 		// Archive members keep their path; only the trailing selector goes.
 		["archive.zip:dir/file.ts:50-60", "archive.zip:dir/file.ts"],
 		// Non-selector colons stay.
-		...["archive.zip:dir/file.ts", "db.sqlite:users", "local://ctx.md", "https://example.com/page", "src/foo.ts"].map(
-			path => [path, path],
-		),
-	])("%s → %s", (input, expected) => {
-		expect(stripReadSelector(input)).toBe(expected);
+		...["archive.zip:dir/file.ts", "db.sqlite:users", "src/foo.ts"].map(path => [path, path]),
+	])("lists a read of %s as %s", (input, expected) => {
+		expect(fileListsOf(["read", input]).readFiles).toEqual([expected]);
 	});
-});
 
-describe("extractFileOpsFromMessage", () => {
 	it("dedupes the same file read through different selectors to one entry", () => {
 		const { fileOps } = fileListsOf(
 			["read", "docs/compaction.md:100-170:raw"],

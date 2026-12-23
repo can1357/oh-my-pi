@@ -5,7 +5,15 @@
  * a summary of the branch being left so context isn't lost.
  */
 
-import type { Api, ApiKey, AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	ApiKey,
+	AssistantMessage,
+	Context,
+	Model,
+	SimpleStreamOptions,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
@@ -25,7 +33,6 @@ import branchSummaryPrompt from "./prompts/branch-summary.md" with { type: "text
 import branchSummaryPreamble from "./prompts/branch-summary-preamble.md" with { type: "text" };
 import {
 	addSummaryFileOps,
-	collectToolResultsFromEntries,
 	extractFileOpsFromMessage,
 	incompleteOutputError,
 	SUMMARIZATION_SYSTEM_PROMPT,
@@ -213,7 +220,7 @@ function estimateBranchSummaryTokens(message: AgentMessage, tokenizer: Tokenizer
  * This ensures we keep the most recent context when the branch is too long.
  *
  * Also collects file operations from:
- * - Tool calls and edit results
+ * - Tool calls, resolved through their results
  * - Existing branch_summary entries' details (for cumulative tracking)
  *
  * @param entries - Entries in chronological order
@@ -226,6 +233,7 @@ export function prepareBranchEntries(
 ): BranchPreparation {
 	const messages: AgentMessage[] = [];
 	const fileOps = snapcompact.createFileOps();
+	const toolResults = new Map<string, ToolResultMessage>();
 	let totalTokens = 0;
 
 	// First pass: collect file ops from ALL entries (even if they don't fit in token budget)
@@ -234,10 +242,11 @@ export function prepareBranchEntries(
 	for (const entry of entries) {
 		if (entry.type === "branch_summary" && !entry.fromExtension && entry.details) {
 			addSummaryFileOps(fileOps, entry.details as BranchSummaryDetails);
+		} else if (entry.type === "message" && entry.message.role === "toolResult") {
+			toolResults.set(entry.message.toolCallId, entry.message);
 		}
 	}
 
-	const toolResults = collectToolResultsFromEntries(entries);
 	// Second pass: walk from newest to oldest, adding messages until token budget
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];

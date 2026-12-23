@@ -8,6 +8,7 @@ import type {
 	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
+	ReadTarget,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
 import { completeSimple, type ImageContent, type TextContent, type UserContentBlock } from "@oh-my-pi/pi-ai";
@@ -2684,7 +2685,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		readPath: string,
 		options: FilesystemReadOptions,
 	): Promise<AgentToolResult<ReadToolDetails>> {
-		const media: { path?: string; readTarget?: { path: string; sel?: string } } = {};
+		const media: { path?: string; readTarget?: ReadTarget } = {};
 		const result = await this.#readFilesystemPipeline(readPath, options, media);
 		const suffixResolution = result.details?.suffixResolution;
 		let readTarget =
@@ -2697,10 +2698,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						? `${suffixResolution.to}${readTarget.path.slice(suffixResolution.from.length)}`
 						: readTarget.path;
 			if (resolvedBase !== readTarget.path) {
-				readTarget = {
-					path: resolvedBase,
-					...(readTarget.sel !== undefined ? { sel: readTarget.sel } : {}),
-				};
+				readTarget = { ...readTarget, path: resolvedBase };
 			}
 		}
 		const includeMedia = media.path !== undefined && !result.isError;
@@ -2719,7 +2717,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	async #readFilesystemPipeline(
 		readPath: string,
 		options: FilesystemReadOptions,
-		media: { path?: string; readTarget?: { path: string; sel?: string } },
+		media: { path?: string; readTarget?: ReadTarget },
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		const { located, questionPath, signal, toolContext, plainWindow } = options;
 		let { question } = options;
