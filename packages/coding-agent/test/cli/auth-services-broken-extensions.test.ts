@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AuthStorage, completeSimple, getOAuthProviders } from "@oh-my-pi/pi-ai";
+import { AuthStorage, getOAuthProviders } from "@oh-my-pi/pi-ai";
 import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { getProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
@@ -163,35 +163,26 @@ test.each([
 		"acme-invalid",
 		`${ACME}, models: [{ id: "chat", contextPromotionTarget: 5 }]`,
 	],
+	["a compaction model that is null", "acme-invalid", `${ACME}, models: [{ id: "chat", compactionModel: null }]`],
+	[
+		"a promotion target that is null",
+		"acme-invalid",
+		`${ACME}, models: [{ id: "chat", contextPromotionTarget: null }]`,
+	],
 	["thinking that is null", "acme-invalid", `${ACME}, models: [{ id: "chat", thinking: null }]`],
 	["a provider baseUrl that is no string", "anthropic", `baseUrl: 5`],
-])("the gateway serves the rest beside a provider with %s, and a session rejects it", async (_label, name, fields) => {
+])("the gateway serves the rest beside a provider with %s", async (_label, name, fields) => {
 	const config = `{ ${fields}, stream: () => { throw new Error("the skipped provider served a request"); } }`;
 	const invalid = await writeExtension(dir.join("invalid.ts"), name, config);
 	const valid = await writeExtension(dir.join("valid.ts"), PROVIDER, VALID_CONFIG);
-	const storage = await AuthStorage.create(":memory:");
-	const providerModels = (registry: ModelRegistry) => registry.getAll().filter(model => model.provider === name);
 	try {
 		const models = await gatewayModels([invalid, valid]);
 		expect(models).toContain(MODEL);
 		expect(models.filter(model => model.startsWith("acme-invalid/"))).toEqual([]);
 		expect(getProviderHooks(name)).toBeUndefined();
-
-		const settings = Settings.isolated();
-		const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
-		const before = providerModels(registry).map(model => model.id);
-		await expect(
-			loadCliExtensionProviders(registry, settings, getProjectDir(), {
-				additionalExtensionPaths: [invalid],
-				disableExtensionDiscovery: true,
-				discoverModels: false,
-			}),
-		).rejects.toThrow();
-		expect(providerModels(registry).map(model => model.id)).toEqual(before);
 	} finally {
 		setProviderHooks(name, undefined);
 		setRuntimeProviderRule(name, undefined);
-		storage.close();
 	}
 });
 
@@ -309,29 +300,26 @@ test.each([
 	expect(await brokerLogins([extension])).toContain(PROVIDER);
 });
 
-test("a session calls a custom stream handler for a model whose baseUrl is false", async () => {
+test("a session registers a provider whose rule both services skip", async () => {
+	const extension = await writeExtension(dir.join("rule.ts"), "anthropic", `{ ${BAD_PRICES}, ${LOGIN("Rule")} }`);
+	const names = () => getOAuthProviders().map(provider => provider.name);
 	const storage = await AuthStorage.create(":memory:");
 	try {
-		const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true });
-		const extension = await writeExtension(
-			dir.join("custom-api.ts"),
-			PROVIDER,
-			`{ baseUrl: "https://acme.example/v1", apiKey: "k", api: "acme-api", streamSimple: () => { throw new Error("handler called"); }, models: [{ id: "chat", baseUrl: false }] }`,
-		);
-		await loadCliExtensionProviders(registry, Settings.isolated(), getProjectDir(), {
+		await brokerLogins([extension]);
+		await gatewayModels([extension]);
+		expect(names()).not.toContain("Rule");
+
+		const settings = Settings.isolated();
+		const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+		await loadCliExtensionProviders(registry, settings, getProjectDir(), {
 			additionalExtensionPaths: [extension],
 			disableExtensionDiscovery: true,
 			discoverModels: false,
 		});
-		const model = registry.find(PROVIDER, "chat");
-		if (!model) throw new Error("the model did not load");
-		const context = { messages: [{ role: "user" as const, content: "hi", timestamp: 0 }] };
-		const outcome = await completeSimple(model, context, { apiKey: "k" }).then(
-			message => message.errorMessage,
-			(error: Error) => error.message,
-		);
-		expect(outcome).toContain("handler called");
+		expect(names()).toContain("Rule");
 	} finally {
+		setRuntimeProviderRule("anthropic", undefined);
+		unregisterOAuthProvider("anthropic");
 		storage.close();
 	}
 });

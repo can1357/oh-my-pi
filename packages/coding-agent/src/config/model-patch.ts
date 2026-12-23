@@ -286,7 +286,8 @@ export interface ModelPatch {
 type ModelTransportPolicy = "merge" | "replace";
 export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: ModelTransportPolicy): Model<Api> {
 	const result = { ...base };
-	if (patch.name !== undefined) result.name = patch.name;
+	// Untyped extensions may pass a null name, which counts as omitted.
+	if (patch.name != null) result.name = patch.name;
 	if (patch.api !== undefined) result.api = patch.api;
 	if (patch.kind !== undefined) {
 		result.kind = patch.kind;
@@ -364,14 +365,11 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	const built = buildModel({ ...toModelSpec(result), compat } as ModelSpec<Api>);
 	// A patch offering persistent must keep the catalog's result: it supplies
 	// the Codex wire mapping and removes the mode on unsupported transports.
-	// Sparse metadata without a ladder (`{ mode: "effort" }`) owns nothing: the build inferred one, as for a new model.
-	const efforts: unknown = patch.thinking?.efforts;
 	if (
-		patch.thinking !== undefined &&
-		Array.isArray(efforts) &&
-		efforts.length > 0 &&
+		// Without efforts (`{ mode: "effort" }`) it owns nothing: the build inferred them.
+		patch.thinking?.efforts &&
 		built.thinking !== undefined &&
-		!efforts.includes(Effort.Persistent)
+		!patch.thinking.efforts.includes(Effort.Persistent)
 	) {
 		// Config-authored capability metadata owns the explicit surface; build
 		// first so non-reasoning and wire-disabled models still suppress it.

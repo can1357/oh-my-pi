@@ -78,6 +78,7 @@ import type { EffectiveExtensionRoots } from "./capability/types";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
+import { createProviderCheck } from "./config/provider-check";
 import {
 	disabledProviderIds,
 	formatModelString,
@@ -1399,7 +1400,8 @@ type CliExtensionProviderOptions = ExtensionDiscoveryOptions & {
  * `refreshRuntimeProviders` so dynamically-discovered models exist before
  * selectors are resolved, unless `discoverModels: false` (e.g. `omp usage`,
  * which needs only registered usage providers). A provider the registry rejects
- * fails the load, unless `skipInvalid` is set: then it is skipped with a warning.
+ * fails the load, unless `skipInvalid` is set: then a provider that is invalid or whose models cannot be built is
+ * skipped with a warning before any of it registers.
  */
 export async function loadCliExtensionProviders(
 	modelRegistry: ModelRegistry,
@@ -1412,8 +1414,10 @@ export async function loadCliExtensionProviders(
 	const activeSources = extensionsResult.extensions.map(extension => extension.path);
 	modelRegistry.syncExtensionSources(activeSources);
 	modelRegistry.clearSourceRegistrations(new Set(activeSources));
+	const checkProvider = options.skipInvalid ? createProviderCheck() : undefined;
 	for (const { name, config, sourceId } of extensionsResult.runtime.pendingProviderRegistrations) {
 		try {
+			checkProvider?.(name, config, sourceId);
 			modelRegistry.registerProvider(name, config, sourceId);
 		} catch (error) {
 			if (!options.skipInvalid) throw error;

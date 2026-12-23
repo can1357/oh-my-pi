@@ -27,10 +27,6 @@ export type ProviderValidationMode = "models-config" | "runtime-register";
 
 export interface ProviderValidationModel {
 	id: string;
-	name?: string;
-	baseUrl?: string;
-	contextPromotionTarget?: string;
-	compactionModel?: string;
 	api?: Api;
 	kind?: ModelKind;
 	contextWindow?: number;
@@ -186,9 +182,6 @@ export function validateProviderConfiguration(
 ): void {
 	// The order main has always used, so a caller with several errors sees the same first one.
 	validateEndpointType(providerName, config);
-	// An empty baseUrl of any type counts as none; any other non-string breaks each read of the catalog.
-	if (mode === "runtime-register")
-		validateOptionalString(`Provider ${providerName}`, "baseUrl", config.baseUrl || undefined);
 	if (config.models.length === 0) validateProviderHasSettings(providerName, config, mode);
 	else validateDeclaredModelsRoute(providerName, config, mode);
 	validateDiscoveryApi(providerName, config, mode);
@@ -281,11 +274,6 @@ function checkKind(providerName: string, subject: string, kind: ModelKind, api: 
 	);
 }
 
-/** Extensions may be untyped, unlike models.yml, whose schema already checked these fields. */
-function validateOptionalString(owner: string, field: string, value: unknown): void {
-	if (value !== undefined && typeof value !== "string") throw new Error(`${owner}: "${field}" must be a string`);
-}
-
 function validateDeclaredModel(
 	providerName: string,
 	config: ProviderValidationConfig,
@@ -302,15 +290,6 @@ function validateDeclaredModel(
 	}
 	if (!modelDef.id) {
 		throw new Error(`Provider ${providerName}: model missing "id"`);
-	}
-	if (mode === "runtime-register") {
-		const owner = `Provider ${providerName}, model ${modelDef.id}`;
-		validateOptionalString(owner, "id", modelDef.id);
-		// A null name falls back like an omitted one; the selectors below have no fallback.
-		validateOptionalString(owner, "name", modelDef.name ?? undefined);
-		validateOptionalString(owner, "baseUrl", modelDef.baseUrl || undefined);
-		validateOptionalString(owner, "contextPromotionTarget", modelDef.contextPromotionTarget);
-		validateOptionalString(owner, "compactionModel", modelDef.compactionModel);
 	}
 	const api = modelDef.api ?? providerApi;
 	if (modelDef.kind !== undefined && api !== undefined) {
