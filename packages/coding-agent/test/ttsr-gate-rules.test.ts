@@ -30,6 +30,7 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { type GateVerdict, type GuardJudge, ToolGuard } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import * as grammars from "@oh-my-pi/pi-coding-agent/utils/grammars";
+import * as natives from "@oh-my-pi/pi-natives";
 import { assistant, fakeJudge, judgedRule, setup } from "./helpers/ttsr-judged-rules";
 
 const DELETES = "Does the command delete files outside the project?";
@@ -799,6 +800,45 @@ describe("TTSR gate rules", () => {
 			{ covered: true },
 		]);
 		expect(AbortSignal.timeout).toHaveBeenCalledWith(50);
+	});
+
+	it.each([
+		{ failure: "cannot be installed", installed: false, error: "the lua grammar is not installed" },
+		{ failure: "cannot be loaded", installed: true, error: "the lua grammar is invalid: truncated module" },
+	])(
+		"[gate-55] leaves a rule whose grammar $failure to its judge, then to onJudgeError",
+		async ({ installed, error }) => {
+			vi.spyOn(grammars, "ensureGrammar").mockResolvedValue(installed);
+			vi.spyOn(natives, "astMatch").mockRejectedValue(new Error(error));
+			const write = { ...bash, name: "write", approval: "write" } as AgentTool;
+			const call = { tool: write, args: { path: "/work/a.lua", content: "dropAll()" }, toolCallId: "call-1" };
+			const fields = { scope: ["tool:write"], astCondition: ["dropAll()"] };
+			const verdict = (judge: Judge, onJudgeError: "block" | "allow") =>
+				setup(
+					[gateRule("no-drop", { ...fields, onJudgeError })],
+					judge,
+					Settings.isolated(),
+				).coordinator.gateToolCall(call);
+
+			const refused = { covered: true, refusal: expect.stringContaining("no-drop guidance") };
+			expect(await verdict(failingJudge, "block")).toEqual(refused);
+			expect(await verdict(failingJudge, "allow")).toEqual({ covered: true });
+			expect(await verdict(fakeJudge({ [DELETES]: 0.9 }).judge, "allow")).toEqual(refused);
+			expect(await verdict(fakeJudge({ [DELETES]: 0 }).judge, "block")).toEqual({ covered: true });
+		},
+	);
+
+	it("[gate-56] does not cover a file in a language astCondition cannot match", async () => {
+		const write = { ...bash, name: "write", approval: "write" } as AgentTool;
+		const rule = gateRule("no-drop", {
+			scope: ["tool:write"],
+			astCondition: ["dropAll()"],
+			onJudgeError: "block",
+		});
+		const { coordinator } = setup([rule], failingJudge, Settings.isolated());
+		const args = { path: "/work/a.txt", content: "dropAll()" };
+
+		expect(await coordinator.gateToolCall({ tool: write, args, toolCallId: "call-1" })).toEqual({ covered: false });
 	});
 
 	it("[gate-30] scopes a file:// edit target by the path the editor writes", async () => {

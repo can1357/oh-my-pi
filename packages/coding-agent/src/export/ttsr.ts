@@ -13,7 +13,7 @@
  */
 import * as path from "node:path";
 import type { Judge, JudgeOptions, NoulQuestion } from "@oh-my-pi/pi-ai";
-import { AstMatchStrictness, astMatch, truncateToTokens } from "@oh-my-pi/pi-natives";
+import { AstMatchStrictness, astMatch, truncateToTokens, wasmGrammarFor } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { countCapturingGroups, type LinearRegExp, type RegexStream } from "@oh-my-pi/pi-utils/regex";
 import { compileRuleCondition, type Rule } from "../capability/rule";
@@ -76,7 +76,8 @@ export interface JudgedCandidate {
 export interface GateCandidate extends JudgedCandidate {
 	/**
 	 * Set while only the rule's `astCondition` can tell whether it covers the call. Never rejects, but
-	 * can take minutes to settle when the language's grammar is downloaded first.
+	 * can take minutes to settle when the language's grammar is downloaded first. True as well when that
+	 * grammar cannot be installed or loaded: the rule may cover the call, so it is not dropped.
 	 */
 	astMatch?: Promise<boolean>;
 }
@@ -1012,7 +1013,16 @@ export class TtsrManager {
 		return matches;
 	}
 
-	async #astConditionsMatch(patterns: string[], source: string, lang: string): Promise<boolean> {
+	/**
+	 * Whether any of `patterns` matches `source`. `withoutGrammar` is the answer when the on-demand
+	 * grammar of `lang` cannot be installed or loaded; an unsupported language never matches.
+	 */
+	async #astConditionsMatch(
+		patterns: string[],
+		source: string,
+		lang: string,
+		withoutGrammar = false,
+	): Promise<boolean> {
 		try {
 			await ensureGrammar({ lang });
 			const result = await astMatch({
@@ -1024,12 +1034,13 @@ export class TtsrManager {
 			});
 			return result.totalMatches > 0;
 		} catch (error) {
-			logger.warn("TTSR ast match failed, treating as no match", {
+			const matched = withoutGrammar && wasmGrammarFor({ lang }) !== null;
+			logger.warn(`TTSR ast match failed, treating as ${matched ? "a possible" : "no"} match`, {
 				patterns,
 				lang,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			return false;
+			return matched;
 		}
 	}
 
@@ -1124,7 +1135,10 @@ export class TtsrManager {
 		return candidates;
 	}
 
-	/** Whether `content` passes the entry's prefilter; a promise when only its `astCondition` can tell. */
+	/**
+	 * Whether `content` passes the entry's prefilter; a promise when only its `astCondition` can tell.
+	 * A gate rule also passes when the grammar its `astCondition` needs is unavailable.
+	 */
 	#passesPrefilter(entry: TtsrEntry, content: string, context: TtsrMatchContext): boolean | Promise<boolean> {
 		if (entry.conditions.length === 0 && entry.astConditions.length === 0) {
 			return true;
@@ -1139,7 +1153,7 @@ export class TtsrManager {
 		}
 		const lang = context.source === "tool" ? this.#deriveLang(context.filePaths) : undefined;
 		if (lang === undefined || entry.astConditions.length === 0) return false;
-		return this.#astConditionsMatch(entry.astConditions, content, lang);
+		return this.#astConditionsMatch(entry.astConditions, content, lang, entry.gate);
 	}
 
 	/**
