@@ -54,7 +54,7 @@ import {
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { setTransports as setLoggerTransports } from "@oh-my-pi/pi-utils/logger";
 import { $ } from "bun";
-import { createProviderCheck } from "../config/provider-check";
+import { usableProviderRegistrations } from "../config/provider-trial";
 import type { Settings } from "../config/settings";
 import { loadSessionExtensions } from "../extensibility/extensions/session-discovery";
 import { refreshManagedMcpOAuthCredential } from "../mcp/oauth-credentials";
@@ -168,16 +168,18 @@ export async function loadBrokerExtensionProviders(
 		settings,
 		new EventBus(),
 	);
-	const checkProvider = createProviderCheck();
-	for (const { name, config, sourceId } of runtime.pendingProviderRegistrations) {
-		try {
-			const takeover = checkProvider(name, config, sourceId);
-			if (takeover) storage?.usage.removeProvider(name);
-			if (config.oauth) registerOAuthProvider({ ...config.oauth, id: name, sourceId });
-			if (config.usage) storage?.usage.setProvider(name, config.usage, config.apiKey);
-		} catch (error) {
-			logger.warn("Skipping invalid extension provider", { provider: name, path: sourceId, error: String(error) });
+	const sources = new Map<string, string>();
+	for (const { name, config, sourceId } of await usableProviderRegistrations(
+		runtime.pendingProviderRegistrations,
+		settings,
+	)) {
+		const previous = sources.get(name);
+		sources.set(name, sourceId);
+		if (previous !== undefined && previous !== sourceId) {
+			storage?.usage.removeProvider(name);
 		}
+		if (config.oauth) registerOAuthProvider({ ...config.oauth, id: name, sourceId });
+		if (config.usage) storage?.usage.setProvider(name, config.usage, config.apiKey);
 	}
 }
 

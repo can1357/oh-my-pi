@@ -78,7 +78,7 @@ import type { EffectiveExtensionRoots } from "./capability/types";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
-import { createProviderCheck } from "./config/provider-check";
+import { usableProviderRegistrations } from "./config/provider-trial";
 import {
 	disabledProviderIds,
 	formatModelString,
@@ -1414,19 +1414,10 @@ export async function loadCliExtensionProviders(
 	const activeSources = extensionsResult.extensions.map(extension => extension.path);
 	modelRegistry.syncExtensionSources(activeSources);
 	modelRegistry.clearSourceRegistrations(new Set(activeSources));
-	const checkProvider = options.skipInvalid ? createProviderCheck() : undefined;
-	for (const { name, config, sourceId } of extensionsResult.runtime.pendingProviderRegistrations) {
-		try {
-			checkProvider?.(name, config, sourceId);
-			modelRegistry.registerProvider(name, config, sourceId);
-		} catch (error) {
-			if (!options.skipInvalid) throw error;
-			logger.warn("Skipping invalid extension provider", {
-				provider: name,
-				path: sourceId,
-				error: String(error),
-			});
-		}
+	const pending = extensionsResult.runtime.pendingProviderRegistrations;
+	const registrations = options.skipInvalid ? await usableProviderRegistrations(pending, settings) : pending;
+	for (const { name, config, sourceId } of registrations) {
+		modelRegistry.registerProvider(name, config, sourceId);
 	}
 	extensionsResult.runtime.pendingProviderRegistrations = [];
 	if (options.discoverModels !== false) await modelRegistry.refreshRuntimeProviders();

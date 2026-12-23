@@ -6,7 +6,7 @@ import { AuthStorage, getOAuthProviders } from "@oh-my-pi/pi-ai";
 import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { getProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
-import { getAgentDir, getPluginsDir, getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getPluginsDir, getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { __resetDirsFromEnvForTests } from "@oh-my-pi/pi-utils/dirs";
 import { runAuthBrokerCommand } from "../../src/cli/auth-broker-cli";
 import { gatewayRoutableModels } from "../../src/cli/auth-gateway-cli";
@@ -172,6 +172,12 @@ test.each([
 	],
 	["thinking that is null", "acme-invalid", `${ACME}, models: [{ id: "chat", thinking: null }]`],
 	["a provider baseUrl that is no string", "anthropic", `baseUrl: 5`],
+	["a false baseUrl over a bundled provider", "openrouter", `baseUrl: false, headers: { "x-team": "a" }`],
+	[
+		"a model pair whose input is no list",
+		"acme-invalid",
+		`${ACME}, models: [{ id: "chat", input: { text: true } }, { id: "chat-thinking", input: { text: true } }]`,
+	],
 ])("the gateway serves the rest beside a provider with %s", async (_label, name, fields) => {
 	const config = `{ ${fields}, stream: () => { throw new Error("the skipped provider served a request"); } }`;
 	const invalid = await writeExtension(dir.join("invalid.ts"), name, config);
@@ -364,6 +370,25 @@ test("a session registers a provider whose rule both services skip", async () =>
 		setRuntimeProviderRule("anthropic", undefined);
 		unregisterOAuthProvider("anthropic");
 		storage.close();
+	}
+});
+
+test.each([
+	["null", "null"],
+	["no list of disabled plugins", `{ "disabled": true }`],
+])("both auth services ignore project plugin overrides that hold %s", async (_label, overrides) => {
+	await installGoodAndBad();
+	await writeExtension(path.join(getPluginsDir(), "node_modules", "bad", "ext.ts"), "acme-other", VALID_CONFIG);
+	const project = getProjectDir();
+	try {
+		setProjectDir(dir.path());
+		await Bun.write(dir.join(".omp", "plugin-overrides.json"), overrides);
+		clearClaudePluginRootsCache();
+		expect(await brokerLogins()).toContain(PROVIDER);
+		expect(await gatewayModels()).toContain(MODEL);
+	} finally {
+		setProjectDir(project);
+		unregisterOAuthProvider("acme-other");
 	}
 });
 

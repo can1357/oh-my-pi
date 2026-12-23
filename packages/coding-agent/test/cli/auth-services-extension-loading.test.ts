@@ -168,3 +168,29 @@ test("the broker drops an extension's usage hook when another extension takes ov
 		storage.close();
 	}
 });
+
+test("the gateway serves the rest beside a provider that lists a model it cannot build", async () => {
+	using dir = TempDir.createSync("omp-gateway-listing-");
+	const listing = dir.join("listing.ts");
+	const input = "input: { text: true }";
+	await Bun.write(
+		listing,
+		`export default pi => pi.registerProvider("acme-listing", {
+	baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "k",
+	models: [{ id: "chat", ${input} }],
+	fetchDynamicModels: async () => [{ id: "chat-thinking", ${input} }],
+});\n`,
+	);
+	const valid = await writeProviderExtension(dir);
+	const storage = await AuthStorage.create(":memory:");
+	try {
+		const flags = { extensions: [listing, valid], noExtensions: true };
+		const registry = await createGatewayModelRegistry(storage, Settings.isolated(), flags);
+		await registry.refresh("online");
+		const served = gatewayRoutableModels(registry);
+		expect(served.some(model => model.provider === PROVIDER)).toBe(true);
+		expect(served.filter(model => model.provider === "acme-listing").map(model => model.id)).toEqual(["chat"]);
+	} finally {
+		storage.close();
+	}
+});

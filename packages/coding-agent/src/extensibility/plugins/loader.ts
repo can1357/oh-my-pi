@@ -67,10 +67,13 @@ async function loadRuntimeConfig(home?: string): Promise<PluginRuntimeConfig> {
 /**
  * Load project-local plugin overrides (checks .omp and .pi directories).
  */
-async function loadProjectOverrides(cwd: string): Promise<ProjectPluginOverrides> {
+async function loadProjectOverrides(cwd: string, skipInvalid = false): Promise<ProjectPluginOverrides> {
 	for (const overridesPath of getConfigDirPaths("plugin-overrides.json", { user: false, cwd })) {
 		try {
-			return await Bun.file(overridesPath).json();
+			const overrides: ProjectPluginOverrides = await Bun.file(overridesPath).json();
+			// Read as collectPluginsAtRoot does, so a file of the wrong shape is ignored like a malformed one.
+			if (skipInvalid) overrides.disabled?.includes("");
+			return overrides;
 		} catch (err) {
 			if (isEnoent(err)) continue;
 			// Malformed or unreadable overrides would otherwise silently act
@@ -287,7 +290,7 @@ async function loadEnabledPlugins(
 	home: string | undefined,
 	skipInvalid: boolean,
 ): Promise<ScopedInstalledPlugin[]> {
-	const projectOverrides = await loadProjectOverrides(cwd);
+	const projectOverrides = await loadProjectOverrides(cwd, skipInvalid);
 
 	const userRoot = getPluginsDir(home);
 	const userPlugins = await collectPluginsAtRoot(userRoot, projectOverrides, "user", skipInvalid);
