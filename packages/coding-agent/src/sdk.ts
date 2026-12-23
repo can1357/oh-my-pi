@@ -3354,7 +3354,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			nativeJudgeAbsence.revision === settings.revision &&
 			nativeJudgeAbsence.generation === authStorage.credentials.generation;
 		if (!stillRulesOutNativeJudge()) await hydrateFullStartupModelCaches();
-		if (!options.modelRegistry) modelRegistry.refreshInBackground();
 		// Auto-find normally reads the ordered, cross-provider judge chain.
 		// A negative proof makes that read unnecessary, not a later roster fixup.
 		await logger.time(
@@ -3708,6 +3707,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// cache that `omp models find` uses before the online refresh continues in
 		// the background.
 		await modelRegistry.refreshRuntimeProviders("offline");
+		// Not before the registrations: an extension may set how a built-in provider's login refreshes.
+		if (!options.modelRegistry) modelRegistry.refreshInBackground();
 		// Online runtime discovery must not steal the event loop from the first UI
 		// frame. Explicit deferred model selectors still start it immediately
 		// because they await it below; normal UI startup receives a one-shot

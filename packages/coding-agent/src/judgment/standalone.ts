@@ -28,8 +28,8 @@ export async function openStandaloneJudge(cwd: string, purpose: string): Promise
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	try {
 		const registry = new ModelRegistry(authStorage);
+		await loadCliExtensionProviders(registry, settings, cwd, { discoverModels: false });
 		await registry.refresh();
-		await loadCliExtensionProviders(registry, settings, cwd);
 		const deps: JudgeDeps = {
 			settings,
 			registry,

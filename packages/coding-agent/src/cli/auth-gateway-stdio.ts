@@ -98,8 +98,8 @@ export async function runAuthGatewayStdio(): Promise<void> {
 	const settings = await Settings.init({ cwd });
 	const storage = await discoverAuthStorage(undefined, { settings });
 	const registry = new ModelRegistry(storage);
+	await loadCliExtensionProviders(registry, settings, cwd, { discoverModels: false });
 	await registry.refresh();
-	await loadCliExtensionProviders(registry, settings, cwd);
 
 	// Candidates are routed by their exact `provider/id[@upstream]`, so the
 	// router only ever resolves a model this process picked for the request.

@@ -87,6 +87,7 @@ import { injectOmpExtensionCliRoots } from "./discovery/omp-extension-roots";
 import { aggregateExtensionFlags } from "./extensibility/extensions/flags";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
 import {
+	type ExtensionDiscoveryOptions,
 	loadSessionExtensions,
 	loadTrustedSessionExtensions,
 	resolveTrustedExtensionPaths,
@@ -551,7 +552,7 @@ export interface AcpSessionFactoryOptions {
  * with one naming zero or several providers, the launch is refused, so no workspace can claim the key.
  */
 async function resolveAcpApiKeyProvider(
-	parsed: Pick<Args, "model" | "models" | "thinking">,
+	parsed: Args,
 	modelRegistry: ModelRegistry,
 	settings: Settings,
 	hydrateModelCaches: HydrateStartupModelCaches,
@@ -561,7 +562,9 @@ async function resolveAcpApiKeyProvider(
 	applyStartupScopedModels(
 		keyTarget,
 		parsed,
-		await resolveScopedModels(parsed, modelRegistry, settings, hydrateModelCaches),
+		await resolveScopedModels(parsed, modelRegistry, settings, hydrateModelCaches, () =>
+			registerOnUseLogins(launchExtensionSources(parsed), parsed, modelRegistry, settings, getProjectDir()),
+		),
 		settings,
 		false,
 	);
@@ -622,6 +625,7 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 				args.modelRegistry,
 				nextSettings,
 				hydrateStartupModelCaches,
+				() => registerOnUseLogins(args.baseOptions, args.parsedArgs, args.modelRegistry, nextSettings, cwd),
 			);
 			applyStartupScopedModels(nextOptions, args.parsedArgs, scope, nextSettings, false);
 		}
@@ -1187,6 +1191,7 @@ export async function resolveScopedModels(
 	modelRegistry: Pick<ModelRegistry, "getAvailable" | "getDiscoverableProviders" | "refresh">,
 	activeSettings: Settings,
 	hydrateModelCaches?: HydrateStartupModelCaches,
+	beforeRefresh?: () => Promise<void>,
 ): Promise<ScopedModel[]> {
 	const modelPatterns = parsed.models ?? cfgEnabledModels.get(activeSettings);
 	if (!modelPatterns || modelPatterns.length === 0) return [];
@@ -1194,8 +1199,57 @@ export async function resolveScopedModels(
 	const preferences = getModelMatchPreferences(activeSettings);
 	const scopedModels = await resolveModelScope(modelPatterns, modelRegistry, preferences, activeSettings);
 	if (scopedModels.length > 0 || modelRegistry.getDiscoverableProviders().length === 0) return scopedModels;
+	await beforeRefresh?.();
 	await modelRegistry.refresh("online-if-uncached");
 	return await resolveModelScope(modelPatterns, modelRegistry, preferences, activeSettings);
+}
+
+/** The extension sources a launch's flags select. */
+function launchExtensionSources(parsed: Args): ExtensionDiscoveryOptions {
+	// Trusted extension paths are an exact allowlist for extension modules.
+	if (parsed.trustedExtensions?.length) {
+		return {
+			disableExtensionDiscovery: true,
+			additionalExtensionPaths: resolveTrustedExtensionPaths(parsed.trustedExtensions),
+		};
+	}
+	const explicit = [...(parsed.extensions ?? []), ...(parsed.hooks ?? [])];
+	return {
+		...(explicit.length > 0 ? { additionalExtensionPaths: explicit } : {}),
+		// `--no-tools` runs no discovered extension factories either.
+		...(parsed.noExtensions || parsed.noTools ? { disableExtensionDiscovery: true } : {}),
+	};
+}
+
+/**
+ * Registers the logins that extensions make refresh only on use, ahead of a catalog refresh that would refresh their
+ * expired accounts. The session loads the extensions again and reports a broken one, so this runs only with an expired
+ * login stored.
+ */
+async function registerOnUseLogins(
+	sources: ExtensionDiscoveryOptions,
+	{ trustedExtensions }: Pick<Args, "trustedExtensions">,
+	modelRegistry: ModelRegistry,
+	settings: Settings,
+	cwd: string,
+): Promise<void> {
+	const now = Date.now();
+	const stored = modelRegistry.authStorage.credentials.list();
+	if (!stored.some(({ credential }) => credential.type === "oauth" && credential.expires <= now)) return;
+	const { runtime } = trustedExtensions?.length
+		? await loadTrustedSessionExtensions(sources, cwd, new EventBus())
+		: await loadSessionExtensions(sources, cwd, settings, new EventBus());
+	for (const { name, config, sourceId } of runtime.pendingProviderRegistrations) {
+		if (!config?.oauth?.refreshOnUseOnly) continue;
+		try {
+			modelRegistry.registerProvider(name, config, sourceId);
+		} catch (error) {
+			logger.debug("extension login not registered before the catalog refresh", {
+				provider: name,
+				error: String(error),
+			});
+		}
+	}
 }
 
 function resolveScope(
@@ -1761,7 +1815,6 @@ export async function buildSessionOptions(
 		// Auto-QA; subagents inherit it), so extension factories do not run either.
 		options.toolNames = parsed.tools && parsed.tools.length > 0 ? parsed.tools : [];
 		options.restrictToolNames = true;
-		options.disableExtensionDiscovery = true;
 	} else if (parsed.tools) {
 		options.toolNames = parsed.tools;
 	}
@@ -1780,16 +1833,7 @@ export async function buildSessionOptions(
 	if (parsed.noRules) options.rules = [];
 	if (parsed.noContextFiles) options.noContextFiles = true;
 
-	// Trusted extension paths are an exact allowlist for extension modules.
-	if (parsed.trustedExtensions && parsed.trustedExtensions.length > 0) {
-		options.disableExtensionDiscovery = true;
-		options.additionalExtensionPaths = resolveTrustedExtensionPaths(parsed.trustedExtensions);
-	} else {
-		const cliExtensionPaths = [...(parsed.extensions ?? []), ...(parsed.hooks ?? [])];
-		if (cliExtensionPaths.length > 0) options.additionalExtensionPaths = cliExtensionPaths;
-		if (parsed.noExtensions) options.disableExtensionDiscovery = true;
-	}
-	return options;
+	return Object.assign(options, launchExtensionSources(parsed));
 }
 
 export interface RunRootCommandDependencies {
@@ -2023,7 +2067,15 @@ export async function runRootCommand(
 		const resolveStartupScopedModels = () =>
 			mode === "acp" && parsedArgs.models === undefined
 				? Promise.resolve([])
-				: resolveScopedModels(parsedArgs, modelRegistry, settingsInstance, hydrateLaunchModelCaches);
+				: resolveScopedModels(parsedArgs, modelRegistry, settingsInstance, hydrateLaunchModelCaches, () =>
+						registerOnUseLogins(
+							launchExtensionSources(parsedArgs),
+							parsedArgs,
+							modelRegistry,
+							settingsInstance,
+							getProjectDir(),
+						),
+					);
 		let scopedModels = await logger.time("resolveModelScope", resolveStartupScopedModels);
 
 		normalizeContinueSessionArgs(parsedArgs, rawArgs);
