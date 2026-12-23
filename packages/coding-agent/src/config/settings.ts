@@ -1376,6 +1376,11 @@ export class Settings {
 		return value !== undefined && value !== null;
 	}
 
+	/** What the user's global config sets `setting` to, whatever other layers say. `null` counts as unset. */
+	globalValue(setting: AnySetting): unknown {
+		return getByPath(this.#global, setting.segments) ?? this.#parent?.globalValue(setting);
+	}
+
 	/**
 	 * Instance and own layer supplying the configured value of `setting` (ignoring env).
 	 * Returns `undefined` when unset or merged to `null`.
@@ -2188,6 +2193,16 @@ export class Settings {
 
 	getAgentDir(): string {
 		return this.#agentDir;
+	}
+
+	/** Whether this instance exists only in memory (`Settings.isolated`, overlays, projections). */
+	get isInMemory(): boolean {
+		return this.#configPath === null;
+	}
+
+	/** Whether this instance persists global state to disk (`false` for in-memory and read-only loads). */
+	get isPersisted(): boolean {
+		return this.#persist;
 	}
 
 	/** Resolved absolute paths of the config overlays supplied to this instance. */
