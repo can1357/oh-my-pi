@@ -443,6 +443,8 @@ def _symbol_candidates(bv, symbols):
             if s.type == SymbolType.ImportedFunctionSymbol
             and (f := bv.get_function_at(s.address)) is not None and f.name == name
         }
+        # An ARM PLT entry can follow a Thumb veneer of the same name, which only forwards to it.
+        entries -= {ea for ea in entries if not entries.isdisjoint(bv.get_function_at(ea).callee_addresses)}
         if entries:
             candidates.update(entries)
         else:
@@ -452,7 +454,9 @@ def _symbol_candidates(bv, symbols):
 
 
 def _symbol_address(bv, name):
-    symbols = bv.get_symbols_by_name(name)
+    # The DWARF importer also names the unmapped addresses a position-independent file's globals had
+    # before relocation.
+    symbols = [s for s in bv.get_symbols_by_name(name) if bv.is_valid_offset(s.address)]
     if len(symbols) == 1:
         return symbols[0].address
     if symbols:
@@ -884,7 +888,7 @@ def _parse_type(bv, decl):
 
 
 def set_type(t, decl):
-    """Apply a C prototype at a function start or a data type outside code."""
+    """Apply a C prototype at a function start or external symbol, or a data type outside code."""
     bv = _bv()
     ea = resolve(t)
     f = _edit_function(bv, ea)
@@ -898,11 +902,28 @@ def set_type(t, decl):
         _wait_analysis(bv)
         return {"ea": _hex(ea), "type": _prototype(f)}
     if ty.type_class == TypeClass.FunctionTypeClass:
-        raise ValueError(f"{_hex(ea)} is not a function start; use a data type or function pointer")
+        # An object file or kernel module calls the external symbol itself: its prototype types the calls.
+        symbol = bv.get_symbol_at(ea)
+        if symbol is None or symbol.type != SymbolType.ExternalSymbol:
+            raise ValueError(f"{_hex(ea)} is not a function start; use a data type or function pointer")
     if bv.define_user_data_var(ea, ty) is None:
         raise ValueError(f"cannot apply type at 0x{ea:x}")
     _wait_analysis(bv)
     return {"ea": _hex(ea), "type": str(ty)}
+
+
+def _is_data(bv, ea):
+    """Whether the file or analysis identifies ea as data, not merely as code nobody has claimed."""
+    # Taking an address leaves a `void` variable there, on code as on data.
+    var = bv.get_data_var_at(ea)
+    if var is not None and var.type.type_class != TypeClass.VoidTypeClass:
+        return True
+    # `rename` adds user symbols, so code can be named before its function exists.
+    if {s.type for s in bv.get_symbols(ea, 1) if s.auto} == {SymbolType.DataSymbol}:
+        return True
+    # Printable instruction bytes count as strings (`AWAVAUATUSH` is six pushes), but end without a NUL.
+    text = bv.get_string_at(ea)
+    return text is not None and not any(bv.read(text.start + text.length, 1))
 
 
 def make_function(t, force=False):
@@ -921,8 +942,7 @@ def make_function(t, force=False):
                 f"{_hex(ea)} is inside {owner.name} (start {_hex(owner.start)}); "
                 "use force only to intentionally split the function"
             )
-        if (not bv.is_offset_executable(ea) or not bv.is_offset_code_semantics(ea)
-                or bv.get_data_var_at(ea) is not None or bv.get_string_at(ea) is not None):
+        if not bv.is_offset_executable(ea) or not bv.is_offset_code_semantics(ea) or _is_data(bv, ea):
             raise ValueError(
                 f"{_hex(ea)} is data or non-executable; use force only to intentionally treat it as code"
             )

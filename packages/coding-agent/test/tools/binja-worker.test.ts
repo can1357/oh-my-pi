@@ -55,6 +55,8 @@ const isRoot = process.getuid?.() === 0;
 /** Builds the shared-library fixture; the import test is skipped without it. */
 const cc = Bun.which("cc");
 const cxx = Bun.which("c++");
+/** Its Thumb code reaches imports through veneers; the test that needs one is skipped without it. */
+const armCc = Bun.which("arm-linux-gnueabihf-gcc");
 
 interface ExecResult {
 	output: string;
@@ -536,6 +538,116 @@ make_function(start)['ea'] == hex(start) and bv.get_function_at(start).start == 
 			);
 			expect(restored.error).toBeNull();
 			expect(restored.value).toBe("True");
+			await finish(worker);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.skipIf(!cc || process.arch !== "x64")(
+		"creates functions on code that merely resembles data, and still refuses tables and text in code",
+		async () => {
+			if (!cc) throw new Error("no C compiler on PATH");
+			const src = tmp.join("src");
+			await Bun.write(
+				path.join(src, "mixed.c"),
+				`int main(void) { return 0; }
+__asm__(".text\\n.type saves, @function\\nsaves:\\n"
+	"push %r15\\n push %r14\\n push %r13\\n push %r12\\n push %rbp\\n push %rbx\\n sub $24, %rsp\\n"
+	"add $24, %rsp\\n pop %rbx\\n pop %rbp\\n pop %r12\\n pop %r13\\n pop %r14\\n pop %r15\\n ret\\n"
+	".size saves, .-saves\\n"
+	".balign 16\\n.type table, @object\\ntable: .long 0x11223344, 0x55667788\\n.size table, .-table\\n"
+	"note: .asciz \\"text in code\\"\\n");
+`,
+			);
+			await $`${cc} -O0 -o mixed mixed.c`.cwd(src).quiet();
+			const { worker } = await store(path.join(src, "mixed"));
+			// The six pushes are the printable bytes `AWAVAUATUSH`, and an address taken elsewhere leaves a
+			// `void` variable. Neither makes it data.
+			const setup = await exec(
+				worker,
+				`f = func('saves')
+start = f.start
+bv.remove_user_function(f)
+wait_analysis()
+bv.define_data_var(start, binaryninja.Type.void())
+assert bv.get_function_at(start) is None and bv.get_string_at(start).value == 'AWAVAUATUSH'
+print(hex(start), hex(resolve('table')), hex(resolve('note') + 5))`,
+			);
+			expect(setup.error).toBeNull();
+			const [code, table, text] = setup.output.trim().split(" ");
+			for (const target of [table, text]) {
+				await expect(worker.request("make_function", { target })).rejects.toThrow(/data.*force/);
+			}
+			expect(await worker.request("make_function", { target: code })).toEqual({ ea: code, name: "saves" });
+			// Naming code before creating it does not turn it into data.
+			const named = await exec(
+				worker,
+				`bv.remove_user_function(bv.get_function_at(start))
+wait_analysis()
+for symbol in bv.get_symbols(start, 1):
+    bv.undefine_auto_symbol(symbol)
+rename(start, 'omp_handler')
+make_function('omp_handler')['ea'] == hex(start) and bv.get_function_at(start) is not None`,
+			);
+			expect(named).toMatchObject({ error: null, value: "True" });
+			await finish(worker);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.skipIf(!cc)(
+		"types an object file's external function so its callers use the prototype",
+		async () => {
+			if (!cc) throw new Error("no C compiler on PATH");
+			const src = tmp.join("src");
+			await Bun.write(path.join(src, "unit.c"), "int remote(int);\nint caller(int n) { return remote(n) + 1; }\n");
+			await $`${cc} -O1 -c unit.c`.cwd(src).quiet();
+			const { worker } = await store(path.join(src, "unit.o"));
+			await worker.request("set_type", { target: "remote", decl: "int remote(int first, char *second, int third)" });
+			expect(await view(worker, "pseudocode", "caller")).toMatch(/remote\([^,()]+, [^,()]+, [^,()]+\)/);
+			await finish(worker);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.skipIf(!cc)(
+		"resolves the globals of a position-independent debug build to their mapped addresses",
+		async () => {
+			if (!cc) throw new Error("no C compiler on PATH");
+			const src = tmp.join("src");
+			await Bun.write(
+				path.join(src, "debug.c"),
+				"int tally = 7;\nint bump(int n) { return tally += n; }\nint main(void) { return bump(1); }\n",
+			);
+			await $`${cc} -g -O0 -fPIE -pie -o debug debug.c`.cwd(src).quiet();
+			const { worker } = await store(path.join(src, "debug"));
+			// The DWARF importer also names the address `tally` had before relocation.
+			expect(await view(worker, "xrefs", "tally")).toMatch(/ in bump$/m);
+			expect((await exec(worker, "bv.read(resolve('tally'), 1)")).value).toBe("b'\\x07'");
+			await finish(worker);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.skipIf(!armCc)(
+		"treats an ARM import and the Thumb veneer in front of its PLT entry as one name",
+		async () => {
+			if (!armCc) throw new Error("no ARM compiler on PATH");
+			const src = tmp.join("src");
+			await Bun.write(
+				path.join(src, "thumb.c"),
+				`#include <stdlib.h>
+void *grab(int n) { void *p = malloc(n); if (!p) abort(); return p; }
+void drop(void *p) { free(p); }
+int main(void) { drop(grab(4)); free(grab(8)); return 0; }
+`,
+			);
+			await $`${armCc} -O2 -mthumb -fno-inline -o thumb thumb.c`.cwd(src).quiet();
+			const { worker } = await store(path.join(src, "thumb"));
+			// `drop` tail-calls `free`, which only the veneer allows from Thumb; `main` calls the entry itself.
+			const refs = await view(worker, "xrefs", "free");
+			expect(refs).toMatch(/ in drop$/m);
+			expect(refs).toMatch(/ in main$/m);
 			await finish(worker);
 		},
 		TEST_TIMEOUT_MS,
