@@ -257,17 +257,37 @@ function lostPrompts(db: Database, readable: HistoryRow[], saved: HistoryRow[]):
 			listings.push(Map.groupBy(rows, row => row.id));
 		} catch {}
 	}
-	return missing.flatMap(row => {
-		if (!listings.every(ids => ids.has(row.id))) return [];
-		const listed = listings.flatMap(ids => ids.get(row.id) ?? []);
-		if (!listed.some(entry => entry.prompt === row.prompt)) return [];
-		const times = listed.flatMap(entry => (typeof entry.created_at === "number" ? entry.created_at : []));
-		const time = times.length > 0 ? Math.max(...times) : row.created_at;
+	const recovered: HistoryRow[] = [];
+	for (const row of missing) {
+		let promptMatches = false;
+		let time = -Infinity;
+		let inAll = true;
+		for (const ids of listings) {
+			const entries = ids.get(row.id);
+			if (!entries) {
+				inAll = false;
+				break;
+			}
+			for (const entry of entries) {
+				if (entry.prompt === row.prompt) promptMatches = true;
+				if (typeof entry.created_at === "number" && entry.created_at > time) time = entry.created_at;
+			}
+		}
+		if (!inAll || !promptMatches) continue;
+		const resolvedTime = time === -Infinity ? row.created_at : time;
 		// A row over about 4000 bytes continues on other pages, where its project and session can be mixed up too.
-		const long = Buffer.byteLength(`${row.prompt}${row.cwd}${row.session_id}`) > 4000;
-		if (time === row.created_at && !long) return row;
-		return { ...row, created_at: time, cwd: null, session_id: null };
-	});
+		const long =
+			Buffer.byteLength(row.prompt) +
+				(row.cwd ? Buffer.byteLength(row.cwd) : 0) +
+				(row.session_id ? Buffer.byteLength(row.session_id) : 0) >
+			4000;
+		recovered.push(
+			resolvedTime === row.created_at && !long
+				? row
+				: { ...row, created_at: resolvedTime, cwd: null, session_id: null },
+		);
+	}
+	return recovered;
 }
 
 /**
