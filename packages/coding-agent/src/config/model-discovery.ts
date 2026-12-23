@@ -12,6 +12,7 @@ import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
 import { hasModelScopedEffortLadder, resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import type { OpenAICompatibleModelRecord } from "@oh-my-pi/pi-catalog/discovery/openai-compatible";
 import {
 	getBundledModelReferenceIndex,
 	inheritReferenceThinking,
@@ -33,6 +34,7 @@ import {
 	type AdvertisedReasoning,
 	withAdvertisedEfforts,
 } from "@oh-my-pi/pi-catalog/provider-models/advertised-reasoning";
+import { mapOpenzooModelRecords } from "@oh-my-pi/pi-catalog/provider-models/openzoo";
 import {
 	type KindApiKind,
 	type ModelKind,
@@ -43,6 +45,7 @@ import {
 import { Effort, STANDARD_EFFORTS, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { ollamaJudgeSpec } from "@oh-my-pi/pi-catalog/provider-models/ollama";
 import { parseServiceTierIds } from "@oh-my-pi/pi-catalog/utils";
+import { resolveOpenzooBaseUrl } from "@oh-my-pi/pi-catalog/wire/openzoo";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ProviderDiscovery } from "./models-config-schema";
 import { resolveProviderEndpointType } from "./provider-endpoint-type";
@@ -608,9 +611,56 @@ export function discoverModelsByProviderType(
 			return discoverLiteLLMModels(providerConfig, ctx);
 		case "openrouter":
 			return discoverOpenRouterModels(providerConfig, ctx);
+		case "openzoo":
+			return discoverOpenzooModels(providerConfig, ctx);
 		case "apple-foundation-models":
 			return discoverAppleFoundationModels(providerConfig);
 	}
+}
+
+/**
+ * Discovers the live `/v1/models` roster from a local or tunneled OpenZoo
+ * proxy using the shared catalog mapper. Loopback endpoints keep the tight
+ * local-engine timeout so an absent proxy never stalls startup; remote tunnel
+ * endpoints get the remote budget and surface HTTP 401/403 via
+ * {@link DiscoveryHttpError}.
+ */
+async function discoverOpenzooModels(
+	providerConfig: DiscoveryProviderConfig,
+	ctx: DiscoveryContext,
+): Promise<Model<Api>[]> {
+	const baseUrl = resolveOpenzooBaseUrl(providerConfig.baseUrl);
+	const modelsUrl = `${baseUrl}/models`;
+	const baseHeaders: Record<string, string> = { ...providerConfig.headers };
+	const timeoutMs = discoveryProbeTimeoutMs(baseUrl, 250, providerConfig.discovery.timeoutMs);
+	const payload = await withBearerKey(
+		await ctx.getBearerApiKeyResolver(providerConfig.provider),
+		baseHeaders,
+		headers => fetchLocalDiscoveryJson(ctx, modelsUrl, headers, timeoutMs),
+	);
+	const raw = requireLocalRoster(payload, "data", modelsUrl);
+	const entries = raw.filter(
+		(item): item is OpenAICompatibleModelRecord =>
+			isRecord(item) && typeof item.id === "string" && item.id.length > 0,
+	);
+	const specs = mapOpenzooModelRecords(entries, {
+		baseUrl,
+		provider: providerConfig.provider,
+		references: getBundledModelReferenceIndex(),
+	});
+	const models: Model<Api>[] = [];
+	for (const spec of specs) {
+		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
+			buildProviderModel(providerConfig, {
+				...spec,
+				api: providerConfig.api,
+				provider: providerConfig.provider,
+				headers: providerConfig.headers,
+			}),
+		);
+		if (model) models.push(model);
+	}
+	return models;
 }
 
 /**

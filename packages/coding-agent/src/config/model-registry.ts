@@ -98,6 +98,7 @@ import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-refere
 import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import { apiServesKind, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
+import { resolveOpenzooBaseUrl } from "@oh-my-pi/pi-catalog/wire/openzoo";
 import { STENCIL_PROVIDER, stencilCloudOriginOverride } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { groupModelCandidates, resolveProviderModelReference } from "../config/model-resolver";
@@ -3169,6 +3170,19 @@ export class ModelRegistry {
 			this.#implicitLocalProviders.add("lm-studio");
 			if (Bun.env.LM_STUDIO_BASE_URL) this.#implicitProviderEndpointEnv.set("lm-studio", "LM_STUDIO_BASE_URL");
 		}
+		if (!configuredProviders.has("openzoo") && !disabledProviders.has("openzoo")) {
+			const openzooEnvBaseUrl = Bun.env.OPENZOO_BASE_URL?.trim();
+			this.#discoverableProviders.push({
+				provider: "openzoo",
+				api: "openai-completions",
+				baseUrl: resolveOpenzooBaseUrl(),
+				discovery: { type: "openzoo" },
+				optional: !openzooEnvBaseUrl,
+			});
+			this.#keylessProviders.add("openzoo");
+			this.#implicitLocalProviders.add("openzoo");
+			if (openzooEnvBaseUrl) this.#implicitProviderEndpointEnv.set("openzoo", "OPENZOO_BASE_URL");
+		}
 	}
 
 	#loadCustomModels(): CustomModelsResult {
@@ -3910,6 +3924,11 @@ export class ModelRegistry {
 			// splits off as above.
 			return `${providerConfig.provider}:lm-studio-${reasoning}context-v2`;
 		}
+		if (providerConfig.discovery.type === "openzoo") {
+			return providerConfig.provider === "openzoo"
+				? resolveModelCacheProviderId("openzoo", { baseUrl: providerConfig.baseUrl })
+				: `${providerConfig.provider}:openzoo-models-v1:${Bun.hash(resolveOpenzooBaseUrl(providerConfig.baseUrl)).toString(36)}`;
+		}
 		if (providerConfig.discovery.type === "litellm") {
 			// rich-v11 invalidates rows that borrowed another provider's
 			// reasoning-effort pin, and `/v1/models` fallback rows cached before a
@@ -3978,7 +3997,10 @@ export class ModelRegistry {
 		const discoveryType = providerConfig.discovery.type;
 		const optionalLocal =
 			providerConfig.optional &&
-			(discoveryType === "ollama" || discoveryType === "llama.cpp" || discoveryType === "lm-studio");
+			(discoveryType === "ollama" ||
+				discoveryType === "llama.cpp" ||
+				discoveryType === "lm-studio" ||
+				discoveryType === "openzoo");
 		let finishLocalProbe: ((cooldownMs: number) => void) | undefined;
 		let skipLocalProbe = false;
 		if (optionalLocal && willFetch) {
