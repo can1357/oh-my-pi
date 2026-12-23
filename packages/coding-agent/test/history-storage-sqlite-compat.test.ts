@@ -540,6 +540,27 @@ function failMainFileCopy(dbPath: string): void {
 	});
 }
 
+it("keeps prompts across a restart when omp quits after a repair that could not copy the store", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-damage-quit-");
+	const dbPath = tempDir.join("history.db");
+	const storage = await openWithDamagedLog(dbPath);
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	failMainFileCopy(dbPath);
+	try {
+		await storage.add("gamma prompt while the disk is full", "/project", "session-b");
+	} finally {
+		vi.restoreAllMocks();
+	}
+	expect(failures).toHaveLength(1);
+
+	HistoryStorage.close();
+	const reopened = HistoryStorage.open(dbPath);
+	expect(reopened.search("alpha", 100)).toHaveLength(30);
+	await reopened.add("delta prompt after the restart", "/project", "session-c");
+	expect(reopened.search("delta", 10)).toHaveLength(1);
+});
+
 it("keeps prompts when a store with a damaged write-ahead log is copied but cannot be moved aside", async () => {
 	tempDir = TempDir.createSync("omp-history-wal-damage-held-");
 	const dbPath = tempDir.join("history.db");

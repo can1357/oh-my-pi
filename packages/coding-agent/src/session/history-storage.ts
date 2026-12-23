@@ -5,6 +5,7 @@ import {
 	AsyncDrain,
 	checkpointWal,
 	getHistoryDbPath,
+	holdSqliteCheckpoint,
 	isSqliteCorruptionError,
 	logger,
 	openSqliteDatabaseSync,
@@ -240,6 +241,8 @@ export class HistoryStorage {
 	readonly #dbPath: string;
 	/** Whether `#db` and `#stmts` are open; false after a repair that could not reattach to any store. */
 	#connected = false;
+	/** Whether `#db` is on a store found damaged and not repaired since; its log must not be checkpointed. */
+	#damaged = false;
 	/** The file `#db` was opened on; another process's quarantine replaces the file behind `#dbPath`. */
 	#identity: SqliteFileIdentity = undefined;
 
@@ -257,6 +260,7 @@ export class HistoryStorage {
 
 	/** Initializes the schema on the current connection and prepares this store's statements on it. */
 	#attach(): HistoryStatements {
+		this.#damaged = false;
 		this.#identity = sqliteFileIdentity(this.#dbPath);
 		// One-shot statements go through the query cache, which close() finalizes; a
 		// stray prepare() would turn close() into a zombie that keeps the files open.
@@ -361,7 +365,10 @@ ON CONFLICT(prompt) DO UPDATE SET
 		return { result, backupPath };
 	}
 
-	/** Writes queued prompts, checkpoints and closes the process-wide database, and permits reopening it. */
+	/**
+	 * Writes queued prompts, checkpoints and closes the process-wide database, and permits reopening it.
+	 * A damaged store that could not be repaired is closed without a checkpoint.
+	 */
 	static close(): void {
 		const instance = HistoryStorage.#instance;
 		HistoryStorage.#instance = undefined;
@@ -376,6 +383,20 @@ ON CONFLICT(prompt) DO UPDATE SET
 		// in process.on("exit").
 		void this.#drain.flush();
 		if (!this.#connected) return;
+		if (this.#damaged) {
+			// Only the log may be damaged: the next open drops its bad frames and reads history.db as it is.
+			const hold = holdSqliteCheckpoint(this.#dbPath);
+			// Without the hold, closing the last connection would checkpoint the damage: leave it open. Bun
+			// still closes it at process exit, so this protects history.db only until then.
+			if (!hold) return;
+			try {
+				this.#closeConnection();
+				closeSessionIndex();
+			} finally {
+				hold.close();
+			}
+			return;
+		}
 		checkpointWal(this.#db);
 		this.#closeConnection();
 	}
@@ -475,6 +496,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 			// A repair that failed before copying the store leaves this connection open: closing it could
 			// checkpoint the damaged log over history.db, and the next write repairs from both files.
 			if (!this.#connected) this.#reopenUnrepaired();
+			this.#damaged = true;
 			return error;
 		} finally {
 			unregisterRelease();
@@ -572,6 +594,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 			}
 		} catch (error) {
 			if (!isSqliteCorruptionError(error)) throw error;
+			this.#damaged = true;
 			logger.warn("HistoryStorage delete skipped: the store is damaged", { id, error: String(error) });
 		}
 	}
