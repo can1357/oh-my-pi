@@ -1207,11 +1207,16 @@ impl Driver {
 		self.host.finish_unit_capture().await;
 		// A job that ended awaiting its output's flush to the run is reaped
 		// now, not published as a job this run left running: a step without
-		// budget runs nothing, but reaps.
-		match self.step(Budget { max_ops: 0, max_ns: u64::MAX }) {
-			Step::Done { run, status } => self.on_done(run, status),
-			Step::Call { id, call } => self.on_call(id, call),
-			_ => {},
+		// budget runs nothing, but reaps. The first may only ask for the flush.
+		for _ in 0..2 {
+			match self.step(Budget { max_ops: 0, max_ns: u64::MAX }) {
+				Step::Done { run, status } => self.on_done(run, status),
+				Step::Call { id, call } => self.on_call(id, call),
+				_ => {},
+			}
+			if !self.host.flush_ended_units().await {
+				break;
+			}
 		}
 		let cancelled = applied > 0 || cancel.get() > 0;
 		let units = if cancelled {
@@ -1611,6 +1616,41 @@ mod tests {
 			let lines = streams.read_lines(stream.id, 1, 10, false, 128).unwrap();
 			assert_eq!(lines.lines, ["new"]);
 		}
+	}
+
+	/// A job, or one nested in it, that outlives the run that started it has
+	/// all its output readable once it settles.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn settled_job_output_is_complete_after_its_run_ended() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut s = session();
+		let u = s.units();
+		let rx = listener(&u);
+		let start = Instant::now();
+		for round in 0..100 {
+			let gate = dir.path().join(round.to_string());
+			let wait = format!("until [[ -e '{}' ]]; do sleep 0.001; done", gate.display());
+			let result =
+				capture(&mut s, observed(format!("({wait}; (seq 1 300) & seq 1 300; wait) &"))).await;
+			assert_eq!(result.outcome.units.len(), 1, "round {round}");
+			std::fs::write(&gate, []).unwrap();
+			let job = result.outcome.units[0].token;
+			loop {
+				let (token, ..) = settled(&rx).await;
+				let lines = u
+					.streams(token)
+					.unwrap()
+					.read_lines(0, 1, 1, true, 256)
+					.unwrap();
+				assert_eq!((lines.total, lines.lines), (300, vec!["300".to_owned()]), "round {round}");
+				u.release(token);
+				if token == job {
+					break;
+				}
+			}
+		}
+		// A flush whose wake is lost waits out `MAX_PARK`, a second each round.
+		assert!(start.elapsed() < MAX_PARK * 50, "settling stalled");
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
