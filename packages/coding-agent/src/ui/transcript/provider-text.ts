@@ -1,4 +1,4 @@
-import type { RichText } from "@oh-my-pi/pi-wire";
+import type { RichText, TspMarkdownProps } from "@oh-my-pi/pi-wire";
 import {
 	richTextFromProviderText,
 	richTextToMarkdownView,
@@ -43,6 +43,16 @@ export function providerTextView(
 	return rich === text
 		? undefined
 		: richTextToMarkdownView(rich, { hovercard: atom => buildAtomHovercard(atom, { resolver }) });
+}
+
+/** `md` props of settled or `streaming` text: its secrets and session atoms as chips, the rest as written. */
+export function providerMarkdown(
+	text: string,
+	obfuscator?: SecretObfuscator,
+	streaming?: boolean,
+): Pick<TspMarkdownProps, "text" | "marks"> {
+	const view = providerTextView(text, obfuscator, streaming);
+	return view ? { text: view.text, marks: view.marks } : { text };
 }
 
 /** Plain display labels for code, summaries and copy; never decrypt a placeholder. */

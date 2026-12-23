@@ -15,7 +15,9 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { compactionLabel, compactionSummaryLabel } from "../../../session/compaction/labels";
+import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import { cardExpansion } from "../expansion";
+import { providerDisplayText, providerMarkdown } from "../provider-text";
 import { Notice } from "./notices";
 
 /** What a summary divider shows in a text terminal. */
@@ -25,7 +27,7 @@ export interface SummaryTerm {
 	readonly label: string;
 	/** A warning glyph ends the label. */
 	readonly warning?: boolean;
-	/** The expanded detail, as Markdown. */
+	/** The expanded detail, as Markdown, its secrets as their labels. */
 	readonly detail: string;
 }
 
@@ -90,6 +92,7 @@ export function CompactionSummaryBlock(props: {
 	frameCount?: number;
 	expanded: Reactive<boolean>;
 	onToggle?: (expanded: boolean) => void;
+	obfuscator?: () => SecretObfuscator | undefined;
 }): JSXNode {
 	const message = props.message;
 	const name = computed(() => compactionSummaryLabel(message, currentTheme().symbols));
@@ -123,12 +126,12 @@ export function CompactionSummaryBlock(props: {
 			term={() => ({
 				label: name() + tokenSuffix,
 				warning: !!message.warning,
-				detail: compactionDetail(message, frames),
+				detail: providerDisplayText(compactionDetail(message, frames), props.obfuscator?.()),
 			})}
 		>
 			<text propKey="caption" role="omp.compaction.caption" spans={[{ t: caption, s: "dim" }]} />
 			{message.warning && <Notice tone="warning" nodeKey="warning" message={message.warning} />}
-			<md propKey="summary" text={message.summary} />
+			<md propKey="summary" {...providerMarkdown(message.summary, props.obfuscator?.())} />
 		</SummaryDivider>
 	);
 }
@@ -154,8 +157,10 @@ export function HandoffSummaryBlock(props: {
 	content: string | readonly { readonly type: string; readonly text?: string }[];
 	expanded: Reactive<boolean>;
 	onToggle?: (expanded: boolean) => void;
+	obfuscator?: () => SecretObfuscator | undefined;
 }): JSXNode {
 	const detail = `**Handoff context**\n\n${handoffDocument(contentText(props.content)) || "_No handoff content._"}`;
+	const shown = providerMarkdown(detail, props.obfuscator?.());
 	const label = computed(() => compactionLabel("handoff", "done", currentTheme().symbols));
 	return (
 		<SummaryDivider
@@ -163,9 +168,9 @@ export function HandoffSummaryBlock(props: {
 			head={() => [{ t: label(), s: "muted" }]}
 			expanded={props.expanded}
 			onToggle={props.onToggle}
-			term={() => ({ label: label(), detail })}
+			term={() => ({ label: label(), detail: shown.text ?? "" })}
 		>
-			<md text={detail} />
+			<md {...shown} />
 		</SummaryDivider>
 	);
 }
@@ -174,15 +179,20 @@ export function HandoffSummaryBlock(props: {
  * The shared `context` of the `task` call that spawned a subagent, opening the
  * subagent's view: only its system prompt carries it, so its transcript can't.
  */
-export function SharedContextBlock(props: { context: string; expanded: Reactive<boolean> }): JSXNode {
+export function SharedContextBlock(props: {
+	context: string;
+	expanded: Reactive<boolean>;
+	obfuscator?: () => SecretObfuscator | undefined;
+}): JSXNode {
+	const shown = providerMarkdown(props.context, props.obfuscator?.());
 	return (
 		<SummaryDivider
 			role="omp.task.context"
 			head={[{ t: "Shared context", s: "muted" }]}
 			expanded={props.expanded}
-			term={{ glyph: "icon.context", label: "shared context", detail: props.context }}
+			term={{ glyph: "icon.context", label: "shared context", detail: shown.text ?? "" }}
 		>
-			<md text={props.context} />
+			<md {...shown} />
 		</SummaryDivider>
 	);
 }
@@ -192,17 +202,18 @@ export function BranchSummaryBlock(props: {
 	summary: string;
 	expanded: Reactive<boolean>;
 	onToggle?: (expanded: boolean) => void;
+	obfuscator?: () => SecretObfuscator | undefined;
 }): JSXNode {
-	const detail = `**Branch summary**\n\n${props.summary}`;
+	const shown = providerMarkdown(`**Branch summary**\n\n${props.summary}`, props.obfuscator?.());
 	return (
 		<SummaryDivider
 			role="omp.branch"
 			head={[{ t: "Branch summarized", s: "muted" }]}
 			expanded={props.expanded}
 			onToggle={props.onToggle}
-			term={{ glyph: "icon.branch", label: "branch", detail }}
+			term={{ glyph: "icon.branch", label: "branch", detail: shown.text ?? "" }}
 		>
-			<md text={detail} />
+			<md {...shown} />
 		</SummaryDivider>
 	);
 }
