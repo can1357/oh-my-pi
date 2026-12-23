@@ -15,6 +15,10 @@
 - A custom model's `input` list in `models.yml` now wins over the catalog's modalities for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 - Attaching audio or video without ffprobe installed now shows how to install it ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 
+### Fixed
+
+- Fixed a Tern startup warning while keeping the `/btw` steer action’s hover highlight sized to its label ([#24058](https://github.com/can1357/oh-my-pi/pull/24058) by [@bowe0145](https://github.com/bowe0145)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
