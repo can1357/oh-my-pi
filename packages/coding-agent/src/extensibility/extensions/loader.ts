@@ -17,6 +17,7 @@ import type {
 	TSchema,
 } from "@oh-my-pi/pi-ai";
 import { type KeyId } from "../../config/keybindings/key-id";
+import { isRuleDirective } from "@oh-my-pi/pi-catalog/compat/axes";
 import { hasFsCode, isEacces, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { type ExtensionModule, extensionModuleCapability } from "../../capability/extension-module";
 import { type Hook, hookCapability } from "../../capability/hook";
@@ -480,6 +481,10 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 
 	unregisterProvider(name: string): void {
 		this.runtime.unregisterProvider(name, this.extension.path);
+	}
+
+	supportsCatalogRule(name: string): boolean {
+		return isRuleDirective(name);
 	}
 }
 
