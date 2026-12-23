@@ -552,7 +552,43 @@ test("the chart painter prints the status word of a bar without a value", () => 
 			return paintNode(env, node, 40).rows.map(row => Bun.stripANSI(row));
 		};
 		expect(rowsOf(false)).toContain("b ● TIMEOUT");
-		expect(rowsOf(true)).toContain("b TIMEOUT");
+		// A stacked row holds several parts, so the word names its own.
+		expect(rowsOf(true)).toContain("b p TIMEOUT");
+		dispose();
+	});
+});
+
+test("the chart painter names the parts a stacked row's status words stand for", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const auth = (cells: readonly (number | string)[], width = 60) => {
+			const node = (
+				<chart
+					kind="bars"
+					stacked
+					labels={["api", "auth"]}
+					series={["Passed", "Failed", "Skipped"].map((label, at) => ({
+						label,
+						values: [[40, 8, 2][at]!, typeof cells[at] === "number" ? cells[at] : null],
+						texts: [null, typeof cells[at] === "string" ? cells[at] : null],
+					}))}
+				/>
+			) as UiNode;
+			if (!isUiNode(node)) throw new Error("expected a node");
+			const rows = paintNode(env, node, width).rows.map(row => Bun.stripANSI(row));
+			for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+			return rows.slice(rows.findIndex(row => row.startsWith("auth")));
+		};
+		// A total that leaves a part out says which one.
+		const partial = auth([40, "TIMEOUT", 2]);
+		expect(partial[0]).toMatch(/^auth █+▒+ 42$/);
+		expect(partial.slice(1)).toEqual(["     Failed TIMEOUT"]);
+		expect(auth(["TIMEOUT", "OOM", "OOM"])).toEqual(["auth Passed TIMEOUT · Failed, Skipped OOM"]);
+		expect(auth(["OOM", "OOM", "OOM"])).toEqual(["auth OOM"]);
+		// Words longer than the row wrap instead of being cut.
+		const narrow = auth(["TIMEOUT", "OOM", "OOM"], 24);
+		expect(narrow.length).toBeGreaterThan(1);
+		expect(narrow.map(row => row.slice(5).trim()).join(" ")).toBe("Passed TIMEOUT · Failed, Skipped OOM");
 		dispose();
 	});
 });

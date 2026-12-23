@@ -9,6 +9,7 @@
  * Terminal look: `src/ui/styles/figures/figure.ts` (`omp.figure.chart`).
  */
 import { computed, effect, type JSXNode, type Reactive, read, untrack } from "@oh-my-pi/pi-tui";
+import { statusWords } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { lexMarkdown, type Tokens } from "@oh-my-pi/pi-tui/text/markdown/lexer";
 import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -136,23 +137,16 @@ export function textChartProps(spec: ChartSpec, theme: Theme): TspChartProps | u
 }
 
 /**
- * The status words of a line's or scatter's rows that place no point (`beta: OOM`), after the names of the measures they
- * stand in where the row's other measures, a scatter's x among them, do not share them (`beta: Latency OOM`); bars print
- * theirs in their own rows ({@link textChartProps}).
+ * The status words of a line's or scatter's rows that place no point (`beta: OOM`), as {@link statusWords} names the
+ * measures they stand in, a scatter's x among them; bars print theirs in their own rows ({@link textChartProps}).
  */
 function unplottedNotes({ kind, series, categories, x }: ChartSpec): string {
 	if (kind !== "line" && kind !== "scatter") return "";
 	const measures = x?.notes ? [{ name: x.name, notes: x.notes }, ...series] : series;
 	return categories
 		.flatMap((name, at) => {
-			const notes: string[] = [];
-			for (const [note, entries] of Map.groupBy(measures, entry => entry.notes[at])) {
-				if (!note) continue;
-				notes.push(
-					entries.length === measures.length ? note : `${entries.map(entry => entry.name).join(", ")} ${note}`,
-				);
-			}
-			return notes.length ? [`${name}: ${notes.join(" · ")}`] : [];
+			const words = statusWords(measures.map(entry => ({ name: entry.name, word: entry.notes[at] })));
+			return words ? [`${name}: ${words}`] : [];
 		})
 		.join("   ");
 }

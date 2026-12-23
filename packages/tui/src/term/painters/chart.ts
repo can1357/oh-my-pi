@@ -25,7 +25,8 @@
  * few points where they would crowd), before their grouped bars and in the
  * legend, so they stay apart without color; stacked segments and their legend
  * keys take `█▓▒░▚▞` instead. A bar without a value prints its written text
- * (`TIMEOUT`) in its place. Labels, names, units and value texts print as
+ * (`TIMEOUT`) in its place, a stacked row under its bar those of the parts it
+ * lacks ({@link statusWords}). Labels, names, units and value texts print as
  * plain text on one line (controls and escape sequences dropped). Values
  * beyond what a domain can span draw nothing. Rows never exceed the width. A
  * `summary` follows as a muted line.
@@ -33,7 +34,7 @@
 import type { TspChartBar, TspChartPoint, TspChartProps, TspChartSeries, TspTone } from "@oh-my-pi/pi-wire";
 import { formatBytes, formatNumber } from "@oh-my-pi/pi-utils";
 import { singleLine, stripControl } from "../../text/sanitize";
-import { padTo, truncate, visibleWidth } from "../../text/width";
+import { padTo, truncate, visibleWidth, wrap } from "../../text/width";
 import { fgSgr } from "../../theme/color";
 import type { Theme } from "../../theme/contract";
 import { type Block, definePainter, EMPTY_BLOCK } from "../paint";
@@ -697,6 +698,17 @@ function paintScatter(props: TspChartProps, theme: Theme, width: number): string
 	return rows.map(row => truncate(row, width));
 }
 
+/**
+ * The status words standing in for values of one row, each after the names it stands for (`Failed, Skipped OOM`) unless
+ * every part shares it (`OOM`); empty when no part has one.
+ */
+export function statusWords(parts: readonly { readonly name: string; readonly word: string | undefined }[]): string {
+	const words: string[] = [];
+	for (const [word, named] of Map.groupBy(parts, part => part.word))
+		if (word) words.push(named.length === parts.length ? word : `${named.map(part => part.name).join(", ")} ${word}`);
+	return words.join(" · ");
+}
+
 /** A horizontal bar `cells` long (fractional cells in eighths). */
 function barCells(cells: number): string {
 	const eighths = Math.max(0, Math.round(cells * 8));
@@ -749,10 +761,18 @@ function paintBarRows(props: TspChartProps, theme: Theme, width: number): string
 	for (let at = 0; at < count; at++) {
 		const label = theme.fg("muted", padTo(truncate(labels[at]!, labelWidth), labelWidth));
 		if (stacked) {
-			// A row holding none of the parts has no total to state, only the status word (`TIMEOUT`) in their place.
+			// The status words (`TIMEOUT`) of the parts the row lacks: under its total, which leaves them out, or in place
+			// of the bar where it holds none.
+			const words = statusWords(
+				series.map((entry, index) => ({
+					name: plain(entry.label ?? `${index + 1}`),
+					word: present(entry.values[at]) ? undefined : text(entry, at),
+				})),
+			);
+			const notes = words ? wrap(words, width - labelWidth - 1).map(row => theme.fg("muted", row)) : [];
+			const indent = " ".repeat(labelWidth + 1);
 			if (!series.some(entry => present(entry.values[at]))) {
-				const note = series.map(entry => text(entry, at)).find(Boolean);
-				if (note) rows.push(`${label} ${theme.fg("muted", note)}`);
+				rows.push(...notes.map((row, line) => (line === 0 ? `${label} ${row}` : indent + row)));
 				continue;
 			}
 			let bar = "";
@@ -767,7 +787,7 @@ function paintBarRows(props: TspChartProps, theme: Theme, width: number): string
 				bar += paint(index, FILLS[index % FILLS.length]!.repeat(cells));
 				drawn += cells;
 			}
-			rows.push(`${label} ${bar} ${theme.fg("muted", figures[at]!)}`);
+			rows.push(`${label} ${bar} ${theme.fg("muted", figures[at]!)}`, ...notes.map(row => indent + row));
 			continue;
 		}
 		let lead = label;
