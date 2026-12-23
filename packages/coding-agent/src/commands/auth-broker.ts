@@ -55,7 +55,7 @@ export default class AuthBroker extends Command {
 		}),
 		extension: Flags.string({
 			char: "e",
-			description: "Load an extension file (serve/login/list; repeatable)",
+			description: "Load an extension file (serve/login/list; repeatable; not with --via)",
 			multiple: true,
 		}),
 		"no-extensions": Flags.boolean({
