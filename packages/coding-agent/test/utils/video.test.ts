@@ -83,4 +83,35 @@ describe.skipIf(!hasFfmpeg)("transcodeVideoToFile", () => {
 			await removeWithRetries(dir);
 		}
 	});
+
+	it("stops a pass once its output passes the limit", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "video-transcode-"));
+		try {
+			const source = path.join(dir, "noise.mkv");
+			// Random noise does not compress: 40 one-second frames encode far past the limit at every height.
+			const make = Bun.spawn([
+				"ffmpeg",
+				"-hide_banner",
+				"-loglevel",
+				"error",
+				"-y",
+				"-f",
+				"lavfi",
+				"-i",
+				"nullsrc=size=1280x720:rate=1:duration=40,geq=random(1)*255:128:128",
+				"-c:v",
+				"ffv1",
+				source,
+			]);
+			expect(await make.exited).toBe(0);
+			const out = path.join(dir, "clip.mp4");
+			const maxBytes = 64 * 1024;
+			await expect(transcodeVideoToFile(source, undefined, maxBytes, out)).rejects.toThrow("too large");
+			// The last pass was cut near the limit (plus what the muxer flushes on stop) instead of writing the whole
+			// multi-megabyte re-encode.
+			expect(Bun.file(out).size).toBeLessThan(maxBytes + 512 * 1024);
+		} finally {
+			await removeWithRetries(dir);
+		}
+	});
 });
