@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Branching from a message no longer drops the conversation before a labelled entry ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
+- Writing one file inside an archive no longer changes the permissions, links, timestamps or empty folders of the rest of the archive ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
+- Isolated subagents with the same name in two omp processes no longer delete each other's workspace or overwrite each other's task branch ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
+- Cancelled or already sent scheduled prompts no longer come back after branching, and pending prompts move rather than duplicate when branching or using in-session `/fork` or `/btw` (CLI `--fork` still copies them) ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes
@@ -102,10 +109,6 @@
 - Zed and other ACP editors now show one line when a background job finishes, instead of the full notice written for the model
 - In Tern, mid-turn asides no longer show a "/btw answer ready" message when they finish.
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
-- Branching from a message no longer drops the conversation before a labelled entry ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
-- Writing one file inside an archive no longer changes the permissions, links, timestamps or empty folders of the rest of the archive ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
-- Isolated subagents with the same name in two omp processes no longer delete each other's workspace or overwrite each other's task branch ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
-- Cancelled or already sent scheduled prompts no longer come back after branching, and pending prompts move rather than duplicate when branching or using in-session `/fork` or `/btw` (CLI `--fork` still copies them) ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
 - Opening a folder that came with its own `.git` (an unpacked archive, a shared drive) no longer runs commands set in that repository's git config ([#23864](https://github.com/can1357/oh-my-pi/issues/23864)).
 - Ollama and Ollama Cloud decision models such as Clef now work as the `judge` role without a `models.yml` entry, instead of failing with HTTP 400 and falling back to the next judge ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
 - `omp usage reset` and `/usage reset` take `<provider>/<credential id>:<credit id>` to spend exactly that saved reset, refuse a bare target when the account holds resets that clear different limits, show per-reset rows in the `/usage reset` picker, name the expiring grant in the expiry banner, and hold wider automatic Claude restores when a narrower grant is banked ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix)).
