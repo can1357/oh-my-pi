@@ -499,6 +499,23 @@ describe("MarketplaceManager", () => {
 		expect((await lock()).plugins[name]).toEqual({ version: "1.0.0", enabledFeatures: ["extra"], enabled: false });
 	});
 
+	it("a forced reinstall with a lost cache leaves a dangling runtime key under the catalog name alone", async () => {
+		const { name, reinstall } = await installThenLoseCache();
+		// Another plugin's package is named like this one's catalog entry, and its link is gone too.
+		const other = { version: "1.0.0", enabledFeatures: ["other"], enabled: true };
+		await editJson(path.join(root, "omp-plugins.lock.json"), json => {
+			(json.plugins as Record<string, Json>)["my-plugin"] = other;
+			json.settings = { "my-plugin": { theme: "dark" } };
+		});
+
+		await reinstall();
+
+		const after = await lock();
+		expect(after.plugins["my-plugin"]).toEqual(other);
+		expect(after.settings).toEqual({ "my-plugin": { theme: "dark" } });
+		expect(after.plugins[name]).toEqual({ version: "1.0.0", enabledFeatures: ["extra"], enabled: false });
+	});
+
 	it.each(["an npm dependency", "a working link to another package"])(
 		"a forced reinstall with a lost cache still refuses a runtime name that is %s",
 		async occupant => {

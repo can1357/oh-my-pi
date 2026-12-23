@@ -1106,10 +1106,10 @@ export class MarketplaceManager {
 
 	/**
 	 * The runtime names an install of this plugin id replaces in `scope`. A lost cache has no manifest to
-	 * read, and the catalog name may belong to someone else, so for such entries a runtime-config key
-	 * matching the catalog or new name is claimed only when it is not an npm dependency, its link no
-	 * longer resolves, and it records a lost entry's version. Otherwise a repair would be refused as a
-	 * conflict with the plugin's own key.
+	 * read, and the catalog name may belong to someone else, so for such entries only a runtime-config key
+	 * matching the new name is claimed, and only when it is not an npm dependency, its link no longer
+	 * resolves, and it records a lost entry's version. Otherwise a repair would be refused as a conflict
+	 * with the plugin's own key.
 	 */
 	async #resolveReplacedPackageNames(
 		scope: "user" | "project",
@@ -1128,7 +1128,7 @@ export class MarketplaceManager {
 		}
 		if (lostVersions.size === 0) return names;
 
-		const candidates = new Set([fallbackName.toLowerCase(), packageName.toLowerCase()]);
+		const candidate = packageName.toLowerCase();
 		const dependencies = new Set<string>();
 		for (const dependency of await this.#readRuntimeDependencyNames(scope)) {
 			dependencies.add(dependency.toLowerCase());
@@ -1136,7 +1136,7 @@ export class MarketplaceManager {
 		const config = await this.#loadRuntimeConfig(scope);
 		for (const configuredName in config.plugins) {
 			const key = configuredName.toLowerCase();
-			if (!candidates.has(key) || dependencies.has(key)) continue;
+			if (key !== candidate || dependencies.has(key)) continue;
 			if (!lostVersions.has(config.plugins[configuredName].version)) continue;
 			if (await pathExists(this.#runtimePackagePath(scope, configuredName))) continue;
 			names.add(configuredName);
