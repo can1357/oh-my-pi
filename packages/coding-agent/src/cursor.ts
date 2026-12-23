@@ -11,6 +11,7 @@ import {
 	resolveToolEffect,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
+	type ToolTier,
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
 import type {
@@ -37,6 +38,7 @@ import {
 	piTimeout,
 	shellDeadlineSeconds,
 } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
+import { type } from "@oh-my-pi/omptype";
 import { editDiffString } from "@oh-my-pi/pi-natives";
 import { isEnoent, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { cfgJudgmentAttemptTimeoutMs } from "./config/model-settings";
@@ -109,6 +111,8 @@ interface CursorExecBridgeOptions {
 	getEditReplaceTool?: () => CursorBridgeTool | undefined;
 	getToolContext?: () => AgentToolContext | undefined;
 	getJudge?: (purpose: string, settings?: Settings) => Judge | undefined;
+	/** The session's tool guard (`tools.guard`): its refusal of a call approval allowed, or undefined to run it. */
+	runToolGuard?: (tool: AgentTool, args: unknown, tier: ToolTier, signal?: AbortSignal) => Promise<string | undefined>;
 	emitEvent?: (event: AgentEvent) => void;
 	/**
 	 * Whether frames that mutate the filesystem WITHOUT running a registry tool
@@ -536,9 +540,29 @@ async function refuseByWritePolicy(
 			return formatInterceptionDenyReason(interception) ?? `Tool "${toolName}" was intercepted.`;
 		}
 	}
-	if (policy === "allow") return null;
-	return `Tool "${toolName}" requires approval, which this channel cannot request.`;
+	if (policy !== "allow") return `Tool "${toolName}" requires approval, which this channel cannot request.`;
+	// No prompt is asked here, so the tool guard screens the mutation like any unprompted write.
+	const cwd = options.getCwd?.() ?? options.cwd;
+	// Describes the frame to the guard only; the frame itself mutates the file, so this tool never executes.
+	const frameTool: AgentTool = {
+		name: toolName,
+		label: toolName,
+		description: NATIVE_WRITE_DESCRIPTIONS[toolName] ?? toolName,
+		parameters: type({ path: "string" }),
+		approval: "write",
+		approvalCacheTargets: () => [resolveToCwd(pathArg, cwd)],
+		execute: async () => {
+			throw new Error(`The native "${toolName}" frame runs outside the tool registry.`);
+		},
+	};
+	return (await options.runToolGuard?.(frameTool, { path: pathArg }, "write", signal)) ?? null;
 }
+
+/** What the native frames that mutate the filesystem directly do, as the tool guard's judge reads them. */
+const NATIVE_WRITE_DESCRIPTIONS: Readonly<Record<string, string>> = {
+	delete: "Deletes the file at `path` (Cursor's native delete).",
+	write: "Writes an MCP resource's contents to the file at `path` (Cursor's resource download).",
+};
 
 async function executeDelete(
 	options: CursorExecBridgeOptions,

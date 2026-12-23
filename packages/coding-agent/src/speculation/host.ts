@@ -15,6 +15,7 @@ import {
 	cfgToolInterceptorRules,
 	cfgToolsApproval,
 	cfgToolsApprovalMode,
+	toolGuardEnabled,
 } from "../tools/settings";
 import { hasApplicableToolInterceptorRules } from "../tools/tool-interceptor";
 
@@ -52,11 +53,13 @@ export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecution
 		return this.#policyGate(context.tool, context.args);
 	}
 
-	/** Extension lifecycle handlers, tool interceptor rules, and non-auto-allow approval all veto early execution. */
+	/** Extension lifecycle handlers, the tool guard, tool interceptor rules, and non-auto-allow approval all veto early execution. */
 	#policyGate(tool: SpeculativeToolReference, args: unknown): SpeculativeAuthorization {
 		if (hasLifecycleHandlers(this.extensionRunner)) {
 			return { allowed: false, reason: "active extension lifecycle handler" };
 		}
+		// The guard judges the parent call only once it has streamed whole; a child started earlier would run unjudged.
+		if (toolGuardEnabled(this.settings)) return { allowed: false, reason: "tool guard enabled" };
 		const approval = resolveApproval(
 			tool,
 			args,

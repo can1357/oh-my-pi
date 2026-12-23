@@ -1,3 +1,4 @@
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { type FormAnswer, type OptionNote } from "../html-form/data";
 
 /** Answers and their notes (on options and cards) displayed for an ask tool result. */
@@ -8,4 +9,24 @@ export interface AskToolDetails {
 	notes?: OptionNote[];
 	/** The deadline submitted the form's current values instead of the user. */
 	timedOut?: boolean;
+}
+
+/** Custom session entry the built-in `ask` tool appends when the user submits its form; extensions cannot write it. */
+export const ASK_CONSENT_ENTRY = "ask-consent";
+
+/** The user's own submission of a built-in `ask` form, recorded by the tool itself, never read back from its result. */
+export interface AskConsent {
+	toolCallId: string;
+	answers: FormAnswer[];
+	notes?: OptionNote[];
+}
+
+/** Whether a custom entry's `data` has the {@link AskConsent} shape. */
+export function isAskConsent(value: unknown): value is AskConsent {
+	return (
+		isRecord(value) &&
+		typeof value.toolCallId === "string" &&
+		Array.isArray(value.answers) &&
+		(value.notes === undefined || Array.isArray(value.notes))
+	);
 }

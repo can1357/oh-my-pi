@@ -1617,7 +1617,10 @@ export class SessionTools {
 					}
 					// Preserve the exact arguments authorized by a selected or
 					// persisted ACP grant; inner handlers may mutate `args` in place.
-					const approvedCtx = (ctx ? { ...ctx, acpApprovedArgs: structuredCloneJSON(args) } : ctx) as never;
+					const approvedCtx: AgentToolContext | undefined = ctx && {
+						...ctx,
+						acpApprovedArgs: structuredCloneJSON(args),
+					};
 					const command =
 						target.name === "bash" && args && typeof args === "object" && !Array.isArray(args)
 							? stringProperty(args, "command")
@@ -1725,7 +1728,9 @@ export class SessionTools {
 						throw error;
 					}
 					await settleApproval(true);
-					return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
+					// A fresh approval in this dialog: the user asked for this input, so the tool guard skips it.
+					const promptedCtx: AgentToolContext | undefined = approvedCtx && { ...approvedCtx, acpPrompted: true };
+					return await target.execute(toolCallId, args as never, signal, onUpdate, promptedCtx);
 				};
 			},
 		}) as T;

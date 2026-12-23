@@ -10,6 +10,7 @@ import {
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	ThinkingLevel,
 	type ToolCallContext,
+	type ToolTier,
 	telemetrySessionId,
 } from "@oh-my-pi/pi-agent-core";
 import {
@@ -575,6 +576,8 @@ export interface SessionAdvisorsHost {
 	planModeState(): PlanModeState | undefined;
 	clientBridge(): ClientBridge | undefined;
 	getJudge?(purpose: string, settingsOverride?: Settings): Judge | undefined;
+	/** The session's tool guard, for native Cursor frames that mutate files outside the tool wrapper. */
+	runToolGuard?(tool: AgentTool, args: unknown, tier: ToolTier, signal?: AbortSignal): Promise<string | undefined>;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	sendCustomMessage(message: CustomMessagePayload, options?: AdvisorMessageDeliveryOptions): Promise<boolean>;
@@ -1559,6 +1562,7 @@ export class SessionAdvisors {
 					// `always-ask`.
 					getToolContext: () => getAdvisorScopedToolContext(),
 					getJudge: (purpose, s) => this.#host.getJudge?.(purpose, s),
+					runToolGuard: async (tool, args, tier, signal) => this.#host.runToolGuard?.(tool, args, tier, signal),
 					allowDirectFileMutation: advisorCanMutateFiles,
 					// Gated on the advisor's own grant: the factory builds a fresh
 					// tool, so handing it over unconditionally would give a roster
