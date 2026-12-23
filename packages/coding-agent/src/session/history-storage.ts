@@ -236,33 +236,36 @@ function promptsWithoutLog(dbPath: string): HistoryRow[] {
 /**
  * The rows of `saved` that the damaged store `db` lost with their table page: `readable` lacks them, but every
  * index that can be read still lists them. All change in the same transaction as the table, so a row missing
- * from one was deleted. With no index readable nothing tells the two apart, and none count as lost.
- * A newer time in the chronological index means the log held a later submission: the row takes that time and
+ * from one was deleted. The unique index must also hold the same text: after an unfinished checkpoint, a long
+ * prompt in the main file can continue with the text of another. Without that index, none count as lost.
+ * Another time in the chronological index means the log held a later submission: the row takes that time and
  * drops its outdated project and session.
  */
 function lostPrompts(db: Database, readable: HistoryRow[], saved: HistoryRow[]): HistoryRow[] {
 	const known = new Set(readable.map(row => row.id));
 	const missing = saved.filter(row => !known.has(row.id));
 	if (missing.length === 0) return [];
-	const listings: Map<number, number | undefined>[] = [];
+	const listings: Map<number, { prompt?: string; created_at?: number }[]>[] = [];
 	for (const listing of [
-		"id FROM history INDEXED BY sqlite_autoindex_history_1",
-		// An outdated page can still list a row's old time next to its new one.
-		"id, max(created_at) AS created_at FROM history INDEXED BY idx_history_created_at GROUP BY id",
+		"id, prompt FROM history INDEXED BY sqlite_autoindex_history_1",
+		"id, created_at FROM history INDEXED BY idx_history_created_at ORDER BY created_at DESC",
 		"id FROM history_fts_docsize",
 	]) {
 		try {
-			const rows = db.query<{ id: number; created_at?: number }, []>(`SELECT ${listing}`).all();
-			listings.push(new Map(rows.map(row => [row.id, row.created_at])));
+			const rows = db.query<{ id: number; prompt?: string; created_at?: number }, []>(`SELECT ${listing}`).all();
+			listings.push(Map.groupBy(rows, row => row.id));
 		} catch {}
 	}
-	if (listings.length === 0) return [];
-	return missing
-		.filter(row => listings.every(ids => ids.has(row.id)))
-		.map(row => {
-			const latest = Math.max(...listings.map(ids => ids.get(row.id) ?? 0));
-			return latest > row.created_at ? { ...row, created_at: latest, cwd: null, session_id: null } : row;
-		});
+	return missing.flatMap(row => {
+		if (!listings.every(ids => ids.has(row.id))) return [];
+		const listed = listings.flatMap(ids => ids.get(row.id) ?? []);
+		if (!listed.some(entry => entry.prompt === row.prompt)) return [];
+		// An outdated page can still list the saved time next to the new one.
+		const time = listed
+			.map(entry => entry.created_at)
+			.find(time => typeof time === "number" && time !== row.created_at);
+		return time === undefined ? row : { ...row, created_at: time, cwd: null, session_id: null };
+	});
 }
 
 /**

@@ -495,6 +495,42 @@ function damageLastLeavesInWal(dbPath: string, names: string[]): void {
 	for (const leaf of leaves) damagePageInWal(dbPath, leaf, page_size);
 }
 
+/**
+ * Opens a store with `long` as prompt 1 and short prompts in `history.db`. A reader then holds back a checkpoint:
+ * `change` reaches `history.db`, but the newest copy of the table page with prompt 1 stays in the log and is damaged.
+ */
+async function openWithPartialCheckpoint(
+	dbPath: string,
+	long: string,
+	change: (storage: HistoryStorage) => Promise<void>,
+): Promise<HistoryStorage> {
+	const storage = HistoryStorage.open(dbPath);
+	await storage.add(long, "/project", "session-a");
+	await addAlphaPrompts(storage);
+	using peer = new Database(dbPath);
+	// More table pages, so that the first one is in `history.db` before the change.
+	const insert = peer.query("INSERT INTO history (prompt, created_at) VALUES (?, 1)");
+	peer.transaction(() => {
+		for (let i = 0; i < 60; i++) insert.run(`filler ${i} ${"y".repeat(100)}`);
+	})();
+	peer.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	await change(storage);
+	using reader = new Database(dbPath);
+	reader.run("BEGIN");
+	reader.query("SELECT count(*) FROM history").get();
+	await storage.add("alpha prompt 0", "/project", "session-a");
+	const { log, checkpointed } = peer
+		.query<{ log: number; checkpointed: number }, []>("PRAGMA wal_checkpoint(PASSIVE)")
+		.get()!;
+	expect(checkpointed).toBeGreaterThan(0);
+	expect(checkpointed).toBeLessThan(log);
+	reader.run("COMMIT");
+	const page = edgeLeaf(peer, "history", "first");
+	commitFromPeer(dbPath);
+	damagePageInWal(dbPath, page, rootPage(peer, "history").page_size);
+	return storage;
+}
+
 const ALPHAS = Array.from({ length: 400 }, (_, i) => `alpha ${String(i).padStart(3, "0")} ${"x".repeat(100)}`);
 
 /**
@@ -581,23 +617,6 @@ it("brings back lost prompts but not deleted ones when a history page in the log
 	expect(storage.search("aardvark", 100)).toHaveLength(10);
 });
 
-it("does not bring back a deleted prompt when its page of the unique index is damaged too", async () => {
-	tempDir = TempDir.createSync("omp-history-wal-deleted-index-");
-	const dbPath = tempDir.join("history.db");
-	let indexLeaf = 0;
-	let pageSize = 0;
-	const storage = await openWithDamageBeforeLatePrompts(dbPath, (store, db) => {
-		store.delete(1);
-		indexLeaf = edgeLeaf(db, "sqlite_autoindex_history_1", "first");
-		pageSize = rootPage(db, "history").page_size;
-	});
-	damagePageInWal(dbPath, indexLeaf, pageSize);
-	await storage.add(ALPHAS[399]!, "/p", "c");
-
-	expect(missingAlphas(storage)).toEqual([0]);
-	expect(storage.search("aardvark", 100)).toHaveLength(10);
-});
-
 it("restores the prompts of a history page that the log replaced with a page of another table", async () => {
 	tempDir = TempDir.createSync("omp-history-wal-foreign-");
 	const dbPath = tempDir.join("history.db");
@@ -638,31 +657,23 @@ it("restores the prompts of a damaged log page when the disk has room for one co
 	expect(fs.readdirSync(dir).filter(isQuarantinedStore)).toHaveLength(1);
 });
 
-const HISTORY_PAGES = ["history", "sqlite_autoindex_history_1", "idx_history_created_at"];
-
-it.each([
-	["keeps the other prompts when the full-text index still lists them", HISTORY_PAGES, 29],
-	["brings nothing back when no index can be read", [...HISTORY_PAGES, "history_fts_docsize"], 0],
-])("does not bring back a prompt whose own deletion the log damaged: %s", async (_, damaged, kept) => {
-	tempDir = TempDir.createSync("omp-history-wal-damage-deletion-");
+it("brings no prompt back when the unique index cannot be read", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-damage-unique-");
 	const dbPath = tempDir.join("history.db");
-	const storage = await openWithDamagedLog(dbPath, damaged, store => store.delete(4));
+	const storage = await openWithDamagedLog(dbPath, ["history", "sqlite_autoindex_history_1"]);
 	await storage.add("gamma prompt after damage", "/project", "session-b");
-	HistoryStorage.close();
 
-	const reopened = HistoryStorage.open(dbPath);
-	const prompts = reopened.search("alpha", 100).map(entry => entry.prompt);
-	expect(prompts).not.toContain("alpha prompt 3");
-	expect(prompts).toHaveLength(kept);
-	expect(reopened.search("gamma", 10)).toHaveLength(1);
-	// With prompts missing, the store as it was found stays next to the one moved aside.
-	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(1);
+	expect(storage.search("alpha", 100)).toEqual([]);
+	expect(storage.search("gamma", 10)).toHaveLength(1);
 });
 
-it("restores a prompt submitted again only in the log with its new time and without its old session", async () => {
+it.each([
+	["later", 60],
+	["earlier, after the clock was set back", -3600],
+])("restores a prompt submitted again only in the log without its old session: %s", async (_, shift) => {
 	tempDir = TempDir.createSync("omp-history-wal-resubmitted-");
 	const dbPath = tempDir.join("history.db");
-	const resubmittedAt = Math.floor(Date.now() / 1000) + 60;
+	const resubmittedAt = Math.floor(Date.now() / 1000) + shift;
 	const storage = await openWithDamagedLog(dbPath, ["history"], store => {
 		const now = vi.spyOn(Date, "now").mockReturnValue(resubmittedAt * 1000);
 		try {
@@ -674,54 +685,75 @@ it("restores a prompt submitted again only in the log with its new time and with
 	});
 	await storage.add("gamma prompt after damage", "/project", "session-c");
 
-	const [newest] = storage.getRecent(1);
-	expect(newest).toMatchObject({ prompt: "alpha prompt 3", created_at: resubmittedAt });
-	expect(newest?.cwd).toBeUndefined();
-	expect(newest?.sessionId).toBeUndefined();
+	const restored = storage.getRecent(100).find(entry => entry.prompt === "alpha prompt 3");
+	expect(restored?.created_at).toBe(resubmittedAt);
+	expect(restored?.cwd).toBeUndefined();
+	expect(restored?.sessionId).toBeUndefined();
 	expect(storage.getRecent(100, { cwd: "/project", sessionId: "session-a" })).toHaveLength(29);
 
 	deleteHistoryRowsForSessions(dbPath, ["session-a"]);
 	expect(storage.search("alpha", 100).map(entry => entry.prompt)).toEqual(["alpha prompt 3"]);
 });
 
-it("restores a prompt with its newest time when an outdated page of the chronological index still lists the old one", async () => {
-	tempDir = TempDir.createSync("omp-history-wal-resubmitted-outdated-");
-	const dbPath = tempDir.join("history.db");
-	let oldTimes = 0;
-	let pageSize = 0;
-	let outdated: Uint8Array | undefined;
-	let resubmittedAt = 0;
-	const storage = await openWithDamageBeforeLatePrompts(dbPath, (store, db) => {
-		// Enough newer prompts that the old and the new time of the prompt are on different leaves.
-		const insert = db.query("INSERT INTO history (prompt, created_at, cwd, session_id) VALUES (?, 2, '/p', 'b')");
-		db.transaction(() => {
-			for (let i = 0; i < 1000; i++) insert.run(`newer ${i}`);
-		})();
-		oldTimes = edgeLeaf(db, "idx_history_created_at", "last");
-		pageSize = rootPage(db, "history").page_size;
-		outdated = Buffer.from(db.serialize().subarray((oldTimes - 1) * pageSize, oldTimes * pageSize));
-		void store.add(ALPHAS[395]!, "/new", "c");
-		void store.flush();
-		resubmittedAt = db
-			.query<{ created_at: number }, [string]>("SELECT created_at FROM history WHERE prompt = ?")
-			.get(ALPHAS[395]!)!.created_at;
-	});
-	expect(resubmittedAt).toBeGreaterThan(2);
-	damagePageInWal(dbPath, oldTimes, pageSize, outdated);
-	await storage.add(ALPHAS[399]!, "/p", "c");
+it.each([
+	["later", 2, 3, "last"],
+	["earlier", -1, -2, "first"],
+] as const)(
+	"restores a prompt with its new, %s time when an outdated index page lists the old one",
+	async (_, others, time, edge) => {
+		tempDir = TempDir.createSync("omp-history-wal-resubmitted-outdated-");
+		const dbPath = tempDir.join("history.db");
+		let oldTimes = 0;
+		let pageSize = 0;
+		let outdated: Uint8Array | undefined;
+		const storage = await openWithDamageBeforeLatePrompts(dbPath, (store, db) => {
+			// Enough other prompts that the old and the new time of the prompt are on different leaves.
+			const insert = db.query("INSERT INTO history (prompt, created_at, cwd, session_id) VALUES (?, ?, '/p', 'b')");
+			db.transaction(() => {
+				for (let i = 0; i < 1000; i++) insert.run(`other ${i}`, others);
+			})();
+			oldTimes = edgeLeaf(db, "idx_history_created_at", edge);
+			pageSize = rootPage(db, "history").page_size;
+			outdated = Buffer.from(db.serialize().subarray((oldTimes - 1) * pageSize, oldTimes * pageSize));
+			db.run("UPDATE history SET created_at = ?, cwd = '/new', session_id = 'c' WHERE id = 396", [time]);
+		});
+		damagePageInWal(dbPath, oldTimes, pageSize, outdated);
+		await storage.add(ALPHAS[399]!, "/p", "c");
 
-	const [restored] = storage.search(ALPHAS[395]!, 1);
-	expect(restored).toMatchObject({ prompt: ALPHAS[395]!, created_at: resubmittedAt });
-	expect(restored?.cwd).toBeUndefined();
-	expect(restored?.sessionId).toBeUndefined();
+		const [restored] = storage.search(ALPHAS[395]!, 1);
+		expect(restored).toMatchObject({ prompt: ALPHAS[395]!, created_at: time });
+		expect(restored?.cwd).toBeUndefined();
+		expect(restored?.sessionId).toBeUndefined();
+	},
+);
+
+it("does not store a mix of two long prompts when a checkpoint was cut short before the damage", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-partial-checkpoint-");
+	const dbPath = tempDir.join("history.db");
+	const words = (letter: string) =>
+		Array.from({ length: 1000 }, (_, i) => letter + String(i).padStart(4, "0")).join(" ");
+	const storage = await openWithPartialCheckpoint(dbPath, words("a"), async store => {
+		// The new row of the first prompt frees the overflow pages of the old one, and the second prompt takes them.
+		await store.add(words("a"), "/b", "session-b");
+		await store.add(words("b"), "/project", "session-b");
+	});
+	// On the damaged page, so storing it again starts the repair.
+	await storage.add("alpha prompt 0", "/project", "session-c");
+
+	const long = storage.getRecent(100).filter(entry => entry.prompt.length > 1000);
+	expect(long.map(entry => entry.prompt)).toEqual([words("b")]);
+	expect(storage.search("alpha", 100)).toHaveLength(30);
 });
 
-it("does not bring back a deleted prompt that an outdated page of the unique index still lists", async () => {
+it.each([
+	["the chronological index", ["history"]],
+	["the full-text index alone", ["history", "idx_history_created_at"]],
+])("does not bring back a deleted prompt that the unique index still lists: %s shows it", async (_, damaged) => {
 	tempDir = TempDir.createSync("omp-history-wal-damage-outdated-");
 	const dbPath = tempDir.join("history.db");
 	let outdated: Uint8Array | undefined;
 	const uniqueIndex = (db: Database) => rootPage(db, "sqlite_autoindex_history_1");
-	const storage = await openWithDamagedLog(dbPath, ["history"], store => {
+	const storage = await openWithDamagedLog(dbPath, damaged, store => {
 		using db = new Database(dbPath);
 		const { rootpage, page_size } = uniqueIndex(db);
 		outdated = Buffer.from(db.serialize().subarray((rootpage - 1) * page_size, rootpage * page_size));
