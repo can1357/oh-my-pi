@@ -1,0 +1,21 @@
+[package]
+name = "omp-desktop-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "omp-desktop-helper"
+path = "src/main.rs"
+
+[dependencies]
+flume.workspace = true
+log = "0.4"
+omp-natives = { path = "../natives", features = ["desktop-helper"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

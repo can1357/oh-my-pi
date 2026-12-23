@@ -10,7 +10,12 @@ repository.workspace = true
 [lib]
 # Keeps the cdylib and shipped `pi_natives.<platform>.node` addon names stable.
 name = "pi_natives"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Builds the desktop helper without a JavaScript runtime: napi types stay
+# available to the desktop code, but their runtime entry points are no-ops.
+desktop-helper = ["napi/noop"]
 
 [lints]
 workspace = true

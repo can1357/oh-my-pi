@@ -94,3 +94,86 @@ native_addon = rule(
         ),
     },
 )
+
+# The desktop helper is a plain executable, not a NAPI addon, but it ships
+# through the same kind of transition as native_addon: the Windows release
+# platform plus release codegen, and the Cargo features the helper build turns
+# on (`desktop-helper` on omp-natives, which Cargo also turns into `noop` on
+# napi). Features are per-crate in Cargo while a Bazel dependency target has
+# one fixed feature set, so the transition carries them as rustc cfgs for the
+# whole helper subgraph.
+_HELPER_RUSTC_FLAGS = [
+    "--cfg",
+    "feature=\"desktop-helper\"",
+    "--cfg",
+    "feature=\"noop\"",
+    "-Ccodegen-units=16",
+    "-Cstrip=symbols",
+]
+
+def _release_executable_transition_impl(settings, attr):
+    features = list(settings["//command_line_option:features"])
+    if "win32" in str(attr.platform):
+        features = features + ["static_link_msvcrt"]
+    return {
+        "//command_line_option:platforms": str(attr.platform),
+        "//command_line_option:compilation_mode": "opt",
+        "//command_line_option:features": features,
+        "@rules_rust//rust/settings:lto": "thin",
+        "@rules_rust//rust/settings:extra_rustc_flags": attr.rustc_flags,
+    }
+
+_release_executable_transition = transition(
+    implementation = _release_executable_transition_impl,
+    inputs = ["//command_line_option:features"],
+    outputs = [
+        "//command_line_option:platforms",
+        "//command_line_option:compilation_mode",
+        "//command_line_option:features",
+        "@rules_rust//rust/settings:lto",
+        "@rules_rust//rust/settings:extra_rustc_flags",
+    ],
+)
+
+def _release_executable_impl(ctx):
+    executables = [
+        f
+        for f in ctx.attr.binary[0][DefaultInfo].files.to_list()
+        if f.extension == "exe"
+    ]
+    if len(executables) != 1:
+        fail("expected exactly one .exe from {}, got: {}".format(
+            ctx.attr.binary[0].label,
+            [f.short_path for f in executables],
+        ))
+    out = ctx.actions.declare_file(ctx.label.name + "/" + ctx.attr.out)
+    ctx.actions.symlink(output = out, target_file = executables[0])
+    return [DefaultInfo(files = depset([out]))]
+
+release_executable = rule(
+    implementation = _release_executable_impl,
+    doc = "Release build of a Rust executable for one shipping platform, " +
+          "renamed to its canonical release-asset filename.",
+    attrs = {
+        "binary": attr.label(
+            cfg = _release_executable_transition,
+            mandatory = True,
+            doc = "The rust_binary target to build.",
+        ),
+        "platform": attr.label(
+            mandatory = True,
+            doc = "//bazel/platforms platform to build for.",
+        ),
+        "out": attr.string(
+            mandatory = True,
+            doc = "Canonical release-asset filename, e.g. omp-desktop-helper-win32-x64.exe.",
+        ),
+        "rustc_flags": attr.string_list(
+            default = _HELPER_RUSTC_FLAGS,
+            doc = "Extra rustc flags for every crate in the transitioned subgraph.",
+        ),
+        "_allowlist_function_transition": attr.label(
+            default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
+        ),
+    },
+)
