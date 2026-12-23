@@ -2780,7 +2780,7 @@ export class SelectorController {
 			void authSession.modelRegistry
 				.getApiKeyForProvider(provider.id, authSession.sessionId)
 				.then(
-					apiKey => !!apiKey || authSession.modelRegistry.hasIdleLogin(provider.id),
+					apiKey => !!apiKey || authSession.modelRegistry.hasIdleLogin(provider.id, authSession.sessionId),
 					() => false,
 				)
 				.then(valid => {

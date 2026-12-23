@@ -4,6 +4,7 @@ import { AuthStorage, type FetchImpl } from "@oh-my-pi/pi-ai";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import type { OAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
+import { SessionAccountPoolScope } from "@oh-my-pi/pi-coding-agent/config/account-pools";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAcpSessionFactory } from "@oh-my-pi/pi-coding-agent/main";
@@ -385,6 +386,40 @@ test("discovery lists the live accounts and keeps the models of an idle one", as
 	expect(listed()).toContain("only-b");
 	expect(asked).toEqual([["a"], ["a", "b"], ["a"]]);
 	expect(exchanges).toEqual([]);
+});
+
+test("a session restricted to an account pool gets only a live token of its own accounts", async () => {
+	await fx.auth.credentials.set("acme-on-use", [login("a", HOUR_MS), login("b", HOUR_MS)]);
+	const registry = openRegistry("acme-on-use", STATIC, notFound);
+	const scope = new SessionAccountPoolScope(fx.auth, { "acme-on-use": ["account:b"] }, "pooled");
+	const pooled = scope.registry(registry);
+	try {
+		expect(await pooled.getApiKeyForProvider("acme-on-use")).toBe("token-b");
+		expect(await registry.getApiKeyForProvider("acme-on-use")).toBe("token-a");
+		// A restricted session does not use a runtime key either.
+		fx.auth.keys.setRuntime("acme-on-use", "runtime");
+		expect(await pooled.getApiKeyForProvider("acme-on-use")).toBe("token-b");
+		fx.auth.keys.removeRuntime("acme-on-use");
+
+		await fx.auth.credentials.set("acme-on-use", [login("a", HOUR_MS), login("b", -HOUR_MS)]);
+		expect(await pooled.getApiKeyForProvider("acme-on-use")).toBeUndefined();
+		// Its account is idle, not missing, although another account is live.
+		expect(await pooled.hasIdleLogin("acme-on-use")).toBe(true);
+		expect(await registry.hasIdleLogin("acme-on-use")).toBe(false);
+	} finally {
+		scope.release();
+	}
+	expect(exchanges).toEqual([]);
+});
+
+test("a session gets the live token of the account it is pinned to", async () => {
+	await fx.auth.credentials.set("acme-on-use", [login("a", HOUR_MS), login("b", HOUR_MS)]);
+	const registry = openRegistry("acme-on-use", STATIC, notFound);
+	const second = fx.auth.oauth.accounts("acme-on-use")[1]!;
+	fx.auth.sessions.pin("acme-on-use", "pinned", second.credentialId);
+
+	expect(await registry.getApiKeyForProvider("acme-on-use", "pinned")).toBe("token-b");
+	expect(await registry.getApiKeyForProvider("acme-on-use", "other")).toBe("token-a");
 });
 
 test("an endpoint probe sends the key the login's getApiKey builds", async () => {

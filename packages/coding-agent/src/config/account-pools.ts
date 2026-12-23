@@ -119,8 +119,8 @@ export class SessionAccountPoolScope {
 
 	/**
 	 * `registry` with its key lookups (`getApiKey`, `getApiKeyForProvider`,
-	 * `getApiKeyWithCredentialForProvider`, `getApiKeyAndHeaders`, `resolver`)
-	 * routed through this scope. Every other member is the unscoped registry's,
+	 * `getApiKeyWithCredentialForProvider`, `getApiKeyAndHeaders`,
+	 * `hasIdleLogin`, `resolver`) routed through this scope. Every other member is the unscoped registry's,
 	 * so model state, discovery, and caches stay shared. A registry another
 	 * scope returned is unwrapped first: a nested agent with its own pools uses
 	 * them, not its parent's.
@@ -136,6 +136,7 @@ export class SessionAccountPoolScope {
 			getApiKeyWithCredentialForProvider,
 			getApiKeyForProvider: (provider, sessionId, options) =>
 				target.getApiKeyForProvider(provider, this.#sessionIdFor(provider, sessionId), options),
+			hasIdleLogin: (provider, sessionId) => target.hasIdleLogin(provider, this.#sessionIdFor(provider, sessionId)),
 			getApiKeyAndHeaders: async model => {
 				try {
 					const apiKey = await getApiKey(model);

@@ -16,6 +16,7 @@ import type {
 	AuthApiKeyOptions,
 	AuthCredentialSnapshotEntry,
 	OAuthAccess,
+	OAuthAccessAllOptions,
 	OAuthAccessResolution,
 	OAuthAccountIdentity,
 	OAuthAccountSummary,
@@ -330,17 +331,25 @@ export class OAuthAccounts implements OAuthApi {
 	 * Refreshes credentials through the same broker/local path as
 	 * {@link OAuthAccounts.access}, but does not rank, round-robin, or
 	 * stop after the first usable account. Intended for diagnostics that must
-	 * exercise each stored account exactly once.
+	 * exercise each stored account exactly once. `options.sessionId` limits it
+	 * to the accounts that session may use, its sticky account first.
 	 */
-	async accessAll(provider: string, options?: AuthApiKeyOptions): Promise<OAuthAccessResolution[]> {
-		if (this.#deps.overrides.has(provider)) {
+	async accessAll(provider: string, options?: OAuthAccessAllOptions): Promise<OAuthAccessResolution[]> {
+		const { affinity, overrides } = this.#deps;
+		const sessionId = options?.sessionId;
+		if (overrides.suppressesOAuth(provider, affinity.isRestricted(provider, sessionId))) {
 			return [];
 		}
 		const providerKey = providerTypeKey(provider, "oauth");
+		let selections = this.#getStoredOAuthSelections(provider);
+		if (sessionId !== undefined) {
+			selections = selections.filter(({ credential }) => affinity.allows(provider, sessionId, credential));
+			const sticky = affinity.get(provider, sessionId);
+			const preferred = selections.findIndex(({ index }) => index === sticky?.index);
+			if (preferred > 0) selections.unshift(...selections.splice(preferred, 1));
+		}
 		return Promise.all(
-			this.#getStoredOAuthSelections(provider).map(selection =>
-				this.#resolveStoredOAuthAccess(provider, selection, providerKey, options),
-			),
+			selections.map(selection => this.#resolveStoredOAuthAccess(provider, selection, providerKey, options)),
 		);
 	}
 

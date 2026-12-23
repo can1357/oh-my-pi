@@ -491,7 +491,7 @@ export class ModelControls {
 			} else {
 				apiKey =
 					(await this.#host.modelRegistry.getApiKeyForProvider(provider, this.#host.sessionId())) ||
-					(await this.#host.modelRegistry.hasIdleLogin(provider));
+					(await this.#host.modelRegistry.hasIdleLogin(provider, this.#host.sessionId()));
 				apiKeysByProvider.set(provider, apiKey);
 			}
 

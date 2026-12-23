@@ -1231,6 +1231,12 @@ export interface OAuthSignOutResult {
 	signOutError?: string;
 }
 
+/** Options for {@link OAuthApi.accessAll}. */
+export type OAuthAccessAllOptions = AuthApiKeyOptions & {
+	/** Resolve only the accounts this session may use ({@link SessionsApi.restrict}), its sticky account first. */
+	sessionId?: string;
+};
+
 /** OAuth login, access, account identity, and refresh operations. */
 export interface OAuthApi {
 	/**
@@ -1270,9 +1276,10 @@ export interface OAuthApi {
 	 * Refreshes credentials through the same broker/local path as
 	 * {@link AuthStorage.oauth.access}, but does not rank, round-robin, or
 	 * stop after the first usable account. Intended for diagnostics that must
-	 * exercise each stored account exactly once.
+	 * exercise each stored account exactly once. `options.sessionId` limits it
+	 * to the accounts that session may use, its sticky account first.
 	 */
-	accessAll(provider: string, options?: AuthApiKeyOptions): Promise<OAuthAccessResolution[]>;
+	accessAll(provider: string, options?: OAuthAccessAllOptions): Promise<OAuthAccessResolution[]>;
 	/**
 	 * Resolve one stored OAuth credential by its durable storage row id.
 	 *
@@ -1389,6 +1396,8 @@ export interface SessionsApi {
 	 * so a stale owner never lifts the restriction a newer owner relies on.
 	 */
 	unrestrict(provider: string, sessionId: string, lease: SessionRestrictionLease): void;
+	/** Whether {@link restrict} limits `sessionId` for `provider`. */
+	isRestricted(provider: string, sessionId: string | undefined): boolean;
 	/**
 	 * Whether stored credential `credentialId` may serve `sessionId`: always for
 	 * an unrestricted session, otherwise only an OAuth account its

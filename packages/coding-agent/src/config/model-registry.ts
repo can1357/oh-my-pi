@@ -5944,12 +5944,12 @@ export class ModelRegistry {
 	 * {@link getApiKeyWithCredentialForProvider}, which surfaces it.
 	 *
 	 * No request is behind this lookup, so a login that refreshes only on use
-	 * resolves with the token it has, or `undefined` while it is idle
-	 * ({@link hasIdleLogin}).
+	 * ignores `options` and resolves with the unexpired token of an account the
+	 * session may use, or `undefined` while those are idle ({@link hasIdleLogin}).
 	 *
-	 * `options.forceRefresh` re-mints the session-sticky OAuth token even when
-	 * the cached copy still looks valid. `options.signal` is threaded into any
-	 * broker-bound refresh.
+	 * For any other login, `options.forceRefresh` re-mints the session-sticky
+	 * OAuth token even when the cached copy still looks valid, and
+	 * `options.signal` is threaded into any broker-bound refresh.
 	 */
 	async getApiKeyForProvider(
 		provider: string,
@@ -5958,10 +5958,14 @@ export class ModelRegistry {
 	): Promise<string | undefined> {
 		if (refreshesOnUseOnly(provider)) {
 			if (this.#isProviderDisabled(provider)) return undefined;
+			if (this.#isKeylessProvider(provider)) return kNoAuth;
 			const key = await this.#peekApiKeyForProvider(provider);
-			if (!key || this.authStorage.keys.source(provider)?.kind !== "oauth") return key;
+			// The peek knows no session, so its key may be one a session restricted to an account pool must not get.
+			if (!this.authStorage.sessions.isRestricted(provider, sessionId)) {
+				if (!key || this.authStorage.keys.source(provider)?.kind !== "oauth") return key;
+			}
 			// The key a request sends, which the login's own `getApiKey` may build from the token.
-			const accounts = await this.authStorage.oauth.accessAll(provider, { background: true });
+			const accounts = await this.authStorage.oauth.accessAll(provider, { background: true, sessionId });
 			return accounts.find(account => account.ok)?.apiKey;
 		}
 		try {
@@ -5973,16 +5977,22 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Whether requests to `provider` use a login that refreshes only on use and has no unexpired token now. A key ranked
-	 * below the login does not count: a request refreshes the login before it falls back to one.
+	 * Whether requests to `provider` use a login that refreshes only on use and has no unexpired token now, among the
+	 * accounts `sessionId` may use. A key ranked below the login does not count: a request refreshes the login before it
+	 * falls back to one.
 	 */
-	async hasIdleLogin(provider: string): Promise<boolean> {
+	async hasIdleLogin(provider: string, sessionId?: string): Promise<boolean> {
 		if (!refreshesOnUseOnly(provider) || this.#isProviderDisabled(provider)) return false;
-		if (this.authStorage.keys.source(provider)?.kind !== "oauth") return false;
+		if (
+			!this.authStorage.sessions.isRestricted(provider, sessionId) &&
+			this.authStorage.keys.source(provider)?.kind !== "oauth"
+		) {
+			return false;
+		}
 		// The peek also adopts a token another process refreshed.
 		await this.authStorage.keys.peek(provider);
-		const now = Date.now();
-		return getOAuthCredentialsForProvider(this.authStorage, provider).every(credential => credential.expires <= now);
+		const accounts = await this.authStorage.oauth.accessAll(provider, { background: true, sessionId });
+		return accounts.length > 0 && accounts.every(account => !account.ok && account.idle === true);
 	}
 
 	/**
