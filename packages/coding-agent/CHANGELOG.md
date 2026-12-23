@@ -4,16 +4,16 @@
 
 ### Breaking Changes
 
-- `SessionToolsHost.onHeadFolded` now takes a required second argument, the branch's persisted head for the session's model (`PersistedHead | undefined`); code that calls it with only the fold must also pass `host.persistedHead(model)`
+- `SessionToolsHost.onHeadFolded` now takes a required second argument, the branch's persisted head for the session's model (`PersistedHead | undefined`); code that calls it with only the fold must also pass `host.persistedHead(model)` ([#23992](https://github.com/can1357/oh-my-pi/pull/23992) by [@sjawhar](https://github.com/sjawhar))
 
 ### Changed
 
-- Advisors now get a memory change only when it enters the session's system prompt; a change the session holds back to keep its prompt cache reaches them when it is applied
+- Advisors now get a memory change only when it enters the session's system prompt; a change the session holds back to keep its prompt cache reaches them when it is applied ([#23992](https://github.com/can1357/oh-my-pi/pull/23992) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
-- A memory summary that startup consolidation writes after the first prompt build no longer changes the prompt of a session whose first request already used it, and leaves no record that brings it back on resume; `/memory view` shows it only once the session's prompt carries it, and a session with no request yet still takes it
-- A memory backend's prompt refresh (such as a Hindsight mental-model reload) that a request catches mid-render is now held for the next allowed rebuild instead of changing the prompt whose reply is being cached
+- A memory summary that startup consolidation writes after the first prompt build no longer changes the prompt of a session whose first request already used it, and leaves no record that brings it back on resume; `/memory view` shows it only once the session's prompt carries it, and a session with no request yet still takes it ([#23992](https://github.com/can1357/oh-my-pi/pull/23992) by [@sjawhar](https://github.com/sjawhar))
+- A memory backend's prompt refresh (such as a Hindsight mental-model reload) that a request catches mid-render is now held for the next allowed rebuild instead of changing the prompt whose reply is being cached ([#23992](https://github.com/can1357/oh-my-pi/pull/23992) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.10] - 2026-12-22
 
