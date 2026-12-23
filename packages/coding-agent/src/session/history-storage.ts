@@ -238,8 +238,9 @@ function promptsWithoutLog(dbPath: string): HistoryRow[] {
  * index that can be read still lists them. All change in the same transaction as the table, so a row missing
  * from one was deleted. The unique index must also hold the same text: after an unfinished checkpoint, a long
  * prompt in the main file can continue with the text of another. Without that index, none count as lost.
- * Another time in the chronological index means the log held a later submission: the row takes that time and
- * drops its outdated project and session.
+ * The row takes the newest time the chronological index lists, as an outdated page can still list an older one.
+ * When that differs from the saved time, the log held a later submission, so the row drops its outdated project
+ * and session.
  */
 function lostPrompts(db: Database, readable: HistoryRow[], saved: HistoryRow[]): HistoryRow[] {
 	const known = new Set(readable.map(row => row.id));
@@ -260,14 +261,12 @@ function lostPrompts(db: Database, readable: HistoryRow[], saved: HistoryRow[]):
 		if (!listings.every(ids => ids.has(row.id))) return [];
 		const listed = listings.flatMap(ids => ids.get(row.id) ?? []);
 		if (!listed.some(entry => entry.prompt === row.prompt)) return [];
-		// An outdated page can still list the saved time next to the new one.
-		const time = listed
-			.map(entry => entry.created_at)
-			.find(time => typeof time === "number" && time !== row.created_at);
+		const times = listed.flatMap(entry => (typeof entry.created_at === "number" ? entry.created_at : []));
+		const time = times.length > 0 ? Math.max(...times) : row.created_at;
 		// A row over about 4000 bytes continues on other pages, where its project and session can be mixed up too.
 		const long = Buffer.byteLength(`${row.prompt}${row.cwd}${row.session_id}`) > 4000;
-		if (time === undefined && !long) return row;
-		return { ...row, created_at: time ?? row.created_at, cwd: null, session_id: null };
+		if (time === row.created_at && !long) return row;
+		return { ...row, created_at: time, cwd: null, session_id: null };
 	});
 }
 

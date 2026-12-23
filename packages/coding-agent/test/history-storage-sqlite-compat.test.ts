@@ -696,11 +696,11 @@ it.each([
 });
 
 it.each([
-	["later", 2, 3, "last"],
-	["earlier", -1, -2, "first"],
+	["only in the log", false, [3, undefined, undefined]],
+	["already in history.db", true, [3, "/new", "c"]],
 ] as const)(
-	"restores a prompt with its new, %s time when an outdated index page lists the old one",
-	async (_, others, time, edge) => {
+	"restores a prompt with its newest time when an outdated index page lists an older one: submitted again %s",
+	async (_, saved, expected) => {
 		tempDir = TempDir.createSync("omp-history-wal-resubmitted-outdated-");
 		const dbPath = tempDir.join("history.db");
 		let oldTimes = 0;
@@ -708,22 +708,25 @@ it.each([
 		let outdated: Uint8Array | undefined;
 		const storage = await openWithDamageBeforeLatePrompts(dbPath, (store, db) => {
 			// Enough other prompts that the old and the new time of the prompt are on different leaves.
-			const insert = db.query("INSERT INTO history (prompt, created_at, cwd, session_id) VALUES (?, ?, '/p', 'b')");
+			const insert = db.query("INSERT INTO history (prompt, created_at, cwd, session_id) VALUES (?, 2, '/p', 'b')");
 			db.transaction(() => {
-				for (let i = 0; i < 1000; i++) insert.run(`other ${i}`, others);
+				for (let i = 0; i < 1000; i++) insert.run(`other ${i}`);
 			})();
-			oldTimes = edgeLeaf(db, "idx_history_created_at", edge);
+			oldTimes = edgeLeaf(db, "idx_history_created_at", "last");
 			pageSize = rootPage(db, "history").page_size;
 			outdated = Buffer.from(db.serialize().subarray((oldTimes - 1) * pageSize, oldTimes * pageSize));
-			db.run("UPDATE history SET created_at = ?, cwd = '/new', session_id = 'c' WHERE id = 396", [time]);
+			db.run("UPDATE history SET created_at = 3, cwd = '/new', session_id = 'c' WHERE id = 396");
+			if (saved) db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+			// Puts the table page and the outdated index page in the log, also after the checkpoint.
+			for (const id of [397, 398]) store.delete(id);
 		});
 		damagePageInWal(dbPath, oldTimes, pageSize, outdated);
 		await storage.add(ALPHAS[399]!, "/p", "c");
 
 		const [restored] = storage.search(ALPHAS[395]!, 1);
-		expect(restored).toMatchObject({ prompt: ALPHAS[395]!, created_at: time });
-		expect(restored?.cwd).toBeUndefined();
-		expect(restored?.sessionId).toBeUndefined();
+		expect(restored?.prompt).toBe(ALPHAS[395]!);
+		expect([restored?.created_at, restored?.cwd, restored?.sessionId]).toEqual([...expected]);
+		expect(missingAlphas(storage)).toEqual([396, 397]);
 	},
 );
 
