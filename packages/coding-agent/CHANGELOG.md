@@ -13,7 +13,7 @@
 
 ### Fixed
 
-- An aside asked in the main chat no longer stays on screen while you view a subagent; it is back in its place when you return to the main chat.
+- An aside asked in the main chat no longer stays on screen while you view a subagent; it is back in its place when you return to the main chat. ([#24043](https://github.com/can1357/oh-my-pi/pull/24043) by [@Xytronix](https://github.com/Xytronix))
 - Sessions and auto-compactions waiting for a usage limit to reset now continue within seconds when you sign in with another usable account, including from a different omp process ([#24007](https://github.com/can1357/oh-my-pi/issues/24007)).
 - Prompts already saved in `history.db` are kept when saving a prompt finds only its write-ahead log (`history.db-wal`) damaged while omp is running ([#24012](https://github.com/can1357/oh-my-pi/pull/24012) by [@Xytronix](https://github.com/Xytronix)).
 - `omp plugin doctor` can check whether enabled npm, git, or linked plugin extensions fail to load (such as one importing `@earendil-works/pi-tui`) when opted in via `plugins.doctor.loadExtensions: true` in `config.yml` or `--load-extensions` ([#23995](https://github.com/can1357/oh-my-pi/issues/23995)).
