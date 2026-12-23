@@ -102,6 +102,16 @@ export class IrcBridge {
 		return this.hasWakeable() || this.#deferredWakes.length > 0;
 	}
 
+	/** Whether `record` itself is still queued for a turn yet to read it. */
+	isQueued(record: AgentMessage): boolean {
+		return (
+			this.#asides.includes(record) ||
+			this.#idleWakes.includes(record) ||
+			this.#deferredWakes.includes(record) ||
+			this.#interrupts.includes(record)
+		);
+	}
+
 	/** Whether an IRC message from `from` is still queued for a turn yet to run. */
 	hasQueuedFrom(from: string): boolean {
 		return [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes].some(queue =>

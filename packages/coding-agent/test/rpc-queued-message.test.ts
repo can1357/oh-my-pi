@@ -30,6 +30,7 @@ describe("RPC queued-message editing", () => {
 		| "live-steer"
 		| "paused-job"
 		| "until-aside"
+		| "fail-on-aside"
 		| "agent-run";
 	function createClient(script?: FirstCallScript): RpcClient {
 		return new RpcClient({
@@ -396,8 +397,12 @@ describe("RPC queued-message editing", () => {
 
 		test("a host abort records an undelivered aside without starting a turn for it", async () => {
 			await startStreamingTurn();
-			await client.prompt("check the build", undefined, "aside", supervisor);
-			await client.abort();
+			const result = await promptResultOf(async () => {
+				const id = await client.prompt("check the build", undefined, "aside", supervisor);
+				await client.abort();
+				return id;
+			});
+			expect(result).toMatchObject({ agentInvoked: true, status: "aborted" });
 			await client.waitForSettled(10_000);
 			const messages = await client.getMessages();
 			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom"]);

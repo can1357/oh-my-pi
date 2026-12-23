@@ -1627,7 +1627,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Active {@link holdIrcWakes} holds. */
 	#ircWakeHolds = 0;
 	/** IRC wakes waiting out a context replacement (see {@link #startIrcWake}). */
-	#ircWakesAwaitingCompaction = 0;
+	readonly #ircWakesAwaitingCompaction = new Set<readonly AgentMessage[]>();
+	/** Asides prompts queued that no run has read yet (see {@link unreadAside}). */
+	readonly #unreadAsides = new Set<AgentMessage>();
 	/** Signal of the task that closes the open idle delivery window (see {@link #openIdleDeliveryWindow}). */
 	#idleDeliveryWindow: AbortSignal | undefined;
 	/** The yield queue's pending idle flush, run as the window closes unless an IRC wake takes its deliveries. */
@@ -2431,7 +2433,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (contextReplacement) {
 			const promptGeneration = this.#promptGeneration;
 			const sessionGeneration = this.#sessionGeneration;
-			this.#ircWakesAwaitingCompaction++;
+			this.#ircWakesAwaitingCompaction.add(wakeRecords);
 			this.#notifyWakeState();
 			void contextReplacement
 				.then(async () => {
@@ -2466,7 +2468,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				})
 				.catch(error => logger.warn("IRC wake after compaction failed", { error: String(error) }))
 				.finally(() => {
-					this.#ircWakesAwaitingCompaction--;
+					this.#ircWakesAwaitingCompaction.delete(wakeRecords);
 					this.#notifyWakeState();
 				});
 			return false;
@@ -3408,7 +3410,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const keepPeerMessages =
 				boundary === "stop" && (this.#ircWakeHolds > 0 || this.#ircWakeTurnObserver !== undefined);
 			let hasDelivery = false;
-			const queued: AsideMessage[] = this.#irc.drainPending({ keepPeerMessages }).map(record => () => record);
+			const records = this.#irc.drainPending({ keepPeerMessages });
+			for (const record of records) this.#unreadAsides.delete(record);
+			const queued: AsideMessage[] = records.map(record => () => record);
 			queued.push(...this.yieldQueue.drainLazy());
 			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
 			if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
@@ -4723,7 +4727,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.yieldQueue.hasDeliverable(ASYNC_NOTIFY_MESSAGE_TYPE) ||
 			this.yieldQueue.hasDeliverable(LAUNCH_COMPLETION_MESSAGE_TYPE) ||
 			this.#irc.hasWakeable() ||
-			this.#ircWakesAwaitingCompaction > 0
+			this.#ircWakesAwaitingCompaction.size > 0
 		);
 	}
 
@@ -6136,6 +6140,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// so every subscriber sees it before the next loop.
 			if (this.#loopEnd) this.#pauseLoop(this.#loopEnd);
 			this.#loopEnd = undefined;
+			// This run reads every aside that already left the queue for its prompt or the transcript.
+			for (const aside of this.#unreadAsides) if (!this.#isAsideQueued(aside)) this.#unreadAsides.delete(aside);
 			this.#openRun();
 			this.#runEpoch++;
 			this.#maintenance.noteTurnStarted();
@@ -13226,6 +13232,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
 			this.#irc.queueAside(records);
+			this.#unreadAsides.add(userMessage);
+			options?.onPromptQueued?.(records);
 			options?.onPromptAdmitted?.();
 			// The awaits above (image normalization) can span the run's
 			// settle, so the run may already be idle by the time the record lands in the aside
@@ -13832,7 +13840,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Non-interrupting: rides the same step-boundary aside poll as
 			// sendCustomMessage's streaming aside branch — not an agent-core queue
 			// entry, so no drain-retry latch and no idle-queue drain scheduling.
-			this.#irc.queueAside([...prependMessages, normalizedAppMessage]);
+			const records = [...prependMessages, normalizedAppMessage];
+			this.#irc.queueAside(records);
+			this.#unreadAsides.add(normalizedAppMessage);
+			onPromptQueued?.(records);
 			onPromptAdmitted?.();
 			// The image-normalization await above can span the run's settle, so the run may
 			// already be idle by the time the record lands in the aside queue with no loop
@@ -17221,6 +17232,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#irc.hasQueuedFrom(from);
 	}
 
+	/**
+	 * Where a prompt's aside is while no run has read it: `queued`, or `recorded` once it left the queue
+	 * for the transcript or a wake that has not started. Undefined once a run read it.
+	 */
+	unreadAside(message: AgentMessage): "queued" | "recorded" | undefined {
+		if (this.#isAsideQueued(message)) return "queued";
+		return this.#unreadAsides.has(message) ? "recorded" : undefined;
+	}
+
+	#isAsideQueued(message: AgentMessage): boolean {
+		if (this.#irc.isQueued(message)) return true;
+		for (const records of this.#ircWakesAwaitingCompaction) if (records.includes(message)) return true;
+		return false;
+	}
+
 	/** Senders with an IRC message still queued here for a turn of its own. */
 	queuedIrcSenders(): string[] {
 		return this.#irc.queuedSenders();
@@ -17348,7 +17374,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * yet, since parking would drop them.
 	 */
 	get ircWakesPending(): boolean {
-		return this.#ircWakeHolds > 0 || this.#ircWakesAwaitingCompaction > 0 || this.#irc.hasPending();
+		return this.#ircWakeHolds > 0 || this.#ircWakesAwaitingCompaction.size > 0 || this.#irc.hasPending();
 	}
 
 	/** Emits an IRC relay observation for UI rendering without persisting it. */

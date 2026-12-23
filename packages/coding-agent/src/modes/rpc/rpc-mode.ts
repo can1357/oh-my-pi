@@ -1917,7 +1917,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		isQueued: message =>
 			session.agent.peekSteeringQueue().includes(message) ||
 			session.agent.peekFollowUpQueue().includes(message) ||
-			session.heldQueuedMessages.has(message),
+			session.heldQueuedMessages.has(message) ||
+			session.unreadAside(message) === "queued",
+		isRecordedUnread: message => session.unreadAside(message) === "recorded",
 		sessionSettled: () => settleWatcher.isSettled(),
 		settledWithoutRun: () => void settleWatcher.check(),
 	});

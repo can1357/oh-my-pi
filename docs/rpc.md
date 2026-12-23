@@ -1364,7 +1364,7 @@ That means:
 
 - `"steer"` => queued steering message (interrupt path)
 - `"followUp"` => queued follow-up message (post-turn path)
-- `"aside"` => delivered at the next agent step boundary without interrupting the current tool batch or waiting for the run to end; it is not listed in `queuedMessages`. On an idle session it starts a turn, as an omitted `streamingBehavior` does.
+- `"aside"` => delivered at the next agent step boundary without interrupting the current tool batch or waiting for the run to end; it is not listed in `queuedMessages`. If the run ends before reading it, its `prompt_result` waits for the turn that does. On an idle session it starts a turn, as an omitted `streamingBehavior` does.
 
 If omitted while a turn the agent started on its own streams (an IRC wake, a background-job delivery, a scheduled continuation), the prompt waits for that run to end and takes the next turn. It fails only while another client prompt is in flight.
 

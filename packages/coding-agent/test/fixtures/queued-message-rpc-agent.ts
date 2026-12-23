@@ -18,6 +18,9 @@ const modelRegistry = new ModelRegistry(authStorage, path.join(process.cwd(), "m
 const started: MockResponse = { content: ["Started"] };
 // Streams until the test aborts the turn; the delay only bounds a leaked process.
 const held: MockResponse = { content: ["Started"], delayMs: 600_000 };
+const asideQueued = async (signal: AbortSignal | undefined): Promise<void> => {
+	while (!(await agent.hasQueuedAsides?.())) await delay(10, undefined, { signal });
+};
 // QUEUED_RPC_SCRIPT varies only the first model call, which otherwise answers at once:
 // - "hold": streams until aborted.
 // - "until-steer": streams until a steer is queued (e.g. a follow-up promoted mid-turn), then
@@ -27,6 +30,7 @@ const held: MockResponse = { content: ["Started"], delayMs: 600_000 };
 //   as a live-steering provider (Codex `response.steer`) does, then holds.
 // - "until-aside": streams until an aside is queued, then answers, so the run reads the aside at its
 //   stop boundary.
+// - "fail-on-aside": streams until an aside is queued, then fails, so the run ends without reading it.
 // - "agent-run": the agent starts a run on its own (no client prompt) at startup; its call
 //   answers once a submission is admitted while it streams.
 const firstCall: Record<string, MockHandler> = {
@@ -55,8 +59,12 @@ const firstCall: Record<string, MockHandler> = {
 		return held;
 	},
 	"until-aside": async (_context, options) => {
-		while (!(await agent.hasQueuedAsides?.())) await delay(10, undefined, { signal: options?.signal });
+		await asideQueued(options?.signal);
 		return started;
+	},
+	"fail-on-aside": async (_context, options) => {
+		await asideQueued(options?.signal);
+		return { stopReason: "error", errorMessage: "invalid request" };
 	},
 	"agent-run": async (_context, options) => {
 		while (!session.hasAdmittedSubmission) await delay(10, undefined, { signal: options?.signal });
