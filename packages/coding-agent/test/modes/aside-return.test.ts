@@ -267,6 +267,35 @@ describe("undecided asides return to the prompt once", () => {
 			expect(h.mode.composer.text()).toBe(joined(draft ? "" : "Long task", returned));
 		});
 
+		it.each(["/new", "/fork", "a fork from a message"])("when %s drops the turn being prepared", async how => {
+			await h.session.sessionManager.ensureOnDisk();
+			mainReply = Promise.resolve({ content: ["Done."] });
+			await h.session.prompt("Long task");
+			await idle();
+			mainReply = undefined;
+			const user = h.session.messages.find(message => message.role === "user")!;
+			const left = h.session.sessionManager.getSessionId();
+			const setup = heldSetup();
+			const prompted = h.session.prompt("Next task").catch(() => {});
+			await setup.entered();
+			await ask(draft);
+			const abort = vi.spyOn(h.session, "abort");
+			const leaving =
+				how === "/new"
+					? h.mode.handleNewCommand()
+					: how === "/fork"
+						? h.mode.handleForkCommand()
+						: new SelectorController(h.mode).runTurnAction("fork", { role: "user", at: user.timestamp });
+			await h.term.waitFor(() => abort.mock.calls.length > 0);
+			setup.answer(undefined);
+			await prompted;
+			await leaving;
+			await h.term.settle();
+			expect(h.session.sessionManager.getSessionId()).not.toBe(left);
+			// The dropped prompt itself returns only to an empty prompt.
+			expect(h.mode.composer.text()).toBe(joined(draft ? "" : "Next task", returned));
+		});
+
 		it.each(["stopped", "refused"])("when the skill turn being prepared is %s", async how => {
 			await addSkill();
 			const setup = heldSetup();

@@ -227,6 +227,8 @@ export class BtwController {
 	readonly #asideTopics = new Map<string, BtwAsideView[]>();
 	/** The latest span message's card, held at the transcript's end (`btwAside`) until main yields or a newer aside or /btw note comes. */
 	#heldAside: BtwAsideView | undefined;
+	/** The composer's text once messages went back to an empty one: while it is still that, the user has no draft. */
+	#returnedText: string | undefined;
 	/** The newest aside card or /btw note: the one the fold key acts on. */
 	readonly #latestEntry = signal<BtwAsideView | BtwNoteView | undefined>(undefined);
 	/** Placed cards' blocks: a card placed at the same spot later goes after them, keeping send order. */
@@ -779,10 +781,18 @@ export class BtwController {
 		} else if (view.block) this.ctx.shell.transcript.remove(view.block);
 	}
 
+	/** Whether the user has a draft in the composer, beyond messages that went back to it. */
+	hasUserDraft(): boolean {
+		const text = this.ctx.composer.text();
+		return text.trim().length > 0 && text !== this.#returnedText;
+	}
+
 	/** Puts a message back in front of the composer's draft, with its images. */
 	#restoreDraft(message: BtwSpanMessage): void {
 		const { draft } = message;
+		const hadDraft = this.hasUserDraft();
 		restoreDetachedDraft(this.ctx.composer, draft.richText ?? draft.text, message.images, draft.imageLinks);
+		this.#returnedText = hadDraft ? undefined : this.ctx.composer.text();
 	}
 
 	/** Sends messages to main as the user's own, each once the one before was admitted, so they keep their order. */

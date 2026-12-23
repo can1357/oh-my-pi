@@ -3790,14 +3790,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#working.setMessage(undefined);
 		this.clearWorking("turn");
 		this.rebuildChatFromMessages();
-		const hasDraft = this.composer.text().trim().length > 0;
 		// Ahead of `setTurnDropped`: the prompt goes in front of the asides sent during its setup.
 		if (!this.session.isRunActive) this.returnAsides();
 		if (prompt.takeBack) return prompt.takeBack(prompt.reason);
 		// The rebuild drops transient notices, including the one that refused this prompt.
 		if (prompt.reason) this.showError(prompt.reason);
-		// The drop arrives asynchronously: never clobber a draft typed meanwhile.
-		if (!hasDraft) {
+		// The drop arrives asynchronously: never clobber a draft typed meanwhile. Returned asides are none.
+		if (!this.#btwController.hasUserDraft()) {
 			const restored = recoveredPrompt(prompt);
 			restoreDetachedDraft(this.composer, restored.richText, restored.images, restored.links);
 		}
