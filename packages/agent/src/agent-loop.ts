@@ -61,6 +61,7 @@ import {
 	recoverHarmonyToolCall,
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import { hasVisibleAssistantContent } from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
 import { editPayloadTools, inbandSystemPrompt, restoreReplyText } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -1927,19 +1928,8 @@ async function runLoopBody(
 					softRequiredTool !== undefined && !hardToolChoiceBlocks(config.toolChoice, softRequiredTool);
 				const softNonCompliant = softGateActive && !calledOnlyRequiredTool;
 
-				// Visible text or an image in a reply with no tool call is progress the person sees: the cut
-				// count starts again. Text that takes no columns once whitespace is gone (zero-width
-				// characters) is not visible.
-				if (
-					toolCalls.length === 0 &&
-					message.content.some(
-						block =>
-							block.type === "image" ||
-							(block.type === "text" && Bun.stringWidth(block.text.replace(/\s/g, "")) > 0),
-					)
-				) {
-					cutToolCallContinuations = 0;
-				}
+				// Visible output in a reply with no tool call is progress the person sees.
+				if (toolCalls.length === 0 && hasVisibleAssistantContent(message)) cutToolCallContinuations = 0;
 
 				const toolResults: ToolResultMessage[] = [];
 				const additionalMessages: AgentMessage[] = [];

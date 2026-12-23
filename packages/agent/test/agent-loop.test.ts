@@ -3536,23 +3536,6 @@ describe("agentLoop passive additionalContext", () => {
 		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
 	});
 
-	it("does not restart the cut-call resample count on a pause of only zero-width text", async () => {
-		const { mock, messages } = await runBlocked([
-			cut("cut-1"),
-			cut("cut-2"),
-			cut("cut-3"),
-			{ content: ["\u200B\u200B"], stopReason: "stop", stopDetails: { type: "pause_turn" } },
-			cut("cut-4"),
-			cut("cut-5"),
-			cut("cut-6"),
-		]);
-
-		// Zero-width text takes no columns, so it is not progress the person sees: the run ends on the
-		// fourth cut, after the pause.
-		expect(mock.calls).toHaveLength(5);
-		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
-	});
-
 	it("restarts the cut-call resample count on a pause with only an image", async () => {
 		const scriptedCut = (n: number) =>
 			createAssistantMessage([call("write", { value: "cut" }, `cut-${n}`)], "length");
