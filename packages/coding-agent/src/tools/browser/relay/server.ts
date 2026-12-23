@@ -2,7 +2,8 @@
  * HTTP + WebSocket server for the browser relay, bound to loopback only (whatever reaches it drives the user's browser).
  * Impersonates Chrome's CDP discovery so clients connect with a plain `browserURL`:
  * - `GET /json/version` → 200 with `webSocketDebuggerUrl` once an extension said hello, else 503; both name
- *   `ompRelayInstance`. `GET /json` / `/json/list` → page targets.
+ *   `ompRelayInstance`. `GET /json` / `/json/list` → page targets; every GET answer goes only to a
+ *   rebind-safe Host (the stats dashboard's guard).
  * - `WS /cdp` → CDP clients (`?claim=<targetId>` from an omp tab worker); `WS /ext` → other browsers' native hosts.
  * - `POST /omp/extensions/recheck`, `POST /omp/relay/restart` → install-sync and upgrade hooks for the omp CLI.
  */
@@ -63,6 +64,64 @@ function isWsAuthority(raw: string): boolean {
 	}
 }
 
+/** Extra Host names (comma-separated) the relay's GET answers serve; `*.example.com` allows its subdomains. */
+export const RELAY_ALLOWED_HOSTS_ENV = "PI_BROWSER_RELAY_ALLOWED_HOSTS";
+
+/**
+ * Suffixes no public DNS server can hand out: loopback, mDNS, private-use names, Tailscale MagicDNS, and the
+ * undelegated search domains home routers assign (`.lan`, `.home`, `.corp`, `.localdomain`).
+ */
+const PRIVATE_NAME_SUFFIXES = [
+	".localhost",
+	".local",
+	".internal",
+	".home.arpa",
+	".ts.net",
+	".lan",
+	".home",
+	".corp",
+	".localdomain",
+];
+const IPV4_LITERAL = /^\d+\.\d+\.\d+\.\d+$/;
+
+/** Host names allowed beyond the built-in rules: exact names and `.suffix`es. */
+interface AllowedHosts {
+	exact: Set<string>;
+	suffixes: string[];
+}
+
+function normalizeHostName(name: string): string {
+	return name.trim().toLowerCase().replace(/\.$/, "");
+}
+
+/**
+ * DNS-rebinding guard, the stats dashboard's idiom. A rebinding page reaches the relay under a public name whose
+ * DNS the attacker controls, and the browser sends that name as Host; it can never send an IP literal or a name
+ * public DNS cannot resolve. So IP literals, `localhost`, single-label names (LAN and MagicDNS short names) and
+ * {@link PRIVATE_NAME_SUFFIXES} pass (Tailscale Serve forwards its `*.ts.net` Host unchanged), and any other
+ * dotted name must be listed in {@link RELAY_ALLOWED_HOSTS_ENV} — the relay binds loopback, so the bind name is
+ * an IP literal already. `hostname` is the parsed request URL's.
+ */
+function isRebindSafeHost(hostname: string, allowed: AllowedHosts): boolean {
+	const name = normalizeHostName(hostname);
+	if (name.startsWith("[") || IPV4_LITERAL.test(name) || !name.includes(".")) return true;
+	if (allowed.exact.has(name)) return true;
+	return [...PRIVATE_NAME_SUFFIXES, ...allowed.suffixes].some(suffix => name.endsWith(suffix));
+}
+
+function readAllowedHosts(): AllowedHosts {
+	const allowed: AllowedHosts = { exact: new Set(), suffixes: [] };
+	for (const entry of (process.env[RELAY_ALLOWED_HOSTS_ENV] ?? "").split(",")) {
+		const name = normalizeHostName(entry);
+		if (name.startsWith("*.")) {
+			if (name.length > 2) allowed.suffixes.push(name.slice(1));
+		} else if (name) {
+			allowed.exact.add(name);
+		}
+	}
+	return allowed;
+}
+
 /** Start the relay server on 127.0.0.1. Throws if the port is taken. */
 export function startRelayServer(opts: RelayServerOptions): RelayServer {
 	const log = opts.log ?? (() => {});
@@ -91,6 +150,7 @@ export function startRelayServer(opts: RelayServerOptions): RelayServer {
 	});
 	const sockets = new Set<RelayWebSocket>();
 	const instance = crypto.randomUUID();
+	const allowedHosts = readAllowedHosts();
 	// Only macOS can hand the front app back; elsewhere the relay never reads it.
 	if (process.platform === "darwin" && parseFlag(process.env.PI_BROWSER_RELAY_KEEP_FRONT, true)) {
 		bridge.keepFrontAppWith(macOSFrontApp);
@@ -142,6 +202,13 @@ export function startRelayServer(opts: RelayServerOptions): RelayServer {
 				return new Response(null, { status: restarting ? 202 : 409 });
 			}
 			if (req.method !== "GET") return new Response("Method not allowed", { status: 405 });
+			// Like the stats dashboard: the GET answers name the user's tabs, so a rebinding page must not read them
+			// under a public name it flipped to loopback. `/cdp` and the POST endpoints reject Origin above instead.
+			if (!isRebindSafeHost(url.hostname, allowedHosts)) {
+				return new Response(`Host not allowed; add it to ${RELAY_ALLOWED_HOSTS_ENV} to reach this relay under it`, {
+					status: 403,
+				});
+			}
 			if (path === "/json/version") {
 				if (bridge.ready)
 					return Response.json({ ...bridge.versionInfo(`ws://${host}/cdp`), ompRelayInstance: instance });

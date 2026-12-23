@@ -3,7 +3,11 @@ import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach"
 import * as path from "node:path";
 import { extensionIdForPath } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
 import { relayCdpClientsOf } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
-import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
+import {
+	RELAY_ALLOWED_HOSTS_ENV,
+	type RelayServer,
+	startRelayServer,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const EXTENSION_HELLO = {
@@ -95,6 +99,12 @@ async function waitForDiscovery(port: number): Promise<void> {
 	throw new Error("Relay discovery endpoint did not become ready");
 }
 
+/** Status the relay answers a discovery GET with, carrying `host` as its Host header as a browser on that origin would send it. */
+async function statusForHost(port: number, host: string, target = "/json/list"): Promise<number> {
+	const response = await rawGet(port, `GET ${target} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+	return Number.parseInt(response.slice(0, response.indexOf("\r\n")).split(" ")[1] ?? "", 10);
+}
+
 describe("browser relay discovery endpoint", () => {
 	let relay: RelayServer | undefined;
 	let extension: WebSocket | undefined;
@@ -157,6 +167,51 @@ describe("browser relay discovery endpoint", () => {
 		let after = await discovery();
 		while (after.clients !== 0 && Date.now() < deadline) after = await discovery();
 		expect(after).toEqual({ status: 200, clients: 0 });
+	});
+
+	it("refuses rebinding Host names on the discovery GETs and serves names public DNS cannot hand out", async () => {
+		const previous = process.env[RELAY_ALLOWED_HOSTS_ENV];
+		process.env[RELAY_ALLOWED_HOSTS_ENV] = " Stats.Example.com ,*.trycloudflare.com,";
+		try {
+			await startReadyRelay();
+		} finally {
+			if (previous === undefined) delete process.env[RELAY_ALLOWED_HOSTS_ENV];
+			else process.env[RELAY_ALLOWED_HOSTS_ENV] = previous;
+		}
+		const port = relay!.port;
+
+		// Rebinding: attacker-controlled public names, including look-alikes of the private suffixes, get no
+		// tab list and no version answer on any of the three discovery GETs.
+		for (const target of ["/json", "/json/list", "/json/version"]) {
+			expect(await statusForHost(port, "evil.example", target)).toBe(403);
+			expect(await statusForHost(port, "localhost.evil.example", target)).toBe(403);
+			expect(await statusForHost(port, "evil-ts.net", target)).toBe(403);
+		}
+		// A `*.` entry allows subdomains only, not the bare domain.
+		expect(await statusForHost(port, "trycloudflare.com")).toBe(403);
+
+		// The relay's own consumers: loopback discovery (fetch, Puppeteer, the omp CLI) and the tunneled
+		// remote Puppeteer client of the Host-authority test above (an IP literal).
+		expect(await statusForHost(port, `127.0.0.1:${port}`)).toBe(200);
+		expect(await statusForHost(port, `[::1]:${port}`)).toBe(200);
+		expect(await statusForHost(port, `localhost:${port}`)).toBe(200);
+		// MagicDNS short name and Tailscale Serve's forwarded Host.
+		expect(await statusForHost(port, "mybox")).toBe(200);
+		expect(await statusForHost(port, "mybox.tail1234.ts.net")).toBe(200);
+		// Home router search domain.
+		expect(await statusForHost(port, "mybox.lan")).toBe(200);
+		// A reverse proxy or tunnel domain opted in through the environment.
+		expect(await statusForHost(port, "stats.example.com")).toBe(200);
+		expect(await statusForHost(port, "stats.example.com.")).toBe(200);
+		expect(await statusForHost(port, "random-words.trycloudflare.com")).toBe(200);
+	});
+
+	it("keeps serving the tab list to loopback consumers and refuses public names with no opt-in", async () => {
+		const port = await startReadyRelay();
+		const list = await fetch(`http://127.0.0.1:${port}/json/list`);
+		expect(list.status).toBe(200);
+		expect(await list.json()).toEqual([]);
+		expect(await statusForHost(port, "stats.example.com")).toBe(403);
 	});
 });
 

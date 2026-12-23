@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The browser relay's `GET /json`, `/json/list` and `/json/version` answers now require a rebind-safe Host, like the stats dashboard, so a DNS-rebinding page can no longer read the tab list or version info under a public name it flipped to loopback; IP addresses, `localhost`, LAN short names, `.local`/`.lan`/`.home` and Tailscale (`*.ts.net`) names keep working, and other names such as a reverse proxy's or tunnel's domain go in `PI_BROWSER_RELAY_ALLOWED_HOSTS` (`*.example.com` allows its subdomains)
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
