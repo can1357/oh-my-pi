@@ -236,9 +236,9 @@ function openOnce<T>(dbPath: string, initialize: (db: Database) => T, options: S
 	}
 }
 
-/** Deletes copies of a store whose originals are still in place. */
-function removeStoreCopies(backupPath: string, suffixes: readonly string[]): void {
-	for (const suffix of suffixes) {
+/** Deletes the copy of a store at `backupPath` with its sidecars; a file that cannot be deleted is logged. */
+export function removeSqliteStoreCopy(backupPath: string): void {
+	for (const suffix of SQLITE_STORE_SUFFIXES) {
 		try {
 			fs.unlinkSync(`${backupPath}${suffix}`);
 		} catch (error) {
@@ -266,7 +266,7 @@ export function snapshotSqliteStore(dbPath: string): { backupPath: string; prese
 		} catch (error) {
 			if (isEnoent(error) && suffix !== "") continue;
 			// The copy that failed can have left a partial file.
-			removeStoreCopies(backupPath, [...preserved, suffix]);
+			removeSqliteStoreCopy(backupPath);
 			throw error;
 		}
 	}
@@ -276,7 +276,6 @@ export function snapshotSqliteStore(dbPath: string): { backupPath: string; prese
 function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined): string {
 	// Closing a failed WAL connection can truncate its WAL. Copy evidence
 	// before closing, and remove originals only after every copy succeeds.
-	const copiedMtime = fs.statSync(dbPath).mtimeMs;
 	const { backupPath, preserved } = snapshotSqliteStore(dbPath);
 	const releases = quarantineReleases.get(corruptHandleKey(dbPath));
 	if (releases) for (const release of releases) release();
@@ -299,8 +298,7 @@ function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined):
 			}
 		}
 	} catch (error) {
-		// Closing the last connection can checkpoint a damaged log over the main file: then only the copy is intact.
-		let restored = fs.statSync(dbPath).mtimeMs === copiedMtime;
+		let restored = true;
 		for (const suffix of removed) {
 			try {
 				fs.copyFileSync(`${backupPath}${suffix}`, `${dbPath}${suffix}`, fs.constants.COPYFILE_EXCL);
@@ -315,7 +313,7 @@ function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined):
 		}
 		// Every original is back in place, so the copies are redundant; a caller that retries the
 		// quarantine would otherwise leave one full copy of the store per failed attempt.
-		if (restored) removeStoreCopies(backupPath, preserved);
+		if (restored) removeSqliteStoreCopy(backupPath);
 		throw error;
 	}
 	return backupPath;
