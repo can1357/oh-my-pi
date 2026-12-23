@@ -27,6 +27,7 @@
 - Fixed `browser.open` refusing to borrow a running Chrome when its launcher script execs a second wrapper by absolute path (as `/usr/bin/google-chrome-stable` does), reporting the profile as held by another browser ([#23907](https://github.com/can1357/oh-my-pi/pull/23907) by [@Maziar123](https://github.com/Maziar123)).
 - Headless browser tabs on a non-`en-US` host now report `Intl` (dates, numbers, cross-site frames) in `en-US`, matching the `navigator.languages` they claim, and `tab.emulate({ locale: null })` returns to `en-US` instead of the host locale ([#22507](https://github.com/can1357/oh-my-pi/issues/22507))
 - A browser tab, JavaScript eval or computer worker that receives a close while it is still starting answers it and stops; the tab and eval workers crashed instead.
+- `bash` calls that omit `timeout` no longer report `[timeout clamped: 300s → Ns]` when `tools.maxTimeout` is below 300 ([#24003](https://github.com/can1357/oh-my-pi/issues/24003)).
 
 ### Added
 
