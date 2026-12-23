@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- `worktree add` now checks Windows volume block-clone support up front before creating destination directories, stays silent across all platforms (Windows NTFS, Linux ext4/tmpfs, cross-volume APFS) on expected unsupported-filesystem fallbacks in `auto` mode and under `-q` / `--quiet`, and updates the `block-clone` setting description to `ReFS / Dev Drive` ([#22373](https://github.com/can1357/oh-my-pi/issues/22373), [#23492](https://github.com/can1357/oh-my-pi/pull/23492) by [@baisiqi6](https://github.com/baisiqi6)).
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
 
