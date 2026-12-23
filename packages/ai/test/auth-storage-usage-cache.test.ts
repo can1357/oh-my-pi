@@ -1118,4 +1118,95 @@ describe("AuthStorage usage cache: runtime usage provider registration", () => {
 		expect(await second.usage.reports()).toHaveLength(1);
 		expect(counters[2].calls).toBe(1);
 	});
+
+	describe("with a ranking strategy, on a store whose auth broker reports usage", () => {
+		const accountOf = (credential: { accountId?: string }) => credential.accountId ?? "";
+		const spent = (limit: UsageLimit): UsageLimit => ({
+			...limit,
+			window: { ...limit.window!, resetsAt: Date.now() + 86_400_000 },
+			amount: { ...limit.amount, used: 100, usedFraction: 1 },
+			status: "exhausted",
+		});
+		const reportFor = (accountId: string, source: string, limits: UsageLimit[]): UsageReport => ({
+			provider: "anthropic",
+			fetchedAt: Date.now(),
+			limits,
+			metadata: { accountId, source },
+		});
+
+		/** The broker sees account-1's Fable week spent; the extension sees `spentAccounts`' 5-hour window spent. */
+		async function setupBroker(spentAccounts: string[], adapter: Partial<UsageProvider> = {}) {
+			const brokerReport = (accountId: string) =>
+				reportFor(accountId, "broker", [
+					claudeLimit("5h", 10),
+					claudeLimit("7d", 10),
+					accountId === "account-1" ? spent(claudeLimit("7d", 100, "fable")) : claudeLimit("7d", 10, "fable"),
+				]);
+			const ingestUsageReport = vi.fn(() => true);
+			const store: AuthCredentialStore = {
+				...makeStore([oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com")]),
+				getUsageReport: async (_provider, credential) => brokerReport(accountOf(credential)),
+				knownUsageReport: (_provider, credential) => brokerReport(accountOf(credential)),
+				fetchUsageReports: async () => ["account-1", "account-2"].map(brokerReport),
+				ingestUsageReport,
+			};
+			const storage = await open(store, noResolver);
+			const healedFrom = new Set<unknown>();
+			storage.usage.setProvider(
+				"anthropic",
+				{
+					...fakeProvider("anthropic", async ({ credential }) => {
+						const accountId = accountOf(credential);
+						const limit = claudeLimit("5h", 10);
+						return reportFor(accountId, "extension", [spentAccounts.includes(accountId) ? spent(limit) : limit]);
+					}),
+					...adapter,
+				},
+				undefined,
+				{
+					findWindowLimits: report => ({
+						primary: report.limits.find(limit => limit.window?.id === "5h"),
+						secondary: report.limits.find(limit => limit.window?.id === "7d"),
+					}),
+					windowDefaults: { primaryMs: 5 * 3_600_000, secondaryMs: 7 * 86_400_000 },
+					healableBlockScopes: report => {
+						healedFrom.add(report.metadata?.source);
+						return [];
+					},
+				},
+			);
+			return { storage, ingestUsageReport, healedFrom };
+		}
+		const sonnet = { modelId: "claude-sonnet-4-5" };
+
+		it("selects by the extension's reports, not by the broker's", async () => {
+			const { storage } = await setupBroker(["account-2"]);
+			expect(await storage.keys.get("anthropic", "session", sonnet)).toBe("oat-1");
+		});
+
+		it("polls the extension's reports and heals blocks from them alone", async () => {
+			const { storage, healedFrom } = await setupBroker([]);
+			const reports = await storage.usage.reports();
+			expect(reports?.map(report => [report.metadata?.accountId, report.metadata?.source])).toEqual([
+				["account-1", "extension"],
+				["account-2", "extension"],
+			]);
+			expect([...healedFrom]).toEqual(["extension"]);
+		});
+
+		it("moves off an account whose response headers read exhausted", async () => {
+			const { storage, ingestUsageReport } = await setupBroker([], {
+				parseRateLimitHeaders: () => ({
+					provider: "anthropic",
+					fetchedAt: Date.now(),
+					limits: [spent(claudeLimit("5h", 100))],
+				}),
+			});
+			const first = await storage.keys.get("anthropic", "session", sonnet);
+			expect(storage.usage.ingestHeaders("anthropic", {}, { sessionId: "session" })).toBe(true);
+			expect(ingestUsageReport).not.toHaveBeenCalled();
+			const second = await storage.keys.get("anthropic", "session", sonnet);
+			expect([first, second].sort()).toEqual(["oat-1", "oat-2"]);
+		});
+	});
 });

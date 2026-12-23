@@ -237,7 +237,8 @@ ranks the provider's stored accounts by those reports, as built-in subscription 
 scope hooks (`scopeLimits`, `blockScope`, `blockScopes`) say which limits a model draws on, so
 selection prefers an account with allowance left and a spent window blocks only its own models.
 It takes precedence over a built-in strategy for the same name; registering `ranking` without
-`usage` is an error.
+`usage` is an error. The strategy reads only reports from this `usage` hook, so with an auth broker
+omp probes the provider's accounts from this machine instead of using the broker's usage reports.
 
 ```ts
 pi.registerProvider("my-provider", {

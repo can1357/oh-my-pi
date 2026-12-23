@@ -785,8 +785,9 @@ export class UsageService implements UsageApi {
 		if (credential.orgName && metadata.orgName === undefined) metadata.orgName = credential.orgName;
 		const report: UsageReport = { ...parsedReport, metadata };
 
-		// A login the store lends rather than holds keeps its reports in this cache.
-		if (this.#deps.store.coversUsage?.(provider, credential) ?? true) {
+		// A login the store lends rather than holds keeps its reports in this cache, and so
+		// does a provider ranked by its own adapter's reports.
+		if (this.rankingFor(provider) === undefined && (this.#deps.store.coversUsage?.(provider, credential) ?? true)) {
 			const storeIngest = this.#deps.store.ingestUsageReport?.bind(this.#deps.store);
 			if (storeIngest) {
 				const ingested = storeIngest(provider, credential, report);
@@ -1093,13 +1094,15 @@ export class UsageService implements UsageApi {
 	 * Whether the store's hooks (the auth broker) answer `credential`'s usage. Authoritative
 	 * when they do: the broker aggregates usage from a less-throttled IP, and a local fetch
 	 * would defeat routing through it. API keys, on-demand providers, providers the store
-	 * keeps on this machine, and logins it lends rather than holds are probed locally.
+	 * keeps on this machine, providers ranked by their runtime adapter's reports
+	 * ({@link rankingFor}), and logins it lends rather than holds are probed locally.
 	 */
 	#storeCoversUsage(provider: Provider, credential: AuthCredential): credential is OAuthCredential {
 		return (
 			credential.type === "oauth" &&
 			this.#deps.store.getUsageReport !== undefined &&
 			!this.providerFor(provider)?.onDemandOnly &&
+			this.rankingFor(provider) === undefined &&
 			!this.#deps.store.localUsageProviders?.().has(provider) &&
 			(this.#deps.store.coversUsage?.(provider, credential) ?? true)
 		);
@@ -1237,10 +1240,15 @@ export class UsageService implements UsageApi {
 			}
 			const fetched = await raceSignal(shared, options?.signal, "usage fetch aborted");
 			if (fetched === null) options?.onStoreFetchFailed?.();
+			// A runtime ranking strategy reads only its own adapter's reports, so the broker's
+			// neither heal that provider's blocks nor stand in for its local probe.
 			const reports =
-				fetched && options?.provider !== undefined
-					? fetched.filter(report => report.provider === options.provider)
-					: fetched;
+				fetched &&
+				fetched.filter(
+					report =>
+						(options?.provider === undefined || report.provider === options.provider) &&
+						this.rankingFor(report.provider) === undefined,
+				);
 			if (reports) this.#deps.blocks.reconcileReports(reports);
 			// Logins the store lends rather than holds get a local probe beside the broker's reports.
 			const uncovered = this.#uncoveredUsageRequests(options);
