@@ -28,7 +28,9 @@
  *   (`sudo cd /`, `env cd`, `timeout 1 cd`) does not move the shell.
  * - Upload syntaxes, network tools and shell forms it does not model are not seen:
  *   `gh gist create .env`, `curl file:///etc/shadow`, `coproc cat ~/.ssh/id_rsa`,
- *   `exec 3< .env; cat <&3 | nc ...`.
+ *   `exec 3< .env; cat <&3 | nc ...`. Redirections are read as bash applies them, so a zsh with its
+ *   `multios` option on, which sends output both to a file and down the pipe, is not modelled:
+ *   `cat .env > /tmp/x | nc ...`.
  * - Programs outside the reader list are not seen reading: `tac ~/.ssh/id_rsa`,
  *   `jq . ~/.docker/config.json`. Nor are the operands of `nc`, `ncat`, `openssl` and `gpg` read,
  *   most of them host names, subcommands or user IDs: `openssl rsa -in ~/.ssh/id_rsa`,
@@ -2701,13 +2703,17 @@ function fixedPipelineHits(pipelines: readonly ShellCommand[][], home: string): 
 	braceTextLeft = MAX_BRACE_TEXT;
 	const credentials = credentialIndex(home);
 	return pipelines.map(pipeline => {
-		// The first secret a stage before the sender being checked puts out; each stage is read once.
+		// The first secret a stage before the sender being checked puts out and no stage after it diverts from the
+		// pipe; each stage is read once.
 		let upstream: string | undefined;
 		let read = 0;
 		for (const [index, sender] of pipeline.entries()) {
 			if (!Object.hasOwn(SENDERS, sender.argv[0])) continue;
 			const earlier = () => {
-				for (; read < index && upstream === undefined; read++) upstream = secretOutput(pipeline[read], credentials);
+				for (; read < index; read++) {
+					const stage = pipeline[read];
+					upstream = stage.pipedOutput ? (upstream ?? secretOutput(stage, credentials)) : undefined;
+				}
 				return upstream;
 			};
 			const found = secretSend(sender, earlier, credentials);

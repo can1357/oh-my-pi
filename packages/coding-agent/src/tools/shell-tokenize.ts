@@ -541,6 +541,11 @@ export interface ShellCommand {
 	 */
 	pipedInput: boolean;
 	/**
+	 * Whether its standard output or error still goes to the pipe after it, were there one: false once
+	 * its redirections send both elsewhere (`> file`, `&> file`, `>&2`), as bash applies them, in order.
+	 */
+	pipedOutput: boolean;
+	/**
 	 * Directory the program runs in: where the shell is after the `cd`, `pushd` and `popd` before the
 	 * command. `undefined` when the guard cannot tell (`cd "$dir"`), or when a wrapper's directory
 	 * option (`env -C`, `sudo -D`) moves the program, so relative paths are not resolved.
@@ -840,7 +845,10 @@ interface LexedToken {
 	literalTilde?: true;
 	/** Set on a word with a `{`, none of them unquoted (`'{"a":1}'`, `\{a,b}`), so the shell brace-expands nothing in it. */
 	literalBraces?: true;
-	/** Set on a redirection operator written after a descriptor number (`2>`, `0<&3`): that number. */
+	/**
+	 * Set on a redirection operator written after a descriptor (`2>`, `0<&3`): its number, or -1 for one the shell
+	 * picks (`{log}>`).
+	 */
 	fd?: number;
 }
 
@@ -939,6 +947,10 @@ function lexCommandLine(text: string): { tokens: LexedToken[]; cut: boolean } {
 		let fd: number | undefined;
 		if ((operator[0] === "<" || operator[0] === ">") && started && !quoted && /^\d+$/.test(word)) {
 			fd = Number(word);
+			word = "";
+			started = false;
+		} else if ((operator[0] === "<" || operator[0] === ">") && started && !quoted && /^\{[a-z_]\w*\}$/i.test(word)) {
+			fd = -1;
 			word = "";
 			started = false;
 		}
@@ -1325,6 +1337,8 @@ class Segment {
 	input = false;
 	/** Whether a redirection of descriptor 0 replaces the input a pipe would give it. */
 	stdinReplaced = false;
+	/** The descriptors that go to the pipe after it, were there one, by its redirections so far. */
+	readonly piped = new Set([1]);
 	/** Whether it has a word or a redirection. */
 	used = false;
 	literalTildes = new Set<string>();
@@ -1332,6 +1346,37 @@ class Segment {
 	/** Words written with a bare `~`, or an unquoted `{`, which the shell expands. */
 	bareTildes = new Set<string>();
 	bareBraces = new Set<string>();
+}
+
+/** A redirection target that is one of the command's own descriptors. */
+const DESCRIPTOR_FILE = /^\/(?:dev|proc\/self)\/(?:fd\/(\d+)|(stdout)|stderr)$/;
+
+/**
+ * Applies the output side of a redirection to `piped`, the descriptors that go to the pipe: `op` of descriptor `fd`
+ * (undefined for the operator's own) to `target`. A target with a variable in it may name any file, so it
+ * changes nothing.
+ */
+function redirectOutput(piped: Set<number>, op: string, fd: number | undefined, target: string): void {
+	const from = fd ?? (Object.hasOwn(SHELL_INPUT_REDIRECTS, op) ? 0 : 1);
+	let toPipe = false;
+	let both = op === "&>" || op === "&>>";
+	if (target.includes("$")) return;
+	const copied = op === ">&" || op === "<&" ? /^(\d+)?(-)?$/.exec(target) : null;
+	if (copied) {
+		// `>&3` copies a descriptor, `>&3-` moves it and `>&-` closes this one.
+		const source = copied[1] === undefined ? undefined : Number(copied[1]);
+		toPipe = source !== undefined && piped.has(source);
+		if (source !== undefined && source !== from && copied[2]) piped.delete(source);
+	} else {
+		const own = DESCRIPTOR_FILE.exec(target);
+		if (own) toPipe = piped.has(own[1] !== undefined ? Number(own[1]) : own[2] ? 1 : 2);
+		// `>& file` is `&> file`.
+		both ||= op === ">&" && fd === undefined;
+	}
+	for (const descriptor of both ? [1, 2] : [from]) {
+		if (toPipe) piped.add(descriptor);
+		else piped.delete(descriptor);
+	}
 }
 
 /**
@@ -1370,6 +1415,7 @@ function shellCommand(
 		reads: segment.reads,
 		fedInput: piped || segment.input,
 		pipedInput: piped && !segment.stdinReplaced,
+		pipedOutput: segment.piped.has(1) || segment.piped.has(2),
 		cwd: unwrapped?.moved ? undefined : cwd,
 		shellCwd: cwd,
 		spawned: unwrapped?.spawned === true,
@@ -1418,6 +1464,8 @@ export function parseShellCommands(command: string, scope: ShellScope): ShellLin
 	// Whether the current pipeline is negated (`! cmd`, `time ! cmd`).
 	let negated = false;
 	let redirect: string | undefined;
+	// The descriptor written before it.
+	let redirectFd: number | undefined;
 	// Whether a word here starts a command, where a reserved word opens a compound command: the
 	// words before it can only be `!`, `time`, and the `-p` and `--` of `time`.
 	let atCommand = true;
@@ -1484,6 +1532,7 @@ export function parseShellCommands(command: string, scope: ShellScope): ShellLin
 			if (redirect !== undefined) {
 				// `<>` opens its file for reading and writing, as the command's input.
 				if (redirect === "<" || redirect === "<>") segment.reads.push(token.text);
+				redirectOutput(segment.piped, redirect, redirectFd, token.text);
 				redirect = undefined;
 				continue;
 			}
@@ -1508,8 +1557,11 @@ export function parseShellCommands(command: string, scope: ShellScope): ShellLin
 			// An input redirection is of descriptor 0 unless it names another, an output one of 1.
 			segment.stdinReplaced ||= (token.fd ?? (Object.hasOwn(SHELL_INPUT_REDIRECTS, op) ? 0 : 1)) === 0;
 			redirect = op;
+			redirectFd = token.fd;
 			atCommand = false;
 		} else {
+			// `|&` is `2>&1 |`, applied after the command's own redirections.
+			if (op === "|&") redirectOutput(segment.piped, ">&", 2, "1");
 			endStage();
 			if (!Object.hasOwn(SHELL_PIPES, op)) {
 				endPipeline();
