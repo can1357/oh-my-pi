@@ -45,7 +45,7 @@ describe("/jobs in the native terminal", () => {
 		const modelRegistry = new ModelRegistry(authStorage);
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
-		manager = new AsyncJobManager({});
+		manager = new AsyncJobManager({ maxRunningJobs: 40 });
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
@@ -91,6 +91,35 @@ describe("/jobs in the native terminal", () => {
 		term.press("escape");
 		await term.waitFor(() => !mode.shell.overlays.open());
 		expect(mode.shell.transcript.blocks()).toEqual(transcript);
+	});
+
+	it.each([
+		["a list taller than the terminal", 24, 24],
+		["a very low terminal", 3, 3],
+		["one row", 1, 1],
+		["a terminal cut below the list while the question is open", 40, 10],
+	])("shows which job a stop asks about before Enter stops it: %s", async (_name, rows, resized) => {
+		native = false;
+		for (let i = 0; i < 29; i++) job(`background task ${i}`);
+		const target = job("build the search index");
+		term.resize(120, rows);
+		await term.settle();
+		mode.showJobsSheet(target);
+		await term.settle();
+		expect(term.text()).not.toContain("Stop “");
+
+		term.press("x");
+		await term.settle();
+		term.resize(120, resized);
+		await term.settle();
+		const question = term.screen().find(row => row.includes("Stop “build the search index”?"));
+		expect(question).toContain("keep running");
+		expect(manager.getJob(target)?.status).toBe("running");
+
+		term.press("enter");
+		await term.settle();
+		expect(manager.getJob(target)?.status).toBe("cancelled");
+		expect(term.screen().join("\n")).not.toContain("Stop “");
 	});
 
 	it("`/jobs kill <id>` cancels the running job through the TUI dispatcher", async () => {

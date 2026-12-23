@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Sheets on a terminal too short for the composer lost their first rows
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

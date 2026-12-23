@@ -2,7 +2,8 @@
 /**
  * The background jobs sheet: one tab per job, with facts, command and
  * output, and a live widget for the selected job. A tab can stop its running
- * job without switching to it; the sheet asks first.
+ * job without switching to it; the sheet asks first. A subagent's jobs are
+ * listed but only its own session stops them.
  *
  * Until the user picks a source or a command step, the output follows where
  * the command writes now: `just e2e > e2e.log 2>&1` shows `e2e.log` while
@@ -259,14 +260,20 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		select(next?.id);
 	};
 
-	/** {@link asked} while that job still runs: a settled or evicted job cannot be stopped. */
+	/** Whether the sheet can stop job `id`: it runs and belongs to the sheet's agent, not to a subagent. */
+	const stoppable = (id: string | undefined): boolean => {
+		const { running, rootId } = snapshot().jobs;
+		return source.cancel !== undefined && running.some(job => job.id === id && (!rootId || job.ownerId === rootId));
+	};
+
+	/** {@link asked} while that job can still be stopped. */
 	const asking = computed(() => {
 		const id = asked();
-		return snapshot().jobs.running.some(job => job.id === id) ? id : undefined;
+		return stoppable(id) ? id : undefined;
 	});
 
 	const askStop = (id: string | undefined): void => {
-		if (source.cancel) asked.set(id);
+		asked.set(stoppable(id) ? id : undefined);
 	};
 
 	const stop = (): void => {
@@ -348,9 +355,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 
 	const items = computed(() => {
 		const { jobs, now } = snapshot();
-		return view().jobs.map(job =>
-			jobTab(job, now, jobs.rootId, source.cancel !== undefined && jobs.running.includes(job)),
-		);
+		return view().jobs.map(job => jobTab(job, now, jobs.rootId, stoppable(job.id)));
 	});
 
 	const shown = computed((): ShownOutput | undefined => {
@@ -390,7 +395,12 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 			}
 			{() => {
 				const id = asking();
-				return id === undefined ? null : <StopConfirm title={askedTitle(id)} />;
+				if (id === undefined) return null;
+				return (
+					<col key={`confirm-${stableKey(id)}`} role="omp.jobs.detail" reveal="nearest">
+						<StopConfirm title={askedTitle(id)} />
+					</col>
+				);
 			}}
 			{() => {
 				const job = selectedJob();
@@ -407,7 +417,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 /** The question before a running job is stopped, as `omp ps` asks before a kill. */
 function StopConfirm(props: { readonly title: string }): JSXNode {
 	return (
-		<row key="confirm" role="omp.app.confirm" tone="error" gap="sm" align="center">
+		<row key="question" role="omp.app.confirm" tone="error" gap="sm" align="center">
 			<text spans={[{ s: "strong", t: `Stop “${props.title}”?` }]} truncate="end" grow={1} shrink={1} />
 			<ActionButton id="stop-cancel" label="Keep running" />
 			<ActionButton id="stop-confirm" label="Stop" tone="error" />
@@ -433,7 +443,7 @@ function jobTab(
 		tone: STATUS_TONE[job.status],
 		aria: `${label}, ${state}, ${age}`,
 		title: [label, job.caption, `${state} · ${job.type} · ${job.id}`].filter(Boolean).join("\n"),
-		close: cancellable && job.status === "running" ? `Stop job: ${title}` : undefined,
+		close: cancellable ? `Stop job: ${title}` : undefined,
 	};
 }
 

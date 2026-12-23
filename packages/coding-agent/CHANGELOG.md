@@ -7,6 +7,10 @@
 - The running-work counter, status line and waiting line now all read like `3 agents and 6 jobs`: an agent no longer counts as a job too, and the unlabelled figure beside the job count is gone
 - Stopping a running job in Background jobs (`x` or the tab's ×) now asks first
 
+### Fixed
+
+- Background jobs offered to stop jobs a subagent started, which did nothing
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

@@ -46,6 +46,12 @@ const GROUPED_JOBS: JobsPanelSnapshot = {
 	recent: [],
 };
 
+/** The same jobs, all the sheet's own. */
+const OWN_JOBS: JobsPanelSnapshot = {
+	...GROUPED_JOBS,
+	running: GROUPED_JOBS.running.map(job => ({ ...job, ownerId: "root" })),
+};
+
 const TABS_PATH = "bar/tabs";
 
 function withGroupedJobs(check: (root: UiNode, list: () => UiNode, cancelled: string[]) => void): void {
@@ -96,7 +102,7 @@ test("moves selection across a painted heading and stops a tab, once confirmed, 
 		const strip = pathTo([root], tabs());
 		bubbleEvent(strip, { type: "action", key: TABS_PATH, act: "close-tab", value: "main", mods: [] });
 		expect(cancelled).toEqual([]);
-		bubbleEvent([root], { type: "action", key: "confirm/stop-confirm", act: "stop-confirm", mods: [] });
+		bubbleEvent([root], { type: "action", key: "confirm/question/stop-confirm", act: "stop-confirm", mods: [] });
 		expect(cancelled).toEqual(["main"]);
 		expect(groupRows()[2]).toBe(`> ${last} running  bash 7.0s  check diff`);
 		expect(bubbleEvent(strip, { type: "select", key: TABS_PATH, item: "main" })).toBe(true);
@@ -112,7 +118,7 @@ test("moves selection across a painted heading and stops a tab, once confirmed, 
 test("asks which job to stop and keeps it running on Escape, a tab switch or once it settles", () => {
 	createRoot(dispose => {
 		try {
-			const jobs = signal(GROUPED_JOBS);
+			const jobs = signal(OWN_JOBS);
 			const cancelled: string[] = [];
 			let closed = 0;
 			const source: JobsPanelSource = {
@@ -139,7 +145,7 @@ test("asks which job to stop and keeps it running on Escape, a tab switch or onc
 			expect(asks("check diff")).toBe(false);
 
 			press("verify");
-			jobs.set({ ...GROUPED_JOBS, running: GROUPED_JOBS.running.filter(job => job.id !== "verify") });
+			jobs.set({ ...OWN_JOBS, running: OWN_JOBS.running.filter(job => job.id !== "verify") });
 			expect(asks("check diff")).toBe(false);
 			bubbleKey([root], keyFromRaw("\r"));
 			expect(cancelled).toEqual([]);
@@ -172,13 +178,32 @@ test("shows the stop question for a job that started after the sheet opened empt
 			const strip = pathTo([root], nodeAtKeypath(root, TABS_PATH)!);
 			bubbleEvent(strip, { type: "action", key: TABS_PATH, act: "close-tab", value: "bg_1", mods: [] });
 
-			const question = root.children().find(child => child.key() === "confirm");
+			const placed = root.children().find(child => child.key()?.toString().startsWith("confirm-"));
+			// The sheet may be scrolled down a long output: the question scrolls into view.
+			expect(placed?.reveal()).toBe("nearest");
+			const question = placed?.children()[0];
 			expect(question?.children()[0]?.props()).toMatchObject({ spans: [{ t: "Stop “run suite”?" }] });
 			expect(question?.children().map(child => child.key())).toEqual([undefined, "stop-cancel", "stop-confirm"]);
 			expect(cancelled).toEqual([]);
 		} finally {
 			dispose();
 		}
+	});
+});
+
+test("offers no stop for a subagent's job, which the sheet cannot cancel", () => {
+	withGroupedJobs((root, tabs, cancelled) => {
+		const env = staticEnvironment(currentTheme());
+		const closable = (tabs().props() as { items: { id: string; close?: string }[] }).items
+			.filter(item => item.close !== undefined)
+			.map(item => item.id);
+		expect(closable).toEqual(["main"]);
+
+		// "audit-2", a subagent's job, is selected.
+		bubbleKey([root], keyFromRaw("x"));
+		expect(paintNode(env, root, 80).rows.join("\n")).not.toContain("Stop “");
+		bubbleKey([root], keyFromRaw("\r"));
+		expect(cancelled).toEqual([]);
 	});
 });
 
