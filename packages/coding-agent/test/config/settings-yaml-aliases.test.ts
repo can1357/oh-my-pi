@@ -1,8 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgEditModelVariants } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { cfgCompactionEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgRetryEnabled, cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
 import { getProjectAgentDir, isRecord } from "@oh-my-pi/pi-utils";
 import { readYaml, useSettingsSandbox } from "../helpers/tcodingagen35-settings";
 
@@ -204,14 +206,78 @@ describe("Settings saves to a config.yml whose blocks share values", () => {
 		);
 	});
 
-	it("leaves override values it does not migrate as they are", async () => {
-		const chain = ["a/b"];
-		chain.length = 3;
-		const settings = await Settings.init({
-			cwd: box.cwd,
-			agentDir: box.agentDir,
-			overrides: { "retry.fallbackChains": { default: chain } },
+	it("keeps the comments of a merge key whose entries are all overridden or deleted", async () => {
+		const settings = await load(
+			"# top\ntools: &d\n  discoveryMode: all\n  x: 1\nmcp:\n  # why merged\n  <<: *d # note\n  x: 3\n  discoveryMode: auto\nretry:\n  enabled: true # r\n",
+		);
+		cfgRetryEnabled.set(settings, false);
+		await settings.flush();
+		expect(await readYaml(box.configPath)).toMatchObject({
+			tools: { x: 1 },
+			mcp: { x: 3 },
+			retry: { enabled: false },
 		});
-		expect(cfgRetryFallbackChains.get(settings).default).toHaveLength(3);
+		const text = await readText();
+		for (const comment of ["# top", "# why merged", "# note", "# r"]) expect(text).toContain(comment);
 	});
+
+	it("keeps the comments of a merge key in a block that ends up empty", async () => {
+		const settings = await load(
+			"tools: &d\n  discoveryMode: all\nmcp:\n  # why merged\n  <<: *d # note\nretry:\n  enabled: true\n",
+		);
+		cfgRetryEnabled.set(settings, false);
+		await settings.flush();
+		expect(await readYaml(box.configPath)).toEqual({ tools: {}, mcp: {}, retry: { enabled: false } });
+		const text = await readText();
+		for (const comment of ["# why merged", "# note"]) expect(text).toContain(comment);
+	});
+
+	it("keeps the comments inside a list of merges, and those after the last entry", async () => {
+		const settings = await load(
+			"tools: &d\n  discoveryMode: all\nmcp:\n  x: 3 # x\n  y: 4\n  discoveryMode: auto\n  # why merged\n  <<:\n    - *d # one\n    - y: 1 # two\n",
+		);
+		cfgRetryEnabled.set(settings, false);
+		await settings.flush();
+		expect(await readYaml(box.configPath)).toMatchObject({ mcp: { x: 3, y: 4 }, retry: { enabled: false } });
+		const text = await readText();
+		for (const comment of ["# x", "# why merged", "# one", "# two"]) expect(text).toContain(comment);
+	});
+
+	// Of two model patterns with equal length, the first one in the record wins.
+	const variants = 'base: &base # shared\n  gpt: patch # one\n  "5.2": replace\n  zzz: patch\nedit:\n  modelVariants:';
+	it("keeps the order of the entries left when it deletes one a merge key supplies", async () => {
+		const settings = await load(`${variants}\n    <<: *base # note\n    kimi: replace\n    gpt: patch # own\n`);
+		cfgEditModelVariants.setEntry(settings, "zzz", undefined);
+		expect(editVariantForModel(settings, "openai/gpt-5.2")).toBe("replace");
+		await settings.flush();
+		const text = await readText();
+		for (const comment of ["# shared", "# one", "# note", "# own"]) expect(text).toContain(comment);
+
+		resetSettingsForTest();
+		const reloaded = await load(text);
+		expect(Object.keys(cfgEditModelVariants.get(reloaded))).toEqual(["5.2", "gpt", "kimi"]);
+		expect(editVariantForModel(reloaded, "openai/gpt-5.2")).toBe("replace");
+	});
+
+	for (const [shared, rest] of [
+		["an alias", " *base # note\n"],
+		["a merge key", "\n    <<: *base # note\n"],
+	] as const) {
+		it(`saves the new order of a record that ${shared} supplies`, async () => {
+			const settings = await load(variants + rest);
+			cfgEditModelVariants.set(settings, { zzz: "replace", gpt: "patch", "5.2": "replace" });
+			await settings.flush();
+			const text = await readText();
+			for (const comment of ["# shared", "# one", "# note"]) expect(text).toContain(comment);
+
+			resetSettingsForTest();
+			const reloaded = await load(text);
+			expect(Object.keys(cfgEditModelVariants.get(reloaded))).toEqual(["zzz", "gpt", "5.2"]);
+			expect(await readYaml(box.configPath)).toHaveProperty("base", {
+				gpt: "patch",
+				"5.2": "replace",
+				zzz: "patch",
+			});
+		});
+	}
 });

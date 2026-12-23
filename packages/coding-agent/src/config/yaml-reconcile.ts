@@ -59,10 +59,11 @@ function detectBlockStyle(doc: Document.Parsed, source: string): BlockStyle {
 type ValueNode = Scalar | YAMLMap | YAMLSeq;
 
 /**
- * Whether two values hold the same data. Unlike `Bun.deepEquals` it ignores where a value that contains itself
- * closes its cycle. `assumed` holds the pairs being compared: meeting one again adds no difference.
+ * Whether two values hold the same data, and with `ordered` the same key order too. Unlike `Bun.deepEquals` it ignores
+ * where a value that contains itself closes its cycle. `assumed` holds the pairs being compared: meeting one again
+ * adds no difference.
  */
-function sameData(a: unknown, b: unknown, assumed: Map<unknown, Set<unknown>> = new Map()): boolean {
+function sameData(a: unknown, b: unknown, ordered: boolean, assumed: Map<unknown, Set<unknown>> = new Map()): boolean {
 	if (a === b) return true;
 	const lists = Array.isArray(a) && Array.isArray(b);
 	if (lists ? a.length !== b.length : !isRecord(a) || !isRecord(b)) return Bun.deepEquals(a, b);
@@ -70,11 +71,22 @@ function sameData(a: unknown, b: unknown, assumed: Map<unknown, Set<unknown>> = 
 	if (partners?.has(b)) return true;
 	if (partners) partners.add(b);
 	else assumed.set(a, new Set([b]));
-	if (lists) return a.every((item, index) => sameData(item, b[index], assumed));
+	if (lists) return a.every((item, index) => sameData(item, b[index], ordered, assumed));
 	const [left, right] = [a as Record<string, unknown>, b as Record<string, unknown>];
-	for (const key in left) if (!sameData(left[key], right[key], assumed)) return false;
-	for (const key in right) if (!Object.hasOwn(left, key) && right[key] !== undefined) return false;
-	return true;
+	const keys = definedKeys(left);
+	const otherKeys = definedKeys(right);
+	return (
+		keys.length === otherKeys.length &&
+		keys.every(
+			(key, index) =>
+				(ordered ? otherKeys[index] === key : Object.hasOwn(right, key)) &&
+				sameData(left[key], right[key], ordered, assumed),
+		)
+	);
+}
+
+function definedKeys(record: Record<string, unknown>): string[] {
+	return Object.keys(record).filter(key => record[key] !== undefined);
 }
 
 /**
@@ -121,10 +133,20 @@ class DocumentEditor {
 	readonly #aliased = new Set<ValueNode>();
 	/** Every anchor name in use. */
 	readonly #names = new Set<string>();
+	/** Whether the document has an alias or a merge key. Only then does an edit also follow the key order of its target. */
+	readonly shares: boolean;
 
 	constructor(doc: Document) {
 		this.#doc = doc;
 		this.#resolveAliases(doc.contents);
+		let shares = this.#targets.size > 0;
+		visit(doc, {
+			Pair: (_, pair) => {
+				shares ||= this.#mergedMaps(pair) !== undefined;
+				return shares ? visit.BREAK : undefined;
+			},
+		});
+		this.shares = shares;
 	}
 
 	/** Make the document, which holds `base`, hold `target`. */
@@ -177,24 +199,31 @@ class DocumentEditor {
 		return isSeq(value) ? value.items.map(item => this.#resolve(item)).filter(item => isMap(item)) : undefined;
 	}
 
-	/** The entries that `maps` supply, where the first one of a key wins. */
-	#collectEntries(maps: readonly YAMLMap[]): Map<string, Pair> {
-		const entries = new Map<string, Pair>();
-		const seen = new Set<YAMLMap>();
-		const collect = (map: YAMLMap): void => {
-			if (seen.has(map)) return;
-			seen.add(map);
-			const merges: YAMLMap[] = [];
-			const own = new Map<string, Pair>();
-			for (const pair of map.items) {
-				const merged = this.#mergedMaps(pair);
-				if (merged) merges.push(...merged);
-				else own.set(this.#keyOf(pair), pair);
+	/**
+	 * The entries of `map`, with those its merges supply, as Bun lists them. A key that the mapping also has itself is
+	 * in the list twice: read directly, it has the first position and the last value.
+	 */
+	#entriesOf(map: YAMLMap): [key: string, pair: Pair][] {
+		const entries: [string, Pair][] = [];
+		const present = new Set<string>();
+		for (const pair of map.items) {
+			const maps = this.#mergedMaps(pair);
+			const added = maps ? [...this.#mergedEntries(maps)] : [[this.#keyOf(pair), pair] as const];
+			for (const [key, entry] of added) {
+				if (maps && present.has(key)) continue;
+				present.add(key);
+				entries.push([key, entry]);
 			}
-			for (const [key, pair] of own) if (!entries.has(key)) entries.set(key, pair);
-			merges.forEach(collect);
-		};
-		maps.forEach(collect);
+		}
+		return entries;
+	}
+
+	/** The entries that a merge of `maps` supplies. Bun reads the list of each mapping backwards, and the first of a key wins. */
+	#mergedEntries(maps: readonly YAMLMap[]): Map<string, Pair> {
+		const entries = new Map<string, Pair>();
+		for (const map of maps) {
+			for (const [key, pair] of this.#entriesOf(map).reverse()) if (!entries.has(key)) entries.set(key, pair);
+		}
 		return entries;
 	}
 
@@ -234,12 +263,12 @@ class DocumentEditor {
 
 	#editMap(source: YAMLMap, before: Record<string, unknown>, target: Record<string, unknown>): YAMLMap {
 		const map = this.#copy(source);
-		const merged = this.#collectEntries(map.items.flatMap(pair => this.#mergedMaps(pair) ?? []));
+		const merged = this.#mergedEntries(map.items.flatMap(pair => this.#mergedMaps(pair) ?? []));
 		let dropsMerged = false;
 		for (const key of new Set([...Object.keys(before), ...Object.keys(target)])) {
 			// A key may be named like a member of `Object.prototype`.
 			const value = Object.hasOwn(target, key) ? target[key] : undefined;
-			if (sameData(before[key], value)) continue;
+			if (sameData(before[key], value, this.shares)) continue;
 			const isOwn = (pair: Pair) => this.#keyOf(pair) === key && !this.#mergedMaps(pair);
 			const own = map.items.findLast(isOwn);
 			if (value === undefined) {
@@ -253,33 +282,76 @@ class DocumentEditor {
 			}
 		}
 		if (dropsMerged) this.#inlineMerges(map, target);
+		if (this.shares) this.#order(map, target);
 		return map;
 	}
 
-	/** Replace the merges of `map` with the entries they supply, without those that `target` does not have. */
+	/** Give the entries of `map` the key order of `target`, which has the same keys. */
+	#order(map: YAMLMap, target: Record<string, unknown>): void {
+		const keys = definedKeys(target);
+		// An object lists integer keys first, wherever the file has them.
+		const current = Object.keys(Object.fromEntries(this.#entriesOf(map)));
+		if (keys.every((key, index) => key === current[index])) return;
+		this.#inlineMerges(map);
+		const positions = new Map(keys.map((key, index) => [key, index]));
+		const position = (pair: Pair) => positions.get(this.#keyOf(pair)) ?? keys.length;
+		map.items.sort((a, b) => position(a) - position(b));
+	}
+
+	/**
+	 * Replace the merges of `map` with the entries they supply, without those that `target` does not have. The key
+	 * order stays as Bun reads it, and the comments of a merge move to the entry that follows them.
+	 */
 	#inlineMerges(map: YAMLMap, target?: Record<string, unknown>): void {
-		const present = new Set(map.items.filter(pair => !this.#mergedMaps(pair)).map(pair => this.#keyOf(pair)));
-		map.items = map.items.flatMap(merge => {
-			const maps = this.#mergedMaps(merge);
-			if (!maps) return [merge];
-			const pairs: Pair[] = [];
-			for (const [key, pair] of this.#collectEntries(maps)) {
-				if (present.has(key) || (target && !Object.hasOwn(target, key))) continue;
-				present.add(key);
-				pairs.push(new Pair(pair.key, pair.value));
+		const own = Map.groupBy(
+			map.items.filter(pair => !this.#mergedMaps(pair)),
+			pair => this.#keyOf(pair),
+		);
+		const items = new Set<Pair>();
+		const present = new Set<string>();
+		let comments: string | undefined;
+		let spaceBefore = false;
+		const add = (pair: Pair): void => {
+			if (items.has(pair)) return;
+			items.add(pair);
+			if (!comments && !spaceBefore) return;
+			const source = this.#resolve(pair.key);
+			const key = isScalar(source) || isMap(source) || isSeq(source) ? this.#copy(source) : this.#create(pair.key);
+			if (isAlias(pair.key)) moveComments(pair.key, key);
+			key.commentBefore = joinComments(comments, key.commentBefore);
+			key.spaceBefore ||= spaceBefore;
+			pair.key = key;
+			comments = undefined;
+			spaceBefore = false;
+		};
+		for (const item of map.items) {
+			const maps = this.#mergedMaps(item);
+			if (!maps) {
+				present.add(this.#keyOf(item));
+				add(item);
+				continue;
 			}
-			const [first] = pairs;
-			if (first && isNode(merge.key)) {
-				const key = this.#create(this.#keyOf(first));
-				key.commentBefore = merge.key.commentBefore;
-				key.spaceBefore = merge.key.spaceBefore;
-				if (isNode(merge.value)) {
-					key.commentBefore = joinComments(key.commentBefore, merge.value.commentBefore, merge.value.comment);
+			const supplied: Pair[] = [];
+			/** The merged entries whose comments go where they go. */
+			const settled = new Set<Pair>();
+			for (const [key, pair] of this.#mergedEntries(maps)) {
+				if (target && !Object.hasOwn(target, key)) {
+					settled.add(pair);
+				} else if (!present.has(key)) {
+					present.add(key);
+					const outranking = own.get(key);
+					if (!outranking) settled.add(pair);
+					supplied.push(...(outranking ?? [new Pair(pair.key, pair.value)]));
 				}
-				first.key = key;
 			}
-			return pairs;
-		});
+			comments = joinComments(comments, commentsIn(item.key, settled), commentsIn(item.value, settled));
+			if (isNode(item.key) && item.key.spaceBefore) spaceBefore = true;
+			supplied.forEach(add);
+		}
+		map.items = [...items];
+		// An empty mapping is written as `{}`, without its trailing comment.
+		if (items.size === 0) map.commentBefore = joinComments(map.commentBefore, comments);
+		else map.comment = joinComments(comments, map.comment);
 	}
 
 	/** Turn the edited tree `root`, whose nodes may be shared or gone, into one that can be written out. */
@@ -342,6 +414,17 @@ function joinComments(...comments: (string | null | undefined)[]): string | unde
 	return comments.filter(Boolean).join("\n") || undefined;
 }
 
+/** The comments written in `node`, except those in the entries `skipped`. */
+function commentsIn(node: unknown, skipped: ReadonlySet<Pair>): string | undefined {
+	if (!isNode(node)) return undefined;
+	if (!isMap(node) && !isSeq(node)) return joinComments(node.commentBefore, node.comment);
+	const inner = node.items.flatMap(item => {
+		if (!isPair(item)) return commentsIn(item, skipped);
+		return skipped.has(item) ? [] : [commentsIn(item.key, skipped), commentsIn(item.value, skipped)];
+	});
+	return joinComments(node.commentBefore, ...inner, node.comment);
+}
+
 /** Put the comments written beside `alias` on `node`, which takes its place. */
 function moveComments(alias: Alias, node: Node): void {
 	node.spaceBefore = alias.spaceBefore;
@@ -356,13 +439,19 @@ function moveComments(alias: Alias, node: Node): void {
 function reconcile(source: string, target: Record<string, unknown>): string {
 	const parsed: unknown = YAML.parse(source);
 	const base = isRecord(parsed) ? parsed : {};
-	if (sameData(base, target)) return source;
+	if (sameData(base, target, false)) return source;
 	// Bun accepts a repeated key, `<<` among them.
 	const doc = parseDocument(source, { uniqueKeys: false });
 	const { indent, indentSeq } = detectBlockStyle(doc, source);
-	new DocumentEditor(doc).apply(base, target);
+	const editor = new DocumentEditor(doc);
+	editor.apply(base, target);
 	// `lineWidth: 0` stops long scalars in untouched blocks from being folded.
-	return doc.toString({ indent, indentSeq, lineWidth: 0 });
+	const text = doc.toString({ indent, indentSeq, lineWidth: 0 });
+	const reparsed: unknown = YAML.parse(text);
+	if (!sameData(isRecord(reparsed) ? reparsed : {}, target, editor.shares)) {
+		throw new Error("edited document does not parse back to the settings");
+	}
+	return text;
 }
 
 /**
@@ -373,7 +462,8 @@ function reconcile(source: string, target: Record<string, unknown>): string {
  * holds, and a plain serialization of `target` when `source` is blank.
  *
  * An alias or merge key stays unless what it supplies changes. When the block it stands for is edited or
- * removed, the first alias left becomes that block as it was, with its comments.
+ * removed, the first alias left becomes that block as it was, with its comments. In a file that has either, the
+ * edited blocks take the key order of `target`.
  *
  * The result is parsed back and compared with `target`. If the document cannot be edited or does
  * not round-trip (constructs the two YAML parsers read differently), the whole file is serialized
@@ -381,15 +471,13 @@ function reconcile(source: string, target: Record<string, unknown>): string {
  */
 export function reconcileYamlConfig(filePath: string, source: string, target: Record<string, unknown>): string {
 	if (source.trim() === "") return stringifyYamlConfig(target);
-	let reason: string;
 	try {
-		const text = reconcile(source, target);
-		const reparsed: unknown = YAML.parse(text);
-		if (sameData(isRecord(reparsed) ? reparsed : {}, target)) return text;
-		reason = "edited document does not parse back to the settings";
+		return reconcile(source, target);
 	} catch (error) {
-		reason = String(error);
+		logger.warn("Settings: rewrote config without preserving its comments", {
+			path: filePath,
+			reason: String(error),
+		});
 	}
-	logger.warn("Settings: rewrote config without preserving its comments", { path: filePath, reason });
 	return stringifyYamlConfig(target);
 }
