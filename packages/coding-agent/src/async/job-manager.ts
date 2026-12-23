@@ -114,6 +114,8 @@ export class AsyncJobError extends Error {
 	constructor(
 		message: string,
 		readonly structured?: StructuredSubagentOutput,
+		/** See {@link AsyncJob.taskSummary}; left unset when the message is raw error text. */
+		readonly taskSummary?: boolean,
 	) {
 		super(message);
 		this.name = "AsyncJobError";
@@ -244,7 +246,7 @@ export interface AsyncJob {
 	 */
 	agentOutputPublished?: boolean;
 	/**
-	 * The result text is a harness-built `<task-result>` summary, whose child text is already
+	 * The result or error text is a harness-built `<task-result>` summary, whose child text is already
 	 * escaped and whose `<worker-result>` envelope is the harness's own. Deliveries keep that
 	 * envelope only for such text; any other job text has it escaped.
 	 */
@@ -930,7 +932,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			} catch (error) {
 				if (this.#jobs.get(id) !== job) return;
 				job.endTime ??= Date.now();
-				if (error instanceof AsyncJobError && error.structured) job.structured = error.structured;
+				if (error instanceof AsyncJobError) {
+					if (error.structured) job.structured = error.structured;
+					if (error.taskSummary) job.taskSummary = true;
+				}
 				const errorText = error instanceof Error ? error.message : String(error);
 				job.errorText = errorText;
 				if (job.status !== "cancelled") {

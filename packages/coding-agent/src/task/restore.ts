@@ -225,7 +225,7 @@ async function startRevival(
 			const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 			const structuredOutput = result.structuredOutput;
 			if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
-				throw new AsyncJobError(text, structuredOutput);
+				throw new AsyncJobError(text, structuredOutput, true);
 			}
 			return { text, taskSummary: true, ...(structuredOutput ? { structured: structuredOutput } : {}) };
 		},
