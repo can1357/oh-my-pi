@@ -15,6 +15,7 @@
 ### Fixed
 
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- Data returned by `session.compacting` handlers in `preserveData` is now kept through handoffs and no longer overwritten by stale values from an earlier compaction, and legacy hooks combine their results instead of the last one discarding the others ([#20004](https://github.com/can1357/oh-my-pi/issues/20004), [#20398](https://github.com/can1357/oh-my-pi/pull/20398) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.8.10] - 2026-12-22
 
