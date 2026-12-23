@@ -5,7 +5,9 @@ import type { AssistantMessage, Message, ToolResultMessage } from "@oh-my-pi/pi-
 import type { MockHandler, MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
+import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { ProcProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/proc-protocol";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -14,13 +16,17 @@ import {
 	createInterruptedTurnAbortMessage,
 	hasRestorableTurn,
 	INTERRUPTED_TURN_ERROR,
+	restoreTerminatedBashJobs,
 	SESSION_EXIT_CUSTOM_TYPE,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { BUILTIN_TOOLS, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { MAX_STATUS_EVENTS } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
+import { EvalTool, type EvalToolParams } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
-import { postmortem } from "@oh-my-pi/pi-utils";
+import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-9";
 
 const model = sonnet();
@@ -288,6 +294,95 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		await manager.getJob(nextId)?.promise;
 	});
 
+	it("keeps proc handles for shell children and Eval-launched Bash jobs after a JSON round trip", async () => {
+		const dir = TempDir.createSync("omp-restore-bash-jobs-");
+		const cwd = dir.path();
+		const live = new AsyncJobManager({});
+		const fresh = new AsyncJobManager({});
+		const settings = Settings.isolated({ "launch.enabled": false, "eval.py": false, "eval.autoProvision": false });
+		const toolSession: ToolSession = {
+			cwd,
+			settings,
+			hasUI: false,
+			backgroundLifecycle: "interactive",
+			asyncJobManager: live,
+			getAgentId: () => "main",
+			getSessionId: () => cwd,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getEvalKernelOwnerId: () => cwd,
+			getAdvertisedEvalToolNames: () => ["bash"],
+		};
+		const bash = new BashTool(toolSession);
+		const child = { command: "sleep 30 &" };
+		const cell: EvalToolParams = {
+			language: "js",
+			code: `
+				await tool.bash({ command: "printf inline", async: true });
+				await sh("sleep 31 &");
+				await tool.bash({ command: "sleep 34 &" });
+				for (let i = 0; i <= ${MAX_STATUS_EVENTS}; i++) log("later");
+				await tool.bash({ command: "sleep 32", timeout: 1.2 });
+			`,
+		};
+		const root = { command: "sleep 33", timeout: 1.2 };
+		const journal = transcript(
+			user("start jobs"),
+			assistantMessage(model, [
+				{ type: "toolCall", id: "child", name: "bash", arguments: child },
+				{ type: "toolCall", id: "cell", name: "eval", arguments: cell },
+				{ type: "toolCall", id: "root", name: "bash", arguments: root },
+			]),
+		);
+		try {
+			const bridgedBash = (await BUILTIN_TOOLS.bash(toolSession)) ?? undefined;
+			toolSession.getToolForEvalBridge = name => (name === "bash" ? bridgedBash : undefined);
+			const results = [
+				{ id: "child", name: "bash", result: await bash.execute("child", child) },
+				{ id: "cell", name: "eval", result: await new EvalTool(toolSession).execute("cell", cell) },
+				{ id: "root", name: "bash", result: await bash.execute("root", root) },
+			];
+			for (const { id, name, result } of results) {
+				expect(result.isError).not.toBe(true);
+				journal.appendMessage({
+					role: "toolResult",
+					toolCallId: id,
+					toolName: name,
+					isError: false,
+					timestamp: Date.now(),
+					...result,
+				});
+			}
+
+			const branch = JSON.parse(JSON.stringify(journal.getBranch()));
+			expect(hasRestorableTurn(branch)).toBe(true);
+			const jobs = live.getRunningJobs();
+			expect(jobs.map(job => job.label).sort()).toEqual([
+				"sleep 30",
+				"sleep 31",
+				"sleep 32",
+				"sleep 33",
+				"sleep 34",
+			]);
+
+			restoreTerminatedBashJobs(branch, fresh, "main");
+			const proc = new ProcProtocolHandler();
+			const restoredSession = { ...toolSession, asyncJobManager: fresh };
+			for (const { id, label } of jobs) {
+				const result = await proc.resolve(parseInternalUrl(`proc://${id}`), { session: restoredSession });
+				expect(result.content).toContain(`${id} [bash] — failed — ${label}`);
+				expect(result.content).toContain("its outcome is unknown");
+			}
+			expect(new Set(fresh.getAllJobs().map(job => job.id))).toEqual(new Set(jobs.map(job => job.id)));
+		} finally {
+			live.cancelAll();
+			await Promise.all([live.dispose(), fresh.dispose(), journal.close(), disposeVmContextsByOwner(cwd)]);
+			releaseShellSessions(cwd);
+			releaseShellSessions(`eval:${cwd}`);
+			await dir.remove();
+		}
+	});
+
 	it("replays a cut-off tool batch before delivering orphaned bash jobs' batched async-result with bounded labels", async () => {
 		const executed: string[] = [];
 		const { manager, toolSession } = waitHarness();
@@ -323,18 +418,27 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(manager.getJob("bg_1")).toBeUndefined();
 	});
 
-	it("does not turn an already delivered bash result into a process-exit failure", async () => {
-		const { manager, replayedText, session } = openWait(
-			"sleep 1",
-			[reply("done")],
-			m =>
-				void m.appendCustomMessageEntry("async-result", "Background job bg_1 completed", true, {
-					jobs: [{ jobId: "bg_1", type: "bash", status: "completed", label: "sleep 1" }],
+	it("does not turn delivered Bash results into process-exit failures", async () => {
+		const { manager, replayedText, session } = openWait("sleep 1", [reply("done")], m => {
+			m.appendMessage(call("child", "bash", { command: "sleep 2 &" }));
+			m.appendMessage(
+				toolResult("child", "bash", "proc://sleep-2", {
+					details: { backgroundJobs: [{ id: "sleep-2", label: "sleep 2" }] },
 				}),
-		);
+			);
+			m.appendMessage(call("cell", "eval", { language: "js", code: 'await sh("sleep 3 &")' }));
+			m.appendMessage(
+				toolResult("cell", "eval", "proc://sleep-3", {
+					details: { backgroundJobs: [{ id: "sleep-3", label: "sleep 3" }] },
+				}),
+			);
+			m.appendCustomMessageEntry("async-result", "Background jobs completed", true, {
+				jobs: ["bg_1", "sleep-2", "sleep-3"].map(jobId => ({ jobId, type: "bash", status: "completed" })),
+			});
+		});
 		await restoreAndSettle(session);
 		expect(replayedText()).toContain("Nothing to wait for");
-		expect(manager.getJob("bg_1")).toBeUndefined();
+		expect(manager.getAllJobs()).toEqual([]);
 	});
 
 	it("goes on with a turn exit recovery closed when the eval state snapshot follows it (#16195)", async () => {

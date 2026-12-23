@@ -711,6 +711,23 @@ export class Agent {
 		return normalizeTools(this.#toolsForModel(model), this.#toolOptions()) ?? [];
 	}
 
+	/**
+	 * Active definitions for context accounting, including tools described in an in-band dialect.
+	 * Unlike {@link liveWireTools}, omit standby tools and reuse the current model's pinned definitions.
+	 */
+	contextTools(): readonly Tool[] | undefined {
+		const model = this.#state.model;
+		if (!model) return undefined;
+		const wire = this.#wireToolsFor(model);
+		if (wire) return wire.tools;
+		try {
+			return normalizeTools(this.#toolsForModel(model), this.#toolOptions(this.#ownedDialect(model))) ?? [];
+		} catch {
+			// Let the context viewer inspect individual tools when a schema cannot be serialized.
+			return undefined;
+		}
+	}
+
 	/** The committed tool head requests send, if one is pinned; see {@link commitWireTools}. */
 	get wireTools(): WireTools | undefined {
 		return this.#wireTools;
