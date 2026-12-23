@@ -17,6 +17,7 @@ import {
 	PROCESS_WATCH_MESSAGE_TYPE,
 	type ProcessWatchNotice,
 } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import { cfgAsyncProcessWatchSchedule } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { createInMemoryAuthStorage, sonnet } from "./helpers/agent-session-setup";
 
 type Probabilities = Record<string, number>;
@@ -103,9 +104,10 @@ describe("ProcessWatch", () => {
 	let judge: FakeJudge;
 	let queue: YieldQueue;
 	let watch: ProcessWatch;
+	let settings: Settings;
 
 	function start(overrides: Record<string, unknown> = {}, host?: HostPressure): void {
-		const settings = Settings.isolated({ "async.processWatch.enabled": true, ...overrides });
+		settings = Settings.isolated({ "async.processWatch.enabled": true, ...overrides });
 		queue = new YieldQueue({
 			isStreaming: () => true,
 			injectIdle: async () => {},
@@ -604,6 +606,22 @@ describe("ProcessWatch", () => {
 			vi.useRealTimers();
 			await manager.dispose();
 		}
+	});
+
+	it("takes the next age of a new schedule after the last look, however many looks the old one gave", async () => {
+		jobs = [job("bg1", "bun run train")];
+		start({ "async.processWatch.schedule": [10, 20, 30, 40], "async.processWatch.everySeconds": 50 });
+		for (let i = 0; i < 4; i++) await advance(10);
+		expect(judge.requests).toHaveLength(4);
+
+		cfgAsyncProcessWatchSchedule.override(settings, [10]);
+		watch.poke();
+		await advance(19);
+		expect(judge.requests).toHaveLength(4);
+		await advance(1);
+		expect(judge.requests).toHaveLength(5);
+		await advance(50);
+		expect(judge.requests).toHaveLength(6);
 	});
 
 	it("asks nothing while the setting is off", async () => {

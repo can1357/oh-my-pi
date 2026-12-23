@@ -137,8 +137,11 @@ interface ShownJob {
 /** Watches one session's background jobs from their start; `poke` it when its settings may have changed. */
 export class ProcessWatch {
 	readonly #host: ProcessWatchHost;
-	/** How many looks each running job has had, by generation: a later job can take the id of one that is gone. */
-	readonly #looks = new Map<number, number>();
+	/**
+	 * Age, in ms, each running job had at its last look: an age, not a count, still holds when the
+	 * schedule changes. By generation, since a later job can take the id of one that is gone.
+	 */
+	readonly #lookedAt = new Map<number, number>();
 	#timer: NodeJS.Timeout | undefined;
 	#inFlight: AbortController | undefined;
 	readonly #unsubscribe: () => void;
@@ -163,7 +166,7 @@ export class ProcessWatch {
 		this.#inFlight?.abort();
 		this.#inFlight = undefined;
 		this.#unsubscribe();
-		this.#looks.clear();
+		this.#lookedAt.clear();
 	}
 
 	#arm(): void {
@@ -183,18 +186,22 @@ export class ProcessWatch {
 	#running(): AsyncJob[] {
 		const jobs = this.#host.runningJobs().filter(job => job.status === "running" && !job.queued);
 		const live = new Set(jobs.map(job => job.generation));
-		for (const generation of this.#looks.keys()) if (!live.has(generation)) this.#looks.delete(generation);
+		for (const generation of this.#lookedAt.keys()) if (!live.has(generation)) this.#lookedAt.delete(generation);
 		return jobs;
 	}
 
-	/** Age, in ms, at which a job's look number `n` (from 0) is due; 0 before the first. */
-	#dueMs(n: number): number {
-		if (n < 0) return 0;
+	/** Age, in ms, at which a job last looked at when `lookedAt` ms old is due again; the first age when it had no look. */
+	#nextDueMs(lookedAt: number | undefined): number {
 		const schedule = cfgAsyncProcessWatchSchedule.get(this.#host.settings);
-		const every = cfgAsyncProcessWatchEverySeconds.get(this.#host.settings);
-		const last = schedule[schedule.length - 1] ?? 0;
-		const seconds = n < schedule.length ? schedule[n]! : last + every * (n - schedule.length + 1);
-		return seconds * 1000;
+		let previous = 0;
+		for (const seconds of schedule) {
+			const due = seconds * 1000;
+			if (lookedAt === undefined || due - (due - previous) * DUE_SLACK > lookedAt) return due;
+			previous = due;
+		}
+		const every = cfgAsyncProcessWatchEverySeconds.get(this.#host.settings) * 1000;
+		const repeats = Math.floor(((lookedAt ?? 0) - previous) / every + DUE_SLACK) + 1;
+		return previous + every * Math.max(1, repeats);
 	}
 
 	/** Time, in ms, until the first of these jobs is due for a look; not positive once one is. */
@@ -202,24 +209,15 @@ export class ProcessWatch {
 		const now = Date.now();
 		let wait = Number.POSITIVE_INFINITY;
 		for (const job of jobs) {
-			wait = Math.min(wait, this.#dueMs(this.#looks.get(job.generation) ?? 0) - (now - startedAt(job)));
+			wait = Math.min(wait, this.#nextDueMs(this.#lookedAt.get(job.generation)) - (now - startedAt(job)));
 		}
 		return wait;
 	}
 
-	/** Count a look for every job whose next look is due, or nearly. */
-	#advance(jobs: readonly AsyncJob[]): void {
+	/** Record a look at every one of these jobs, at the age each has now. */
+	#recordLook(jobs: readonly AsyncJob[]): void {
 		const now = Date.now();
-		for (const job of jobs) {
-			let n = this.#looks.get(job.generation) ?? 0;
-			let previous = this.#dueMs(n - 1);
-			let due = this.#dueMs(n);
-			while (due - (due - previous) * DUE_SLACK <= now - startedAt(job)) {
-				previous = due;
-				due = this.#dueMs(++n);
-			}
-			this.#looks.set(job.generation, n);
-		}
+		for (const job of jobs) this.#lookedAt.set(job.generation, now - startedAt(job));
 	}
 
 	async #look(): Promise<void> {
@@ -254,7 +252,7 @@ export class ProcessWatch {
 				// Count the look only for the jobs it judged: a job that started while
 				// it was in flight keeps its own schedule.
 				const running = new Set(this.#running().map(job => job.generation));
-				this.#advance(jobs.filter(job => running.has(job.generation)));
+				this.#recordLook(jobs.filter(job => running.has(job.generation)));
 				this.#arm();
 			}
 		}
