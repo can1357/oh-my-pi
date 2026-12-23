@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `/btw` questions and answers now show secret placeholders as secrets, as the main transcript does, instead of as math ([#NNNN](https://github.com/can1357/oh-my-pi/pull/NNNN) by [@Xytronix](https://github.com/Xytronix)).
+- `/btw` questions and answers now show secret placeholders as secrets, as the main transcript does, instead of as math.
 
 ## [19.8.11] - 2026-12-23
 
