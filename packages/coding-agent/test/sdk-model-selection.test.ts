@@ -523,6 +523,105 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		await expect(revive(["openai/gpt-4o-mini"])).rejects.toThrow(`Could not restore model ${SONNET}`);
 	});
 
+	test("revives a child on a scoped model that authenticates only through a cross-provider env alias", async () => {
+		const id = DEFAULT_MODEL_PER_PROVIDER["xai-oauth"];
+		const model = getBundledModel("xai-oauth", id);
+		if (!model) throw new Error("Expected bundled xai-oauth model");
+		const saved = { XAI_API_KEY: Bun.env.XAI_API_KEY, XAI_OAUTH_TOKEN: Bun.env.XAI_OAUTH_TOKEN };
+		Bun.env.XAI_API_KEY = "xai-env-key";
+		delete Bun.env.XAI_OAUTH_TOKEN;
+		try {
+			const revive = (enabledModels: string[]) =>
+				start({ ...authed(), model, taskDepth: 1, settings: Settings.isolated({ enabledModels }) });
+			for (const scope of ["xai-oauth/*", `xai-oauth/${id}`]) {
+				expect(modelKey((await revive([scope])).session.model)).toBe(`xai-oauth/${id}`);
+			}
+			const prewalked = await start({
+				...authed(["anthropic"]),
+				model: sonnet(),
+				prewalk: { target: model },
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels: [SONNET, "xai-oauth/*"] }),
+			});
+			expect(modelKey(prewalked.session.getPrewalkState()?.target)).toBe(`xai-oauth/${id}`);
+			// A bare entry keeps naming the route default selection uses, not the alias one.
+			await expect(revive([id])).rejects.toThrow(`Could not restore model xai-oauth/${id}`);
+			await expect(revive(["xai/*"])).rejects.toThrow(`Could not restore model xai-oauth/${id}`);
+		} finally {
+			for (const key in saved) {
+				const value = saved[key as keyof typeof saved];
+				if (value === undefined) delete Bun.env[key];
+				else Bun.env[key] = value;
+			}
+		}
+	});
+
+	test("accepts a scoped child model whose credentials come only from the caller's getApiKey", async () => {
+		const startWith = (enabledModels: string[]) =>
+			start({
+				...authed(),
+				model: sonnet(),
+				getApiKey: async () => "caller-key",
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels }),
+			});
+		expect(modelKey((await startWith([SONNET])).session.model)).toBe(SONNET);
+		await expect(startWith(["openai/gpt-4o-mini"])).rejects.toThrow(`Could not restore model ${SONNET}`);
+	});
+
+	test("revives a child on an explicit scoped model only live extension discovery supplies", async () => {
+		const id = "runtime-provider/cached-runtime-model";
+		const model = cachedModel("runtime-provider", "cached-runtime-model", "https://runtime.example.com/v1");
+		const revive = (enabledModels: string[]) =>
+			start({
+				...authed(),
+				model,
+				extensions: [dynamicOnlyProviderExtension],
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels }),
+			});
+		expect(modelKey((await revive([id])).session.model)).toBe(id);
+		await expect(revive([RUNTIME])).rejects.toThrow(`Could not restore model ${id}`);
+	});
+
+	test("rechecks a child's early-restored model once extension providers change the scope", async () => {
+		await Bun.write(
+			modelsPath(),
+			JSON.stringify({
+				providers: {
+					"saved-provider": {
+						baseUrl: "https://saved.example.com/v1",
+						apiKey: "SAVED_KEY",
+						api: "openai-completions",
+						models: [inlineModel("shared-model")],
+					},
+				},
+			}),
+		);
+		const preferred: ExtensionFactory = pi => {
+			pi.registerProvider("preferred-provider", {
+				baseUrl: "https://preferred.example.com/v1",
+				apiKey: "PREFERRED_KEY",
+				api: "openai-completions",
+				models: [inlineModel("shared-model")],
+			});
+		};
+		const reopen = async (saved: string[], extensions: ExtensionFactory[]) =>
+			start({
+				...authed(),
+				extensions,
+				sessionManager: await openSaved(saved),
+				taskDepth: 1,
+				settings: Settings.isolated({
+					enabledModels: ["shared-model"],
+					modelProviderOrder: ["preferred-provider", "saved-provider"],
+				}),
+			});
+		const saved = "saved-provider/shared-model";
+		expect(modelKey((await reopen([saved], [])).session.model)).toBe(saved);
+		await expect(reopen([saved], [preferred])).rejects.toThrow(`Could not restore model ${saved}`);
+	});
+
 	test("disarms a revived child's prewalk target that enabledModels no longer allows", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const target = getBundledModel("anthropic", "claude-opus-4-5");

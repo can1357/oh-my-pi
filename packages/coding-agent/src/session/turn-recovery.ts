@@ -38,7 +38,7 @@ import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil }
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
-	enabledModelPool,
+	explicitEnabledModelPool,
 	formatModelStringWithRouting,
 	resolveModelOverride,
 	scopedModelMembership,
@@ -2514,7 +2514,7 @@ export class TurnRecovery {
 	 */
 	#retryFallbackPool(): Model[] | undefined {
 		if (!this.#host.modelFallbackScopedToEnabledModels?.()) return undefined;
-		return enabledModelPool(this.#host.settings, this.#host.modelRegistry.getAvailable());
+		return explicitEnabledModelPool(this.#host.settings, this.#host.modelRegistry);
 	}
 
 	/** Membership test over {@link #retryFallbackPool}, or `undefined` when fallbacks are not scoped. */

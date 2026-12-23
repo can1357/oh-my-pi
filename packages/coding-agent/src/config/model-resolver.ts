@@ -2415,6 +2415,36 @@ export function enabledModelPool(settings: Settings, models: Model<Api>[]): Mode
 }
 
 /**
+ * {@link enabledModelPool} for a model named explicitly (a revived or restored child, a retry chain entry).
+ * `getAvailable()` leaves out providers that authenticate only through a cross-provider env alias
+ * (`xai-oauth` borrowing `XAI_API_KEY`), yet a scope entry naming such a provider allows its models.
+ * Bare and cross-provider entries keep resolving over the available models alone, so they admit the
+ * route selection picks. `usable` replaces the registry's own credential check.
+ */
+export function explicitEnabledModelPool(
+	settings: Settings,
+	modelRegistry: Pick<ModelRegistry, "getAvailable" | "getProviderModels" | "hasConfiguredAuth">,
+	usable: (model: Model<Api>) => boolean = model => modelRegistry.hasConfiguredAuth(model),
+): Model<Api>[] | undefined {
+	const patterns = cfgEnabledModels.get(settings);
+	if (patterns.length === 0) return undefined;
+	const available = modelRegistry.getAvailable();
+	const pool = filterAvailableModelsByEnabledPatterns(available, patterns, settings);
+	const skippedProviders = new Set(disabledProviderIds(settings));
+	for (const model of available) skippedProviders.add(model.provider);
+	const named: Model<Api>[] = [];
+	for (const pattern of patterns) {
+		const provider = pattern.slice(0, Math.max(pattern.indexOf("/"), 0));
+		if (!provider || skippedProviders.has(provider)) continue;
+		const models = modelRegistry
+			.getProviderModels(provider)
+			.filter(model => modelKind(model) === "chat" && usable(model));
+		if (models.length > 0) named.push(...filterAvailableModelsByEnabledPatterns(models, [pattern], settings));
+	}
+	return named.length > 0 ? markAllowList([...pool, ...named]) : pool;
+}
+
+/**
  * Membership test for the active `enabledModels` scope resolved over `models`, or `undefined` when
  * no scope is configured. A scope entry pinned to one upstream admits only that route; an unpinned
  * entry admits the model on any route.

@@ -2348,6 +2348,34 @@ describe("AgentSession retry fallback", () => {
 		expect(sel(session.model!)).toBe(MINI);
 	});
 
+	it("lets a scoped subagent fall back to an allowed model that authenticates through an env alias", async () => {
+		const alias = "xai-oauth/grok-4.7";
+		const saved = { XAI_API_KEY: Bun.env.XAI_API_KEY, XAI_OAUTH_TOKEN: Bun.env.XAI_OAUTH_TOKEN };
+		Bun.env.XAI_API_KEY = "xai-env-key";
+		delete Bun.env.XAI_OAUTH_TOKEN;
+		try {
+			const run = async (enabledModels: string[]) => {
+				const { session, requested } = h.fallback({
+					model: SONNET,
+					chains: [alias],
+					respond: { [SONNET]: [RATE_LIMITED] },
+					settings: { "retry.maxRetries": 1, enabledModels },
+					session: { modelFallbackScopedToEnabledModels: true },
+				});
+				await turn(session, "Recover on the allowed alias-authenticated model");
+				return requested;
+			};
+			expect(await run([SONNET, "xai-oauth/*"])).toEqual([SONNET, alias]);
+			expect(await run([SONNET])).toEqual([SONNET, SONNET]);
+		} finally {
+			for (const key in saved) {
+				const value = saved[key as keyof typeof saved];
+				if (value === undefined) delete Bun.env[key];
+				else Bun.env[key] = value;
+			}
+		}
+	});
+
 	it("keeps a scoped subagent on a Fireworks Fast model when its base model is outside enabledModels", async () => {
 		const fast = "fireworks/kimi-k3-fast";
 		const { session, requested } = h.fallback({

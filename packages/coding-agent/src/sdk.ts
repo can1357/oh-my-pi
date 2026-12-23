@@ -81,6 +81,7 @@ import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry
 import {
 	disabledProviderIds,
 	enabledModelScope,
+	explicitEnabledModelPool,
 	filterAvailableModelsByEnabledPatterns,
 	formatModelString,
 	formatModelStringWithRouting,
@@ -96,6 +97,7 @@ import {
 	type ResolvedModelRoleValue,
 	resolveModelRoleValue,
 	resolveSessionModelSelector,
+	scopedModelMembership,
 	sessionModelDiscoveryProviders,
 	tryResolveStartupModelRole,
 } from "./config/model-resolver";
@@ -2617,11 +2619,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// enabledModels may have narrowed since, so a subagent restores only in-scope models.
 	// The scope resolves against the full available pool: judged against the saved model
 	// alone, a bare or fuzzy pattern would accept any id that merely contains it.
+	// A caller resolving credentials itself is the only judge of them.
+	const scopeUsable = options.getApiKey ? () => true : undefined;
+	const inSubagentScope = (candidate: Model): boolean => {
+		const pool = isSubagentSession ? explicitEnabledModelPool(settings, modelRegistry, scopeUsable) : undefined;
+		return !pool || scopedModelMembership(pool)(candidate);
+	};
 	const restoreSessionModelSelector = (selector: string) => {
 		const restored = resolveSessionModelSelector(modelRegistry, selector);
-		if (!restored || !isSubagentSession) return restored;
-		const inScope = enabledModelScope(settings, modelRegistry.getAvailable());
-		return !inScope || inScope(restored.model) ? restored : undefined;
+		return restored && inSubagentScope(restored.model) ? restored : undefined;
 	};
 	const modelMatchPreferences = getModelMatchPreferences(settings);
 	const defaultRoleValue = settings.getModelRole("default");
@@ -3736,6 +3742,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			void startRuntimeDiscovery();
 		}
 
+		// An extension provider can change which model a scope entry names, so a child's
+		// early restore is judged again and gives way to the retry below when it lost its place.
+		if (restoredSessionModelIndex >= 0 && model && !inSubagentScope(model)) {
+			modelFallbackMessage = `Could not restore model ${sessionModelStrings[restoredSessionModelIndex]}`;
+			model = undefined;
+			restoredSessionModelIndex = -1;
+			restoredSessionThinkingLevel = undefined;
+		}
 		// Retry session-model candidates now that extension providers are
 		// registered. The initial restore runs before extensions load, so a role
 		// model supplied by an extension would have either fallen back to the
@@ -3799,9 +3813,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		// A revived child passes its captured model explicitly, which skips the restore check above;
 		// enabledModels may have narrowed since, so judge it now that extension models are registered.
-		if (isSubagentSession && options.model) {
-			const inScope = enabledModelScope(settings, modelRegistry.getAvailable());
-			if (inScope && !inScope(options.model)) throw new SessionModelRestoreError(formatModelString(options.model));
+		if (options.model && !inSubagentScope(options.model)) {
+			const selector = formatModelString(options.model);
+			// Only live discovery may list the model when its provider's catalog cache is gone.
+			const providers = sessionModelDiscoveryProviders(modelRegistry, [selector], disabledProviderIds(settings));
+			if (providers.size > 0) await modelRegistry.refreshDiscoverableProviders(providers, "online-if-uncached");
+			if (!inSubagentScope(options.model)) throw new SessionModelRestoreError(selector);
 		}
 		// Resolve deferred --model/subagent patterns now that extension models are
 		// registered. Use the same CLI resolver as the immediate path so bare role
@@ -4370,11 +4387,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		// A revived child carries the prewalk target captured at spawn; enabledModels may have narrowed
 		// since, and the handoff switches models without a scope check, so disarm a target now outside it.
-		if (
-			isSubagentSession &&
-			prewalk &&
-			enabledModelScope(settings, modelRegistry.getAvailable())?.(prewalk.target) === false
-		) {
+		if (prewalk && !inSubagentScope(prewalk.target)) {
 			logger.warn("Subagent prewalk target is outside enabledModels; skipping prewalk", {
 				target: formatModelStringWithRouting(prewalk.target),
 			});
