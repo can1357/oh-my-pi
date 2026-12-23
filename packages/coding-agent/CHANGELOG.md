@@ -9,6 +9,7 @@
 ### Fixed
 
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- A symlinked skills or commands directory, a symlinked skill inside a skills directory, a symlinked `.mcp.json`, or a skills, commands or MCP config path declared in the plugin manifest, that resolves outside the plugin root no longer loads. The check covers the directories a plugin declares or conventionally uses, each `SKILL.md` before it loads, and the MCP config a manifest declares or the conventional `.mcp.json`. This is entry-point validation, not containment for every file a scan reads: a target replaced after its check can still be read, a known limit ([#20405](https://github.com/can1357/oh-my-pi/pull/20405) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.8.10] - 2026-12-22
 
