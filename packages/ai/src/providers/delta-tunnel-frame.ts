@@ -401,17 +401,7 @@ const PAYLOAD_WINDOW_LOG = 26;
 const MIN_HASH_LOG = 17;
 const MAX_HASH_LOG = 23;
 
-/**
- * Encodes `body` against `anchor` (or in full without one).
- *
- * The hash tables grow with the dictionary: at zstd's level-3 defaults a
- * multi-megabyte dictionary is indexed so sparsely that an image already in
- * the anchor is sent again.
- */
-export function encodeTunnelDelta(
-	body: Uint8Array,
-	anchor: TunnelAnchor | undefined,
-): { base: number; keep: number; payload: Uint8Array } {
+function prepareEncodeDelta(body: Uint8Array, anchor: TunnelAnchor | undefined) {
 	const keep = anchor ? commonPrefixLength(anchor.body, body) : 0;
 	const dictionary = anchor ? anchorDictionary(anchor, keep) : NO_BYTES;
 	const params: Record<number, number> = {
@@ -424,11 +414,78 @@ export function encodeTunnelDelta(
 		params[zlib.constants.ZSTD_c_hashLog] = tableLog;
 		params[zlib.constants.ZSTD_c_chainLog] = tableLog;
 	}
-	const payload = zlib.zstdCompressSync(body.subarray(keep), {
+	const options: zlib.ZstdOptions = {
 		params,
 		...(dictionary.length > 0 ? { dictionary } : {}),
+	};
+	return { base: anchor?.seq ?? 0, keep, input: body.subarray(keep), options };
+}
+
+/**
+ * Encodes `body` against `anchor` (or in full without one).
+ *
+ * The hash tables grow with the dictionary: at zstd's level-3 defaults a
+ * multi-megabyte dictionary is indexed so sparsely that an image already in
+ * the anchor is sent again.
+ */
+export function encodeTunnelDelta(
+	body: Uint8Array,
+	anchor: TunnelAnchor | undefined,
+): { base: number; keep: number; payload: Uint8Array } {
+	const { base, keep, input, options } = prepareEncodeDelta(body, anchor);
+	const payload = zlib.zstdCompressSync(input, options);
+	return { base, keep, payload };
+}
+
+/** Async counterpart to {@link encodeTunnelDelta}; runs zstd compression off the JS event loop. */
+export async function encodeTunnelDeltaAsync(
+	body: Uint8Array,
+	anchor: TunnelAnchor | undefined,
+): Promise<{ base: number; keep: number; payload: Uint8Array }> {
+	const { base, keep, input, options } = prepareEncodeDelta(body, anchor);
+	const { promise, resolve, reject } = Promise.withResolvers<Buffer>();
+	zlib.zstdCompress(input, options, (error, result) => {
+		if (error) reject(error);
+		else resolve(result);
 	});
-	return { base: anchor?.seq ?? 0, keep, payload };
+	const payload = await promise;
+	return { base, keep, payload };
+}
+
+function prepareDecodeDelta(header: TunnelRequestHeader, anchor: TunnelAnchor | undefined) {
+	let prefix: Uint8Array = NO_BYTES;
+	let dictionary: Uint8Array = NO_BYTES;
+	if (header.base === 0) {
+		if (header.keep !== 0) throw new TunnelDeltaError("bad_delta", "keep without a base");
+	} else {
+		if (!anchor || anchor.seq !== header.base) throw new TunnelDeltaError("base_unknown", "anchor is not held");
+		if (header.keep > anchor.body.length) throw new TunnelDeltaError("bad_delta", "keep exceeds the anchor");
+		prefix = anchor.body.subarray(0, header.keep);
+		dictionary = anchorDictionary(anchor, header.keep);
+	}
+	if (header.keep > header.len) throw new TunnelDeltaError("bad_delta", "keep exceeds len");
+	const restLength = header.len - header.keep;
+	const options: zlib.ZstdOptions = {
+		params: { [zlib.constants.ZSTD_d_windowLogMax]: PAYLOAD_WINDOW_LOG },
+		// One byte of slack tells an oversized frame from one that fits exactly.
+		maxOutputLength: restLength + 1,
+		...(dictionary.length > 0 ? { dictionary } : {}),
+	};
+	return { prefix, restLength, options };
+}
+
+function finishDecodeDelta(
+	header: TunnelRequestHeader,
+	prefix: Uint8Array,
+	restLength: number,
+	rest: Buffer,
+): Uint8Array {
+	if (rest.length !== restLength) throw new TunnelDeltaError("bad_delta", "decoded size differs from len");
+	const body = new Uint8Array(header.len);
+	body.set(prefix, 0);
+	body.set(rest, header.keep);
+	if (tunnelBodySum(body) !== header.sum) throw new TunnelDeltaError("bad_delta", "sum mismatch");
+	return body;
 }
 
 /**
@@ -442,35 +499,35 @@ export function decodeTunnelDelta(
 	payload: Uint8Array,
 	anchor: TunnelAnchor | undefined,
 ): Uint8Array {
-	let prefix: Uint8Array = NO_BYTES;
-	let dictionary: Uint8Array = NO_BYTES;
-	if (header.base === 0) {
-		if (header.keep !== 0) throw new TunnelDeltaError("bad_delta", "keep without a base");
-	} else {
-		if (!anchor || anchor.seq !== header.base) throw new TunnelDeltaError("base_unknown", "anchor is not held");
-		if (header.keep > anchor.body.length) throw new TunnelDeltaError("bad_delta", "keep exceeds the anchor");
-		prefix = anchor.body.subarray(0, header.keep);
-		dictionary = anchorDictionary(anchor, header.keep);
-	}
-	if (header.keep > header.len) throw new TunnelDeltaError("bad_delta", "keep exceeds len");
-	const restLength = header.len - header.keep;
+	const { prefix, restLength, options } = prepareDecodeDelta(header, anchor);
 	let rest: Buffer;
 	try {
-		rest = zlib.zstdDecompressSync(payload, {
-			params: { [zlib.constants.ZSTD_d_windowLogMax]: PAYLOAD_WINDOW_LOG },
-			// One byte of slack tells an oversized frame from one that fits exactly.
-			maxOutputLength: restLength + 1,
-			...(dictionary.length > 0 ? { dictionary } : {}),
-		});
+		rest = zlib.zstdDecompressSync(payload, options);
 	} catch {
 		throw new TunnelDeltaError("bad_delta", "payload does not decode");
 	}
-	if (rest.length !== restLength) throw new TunnelDeltaError("bad_delta", "decoded size differs from len");
-	const body = new Uint8Array(header.len);
-	body.set(prefix, 0);
-	body.set(rest, header.keep);
-	if (tunnelBodySum(body) !== header.sum) throw new TunnelDeltaError("bad_delta", "sum mismatch");
-	return body;
+	return finishDecodeDelta(header, prefix, restLength, rest);
+}
+
+/** Async counterpart to {@link decodeTunnelDelta}; runs zstd decompression off the JS event loop. */
+export async function decodeTunnelDeltaAsync(
+	header: TunnelRequestHeader,
+	payload: Uint8Array,
+	anchor: TunnelAnchor | undefined,
+): Promise<Uint8Array> {
+	const { prefix, restLength, options } = prepareDecodeDelta(header, anchor);
+	let rest: Buffer;
+	try {
+		const { promise, resolve, reject } = Promise.withResolvers<Buffer>();
+		zlib.zstdDecompress(payload, options, (error, result) => {
+			if (error) reject(error);
+			else resolve(result);
+		});
+		rest = await promise;
+	} catch {
+		throw new TunnelDeltaError("bad_delta", "payload does not decode");
+	}
+	return finishDecodeDelta(header, prefix, restLength, rest);
 }
 
 /** The last bytes of a complete response that the next request may reference. */
