@@ -250,12 +250,22 @@ export class SessionFocusController {
 			let assistantStreamSynced = false;
 			const restoreAssistant = async (message: AssistantMessage): Promise<void> => {
 				if (generation !== this.#attachGeneration) return;
-				if (!assistantStreamSynced) {
-					assistantStreamSynced = true;
-					await this.ctx.eventController.handleEvent({ type: "message_start", message });
-					if (generation !== this.#attachGeneration) return;
+				// The replay left this reply out: what it draws goes above the asides sent since it began.
+				// Some providers date a reply when it first answers, long after its request was sent.
+				const aside = this.ctx.asideSentSince?.(
+					Math.min(message.timestamp, target.requests.live?.startedAt ?? message.timestamp),
+				);
+				if (aside) this.ctx.shell.transcript.setInsertionPoint(aside);
+				try {
+					if (!assistantStreamSynced) {
+						assistantStreamSynced = true;
+						await this.ctx.eventController.handleEvent({ type: "message_start", message });
+						if (generation !== this.#attachGeneration) return;
+					}
+					await this.ctx.eventController.syncAssistantMessage(message);
+				} finally {
+					if (aside) this.ctx.shell.transcript.setInsertionPoint(undefined);
 				}
-				await this.ctx.eventController.syncAssistantMessage(message);
 				if (generation === this.#attachGeneration) this.ctx.eventController.restorePendingToolResults();
 			};
 			// Events are numbered as they arrive and queued behind the rebuild, which is queued in

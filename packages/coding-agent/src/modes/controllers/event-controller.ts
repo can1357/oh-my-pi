@@ -1507,11 +1507,12 @@ export class EventController {
 	 * Mount the reply view of a request the main loop just sent. Most providers
 	 * emit the reply's `message_start` only once they answer; until then this
 	 * view carries the request's connection line, and the `message_start` adopts it.
+	 * Mounts before `before` when given, else at the transcript's end.
 	 */
-	#presentPendingReply(trace: RequestTrace): void {
+	#presentPendingReply(trace: RequestTrace, before?: TranscriptBlock): void {
 		this.#dropPendingReply();
 		if (trace.endedAt !== undefined) return;
-		const view = this.ctx.presentAssistant();
+		const view = this.ctx.presentAssistant(undefined, before && { before });
 		view.request.set(trace);
 		this.#pendingReply = view;
 	}
@@ -1539,7 +1540,7 @@ export class EventController {
 	restorePendingReply(session: AgentViewSession): void {
 		const live = session.requests.live;
 		if (!live || live.endedAt !== undefined || this.ctx.viewSession !== session) return;
-		this.#presentPendingReply(live);
+		this.#presentPendingReply(live, this.ctx.asideSentSince?.(live.startedAt));
 	}
 
 	/** Keep a pending reply below a prompt whose event reached the UI after its request was sent. */

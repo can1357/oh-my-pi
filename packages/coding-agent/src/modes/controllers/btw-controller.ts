@@ -257,8 +257,11 @@ export class BtwController {
 				readonly edits: (() => void)[];
 		  }
 		| undefined;
-	/** Placed cards' blocks: a card placed at the same spot later goes after them, keeping send order. */
-	readonly #asideBlocks = new WeakSet<TranscriptBlock>();
+	/**
+	 * Placed cards' blocks, with when their message was sent: a card placed at the same spot later goes after them,
+	 * keeping send order.
+	 */
+	readonly #asideBlocks = new WeakMap<TranscriptBlock, number>();
 
 	constructor(
 		private readonly ctx: InteractiveModeContext,
@@ -823,7 +826,15 @@ export class BtwController {
 			before = messages.find(message => message.at > view.sentAt)?.block;
 		}
 		view.block = this.ctx.present(() => this.#asideCard(view), { live: true, ...(before ? { before } : {}) });
-		this.#asideBlocks.add(view.block);
+		this.#asideBlocks.set(view.block, view.sentAt);
+	}
+
+	/** The first placed card on screen whose message was sent at `time` or later. */
+	asideSentSince(time: number): TranscriptBlock | undefined {
+		return untrack(this.ctx.shell.transcript.blocks).find(block => {
+			const sentAt = this.#asideBlocks.get(block);
+			return sentAt !== undefined && sentAt >= time;
+		});
 	}
 
 	/** Whether `view` is on screen: held at the transcript's end, or placed in a block the transcript still shows. */

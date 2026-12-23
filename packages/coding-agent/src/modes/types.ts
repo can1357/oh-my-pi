@@ -1203,6 +1203,8 @@ export interface InteractiveModeContext {
 	handleBtwTabKey(): boolean;
 	/** Fold and park a settled held aside at its query anchor (e.g. before ask/approval takes the tail). */
 	retireHeldAside?(): void;
+	/** The first aside card in the transcript sent at `time` or later: a reply begun at `time` and drawn again goes above it. */
+	asideSentSince?(time: number): TranscriptBlock | undefined;
 	handleBtwBranch(
 		question: string,
 		assistantMessage: AssistantMessage,

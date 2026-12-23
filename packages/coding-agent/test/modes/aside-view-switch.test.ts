@@ -52,7 +52,11 @@ describe.each([
 		main = new AgentSession({
 			agent: agent(),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated({ "startup.quiet": true, steeringTarget: "aside" }),
+			settings: Settings.isolated({
+				"startup.quiet": true,
+				steeringTarget: "aside",
+				"display.smoothStreaming": false,
+			}),
 			modelRegistry: models,
 		});
 		worker = new AgentSession({
@@ -118,6 +122,16 @@ describe.each([
 		session.agent.emitExternalEvent({ type: "message_start", message });
 		session.agent.emitExternalEvent({ type: "message_end", message });
 		await settle();
+	}
+
+	/** Main begins `partial` and leaves it streaming. */
+	function streams(partial: AssistantMessage): void {
+		main.agent.emitExternalEvent({ type: "message_start", message: partial });
+		main.agent.emitExternalEvent({
+			type: "message_update",
+			message: partial,
+			assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "", partial },
+		});
 	}
 
 	async function settle(): Promise<void> {
@@ -260,12 +274,7 @@ describe.each([
 
 	it("keeps its place under a reply that was still streaming when the view switched", async () => {
 		const partial = reply("STREAMING_REPLY");
-		main.agent.emitExternalEvent({ type: "message_start", message: partial });
-		main.agent.emitExternalEvent({
-			type: "message_update",
-			message: partial,
-			assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "STREAMING_REPLY", partial },
-		});
+		streams(partial);
 		await settle();
 		await ask("ASIDE_QUESTION");
 		await answer(0, "ASIDE_ANSWER");
@@ -300,6 +309,83 @@ describe.each([
 			"SECOND_ASIDE",
 		]);
 		expect(heldCard()).toContain("THIRD_ANSWER");
+	});
+
+	it("places an aside under the reply it was sent under while that reply still streams on return", async () => {
+		const partial = reply("STREAMING_REPLY");
+		streams(partial);
+		await settle();
+		await ask("FIRST_ASIDE");
+		await answer(0, "FIRST_ANSWER");
+		await viewWorker();
+		const finish = startReturn();
+		await ask("SECOND_ASIDE");
+		await answer(1, "SECOND_ANSWER");
+		await finish();
+		const placed = ["MAIN_PROMPT", "STREAMING_REPLY", "FIRST_ASIDE"];
+		expect(order(...placed)).toEqual(placed);
+
+		// The next round trip leaves the placed card on main's chat and redraws only the reply.
+		await viewWorker();
+		await viewMain();
+		expect(order(...placed)).toEqual(placed);
+
+		main.agent.emitExternalEvent({ type: "message_end", message: partial });
+		await settle();
+		await says(main, reply("LATER_REPLY"));
+		mode.handleBtwTabKey();
+		const all = [...placed, "SECOND_ASIDE", "LATER_REPLY"];
+		expect(order(...all)).toEqual(all);
+	});
+
+	it("places an aside under the tool call its reply was streaming", async () => {
+		streams({
+			...reply("STREAMING_REPLY"),
+			content: [
+				{ type: "text", text: "STREAMING_REPLY" },
+				{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "TOOL_PREVIEW" } },
+			],
+		});
+		await settle();
+		await ask("FIRST_ASIDE");
+		await answer(0, "FIRST_ANSWER");
+		await viewWorker();
+		const finish = startReturn();
+		await ask("SECOND_ASIDE");
+		await finish();
+		const placed = ["MAIN_PROMPT", "STREAMING_REPLY", "TOOL_PREVIEW", "FIRST_ASIDE"];
+		expect(order(...placed)).toEqual(placed);
+	});
+
+	it.each([
+		["after the view came back", false],
+		["behind the subagent's view", true],
+	] as const)("places an aside under a reply it waited with, first answering %s", async (_when, behind) => {
+		main.requests.begin(main.model!);
+		await settle();
+		await ask("FIRST_ASIDE");
+		await answer(0, "FIRST_ANSWER");
+		await viewWorker();
+		if (behind) streams(reply("WAITED_REPLY"));
+		const finish = startReturn();
+		await ask("SECOND_ASIDE");
+		await finish();
+		if (!behind) streams(reply("WAITED_REPLY"));
+		await settle();
+		const placed = ["MAIN_PROMPT", "WAITED_REPLY", "FIRST_ASIDE"];
+		expect(order(...placed)).toEqual(placed);
+	});
+
+	it("places an aside above a reply that began after it and still streams on return", async () => {
+		await viewWorker();
+		const finish = startReturn();
+		await ask("FIRST_ASIDE");
+		await answer(0, "FIRST_ANSWER");
+		streams(reply("STREAMING_REPLY"));
+		await ask("SECOND_ASIDE");
+		await finish();
+		const placed = ["MAIN_PROMPT", "FIRST_ASIDE", "STREAMING_REPLY"];
+		expect(order(...placed)).toEqual(placed);
 	});
 
 	it("places an aside sent before main's chat is back above a reply main gave before it was", async () => {

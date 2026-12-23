@@ -8303,6 +8303,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#btwController.retireHeldAside();
 	}
 
+	asideSentSince(time: number): TranscriptBlock | undefined {
+		return this.#btwController.asideSentSince(time);
+	}
+
 	async handleBtwBranch(
 		question: string,
 		assistantMessage: AssistantMessage,
