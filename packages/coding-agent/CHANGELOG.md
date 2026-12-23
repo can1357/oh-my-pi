@@ -8,11 +8,11 @@
 
 ### Changed
 
-- In Tern, the `/live` call panel wraps what you are saying over a few lines instead of showing only the end of it on one
+- In Tern, the `/live` call panel wraps what you are saying over a few lines instead of showing only the end of it on one ([#24080](https://github.com/can1357/oh-my-pi/pull/24080) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
-- The `/live` call panel no longer repeats what you said once it is in the conversation
+- The `/live` call panel no longer repeats what you said once it is in the conversation ([#24080](https://github.com/can1357/oh-my-pi/pull/24080) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.12] - 2026-12-23
 
