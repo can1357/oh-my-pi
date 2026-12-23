@@ -16,6 +16,7 @@
 - In ACP mode, `bash` calls with `pty: true` now run without a terminal and return their output instead of failing with `undefined is not an object` ([#23898](https://github.com/can1357/oh-my-pi/issues/23898)).
 - `python` commands in the bash tool now always run the version the current directory's `mise.toml` pins when `python` is a mise shim, instead of sometimes running mise's global version ([#23880](https://github.com/can1357/oh-my-pi/issues/23880)).
 - Truncated output from `!` commands and direct RPC `bash` is now saved to a session log, linked in the TUI and returned as `artifactId` over RPC, so the elided middle can be read without rerunning the command ([#23205](https://github.com/can1357/oh-my-pi/issues/23205), [#23622](https://github.com/can1357/oh-my-pi/pull/23622) by [@woustachemaxd](https://github.com/woustachemaxd))
+- Fixed `/live` on a custom `live.endpoint` sometimes failing at startup with `Live transport is not connected` ([#24017](https://github.com/can1357/oh-my-pi/pull/24017) by [@jackjinke](https://github.com/jackjinke)).
 
 ### Added
 
