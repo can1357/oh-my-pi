@@ -4,7 +4,7 @@ import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { UsageFetchParams, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { bifrostRankingStrategy, bifrostUsageProvider } from "@oh-my-pi/pi-ai/usage/bifrost";
 
-type Routes = Record<string, Response | undefined>;
+type Routes = Record<string, Response | Promise<Response> | undefined>;
 
 function routedFetch(routes: Routes, requests: { url: string; init?: RequestInit }[] = []) {
 	return Object.assign(
@@ -186,9 +186,9 @@ function memoryStore(): AuthCredentialStore {
 		replaceAuthCredentials: async () => [],
 		upsertAuthCredential: async () => [],
 		async deleteAuthCredentials() {},
-		getCache(key) {
+		getCache(key, options) {
 			const entry = cache.get(key);
-			return entry && entry.expiresAtSec * 1000 > Date.now() ? entry.value : null;
+			return entry && (options?.includeExpired || entry.expiresAtSec * 1000 > Date.now()) ? entry.value : null;
 		},
 		setCache(key, value, expiresAtSec) {
 			cache.set(key, { value, expiresAtSec });
@@ -216,6 +216,10 @@ describe("Bifrost model usage health for a config key", () => {
 		return storage;
 	}
 
+	/** Loads the key's report, as the background refresh of an earlier read does. */
+	const refresh = (storage: AuthStorage) =>
+		storage.usage.reports({ provider: "bifrost", baseUrlResolver: () => options.baseUrl });
+
 	it("evaluates the configured key as one account, scoped to the model's route", async () => {
 		const storage = configKeyStorage({
 			[QUOTA]: quota({
@@ -224,6 +228,7 @@ describe("Bifrost model usage health for a config key", () => {
 			}),
 		});
 
+		await refresh(storage);
 		const depleted = await storage.health.model("bifrost", { ...options, modelId: "openrouter/glm-5" });
 		expect(depleted.state).toBe("depleted");
 		expect(depleted.accounts).toEqual([
@@ -239,18 +244,33 @@ describe("Bifrost model usage health for a config key", () => {
 		expect(healthy.state).toBe("healthy");
 	});
 
+	it("answers without waiting on a slow quota endpoint and serves its report to later reads", async () => {
+		const response = Promise.withResolvers<Response>();
+		const storage = configKeyStorage({ [QUOTA]: response.promise });
+		const health = () => storage.health.model("bifrost", { ...options, modelId: "openai/gpt-5" });
+		try {
+			const first = await Promise.race([health(), Bun.sleep(1_000).then(() => "waited on the quota endpoint")]);
+			expect(first).toMatchObject({ state: "unknown" });
+		} finally {
+			response.resolve(quota({ is_active: false }));
+		}
+		// Joins the background refresh the first read started.
+		await refresh(storage);
+		expect((await health()).state).toBe("depleted");
+	});
+
 	it("replaces an inactive report once the reactivated key reports no limits", async () => {
 		const start = Date.now();
 		const now = vi.spyOn(Date, "now").mockReturnValue(start);
 		const routes: Routes = { [QUOTA]: quota({ is_active: false }) };
 		const storage = configKeyStorage(routes);
+		await refresh(storage);
 		expect((await storage.health.model("bifrost", { ...options, modelId: "openai/gpt-5" })).state).toBe("depleted");
 
 		routes[QUOTA] = quota({});
 		now.mockReturnValue(start + 10 * 60_000);
+		expect((await refresh(storage))?.map(report => report.limits)).toEqual([[]]);
 		expect((await storage.health.model("bifrost", { ...options, modelId: "openai/gpt-5" })).state).toBe("unknown");
-		const reports = await storage.usage.reports({ provider: "bifrost", baseUrlResolver: () => options.baseUrl });
-		expect(reports?.map(report => report.limits)).toEqual([[]]);
 	});
 
 	it("reads a failed refresh after an inactive report as unknown", async () => {
@@ -258,11 +278,22 @@ describe("Bifrost model usage health for a config key", () => {
 		const now = vi.spyOn(Date, "now").mockReturnValue(start);
 		const routes: Routes = { [QUOTA]: quota({ is_active: false }) };
 		const storage = configKeyStorage(routes);
+		await refresh(storage);
 		expect((await storage.health.model("bifrost", { ...options, modelId: "openai/gpt-5" })).state).toBe("depleted");
 
 		routes[QUOTA] = new Response(null, { status: 503 });
 		now.mockReturnValue(start + 10 * 60_000);
+		await refresh(storage);
 		expect((await storage.health.model("bifrost", { ...options, modelId: "openai/gpt-5" })).state).toBe("unknown");
+
+		// The next refresh, still loading after the failure's cooldown, does not bring the old report back.
+		const retry = Promise.withResolvers<Response>();
+		routes[QUOTA] = retry.promise;
+		now.mockReturnValue(start + 11 * 60_000);
+		const pending = storage.health.model("bifrost", { ...options, modelId: "openai/gpt-5" });
+		const settled = await Promise.race([pending, Bun.sleep(1_000).then(() => "waited on the quota endpoint")]);
+		retry.resolve(quota({}));
+		expect(settled).toMatchObject({ state: "unknown" });
 	});
 
 	it("ignores a full counter whose window has elapsed", async () => {
@@ -280,6 +311,7 @@ describe("Bifrost model usage health for a config key", () => {
 				},
 			}),
 		});
+		await refresh(storage);
 		const health = await storage.health.model("bifrost", { ...options, modelId: "openai/gpt-5" });
 		expect(health.state).toBe("healthy");
 		expect(health.accounts[0]?.remainingFraction).toBeCloseTo(0.9);

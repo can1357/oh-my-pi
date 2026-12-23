@@ -214,8 +214,9 @@ export class CredentialHealth implements HealthApi {
 	/**
 	 * Health of the static key inference sends, read through a usage adapter
 	 * that reports on that exact key. No pool row backs it, so no block,
-	 * affinity, or per-credential policy applies: its own report decides. A
-	 * failed refresh reads as unknown instead of replaying the previous report.
+	 * affinity, or per-credential policy applies: its own report decides. The
+	 * read never waits on the quota endpoint, so it is unknown until the first
+	 * report arrives, and again after a failed refresh.
 	 */
 	async #requestKeyHealth(
 		provider: Provider,
@@ -228,15 +229,10 @@ export class CredentialHealth implements HealthApi {
 		let report: UsageReport | null;
 		try {
 			report = await raceSignal(
-				this.#deps.usage.report(
+				this.#deps.usage.known(
 					provider,
 					{ type: "api_key", key: apiKey },
-					{
-						baseUrl: options.baseUrl,
-						timeoutMs: this.#deps.usage.requestTimeoutMs,
-						signal: options.signal,
-						retainLastGoodOnFailure: false,
-					},
+					{ baseUrl: options.baseUrl, signal: options.signal, retainLastGoodOnFailure: false },
 				),
 				options.signal,
 				"usage fetch aborted",
@@ -461,15 +457,10 @@ function reportAccountHealth(
 	reserveFraction: number,
 	nowMs: number,
 ): Pick<ModelUsageAccountHealth, "state" | "remainingFraction" | "resetsAt"> {
+	// `known` already dropped limits whose window reset after the report was fetched.
 	const limits = reserveUsageLimits(strategy, report, rankingContext);
 	if (limits.length === 0) return { state: "unknown" };
-
-	const currentLimits = limits.filter(limit => {
-		const resetsAt = limit.window?.resetsAt;
-		return resetsAt === undefined || resetsAt > nowMs || report.fetchedAt >= resetsAt;
-	});
-	if (currentLimits.length === 0) return { state: "unknown" };
-	const activeExhausted = currentLimits.filter(limit => isUsageLimitExhausted(limit));
+	const activeExhausted = limits.filter(limit => isUsageLimitExhausted(limit));
 	if (activeExhausted.length > 0) {
 		const futureResets = activeExhausted
 			.map(limit => limit.window?.resetsAt)
@@ -477,7 +468,7 @@ function reportAccountHealth(
 		return { state: "depleted", resetsAt: futureResets.length > 0 ? Math.min(...futureResets) : undefined };
 	}
 
-	const usedFractions = currentLimits
+	const usedFractions = limits
 		.map(resolveUsedFraction)
 		.filter((fraction): fraction is number => fraction !== undefined);
 	if (usedFractions.length === 0) return { state: "unknown" };

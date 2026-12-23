@@ -424,6 +424,7 @@ describe("AuthStorage model usage health", () => {
 		});
 		storages.push(storage);
 		storage.keys.setConfig("litellm", "sk-gateway");
+		await storage.usage.reports({ provider: "litellm", baseUrlResolver: () => "https://gw.example/v1" });
 		const health = await storage.health.model("litellm", {
 			modelId: "gpt-5",
 			baseUrl: "https://gw.example/v1",
