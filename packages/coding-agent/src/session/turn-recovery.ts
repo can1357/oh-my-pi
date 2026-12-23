@@ -59,6 +59,8 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
+import { cfgCompactionEnabled } from "./context-settings";
+import type { CompactForTargetOptions } from "./session-maintenance";
 import type {
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
@@ -121,6 +123,7 @@ import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-
 import {
 	cfgFeaturesUnexpectedStopDetection,
 	cfgRetry,
+	cfgRetryCompactBeforeFallback,
 	cfgRetryEnabled,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
@@ -354,6 +357,8 @@ export interface TurnRecoveryHost {
 	 */
 	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean;
 	textOutput(): TextOutputSink;
+	/** Compact for a smaller reader without switching models or scheduling a continuation. */
+	compactForTargetModel(target: Model, options: CompactForTargetOptions): Promise<boolean>;
 	thinkingLevel(): ThinkingLevel | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
@@ -491,6 +496,8 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
+	/** Window the saga last compacted for: only a smaller fallback compacts again, and none does after a pass that did not fit. */
+	#retrySagaCompactedWindow = Number.POSITIVE_INFINITY;
 	/**
 	 * `abortRetry()` reached an open saga outside a wait (before its backoff, with its
 	 * continuation queued, or with the retried request in flight): no further attempt
@@ -1065,8 +1072,8 @@ export class TurnRecovery {
 	 * primary, so callers can re-run the pre-send context-fit check against the
 	 * reverted (possibly smaller) window before issuing the next request.
 	 */
-	maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
-		return this.#maybeRestoreRetryFallbackPrimary(signal);
+	maybeRestoreRetryFallbackPrimary(signal?: AbortSignal, midRun?: boolean): Promise<boolean> {
+		return this.#maybeRestoreRetryFallbackPrimary(signal, midRun);
 	}
 
 	/**
@@ -1200,6 +1207,7 @@ export class TurnRecovery {
 		this.#fallbackWalkTried.clear();
 		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
+		this.#retrySagaCompactedWindow = Number.POSITIVE_INFINITY;
 		if (this.#retryResolve) {
 			this.#retryResolve();
 			this.#retryResolve = undefined;
@@ -2432,6 +2440,16 @@ export class TurnRecovery {
 		this.#fallbackRoutedFor = undefined;
 	}
 
+	#shouldCompactBeforeFallback(current: Model | undefined, target: Model): boolean {
+		const targetWindow = target.contextWindow ?? 0;
+		return (
+			targetWindow > 0 &&
+			targetWindow < (current?.contextWindow ?? 0) &&
+			cfgRetryCompactBeforeFallback.get(this.#host.settings) &&
+			cfgCompactionEnabled.get(this.#host.settings)
+		);
+	}
+
 	/**
 	 * The primary model an active retry fallback stands in for: the model the
 	 * session normally goes back to (on resume, which starts on the role's own
@@ -2850,6 +2868,7 @@ export class TurnRecovery {
 		} else {
 			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
 			this.#activeRetryFallback.pinned = this.#activeRetryFallback.pinned || options.pinFallback === true;
+			this.#activeRetryFallback.revertCompactionAttempted = false;
 		}
 		await this.#host.reconcileHead();
 		await this.#host.emitSessionEvent({
@@ -2899,6 +2918,7 @@ export class TurnRecovery {
 		// attempt too: the retry re-hits the same cap, while a chain entry may sit
 		// under a different one.
 		const sourceModel = this.#host.model();
+		const generation = this.#host.promptGeneration();
 		const signerRetryRemains =
 			options?.sameModelRetryAvailable === true &&
 			latestAssistant !== undefined &&
@@ -3004,10 +3024,15 @@ export class TurnRecovery {
 				// clamped UP past the cap by its model floor — skip it entirely.
 				const ceiling = this.#host.thinkingLevelCeiling(candidate);
 				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidate, ceiling)) continue;
-				// Skip a candidate whose window cannot hold the retry context. The
-				// failed assistant is excluded only when retry removes it; preserved
-				// unexecuted-tool turns remain part of the request (issue #8065).
-				if (!this.#host.contextFitsModel(candidate, options?.preserveFailedTurn ? undefined : failedMessage)) {
+				// Refusal walks may replay a frozen request and must not rewrite its history.
+				const excludedMessage = options?.preserveFailedTurn ? undefined : failedMessage;
+				const needsCompaction = !this.#host.contextFitsModel(candidate, excludedMessage);
+				if (
+					needsCompaction &&
+					(options?.refusalWalk ||
+						(candidate.contextWindow ?? 0) >= this.#retrySagaCompactedWindow ||
+						!this.#shouldCompactBeforeFallback(sourceModel, candidate))
+				) {
 					this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
 					continue;
 				}
@@ -3021,12 +3046,39 @@ export class TurnRecovery {
 					if (!(error instanceof AIError.MissingApiKeyError)) throw error;
 				}
 				if (!apiKey) continue;
+				if (needsCompaction) {
+					this.#retrySagaCompactedWindow = 0;
+					// `abortRetry()` cancels the summary request along with the retry.
+					const wait = this.#armRetryWait();
+					const fits = await this.#host.compactForTargetModel(candidate, {
+						failedTurn: failedMessage,
+						preserveFailedTurn: options?.preserveFailedTurn,
+						signal: wait.signal,
+					});
+					if (this.#retryAbortController === wait) this.#retryAbortController = undefined;
+					if (
+						wait.signal.aborted ||
+						this.#retryCancelRequested ||
+						this.#host.abortInProgress() ||
+						this.#host.isDisposed() ||
+						this.#host.promptGeneration() !== generation ||
+						this.#host.model() !== sourceModel
+					) {
+						return false;
+					}
+					if (!fits) {
+						this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
+						continue;
+					}
+					this.#retrySagaCompactedWindow = candidate.contextWindow ?? 0;
+				}
 				const previousEditMode = this.#host.resolveActiveEditMode();
 				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
 				const previousTools = [...this.#host.agent.state.tools];
 				const previousWireTools = this.#host.agent.wireTools?.tools;
 				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
 					...options,
+					apiKey,
 					cause: failedTurnFallbackCause(failedMessage),
 				});
 				// Redemption replays the refused request's frozen `system` and `tools`. If the
@@ -3213,12 +3265,13 @@ export class TurnRecovery {
 		return true;
 	}
 
-	async #maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
+	async #maybeRestoreRetryFallbackPrimary(signal?: AbortSignal, midRun = false): Promise<boolean> {
 		const active = this.#activeRetryFallback;
 		if (!active) return false;
 		if (active.pinned) return false;
 		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
 
+		const generation = this.#host.promptGeneration();
 		const { originalSelector: originalSelectorRaw, originalThinkingLevel, lastAppliedFallbackThinkingLevel } = active;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#host.modelRegistry);
 		if (!originalSelector) {
@@ -3257,6 +3310,21 @@ export class TurnRecovery {
 		// The lookup awaited: an abort, or an explicit model choice since then wins.
 		if (signal?.aborted || this.#activeRetryFallback !== active || this.#host.model() !== currentModel) {
 			return false;
+		}
+		if (this.#shouldCompactBeforeFallback(currentModel, primaryModel) && !this.#host.contextFitsModel(primaryModel)) {
+			// A running turn owns its message array, so history is only rewritten between runs.
+			if (midRun || active.revertCompactionAttempted) return false;
+			active.revertCompactionAttempted = true;
+			if (
+				!(await this.#host.compactForTargetModel(primaryModel, { signal })) ||
+				this.#activeRetryFallback !== active ||
+				this.#host.model() !== currentModel ||
+				this.#host.promptGeneration() !== generation ||
+				this.#host.abortInProgress() ||
+				this.#host.isDisposed()
+			) {
+				return false;
+			}
 		}
 
 		const currentThinkingLevel = this.#host.configuredThinkingLevel();
@@ -3798,6 +3866,14 @@ export class TurnRecovery {
 								: delayMs,
 						),
 				});
+				if (
+					this.#retryCancelRequested ||
+					this.#host.abortInProgress() ||
+					this.#host.isDisposed() ||
+					this.#host.promptGeneration() !== generation
+				) {
+					return this.#endCancelledRetry();
+				}
 			}
 			// Auto fallback from a Fireworks Fast variant to its base model. Independent
 			// of the role-fallback setting: it's intrinsic to the Fast contract (speed

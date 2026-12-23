@@ -3113,6 +3113,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 			contextFitsModel: (model, excludedMessage) => this.#maintenance.contextFitsModel(model, excludedMessage),
 			textOutput: () => this.#textOutput,
+			compactForTargetModel: (model, options) => this.#maintenance.compactForTargetModel(model, options),
 			thinkingLevel: () => this.thinkingLevel,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
@@ -3285,7 +3286,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// reply, a cut-off reply), nor during an open retry saga, as for an automatic-retry
 			// continuation. An abort cancels the check's wait and leaves the model as it is.
 			if (context?.willContinue && !context.continuesTurn && !this.#recovery.isRetrying) {
-				await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+				await this.#recovery.maybeRestoreRetryFallbackPrimary(signal, true);
 			}
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
@@ -12278,6 +12279,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
+			// The restore can run a compaction, which an abort cancels without throwing.
+			if (setupAbort.signal.aborted || this.#promptGeneration !== generation) return false;
 			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			// When `escalate` can move the task to its planner, that settles first, so setup runs on the planner.
