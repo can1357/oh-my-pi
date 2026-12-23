@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * A side-question note in the transcript, drawn like a mid-turn aside (`btw-aside.tsx`): the topic head (question,
- * tools), one column per turn and how the latest turn ended behind an accent rail; folded, a one-line topic. The
+ * how the latest turn ended, tools) and one column per turn behind an accent rail; folded, a one-line topic. The
  * head alone carries the note's click and menu, so the answers select and copy like the agent's own output.
  * The host supplies the menu and inject states (read on render: bump `revision` after they change) and runs presses.
  */
@@ -152,6 +152,8 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 						foldedSummary: sentSteer !== undefined ? steerSummarySpans(sentSteer, props.obfuscator) : undefined,
 						foldedStatus: sentSteer !== undefined ? undefined : foldedStatus,
 						headClick: "btw-focus",
+						// A failed turn says so in its body, with the error.
+						headStatus: status === FAILED ? undefined : status,
 						headTools: [
 							!active && !line.running && tool("reply", "corner-down-right", "Follow up in this note"),
 							props.host.canSteer(record) && tool("steer", "send", "Steer with this"),
@@ -190,9 +192,6 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 											</col>
 										);
 									}),
-									status && status !== FAILED && (
-										<text key="status" role="omp.btw.aside.note" spans={[status]} />
-									),
 									active && (
 										<text
 											key="active"

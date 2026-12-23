@@ -1262,7 +1262,7 @@ describe("BtwController while working", () => {
 		expect(heldTone(ctx)).toBeUndefined();
 	});
 
-	it("minimizes the open aside with Tab only while the composer has no use for it and asides are on", async () => {
+	it("folds the open aside with Tab only while the composer has no use for it and asides are on", async () => {
 		const turn = vi.fn((_args: SpanTurnArgs) => Promise.resolve(reply("Still on the tests.")));
 		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
 		const ctx = makeCtx(session, { steeringTarget: "aside" });
@@ -1273,8 +1273,8 @@ describe("BtwController while working", () => {
 		expect(await controller.askWhileWorking(said("how is it going"))).toBe(true);
 		await controller.flush();
 		await drain();
-		const tabHint = `${actionKey("tui.input.tab", ctx.keybindings)} minimize`;
-		const foldHint = `${actionKey("app.btw.fold", ctx.keybindings)} minimize`;
+		const tabHint = `${actionKey("tui.input.tab", ctx.keybindings)} fold`;
+		const foldHint = `${actionKey("app.btw.fold", ctx.keybindings)} fold`;
 		expect(heldCard(ctx)).toContain(tabHint);
 
 		// A draft or a shown prediction keeps Tab, and the hint names the other key.

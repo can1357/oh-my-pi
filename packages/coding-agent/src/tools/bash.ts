@@ -512,11 +512,11 @@ const SERVICE_NAME = type(/^(?:\s*|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$/).describe(
 );
 
 const SERVICE_READY = type({
-	"log?": type("string").describe("regex an output line matches once the service is ready"),
-	"port?": type("number").describe("TCP port the service accepts connections on once ready"),
+	"log?": "string",
+	"port?": "number",
 	"host?": type("string").describe("host for the port probe; default localhost (127.0.0.1 and ::1)"),
-	"timeout?": type("number").describe("seconds to wait for readiness; default 30"),
-}).describe("service readiness; needs log or port");
+	"timeout?": "number",
+});
 
 const bashSchemaBase = type({
 	command: "string",

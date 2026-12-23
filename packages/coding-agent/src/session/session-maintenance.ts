@@ -47,6 +47,7 @@ import {
 	type ShakeRegion,
 	type SummaryOptions,
 	shouldCompact,
+	shouldUseAnthropicNativeCompaction,
 	shouldUseProviderNativeCompaction,
 	stripThinking,
 } from "@oh-my-pi/pi-agent-core/compaction";
@@ -463,6 +464,16 @@ interface SpeculationRun {
 	controller: AbortController;
 	promise: Promise<void>;
 	contextTokensAtStart: number;
+	/** Provider/model identity (`${provider}/${id}`) captured when this run started. */
+	modelKey?: string;
+	/** Last branch entry covered by this run's preparation snapshot (populated synchronously before first await). */
+	snapshotLeafId?: string;
+	/** First entry kept verbatim by this run's preparation (populated synchronously before first await). */
+	firstKeptEntryId?: string;
+	/** Whether this run targets provider-native OpenAI remote compaction (replays post-snapshot entries only). */
+	nativeOpenAiRemote?: boolean;
+	/** Whether this run targets provider-native Anthropic compaction. */
+	nativeAnthropic?: boolean;
 	armed?: ArmedSpeculation;
 	/**
 	 * Bridges a long tool call for the cache warmer: the armed result commits at the next mid-run boundary
@@ -2958,15 +2969,16 @@ export class SessionMaintenance {
 	/** Install and launch one background speculation run for `method`. */
 	#startSpeculationRun(contextTokens: number, method: "remote" | "handoff" | "soft", bridge = false): SpeculationRun {
 		const controller = new AbortController();
+		const model = this.#model;
 		const run: SpeculationRun = {
 			method,
 			controller,
 			promise: Promise.resolve(),
 			contextTokensAtStart: contextTokens,
+			modelKey: model ? `${model.provider}/${model.id}` : undefined,
 			bridge,
 			accepted: false,
 		};
-		const model = this.#model;
 		// Keyed now: the session can switch before the run settles.
 		const remoteKey = model && this.#remoteSpeculationKey(model);
 		this.#speculation = run;
@@ -3159,6 +3171,12 @@ export class SessionMaintenance {
 		if (!snapshotLeafId) return clear();
 		const preparation = prepareCompaction(branch, effectiveSettings, model, this.#tokenizer);
 		if (!preparation) return clear();
+		run.snapshotLeafId = snapshotLeafId;
+		run.firstKeptEntryId = preparation.firstKeptEntryId;
+		if (method === "remote" && !effectiveSettings.remoteEndpoint) {
+			run.nativeAnthropic = shouldUseAnthropicNativeCompaction(model);
+			run.nativeOpenAiRemote = !run.nativeAnthropic && shouldUseProviderNativeCompaction(model, effectiveSettings);
+		}
 		const signal = run.controller.signal;
 		const onAttempt = (message: AssistantMessage) => {
 			if (message.usage.totalTokens > 0) run.accepted = true;
@@ -3335,6 +3353,108 @@ export class SessionMaintenance {
 			}
 		}
 		return true;
+	}
+
+	/**
+	 * Whether a blocking auto-compaction pass for `method` should await an
+	 * already-running background speculation instead of cancelling and restarting
+	 * it. Rejects runs that cannot pass {@link #armedSpeculationValid} once
+	 * finished: mismatched method or model, invalidated branch ancestry, or
+	 * post-snapshot growth whose empty-summary lower bound already exceeds the
+	 * recovery band / current context / window.
+	 */
+	#canAwaitInFlightSpeculation(
+		run: SpeculationRun,
+		method: CompactionMethod,
+		triggerContextTokens?: number,
+		pendingContextTokens?: number,
+	): boolean {
+		if (run.armed || run.controller.signal.aborted) return false;
+		const settings = this.#compactionSettings;
+		if (settings.asyncEnabled === false) return false;
+		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return false;
+		if (run.method !== method) return false;
+		const model = this.#model;
+		if (!model || !run.snapshotLeafId) return false;
+		if (run.modelKey !== `${model.provider}/${model.id}`) return false;
+		const branch = this.#host.sessionManager.getBranch();
+		const leafIdx = findCompactionSnapshot(branch, run.snapshotLeafId);
+		if (leafIdx < 0) return false;
+		if (leafIdx < branch.length - 1) {
+			const keptIdx = run.firstKeptEntryId ? branch.findIndex(entry => entry.id === run.firstKeptEntryId) : -1;
+			if (keptIdx < 0 && !run.nativeAnthropic) return false;
+			const minProjected = this.#projectCompactedContextTokens({
+				summary: "",
+				tokensBefore: run.contextTokensAtStart,
+				firstKeptEntryId: run.nativeAnthropic ? "" : (run.firstKeptEntryId ?? ""),
+				method: run.method,
+				...(run.nativeOpenAiRemote
+					? {
+							preserveData: {
+								openaiRemoteCompaction: { provider: model.provider, replacementHistory: [] },
+							},
+							providerReplayThroughEntryId: run.snapshotLeafId,
+						}
+					: run.nativeAnthropic
+						? {
+								preserveData: {
+									anthropicCompaction: { provider: model.provider, content: "x" },
+								},
+								providerReplayThroughEntryId: run.snapshotLeafId,
+							}
+						: {}),
+			});
+			const pendingTokens = Math.max(0, pendingContextTokens ?? 0);
+			const minProjectedWithPending = minProjected + pendingTokens;
+			const contextWindow = model.contextWindow ?? 0;
+			if (run.nativeAnthropic) {
+				if (contextWindow > 0 && minProjectedWithPending >= contextWindow) return false;
+				return true;
+			}
+			const branchCurrentTokens = this.#projectCurrentBranchContextTokens(branch);
+			const nonMessageTokens = computeNonMessageTokens(
+				this.#host.nonMessageTokenSource(),
+				this.#tokenizer,
+				this.#host.settings.revision,
+			);
+			const emptyWrapperTokens = this.#countProjectedMessages([
+				createCompactionSummaryMessage("", 0, new Date(0).toISOString(), { method: run.method }),
+			]);
+			if (branchCurrentTokens - nonMessageTokens > emptyWrapperTokens && minProjected >= branchCurrentTokens) {
+				return false;
+			}
+			if (contextWindow > 0) {
+				const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
+				const recoveryBand = Math.floor(thresholdTokens * COMPACTION_RECOVERY_BAND);
+				if (minProjectedWithPending > recoveryBand) return false;
+			}
+			const storedCurrentTokens = this.#estimateStoredContextTokens();
+			const storedCurrentTokensWithPending = storedCurrentTokens + pendingTokens;
+			if (storedCurrentTokens > 0 && minProjectedWithPending >= storedCurrentTokensWithPending) {
+				return false;
+			}
+			if (
+				triggerContextTokens !== undefined &&
+				triggerContextTokens > 0 &&
+				minProjectedWithPending >= triggerContextTokens
+			) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** Wait for an in-flight speculation to settle, or return immediately if `signal` aborts. */
+	async #awaitSpeculationOrAbort(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+		if (signal.aborted) return;
+		const aborted = Promise.withResolvers<void>();
+		const onAbort = () => aborted.resolve();
+		signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			await Promise.race([promise, aborted.promise]);
+		} finally {
+			signal.removeEventListener("abort", onAbort);
+		}
 	}
 
 	/**
@@ -6944,14 +7064,35 @@ export class SessionMaintenance {
 		}
 
 		// A speculative pass may have already produced this compaction's summary
-		// in the background. Claiming consumes the slot either way: an in-flight
-		// run is aborted (this real pass supersedes it) and an armed result is
-		// returned only when still valid for the current branch/model/settings.
-		// Snapcompact is local and instant, so an armed LLM summary (possible
-		// only when settings/model changed since arming) never overrides it.
-		const claimedSpec =
-			bridgeSpec ?? this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
-		const armedSpec = method === "snapcompact" || method === "smolscan" ? undefined : claimedSpec;
+		// in the background, or still be generating one for the same method.
+		// Armed results are claimed synchronously; a running pass that still
+		// matches the active method, model, branch ancestry, and headroom lower
+		// bound is awaited once the auto-compaction controller and start event
+		// are installed so hitting the grace cap does not cancel work already
+		// paid for and restart from scratch. Any incompatible or doomed run is
+		// aborted immediately. Snapcompact/smolscan never use an LLM summary.
+		let armedSpec: ArmedSpeculation | undefined;
+		let pendingSpec: SpeculationRun | undefined;
+		if (bridgeSpec) {
+			armedSpec = method === "snapcompact" || method === "smolscan" ? undefined : bridgeSpec;
+		} else {
+			const liveSpec = this.#speculation;
+			if (
+				liveSpec &&
+				!liveSpec.armed &&
+				this.#canAwaitInFlightSpeculation(
+					liveSpec,
+					method,
+					options.triggerContextTokens,
+					options.pendingContextTokens,
+				)
+			) {
+				pendingSpec = liveSpec;
+			} else {
+				const claimedSpec = this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
+				armedSpec = method === "snapcompact" || method === "smolscan" ? undefined : claimedSpec;
+			}
+		}
 
 		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
 		const fallbackFromShake = options.fallbackFromShake === true;
@@ -7033,6 +7174,75 @@ export class SessionMaintenance {
 			// Install the controller before announcing the pass so new input
 			// waits for the context rewrite instead of entering the live loop.
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
+			if (pendingSpec) {
+				const startSessionId = this.#host.sessionId();
+				logger.debug("Awaiting in-flight speculative compaction", {
+					method: pendingSpec.method,
+					action,
+					reason,
+					contextTokensAtStart: pendingSpec.contextTokensAtStart,
+					triggerContextTokens: options.triggerContextTokens,
+				});
+				await this.#awaitSpeculationOrAbort(pendingSpec.promise, autoCompactionSignal);
+				if (autoCompactionSignal.aborted || pendingSpec.controller.signal.aborted || this.#host.isDisposed()) {
+					await emitAuto(
+						{
+							type: "auto_compaction_end",
+							action,
+							result: undefined,
+							aborted: true,
+							willRetry: false,
+						},
+						options.detachPostCommit === true,
+					);
+					return COMPACTION_CHECK_NONE;
+				}
+				if (this.#host.sessionId() !== startSessionId) {
+					await emitAuto(
+						{
+							type: "auto_compaction_end",
+							action,
+							result: undefined,
+							aborted: false,
+							willRetry: false,
+							skipped: true,
+						},
+						options.detachPostCommit === true,
+					);
+					return COMPACTION_CHECK_NONE;
+				}
+				if (this.#speculation === pendingSpec) {
+					armedSpec = this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
+				}
+				// Awaiting a remote speculation that failed permanently populates
+				// `#failedRemoteSpeculation`; advance to the next configured method
+				// instead of re-sending the same failing request.
+				const liveModelAfterWait = this.#model;
+				if (
+					!armedSpec &&
+					method === "remote" &&
+					liveModelAfterWait &&
+					this.#remoteSpeculationFailed(liveModelAfterWait) &&
+					laterMethodUsable(methodIndex)
+				) {
+					logger.debug("In-flight remote speculation failed permanently; trying next preference", {
+						model: `${liveModelAfterWait.provider}/${liveModelAfterWait.id}`,
+						reason,
+					});
+					await emitAuto(
+						{
+							type: "auto_compaction_end",
+							action,
+							result: undefined,
+							aborted: false,
+							willRetry: false,
+							errorMessage: "Speculative remote compaction failed; trying the next preferred compaction method.",
+						},
+						options.detachPostCommit === true,
+					);
+					return await tryNextMethod();
+				}
+			}
 			if (armedSpec) {
 				// A background speculation already produced this compaction's
 				// summary; splice it in instead of paying for a blocking
