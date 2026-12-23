@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Prompts already saved in `history.db` are kept when saving or deleting a prompt finds only its write-ahead log (`history.db-wal`) damaged while omp is running.
+- Prompts already saved in `history.db` are kept when saving a prompt finds only its write-ahead log (`history.db-wal`) damaged while omp is running.
 
 ## [19.8.11] - 2026-12-23
 
