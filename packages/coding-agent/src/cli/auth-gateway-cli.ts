@@ -411,6 +411,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		// `@role` ids read `modelRoles` / `retry.fallbackChains` from `settings` per request.
 		resolveModel: (id, options) => resolveGatewayModel(id, index, options, settings),
 		listModels: () => index.qualified.values(),
+		transcriptionHandler: provider => registry.getProviderTranscribe(provider),
 		excludeProviders: new Set(cfgDisabledProviders.get(settings)),
 		clients,
 	});

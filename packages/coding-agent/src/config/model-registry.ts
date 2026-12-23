@@ -5789,7 +5789,7 @@ export class ModelRegistry {
 
 	/**
 	 * The extension transcription registered for `provider`'s speech-to-text models, which dictation and
-	 * `omp auth-gateway stdio` run in place of their api's transport.
+	 * the auth gateway run in place of their api's transport.
 	 */
 	getProviderTranscribe(provider: string): TranscriptionHandler | undefined {
 		return this.#runtimeTranscribes.get(provider);
