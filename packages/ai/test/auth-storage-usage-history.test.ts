@@ -27,6 +27,41 @@ function entry(overrides: Partial<UsageHistoryEntry>): UsageHistoryEntry {
 	};
 }
 
+describe("SqliteAuthCredentialStore client usage", () => {
+	it("keeps a continuously active client's older requests out of a recent summary", () => {
+		const db = new Database(":memory:");
+		const store = new SqliteAuthCredentialStore(db);
+		try {
+			// One request every 3 minutes for an hour: never idle for a whole 5-minute bucket.
+			for (let minute = 0; minute <= 60; minute += 3) {
+				store.recordClientUsage({
+					installId: "install-1",
+					entries: [
+						{
+							at: T0 + minute * 60_000,
+							provider: "anthropic",
+							model: "claude-opus-4-5",
+							requests: 1,
+							inputTokens: 10,
+							outputTokens: 0,
+							cacheReadTokens: 0,
+							cacheWriteTokens: 0,
+							costUsd: 0,
+						},
+					],
+				});
+			}
+
+			expect(store.getClientUsageSummary(T0).clients[0]?.providers[0]?.requests).toBe(21);
+			expect(store.getClientUsageSummary(T0 + 30 * 60_000).clients[0]?.providers[0]?.requests).toBe(11);
+			// Requests sharing a 5-minute bucket still merge: 21 requests, 13 buckets.
+			expect(db.query("SELECT COUNT(*) AS n FROM client_usage").get()).toEqual({ n: 13 });
+		} finally {
+			store.close();
+		}
+	});
+});
+
 describe("SqliteAuthCredentialStore usage history", () => {
 	let store: SqliteAuthCredentialStore;
 
