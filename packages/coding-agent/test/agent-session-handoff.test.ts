@@ -686,39 +686,45 @@ describe("AgentSession handoff", () => {
 	});
 
 	describe("handoff-session live", () => {
+		/** A session whose next turn ends over the compaction threshold. */
 		async function rebuildLive(handoffSession: "fork" | "live" = "live") {
 			await rebuild({
 				agent: { initialState: { model: { ...model, handoffSession } } },
 				settings: {
 					"compaction.idleMethodOrder": ["handoff"],
 					"compaction.methodOrder": ["handoff"],
+					"compaction.thresholdPercent": 1,
+					"contextPromotion.enabled": false,
 				},
 			});
 			return vi.spyOn(session, "releaseSideSession");
 		}
+		const overThreshold = { content: ["main reply"], stopReason: "stop" as const, usage: usage(190_000, 1_000) };
 
-		it("runs an automatic handoff on the live session and drops its provider state, even on success", async () => {
+		it("runs a turn-end threshold handoff on the session main turns use, without releasing it", async () => {
 			const release = await rebuildLive();
-			const main = useMock([{ content: ["main reply"] }]);
+			const main = useMock([overThreshold]);
+			const spy = mockHandoff();
 			await session.prompt("main question");
+			await session.waitForRunEnd();
+
 			const mainSessionId = main.calls[0]!.options?.sessionId;
 			if (!mainSessionId) throw new Error("Expected the main turn to send a session id");
-			const spy = mockHandoff();
-			await session.runIdleCompaction();
-
 			const options = spy.mock.calls[0]![2];
 			expect(options.liveSession).toBe(true);
 			expect(options.streamOptions.sessionId).toBe(mainSessionId);
 			expect(options.streamOptions.cursorRole).toBe("fork");
-			expect(release.mock.calls).toEqual([[mainSessionId]]);
+			expect(release).not.toHaveBeenCalled();
 			expect(hasCompaction()).toBe(true);
 		});
 
-		it("keeps a rejected live handoff out of the next turn and drops the provider state it left", async () => {
-			const release = await rebuildLive();
-			mockHandoff("not a handoff document");
-			await session.runIdleCompaction();
-			expect(release.mock.calls).toEqual([[session.agent.sessionId!]]);
+		it("keeps a rejected live handoff out of the next turn", async () => {
+			await rebuildLive();
+			const spy = mockHandoff("not a handoff document");
+			useMock([overThreshold]);
+			await session.prompt("main question");
+			await session.waitForRunEnd();
+			expect(spy.mock.calls[0]![2].liveSession).toBe(true);
 			expect(hasCompaction()).toBe(false);
 
 			const mock = useMock([{ content: ["next reply"] }]);
@@ -729,38 +735,28 @@ describe("AgentSession handoff", () => {
 			expect(sent).not.toContain("## Goal");
 		});
 
-		it("drops the live provider state at the abort, not when the cancelled request settles", async () => {
-			const release = await rebuildLive();
-			const started = Promise.withResolvers<void>();
-			const settle = Promise.withResolvers<string>();
-			vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(() => {
-				started.resolve();
-				return settle.promise;
-			});
-			const idle = session.runIdleCompaction();
-			await started.promise;
-			expect(release).not.toHaveBeenCalled();
-			session.abortCompaction();
-			expect(release.mock.calls).toEqual([[session.agent.sessionId!]]);
-
-			settle.resolve(HANDOFF_TEXT);
-			await idle;
-			expect(release).toHaveBeenCalledTimes(1);
-			expect(hasCompaction()).toBe(false);
-		});
-
-		it("still forks for a manual background handoff and for a model that has not opted in", async () => {
-			await rebuildLive();
+		it("still forks, and releases the fork, for manual, idle, and not opted-in handoffs", async () => {
 			const spy = mockHandoff();
-			await session.compact(undefined, { mode: "handoff" });
-			await rebuildLive("fork");
-			await session.runIdleCompaction();
-
-			expect(spy).toHaveBeenCalledTimes(2);
-			for (const [, , options] of spy.mock.calls) {
+			const expectFork = (release: { mock: { calls: string[][] } }) => {
+				const options = spy.mock.calls.at(-1)![2];
 				expect(options.liveSession).toBe(false);
 				expect(options.streamOptions.sessionId).toContain(":side:");
-			}
+				expect(release.mock.calls).toEqual([[options.streamOptions.sessionId!]]);
+			};
+			let release = await rebuildLive();
+			await session.compact(undefined, { mode: "handoff" });
+			expectFork(release);
+
+			release = await rebuildLive();
+			await session.runIdleCompaction();
+			expectFork(release);
+
+			release = await rebuildLive("fork");
+			useMock([overThreshold]);
+			await session.prompt("main question");
+			await session.waitForRunEnd();
+			expectFork(release);
+			expect(spy).toHaveBeenCalledTimes(3);
 		});
 	});
 

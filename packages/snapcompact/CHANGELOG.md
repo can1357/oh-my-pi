@@ -6,6 +6,12 @@
 
 - `stripProviderCompactionPreserveData()` is exported; it removes the provider-native `openaiRemoteCompaction` and `anthropicCompaction` payloads from a `preserveData` object and returns `undefined` when no other keys are left ([#20004](https://github.com/can1357/oh-my-pi/issues/20004), [#20398](https://github.com/can1357/oh-my-pi/pull/20398) by [@JamieJ5926](https://github.com/JamieJ5926))
 
+## [19.8.12] - 2026-12-23
+
+### Fixed
+
+- Fixed snapcompact pairing tool calls and results globally by ID when older Ollama sessions contain duplicate IDs; calls and results now pair chronologically ([#23520](https://github.com/can1357/oh-my-pi/pull/23520) by [@robbietherobot64](https://github.com/robbietherobot64)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Changed

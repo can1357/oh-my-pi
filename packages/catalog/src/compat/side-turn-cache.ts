@@ -9,7 +9,7 @@ import { resolveCatalogPolicy } from "./catalog-policy";
  */
 export type SideTurnCache = "always" | "turn-end" | "never";
 
-/** Session an automatic handoff between turns runs on: its own `:side:` fork (default) or the conversation's own. */
+/** Session a blocking threshold handoff between turns runs on: its own `:side:` fork (default) or the conversation's own. */
 export type HandoffSession = "fork" | "live";
 
 type SideTurnCacheInputs = CatalogPolicyInputs & Pick<ModelSpec<Api>, "sideTurnCache">;
@@ -36,7 +36,7 @@ export function canCacheMidTurnSideTurn(model: SideTurnCacheInputs): boolean {
 	return resolveSideTurnCache(model) === "always";
 }
 
-/** Whether automatic turn-end `:side:` forks (predictions, idle recaps) share prompt cache. */
+/** Whether automatic turn-end `:side:` forks (predictions, idle recaps, idle-timer handoff) share prompt cache. */
 export function canCacheTurnEndSideTurn(model: SideTurnCacheInputs): boolean {
 	return resolveSideTurnCache(model) !== "never";
 }
@@ -47,7 +47,7 @@ export function assignedHandoffSession(model: HandoffSessionInputs): HandoffSess
 	return value === "fork" || value === "live" ? value : undefined;
 }
 
-/** Whether an automatic handoff between turns reads the warm prefix: on the live session, or from a fork that shares it. */
+/** Whether a blocking threshold handoff between turns reads the warm prefix: on the live session, or from a fork that shares it. */
 export function canCacheTurnEndHandoff(model: SideTurnCacheInputs & HandoffSessionInputs): boolean {
 	return assignedHandoffSession(model) === "live" || canCacheTurnEndSideTurn(model);
 }
