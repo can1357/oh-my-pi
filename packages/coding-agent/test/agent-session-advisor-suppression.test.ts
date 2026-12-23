@@ -16,7 +16,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
-import { fixedAdvisorTools } from "./helpers/agent-session-setup";
+import { assistantMessage, fixedAdvisorTools } from "./helpers/agent-session-setup";
 
 const ADVISOR_TYPE = "advisor";
 const BACKGROUND_TYPE = "test-background";
@@ -706,6 +706,83 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		await running;
 		await session.waitForIdle();
 
+		await deliverBackground(session, "hourly job finished");
+
+		expect(mock.calls).toHaveLength(2);
+		expect(session.agent.state.messages.at(-1)?.role).toBe("assistant");
+	});
+
+	it("folds a background completion after a user interrupt and a tree navigation, until the next prompt", async () => {
+		// Failure mode: the move ends the interrupt's hold, so a background job result that arrives
+		// afterwards starts a model turn that nobody asked for.
+		const parked = await startParked({ content: ["answering the next prompt"] }, { content: ["reading the aside"] });
+		const { session, sessionManager, mock } = parked;
+		await userInterrupt(parked);
+		const request = sessionManager
+			.getBranch()
+			.find(entry => entry.type === "message" && entry.message.role === "user");
+		if (!request) throw new Error("Expected the interrupted request on the branch");
+		const leafBefore = sessionManager.getLeafId();
+
+		const moved = await session.navigateTree(request.id);
+
+		expect(moved.editorText).toBe("do the thing");
+		expect(sessionManager.getLeafId()).not.toBe(leafBefore);
+		await deliverBackground(session, "subagent finished");
+		expect(mock.calls).toHaveLength(1);
+		expect(customMessages(session, BACKGROUND_TYPE)).toHaveLength(1);
+
+		await session.prompt("next request");
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(2);
+		expect(session.agent.state.messages.map(m => ("customType" in m ? m.customType : m.role))).toEqual([
+			BACKGROUND_TYPE,
+			"user",
+			"assistant",
+		]);
+		// A prompt runs whether or not the hold is on; an idle aside starts a turn only once it is off.
+		await session.sendCustomMessage(
+			{ customType: "test-aside", content: "peer note", display: true, attribution: "agent" },
+			{ deliverAs: "aside" },
+		);
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(3);
+	});
+
+	it("wakes on a background completion after a tree navigation with no user interrupt", async () => {
+		// Failure mode: the move itself holds automatic turns, so a background job result waits for the
+		// user instead of getting a turn of its own.
+		const { session, sessionManager, mock } = await createSession({
+			mock: { responses: [{ content: ["reading the background result"] }] },
+		});
+		// Saved turns stand in for a resumed session's: a turn ended in this process would let background
+		// results wake even under a hold, and hide a hold that the move turned on.
+		sessionManager.appendMessage({ role: "user", content: "earlier request", timestamp: Date.now() });
+		const earlierReply = sessionManager.appendMessage(assistantMessage("earlier answer"));
+		sessionManager.appendMessage({ role: "user", content: "second request", timestamp: Date.now() });
+		sessionManager.appendMessage(assistantMessage("second answer"));
+
+		await session.navigateTree(earlierReply);
+
+		expect(sessionManager.getLeafId()).toBe(earlierReply);
+		await deliverBackground(session, "hourly job finished");
+		expect(mock.calls).toHaveLength(1);
+		expect(session.agent.state.messages.map(m => ("customType" in m ? m.customType : m.role))).toEqual([
+			"user",
+			"assistant",
+			BACKGROUND_TYPE,
+			"assistant",
+		]);
+	});
+
+	it("wakes on a background completion after a user interrupt and a context reset", async () => {
+		// Failure mode: the stopped run's hold outlives the reset, so background job results in the new
+		// conversation wait for a prompt instead of starting a turn.
+		const parked = await startParked({ content: ["reading the background result"] });
+		const { session, mock } = parked;
+		await userInterrupt(parked);
+
+		expect(await session.resetSessionContext()).toBeDefined();
 		await deliverBackground(session, "hourly job finished");
 
 		expect(mock.calls).toHaveLength(2);
