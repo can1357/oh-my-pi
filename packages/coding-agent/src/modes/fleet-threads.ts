@@ -7,8 +7,9 @@
  *   tool card with its Cancel / Re-run; false when this transcript has neither, so the tray falls
  *   back to an agent's peek or a job's sheet.
  * - **States.** What the tray feed knows of every agent it showed and every background job it
- *   followed, remembered once the feed lets go of it: prose mentions become chips
- *   ({@link FleetThreads.marks}), the composer's address shows the addressee's state.
+ *   followed, remembered once the feed lets go of it: prose references (`agent://<id>`,
+ *   `proc://<id>`) become chips ({@link FleetThreads.mentions}), the composer's address shows the
+ *   addressee's state.
  * - **Receipts.** A background job of the main agent (a background subagent's, or a command's)
  *   that settles leaves an `omp.fleet.receipt` row, drawn at once and recorded in the session
  *   as a display-only message (never in the model's context).
@@ -29,16 +30,17 @@ import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import type { TanResultDetails } from "../session/transcript/messages";
-import { magicKeywordRanges } from "../session/magic-keywords";
 import type { ObservableSession } from "../task/session-observer-registry";
 import { isTaskToolDetails } from "../task/task-details";
 import { shellStep } from "../tools/shell-commands";
+import { liveSource, nativeShellStreams, OWN_OUTPUT, outputSources } from "../tools/shell-steps";
 import type { Addressee } from "../ui/composer/address";
 import { isActive, type TrayAgentItem, type TrayItem, type TrayJob, trayDoingText } from "../ui/dock/tray";
 import { jobThreadButtons, receiptLine, receiptText } from "../ui/fleet/thread";
 import {
 	type AgentThread,
 	FLEET_RECEIPT_MESSAGE_TYPE,
+	type FleetMentions,
 	type FleetSentDetails,
 	type Receipt,
 	type FleetView,
@@ -47,11 +49,12 @@ import {
 import type { ToolCall } from "../ui/transcript/tool-block";
 import { plainLine, reportLine } from "../utils/render-utils";
 import { trayAgentDetail } from "./tray";
+import { splitNonProse } from "./view-model/prompt/markdown-prose";
 
 /** Output lines an unfolded agent shows. */
 const THREAD_OUT_LINES = 4;
-/** Shortest agent or job name prose mentions mark (shorter ones read as words). */
-const MENTION_MIN_LENGTH = 3;
+/** How often a console following a running job's pipe or redirected file reads it again. */
+const STREAMS_POLL_MS = 500;
 
 /** A fleet item as last seen. */
 interface Known {
@@ -169,50 +172,80 @@ class CardListings {
 	}
 }
 
-/** A job id that cannot be a plain word: it holds a digit or a `-` (`test-1`, `bg_4`, `bun-test`). */
-const JOB_ID_SHAPE = /[\d-]/;
-
 /** A Markdown link or image, its text and destination together. */
 const MARKDOWN_LINK = /!?\[[^\]\n]*\]\([^)\n]*\)/g;
 
+/** `agent://<id>` or `proc://<id>`, the id captured. */
+const FLEET_REFERENCE = String.raw`(?:agent|proc):\/\/([\w-]+(?:\.[\w-]+)*)`;
+
 /**
- * The fleet marks of Markdown `text`: one `agent://<id>` or `job://<id>` span with its state and
- * exact range per standalone prose mention of a known item's id (Main, ids under three characters
- * and job ids with no digit or `-`, which read as words, never), in text order; undefined when it
- * mentions none.
- * Mentions inside a word, a path or URL, code, HTML, a Markdown link or a `taken` mark's range
- * stay unmarked, and where ids overlap the longest earliest one wins. The range keeps the renderer
- * from re-finding the id inside a longer word (`run` in "running").
+ * A standalone reference in prose: not inside a word, path or longer URL, and not a resource under
+ * the item (`agent://<id>/output`). A trailing `.` ends the sentence, not the id.
  */
-export function fleetMarks(
+const PROSE_REFERENCE = new RegExp(String.raw`(?<![\w./:-])${FLEET_REFERENCE}(?![\w/-]|\.[\w-])`, "g");
+
+/** An inline code span holding just a reference. */
+const CODE_REFERENCE = new RegExp(String.raw`^\`+ ?${FLEET_REFERENCE} ?\`+$`);
+
+/**
+ * The fleet mentions of Markdown `text`: each prose reference `agent://<id>` or `proc://<id>` to a
+ * known item, shortened to its id under an `agent://<id>` or `job://<id>` mark with the item's
+ * state; undefined when it references none. Either scheme finds the item by id; the mark names its
+ * kind. A bare id is prose, so a word that happens to name an item never turns into its chip.
+ * An inline code span holding just a reference is one too, backticks and all; references in other
+ * code, HTML, a Markdown link or a `taken` mark's range stay as written. The `taken` marks come back
+ * among the result's, shifted past the shortened references.
+ */
+export function fleetMentions(
 	text: string,
 	known: ReadonlyMap<string, { readonly kind: "agent" | "job"; readonly status: TspTrayStatus }>,
 	taken: readonly TspSpan[] = [],
-): TspSpan[] | undefined {
-	if (known.size === 0 || text === "") return undefined;
-	const refs: string[] = [];
-	for (const [ref, item] of known) {
-		if (ref === MAIN_AGENT_ID || ref.length < MENTION_MIN_LENGTH) continue;
-		// A job id is a slug of its command or title: a bare word (`test`, `build`) is prose.
-		if (item.kind === "job" && !JOB_ID_SHAPE.test(ref)) continue;
-		refs.push(ref);
-	}
-	if (refs.length === 0) return undefined;
-	// Standalone prose words, as magic keywords are found: never in code, HTML or a path.
-	const ranges = magicKeywordRanges(text, refs);
-	if (ranges.length === 0) return undefined;
+): FleetMentions | undefined {
+	if (known.size === 0 || (!text.includes("agent://") && !text.includes("proc://"))) return undefined;
 	const links = text.includes("](") ? [...text.matchAll(MARKDOWN_LINK)] : [];
-	let out: TspSpan[] | undefined;
-	let end = 0;
-	for (const { from, to, word } of ranges.sort((a, b) => a.from - b.from || b.to - a.to)) {
-		if (from < end || links.some(link => from < link.index + link[0].length && to > link.index)) continue;
+	const marks: TspSpan[] = [];
+	/** Each shortened reference's end in `text`, and how many characters were cut up to there. */
+	const cuts: { readonly end: number; readonly cut: number }[] = [];
+	const { prose, codeSpans } = splitNonProse(text);
+	const refs: { readonly from: number; readonly to: number; readonly id: string }[] = [];
+	for (const match of prose.matchAll(PROSE_REFERENCE)) {
+		refs.push({ from: match.index, to: match.index + match[0].length, id: match[1]! });
+	}
+	for (const { from, to } of codeSpans) {
+		const id = CODE_REFERENCE.exec(text.slice(from, to))?.[1];
+		if (id) refs.push({ from, to, id });
+	}
+	let out = "";
+	let at = 0;
+	for (const { from, to, id } of refs.sort((a, b) => a.from - b.from)) {
+		const item = known.get(id);
+		if (!item || links.some(link => from < link.index + link[0].length && to > link.index)) continue;
 		if (taken.some(mark => mark.from !== undefined && mark.to !== undefined && from < mark.to && to > mark.from))
 			continue;
-		const item = known.get(word)!;
-		(out ??= []).push({ t: word, from, to, href: `${item.kind}://${word}`, status: item.status });
-		end = to;
+		out += text.slice(at, from);
+		marks.push({
+			t: id,
+			from: out.length,
+			to: out.length + id.length,
+			href: `${item.kind}://${id}`,
+			status: item.status,
+		});
+		out += id;
+		at = to;
+		cuts.push({ end: to, cut: to - out.length });
 	}
-	return out;
+	if (cuts.length === 0) return undefined;
+	out += text.slice(at);
+	for (const mark of taken) {
+		const { from, to } = mark;
+		if (from === undefined || to === undefined) {
+			marks.push(mark);
+			continue;
+		}
+		const cut = cuts.findLast(item => item.end <= from)?.cut ?? 0;
+		marks.push({ ...mark, from: from - cut, to: to - cut });
+	}
+	return { text: out, marks: marks.sort((a, b) => (a.from ?? 0) - (b.from ?? 0)) };
 }
 
 /** An agent's edits so far: lines added and removed, counted once per finished call. */
@@ -240,6 +273,14 @@ export class FleetThreads<Block> implements FleetView {
 	readonly #tick = signal(0);
 	/** Bumped on every job manager change: {@link FleetThreads.job} reads live jobs. */
 	readonly #jobsTick = signal(0);
+	/**
+	 * Bumped every {@link STREAMS_POLL_MS} while {@link FleetThreads.job} reads a running job's pipes
+	 * and redirected files: their writes raise no job event.
+	 */
+	readonly #streamsTick = signal(0);
+	#streamsPoll: NodeJS.Timeout | undefined;
+	/** {@link FleetThreads.job} read a running job's streams since the last poll: the poll goes on. */
+	#streamsRead = false;
 	/** Every agent the tray showed and every job its feed followed, as last seen. */
 	readonly #known: Signal<ReadonlyMap<string, Known>>;
 	/**
@@ -256,6 +297,8 @@ export class FleetThreads<Block> implements FleetView {
 	/** Background jobs seen running, by id: they get a receipt once they settle. */
 	readonly #running = new Set<string>();
 	readonly #edits = new Map<string, EditTally>();
+	/** `recentTools` windows and calls already tallied: an idle agent's window keeps its identity across notifications. */
+	readonly #tallied = new WeakSet<object>();
 	readonly #disposers: (() => void)[] = [];
 
 	constructor(host: FleetThreadsHost<Block>) {
@@ -297,6 +340,8 @@ export class FleetThreads<Block> implements FleetView {
 	}
 
 	dispose(): void {
+		clearInterval(this.#streamsPoll);
+		this.#streamsPoll = undefined;
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		this.#cardScope.dispose();
 	}
@@ -328,8 +373,8 @@ export class FleetThreads<Block> implements FleetView {
 		};
 	}
 
-	marks(text: string, taken?: readonly TspSpan[]): readonly TspSpan[] | undefined {
-		return fleetMarks(text, this.#reachable(), taken);
+	mentions(text: string, taken?: readonly TspSpan[]): FleetMentions | undefined {
+		return fleetMentions(text, this.#reachable(), taken);
 	}
 
 	openMention(ref: string): void {
@@ -341,15 +386,45 @@ export class FleetThreads<Block> implements FleetView {
 		const job = this.#host.jobs()?.getJob(id);
 		if (!job) return undefined;
 		const output =
-			job.status === "running" ? job.progressText : (job.resultText ?? job.errorText ?? job.progressText);
+			(job.status === "running" ? job.progressText : (job.resultText ?? job.errorText ?? job.progressText)) ?? "";
 		const exitCode = job.latestDetails?.exitCode;
 		return {
 			status: job.status,
 			step: shellStep(job.process?.trace?.()),
-			output: output ?? "",
+			...this.#followed(job, output),
 			...(typeof exitCode === "number" ? { exitCode } : {}),
 			durationMs: Math.max(0, (job.endTime ?? this.#host.now()) - job.startTime),
 		};
+	}
+
+	/**
+	 * What job `job`'s console shows: its own `output`, unless it writes a pipe or redirected file the
+	 * jobs sheet would follow instead ({@link liveSource}); a binary stream leaves the own output.
+	 */
+	#followed(job: AsyncJob, output: string): Pick<JobRun, "output" | "source"> {
+		const process = job.process;
+		if (!process?.streams) return { output };
+		const open = job.status === "running";
+		if (open) this.#pollStreams();
+		const own = { text: output, modified: process.outputModified?.(), open };
+		const source = liveSource(outputSources(own, nativeShellStreams(process.streams)), this.#host.now());
+		const tail = source.id === OWN_OUTPUT ? undefined : source.tail();
+		return tail === undefined ? { output } : { output: tail, source: source.label };
+	}
+
+	/** Read the streams again on the next poll; the poll stops once a poll passes without a read. */
+	#pollStreams(): void {
+		this.#streamsTick();
+		this.#streamsRead = true;
+		this.#streamsPoll ??= setInterval(() => {
+			if (this.#streamsRead) {
+				this.#streamsRead = false;
+				this.#streamsTick.update(n => n + 1);
+				return;
+			}
+			clearInterval(this.#streamsPoll);
+			this.#streamsPoll = undefined;
+		}, STREAMS_POLL_MS);
 	}
 
 	/**
@@ -563,8 +638,14 @@ export class FleetThreads<Block> implements FleetView {
 		const progress = this.#host.observers.getSession(id)?.progress;
 		let tally = this.#edits.get(id);
 		if (!progress) return tally;
-		for (const call of progress.recentTools) {
+		const recent = progress.recentTools;
+		if (this.#tallied.has(recent)) return tally;
+		this.#tallied.add(recent);
+		for (const call of recent) {
 			if (!call.added && !call.removed) continue;
+			// Snapshots copy the window but share its calls; a cloned call still dedupes by key.
+			if (this.#tallied.has(call)) continue;
+			this.#tallied.add(call);
 			const key = `${call.endMs}\u0000${call.tool}\u0000${call.argsKey ?? call.args}`;
 			tally ??= { seen: new Set(), added: 0, removed: 0 };
 			if (tally.seen.has(key)) continue;

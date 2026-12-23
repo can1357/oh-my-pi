@@ -21,6 +21,8 @@ async function switchWith(from: Model, to: Model, keys: string[]) {
 	for (const [key, close] of closes) session.providerSessionState.set(key, { close });
 	await session.setModel(to);
 	expect(session.model?.id).toBe(to.id);
+	// A switch parks the old backend's sessions; the next model call commits it and closes them.
+	await session.prompt("next");
 	return {
 		kept: keys.filter(key => session.providerSessionState.has(key)),
 		closed: keys.filter(key => closes.get(key)!.mock.calls.length === 1),

@@ -82,7 +82,7 @@ describe("SessionManager.renameSessionTitle", () => {
 	});
 
 	it("a second process holding the file blocks the rename", async () => {
-		await using daemon = await IsolatedDaemon.running();
+		await using _daemon = await IsolatedDaemon.running();
 		using tempDir = TempDir.createSync("omp-rename-session-title-held-");
 		const sessionFile = await createSession(tempDir);
 

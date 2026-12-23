@@ -20,7 +20,10 @@ import {
 	generateHandoffFromContext,
 	renderHandoffPrompt,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { assignedHandoffSession } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
+import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
@@ -52,6 +55,11 @@ export interface HandoffGenerationOptions {
 	signal: AbortSignal;
 	messages?: readonly AgentMessage[];
 	autoTriggered?: boolean;
+	/**
+	 * The conversation sits between turns and waits for this pass, so a model whose `handoff-session` is
+	 * "live" may take the handoff on the conversation's own provider session.
+	 */
+	betweenTurns?: boolean;
 	/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 	onAttempt?: (message: AssistantMessage) => void;
 }
@@ -66,12 +74,18 @@ export interface SessionHandoffHost {
 	obfuscator(): SecretObfuscator | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;
 	sessionId(): string;
-	getPromptCacheKeyForModel(model: Model): string | undefined;
-	baseSystemPrompt(): string[];
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
 	convertMessagesToLlm(messages: AgentMessage[], signal: AbortSignal | undefined, model: Model): Promise<Message[]>;
-	prepareSimpleStreamOptions(options: SimpleStreamOptions, provider?: string): SimpleStreamOptions;
-	effectiveServiceTier(model: Model | undefined): ServiceTier | undefined;
+	/** See `AgentSession.sideRequestOptions`. */
+	sideRequestOptions(model: Model, sessionId: string, request?: SimpleStreamOptions): SimpleStreamOptions;
+	/** See `AgentSession.prepareConversationRequest`. */
+	prepareConversationRequest(
+		model: Model,
+		context: Context,
+		options: SimpleStreamOptions,
+	): { context: Context; options: SimpleStreamOptions };
+	/** See `AgentSession.releaseSideSession`. */
+	releaseSideSession(sessionId: string): void;
 }
 
 /** Generates handoff documents with a cache-friendly oneshot LLM call. */
@@ -91,10 +105,13 @@ export class SessionHandoff {
 	 * entry; this method rewrites no history.
 	 *
 	 * Auto generation returns undefined for unusable output so maintenance can try its next method.
+	 *
+	 * On the live session the provider sees a turn this transcript never gets. The transcript wins: later
+	 * requests never carry that turn, and a host that opted in rebuilds from their history.
 	 */
 	async generateDocument(
 		customInstructions: string | undefined,
-		{ model, signal: cancelSignal, messages, autoTriggered, onAttempt }: HandoffGenerationOptions,
+		{ model, signal: cancelSignal, messages, autoTriggered, betweenTurns, onAttempt }: HandoffGenerationOptions,
 	): Promise<string | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
@@ -103,17 +120,15 @@ export class SessionHandoff {
 			throwIfHandoffAborted(cancelSignal);
 
 			const cacheSessionId = this.#host.sessionId();
-			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
-			const handoffSnapshot: AgentMessage[] = [
-				...(messages ?? this.#host.agent.state.messages),
-				{
-					role: "user",
-					content: [{ type: "text", text: handoffPromptText }],
-					attribution: "agent",
-					timestamp: Date.now(),
-				},
-			];
+			const handoffPrompt: AgentMessage = {
+				role: "user",
+				content: [{ type: "text", text: handoffPromptText }],
+				attribution: "agent",
+				timestamp: Date.now(),
+			};
+			markSideRequestStart(handoffPrompt);
+			const handoffSnapshot: AgentMessage[] = [...(messages ?? this.#host.agent.state.messages), handoffPrompt];
 			const journal = journalCompletion(this.#host.sessionManager, {
 				purpose: "compaction:handoff",
 				usageOnly: true,
@@ -121,41 +136,52 @@ export class SessionHandoff {
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
 			if (!apiKey) throw new Error(`No API key for ${model.provider}`);
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
-			const handoffContext = await this.#host.agent.buildSideRequestContext(
-				handoffLlmMessages,
-				this.#host.baseSystemPrompt(),
-				signal,
-			);
-			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
-				{
-					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
-					sessionId: `${cacheSessionId}:side:${Snowflake.next()}`,
-					promptCacheKey: handoffPromptCacheKey,
+			// The live system prompt and request shaping, as the main turn sends them: the handoff is one
+			// more turn over the same prefix.
+			const onActiveModel = modelsAreEqual(model, this.#host.agent.state.model);
+			// The id main turns send, which a host may set apart from the session's own.
+			const liveSessionId =
+				betweenTurns && onActiveModel && assignedHandoffSession(model) === "live"
+					? this.#host.agent.sessionId
+					: undefined;
+			const requestSessionId = liveSessionId ?? `${cacheSessionId}:side:${Snowflake.next()}`;
+			const handoffRequest = this.#host.prepareConversationRequest(
+				model,
+				await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal, model),
+				this.#host.sideRequestOptions(model, requestSessionId, {
+					// Never a main turn, even on the live session: it must not advance the conversation's controls.
+					cursorRole: "fork",
 					preferWebsockets: false,
-					serviceTier: this.#host.effectiveServiceTier(model),
-					hideThinkingSummary: this.#host.agent.hideThinkingSummary,
 					initiatorOverride: "agent",
 					signal,
-				},
-				model.provider,
+				}),
 			);
 			throwIfHandoffAborted(cancelSignal);
-			const handoffText = await generateHandoffFromContext(
-				obfuscateProviderContext(this.#host.obfuscator(), handoffContext),
-				model,
-				{
-					streamOptions: handoffStreamOptions,
-					completeImpl: async (requestModel, requestContext, requestOptions) => {
-						const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-						const message = await stream.result();
-						journal?.(message);
-						onAttempt?.(message);
-						return message;
+			let handoffText: string;
+			try {
+				handoffText = await generateHandoffFromContext(
+					obfuscateProviderContext(this.#host.obfuscator(), handoffRequest.context),
+					model,
+					{
+						streamOptions: handoffRequest.options,
+						completeImpl: async (requestModel, requestContext, requestOptions) => {
+							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+							const message = await stream.result();
+							journal?.(message);
+							onAttempt?.(message);
+							return message;
+						},
+						telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
+						thinkingLevel: this.#host.thinkingLevel(),
+						// One more turn over the live conversation: keep its reasoning.
+						conversationShaped: onActiveModel,
+						liveSession: liveSessionId !== undefined,
 					},
-					telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
-					thinkingLevel: this.#host.thinkingLevel(),
-				},
-			);
+				);
+			} finally {
+				// The live session belongs to the conversation: releasing it could delete the host's copy.
+				if (liveSessionId === undefined) this.#host.releaseSideSession(requestSessionId);
+			}
 
 			throwIfHandoffAborted(cancelSignal);
 			throwIfHandoffTimedOut(deadline, timeoutSeconds);

@@ -412,6 +412,49 @@ fn redirections_left_to_the_process_do_not_hold_the_spawn() {
 	std::fs::remove_file(&fifo).unwrap();
 }
 
+/// Once raising is enabled, every spawn path makes the program the
+/// out-of-memory killer's first pick; the host keeps its own score.
+#[cfg(target_os = "linux")]
+#[test]
+fn spawned_programs_are_the_oom_killers_first_pick() {
+	let own = std::fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+	omp_builtins::oom::enable();
+	let out = temp_path("oom-score");
+	let env = EnvView::default();
+	let s = NativeSpawner::default();
+	// Raised before the exec: the program reads its own.
+	let script = format!("read score < /proc/self/oom_score_adj; echo $score > {}", out.display());
+	let a = sh(&script);
+	let mut forked = spec(&a, &env, NEW);
+	forked.umask = if forked.umask == 0o077 { 0o027 } else { 0o077 };
+	let mut redirected = spec(&a, &env, NEW);
+	redirected.redirs = Some(ChildRedirs {
+		list:      vec![child_open(&[2], std::path::Path::new("/dev/null"), WRITE)],
+		exec_diag: BString::from("test: /bin/sh: "),
+	});
+	for (what, sp, measured) in [
+		("plain", spec(&a, &env, NEW), false),
+		("another umask", forked, false),
+		("fork with redirections", redirected, false),
+		("measured", spec(&a, &env, NEW), true),
+	] {
+		let mut p = if measured {
+			s.spawn_measured(sp)
+		} else {
+			s.spawn(sp)
+		}
+		.unwrap();
+		assert_eq!(wait(&mut p), ExitStatus::Exited(0), "{what}");
+		assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "1000", "{what}");
+	}
+	std::fs::remove_file(&out).unwrap();
+	assert_eq!(
+		std::fs::read_to_string("/proc/self/oom_score_adj").unwrap(),
+		own,
+		"the host's own score"
+	);
+}
+
 /// A redirection or exec the process fails reports as bash's child does:
 /// the message on its (redirected) stderr, status 1 or 127.
 #[test]

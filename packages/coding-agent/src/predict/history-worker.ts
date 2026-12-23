@@ -2,6 +2,7 @@ import { parentPort } from "node:worker_threads";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { openSqliteReader } from "@oh-my-pi/pi-utils/sqlite";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 
 export interface HistoryRequest {
@@ -39,11 +40,20 @@ function readPage({ path, after, limit }: HistoryRequest): HistoryPage {
 }
 
 function receive(data: unknown): void {
-	const request = data as HistoryRequest;
+	if (
+		!isRecord(data) ||
+		typeof data.id !== "number" ||
+		typeof data.path !== "string" ||
+		typeof data.after !== "number" ||
+		typeof data.limit !== "number"
+	) {
+		throw new Error("prediction history worker: malformed request");
+	}
+	const { id, path, after, limit } = data;
 	try {
-		port.postMessage({ id: request.id, page: readPage(request) } satisfies HistoryReply);
+		port.postMessage({ id, page: readPage({ id, path, after, limit }) } satisfies HistoryReply);
 	} catch (error) {
-		port.postMessage({ id: request.id, error: String(error) } satisfies HistoryReply);
+		port.postMessage({ id, error: String(error) } satisfies HistoryReply);
 	}
 }
 

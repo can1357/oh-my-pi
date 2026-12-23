@@ -16,7 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { isMainThread } from "node:worker_threads";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
-import { engines, version } from "../package.json" with { type: "json" };
+import packageJson from "../package.json" with { type: "json" };
 import { isEnoent, isEnotdir } from "./fs-error";
 import { isBunTestRuntime } from "./test-runtime";
 
@@ -33,13 +33,19 @@ export const CONFIG_DIR_NAME: string = ".omp";
 export const MAIN_CONFIG_FILENAMES = ["config.yml", "config.yaml"] as const;
 
 /** Version (e.g. "1.0.0") */
-export const VERSION: string = version;
+export const VERSION: string = packageJson.version;
 
 /** Default User-Agent header string (e.g. "omp/17.2.12") */
 export const USER_AGENT = `omp/${VERSION}`;
 
+/**
+ * omp's identity with its platform in release-asset naming, `omp/<version> (<os>-<arch>)`
+ * (e.g. "omp/17.2.12 (darwin-arm64)", "omp/17.2.12 (windows-x64)").
+ */
+export const CLIENT_IDENTITY = `${USER_AGENT} (${process.platform === "win32" ? "windows" : process.platform}-${process.arch})`;
+
 /** Minimum Bun version */
-export const MIN_BUN_VERSION: string = engines.bun.replace(/[^0-9.]/g, "");
+export const MIN_BUN_VERSION: string = packageJson.engines.bun.replace(/[^0-9.]/g, "");
 
 const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const PROFILE_ENV_KEYS = ["OMP_PROFILE", "PI_PROFILE"] as const;
@@ -1213,6 +1219,11 @@ export function getModelDbPath(agentDir?: string): string {
  */
 export function getAgentCacheDir(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "cache", "cache");
+}
+
+/** Get the models catalog copy kept between sessions (~/.omp/agent/cache/models-catalog.bin; XDG default: $XDG_CACHE_HOME/omp/cache/models-catalog.bin). */
+export function getModelCatalogCachePath(agentDir?: string): string {
+	return path.join(getAgentCacheDir(agentDir), "models-catalog.bin");
 }
 
 /** Get the tiny title model cache directory (~/.omp/agent/cache/tiny-models; XDG default: $XDG_CACHE_HOME/omp/cache/tiny-models). */

@@ -169,7 +169,7 @@ describe("step-up reauthorization scopes", () => {
 					filePath: "/nonexistent/mcp.json",
 					scope: "user",
 					discovered: true,
-					config: { type: "http", url: serverUrl, oauth: { clientId: "public-client", callbackPort: 38475 } },
+					config: { type: "http", url: serverUrl, oauth: { clientId: "public-client", callbackPort: 0 } },
 				},
 				{
 					authStorage,
@@ -230,7 +230,7 @@ describe("step-up reauthorization scopes", () => {
 					filePath: "/nonexistent/mcp.json",
 					scope: "user",
 					discovered: true,
-					config: { type: "http", url: serverUrl, oauth: { clientId: "public-client", callbackPort: 38476 } },
+					config: { type: "http", url: serverUrl, oauth: { clientId: "public-client", callbackPort: 0 } },
 				},
 				{
 					authStorage,

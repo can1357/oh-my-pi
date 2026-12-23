@@ -8,9 +8,9 @@
  * one persistent shell per agent session (separate from the `bash` tool's):
  * variables and functions carry over, but each command starts in the session cwd.
  * The session's tool commands run in it too, each reported as a status event
- * under its tool name.
+ * under its tool name, and so does `o2ctl` while the session serves it.
  */
-import { ShellDeadline } from "@oh-my-pi/pi-natives";
+import { ShellDeadline, type ShellCommandRequest } from "@oh-my-pi/pi-natives";
 import { cfgToolsMaxTimeout } from "../tools/settings";
 import { TOOL_TIMEOUTS } from "../tools/tool-timeouts";
 import { shellJobLaunch, shellJobNotice, validateShellJobTimeout } from "../exec/shell-job-controller";
@@ -20,7 +20,8 @@ import { extractLeadingCdTarget } from "../tools/shell-tokenize";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { recordEvalChange } from "./touch-log";
 import { executeBash, sessionShellEnv } from "../exec/bash-executor";
-import { createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
+import { backgroundJobToolContext, createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
+import { shellCommandsWithO2ctl } from "../o2ctl";
 import { cfgBashGitGuard } from "../exec/settings";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
@@ -91,26 +92,40 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		options.emitStatus?.({ op: "run", cmd: command, code: 1, output: interception, hasError: true });
 		return { output: interception, exitCode: 1 };
 	}
-	const commands =
-		names.length === 0
-			? undefined
-			: {
-					names,
-					handler: createToolCommandHandler({
-						session,
-						toolCallId,
-						signal,
-						context: toolContext && { ...toolContext, parentToolCallId: options.parentToolCallId },
-						onDispatch: dispatch => {
-							options.emitStatus?.({
-								op: dispatch.tool,
-								mode: dispatch.mode,
-								code: dispatch.exitCode,
-								...(dispatch.exitCode === 0 ? {} : { hasError: true }),
-							});
-						},
-					}),
-				};
+	const live = shellCommandsWithO2ctl(
+		session,
+		names,
+		createToolCommandHandler({
+			session,
+			toolCallId,
+			signal,
+			context: toolContext && { ...toolContext, parentToolCallId: options.parentToolCallId },
+			onDispatch: dispatch => {
+				options.emitStatus?.({
+					op: dispatch.tool,
+					mode: dispatch.mode,
+					code: dispatch.exitCode,
+					...(dispatch.exitCode === 0 ? {} : { hasError: true }),
+				});
+			},
+		}),
+		signal,
+	);
+	// A background job the command leaves keeps its tool commands once `sh()` returned; they never prompt.
+	const job = shellCommandsWithO2ctl(
+		session,
+		names,
+		createToolCommandHandler({
+			session,
+			toolCallId: `${toolCallId}:job`,
+			signal,
+			context: backgroundJobToolContext(session, toolContext, options.parentToolCallId),
+		}),
+		signal,
+	);
+	let returned = false;
+	const commands = live &&
+		job && { names: live.names, handler: (request: ShellCommandRequest) => (returned ? job : live).handler(request) };
 	const requested = timeout ?? (session.strictJobScope ? TOOL_TIMEOUTS.bash.default : 0);
 	const seconds = maxTimeout > 0 ? Math.min(requested || maxTimeout, maxTimeout) : requested;
 	const deadline = seconds > 0 ? new ShellDeadline(seconds * 1000) : undefined;
@@ -162,6 +177,8 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 			chunks.push(chunk);
 			length += chunk.length;
 		},
+	}).finally(() => {
+		returned = true;
 	});
 	if (truncated) chunks.push(`\n[output truncated: sh() keeps the first ${MAX_OUTPUT_CHARS} characters]\n`);
 	const promoted = result.backgroundJobs?.length

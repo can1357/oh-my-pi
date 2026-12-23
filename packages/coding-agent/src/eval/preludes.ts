@@ -71,6 +71,8 @@ export interface EvalPreludeDefinition {
 	 * the global by name alone. MCP eval namespaces set a model-written hint here.
 	 */
 	summary?: string;
+	/** Extra doc topics served as `help://eval/<name>.<key>`; may be a lazy getter. */
+	topics?: Readonly<Record<string, string>>;
 	/**
 	 * Short guide the session sends as a hidden message after the tool batch
 	 * holding this prelude's first call, so the model can start without reading

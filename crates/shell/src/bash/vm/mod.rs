@@ -389,26 +389,30 @@ pub enum CallOutcome {
 /// caches). Persistent state lives in the [`StateStore`]. `Send`; holds no
 /// host references.
 pub struct Shell {
-	k:       Kernel,
+	k:        Kernel,
 	/// Boxed: a `Vproc` is ~650 bytes and the vector doubles, so idle
 	/// subshells would pay up to twice that in spare capacity (target:
 	/// ≤ 2 KiB per idle vproc).
 	#[expect(clippy::vec_box, reason = "slack capacity of 8-byte slots, not of whole vprocs")]
-	procs:   Vec<Box<Vproc>>,
-	rr:      usize,
+	procs:    Vec<Box<Vproc>>,
+	rr:       usize,
 	/// A slice cut short by the step budget or a control request: the vproc
 	/// and the ops it has left. The next step continues it, so which vproc
 	/// runs when depends only on op counts, never on where the host's steps,
 	/// pauses or snapshots fall.
-	slice:   Option<(Vpid, u32)>,
+	slice:    Option<(Vpid, u32)>,
+	/// Set while an ended job awaits its output's flush: the wake count from
+	/// before the host was asked, to park at so a flush since then wakes the
+	/// shell.
+	flushing: Option<u64>,
 	/// Subshell vprocs that ended since the last orphan check: their
 	/// children are orphans ([`EngineConfig::end_orphan_jobs`] only).
 	///
 	/// [`EngineConfig::end_orphan_jobs`]: crate::bash::EngineConfig::end_orphan_jobs
-	gone:    Vec<Vpid>,
+	gone:     Vec<Vpid>,
 	/// Orphaned job trees still watched for in-engine work (see the
 	/// `orphans` module); empty unless [`Self::gone`] ever had entries.
-	orphans: Vec<Vpid>,
+	orphans:  Vec<Vpid>,
 }
 
 /// Shell-wide state shared by all vprocs (kept apart from `procs` so ops can
@@ -428,6 +432,10 @@ pub struct Kernel {
 	pub next_cmd:           u64,
 	pub next_job:           u32,
 	pub done:               VecDeque<(RunId, i32)>,
+	/// Per run: 1 until it ends, plus each live non-root vproc descended
+	/// from it. At zero the host releases what it keeps for the run
+	/// ([`Host::run_released`]).
+	pub run_holds:          HashMap<RunId, u32>,
 	pub calls_out:          VecDeque<(CallId, ToolCall)>,
 	pub results:            HashMap<CallId, CallOutcome>,
 	/// Units announced by each vproc to the current observer. A prior
@@ -631,6 +639,26 @@ impl Kernel {
 			.insert(BString::from(path), (stamp, funcs));
 	}
 
+	/// One more hold on run `run` ([`Kernel::run_holds`]).
+	fn hold_run(&mut self, run: RunId) {
+		if run != RunId(0) {
+			*self.run_holds.entry(run).or_insert(0) += 1;
+		}
+	}
+
+	/// Drop a hold on run `run`; the last one releases the run to `host`,
+	/// unless a vproc it started this turn awaits adoption (which holds it).
+	pub fn release_run(&mut self, host: &mut dyn Host, run: RunId) {
+		let Some(holds) = self.run_holds.get_mut(&run) else {
+			return;
+		};
+		*holds = holds.saturating_sub(1);
+		if *holds == 0 && !self.spawned.iter().any(|p| p.lineage.run() == run) {
+			self.run_holds.remove(&run);
+			host.run_released(run);
+		}
+	}
+
 	fn new(engine: &Arc<Engine>, root: Root, argv0: BString, shell_pid: u32) -> Self {
 		let ctl = Ctl::new();
 		Self {
@@ -646,6 +674,7 @@ impl Kernel {
 			next_cmd: 1,
 			next_job: 1,
 			done: VecDeque::new(),
+			run_holds: HashMap::new(),
 			calls_out: VecDeque::new(),
 			results: HashMap::new(),
 			announced: HashSet::new(),
@@ -1771,6 +1800,7 @@ impl Shell {
 			procs: vec![Box::new(root)],
 			rr: 0,
 			slice: None,
+			flushing: None,
 			gone: Vec::new(),
 			orphans: Vec::new(),
 		})
@@ -1845,6 +1875,7 @@ impl Shell {
 	) -> RunId {
 		let id = RunId(self.k.next_run);
 		self.k.next_run += 1;
+		self.k.hold_run(id);
 		let mode = script.mode.unwrap_or(self.procs[parent].mode);
 		let mut run = Run {
 			id,
@@ -2015,7 +2046,11 @@ impl Shell {
 				return Step::Paused;
 			}
 			if !self.procs.iter().any(|p| p.has_work()) {
-				return Step::Idle;
+				let Some(at) = self.flushing else {
+					return Step::Idle;
+				};
+				self.k.ctl.park(at);
+				return Step::Blocked;
 			}
 			let wakes = self.k.ctl.wakes();
 			let cont = self.slice.and_then(|(vpid, left)| {
@@ -2024,7 +2059,7 @@ impl Shell {
 			});
 			let Some((i, left)) = cont.or_else(|| self.pick(wakes).map(|i| (i, SLICE))) else {
 				self.slice = None;
-				self.k.ctl.park(wakes);
+				self.k.ctl.park(self.flushing.unwrap_or(wakes));
 				return Step::Blocked;
 			};
 			// `Yield` means runnable work is left: checked after `pick`.
@@ -2036,6 +2071,13 @@ impl Shell {
 			}
 			let slice = left.min(budget.max_ops - ops).max(1);
 			let before = ops;
+			// The root runs its queued scripts in turn; every other vproc
+			// descends from the run its lineage names.
+			let p = &self.procs[i];
+			cx.host.enter_run(match (p.parent, p.runs.front()) {
+				(None, Some(run)) => run.id,
+				_ => p.lineage.run(),
+			});
 			exec::run_slice(&mut self.k, &mut self.procs[i], cx, slice, &mut ops);
 			let used = ops - before;
 			let p = &self.procs[i];
@@ -2070,6 +2112,9 @@ impl Shell {
 			{
 				cx.host.unit_identified(token, None, None, true);
 			}
+			if p.lineage.run() != RunId(0) {
+				*self.k.run_holds.entry(p.lineage.run()).or_insert(0) += 1;
+			}
 			let rec = Record::Proc { parent: p.parent, status: None };
 			self
 				.k
@@ -2078,11 +2123,22 @@ impl Shell {
 		}
 		self.procs.append(&mut self.k.spawned);
 		self.apply_settled(cx.host);
+		self.flushing = None;
+		let wakes = self.k.ctl.wakes();
 		let mut i = 0;
 		while i < self.procs.len() {
 			let p = &self.procs[i];
-			// A subshell exits only once its code and queued output are done.
+			// A subshell exits only once its code and queued output are done,
+			// and a job's once the host forwarded what it wrote.
 			if p.transient && !p.has_work() {
+				if let Some(unit) = self.k.units.get(&p.vpid) {
+					let mut tcx = std::task::Context::from_waker(&self.k.waker);
+					if cx.host.poll_unit_output(unit.token, &mut tcx).is_pending() {
+						self.flushing.get_or_insert(wakes);
+						i += 1;
+						continue;
+					}
+				}
 				let p = self.procs.remove(i);
 				self.k.trace_sources.remove(&p.vpid);
 				self.k.trace_unit_origins.remove(&p.vpid);
@@ -2095,6 +2151,7 @@ impl Shell {
 				self.k.ctl.notify();
 				self.rr = 0;
 				self.reaped(cx, p.parent, p.vpid, p.status);
+				self.k.release_run(cx.host, p.lineage.run());
 			} else {
 				i += 1;
 			}
@@ -2476,6 +2533,7 @@ impl Shell {
 					.emit(cx, vpid, Some(run), EventData::RunEnd { status });
 			}
 			self.k.done.push_back((run.id, status));
+			self.k.release_run(cx.host, run.id);
 		}
 		if self.procs[i].transient {
 			let p = self.procs.remove(i);
@@ -2487,6 +2545,7 @@ impl Shell {
 			self.hand_usage(&p);
 			self.rr = 0;
 			self.reaped(cx, p.parent, p.vpid, status);
+			self.k.release_run(cx.host, p.lineage.run());
 		}
 	}
 

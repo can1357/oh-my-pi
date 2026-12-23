@@ -22,7 +22,7 @@ use super::{
 			DeliveryMode, ElementDelivery, ElementInput, KeyboardFocus, Modifiers, MouseButton,
 			PointerEvent,
 		},
-		control,
+		control, cursor,
 		error::{CoreResult, DesktopError, ErrorCode},
 		keys::KeyName,
 		types::{AxTextSelection, DesktopWindow, Target},
@@ -34,6 +34,9 @@ use super::{
 	release::{self, Route},
 	release_guard, route, skylight,
 };
+
+#[path = "../gesture/macos.rs"]
+mod gesture_route;
 
 pub(super) struct MacInput {
 	source:          CFRetained<CGEventSource>,
@@ -363,14 +366,14 @@ impl MacInput {
 					return Err(keyboard_modifiers_refusal(window, "press this shortcut"));
 				}
 				let mut physical = remote_modifier_check(remote, window);
-				let delivery = with_background_keyboard(
+				let (delivery, finished) = with_background_keyboard(
 					&self.source,
 					pid,
 					wid,
 					window,
 					entry_front,
 					|to, guard| {
-						element_keys(pid, element, || {
+						let delivery = element_keys(pid, element, || {
 							*pending = watch_type_ahead(types_ahead, element, to);
 							let posted = Cell::new(false);
 							let press = || {
@@ -388,14 +391,17 @@ impl MacInput {
 							};
 							let sent = guard_key_menu(window, keys, (pid, to), press);
 							ax::type_ahead::keys_sent(pending, posted.get(), sent)
-						})
+						})?;
+						Ok((delivery, Instant::now()))
 					},
 				)?;
 				if matches!(delivery, ElementDelivery::Delivered) {
 					confirm_shortcut_answered(window, keys, || {
-						// The shortcut is out: a cancel now must not report it
-						// unsent.
-						control::settle(SHORTCUT_REPLY_DELAY);
+						// The focus guard may already have waited long enough.
+						// The shortcut is out, so a cancel cannot report it unsent.
+						if let Some(left) = SHORTCUT_REPLY_DELAY.checked_sub(finished.elapsed()) {
+							control::settle(left);
+						}
 						Ok(ax::stopped_answering(pid, SHORTCUT_REPLY_TIMEOUT_SECONDS))
 					})?;
 				}
@@ -3295,8 +3301,10 @@ fn stroke_path(
 ) -> CoreResult<bool> {
 	let mut last = path[0];
 	let mut session = false;
+	let mut held = cursor::Pressed::default();
 	let result = (|| {
 		post(Stroke::Down, last)?;
+		held = cursor::begin_drag((last.x, last.y));
 		for &at in &path[1..] {
 			control::wait(DRAG_STEP_GAP)?;
 			if picked_up() {
@@ -3305,6 +3313,7 @@ fn stroke_path(
 			}
 			last = at;
 			post(Stroke::Dragged, at)?;
+			held.dragged((at.x, at.y));
 		}
 		// Every point is out and the release always goes.
 		control::settle(DRAG_RELEASE_GAP);
@@ -3314,6 +3323,7 @@ fn stroke_path(
 		if session && (last.x, last.y) != (path[0].x, path[0].y) {
 			last = path[0];
 			post(Stroke::Dragged, last)?;
+			held.dragged((last.x, last.y));
 		}
 		post(Stroke::Up, last)
 	});
@@ -5802,11 +5812,13 @@ fn global_drag(
 		post(CGEventType::MouseMoved, start, false, flags)?;
 		control::wait(Duration::from_millis(30))?;
 		post(down, start, true, flags)?;
+		let held = cursor::begin_drag((start.x, start.y));
 		let mut last = start;
 		let result = (|| {
 			for &location in &points[1..] {
 				control::wait(Duration::from_millis(16))?;
 				post(dragged, location, true, flags)?;
+				held.dragged((location.x, location.y));
 				last = location;
 			}
 			// Every point is out and the release always goes.

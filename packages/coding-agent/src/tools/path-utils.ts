@@ -12,6 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as url from "node:url";
 import { glob } from "@oh-my-pi/pi-natives";
+import { msysTmpAlias } from "@oh-my-pi/pi-natives/path";
 import {
 	expandTilde,
 	hasFsCode,
@@ -164,7 +165,8 @@ function windowsDriveAliasPath(filePath: string): string | undefined {
  * on the same bytes the user meant, in either translation direction:
  *
  * - On native Windows (`win32`), MSYS/WSL mount roots (`/c/...`, `/mnt/c/...`)
- *   map to native drive paths (`C:\...`).
+ *   map to native drive paths (`C:\...`), and `/tmp/...` maps under the system
+ *   temp directory by the shell's own rule (`msysTmpAlias`).
  * - Under WSL, pasted Windows drive paths (`C:\...`, `C:/...`) map to their
  *   `/mnt/<drive>/...` mount so the file resolves on the Linux side instead of
  *   being `path.resolve`d into a nonexistent path under cwd (issue #10426).
@@ -174,7 +176,7 @@ export function normalizeWindowsDriveAliasPath(
 	platform: NodeJS.Platform = process.platform,
 	env: NodeJS.ProcessEnv = process.env,
 ): string {
-	if (platform === "win32") return windowsDriveAliasPath(filePath) ?? filePath;
+	if (platform === "win32") return windowsDriveAliasPath(filePath) ?? msysTmpAlias(filePath) ?? filePath;
 	if (isWsl(platform, env)) return windowsPathToWslMount(filePath) ?? filePath;
 	return filePath;
 }
@@ -1423,6 +1425,11 @@ export interface ResolvedExternalSearchUrl {
 }
 
 export interface ToolScopeOptions {
+	/**
+	 * Scope entries, already split by {@link expandDelimitedPathEntries}. They are
+	 * not split again: a part of a `;` list must stay whole, or a missing
+	 * `notes/ a.md` would turn into `notes/` + `a.md` once both exist (issue #23568).
+	 */
 	rawPaths: string[];
 	cwd: string;
 	/** Verb used in the "Cannot {action} …" errors for unreachable internal URLs and external URLs. */
@@ -1481,11 +1488,7 @@ export function searchPathTier(args: unknown): ToolTier {
  */
 export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<ToolScopeResolution> {
 	const { rawPaths: inputs, cwd, internalUrlAction } = opts;
-	const normalizedRawPaths = inputs.map(normalizePathLikeInput);
-	if (normalizedRawPaths.some(rawPath => rawPath.length === 0)) {
-		throw new ToolError("Search scope entries must be non-empty paths or globs");
-	}
-	const rawPaths = await expandDelimitedPathEntries(normalizedRawPaths, cwd);
+	const rawPaths = inputs.map(normalizePathLikeInput);
 	if (rawPaths.some(rawPath => rawPath.length === 0)) {
 		throw new ToolError("Search scope entries must be non-empty paths or globs");
 	}

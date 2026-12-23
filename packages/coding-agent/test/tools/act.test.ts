@@ -281,6 +281,16 @@ describe("win.act candidates", () => {
 		expect(byRef(candidates, "e19")).toMatchObject({ label: "Appearance", in: 'outline "Sidebar"' });
 		expect(byRef(candidates, "e19").near).toBeUndefined();
 	});
+
+	it("decodes the escapes ax() writes, so a multi-line field reads as separate words", () => {
+		const notes = String.raw`- window "notes.txt" [ref=e1] app=TextEdit
+  - scrollarea [ref=e2]
+    - textarea [ref=e3]: "first line\nsecond\tcolumn \"quoted\" C:\\dir\u0007" (focused)`;
+		expect(byRef(axCandidates(notes), "e3")).toMatchObject({
+			label: 'first line second column "quoted" C:\\dir\u0007',
+			states: ["focused"],
+		});
+	});
 });
 
 describe("tab.act screenshot check", () => {

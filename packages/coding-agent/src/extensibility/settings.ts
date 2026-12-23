@@ -171,7 +171,7 @@ export const cfgExtensionHandlersModeControl = register({
 		group: "Extensions",
 		label: "Extension Mode Control",
 		description:
-			"Let extensions enter and exit plan, vibe, goal, and loop modes via ctx.sessionModes.set(); reading mode state stays available",
+			"Let extensions enter and exit plan, vibe, precise, goal, and loop modes via ctx.sessionModes.set(); reading mode state stays available",
 	},
 });
 
@@ -199,4 +199,11 @@ export const cfgExtensionTranscriptPresenters = register({
 		description:
 			"Let extensions draw transcript blocks such as tool calls in full, as one compact row, or hidden; the session, exports and model context are unchanged",
 	},
+});
+
+/** Allow `omp plugin doctor` to import and initialize enabled plugins' extension modules. */
+export const cfgPluginsDoctorLoadExtensions = register({
+	id: "plugins.doctor.loadExtensions",
+	type: "boolean",
+	default: false,
 });

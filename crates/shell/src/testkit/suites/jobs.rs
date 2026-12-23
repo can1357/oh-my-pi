@@ -4,16 +4,8 @@
 //! learns of a stop asynchronously its run had a short `sleep` after the
 //! `kill -STOP`, which the engine does not need.
 
+use super::run;
 use crate::testkit::{FakeHost, Fault, run_script};
-
-fn run(src: &str) -> (String, String, i32) {
-	let out = run_script(FakeHost::new(), src.as_bytes(), &[], Fault::None);
-	(
-		String::from_utf8_lossy(&out.stdout).into_owned(),
-		String::from_utf8_lossy(&out.stderr).into_owned(),
-		out.status,
-	)
-}
 
 const LOOP: &str = "while :; do\n    :;\ndone";
 

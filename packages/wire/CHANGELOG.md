@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+## [19.8.7] - 2026-12-21
+
+### Added
+
+- Added `TspMarkdownProps.links` so applications using Tern’s `links` feature can specify which URL schemes they handle themselves ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias)).
+
+## [19.8.0] - 2026-12-17
+
+### Breaking Changes
+
+- Removed `DEFAULT_SPOTLIGHT_URL`. The Spotlight endpoint is now derived from `STENCIL_CLOUD_URL`.
+
+## [19.7.1] - 2026-12-17
+
+### Added
+
+- TSP overlays now accept `meta` for muted text after the title and `end` for a child at the end of the title row.
+- TSP `editor` and `input` components can now use the `hold` prop to specify which keys to track. The terminal emits a `hold` event when a tracked key hold begins and again when it ends.
+
+## [19.7.0] - 2026-12-15
+
+### Added
+
+- Added TSP `live-audio` support so terminal viewers can host a program’s live voice audio. The feature adds `audio-endpoints`, `live-levels`, and `live-ended` events and `live-offer`, `live-answer`, `live-mute`, and `live-close` queries.
+- TSP `change` events now accept a string `value` when a pasted-text chip (`omp.composer.chip` with `kind: "paste"`) is edited.
+- TSP `diff` props now accept `stream` to indicate that a diff is still arriving. In automatic layout mode, Tern keeps the diff in a unified view until it is complete.
+- TSP `tool` props now accept `expired` for calls that time out without producing output. Tern displays a strikethrough on the tool icon for these calls.
+
 ## [19.4.10] - 2026-12-09
 
 ### Added

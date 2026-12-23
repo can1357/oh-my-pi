@@ -248,6 +248,34 @@ it("keeps the checkout note for code actions that only return commands", async (
 	expect(output).toContain("cannot load the checkout");
 });
 
+it.each(["a linked worktree", "a copy borrowing the repository's objects"] as const)(
+	"serves %s of the session's repository from a server rooted there",
+	async kind => {
+		const gitDir = path.join(cwd, ".git");
+		await Bun.write(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+		await fs.mkdir(path.join(gitDir, "objects"), { recursive: true });
+		await fs.mkdir(path.join(gitDir, "refs", "heads"), { recursive: true });
+		if (kind === "a linked worktree") {
+			await Bun.write(path.join(gitDir, "worktrees", "feature", "HEAD"), "ref: refs/heads/feature\n");
+			await Bun.write(path.join(gitDir, "worktrees", "feature", "commondir"), "../..\n");
+		} else {
+			const copyGitDir = path.join(checkout, ".git");
+			await fs.rm(copyGitDir);
+			await Bun.write(path.join(copyGitDir, "HEAD"), "ref: refs/heads/main\n");
+			await fs.mkdir(path.join(copyGitDir, "refs", "heads"), { recursive: true });
+			await Bun.write(path.join(copyGitDir, "objects", "info", "alternates"), `${path.join(gitDir, "objects")}\n`);
+		}
+
+		const output = await references([location(queriedFile, 0, 4)], false);
+		expect(output).toContain(`${FILE}:1:5`);
+		expect(output).not.toContain("cannot load the checkout");
+		const checkoutClient = await getOrCreateClient(getConfig(cwd).servers[SERVER_NAME]!, checkout);
+		const state = (await sendRequest(checkoutClient, "test/state", {})) as { didOpen: Record<string, number> };
+		expect(Object.keys(state.didOpen)).toEqual([fileToUri(path.join(checkout, "src", FILE))]);
+		expect(Object.keys((await serverState()).didOpen)).toEqual([]);
+	},
+);
+
 it("opens a file reached through a symlink inside a folder the server was told about", async () => {
 	await references([]);
 	const state = await serverState();

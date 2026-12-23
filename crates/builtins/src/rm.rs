@@ -813,7 +813,8 @@ fn report_unless_missing(host: &mut Host, e: io::Error, path: &Path, options: &O
 }
 
 /// An unreadable directory may still be empty and removable. If rmdir
-/// refuses it as nonempty, report why it could not be read instead.
+/// refuses it as nonempty, or finds it gone without `-f`, report why it could
+/// not be read instead.
 fn remove_unreadable_dir(
 	host: &mut Host,
 	path: &Path,
@@ -831,6 +832,7 @@ fn remove_unreadable_dir(
 			if matches!(
 				e.kind(),
 				io::ErrorKind::DirectoryNotEmpty
+					| io::ErrorKind::NotFound
 					| io::ErrorKind::IsADirectory
 					| io::ErrorKind::NotADirectory
 					| io::ErrorKind::AlreadyExists

@@ -8,5 +8,6 @@ import "./frame";
 import "./summary";
 import "./diagnostics";
 import "./advisor";
+import "./btw-aside";
 import "./skill";
 import "./panel";

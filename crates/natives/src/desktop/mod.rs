@@ -1,10 +1,17 @@
 mod applications;
 mod ax;
+mod ax_delta;
 mod backend;
+mod canvas;
 mod control;
+mod cursor;
 mod error;
+mod feature_caps;
+mod feed;
 mod frame;
 mod front_app;
+mod gesture;
+mod input_settle;
 mod keys;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -13,9 +20,14 @@ mod macos;
 mod menus;
 #[cfg(target_os = "macos")]
 mod native_helper;
+mod observation;
+mod paste;
+mod presenter;
 mod roster;
+mod system_audio;
 mod text_range;
 mod types;
+mod viewer;
 #[cfg(any(target_os = "windows", test))]
 mod win32;
 
@@ -33,19 +45,26 @@ use std::{
 
 pub use applications::{Application, ApplicationOpenOptions, ApplicationQuery, OpenedApplication};
 use ax::{AppFocus, AxRegistry, register_node};
+pub use ax_delta::{AxDelta, AxDeltaMove, AxDeltaNode};
 use backend::{
 	Backend, ClickOptions, DeliveryMode, DisplayAwakeHold, ElementDelivery, ElementInput,
 	KeyboardFocus, MouseButton, PointerEvent, is_raise_action,
 };
+pub use canvas::{DesktopCanvasBasis, DesktopCanvasInfo, DesktopCanvasResult};
 use control::{Admit, CancellationSource, InputLease, OperationToken};
 use error::{CoreResult, DesktopError, ErrorCode};
+pub use feature_caps::{DesktopFeatureCapabilities, DesktopObservationOwner};
+pub use feed::{DesktopFeedOptions, DesktopFrameFeed, DesktopRawFrame};
 use frame::{FrameGeometry, apply_capture_caps, encode_png};
+pub use gesture::{DesktopGestureReceipt, DesktopGestureStep};
 use keys::{parse_keys, parse_modifiers};
 pub use menus::DesktopMenuItem;
 use napi::{Result, bindgen_prelude::Uint8Array};
 use napi_derive::napi;
 use parking_lot::Mutex;
+pub use paste::DesktopPasteResult;
 pub use types::*;
+pub use viewer::DesktopViewerBinding;
 
 use crate::task;
 
@@ -157,6 +176,14 @@ impl DisplayAwake {
 
 enum Response {
 	Capabilities(DesktopCapabilities),
+	Features(DesktopFeatureCapabilities),
+	CanvasBasis(DesktopCanvasBasis),
+	Canvas(DesktopCanvasResult),
+	RawFrame(feed::FeedFrame),
+	Gesture(DesktopGestureReceipt),
+	AxDelta(AxDelta),
+	Paste(DesktopPasteResult),
+	ViewerBinding(DesktopViewerBinding),
 	Displays(Vec<DesktopDisplay>),
 	Windows(Vec<DesktopWindow>),
 	Capture(DesktopCapture),
@@ -178,9 +205,27 @@ enum Response {
 		focus_return: Option<DesktopFocusReturn>,
 	},
 	Nodes(Vec<AxNode>),
+	Found(AxFindResult),
 	Node(Option<AxNode>),
 	Attributes(Vec<(String, String)>),
 	TextSelection(AxTextSelection),
+}
+
+fn observation_metadata(
+	frame: &FrameGeometry,
+) -> (Option<String>, Option<DesktopObservationOwner>) {
+	let Some(stamp) = &frame.observation else {
+		return (None, None);
+	};
+	let owner = stamp
+		.owner_metadata()
+		.map(|(id, pid, app, title)| DesktopObservationOwner {
+			window_id: id.to_owned(),
+			pid,
+			app: app.to_owned(),
+			title: title.to_owned(),
+		});
+	(Some(stamp.id.clone()), owner)
 }
 
 /// The result of the typing call that just ran on this thread.
@@ -199,6 +244,72 @@ struct QueuedRequest {
 }
 
 enum Request {
+	Features {
+		reply: Reply,
+	},
+	ScopedCapture {
+		target:   Target,
+		caps:     CaptureCaps,
+		expected: Option<DesktopObservationOwner>,
+		reply:    Reply,
+	},
+	CanvasBasis {
+		target:   Target,
+		expected: DesktopObservationOwner,
+		reply:    Reply,
+	},
+	Canvas {
+		target:         Target,
+		observation_id: String,
+		command:        canvas::Command,
+		reply:          Reply,
+	},
+	PresentCanvas {
+		target:         Target,
+		observation_id: String,
+		canvas:         u32,
+		preview:        bool,
+		duration:       Duration,
+		reply:          Reply,
+	},
+	DismissCanvas {
+		reply: Reply,
+	},
+	FeedRead {
+		target: Target,
+		basis:  feed::FeedBasis,
+		caps:   CaptureCaps,
+		reply:  Reply,
+	},
+	FeedValidate {
+		target: Target,
+		basis:  feed::FeedBasis,
+		reply:  Reply,
+	},
+	Gesture {
+		target:      Target,
+		observation: String,
+		step:        DesktopGestureStep,
+		reply:       Reply,
+	},
+	AxDelta {
+		target:   Target,
+		baseline: Option<String>,
+		options:  AxSnapshotOptions,
+		reply:    Reply,
+	},
+	Paste {
+		target:      Target,
+		observation: String,
+		reference:   String,
+		format:      String,
+		content:     String,
+		reply:       Reply,
+	},
+	Viewer {
+		op:    viewer::ViewerOp,
+		reply: Reply,
+	},
 	Capabilities {
 		reply: Reply,
 	},
@@ -235,9 +346,10 @@ enum Request {
 		reply:   Reply,
 	},
 	MenuItems {
-		target: Target,
-		path:   Vec<String>,
-		reply:  Reply,
+		target:     Target,
+		path:       Vec<String>,
+		tree_limit: Option<u32>,
+		reply:      Reply,
 	},
 	MenuSelect {
 		target: Target,
@@ -385,7 +497,19 @@ enum Request {
 impl Request {
 	fn reply(self, result: CoreResult<Response>) -> bool {
 		let reply = match self {
-			Self::Capabilities { reply }
+			Self::Features { reply }
+			| Self::ScopedCapture { reply, .. }
+			| Self::CanvasBasis { reply, .. }
+			| Self::Canvas { reply, .. }
+			| Self::PresentCanvas { reply, .. }
+			| Self::DismissCanvas { reply }
+			| Self::FeedRead { reply, .. }
+			| Self::FeedValidate { reply, .. }
+			| Self::Gesture { reply, .. }
+			| Self::AxDelta { reply, .. }
+			| Self::Paste { reply, .. }
+			| Self::Viewer { reply, .. }
+			| Self::Capabilities { reply }
 			| Self::ListDisplays { reply }
 			| Self::ListWindows { reply }
 			| Self::Capture { reply, .. }
@@ -427,7 +551,8 @@ impl Request {
 	/// Only routes that mark their mutation boundary may change timeout
 	/// outcomes.
 	const fn dispatch_fenced(&self) -> bool {
-		cfg!(target_os = "windows") && matches!(self, Self::AxPerform { menu: None, .. })
+		matches!(self, Self::Gesture { .. } | Self::Paste { .. })
+			|| cfg!(target_os = "windows") && matches!(self, Self::AxPerform { menu: None, .. })
 	}
 
 	/// Requests that can send input or move focus, which hold the input lease.
@@ -435,7 +560,9 @@ impl Request {
 	const fn is_mutation(&self) -> bool {
 		matches!(
 			self,
-			Self::Click { .. }
+			Self::Gesture { .. }
+				| Self::Paste { .. }
+				| Self::Click { .. }
 				| Self::MoveMouse { .. }
 				| Self::Drag { .. }
 				| Self::Scroll { .. }
@@ -463,7 +590,9 @@ impl Request {
 	const fn is_raw_input(&self) -> bool {
 		matches!(
 			self,
-			Self::Click { .. }
+			Self::Gesture { .. }
+				| Self::Paste { .. }
+				| Self::Click { .. }
 				| Self::MoveMouse { .. }
 				| Self::Drag { .. }
 				| Self::Scroll { .. }
@@ -502,7 +631,19 @@ impl Request {
 			Self::AxPerform { action, .. } => return is_raise_action(action),
 			// Background-only mutations and reads: listed by name so a new
 			// request variant must decide whether it arms the stop.
-			Self::MenuItems { .. }
+			Self::Features { .. }
+			| Self::ScopedCapture { .. }
+			| Self::CanvasBasis { .. }
+			| Self::Canvas { .. }
+			| Self::PresentCanvas { .. }
+			| Self::DismissCanvas { .. }
+			| Self::FeedRead { .. }
+			| Self::FeedValidate { .. }
+			| Self::Gesture { .. }
+			| Self::AxDelta { .. }
+			| Self::Paste { .. }
+			| Self::Viewer { .. }
+			| Self::MenuItems { .. }
 			| Self::MenuSelect { .. }
 			| Self::BringToCurrentSpace { .. }
 			| Self::AxSetValue { .. }
@@ -545,7 +686,10 @@ impl Request {
 
 	const fn frame_target(&self) -> Option<&Target> {
 		match self {
-			Self::Capture { target, .. } | Self::Observe { target, .. } => Some(target),
+			Self::Capture { target, .. }
+			| Self::Observe { target, .. }
+			| Self::ScopedCapture { target, .. } => Some(target),
+			Self::Viewer { op, .. } => op.frame_target(),
 			_ => None,
 		}
 	}
@@ -553,7 +697,17 @@ impl Request {
 	/// The request's target, for requests that name one.
 	const fn target(&self) -> Option<&Target> {
 		match self {
-			Self::Capture { target, .. }
+			Self::Viewer { op, .. } => op.target(),
+			Self::ScopedCapture { target, .. }
+			| Self::CanvasBasis { target, .. }
+			| Self::Canvas { target, .. }
+			| Self::PresentCanvas { target, .. }
+			| Self::FeedRead { target, .. }
+			| Self::FeedValidate { target, .. }
+			| Self::Gesture { target, .. }
+			| Self::AxDelta { target, .. }
+			| Self::Paste { target, .. }
+			| Self::Capture { target, .. }
 			| Self::CaptureRegion { target, .. }
 			| Self::Observe { target, .. }
 			| Self::MenuItems { target, .. }
@@ -598,7 +752,16 @@ impl Request {
 	/// Agent activity: everything except status reads and teardown keeps the
 	/// display awake, so captures and input see a lit, unlocked screen.
 	const fn is_activity(&self) -> bool {
-		!matches!(self, Self::Capabilities { .. } | Self::Close { .. })
+		!matches!(
+			self,
+			Self::Capabilities { .. }
+				| Self::Features { .. }
+				| Self::CanvasBasis { .. }
+				| Self::FeedRead { .. }
+				| Self::FeedValidate { .. }
+				| Self::DismissCanvas { .. }
+				| Self::Close { .. }
+		)
 	}
 
 	/// The window or element whose app this request reads or acts on, for the
@@ -617,7 +780,22 @@ impl Request {
 			| Self::CaptureRegion { target, .. }
 			| Self::Observe { target, .. }
 			| Self::AxSnapshot { target, .. }
-			| Self::AxQuery { target, .. } => window(target).map(AppAccess::Read),
+			| Self::AxQuery { target, .. }
+			| Self::AxDelta { target, .. }
+			| Self::ScopedCapture { target, .. } => window(target).map(AppAccess::Read),
+			Self::Viewer { op, .. } => op.target().and_then(window).map(AppAccess::Read),
+			Self::Gesture { target, .. } | Self::Paste { target, .. } => {
+				window(target).map(AppAccess::Input)
+			},
+			// Media and annotation operations must not refresh the user's input
+			// watch.
+			Self::CanvasBasis { .. }
+			| Self::Canvas { .. }
+			| Self::PresentCanvas { .. }
+			| Self::DismissCanvas { .. }
+			| Self::Features { .. }
+			| Self::FeedRead { .. }
+			| Self::FeedValidate { .. } => None,
 			Self::AxElementAt { target, .. } => window(target).map(AppAccess::Look),
 			// A menu read makes the window key in its app first, so it acts on
 			// the app like input.
@@ -786,6 +964,12 @@ fn hold_duration(seconds: f64) -> CoreResult<Duration> {
 }
 
 struct Worker {
+	canvases:      canvas::CanvasStore,
+	presenter:     presenter::Presenter,
+	cursor:        cursor::AgentCursor,
+	gestures:      gesture::Gestures,
+	viewer:        viewer::ViewerState,
+	ax_delta:      Option<Box<ax_delta::DeltaState>>,
 	backend:       CoreResult<Box<dyn Backend>>,
 	registry:      AxRegistry,
 	/// The whole-window read of the request being served, from a row follow
@@ -797,6 +981,13 @@ struct Worker {
 	/// getter can answer while an operation holds the worker.
 	capabilities:  Arc<Mutex<Option<DesktopCapabilities>>>,
 	display_awake: Arc<DisplayAwake>,
+	/// Input that may have gone out since its window was last read, which
+	/// that read first waits for to settle ([`input_settle`]).
+	sent:          input_settle::SentInputs,
+	/// Set by an input arm of [`Self::process`] once its arguments passed,
+	/// right before its backend may send; [`Self::execute`] then notes the
+	/// input in `sent` unless the call refused before sending.
+	sending:       bool,
 	/// The user's own input into the apps this session reads and acts on.
 	#[cfg(target_os = "macos")]
 	listener:      control::intervention::Listener,
@@ -815,15 +1006,24 @@ impl Worker {
 		selector: DisplaySelector,
 		capabilities: Arc<Mutex<Option<DesktopCapabilities>>>,
 		display_awake: Arc<DisplayAwake>,
+		cursor: cursor::AgentCursor,
 	) -> Self {
 		let backend = create_backend(selector);
 		Self {
+			canvases: Default::default(),
+			presenter: Default::default(),
+			cursor,
+			gestures: Default::default(),
+			viewer: Default::default(),
+			ax_delta: None,
 			backend,
 			registry: AxRegistry::default(),
 			row_read: None,
 			frames: HashMap::new(),
 			capabilities,
 			display_awake,
+			sent: input_settle::SentInputs::default(),
+			sending: false,
 			#[cfg(target_os = "macos")]
 			listener: control::intervention::Listener::default(),
 			#[cfg(target_os = "macos")]
@@ -859,16 +1059,24 @@ impl Worker {
 		self.backend.as_mut().map_err(|error| error.clone())
 	}
 
+	fn windows(&mut self) -> CoreResult<Vec<DesktopWindow>> {
+		let windows = self.backend()?.windows()?;
+		self.canvases.observe_windows(&windows);
+		Ok(windows)
+	}
+
 	fn window(&mut self, target: &Target) -> CoreResult<DesktopWindow> {
-		let backend = self.backend()?;
-		let windows = backend.windows()?;
+		let windows = self.windows()?;
 		let found = match target {
 			Target::Window(id) => windows.into_iter().find(|window| window.id == *id),
 			Target::Desktop | Target::Display(_) => windows.into_iter().find(|window| window.focused),
 		};
 		found.ok_or_else(|| {
-			backend
-				.missing_window(target)
+			self
+				.backend
+				.as_ref()
+				.ok()
+				.and_then(|backend| backend.missing_window(target))
 				.unwrap_or_else(|| match target {
 					Target::Window(id) => {
 						DesktopError::window_not_found(format!("window '{id}' was not found"))
@@ -924,10 +1132,17 @@ impl Worker {
 		target: &Target,
 		x: f64,
 		y: f64,
-	) -> CoreResult<(f64, f64, FrameGeometry)> {
+	) -> CoreResult<(f64, f64, FrameGeometry, cursor::Scope)> {
 		let (frame, current) = self.validated_frame(target)?;
 		let (x, y) = frame.map_point(x, y, current.as_ref())?;
-		Ok((x, y, frame))
+		Ok((
+			x,
+			y,
+			frame,
+			current
+				.as_ref()
+				.map_or(cursor::Scope::Display, cursor::Scope::window),
+		))
 	}
 
 	fn minimized_root(&mut self, id: &str) -> CoreResult<Option<ax::WindowRoot>> {
@@ -1020,17 +1235,104 @@ impl Worker {
 		caps: &CaptureCaps,
 		token: &OperationToken,
 	) -> CoreResult<DesktopCapture> {
+		self.capture_frame(target, caps, token, false)
+	}
+
+	fn capture_frame(
+		&mut self,
+		target: &Target,
+		caps: &CaptureCaps,
+		token: &OperationToken,
+		strict: bool,
+	) -> CoreResult<DesktopCapture> {
+		self.capture_reviewed(target, caps, token, strict, None)
+	}
+
+	fn capture_reviewed(
+		&mut self,
+		target: &Target,
+		caps: &CaptureCaps,
+		token: &OperationToken,
+		strict: bool,
+		expected: Option<&DesktopObservationOwner>,
+	) -> CoreResult<DesktopCapture> {
 		let selector = target.display_selector();
+		let is_window = matches!(target, Target::Window(_));
+		let window_isolated = if is_window {
+			Some(if strict {
+				self.backend()?.window_capture_isolated()
+			} else {
+				self.backend()?.legacy_window_isolated()
+			})
+		} else {
+			None
+		};
+		if strict {
+			if !is_window && !matches!(&selector, Some(DisplaySelector::Id(_))) {
+				return Err(DesktopError::invalid_target(
+					"scoped acquisition requires an exact window or named display",
+				));
+			}
+			if window_isolated == Some(false)
+				|| (!is_window && !self.backend()?.display_feed_supported())
+			{
+				return Err(DesktopError::unsupported(
+					"this backend cannot isolate the selected source",
+				));
+			}
+		}
 		let mut attempt = 1;
-		let (image, geometry, displays, screen_locked, covered, source_width, source_height) = loop {
+		let (
+			image,
+			geometry,
+			displays,
+			screen_locked,
+			covered,
+			source_width,
+			source_height,
+			acquired,
+		) = loop {
 			// Bracket the acquisition: a lock on either side marks the frame, so a
 			// later unlock during encoding cannot pass lock-screen pixels as the
 			// app. A cover on either side marks it the same way: an app that
 			// stopped drawing under it needs time to draw again once uncovered.
-			let locked_before = self.backend()?.screen_state(None).locked;
+			if strict {
+				self.backend()?.validate_scoped_session()?;
+			}
+			let before = if window_isolated == Some(true) {
+				self.observation_owner(target)?
+			} else {
+				None
+			};
+			if expected.is_some_and(|reviewed| !reviewed.matches(before.as_ref())) {
+				return Err(DesktopError::window_unavailable(
+					"approved window no longer matches its owner",
+				));
+			}
+			let state_before = self.backend()?.screen_state(selector.as_ref());
 			let covered_before = self.window_covered(target)?;
-			let (image, mut geometry) = self.backend()?.capture(target, caps, selector.as_ref())?;
-			let screen_locked = locked_before || self.backend()?.screen_state(None).locked;
+			if strict && (state_before.locked || state_before.display_asleep || covered_before) {
+				return Err(DesktopError::window_unavailable("source is locked, asleep, or covered"));
+			}
+			let (image, mut geometry, acquired) = {
+				let _capture = presenter::raw_capture_guard(
+					target,
+					self.backend()?.display_capture_excludes_overlay(),
+				)?;
+				if strict {
+					self
+						.backend()?
+						.capture_scoped(target, caps, None, before.as_ref(), &|| token.check())?
+				} else {
+					let (pixels, geometry) = self.backend()?.capture(target, caps, selector.as_ref())?;
+					let acquired = geometry
+						.source_acquired
+						.unwrap_or_else(observation::Acquisition::now);
+					(pixels, geometry, acquired)
+				}
+			};
+			let state_after = self.backend()?.screen_state(selector.as_ref());
+			let screen_locked = state_before.locked || state_after.locked;
 			let covered = covered_before || self.window_covered(target)?;
 			let source_width = image.width();
 			let source_height = image.height();
@@ -1039,6 +1341,48 @@ impl Worker {
 			let image = apply_capture_caps(image, &mut geometry, caps)?;
 			match self.capture_metadata(target, &geometry, &layout, source_width, source_height) {
 				Ok(displays) => {
+					let after = if before.is_some() {
+						self.observation_owner(target)?
+					} else {
+						None
+					};
+					let usable = !screen_locked
+						&& !covered
+						&& !state_after.display_asleep
+						&& (!geometry.source_local_only || geometry.source_generation.is_some());
+					if strict {
+						self.backend()?.validate_scoped_session()?;
+						if !usable {
+							return Err(DesktopError::window_unavailable(
+								"source unavailable during acquisition",
+							));
+						}
+						self.backend()?.validate_observation_layout(&geometry)?;
+						if let Some(owner) = &after {
+							self.backend()?.validate_isolated_window(owner, &geometry)?;
+						}
+					}
+					if usable && window_isolated != Some(false) {
+						geometry.validate_observed_source(target, after.as_ref())?;
+					}
+					if expected.is_some_and(|reviewed| !reviewed.matches(after.as_ref())) {
+						return Err(DesktopError::window_unavailable(
+							"approved window changed while capturing",
+						));
+					}
+					geometry.observation = observation::ObservationId::record(
+						target,
+						before.as_ref(),
+						after.as_ref(),
+						window_isolated.unwrap_or(true),
+						usable,
+						acquired,
+					)?;
+					if strict && geometry.observation.is_none() {
+						return Err(DesktopError::unsupported(
+							"cannot prove the source of this observation",
+						));
+					}
 					break (
 						image,
 						geometry,
@@ -1047,13 +1391,15 @@ impl Worker {
 						covered,
 						source_width,
 						source_height,
+						acquired,
 					);
 				},
 				// A window that appeared, animated or resized while it was
 				// captured: the pixels match a size it no longer has, so capture it
 				// again rather than fail the capture itself.
 				Err(error)
-					if error.code == ErrorCode::InvalidCoordinateFrame
+					if !strict
+						&& error.code == ErrorCode::InvalidCoordinateFrame
 						&& matches!(target, Target::Window(_))
 						&& attempt < WINDOW_CAPTURE_ATTEMPTS =>
 				{
@@ -1077,12 +1423,18 @@ impl Worker {
 		token.check()?;
 		let png = encode_png(image)?;
 		token.check()?;
+		let (observation_id, observation_owner) = observation_metadata(&geometry);
 		self.frames.insert(target.key().to_string(), geometry);
 		// Refreshing here keeps the snapshot current for getter reads that
 		// land while a later operation holds the worker.
 		let capabilities = self.backend()?.capabilities();
 		*self.capabilities.lock() = Some(capabilities.clone());
 		Ok(DesktopCapture {
+			observation_id,
+			observation_owner,
+			acquired_ms: acquired.millis(),
+			timestamp_kind: acquired.kind().to_owned(),
+			window_isolated,
 			data: Uint8Array::from(png),
 			width,
 			height,
@@ -1145,10 +1497,39 @@ impl Worker {
 		let frame_key = request
 			.frame_target()
 			.map(|target| target.key().to_string());
-		let previous = frame_key.as_ref().and_then(|key| self.frames.remove(key));
+		// Viewer reads must authenticate their previous observation before
+		// replacing it.
+		let previous = frame_key.as_ref().and_then(|key| {
+			if matches!(&request, Request::Viewer { .. }) {
+				self.frames.get(key).cloned()
+			} else {
+				self.frames.remove(key)
+			}
+		});
+		let gesture = matches!(&request, Request::Gesture { .. });
+		let presentation = matches!(&request, Request::PresentCanvas { .. });
 		let activity = request.is_activity();
 		let result = std::panic::catch_unwind(AssertUnwindSafe(|| self.execute(&request, token)))
-			.unwrap_or_else(|_| Err(DesktopError::internal("native desktop worker panicked")));
+			.unwrap_or_else(|_| Err(DesktopError::internal("native desktop worker panicked")))
+			.map_err(|error| {
+				if error.code != ErrorCode::WindowNotFound {
+					return error;
+				}
+				let target = match (request.target(), &request) {
+					(Some(Target::Window(id)), _)
+					| (_, Request::RaiseWindow { id, .. } | Request::BringToCurrentSpace { id, .. }) => {
+						return error.name_missing_window(id);
+					},
+					_ => request
+						.reference()
+						.and_then(|reference| self.registry.target(reference).ok())
+						.map(|key| Target::parse(&key)),
+				};
+				match target {
+					Some(Target::Window(id)) => error.name_missing_window(&id),
+					_ => error,
+				}
+			});
 		let result = if activity {
 			let display = request.target().and_then(Target::display_selector);
 			self.explain_failure(result, display.as_ref())
@@ -1157,6 +1538,14 @@ impl Worker {
 		};
 		let failed = result.is_err();
 		let delivered = request.reply(result);
+		self.finish_ax_delta(!failed && delivered);
+		self.canvases.finish_basis(!failed && delivered);
+		if gesture && (failed || !delivered) {
+			self.stop_gestures();
+		}
+		if presentation && (failed || !delivered) {
+			self.presenter.close();
+		}
 		if (failed || !delivered)
 			&& let Some(key) = frame_key
 		{
@@ -1210,21 +1599,46 @@ impl Worker {
 	fn serve(mut self, rx: &flume::Receiver<QueuedRequest>, grace: Duration) {
 		let mut awake_until: Option<Instant> = None;
 		loop {
-			let next = match awake_until {
+			self.poll_gestures();
+			let wake = if self.gestures.active() {
+				let tick = Instant::now() + Duration::from_millis(100);
+				Some(awake_until.map_or(tick, |deadline| deadline.min(tick)))
+			} else {
+				awake_until
+			};
+			let next = match wake {
 				Some(deadline) => rx.recv_deadline(deadline),
 				None => rx.recv().map_err(|_| flume::RecvTimeoutError::Disconnected),
 			};
 			let QueuedRequest { request, token } = match next {
 				Ok(queued) => queued,
 				Err(flume::RecvTimeoutError::Timeout) => {
-					self.display_awake.expire();
-					awake_until = None;
+					if awake_until.is_some_and(|deadline| Instant::now() >= deadline) {
+						self.display_awake.expire();
+						awake_until = None;
+					}
 					continue;
 				},
 				Err(flume::RecvTimeoutError::Disconnected) => break,
 			};
 			let close = request.is_close();
+			if self.gestures.active()
+				&& (close || (request.is_mutation() && !matches!(&request, Request::Gesture { .. })))
+			{
+				self.stop_gestures();
+			}
 			let activity = request.is_activity() && self.hold_display_awake(&token);
+			if matches!(
+				&request,
+				Request::Capture { .. }
+					| Request::CaptureRegion { .. }
+					| Request::ScopedCapture { .. }
+					| Request::Observe { .. }
+			) {
+				// Keep the agent cursor out of screenshots where the platform
+				// cannot exclude it from capture.
+				self.cursor.conceal();
+			}
 			self.dispatch(request, &token);
 			if close {
 				break;
@@ -1233,11 +1647,17 @@ impl Worker {
 				awake_until = Some(Instant::now() + grace);
 			}
 		}
+		self.stop_gestures();
+		self.presenter.close();
+		self.viewer.clear();
 		self.display_awake.release();
 	}
 
 	fn execute(&mut self, request: &Request, token: &OperationToken) -> CoreResult<Response> {
 		if request.is_close() {
+			self.stop_gestures();
+			self.presenter.close();
+			self.viewer.clear();
 			// A backend that never started changed nothing.
 			return match &mut self.backend {
 				Ok(backend) => backend.close().map(|()| Response::Unit),
@@ -1245,6 +1665,11 @@ impl Worker {
 			};
 		}
 		token.check()?;
+		if self.viewer.active() && request.is_mutation() {
+			return Err(DesktopError::permission_denied(
+				"the bound remote viewer permits inspection only",
+			));
+		}
 		// Pointer and keyboard input on a desktop with no input route is refused
 		// before it waits for the input lease or resolves its target or frame. A
 		// backend that could not be built leaves the call to fail where it did.
@@ -1271,6 +1696,7 @@ impl Worker {
 			.filter(|reference| awaits_input || self.registry.has_row(reference))
 			.map(|_| macos::pin_entry_front());
 		self.row_read = None;
+		self.settle_before_read(request, token);
 		if let Some(reference) = request.reference() {
 			self.follow_row(reference);
 		}
@@ -1334,12 +1760,14 @@ impl Worker {
 		// A read cancelled while it ran is discarded, a menu read included.
 		// Input's result stands, since it may have gone out: a cancel arriving
 		// after it stops the next call instead.
+		self.sending = false;
 		let result = self.process(request, token).and_then(|response| {
 			if !request.is_mutation() || matches!(request, Request::MenuItems { .. }) {
 				token.check()?;
 			}
 			Ok(response)
 		});
+		let sent = std::mem::take(&mut self.sending) && input_settle::may_have_sent(&result);
 		if result.is_err()
 			&& let Some(target) = request.frame_target()
 		{
@@ -1365,6 +1793,9 @@ impl Worker {
 		#[cfg(not(any(target_os = "macos", test)))]
 		let relabelled = false;
 		drop(lease);
+		if sent {
+			self.note_sent(request);
+		}
 		let result = match (result, request.reference()) {
 			(Err(error), Some(reference)) => Err(self.name_match(reference, error, relabelled, token)),
 			(result, _) => result,
@@ -1372,6 +1803,98 @@ impl Worker {
 		// The follow's read of the window serves only this request.
 		self.row_read = None;
 		result
+	}
+
+	/// Before a read of a window, element or the desktop, waits once for
+	/// input this session sent there to settle ([`input_settle`]), so no
+	/// pixels or accessibility are read before it. Best effort: a cancel ends
+	/// the wait, and the read goes on however the wait ended.
+	fn settle_before_read(&mut self, request: &Request, token: &OperationToken) {
+		if self.sent.is_empty() {
+			return;
+		}
+		let (target, reference) = match request {
+			Request::Capture { target, .. }
+			| Request::Observe { target, .. }
+			| Request::ScopedCapture { target, .. }
+			| Request::CaptureRegion { target, .. }
+			| Request::AxSnapshot { target, .. }
+			| Request::AxQuery { target, .. }
+			| Request::AxDelta { target, .. }
+			| Request::AxElementAt { target, .. } => (target.clone(), None),
+			Request::AxFocused { .. } => (Target::Desktop, None),
+			Request::AxNode { reference, .. }
+			| Request::AxAttributes { reference, .. }
+			| Request::AxChildren { reference, .. }
+			| Request::AxParent { reference, .. } => match self.registry.target(reference) {
+				Ok(key) => (Target::parse(&key), Some(reference.as_str())),
+				Err(_) => return,
+			},
+			// Input, and reads that show no app's own UI (listings, menus, feeds,
+			// canvases), wait for nothing.
+			_ => return,
+		};
+		let (window, app) = self.input_scope(&target, reference);
+		let Some(settle) = self.sent.take_for(window.as_deref(), app) else {
+			return;
+		};
+		if let Ok(backend) = self.backend.as_mut() {
+			backend.settle_input(&settle, token);
+		}
+	}
+
+	/// Notes that `request`'s input may have gone out, so the next read of
+	/// its window or app first waits for it to settle.
+	fn note_sent(&mut self, request: &Request) {
+		let target = match (request, request.target(), request.reference()) {
+			(Request::RaiseWindow { id, .. }, ..) => Target::Window(id.clone()),
+			(_, Some(target), _) => target.clone(),
+			(_, None, Some(reference)) => self
+				.registry
+				.target(reference)
+				.map_or(Target::Desktop, |key| Target::parse(&key)),
+			(_, None, None) => Target::Desktop,
+		};
+		let (window, app) = self.input_scope(&target, request.reference());
+		self.sent.note(window, app, Instant::now());
+	}
+
+	/// The window and process that input to `target` goes to, or that a read
+	/// of it shows: element `reference`'s own process, else the window's.
+	/// Only macOS names the process; desktop and display targets name no
+	/// window.
+	#[cfg_attr(
+		not(target_os = "macos"),
+		allow(
+			clippy::unused_self,
+			clippy::needless_pass_by_ref_mut,
+			reason = "only macOS names the process"
+		)
+	)]
+	fn input_scope(
+		&mut self,
+		target: &Target,
+		reference: Option<&str>,
+	) -> (Option<String>, Option<u32>) {
+		let window = match target {
+			Target::Window(id) => Some(id.clone()),
+			Target::Desktop | Target::Display(_) => None,
+		};
+		#[cfg(target_os = "macos")]
+		let app = reference
+			.and_then(|reference| self.element_app(reference).ok().flatten())
+			.map(|(app, _)| app)
+			.or_else(|| {
+				let id = window.as_deref()?;
+				self.backend.as_mut().ok()?.window_app(id)
+			})
+			.and_then(|pid| u32::try_from(pid).ok());
+		#[cfg(not(target_os = "macos"))]
+		let app = {
+			let _ = reference;
+			None
+		};
+		(window, app)
 	}
 
 	/// Points `reference` at its element's place in the one rebuilt copy of
@@ -1658,15 +2181,60 @@ impl Worker {
 				*self.capabilities.lock() = Some(caps.clone());
 				Ok(Response::Capabilities(caps))
 			},
+			Request::Features { .. } => self.native_features().map(Response::Features),
+			Request::ScopedCapture { target, caps, expected, .. } => self
+				.capture_reviewed(target, caps, token, true, expected.as_ref())
+				.map(Response::Capture),
+			Request::FeedValidate { target, basis, .. } => self
+				.validate_feed(target, basis, token)
+				.map(|_| Response::Unit),
+			Request::FeedRead { target, basis, caps, .. } => self
+				.feed_read(target, basis, caps, token)
+				.map(Response::RawFrame),
+			Request::CanvasBasis { target, expected, .. } => self
+				.create_canvas_basis(target, expected)
+				.map(Response::CanvasBasis),
+			Request::Canvas { target, observation_id, command, .. } => {
+				let size = self.canvas_dimensions(target, observation_id)?;
+				self
+					.canvas_edit(target, observation_id, size, command)
+					.map(Response::Canvas)
+			},
+			Request::PresentCanvas { target, observation_id, canvas, preview, duration, .. } => {
+				self.present_canvas(target, observation_id, *canvas, *preview, *duration, token)?;
+				Ok(Response::Unit)
+			},
+			Request::DismissCanvas { .. } => {
+				self.presenter.close();
+				Ok(Response::Unit)
+			},
+			Request::AxDelta { target, baseline, options, .. } => self
+				.snapshot_delta(target, baseline.as_deref(), options)
+				.map(Response::AxDelta),
+			Request::Viewer { op, .. } => self.viewer_dispatch(op, token),
+			Request::Gesture { target, observation, step, .. } => {
+				self.deny_viewer_target(target)?;
+				self.sending = true;
+				self
+					.gesture(target, observation, step, token)
+					.map(Response::Gesture)
+			},
+			Request::Paste { target, observation, reference, format, content, .. } => {
+				self.deny_viewer_target(target)?;
+				self.sending = true;
+				self
+					.paste(target, observation, reference, format, content, token)
+					.map(Response::Paste)
+			},
 			Request::ListDisplays { .. } => Ok(Response::Displays(self.backend()?.displays()?)),
-			Request::ListWindows { .. } => Ok(Response::Windows(self.backend()?.windows()?)),
+			Request::ListWindows { .. } => Ok(Response::Windows(self.windows()?)),
 			Request::Capture { target, caps, .. } => {
 				Ok(Response::Capture(self.capture_full(target, caps, token)?))
 			},
 			Request::Observe { target, caps, options, .. } => {
 				let capture = self.capture_full(target, caps, token)?;
 				token.check()?;
-				let accessibility = self.snapshot(target, options)?;
+				let accessibility = self.observation_snapshot(target, options)?;
 				Ok(Response::Observation(DesktopObservation { capture, accessibility }))
 			},
 			Request::ListApplications { options, .. } => {
@@ -1675,12 +2243,18 @@ impl Worker {
 			Request::OpenApplication { id, options, .. } => {
 				Ok(Response::OpenedApplication(applications::open(id, options.clone())?))
 			},
-			Request::MenuItems { target, path, .. } => {
+			Request::MenuItems { target, path, tree_limit, .. } => {
 				let window = self.explicit_window(target)?;
-				Ok(Response::MenuItems(self.backend()?.menu_items(&window, path)?))
+				let backend = self.backend()?;
+				let items = match tree_limit {
+					Some(limit) => backend.menu_tree(&window, path, *limit)?,
+					None => backend.menu_items(&window, path)?,
+				};
+				Ok(Response::MenuItems(items))
 			},
 			Request::MenuSelect { target, path, .. } => {
 				let window = self.explicit_window(target)?;
+				self.sending = true;
 				self.backend()?.menu_select(&window, path, token)?;
 				Ok(Response::Unit)
 			},
@@ -1696,6 +2270,7 @@ impl Worker {
 			},
 			Request::HoldKeys { target, keys, duration, takeover, .. } => {
 				self.validate_keyboard_target(target)?;
+				self.sending = true;
 				self
 					.backend()?
 					.hold_keys(target, keys, *duration, takeover.mode(), token)?;
@@ -1707,7 +2282,7 @@ impl Worker {
 				if !keys.is_empty() {
 					self.validate_keyboard_target(target)?;
 				}
-				let (x, y, frame) = self.map_point(target, *x, *y)?;
+				let (x, y, frame, scope) = self.map_point(target, *x, *y)?;
 				let event = PointerEvent::Hold {
 					x,
 					y,
@@ -1715,25 +2290,62 @@ impl Worker {
 					keys: keys.clone(),
 					duration: *duration,
 				};
+				self.cursor.lead((x, y), scope, token);
+				let _pressed = self.cursor.press();
 				let mode = takeover.mode();
+				self.sending = true;
 				let backend = self.backend()?;
 				refuse_menu_press(backend.as_mut(), *refuse_menu, mode, target, &event)?;
 				backend.pointer(target, event, &frame, mode, token)?;
 				Ok(Response::Input(control::take_focus_return()))
 			},
 			Request::CaptureRegion { target, region, caps, .. } => {
-				let (base, _) = self.validated_frame(target)?;
+				let base = self.frame(target)?;
+				let owner = if let Some(stamp) = &base.observation {
+					self.require_pixel_observation(target, &stamp.id)?.1
+				} else {
+					self.validated_frame(target)?.1
+				};
 				base.validate_region(region)?;
 				let selector = base.capture_selector();
 				token.check()?;
-				let locked_before = self.backend()?.screen_state(None).locked;
+				let locked_before = self.backend()?.screen_state(selector.as_ref()).locked;
 				let covered_before = self.window_covered(target)?;
-				let (image, fresh) =
-					self
-						.backend()?
-						.capture(target, &CaptureCaps::default(), selector.as_ref())?;
-				let screen_locked = locked_before || self.backend()?.screen_state(None).locked;
+				let (image, fresh, acquired) = {
+					let _capture = presenter::raw_capture_guard(
+						target,
+						self.backend()?.display_capture_excludes_overlay(),
+					)?;
+					if base.observation.is_some() {
+						self.backend()?.capture_scoped(
+							target,
+							&CaptureCaps::default(),
+							Some(&base),
+							owner.as_ref(),
+							&|| token.check(),
+						)?
+					} else {
+						let (image, fresh) =
+							self
+								.backend()?
+								.capture(target, &CaptureCaps::default(), selector.as_ref())?;
+						let acquired = fresh
+							.source_acquired
+							.unwrap_or_else(observation::Acquisition::now);
+						(image, fresh, acquired)
+					}
+				};
+				let screen_locked =
+					locked_before || self.backend()?.screen_state(selector.as_ref()).locked;
 				let covered = covered_before || self.window_covered(target)?;
+				if let Some(stamp) = &base.observation {
+					if screen_locked || covered || !base.same_scope(&fresh) {
+						return Err(DesktopError::invalid_coordinate_frame(
+							"zoom source changed during acquisition",
+						));
+					}
+					self.require_pixel_observation(target, &stamp.id)?;
+				}
 				let layout = self.backend()?.displays().map_err(|error| {
 					DesktopError::invalid_coordinate_frame(format!(
 						"could not validate captured display layout: {error}"
@@ -1751,7 +2363,18 @@ impl Worker {
 				let png = encode_png(image)?;
 				let capabilities = self.backend()?.capabilities();
 				*self.capabilities.lock() = Some(capabilities.clone());
+				let (observation_id, observation_owner) = observation_metadata(&base);
+				let window_isolated = if matches!(target, Target::Window(_)) {
+					Some(observation_id.is_some() || self.backend()?.legacy_window_isolated())
+				} else {
+					None
+				};
 				Ok(Response::Capture(DesktopCapture {
+					observation_id,
+					observation_owner,
+					acquired_ms: acquired.millis(),
+					timestamp_kind: acquired.kind().to_owned(),
+					window_isolated,
 					data: Uint8Array::from(png),
 					width,
 					height,
@@ -1772,7 +2395,10 @@ impl Worker {
 				if options.modifiers != backend::Modifiers::default() {
 					self.validate_keyboard_target(target)?;
 				}
-				let (x, y, frame) = self.map_point(target, *x, *y)?;
+				let (x, y, frame, scope) = self.map_point(target, *x, *y)?;
+				self.cursor.lead((x, y), scope, token);
+				self.cursor.click(options.count);
+				self.sending = true;
 				options.click(
 					self.backend()?.as_mut(),
 					target,
@@ -1789,7 +2415,9 @@ impl Worker {
 				Ok(Response::Input(control::take_focus_return()))
 			},
 			Request::MoveMouse { target, x, y, takeover, .. } => {
-				let (x, y, frame) = self.map_point(target, *x, *y)?;
+				let (x, y, frame, scope) = self.map_point(target, *x, *y)?;
+				self.cursor.lead((x, y), scope, token);
+				self.sending = true;
 				self.backend()?.pointer(
 					target,
 					PointerEvent::Move { x, y },
@@ -1808,6 +2436,13 @@ impl Worker {
 					.iter()
 					.map(|(x, y)| frame.map_point(*x, *y, current.as_ref()))
 					.collect::<CoreResult<Vec<_>>>()?;
+				let scope = current
+					.as_ref()
+					.map_or(cursor::Scope::Display, cursor::Scope::window);
+				if let Some(&first) = mapped.first() {
+					self.cursor.lead(first, scope, token);
+				}
+				let end = mapped.last().copied();
 				let event = PointerEvent::Drag {
 					path:      mapped,
 					button:    options.button,
@@ -1815,17 +2450,23 @@ impl Worker {
 					keys:      options.keys.clone(),
 				};
 				let mode = options.mode();
-				let backend = self.backend()?;
+				self.sending = true;
+				let backend = self.backend.as_mut().map_err(|error| error.clone())?;
 				// The selection comes first: it reads the front app before any
 				// probe of the target, so a target the user brings forward while
 				// the menu preflight's probes block is not taken as their front
 				// app. A press on text opens no menu; any other drag still meets
 				// the preflight before it is posted.
 				if let Some(selection) = backend.drag_selection(target, &event, mode, token)? {
+					if let Some(end) = end {
+						self.cursor.track(end, scope);
+					}
 					return Ok(Response::TextSelection(selection));
 				}
 				refuse_menu_press(backend.as_mut(), options.refuse_menu, mode, target, &event)?;
-				backend.pointer(target, event, &frame, mode, token)?;
+				self
+					.cursor
+					.around_pointer(token, || backend.pointer(target, event, &frame, mode, token))?;
 				Ok(Response::Dragged {
 					note:         control::take_drag_note(),
 					focus_return: control::take_focus_return(),
@@ -1835,7 +2476,9 @@ impl Worker {
 				if !dx.is_finite() || !dy.is_finite() {
 					return Err(DesktopError::input_failed("scroll deltas must be finite"));
 				}
-				let (x, y, frame) = self.map_point(target, *x, *y)?;
+				let (x, y, frame, scope) = self.map_point(target, *x, *y)?;
+				self.cursor.lead((x, y), scope, token);
+				self.sending = true;
 				self.backend()?.pointer(
 					target,
 					PointerEvent::Scroll { x, y, dx: *dx, dy: *dy },
@@ -1847,6 +2490,7 @@ impl Worker {
 			},
 			Request::TypeText { target, text, takeover, .. } => {
 				self.validate_keyboard_target(target)?;
+				self.sending = true;
 				control::take_text_unconfirmed();
 				self
 					.backend()?
@@ -1855,12 +2499,14 @@ impl Worker {
 			},
 			Request::KeyChord { target, keys, takeover, .. } => {
 				self.validate_keyboard_target(target)?;
+				self.sending = true;
 				self
 					.backend()?
 					.key_chord(target, keys, takeover.mode(), token)?;
 				Ok(Response::Input(control::take_focus_return()))
 			},
 			Request::RaiseWindow { id, .. } => {
+				self.sending = true;
 				self.backend()?.raise_window(id, token)?;
 				Ok(Response::Unit)
 			},
@@ -1875,7 +2521,7 @@ impl Worker {
 					.map_err(|error| error.clone())?
 					.ax()
 					.ok_or_else(DesktopError::ax_unsupported)?;
-				Ok(Response::Nodes(ax::query(ax, registry, &window, query)?))
+				Ok(Response::Found(ax::query(ax, registry, &window, query)?))
 			},
 			Request::AxElementAt { target, x, y, .. } => {
 				let (backend, registry) = (&mut self.backend, &mut self.registry);
@@ -1958,6 +2604,7 @@ impl Worker {
 			},
 			Request::AxPerform { reference, action, menu, .. } => {
 				let h = self.registry.resolve(reference)?;
+				self.sending = true;
 				let performed = match menu {
 					Some(path) => self.ax()?.perform_menu(&h, action, path),
 					None if action.eq_ignore_ascii_case("press") => ax::ax_press(self.ax()?, &h),
@@ -1972,26 +2619,32 @@ impl Worker {
 			},
 			Request::AxSetValue { reference, value, .. } => {
 				let h = self.registry.resolve(reference)?;
+				self.sending = true;
 				self.ax()?.set_value(&h, value)?;
 				Ok(Response::Unit)
 			},
 			Request::AxSelectText { reference, request, .. } => {
 				let h = self.registry.resolve(reference)?;
+				self.sending = true;
 				Ok(Response::TextSelection(self.ax()?.select_text(&h, request)?))
 			},
 			Request::AxFocus { reference, .. } => {
 				let h = self.registry.resolve(reference)?;
+				self.sending = true;
 				self.ax()?.focus(&h)?;
 				Ok(Response::Unit)
 			},
 			Request::AxClick { reference, options, .. } => {
 				let h = self.registry.resolve(reference)?;
 				let click = options.click_options();
+				self.sending = true;
 				// The backend reads the bounds, after the front app on macOS; the
-				// error names the ref here, where it is known.
+				// error names the ref here, where it is known. The agent cursor
+				// glides to the point it resolves before the press goes out.
+				let backend = self.backend.as_mut().map_err(|error| error.clone())?;
 				self
-					.backend()?
-					.element_click(&h, &click, token)
+					.cursor
+					.around_pointer(token, || backend.element_click(&h, &click, token))
 					.map_err(|error| {
 						if error.message == backend::NO_CLICKABLE_BOUNDS {
 							DesktopError::ax_failed(format!("{reference} has no clickable bounds"))
@@ -2003,6 +2656,7 @@ impl Worker {
 			},
 			Request::AxInput { reference, input, takeover, .. } => {
 				let h = self.registry.resolve(reference)?;
+				self.sending = true;
 				let mode = takeover.mode();
 				control::take_text_unconfirmed();
 				match self.backend()?.element_input(&h, input, mode, token)? {
@@ -2140,6 +2794,8 @@ struct Lifecycle {
 	closed: bool,
 }
 struct SessionCore {
+	viewer_grant:      Arc<viewer::ViewerGrant>,
+	system_audio:      omp_voice::loopback::Recorder,
 	selector:          DisplaySelector,
 	lifecycle:         Mutex<Lifecycle>,
 	capabilities:      Arc<Mutex<Option<DesktopCapabilities>>>,
@@ -2149,6 +2805,9 @@ struct SessionCore {
 	cancellation:      CancellationSource,
 	/// How long `call` waits for the worker's reply before giving up.
 	operation_timeout: Duration,
+	/// Whether the worker shows the agent cursor (the `agentCursor` option).
+	agent_cursor:      std::sync::atomic::AtomicBool,
+	cursor_state:      Arc<cursor::Shared>,
 }
 impl SessionCore {
 	fn new(
@@ -2166,6 +2825,8 @@ impl SessionCore {
 		operation_timeout: Duration,
 	) -> Arc<Self> {
 		Arc::new(Self {
+			viewer_grant: Arc::default(),
+			system_audio: Default::default(),
 			selector,
 			lifecycle: Mutex::new(Lifecycle {
 				tx:     None,
@@ -2178,6 +2839,8 @@ impl SessionCore {
 			in_flight: AtomicUsize::new(0),
 			cancellation: CancellationSource::counting_escapes(escape_stops, agent),
 			operation_timeout,
+			agent_cursor: std::sync::atomic::AtomicBool::new(true),
+			cursor_state: Arc::default(),
 		})
 	}
 
@@ -2194,10 +2857,14 @@ impl SessionCore {
 		let selector = self.selector.clone();
 		let caps = Arc::clone(&self.capabilities);
 		let display_awake = Arc::clone(&self.display_awake);
+		let cursor = cursor::AgentCursor::new(
+			self.agent_cursor.load(Ordering::Acquire),
+			Arc::clone(&self.cursor_state),
+		);
 		let join = thread::Builder::new()
 			.name("omp-desktop-session".into())
 			.spawn(move || {
-				Worker::new(selector, caps, display_awake).serve(&rx, DISPLAY_AWAKE_GRACE);
+				Worker::new(selector, caps, display_awake, cursor).serve(&rx, DISPLAY_AWAKE_GRACE);
 				let _ = done_tx.send(());
 			})
 			.map_err(|e| {
@@ -2276,6 +2943,7 @@ impl SessionCore {
 		// cancel and starts behind it, holding the display past this release.
 		let mut lifecycle = self.lifecycle.lock();
 		lifecycle.closed = true;
+		self.viewer_grant.clear();
 		self.display_awake.cancel_and_release(&self.cancellation);
 		let Some(tx) = lifecycle.tx.take() else {
 			return Ok(());
@@ -2356,6 +3024,7 @@ impl Drop for DesktopSession {
 	fn drop(&mut self) {
 		// A running async task can retain SessionCore after its JS wrapper dies.
 		// Cancel that work now rather than waiting for the last Arc to disappear.
+		self.core.viewer_grant.clear();
 		self.core.cancellation.cancel();
 	}
 }
@@ -2366,9 +3035,11 @@ impl DesktopSession {
 		let options = options.unwrap_or_default();
 		let escape_stops = control::escape_stop_counter(options.escape_stop_key.as_deref());
 		let agent = options.agent_id.map(Arc::from);
-		Ok(Self {
-			core: SessionCore::new(DisplaySelector::parse(options.display), escape_stops, agent),
-		})
+		let core = SessionCore::new(DisplaySelector::parse(options.display), escape_stops, agent);
+		core
+			.agent_cursor
+			.store(options.agent_cursor != Some(false), Ordering::Release);
+		Ok(Self { core })
 	}
 
 	/// Asks the worker when it is idle, so permissions are read live. While
@@ -2525,19 +3196,40 @@ impl DesktopSession {
 		target: String,
 		path: Option<Vec<String>>,
 	) -> Result<task::Promise<Vec<DesktopMenuItem>>> {
+		Ok(self.read_menu(target, path.unwrap_or_default(), None))
+	}
+
+	/// Lists exposed menu descendants in one window context on macOS.
+	#[napi]
+	pub fn menu_tree(
+		&self,
+		target: String,
+		path: Vec<String>,
+		limit: u32,
+	) -> Result<task::Promise<Vec<DesktopMenuItem>>> {
+		Ok(self.read_menu(target, path, Some(limit)))
+	}
+
+	fn read_menu(
+		&self,
+		target: String,
+		path: Vec<String>,
+		tree_limit: Option<u32>,
+	) -> task::Promise<Vec<DesktopMenuItem>> {
 		let c = Arc::clone(&self.core);
 		let token = c.cancellation.token();
-		Ok(task::blocking("desktop.menuItems", (), move |_| {
+		task::blocking("desktop.menuItems", (), move |_| {
 			match c.call(token, |reply| Request::MenuItems {
 				target: Target::parse(&target),
-				path: path.unwrap_or_default(),
+				path,
+				tree_limit,
 				reply,
 			})? {
 				Response::MenuItems(value) => Ok(value),
 				_ => Err(DesktopError::internal("unexpected response")),
 			}
 			.map_err(Into::into)
-		}))
+		})
 	}
 
 	#[napi]
@@ -2625,6 +3317,7 @@ impl DesktopSession {
 
 	#[napi]
 	pub fn release_control(&self) {
+		self.core.viewer_grant.clear();
 		self.core.cancellation.release_control();
 	}
 
@@ -2636,6 +3329,7 @@ impl DesktopSession {
 	/// Retire queued work from a completed helper without revoking task control.
 	#[napi]
 	pub fn retire(&self) {
+		self.core.viewer_grant.clear();
 		self.core.cancellation.retire();
 	}
 
@@ -2649,6 +3343,17 @@ impl DesktopSession {
 			.ok()
 			.and_then(|remaining| Instant::now().checked_add(remaining));
 		self.core.cancellation.set_deadline(deadline);
+	}
+
+	/// Draw the agent cursor in the dark or light face and palette `palette`
+	/// (0 is Main's Pass; see `agentCursorArt`) from the next frame on.
+	#[napi]
+	pub fn set_agent_cursor_appearance(&self, dark: bool, palette: u32) -> Result<()> {
+		let appearance = cursor::Appearance::new(dark, palette).ok_or_else(|| {
+			napi::Error::from_reason(format!("unknown agent cursor palette {palette}"))
+		})?;
+		*self.core.cursor_state.appearance.lock() = appearance;
+		Ok(())
 	}
 
 	#[napi]
@@ -2865,12 +3570,22 @@ impl DesktopSession {
 		}))
 	}
 
+	/// Elements of `target` matching `query`, with whether the search read the
+	/// whole window (an empty result is proof of absence only when complete).
 	#[napi]
-	pub fn ax_query(&self, target: String, query: AxQuery) -> Result<task::Promise<Vec<AxNode>>> {
-		Ok(self.nodes("desktop.axQuery", move |reply| Request::AxQuery {
-			target: Target::parse(&target),
-			query,
-			reply,
+	pub fn ax_find(&self, target: String, query: AxQuery) -> Result<task::Promise<AxFindResult>> {
+		let c = Arc::clone(&self.core);
+		let token = c.cancellation.token();
+		Ok(task::blocking("desktop.axFind", (), move |_| {
+			match c.call(token, |reply| Request::AxQuery {
+				target: Target::parse(&target),
+				query,
+				reply,
+			})? {
+				Response::Found(v) => Ok(v),
+				_ => Err(DesktopError::internal("unexpected response")),
+			}
+			.map_err(Into::into)
 		}))
 	}
 
@@ -3051,6 +3766,7 @@ impl DesktopSession {
 	/// operations may proceed.
 	#[napi]
 	pub fn cancel(&self) {
+		self.core.viewer_grant.clear();
 		self.core.cancellation.cancel();
 	}
 
@@ -3242,6 +3958,7 @@ mod capture_tests {
 		layout:                 Arc<Mutex<Vec<DesktopDisplay>>>,
 		active_display:         Arc<Mutex<String>>,
 		captures:               Arc<Mutex<u8>>,
+		no_capture:             bool,
 		window_queries:         Arc<Mutex<u32>>,
 		/// `window_queries` as each `element_input` began.
 		queries_at_input:       Arc<Mutex<Vec<u32>>>,
@@ -3289,6 +4006,11 @@ mod capture_tests {
 		covered:                bool,
 		/// What the backend fails to undo when the session closes.
 		close_error:            Option<DesktopError>,
+		/// Each wait for input to settle a read asked for, with the number of
+		/// captures taken before it.
+		settles:                Arc<Mutex<Vec<(input_settle::InputSettle, u8)>>>,
+		/// What a pointer call fails with once its input went out.
+		pointer_error:          Arc<Mutex<Option<DesktopError>>>,
 	}
 
 	impl FakeWaylandBackend {
@@ -3327,6 +4049,7 @@ mod capture_tests {
 				title,
 				value,
 				description: None,
+				url: None,
 				enabled: true,
 				focused: false,
 				bounds: (!self.no_bounds).then_some(AxBounds {
@@ -3337,7 +4060,7 @@ mod capture_tests {
 				}),
 				actions: Vec::new(),
 				child_count: 0,
-				selected: false,
+				selected: None,
 				role_name: None,
 				unread_children: 0,
 			})
@@ -3381,6 +4104,7 @@ mod capture_tests {
 				}])),
 				active_display: Arc::new(Mutex::new("screen-1".to_string())),
 				captures: Arc::new(Mutex::new(0)),
+				no_capture: false,
 				window_queries: Arc::new(Mutex::new(0)),
 				queries_at_input: Arc::new(Mutex::new(Vec::new())),
 				no_bounds: false,
@@ -3404,6 +4128,8 @@ mod capture_tests {
 				grow_on_capture: 0,
 				covered: false,
 				close_error: None,
+				settles: Arc::new(Mutex::new(Vec::new())),
+				pointer_error: Arc::new(Mutex::new(None)),
 			}
 		}
 	}
@@ -3605,6 +4331,14 @@ mod capture_tests {
 	}
 
 	impl Backend for FakeWaylandBackend {
+		fn window_capture_isolated(&self) -> bool {
+			true
+		}
+
+		fn legacy_window_isolated(&self) -> bool {
+			true
+		}
+
 		fn capabilities(&mut self) -> DesktopCapabilities {
 			let source = self.cancel_on_capabilities.lock().take();
 			if let Some(source) = source {
@@ -3614,7 +4348,8 @@ mod capture_tests {
 			DesktopCapabilities {
 				backend: "wayland".to_string(),
 				display_server: Some("wayland".to_string()),
-				capture: true,
+				capture: !self.no_capture,
+				ax: true,
 				screen_locked: screen.locked,
 				display_asleep: screen.display_asleep,
 				..DesktopCapabilities::unavailable()
@@ -3712,6 +4447,9 @@ mod capture_tests {
 			selector: Option<&DisplaySelector>,
 		) -> CoreResult<(RgbaImage, FrameGeometry)> {
 			*self.captures.lock() += 1;
+			if self.no_capture {
+				return Err(DesktopError::permission_denied("test backend cannot capture"));
+			}
 			let generation = *self.captures.lock();
 			match target {
 				Target::Window(id) if id == &self.window.id => {
@@ -3751,14 +4489,27 @@ mod capture_tests {
 		fn pointer(
 			&mut self,
 			target: &Target,
-			_: PointerEvent,
+			event: PointerEvent,
 			_: &FrameGeometry,
 			mode: DeliveryMode,
 			_: &OperationToken,
 		) -> CoreResult<()> {
 			self.clicks.lock().push(target.key().to_string());
 			self.modes.lock().push(mode);
-			Ok(())
+			let error = self.pointer_error.lock().clone();
+			if let PointerEvent::Drag { path, .. } = event {
+				let mut points = path.into_iter();
+				if error.is_some() {
+					points.next_back(); // Fail before the final move.
+				}
+				if let Some(first) = points.next() {
+					let held = cursor::begin_drag(first);
+					for at in points {
+						held.dragged(at);
+					}
+				}
+			}
+			error.map_or(Ok(()), Err)
 		}
 
 		fn drag_selection(
@@ -3907,6 +4658,13 @@ mod capture_tests {
 		fn ax(&mut self) -> Option<&mut dyn AxBackend> {
 			Some(self)
 		}
+
+		fn settle_input(&mut self, settle: &input_settle::InputSettle, _: &OperationToken) {
+			self
+				.settles
+				.lock()
+				.push((settle.clone(), *self.captures.lock()));
+		}
 	}
 
 	/// A worker that holds the ownership test lock for its test: input it is
@@ -3942,12 +4700,20 @@ mod capture_tests {
 	/// so they must not wait for the ownership tests.
 	fn unlocked_worker(backend: impl Backend + 'static) -> Worker {
 		Worker {
+			canvases: Default::default(),
+			presenter: Default::default(),
+			cursor: Default::default(),
+			gestures: Default::default(),
+			viewer: Default::default(),
+			ax_delta: None,
 			backend: Ok(Box::new(backend)),
 			registry: AxRegistry::default(),
 			row_read: None,
 			frames: HashMap::new(),
 			capabilities: Arc::default(),
 			display_awake: Arc::default(),
+			sent: input_settle::SentInputs::default(),
+			sending: false,
 			#[cfg(target_os = "macos")]
 			listener: control::intervention::Listener::simulated(),
 			#[cfg(target_os = "macos")]
@@ -4696,6 +5462,34 @@ mod capture_tests {
 	}
 
 	#[test]
+	fn ax_click_glides_the_agent_cursor_to_the_resolved_element_before_the_press() {
+		let backend = overlapping_backend();
+		let clicks = Arc::clone(&backend.clicks);
+		let mut worker = worker_with(backend);
+		let (cursor, shown) = cursor::recording();
+		worker.cursor = cursor;
+		let started = Instant::now();
+		click_reference(&mut worker, "desktop").expect("element click");
+		let waited = started.elapsed();
+		// The first appearance fades in for 120 ms before the press goes out,
+		// and never longer than the 200 ms lead cap (plus scheduling slack).
+		assert!(waited >= Duration::from_millis(100), "press waited for the cursor: {waited:?}");
+		assert!(waited < Duration::from_millis(600), "bounded: {waited:?}");
+		assert_eq!(*clicks.lock(), [WAYLAND_ID]);
+		thread::sleep(Duration::from_millis(40));
+		{
+			let shown = shown.lock();
+			// The fake element's bounds are (10, 10, 20, 20): its center.
+			assert!(shown.iter().all(|&(at, _)| at == (20.0, 20.0)), "{shown:?}");
+			assert!(shown.iter().any(|&(_, ripple)| ripple), "the click pulses");
+		}
+		shown.lock().clear();
+		click_reference(&mut worker, "unrelated-overlay").expect("second element click");
+		thread::sleep(Duration::from_millis(40));
+		assert!(!shown.lock().is_empty(), "the session keeps its cursor after an element click");
+	}
+
+	#[test]
 	fn ax_click_never_retargets_a_closed_owner_to_an_overlapping_window() {
 		let mut backend = overlapping_backend();
 		backend.window_present = false;
@@ -5363,8 +6157,12 @@ mod capture_tests {
 		let mut worker = worker_with(backend);
 		control::grant_for_test(&source);
 		let target = Target::Window(WAYLAND_ID.to_string());
-		call(&mut worker, |reply| Request::MenuItems { target, path: Vec::new(), reply }, &source)
-			.unwrap();
+		call(
+			&mut worker,
+			|reply| Request::MenuItems { target, path: Vec::new(), tree_limit: None, reply },
+			&source,
+		)
+		.unwrap();
 		assert!(!free.load(Ordering::SeqCst), "the menu read ran without the input lease");
 	}
 
@@ -5377,7 +6175,7 @@ mod capture_tests {
 		let mut worker = worker_with(backend);
 		control::grant_for_test(&source);
 		let target = Target::Window(WAYLAND_ID.to_string());
-		let read = |reply| Request::MenuItems { target, path: Vec::new(), reply };
+		let read = |reply| Request::MenuItems { target, path: Vec::new(), tree_limit: None, reply };
 		let error = call(&mut worker, read, &source)
 			.err()
 			.map(|error| error.code);
@@ -5766,6 +6564,217 @@ mod capture_tests {
 		assert_eq!(core.in_flight.load(Ordering::Acquire), 0);
 	}
 
+	fn reviewed_owner(w: &DesktopWindow) -> DesktopObservationOwner {
+		DesktopObservationOwner {
+			window_id: w.id.clone(),
+			pid:       w.pid.unwrap(),
+			app:       w.app.clone(),
+			title:     w.title.clone(),
+		}
+	}
+
+	fn bind_canvas(
+		worker: &mut Worker,
+		target: &Target,
+		expected: &DesktopObservationOwner,
+	) -> CoreResult<DesktopCanvasBasis> {
+		let (reply, read) = flume::bounded(1);
+		worker.dispatch(
+			Request::CanvasBasis { target: target.clone(), expected: expected.clone(), reply },
+			&CancellationSource::default().token(),
+		);
+		let Response::CanvasBasis(basis) = read.recv().unwrap()? else {
+			panic!("expected basis")
+		};
+		Ok(basis)
+	}
+
+	fn scene(
+		worker: &mut Worker,
+		target: &Target,
+		id: &str,
+		command: serde_json::Value,
+	) -> CoreResult<DesktopCanvasResult> {
+		let response = call(
+			worker,
+			|reply| Request::Canvas {
+				target: target.clone(),
+				observation_id: id.to_owned(),
+				command: serde_json::from_value(command).unwrap(),
+				reply,
+			},
+			&CancellationSource::default(),
+		)?;
+		let Response::Canvas(result) = response else {
+			panic!("expected scene result")
+		};
+		Ok(result)
+	}
+
+	#[test]
+	fn private_canvas_renders_without_capture_or_an_input_frame() {
+		use serde_json::json;
+		let backend = FakeWaylandBackend { no_capture: true, ..FakeWaylandBackend::new() };
+		let owner = reviewed_owner(&backend.window);
+		let target = Target::Window(owner.window_id.clone());
+		let size = (backend.window.width, backend.window.height);
+		let captures = Arc::clone(&backend.captures);
+		let probe = Arc::clone(&backend.cancel_on_capabilities);
+		*probe.lock() = Some(CancellationSource::default());
+		let mut worker = unlocked_worker(backend);
+		let basis = bind_canvas(&mut worker, &target, &owner).unwrap();
+		assert_eq!((basis.width, basis.height), size);
+		assert!(bind_canvas(&mut worker, &Target::Desktop, &owner).is_err());
+		let wrong = DesktopObservationOwner { pid: owner.pid + 1, ..owner.clone() };
+		assert!(bind_canvas(&mut worker, &target, &wrong).is_err());
+		let id = &basis.basis_id;
+		let canvas = scene(&mut worker, &target, id, json!({"op":"create"}))
+			.unwrap()
+			.ids[0];
+		scene(
+			&mut worker,
+			&target,
+			id,
+			json!({"op":"add","canvas":canvas,"mark":{
+				"kind":"fill","x":1,"y":1,"width":3,"height":3,"color":[250,10,20,255]
+			}}),
+		)
+		.unwrap();
+		let pixels =
+			scene(&mut worker, &target, id, json!({"op":"render","canvas":canvas,"format":"rgba"}))
+				.unwrap()
+				.pixels
+				.unwrap();
+		assert_eq!(&pixels[..4], &[0; 4]);
+		let offset = 4 * (size.0 as usize + 2);
+		assert_eq!(&pixels[offset..offset + 4], &[250, 10, 20, 255]);
+		assert!(worker.require_pixel_observation(&target, id).is_err());
+		assert!(worker.frame(&target).is_err());
+		assert_eq!(*captures.lock(), 0);
+		assert!(probe.lock().is_some(), "annotation must not probe capture permissions");
+	}
+
+	#[test]
+	fn canvas_basis_cannot_revive_after_observed_window_drift() {
+		let backend = FakeWaylandBackend::new();
+		let w = backend.window.clone();
+		let owner = reviewed_owner(&w);
+		let target = Target::Window(w.id.clone());
+		let mut worker = unlocked_worker(backend);
+		for (changed, read_roster) in [
+			(DesktopWindow { x: w.x + 1, ..w.clone() }, true),
+			(DesktopWindow { height: w.height + 1, ..w.clone() }, false),
+			(DesktopWindow { pid: Some(owner.pid + 1), ..w }, false),
+		] {
+			let basis = bind_canvas(&mut worker, &target, &owner).unwrap();
+			let id = basis.basis_id.as_str();
+			assert!(
+				worker
+					.canvas_dimensions(&Target::Window("another".into()), id)
+					.is_err()
+			);
+			worker.backend =
+				Ok(Box::new(FakeWaylandBackend { window: changed, ..FakeWaylandBackend::new() }));
+			if read_roster {
+				worker.windows().unwrap();
+			} else {
+				assert!(worker.canvas_presentation_frame(&target, id).is_err());
+			}
+			worker.backend = Ok(Box::new(FakeWaylandBackend::new()));
+			assert!(worker.canvas_dimensions(&target, id).is_err());
+		}
+	}
+
+	#[test]
+	fn a_retitled_window_keeps_its_canvas_basis() {
+		let backend = FakeWaylandBackend::new();
+		let w = backend.window.clone();
+		let owner = reviewed_owner(&w);
+		let target = Target::Window(w.id.clone());
+		let mut worker = unlocked_worker(backend);
+		let basis = bind_canvas(&mut worker, &target, &owner).unwrap();
+		let retitled = DesktopWindow { title: "⠙ working".into(), ..w };
+		worker.backend =
+			Ok(Box::new(FakeWaylandBackend { window: retitled, ..FakeWaylandBackend::new() }));
+		worker.windows().unwrap();
+		assert!(worker.canvas_dimensions(&target, &basis.basis_id).is_ok());
+		// The pre-rename descriptor still names this window.
+		assert!(bind_canvas(&mut worker, &target, &owner).is_ok());
+	}
+
+	#[test]
+	fn observation_and_window_basis_keep_separate_canvas_generations() {
+		use serde_json::json;
+		let backend = FakeWaylandBackend::new();
+		let owner = reviewed_owner(&backend.window);
+		let target = Target::Window(owner.window_id.clone());
+		let mut worker = worker_with(backend);
+		let token = CancellationSource::default().token();
+		let basis = bind_canvas(&mut worker, &target, &owner).unwrap().basis_id;
+		let local = scene(&mut worker, &target, &basis, json!({"op":"create"}))
+			.unwrap()
+			.ids[0];
+		let capture = worker
+			.capture_full(&target, &CaptureCaps { max_width: Some(16), max_height: None }, &token)
+			.unwrap();
+		let obs = capture.observation_id.unwrap();
+		let pixel = scene(&mut worker, &target, &obs, json!({"op":"create"}))
+			.unwrap()
+			.ids[0];
+		assert!(worker.require_observation(&target, &basis).is_err());
+		let listed = scene(&mut worker, &target, &basis, json!({"op":"list"})).unwrap();
+		assert_eq!(listed.canvases[0].id, local);
+		// Re-querying the same coordinate space must not retire its scenes.
+		let (reply, rx) = flume::bounded(1);
+		drop(rx);
+		worker.dispatch(
+			Request::CanvasBasis { target: target.clone(), expected: owner.clone(), reply },
+			&token,
+		);
+		assert!(scene(&mut worker, &target, &basis, json!({"op":"clear","canvas":local})).is_ok());
+		let next = bind_canvas(&mut worker, &target, &owner).unwrap().basis_id;
+		assert_eq!(next, basis);
+		assert!(scene(&mut worker, &target, &next, json!({"op":"clear","canvas":local})).is_ok());
+		let listed = scene(&mut worker, &target, &obs, json!({"op":"list"})).unwrap();
+		assert_eq!(listed.canvases[0].id, pixel);
+	}
+
+	#[test]
+	fn scoped_capture_refuses_unreviewed_window_before_acquiring_pixels() {
+		let backend = FakeWaylandBackend::new();
+		let captures = Arc::clone(&backend.captures);
+		let w = &backend.window;
+		let expected = reviewed_owner(w);
+		let target = Target::Window(w.id.clone());
+		let mut worker = worker_with(backend);
+		let token = CancellationSource::default().token();
+		let wrong = DesktopObservationOwner { pid: expected.pid + 1, ..expected.clone() };
+		let err = worker
+			.capture_reviewed(&target, &CaptureCaps::default(), &token, true, Some(&wrong))
+			.err()
+			.expect("wrong owner descriptor must refuse");
+		assert_eq!(err.code, ErrorCode::WindowUnavailable);
+		assert_eq!(*captures.lock(), 0, "refusal must precede OS acquisition");
+		let delivered = worker
+			.capture_reviewed(&target, &CaptureCaps::default(), &token, true, Some(&expected))
+			.unwrap();
+		assert_eq!(delivered.observation_owner, Some(expected));
+		assert!(delivered.observation_id.is_some());
+	}
+
+	#[test]
+	fn dynamic_display_selectors_never_mint_strict_observations() {
+		let acquired = observation::Acquisition::now();
+		for selector in ["desktop", "display:all", "display:active"] {
+			let target = Target::parse(selector);
+			assert!(
+				observation::ObservationId::record(&target, None, None, true, true, acquired)
+					.unwrap()
+					.is_none()
+			);
+		}
+	}
+
 	#[test]
 	fn zoom_uses_fresh_native_pixels_and_preserves_the_full_click_frame() {
 		let backend = FakeWaylandBackend::new();
@@ -5803,6 +6812,18 @@ mod capture_tests {
 		assert_eq!((zoom.width, zoom.height), (8, 6));
 		assert_eq!((zoom.coordinate_width, zoom.coordinate_height), (32, 24));
 		assert_eq!(zoom.region, Some(region));
+		let stamp = base.observation.as_ref().expect("test window is isolated");
+		assert_eq!(zoom.observation_id.as_deref(), Some(stamp.id.as_str()));
+		assert!(zoom.acquired_ms >= stamp.acquired.millis());
+		let nested =
+			CaptureRegion { x: region.x + 1.0, y: region.y + 1.0, width: 2.0, height: 2.0 };
+		let Response::Capture(crop) = worker
+			.process(&zoom_request(target.clone(), nested, CaptureCaps::default()), &token)
+			.unwrap()
+		else {
+			panic!("expected nested crop")
+		};
+		assert_eq!(crop.observation_id, zoom.observation_id);
 		assert_eq!(worker.frame(&target).unwrap(), base);
 		assert_eq!(worker.map_point(&target, 16.0, 12.0).unwrap().0, 32.0);
 	}
@@ -6206,6 +7227,35 @@ mod capture_tests {
 		let error = worker.execute(&typed, &source.token()).err().unwrap();
 		assert_eq!(error.code, ErrorCode::UserIntervened);
 		assert!(error.message.contains("still using"), "{}", error.message);
+	}
+
+	#[test]
+	fn an_interrupted_drag_leaves_the_agent_cursor_at_the_last_move_sent() {
+		let backend = FakeWaylandBackend::new();
+		*backend.pointer_error.lock() = Some(DesktopError::input_failed("last move failed"));
+		let mut worker = worker_with(backend);
+		let token = CancellationSource::default().token();
+		let target = Target::Window(WAYLAND_ID.to_string());
+		worker
+			.process(&capture_request(target.clone()), &token)
+			.unwrap();
+		let (cursor, shown) = cursor::recording();
+		worker.cursor = cursor;
+		let request = Request::Drag {
+			target,
+			path: vec![(4.0, 10.0), (20.0, 10.0), (30.0, 10.0)],
+			options: ParsedPointerOptions::parse(None).unwrap(),
+			reply: flume::unbounded().0,
+		};
+		let Err(error) = worker.process(&request, &token) else {
+			panic!("the last move failed");
+		};
+		assert_eq!(error.code, ErrorCode::InputFailed);
+		// Pulse in place through the restored session cursor. Dropping it joins
+		// the renderer.
+		worker.cursor.click(1);
+		drop(worker);
+		assert_eq!(shown.lock().last(), Some(&((20.0, 10.0), true)));
 	}
 
 	#[test]
@@ -6821,17 +7871,138 @@ mod capture_tests {
 		assert_eq!(capture.backend, "wayland");
 	}
 
-	/// Unknown ids still fail — but as `WindowNotFound` from the backend lookup,
-	/// never as an `InvalidTarget` pre-parse rejection of a non-`u64` id.
+	/// Unknown ids still fail as `WindowNotFound`, with the exact id the caller
+	/// needs for recovery.
 	#[test]
 	fn capture_rejects_unknown_window_id_via_backend_lookup() {
 		let mut worker = worker_with(FakeWaylandBackend::new());
-		let Err(err) = worker.process(
-			&capture_request(Target::Window("does-not-exist".to_string())),
+		let (reply, read) = flume::bounded(1);
+		worker.dispatch(
+			Request::Capture {
+				target: Target::Window("does-not-exist".to_string()),
+				caps: CaptureCaps::default(),
+				reply,
+			},
 			&CancellationSource::default().token(),
-		) else {
+		);
+		let Err(err) = read.recv().unwrap() else {
 			panic!("unknown window id should fail");
 		};
 		assert_eq!(err.code, ErrorCode::WindowNotFound);
+		assert!(
+			err.to_string()
+				.starts_with("WindowNotFound: window id \"does-not-exist\": ")
+		);
+	}
+
+	fn click_at(target: Target) -> Request {
+		Request::Click {
+			target,
+			x: 1.0,
+			y: 1.0,
+			options: ParsedPointerOptions::parse(None).unwrap(),
+			reply: flume::unbounded().0,
+		}
+	}
+
+	fn snapshot_of(target: Target) -> Request {
+		Request::AxSnapshot {
+			target,
+			options: AxSnapshotOptions::default(),
+			reply: flume::unbounded().0,
+		}
+	}
+
+	#[test]
+	fn the_read_after_a_burst_of_input_waits_once_before_it_captures() {
+		let backend = FakeWaylandBackend::new();
+		let settles = Arc::clone(&backend.settles);
+		let captures = Arc::clone(&backend.captures);
+		let mut worker = worker_with(backend);
+		let token = CancellationSource::default().token();
+		let target = Target::Window(WAYLAND_ID.to_string());
+		worker
+			.execute(&capture_request(target.clone()), &token)
+			.unwrap();
+		assert!(settles.lock().is_empty(), "a read after no input waits for nothing");
+		worker.execute(&click_at(target.clone()), &token).unwrap();
+		let latest = Instant::now();
+		worker.execute(&click_at(target.clone()), &token).unwrap();
+		// A read of another window leaves the wait to the clicked window's read.
+		let other = Target::Window("does-not-exist".to_string());
+		assert!(worker.execute(&capture_request(other), &token).is_err());
+		assert!(settles.lock().is_empty());
+		let observe = Request::Observe {
+			target:  target.clone(),
+			caps:    CaptureCaps::default(),
+			options: AxSnapshotOptions::default(),
+			reply:   flume::unbounded().0,
+		};
+		let captured = *captures.lock();
+		worker.execute(&observe, &token).unwrap();
+		assert!(*captures.lock() > captured);
+		{
+			let settles = settles.lock();
+			assert_eq!(settles.len(), 1, "both clicks cost the read one wait");
+			let (settle, captured_before) = &settles[0];
+			assert_eq!(*captured_before, captured, "the wait comes before the capture");
+			assert_eq!(settle.window.as_deref(), Some(WAYLAND_ID));
+			assert!(settle.sent >= latest, "the wait runs from the latest click");
+		}
+		worker.execute(&snapshot_of(target), &token).unwrap();
+		assert_eq!(settles.lock().len(), 1, "the next read goes on at once");
+	}
+
+	#[test]
+	fn only_input_that_may_have_gone_out_holds_the_next_read() {
+		let backend = FakeWaylandBackend::new();
+		let settles = Arc::clone(&backend.settles);
+		let pointer_error = Arc::clone(&backend.pointer_error);
+		let clicks = Arc::clone(&backend.clicks);
+		let mut worker = worker_with(backend);
+		let token = CancellationSource::default().token();
+		let target = Target::Window(WAYLAND_ID.to_string());
+		// No screenshot gives the coordinates a frame yet.
+		let refused = worker
+			.execute(&click_at(target.clone()), &token)
+			.err()
+			.unwrap();
+		assert_eq!(refused.code, ErrorCode::InvalidCoordinateFrame);
+		worker
+			.execute(&capture_request(target.clone()), &token)
+			.unwrap();
+		let scroll = Request::Scroll {
+			target:   target.clone(),
+			x:        1.0,
+			y:        1.0,
+			dx:       f64::NAN,
+			dy:       0.0,
+			takeover: Takeover::default(),
+			reply:    flume::unbounded().0,
+		};
+		assert!(worker.execute(&scroll, &token).is_err());
+		*pointer_error.lock() = Some(DesktopError::user_intervened(
+			"the user was using Obsidian (last input 0.2 s ago); nothing was sent; read again",
+		));
+		let refused = worker
+			.execute(&click_at(target.clone()), &token)
+			.err()
+			.unwrap();
+		assert_eq!(refused.code, ErrorCode::UserIntervened);
+		worker
+			.execute(&snapshot_of(target.clone()), &token)
+			.unwrap();
+		assert!(settles.lock().is_empty(), "refused input does not hold the read");
+		// A click whose outcome is unknown may have landed.
+		*pointer_error.lock() =
+			Some(DesktopError::ax_unconfirmed("the click may have landed; inspect before retrying"));
+		let uncertain = worker
+			.execute(&click_at(target.clone()), &token)
+			.err()
+			.unwrap();
+		assert_eq!(uncertain.code, ErrorCode::AxUnconfirmed);
+		assert_eq!(clicks.lock().len(), 2, "each failed click reached the backend once");
+		worker.execute(&snapshot_of(target), &token).unwrap();
+		assert_eq!(settles.lock().len(), 1);
 	}
 }

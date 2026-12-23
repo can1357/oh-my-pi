@@ -1,11 +1,11 @@
 //! Hackage (`hackage.haskell.org/package/<name>`): the package's latest version
 //! from the JSON version map, then its metadata from the latest `.cabal` file.
 
-use std::{cmp::Ordering, fmt::Write as _};
+use std::{borrow::Cow, cmp::Ordering, fmt::Write as _};
 
 use url::Url;
 
-use super::{Action, Context, Done, Fetch, Site, fetch, segment};
+use super::{Action, Context, Done, Fetch, Site, decode_segment, fetch, segment};
 
 /// Registry entry.
 pub const SITE: Site = Site { name: "hackage", open };
@@ -50,26 +50,7 @@ fn package_id(path: &str) -> Option<String> {
 	if id.is_empty() {
 		return None;
 	}
-	decode_component(id)
-}
-
-/// Percent-decode a path segment, as `decodeURIComponent` does (`None` on a
-/// malformed escape, which the TS handler treated as an unusable URL).
-fn decode_component(text: &str) -> Option<String> {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut index = 0;
-	while index < bytes.len() {
-		if bytes[index] == b'%' {
-			let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
-			out.push(u8::from_str_radix(hex, 16).ok()?);
-			index += 3;
-		} else {
-			out.push(bytes[index]);
-			index += 1;
-		}
-	}
-	String::from_utf8(out).ok()
+	decode_segment(id).map(Cow::into_owned)
 }
 
 /// Metadata read from a `.cabal` file.

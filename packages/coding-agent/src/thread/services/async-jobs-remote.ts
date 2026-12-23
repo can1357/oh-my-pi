@@ -35,6 +35,8 @@ import type {
 import type { JobOutputSet, JobResultTail } from "../../async/job-output";
 import { TailCursorStore } from "../../async/wait-output";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
+import type { AgentRegistryApi } from "../../registry/agent-registry";
+import type { OwnerWake } from "../../session/owner-wake";
 import { type RemoteObject, remoteClass } from "../rpc";
 import {
 	type AsyncJobManagerProtocol,
@@ -116,6 +118,7 @@ export class RemoteAsyncJob implements AsyncJob {
 	#endTime?: number;
 	readonly label: string;
 	readonly intent?: string;
+	readonly toolCallId?: string;
 	readonly resultText?: string;
 	readonly errorText?: string;
 	readonly structured?: AsyncJob["structured"];
@@ -126,6 +129,8 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
+	readonly deliveryGroup?: string;
+	readonly waveHeldUntil?: number;
 	readonly process?: AsyncJobProcess;
 	readonly widgetInputs?: JobWidgetInputs;
 	readonly #manager: RemoteAsyncJobManager;
@@ -149,6 +154,7 @@ export class RemoteAsyncJob implements AsyncJob {
 		if (wire.hasOutputs) this.outputs = local?.outputs ?? manager.outputsFor(wire.id, wire.generation);
 		this.label = wire.label;
 		this.intent = wire.intent;
+		this.toolCallId = wire.toolCallId;
 		this.resultText = wire.resultText;
 		this.errorText = wire.errorText;
 		this.structured = wire.structured;
@@ -159,6 +165,8 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.agentOutputPublished = wire.agentOutputPublished;
 		this.queued = wire.queued;
 		this.foreground = wire.foreground;
+		this.deliveryGroup = wire.deliveryGroup;
+		this.waveHeldUntil = wire.waveHeldUntil;
 		this.#foregroundWindowSpent = wire.foregroundWindowSpent;
 		const pids = wire.process?.pids ?? [];
 		this.process =
@@ -355,7 +363,9 @@ export class RemoteAsyncJobManager
 			onProgress: options?.onProgress,
 			queued: options?.queued,
 			foreground: options?.foreground,
+			deliveryGroup: options?.deliveryGroup,
 			intent: options?.intent,
+			toolCallId: options?.toolCallId,
 			feed: feed?.wire(),
 			origin: options?.origin,
 			holdsRun: options?.holdsRun,
@@ -395,6 +405,20 @@ export class RemoteAsyncJobManager
 
 	getAllJobs(filter?: AsyncJobFilter): AsyncJob[] {
 		return this.#rows(this.#remote.callSync("getAllJobs", filter));
+	}
+
+	/** Main's `computeOwnerWake` over its manager and its own `registry` (this worker's proxy of it), in one round trip. */
+	ownerWake(registry: AgentRegistryApi | undefined, agentId: string | undefined): OwnerWake {
+		return this.#remote.callSync("ownerWake", registry, agentId);
+	}
+
+	/**
+	 * Whether a job registered from this worker still carries widget inputs. Rows take
+	 * `widgetInputs` only from this worker's registrations, so without one no row has any.
+	 */
+	hasLocalWidgetInputs(): boolean {
+		for (const local of this.#local.values()) if (local.widgetInputs) return true;
+		return false;
 	}
 
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void {

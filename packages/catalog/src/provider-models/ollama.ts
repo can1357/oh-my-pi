@@ -1,6 +1,6 @@
 import { fetchWithRetry } from "@oh-my-pi/pi-utils";
 import type { ModelManagerOptions } from "../model-manager";
-import type { FetchImpl, ModelSpec } from "../types";
+import type { Api, FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
 import { createBundledReferenceMap, createReferenceResolver } from "./bundled-references";
 
@@ -49,6 +49,32 @@ export function isOllamaCloudOutputCapped(id: string): boolean {
 	const separator = id.indexOf(":");
 	const baseId = separator > 0 ? id.slice(0, separator) : id;
 	return OLLAMA_CLOUD_OUTPUT_CAPPED_BASE_IDS[baseId] === true;
+}
+
+/**
+ * The judge row for an Ollama model whose `/api/show` capabilities include
+ * `decision`: it answers only on `{baseUrl}/v1/systemone` and rejects chat.
+ * `baseUrl` is the server root, without `/v1`.
+ */
+export function ollamaJudgeSpec(
+	row: Pick<ModelSpec<Api>, "id" | "name" | "provider" | "input" | "cost" | "contextWindow" | "headers">,
+	baseUrl: string,
+): ModelSpec<"ollama-systemone"> {
+	return {
+		id: row.id,
+		name: row.name,
+		api: "ollama-systemone",
+		kind: "judge",
+		provider: row.provider,
+		baseUrl,
+		reasoning: false,
+		supportsTools: false,
+		input: row.input,
+		cost: row.cost,
+		contextWindow: row.contextWindow,
+		maxTokens: null,
+		...(row.headers && { headers: row.headers }),
+	};
 }
 
 function trimTrailingSlash(value: string): string {
@@ -107,7 +133,7 @@ async function fetchShowMetadata(
 
 export function ollamaCloudModelManagerOptions(
 	config?: OllamaCloudModelManagerConfig,
-): ModelManagerOptions<"ollama-chat"> {
+): ModelManagerOptions<"ollama-chat" | "ollama-systemone"> {
 	const apiKey = config?.apiKey;
 	const baseUrl = normalizeOllamaCloudBaseUrl(config?.baseUrl);
 	let providerReferences: Map<string, ModelSpec<"ollama-chat">> | undefined;
@@ -116,9 +142,13 @@ export function ollamaCloudModelManagerOptions(
 	const resolveReference = createReferenceResolver(getProviderReferences);
 	return {
 		providerId: "ollama-cloud",
+		// `/api/tags` is the full roster Ollama Cloud serves; bundled ids missing
+		// from it are retired and fail with HTTP 410, so a successful fetch prunes them.
+		dynamicModelsAuthoritative: true,
 		fetchDynamicModels: async () => {
+			// No key means no discovery, not an empty roster: `null` keeps the bundled catalog.
 			if (!apiKey) {
-				return [];
+				return null;
 			}
 			const response = await fetchWithRetry(`${baseUrl}/api/tags`, {
 				method: "GET",
@@ -169,17 +199,23 @@ export function ollamaCloudModelManagerOptions(
 							: (["text"] as Array<"text">)
 						: ((reference?.input as Array<"text" | "image"> | undefined) ?? (["text"] as Array<"text">));
 					const resolvedName = entry.name && entry.name !== id ? entry.name : (reference?.name ?? id);
-					return {
+					const row = {
 						id,
 						name: resolvedName,
-						api: "ollama-chat" as const,
 						provider: "ollama-cloud" as const,
-						baseUrl,
-						reasoning,
-						thinking,
 						input,
 						cost: reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 						contextWindow,
+					};
+					if (capabilities ? capabilities.includes("decision") : providerReference?.kind === "judge") {
+						return ollamaJudgeSpec(row, baseUrl);
+					}
+					return {
+						...row,
+						api: "ollama-chat" as const,
+						baseUrl,
+						reasoning,
+						thinking,
 						maxTokens: isOllamaCloudOutputCapped(id)
 							? Math.min(contextWindow, OLLAMA_CLOUD_MAX_OUTPUT_TOKENS)
 							: discoveredContextWindow !== null && discoveredContextWindow !== undefined

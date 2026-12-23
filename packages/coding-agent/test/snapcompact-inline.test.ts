@@ -663,6 +663,96 @@ describe("SnapcompactInlineTransformer", () => {
 			expect(thinkingKept(after.messages)).toEqual({ 3: true, 5: false, 7: true });
 		});
 
+		describe("sent-form memory", () => {
+			/** Four frames on the test shape, still clearing the savings gate. */
+			const HUGE = denseText(Math.ceil((DEFAULT_CAPACITY * 3.4) / 7));
+			const screenshots = (timestamp: number): Message => ({
+				role: "user",
+				content: [{ type: "text", text: "go" }, screenshot, screenshot],
+				timestamp,
+			});
+			/** The same user turn after its screenshots left the context (pruned). */
+			const imagesGone = (timestamp: number): Message => ({ ...userMessage("go"), timestamp });
+			const withEpoch = (epoch: () => number) =>
+				new SnapcompactInlineTransformer(withTestShape(TOOLS_ONLY), undefined, undefined, epoch);
+
+			it("keeps a result sent as text when the cap was full after an earlier image leaves", async () => {
+				const stable = withEpoch(() => 0);
+				const tail: Message[] = [
+					{ ...toolResult("call_1", LARGE), timestamp: 2 },
+					{ ...toolResult("call_2", LARGE), timestamp: 3 },
+				];
+				const sent = await stable.transform({ messages: [screenshots(1), ...tail] }, groq);
+				// 2 screenshots + 2 frames leave no room for call_2's 2 frames under the cap of 5.
+				expect(imageCount({ messages: [sent.messages[1]!] })).toBe(2);
+				expect(sent.messages[2]).toBe(tail[1]);
+
+				const pruned: Context = { messages: [imagesGone(1), ...tail] };
+				// Planned afresh, call_2 now fits and would flip to frames.
+				expect(imageCount({ messages: [(await transformer().transform(pruned, groq)).messages[2]!] })).toBe(2);
+				const after = await stable.transform(pruned, groq);
+				expect(after.messages[1]).toEqual(sent.messages[1]);
+				expect(after.messages[2]).toBe(tail[1]);
+			});
+
+			it("keeps a framed result framed when an earlier image leaves", async () => {
+				const stable = withEpoch(() => 0);
+				const tail: Message[] = [
+					{ ...toolResult("call_big", HUGE), timestamp: 2 },
+					{ ...toolResult("call_2", LARGE), timestamp: 3 },
+				];
+				const sent = await stable.transform({ messages: [screenshots(1), ...tail] }, groq);
+				// call_big's 4 frames do not fit behind the screenshots; call_2's 2 do.
+				expect(sent.messages[1]).toBe(tail[0]);
+				expect(imageCount({ messages: [sent.messages[2]!] })).toBe(2);
+
+				const pruned: Context = { messages: [imagesGone(1), ...tail] };
+				// Planned afresh, call_big takes the room and call_2 flips back to text.
+				const fresh = await transformer().transform(pruned, groq);
+				expect(imageCount({ messages: [fresh.messages[1]!] })).toBe(4);
+				expect(fresh.messages[2]).toBe(tail[1]);
+				const after = await stable.transform(pruned, groq);
+				expect(after.messages[1]).toBe(tail[0]);
+				expect(after.messages[2]).toEqual(sent.messages[2]);
+			});
+
+			it("resends a cap retraction's stamp while the retracted result stays text", async () => {
+				const stable = withEpoch(() => 0);
+				const history: Message[] = [
+					{ ...userMessage("go"), timestamp: 1 },
+					{ ...toolResult("call_a", LARGE), timestamp: 2 },
+					thinkingTurn(3),
+					{ ...toolResult("call_b", LARGE), timestamp: 4 },
+					thinkingTurn(5),
+					paste(6),
+					thinkingTurn(7),
+				];
+				const first = await stable.transform({ messages: history }, groq);
+				expect((first.messages[3] as ToolResultMessage).prunedAt).toBe(6);
+
+				const next = await stable.transform({ messages: [...history, userMessage("more")] }, groq);
+				expect(next.messages.slice(0, history.length)).toEqual(first.messages);
+				expect(thinkingKept(next.messages)).toEqual({ 3: true, 5: false, 7: true });
+			});
+
+			it("plans afresh once the sent-form epoch moves", async () => {
+				let epoch = 0;
+				const stable = withEpoch(() => epoch);
+				const tail: Message[] = [
+					{ ...toolResult("call_1", LARGE), timestamp: 2 },
+					{ ...toolResult("call_2", LARGE), timestamp: 3 },
+				];
+				await stable.transform({ messages: [screenshots(1), ...tail] }, groq);
+				const pruned: Context = { messages: [imagesGone(1), ...tail] };
+				expect((await stable.transform(pruned, groq)).messages[2]).toBe(tail[1]);
+
+				epoch = 1;
+				const after = await stable.transform(pruned, groq);
+				expect(imageCount({ messages: [after.messages[1]!] })).toBe(2);
+				expect(imageCount({ messages: [after.messages[2]!] })).toBe(2);
+			});
+		});
+
 		it("stamps a result at the later crossing that retracted it, not the first", async () => {
 			const stable = transformer();
 			const history: Message[] = [
@@ -832,6 +922,39 @@ describe("planInlineSwaps", () => {
 		const overCap = planInlineSwaps({ ...input, existingImages: 1 });
 		expect(overCap.systemPrompt).toEqual(first.systemPrompt);
 		expect(overCap.toolResults.map(swap => swap.id)).toEqual(["a"]);
+	});
+
+	it("retracts in quarter-cap steps so images arriving within a step retract nothing further", () => {
+		// Cap 20 → step 5; twenty 1-frame swaps fill it exactly.
+		const input = {
+			options: toolOnly,
+			shape,
+			imageLimit: 20,
+			existingImages: 0,
+			toolResults: Array.from({ length: 20 }, (_, index) => ({
+				id: `t${index}`,
+				textTokens: 5000,
+				frames: 1,
+				imagesThrough: 0,
+			})),
+			systemPrompt: undefined,
+			hasUserMessage: true,
+			imageReadResults: false,
+		};
+		const retractedFor = (existingImages: number) =>
+			planInlineSwaps({ ...input, existingImages }).retracted.toolResults.map(swap => swap.id);
+		const kept = (existingImages: number) =>
+			planInlineSwaps({ ...input, existingImages }).toolResults.map(swap => swap.id);
+
+		expect(retractedFor(0)).toEqual([]);
+		const firstStep = ["t19", "t18", "t17", "t16", "t15"];
+		// One image over retracts a whole step; the next four fit in the room it left.
+		for (const existing of [1, 2, 3, 4, 5]) {
+			expect(retractedFor(existing)).toEqual(firstStep);
+			expect(kept(existing)).toEqual(input.toolResults.slice(0, 15).map(swap => swap.id));
+		}
+		// The sixth crosses into the next step: exactly one more step comes back.
+		expect(retractedFor(6)).toEqual([...firstStep, "t14", "t13", "t12", "t11", "t10"]);
 	});
 
 	it("gates the system prompt on frame cap, savings margin, and a carrier user message", () => {

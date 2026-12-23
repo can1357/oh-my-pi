@@ -10,25 +10,30 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
     (Python: `win = (await computer.apps.open("com.apple.reminders"))["window"]`).
     If `win` is non-null, read it in the same call (`await win.ax()`). If null, report that no window appeared rather than immediately looking it up again.
   - For known-open windows and read-only work, use `computer.window({app})`; it only finds an open window and throws when the app has none.
-    Use `{app, title}` when the task needs a specific window.
+    Use `{app, title}` when the task needs a specific window; `title` is a case-insensitive substring or a RegExp (`/^draft/i`, Python `re.compile`). Titles change (terminal spinners, unsaved marks); a retitled window keeps its handles and canvas bases.
   - On Linux and Windows, look for an existing window first; open the app only if needed.
 - `await computer.window(idOrFilter)` resolves exactly one window (ambiguous → throws listing candidates)
   and returns a `ComputerWindow` with `id`, `app`, `title`, `pid`, `bounds`, `focused`; `await computer.focusedWindow()` returns one or null.
   - Window helpers: `screenshot({silent?})`, `zoom({x, y, width, height}, {silent?})`, `click(x, y, {button?, count?, modifiers?})`, `doubleClick`, `move`,
     `drag([[x,y],…], {modifiers?})`, `scroll(x, y, {dx?, dy?})`, `type(text)`, `press("cmd+shift+p")`, `raise`, `ax({all?, maxDepth?})`,
     `find({role?, title?, value?, limit?})`, `ref("e5")`{% if act %}, `act(intent, {type?, setValue?, threshold?, dryRun?})`, `expect(condition, {threshold?})`{% endif %}.
+  - Keys: one character or a name (`enter`, `tab`, `esc`, `space`, `backspace`, `up`, `pageup`, `f5`, `minus`, `equal`, `comma`, `period`, `slash`, `bracketleft`)
+    after modifiers (`cmd`, `ctrl`, `alt`, `shift`): `cmd+minus` or `cmd+-`; `+` itself is `shift+equal`.
+  - A handle stays bound to its window id. When that window closes its calls throw `window N is not listed`:
+    pick the intended window again with `computer.windows({app})`, never a lookalike by title.
 {% if act %}
-- `await win.act(intent)`: the judge picks the element `intent` describes (`"Wi-Fi in the sidebar"`, `"Save button in the sheet"`) from the window's AX tree in a few hundred milliseconds, then presses it, or types into it (`type`) or sets its value (`setValue`); it returns `{ref, probability, margin, acted, alternatives, …}`.
-  - Use it for tedious navigation through several known steps: settings panes, sidebars, menus, chains of links or buttons. Loop over the steps in one call instead of an `ax()` read and a turn per step:
+- `await win.act(intent)`: the judge picks the element `intent` describes (`"Wi-Fi in the sidebar"`, `"Save button in the sheet"`) from the window's AX tree, then presses it, types into it (`type`) or sets its value (`setValue`); it returns `{ref, probability, margin, acted, alternatives, …}`.
+  - Use it for navigation through known steps: settings panes, sidebars, menus, links or buttons. Loop over the steps in one cell instead of spending a model turn per step:
     `for (const step of ["Network", "Wi-Fi", "Details…"]) await win.act(step);`.
   - Name the element and what sets it apart (its group, sheet or row); it reads the text around each element, but does not reason about positions or about which step to take next.
   - Below `threshold` (default 0.85), or when look-alikes (same label) remain that `intent` does not tell apart, it does nothing and throws with the candidates and their refs: act on one with `win.ref(ref).press()`. An unsure pick gets a second look with a screenshot of the window: when the judge boxes the same element there, it acts from 0.6 (`confirmed: true`), and tells look-alike pictures ("the photo of …") apart. `dryRun` only picks.
   - Holding a ref already, call `win.ref(ref).press()`; for controls absent from AX, use pixels.
-- `await win.expect(condition)`: the judge checks the window's app, title and a screenshot; `true` when P(holds) ≥ `threshold` (default 0.5).
+- `await win.expect(condition)`: the judge checks the window's app, title and a screenshot; `true` when P(holds) ≥ `threshold` (default 0.5). Name the value rather than its locale-specific spelling unless exact formatting matters.
 {% endif %}
 - A `window()` filter's `wait: ms` (up to 10000) keeps looking that long for a matching window to appear,
   so an action that opens a window (double-clicking a file, a command that opens a dialog) and the read of that window fit in one call:
   `await file.doubleClick(); const doc = await computer.window({ app: "Preview", title: "report.pdf", wait: 3000 }); await doc.ax();`.
+  The `title` filter accepts a case-insensitive substring or a JavaScript `RegExp`.
 - `windows()` returns plain records `{id, app, title, pid?, x, y, width, height, focused}`, not handles: no `bounds`, no handle methods. `id` is a string (`"39452"`, not `39452`).
   Python: dicts (`w["x"]`, `w.get("pid")`). Handle: `await computer.window(w["id"])`.
 - `windows()` lists at most 48 matches. On macOS `window(id | {app})` searches every window; on Linux and Windows it searches the first 48.
@@ -62,6 +67,8 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   - The first unreadable submenu stops further expansion, keeping items already discovered.
   - `await win.menu.select(["File", "Export…"])` selects an enabled, unambiguous command in that window's menu context.
     Matching is case-insensitive and tolerates a trailing ellipsis; missing/disabled/ambiguous paths fail rather than guessing shortcuts.
+  - Both count as UI input, not reads: reading a macOS menu makes its window key and opens menus,
+    so `menu.items` needs exec approval and fails in a `read_only: true` run.
 - `computer.apps.list({query?, runningOnly?})` discovers native application IDs, paths and running PIDs.
 - `computer.apps.open(idOrNameOrNativeAppPath, {activate?})` launches an exact ID/path or unique exact name.
   - On macOS it launches or reopens only when needed, behind the user's app,
@@ -86,6 +93,18 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   hold input for 0–100 seconds and release it on every exit.
   `drag(points, {keys?, modifiers?, takeover?})` supports Space-drag and other held-key gestures. Do not invent cross-call key-down/button-down state.
 {% endif %}
+- `await computer.features()` reports observation-bound native features; availability is not permission.
+  - Drawing from scratch: use `const {basisId:id,width,height} = await win.canvasBasis()` on an exact window. Dimensions are window-local units; no screenshot or capture approval is involved. The ID is for canvas methods only. A retitle or a repeated lookup of unchanged geometry keeps the basis; if the window moves or resizes, get a new basis and rebuild the scene for its dimensions.
+  - When pixels are needed, `captureScoped({purpose})` asks locally for one exact window or named display and returns an `observationId`. Never invent an ID, widen to the whole screen, or retry a refusal.
+  - `win.frames(id,{purpose,count})` samples that target (metadata by default). `win.axDelta(previousGeneration?, options?)` reads AX changes; Python: `win.ax_delta`.
+  - `const {ids:[canvas]} = await win.canvas(id,{op:"create"})`. Append one `mark` with `{op:"add",canvas,mark}` or a batch in stacking order with `{op:"addMany",canvas,marks}`; send a drawing as a few batches, not thousands of adds. A batch is atomic and returns its new IDs in order; a presented canvas reveals it mark by mark within a second. Limits: 16,384 marks and 262,144 path points per canvas (label glyph outlines count), 2,048 points per path, 8 MiB of JSON per command, 16 canvases per session.
+  - Marks name their shape in `kind` (`{kind:"rect",x,y,width,height,color}`): `rect`/`box`/`fill` take `x,y,width,height`; paths take `points:[[x,y],…]` (`line` takes two points, `angle` three; `polyline`/`freehand`/`marker` draw connected strokes). `circle`/`arc` take `center:[x,y],radius`; `arc` also takes `start,sweep` in clockwise degrees. `text`/`label`/`platter` take `at:[x,y],text` and optional `size,bold,italic,background,padding`. Colors (`color`, `fillColor`, `background`) are `[r,g,b,a]` bytes. `strokeWidth` is 0.25–256 px; `0` on `rect`/`box`/`circle` draws only its `fillColor`.
+  - `win.renderCanvas(id,canvas)` displays only the transparent annotation layer, not a screenshot. Use `{includePixels:true}` to return PNG bytes in `dataBase64` instead. `win.canvases(id)` lists scenes and reports which is presented.
+  - `await win.presentCanvas(id,canvas,{durationMs?})` resolves to `{canvas, presented: true, durationMs}` once the click-through overlay is placed. It survives a successful call and normal turn completion; don't sleep to keep it visible. Later edits animate (`preview` to grow a stroke, then `commit`). The default is 60 seconds, maximum 600 seconds. Dismissal, replacement, window movement or closure, an interrupt, or a local confirmation ends it; a failed call does not.
+  - `win.gesture(id,{purpose,steps:[{op:"startDrag",x,y},{op:"advance",x:endX,y:endY}]})` submits the approved sequence then releases. To inspect during a hold, `const {handle}=await win.startGesture(id,{purpose,steps})`; `win.advanceGesture(handle)` sends only the next approved step, `win.refreshGesture(handle)` reads/rebinds on the same window, and `win.finishGesture(handle)` releases. A native receipt is not effect verification.
+  - `win.paste(id,{purpose,reference,format,content})` needs the exact AX field and complete payload; `format` is `text`, rendered `markdown`, or `html`, subject to `pasteFormats` and target support. Paste and gesture each require control and separate local confirmation.
+  - `win.viewerScreenshot(id,{purpose})` is a separately approved read of an already-connected viewer; never use it to authorize remote input.
+  - `computer.systemAudio.record({purpose,durationMs,maxBytes,saveTo?})` captures all machine output, not a single app or microphone. It always needs exec and a new local confirmation. No WAV is saved without an approved destination. Never pass approval as an argument.
 - `computer.control.acquire({reason})` requires live human confirmation for task-scoped control;
   window input needs no grant (it runs in the background with or without acquired control).
   - It returns `{active: true}` or `{active: false, reason}`:
@@ -106,10 +125,15 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
 - `win.ax()` returns a formatted TEXT tree — one STRING, one node per line with `[ref=eN]` tags; NEVER iterate or `.map` it.
 - `await win.ref("e5")`, `computer.elementAt`, `computer.focusedElement`, `computer.ref` return live `ComputerElement` handles,
   and `win.find(…)` returns an ARRAY of them (`const [el] = await win.find(…)`).
+  - An empty `find` proves absence only from a whole-window read; after a partial one the output says `the search was partial`:
+    scroll the list to the target or read a narrower part with `ax()` before concluding it is absent.
   - Fields: `ref`, `role`, `nativeRole`, `title`, `description`, `enabled`, `focused`, `childCount`.
   - Helpers: `value`, `setValue`, `selectText`, `bounds`, `attributes`, `actions`, `perform`,
     `press` (no argument: native press; `press("enter")`: a key chord in that element),
     `type(text)`, `click({button?, count?, modifiers?})`, `doubleClick`, `focus`, `parent`, `children`.
+  - `await el.attributes()` maps names to strings. On macOS, use `JSON.parse` (Python: `json.loads`) on boxed
+    ranges (`location`, `length`), points (`x`, `y`), sizes (`width`, `height`), rectangles (`x`, `y`, `width`, `height`),
+    and error codes (`error`). Non-finite coordinates decode to `null`.
   - `ref("e5")` helpers chain without an inner await: `await win.ref("e5").click({count: 2})`.
 - macOS: `await el.selectText(text, {prefix?, suffix?, select?: "text" | "start" | "end"})` selects text in a text element's value
   (or places a caret before/after it) without focus change or keystrokes, and returns the selection read back `{start, length, text, focused}` in UTF-16 units.
@@ -120,7 +144,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
 - JavaScript `await computer.run(fnOrCode, { args?, read_only?, timeout? })` runs a multi-step function or code string.
   - Functions receive `{ desktop, wait, assert }`, then each `args` item as a further argument:
     `computer.run(async ({ desktop }, path) => …, { args: [path] })`.
-  - `desktop` has the same helpers as `computer`; cell closures are not captured.
+  - `desktop` has the same helpers as `computer`, and `computer` inside a run names that same `desktop` (without `run`); cell variables are not captured.
   - Plain data, functions, and `RegExp` values are supported in `args`.
   - Group predictable actions and their verification in one run; stop and inspect when the outcome is uncertain.
 - Python helpers use the same names with keyword arguments becoming the trailing options object (`await win.click(10, 20, button="right")`);
@@ -228,6 +252,9 @@ await win.click(120, 48, button="right")
   middle-button drags, modified clicks, right-clicks and scrolls.
   - A background `win.move` gives the app no hover, and a takeover move's hover ends before it returns. On a web page a plain click
     often reaches a control shown only on hover; otherwise {% if ompTakeover %}press it through AX, or tell the user the step needs that window in front of them{% else %}click it with `{ takeover: true }`{% endif %}.
+  - A background `el.click()` aims at an exposed part of a control whose center is covered. A scrolled-out element that offers scroll-into-view
+    is scrolled into view once, checked again and clicked; otherwise nothing is clicked: scroll its view (or `el.perform("scrolltovisible")`
+    when `el.actions()` lists it) and read the window again, or use `el.press()`. An error saying it may have scrolled means read again first.
   - A plain left drag across the text of one native text element (TextEdit, other AppKit text views and fields)
     becomes an AX selection with no mouse input: `drag` returns `{start, length, text}`,
     or throws `AxFailed`/`AxUnconfirmed` as `selectText` does (check the selection before retrying).
@@ -248,6 +275,8 @@ await win.click(120, 48, button="right")
   - A right-button or Control drag, `holdMouse` or multi-click has no background route,
     nor does a drag, `holdMouse` or multi-click on a menu button or popup button: click it once with `menu` instead.
 - Partial-delivery or restoration error? Inspect the target before retrying; input may already have landed. NEVER blindly repeat it.
+  - `… failed on both routes` means the background attempt sent nothing and the takeover rerun then failed;
+    the message says whether the takeover sent nothing, part of the input, or possibly all of it.
 - When the user's setting refuses takeover, `perform("open")`, `perform("showMenu")`
   and every other spelling `perform()` takes for `AXOpen` and `AXShowMenu` are refused too.
 - On macOS, `AxUnconfirmed` means an AX action may already have taken effect.
@@ -256,9 +285,14 @@ await win.click(120, 48, button="right")
   on macOS they also came to that app, or typed or clicked in it; on X11 they pressed a key or button during takeover.
   Nothing more was sent, and the tool never reruns it in takeover.
   - The user's edits stand: NEVER undo or retype over them.
-  - Read that window again (`win.ax()`, `win.observe()` or `win.screenshot()`) and continue the task from what it shows.
+  - Wait for the user to pause, read that window again (`win.ax()`, `win.observe()` or `win.screenshot()`) once,
+    and reconsider the next step from what it shows. NEVER loop the refused call.
+- On macOS, input to a background app typically takes at least half a second to protect the user's focus. Batch known steps in one `computer.run` or cell, and send a string with one `type(text)` instead of separate key calls.
 - After changing the UI, verify the expected state with fresh AX evidence or a screenshot.
-  In a run, use `wait(predicate, {timeout, interval})` for a specific state rather than assuming a fixed sleep means success.
+  The first read of a window after input to it waits briefly for its UI to settle; a slower change still needs `wait`.
+  In a run, use `wait(predicate, {timeout, interval, label})` for a specific state rather than assuming a fixed sleep means success.
+  - Its timeout names `label` and says the condition stayed false: not that the input failed. Read the current state once before acting again.
+  - For a window an action opens, prefer `computer.window({app, title, wait: ms})`.
 - Desktop-root pointer helpers (`computer.click`, `computer.move`, …) drive the user's real pointer; act through window handles.
 - Wayland: per-window native input and `.raise()` are unavailable; use AX, or desktop input after focusing the target yourself.
 - macOS `screenLocked` (in `capabilities()`, a screenshot result, or a run's leading `Note:`):

@@ -232,7 +232,14 @@ export interface CredentialUpstream {
 	 */
 	getUsageReport(provider: Provider, credential: OAuthCredential, signal?: AbortSignal): Promise<UsageReport | null>;
 	/**
-	 * Whether {@link getUsageReport}, {@link fetchUsageReports}, and
+	 * The report {@link getUsageReport} last answered for `credential`, from what
+	 * the store already holds and without a round trip; null when it holds none.
+	 * Expired and failed fetches keep the last success. `UsageService.known`
+	 * reads this so credential selection never waits on the upstream.
+	 */
+	knownUsageReport(provider: Provider, credential: OAuthCredential): UsageReport | null;
+	/**
+	 * Whether {@link getUsageReport}, {@link knownUsageReport}, {@link fetchUsageReports}, and
 	 * {@link ingestUsageReport} answer for `credential`. A login lent by a
 	 * `CredentialSource` is not the upstream's: `AuthStorage` probes and caches
 	 * its usage on this machine. Absent, the hooks cover every credential.

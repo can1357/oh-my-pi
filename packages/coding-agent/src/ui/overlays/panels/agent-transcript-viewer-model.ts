@@ -18,6 +18,7 @@ import {
 	type IdleCompactionMarkerInfo,
 	isIdleCompactionMarkerInfo,
 } from "../../../session/compaction/labels";
+import { pairedIdleCompaction } from "../../../session/transcript/idle-compaction-marker";
 import type { CompactionSummary } from "../../transcript/messages/summaries";
 import { type Accessor, signal, untrack } from "@oh-my-pi/pi-tui";
 import { formatDuration, logger } from "@oh-my-pi/pi-utils";
@@ -160,8 +161,8 @@ export type ViewerBlock =
 
 /** Keep the divider metadata, not the archive frames and provider payloads of each pass. */
 function compactionBlock(id: string, message: CompactionSummary, frameCount: number): ViewerBlock {
-	const { summary, method, tokensBefore, tokensAfter, warning } = message;
-	return { kind: "compaction", id, summary, method, tokensBefore, tokensAfter, warning, frameCount };
+	const { summary, method, idle, tokensBefore, tokensAfter, warning } = message;
+	return { kind: "compaction", id, summary, method, idle, tokensBefore, tokensAfter, warning, frameCount };
 }
 
 const POLL_MS = 250;
@@ -257,7 +258,6 @@ export class AgentTranscriptViewerModel {
 	#idlePolls = 0;
 	#tools = new Map<string, ToolCall>();
 	#tally = new TurnUsageTally();
-	#turnStartedAt: number | undefined;
 	#poll: NodeJS.Timeout | undefined;
 	#disposed = false;
 	/** The registry entry and progress last shown. */
@@ -553,7 +553,6 @@ export class AgentTranscriptViewerModel {
 	#rebuild(entries: readonly ViewerEntry[]): void {
 		this.#retireCalls();
 		this.#tally.reset();
-		this.#turnStartedAt = undefined;
 		this.#append(entries);
 	}
 
@@ -575,20 +574,11 @@ export class AgentTranscriptViewerModel {
 				continue;
 			}
 			const message = entry.message;
+			// A turn's prompt starts its clock, as in the main transcript (`/skill:` and collab prompts included).
+			this.#tally.observe(message);
 			switch (message.role) {
 				case "user":
 				case "developer": {
-					// Only a prompt the user wrote starts the turn's clock: an agent-attributed one
-					// (a subagent's assignment, an advisor's redirect) does not.
-					if (message.role === "user" && message.attribution !== "agent") {
-						this.#turnStartedAt = message.timestamp;
-						this.#tally.reset();
-					} else if (message.role === "developer" && message.synthetic) {
-						// A synthetic developer message starts a fresh run (auto-continue, an approved
-						// plan): only one the user set off is that run's prompt.
-						this.#tally.reset();
-						this.#turnStartedAt = message.userInitiated ? message.timestamp : undefined;
-					}
 					if (message.role !== "user") break;
 					if (message.parentIrc) {
 						added.push({
@@ -615,7 +605,7 @@ export class AgentTranscriptViewerModel {
 					break;
 				}
 				case "assistant": {
-					const usage = this.#tally.add(message, this.#turnStartedAt);
+					const usage = this.#tally.add(message);
 					added.push({ kind: "assistant", id: entry.id, message, usage });
 					for (const part of message.content) {
 						if (part.type !== "toolCall") continue;
@@ -662,7 +652,15 @@ export class AgentTranscriptViewerModel {
 						message.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE &&
 						isIdleCompactionMarkerInfo(message.details)
 					) {
-						added.push({ kind: "compactionMarker", id: entry.id, info: message.details });
+						const previous = added.at(-1) ?? untrack(this.blocks).at(-1);
+						const idle = previous?.kind === "compaction" && pairedIdleCompaction(previous, message.details);
+						if (idle) {
+							const merged = { ...previous, idle };
+							if (added.length) added[added.length - 1] = merged;
+							else this.blocks.set(untrack(this.blocks).with(-1, merged));
+						} else {
+							added.push({ kind: "compactionMarker", id: entry.id, info: message.details });
+						}
 					}
 					break;
 				case "branchSummary":

@@ -344,7 +344,7 @@ describe("/annotate contracts", () => {
 		});
 		spyOn(vcs, "repo").mockReturnValue({} as VcsRepo);
 		const repoSpy = spyOn(gh, "resolveDefaultRepoMemoized").mockResolvedValue("acme/project");
-		spyOn(github, "json").mockResolvedValue([{ number: 42, title: "Fix login", author: { login: "octocat" } }]);
+		spyOn(github, "json").mockResolvedValue([{ number: 42, title: "Fix login", user: { login: "octocat" } }]);
 		const target = createResolvedReviewTarget("pr", "PR acme/project#42", SAMPLE_DIFF, "PR has no diff");
 		const resolvePrReviewTarget = vi.fn(
 			async (_cwd: string, _ctx: CustomCommandContext, _ref: ReviewPrRef) => target,

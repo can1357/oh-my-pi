@@ -113,7 +113,17 @@ export interface NoteView {
 }
 
 function noteNode(block: TranscriptBlock): UiNode | undefined {
-	return find(block.node, node => roleOf(node)?.startsWith("omp.btw.note") === true);
+	// A mid-turn aside shares the note's roles, but not its actions.
+	return find(block.node, node => roleOf(node) === "omp.btw.aside" && noteHead(node) !== undefined);
+}
+
+function clickOf(node: UiNode): string | undefined {
+	return propsOf<{ actions?: { click?: string } }>(node).actions?.click;
+}
+
+/** A note's head or folded line, which carries its click and menu. */
+function noteHead(note: UiNode): UiNode | undefined {
+	return note.children().find(child => ["btw-focus", "btw-expand"].includes(clickOf(child) ?? ""));
 }
 
 /** Whether `block` holds a /btw note. */
@@ -136,10 +146,11 @@ function noteView(block: TranscriptBlock): NoteView {
 			return roleOf(current());
 		},
 		get folded() {
-			return roleOf(current()) === "omp.btw.note.folded";
+			return clickOf(noteHead(current())!) === "btw-expand";
 		},
 		get menu() {
-			const menu = propsOf<{ actions?: { menu?: readonly TspMenuEntry[] } }>(current()).actions?.menu ?? [];
+			const menu =
+				propsOf<{ actions?: { menu?: readonly TspMenuEntry[] } }>(noteHead(current())!).actions?.menu ?? [];
 			return menu.flatMap(entry => (typeof entry === "object" && "id" in entry ? [entry.id] : []));
 		},
 		get outside() {
@@ -148,7 +159,7 @@ function noteView(block: TranscriptBlock): NoteView {
 		clicks(act) {
 			const roles: (string | undefined)[] = [];
 			const walk = (node: UiNode): void => {
-				if (propsOf<{ actions?: { click?: string } }>(node).actions?.click === act) roles.push(roleOf(node));
+				if (clickOf(node) === act) roles.push(roleOf(node));
 				for (const child of node.children()) walk(child);
 			};
 			walk(current());
@@ -157,7 +168,8 @@ function noteView(block: TranscriptBlock): NoteView {
 		press(act) {
 			current().handlers.onAction?.(act, { type: "action", key: "", act, mods: [] } as never);
 		},
-		text: width => nodeText(current(), width),
+		// Resolved inside the print: the first one installs the theme, which rebuilds the note.
+		text: (width = 120) => Bun.stripANSI(printRows(current, width).join("\n")),
 	};
 }
 

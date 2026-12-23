@@ -5,6 +5,8 @@ import type { AssistantMessage, Context, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { ollamaCloudModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/ollama";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { modelSpec, ollamaChat, ollamaHost } from "./helpers/tcatalog2";
@@ -144,6 +146,30 @@ describe("ollama-cloud provider support", () => {
 		});
 	});
 
+	test("discovers decision models as System One judges, not chat models", async () => {
+		const { models } = await discover(["clef-2:35b-a3b", "gpt-oss:120b"], model =>
+			model === "clef-2:35b-a3b"
+				? { capabilities: ["decision", "vision"], model_info: { "clef2.context_length": 65_536 } }
+				: { capabilities: ["completion"] },
+		);
+		expect(models.find(model => model.id === "clef-2:35b-a3b")).toMatchObject({
+			api: "ollama-systemone",
+			kind: "judge",
+			baseUrl: "https://ollama.com",
+			reasoning: false,
+			supportsTools: false,
+			input: ["text", "image"],
+			contextWindow: 65_536,
+			maxTokens: null,
+		});
+		expect(models.find(model => model.id === "gpt-oss:120b")?.api).toBe("ollama-chat");
+	});
+
+	test("keeps a bundled decision model a judge when /api/show fails", async () => {
+		const { models } = await discover(["clef:27b"], () => new Response(null, { status: 500 }));
+		expect(models[0]).toMatchObject({ id: "clef:27b", api: "ollama-systemone", kind: "judge" });
+	});
+
 	test("tolerates individual /api/show failures during model discovery", async () => {
 		const { models } = await discover(["model-a", "model-b"], model => {
 			if (model === "model-b") throw new Error("network error");
@@ -159,6 +185,25 @@ describe("ollama-cloud provider support", () => {
 		expect(model).toMatchObject({ api: "ollama-chat", provider: "ollama-cloud", reasoning: true });
 		expect(model?.contextWindow).toBeGreaterThan(0);
 		expect(model?.maxTokens).toBeGreaterThan(0);
+	});
+
+	test("prunes bundled models that live /api/tags no longer serves", async () => {
+		const bundledIds = getBundledModels("ollama-cloud").map(model => model.id);
+		expect(bundledIds).toContain("qwen3.5:397b");
+		const host = ollamaHost(["gpt-oss:120b", "glm-5.2"]);
+		const options = ollamaCloudModelManagerOptions({ apiKey: "cloud-test-key", fetch: host.fetch });
+		const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
+		expect(models.map(model => model.id).sort()).toEqual(["glm-5.2", "gpt-oss:120b"]);
+	});
+
+	test("keeps the bundled roster when no API key allows discovery", async () => {
+		const options = ollamaCloudModelManagerOptions();
+		const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
+		expect(models.map(model => model.id).sort()).toEqual(
+			getBundledModels("ollama-cloud")
+				.map(model => model.id)
+				.sort(),
+		);
 	});
 
 	test("streams native chat responses with thinking, text, and usage mapping", async () => {

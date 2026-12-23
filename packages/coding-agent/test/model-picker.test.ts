@@ -27,6 +27,7 @@ function createPicker(options: {
 	scoped?: boolean;
 	settings?: Settings;
 	refreshIfStale?: () => Promise<boolean>;
+	onCatalogLanded?: ModelRegistry["onCatalogLanded"];
 	picker?: ModelPickerOptions;
 	onCatalogRefreshed?: () => Promise<ReadonlyArray<{ model: Model }>>;
 }) {
@@ -34,6 +35,7 @@ function createPicker(options: {
 	const modelsFn = typeof models === "function" ? models : () => models;
 	const registry = {
 		refreshIfStale: options.refreshIfStale ?? (async () => false),
+		onCatalogLanded: options.onCatalogLanded ?? (() => () => {}),
 		getError: () => undefined,
 		getAvailable: modelsFn,
 		getAll: modelsFn,
@@ -61,6 +63,33 @@ function createPicker(options: {
 describe("ModelPicker", () => {
 	afterEach(() => {
 		for (const picker of openPickers.splice(0)) picker.dispose();
+	});
+
+	test.each(["silver wren", "test/silver wren", "test/route-b"])("shows display names and switches by %s", query => {
+		const first = testModel({
+			provider: "anthropic",
+			id: "route-a",
+			name: "Bright Finch with Long Context and Extended Thinking",
+		});
+		const second = testModel({ id: "route-b", name: "Silver Wren" });
+		const { picker, text, onPick } = createPicker({
+			models: [first, second],
+			scoped: true,
+			picker: { currentSelector: "anthropic/route-a" },
+		});
+
+		expect(text()).toContain(`${first.name} Anthropic`);
+		expect(text()).toContain(`${second.name} test`);
+		expect(picker.render().join("\n")).toContain(currentTheme().style("dim", "  Anthropic"));
+		expect(picker.lines(52).find(line => line.includes("Bright Finch"))).toContain(
+			`${currentTheme().symbols.ellipsis}  Anthropic`,
+		);
+
+		picker.handleInput(query);
+		expect(text()).toContain("Silver Wren");
+		expect(text()).toContain("test/route-b");
+		picker.handleInput("\n");
+		expect(onPick.mock.calls).toEqual([[second, "test/route-b", {}]]);
 	});
 
 	test("shows kind-role metadata only on accepted model kinds", () => {
@@ -140,6 +169,27 @@ describe("ModelPicker", () => {
 		await Bun.sleep(0);
 		picker.handleInput("\n");
 		expect(picked()?.id).toBe("cc-model");
+	});
+
+	test("lists models that land while the rest of the refresh is still pending", async () => {
+		let available = [makeModel("old-model")];
+		let land = () => {};
+		const { picker, picked } = createPicker({
+			models: () => available,
+			refreshIfStale: () => Promise.withResolvers<boolean>().promise,
+			onCatalogLanded: listener => {
+				land = listener;
+				return () => {};
+			},
+		});
+
+		available = [...available, makeModel("new-model")];
+		land();
+		// Drain the re-read's continuation chain.
+		for (let i = 0; i < 10; i++) await Promise.resolve();
+		picker.handleInput("new-model");
+		picker.handleInput("\n");
+		expect(picked()?.id).toBe("new-model");
 	});
 
 	test("a --models scope lists a model the catalog refresh found", async () => {

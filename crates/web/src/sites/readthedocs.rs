@@ -5,7 +5,7 @@ use std::{fmt::Write as _, ops::Range};
 
 use url::Url;
 
-use super::{Action, Context, Done, Fetch, Site, fetch, html_to_markdown};
+use super::{Action, Context, Done, Fetch, Site, fetch, html_to_markdown, percent_decode};
 use crate::dom::{self, Element, Node};
 
 /// Registry entry.
@@ -367,33 +367,6 @@ fn builds_page(source: &DocPath, page: &DocPath) -> bool {
 		.iter()
 		.enumerate()
 		.all(|(index, segment)| source.segments[offset + index] == *segment)
-}
-
-fn percent_decode(segment: &str) -> String {
-	let bytes = segment.as_bytes();
-	let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-	let mut index = 0;
-	while index < bytes.len() {
-		match (
-			bytes[index],
-			bytes.get(index + 1).copied().and_then(hex),
-			bytes.get(index + 2).copied().and_then(hex),
-		) {
-			(b'%', Some(high), Some(low)) => {
-				out.push(high * 16 + low);
-				index += 3;
-			},
-			(byte, ..) => {
-				out.push(byte);
-				index += 1;
-			},
-		}
-	}
-	String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex(byte: u8) -> Option<u8> {
-	(byte as char).to_digit(16).map(|digit| digit as u8)
 }
 
 #[cfg(test)]

@@ -46,6 +46,8 @@ export interface FindHit {
 export interface FindStats {
 	readonly requests: number;
 	readonly failed: number;
+	/** Absent in results recorded before wave expiries were counted apart from failures. */
+	readonly expired?: number;
 	readonly filesRead: number;
 	readonly inputTokens: number;
 	readonly outputTokens: number;
@@ -200,6 +202,7 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 		const stats = details.stats;
 		const warnings: string[] = [];
 		if (stats && stats.failed > 0) warnings.push(`${stats.failed}/${stats.requests} requests failed`);
+		if (stats?.expired) warnings.push(`${stats.expired}/${stats.requests} requests ran out of time`);
 		if (details.timeout)
 			warnings.push(`timed out, ${details.timeout.verified}/${details.timeout.passages} passages verified`);
 		const warningMeta = warnings.map((text): TspText => [{ s: "warning", t: text }]);

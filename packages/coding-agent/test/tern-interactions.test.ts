@@ -30,7 +30,6 @@ type TernHarness = {
 };
 
 const picker = ".sf-layer > .sf-picker";
-const selectAll = process.platform === "darwin" ? "Meta+a" : "Ctrl+a";
 const reviewList = '.sf-list[data-role="omp.review.text"]';
 
 async function waitForClose(ctl: TernHarness["ctl"], selector: string, timeout: number): Promise<void> {
@@ -196,13 +195,20 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 		await withTern(async ({ ctl, visible, click, enterText }) => {
 			const draft = (text: string) =>
 				visible(".sf-editor", node => node.text === text, `composer draft ${JSON.stringify(text)}`);
+			const replaceDraftLine = async (text: string) => {
+				// Clear the line through the composer: Tern's `type` can mix raw keys
+				// with native edits when replacing a Tern-owned selection.
+				await ctl("key", "Ctrl+u");
+				await visible(".sf-editor.empty", () => true, "cleared composer draft");
+				await enterText(text);
+				await draft(text);
+			};
 			const chip = (name: string) =>
 				visible(".sf-row.sf-act", node => node.text === `Smoke ${name}`, `model chip Smoke ${name}`);
 
 			await enterText("discard me");
 			await draft("discard me");
-			await ctl("key", selectAll);
-			await enterText("keep @sample-no");
+			await replaceDraftLine("keep @sample-no");
 			await click(
 				await visible(".pk-row", node => node.text?.includes("sample-note.txt") === true, "file suggestion"),
 			);
@@ -229,8 +235,7 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 			await chip("beta");
 			await draft(kept);
 			await waitForClose(ctl, picker, 10_000);
-			await ctl("key", selectAll);
-			await enterText("/annotate sample-source.ts");
+			await replaceDraftLine("/annotate sample-source.ts");
 			await ctl("key", "Enter");
 
 			await visible(`${reviewList} .sf-t-info`, node => node.text === "const", "highlighted TypeScript keyword");

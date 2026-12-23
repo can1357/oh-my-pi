@@ -1,31 +1,33 @@
 /** Side-answer looks: the `<inject>` card and the `/btw` sheet. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { imageRows } from "@oh-my-pi/pi-tui/term/painters/image";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspTextProps } from "@oh-my-pi/pi-wire";
 import { boxRows, hintText, plainText, propsOf, roleOf, termOf } from "./common";
 
-defineRolePainter("card", "omp.btw.inject", (node, cx): Block => {
+defineRolePainter("col", "omp.btw.inject", (node, cx): Block => {
 	const theme = cx.theme;
-	const sent = (node.props() as { tone?: string }).tone === "success";
+	const sent = propsOf<{ tone?: string }>(node).tone === "success";
 	const color = sent ? "success" : "customMessageLabel";
-	const prefix = `${theme.fg(color, "▎")} ${theme.style("strong", sent ? "➤" : " ")} `;
+	const rule = theme.fg(color, theme.symbols.box.horizontal.repeat(Math.max(1, cx.width)));
 	const children = node.children();
-	const rows: string[] = [];
-	const width = Math.max(1, cx.width - 4);
+	const rows: string[] = [rule];
+	const width = Math.max(1, cx.width);
 	children.forEach((child, index) => {
 		const props = propsOf<TspTextProps>(child);
 		if (index === children.length - 1) {
-			const label = plainText(props.spans ?? props.text).replace(/^➤ /, "");
-			rows.push(`${prefix}${theme.fg(color, label)}`);
+			const label = plainText(props.spans ?? props.text);
+			rows.push(theme.fg(color, label));
 			return;
 		}
 		const lines = wrap(props.text ?? "", width);
-		if (lines.length === 0) rows.push(prefix);
-		for (const line of lines) rows.push(`${prefix}${line}`);
+		if (lines.length === 0) rows.push("");
+		for (const line of lines) rows.push(line);
 	});
+	rows.push(rule);
 	return { rows };
 });
 
@@ -51,7 +53,9 @@ export function paintSheet(node: UiNode, cx: PaintContext): Block {
 	const term = termOf<BtwSheetTerm>(node);
 	const content: string[] = [""];
 	const children = node.children();
-	for (const [index, child] of children.slice(1, -1).entries()) {
+	// Graphics need whole rows outside the box, as in a regular user message.
+	const strip = children[1] && roleOf(children[1]) === "omp.user.images" ? children[1] : undefined;
+	for (const [index, child] of children.slice(strip ? 2 : 1, -1).entries()) {
 		const rows = cx.paint(child, inner).rows;
 		if (index > 0) content.push("");
 		// An empty text still takes its row.
@@ -63,7 +67,20 @@ export function paintSheet(node: UiNode, cx: PaintContext): Block {
 		content.push(...wrap(footerText(node, footer, theme), inner));
 	}
 	const title = `${(term.title ?? "").replace(/[\r\n]+/g, " ")}${term.copied ? " ✓ Copied" : ""}`;
-	return { rows: boxRows(theme, title, content, width) };
+	const rows = boxRows(theme, title, content, width);
+	if (!cx.images || !strip) return { rows };
+	// The dock fixes our height after reserving the composer and other controls.
+	// Share the space below the box, including a blank row before each picture.
+	const pictures = strip.children();
+	for (const [index, image] of pictures.entries()) {
+		const room = cx.height === undefined ? undefined : cx.height - rows.length;
+		if (room !== undefined && room < 2) break;
+		const height = room === undefined ? undefined : Math.max(1, Math.floor(room / (pictures.length - index)) - 1);
+		const area: PaintContext = height === undefined ? cx : Object.create(cx, { height: { value: height } });
+		const preview = imageRows(image, area, "");
+		if (preview && preview.state !== "fallback") rows.push("", ...preview.rows);
+	}
+	return { rows, fittable: true };
 }
 
 defineRolePainter("col", "omp.overlay.btw", paintSheet);

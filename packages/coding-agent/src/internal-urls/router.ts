@@ -28,7 +28,6 @@ import { McpProtocolHandler } from "./mcp-protocol";
 import { MemoryProtocolHandler } from "./memory-protocol";
 import { MrProtocolHandler } from "./mr-protocol";
 import { OmpProtocolHandler } from "./omp-protocol";
-import { OutProtocolHandler } from "./out-protocol";
 import { extractUriScheme, parseInternalUrl } from "./parse";
 import { ProcProtocolHandler } from "./proc-protocol";
 import { RuleProtocolHandler } from "./rule-protocol";
@@ -109,7 +108,6 @@ export class InternalUrlRouter {
 		this.register(new SkillProtocolHandler());
 		this.register(new RuleProtocolHandler());
 		this.register(new MemoryProtocolHandler());
-		this.register(new OutProtocolHandler());
 		this.register(new AgentProtocolHandler());
 		this.register(new HistoryProtocolHandler());
 		this.register(new SessionProtocolHandler());
@@ -282,7 +280,7 @@ export class InternalUrlRouter {
 	 * (`:raw`/`:conflicts`) peeled, so it names the file `read` does. Any other selector — a line
 	 * range, `raw:1-20`, a malformed `:-10` — throws ToolError: the tool addresses a whole file, and
 	 * dropping the selector would mutate a file the caller never named. Device-backed schemes
-	 * (proc://, out://) refuse every selector: write approval judges the unpeeled URL, so
+	 * (proc://) refuse every selector: write approval judges the unpeeled URL, so
 	 * peeling one would act on a handle the gate never judged. Non-URLs pass through.
 	 */
 	peelWriteSelector(input: string, tool: string): string {

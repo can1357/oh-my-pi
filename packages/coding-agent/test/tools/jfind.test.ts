@@ -30,6 +30,7 @@ import * as jfindTree from "@oh-my-pi/pi-coding-agent/tools/jfind/tree";
 import { resolveSearchResultPath } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { cfgFindTimeoutMs } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { Semaphore } from "@oh-my-pi/pi-coding-agent/task/parallel";
 import * as natives from "@oh-my-pi/pi-natives";
 import { formatDuration, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -633,8 +634,34 @@ describe("jfind cascade", () => {
 		});
 		expect(result.hits.map(hit => hit.rel)).toEqual(["token.ts"]);
 		expect(result.coverage).toBe("partial");
-		expect(result.stats.failed).toBe(1);
+		expect(result.stats).toMatchObject({ failed: 0, expired: 1 });
 		expect(result.timeout).toBeUndefined();
+	});
+
+	it("skips sketch routing when no filename batch answers in time, leaving verification the rest", async () => {
+		const dir = await tree({ "token.ts": "export const token = 1;\n", "parse.ts": "export const tokenParse = 2;\n" });
+		const expire = stubPhaseTimeout();
+		const answers = new FakeJudge(request => {
+			if (waveOf(request) === "tree") expire();
+			return 0.9;
+		});
+		const result = await cascade(dir, {
+			judge: answers,
+			deadline: new AbortController().signal,
+			deadlineAt: performance.now() + 20_000,
+		});
+		expect(countWave(answers, "files")).toBe(0);
+		expect(result.hits.map(hit => hit.rel).sort()).toEqual(["parse.ts", "token.ts"]);
+		expect(result.stats.failures).toContain("sketches: skipped: the judge answered no filename batch in time");
+	});
+
+	it("shares judge request slots across concurrent searches", async () => {
+		const dir = await fillerTree();
+		const judge = new FakeJudge(() => 0.9);
+		const slots = new Semaphore(3);
+		const results = await Promise.all([cascade(dir, { judge, slots }), cascade(dir, { judge, slots })]);
+		expect(judge.peak).toBe(3);
+		for (const result of results) expect(result.coverage).toBe("complete");
 	});
 
 	/** Only the named file can finish before the deadline, and only if it gets a worker immediately. */
@@ -742,6 +769,37 @@ describe("jfind cascade", () => {
 		expect(text).toContain(
 			`timed out after ${formatDuration(90_000)} at "filename ranking 0/1", before any passage was verified`,
 		);
+		expect(text).toContain("unranked literal keyword matches (not semantically judged):");
+	});
+
+	it("reports a judge too slow for every wave as a timeout, not as failed requests", async () => {
+		const dir = await tree({ "a.ts": "export function refreshToken() { return 1; }\n" });
+		const deadline = new AbortController();
+		const waves: AbortController[] = [];
+		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+			if (ms === 90_000) return deadline.signal;
+			const wave = new AbortController();
+			waves.push(wave);
+			return ms > 1_000 ? wave.signal : realTimeout(ms);
+		});
+		// The judge never answers: filename ranking's time share runs out (so sketch routing is skipped),
+		// then find's deadline fires during verification.
+		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(async request => {
+			if (waveOf(request) === "file") deadline.abort();
+			else waves.at(-1)!.abort();
+			throw new Error("request aborted");
+		});
+		const result = await findTool(dir, { "find.timeoutMs": 90_000 }).execute("x", {
+			query: "token refresh",
+			grep_keywords: [],
+		});
+		expect(result.details?.coverage).toBe("partial");
+		expect(result.details?.stats).toMatchObject({ requests: 1, failed: 0, expired: 1 });
+		expect(result.details?.timeout).toEqual({ verified: 0, passages: 1 });
+		const text = firstText(result);
+		expect(text).toContain("before any passage was verified (the judge answered no request in time)");
+		expect(text).not.toContain("judge requests failed");
 		expect(text).toContain("unranked literal keyword matches (not semantically judged):");
 	});
 

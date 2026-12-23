@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
+	__saveDirsForTests,
 	getComposerCacheDbPath,
 	getCustomSessionFilesDir,
 	getHistoryDbPath,
@@ -10,13 +11,16 @@ import {
 	getTerminalSessionsDir,
 	getTranscriptIndexDbPath,
 	hashPath,
+	setAgentDir,
 	TempDir,
 } from "@oh-my-pi/pi-utils";
 import { readSessionHeaderPrefix } from "../src/session/session-header-id";
 import { sessionDirForCwd } from "../src/session/session-paths";
 import { RpcClient } from "../src/modes/rpc/rpc-client";
 import { SESSION_LEASES_KIND } from "../src/session/move-control";
+import { moveProject } from "../src/session/project-move";
 import { TestDaemon } from "./fixtures/daemon-proc-harness";
+import { withEnv } from "./helpers/Ucodingagen4";
 import { serializeTitleSlot } from "../src/session/session-title-slot";
 
 let temp: TempDir;
@@ -71,6 +75,20 @@ async function cli(...args: string[]): Promise<{ code: number; stdout: string; s
 		new Response(child.stderr).text(),
 	]);
 	return { code, stdout, stderr };
+}
+
+/**
+ * Two cold CLI starts can outlast a case's default 5 s bound on a loaded machine, so a case that moves twice calls
+ * `moveProject` here, with the environment `cli()` gives its child; the other cases keep `omp mv` itself covered.
+ */
+async function moveInProcess(from: string, to: string): Promise<string> {
+	const restoreDirs = __saveDirsForTests();
+	try {
+		setAgentDir(agentDir);
+		return await withEnv({ OMP_DAEMON_DIR: daemonDir, OMP_DAEMON_TCP: "" }, () => moveProject(from, to));
+	} finally {
+		restoreDirs();
+	}
 }
 
 function getRow<T>(file: string, sql: string): T | null {
@@ -295,16 +313,13 @@ test("rolls back published session edits and database changes when a resume mark
 
 test("does not replace an existing folder or its saved session bucket", async () => {
 	await Bun.write(path.join(destination, "other.txt"), "other project");
-	let result = await cli(source, destination);
-	expect(result.code).not.toBe(0);
+	await expect(moveInProcess(source, destination)).rejects.toThrow(`Destination already exists: ${destination}`);
 	expect(await Bun.file(path.join(destination, "other.txt")).text()).toBe("other project");
 	await fs.rename(destination, `${destination}.saved`);
 	await Bun.write(sessionFile(source, crypto.randomUUID()), newJournal(source, crypto.randomUUID(), ""));
 	const other = sessionFile(destination, crypto.randomUUID());
 	await Bun.write(other, newJournal(destination, crypto.randomUUID(), ""));
-	result = await cli(source, destination);
-	expect(result.code).not.toBe(0);
-	expect(result.stderr).toContain(path.dirname(other));
+	await expect(moveInProcess(source, destination)).rejects.toThrow(path.dirname(other));
 	expect((await readSessionHeaderPrefix(other))?.header.cwd).toBe(destination);
 	expect(await Bun.file(path.join(source, "nested", "keep.txt")).text()).toBe("workspace data");
 });

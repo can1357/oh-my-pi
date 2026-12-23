@@ -13,6 +13,7 @@
  * (`styles/pickers/model-browser`).
  */
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { For, type JSXNode } from "@oh-my-pi/pi-tui";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
@@ -21,7 +22,6 @@ import {
 	heldRoles,
 	isFreeModel,
 	type ModelBrowserItem,
-	nextCreditRateNote,
 	previewPrice,
 	type RoleAssignment,
 	roleChipLabel,
@@ -62,7 +62,7 @@ export function roleChipSpans(current: boolean, roles: readonly RoleChip[]): Tsp
 
 function itemLabel(browser: ModelBrowserState, item: ModelBrowserItem, showProvider: boolean): TspSpan[] {
 	const label: TspSpan[] = [];
-	if (showProvider) label.push({ s: "dim", t: `${item.provider}/` });
+	if (showProvider) label.push({ s: "dim", t: `${providerDisplayName(item.provider)}/` });
 	label.push(item.labelColor ? { s: item.labelColor, t: item.id } : { t: item.id });
 	if (item.selector === browser.currentSelector) label.push({ s: "success", t: ` ${glyph("status.enabled")}` });
 	return label;
@@ -225,8 +225,6 @@ export function modelPreview(
 		if (ctx > 0) facts.push({ k: "ctx", v: tokenCount(ctx) });
 		if (out > 0) facts.push({ k: "out", v: tokenCount(out) });
 		facts.push({ k: "price", v: isFreeModel(model) ? "free" : formatCostDetail(model) });
-		const credits = nextCreditRateNote(model);
-		if (credits) facts.push({ k: "then", v: credits });
 		facts.push({ k: "reasoning", v: model.reasoning ? "yes" : "no" });
 		const chips: JSXNode[] = [];
 		if (item.selector === current) chips.push(<badge text="current" tone="success" />);

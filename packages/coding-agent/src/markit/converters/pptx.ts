@@ -2,10 +2,23 @@
 import * as path from "node:path";
 import { ZipPackage } from "@oh-my-pi/pi-utils/ar";
 import { type ConversionResult, type Converter, type StreamInfo, streamMatches } from "../types";
-import { childElements, firstChild, nodeText, readRelationships, readXmlPart } from "./xml";
+import {
+	childElements,
+	firstChild,
+	type Namespaces,
+	nodeText,
+	OFFICE_RELATIONSHIPS_NS,
+	readRelationships,
+	readXmlPart,
+} from "./xml";
 
 const EXTENSIONS = [".pptx"];
 const MIMETYPES = ["application/vnd.openxmlformats-officedocument.presentationml.presentation"];
+const NAMESPACES: Namespaces = new Map([
+	["http://schemas.openxmlformats.org/presentationml/2006/main", "p"],
+	["http://schemas.openxmlformats.org/drawingml/2006/main", "a"],
+	[OFFICE_RELATIONSHIPS_NS, "r"],
+]);
 
 function* runTexts(paragraph: Bun.XML.Node): Iterable<string> {
 	for (const run of childElements(paragraph, "a:r")) {
@@ -65,11 +78,11 @@ export class PptxConverter implements Converter {
 	async convert(input: Buffer, streamInfo: StreamInfo): Promise<ConversionResult> {
 		const zip = await ZipPackage.open(input);
 		if (!zip.members.has("ppt/presentation.xml")) throw new Error("Invalid PPTX: missing presentation.xml");
-		const presentation = await readXmlPart(zip, "ppt/presentation.xml", "p:presentation");
+		const presentation = await readXmlPart(zip, "ppt/presentation.xml", "p:presentation", NAMESPACES);
 		const relationships = await readRelationships(zip, "ppt/_rels/presentation.xml.rels");
 		const slidePaths: string[] = [];
 		for (const id of childElements(firstChild(presentation, "p:sldIdLst"), "p:sldId")) {
-			const target = relationships.get(id.attributes["r:id"]);
+			const target = relationships.get(id.attributes["r:id"])?.target;
 			if (target) slidePaths.push(partTarget("ppt", target));
 		}
 		if (!slidePaths.length) {
@@ -83,7 +96,7 @@ export class PptxConverter implements Converter {
 		const sections: string[] = [];
 		let imageCount = 0;
 		for (const [i, slidePath] of slidePaths.entries()) {
-			const tree = shapeTree(await readXmlPart(zip, slidePath, "p:sld"));
+			const tree = shapeTree(await readXmlPart(zip, slidePath, "p:sld", NAMESPACES));
 			if (!tree) continue;
 			const directory = path.posix.dirname(slidePath);
 			const slideRels = await readRelationships(zip, `${directory}/_rels/${path.posix.basename(slidePath)}.rels`);
@@ -95,7 +108,7 @@ export class PptxConverter implements Converter {
 			for (const picture of childElements(tree, "p:pic")) {
 				const blip = firstChild(firstChild(picture, "p:blipFill"), "a:blip");
 				const embed = blip?.attributes["r:embed"];
-				const target = embed && slideRels.get(embed);
+				const target = embed && slideRels.get(embed)?.target;
 				if (!target) continue;
 				const imagePath = partTarget(directory, target);
 				if (!zip.members.has(imagePath)) continue;
@@ -123,8 +136,11 @@ export class PptxConverter implements Converter {
 				const table = tableText(frame);
 				if (table) slideLines.push(table);
 			}
-			const notesPath = slidePath.replace("slides/slide", "notesSlides/notesSlide");
-			const notesTree = shapeTree(await readXmlPart(zip, notesPath, "p:notes"));
+			// Notes parts are numbered on their own: slide 5's notes can be notesSlide1.xml.
+			const notesTarget = [...slideRels.values()].find(({ kind }) => kind === "notesSlide")?.target;
+			const notesTree = notesTarget
+				? shapeTree(await readXmlPart(zip, partTarget(directory, notesTarget), "p:notes", NAMESPACES))
+				: undefined;
 			const notes: string[] = [];
 			for (const shape of childElements(notesTree, "p:sp")) {
 				const props = firstChild(firstChild(shape, "p:nvSpPr"), "p:nvPr");

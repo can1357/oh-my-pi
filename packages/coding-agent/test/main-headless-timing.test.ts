@@ -38,7 +38,7 @@ describe("startup timing after a headless runner starts", () => {
 			getAllToolNames: () => [],
 			validateRetryFallbackChains: () => {},
 			disableStopTimeTodoReminders: () => {},
-			setTextOutputCommitted: () => {},
+			setTextOutput: () => {},
 			prompt: async () => {
 				recordedDuringPrompt = spanRecorded();
 			},

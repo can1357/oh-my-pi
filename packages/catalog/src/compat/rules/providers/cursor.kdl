@@ -1,7 +1,7 @@
 // Provider-wire compat for "cursor"; regenerated from the frozen census using deployment contract selectors.
 
 provider "cursor" {
-	default-model "claude-opus-5-high"
+	default-model "claude-opus-5-6"
 	env "CURSOR_ACCESS_TOKEN"
 	discovery label="Cursor" oauth-provider="cursor" {
 		env "CURSOR_API_KEY"
@@ -294,9 +294,9 @@ provider "cursor" {
 			cache-write 6.25
 		}
 	}
-	// Claude Opus 5.5: $4/$20, cache $0.20/$5.00. 20% cheaper than Opus 5;
-	// up to 1M same rates. Regional +10% endpoints excluded.
-	models "claude-opus-5-5" {
+	// Claude Opus 5.5 and 5.6: $4/$20, cache $0.20/$5.00. 20% cheaper than
+	// Opus 5; up to 1M same rates. Regional +10% endpoints excluded.
+	models "claude-opus-5-5" "claude-opus-5-6" {
 		cost-patch {
 			input 4.0
 			output 20.0

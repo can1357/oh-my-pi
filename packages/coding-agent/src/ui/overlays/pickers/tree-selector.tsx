@@ -12,6 +12,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { compactionEntryLabel, shakeDeltaMarker } from "../../../session/compaction/transcript-label";
 import { ConversationGraph, conversationGraphShown } from "./conversation-graph";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspPickerAction, TspPickerItem, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import {
@@ -111,6 +112,7 @@ const SETTINGS_ENTRIES: Readonly<Record<string, true>> = {
 	model_usage: true,
 	thinking_level_change: true,
 	service_tier_change: true,
+	model_preset: true,
 	sampling_change: true,
 	title_change: true,
 	credential_pin: true,
@@ -216,6 +218,12 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 			return [{ t: modelUsageLabel(record), s: "dim" }];
 		case "thinking_level_change":
 			return [{ t: `[thinking: ${String(record.thinkingLevel ?? "off")}]`, s: "dim" }];
+		case "model_preset": {
+			if (record.preset === null) return [{ t: "[model preset: none]", s: "dim" }];
+			const name = sanitizeTreeField(String(record.preset));
+			const modified = record.roles !== undefined || record.defaultThinkingLevel !== undefined;
+			return [{ t: `[model preset: ${name}${modified ? " (modified)" : ""}]`, s: "dim" }];
+		}
 		case "custom": {
 			const action = compactionEntryLabel(record, currentTheme().symbols);
 			return action
@@ -231,7 +239,9 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 		case "service_tier_change":
 			return [{ t: serviceTierLabel(record.serviceTier), s: "dim" }];
 		case "credential_pin":
-			return [{ t: `[credential pin: ${sanitizeTreeField(String(record.provider))}]`, s: "dim" }];
+			return [
+				{ t: `[credential pin: ${sanitizeTreeField(providerDisplayName(String(record.provider)))}]`, s: "dim" },
+			];
 		default:
 			return [{ t: `[${record.type.replaceAll("_", " ")}]`, s: "dim" }];
 	}

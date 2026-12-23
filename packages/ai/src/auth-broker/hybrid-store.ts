@@ -363,6 +363,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		return this.#localProviders.has(provider) ? null : this.#broker.getUsageReport(provider, credential, signal);
 	}
 
+	knownUsageReport(provider: Provider, credential: OAuthCredential): UsageReport | null {
+		return this.#localProviders.has(provider) ? null : this.#broker.knownUsageReport(provider, credential);
+	}
+
 	ingestUsageReport(provider: Provider, credential: OAuthCredential, report: UsageReport): boolean {
 		return !this.#localProviders.has(provider) && this.#broker.ingestUsageReport(provider, credential, report);
 	}

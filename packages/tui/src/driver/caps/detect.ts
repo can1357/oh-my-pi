@@ -16,6 +16,8 @@ export interface DetectTerminalOptions {
 	readonly conpty?: boolean;
 	/** Runs tmux for the client identity and passthrough lookups. */
 	readonly tmux?: TmuxRunner;
+	/** `TERM_PROGRAM` was inherited from another emulator's shell (see `DetectTerminalIdOptions`). */
+	readonly inheritedProgram?: boolean;
 }
 
 export interface DetectedTerminal {
@@ -33,7 +35,7 @@ export function detectTerminal(env: Env, options: DetectTerminalOptions): Detect
 	const multiplexer = classifyMultiplexer(env);
 	// Inside tmux the pane's TERM_PROGRAM is tmux; the server knows the attached client's emulator.
 	const clientNames = env.TMUX && !terminalIdFromProgram(env.TERM_PROGRAM) ? tmuxClientTerminalNames(env, tmux) : [];
-	const id = detectTerminalId(env, clientNames);
+	const id = detectTerminalId(env, { tmuxClientNames: clientNames, inheritedProgram: options.inheritedProgram });
 	const tmuxPassthrough =
 		multiplexer === "tmux" && TERMINAL_PROFILES[id].images === "kitty" ? tmuxAllowsPassthrough(env, tmux) : true;
 	return {

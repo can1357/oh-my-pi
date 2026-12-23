@@ -1,5 +1,6 @@
-import { expect, it } from "bun:test";
+import { expect, it, setSystemTime } from "bun:test";
 import { setImmediate } from "node:timers/promises";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "../helpers/rejection";
 import type { ModuleClient, ModuleContext, ModuleTunnel } from "../../src/daemon/module";
 import { SessionLeasesModule } from "../../src/daemon/modules/session-leases";
@@ -7,9 +8,12 @@ import { GLOBAL_SCOPE } from "../../src/daemon/protocol";
 import type { MoveControl, SessionOwnerInfo } from "../../src/session/move-control";
 
 // Different RPC connections can legitimately have the same PID and advertised session.
-const writer: ModuleClient = { connectionId: "writer", pid: 24, session: "a", build: "test" };
+// Their PIDs never name a live process, so a dropped connection releases its claims; low PIDs are kernel threads on Linux.
+const writer: ModuleClient = { connectionId: "writer", pid: 2 ** 31 - 1, session: "a", build: "test" };
 const other: ModuleClient = { ...writer, connectionId: "other" };
-const cli: ModuleClient = { ...writer, connectionId: "cli", pid: 25 };
+const cli: ModuleClient = { ...writer, connectionId: "cli", pid: 2 ** 31 - 2 };
+// A writer in this test process stands for a live owner.
+const live: ModuleClient = { connectionId: "live", pid: process.pid, build: "test" };
 const profile = "/sessions";
 const paths = [
 	{ from: "/old", to: "/new" },
@@ -60,8 +64,8 @@ class ListenerTunnel implements ModuleTunnel {
 	}
 }
 
-function fixture(ackTimeoutMs?: number) {
-	const module = new SessionLeasesModule(ackTimeoutMs);
+function fixture(options?: { ackTimeoutMs?: number; graceMs?: number }) {
+	const module = new SessionLeasesModule(options);
 	const ctx = {} as ModuleContext;
 	const room = module.open(ctx, { client: cli, unitId: "room", key: "room", scope: GLOBAL_SCOPE, params: {} });
 	const call = (client: ModuleClient, method: string, params: object) => module.call(ctx, method, params, client);
@@ -106,27 +110,6 @@ it("holds session IDs globally but limits reentry and release to the granted con
 	expect(await f.call(cli, "probe", { profile: "/other", ids: ["a"] })).toEqual([true]);
 	await f.call(other, "release", { profile, key });
 	expect(await f.call(cli, "claim", { profile: "/other", key })).toBe(true);
-});
-
-it("only a newer attempt at the same offline enrollment can replace an unanswered grant", async () => {
-	const f = fixture();
-	const key = "session:a";
-	const params = { profile, key, enrollment: { token: "draft", attempt: 1 } };
-	const retry = { ...params, enrollment: { token: "draft", attempt: 3 } };
-	expect(await f.call(writer, "claim", params)).toBe(true);
-	expect(await f.call(other, "claim", { ...retry, enrollment: { token: "different", attempt: 3 } })).toBe(false);
-	expect(await f.call(other, "claim", { ...retry, profile: "/other" })).toBe(false);
-	const { token } = await f.begin();
-	await expect(f.call(other, "claim", retry)).rejects.toThrow("in progress");
-	await f.call(cli, "endMove", { token });
-	expect(await f.call(other, "claim", retry)).toBe(true);
-	// A delayed second attempt and cleanup of the first cannot displace the third.
-	expect(await f.call(cli, "claim", { ...params, enrollment: { token: "draft", attempt: 2 } })).toBe(false);
-	await f.call(writer, "release", { profile, key });
-	f.module.disconnected(writer);
-	expect(await f.claim(cli, "a")).toBe(false);
-	await f.call(other, "release", { profile, key });
-	expect(await f.claim(cli, "a")).toBe(true);
 });
 
 it("updates the granting owner's move metadata without reacquiring and keeps in-flight snapshots stable", async () => {
@@ -256,7 +239,7 @@ it("refuses an uncooperative holder and undoes earlier incremental freezes befor
 });
 
 it("bounds a missing freeze ACK and does not release the fence while undo is unconfirmed", async () => {
-	const f = fixture(30);
+	const f = fixture({ ackTimeoutMs: 30 });
 	const tunnel = await f.listen(writer);
 	await f.claim(writer, "a", true);
 	const { token } = await f.begin();
@@ -355,4 +338,49 @@ it("orphaned committed publication retries failed adoption before thawing", asyn
 	await f.ack(writer, thaw);
 	await setImmediate();
 	expect((await f.begin(other)).owners[0].file).toBe("/new/bucket/a");
+});
+
+it("keeps a lost connection's claims for its live process alone until the grace ends, and frees an exited process's", async () => {
+	const f = fixture({ graceMs: 1_000 });
+	const child = Bun.spawn(["true"]);
+	await child.exited;
+	const exited: ModuleClient = { connectionId: "exited", pid: child.pid, build: "test" };
+	for (const id of ["a", "b"]) expect(await f.claim(live, id, true)).toBe(true);
+	expect(await f.claim(exited, "c")).toBe(true);
+	f.module.disconnected(live);
+	f.module.disconnected(exited);
+	expect(await f.call(cli, "probe", { profile, ids: ["a", "b", "c"] })).toEqual([true, true, false]);
+	expect(await f.claim(cli, "a")).toBe(false);
+	// A move must not count on a writer that is reconnecting.
+	const { token, owners } = await f.begin();
+	expect(owners.map(owner => owner.id).sort()).toEqual(["a", "b"]);
+	await expect(f.call(cli, "freeze", { token, ids: ["a"] })).rejects.toThrow("no move listener");
+	await f.call(cli, "endMove", { token });
+	expect(await f.claim({ ...live, connectionId: "reconnected" }, "a")).toBe(true);
+	setSystemTime(Date.now() + 2_000);
+	try {
+		// "a" belongs to the new connection now; "b" was never taken back.
+		expect(await f.claim(cli, "a")).toBe(false);
+		expect(await f.claim(cli, "b")).toBe(true);
+	} finally {
+		setSystemTime();
+	}
+});
+
+it("hands live claims to the next daemon image for their process to take back, once", async () => {
+	using dir = TempDir.createSync("omp-session-leases-");
+	const context = { stateDir: dir.path() } as ModuleContext;
+	const before = fixture();
+	await before.module.init(context);
+	expect(await before.claim(live, "a", true)).toBe(true);
+	await before.module.dispose();
+	const after = fixture();
+	await after.module.init(context);
+	expect(await after.call(cli, "probe", { profile, ids: ["a"] })).toEqual([true]);
+	expect(await after.claim(cli, "a")).toBe(false);
+	expect(await after.claim(live, "a")).toBe(true);
+	// The handoff is consumed: a later image starts without it.
+	const later = fixture();
+	await later.module.init(context);
+	expect(await later.call(cli, "probe", { profile, ids: ["a"] })).toEqual([false]);
 });

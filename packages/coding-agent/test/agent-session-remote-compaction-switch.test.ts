@@ -132,6 +132,30 @@ describe("switch after an OpenAI remote compaction", () => {
 		expect(pending?.methods).toContain("shake");
 	});
 
+	// Claude's native lane sends the history to Claude itself, which rejects more than its window holds.
+	it.each([
+		["skips it for history over the window", smallClaude, {}, "soft"],
+		[
+			"keeps it for history the window holds",
+			{ ...claude, contextWindow: 200_000 },
+			{ "compaction.thresholdTokens": 20_000 },
+			"remote",
+		],
+	] as const)("Claude's native remote compaction %s", async (_label, target, extra, method) => {
+		const { session, sessionManager, compactSpy } = startSession(160, {
+			"compaction.methodOrder": ["remote", "soft"],
+			"compaction.idleEnabled": false,
+			...extra,
+		});
+
+		await session.setModel(target);
+		await session.prompt("What came before the compaction?");
+
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		const latest = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+		expect(latest?.type === "compaction" && latest.method).toBe(method);
+	});
+
 	// Native lanes run before a configured endpoint, so an endpoint does not make the remote method portable.
 	it.each([
 		["no remote endpoint", {}],

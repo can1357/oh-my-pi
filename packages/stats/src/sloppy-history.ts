@@ -22,7 +22,6 @@ export function visitSloppyHistory(
 		// Summaries need only control rows; payloads can be much larger than the headers.
 		if (input[start] !== "@" && !source) continue;
 		const row = input.slice(start, lf >= 0 && input[end - 1] === "\r" ? end - 1 : end);
-		if (row === "@@:end") break;
 		if (row.startsWith("@@:open ") || row === "@@:open") {
 			path = sloppyOpenPath(row);
 			if (path !== undefined) visitor.file?.(path);
@@ -35,7 +34,7 @@ export function visitSloppyHistory(
 				visitor.action?.();
 				if (source?.length) visitor.find?.(path, source, row === "@@:repn");
 			}
-		} else if (row !== "@@:begin") {
+		} else {
 			if (source) source.push(ESCAPED_CONTROL.test(row) || ESCAPED_CODEX_END.test(row) ? row.slice(1) : row);
 			continue;
 		}

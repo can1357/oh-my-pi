@@ -4,32 +4,20 @@
  * and host changes (focus, skip notice, the clock).
  */
 import { expect, test, vi } from "bun:test";
-import { nativeShell } from "../../helpers/native-shell";
+import { type NativeNode, nativeShell } from "../../helpers/native-shell";
 import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspEditorDecoration, TspSpan } from "@oh-my-pi/pi-wire";
 import { formatAtomChip } from "../../../src/atoms";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { batch, createRoot, resolveChildren, signal } from "@oh-my-pi/pi-tui";
+import { batch, createRoot, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { styledSpans } from "@oh-my-pi/pi-tui/text/styled-spans";
 import { sliceCells } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { parseHtmlForm } from "../../../src/tools/html-form/parse";
-import { formMedia, HtmlFormDialog, HtmlFormModel } from "../../../src/ui/forms/html-form";
+import { HtmlFormDialog, HtmlFormModel } from "../../../src/ui/forms/html-form";
 import "../../../src/ui/styles/panels/ask-dialog";
-import { figureWorkSettled } from "../../../src/ui/transcript/figures";
-import { corpusSuite, type Driver, type Mounted, settle } from "../setup/harness";
-
-interface FormInputs {
-	readonly html: string;
-	readonly title: string | null;
-	readonly terminalRows: number;
-	readonly focused: boolean;
-	readonly timeoutMs: number | null;
-	readonly cwd: string;
-}
 
 const noop = () => {};
 const WORDS = `${"word ".repeat(10)}end`;
@@ -47,6 +35,11 @@ const marked = (from: number, count: number, text = "") =>
 const question = (n: number, after = "") =>
 	`<fieldset><legend>Question ${n}</legend>${choice("radio", `q${n}`, "a", `Q${n} first`, true)}${choice("radio", `q${n}`, "b", `Q${n} second`)}${after}</fieldset>`;
 const REGION = `<label>Region <select name="region"><option value="us">US</option><option value="eu">EU</option></select></label>`;
+
+function parentId({ id, parent }: NativeNode): string {
+	if (parent === null) throw new Error(`Expected ${id} to be nested in the native form`);
+	return parent;
+}
 
 interface FormTermOptions {
 	columns?: number;
@@ -174,32 +167,107 @@ function highlighted(painted: readonly string[]): string[] {
 		.filter(text => text !== "");
 }
 
-test("native form checkboxes and option-note menus reach the submitted answers", async () => {
+test("switching native checkbox notes saves the draft without checking either box or stealing outside focus", async () => {
 	await using ui = await nativeShell();
 	const onSubmit = vi.fn();
+	const claimKeys = vi.fn();
 	const model = new HtmlFormModel(
 		parseHtmlForm(
 			`<form>${choice("checkbox", "parts", "arm", "Arm")}${choice("checkbox", "parts", "leg", "Leg")}</form>`,
 		),
-		{ onSubmit, onCancel: noop },
+		{ onSubmit, onCancel: noop, claimKeys },
 	);
 	ui.shell.dock.slot("ask").set(() => HtmlFormDialog({ model }));
 	const list = ui.node("list", "f0");
+	const arm = ui.node("item", "o0");
 	const leg = ui.node("item", "o1");
+	const other = ui.node("item", "other");
 	// Open a note from the second row's own context menu while the first row is highlighted.
 	const menu = (leg.p.actions as { menu: string[] }).menu;
 	ui.send({ ev: "action", sf: ui.sf, id: leg.id, act: menu[0]! });
 	const note = ui.node("editor", "input");
 	ui.send({ ev: "edit", sf: ui.sf, id: note.id, from: 0, to: 0, len: 0, text: "repair", cursor: 6 });
-	ui.click("button", "save-note");
+	expect(ui.get(list.id).c).toEqual([arm.id, leg.id, parentId(note), other.id]);
+	expect(ui.get(leg.id).p.actions).toBeUndefined();
+	expect(ui.get(arm.id).p.actions).toEqual({ menu: ["note"] });
+
+	// Another note's cue can arrive before the old editor's outside action.
+	ui.send({ ev: "action", sf: ui.sf, id: arm.id, act: "note" });
+	const armNote = ui.node("editor", "input");
+	expect(ui.get(list.id).c).toEqual([arm.id, parentId(armNote), leg.id, other.id]);
+	expect(ui.get(leg.id).p.detail).toEqual([{ s: "em", t: "repair" }]);
+	ui.send({ ev: "edit", sf: ui.sf, id: armNote.id, from: 0, to: 0, len: 0, text: "spare", cursor: 5 });
+	model.action("save-note", note.id);
+	expect(model.note()?.line.text).toBe("spare");
+	expect(model.answer(0).checked.size).toBe(0);
+	expect(armNote.p.actions).toEqual({ outside: "save-note" });
+	claimKeys.mockClear();
+	ui.send({ ev: "action", sf: ui.sf, id: armNote.id, act: "save-note" });
+	expect(claimKeys).not.toHaveBeenCalled();
+	expect(ui.get(arm.id).p.detail).toEqual([{ s: "em", t: "spare" }]);
 	ui.send({ ev: "select", sf: ui.sf, id: list.id, item: ui.node("item", "o1").id });
 	ui.send({ ev: "activate", sf: ui.sf, id: list.id, item: ui.node("item", "o1").id });
 	expect(ui.node("item", "o1").p.icon).toBe("check");
 	ui.click("button", "submit");
 	expect(onSubmit).toHaveBeenCalledWith({
 		data: { parts: ["leg"] },
-		notes: [expect.objectContaining({ name: "parts", value: "leg", text: "repair" })],
+		notes: [
+			expect.objectContaining({ name: "parts", unchosen: true, text: "spare" }),
+			expect.objectContaining({ name: "parts", value: "leg", text: "repair" }),
+		],
 	});
+});
+
+test.each([
+	["radio", question(1)],
+	["dropdown", REGION],
+])("native %s notes accept multiline program keys in place and never pick the option", async (_kind, control) => {
+	await using ui = await nativeShell();
+	// The controller keeps program focus on the card. Tern focuses the editor underneath it.
+	let card: UiNode;
+	const model = new HtmlFormModel(parseHtmlForm(`<form>${control}</form>`), {
+		onSubmit: noop,
+		onCancel: noop,
+		claimKeys: () => ui.shell.focus(card),
+	});
+	ui.shell.dock.slot("ask").set(() => (card = resolveChildren(HtmlFormDialog({ model }))()[0]!));
+	const list = ui.node("list", "f0");
+	const before = [...list.c];
+	const chosen = [...model.answer(0).checked];
+	const open = (option: number) => {
+		ui.send({ ev: "action", sf: ui.sf, id: before[option]!, act: "note" });
+		const editor = ui.node("editor", "input");
+		expect(ui.get(list.id).c).toEqual([
+			...before.slice(0, option + 1),
+			parentId(editor),
+			...before.slice(option + 1),
+		]);
+		expect(ui.surface().focus).toBe(editor.id);
+		return editor;
+	};
+	const first = open(0);
+	ui.type("AB");
+	// A click inside the focused editor moves the caret; it does not close the note.
+	ui.send({ ev: "edit", sf: ui.sf, id: first.id, from: 1, to: 1, len: 2, text: "", cursor: 1 });
+	ui.type("\x1b[13;2u"); // Shift+Enter
+	expect(ui.get(first.id).p.text).toBe("A\nB");
+	ui.type("\r");
+	expect(model.answer(0).notes.get(0)).toBe("A\nB");
+
+	open(0);
+	ui.type("discard");
+	ui.type("\x1b[27u"); // Escape
+	expect(model.note()).toBeUndefined();
+	expect(model.answer(0).notes.get(0)).toBe("A\nB");
+
+	const blank = open(0);
+	ui.send({ ev: "edit", sf: ui.sf, id: blank.id, from: 0, to: 3, len: 3, text: " ", cursor: 1 });
+	ui.send({ ev: "action", sf: ui.sf, id: blank.id, act: "save-note" });
+	// Clicking the next note after outside saved the old one must still open the second editor.
+	open(1);
+	ui.type("second\r");
+	expect([...model.answer(0).notes]).toEqual([[1, "second"]]);
+	expect([...model.answer(0).checked]).toEqual(chosen);
 });
 
 const NATIVE_IMAGE = {
@@ -280,14 +348,14 @@ test("native Other, saved option notes and their folded previews retain the comp
 	ui.shell.dock.slot("ask").set(() => HtmlFormDialog({ model }));
 	ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "f0").id, item: ui.node("item", "other").id });
 	model.attachImage(NATIVE_IMAGE, { width: 1, height: 1 });
-	expectNativeImageEditor(ui.node("input").p, "");
+	expectNativeImageEditor(ui.node("editor", "other/input").p, "");
 	expectNativeImageSpans(ui.node("item", "other").p.label);
 
 	const option = ui.node("item", "o0");
 	ui.send({ ev: "action", sf: ui.sf, id: option.id, act: (option.p.actions as { menu: string[] }).menu[0]! });
 	model.attachImage(NATIVE_IMAGE, { width: 1, height: 1 });
 	expectNativeImageEditor(ui.node("editor", "input").p, "");
-	ui.click("button", "save-note");
+	ui.send({ ev: "action", sf: ui.sf, id: ui.node("editor", "input").id, act: "save-note" });
 	expectNativeImageSpans(ui.node("item", "o0").p.detail);
 
 	ui.click("col", "g1");
@@ -345,6 +413,26 @@ test("terminal: a table wider than the dialog wraps every cell in its column ins
 		"│ decision forms often do                        covers it                     │",
 		"│                                                Second line                   │",
 	]);
+});
+
+test("terminal: a <pre> line wider than the dialog wraps in full instead of ending in …", () => {
+	const draft =
+		"Thanks for the report. The migration rewrites every row of the ledger table and locks writes for about forty minutes, so we will run it during the weekend window instead of tonight.";
+	const painted = rows(
+		`<form><pre>${draft}\n  indented short line</pre>${choice("radio", "a", "x", "OK", true)}</form>`,
+		60,
+	).map(row => stripEscapes(row).replace(/^│|│$/g, "").trimEnd());
+	expect(painted.join("\n")).not.toContain("…");
+	const pre = painted.slice(painted.findIndex(row => row.includes("Thanks")));
+	const end = pre.findIndex(row => row.includes("indented short line"));
+	expect(
+		pre
+			.slice(0, end)
+			.map(row => row.trim())
+			.join(" "),
+	).toBe(draft);
+	// A line that fits keeps its own leading spaces under the block's indent.
+	expect(pre[end]).toBe("     indented short line");
 });
 
 test.each([
@@ -1102,6 +1190,25 @@ test.each([
 	},
 );
 
+test("Escape discards dropdown note edits and saving a blank removes the note without picking the option", () => {
+	using f = formTerm(`<form>${REGION}</form>`, { rows: 24 });
+	const { term, model } = f;
+	term.press("space");
+	term.press("down");
+	term.press("alt+n");
+	term.type("x");
+	term.press("enter");
+	term.press("alt+n");
+	term.type("y");
+	term.press("escape");
+	expect(model.notes()).toEqual([expect.objectContaining({ text: "x" })]);
+	term.press("alt+n");
+	term.press("backspace");
+	term.press("enter");
+	expect(model.notes()).toEqual([]);
+	expect(model.answer(0).checked.has(1)).toBe(false);
+});
+
 test("wraps a long note on a dropdown option too", () => {
 	using f = formTerm(`<form>${REGION}</form>`, { rows: 24 });
 	const { term } = f;
@@ -1149,81 +1256,4 @@ test("shows which parts of an oversized dropdown note are offscreen and saves th
 	term.press("enter");
 	expect(f.model.notes()).toEqual([expect.objectContaining({ value: "us", text: draft })]);
 	expect(titleRow()).toStartWith("╭─ Ask");
-});
-
-/** Corpus steps that drive the model as the native UI would: `[step, act, key]` actions and `[step, item]` selects. */
-const NATIVE_ACTIONS: [string, string, string?][] = [
-	["native open field 0", "open:0"],
-	["native open field 1", "open:1"],
-	["native open field 2", "open:2"],
-	["native pick field 0 option 1", "pick:0:1"],
-	["native pick field 1 option 1", "pick:1:1"],
-	["native submit", "submit", "actions/submit"],
-	["native note", "note"],
-	["native save-note", "save-note"],
-	["native cancel", "cancel"],
-];
-const NATIVE_SELECTS: [string, string][] = [
-	["native select body/g0/f0 item o1", "o1"],
-	["native select other", "other"],
-];
-
-corpusSuite({
-	dir: "forms/html-form",
-	mount(_caseName, corpusCase, env): Mounted {
-		const inputs = corpusCase.inputs as FormInputs;
-		const events: string[] = [];
-		const form = parseHtmlForm(inputs.html);
-		const model = new HtmlFormModel(
-			form,
-			{
-				onSubmit: result =>
-					void events.push(`submit ${JSON.stringify({ data: result.data, notes: result.notes ?? [] })}`),
-				onCancel: () => void events.push("cancel"),
-				onTimeout: result =>
-					void events.push(`timeout ${JSON.stringify({ data: result.data, notes: result.notes ?? [] })}`),
-				releaseKeys: () => void events.push("releaseKeys"),
-				claimKeys: () => void events.push("claimKeys"),
-			},
-			{ focused: inputs.focused },
-		);
-		// The capture's terminal cell (pi-tui's default when the terminal does not report one).
-		const media = formMedia(form, inputs.cwd, { cell: { w: 9, h: 18 } });
-		const skipNotice = signal<string | undefined>(undefined);
-		const now = signal(CORPUS_NOW);
-		const idle = (ms: number) => async () => {
-			env.setNow(CORPUS_NOW + ms);
-			now.set(CORPUS_NOW + ms);
-			await settle();
-		};
-		const steps: Record<string, (driver: Driver) => void | Promise<void>> = {
-			unfocused: () => model.focused.set(false),
-			focused: () => model.focused.set(true),
-			"media settled": async () => {
-				await figureWorkSettled();
-				await settle();
-			},
-			"skip notice shown": () => skipNotice.set("sending the draft\nskips this form"),
-			"skip notice cleared": () => skipNotice.set(undefined),
-			"55.5s idle (countdown tick)": idle(55_500),
-			"61s idle (timeout fires)": idle(61_000),
-		};
-		for (const [step, act, key = "x"] of NATIVE_ACTIONS) steps[step] = () => model.action(act, key);
-		for (const [step, item] of NATIVE_SELECTS) steps[step] = () => model.select(0, item, false);
-		return {
-			view: () => (
-				<HtmlFormDialog
-					model={model}
-					title={inputs.title ?? undefined}
-					terminalRows={() => inputs.terminalRows}
-					media={media}
-					skipNotice={skipNotice}
-					now={now}
-					timeout={inputs.timeoutMs ?? undefined}
-				/>
-			),
-			steps,
-			events: () => events.splice(0),
-		};
-	},
 });

@@ -54,6 +54,11 @@ export interface JudgmentWire {
 	decode(payload: unknown, request: JudgmentRequest): DecodedJudgment | undefined;
 }
 
+/** Wire key of the question at `index` in request order, for dialects that cannot carry its caller id. */
+export function questionKey(index: number): string {
+	return `q${index}`;
+}
+
 /** `value` when it is a finite number. */
 export function finiteNumber(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
