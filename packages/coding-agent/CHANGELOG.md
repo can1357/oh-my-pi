@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Managed headless Chromium sessions now keep `Intl` locales aligned with `navigator.languages` (`en-US`) on non-US hosts ([#22507](https://github.com/can1357/oh-my-pi/issues/22507), [#23101](https://github.com/can1357/oh-my-pi/pull/23101) by [@baisiqi6](https://github.com/baisiqi6)).
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
 
