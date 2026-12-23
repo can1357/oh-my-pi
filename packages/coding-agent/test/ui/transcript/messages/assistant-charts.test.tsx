@@ -27,7 +27,7 @@ import { KITTY } from "./harness";
 import "../../../../src/ui/styles/messages";
 import { buildChart, type ChartPlan, planChart } from "../../../../src/auto-graph/chart-plan";
 import { analyzeTable } from "../../../../src/auto-graph/table-data";
-import { textChartProps } from "../../../../src/ui/transcript/figures/table-chart";
+import { TextChart, textChartProps } from "../../../../src/ui/transcript/figures/table-chart";
 
 const TABLE =
 	"| Model | Latency (ms) |\n| --- | --- |\n| alpha | 120 |\n| beta | 340 |\n| gamma | 95 |\n| delta | 610 |\n| epsilon | 220 |\n";
@@ -418,4 +418,83 @@ test("a text chart's byte figures match the sizes the table wrote", () => {
 		{ kind: "stacked" },
 	);
 	expect(stack).toMatch(/api .* 8\.0MB/);
+});
+
+/** The reply text a terminal without images shows for `header` and `rows`, charted with `change` over the local plan. */
+function paintedText(header: string[], rows: string[][], change: Partial<ChartPlan> = {}): string {
+	const table = analyzeTable(header, rows);
+	const spec = buildChart(table, { ...planChart(table)!, ...change })!;
+	return createRoot(dispose => {
+		try {
+			const node = (<col>{<TextChart spec={spec} />}</col>) as UiNode;
+			return stripEscapes(paintNode(staticEnvironment(loadThemeSync("dark")), node, 60).rows.join("\n"));
+		} finally {
+			dispose();
+		}
+	});
+}
+
+test("a text chart labels durations in the unit the table's figures read in", () => {
+	const hours = paintedText(
+		["Month", "Build time"],
+		[
+			["Jan 2026", "2 h"],
+			["Feb 2026", "3 h"],
+			["Mar 2026", "5 h"],
+			["Apr 2026", "4 h"],
+			["May 2026", "8 h"],
+		],
+	);
+	expect([...hours.matchAll(/(\S+ \S+) ┤/g)].map(match => match[1])).toEqual(["8 h", "4 h", "0 h"]);
+	const stages = paintedText(
+		["Service", "Build", "Test", "Deploy"],
+		[
+			["api", "10 min", "20 min", "5 min"],
+			["web", "5 min", "10 min", "5 min"],
+			["db", "10 min", "15 min", "5 min"],
+		],
+		{ kind: "stacked", series: [1, 2, 3] },
+	);
+	expect(stages).toMatch(/api .* 35 min/);
+});
+
+test("a text chart keeps the chart's title and total row", () => {
+	const chart = paintedText(
+		["Service", "Requests"],
+		[
+			["api", "120"],
+			["web", "340"],
+			["db", "95"],
+			["cache", "610"],
+			["Total", "1165"],
+		],
+		{ title: "cache takes\nhalf\x1b[2J" },
+	);
+	expect(chart).toMatch(/^cache takes half\n[\s\S]*cache +█+ 610[\s\S]*\nTotal: 1165$/);
+});
+
+test("a text chart shows the status word of a row that holds no value", () => {
+	const tools = [
+		["a", "10"],
+		["b", "TIMEOUT"],
+		["c", "30"],
+		["d", "44"],
+		["e", "21"],
+	];
+	expect(paintedText(["Tool", "Time (s)"], tools)).toMatch(/^b +TIMEOUT$/m);
+	// Points have no row of their own: their notes follow the plot.
+	const scatter = paintedText(
+		["Model", "Cost ($)", "Accuracy (%)"],
+		[
+			["alpha", "1", "70"],
+			["beta", "2", "OOM"],
+			["gamma", "4", "85"],
+			["delta", "8", "91"],
+			["epsilon", "16", "93"],
+		],
+		{ kind: "scatter", series: [1, 2] },
+	);
+	expect(scatter).toContain("beta: OOM");
+	const months = tools.map(([, value], at) => [`${["Jan", "Feb", "Mar", "Apr", "May"][at]} 2026`, value!]);
+	expect(paintedText(["Month", "Time (s)"], months, { kind: "line" })).toMatch(/Feb 2026: TIMEOUT$/);
 });

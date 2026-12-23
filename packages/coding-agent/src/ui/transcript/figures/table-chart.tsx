@@ -10,6 +10,7 @@
  */
 import { computed, effect, type JSXNode, type Reactive, read, untrack } from "@oh-my-pi/pi-tui";
 import { lexMarkdown, type Tokens } from "@oh-my-pi/pi-tui/text/markdown/lexer";
+import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspChartProps } from "@oh-my-pi/pi-wire";
@@ -113,7 +114,8 @@ export function textChartProps(spec: ChartSpec, theme: Theme): TspChartProps | u
 		label: entry.name,
 		fg: palette[`c${(at % TEXT_SERIES) + 1}`],
 		values: entry.points.map(point => point?.value ?? null),
-		texts: entry.points.map(point => point?.text || null),
+		// A bar without a value prints the status word (`TIMEOUT`) its cell holds instead.
+		texts: entry.points.map((point, at) => (point ? point.text : entry.notes[at]) || null),
 	}));
 	if (kind === "line") {
 		const measured = entries.flatMap(entry => entry.values.filter(value => value !== null));
@@ -132,10 +134,29 @@ export function textChartProps(spec: ChartSpec, theme: Theme): TspChartProps | u
 }
 
 /**
- * A planned chart in text cells, for terminals that show no images. A chart text cannot draw leaves an empty
- * placeholder, so the prose split around its table stays a paragraph apart, as around a raster chart.
- * A smart pick still on its way holds the block's settling, as a raster chart does, so the chart is not left
- * out of scrollback.
+ * The status words of a line's or scatter's rows that place no point (`beta: OOM`); bars print theirs in their own
+ * rows ({@link textChartProps}).
+ */
+function unplottedNotes({ kind, series, categories, x }: ChartSpec): string {
+	if (kind !== "line" && kind !== "scatter") return "";
+	return categories
+		.flatMap((name, at) => {
+			const notes = new Set([x?.notes?.[at], ...series.map(entry => entry.notes[at])].filter(Boolean));
+			return notes.size ? [`${name}: ${[...notes].join(" · ")}`] : [];
+		})
+		.join("   ");
+}
+
+/** A line of text beside a text chart, in `style`: table and planner text, so controls and line breaks are dropped. */
+function chartLine(text: string | undefined, style: string): JSXNode {
+	return text ? <text spans={[{ s: style, t: singleLine(stripControl(text)) }]} /> : undefined;
+}
+
+/**
+ * A planned chart in text cells, for terminals that show no images, under its title and over its unplotted rows' notes
+ * and its caption. A chart text cannot draw leaves an empty placeholder, so the prose split around its table stays a
+ * paragraph apart, as around a raster chart. A smart pick still on its way holds the block's settling, as a raster
+ * chart does, so the chart is not left out of scrollback.
  */
 export function TextChart(props: {
 	readonly spec: Reactive<ChartSpec | Promise<void> | undefined>;
@@ -149,9 +170,19 @@ export function TextChart(props: {
 	});
 	return () => {
 		if (pending()) return <text key={props.nodeKey} role="omp.figure.chart.pending" />;
+		const spec = read(props.spec);
+		if (!spec || spec instanceof Promise) return undefined;
 		const shown = chart();
-		if (!shown) return read(props.spec) ? <col key={props.nodeKey} role="omp.figure.chart.text" /> : undefined;
-		return <chart key={props.nodeKey} role="omp.figure.chart.text" {...shown} />;
+		return (
+			<col key={props.nodeKey} role="omp.figure.chart.text">
+				{shown && [
+					chartLine(spec.title, "strong"),
+					<chart {...shown} />,
+					chartLine(unplottedNotes(spec), "muted"),
+					chartLine(spec.caption, "muted"),
+				]}
+			</col>
+		);
 	};
 }
 
