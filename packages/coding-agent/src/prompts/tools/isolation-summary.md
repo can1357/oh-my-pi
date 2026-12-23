@@ -1,6 +1,6 @@
 {% if kind == "captured" %}
 {% if branchName %}
-Isolation: changes captured on branch `{{branchName}}` (apply=false). Not merged.
+Isolation: changes captured on branch `{{branchName}}` (apply=false). Not merged. Delete the branch once its changes are merged or discarded.
 {% else %}
 {% if rootPatchPath %}
 Isolation: changes captured at `{{rootPatchPath}}` (apply=false). Not applied.
@@ -18,7 +18,7 @@ Isolation: no changes captured.
 {% elif kind == "capture-error" %}
 <system-notification>Isolation: {{error}}</system-notification>
 {% if branchName %}
-Captured branch preserved as {{branchName}}.
+Captured branch preserved as {{branchName}}. Delete it once its changes are merged or discarded.
 {% endif %}
 {% if rootPatchPath %}
 - patch: `{{rootPatchPath}}`
@@ -52,7 +52,7 @@ Nested repository patches (not applied):
 {% if conflict %}
 Conflict: {{conflict}}
 {% endif %}
-The unmerged branch remains for manual resolution.</system-notification>
+The unmerged branch remains for manual resolution. Delete it once its changes are merged or discarded.</system-notification>
 {% if nestedPatchPaths %}
 Nested repository patches (not applied):
 {% for patch in nestedPatchPaths %}
@@ -76,7 +76,7 @@ Nested repository patches (not applied):
 <system-notification>Merge phase failed: {{error}}
 Task outputs are preserved but changes were not applied.</system-notification>
 {% if branchName %}
-Unmerged branch preserved as {{branchName}} for manual resolution.
+Unmerged branch preserved as {{branchName}} for manual resolution. Delete it once its changes are merged or discarded.
 {% endif %}
 {% if rootPatchPath %}
 Patch artifact:
