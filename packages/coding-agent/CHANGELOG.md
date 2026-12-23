@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed Extension Control Center search listing weak matches above better ones; results are now ranked and the best match is selected ([#23626](https://github.com/can1357/oh-my-pi/issues/23626)).
+- Fixed Extension Control Center search listing weak matches above better ones; results are now ranked and the best match is selected ([#23963](https://github.com/can1357/oh-my-pi/pull/23963) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.8.11] - 2026-12-23
 
