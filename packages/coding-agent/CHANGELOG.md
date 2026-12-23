@@ -149,6 +149,7 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- The exit and fatal-error banners no longer suggest an `omp --resume <id>` that cannot find a session opened by path from outside the sessions folder (such as a pi transcript); they print the shell-quoted file path instead ([#9544](https://github.com/can1357/oh-my-pi/issues/9544), [#19969](https://github.com/can1357/oh-my-pi/pull/19969) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.8.10] - 2026-12-22
 
