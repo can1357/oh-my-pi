@@ -193,21 +193,26 @@ export function createAuthGatewayClientsReloader(
 /**
  * The registry `serve` routes through. `ignoreLocalModelConfig` keeps the host's `models.yml` out of the
  * picture: client-side provider overrides (baseUrl/apiKey/headers/transport) and custom models must never
- * route a broker-backed gateway or shadow broker credentials. Installed extensions' providers (and `--extension`
- * files') register as in a session: they are the provider itself, not an override, and their logins live in the
- * broker like any other. The catalog rebuild discovers their models.
+ * route a broker-backed gateway or shadow broker credentials.
  */
-export async function createGatewayModelRegistry(
-	storage: AuthStorage,
+export function createGatewayModelRegistry(storage: AuthStorage, settings: Settings): ModelRegistry {
+	return new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+}
+
+/**
+ * Registers the providers of installed extensions (and `--extension` files) as in a session: they are the provider
+ * itself, not an override, and their logins live in the broker like any other. The catalog rebuild discovers their
+ * models.
+ */
+export async function loadGatewayExtensionProviders(
+	registry: ModelRegistry,
 	settings: Settings,
 	flags: AuthServiceExtensionFlags,
-): Promise<ModelRegistry> {
-	const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+): Promise<void> {
 	await loadCliExtensionProviders(registry, settings, getProjectDir(), {
 		...authServiceExtensionDiscovery(flags),
 		discoverModels: false,
 	});
-	return registry;
 }
 
 /** Every registry model of a kind the gateway can route, bundled catalog order within each kind. */
@@ -404,7 +409,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// a client-requested `model` field into a pi-ai `Model<Api>` before dispatch;
 	// `listModels` powers `/v1/models`. `settings` carries `disabledProviders`, so
 	// discovery skips disabled providers too.
-	let registry = await createGatewayModelRegistry(storage, settings, flags);
+	let registry = createGatewayModelRegistry(storage, settings);
 	let index = indexModelsByRequestId([], new Set());
 	// Rebuild the served catalog (a `registry.refresh()` pass, then re-index
 	// against the current credential set). Credential-triggered rebuilds force
@@ -422,17 +427,20 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		);
 	});
 	try {
+		await loadGatewayExtensionProviders(registry, settings, flags);
 		await rebuildCatalog();
 	} catch (error) {
-		// Each extension provider passed its trial, but one can still break on models cached or listed for a stored account.
-		const registrations = registry.runtimeRegistrations;
+		// Each extension provider passed its trial, which holds no login. One can still break on the broker's logins, while
+		// it registers or on the models cached or listed for them.
+		const registrations = Array.from(registry.runtimeProviderSources, ([name, sourceId]) => ({ name, sourceId }));
 		if (registrations.length === 0) throw error;
 		logger.warn("auth-gateway cannot build its catalog with the extension providers; serving without them", {
 			providers: registrations.map(({ name, sourceId }) => `${name} (${sourceId})`),
 			error: String(error),
 		});
+		registry.dispose();
 		dropRegistrations(registrations, storage);
-		registry = await createGatewayModelRegistry(storage, settings, { noExtensions: true });
+		registry = createGatewayModelRegistry(storage, settings);
 		await rebuildCatalog();
 	}
 

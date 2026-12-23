@@ -722,6 +722,8 @@ export class ModelRegistry {
 	/** Account keys a coverage pass fetched that discovery still does not tag (denied, or listing nothing), by provider. */
 	readonly #undiscoverableAccounts = new Map<string, Set<string>>();
 	#accountCoverageCheckQueued = false;
+	#disposed = false;
+	#unsubscribeCredentials: (() => void) | undefined;
 	/** Whether the first background discovery has settled; latches once so a late-armed waiter still resolves. */
 	#initialRefreshSettled = false;
 	/** Waiter armed before the initial background refresh starts (CLI kicks it off after the session is built, #10048). */
@@ -1034,7 +1036,9 @@ export class ModelRegistry {
 			this.authStorage.keys.setResolver(resolveConfigValue);
 			// Logins join the pool after discovery ran: a new `/login`, or the logins an
 			// extension's credential source lends, which list seconds after startup discovery.
-			this.authStorage.credentials.onGeneration(() => this.#queueAccountCoverageCheck());
+			this.#unsubscribeCredentials = this.authStorage.credentials.onGeneration(() =>
+				this.#queueAccountCoverageCheck(),
+			);
 		}
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
@@ -1060,9 +1064,16 @@ export class ModelRegistry {
 		return this.#mirrorInputs;
 	}
 
-	/** Every live runtime registration, in order. */
-	get runtimeRegistrations(): readonly ModelRegistryRegisterChange[] {
-		return this.#runtimeRegistrations;
+	/** The extension source of each runtime provider, including one whose registration threw partway. */
+	get runtimeProviderSources(): ReadonlyMap<string, string> {
+		return this.#runtimeProviderSourceByName;
+	}
+
+	/** Stop reacting to credential changes. For a registry that is replaced while its {@link authStorage} lives on. */
+	dispose(): void {
+		this.#disposed = true;
+		this.#unsubscribeCredentials?.();
+		this.#unsubscribeCredentials = undefined;
 	}
 
 	/** Database shared by model discovery and request-time thinking capability probes. */
@@ -3375,11 +3386,17 @@ export class ModelRegistry {
 	}
 
 	#queueAccountCoverageCheck(): void {
-		if (this.#accountCoverageCheckQueued) return;
+		if (this.#accountCoverageCheckQueued || this.#disposed) return;
 		this.#accountCoverageCheckQueued = true;
 		queueMicrotask(() => {
 			this.#accountCoverageCheckQueued = false;
-			this.#checkDiscoveryAccountCoverage();
+			if (this.#disposed) return;
+			try {
+				this.#checkDiscoveryAccountCoverage();
+			} catch (error) {
+				// It composes the catalog, which an extension's `modifyModels` can break; nothing awaits this task.
+				logger.warn("Discovery account coverage check failed", { error: String(error) });
+			}
 		});
 	}
 
@@ -3410,26 +3427,28 @@ export class ModelRegistry {
 			const undiscoverable = this.#undiscoverableAccounts.get(provider);
 			const missing = this.#untaggedAccounts(provider, accounts).filter(key => !undiscoverable?.has(key));
 			if (missing.length === 0) continue;
+			const warn = (error: unknown) =>
+				logger.warn("Discovery for newly pooled accounts failed", { provider, error: String(error) });
 			const pass = (async () => {
 				// A refresh still fetching without these accounts would land after this pass and untag them again.
 				await this.awaitBackgroundRefresh();
+				if (this.#disposed) return;
 				if (this.#untaggedAccounts(provider, missing).length === 0) return;
 				await this.refreshDiscoverableProviders([provider], "online");
 			})()
-				.catch(error => {
-					logger.warn("Discovery for newly pooled accounts failed", { provider, error: String(error) });
-				})
-				.finally(() => {
+				.catch(warn)
+				.then(() => {
+					this.#accountCoveragePasses.delete(provider);
 					const untagged = this.#untaggedAccounts(provider, missing);
 					if (untagged.length > 0) {
 						const skipped = this.#undiscoverableAccounts.get(provider) ?? new Set<string>();
 						for (const key of untagged) skipped.add(key);
 						this.#undiscoverableAccounts.set(provider, skipped);
 					}
-					this.#accountCoveragePasses.delete(provider);
 					// Accounts pooled while this pass ran were skipped above.
 					this.#queueAccountCoverageCheck();
-				});
+				})
+				.catch(warn);
 			this.#accountCoveragePasses.set(provider, pass);
 		}
 	}

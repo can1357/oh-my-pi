@@ -9,8 +9,10 @@ import {
 	gatewayRoutableModels,
 	gatewayRoutableProviders,
 	indexModelsByRequestId,
+	loadGatewayExtensionProviders,
 	resolveGatewayModel,
 } from "../../src/cli/auth-gateway-cli";
+import type { AuthServiceExtensionFlags } from "../../src/cli/auth-service-extensions";
 import { Settings } from "../../src/config/settings";
 
 const PROVIDER = "acme-login";
@@ -51,6 +53,13 @@ async function writeProviderExtension(dir: TempDir, provider = PROVIDER): Promis
 	return file;
 }
 
+/** The registry `omp auth-gateway serve` builds with `flags`. */
+async function gatewayRegistry(storage: AuthStorage, settings: Settings, flags: AuthServiceExtensionFlags) {
+	const registry = createGatewayModelRegistry(storage, settings);
+	await loadGatewayExtensionProviders(registry, settings, flags);
+	return registry;
+}
+
 /** Runs `use` with an extension path inside a directory nobody may enter, so stat'ing it fails with EACCES. */
 async function withUnreadableExtension(dir: TempDir, use: (unreadable: string) => Promise<void>): Promise<void> {
 	const locked = dir.join("locked");
@@ -71,7 +80,7 @@ test("the gateway serves the models of an extension provider it holds a login fo
 	try {
 		await storage.credentials.set(PROVIDER, { type: "api_key", key: "sk-acme" });
 		const settings = Settings.isolated();
-		const registry = await createGatewayModelRegistry(storage, settings, {
+		const registry = await gatewayRegistry(storage, settings, {
 			extensions: [extension],
 			noExtensions: true,
 		});
@@ -98,7 +107,7 @@ test("the gateway registry skips an extension provider that declares models with
 	const valid = await writeProviderExtension(dir);
 	const storage = await AuthStorage.create(":memory:");
 	try {
-		const registry = await createGatewayModelRegistry(storage, Settings.isolated(), {
+		const registry = await gatewayRegistry(storage, Settings.isolated(), {
 			extensions: [invalid, valid],
 			noExtensions: true,
 		});
@@ -138,7 +147,7 @@ test.skipIf(skipPermissionTests)("the gateway skips an extension path it cannot 
 	const storage = await AuthStorage.create(":memory:");
 	try {
 		await withUnreadableExtension(dir, async unreadable => {
-			const registry = await createGatewayModelRegistry(storage, Settings.isolated(), {
+			const registry = await gatewayRegistry(storage, Settings.isolated(), {
 				extensions: [unreadable, readable],
 				noExtensions: true,
 			});
@@ -185,7 +194,7 @@ test("the gateway serves the rest beside a provider that lists a model it cannot
 	const storage = await AuthStorage.create(":memory:");
 	try {
 		const flags = { extensions: [listing, valid], noExtensions: true };
-		const registry = await createGatewayModelRegistry(storage, Settings.isolated(), flags);
+		const registry = await gatewayRegistry(storage, Settings.isolated(), flags);
 		await registry.refresh("online");
 		const served = gatewayRoutableModels(registry);
 		expect(served.some(model => model.provider === PROVIDER)).toBe(true);
