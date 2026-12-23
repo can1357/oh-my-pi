@@ -12,6 +12,7 @@
  * the wave meter, so the frame ticks leave the tree unchanged.
  */
 import type { JSXNode, KeyEvent } from "@oh-my-pi/pi-tui";
+import { truncateStart } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { formatTooltipKey } from "../../keys/hints";
 import { ActionButton, IconButton, QuietButton } from "../../overlays/panels/common";
@@ -25,6 +26,9 @@ import {
 	PHASE_ICONS,
 	PHASE_TONES,
 } from "./model";
+
+/** The caption's newest cells: about five lines on a phone, so a long turn never pushes the call's buttons away. */
+const CAPTION_CELLS = 180;
 
 export interface LiveVisualizerProps {
 	readonly model: LiveCallModel;
@@ -119,9 +123,8 @@ export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
 			<text
 				key="transcript"
 				role="omp.app.live.transcript"
-				spans={() => [{ s: "accent", t: model.transcript() }] satisfies TspSpan[]}
-				wrap="none"
-				truncate="start"
+				spans={() => [{ s: "accent", t: truncateStart(model.transcript(), CAPTION_CELLS) }] satisfies TspSpan[]}
+				wrap="word"
 				hidden={() => model.transcript() === ""}
 			/>
 			<row key="actions" role="omp.actions" gap="sm" align="center">
