@@ -20,10 +20,12 @@ import { formatChangesOmitted } from "../../tools/details/bash";
 import {
 	type EvalCellResult,
 	type EvalLanguage,
-	type EvalStatusEvent,
+	type EvalStatusEventOf,
+	type EvalStatusRecord,
 	type EvalToolDetails,
 	type EvalView,
 	type EvalViewEntry,
+	parseEvalStatusEvent,
 	type StatusEventLog,
 } from "../../tools/details/eval";
 import { formatEvalCodeForDisplay } from "../../tools/eval-format";
@@ -31,7 +33,7 @@ import { type OutputMeta, stripOutputNotice } from "../../tools/output-meta-form
 import { contextStats, thinkingToken } from "./agent-common";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
-import { eventNumber, eventText, type StatusFace, type StatusInk, statusFace } from "./eval-status";
+import { type StatusFace, type StatusInk, statusFace } from "./eval-status";
 import { fileHref } from "./file-common";
 import { registerToolPresenter } from "./registry";
 import { RunBox, RunFoot, type RunFootProps, RunInput, RunOutput, type RunState } from "./run";
@@ -69,10 +71,10 @@ export interface EvalTermCell {
 	readonly output?: string;
 	readonly views?: readonly EvalViewEntry[];
 	/** Events other than `agent` snapshots (all of them when there are none). */
-	readonly events?: readonly EvalStatusEvent[];
+	readonly events?: readonly EvalStatusRecord[];
 	readonly elided?: number;
 	/** `agent()` progress snapshots, drawn as a tree under the cell. */
-	readonly agents?: readonly EvalStatusEvent[];
+	readonly agents?: readonly EvalStatusEventOf<"agent">[];
 }
 
 /** Terminal-only facts of an eval call (`term`). */
@@ -93,7 +95,7 @@ export interface EvalTerm {
 	readonly meta?: OutputMeta;
 	/** Call-level output (results without per-cell details). */
 	readonly output?: string;
-	readonly events?: readonly EvalStatusEvent[];
+	readonly events?: readonly EvalStatusRecord[];
 	readonly elided?: number;
 }
 
@@ -186,7 +188,7 @@ function itemSpans(items: NonNullable<StatusFace["items"]>): TspSpan[] {
  * listed and the text it returned under it. A `phase()` is a heading row.
  */
 function StatusEvent(props: {
-	readonly event: EvalStatusEvent;
+	readonly event: EvalStatusRecord;
 	readonly expanded: boolean;
 	readonly nodeKey: string;
 }): JSXNode {
@@ -264,13 +266,13 @@ function StatusSection(props: { readonly log: StatusEventLog; readonly expanded:
 
 /** The agent row of an `agent()` progress snapshot; a frozen cell settles a running one. */
 function EvalAgent(props: {
-	readonly event: EvalStatusEvent;
+	readonly event: EvalStatusEventOf<"agent">;
 	readonly frozen: boolean;
 	readonly cancelled: boolean;
 }): JSXNode {
 	const { event } = props;
-	const id = eventText(event, "id") ?? "agent";
-	const reported = eventText(event, "status");
+	const id = event.id || "agent";
+	const reported = event.status;
 	const status: TspAgentProps["status"] =
 		reported === "running" || reported === "pending"
 			? props.frozen
@@ -282,17 +284,15 @@ function EvalAgent(props: {
 				? reported
 				: "done";
 	const running = status === "running";
-	const tool = running ? eventText(event, "currentTool") : undefined;
-	const summary = eventText(event, "description") ?? eventText(event, "taskPreview");
-	const stage = running ? eventText(event, "stage") : undefined;
-	const durationMs = eventNumber(event, "durationMs");
-	const percent = eventNumber(event, "completionPercent");
-	const cost = eventNumber(event, "cost");
+	const tool = running ? event.currentTool || undefined : undefined;
+	const summary = event.description || event.taskPreview || undefined;
+	const stage = running ? event.stage || undefined : undefined;
+	const { durationMs, completionPercent: percent, cost } = event;
 	return (
 		<agent
 			key={id}
 			name={formatTaskId(id)}
-			agent={eventText(event, "agent")}
+			agent={event.agent || undefined}
 			task={
 				stage
 					? summary
@@ -301,7 +301,7 @@ function EvalAgent(props: {
 					: summary && plain(summary)
 			}
 			status={status}
-			model={eventText(event, "resolvedModelIdentity") ?? eventText(event, "resolvedModel")}
+			model={event.resolvedModelIdentity || event.resolvedModel || undefined}
 			thinking={thinkingToken(event.resolvedThinkingLevel)}
 			tool={
 				tool
@@ -310,19 +310,19 @@ function EvalAgent(props: {
 							intent:
 								plain(
 									toolCallDetail(
-										eventText(event, "currentToolIntent"),
-										eventText(event, "currentToolArgs"),
-										eventText(event, "currentToolArgsKey"),
+										event.currentToolIntent || undefined,
+										event.currentToolArgs || undefined,
+										event.currentToolArgsKey || undefined,
 									),
 								) || undefined,
 						}
 					: null
 			}
 			stats={{
-				tools: eventNumber(event, "toolCount") || undefined,
-				requests: eventNumber(event, "requests") || undefined,
-				tokens: eventNumber(event, "tokens") || undefined,
-				...contextStats(eventNumber(event, "contextTokens"), eventNumber(event, "contextWindow")),
+				tools: event.toolCount || undefined,
+				requests: event.requests || undefined,
+				tokens: event.tokens || undefined,
+				...contextStats(event.contextTokens, event.contextWindow),
 				done: running && percent !== undefined ? percent / 100 : undefined,
 				cost: cost && cost > 0 ? cost : undefined,
 				...(durationMs === undefined ? {} : running ? { age: durationMs } : { took: durationMs }),
@@ -331,13 +331,21 @@ function EvalAgent(props: {
 	);
 }
 
+function agentEvents(records: readonly EvalStatusRecord[]): EvalStatusEventOf<"agent">[] {
+	return records.flatMap(record => {
+		if (record.op !== "agent") return [];
+		const event = parseEvalStatusEvent(record);
+		return event?.op === "agent" ? [event] : [];
+	});
+}
+
 /** The agents a cell waits on (`agent()` jobs), one row each in first-seen order. */
 function AgentSection(props: {
 	readonly log: StatusEventLog;
 	readonly frozen: boolean;
 	readonly cancelled: boolean;
 }): JSXNode {
-	const agents = (props.log.statusEvents ?? []).filter(event => event.op === "agent");
+	const agents = agentEvents(props.log.statusEvents ?? []);
 	if (agents.length === 0) return undefined;
 	return (
 		<col key="agents" role="omp.tool.eval.agents" gap="none">
@@ -552,11 +560,9 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 		});
 		const cells: EvalTermCell[] = cellResults.map((cell, i) => {
 			const events = cell.statusEvents ?? [];
-			const agents = events
-				.filter(event => event.op === "agent")
-				.map(event =>
-					frozen && event.status === "running" ? { ...event, status: cancelled ? "aborted" : "completed" } : event,
-				);
+			const agents = agentEvents(events).map((event): EvalStatusEventOf<"agent"> =>
+				frozen && event.status === "running" ? { ...event, status: cancelled ? "aborted" : "completed" } : event,
+			);
 			const status = cell.status === "running" && frozen ? (cancelled ? "pending" : "complete") : cell.status;
 			return {
 				language: languages[i]!,

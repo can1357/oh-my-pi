@@ -9,7 +9,7 @@
  */
 import { formatBytes, formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
-import type { EvalStatusEvent } from "../../tools/details/eval";
+import { type EvalStatusRecord, parseEvalStatusEvent } from "../../tools/details/eval";
 import { splitPathAndSel } from "../../tools/details/read";
 import { shortenPath } from "../../utils/render-utils";
 
@@ -133,11 +133,6 @@ export function eventText(event: Readonly<Record<string, unknown>>, key: string)
 export function eventNumber(event: Readonly<Record<string, unknown>>, key: string): number | undefined {
 	const value = event[key];
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function names(event: EvalStatusEvent, key: string): string[] {
-	const value = event[key];
-	return Array.isArray(value) ? value.filter(item => typeof item === "string") : [];
 }
 
 /** `value` on one line: control characters out, whitespace runs collapsed, cut to `max` cells. */
@@ -270,7 +265,7 @@ function splitCall(detail: string): { callee: string; rest: string } | undefined
 }
 
 /** A failed op's message, else none; a bare `hasError` reads as `failed`. */
-function failure(event: EvalStatusEvent): string | undefined {
+function failure(event: EvalStatusRecord): string | undefined {
 	const error = eventText(event, "error");
 	if (error) return oneLine(error);
 	return event.hasError === true ? "failed" : undefined;
@@ -285,40 +280,40 @@ export function opIcon(op: string): string {
 }
 
 /** The face of `event`. */
-export function statusFace(event: EvalStatusEvent): StatusFace {
-	const { op } = event;
-	const error = failure(event);
+export function statusFace(record: EvalStatusRecord): StatusFace {
+	const error = failure(record);
 	const face: StatusFace = {
-		icon: opIcon(op),
-		verb: op,
+		icon: opIcon(record.op),
+		verb: record.op,
 		target: [],
 		facts: [],
 		failed: error !== undefined,
 		...(error ? { error } : {}),
 	};
-	return { ...face, ...opFace(op, event, face) };
+	return { ...face, ...opFace(record, face) };
 }
 
 /** What `op` adds to or changes on the generic `face`. */
-function opFace(op: string, event: EvalStatusEvent, face: StatusFace): Partial<StatusFace> {
-	const path = eventText(event, "path");
+function opFace(record: EvalStatusRecord, face: StatusFace): Partial<StatusFace> {
+	const path = eventText(record, "path");
 	const target = path ? [pathRun(path)] : [];
 	// A failed call returned its error, not content: its size says nothing.
-	const chars = face.failed ? undefined : eventNumber(event, "chars");
-	const count = eventNumber(event, "count");
+	const chars = face.failed ? undefined : eventNumber(record, "chars");
+	const count = eventNumber(record, "count");
 	// A tool command `sh()` ran (`read --help`): its mode and exit code, whatever the tool.
-	if (typeof event.mode === "string") {
-		const code = eventNumber(event, "code");
+	if (typeof record.mode === "string") {
+		const code = eventNumber(record, "code");
 		return {
-			target: event.mode === "help" ? [{ t: "--help", ink: "code" }] : [],
+			target: record.mode === "help" ? [{ t: "--help", ink: "code" }] : [],
 			facts: exitFact(code),
 			failed: face.failed || (code !== undefined && code !== 0),
 		};
 	}
-	switch (op) {
+	const event = parseEvalStatusEvent(record);
+	switch (event?.op) {
 		case "read": {
-			const bytes = eventNumber(event, "bytes");
-			const preview = eventText(event, "preview");
+			const bytes = event.bytes;
+			const preview = event.preview || undefined;
 			return {
 				target,
 				facts: [
@@ -330,16 +325,16 @@ function opFace(op: string, event: EvalStatusEvent, face: StatusFace): Partial<S
 		}
 		case "write":
 		case "writefile": {
-			const bytes = eventNumber(event, "bytes");
+			const bytes = event.bytes;
 			return {
-				verb: op === "writefile" ? "%%writefile" : op,
+				verb: event.op === "writefile" ? "%%writefile" : event.op,
 				target,
 				facts:
 					bytes !== undefined ? [{ t: formatBytes(bytes) }] : chars !== undefined ? [counted(chars, "char")] : [],
 			};
 		}
 		case "env": {
-			const key = eventText(event, "key") ?? "";
+			const key = event.key || "";
 			const value = event.value;
 			if (event.action === "set")
 				return {
@@ -359,34 +354,34 @@ function opFace(op: string, event: EvalStatusEvent, face: StatusFace): Partial<S
 							],
 						}
 					: { target: [{ t: key, ink: "chip" }], facts: [{ t: "unset" }] };
-			const keys = names(event, "keys");
+			const keys = event.keys ?? [];
 			return {
 				facts: count === undefined ? [] : [counted(count, "variable")],
 				items: { names: keys, paths: false, more: Math.max(0, (count ?? keys.length) - keys.length) },
 			};
 		}
 		case "grep": {
-			const runs: StatusRun[] = [{ t: oneLine(eventText(event, "pattern") ?? ""), ink: "string" }];
+			const runs: StatusRun[] = [{ t: oneLine(event.pattern || ""), ink: "string" }];
 			if (path) runs.push({ t: " in ", ink: "muted" }, pathRun(path));
 			return { target: runs, facts: count === undefined ? [] : [counted(count, "match")] };
 		}
 		case "glob": {
-			const matches = names(event, "matches");
+			const matches = event.matches ?? [];
 			return {
-				target: [{ t: oneLine(eventText(event, "pattern") ?? ""), ink: "string" }],
+				target: [{ t: oneLine(event.pattern || ""), ink: "string" }],
 				facts: count === undefined ? [] : [counted(count, "file")],
 				items: { names: matches, paths: true, more: Math.max(0, (count ?? matches.length) - matches.length) },
 			};
 		}
 		case "run": {
-			const code = eventNumber(event, "code");
-			const output = eventText(event, "output");
+			const code = event.code;
+			const output = event.output || undefined;
 			const timedOut = event.error === "timed out";
 			// The exit code or the timeout says it; a failure's message is otherwise its output, which the preview shows.
 			const quiet = timedOut || code !== undefined || (output !== undefined && face.error === oneLine(output));
 			return {
 				verb: "sh",
-				target: [{ t: oneLine(eventText(event, "cmd") ?? ""), ink: "code" }],
+				target: [{ t: oneLine(event.cmd || ""), ink: "code" }],
 				facts: timedOut ? [{ t: "timed out", tone: "warning" }] : exitFact(code),
 				failed: face.failed || (code !== undefined && code !== 0),
 				error: quiet ? undefined : face.error,
@@ -406,26 +401,26 @@ function opFace(op: string, event: EvalStatusEvent, face: StatusFace): Partial<S
 			return {
 				verb: "tool",
 				target: [
-					{ t: eventText(event, "name") ?? "", ink: "fn" },
+					{ t: event.name || "", ink: "fn" },
 					{ t: "(", ink: "punct" },
-					{ t: names(event, "params").join(", "), ink: "code" },
+					{ t: (event.params ?? []).join(", "), ink: "code" },
 					{ t: ")", ink: "punct" },
 				],
 			};
 		case "log": {
-			const message = eventText(event, "message") ?? "";
+			const message = event.message || "";
 			return {
 				target: [{ t: oneLine(message), ink: "text" }],
 				...(message.trim().includes("\n") ? { preview: { text: message } } : {}),
 			};
 		}
 		case "phase":
-			return { verb: oneLine(eventText(event, "title") ?? ""), heading: true };
+			return { verb: oneLine(event.title || ""), heading: true };
 		case "output": {
-			const id = eventText(event, "id");
-			const total = eventNumber(event, "total_chars");
-			const missing = names(event, "not_found");
-			const available = eventNumber(event, "available_count");
+			const id = event.id || undefined;
+			const total = event.total_chars;
+			const missing = event.not_found ?? [];
+			const available = event.available_count;
 			return {
 				target: id ? [{ t: id, ink: "chip" }] : target,
 				facts: [
@@ -438,13 +433,13 @@ function opFace(op: string, event: EvalStatusEvent, face: StatusFace): Partial<S
 			};
 		}
 		case "pip": {
-			const installed = names(event, "installed");
-			const code = eventNumber(event, "exit_code");
+			const installed = event.installed ?? [];
+			const code = event.exit_code;
 			const facts = exitFact(code);
 			if (installed.length > 0) facts.unshift({ t: `${installed.length} installed`, tone: "success" });
 			return {
 				verb: "%pip",
-				target: [{ t: oneLine(eventText(event, "args") ?? ""), ink: "code" }],
+				target: [{ t: oneLine(event.args || ""), ink: "code" }],
 				facts,
 				failed: face.failed || (code !== undefined && code !== 0),
 				...(installed.length > 0 ? { items: { names: installed, paths: false, more: 0 } } : {}),
@@ -452,16 +447,16 @@ function opFace(op: string, event: EvalStatusEvent, face: StatusFace): Partial<S
 		}
 		case "cd":
 		case "pwd":
-			return { verb: `%${op}`, target };
+			return { verb: `%${event.op}`, target };
 		case "ls":
 			return { verb: "%ls", target, facts: count === undefined ? [] : [counted(count, "entry")] };
 		case "time": {
-			const elapsed = eventNumber(event, "elapsed_ms");
+			const elapsed = event.elapsed_ms;
 			return { verb: "%time", facts: elapsed === undefined ? [] : [{ t: formatMs(elapsed) }] };
 		}
 		case "timeit": {
-			const loops = eventNumber(event, "loops");
-			const totalMs = eventNumber(event, "total_ms");
+			const loops = event.loops;
+			const totalMs = event.total_ms;
 			return {
 				verb: "%timeit",
 				facts: [
@@ -473,11 +468,11 @@ function opFace(op: string, event: EvalStatusEvent, face: StatusFace): Partial<S
 		case "reset":
 			return { verb: "%reset", target: [{ t: "namespace cleared", ink: "muted" }] };
 		case "workpool": {
-			const action = eventText(event, "action") ?? "";
+			const action = event.action ?? "";
 			const noun = action === "create" ? "worker" : action === "close" ? "dropped item" : "item";
 			return {
-				verb: action ? `workpool.${action}` : op,
-				target: [{ t: oneLine(eventText(event, "pool") ?? ""), ink: "string" }],
+				verb: action ? `workpool.${action}` : event.op,
+				target: [{ t: oneLine(event.pool || ""), ink: "string" }],
 				facts: count === undefined ? [] : [counted(count, noun)],
 			};
 		}
@@ -485,7 +480,7 @@ function opFace(op: string, event: EvalStatusEvent, face: StatusFace): Partial<S
 			const progress = mcpProgress(event);
 			const message = progress?.message ? oneLine(progress.message) : "";
 			return {
-				verb: oneLine(eventText(event, "tool") ?? op),
+				verb: oneLine(event.tool || event.op),
 				target: message ? [{ t: message, ink: "muted" }] : [],
 				facts: progress
 					? [
@@ -501,13 +496,13 @@ function opFace(op: string, event: EvalStatusEvent, face: StatusFace): Partial<S
 			};
 		}
 		case "web_search":
-			return { target: [{ t: oneLine(eventText(event, "query") ?? ""), ink: "string" }] };
+			return { target: [{ t: oneLine(event.query || ""), ink: "string" }] };
 	}
 	// A prelude call (`commit`, `dsm`, `browser`, …) describes itself.
-	const detail = eventText(event, "detail");
+	const detail = eventText(record, "detail");
 	if (detail) {
 		const call = splitCall(oneLine(detail));
-		return call && call.callee.split(".")[0] === op
+		return call && call.callee.split(".")[0] === record.op
 			? { verb: call.callee, target: callRuns(call.rest) }
 			: { target: callRuns(detail) };
 	}
@@ -515,9 +510,9 @@ function opFace(op: string, event: EvalStatusEvent, face: StatusFace): Partial<S
 	const facts: StatusFact[] = [];
 	if (count !== undefined) facts.push({ t: formatNumber(count) });
 	if (chars !== undefined) facts.push(counted(chars, "char"));
-	for (const key in event) {
+	for (const key in record) {
 		if (CONSUMED[key]) continue;
-		const value = event[key];
+		const value = record[key];
 		if (typeof value === "string" || typeof value === "number" || typeof value === "boolean")
 			facts.push({ t: `${key} ${oneLine(String(value), 60)}` });
 	}

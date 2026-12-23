@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- SDK: raw `statusEvents` and `onStatus` records are now typed `EvalStatusRecord`, not `EvalStatusEvent`. Call `parseEvalStatusEvent(record)` to get the typed `EvalStatusEvent` union of every status op eval cells emit (`read`, `write`, `run`, `env`, `log`, `agent`, `pip`, …), or `undefined` for ops outside that set ([#23650](https://github.com/can1357/oh-my-pi/pull/23650) by [@Mouriya-Emma](https://github.com/Mouriya-Emma)).
+
 ### Added
 
 - `omp auth-broker` and `omp auth-gateway` accept `-e` and `--no-extensions`, as `omp usage` does ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).

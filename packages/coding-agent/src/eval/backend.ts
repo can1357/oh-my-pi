@@ -2,7 +2,7 @@ import { buildEvalUrlRoots, LocalProtocolHandler } from "../internal-urls";
 import { contextLocalProtocolOptions } from "../internal-urls/context";
 import type { ToolSession } from "../tools";
 import type { BackendProbeOptions } from "./probe";
-import type { EvalLanguage, EvalStatusEvent } from "../tools/details/eval";
+import type { EvalLanguage, EvalStatusRecord } from "../tools/details/eval";
 import type { EvalCellResult } from "./executor-base";
 import type { FileChange } from "../tools/file-changes";
 
@@ -39,7 +39,7 @@ export interface ExecutorBackendExecOptions {
 	 * `displayOutputs`; this channel exists so callers can stream long-running
 	 * progress (e.g. `agent()` subagents) into the UI mid-execution.
 	 */
-	onStatus?: (event: EvalStatusEvent) => void;
+	onStatus?: (event: EvalStatusRecord) => void;
 	/** Each file the cell changed outside the edit tools: its own file I/O (Python), `sh()` and `write()`. */
 	onFileChange?: (change: FileChange) => void;
 }
