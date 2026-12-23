@@ -1,5 +1,7 @@
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
 import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
@@ -390,6 +392,19 @@ export function retryFallbackAdmits(fallbackOn: RetrySettings["fallbackOn"], usa
 		case "except-usage-limit":
 			return !usageLimit;
 	}
+}
+
+/**
+ * Whether `model` keeps answering once its provider's quota is spent, so that
+ * provider's usage says nothing about it: a declared free model, or a zero-rate
+ * one where the catalog says the quota bills only priced models (OpenCode Go).
+ * Other zero-rate cards are plan models without a published price, which the
+ * plan's quota does bill.
+ */
+export function isOutsideProviderQuota(model: Model): boolean {
+	const pricing = getModelPricingStatus(model);
+	if (pricing === "free") return true;
+	return pricing !== "fixed" && resolveModelPolicy(model).catalog.longUsageLimitFallback === true;
 }
 
 /** Resolves the primary selector represented by a fallback-chain key. */

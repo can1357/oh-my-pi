@@ -846,6 +846,26 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		);
 	});
 
+	test.each(["confirm", "fail-closed"])(
+		"starts on a free model whose provider's paid quota is spent under the %s reserve policy",
+		async policy => {
+			const goFree = "opencode-go/subq-savant-1.4-free";
+			const { authStorage, modelRegistry } = authed(["opencode-go", "openai"]);
+			vi.spyOn(authStorage.health, "model").mockImplementation(async provider =>
+				usage(provider === "opencode-go" ? "depleted" : "healthy"),
+			);
+			const { session } = await start({
+				authStorage,
+				modelRegistry,
+				modelPattern: "task",
+				modelPatternFallbackRole: "subagent:usage-aware-free",
+				settings: usageSettings(policy, `${goFree},openai/gpt-5.5`),
+				hasUI: false,
+			});
+			expect(modelKey(session.model)).toBe(goFree);
+		},
+	);
+
 	test("keeps an explicitly empty inherited chain empty for a deferred singleton sharing the default model", async () => {
 		const role = "subagent:deferred-empty";
 		const empty = { keys: [role], candidates: [] };

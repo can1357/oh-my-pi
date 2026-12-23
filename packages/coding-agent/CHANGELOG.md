@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- With `retry.usageAwareFallback` on, a free model such as OpenCode Go's is no longer skipped or left because its provider's paid quota ran out ([#20287](https://github.com/can1357/oh-my-pi/pull/20287) by [@Xytronix](https://github.com/Xytronix))
 - With `retry.usageAwareFallback` on, fallback chains no longer switch to an entry whose usage shows it exhausted or inside its reserve after a request fails ([#20287](https://github.com/can1357/oh-my-pi/pull/20287) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.11] - 2026-12-23

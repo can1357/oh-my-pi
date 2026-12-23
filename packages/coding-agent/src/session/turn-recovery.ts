@@ -94,6 +94,7 @@ import {
 	formatRetryFallbackSelector,
 	getRetryFallbackChains,
 	getRetryFallbackRevertPolicy,
+	isOutsideProviderQuota,
 	parseRetryFallbackSelector,
 	type RetryFallbackChains,
 	type RetryFallbackResolutionContext,
@@ -2548,7 +2549,7 @@ export class TurnRecovery {
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
-		if (!currentModel) return false;
+		if (!currentModel || isOutsideProviderQuota(currentModel)) return false;
 		const sessionId = this.#host.sessionManager.getSessionId();
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
 		let health: ModelUsageHealth;
@@ -2698,7 +2699,12 @@ export class TurnRecovery {
 						},
 					);
 					if (stale()) return undefined;
-					if (candidateHealth.state === "depleted" || candidateHealth.state === "reserve") continue;
+					if (
+						(candidateHealth.state === "depleted" || candidateHealth.state === "reserve") &&
+						!isOutsideProviderQuota(candidateModel)
+					) {
+						continue;
+					}
 					if (candidateHealth.state === "healthy") {
 						const selected = candidateHealth.accounts.find(account => account.selected);
 						if (
@@ -3015,13 +3021,8 @@ export class TurnRecovery {
 				}
 				// Under usage-aware fallback a fetched usage report can prove a candidate
 				// exhausted or inside its reserve before the switch sends it a request
-				// (e.g. a static gateway key out of quota). On the provider whose quota
-				// just ran out only zero-rate models are left here: that quota does not
-				// bill them, so its depleted report says nothing about them.
-				if (
-					candidate.provider !== options?.exhaustedQuotaProvider &&
-					cfgRetryUsageAwareFallback.get(this.#host.settings)
-				) {
+				// (e.g. a static gateway key out of quota).
+				if (cfgRetryUsageAwareFallback.get(this.#host.settings) && !isOutsideProviderQuota(candidate)) {
 					try {
 						const candidateHealth = await this.#host.modelRegistry.authStorage.health.model(candidate.provider, {
 							modelId: candidate.id,

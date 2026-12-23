@@ -987,28 +987,40 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered on free Go model" });
 	});
 
-	it("keeps that free entry under usage-aware fallback when the Go usage report reads depleted", async () => {
+	it.each([
+		{ name: "a wait past the delay cap", retryAfterMs: 197_039_000, policy: "confirm" },
+		{ name: "a wait within the delay cap", retryAfterMs: 240_000, policy: "confirm" },
+		{ name: "a fail-closed reserve policy", retryAfterMs: 197_039_000, policy: "fail-closed" },
+	])("asks that free entry under usage-aware fallback after $name", async ({ retryAfterMs, policy }) => {
 		// The report covers the subscription quota, which does not bill the free model.
 		const goFree = "opencode-go/subq-savant-1.4-free";
 		await authStorage.credentials.set("opencode-go", apiKeys(["opencode-go-key"]));
-		vi.spyOn(authStorage.health, "model").mockResolvedValue({ state: "depleted", accounts: [] });
-		const { requested } = await run({
+		authStorage.keys.setRuntime("openai", "openai-test-key");
+		let quotaSpent = false;
+		vi.spyOn(authStorage.health, "model").mockImplementation(async provider => ({
+			state: quotaSpent && provider === "opencode-go" ? "depleted" : "healthy",
+			accounts: [],
+		}));
+		const { requested, waits } = await run({
 			model: GO_FLASH,
 			pool: true,
-			replies: [
-				{ throw: "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=197039000" },
-				{ content: ["recovered on free Go model"] },
-			],
+			replies: ({ n }) => {
+				if (n > 1) return { content: ["recovered on free Go model"] };
+				quotaSpent = true;
+				return { throw: `429 Usage limit reached. type=GoUsageLimitError retry-after-ms=${retryAfterMs}` };
+			},
 			settings: {
 				"retry.maxDelayMs": 300_000,
 				"retry.maxRetries": 3,
 				"retry.modelFallback": true,
-				"retry.fallbackChains": { default: [GO_PRO, goFree] },
+				"retry.fallbackChains": { default: [GO_PRO, goFree, GPT55] },
 				"retry.usageAwareFallback": true,
+				"retry.usageReservePolicy": policy,
 			},
 		});
 
 		expect(requested).toEqual([GO_FLASH, goFree]);
+		expect(Math.max(0, ...waits())).toBeLessThan(retryAfterMs);
 	});
 
 	it.each([
