@@ -40,6 +40,8 @@ const OPTION_TIERS = {
 	anthropicCompaction: "client",
 	anthropicPrefixMismatchBehavior: "client",
 	sessionId: "client",
+	// Local host-lifecycle hint: never accepted from the wire.
+	oneOff: "server",
 	promptCacheKey: "client",
 	promptCache: "client",
 	statefulResponses: "client",

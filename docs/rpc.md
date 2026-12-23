@@ -1634,7 +1634,7 @@ dispatched concurrently like `bash`; `live_stop` sent meanwhile cancels the
 connection and the pending `live_start` then fails. `voice` defaults to the
 `live.voice` setting and the response reports it; with neither, the response
 has no `voice` and the call uses the voice selected in the ChatGPT account. An
-unknown Codex voice fails the start, naming the available ones. `instructions`
+unknown Codex voice fails the start and lists the account picker’s voices. `instructions`
 replaces the bundled live prompt; it is rendered as a template with
 `{{username}}` and `{{firstName}}` of the local OS account. Starting while a
 session is connecting, active, or closing, or while dictation is active, fails.
