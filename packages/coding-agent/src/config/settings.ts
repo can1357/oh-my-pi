@@ -1317,6 +1317,12 @@ export class Settings {
 		return value !== undefined && value !== null;
 	}
 
+	/** Whether the user's global config sets `setting`, whatever other layers say. `null` counts as unset. */
+	isConfiguredGlobally(setting: AnySetting): boolean {
+		const value = getByPath(this.#global, setting.segments) ?? undefined;
+		return value !== undefined || (this.#parent?.isConfiguredGlobally(setting) ?? false);
+	}
+
 	/**
 	 * Layer supplying the effective value of `setting`, in merge precedence order:
 	 * runtime override → config overlay → project → global → (overlay parent) → schema default.

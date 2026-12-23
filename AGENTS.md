@@ -201,6 +201,19 @@ Rules for TS code:
 - Equal-rank rule overlaps throw `AmbiguousOverlapError` at resolve time; fix with an explicit `priority=` in KDL, not code.
 - After editing rules: `bun run gen:compat` and commit `rules.json` alongside the `.kdl` change.
 
+## Changing a Setting's Default
+
+Changing the default of any setting shown in `/settings` MUST come with an entry in `DEFAULT_CHANGES` (`packages/coding-agent/src/modes/default-changes.ts`): after the update, omp asks users who were on the old default whether to keep it. `bun check` fails without one.
+
+- Write four short texts for the user, in terms of what they will notice: `about` (what the setting decides), `before` (what omp did), `now` (what omp does), `why` (why they might want the new default). Read the code behind both values first; NEVER guess from the setting's name or copy its description.
+- `why` names a benefit for the user, not for the implementation. If the new default costs them something, say so in `now`.
+- Keep `about` to one line and the rest short: everything must fit an 80x24 terminal (a test checks).
+- Give it the next setup version no release has, canary included, and raise `CURRENT_SETUP_VERSION` to match.
+- NEVER delete or edit the entry of a released change; append another. Old entries tell omp what users who skipped releases had.
+- Changing a default again before its first change is released: update that entry's texts to the new value. The check cannot see this case.
+- Write `{ unannounced: "<reason>" }` instead of the texts only when asking would be wrong: the old default was unsafe, or its value no longer works.
+- NEVER edit `packages/coding-agent/scripts/setting-defaults.json` to silence the check: it records the last release's defaults, and only the release script updates it.
+
 ## Shell Command Behavior Lives in the Builtins
 
 **NEVER pattern-match bash command text in TypeScript** to detect, rewrite, or annotate what a command does (flag misuse, argument quirks, output fixes). Regexes and tokenizers over the raw string miss quoting, expansion, variables, aliases, and wrappers (`xargs`, `timeout`), and drift from the utility's real argument model.

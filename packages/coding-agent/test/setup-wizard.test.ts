@@ -4,13 +4,16 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as updateCli from "@oh-my-pi/pi-coding-agent/cli/update-cli";
 import { runOnboardingSetup } from "@oh-my-pi/pi-coding-agent/commands/setup";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgSetupVersion, cfgSymbolPreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgSetupVersion, cfgSteeringTarget, cfgSymbolPreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
 	ALL_SCENES,
 	CURRENT_SETUP_VERSION,
 	createSetupHost,
+	DEFAULT_CHANGES,
+	type DefaultChange,
 	runSetupWizard,
 	type SetupScene,
+	selectDefaultChangeScenes,
 	selectSetupScenes,
 } from "@oh-my-pi/pi-coding-agent/modes/setup";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -79,7 +82,9 @@ describe("setup wizard scene selection", () => {
 		const scenes = [testScene("v1", 1), testScene("v2", 2)];
 		const selected = await selectSetupScenes(1, scenes, ctx, { isTTY: true });
 		expect(selected.map(scene => scene.id)).toEqual(["v2"]);
-		expect(CURRENT_SETUP_VERSION).toBe(Math.max(...ALL_SCENES.map(scene => scene.minVersion)));
+		expect(CURRENT_SETUP_VERSION).toBe(
+			Math.max(...ALL_SCENES.map(scene => scene.minVersion), ...DEFAULT_CHANGES.map(change => change.setupVersion)),
+		);
 		expect(await mounted(CURRENT_SETUP_VERSION, { isTTY: true })).toEqual([]);
 		expect(await mounted(0, { isTTY: true })).toEqual([...ALL_SCENES]);
 	});
@@ -179,6 +184,173 @@ describe("setup wizard model selection", () => {
 		const selected = "spark/minimax-m3";
 		expect(settings.getGlobalModelRole("default")).toBe(storage === "global" ? selected : undefined);
 		expect(settings.getProjectModelRole("default")).toBe(storage === "project" ? selected : undefined);
+	});
+});
+
+describe("changed default questions", () => {
+	const copy = { about: "About it.", before: "Steers the run.", now: "Answers aside.", why: "Asks freely." };
+	const changes: DefaultChange[] = [{ setting: cfgSteeringTarget, previous: "steer", setupVersion: 4, text: copy }];
+	const pending = (version: number, settings: Settings, gates: SetupSceneSelectionOptions = {}) =>
+		selectDefaultChangeScenes(version, settings, { isTTY: true, ...gates }, changes);
+
+	async function answer(
+		settings: Settings,
+		act: (term: LayerTerminal) => void,
+		maxLines?: number,
+		scene = pending(3, settings)[0],
+	): Promise<SceneResult> {
+		const { promise, resolve } = Promise.withResolvers<SceneResult>();
+		const host = createSetupHost({ settings, session: {} } as unknown as InteractiveModeContext);
+		const view = scene!.mount({ host, finish: resolve, maxLines: signal(maxLines) });
+		const term = mountLayer(() => view.body);
+		try {
+			term.term.focus(term.term.surface.layer()[0]!);
+			act(term);
+			return await promise;
+		} finally {
+			term.dispose();
+		}
+	}
+
+	it("shows every shipped blurb whole, reason included, on an 80x24 terminal", async () => {
+		const settings = Settings.isolated();
+		// What the wizard frame leaves a scene at 80x24.
+		const [columns, rows] = [72, 10];
+		for (const { setting, text } of DEFAULT_CHANGES) {
+			if ("unannounced" in text) continue;
+			// A value no default has, so the question shows whatever the setting's history is.
+			const change: DefaultChange = { setting, previous: "old", setupVersion: 2, text };
+			const [scene] = selectDefaultChangeScenes(1, settings, { isTTY: true }, [change]);
+			const tooLong = `${setting.id}: shorten its texts`;
+			// The frame cuts the title and `about` to one row each.
+			expect(Math.max(Bun.stringWidth(scene!.title), Bun.stringWidth(text.about)), tooLong).toBeLessThanOrEqual(76);
+			await answer(
+				settings,
+				term => {
+					const shown = term.text(columns).replace(/\s+/g, " ");
+					expect(shown, tooLong).toContain(text.why);
+					for (const detail of [text.before, text.now]) {
+						expect(shown, tooLong).toContain(detail.split(" ").at(-1)!);
+					}
+					term.press("escape");
+				},
+				rows,
+				scene,
+			);
+		}
+	});
+
+	it("asks only users who were set up before the change", () => {
+		const settings = Settings.isolated();
+		expect(pending(3, settings)).toHaveLength(1);
+		expect(pending(4, settings)).toEqual([]);
+		// A fresh install never had the old default, forced setup included.
+		expect(pending(0, settings)).toEqual([]);
+		expect(pending(0, settings, { force: true })).toEqual([]);
+		expect(pending(3, settings, { resuming: true })).toEqual([]);
+	});
+
+	it("compares with the default the user had, across releases they skipped", async () => {
+		const settings = Settings.isolated();
+		const select = (version: number, history: readonly DefaultChange[]) =>
+			selectDefaultChangeScenes(version, settings, { isTTY: true }, history);
+		// aside → steer → aside: only someone who had `steer` sees a difference.
+		const back = [
+			{ setting: cfgSteeringTarget, previous: "aside", setupVersion: 4, text: copy },
+			{ setting: cfgSteeringTarget, previous: "steer", setupVersion: 5, text: copy },
+		];
+		expect(select(3, back)).toEqual([]);
+		expect(select(4, back)).toHaveLength(1);
+		expect(select(5, back)).toEqual([]);
+
+		// Two changes missed: one question, about the oldest value.
+		const twice = [
+			{ setting: cfgSteeringTarget, previous: "steer", setupVersion: 4, text: copy },
+			{
+				setting: cfgSteeringTarget,
+				previous: "between",
+				setupVersion: 5,
+				text: { ...copy, before: "Never seen.", now: "Latest." },
+			},
+		];
+		const scenes = select(3, twice);
+		expect(scenes).toHaveLength(1);
+		await answer(
+			settings,
+			term => {
+				expect(term.text(100)).toContain("Steers the run.");
+				expect(term.text(100)).toContain("Latest.");
+				expect(term.text(100)).not.toContain("Never seen.");
+				term.press("escape");
+			},
+			undefined,
+			scenes[0],
+		);
+	});
+
+	it("never offers a default from before an unannounced change", async () => {
+		const settings = Settings.isolated();
+		const unsafe: DefaultChange = {
+			setting: cfgSteeringTarget,
+			previous: "unsafe",
+			setupVersion: 4,
+			text: { unannounced: "It was unsafe." },
+		};
+		const later: DefaultChange = { setting: cfgSteeringTarget, previous: "steer", setupVersion: 5, text: copy };
+		expect(selectDefaultChangeScenes(3, settings, { isTTY: true }, [unsafe])).toEqual([]);
+		const [scene] = selectDefaultChangeScenes(3, settings, { isTTY: true }, [unsafe, later]);
+		await answer(settings, term => term.press("2", "enter"), undefined, scene);
+		expect(cfgSteeringTarget.get(settings)).toBe("steer");
+	});
+
+	it("leaves a value the user set alone, but still asks when only this run overrides it", () => {
+		const chosen = Settings.isolated();
+		cfgSteeringTarget.set(chosen, "steer");
+		expect(pending(3, chosen)).toEqual([]);
+
+		const overridden = Settings.isolated();
+		cfgSteeringTarget.override(overridden, "steer");
+		expect(pending(3, overridden)).toHaveLength(1);
+	});
+
+	it("saves the old value when kept, and stores nothing for the new default or a skip", async () => {
+		for (const key of ["2", "right", "down"]) {
+			const kept = Settings.isolated();
+			expect(await answer(kept, term => term.press(key, "enter"))).toBe("done");
+			expect(cfgSteeringTarget.get(kept)).toBe("steer");
+			expect(kept.isConfiguredGlobally(cfgSteeringTarget)).toBe(true);
+		}
+
+		for (const [key, result] of [
+			["enter", "done"],
+			["escape", "skipped"],
+		] as const) {
+			const settings = Settings.isolated();
+			expect(await answer(settings, term => term.press(key))).toBe(result);
+			expect(cfgSteeringTarget.get(settings)).toBe("aside");
+			expect(settings.isConfiguredGlobally(cfgSteeringTarget)).toBe(false);
+		}
+	});
+
+	it("sets the cards side by side, stacks them when narrow, and keeps both choices when rows run short", async () => {
+		const sameRow = (term: LayerTerminal, width: number) =>
+			term.lines(width).some(line => line.includes("New default") && line.includes("Previous default"));
+		await answer(Settings.isolated(), term => {
+			expect(sameRow(term, 100)).toBe(true);
+			expect(sameRow(term, 50)).toBe(false);
+			expect(term.text(50)).toContain("Steers the run.");
+			term.press("enter");
+		});
+		await answer(
+			Settings.isolated(),
+			term => {
+				expect(term.text(100)).toContain("aside");
+				expect(term.text(100)).toContain("steer");
+				expect(term.text(100)).not.toContain("Steers the run.");
+				term.press("enter");
+			},
+			3,
+		);
 	});
 });
 

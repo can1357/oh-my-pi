@@ -570,7 +570,8 @@
 	"scripts": {
 		"build": "bun scripts/build-binary.ts",
 		"check": "oxlint . && oxfmt --check --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.ts' '*.ts' && bun run check:types",
-		"check:types": "bun check --no-script -p tsconfig.json",
+		"check:types": "bun check --no-script -p tsconfig.json && bun run check:defaults",
+		"check:defaults": "bun scripts/setting-defaults.ts",
 		"lint": "oxlint .",
 		"test": "bun ../../scripts/ci-test-ts.ts coding-agent-heavy --full",
 		"fix": "oxlint --fix --fix-suggestions . && bun run fmt",
