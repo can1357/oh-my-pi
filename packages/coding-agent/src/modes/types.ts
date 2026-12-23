@@ -44,7 +44,7 @@ import type { AgentViewSession } from "../session/agent-session-handle";
 import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
 import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ToolActivityMode } from "./settings";
-import type { RewindOpen } from "./view-model/overlays/rewind-selector";
+import type { RewindHistory, RewindOpen } from "./view-model/overlays/rewind-selector";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
@@ -339,6 +339,8 @@ export interface ToolCallSpec {
  * `toolCallId` address one read of a group; cards ignore it.
  */
 export interface PendingTool {
+	/** Job identities captured when this particular call returned in the background. */
+	backgroundJobIds?: readonly string[];
 	readonly block: TranscriptBlock;
 	readonly call?: ToolCall;
 	readonly group?: ReadGroup;
@@ -816,7 +818,11 @@ export interface InteractiveModeContext {
 	 * rewind page's turns). `clipped`: the entries are a later part of the session, so the run they
 	 * open in may have started above them. Dispose it when the page closes.
 	 */
-	createTranscriptReplica(entries: readonly TranscriptEntryLike[], clipped: boolean): TranscriptReplica;
+	createTranscriptReplica(
+		entries: readonly TranscriptEntryLike[],
+		clipped: boolean,
+		history: RewindHistory,
+	): TranscriptReplica;
 	/**
 	 * Mount a tool call's block: a tool card. Wired to the display flags; registers nothing in {@link pendingTools}.
 	 */

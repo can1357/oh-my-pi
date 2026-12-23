@@ -88,6 +88,105 @@ function userTexts(calls: ReadonlyArray<readonly [AgentMessage, ...unknown[]]>):
 	});
 }
 
+describe("EventController after a terminal compaction", () => {
+	const fixture = useInteractiveMode({ initialized: true });
+
+	it("keeps a formerly pinned question when a fork before the divider gets its next prompt", async () => {
+		const { mode, session } = fixture;
+		const journal = session.sessionManager;
+		const first = journal.appendMessage(userMessage("Forked question"));
+		journal.appendMessage(assistantMessage("Discarded answer"));
+		journal.appendCompaction("summary", undefined, first, 9000);
+		const read = session.buildTranscriptSessionContext.bind(session);
+		vi.spyOn(session, "buildTranscriptSessionContext").mockImplementation(() =>
+			read({ collapseCompactedHistory: false, compactionHistoryLimit: 1 }),
+		);
+		mode.initialChatRendered = true;
+		mode.renderSessionContext(session.buildTranscriptSessionContext());
+		const shown = mode.transcriptMessages();
+		journal.branch(first);
+		if (!mode.keepTranscriptPrefix(shown)) await mode.renderInitialMessages({ clearTerminalHistory: true });
+		const rows = () =>
+			mode.shell.transcript
+				.blocks()
+				.map(block => blockText(block, 100))
+				.join("\n");
+		expect(rows()).toContain("Forked question");
+		expect(rows()).not.toContain("Discarded answer");
+		await fixture.send(userStart("New prompt"));
+		expect(rows()).toContain("New prompt");
+		expect(rows()).toContain("Forked question");
+	});
+
+	it("releases the previous prompt after forking back from a steer to the divider", async () => {
+		const { mode, session } = fixture;
+		const journal = session.sessionManager;
+		const first = journal.appendMessage(userMessage("Previous prompt"));
+		const cut = journal.appendCompaction("summary", undefined, first, 9000);
+		journal.appendMessage({ ...userMessage("Clarification"), steering: true });
+		const read = session.buildTranscriptSessionContext.bind(session);
+		vi.spyOn(session, "buildTranscriptSessionContext").mockImplementation(() =>
+			read({ collapseCompactedHistory: false, compactionHistoryLimit: 1 }),
+		);
+		mode.initialChatRendered = true;
+		mode.renderSessionContext(session.buildTranscriptSessionContext());
+		const shown = mode.transcriptMessages();
+		journal.branch(cut);
+		if (!mode.keepTranscriptPrefix(shown)) await mode.renderInitialMessages({ clearTerminalHistory: true });
+		const rows = () =>
+			mode.shell.transcript
+				.blocks()
+				.map(block => blockText(block, 100))
+				.join("\n");
+		expect(rows()).toContain("Previous prompt");
+		expect(rows()).not.toContain("Clarification");
+		await fixture.send(userStart("Next prompt"));
+		expect(rows()).toContain("Next prompt");
+		expect(rows()).not.toContain("Previous prompt");
+	});
+
+	it.each(["incoming", "optimistic", "steering"])("matches replay after %s message_start", async path => {
+		const { mode, session } = fixture;
+		const journal = session.sessionManager;
+		journal.appendMessage(userMessage("Older prompt"));
+		journal.appendMessage(assistantMessage("Older response"));
+		const first = journal.appendMessage(userMessage("Earlier question"));
+		journal.appendMessage(assistantMessage("Earlier answer"));
+		journal.appendCompaction("summary", undefined, first, 9000);
+		const replay = () =>
+			mode.renderSessionContext(
+				session.buildTranscriptSessionContext({
+					collapseCompactedHistory: false,
+					compactionHistoryLimit: 1,
+				}),
+			);
+		const rows = () => mode.shell.transcript.blocks().map(block => blockText(block, 100));
+		replay();
+		expect(rows().join("\n")).toContain("Earlier answer");
+		expect(rows().filter(row => row.includes("/tree"))).toHaveLength(1);
+		expect(rows().join("\n")).toContain("2 earlier");
+		const next = userStart("New question");
+		if (path === "optimistic") {
+			mode.startPendingSubmission({ text: "New question" });
+			expect(rows().join("\n")).toContain("Earlier answer");
+		}
+		if (path === "steering") next.message.steering = true;
+		await fixture.send(next);
+		const live = rows();
+		expect(live.filter(row => row.includes("/tree"))).toHaveLength(1);
+		const notice = mode.shell.transcript.blocks()[live.findIndex(row => row.includes("/tree"))]!;
+		expect(isSettled(notice.node)).toBe(true);
+		expect(live.join("\n")).toContain(path === "steering" ? "3 earlier" : "4 earlier");
+		if (path === "steering") expect(live.join("\n")).toContain("Earlier question");
+		else expect(live.join("\n")).not.toContain("Earlier");
+		expect(live.filter(row => row.includes("New question"))).toHaveLength(1);
+		journal.appendMessage(next.message);
+		mode.shell.transcript.retain(new Set());
+		replay();
+		expect(live).toEqual(rows());
+	});
+});
+
 describe("EventController message_start (optimistic submission on InteractiveMode)", () => {
 	const fixture = useInteractiveMode({ initialized: true });
 

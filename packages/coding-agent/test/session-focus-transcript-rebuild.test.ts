@@ -9,7 +9,9 @@
  * focus blackout is authoritative in the rebuilt transcript; a later event is
  * delivered through the newly installed subscription.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
+import { tmpdir } from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -17,9 +19,16 @@ import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/eve
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
+import {
+	cfgDisplayCollapseCompacted,
+	cfgDisplayCompactionHistoryLimit,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { collected, COLLECT_DEADLINE_MS, liveAfterGc } from "./helpers/gc";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { ColdStore } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -46,7 +55,7 @@ const grep = (id: string, pattern: string): ToolCall => ({
 	arguments: { pattern },
 });
 
-function toolCallMessage(id: string, name: string, args: Record<string, unknown>): AgentMessage {
+function toolCallMessage(id: string, name: string, args: Record<string, unknown>): AssistantMessage {
 	return {
 		role: "assistant",
 		content: [{ type: "toolCall", id, name, arguments: args }],
@@ -56,7 +65,7 @@ function toolCallMessage(id: string, name: string, args: Record<string, unknown>
 		stopReason: "toolUse",
 		usage,
 		timestamp: Date.now(),
-	} as AgentMessage;
+	};
 }
 
 const user = (value: string, timestamp: number) =>
@@ -493,6 +502,1169 @@ describe("focus blackout and task progress across a focus rebuild", () => {
 		const { ctx } = createFixture(makeSession([backgroundTaskCall, backgroundTaskRunningResult], false));
 		await ctx.renderInitialMessages();
 		expect(ctx.pendingTools.has("task-bg")).toBe(false);
+	});
+});
+
+describe("bounded inline history", () => {
+	function bounded(streaming: boolean, jobs: string[] = []) {
+		const journal = SessionManager.inMemory();
+		const main = makeSession([], streaming, jobs);
+		const { ctx, focus } = createFixture(main);
+		const settings = Settings.instance;
+		const collapsed = cfgDisplayCollapseCompacted.get(settings);
+		const limit = cfgDisplayCompactionHistoryLimit.get(settings);
+		cfgDisplayCollapseCompacted.set(settings, false);
+		cfgDisplayCompactionHistoryLimit.set(settings, 1);
+		cleanups.push(() => {
+			cfgDisplayCollapseCompacted.set(settings, collapsed);
+			cfgDisplayCompactionHistoryLimit.set(settings, limit);
+		});
+		main.session.buildTranscriptSessionContext = options =>
+			journal.buildSessionContext({ ...options, transcript: true });
+		return { journal, main, ctx, focus };
+	}
+
+	const hiddenResult = (id: string, isError = false): ToolResultMessage => ({
+		role: "toolResult",
+		toolCallId: id,
+		toolName: "grep",
+		content: [text(isError ? "CANCELLED_OUTPUT" : "HIDDEN_OUTPUT")],
+		isError,
+		timestamp: 1150,
+	});
+
+	it.each(["manual", "auto", "cancelled"])("keeps a completed tool behind the %s cut during focus", async kind => {
+		const { journal, main, ctx, focus } = bounded(true);
+		const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const step = { ...billed(1100, "toolUse"), content: [grep("hidden-call", "HIDDEN_PATTERN")] };
+		const finished = hiddenResult("hidden-call", kind === "cancelled");
+		const returning = focus.unfocus();
+		journal.appendMessage(step);
+		journal.appendMessage(finished);
+		journal.appendCompaction("summary", undefined, first, 9000);
+		const result = { summary: "summary", firstKeptEntryId: first, tokensBefore: 9000 };
+		const arrivals = [
+			main.emit({ type: "message_end", message: structuredClone(step) }),
+			main.emit(toolStart("hidden-call", "HIDDEN_PATTERN")),
+			main.emit({
+				type: "tool_execution_update",
+				toolCallId: "hidden-call",
+				toolName: "grep",
+				args: {},
+				partialResult: { content: [text("HIDDEN_PROGRESS")], details: {} },
+			}),
+			main.emit(toolEnd("hidden-call", finished.content, finished.isError)),
+			...startEnd(main, structuredClone(finished)),
+			...startEnd(main, structuredClone(finished)),
+		];
+		if (kind === "auto") {
+			arrivals.push(
+				main.emit({ type: "auto_compaction_end", action: "snapcompact", result, aborted: false, willRetry: false }),
+			);
+		} else {
+			arrivals.push(main.emit({ type: "manual_compaction_end", result, aborted: false }));
+		}
+		await Promise.all([returning, ...arrivals]);
+		expect(rendered(ctx)).not.toMatch(/HIDDEN_|CANCELLED_OUTPUT/);
+		expect(ctx.pendingTools.has("hidden-call")).toBe(false);
+		const answer = billed(1200, "stop");
+		await Promise.all(startEnd(main, answer));
+		const entry = ctx.transcriptEntry(ctx.transcriptBlocks.get(answer)!);
+		if (entry?.kind !== "assistant") throw new Error("Missing answer after the cut");
+		expect(entry.view.turnUsage.peek()).toEqual({ input: 200, output: 20, cost: 2, elapsedMs: 300 });
+	});
+
+	it("keeps a fresh retry with a reused ID when a stale result is repeated during focus", async () => {
+		const { journal, main, ctx, focus } = bounded(true);
+		const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const old = hiddenResult("retry");
+		journal.appendMessage({ ...billed(1100, "toolUse"), content: [grep("retry", "HIDDEN_PATTERN")] });
+		journal.appendMessage(old);
+		journal.appendCompaction("summary", undefined, first, 9000);
+		const returning = focus.unfocus();
+		const events = [
+			main.emit(toolStart("retry", "HIDDEN_PATTERN")),
+			main.emit(toolEnd("retry", old.content)),
+			...startEnd(main, old),
+			main.emit(toolStart("retry", "FRESH_PATTERN")),
+			...startEnd(main, structuredClone(old)),
+		];
+		await Promise.all([returning, ...events]);
+		expect(ctx.pendingTools.has("retry")).toBe(true);
+		expect(rendered(ctx)).not.toContain("HIDDEN_");
+		await main.emit(toolEnd("retry", [text("FRESH_OUTPUT")]));
+		expect(count(ctx, "FRESH_OUTPUT")).toBe(1);
+		expect(count(ctx, "FRESH_PATTERN")).toBe(1);
+	});
+
+	it("does not apply an orphaned hidden completion to a later call with the same ID", async () => {
+		const { journal, main, ctx, focus } = bounded(true);
+		const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const old = hiddenResult("orphan");
+		journal.appendMessage({ ...billed(1100, "toolUse"), content: [grep("orphan", "old")] });
+		journal.appendMessage(old);
+		journal.appendCompaction("summary", undefined, first, 9000);
+		const returning = focus.unfocus();
+		await Promise.all([returning, main.emit(toolEnd("orphan", old.content)), ...startEnd(main, old)]);
+		await main.emit(toolStart("orphan", "new"));
+		expect(ctx.pendingTools.has("orphan")).toBe(true);
+		expect(rendered(ctx)).not.toContain("HIDDEN_OUTPUT");
+		await main.emit(toolEnd("orphan", [text("FRESH_OUTPUT")]));
+		expect(count(ctx, "FRESH_OUTPUT")).toBe(1);
+	});
+
+	it("keeps the visible sibling when parallel calls settle in reverse order across a cut", async () => {
+		const { journal, main, ctx, focus } = bounded(true);
+		const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const step = { ...billed(1100, "toolUse"), content: [grep("a", "HIDDEN_PATTERN"), grep("b", "VISIBLE_PATTERN")] };
+		const a = hiddenResult("a");
+		const b = { ...hiddenResult("b"), content: [text("VISIBLE_OUTPUT")] };
+		const returning = focus.unfocus();
+		journal.appendMessage(step);
+		journal.appendMessage(a);
+		journal.appendCompaction("summary", undefined, first, 9000);
+		journal.appendMessage(b);
+		await Promise.all([
+			returning,
+			main.emit({ type: "message_end", message: structuredClone(step) }),
+			main.emit(toolStart("a", "HIDDEN_PATTERN")),
+			main.emit(toolStart("b", "VISIBLE_PATTERN")),
+			main.emit(toolEnd("b", b.content)),
+			main.emit(toolEnd("a", a.content)),
+			...startEnd(main, a),
+			...startEnd(main, b),
+		]);
+		expect(rendered(ctx)).not.toContain("HIDDEN_");
+		expect(count(ctx, "VISIBLE_OUTPUT")).toBe(1);
+		expect(count(ctx, "VISIBLE_PATTERN")).toBe(1);
+	});
+
+	it.each(["immediate", "delayed", "duplicate", "stale-first", "stale-before-delayed"])(
+		"keeps an identical result from a later attempt with %s delivery",
+		async delivery => {
+			const { journal, main, ctx, focus } = bounded(true);
+			const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+			await ctx.renderInitialMessages();
+			await focus.focusAgent("Worker");
+			const old = hiddenResult("retry");
+			main.session.sessionManager.getLeafId = () => journal.getLeafId();
+			main.session.sessionManager.getBranch = from => journal.getBranch(from);
+			// Only the duplicate scenario delivers the original invocation after subscribing.
+			const attaching = delivery === "duplicate" ? focus.unfocus() : undefined;
+			journal.appendMessage({ ...billed(1100, "toolUse"), content: [grep("retry", "first")] });
+			journal.appendMessage(old);
+			journal.appendCompaction("summary", undefined, first, 9000);
+			const returning = attaching ?? focus.unfocus();
+			const fresh = { ...old, timestamp: 5000 };
+			const delayed = delivery === "delayed" || delivery === "stale-before-delayed";
+			await Promise.all([
+				returning,
+				...(delivery === "duplicate"
+					? [
+							main.emit(toolStart("retry", "first")),
+							main.emit(toolEnd("retry", old.content)),
+							...startEnd(main, old),
+						]
+					: []),
+				main.emit(toolStart("retry", "NEW_ATTEMPT")),
+				main.emit(toolEnd("retry", old.content)),
+				...(delivery === "duplicate" || delivery.startsWith("stale-") ? startEnd(main, structuredClone(old)) : []),
+				...(delayed ? [] : startEnd(main, fresh)),
+			]);
+			if (delayed) await Promise.all(startEnd(main, fresh));
+			expect(count(ctx, "NEW_ATTEMPT")).toBe(1);
+		},
+	);
+
+	it("consumes a hidden result even if the canonical tool output was transformed before persistence", async () => {
+		const { journal, main, ctx, focus } = bounded(true);
+		const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const old = hiddenResult("a");
+		journal.appendMessage({ ...billed(1100, "toolUse"), content: [grep("a", "HIDDEN_PATTERN")] });
+		journal.appendMessage(old);
+		journal.appendCompaction("summary", undefined, first, 9000);
+		const returning = focus.unfocus();
+		await Promise.all([
+			returning,
+			main.emit(toolStart("a", "HIDDEN_PATTERN")),
+			main.emit(toolEnd("a", [text("RAW_OUTPUT")])),
+			...startEnd(main, old),
+		]);
+		expect(rendered(ctx)).not.toMatch(/HIDDEN_|RAW_OUTPUT/);
+	});
+
+	it("keeps a reused background call live when a previous job's last frame is in the journal", async () => {
+		const { journal, main, ctx, focus } = bounded(false, ["job-bg"]);
+		main.session.sessionManager.getEntries = () => journal.getEntries();
+		const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
+		journal.appendMessage(backgroundTaskCall);
+		journal.appendMessage({
+			...backgroundTaskRunningResult,
+			details: { async: { state: "running", jobId: "old-job" } },
+		});
+		const previous = backgroundProgressUpdate("PREVIOUS_JOB", "completed").partialResult;
+		journal.appendCustomEntry("job_result", {
+			toolCallId: "task-bg",
+			toolName: "task",
+			result: { ...previous, details: { ...previous.details, async: { state: "completed", jobId: "old-job" } } },
+		});
+		journal.appendCompaction("cut", undefined, first, 9000);
+		journal.appendMessage({ role: "user", content: "new", timestamp: 2 });
+		journal.appendMessage(backgroundTaskCall);
+		journal.appendMessage(backgroundTaskRunningResult);
+		await ctx.renderInitialMessages();
+		expect(ctx.pendingTools.has("task-bg")).toBe(true);
+		await focus.focusAgent("Worker");
+		const stale = backgroundProgressUpdate("PREVIOUS_JOB", "completed");
+		stale.partialResult.details = { async: { state: "completed", jobId: "old-job" } };
+		await main.emitToolUpdate(stale);
+		await focus.unfocus();
+		expect(ctx.pendingTools.has("task-bg")).toBe(true);
+		await main.emitToolUpdate(stale);
+		expect(ctx.pendingTools.has("task-bg")).toBe(true);
+		await main.emitToolUpdate(backgroundProgressUpdate("NEW_JOB"));
+		expect(count(ctx, "NEW_JOB")).toBe(1);
+		expect(rendered(ctx)).not.toContain("PREVIOUS_JOB");
+	});
+
+	it.each([true, false])(
+		"preserves only a still-running detached tool after a queued completion (active %p)",
+		async running => {
+			const { journal, main, ctx, focus } = bounded(false, running ? ["job-bg"] : []);
+			main.session.sessionManager.getEntries = () => journal.getEntries();
+			const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1 });
+			await ctx.renderInitialMessages();
+			await focus.focusAgent("Worker");
+			const returning = focus.unfocus();
+			journal.appendMessage(backgroundTaskCall);
+			journal.appendMessage(backgroundTaskRunningResult);
+			journal.appendCompaction("cut", undefined, first, 9000);
+			if (!running)
+				journal.appendCustomEntry("job_result", {
+					toolCallId: "task-bg",
+					toolName: "task",
+					result: backgroundProgressUpdate("FINISHED", "completed").partialResult,
+				});
+			await Promise.all([
+				returning,
+				main.emit({ type: "tool_execution_start", toolCallId: "task-bg", toolName: "task", args: bgTask }),
+				main.emit({
+					type: "tool_execution_end",
+					toolCallId: "task-bg",
+					toolName: "task",
+					result: backgroundTaskRunningResult,
+					isError: false,
+				}),
+				...startEnd(main, backgroundTaskRunningResult),
+			]);
+			expect(ctx.pendingTools.has("task-bg")).toBe(running);
+			if (running) {
+				await main.emitToolUpdate(backgroundProgressUpdate("REAL_PROGRESS"));
+				expect(count(ctx, "REAL_PROGRESS")).toBe(1);
+				await main.emitToolUpdate(backgroundProgressUpdate("JOB_DONE", "completed"));
+				expect(ctx.pendingTools.has("task-bg")).toBe(false);
+			} else {
+				const rows = rendered(ctx);
+				await ctx.renderInitialMessages({ clearTerminalHistory: true });
+				expect(rows).toEqual(rendered(ctx));
+			}
+		},
+	);
+
+	it.each([false, true])(
+		"releases the focus queue while the main subscription stays live (failed replay %p)",
+		async fail => {
+			const { journal, main, ctx, focus } = bounded(true);
+			const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+			journal.appendMessage({ ...billed(1100, "toolUse"), content: [grep("gc", "old")] });
+			const old = hiddenResult("gc");
+			journal.appendMessage(old);
+			journal.appendCompaction("summary", undefined, first, 9000);
+			await ctx.renderInitialMessages();
+			await focus.focusAgent("Worker");
+			const refs: WeakRef<object>[] = [];
+			let snapshot: WeakRef<object> | undefined;
+			const read = main.session.buildTranscriptSessionContext;
+			main.session.buildTranscriptSessionContext = options => {
+				if (fail) throw new Error("test rebuild failure");
+				const context = read(options);
+				if (context.replaySources) snapshot = new WeakRef(context.replaySources.hidden);
+				return context;
+			};
+			const returning = focus.unfocus();
+			if (fail) await expect(returning).rejects.toThrow("test rebuild failure");
+			else {
+				const preview = () => {
+					const update = { streaming: true };
+					refs.push(new WeakRef(update));
+					return main.emit({ type: "tool_stream_update", toolName: "grep", toolCallId: "gc", update });
+				};
+				await Promise.all([
+					returning,
+					preview(),
+					main.emit(toolStart("gc", "old")),
+					preview(),
+					main.emit(toolEnd("gc", old.content)),
+					...startEnd(main, old),
+				]);
+				if (!snapshot) throw new Error("Missing bounded focus snapshot");
+				expect(await collected(snapshot, COLLECT_DEADLINE_MS)).toBe(true);
+			}
+			for (let i = 0; i < 6; i++) {
+				const event = { type: "turn_start" } as const;
+				refs.push(new WeakRef(event));
+				await main.emit(event);
+			}
+			expect(await liveAfterGc(refs)).toBeLessThanOrEqual(1);
+			expect(main.hasListener()).toBe(true);
+			await main.emit(toolStart("fresh", "LIVE_AFTER_GC"));
+			expect(ctx.pendingTools.has("fresh")).toBe(true);
+		},
+		20000,
+	);
+
+	it("does not rehydrate hidden grep results to find a different running task", async () => {
+		const { journal, ctx } = bounded(false, ["unrelated"]);
+		journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
+		const old = hiddenResult("cold");
+		journal.appendMessage(old);
+		const first = journal.appendMessage({ role: "user", content: "kept", timestamp: 2 });
+		journal.appendCompaction("cut", undefined, first, 9000);
+		journal.appendMessage({ role: "user", content: "after cut", timestamp: 3 });
+		let reads = 0;
+		Object.defineProperty(old, "details", {
+			get() {
+				reads++;
+				return {};
+			},
+		});
+		await ctx.renderInitialMessages();
+		expect(rendered(ctx)).toContain("after cut");
+		expect(reads).toBe(0);
+	});
+
+	it.each(["completed", "snapshot", "unrelated", "frame"])(
+		"keeps hidden shell output cold during %s replay",
+		async mode => {
+			const jobs = mode === "snapshot" ? ["job-bg", "job-shell"] : mode === "unrelated" ? ["other-job"] : [];
+			const { journal, main, ctx } = bounded(false, jobs);
+			const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
+			const shell = { ...hiddenResult("cold"), toolName: "bash", details: { output: "x".repeat(4096) } };
+			journal.appendMessage(shell);
+			journal.appendMessage(toolCallMessage("shell-bg", "bash", { command: "sleep 30" }));
+			const running = {
+				...hiddenResult("shell-bg"),
+				toolName: "bash",
+				details: { async: { state: "running", jobId: "job-shell" }, output: "x".repeat(4096) },
+			};
+			journal.appendMessage(running);
+			journal.appendMessage(backgroundTaskCall);
+			journal.appendMessage(backgroundTaskRunningResult);
+			journal.appendCompaction("cut", undefined, first, 9000);
+			journal.appendMessage({ role: "user", content: "after cut", timestamp: 2 });
+			if (!jobs.length) {
+				await main.emitToolUpdate(backgroundProgressUpdate("progress", mode === "frame" ? "running" : "completed"));
+			}
+			const store = ColdStore.open(tmpdir());
+			expect(store?.stow(shell, "details")).toBe(true);
+			expect(store?.stow(running, "details")).toBe(true);
+			const helpers = new UiHelpers(ctx);
+			const reads = spyOn(fs, "readSync");
+			try {
+				const context = helpers.transcriptContext(main.session, false, true);
+				const visible = context.messages.flatMap(message =>
+					message.role === "toolResult" ? [message.toolCallId] : [],
+				);
+				expect(visible).toEqual(
+					mode === "frame" ? ["task-bg"] : mode === "snapshot" ? ["shell-bg", "task-bg"] : [],
+				);
+				if (mode !== "snapshot") expect(reads).not.toHaveBeenCalled();
+				expect(Object.getOwnPropertyDescriptor(shell, "details")?.get).toBeDefined();
+				reads.mockClear();
+				expect(shell.details.output).toHaveLength(4096);
+				expect(reads).toHaveBeenCalled();
+			} finally {
+				reads.mockRestore();
+			}
+		},
+	);
+
+	it.each(["selected", "cached sibling", "shared", "wake", "ambiguous"])(
+		"uses the job outcome of the selected branch on replay (%s)",
+		async scenario => {
+			const { journal, main, ctx } = bounded(false);
+			main.session.sessionManager.getEntries = () => journal.getEntries();
+			main.session.sessionManager.getEntriesView = () => journal.getEntriesView();
+			main.session.sessionManager.getBranch = from => journal.getBranch(from);
+			main.session.sessionManager.getBranchView = () => journal.getBranchView();
+			main.session.sessionManager.getLeafId = () => journal.getLeafId();
+			const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
+			journal.appendCompaction("cut", undefined, first, 9000);
+			journal.appendMessage({ role: "user", content: "current", timestamp: 2 });
+			journal.appendMessage(backgroundTaskCall);
+			const fork = journal.appendMessage(backgroundTaskRunningResult);
+			const finish = (marker: string) => {
+				const event = backgroundProgressUpdate(marker, "completed");
+				event.partialResult.content = [text(marker)];
+				event.partialResult.details = {
+					projectAgentsDir: null,
+					results: [],
+					totalDurationMs: 500,
+					async: { type: "task", state: "completed", jobId: "job-bg" },
+				};
+				journal.appendCustomEntry("job_result", {
+					toolCallId: "task-bg",
+					toolName: "task",
+					result: event.partialResult,
+				});
+				return event;
+			};
+			if (scenario !== "shared" && scenario !== "ambiguous") finish("ALPHA_RESULT");
+			const leaf = journal.appendMessage({ role: "user", content: "alpha", timestamp: 3 });
+			journal.branch(fork);
+			const sibling = finish("BETA_RESULT");
+			if (scenario === "ambiguous") {
+				journal.branch(fork);
+				finish("GAMMA_RESULT");
+			}
+			if (scenario === "cached sibling" || scenario === "ambiguous") await main.emitToolUpdate(sibling);
+			journal.branch(leaf);
+			if (scenario === "wake") {
+				const wake = backgroundProgressUpdate("LIVE_WAKE");
+				wake.partialResult.details = {
+					...wake.partialResult.details,
+					async: { state: "running", jobId: "wake", jobIds: ["job-bg"], wakeRevision: 1, type: "task" },
+				};
+				await main.emitToolUpdate(wake);
+			}
+			ctx.toolOutputExpanded = true;
+			await ctx.renderInitialMessages();
+			expect(count(ctx, "GAMMA_RESULT")).toBe(0);
+			expect(count(ctx, "BETA_RESULT")).toBe(scenario === "shared" ? 1 : 0);
+			expect(count(ctx, "ALPHA_RESULT")).toBe(scenario === "selected" || scenario === "cached sibling" ? 1 : 0);
+			expect(count(ctx, "LIVE_WAKE")).toBe(scenario === "wake" ? 1 : 0);
+		},
+	);
+
+	it.each([0, 1])("keeps a sibling's cached bash changes out of a focus replay with limit %d", async limit => {
+		const { journal, main, ctx, focus } = bounded(false);
+		cfgDisplayCompactionHistoryLimit.set(Settings.instance, limit);
+		main.session.sessionManager.getEntries = () => journal.getEntries();
+		main.session.sessionManager.getEntriesView = () => journal.getEntriesView();
+		main.session.sessionManager.getBranchView = () => journal.getBranchView();
+		main.session.sessionManager.getLeafId = () => journal.getLeafId();
+		const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
+		journal.appendCompaction("cut", undefined, first, 9000);
+		journal.appendMessage({ role: "user", content: "current", timestamp: 2 });
+		const call = toolCallMessage("shell-job", "bash", { command: "work" });
+		journal.appendMessage(call);
+		const fork = journal.appendMessage({
+			...hiddenResult("shell-job"),
+			toolName: "bash",
+			details: { async: { state: "running", jobId: "job-bg" } },
+		});
+		const record = (name: string) => {
+			const result = {
+				content: [text(name)],
+				details: {
+					async: { state: "completed", jobId: "job-bg" },
+					changes: [{ tool: "write", args: { path: name, content: "text" } }],
+				},
+			};
+			journal.appendCustomEntry("job_result", { toolName: "bash", toolCallId: "shell-job", result });
+			return result;
+		};
+		record("alpha.txt");
+		const leaf = journal.getLeafId()!;
+		journal.branch(fork);
+		const sibling = record("beta.txt");
+		journal.branch(leaf);
+		Object.defineProperty(main.session, "messages", { configurable: true, get: () => [call] });
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		await main.emitToolUpdate({
+			type: "tool_execution_update",
+			toolName: "bash",
+			toolCallId: "shell-job",
+			args: {},
+			partialResult: sibling,
+		});
+		await focus.unfocus();
+		expect(rendered(ctx)).toContain("alpha.txt");
+		expect(rendered(ctx)).not.toContain("beta.txt");
+	});
+
+	it("keeps a hidden job's cached final frame from presenting its file changes again", async () => {
+		const { journal, main, ctx, focus } = bounded(false);
+		const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+		journal.appendMessage(backgroundTaskCall);
+		journal.appendMessage(backgroundTaskRunningResult);
+		const frame = backgroundProgressUpdate("finished job", "completed");
+		journal.appendCustomEntry("job_result", { toolCallId: "task-bg", toolName: "task", result: frame.partialResult });
+		journal.appendCompaction("summary", undefined, first, 9000);
+		Object.defineProperty(main.session, "messages", {
+			configurable: true,
+			get: () => [backgroundTaskCall, backgroundTaskRunningResult],
+		});
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		await main.emitToolUpdate(frame);
+		await focus.unfocus();
+		expect(ctx.presentFileChanges).not.toHaveBeenCalledWith("task-bg", "task", frame.partialResult.details);
+		expect(ctx.pendingTools.has("task-bg")).toBe(false);
+	});
+
+	it("replays only unrelated cached completions when hidden calls reuse IDs across jobs and tools", async () => {
+		const { journal, main, ctx, focus } = bounded(false);
+		const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+		for (const [toolCallId, toolName, jobIds] of [
+			["batch", "task", ["previous", "job-bg"]],
+			["batch", "task", ["later"]],
+			["retry", "task", ["previous"]],
+			["other", "bash", ["job-bg"]],
+			["legacy", "task", []],
+		] as const) {
+			journal.appendMessage({
+				...backgroundTaskRunningResult,
+				toolCallId,
+				toolName,
+				details: { async: { state: "running", jobIds } },
+			});
+		}
+		journal.appendCompaction("summary", undefined, first, 9000);
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const replayed: string[] = [];
+		const handle = ctx.eventController.handleEvent.bind(ctx.eventController);
+		ctx.eventController.handleEvent = event => {
+			if (event.type === "tool_execution_update") replayed.push(event.toolCallId);
+			return handle(event);
+		};
+		for (const toolCallId of ["batch", "retry", "other", "legacy", "fresh"]) {
+			await main.emitToolUpdate({ ...backgroundProgressUpdate("finished", "completed"), toolCallId });
+		}
+		await focus.unfocus();
+		expect(replayed).toEqual(["retry", "other", "fresh"]);
+	});
+
+	it("restores the right files after a hidden job finishes later than the visible job with the same call ID", async () => {
+		const { journal, main, ctx } = bounded(false);
+		main.session.sessionManager.getEntries = () => journal.getEntries();
+		const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
+		for (const jobId of ["old", "new"]) {
+			journal.appendMessage(toolCallMessage("same", "bash", { command: jobId }));
+			journal.appendMessage({
+				...hiddenResult("same"),
+				toolName: "bash",
+				details: { async: { state: "running", jobId } },
+			});
+			if (jobId === "old") {
+				journal.appendCompaction("cut", undefined, first, 9000);
+				journal.appendMessage({ role: "user", content: "new", timestamp: 2 });
+			}
+		}
+		for (const jobId of ["new", "old"]) {
+			const changes = [{ tool: "write", args: { path: jobId + ".txt", content: "sample" } }];
+			journal.appendCustomEntry("job_result", {
+				toolCallId: "same",
+				toolName: "bash",
+				result: { content: [text(jobId)], details: { async: { state: "completed", jobId }, changes } },
+			});
+		}
+		await ctx.renderInitialMessages();
+		expect(rendered(ctx)).toContain("new.txt");
+		expect(rendered(ctx)).not.toContain("old.txt");
+	});
+
+	it("keeps the foreground file list when a hidden background bash reused the same call ID", async () => {
+		const { journal, main, ctx, focus } = bounded(false);
+		main.session.sessionManager.getEntries = () => journal.getEntries();
+		const changes = (path: string) => [{ tool: "write", args: { path, content: "sample" } }];
+		const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
+		const old = toolCallMessage("same", "bash", { command: "old" });
+		journal.appendMessage(old);
+		journal.appendMessage({
+			...hiddenResult("same"),
+			toolName: "bash",
+			details: { async: { state: "running", jobId: "retired" } },
+		});
+		const frame = {
+			content: [text("old")],
+			details: { async: { state: "completed", jobId: "retired" }, changes: changes("OLD.txt") },
+		};
+		journal.appendCustomEntry("job_result", { toolCallId: "same", toolName: "bash", result: frame });
+		journal.appendCompaction("cut", undefined, first, 9000);
+		journal.appendMessage({ role: "user", content: "new", timestamp: 2 });
+		const recent = toolCallMessage("same", "bash", { command: "new" });
+		journal.appendMessage(recent);
+		journal.appendMessage({
+			...hiddenResult("same"),
+			toolName: "bash",
+			timestamp: 1500,
+			details: { changes: changes("NEW.txt") },
+		});
+		Object.defineProperty(main.session, "messages", { configurable: true, get: () => [recent] });
+		await ctx.renderInitialMessages();
+		expect(rendered(ctx)).toContain("NEW.txt");
+		expect(rendered(ctx)).not.toContain("OLD.txt");
+		await focus.focusAgent("Worker");
+		await main.emitToolUpdate({
+			type: "tool_execution_update",
+			toolName: "bash",
+			toolCallId: "same",
+			args: {},
+			partialResult: frame,
+		});
+		await focus.unfocus();
+		expect(rendered(ctx)).toContain("NEW.txt");
+		expect(rendered(ctx)).not.toContain("OLD.txt");
+	});
+
+	it("restores a detached task across a cut and routes progress after focus returns", async () => {
+		const jobs = ["job-bg"];
+		const { journal, main, ctx, focus } = bounded(false, jobs);
+		const first = journal.appendMessage({ role: "user", content: "original", timestamp: 1 });
+		journal.appendMessage(backgroundTaskCall);
+		journal.appendMessage(backgroundTaskRunningResult);
+		journal.appendCompaction("summary", undefined, first, 9000);
+		journal.appendMessage({ role: "user", content: "next", timestamp: 2 });
+		await ctx.renderInitialMessages();
+		expect(ctx.pendingTools.has("task-bg")).toBe(true);
+		await focus.focusAgent("Worker");
+		journal.appendCompaction("second cut", undefined, first, 9500);
+		journal.appendMessage({ role: "user", content: "later", timestamp: 3 });
+		jobs.length = 0; // During handoff, the latest progress frame is the only evidence of the job.
+		await main.emitToolUpdate(backgroundProgressUpdate("while-away"));
+		await focus.unfocus();
+		expect(rendered(ctx)).toContain("later");
+		expect(count(ctx, "while-away")).toBe(1);
+		await main.emitToolUpdate(backgroundProgressUpdate("after-return"));
+		expect(count(ctx, "after-return")).toBe(1);
+		await main.emitToolUpdate(backgroundProgressUpdate("finished", "completed"));
+		expect(ctx.pendingTools.has("task-bg")).toBe(false);
+		await ctx.renderInitialMessages();
+		expect(rendered(ctx)).not.toContain("finished");
+		expect(ctx.pendingTools.has("task-bg")).toBe(false);
+	});
+
+	it("does not apply an active frame to an older detached call with the same ID", async () => {
+		const { journal, ctx, main } = bounded(false);
+		const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
+		journal.appendMessage(backgroundTaskCall);
+		journal.appendMessage({
+			...backgroundTaskRunningResult,
+			details: { async: { state: "running", jobId: "retired" } },
+		});
+		journal.appendCompaction("cut", undefined, first, 9000);
+		journal.appendMessage({ role: "user", content: "new", timestamp: 2 });
+		journal.appendMessage(backgroundTaskCall);
+		journal.appendMessage(backgroundTaskRunningResult);
+		await main.emitToolUpdate(backgroundProgressUpdate("current-job"));
+		await ctx.renderInitialMessages();
+		expect(count(ctx, "current-job")).toBe(1);
+	});
+
+	it.each(["before", "after", "repeated", "same-id", "unlimited", "returned", "no-append", "queued", "queued-full"])(
+		"keeps a running wake above an older recorded completion (%s)",
+		async order => {
+			const { journal, main, ctx, focus } = bounded(false, ["wake"]);
+			const queued = order.startsWith("queued");
+			if (order === "unlimited" || order === "queued-full")
+				cfgDisplayCompactionHistoryLimit.set(Settings.instance, 0);
+			main.session.sessionManager.getEntries = () => journal.getEntries();
+			main.session.sessionManager.getEntriesView = () => journal.getEntries();
+			const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
+			journal.appendMessage(backgroundTaskCall);
+			journal.appendMessage(
+				order === "returned" || queued
+					? {
+							...backgroundTaskRunningResult,
+							details: { async: { state: "completed", jobId: "job-bg", type: "task" } },
+						}
+					: backgroundTaskRunningResult,
+			);
+			const finish = (jobId: string) => {
+				const done = backgroundProgressUpdate("finished", "completed");
+				done.partialResult.details = { async: { state: "completed", jobId, jobIds: ["job-bg"], type: "task" } };
+				journal.appendCustomEntry("job_result", {
+					toolCallId: "task-bg",
+					toolName: "task",
+					result: done.partialResult,
+				});
+			};
+			if (order !== "before" && order !== "returned" && !queued) finish("job-bg");
+			await ctx.renderInitialMessages();
+			await focus.focusAgent("Worker");
+			if (order === "before") finish("job-bg");
+			if (order === "repeated") finish("wake-1");
+			if (order !== "no-append") {
+				journal.appendCompaction("cut", undefined, first, 9000);
+				journal.appendMessage({ role: "user", content: "current", timestamp: 2 });
+			}
+			const jobId = order === "same-id" ? "job-bg" : "wake";
+			const wake = (marker: string) => {
+				const event = backgroundProgressUpdate(marker);
+				event.partialResult.details = {
+					...event.partialResult.details,
+					async: {
+						state: "running",
+						jobId,
+						jobIds: ["job-bg"],
+						...(queued ? { wakeRevision: 1 } : {}),
+						type: "task",
+					},
+				};
+				return event;
+			};
+			if (queued) {
+				const back = focus.unfocus();
+				await Promise.all([
+					back,
+					main.emitToolUpdate(wake("WAKE_ACTIVE")),
+					main.emit({
+						type: "tool_execution_end",
+						toolCallId: "task-bg",
+						toolName: "task",
+						result: {
+							content: [text("Old outcome")],
+							details: { async: { state: "completed", jobId: "job-bg", type: "task" } },
+						},
+						isError: false,
+					}),
+				]);
+			} else {
+				await main.emitToolUpdate(wake("WAKE_ACTIVE"));
+				await focus.unfocus();
+			}
+			expect(ctx.pendingTools.has("task-bg")).toBe(true);
+			expect(count(ctx, "WAKE_ACTIVE")).toBe(1);
+			await main.emitToolUpdate(wake("WAKE_PROGRESS"));
+			expect(count(ctx, "WAKE_PROGRESS")).toBe(1);
+			const done = backgroundProgressUpdate("done", "completed");
+			done.partialResult.content = [text("FINAL_WAKE_OUTPUT")];
+			done.partialResult.details = {
+				projectAgentsDir: null,
+				results: [],
+				totalDurationMs: 500,
+				async: { type: "task", state: "completed", jobId, jobIds: ["job-bg"] },
+			};
+			journal.appendCustomEntry("job_result", {
+				toolCallId: "task-bg",
+				toolName: "task",
+				result: done.partialResult,
+			});
+			await main.emitToolUpdate(done);
+			expect(ctx.pendingTools.has("task-bg")).toBe(false);
+			// A fresh view has no live updates and must restore the latest outcome from the journal.
+			const replay = makeSession([], false);
+			replay.session.sessionManager.getEntries = () => journal.getEntries();
+			replay.session.buildTranscriptSessionContext = options =>
+				journal.buildSessionContext({ ...options, transcript: true });
+			cfgDisplayCompactionHistoryLimit.set(Settings.instance, 0);
+			const reopened = createFixture(replay).ctx;
+			reopened.toolOutputExpanded = true;
+			await reopened.renderInitialMessages();
+			expect(rendered(reopened)).toContain("FINAL_WAKE_OUTPUT");
+			expect(reopened.pendingTools.has("task-bg")).toBe(false);
+		},
+	);
+
+	const wakeIds = { jobId: "wake", jobIds: ["job-bg"] };
+	const batch = { jobId: "wake", jobIds: ["job-bg", "sibling"] };
+	const legacy = [undefined, undefined, undefined] as const;
+	it.each([
+		["matching", wakeIds, wakeIds, [undefined, 1, 2], true],
+		["later wake", wakeIds, { ...wakeIds, jobId: "next" }, [1, 4, 6], true],
+		["older than the displayed wake", wakeIds, wakeIds, [1, 4, 3], false],
+		["legacy", wakeIds, wakeIds, legacy, true],
+		["legacy sibling", batch, { ...batch, jobId: "sibling" }, legacy, true],
+		["previous legacy wake", wakeIds, { ...wakeIds, jobId: "previous" }, legacy, false],
+		["foreign", wakeIds, { jobId: "other" }, [undefined, 1, 2], false],
+		["unidentified", wakeIds, {}, [undefined, 1, 2], false],
+	] as const)(
+		"settles a restored wake only with its own final frame between replay and the live read (%s)",
+		async (_kind, shown, owner, [returned, running, final], settles) => {
+			const { journal, main, ctx, focus } = bounded(false, ["wake"]);
+			main.session.sessionManager.getEntries = () => journal.getEntries();
+			main.session.sessionManager.getEntriesView = () => journal.getEntries();
+			ctx.toolOutputExpanded = true;
+			const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
+			journal.appendCompaction("cut", undefined, first, 9000);
+			journal.appendMessage({ role: "user", content: "current", timestamp: 2 });
+			journal.appendMessage(backgroundTaskCall);
+			const jobIds = shown.jobIds.length > 1 ? shown.jobIds : undefined;
+			journal.appendMessage({
+				...backgroundTaskRunningResult,
+				details: { async: { state: "completed", jobId: "job-bg", jobIds, type: "task", wakeRevision: returned } },
+			});
+			await ctx.renderInitialMessages();
+			await focus.focusAgent("Worker");
+			const active = backgroundProgressUpdate("WAKE_ACTIVE");
+			active.partialResult.details = {
+				...active.partialResult.details,
+				async: { type: "task", state: "running", ...shown, wakeRevision: running },
+			};
+			await main.emitToolUpdate(active);
+			const result = {
+				content: [text("FINAL_WAKE_FAILURE")],
+				details: {
+					projectAgentsDir: null,
+					results: [],
+					totalDurationMs: 500,
+					async: { type: "task", state: "failed", ...owner, wakeRevision: final },
+				},
+			};
+			let delivered: Promise<void> | undefined;
+			afterRebuild(ctx, () => {
+				expect(ctx.pendingTools.has("task-bg")).toBe(true);
+				journal.appendCustomEntry("job_result", { toolCallId: "task-bg", toolName: "task", result });
+				delivered = main.emitToolUpdate({ ...active, partialResult: result });
+			});
+			await focus.unfocus();
+			await delivered;
+			expect(ctx.pendingTools.has("task-bg")).toBe(!settles);
+			expect(count(ctx, "WAKE_ACTIVE")).toBe(settles ? 0 : 1);
+			expect(count(ctx, "FINAL_WAKE_FAILURE")).toBe(settles ? 1 : 0);
+		},
+	);
+
+	it("does not revive a job whose final frame was persisted while focus was away", async () => {
+		const { journal, ctx, focus } = bounded(false, ["job-bg"]);
+		const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
+		journal.appendMessage(backgroundTaskCall);
+		journal.appendMessage(backgroundTaskRunningResult);
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		journal.appendCompaction("cut", undefined, first, 9000);
+		journal.appendCustomEntry("job_result", {
+			toolCallId: "task-bg",
+			toolName: "task",
+			result: backgroundProgressUpdate("done", "completed").partialResult,
+		});
+		journal.appendMessage({ role: "user", content: "current", timestamp: 2 });
+		await focus.unfocus();
+		expect(rendered(ctx)).toContain("current");
+		expect(ctx.pendingTools.has("task-bg")).toBe(false);
+	});
+
+	const billed = (timestamp: number, stopReason: AssistantMessage["stopReason"]): AssistantMessage => ({
+		role: "assistant",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		content: [text(stopReason === "stop" ? "final" : "hidden step")],
+		stopReason,
+		timestamp,
+		completedAt: timestamp + 100,
+		usage: { ...usage, input: 100, output: 10, totalTokens: 110, cost: { ...usage.cost, total: 1 } },
+	});
+
+	const prompt = { content: "OLD_PROMPT", timestamp: 1000 };
+	const request = { ...prompt, role: "user" as const };
+	const files = [{ path: "OLD_PROMPT.ts", content: "file" }];
+	const skill = {
+		...prompt,
+		role: "custom" as const,
+		customType: "skill-prompt",
+		display: true,
+		attribution: "user" as const,
+	};
+	it.each([
+		["manual", request],
+		["auto", request],
+		["reset", request],
+		["late", request],
+		["developer", { ...prompt, role: "developer", synthetic: true, userInitiated: true }],
+		["custom", skill],
+		["hook", skill],
+		["silent", { ...skill, display: false }],
+		["file", { role: "fileMention", files, timestamp: 1000 }],
+	] as const)("keeps queued prompts out of a bounded replay (%s)", async (kind, old) => {
+		const { journal, main, ctx, focus } = bounded(true);
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const returning = focus.unfocus();
+		const first =
+			old.role === "custom"
+				? journal.appendCustomMessageEntry(
+						old.customType,
+						old.content,
+						old.display,
+						undefined,
+						old.attribution,
+						old.timestamp,
+					)
+				: journal.appendMessage(old);
+		const answer = billed(1100, "stop");
+		journal.appendMessage(answer);
+		const result = { summary: "summary", firstKeptEntryId: first, tokensBefore: 9000 };
+		if (kind === "reset") journal.appendResetBoundary();
+		else journal.appendCompaction("summary", undefined, first, 9000);
+		const next = { role: "user" as const, content: "NEW_PROMPT", timestamp: 2000 };
+		journal.appendMessage(next);
+		journal.appendMessage(billed(2100, "toolUse"));
+		const queued =
+			kind === "hook" && old.role === "custom" ? { ...old, role: "hookMessage" as const } : structuredClone(old);
+		const arrivals = kind === "late" ? startEnd(main, structuredClone(next)) : startEnd(main, queued);
+		arrivals.push(...startEnd(main, structuredClone(answer)));
+		if (kind === "auto")
+			arrivals.push(
+				main.emit({
+					type: "auto_compaction_end",
+					action: "snapcompact",
+					result,
+					aborted: false,
+					willRetry: false,
+				}),
+			);
+		else if (kind !== "reset") arrivals.push(main.emit({ type: "manual_compaction_end", result, aborted: false }));
+		await Promise.all([returning, ...arrivals, ...startEnd(main, kind === "late" ? queued : structuredClone(next))]);
+		const live = rendered(ctx);
+		expect(live).not.toContain("OLD_PROMPT");
+		expect(live).toContain("NEW_PROMPT");
+		const final = billed(2200, "stop");
+		await Promise.all(startEnd(main, final));
+		const entry = ctx.transcriptEntry(ctx.transcriptBlocks.get(final)!);
+		if (entry?.kind !== "assistant") throw new Error("Missing final answer");
+		expect(entry.view.turnUsage.peek()).toEqual({ input: 200, output: 20, cost: 2, elapsedMs: 300 });
+		await ctx.renderInitialMessages({ clearTerminalHistory: true });
+		expect(rendered(ctx)).toEqual(live);
+	});
+
+	it("keeps live prompts with a colliding timestamp and releases the cut after attachment", async () => {
+		const { journal, main, ctx, focus } = bounded(true);
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const returning = focus.unfocus();
+		const old = { role: "user" as const, content: "OLD_ROW", timestamp: 1000 };
+		journal.appendMessage(old);
+		journal.appendResetBoundary();
+		journal.appendMessage({ ...old, content: "NEW_ROW", timestamp: 2000 });
+		await Promise.all([
+			returning,
+			...startEnd(main, { ...old, content: "LIVE_ONLY" }),
+			...startEnd(main, structuredClone(old)),
+		]);
+		expect(count(ctx, "LIVE_ONLY")).toBe(1);
+		expect(count(ctx, "OLD_ROW")).toBe(0);
+		await Promise.all(startEnd(main, structuredClone(old)));
+		expect(count(ctx, "OLD_ROW")).toBe(1);
+	});
+
+	it("does not give a plain pre-clear result ownership of a newer mixed call's final frame", async () => {
+		const { journal, main, ctx, focus } = bounded(true);
+		journal.appendMessage(backgroundTaskCall);
+		journal.appendMessage({ ...backgroundTaskRunningResult, details: {} });
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		journal.appendResetBoundary();
+		journal.appendMessage({ role: "user", content: "retry", timestamp: 2000 });
+		journal.appendMessage(backgroundTaskCall);
+		const returning = focus.unfocus();
+		await Promise.all([
+			returning,
+			main.emit({ type: "tool_execution_start", toolCallId: "task-bg", toolName: "task", args: bgTask }),
+			main.emitToolUpdate(backgroundProgressUpdate("NEW_DONE", "completed")),
+		]);
+		expect(ctx.pendingTools.has("task-bg")).toBe(true);
+		await main.emit({
+			type: "tool_execution_end",
+			toolCallId: "task-bg",
+			toolName: "task",
+			result: backgroundTaskRunningResult,
+			isError: false,
+		});
+		expect(ctx.pendingTools.has("task-bg")).toBe(false);
+	});
+
+	it("keeps a visible extension notice distinct from a silent entry with the same text", async () => {
+		const { journal, main, ctx, focus } = bounded(true);
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const returning = focus.unfocus();
+		const notice = {
+			role: "custom" as const,
+			customType: "notice",
+			display: true,
+			timestamp: 1000,
+			content: "FRESH_NOTICE",
+		};
+		journal.appendCustomMessageEntry(notice.customType, notice.content, false, undefined, "agent", notice.timestamp);
+		journal.appendResetBoundary();
+		journal.appendMessage({ role: "user", content: "next", timestamp: 2000 });
+		await Promise.all([returning, ...startEnd(main, notice)]);
+		expect(count(ctx, "FRESH_NOTICE")).toBe(1);
+	});
+
+	it.each(["hidden", "visible", "relay"])("matches only persisted IRC deliveries (%s)", async kind => {
+		const { journal, main, ctx, focus } = bounded(true);
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const returning = focus.unfocus();
+		const notice = {
+			role: "custom" as const,
+			customType: kind === "relay" ? "irc:relay" : "irc:incoming",
+			display: true,
+			timestamp: 1000,
+			content: "IRC_NOTICE",
+			details:
+				kind === "relay"
+					? { from: "Peer", to: "Worker", body: "IRC_NOTICE" }
+					: { id: "msg1", from: "Peer", message: "IRC_NOTICE" },
+		};
+		if (kind !== "relay")
+			journal.appendCustomMessageEntry(notice.customType, notice.content, true, notice.details, "agent", 1001);
+		if (kind === "hidden") journal.appendResetBoundary();
+		journal.appendMessage({ role: "user", content: "next", timestamp: 2000 });
+		await Promise.all([returning, main.emit({ type: "irc_message", message: notice })]);
+		expect(count(ctx, "IRC_NOTICE")).toBe(kind === "hidden" ? 0 : 1);
+	});
+
+	it.each(["filtered", "hidden", "unpaired"])(
+		"consumes a queued %s assistant end once across a focus cut",
+		async kind => {
+			const { journal, ctx, main, focus } = bounded(true);
+			const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+			await ctx.renderInitialMessages();
+			await focus.focusAgent("Worker");
+			const step = billed(1100, "toolUse");
+			if (kind === "filtered") step.content.push(grep("late", "search pattern"));
+			if (kind === "unpaired") {
+				step.content = [text("visible part"), grep("off-branch", "omitted tool")];
+			} else {
+				journal.appendMessage(step);
+			}
+			journal.appendCompaction("summary", undefined, first, 9000);
+			if (kind === "unpaired") journal.appendMessage(step);
+			if (kind === "filtered") {
+				journal.appendMessage({
+					role: "toolResult",
+					toolCallId: "late",
+					toolName: "grep",
+					content: [text("one match")],
+					isError: false,
+					timestamp: 1150,
+				});
+			}
+			const returning = focus.unfocus();
+			const arrival = main.emit({ type: "message_end", message: structuredClone(step) });
+			await Promise.all([returning, arrival]);
+			expect(rendered(ctx)).not.toContain("hidden step");
+			if (kind === "filtered") expect(count(ctx, "search pattern")).toBe(1);
+			if (kind === "unpaired") {
+				expect(count(ctx, "visible part")).toBe(1);
+				expect(rendered(ctx)).not.toContain("omitted tool");
+			}
+			const answer = billed(1200, "stop");
+			await main.emit({ type: "message_start", message: answer });
+			await main.emit({ type: "message_end", message: answer });
+			const entry = ctx.transcriptEntry(ctx.transcriptBlocks.get(answer)!);
+			if (entry?.kind !== "assistant") throw new Error("Missing live answer");
+			expect(entry.view.turnUsage.peek()).toEqual({ input: 200, output: 20, cost: 2, elapsedMs: 300 });
+		},
+	);
+
+	it("keeps a distinct queued reply with the same persistence key as a hidden step", async () => {
+		const { journal, main, ctx, focus } = bounded(true);
+		const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const step = billed(1100, "toolUse");
+		journal.appendMessage(step);
+		journal.appendCompaction("summary", undefined, first, 9000);
+		const returning = focus.unfocus();
+		const distinct = { ...step, content: [text("separate reply")] };
+		await Promise.all([returning, main.emit({ type: "message_end", message: distinct })]);
+		expect(count(ctx, "separate reply")).toBe(1);
+	});
+
+	it("shows the full turn cost after a cut without drawing hidden steps", async () => {
+		const { journal, ctx } = bounded(false);
+		const first = journal.appendMessage({ role: "user", content: "request", timestamp: 1000 });
+		journal.appendMessage(billed(1100, "toolUse"));
+		journal.appendMessage({ ...billed(1200, "toolUse"), content: [grep("late", "search pattern")] });
+		journal.appendCompaction("summary", undefined, first, 9000);
+		journal.appendMessage({
+			role: "toolResult",
+			toolCallId: "late",
+			toolName: "grep",
+			content: [text("one match")],
+			isError: false,
+			timestamp: 1250,
+		});
+		const answer = billed(1300, "stop");
+		journal.appendMessage(answer);
+		await ctx.renderInitialMessages();
+		expect(rendered(ctx)).not.toContain("hidden step");
+		const entry = ctx.transcriptEntry(ctx.transcriptBlocks.get(answer)!);
+		if (entry?.kind !== "assistant") throw new Error("Missing final answer");
+		expect(entry.view.turnUsage.peek()).toEqual({ input: 300, output: 30, cost: 3, elapsedMs: 400 });
+	});
+
+	it("keeps a detached card when a new prompt retires the exchange above the divider", async () => {
+		const { journal, ctx, main } = bounded(false, ["job-bg"]);
+		const first = journal.appendMessage({ role: "user", content: "previous request", timestamp: 1 });
+		journal.appendMessage(backgroundTaskCall);
+		journal.appendMessage(backgroundTaskRunningResult);
+		journal.appendMessage(billed(3, "stop"));
+		journal.appendCompaction("summary", undefined, first, 9000);
+		await ctx.renderInitialMessages();
+		expect(rendered(ctx)).toContain("previous request");
+		await main.emit({ type: "message_start", message: user("next", 4) });
+		expect(rendered(ctx)).not.toContain("previous request");
+		await main.emitToolUpdate(backgroundProgressUpdate("still active"));
+		expect(count(ctx, "still active")).toBe(1);
+	});
+
+	it("keeps the previous cache read and counts writes and orchestration once on a pinned final answer", async () => {
+		const { journal, ctx } = bounded(false);
+		ctx.settings = Settings.isolated({ "display.cacheMissMarker": true });
+		const first = journal.appendMessage({ role: "user", content: "old", timestamp: 100 });
+		journal.appendMessage(billed(200, "toolUse"));
+		journal.appendMessage({ role: "user", content: "current", timestamp: 1000 });
+		const step = billed(1100, "toolUse");
+		step.usage = {
+			...step.usage,
+			cacheRead: 100000,
+			cacheWrite: 200,
+			orchestration: { input: 80, output: 5, cacheRead: 70000 },
+		};
+		journal.appendMessage(step);
+		const answer = billed(1200, "stop");
+		answer.usage = { ...answer.usage, cacheWrite: 100000 };
+		journal.appendMessage(answer);
+		journal.appendCompaction("summary", undefined, first, 9000);
+		await ctx.renderInitialMessages();
+		const entry = ctx.transcriptEntry(ctx.transcriptBlocks.get(answer)!);
+		if (entry?.kind !== "assistant") throw new Error("Missing pinned answer");
+		expect(entry.view.turnUsage.peek()).toEqual({ input: 100480, output: 25, cost: 2, elapsedMs: 300 });
+		expect(entry.view.cacheInvalidation.peek()).toEqual({ reprocessedTokens: 100100 });
+	});
+
+	it("hands hidden usage to the live controller once across a focus round trip", async () => {
+		const { journal, ctx, main, focus } = bounded(true);
+		const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+		journal.appendMessage(billed(1100, "toolUse"));
+		journal.appendCompaction("summary", undefined, first, 9000);
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		await focus.unfocus();
+		const answer = billed(1200, "stop");
+		await main.emit({ type: "message_start", message: answer });
+		await main.emit({ type: "message_end", message: answer });
+		const entry = ctx.transcriptEntry(ctx.transcriptBlocks.get(answer)!);
+		if (entry?.kind !== "assistant") throw new Error("Missing live answer");
+		expect(entry.view.turnUsage.peek()).toEqual({ input: 200, output: 20, cost: 2, elapsedMs: 300 });
 	});
 });
 

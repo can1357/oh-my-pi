@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `display.compactionHistoryLimit` limits the live transcript to the last N compactions when `display.collapseCompacted` is off ([#23007](https://github.com/can1357/oh-my-pi/pull/23007) by [@nikimagic](https://github.com/nikimagic)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

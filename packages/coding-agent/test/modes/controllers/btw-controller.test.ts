@@ -544,6 +544,83 @@ describe("BtwController", () => {
 		expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1);
 	});
 
+	it.each(["compaction", "reset"])(
+		"pins a running /btw follow-up across compaction but not reset (%s)",
+		async kind => {
+			await withManager(async manager => {
+				const { pending, turn } = held();
+				const ctx = makeCtx(fakeSession(turn), {
+					"display.collapseCompacted": false,
+					"display.compactionHistoryLimit": 1,
+				});
+				setNative(ctx.shell, true);
+				ctx.sessionManager = manager;
+				const controller = track(new BtwController(ctx));
+				const old = manager.appendMessage({ role: "user", content: "old", timestamp: 1000 });
+				await manager.ensureOnDisk();
+				const store = await BtwHistoryStore.open(manager.getArtifactsDir()!);
+				await store.upsert({
+					id: "topic",
+					leafId: old,
+					question: "First?",
+					answer: "Yes",
+					status: "complete",
+					createdAt: 2000,
+					updatedAt: 2000,
+				});
+				await controller.placeNotes();
+				noteIn(ctx.shell).press("btw-focus");
+				expect(await controller.submitFollowUp("More?")).toBe(true);
+				if (kind === "reset") manager.appendResetBoundary();
+				else manager.appendCompaction("cut", undefined, old, 9000);
+				ctx.shell.transcript.clear();
+				await controller.placeNotes();
+				if (kind === "reset") expect(notesIn(ctx.shell)).toHaveLength(0);
+				else expect(noteIn(ctx.shell).text()).toContain("More?");
+				pending.resolve(reply("Done"));
+				await drain();
+				await controller.flush();
+				ctx.shell.transcript.clear();
+				await controller.placeNotes();
+				expect(notesIn(ctx.shell)).toHaveLength(0);
+			});
+		},
+	);
+
+	it.each(["compaction", "reset"])("keeps older /btw notes behind the %s boundary", async kind => {
+		await withManager(async manager => {
+			const ctx = makeCtx(fakeSession(answering()), {
+				"display.collapseCompacted": false,
+				"display.compactionHistoryLimit": 1,
+			});
+			setNative(ctx.shell, true);
+			ctx.sessionManager = manager;
+			const controller = track(new BtwController(ctx));
+			const old = manager.appendMessage({ role: "user", content: "old", timestamp: 1000 });
+			const cut =
+				kind === "reset" ? manager.appendResetBoundary() : manager.appendCompaction("cut", undefined, old, 9000);
+			await manager.ensureOnDisk();
+			const store = await BtwHistoryStore.open(manager.getArtifactsDir()!);
+			for (const [id, leafId] of [
+				["early", null],
+				["older", old],
+				["current", cut],
+			] as const) {
+				await store.upsert({
+					id,
+					leafId,
+					question: id,
+					answer: id,
+					status: "complete",
+					createdAt: 2000,
+					updatedAt: 2000,
+				});
+			}
+			await controller.placeNotes();
+			expect(notesIn(ctx.shell).map(note => note.text())).toEqual([expect.stringContaining("current")]);
+		});
+	});
+
 	it("in Tern puts notes back after a rebuild: folded, before the first newer message, only on the shown branch", async () => {
 		await withManager(async manager => {
 			const ctx = makeCtx(fakeSession(answering()));

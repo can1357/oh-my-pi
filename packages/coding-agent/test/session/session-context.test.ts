@@ -2,9 +2,11 @@ import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { EVAL_STATE_CONTEXT_TYPE } from "../../src/eval/state";
 import {
 	type CompactionSummaryMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	LIVE_DELEGATION_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	wrapSteeringForModel,
 } from "../../src/session/messages";
@@ -78,6 +80,427 @@ function shape(messages: AgentMessage[]): string[] {
 }
 
 const transcript: BuildSessionContextOptions = { transcript: true };
+
+describe("live compaction history window", () => {
+	const compact = (firstKeptEntryId: string, method = "remote") => ({
+		entry: { type: "compaction", summary: "summary", tokensBefore: 234, firstKeptEntryId, method },
+	});
+	const limited = (limit: number): BuildSessionContextOptions => ({ transcript: true, compactionHistoryLimit: limit });
+	const run = (entries: SessionEntry[], options: BuildSessionContextOptions) =>
+		shape(buildSessionContext(entries, undefined, undefined, options).messages);
+
+	it("shows the requested number of recent boundaries and moves the window on the next compaction", () => {
+		const entries = chain(user("a"), compact("e0"), user("b"), compact("e2"), user("c"), compact("e4"), user("d"));
+		expect(run(entries.slice(0, 5), limited(2))).toEqual([
+			"compactionSummary",
+			"user:b",
+			"compactionSummary",
+			"user:c",
+		]);
+		expect(run(entries, limited(2))).toEqual(["compactionSummary", "user:c", "compactionSummary", "user:d"]);
+		expect(run(entries, limited(0))).toEqual(run(entries, transcript));
+		expect(run(entries, limited(8))).toEqual(run(entries, transcript));
+	});
+
+	it("leaves model replay, collapsed mode and full export independent of the live limit", () => {
+		const entries = chain(user("earlier"), user("kept"), compact("e1"), user("later"));
+		expect(run(entries, { compactionHistoryLimit: 1 })).toEqual(run(entries, {}));
+		expect(run(entries, { ...limited(1), collapseCompactedHistory: true })).toEqual([
+			"user:kept",
+			"compactionSummary",
+			"user:later",
+		]);
+		expect(run(entries, limited(1))).toEqual(["compactionSummary", "user:later"]);
+		expect(run(entries, transcript)).toEqual(["user:earlier", "user:kept", "compactionSummary", "user:later"]);
+		for (const options of [
+			{ compactionHistoryLimit: 1 },
+			{ ...limited(1), collapseCompactedHistory: true },
+			limited(0),
+		]) {
+			expect(buildSessionContext(entries, undefined, undefined, options).hiddenTranscriptMessages).toBeUndefined();
+		}
+	});
+
+	it("does not resurrect pre-clear messages when the window is longer than the new session", () => {
+		const entries = chain(user("old"), compact("e0"), { entry: { type: "reset_boundary" } }, user("fresh"));
+		expect(run(entries, limited(3))).toEqual(["user:fresh"]);
+		expect(run(entries, transcript)).toContain("user:old");
+	});
+
+	it("counts a snapcompact rescue pair only once", () => {
+		const snap = compact("e2", "snapcompact");
+		const entries = chain(user("old"), compact("e0"), user("keep"), snap, snap, user("latest"));
+		expect(run(entries, limited(2))).toEqual(["compactionSummary", "user:keep", "compactionSummary", "user:latest"]);
+	});
+
+	const snapshot = { customType: EVAL_STATE_CONTEXT_TYPE, content: "state", display: false } as const;
+	it.each(["message", "custom_message"] as const)("counts a rescue across a hidden eval %s once", type => {
+		const gap =
+			type === "message" ? { role: "custom" as const, ...snapshot, timestamp: 2 } : { entry: { type, ...snapshot } };
+		const snap = compact("e2", "snapcompact");
+		const entries = chain(user("old"), compact("e0"), user("keep"), snap, gap, snap, user("latest"));
+		expect(run(entries, limited(2))).toEqual([
+			"compactionSummary",
+			"user:keep",
+			"custom",
+			"compactionSummary",
+			"user:latest",
+		]);
+		expect(run(entries, limited(0)).filter(role => role === "compactionSummary")).toHaveLength(3);
+	});
+
+	it("does not merge separate snapcompacts across a request or a visible eval", () => {
+		const snap = compact("e0", "snapcompact");
+		const visible = { entry: { type: "custom_message", ...snapshot, display: true } };
+		for (const gap of [user("middle"), visible]) {
+			const entries = chain(user("old"), snap, gap, snap, user("new"));
+			expect(run(entries, limited(2))).toEqual([
+				"compactionSummary",
+				gap === visible ? "custom" : "user:middle",
+				"compactionSummary",
+				"user:new",
+			]);
+		}
+	});
+
+	it("keeps the initiating request and matching tool call when a cut falls inside a turn", () => {
+		const entries = chain(
+			user("old"),
+			user("question"),
+			assistant("toolUse", [toolCall("t")]),
+			compact("e2"),
+			syntheticResult("t"),
+			assistant("stop", [{ type: "text", text: "done" }]),
+		);
+		expect(run(entries, limited(1))).toEqual([
+			"user:question",
+			"assistant:toolUse",
+			"compactionSummary",
+			"toolResult",
+			"assistant:stop",
+		]);
+	});
+
+	const steer = (content: string) => ({ role: "user", content, timestamp: 2, steering: true }) as const;
+	const done = () => assistant("stop", [{ type: "text", text: "done" }]);
+
+	it("pins the last exchange across a terminal rescue without counting anything before clear", () => {
+		const snap = compact("e3", "snapcompact");
+		const entries = chain(
+			user("old"),
+			compact("e0", "snapcompact"),
+			{ entry: { type: "reset_boundary" } },
+			user("latest"),
+			done(),
+			snap,
+			{ entry: { type: "custom_message", ...snapshot } },
+			snap,
+		);
+		const view = buildSessionContext(entries, undefined, undefined, limited(1));
+		expect(shape(view.messages)).toEqual(["user:latest", "assistant:stop", "compactionSummary"]);
+		expect(view.terminalPinCount).toBe(2);
+		expect(view.hiddenTranscriptMessages).toBeUndefined();
+		expect(run(entries, limited(2))).toEqual(["user:latest", "assistant:stop", "custom", "compactionSummary"]);
+	});
+
+	it("counts only hidden user and assistant messages since clear without loading old tool payloads", () => {
+		const call = assistant("toolUse", [toolCall("cold")]);
+		const result = syntheticResult("cold");
+		let reads = 0;
+		for (const message of [call, result]) {
+			Object.defineProperty(message, "content", {
+				get: () => {
+					reads++;
+					return [];
+				},
+			});
+		}
+		const entries = chain(
+			user("before clear"),
+			{ entry: { type: "reset_boundary" } },
+			user("hidden"),
+			call,
+			result,
+			continuity,
+			compact("e2"),
+			user("pinned"),
+			done(),
+			compact("e7"),
+		);
+		const view = buildSessionContext(entries, undefined, undefined, { ...limited(1), collectReplaySources: true });
+		expect(shape(view.messages)).toEqual(["user:pinned", "assistant:stop", "compactionSummary"]);
+		expect(view.hiddenTranscriptMessages).toBe(2);
+		expect(reads).toBe(0);
+	});
+
+	it("keeps the original question when a steer precedes a cut with a pending tool", () => {
+		const entries = chain(
+			user("old"),
+			user("request"),
+			assistant("toolUse", [toolCall("read-1")]),
+			steer("also Linux"),
+			compact("e2"),
+			syntheticResult("read-1"),
+			done(),
+		);
+		const { messages } = buildSessionContext(entries, undefined, undefined, limited(1));
+		expect(shape(messages)).toEqual([
+			"user:request",
+			"assistant:toolUse",
+			"user:also Linux",
+			"compactionSummary",
+			"toolResult",
+			"assistant:stop",
+		]);
+		expect(messages[1]).toMatchObject({ content: [{ type: "toolCall", id: "read-1" }] });
+		expect(messages[4]).toMatchObject({ toolCallId: "read-1" });
+	});
+
+	it("treats a steer just after compaction as a continuation, even before another request arrives", () => {
+		const entries = chain(user("old"), user("request"), compact("e1"), steer("clarify"), done(), user("next"));
+		expect(run(entries, limited(1))).toEqual([
+			"user:request",
+			"compactionSummary",
+			"user:clarify",
+			"assistant:stop",
+			"user:next",
+		]);
+	});
+
+	it("keeps the last exchange when the session ends on a compaction followed only by metadata", () => {
+		const entries = chain(user("old"), done(), user("latest"), done(), compact("e3"), {
+			entry: { type: "custom", customType: "test" },
+		});
+		for (const tail of [entries.slice(0, -1), entries]) {
+			expect(run(tail, limited(1))).toEqual(["user:latest", "assistant:stop", "compactionSummary"]);
+		}
+	});
+
+	it("keeps the final text and pending call without reviving a completed call in the same row", () => {
+		const answer = { type: "text" as const, text: "Done" };
+		const entries = chain(
+			user("request"),
+			assistant("toolUse", [toolCall("reused")]),
+			syntheticResult("reused"),
+			assistant("stop", [toolCall("old"), answer, toolCall("reused")]),
+			syntheticResult("old"),
+			compact("e3"),
+		);
+		const view = buildSessionContext(entries, undefined, undefined, {
+			...limited(1),
+			inFlightToolCallIds: new Set(["old", "reused"]),
+		});
+		expect(view.messages[1]).toMatchObject({ role: "assistant", content: [answer, toolCall("reused")] });
+		expect(buildSessionContext(entries, undefined, undefined, transcript).messages[3]).toMatchObject({
+			content: [toolCall("old"), answer, toolCall("reused")],
+		});
+	});
+
+	it("keeps an in-flight call and its request when compacting before any result arrives", () => {
+		const entries = chain(user("old"), user("request"), assistant("toolUse", [toolCall("pending")]), compact("e2"));
+		const { messages } = buildSessionContext(entries, undefined, undefined, {
+			...limited(1),
+			inFlightToolCallIds: new Set(["pending"]),
+		});
+		expect(shape(messages)).toEqual(["user:request", "assistant:toolUse", "compactionSummary"]);
+		expect(messages[1]).toMatchObject({ content: [{ id: "pending" }] });
+	});
+
+	it("includes a late result's call across a new request without pulling in unrelated older turns", () => {
+		const entries = chain(
+			user("old"),
+			done(),
+			user("original"),
+			assistant("toolUse", [toolCall("late")]),
+			compact("e3"),
+			user("new"),
+			syntheticResult("late"),
+			done(),
+		);
+		expect(run(entries, limited(1))).toEqual([
+			"user:original",
+			"assistant:toolUse",
+			"compactionSummary",
+			"user:new",
+			"toolResult",
+			"assistant:stop",
+		]);
+	});
+
+	it("keeps steers after a late call only for the request that made it", () => {
+		const entries = chain(
+			user("original"),
+			assistant("toolUse", [toolCall("late")]),
+			steer("clarify"),
+			user("unrelated"),
+			steer("other detail"),
+			done(),
+			compact("e1"),
+			user("new"),
+			syntheticResult("late"),
+			done(),
+		);
+		const view = buildSessionContext(entries, undefined, undefined, limited(1));
+		expect(shape(view.messages)).toEqual([
+			"user:original",
+			"assistant:toolUse",
+			"user:clarify",
+			"compactionSummary",
+			"user:new",
+			"toolResult",
+			"assistant:stop",
+		]);
+		expect(view.hiddenTranscriptMessages).toBe(3);
+	});
+
+	it("keeps a busy voice delegation together with the typed request it steered", () => {
+		const entries = chain(
+			user("original"),
+			{
+				entry: {
+					type: "custom_message",
+					customType: LIVE_DELEGATION_MESSAGE_TYPE,
+					content: "also check Linux",
+					display: true,
+					attribution: "agent",
+					details: { whileBusy: true },
+				},
+			},
+			compact("e0"),
+			done(),
+		);
+		expect(run(entries, limited(1))).toEqual(["user:original", "custom", "compactionSummary", "assistant:stop"]);
+	});
+
+	it("does not mistake an agent assignment for an interjection", () => {
+		const entries = chain(
+			user("old"),
+			compact("e0"),
+			{ ...steer("assignment"), attribution: "agent" as const },
+			done(),
+		);
+		expect(run(entries, limited(1))).toEqual(["compactionSummary", "user:assignment", "assistant:stop"]);
+	});
+
+	it("never crosses a clear to recover a missing call or question", () => {
+		const entries = chain(
+			user("private"),
+			assistant("toolUse", [toolCall("t")]),
+			steer("private detail"),
+			{ entry: { type: "reset_boundary" } },
+			user("fresh"),
+			compact("e4"),
+			syntheticResult("t"),
+		);
+		const view = buildSessionContext(entries, undefined, undefined, { ...limited(1), collectReplaySources: true });
+		expect(shape(view.messages)).toEqual(["user:fresh", "compactionSummary", "toolResult"]);
+		expect(view.hiddenTranscriptMessages).toBeUndefined();
+	});
+
+	it("keeps only unresolved run calls and visible result pairs across a long streaming turn", () => {
+		const count = 100;
+		const runIds = new Set(["pending", ...Array.from({ length: count }, (_, i) => "t" + i)]);
+		const entries = chain(
+			user("request"),
+			steer("clarify"),
+			assistant("toolUse", [toolCall("pending")]),
+			...Array.from({ length: count }, (_, i) => [
+				assistant("toolUse", [toolCall("t" + i)]),
+				compact("e0"),
+				syntheticResult("t" + i),
+			]).flat(),
+		);
+		const { messages } = buildSessionContext(entries, undefined, undefined, {
+			...limited(3),
+			inFlightToolCallIds: runIds,
+		});
+		expect(messages.filter(m => m.role === "compactionSummary")).toHaveLength(3);
+		expect(shape(messages).slice(0, 2)).toEqual(["user:request", "user:clarify"]);
+		const ids = [count - 3, count - 2, count - 1].map(n => "t" + n);
+		expect(messages.flatMap(m => (m.role === "toolResult" ? [m.toolCallId] : []))).toEqual(ids);
+		expect(
+			messages.flatMap(m =>
+				m.role === "assistant" ? m.content.flatMap(b => (b.type === "toolCall" ? [b.id] : [])) : [],
+			),
+		).toEqual(["pending", ...ids]);
+		expect(runIds.size).toBe(count + 1);
+		expect(run(entries, transcript).filter(role => role === "compactionSummary")).toHaveLength(count);
+	});
+
+	it("does not restore the whole branch when no initiating request exists", () => {
+		const entries = chain(done(), compact("e0"), done(), compact("e2"), done(), compact("e4"), done());
+		expect(run(entries, limited(1))).toEqual(["compactionSummary", "assistant:stop"]);
+	});
+
+	it("pins the last exchange without earlier dividers at a terminal cut and releases it on the next turn", () => {
+		const entries = chain(
+			user("question"),
+			compact("e0"),
+			assistant("toolUse", [toolCall("hidden")]),
+			syntheticResult("hidden"),
+			steer("clarify"),
+			done(),
+			compact("e5"),
+			user("next"),
+		);
+		expect(run(entries.slice(0, -1), limited(1))).toEqual([
+			"user:question",
+			"user:clarify",
+			"assistant:stop",
+			"compactionSummary",
+		]);
+		expect(run(entries, limited(1))).toEqual(["compactionSummary", "user:next"]);
+	});
+
+	it("pins late and live calls without revealing intervening tool output across compactions", () => {
+		const entries = chain(
+			user("original"),
+			assistant("toolUse", [toolCall("late"), toolCall("live")]),
+			compact("e0"),
+			assistant("toolUse", [toolCall("other")]),
+			syntheticResult("other"),
+			compact("e3"),
+			user("next"),
+			syntheticResult("late"),
+		);
+		const { messages } = buildSessionContext(entries, undefined, undefined, {
+			...limited(1),
+			inFlightToolCallIds: new Set(["live"]),
+		});
+		expect(shape(messages)).toEqual([
+			"user:original",
+			"assistant:toolUse",
+			"compactionSummary",
+			"user:next",
+			"toolResult",
+		]);
+		expect(messages[1]).toMatchObject({ content: [{ id: "late" }, { id: "live" }] });
+	});
+
+	it("pins only the required call from a mixed assistant row without changing the saved row", () => {
+		const entries = chain(
+			user("request"),
+			assistant("toolUse", [{ type: "text", text: "old work" }, toolCall("hidden"), toolCall("keep")]),
+			syntheticResult("hidden"),
+			compact("e0"),
+			syntheticResult("keep"),
+			done(),
+		);
+		const { messages } = buildSessionContext(entries, undefined, undefined, limited(1));
+		expect(messages[1]).toMatchObject({ role: "assistant", content: [{ type: "toolCall", id: "keep" }] });
+		const original = buildSessionContext(entries, undefined, undefined, transcript);
+		expect(original.messages[1]).toMatchObject({ content: [{ text: "old work" }, { id: "hidden" }, { id: "keep" }] });
+	});
+
+	it("uses the selected path without counting a compaction on a sibling branch", () => {
+		const entries = chain(user("root"), compact("e0"), user("one"), compact("e2"), user("other"));
+		entries[4].parentId = "e1";
+		expect(shape(buildSessionContext(entries, "e4", undefined, limited(1)).messages)).toEqual([
+			"compactionSummary",
+			"user:other",
+		]);
+	});
+});
 
 describe("buildSessionContext experimental rollover", () => {
 	const steer = (content: string) => ({ role: "user", content, timestamp: 1, steering: true }) as const;

@@ -48,7 +48,7 @@ import {
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspMark, TspSpan } from "@oh-my-pi/pi-wire";
 import type { TranscriptReplica } from "../../../modes/interactive/transcript-replica";
-import type { BranchVariantPath, RewindOpen } from "../../../modes/view-model/overlays/rewind-selector";
+import type { BranchVariantPath, RewindHistory, RewindOpen } from "../../../modes/view-model/overlays/rewind-selector";
 import {
 	isUserTurnEntry,
 	recentTranscriptEntries,
@@ -95,7 +95,7 @@ export interface RewindSelectorProps extends RewindOpen {
 	 * draws the turns. `clipped`: the entries are a later part of the session (the branch's tail,
 	 * a sibling branch below its fork), so the run they open in may have started above them.
 	 */
-	replica?(entries: readonly TranscriptEntryLike[], clipped: boolean): TranscriptReplica;
+	replica?(entries: readonly TranscriptEntryLike[], clipped: boolean, history?: RewindHistory): TranscriptReplica;
 	/** Rewind to `entryId`; `part`: an assistant message's content part, the last the rewind keeps of it. */
 	onSelect(entryId: string, part?: number): void;
 	onCancel(): void;
@@ -205,6 +205,7 @@ interface TurnLane {
 	readonly turns: readonly LaneTurn[];
 	/** The turns as the terminal look draws them. */
 	readonly targets?: readonly RewindTarget[];
+	readonly jobResults?: RewindHistory["jobResults"];
 	/** The turns as a page's blocks (Tern). */
 	readonly replica?: TranscriptReplica;
 	/** The page's items (`turns` on the page), with the nodes drawing them. */
@@ -218,14 +219,19 @@ interface TurnLane {
 }
 
 /** The terminal look's lane: a turn whose blocks draw nothing (the empty reply an interrupt leaves) is stepped over. */
-function termLane(targets: readonly RewindTarget[], views: TurnViews): TurnLane {
+function termLane(
+	targets: readonly RewindTarget[],
+	views: TurnViews,
+	jobResults?: RewindHistory["jobResults"],
+): TurnLane {
 	const texts = targets.map(target => target.text.toLowerCase());
 	return {
 		turns: targets,
 		targets,
+		jobResults,
 		shows: index => {
 			const target = targets[index];
-			return target !== undefined && views.blocks(target.entryId, target.messages).some(showsAnything);
+			return target !== undefined && views.blocks(target.entryId, target.messages, jobResults).some(showsAnything);
 		},
 		text: index => texts[index] ?? "",
 		holds: (index, entryId) => targets[index]?.entryId === entryId || targets[index]?.turnId === entryId,
@@ -429,9 +435,9 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		for (const replica of replicas) replica.dispose();
 	});
 	const views = new TurnViews(props.jobResults);
-	const laneOf = (entries: readonly TranscriptEntryLike[], clipped: boolean): TurnLane => {
-		if (!replay) return termLane(rewindTargets(entries), views);
-		const replica = keep(() => replay(entries, clipped));
+	const laneOf = (entries: readonly TranscriptEntryLike[], clipped: boolean, history?: RewindHistory): TurnLane => {
+		if (!replay) return termLane(rewindTargets(entries), views, history?.jobResults);
+		const replica = keep(() => replay(entries, clipped, history));
 		replica.expanded.set(expanded);
 		replicas.add(replica);
 		return pageLane(replica);
@@ -501,7 +507,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 				.filter(path => path.entries.length > 0)
 				.map(path => {
 					// A sibling branch below a fork leaves the turns above it out.
-					const lane = laneOf(path.entries, path.entries[0]!.parentId !== null);
+					const lane = laneOf(path.entries, path.entries[0]!.parentId !== null, path.history);
 					const firstUser = path.entries.find(isUserTurnEntry);
 					const label = replay
 						? (firstUser && userTurnLabel(firstUser)) || path.rootId
@@ -759,7 +765,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 					label: column.label,
 					active: variant() === index + 1,
 					turns: (column.lane.targets ?? []).map((target, row) => ({
-						blocks: views.blocks(target.entryId, target.messages),
+						blocks: views.blocks(target.entryId, target.messages, column.lane.jobResults),
 						outlined: variant() === index + 1 && row === siblingSelected(),
 					})),
 				})),

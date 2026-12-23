@@ -43,7 +43,8 @@ import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
 import type { DroppedPrompt } from "../../session/agent-session-types";
-import { cfgBtwInject, cfgSteeringTarget } from "../settings";
+import { transcriptWindowStart } from "../../session/session-context";
+import { cfgBtwInject, cfgInlineHistoryLimit, cfgSteeringTarget } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import { feedback } from "../view-model/chrome/status-notice";
 
@@ -1725,10 +1726,15 @@ export class BtwController {
 
 	#placeNotes(store: BtwHistoryStore): void {
 		const shown = new Set(untrack(this.ctx.shell.transcript.blocks));
-		const onBranch = new Set<string>();
 		// Message blocks in transcript order with when their message was created.
 		const anchors: { at: number; block: TranscriptBlock }[] = [];
-		for (const entry of this.#sessionManager.getBranch()) {
+		const branch = this.#sessionManager.getBranchView?.() ?? this.#sessionManager.getBranch();
+		const start = transcriptWindowStart(branch, cfgInlineHistoryLimit.get(this.ctx.settings) ?? 0);
+		// A question asked immediately after /clear belongs to the new window.
+		const first = branch[start - 1]?.type === "reset_boundary" ? start - 1 : start;
+		const onBranch = new Set<string>();
+		for (let i = first; i < branch.length; i++) {
+			const entry = branch[i];
 			onBranch.add(entry.id);
 			if (entry.type !== "message") continue;
 			const block = this.ctx.transcriptBlocks.get(entry.message);
@@ -1736,8 +1742,20 @@ export class BtwController {
 		}
 		const notes = new Map<string, BtwNoteView>();
 		const inserts: { before: TranscriptBlock | undefined; at: number; note: BtwNoteView }[] = [];
+		const active = this.#activeRequest;
 		for (const record of this.#historyRecords(store)) {
-			if (record.leafId !== null && !onBranch.has(record.leafId)) continue;
+			let at = record.createdAt;
+			if (record.leafId === null ? start > 0 : !onBranch.has(record.leafId)) {
+				// Pin only a live reply on this branch. Once settled, the topic belongs
+				// to its original position again, just as on a fresh resume.
+				if (!start || active?.store !== store || active.record.id !== record.id || !isRunning(active.record))
+					continue;
+				const reset = branch.findLastIndex(entry => entry.type === "reset_boundary");
+				const here = (id: string | null) =>
+					id === null ? reset < 0 : branch.some((entry, i) => i >= reset && entry.id === id);
+				if (!here(record.leafId) || !here(active.leafId)) continue;
+				at = active.record.followUps?.at(-1)?.createdAt ?? at;
+			}
 			// A span topic draws as its cards while any is on screen; once a rebuild dropped them, as a note.
 			if (this.#asideTopics.get(record.id)?.some(view => this.#cardShown(view, shown))) continue;
 			const existing = this.#notes.get(record.id);
@@ -1746,8 +1764,8 @@ export class BtwController {
 			notes.set(record.id, note);
 			// Still in the transcript (a rebuild that kept it): it stays where it is.
 			if (note.block && shown.has(note.block)) continue;
-			const before = anchors.find(anchor => anchor.at > record.createdAt)?.block;
-			inserts.push({ before, at: record.createdAt, note });
+			const before = anchors.find(anchor => anchor.at > at)?.block;
+			inserts.push({ before, at, note });
 		}
 		// Oldest first: notes before one anchor keep their order, each landing right before it.
 		inserts.sort((a, b) => a.at - b.at);

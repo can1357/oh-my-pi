@@ -201,8 +201,12 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getSessionName(): string | undefined;
 	/** Every entry of the session file. */
 	getEntries(): SessionEntry[];
+	/** Live manager-owned entries for synchronous inspection only. */
+	getEntriesView(): readonly SessionEntry[];
 	/** Entries from the root to `fromId` (default: the current leaf). */
 	getBranch(fromId?: string): SessionEntry[];
+	/** Manager-owned active path. Inspect synchronously, without retaining it across appends. */
+	getBranchView(): readonly SessionEntry[];
 	/** Id of the current leaf entry. */
 	getLeafId(): string | null;
 	/** How many times the active branch's context was compacted. */

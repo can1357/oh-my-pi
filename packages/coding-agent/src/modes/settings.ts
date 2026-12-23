@@ -1176,10 +1176,42 @@ export const cfgDisplayCollapseCompacted = register({
 		tab: "appearance",
 		group: "Display",
 		label: "Collapse Compacted History",
-		description:
-			"Collapse pre-compaction history behind the summary divider on the live transcript; disable to keep the full transcript inline with dividers at each compaction point",
+		description: "Collapse earlier history behind the summary divider. Turn off to show previous messages inline.",
 	},
 });
+
+export const cfgDisplayCompactionHistoryLimit = register({
+	id: "display.compactionHistoryLimit",
+	type: "number",
+	default: 0,
+	validate: value => {
+		if (value == null) return;
+		if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+			throw new Error("display.compactionHistoryLimit must be a non-negative integer");
+		}
+	},
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Compaction History Limit",
+		description:
+			"When Collapse Compacted History is off, show up to N recent compactions. Any positive limit stops at the last /clear, even with fewer compactions. 0 shows all history.",
+		options: [
+			{ value: "0", label: "No limit", description: "Show full inline history, including messages before /clear." },
+			{ value: "1", label: "1 compaction" },
+			{ value: "2", label: "2 compactions" },
+			{ value: "3", label: "3 compactions" },
+			{ value: "5", label: "5 compactions" },
+			{ value: "10", label: "10 compactions" },
+		],
+	},
+});
+
+/** Undefined is the collapsed view. A saved inline limit is dormant until that view is turned off. */
+export const cfgInlineHistoryLimit = combine(
+	{ collapsed: cfgDisplayCollapseCompacted, limit: cfgDisplayCompactionHistoryLimit },
+	({ collapsed, limit }) => (collapsed ? undefined : limit),
+);
 
 export const cfgShowHardwareCursor = register({
 	id: "showHardwareCursor",

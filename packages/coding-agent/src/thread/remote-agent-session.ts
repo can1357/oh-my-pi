@@ -69,6 +69,7 @@ import {
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
+import { newerTaskFrame } from "../session/transcript/tool-execution";
 import type {
 	AgentSessionDisposeOptions,
 	AsyncJobInspection,
@@ -101,7 +102,9 @@ import { resolveRoleModelCycle, serviceTierForModel } from "../session/model-con
 import { computeOwnerWake, hasOwnerWake } from "../session/owner-wake";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import {
+	buildBranchContext,
 	buildSessionContext,
+	type BuildSessionContextOptions,
 	type SessionContext,
 	type TranscriptSessionContextOptions,
 } from "../session/session-context";
@@ -395,7 +398,9 @@ export class RemoteAgentSession implements AgentViewSession {
 			getForkBaseline: () => this.#state.forkBaseline,
 			getSessionName: () => this.#view.sessionName,
 			getEntries: () => [...this.#entries],
+			getEntriesView: () => this.#entries,
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
+			getBranchView: () => this.#entryIndex.branchView(),
 			getLeafId: () => this.#entryIndex.leafId(),
 			getCompactionCount: () => this.#entryIndex.compactionCount(),
 			getAssistantCacheStatistics: () => this.#entryIndex.assistantCacheUsage(),
@@ -619,13 +624,21 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Display transcript built on main from the mirrored entries (already in display form) and leaf. */
 	buildTranscriptSessionContext(options?: TranscriptSessionContextOptions): SessionContext {
 		const keepLive = options?.keepInFlightToolCalls === true && this.#state.isStreaming;
-		return buildSessionContext(this.#entries, this.#entryIndex.leafId(), this.#entryIndex.entriesById(), {
+		const view: BuildSessionContextOptions = {
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
 			includeLiveTranscript: options?.includeLiveTranscript,
+			compactionHistoryLimit: options?.compactionHistoryLimit,
+			collectReplaySources: options?.collectReplaySources,
+			keepBackgroundResult: options?.keepBackgroundResult,
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
-		});
+		};
+		// The mirror already indexes the active branch. Preserve replay fallback for a missing leaf.
+		const leaf = this.#entryIndex.leafId();
+		return leaf !== null && this.#entryIndex.has(leaf)
+			? buildBranchContext(this.#entryIndex.branchView(), view)
+			: buildSessionContext(this.#entries, leaf, this.#entryIndex.entriesById(), view);
 	}
 
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined {
@@ -1189,8 +1202,12 @@ export class RemoteAgentSession implements AgentViewSession {
 			case "tool_execution_update":
 				this.#activeUpdates.set(event.toolCallId, event);
 				return;
-			case "tool_execution_end":
+			case "tool_execution_start":
 				this.#activeUpdates.delete(event.toolCallId);
+				return;
+			case "tool_execution_end":
+				if (!newerTaskFrame(event.toolName, event.result.details, this.#activeUpdates.get(event.toolCallId)))
+					this.#activeUpdates.delete(event.toolCallId);
 				return;
 		}
 	}

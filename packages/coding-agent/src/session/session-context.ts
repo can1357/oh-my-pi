@@ -4,8 +4,12 @@ import {
 	isUserRequestEntry,
 	liveTranscriptEntryMessage,
 	textContent,
+	transcriptEntryMessage,
 } from "./transcript/transcript-entry";
-import { LIVE_TRANSCRIPT_ENTRY_TYPE } from "./transcript/messages";
+import { TurnUsageTally, type TurnUsageState } from "../modes/view-model/overlays/usage-row";
+import { readColdTransiently } from "./cold-store";
+import { jobResultOf, matchesJobFrame, replayJob } from "./transcript/tool-execution";
+import { LIVE_DELEGATION_MESSAGE_TYPE, LIVE_TRANSCRIPT_ENTRY_TYPE } from "./transcript/messages";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
 import {
@@ -18,6 +22,8 @@ import {
 	coerceServiceTierByFamily,
 	type Model,
 	type TextContent,
+	type ToolResultMessage,
+	type Usage,
 	type OpenAIResponsesHistoryPayload,
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
@@ -30,6 +36,7 @@ import {
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isEmptyErrorTurn,
+	isUserAuthoredMessage,
 	isUserWrittenPrompt,
 	liveVoiceScopeChange,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
@@ -73,16 +80,38 @@ function isRolloverRequestEntry(entry: SessionEntry): boolean {
 }
 
 function isRolloverInterjection(entry: SessionEntry): boolean {
-	if (entry.type === "message" && entry.message.role === "user") {
+	return entry.type === "message"
+		? isInterjection(entry.message)
+		: entry.type === "custom_message" && isInterjection(entry);
+}
+
+function isInterjection(message: AgentMessage | CustomMessageEntry): boolean {
+	if ("role" in message && message.role === "user") {
 		// Parent-agent steers can be standalone assignments, not edits to a human request.
-		return entry.message.steering === true && entry.message.attribution !== "agent";
+		return message.steering === true && message.attribution !== "agent";
 	}
 	// A user-invoked skill can also be queued as a steer. Unmarked custom
 	// requests (including idle parent IRC and collab) still open a turn.
-	const message = entry.type === "message" ? entry.message : entry.type === "custom_message" ? entry : undefined;
-	return (
-		message !== undefined && "details" in message && isRecord(message.details) && message.details.steering === true
-	);
+	return "details" in message && isRecord(message.details) && message.details.steering === true;
+}
+
+/** The first conversational row after a cut decides whether the previous request still belongs. */
+export function transcriptTurn(message: AgentMessage): "request" | "continuation" | undefined {
+	// Speech is display-only. A delegation, however, starts coding work or
+	// steers the current request when the voice controller found the agent busy.
+	if (message.role === "custom" && message.customType === LIVE_DELEGATION_MESSAGE_TYPE) {
+		return isRecord(message.details) && message.details.whileBusy === true ? "continuation" : "request";
+	}
+	if (
+		isUserAuthoredMessage(message) ||
+		(message.role === "custom" &&
+			message.customType === "irc:incoming" &&
+			isRecord(message.details) &&
+			message.details.fromParent === true)
+	) {
+		return isInterjection(message) ? "continuation" : "request";
+	}
+	if (message.role === "assistant" || message.role === "toolResult") return "continuation";
 }
 
 /**
@@ -175,8 +204,24 @@ export function snapcompactHistoryBlockOptions(
 	};
 }
 
+interface ReplayUsage {
+	readonly turn: TurnUsageState;
+	readonly previous: Usage | undefined;
+}
+
 export interface SessionContext {
 	messages: AgentMessage[];
+	/** User and assistant messages the live limit hid since the last reset, excluding pinned rows. */
+	hiddenTranscriptMessages?: number;
+	/** Canonical events consumed by a focus replay but absent from its displayed rows. */
+	replaySources?: {
+		readonly original: ReadonlyMap<number, AgentMessage>;
+		readonly hidden: readonly AgentMessage[];
+	};
+	/** Temporary display rows above a terminal divider, until a fresh request starts. */
+	terminalPinCount?: number;
+	/** Complete turn state at gaps in the bounded display transcript, keyed by the next visible index. */
+	usageBefore?: ReadonlyMap<number, ReplayUsage>;
 	thinkingLevel?: string;
 	/** Configured thinking selector (`"auto"` or a concrete level) from the latest change. */
 	configuredThinkingLevel?: string;
@@ -248,9 +293,15 @@ export interface BuildSessionContextOptions {
 	collapseCompactedHistory?: boolean;
 	/** In the interactive replay only, project finished voice turns from journal metadata. */
 	includeLiveTranscript?: boolean;
+	/** Recent logical compactions to keep inline for a live transcript. Zero or omitted keeps all. */
+	compactionHistoryLimit?: number;
+	/** Only a focus handoff needs to reconcile live events against the original rows. */
+	collectReplaySources?: boolean;
+	/** A matching completion rules out a stale job snapshot, but not a live task wake. */
+	keepBackgroundResult?: (result: ToolResultMessage, recorded?: boolean) => boolean;
 	/**
-	 * Tool calls the live agent loop is still executing. They count as paired, so a
-	 * mid-turn rebuild keeps the in-flight assistant turn; the loop appends their results.
+	 * IDs emitted by the current run. They can include completed calls. A live
+	 * rebuild keeps unpaired calls from this set until their results arrive.
 	 */
 	inFlightToolCallIds?: ReadonlySet<string>;
 	/** Price and resolve persisted snapcompact frame payloads on demand. */
@@ -289,7 +340,11 @@ function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undef
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
 export interface TranscriptSessionContextOptions extends Pick<
 	BuildSessionContextOptions,
-	"collapseCompactedHistory" | "includeLiveTranscript"
+	| "collapseCompactedHistory"
+	| "compactionHistoryLimit"
+	| "keepBackgroundResult"
+	| "includeLiveTranscript"
+	| "collectReplaySources"
 > {
 	/**
 	 * Keep the unpaired tool calls of the turn the agent loop is still executing,
@@ -439,6 +494,169 @@ export function getReadableCompactionEntry(
 		if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return entry;
 	}
 	return null;
+}
+
+/** The live window treats hidden eval snapshots written at compaction as part of the same
+ * rescue. Full transcripts keep their original rule that the two markers must be adjacent. */
+function replacedSnapcompact(path: readonly SessionEntry[], index: number, bounded: boolean): boolean {
+	const entry = path[index];
+	if (entry.type !== "compaction" || entry.method !== "snapcompact") return false;
+	let parent = entry.id;
+	for (let i = index + 1; i < path.length; i++) {
+		const next = path[i];
+		if (next.parentId !== parent) return false;
+		if (next.type === "compaction") {
+			return (
+				next.method === "snapcompact" &&
+				next.firstKeptEntryId === entry.firstKeptEntryId &&
+				next.tokensBefore === entry.tokensBefore
+			);
+		}
+		if (!bounded || !isTranscriptEntry(next)) return false;
+		const snapshot = transcriptEntryMessage(next);
+		if (!isEvalStateContext(snapshot) || snapshot.display) return false;
+		parent = next.id;
+	}
+	return false;
+}
+
+/** Match only live starts on this branch. Forward order lets a later completion
+ * or a reused call ID supersede the old start without indexing the whole journal. */
+function activeBackgroundResults(
+	path: readonly SessionEntry[],
+	floor: number,
+	start: number,
+	keep: BuildSessionContextOptions["keepBackgroundResult"],
+): Map<string, number> {
+	const active = new Map<string, number>();
+	if (!keep) return active;
+	for (let i = floor; i < path.length && (i < start || active.size); i++) {
+		const entry = path[i];
+		if (entry.type === "message") {
+			const message = entry.message;
+			if (message.role === "toolResult") {
+				if (i < start && keep(message)) active.set(message.toolCallId, i);
+				else active.delete(message.toolCallId);
+			} else if (active.size && message.role === "assistant") {
+				for (const block of message.content) if (block.type === "toolCall") active.delete(block.id);
+			}
+		} else if (active.size && entry.type === "custom") {
+			const job = jobResultOf(entry);
+			if (!job) continue;
+			const index = active.get(job.toolCallId);
+			const call = index === undefined ? undefined : path[index];
+			if (
+				call?.type === "message" &&
+				call.message.role === "toolResult" &&
+				call.message.toolName === job.toolName &&
+				matchesJobFrame(replayJob(call.message).ids, job.result.details) &&
+				!keep(call.message, true)
+			) {
+				active.delete(job.toolCallId);
+			}
+		}
+	}
+	return active;
+}
+
+/** First entry of the visible suffix, excluding individual pins from earlier turns. */
+export function transcriptWindowStart(path: readonly SessionEntry[], limit: number): number {
+	if (!Number.isSafeInteger(limit) || limit <= 0) return 0;
+	for (let i = path.length - 1; i >= 0; i--) {
+		const entry = path[i];
+		if (entry.type === "reset_boundary") return i + 1;
+		if (entry.type === "compaction" && !replacedSnapcompact(path, i, true) && --limit === 0) return i;
+	}
+	return 0;
+}
+
+/** Only the live view is bounded. An interrupted turn may span many compactions:
+ * carry individual requests and calls across the cut, never the entire intervening span. */
+function transcriptWindow(
+	path: readonly SessionEntry[],
+	options: BuildSessionContextOptions,
+	reset: number,
+): { start: number; pinned: Map<number, SessionEntry>; terminal?: boolean } | undefined {
+	const limit = options.compactionHistoryLimit ?? 0;
+	if (!Number.isSafeInteger(limit) || limit <= 0) return undefined;
+	const pinned = new Map<number, SessionEntry>();
+	const floor = reset + 1;
+	const start = transcriptWindowStart(path, limit);
+	if (start === floor) return { start, pinned };
+
+	// Visible results need their calls even when the calls precede the cut.
+	const needed = new Set(options.inFlightToolCallIds);
+	let first: "request" | "continuation" | undefined;
+	for (let i = path.length - 1; i >= start; i--) {
+		const entry = path[i];
+		if (!isTranscriptEntry(entry)) continue;
+		const message = transcriptEntryMessage(entry);
+		if (!message) continue;
+		first = transcriptTurn(message) ?? first;
+		if (message.role === "toolResult") {
+			needed.add(message.toolCallId);
+		} else if (message.role === "assistant") {
+			for (const block of message.content) if (block.type === "toolCall") needed.delete(block.id);
+		}
+	}
+
+	let needRequest = first !== "request";
+	let terminal = first === undefined;
+	let keepLastAnswer = terminal;
+	// Walking backwards, a steer can precede discovery of the late call it belongs to.
+	const deferredSteers: number[] = [];
+	// A detached call has already returned. Only retain its running snapshot
+	// when there is a matching call on this branch and the job is still active.
+	const background = activeBackgroundResults(path, floor, start, options.keepBackgroundResult);
+	for (let i = start - 1; i >= floor && (needRequest || needed.size || background.size); i--) {
+		const entry = path[i];
+		if (
+			entry.type === "custom_message" ||
+			(entry.type === "message" && (entry.message.role === "user" || entry.message.role === "custom"))
+		) {
+			if (!needRequest && !needed.size) continue;
+			const message = transcriptEntryMessage(entry);
+			const request = message && transcriptTurn(message);
+			if (!request) continue;
+			if (!needRequest) {
+				if (request === "continuation") deferredSteers.push(i);
+				else deferredSteers.length = 0;
+				continue;
+			}
+			pinned.set(i, entry);
+			needRequest = request === "continuation";
+			keepLastAnswer = false;
+		} else if (entry.type === "message" && entry.message.role === "toolResult") {
+			// Run IDs include completed calls. Walk backwards so an old result cannot
+			// cancel a newer, unanswered call that reused its ID.
+			needed.delete(entry.message.toolCallId);
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
+			const message = entry.message;
+			const keepText = keepLastAnswer && message.stopReason === "stop";
+			keepLastAnswer = false;
+			if (!keepText && !needed.size && !background.size) continue;
+			// A final answer can share its row with both completed and pending calls.
+			const before = needed.size;
+			const original = message.content;
+			const content = original.filter(block => {
+				if (block.type !== "toolCall") return keepText;
+				const result = background.get(block.id);
+				if (result === undefined) return needed.delete(block.id);
+				pinned.set(result, path[result]);
+				background.delete(block.id);
+				return true;
+			});
+			if (!content.length) continue;
+			pinned.set(i, content.length === original.length ? entry : { ...entry, message: { ...message, content } });
+			if (needed.size < before) {
+				for (const steer of deferredSteers) pinned.set(steer, path[steer]);
+				deferredSteers.length = 0;
+				terminal = false;
+				needRequest = true;
+			}
+		}
+	}
+	return { start, pinned, terminal };
 }
 
 export function buildSessionContext(
@@ -603,6 +821,10 @@ export function buildBranchContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 	const cacheMissExplainedAt: boolean[] = [];
+	let hiddenTranscriptMessages = 0;
+	let terminalPinCount: number | undefined;
+	let replaySources: { original: Map<number, AgentMessage>; hidden: AgentMessage[] } | undefined;
+	let usageBefore: Map<number, ReplayUsage> | undefined;
 	let pendingReset = false;
 	let currentMode = "none";
 	let lastAssistantModel: string | undefined;
@@ -714,26 +936,58 @@ export function buildBranchContext(
 	};
 
 	if (options?.transcript && !options.collapseCompactedHistory) {
-		// Display transcript: every entry in chronological order. Compactions do
-		// not erase prior history here — each renders inline (as a divider in the
-		// TUI) at the point it fired, with any snapcompact frames re-attached so
-		// the component can report them. An immediate frame-rescue replacement is
-		// the same compaction point and supersedes its source entry below.
-		for (let index = 0; index < path.length; index++) {
+		// Emit pinned rows and then the visible suffix in journal order. Full exports
+		// omit the live limit and retain all history, including entries before /clear.
+		const bounded = readColdTransiently(() => transcriptWindow(path, options, resetBoundaryIdx));
+		const start = bounded?.start ?? 0;
+		if (bounded && options.collectReplaySources && !options.diagnosticTranscript) {
+			replaySources = { original: new Map(), hidden: [] };
+		}
+		// Replay the same clock, reset and billing rules as the renderer, even across
+		// hidden steps. A snapshot replaces the tally, so a pinned call counts once.
+		const tally = start > resetBoundaryIdx + 1 ? new TurnUsageTally() : undefined;
+		let previous: Usage | undefined;
+		let gap = false;
+		const checkpoint = () => {
+			if (!gap || !tally) return;
+			(usageBefore ??= new Map()).set(messages.length, { turn: tally.snapshot(), previous });
+			gap = false;
+		};
+		// Hidden entries still determine whether the next assistant row reports a cache reset.
+		for (let i = 0; i < start; i++) {
+			const entry = path[i];
+			const pin = bounded?.pinned.get(i);
+			if (pin) checkpoint();
+			// A queued prompt before /clear is hidden too, but cannot contribute to this turn.
+			const active = i > resetBoundaryIdx ? tally : undefined;
+			if ((active || replaySources) && isTranscriptEntry(entry)) {
+				const message = transcriptEntryMessage(entry);
+				if (message && !pin) {
+					replaySources?.hidden.push(message);
+					if (active && (message.role === "user" || message.role === "assistant")) hiddenTranscriptMessages++;
+				}
+				if (active && message?.role === "assistant") {
+					if (pin && pin !== entry) replaySources?.original.set(messages.length, message);
+					active.add(message);
+					const { usage } = message;
+					if (usage && usage.cacheRead + usage.cacheWrite + usage.input > 0) previous = usage;
+					if (!pin) gap = true;
+				} else if (message && active?.observe(message) && !pin) gap = true;
+			}
+			if (pin) {
+				appendMessage(pin);
+				continue;
+			}
+			handleEntryResetTracking(entry);
+			if (entry.type === "message") trackMessageCacheState(entry.message);
+		}
+		checkpoint();
+		if (bounded?.terminal && messages.length) terminalPinCount = messages.length;
+		for (let index = start; index < path.length; index++) {
 			const entry = path[index];
 			handleEntryResetTracking(entry);
 			if (entry.type === "compaction") {
-				const replacement = path[index + 1];
-				if (
-					replacement?.type === "compaction" &&
-					entry.method === "snapcompact" &&
-					replacement.method === "snapcompact" &&
-					replacement.parentId === entry.id &&
-					replacement.firstKeptEntryId === entry.firstKeptEntryId &&
-					replacement.tokensBefore === entry.tokensBefore
-				) {
-					continue;
-				}
+				if (replacedSnapcompact(path, index, !!bounded)) continue;
 				const active = entry.id === compaction?.id;
 				const snapcompactArchive = active ? snapcompact.getPreservedArchive(entry.preserveData) : undefined;
 				pushMessage(
@@ -1052,6 +1306,7 @@ export function buildBranchContext(
 		} else {
 			const rewritten = { ...message, content: normalized };
 			if (options?.transcript) {
+				if (replaySources && !replaySources.original.has(i)) replaySources.original.set(i, message);
 				// Display transcript: keep the turn (even content-less) and mark
 				// how many calls were dropped so the TUI renders a placeholder
 				// row instead of silently erasing the turn's activity.
@@ -1100,6 +1355,10 @@ export function buildBranchContext(
 		messages:
 			options?.transcript && options.diagnosticTranscript ? messages.map(diagnosticTranscriptMessage) : messages,
 		cacheMissExplainedAt: options?.transcript ? cacheMissExplainedAt : undefined,
+		...(hiddenTranscriptMessages && { hiddenTranscriptMessages }),
+		...(terminalPinCount && { terminalPinCount }),
+		...(replaySources && { replaySources }),
+		...(usageBefore && { usageBefore }),
 		nextCacheMissExplained: options?.transcript ? pendingReset : undefined,
 		thinkingLevel,
 		configuredThinkingLevel,

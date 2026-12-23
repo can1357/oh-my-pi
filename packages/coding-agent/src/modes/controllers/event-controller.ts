@@ -16,6 +16,7 @@ import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
 import { journalCompletion } from "../../session/model-usage-journal";
+import { transcriptTurn } from "../../session/session-context";
 import type { RequestTrace } from "../../session/request-trace";
 import { describeFallbackApplied } from "../../session/retry-fallback-reason";
 import type { WakeSources } from "../../session/agent-session-events";
@@ -39,6 +40,11 @@ import {
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import {
 	asyncJobState,
+	trackEarlyJobFrame,
+	newerTaskFrame,
+	backgroundJobIds,
+	matchesJobFrame,
+	sharesBackgroundJob,
 	followsViewportOnly,
 	isSettledJobFrame,
 	parksAsBackground,
@@ -89,7 +95,7 @@ import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../ut
 import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
-import { presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
+import { hiddenHistoryLabel, hiddenHistoryRow, presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
 import { usageMetrics } from "../../ui/overlays/panels/usage-row";
 import type { WaitRun } from "../../ui/tools/wait";
 import { StreamingRevealController } from "./streaming-reveal";
@@ -357,6 +363,17 @@ export class EventController {
 	#previewPending = new Map<string, PromiseWithResolvers<void>>();
 	/** The running turn's clock and token and cost totals: the footer under its last answer, each request's Δ. */
 	#turnUsage = new TurnUsageTally();
+	// Each parked or staged view has its own message-to-block index.
+	readonly #terminalPins = new WeakMap<
+		InteractiveModeContext["transcriptBlocks"],
+		{
+			all: ReadonlySet<TranscriptBlock>;
+			prompts: ReadonlySet<TranscriptBlock>;
+			divider: AgentMessage;
+			onRequest: number;
+			onSteer: number;
+		}
+	>();
 	/** When the last completed run ended; stale turn clocks are dropped against it. */
 	#lastAgentEndAt: number | undefined = undefined;
 	// Count of visible assistant content blocks (rendered non-empty text/thinking)
@@ -374,12 +391,10 @@ export class EventController {
 	#workingIntent: string | undefined;
 	/** Returned calls parked for their background job's frames ({@link parksAsBackground}). */
 	#backgroundCallIds = new Set<string>();
-	/**
-	 * A job's settled frame ({@link isSettledJobFrame}) that landed while its
-	 * call was still executing, keyed by call id: a fast job can settle before
-	 * the call's `tool_execution_end` carries its `running` start result.
-	 */
-	#settledBeforeReturn = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
+	/** Detached jobs displaced by a new execution using the same call ID. */
+	#displacedJobIds = new Map<string, readonly string[]>();
+	/** Latest task updates and early completions received before the tool call returns. */
+	#framesBeforeReturn = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>[]>();
 	#approvalPreviewGates = new Map<string, ApprovalPreviewGate>();
 	#pendingStreamPreviews = new Map<string, unknown>();
 	#detachToolApprovalPreviewWaiter: (() => void) | undefined;
@@ -779,6 +794,8 @@ export class EventController {
 	#sealAbandonedForegroundTools(keepExecuting = false): void {
 		const keptIds = new Set(this.#backgroundCallIds);
 		if (keepExecuting) for (const toolCallId of this.#executionStartedCallIds) keptIds.add(toolCallId);
+		for (const id of this.#displacedJobIds.keys()) if (!keptIds.has(id)) this.#displacedJobIds.delete(id);
+		for (const id of this.#framesBeforeReturn.keys()) if (!keptIds.has(id)) this.#framesBeforeReturn.delete(id);
 		const kept = new Set<PendingTool>();
 		for (const toolCallId of keptIds) {
 			const tool = this.ctx.pendingTools.get(toolCallId);
@@ -1719,7 +1736,8 @@ export class EventController {
 		this.#resetToolIntents();
 		this.#clearTurnToolCalls();
 		this.#backgroundCallIds.clear();
-		this.#settledBeforeReturn.clear();
+		this.#displacedJobIds.clear();
+		this.#framesBeforeReturn.clear();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
@@ -1920,7 +1938,42 @@ export class EventController {
 		reportProgramResume();
 	}
 
+	inheritTerminalPins(
+		all: ReadonlySet<TranscriptBlock>,
+		prompts: ReadonlySet<TranscriptBlock>,
+		notice: { divider: AgentMessage; onRequest: number; onSteer: number },
+	): void {
+		this.#terminalPins.set(this.ctx.transcriptBlocks, { all, prompts, ...notice });
+	}
+
+	hasTerminalPins(): boolean {
+		return this.#terminalPins.has(this.ctx.transcriptBlocks);
+	}
+
+	#reconcileTerminalPins(message: AgentMessage): void {
+		const { transcriptBlocks, shell } = this.ctx;
+		const pins = this.#terminalPins.get(transcriptBlocks);
+		if (!pins) return;
+		const turn = transcriptTurn(message);
+		if (!turn) return;
+		this.#terminalPins.delete(transcriptBlocks);
+		const divider = transcriptBlocks.get(pins.divider);
+		const hidden = turn === "continuation" ? pins.onSteer : pins.onRequest;
+		if (hidden && divider && !divider.node.disposed) {
+			const label = hiddenHistoryLabel(this.ctx, hidden);
+			this.ctx.present(() => hiddenHistoryRow(label), { before: divider });
+		}
+		// A continuation still needs its initiating prompt and steers, just as on replay.
+		const keep = shell.transcript
+			.blocks()
+			.filter(block => !pins.all.has(block) || (turn === "continuation" && pins.prompts.has(block)));
+		shell.transcript.retain(new Set(keep));
+	}
+
 	async #handleMessageStart(event: Extract<AgentSessionEvent, { type: "message_start" }>): Promise<void> {
+		// Commit on the canonical event, including an already painted optimistic prompt.
+		// A cancelled preview never gets here and must leave the previous exchange intact.
+		this.#reconcileTerminalPins(event.message);
 		this.#ensureWorkingLoaderWhileStreaming();
 		if (event.message.role === "hookMessage" || event.message.role === "custom") {
 			if (event.message.role === "custom" && !this.ctx.initialChatRendered && !this.ctx.viewSession.isStreaming) {
@@ -2266,7 +2319,7 @@ export class EventController {
 			this.#executionDuringReply ||
 			this.#uncommittedToolResults.size ||
 			this.#orphanedToolCompletions.size ||
-			this.#settledBeforeReturn.size
+			this.#framesBeforeReturn.size
 		) {
 			return undefined;
 		}
@@ -2871,6 +2924,13 @@ export class EventController {
 
 	async #handleToolExecutionStart(event: Extract<AgentSessionEvent, { type: "tool_execution_start" }>): Promise<void> {
 		if (this.#retractedToolCallIds.has(event.toolCallId)) return;
+		if (this.#backgroundCallIds.delete(event.toolCallId)) {
+			const prior = this.ctx.pendingTools.get(event.toolCallId);
+			if (prior?.backgroundJobIds?.length) this.#displacedJobIds.set(event.toolCallId, prior.backgroundJobIds);
+			prior?.seal();
+			this.#releasePendingTool(event.toolCallId, prior);
+			this.#toolTimelineComponents.delete(event.toolCallId);
+		}
 		if (this.ctx.streaming || this.#pendingReply) {
 			const prior =
 				this.ctx.pendingTools.get(event.toolCallId) ?? this.#toolTimelineComponents.get(event.toolCallId);
@@ -2959,6 +3019,10 @@ export class EventController {
 	async #handleToolExecutionUpdate(
 		event: Extract<AgentSessionEvent, { type: "tool_execution_update" }>,
 	): Promise<void> {
+		const displaced = this.#displacedJobIds.get(event.toolCallId);
+		if (displaced && sharesBackgroundJob(displaced, event.partialResult.details)) return;
+		const component = this.ctx.pendingTools.get(event.toolCallId);
+		if (!matchesJobFrame(component?.backgroundJobIds, event.partialResult.details)) return;
 		this.#ensureWorkingLoaderWhileStreaming();
 		if (isSettledJobFrame(event.partialResult.details)) {
 			// The files a backgrounded call's job changed ride on its settled frame, not the call's result. Its
@@ -2970,7 +3034,6 @@ export class EventController {
 			);
 			if (made) this.ctx.presentFileChanges(event.toolCallId, event.toolName, event.partialResult.details);
 		}
-		const component = this.ctx.pendingTools.get(event.toolCallId);
 		if (component) {
 			const parked = this.#backgroundCallIds.has(event.toolCallId);
 			const viewportOnly = parked && followsViewportOnly(event.toolName, this.ctx.shell.native());
@@ -2993,7 +3056,13 @@ export class EventController {
 				this.#releasePendingTool(event.toolCallId, component);
 				this.#backgroundCallIds.delete(event.toolCallId);
 			} else {
-				if (isFinalAsyncState) this.#settledBeforeReturn.set(event.toolCallId, event);
+				const early = this.#framesBeforeReturn.get(event.toolCallId);
+				if (early) trackEarlyJobFrame(early, event);
+				else if (
+					isFinalAsyncState ||
+					(!parked && event.toolName === "task" && asyncJobState(event.partialResult.details) === "running")
+				)
+					this.#framesBeforeReturn.set(event.toolCallId, [event]);
 				const isError = asyncJobState(event.partialResult.details) === "failed";
 				component.updateResult({ ...event.partialResult, isError }, !viewportOnly, event.toolCallId);
 			}
@@ -3084,21 +3153,38 @@ export class EventController {
 		component: PendingTool,
 		event: Extract<AgentSessionEvent, { type: "tool_execution_end" }>,
 	): void {
-		const settled = this.#settledBeforeReturn.get(event.toolCallId)?.partialResult;
-		this.#settledBeforeReturn.delete(event.toolCallId);
+		const early = this.#framesBeforeReturn.get(event.toolCallId);
+		this.#framesBeforeReturn.delete(event.toolCallId);
 		const native = this.ctx.shell.native();
+		const ids = backgroundJobIds(event.result.details);
+		const latest = early?.findLast(
+			frame => frame.toolName === event.toolName && matchesJobFrame(ids, frame.partialResult.details),
+		);
+		// During focus replay the queued updates can already be in the session snapshot.
+		const cached =
+			event.toolName === "task" && !latest
+				? this.ctx.viewSession.activeToolExecutionUpdates?.().find(update => update.toolCallId === event.toolCallId)
+				: undefined;
+		const wake = newerTaskFrame(event.toolName, event.result.details, latest ?? cached)?.partialResult;
 		const parks = parksAsBackground(event.toolName, event.result.details, native);
-		if (parks && settled) {
+		const settled = wake ?? latest?.partialResult;
+		if ((parks || wake) && settled && isSettledJobFrame(settled.details)) {
 			// The job finished before the call returned: its settled frame, not the
 			// `running` start result, is the card's final state.
 			settleWithJobFrame(component, settled, event.toolCallId);
 			this.#releasePendingTool(event.toolCallId, component);
+			this.#backgroundCallIds.delete(event.toolCallId);
 			return;
 		}
 		// A viewport-only card draws its frames as static results, so its rows can retire as shown.
-		const partial = parks && !followsViewportOnly(event.toolName, native);
-		component.updateResult({ ...event.result, isError: event.isError }, partial, event.toolCallId);
-		if (parks) {
+		const partial = (parks || !!wake) && !followsViewportOnly(event.toolName, native);
+		component.updateResult(
+			{ ...(wake ?? event.result), isError: wake ? false : event.isError },
+			partial,
+			event.toolCallId,
+		);
+		if (parks || wake) {
+			component.backgroundJobIds = ids;
 			component.parkAsBackground();
 			// The call returned: its card is final for the transcript (a native terminal still
 			// repaints it with the job's frames; a plain one retires it as it stands).
@@ -3111,6 +3197,7 @@ export class EventController {
 	}
 
 	async #handleToolExecutionEnd(event: Extract<AgentSessionEvent, { type: "tool_execution_end" }>): Promise<void> {
+		this.#displacedJobIds.delete(event.toolCallId);
 		// `createAbortedToolResult` emits start/end after an error/aborted
 		// assistant message. The matching card was deliberately retracted at
 		// message_end; consume the completion instead of recreating/updating UI.
@@ -3165,6 +3252,11 @@ export class EventController {
 			}
 		}
 		if (syntheticFailureCard) this.#syntheticFailureCards.set(event.toolCallId, syntheticFailureCard);
+		this.applyToolEndEffects(event);
+	}
+
+	/** A completion hidden by a focus cut still carries todo and plan changes. */
+	applyToolEndEffects(event: Extract<AgentSessionEvent, { type: "tool_execution_end" }>): void {
 		if (event.toolName === "todo" && !event.isError) {
 			const details = event.result.details as { op?: string; phases?: TodoPhase[] } | undefined;
 			if (details?.op !== "view" && details?.phases) this.ctx.setTodos(details.phases);
