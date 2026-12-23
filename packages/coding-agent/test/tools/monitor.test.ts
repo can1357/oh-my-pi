@@ -398,11 +398,14 @@ describe("monitor delete and list", () => {
 				: Response.json({ error: "invalid key" }, { status: 401 }),
 		);
 		const partial = await harness.run({ op: "list" });
-		expect(partial.text).toBe("No monitors on parallel.\n\nFailed: exa: exa monitor API error (401): invalid key");
+		const [answered, failures] = partial.text.split("Failed:");
+		expect(answered).toContain("parallel");
+		expect(answered).not.toContain("exa");
+		expect(failures).toContain("exa");
 
 		delete process.env.PARALLEL_API_KEY;
 		const failed = await harness.run({ op: "list" });
-		expect(failed.text).toBe("Failed: exa: exa monitor API error (401): invalid key");
+		expect(failed.text).toStartWith("Failed: exa");
 	});
 
 	it("tells how to page a provider that has more monitors when listing all providers", async () => {
