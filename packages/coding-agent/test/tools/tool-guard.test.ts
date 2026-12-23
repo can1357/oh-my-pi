@@ -343,6 +343,56 @@ describe("tool guard", () => {
 		expect(await stateAfter("Yes", true)).not.toHaveProperty("consents");
 	});
 
+	it("keeps the answer to an earlier form whose call id a later run reuses", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-reused-id-");
+		const judge = fakeJudge({ destroys_data: 0.9 }, 0.9);
+		spyOn(judgment, "resolveJudge").mockReturnValue(judge as unknown as judgment.ChainJudge);
+		const session = await kit.start({
+			settings: Settings.isolated({ "tools.guard.enabled": true }),
+			interactivePrompts: true,
+		});
+		const sm = session.sessionManager;
+		const answered = (question: string, answer: string) => {
+			const answers = [{ name: "q", question, answer }];
+			sm.appendMessage({
+				...createAssistantMessage(""),
+				content: [{ type: "toolCall", id: "call_1", name: "ask", arguments: { html: `<form>${question}</form>` } }],
+				stopReason: "toolUse",
+			});
+			sm.appendCustomEntry(ASK_CONSENT_ENTRY, { toolCallId: "call_1", answers } satisfies AskConsent);
+			return sm.appendMessage({
+				role: "toolResult",
+				toolCallId: "call_1",
+				toolName: "ask",
+				content: [{ type: "text", text: answer }],
+				details: { answers },
+				isError: false,
+				timestamp: Date.now(),
+			});
+		};
+		answered("Drop the staging database?", "Yes");
+		const heading = answered("Which changelog heading?", "Added");
+		const consents = async () => {
+			await session.extensionRunner!.runToolGuard(bash, { command: "dropdb staging" }, "exec");
+			return (judge.requests.at(-1)!.state as { consents?: string[] }).consents;
+		};
+		expect(await consents()).toEqual(["Drop the staging database? → Yes", "Which changelog heading? → Added"]);
+
+		// Answering the second form again, twice, replaces its answer only.
+		let target = heading;
+		for (const answer of ["Changed", "Fixed"]) {
+			await session.navigateTree(target, {
+				allowAskReopen: true,
+				reanswerAskResult: {
+					content: [{ type: "text", text: answer }],
+					details: { answers: [{ name: "q", question: "Which changelog heading?", answer }] },
+				},
+			});
+			target = sm.getLeafId()!;
+			expect(await consents()).toEqual(["Drop the staging database? → Yes", `Which changelog heading? → ${answer}`]);
+		}
+	});
+
 	it("reads consents from what the built-in ask recorded on the branch, across a later `ask` replacement", async () => {
 		await using kit = new LeanSessionKit("@omp-tool-guard-ask-");
 		const judge = fakeJudge({ rewrites_shared_history: 0.9 }, 0.9);

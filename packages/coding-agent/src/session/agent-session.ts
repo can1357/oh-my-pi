@@ -4975,16 +4975,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			mask: text => this.#obfuscator?.obfuscate(text) ?? text,
 			// The built-in `ask` form's own records, kept per answer on the branch: an extension's `ask`, a
 			// result hook, or a tool registered later cannot add or forge one. A form answered again through /tree
-			// keeps its call id, and only its latest answer counts.
+			// is recorded ahead of its one result, so of the records before a result only the latest counts; a
+			// provider that reuses the call id in a later run does so after that result.
 			askConsents: () => {
-				const latest = new Map<string, AskConsent>();
+				const consents = new Set<AskConsent>();
+				const unresolved = new Map<string, AskConsent>();
 				for (const entry of this.sessionManager.getBranch()) {
-					if (entry.type !== "custom" || entry.customType !== ASK_CONSENT_ENTRY || !isAskConsent(entry.data))
-						continue;
-					latest.delete(entry.data.toolCallId);
-					latest.set(entry.data.toolCallId, entry.data);
+					if (entry.type === "message" && entry.message.role === "toolResult") {
+						unresolved.delete(entry.message.toolCallId);
+					} else if (
+						entry.type === "custom" &&
+						entry.customType === ASK_CONSENT_ENTRY &&
+						isAskConsent(entry.data)
+					) {
+						const replaced = unresolved.get(entry.data.toolCallId);
+						if (replaced) consents.delete(replaced);
+						consents.add(entry.data);
+						unresolved.set(entry.data.toolCallId, entry.data);
+					}
 				}
-				return [...latest.values()];
+				return [...consents];
 			},
 			// The IRC bridge's own records, for the same reason.
 			parentRequests: () =>
