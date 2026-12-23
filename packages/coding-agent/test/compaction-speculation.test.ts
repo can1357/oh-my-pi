@@ -274,6 +274,40 @@ describe("async speculative compaction", () => {
 		expect(network).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		{ cache: "never", phase: "pre_turn", methods: ["handoff", "soft"], handoff: false },
+		{ cache: "never", phase: "mid_turn", methods: ["handoff", "soft"], handoff: false },
+		{ cache: "turn-end", phase: "mid_turn", methods: ["handoff", "soft"], handoff: false },
+		{ cache: "turn-end", phase: "pre_turn", methods: ["handoff", "soft"], handoff: true },
+		{ cache: "always", phase: "mid_turn", methods: ["handoff", "soft"], handoff: true },
+		// The live session is warm between turns only.
+		{ cache: "never", session: "live", phase: "pre_turn", methods: ["handoff", "soft"], handoff: true },
+		{ cache: "never", session: "live", phase: "mid_turn", methods: ["handoff", "soft"], handoff: false },
+		// Compacting cold beats not compacting at all.
+		{ cache: "never", phase: "pre_turn", methods: ["handoff"], handoff: true },
+	] as Array<{
+		cache: Model["sideTurnCache"];
+		session?: Model["handoffSession"];
+		phase: "pre_turn" | "mid_turn";
+		methods: CompactionMethod[];
+		handoff: boolean;
+	}>)(
+		"threshold compaction with side-turn-cache $cache, handoff-session $session at $phase over $methods runs handoff: $handoff",
+		async ({ cache, session, phase, methods, handoff }) => {
+			model = { ...defaultModel, sideTurnCache: cache, handoffSession: session };
+			const generateHandoffDocument = vi.fn<SessionMaintenanceHost["generateHandoffDocument"]>(
+				async () => "## Goal\nContinue",
+			);
+			const compactSpy = stubCompact();
+			maintenance = createMaintenance({ asyncEnabled: false, methodOrder: methods, generateHandoffDocument });
+			await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD, phase });
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(handoff ? 1 : 0);
+			if (handoff) expect(generateHandoffDocument.mock.calls[0]![1].betweenTurns).toBe(phase === "pre_turn");
+			expect(compactSpy).toHaveBeenCalledTimes(handoff ? 0 : 1);
+			expect(compactions()).toHaveLength(1);
+		},
+	);
+
 	it("keeps legacy speculation when experimental recovery tools are unavailable", async () => {
 		maintenance = createMaintenance({ experimental: true, recoveryTools: false });
 		const compactSpy = stubCompact();
@@ -766,6 +800,9 @@ describe("async speculative compaction", () => {
 		expect(maintenance.speculationState).toBe("idle");
 		expect(compactSpy).toHaveBeenCalledTimes(2);
 		for (const call of compactSpy.mock.calls) expect(call[5]?.remoteSystemPrompt).toEqual(["per-turn override"]);
+		// Speculative background compaction isolates its transport socket; blocking manual compaction shares it.
+		expect(compactSpy.mock.calls[0]?.[5]?.isolateCompactionTransport).toBe(true);
+		expect(compactSpy.mock.calls[1]?.[5]?.isolateCompactionTransport).toBeUndefined();
 	});
 
 	it("defers a threshold pass that jumped past the band, then commits the armed result for free", async () => {

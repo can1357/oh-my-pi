@@ -1567,6 +1567,11 @@ export class Composer {
 		return index < 0 ? undefined : { index, suffix: choices[index]!.slice(typed.length) };
 	});
 
+	/** Whether Tab has nothing to accept here: an empty draft, no completion open and no prediction shown (reactive). */
+	tabIdle(): boolean {
+		return this.#text() === "" && this.#completion() === null && this.#shownPrediction() === undefined;
+	}
+
 	/** Insert the rest of the shown prediction (never submits). */
 	#acceptPrediction(): boolean {
 		const shown = this.#shownPrediction();

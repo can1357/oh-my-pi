@@ -931,9 +931,14 @@ export class SessionTools {
 	 * Pass the sources built with `prompt`; a prompt built before an appended memory promotion keeps
 	 * the current sources, since promotion only appends a block.
 	 */
-	restoreBaseSystemPrompt(prompt: string[], sources: SystemPromptSources | undefined): void {
+	restoreBaseSystemPrompt(
+		prompt: string[],
+		sources: SystemPromptSources | undefined,
+		options?: { apply?: boolean },
+	): void {
 		this.#baseSystemPrompt = prompt;
 		this.#systemPromptSources = sources;
+		if (options?.apply) this.#applyAgentSystemPrompt(prompt);
 	}
 
 	/** Sources committed with the base prompt; appended blocks (memory promotion) keep them valid. */
@@ -970,9 +975,14 @@ export class SessionTools {
 		return prompt === this.#lastTurnSystemPromptOverride?.prompt ? this.#lastTurnSystemPromptOverride.base : prompt;
 	}
 
-	/** Drops the active per-turn override; later rebuilds fall back to the base prompt. */
-	clearTurnSystemPromptOverride(): void {
+	/**
+	 * Drops the active per-turn override. Turn-end `finally` leaves the override on the
+	 * agent so idle-time `/compact`, handoff, and `/btw` share that turn's cached prefix;
+	 * pass `{ applyBase: true }` on the next turn's commit when no override is returned.
+	 */
+	clearTurnSystemPromptOverride(options?: { applyBase?: boolean }): void {
 		this.#turnSystemPromptOverride = undefined;
+		if (options?.applyBase) this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 	}
 
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
