@@ -488,7 +488,7 @@ The TUI's empty Enter and its `.`/`c` continue shortcut:
 {"id":"req_6","type":"response","command":"resume","success":true}
 ```
 
-`abort_and_deliver_queue` interrupts a streaming run that has queued user input (or steering the in-flight response took live) and continues it with that input. With no run streaming or nothing queued it does nothing and answers `aborted: false`.
+`abort_and_deliver_queue` interrupts a streaming run that has queued input from the user or another agent (or steering the in-flight response took live) and continues it with that input. With no run streaming or nothing queued it does nothing and answers `aborted: false`.
 
 `resume` continues the agent. A running turn is interrupted first; when input is queued, that input continues the run instead of the continue directive. A prompt the model has not answered yet runs again as is. It answers once the continuation is under way, or fails with `Nothing to resume` when the session has no conversation to continue.
 

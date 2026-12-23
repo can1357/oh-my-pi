@@ -7017,7 +7017,7 @@ impl Command for AbortAndRestoreQueueCommand {
 	}
 }
 
-/// Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.
+/// Abort the current run and continue it with the queued input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AbortAndDeliverQueueCommand {}
 

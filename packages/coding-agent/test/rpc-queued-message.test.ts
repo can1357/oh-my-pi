@@ -658,6 +658,26 @@ describe("RPC queued-message editing", () => {
 			expect(messages[5]).toMatchObject({ stopReason: "stop" });
 		}, 30_000);
 
+		test.each([
+			["abort_and_deliver_queue", async () => expect(await client.abortAndDeliverQueue()).toBe(true)],
+			["resume", () => client.resume()],
+		] as const)(
+			"%s continues the interrupted run with a queued follow-up",
+			async (_command, interrupt) => {
+				await startStreamingTurn();
+				const result = await promptResultOf(async () => {
+					const id = await client.prompt("check the build", undefined, "followUp", supervisor);
+					await interrupt();
+					return id;
+				});
+				expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+				const messages = await client.getMessages();
+				expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom", "assistant"]);
+				expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
+			},
+			30_000,
+		);
+
 		test("reads a null streamingBehavior or source as omitted", async () => {
 			await client.start();
 			const result = await promptResultOf(() =>

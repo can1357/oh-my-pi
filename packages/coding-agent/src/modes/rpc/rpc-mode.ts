@@ -1914,9 +1914,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const promptResults = new RpcPromptResults(session, output, scheduledTurn, {
 		costCapRefusal: () => session.costCapRefusal,
 		// A follow-up an IRC wake parks off the queue is put back after the wake turn, which never read it.
+		// A continuation can take a message for its first request before the interrupted run's end is reported.
 		isQueued: message =>
 			session.agent.peekSteeringQueue().includes(message) ||
 			session.agent.peekFollowUpQueue().includes(message) ||
+			session.agent.peekDeliveringMessages().includes(message) ||
 			session.heldQueuedMessages.has(message) ||
 			session.unreadMessage(message) === "queued",
 		isRecordedUnread: message => session.unreadMessage(message) === "recorded",

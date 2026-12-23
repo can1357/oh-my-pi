@@ -3947,7 +3947,7 @@ class WireClient:
         return parse_abort_and_restore_queue_result(self._command("abort_and_restore_queue", params), "abort_and_restore_queue")
 
     def abort_and_deliver_queue(self) -> AbortAndDeliverQueueResult:
-        """Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input."""
+        """Abort the current run and continue it with the queued input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input."""
         params: dict[str, object] = {}
         return parse_abort_and_deliver_queue_result(self._command("abort_and_deliver_queue", params), "abort_and_deliver_queue")
 

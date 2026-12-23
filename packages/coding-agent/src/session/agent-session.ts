@@ -2699,7 +2699,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return extracted;
 	}
 
-	/** Move forced user follow-ups and their adjacent hidden companions behind existing steers.
+	/** Move forced follow-ups and their adjacent hidden companions behind existing steers: every
+	 *  displayable one, whoever sent it, since {@link hasInterruptibleInput} counts them all.
 	 *  A continuation polls steers before its first model call; follow-ups are otherwise
 	 *  polled only after that call, and a user interrupt suppresses their idle drain. */
 	#promoteForcedFollowUps(): void {
@@ -2709,7 +2710,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const remaining: AgentMessage[] = [];
 		let cursor = 0;
 		for (let i = 0; i < followUp.length; i++) {
-			if (!isUserAuthoredQueuedMessage(followUp[i])) continue;
+			if (!isDisplayableQueuedMessage(followUp[i])) continue;
 			const start = this.#queuedUserGroupStart(followUp, i);
 			remaining.push(...followUp.slice(cursor, start));
 			promoted.push(...followUp.slice(start, i + 1));
@@ -15341,7 +15342,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async abort(options?: {
 		goalReason?: "interrupted" | "internal";
 		reason?: string;
-		/** Force queued user follow-ups into the continuation after a user interrupt. */
+		/** Force queued follow-ups into the continuation after a user interrupt. */
 		deliverQueuedMessages?: boolean;
 		/**
 		 * Let running tools that can (auto-background bash/eval) move into background jobs instead

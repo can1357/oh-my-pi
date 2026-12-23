@@ -78,7 +78,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "abort_and_deliver_queue",
-		doc: "Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.",
+		doc: "Abort the current run and continue it with the queued input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.",
 		result: { aborted: "boolean" },
 	},
 	{

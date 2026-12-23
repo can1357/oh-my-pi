@@ -8804,7 +8804,7 @@ func (c Commands) AbortAndRestoreQueue(ctx context.Context) (AbortAndRestoreQueu
 	return out, err
 }
 
-// AbortAndDeliverQueue sends "abort_and_deliver_queue": Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.
+// AbortAndDeliverQueue sends "abort_and_deliver_queue": Abort the current run and continue it with the queued input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.
 func (c Commands) AbortAndDeliverQueue(ctx context.Context) (AbortAndDeliverQueueResult, error) {
 	var out AbortAndDeliverQueueResult
 	err := c.call(ctx, "abort_and_deliver_queue", nil, 0, &out)
