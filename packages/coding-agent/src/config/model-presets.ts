@@ -342,8 +342,24 @@ export async function acquireModelRoleMutation(): Promise<() => void> {
 	return resolve;
 }
 
+/** A fast-mode preference of the preset a layer above it (`--config`) still decides. */
+export interface ModelPresetShadowedFast {
+	role: string;
+	/** The preset's preference; undefined when it unsets the role. */
+	expected: boolean | undefined;
+	/** The effective preference, which role switches apply instead. */
+	actual: boolean | undefined;
+	source: SettingProvenance;
+}
+
 export type ModelPresetSwitchResult =
-	| { kind: "switched"; model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined }
+	| {
+			kind: "switched";
+			model: Model;
+			thinkingLevel: ConfiguredThinkingLevel | undefined;
+			/** Empty when every fast-mode preference of the preset applies. */
+			shadowedFast: ModelPresetShadowedFast[];
+	  }
 	| { kind: "missing" }
 	| { kind: "invalid"; reason: string }
 	/** Nothing changed: the preset's default model cannot be used right now. */
@@ -442,14 +458,29 @@ export async function applyModelPreset(
 	}
 }
 
+/** The fast-mode preferences of `preset` the session does not get although it is on the preset. */
+function shadowedFast(settings: Settings, preset: ModelPreset | undefined): ModelPresetShadowedFast[] {
+	const shadowed: ModelPresetShadowedFast[] = [];
+	for (const [role, fast] of Object.entries(preset?.modelRoleFast ?? {})) {
+		const expected = fast ?? undefined;
+		const actual = settings.getModelRoleFast(role);
+		if (actual !== expected) {
+			shadowed.push({ role, expected, actual, source: settings.getModelRoleFastProvenance(role) });
+		}
+	}
+	return shadowed;
+}
+
 async function applyModelPresetLocked(
 	settings: Settings,
 	session: ModelPresetSession,
 	name: string | undefined,
 ): Promise<ModelPresetSwitchResult> {
+	let preset: ModelPreset | undefined;
 	if (name !== undefined) {
 		const lookup = getModelPreset(settings, name);
 		if (lookup.kind !== "found") return lookup;
+		preset = lookup.preset;
 	}
 	// Role aliases and the default resolve against the roles the switch leaves, not the current ones.
 	const target = name === undefined ? undefined : { preset: name };
@@ -476,7 +507,12 @@ async function applyModelPresetLocked(
 	if (live.thinkingLevel !== undefined && live.thinkingLevel !== ThinkingLevel.Inherit) {
 		session.setThinkingLevel(live.thinkingLevel);
 	}
-	return { kind: "switched", model: live.model, thinkingLevel: live.thinkingLevel };
+	return {
+		kind: "switched",
+		model: live.model,
+		thinkingLevel: live.thinkingLevel,
+		shadowedFast: shadowedFast(settings, preset),
+	};
 }
 
 /**
@@ -490,6 +526,10 @@ export function unsavedModelPresetWarning(settings: Settings): string | undefine
 	// The name comes from a session file, which may hold any config key or be written elsewhere.
 	const preset = sanitizeText(current.preset);
 	return `Session is on unsaved edits to model preset "${preset}": /modelpreset save ${preset} keeps them, /modelpreset switch ${preset} drops them`;
+}
+
+function describeFast(fast: boolean | undefined): string {
+	return fast === undefined ? "unset" : fast ? "on" : "off";
 }
 
 /** Short summary of a switch outcome (`name` undefined: `/modelpreset clear`) for status lines and command output. */
@@ -519,7 +559,13 @@ export function formatModelPresetSwitch(name: string | undefined, result: ModelP
 			return `Session is on preset "${name}", but the model was not switched: ${result.reason}`;
 		case "switched": {
 			const thinking = result.thinkingLevel ? ` · ${result.thinkingLevel}` : "";
-			return `Switched to preset "${name}" (${result.model.provider}/${result.model.id}${thinking})`;
+			const message = `Switched to preset "${name}" (${result.model.provider}/${result.model.id}${thinking})`;
+			if (result.shadowedFast.length === 0) return message;
+			const elsewhere = result.shadowedFast.map(
+				({ role, expected, actual, source }) =>
+					`${role} fast mode: ${describeFast(actual)} from ${SOURCE_LABELS[source]} (preset: ${describeFast(expected)})`,
+			);
+			return `${message}; still set elsewhere: ${elsewhere.join("; ")}`;
 		}
 	}
 }

@@ -972,6 +972,7 @@ async function runPresetsCommand(
 		const result = await applyModelPreset(settings, session, name);
 		return {
 			message: formatModelPresetSwitch(name, result),
+			shadowed: result.kind === "switched" && result.shadowedFast.length > 0,
 			failed: result.kind !== "switched",
 			switched: result.kind === "switched",
 			changedConfig: result.kind === "switched" || result.kind === "failed",

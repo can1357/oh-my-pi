@@ -819,6 +819,20 @@ describe("model presets", () => {
 		expect(settings.getModelRoleFastProvenance("default")).toBe("overlay");
 	});
 
+	it("names a fast-mode preference a --config file still decides after a switch", async () => {
+		const settings = await projectSettings({ overlay: "modelRoleFast:\n  default: false\n" });
+		const { result } = await applyPreset(settings, {
+			modelRoles: { default: OPUS },
+			modelRoleFast: { default: true, smol: true },
+		});
+
+		expect(result).toMatchObject({
+			kind: "switched",
+			shadowedFast: [{ role: "default", expected: true, actual: false, source: "overlay" }],
+		});
+		expect(formatModelPresetSwitch("p", result)).toContain("default fast mode: off from --config file (preset: on)");
+	});
+
 	it("applies the preset's thinking level live over a project config's level", async () => {
 		const settings = await projectSettings({ project: "defaultThinkingLevel: high\n" });
 		const { session, result } = await applyPreset(settings, {

@@ -1556,7 +1556,8 @@ export class SelectorController {
 					if (result.kind === "switched") {
 						this.ctx.statusLine.refresh();
 						this.ctx.updateEditorBorderColor();
-						this.ctx.showStatus(message, feedback.state);
+						if (result.shadowedFast.length > 0) this.ctx.showWarning(message);
+						else this.ctx.showStatus(message, feedback.state);
 					} else {
 						this.ctx.showWarning(message);
 					}
