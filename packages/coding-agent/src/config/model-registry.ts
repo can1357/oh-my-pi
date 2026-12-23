@@ -2,7 +2,7 @@ import { deserialize, serialize } from "bun:jsc";
 import * as path from "node:path";
 import type { ApiKeyResolver, CredentialSource, FetchImpl, ResolvedApiKey, UsageProvider } from "@oh-my-pi/pi-ai";
 import { type AuthApiKeyOptions, type AuthPeekOptions, oauthAccountKey } from "@oh-my-pi/pi-ai/auth-storage";
-import { assertCustomApiName, registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { getProviderHooks, type ProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { registerOAuthProvider, unregisterOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
@@ -35,7 +35,6 @@ import {
 	catalogAxisProviders,
 	hasRuntimeProviderRules,
 	setRuntimeProviderRule,
-	withRuntimeProviderRule,
 } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { setFallbackProviderImageBudget } from "@oh-my-pi/snapcompact";
 import {
@@ -43,7 +42,7 @@ import {
 	collapsedVariantAliasRevision,
 	reviewedCollapseTable,
 } from "@oh-my-pi/pi-catalog/compat/collapse";
-import { isRuleDirective } from "@oh-my-pi/pi-catalog/compat/axes";
+import { compileRuleDirectives, isRuleDirective } from "@oh-my-pi/pi-catalog/compat/axes";
 import { readEndpointTypeDetection, writeEndpointTypeDetection } from "@oh-my-pi/pi-catalog/compat/endpoint-detection";
 import {
 	clampCodexContextWindow,
@@ -118,6 +117,7 @@ import {
 	mergeAuthHeaderSources,
 	normalizeSuppressedSelector,
 	resolveModelOverrideWithAliases,
+	replaceModelDefinition,
 } from "./custom-models";
 import {
 	createConfigHeaderResolver,
@@ -590,156 +590,6 @@ interface EndpointProbeTarget {
 	config: { type?: string; discovery?: { type: string } };
 }
 
-/** `existing` redefined by a custom model of the same provider and id. */
-function replaceModelDefinition(existing: Model<Api>, custom: CustomModelOverlay): Model<Api> {
-	return applyModelPatch(
-		{
-			...existing,
-			id: custom.id,
-			provider: custom.provider,
-			providerType: custom.providerType ?? existing.providerType,
-			api: custom.api,
-			baseUrl: custom.baseUrl,
-		},
-		custom,
-		"replace",
-	);
-}
-
-function declaredModelOverlays(
-	providerName: string,
-	config: ProviderConfigInput,
-	detectedType: string | undefined,
-): CustomModelOverlay[] {
-	// An empty value of any type declares none.
-	if (!config.models?.length) return [];
-	return config.models.map(modelDef => {
-		const overlay = buildCustomModelOverlay(
-			providerName,
-			config.baseUrl!,
-			resolveProviderApi(config),
-			config.headers,
-			config.apiKey,
-			config.authHeader,
-			config.compat,
-			undefined,
-			config.remoteCompaction,
-			// A null name (from an untyped extension) falls back to the id, also over a discovered row.
-			{ ...modelDef, name: modelDef.name ?? undefined } as CustomModelDefinitionLike,
-			resolveProviderEndpointType(providerName, config, detectedType),
-		);
-		if (!overlay) throw new Error(`Provider ${providerName}, model ${modelDef.id}: no "api" specified.`);
-		return overlay;
-	});
-}
-
-const NO_COST: Model<Api>["cost"] = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-
-type RuleDirectives = Readonly<Record<string, unknown>>;
-
-/** What a provider's registrations leave in force for the next one, unless another source takes the provider over. */
-export interface DeclaredProvider {
-	rules: RuleDirectives | undefined;
-	overlays: readonly CustomModelOverlay[];
-}
-
-/** A provider config that passed {@link checkProviderConfig}: what it declares itself, and what is in force with it. */
-interface CheckedProviderConfig {
-	rules: RuleDirectives | undefined;
-	overlays: CustomModelOverlay[];
-	commandConfigs: Set<string>;
-	declared: DeclaredProvider;
-}
-
-/**
- * Every check a provider registration must pass, without registering anything, so a rejected config leaves nothing
- * behind. `previous` is what the provider's earlier registrations declared; omit it when another source takes over.
- *
- * @throws When the config is invalid or one of its models cannot be built.
- */
-export function checkProviderConfig(
-	providerName: string,
-	config: ProviderConfigInput,
-	previous?: DeclaredProvider,
-	detectedType?: string,
-): CheckedProviderConfig {
-	if (config.streamSimple) {
-		if (!config.api) throw new Error(`Provider ${providerName}: "api" is required when registering streamSimple.`);
-		assertCustomApiName(config.api);
-	}
-	validateProviderConfiguration(
-		providerName,
-		{
-			baseUrl: config.baseUrl,
-			headers: config.headers,
-			apiKey: config.apiKey,
-			api: config.api,
-			type: config.type,
-			oauthConfigured: Boolean(config.oauth),
-			models: (config.models ?? []) as ProviderValidationModel[],
-		},
-		"runtime-register",
-	);
-	const rules = ruleDirectives(providerName, config);
-	const commandConfigs = new Set<string>();
-	collectCommandConfigValues(commandConfigs, config.apiKey, config.headers);
-	for (const modelDef of config.models ?? []) collectCommandConfigValues(commandConfigs, undefined, modelDef.headers);
-	const overlays = declaredModelOverlays(providerName, config, detectedType);
-	// A registration without models or rules keeps the earlier ones; new rules apply to earlier models too.
-	const declared: DeclaredProvider = {
-		rules: rules ?? previous?.rules,
-		overlays: overlays.length > 0 ? overlays : (previous?.overlays ?? []),
-	};
-	if (rules || overlays.length > 0) checkModelsBuild(providerName, declared, rules !== undefined);
-	return { rules, overlays, commandConfigs, declared };
-}
-
-/**
- * Collects the `!command` values a provider depends on, so the 401 refresh path can invalidate all of them.
- *
- * @throws When an apiKey or header value is no string.
- */
-function collectCommandConfigValues(
-	target: Set<string>,
-	apiKey: string | undefined,
-	headers: Record<string, string> | undefined,
-): void {
-	if (isCommandConfigValue(apiKey)) target.add(apiKey);
-	if (!headers) return;
-	for (const key in headers) {
-		const value = headers[key];
-		if (isCommandConfigValue(value)) target.add(value);
-	}
-}
-
-/**
- * Builds a provider's declared models, and under new rules its bundled ones too, so a definition the catalog cannot
- * build fails its registration rather than every later read of the catalog. The defaults a composition takes from
- * bundled references stay out: they cannot fail, and loading their index would slow a session's start.
- *
- * @throws When a rule or a model is invalid.
- */
-function checkModelsBuild(providerName: string, { rules, overlays }: DeclaredProvider, newRules: boolean): void {
-	withRuntimeProviderRule(providerName, rules, () => {
-		const bundled = getBundledModelSlice(providerName);
-		const built = new Map(bundled.map(model => [model.id, model]));
-		for (const overlay of overlays) {
-			let existing = built.get(overlay.id);
-			if (!existing) {
-				const defaults = {
-					name: overlay.name ?? overlay.id,
-					input: overlay.input ?? ["text"],
-					cost: overlay.cost ?? NO_COST,
-				};
-				existing = finalizeCustomModel({ ...overlay, ...defaults }, { useDefaults: false });
-			}
-			// Any definition can replace a row of its id: a bundled one, a repeated declaration, or one discovered later.
-			built.set(overlay.id, replaceModelDefinition(existing, overlay));
-		}
-		if (newRules) for (const model of bundled) buildModel(toModelSpec(model));
-	});
-}
-
 export interface ModelRegistryRefreshOptions {
 	/** Explicit user refresh: re-mint command credentials and bypass implicit local discovery cooldowns. */
 	refreshCommandCredentials?: boolean;
@@ -897,8 +747,6 @@ export class ModelRegistry {
 	// Runtime extension model overlays — persist across refresh() cycles so that
 	// models registered by extensions survive the model selector's offline reload.
 	#runtimeModelOverlays: CustomModelOverlay[] = [];
-	/** What each runtime provider declared so far; its next registration is checked against it. */
-	#runtimeDeclarations: Map<string, DeclaredProvider> = new Map();
 	// `fallback` ranks the key below stored login credentials (see registerProvider).
 	#runtimeProviderApiKeys: Map<string, { keyConfig: string; fallback: boolean }> = new Map();
 	#runtimeProviderOverrides: Map<string, ProviderOverride> = new Map();
@@ -1032,6 +880,24 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Accumulate every command-backed (`!cmd`) config value from an apiKey and a
+	 * header record into `target`. Used at load time to record which commands a
+	 * provider depends on so the 401 refresh path can invalidate all of them.
+	 */
+	#collectCommandConfigValues(
+		target: Set<string>,
+		apiKey: string | undefined,
+		headers: Record<string, string> | undefined,
+	): void {
+		if (isCommandConfigValue(apiKey)) target.add(apiKey);
+		if (!headers) return;
+		for (const key in headers) {
+			const value = headers[key];
+			if (isCommandConfigValue(value)) target.add(value);
+		}
+	}
+
+	/**
 	 * Drop the process-cached results of every command-backed config value a
 	 * provider carries (apiKey plus provider/model-override header commands) so
 	 * the next resolve re-runs them. Invoked on the 401 force-refresh path: the
@@ -1056,14 +922,14 @@ export class ModelRegistry {
 		for (const config of runtimeConfigs) invalidateCommandConfig(config);
 	}
 
-	#recordRuntimeCommandConfigs(providerName: string, commands: Set<string>): void {
-		if (commands.size === 0) return;
-		const recorded = this.#runtimeCommandConfigsByProvider.get(providerName);
-		if (!recorded) {
-			this.#runtimeCommandConfigsByProvider.set(providerName, commands);
-			return;
+	#recordRuntimeCommandConfigs(providerName: string, config: ProviderConfigInput): void {
+		const target = this.#runtimeCommandConfigsByProvider.get(providerName) ?? new Set<string>();
+		this.#collectCommandConfigValues(target, config.apiKey, config.headers);
+		for (const modelDef of config.models ?? []) {
+			this.#collectCommandConfigValues(target, undefined, modelDef.headers);
 		}
-		for (const command of commands) recorded.add(command);
+		if (target.size > 0) this.#runtimeCommandConfigsByProvider.set(providerName, target);
+		else this.#runtimeCommandConfigsByProvider.delete(providerName);
 	}
 
 	/** Fold `!command` headers from a live `fetchDynamicModels` payload into the runtime tracker. */
@@ -1074,7 +940,7 @@ export class ModelRegistry {
 		if (models.length === 0) return;
 		const target = this.#runtimeCommandConfigsByProvider.get(providerName) ?? new Set<string>();
 		for (const modelDef of models) {
-			collectCommandConfigValues(target, undefined, modelDef.headers);
+			this.#collectCommandConfigValues(target, undefined, modelDef.headers);
 		}
 		if (target.size > 0) this.#runtimeCommandConfigsByProvider.set(providerName, target);
 	}
@@ -3346,9 +3212,9 @@ export class ModelRegistry {
 		const configuredProviders = new Set(Object.keys(value.providers ?? {}));
 		for (const [providerName, providerConfig] of providerEntries) {
 			const commandConfigs = new Set<string>();
-			collectCommandConfigValues(commandConfigs, providerConfig.apiKey, providerConfig.headers);
+			this.#collectCommandConfigValues(commandConfigs, providerConfig.apiKey, providerConfig.headers);
 			for (const modelDef of providerConfig.models ?? []) {
-				collectCommandConfigValues(commandConfigs, undefined, modelDef.headers);
+				this.#collectCommandConfigValues(commandConfigs, undefined, modelDef.headers);
 			}
 			// Scope: effective APIs of models inheriting the provider URL; a
 			// provider-level api covers the override-only case; none is wide.
@@ -3448,7 +3314,7 @@ export class ModelRegistry {
 			if (providerConfig.modelOverrides) {
 				const perModel = new Map<string, ModelOverride>();
 				for (const [modelId, override] of Object.entries(providerConfig.modelOverrides)) {
-					collectCommandConfigValues(commandConfigs, undefined, override.headers);
+					this.#collectCommandConfigValues(commandConfigs, undefined, override.headers);
 					perModel.set(modelId, override);
 				}
 				allModelOverrides.set(providerName, perModel);
@@ -6061,7 +5927,6 @@ export class ModelRegistry {
 	}
 
 	#clearRuntimeProviderState(providerName: string): void {
-		this.#runtimeDeclarations.delete(providerName);
 		this.#runtimeProviderApiKeys.delete(providerName);
 		this.#runtimeProviderOverrides.delete(providerName);
 		this.#independentRuntimeRoutes.delete(providerName);
@@ -6207,26 +6072,46 @@ export class ModelRegistry {
 	}
 
 	#registerProvider(providerName: string, config: ProviderConfigInput, sourceId: string | undefined): void {
-		const probeBaseUrl = endpointTypeProbeBaseUrl(providerName, config);
-		const detectedType = probeBaseUrl
-			? readEndpointTypeDetection(providerName, probeBaseUrl, this.#cacheDbPath)?.type
-			: this.#configEndpointProbes.has(providerName)
-				? this.#detectedEndpointTypes.get(providerName)
-				: undefined;
-		const previousSourceId = this.#runtimeProviderSourceByName.get(providerName);
-		const sourceHandoff = Boolean(sourceId && previousSourceId && previousSourceId !== sourceId);
-		// A rejected config must leave nothing registered, so every check runs before the first registration.
-		const {
-			rules,
-			commandConfigs,
-			overlays: newOverlays, // persist across refresh() cycles
-			declared,
-		} = checkProviderConfig(
+		if (config.streamSimple && !config.api) {
+			throw new Error(`Provider ${providerName}: "api" is required when registering streamSimple.`);
+		}
+
+		validateProviderConfiguration(
 			providerName,
-			config,
-			sourceHandoff ? undefined : this.#runtimeDeclarations.get(providerName),
-			detectedType,
+			{
+				baseUrl: config.baseUrl,
+				headers: config.headers,
+				apiKey: config.apiKey,
+				api: config.api,
+				type: config.type,
+				oauthConfigured: Boolean(config.oauth),
+				models: (config.models ?? []) as ProviderValidationModel[],
+			},
+			"runtime-register",
 		);
+		const rules = ruleDirectives(providerName, config);
+		// Reject bad rules before anything changes: a failed takeover must leave the current owner intact.
+		if (rules) compileRuleDirectives(rules);
+
+		// A takeover drops everything the previous source registered, so it comes before this source's own state.
+		let sourceHandoff = false;
+		if (sourceId) {
+			this.#registeredProviderSources.add(sourceId);
+			const previousSourceId = this.#runtimeProviderSourceByName.get(providerName);
+			if (previousSourceId && previousSourceId !== sourceId) {
+				const previousProviders = this.#runtimeProvidersBySource.get(previousSourceId);
+				previousProviders?.delete(providerName);
+				if (previousProviders && previousProviders.size === 0) {
+					this.#runtimeProvidersBySource.delete(previousSourceId);
+				}
+				this.#clearRuntimeProviderState(providerName);
+				sourceHandoff = true;
+			}
+			const sourceProviders = this.#runtimeProvidersBySource.get(sourceId) ?? new Set<string>();
+			sourceProviders.add(providerName);
+			this.#runtimeProvidersBySource.set(sourceId, sourceProviders);
+			this.#runtimeProviderSourceByName.set(providerName, sourceId);
+		}
 
 		if (config.streamSimple && config.api) {
 			const streamSimple = config.streamSimple;
@@ -6234,25 +6119,6 @@ export class ModelRegistry {
 				streamSimple(model, context, options as SimpleStreamOptions),
 			);
 		}
-
-		// A takeover drops everything the previous source registered, so it comes before this source's own state. Custom
-		// apis belong to a source, not a provider, so the one above stays.
-		if (sourceId) {
-			this.#registeredProviderSources.add(sourceId);
-			if (previousSourceId && sourceHandoff) {
-				const previousProviders = this.#runtimeProvidersBySource.get(previousSourceId);
-				previousProviders?.delete(providerName);
-				if (previousProviders && previousProviders.size === 0) {
-					this.#runtimeProvidersBySource.delete(previousSourceId);
-				}
-				this.#clearRuntimeProviderState(providerName);
-			}
-			const sourceProviders = this.#runtimeProvidersBySource.get(sourceId) ?? new Set<string>();
-			sourceProviders.add(providerName);
-			this.#runtimeProvidersBySource.set(sourceId, sourceProviders);
-			this.#runtimeProviderSourceByName.set(providerName, sourceId);
-		}
-		this.#runtimeDeclarations.set(providerName, declared);
 
 		if (config.oauth) {
 			registerOAuthProvider({
@@ -6298,11 +6164,13 @@ export class ModelRegistry {
 			// Persist runtime API keys so they survive #reloadStaticModels() cycles
 			this.#runtimeProviderApiKeys.set(providerName, { keyConfig: config.apiKey, fallback });
 		}
-		this.#recordRuntimeCommandConfigs(providerName, commandConfigs);
+		this.#recordRuntimeCommandConfigs(providerName, config);
+		const probeBaseUrl = endpointTypeProbeBaseUrl(providerName, config);
 		if (probeBaseUrl) {
 			this.#runtimeEndpointProbes.set(providerName, { baseUrl: probeBaseUrl, headers: config.headers, config });
-			if (detectedType === undefined) this.#detectedEndpointTypes.delete(providerName);
-			else this.#detectedEndpointTypes.set(providerName, detectedType);
+			const detected = readEndpointTypeDetection(providerName, probeBaseUrl, this.#cacheDbPath)?.type;
+			if (detected === undefined) this.#detectedEndpointTypes.delete(providerName);
+			else this.#detectedEndpointTypes.set(providerName, detected);
 		} else if (this.#runtimeEndpointProbes.delete(providerName) && !this.#configEndpointProbes.has(providerName)) {
 			this.#detectedEndpointTypes.delete(providerName);
 		}
@@ -6341,7 +6209,28 @@ export class ModelRegistry {
 			});
 		}
 
-		if (newOverlays.length > 0) {
+		if (config.models && config.models.length > 0) {
+			// Build model overlays that persist across refresh() cycles
+			const newOverlays: CustomModelOverlay[] = [];
+			for (const modelDef of config.models) {
+				const overlay = buildCustomModelOverlay(
+					providerName,
+					config.baseUrl!,
+					resolveProviderApi(config),
+					config.headers,
+					config.apiKey,
+					config.authHeader,
+					config.compat,
+					undefined,
+					config.remoteCompaction,
+					modelDef as CustomModelDefinitionLike,
+					resolveProviderEndpointType(providerName, config, this.#detectedEndpointTypes.get(providerName)),
+				);
+				if (!overlay) {
+					throw new Error(`Provider ${providerName}, model ${modelDef.id}: no "api" specified.`);
+				}
+				newOverlays.push(overlay);
+			}
 			// Store as runtime overlays so they survive #reloadStaticModels()
 			this.#runtimeModelOverlays = this.#runtimeModelOverlays.filter(m => m.provider !== providerName);
 			this.#runtimeModelOverlays.push(...newOverlays);
@@ -6790,7 +6679,10 @@ export interface ProviderDiscoveryContext {
 }
 
 /** The config's rules as one directive record, without the optional directives this build does not know. */
-function ruleDirectives(provider: string, config: ProviderConfigInput): RuleDirectives | undefined {
+export function ruleDirectives(
+	provider: string,
+	config: ProviderConfigInput,
+): Readonly<Record<string, unknown>> | undefined {
 	if (!config.optionalRules) return config.rules;
 	const directives: Record<string, unknown> = {};
 	for (const name in config.optionalRules) {

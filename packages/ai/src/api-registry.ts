@@ -68,8 +68,7 @@ export interface RegisteredCustomApi {
 
 const customApiRegistry = new Map<string, RegisteredCustomApi>();
 
-/** @throws When `api` is the name of a built-in api, which no extension may replace. */
-export function assertCustomApiName(api: string): void {
+function assertCustomApiName(api: string): void {
 	if (isBuiltinApi(api)) {
 		throw new AIError.ConfigurationError(`Cannot register custom API "${api}": built-in API names are reserved.`);
 	}

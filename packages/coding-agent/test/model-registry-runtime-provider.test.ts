@@ -1066,26 +1066,6 @@ describe("ModelRegistry runtime provider registration", () => {
 		registry.unregisterProvider(provider);
 	});
 
-	test.each<[string, ProviderConfigInput]>([
-		["an invalid optional rule", { optionalRules: { "side-turn-cache": "sometimes" } }],
-		[
-			"an optional rule no model can be priced under",
-			{ optionalRules: { "cost-patch": { "effective-rates": "2026-01-01" } } },
-		],
-		["a reserved api name", { api: "openai-completions", streamSimple }],
-	])("a takeover rejected for %s leaves the previous owner's provider in place", (_label, invalid) => {
-		const provider = "contested-provider";
-		const search = async () => ({ provider: "none" as const, sources: [] });
-		registry.registerProvider(provider, runtime({ models: [spec("m")], webSearch: search }), "ext-owner");
-
-		expect(() =>
-			registry.registerProvider(provider, runtime({ models: [spec("other")], ...invalid }), "ext-taker"),
-		).toThrow();
-		expect(getProviderModels(registry, provider).map(model => model.id)).toEqual(["m"]);
-		expect(registry.getProviderWebSearch(provider)).toBe(search);
-		registry.unregisterProvider(provider);
-	});
-
 	test("a model's own sideTurnCache and omitMaxOutputTokens beat the provider's rules", () => {
 		const provider = "model-policy-provider";
 		const policies = (target: ModelRegistry) =>
