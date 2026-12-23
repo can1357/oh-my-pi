@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Disabled credential tombstones returned by `AuthStorage.credentials.listDisabled()` now include the credential's token-free `identityKey` and honor the broker client's account-pool visibility ([#23164](https://github.com/can1357/oh-my-pi/pull/23164) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.11] - 2026-12-23
 
 ### Fixed

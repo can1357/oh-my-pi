@@ -640,15 +640,34 @@ export function actionableDisables(
 	return disabled.filter(summary => isActionableDisable(summary, activeAccounts));
 }
 
+/** Canonical identity without requiring token material; empty tokens make the resolver use the stored fields alone. */
+function storedUsageIdentityKey(identity: DisabledCredentialSummary | UsageAccountIdentity): string | null {
+	return (
+		identity.identityKey ??
+		resolveCredentialIdentityKey(identity.provider, {
+			type: "oauth",
+			access: "",
+			refresh: "",
+			expires: 0,
+			email: identity.email,
+			accountId: identity.accountId,
+			projectId: "projectId" in identity ? identity.projectId : undefined,
+			orgId: identity.orgId,
+		})
+	);
+}
+
 function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts: UsageAccountIdentity[]): boolean {
 	if (summary.type !== "oauth") return false;
 	if (/^(replaced by|deleted by user)/i.test(summary.cause)) return false;
 
-	// Do not display tombstone if there is an active account for the same provider
-	// matching the same identity (email, accountId, or org).
+	// Do not display a tombstone when an active account has the same canonical
+	// stored identity. In particular, org-scoped identity prefers email + org over
+	// legacy account ids, exactly as duplicate pruning does.
 	const summaryEmail = summary.email?.toLowerCase();
 	const summaryAccountId = summary.accountId?.toLowerCase();
 	const summaryOrgId = summary.orgId?.toLowerCase();
+	const summaryIdentityKey = storedUsageIdentityKey(summary);
 	// A managed MCP OAuth provider id names one server login, so an identity-less
 	// tombstone there is restored by any identity-less login of that provider.
 	// Elsewhere identity-less logins can coexist (e.g. two Devin browser logins)
@@ -658,6 +677,14 @@ function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts:
 
 	const matchesActive = activeAccounts.some(account => {
 		if (account.provider !== summary.provider || account.type !== "oauth") return false;
+		const accountIdentityKey = storedUsageIdentityKey(account);
+		if (summaryIdentityKey !== null && accountIdentityKey !== null) {
+			if (summaryIdentityKey === accountIdentityKey) return true;
+			// An older broker omits identityKey, so the summary's key is rebuilt from
+			// stored fields alone (without JWT claims). A mismatch against a live
+			// token-backed key is not authoritative: fall back to stored identifiers.
+			if (summary.identityKey != null) return false;
+		}
 
 		const accountEmail = account.email?.toLowerCase();
 		const accountAccountId = account.accountId?.toLowerCase();
@@ -665,9 +692,11 @@ function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts:
 
 		if (anonymousRestorable && !accountEmail && !accountAccountId && !accountOrgId) return true;
 
-		// If email or accountId match, it's the same identity
-		if (summaryEmail && accountEmail && summaryEmail === accountEmail) return true;
+		// Conflicting stored identifiers are different credentials, not a restored row.
+		if (summaryAccountId && accountAccountId && summaryAccountId !== accountAccountId) return false;
+		if (summaryOrgId && accountOrgId && summaryOrgId !== accountOrgId) return false;
 		if (summaryAccountId && accountAccountId && summaryAccountId === accountAccountId) return true;
+		if (summaryEmail && accountEmail) return summaryEmail === accountEmail;
 
 		// Fallback: if orgId matches and neither email nor accountId contradicts
 		if (summaryOrgId && accountOrgId && summaryOrgId === accountOrgId) return true;
@@ -1300,9 +1329,14 @@ function maskIdentity(redaction: Map<string, string>, value: string | undefined)
 	return value === undefined ? undefined : (redaction.get(value) ?? value);
 }
 
-function redactUsageAccountForJson<T extends UsageAccountIdentity>(account: T, redaction: Map<string, string>): T {
+function usageAccountForJson<T extends UsageAccountIdentity>(
+	account: T,
+	redaction?: Map<string, string>,
+): Omit<T, "identityKey"> {
+	const { identityKey: _identityKey, ...rest } = account;
+	if (!redaction) return rest;
 	return {
-		...account,
+		...rest,
 		email: maskIdentity(redaction, account.email),
 		accountId: maskIdentity(redaction, account.accountId),
 		projectId: maskIdentity(redaction, account.projectId),
@@ -1416,37 +1450,107 @@ async function resolveBrokerClient(): Promise<AuthBrokerClient | undefined> {
 	return config ? new AuthBrokerClient({ url: config.url, token: config.token }) : undefined;
 }
 
-/** One OAuth account as `omp usage accounts` lists it. */
-interface OAuthIdentityKeyRow {
+/** One stored credential as `omp usage accounts` lists it. Identity and state only; tokens never leave the store. */
+interface UsageAccountRow {
 	provider: string;
-	/** `null` when the credential carries no account identity, so no pool can name it. */
+	/** Stored credential row id (the id `/logout` and `usage reset` take). */
+	credentialId: number;
+	type: "oauth" | "api_key";
+	/** `null` when the credential carries no account identity (an API key or an identity-less OAuth login). */
 	identityKey: string | null;
-	/** Organization or workspace display name, when the provider reports one. */
+	email?: string;
+	accountId?: string;
+	projectId?: string;
+	enterpriseUrl?: string;
+	orgId?: string;
 	orgName?: string;
+	/** Present on a disabled tombstone: a controlled reason code (never raw provider diagnostics) and when the row was disabled. */
+	disabled?: { cause: DisabledCauseCode; atMs?: number };
+	/** Epoch ms the latest active block lifts, while the credential is blocked. */
+	blockedUntilMs?: number;
 }
 
-/**
- * Every OAuth account this process sees (after any broker account pool), with
- * the identity key that `task.agentAccountPools`, `sessions.restrict`, and
- * broker account pools match. Only the provider, the key, and the
- * organization's display name leave each credential; tokens never do.
- */
-function collectOAuthIdentityKeys(authStorage: AuthStorage, provider: string | undefined): OAuthIdentityKeyRow[] {
-	const rows: OAuthIdentityKeyRow[] = [];
-	for (const { provider: rowProvider, credential } of authStorage.credentials.list(provider)) {
-		if (credential.type !== "oauth") continue;
-		const identityKey = resolveCredentialIdentityKey(rowProvider, credential);
-		rows.push(
-			credential.orgName
-				? { provider: rowProvider, identityKey, orgName: credential.orgName }
-				: { provider: rowProvider, identityKey },
-		);
+type DisabledCauseCode = "oauth_refresh_failed" | "oauth_token_invalidated" | "duplicate_credential" | "disabled";
+
+/** Controlled reason code for a disabled tombstone; raw provider diagnostics may echo credential material. */
+function disabledCauseCode(cause: string): DisabledCauseCode {
+	const normalized = cause.trim().toLowerCase();
+	if (normalized.startsWith("oauth refresh failed")) return "oauth_refresh_failed";
+	if (normalized.startsWith("upstream reported invalidated oauth token")) return "oauth_token_invalidated";
+	if (normalized.startsWith("deduplicated duplicate credential")) return "duplicate_credential";
+	return "disabled";
+}
+
+/** Active stored credentials this process sees, with their token-free identity fields. */
+function collectLiveUsageAccounts(authStorage: AuthStorage, provider: string | undefined): UsageAccountRow[] {
+	const rows: UsageAccountRow[] = [];
+	for (const { id, provider: rowProvider, credential } of authStorage.credentials.list(provider)) {
+		const row: UsageAccountRow = {
+			provider: rowProvider,
+			credentialId: id,
+			type: credential.type,
+			identityKey: resolveCredentialIdentityKey(rowProvider, credential),
+		};
+		if (credential.type === "oauth") {
+			if (credential.email) row.email = credential.email;
+			if (credential.accountId) row.accountId = credential.accountId;
+			if (credential.projectId) row.projectId = credential.projectId;
+			if (credential.enterpriseUrl) row.enterpriseUrl = credential.enterpriseUrl;
+			if (credential.orgId) row.orgId = credential.orgId;
+			if (credential.orgName) row.orgName = credential.orgName;
+		}
+		rows.push(row);
 	}
 	return rows;
 }
 
-/** Render {@link collectOAuthIdentityKeys} rows grouped under their provider, one key per line. */
-function formatOAuthIdentityKeys(rows: readonly OAuthIdentityKeyRow[]): string {
+/** Add the latest active block lift per live account; only the JSON inventory reports blocks. */
+function annotateBlockedUntil(authStorage: AuthStorage, rows: UsageAccountRow[]): void {
+	const blockedUntil = new Map<number, number>();
+	for (const block of authStorage.blocks.list(rows.map(row => row.credentialId))) {
+		const current = blockedUntil.get(block.credentialId);
+		if (current === undefined || block.blockedUntilMs > current) {
+			blockedUntil.set(block.credentialId, block.blockedUntilMs);
+		}
+	}
+	for (const row of rows) {
+		const until = blockedUntil.get(row.credentialId);
+		if (until !== undefined) row.blockedUntilMs = until;
+	}
+}
+
+/** Every stored credential this process sees: live rows with block state plus actionable disabled tombstones. */
+async function collectUsageInventory(
+	authStorage: AuthStorage,
+	provider: string | undefined,
+): Promise<UsageAccountRow[]> {
+	const rows = collectLiveUsageAccounts(authStorage, provider);
+	annotateBlockedUntil(authStorage, rows);
+	// An old broker maps its 404 to []; unexpected read failures must fail the
+	// inventory instead of silently presenting it as complete.
+	const disabled = await authStorage.credentials.listDisabled(provider);
+	for (const summary of actionableDisables(disabled, rows)) {
+		const row: UsageAccountRow = {
+			provider: summary.provider,
+			credentialId: summary.id,
+			type: summary.type,
+			identityKey: summary.identityKey ?? null,
+			disabled: {
+				cause: disabledCauseCode(summary.cause),
+				...(summary.disabledAtMs !== undefined ? { atMs: summary.disabledAtMs } : {}),
+			},
+		};
+		if (summary.email) row.email = summary.email;
+		if (summary.accountId) row.accountId = summary.accountId;
+		if (summary.orgId) row.orgId = summary.orgId;
+		if (summary.orgName) row.orgName = summary.orgName;
+		rows.push(row);
+	}
+	return rows;
+}
+
+/** Render {@link collectLiveUsageAccounts} OAuth rows grouped under their provider, one key per line. */
+function formatOAuthIdentityKeys(rows: readonly UsageAccountRow[]): string {
 	const width = Math.max(...rows.map(row => row.identityKey?.length ?? 0));
 	const lines: string[] = [];
 	let provider: string | undefined;
@@ -1759,12 +1863,15 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			} catch {
 				// Stale identities beat no output.
 			}
-			const rows = collectOAuthIdentityKeys(authStorage, cmd.provider?.toLowerCase());
 			if (cmd.json) {
+				const rows = await collectUsageInventory(authStorage, cmd.provider?.toLowerCase());
 				process.stdout.write(`${JSON.stringify({ accounts: rows }, null, 2)}\n`);
 				return;
 			}
-			if (rows.length === 0) {
+			// Text lists only live OAuth keys, so it never waits on tombstone or block reads.
+			const rows = collectLiveUsageAccounts(authStorage, cmd.provider?.toLowerCase());
+			const oauthRows = rows.filter(row => row.type === "oauth");
+			if (oauthRows.length === 0) {
 				const scope = cmd.provider ? ` for provider "${cmd.provider}"` : "";
 				process.stderr.write(
 					chalk.yellow(`No OAuth accounts found${scope}. Run \`omp\` and use /login to add accounts.\n`),
@@ -1772,7 +1879,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				process.exitCode = 1;
 				return;
 			}
-			process.stdout.write(`${formatOAuthIdentityKeys(rows)}\n`);
+			process.stdout.write(`${formatOAuthIdentityKeys(oauthRows)}\n`);
 			return;
 		}
 		if (cmd.action === "reset") {
@@ -1903,10 +2010,11 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				policyOptions,
 			);
 			let trimmed = annotated.reports.map(({ raw: _raw, ...rest }) => rest);
-			let unreportedAccounts = annotated.accountsWithoutUsage;
+			const unreportedAccounts = annotated.accountsWithoutUsage.map(account =>
+				usageAccountForJson(account, redaction),
+			);
 			if (redaction) {
 				trimmed = trimmed.map(report => redactReportForJson(report, redaction));
-				unreportedAccounts = unreportedAccounts.map(account => redactUsageAccountForJson(account, redaction));
 			}
 			const capacity: Record<string, ProviderWindowStat[]> = {};
 			for (const report of filteredReports) {
@@ -1916,13 +2024,17 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			}
 			let disabledForJson = disabled;
 			if (redaction) {
-				disabledForJson = disabledForJson.map(summary => ({
-					...summary,
-					email: maskIdentity(redaction, summary.email),
-					accountId: maskIdentity(redaction, summary.accountId),
-					orgId: maskIdentity(redaction, summary.orgId),
-					orgName: maskIdentity(redaction, summary.orgName),
-				}));
+				disabledForJson = disabledForJson.map(summary => {
+					// The identity key embeds the masked identity fields, so omit it from the redacted view.
+					const { identityKey: _identityKey, ...rest } = summary;
+					return {
+						...rest,
+						email: maskIdentity(redaction, summary.email),
+						accountId: maskIdentity(redaction, summary.accountId),
+						orgId: maskIdentity(redaction, summary.orgId),
+						orgName: maskIdentity(redaction, summary.orgName),
+					};
+				});
 			}
 			const payload = {
 				generatedAt: nowMs,
@@ -1933,9 +2045,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				orgPolicyRejectedAccounts:
 					orgPolicyRejectedAccounts.length === 0
 						? undefined
-						: redaction
-							? orgPolicyRejectedAccounts.map(account => redactUsageAccountForJson(account, redaction))
-							: orgPolicyRejectedAccounts,
+						: orgPolicyRejectedAccounts.map(account => usageAccountForJson(account, redaction)),
 			};
 			process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
 			return;

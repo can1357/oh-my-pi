@@ -10,8 +10,15 @@ import {
 	type UsageResetCredit,
 	type UsageScope,
 } from "@oh-my-pi/pi-ai";
-import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
+import {
+	type AuthBrokerAccountPool,
+	AuthBrokerClient,
+	type AuthBrokerProviderPool,
+	RemoteAuthCredentialStore,
+	startAuthBroker,
+} from "@oh-my-pi/pi-ai/auth-broker";
 import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
+import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { __resetDirsFromEnvForTests, logger, setAgentDir, TempDir, withFileLock } from "@oh-my-pi/pi-utils";
 import {
@@ -32,6 +39,7 @@ import { claimResetExpiryNotice } from "@oh-my-pi/pi-coding-agent/session/reset-
 import { resetLockPath } from "@oh-my-pi/pi-coding-agent/session/reset-fence";
 import { formatUsageResetWindow } from "@oh-my-pi/pi-coding-agent/session/usage-display";
 import {
+	collectStoredAccounts,
 	collectUnreportedAccounts,
 	type UsageAccountIdentity,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-accounts";
@@ -722,6 +730,23 @@ describe("formatUsageBreakdown", () => {
 			tombstone(id, "oauth refresh failed: Refresh token expired", { email }),
 		);
 		expect(actionableDisables([revived, dead], active)).toEqual([dead]);
+		// Same email in different Anthropic organizations are sibling workspaces, not one restored login.
+		const [personalWorkspace, teamWorkspace] = [
+			tombstone(3, "oauth refresh failed: Refresh token expired", {
+				email: "shared@example.test",
+				orgId: "org-personal",
+			}),
+			tombstone(4, "oauth refresh failed: Refresh token expired", {
+				email: "shared@example.test",
+				orgId: "org-team",
+			}),
+		];
+		expect(
+			actionableDisables(
+				[personalWorkspace, teamWorkspace],
+				[{ provider: "anthropic", type: "oauth", email: "shared@example.test", orgId: "org-team" }],
+			),
+		).toEqual([personalWorkspace]);
 		const provider = "mcp_oauth:profile:default:https://mcp.cloudflare.com/mcp";
 		const disabled = [tombstone(10, "oauth refresh failed: MCP OAuth refresh failed: 400", { provider })];
 		// The MCP provider has no usage endpoint, so only the full stored set can restore the tombstone.
@@ -732,6 +757,83 @@ describe("formatUsageBreakdown", () => {
 		// Outside managed MCP ids, a sibling identity-less Devin login is not a re-login of the failed one.
 		const devinDisabled = disabled.map(summary => ({ ...summary, provider: "devin" }));
 		expect(actionableDisables(devinDisabled, [{ provider: "devin", type: "oauth" }])).toEqual(devinDisabled);
+	});
+
+	it("suppresses legacy duplicate tombstones by canonical org-scoped identity", () => {
+		for (const provider of ["anthropic", "openai-codex"]) {
+			const duplicate = tombstone(5, "deduplicated duplicate credential", {
+				provider,
+				email: "shared@example.test",
+				accountId: "legacy-account",
+				orgId: "org-team",
+			});
+			const active: UsageAccountIdentity[] = [
+				{
+					provider,
+					type: "oauth",
+					email: "shared@example.test",
+					accountId: "replacement-account",
+					orgId: "org-team",
+				},
+			];
+			expect(actionableDisables([duplicate], active)).toEqual([]);
+		}
+	});
+
+	it("suppresses a JWT-backed duplicate using the live snapshot identity", async () => {
+		const header = Buffer.from('{"alg":"none","typ":"JWT"}').toString("base64url");
+		const payload = Buffer.from(
+			JSON.stringify({ "https://api.openai.com/profile": { email: "jwt@example.test" } }),
+		).toString("base64url");
+		const access = `${header}.${payload}.sig`;
+		const authStorage = memoryAuthStorage();
+		try {
+			await authStorage.credentials.set("openai-codex", oauth(access, { accountId: "shared-account" }));
+			const active = collectStoredAccounts(authStorage);
+			const duplicate = tombstone(6, "deduplicated duplicate credential", {
+				provider: "openai-codex",
+				identityKey: "email:jwt@example.test",
+				accountId: "shared-account",
+			});
+			expect(actionableDisables([duplicate], active)).toEqual([]);
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("suppresses an older-broker tombstone by stored accountId when JWT-only email keys differ", async () => {
+		const header = Buffer.from('{"alg":"none","typ":"JWT"}').toString("base64url");
+		const payload = Buffer.from(
+			JSON.stringify({ "https://api.openai.com/profile": { email: "jwt@example.test" } }),
+		).toString("base64url");
+		const access = `${header}.${payload}.sig`;
+		const authStorage = memoryAuthStorage();
+		try {
+			await authStorage.credentials.set("openai-codex", oauth(access, { accountId: "shared-account" }));
+			const active = collectStoredAccounts(authStorage);
+			expect(active[0]?.identityKey).toBe("email:jwt@example.test");
+			// Older brokers omit identityKey; without the JWT the tombstone rebuilds as account:shared-account.
+			const restored = tombstone(7, "oauth refresh failed: Refresh token expired", {
+				provider: "openai-codex",
+				accountId: "shared-account",
+			});
+			const sibling = tombstone(8, "oauth refresh failed: Refresh token expired", {
+				provider: "openai-codex",
+				accountId: "other-account",
+			});
+			// An explicit broker identityKey stays authoritative even if stored identifiers overlap.
+			const authoritativeMismatch = tombstone(9, "oauth refresh failed: Refresh token expired", {
+				provider: "openai-codex",
+				identityKey: "email:other@example.test",
+				accountId: "shared-account",
+			});
+			expect(actionableDisables([restored, sibling, authoritativeMismatch], active)).toEqual([
+				sibling,
+				authoritativeMismatch,
+			]);
+		} finally {
+			authStorage.close();
+		}
 	});
 
 	it("renders a tombstone-only provider section even when no active credential remains", () => {
@@ -1127,28 +1229,302 @@ describe("omp usage accounts", () => {
 		vi.spyOn(authStorage, "close").mockImplementation(() => {});
 
 		try {
-			type Listed = { provider: string; identityKey: string; orgName?: string };
+			type Listed = {
+				provider: string;
+				credentialId: number;
+				type: "oauth" | "api_key";
+				identityKey: string | null;
+				email?: string;
+				accountId?: string;
+				orgId?: string;
+				orgName?: string;
+			};
+			const stored = authStorage.credentials.list();
+			const storedId = (provider: string, index: number) => {
+				const row = stored.filter(entry => entry.provider === provider)[index];
+				if (!row) throw new Error(`Expected stored ${provider} credential #${index}`);
+				return row.id;
+			};
 			const { accounts } = await runUsageJson<{ accounts: Listed[] }>({ action: "accounts" });
 			expect(accounts).toEqual([
-				{ provider: "anthropic", identityKey: "email:dev@example.com|org:org-team", orgName: "Team" },
-				{ provider: "anthropic", identityKey: "email:dev@example.com|org:org-personal" },
-				{ provider: "openai-codex", identityKey: "account:acct-codex" },
+				{
+					provider: "anthropic",
+					credentialId: storedId("anthropic", 0),
+					type: "oauth",
+					identityKey: "email:dev@example.com|org:org-team",
+					email: "dev@example.com",
+					orgId: "org-team",
+					orgName: "Team",
+				},
+				{
+					provider: "anthropic",
+					credentialId: storedId("anthropic", 1),
+					type: "oauth",
+					identityKey: "email:dev@example.com|org:org-personal",
+					email: "dev@example.com",
+					orgId: "org-personal",
+				},
+				{
+					provider: "anthropic",
+					credentialId: storedId("anthropic", 2),
+					type: "api_key",
+					identityKey: null,
+				},
+				{
+					provider: "openai-codex",
+					credentialId: storedId("openai-codex", 0),
+					type: "oauth",
+					identityKey: "account:acct-codex",
+					accountId: "acct-codex",
+				},
 			]);
 			// Each listed key, used as a pool, routes a session to exactly that account.
 			for (const [index, account] of accounts.entries()) {
+				if (account.identityKey === null) continue;
 				authStorage.sessions.restrict(account.provider, `pooled-${index}`, [account.identityKey]);
 			}
 			expect(await authStorage.keys.get("anthropic", "pooled-0")).toBe("access-team");
 			expect(await authStorage.keys.get("anthropic", "pooled-1")).toBe("access-personal");
 
-			const out = captureOutput();
+			let out = captureOutput();
 			await runUsageCommand({ action: "accounts" });
 			const text = stripVTControlCharacters(out.stdout);
-			for (const account of accounts) expect(text).toContain(account.identityKey);
+			for (const account of accounts) {
+				if (account.type === "oauth" && account.identityKey !== null) expect(text).toContain(account.identityKey);
+			}
 			expect(text).not.toMatch(/access-|refresh-|sk-stored/);
+
+			out = captureOutput();
+			await runUsageCommand({ action: "accounts", json: true });
+			expect(out.stdout).not.toMatch(/access-|refresh-|sk-stored/);
 		} finally {
 			vi.restoreAllMocks();
 			authStorage.close();
+		}
+	});
+
+	it("lists disabled tombstones and active blocks without token material", async () => {
+		const authStorage = memoryAuthStorage();
+		await authStorage.credentials.set("anthropic", [
+			oauth("access-blocked", { email: "blocked@example.com", orgId: "org-blocked" }),
+			oauth("access-dead", { email: "dead@example.com", orgId: "org-dead" }),
+		]);
+		const [blocked, dead] = authStorage.credentials.list("anthropic");
+		if (!blocked || !dead) throw new Error("Expected stored OAuth credentials");
+		authStorage.blocks.upsert({
+			credentialId: blocked.id,
+			providerKey: "anthropic:oauth",
+			blockScope: OAUTH_ORG_POLICY_BLOCK_SCOPE,
+			blockedUntilMs: Date.now() + HOUR,
+		});
+		const latestUntilMs = Date.now() + 2 * HOUR;
+		authStorage.blocks.upsert({
+			credentialId: blocked.id,
+			providerKey: "anthropic:oauth",
+			blockScope: "tier:fable",
+			blockedUntilMs: latestUntilMs,
+		});
+		const leakedRefresh = "refresh-dead-token-123";
+		await authStorage.credentials.disable(
+			dead.id,
+			`oauth refresh failed: upstream echoed {"error":"invalid_grant","refresh":"${leakedRefresh}"}`,
+		);
+		useUsageEnv(authStorage);
+		vi.spyOn(authStorage, "close").mockImplementation(() => {});
+
+		try {
+			const out = captureOutput();
+			await runUsageCommand({ action: "accounts", json: true });
+			const payload = JSON.parse(out.stdout) as {
+				accounts: Array<{
+					provider: string;
+					credentialId: number;
+					type: string;
+					identityKey: string | null;
+					email?: string;
+					orgId?: string;
+					disabled?: { cause: string; atMs?: number };
+					blockedUntilMs?: number;
+				}>;
+			};
+			expect(payload.accounts).toEqual([
+				{
+					provider: "anthropic",
+					credentialId: blocked.id,
+					type: "oauth",
+					identityKey: "email:blocked@example.com|org:org-blocked",
+					email: "blocked@example.com",
+					orgId: "org-blocked",
+					blockedUntilMs: latestUntilMs,
+				},
+				{
+					provider: "anthropic",
+					credentialId: dead.id,
+					type: "oauth",
+					identityKey: "email:dead@example.com|org:org-dead",
+					email: "dead@example.com",
+					orgId: "org-dead",
+					disabled: { cause: "oauth_refresh_failed", atMs: expect.any(Number) },
+				},
+			]);
+			expect(out.stdout).not.toMatch(/access-|refresh-/);
+			expect(out.stdout).not.toContain(leakedRefresh);
+			expect(out.stdout).not.toMatch(/invalid_grant|upstream echoed/);
+		} finally {
+			vi.restoreAllMocks();
+			authStorage.close();
+		}
+	});
+
+	it("lists a disabled workspace beside a live sibling with the same email", async () => {
+		const authStorage = memoryAuthStorage();
+		await authStorage.credentials.set("anthropic", [
+			oauth("access-team", { email: "shared@example.test", orgId: "org-team", orgName: "Team" }),
+			oauth("access-personal", { email: "shared@example.test", orgId: "org-personal", orgName: "Personal" }),
+		]);
+		const [team, personal] = authStorage.credentials.list("anthropic");
+		if (!team || !personal) throw new Error("Expected stored OAuth credentials");
+		await authStorage.credentials.disable(personal.id, "oauth refresh failed: invalid_grant");
+		useUsageEnv(authStorage);
+		vi.spyOn(authStorage, "close").mockImplementation(() => {});
+
+		try {
+			const { accounts } = await runUsageJson<{ accounts: unknown[] }>({ action: "accounts" });
+			expect(accounts).toEqual([
+				{
+					provider: "anthropic",
+					credentialId: team.id,
+					type: "oauth",
+					identityKey: "email:shared@example.test|org:org-team",
+					email: "shared@example.test",
+					orgId: "org-team",
+					orgName: "Team",
+				},
+				{
+					provider: "anthropic",
+					credentialId: personal.id,
+					type: "oauth",
+					identityKey: "email:shared@example.test|org:org-personal",
+					email: "shared@example.test",
+					orgId: "org-personal",
+					orgName: "Personal",
+					disabled: { cause: "oauth_refresh_failed", atMs: expect.any(Number) },
+				},
+			]);
+		} finally {
+			vi.restoreAllMocks();
+			authStorage.close();
+		}
+	});
+
+	it("keeps the text listing on the live OAuth snapshot", async () => {
+		const authStorage = memoryAuthStorage();
+		await authStorage.credentials.set(
+			"anthropic",
+			oauth("access-live", { email: "live@example.com", orgId: "org-live" }),
+		);
+		useUsageEnv(authStorage);
+		vi.spyOn(authStorage, "close").mockImplementation(() => {});
+		const listDisabled = vi.spyOn(authStorage.credentials, "listDisabled");
+		const listBlocks = vi.spyOn(authStorage.blocks, "list");
+
+		try {
+			const out = captureOutput();
+			await runUsageCommand({ action: "accounts" });
+			const text = stripVTControlCharacters(out.stdout);
+			expect(text).toContain("email:live@example.com|org:org-live");
+			expect(listDisabled).not.toHaveBeenCalled();
+			expect(listBlocks).not.toHaveBeenCalled();
+		} finally {
+			vi.restoreAllMocks();
+			authStorage.close();
+		}
+	});
+
+	it("fails JSON inventory when disabled tombstones cannot be read", async () => {
+		const authStorage = memoryAuthStorage();
+		await authStorage.credentials.set(
+			"anthropic",
+			oauth("access-live", { email: "live@example.com", orgId: "org-live" }),
+		);
+		useUsageEnv(authStorage);
+		vi.spyOn(authStorage, "close").mockImplementation(() => {});
+		vi.spyOn(authStorage.credentials, "listDisabled").mockRejectedValue(
+			new AuthBrokerError("Auth broker request failed: 500 Internal Server Error", { status: 500 }),
+		);
+
+		try {
+			process.exitCode = 0;
+			const out = captureOutput();
+			await runUsageCommand({ action: "accounts", json: true });
+			expect(out.stdout).toBe("");
+			expect(stripVTControlCharacters(out.stderr)).toContain(
+				"Auth broker request failed: 500 Internal Server Error",
+			);
+			expect(process.exitCode).toBe(1);
+		} finally {
+			process.exitCode = 0;
+			vi.restoreAllMocks();
+			authStorage.close();
+		}
+	});
+
+	it("filters disabled rows through the broker account pool", async () => {
+		const brokerStorage = memoryAuthStorage();
+		await brokerStorage.credentials.set("anthropic", [
+			oauth("access-team", { email: "shared@example.test", orgId: "org-team" }),
+			oauth("access-personal", { email: "shared@example.test", orgId: "org-personal" }),
+		]);
+		await brokerStorage.credentials.set("fireworks", oauth("access-fw", { email: "fw@example.test" }));
+		const [team, personal] = brokerStorage.credentials.list("anthropic");
+		const [fireworks] = brokerStorage.credentials.list("fireworks");
+		if (!team || !personal || !fireworks) throw new Error("Expected stored OAuth credentials");
+		for (const row of [team, personal, fireworks]) {
+			await brokerStorage.credentials.disable(row.id, "oauth refresh failed: invalid_grant");
+		}
+		const handle = startAuthBroker({
+			storage: brokerStorage,
+			bind: "127.0.0.1:0",
+			bearerTokens: ["accounts-bearer"],
+			disableRefresher: true,
+		});
+		const client = new AuthBrokerClient({ url: handle.url, token: "accounts-bearer" });
+		const initial = await client.fetchSnapshot();
+		if (initial.status !== 200) throw new Error("expected a broker snapshot");
+		const accountPool: AuthBrokerAccountPool = new Map<string, ReadonlySet<string> | AuthBrokerProviderPool>([
+			["*", { accounts: new Set<string>(), apiKeys: false }],
+			["anthropic", new Set(["email:shared@example.test|org:org-team"])],
+		]);
+		const remote = new RemoteAuthCredentialStore({
+			client,
+			initialSnapshot: initial.snapshot,
+			streamSnapshots: false,
+			accountPool,
+		});
+		const clientStorage = new AuthStorage(remote);
+		try {
+			await clientStorage.credentials.reload();
+			useUsageEnv(clientStorage);
+			vi.spyOn(clientStorage, "close").mockImplementation(() => {});
+			const out = captureOutput();
+			await runUsageCommand({ action: "accounts", json: true });
+			const payload = JSON.parse(out.stdout) as { accounts: unknown[] };
+			expect(payload.accounts).toEqual([
+				{
+					provider: "anthropic",
+					credentialId: team.id,
+					type: "oauth",
+					identityKey: "email:shared@example.test|org:org-team",
+					email: "shared@example.test",
+					orgId: "org-team",
+					disabled: { cause: "oauth_refresh_failed", atMs: expect.any(Number) },
+				},
+			]);
+		} finally {
+			vi.restoreAllMocks();
+			clientStorage.close();
+			await handle.close();
+			brokerStorage.close();
 		}
 	});
 });
@@ -1274,6 +1650,27 @@ describe("omp usage account policy", () => {
 			expect(text).toContain("no usage data");
 			expect(text).toContain(`${redact ? "sh* · Re*" : `${email} · ${orgName}`} — rejected by org policy`);
 		}
+	});
+
+	it("omits disabled tombstone identity keys from omp usage --json --redact", async () => {
+		const notFound = fakeFetch(async () => new Response("not found", { status: 404 }));
+		const authStorage = memoryAuthStorage({ usageFetch: notFound });
+		await authStorage.credentials.set(
+			"anthropic",
+			oauth("access-dead", { email: "dead@example.test", orgId: "org-dead", orgName: "Dead Org" }),
+		);
+		const [dead] = authStorage.credentials.list("anthropic");
+		if (!dead) throw new Error("Expected stored OAuth credential");
+		await authStorage.credentials.disable(dead.id, "oauth refresh failed: invalid_grant");
+		useUsageEnv(authStorage);
+		const out = captureOutput();
+
+		await runUsageCommand({ json: true, redact: true, noExtensions: true });
+
+		const payload = JSON.parse(out.stdout) as { disabledCredentials: Array<Record<string, unknown>> };
+		expect(payload.disabledCredentials).toHaveLength(1);
+		expect(payload.disabledCredentials[0]).not.toHaveProperty("identityKey");
+		expect(out.stdout).not.toMatch(/dead@example\.test|org-dead|Dead Org|email:dead/);
 	});
 });
 

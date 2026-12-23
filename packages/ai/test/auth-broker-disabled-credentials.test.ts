@@ -1,13 +1,17 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
 	AuthStorage,
 	type OAuthCredential,
 	registerOAuthProvider,
+	resolveCredentialIdentityKey,
 	SqliteAuthCredentialStore,
 	unregisterOAuthProviders,
 } from "@oh-my-pi/pi-ai";
 import {
+	type AuthBrokerAccountPool,
 	AuthBrokerClient,
+	type AuthBrokerProviderPool,
 	type AuthBrokerServerHandle,
 	RemoteAuthCredentialStore,
 	startAuthBroker,
@@ -45,12 +49,13 @@ describe("disabled credential tombstones", () => {
 	}
 
 	/** A remote client of a broker serving `storage`. */
-	async function connectClient(): Promise<AuthStorage> {
+	async function connectClient(accountPool?: AuthBrokerAccountPool): Promise<AuthStorage> {
 		handle = startAuthBroker({ storage, bind: "127.0.0.1:0", bearerTokens: [TOKEN], disableRefresher: true });
 		clientStorage = new AuthStorage(
 			new RemoteAuthCredentialStore({
 				client: new AuthBrokerClient({ url: handle.url, token: TOKEN }),
 				streamSnapshots: false,
+				...(accountPool ? { accountPool } : {}),
 			}),
 		);
 		await clientStorage.credentials.reload();
@@ -97,6 +102,73 @@ describe("disabled credential tombstones", () => {
 		expect(remote).toEqual([tombstone]);
 		// Tombstones are display-only: no token bytes may leak through them.
 		expect(JSON.stringify([local, remote])).not.toMatch(/access-dead|refresh-dead/);
+	});
+
+	test("recomputes a persisted pre-org tombstone key from its readable credential", async () => {
+		const id = await saveDisabled("anthropic", { ...mintOAuth("user@example.test"), orgId: "org-team" });
+		const db = new Database(temp.join("agent.db"));
+		try {
+			db.run("UPDATE auth_credentials SET identity_key = ? WHERE id = ?", ["email:user@example.test", id]);
+		} finally {
+			db.close();
+		}
+
+		const [summary] = await store.listDisabledCredentials("anthropic");
+		expect(summary?.identityKey).toBe("email:user@example.test|org:org-team");
+	});
+
+	test("account pool filters disabled tombstones by provider and stored OAuth identity", async () => {
+		const team = { ...mintOAuth("shared@example.test", "team"), orgId: "org-team" };
+		const personal = { ...mintOAuth("shared@example.test", "personal"), orgId: "org-personal" };
+		const teamKey = resolveCredentialIdentityKey("anthropic", team);
+		if (!teamKey) throw new Error("Expected an org-scoped identity key");
+		const teamId = await saveDisabled("anthropic", team);
+		await saveDisabled("anthropic", personal);
+		await saveDisabled("fireworks", mintOAuth("fireworks@example.test"));
+		const accountPool: AuthBrokerAccountPool = new Map<string, ReadonlySet<string> | AuthBrokerProviderPool>([
+			["*", { accounts: new Set<string>(), apiKeys: false }],
+			["anthropic", new Set([teamKey])],
+		]);
+		const remote = await connectClient(accountPool);
+		expect((await remote.credentials.listDisabled()).map(summary => summary.id)).toEqual([teamId]);
+		expect(await remote.credentials.listDisabled("fireworks")).toEqual([]);
+	});
+
+	test("restricted account pool hides tombstones from a broker without identityKey", async () => {
+		const fetchImpl: typeof fetch = Object.assign(
+			async (input: string | URL | Request) => {
+				if (new URL(String(input)).pathname === "/v1/credentials/disabled") {
+					return Response.json({
+						generatedAt: 1,
+						disabled: [
+							{
+								id: 1,
+								provider: "anthropic",
+								type: "oauth",
+								email: "old@example.test",
+								cause: "oauth refresh failed",
+							},
+						],
+					});
+				}
+				return new Response("not found", { status: 404 });
+			},
+			{ preconnect: fetch.preconnect },
+		);
+		const client = new AuthBrokerClient({ url: "http://broker.invalid", token: "unused", fetchImpl });
+		const restricted = new RemoteAuthCredentialStore({
+			client,
+			streamSnapshots: false,
+			accountPool: new Map([["anthropic", new Set(["email:old@example.test"])]]),
+		});
+		const open = new RemoteAuthCredentialStore({ client, streamSnapshots: false });
+		try {
+			expect(await open.listDisabledCredentials()).toHaveLength(1);
+			expect(await restricted.listDisabledCredentials()).toEqual([]);
+		} finally {
+			restricted.close();
+			open.close();
+		}
 	});
 
 	test("sqlite disable returns false for missing or already-disabled rows without overwriting the tombstone", async () => {

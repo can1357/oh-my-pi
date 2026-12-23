@@ -4,6 +4,8 @@ import type { AuthStorage, UsageReport } from "@oh-my-pi/pi-ai";
 export interface UsageAccountIdentity {
 	provider: string;
 	type: "api_key" | "oauth";
+	/** Token-free identity key when the caller has one (e.g. inventory rows). */
+	identityKey?: string | null;
 	email?: string;
 	accountId?: string;
 	projectId?: string;
@@ -29,11 +31,12 @@ export function usageAuthRejectedHint(account: UsageAccountIdentity): string | u
 
 /** Flatten every stored credential (OAuth and API key) into identity rows for unreported-account detection. */
 export function collectStoredAccounts(authStorage: AuthStorage): UsageAccountIdentity[] {
-	return authStorage.credentials.snapshot().credentials.map(({ provider, id, credential }) => {
+	return authStorage.credentials.snapshot().credentials.map(({ provider, id, credential, identityKey }) => {
 		const usageAuthRejected = authStorage.usage.authRejection(provider, id);
 		return {
 			provider,
 			type: credential.type,
+			identityKey,
 			...(credential.type === "oauth" && {
 				email: credential.email,
 				accountId: credential.accountId,
