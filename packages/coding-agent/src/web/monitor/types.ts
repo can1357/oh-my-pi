@@ -75,7 +75,7 @@ export interface MonitorBackend {
 	create(spec: MonitorCreateSpec, ctx: MonitorRequestContext): Promise<MonitorSummary>;
 	list(ctx: MonitorRequestContext, page: MonitorPageOptions): Promise<MonitorPage<MonitorSummary>>;
 	events(id: string, ctx: MonitorRequestContext, page: MonitorPageOptions): Promise<MonitorPage<MonitorEvent>>;
-	/** Stops the monitor for good so it no longer bills. */
+	/** Stops the monitor for good so it no longer bills; rejects unless the response confirms it. */
 	delete(id: string, ctx: MonitorRequestContext): Promise<void>;
 }
 
@@ -106,7 +106,7 @@ function errorDetail(payload: unknown): string | undefined {
 	return undefined;
 }
 
-/** Sends one JSON request and returns the parsed body; any non-2xx status throws {@link MonitorApiError}. */
+/** Sends one JSON request and returns the parsed body; a non-2xx status or a body that is not JSON throws {@link MonitorApiError}. */
 export async function monitorRequest(
 	provider: MonitorProvider,
 	ctx: MonitorRequestContext,
@@ -125,9 +125,17 @@ export async function monitorRequest(
 	const text = await response.text();
 	let payload: unknown;
 	try {
-		payload = text.trim() ? JSON.parse(text) : undefined;
-	} catch {
-		payload = undefined;
+		payload = JSON.parse(text);
+	} catch (err) {
+		// None of the monitor endpoints documents an empty or non-JSON success.
+		if (response.ok) {
+			const detail = err instanceof Error ? err.message : String(err);
+			throw new MonitorApiError(
+				provider,
+				`${provider} monitor API returned invalid JSON (${response.status}): ${detail}`,
+				response.status,
+			);
+		}
 	}
 	if (!response.ok) {
 		const detail = errorDetail(payload) ?? (text.trim().slice(0, 500) || response.statusText);
@@ -138,6 +146,25 @@ export async function monitorRequest(
 		);
 	}
 	return payload;
+}
+
+/** The records under `key` of a list response. A response without that array is an error, not an empty list. */
+export function listRecords(provider: MonitorProvider, payload: unknown, key: string): Record<string, unknown>[] {
+	const value = asRecord(payload)?.[key];
+	if (!Array.isArray(value)) {
+		const detail = errorDetail(payload) ?? `response has no \`${key}\` list`;
+		throw new MonitorApiError(provider, `${provider} monitor API error: ${detail}`);
+	}
+	return records(value);
+}
+
+/** Error for a delete whose response does not confirm it. */
+export function unconfirmedDelete(provider: MonitorProvider, id: string, payload: unknown): MonitorApiError {
+	const detail = errorDetail(payload);
+	return new MonitorApiError(
+		provider,
+		`${provider} did not confirm deleting monitor ${id}; it may still run and bill${detail ? `: ${detail}` : "."}`,
+	);
 }
 
 export function str(value: unknown): string | undefined {

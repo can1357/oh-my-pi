@@ -6,6 +6,7 @@
 import { asRecord } from "@oh-my-pi/pi-utils";
 import { resolveFirecrawlUrl } from "../firecrawl";
 import {
+	listRecords,
 	type MonitorBackend,
 	type MonitorEvent,
 	MonitorApiError,
@@ -16,6 +17,7 @@ import {
 	monitorRequest,
 	records,
 	str,
+	unconfirmedDelete,
 } from "./types";
 
 const DIFF_CHARS_PER_PAGE = 1_200;
@@ -83,6 +85,13 @@ function toSummary(value: unknown): MonitorSummary {
 	};
 }
 
+/** Firecrawl pages by offset; anything else is a cursor from another provider. */
+function pageOffset(cursor: string | undefined): number {
+	if (!cursor) return 0;
+	if (!/^\d+$/.test(cursor)) throw new MonitorApiError("firecrawl", `Invalid Firecrawl cursor "${cursor}".`);
+	return Number(cursor);
+}
+
 /** Page statuses other than `same` that the check summary counts, in report order. */
 function changeCounts(summary: Record<string, unknown> | null): { status: string; count: number }[] {
 	const counts: { status: string; count: number }[] = [];
@@ -143,6 +152,12 @@ export const firecrawlMonitorBackend: MonitorBackend = {
 		if (!urls.length && !spec.query) {
 			throw new MonitorApiError("firecrawl", "Firecrawl monitors need `urls` to diff or a `query` to search.");
 		}
+		if (urls.length && spec.query && spec.goal) {
+			throw new MonitorApiError(
+				"firecrawl",
+				"With `urls`, `query` only serves as the goal; pass `query` or `goal`, not both.",
+			);
+		}
 		const goal = spec.goal ?? spec.query;
 		const target = urls.length
 			? { type: "scrape", urls }
@@ -161,23 +176,23 @@ export const firecrawlMonitorBackend: MonitorBackend = {
 	},
 
 	async list(ctx, page) {
-		const offset = Number.parseInt(page.cursor ?? "0", 10) || 0;
+		const offset = pageOffset(page.cursor);
 		const url = new URL(resolveFirecrawlUrl("/monitor"));
 		url.searchParams.set("limit", String(page.limit));
 		url.searchParams.set("offset", String(offset));
 		const payload = asRecord(await monitorRequest("firecrawl", ctx, "GET", url.toString(), headers(ctx)));
-		const items = records(payload?.data).map(toSummary);
+		const items = listRecords("firecrawl", payload, "data").map(toSummary);
 		return { items, nextCursor: items.length === page.limit ? String(offset + page.limit) : undefined };
 	},
 
 	async events(id, ctx, page) {
-		const offset = Number.parseInt(page.cursor ?? "0", 10) || 0;
+		const offset = pageOffset(page.cursor);
 		const base = resolveFirecrawlUrl(`/monitor/${encodeURIComponent(id)}/checks`);
 		const url = new URL(base);
 		url.searchParams.set("limit", String(page.limit));
 		url.searchParams.set("offset", String(offset));
 		const payload = asRecord(await monitorRequest("firecrawl", ctx, "GET", url.toString(), headers(ctx)));
-		const checks = records(payload?.data);
+		const checks = listRecords("firecrawl", payload, "data");
 		const items: MonitorEvent[] = [];
 		let diffBudget = MAX_DIFF_CHARS_TOTAL;
 		let stopLoading = false;
@@ -237,12 +252,13 @@ export const firecrawlMonitorBackend: MonitorBackend = {
 	},
 
 	async delete(id, ctx) {
-		await monitorRequest(
+		const payload = await monitorRequest(
 			"firecrawl",
 			ctx,
 			"DELETE",
 			resolveFirecrawlUrl(`/monitor/${encodeURIComponent(id)}`),
 			headers(ctx),
 		);
+		if (asRecord(payload)?.success !== true) throw unconfirmedDelete("firecrawl", id, payload);
 	},
 };

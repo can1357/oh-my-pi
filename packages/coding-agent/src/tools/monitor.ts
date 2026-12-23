@@ -30,7 +30,7 @@ export const monitorSchema = type({
 	"frequency?": type("string").describe("create: check interval <n>h|d|w, 1h-30d (default 1d)"),
 	"webhook_url?": type("string").describe("create: optional public HTTPS push target (required by exa)"),
 	"limit?": type("number").describe("max items (list default 20, events default 10, max 50)"),
-	"cursor?": type("string").describe("next-page token from a previous list/events result"),
+	"cursor?": type("string").describe("next-page token from a previous list/events result (list: with provider)"),
 });
 
 export type MonitorToolInput = typeof monitorSchema.infer;
@@ -119,15 +119,20 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 
 		switch (params.op) {
 			case "create": {
+				const goal = params.goal?.trim() || undefined;
+				const needsFirecrawl = Boolean(params.urls?.length || goal);
 				const candidates: MonitorProvider[] = params.provider
 					? [params.provider]
-					: params.urls?.length
+					: needsFirecrawl
 						? ["firecrawl"]
 						: ["parallel", "firecrawl", ...(params.webhook_url ? (["exa"] as const) : [])];
 				const provider = candidates.find(candidate => keys[candidate]);
 				if (!provider) {
+					if (needsFirecrawl && !params.provider) {
+						throw new ToolError("`urls` and `goal` need Firecrawl, and no Firecrawl API key is configured.");
+					}
 					throw new ToolError(
-						keys.exa && !params.provider && !params.urls?.length
+						keys.exa && !params.provider
 							? "Only an Exa key is configured, and Exa monitors require a public HTTPS `webhook_url`."
 							: `No API key is configured for ${candidates.join(" or ")} monitors.`,
 					);
@@ -142,7 +147,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 					{
 						query: params.query?.trim() || undefined,
 						urls: params.urls,
-						goal: params.goal?.trim() || undefined,
+						goal,
 						name: params.name?.trim() || undefined,
 						frequency,
 						webhookUrl: params.webhook_url?.trim() || undefined,
@@ -160,13 +165,16 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 				};
 			}
 			case "list": {
+				if (params.cursor && !params.provider) {
+					throw new ToolError("op list needs `provider` with `cursor`: each provider has its own pages.");
+				}
 				const limit = pageLimit(params.limit, 20);
 				const providers = params.provider ? [params.provider] : configured;
 				const results = await Promise.allSettled(
 					providers.map(provider =>
 						MONITOR_BACKENDS[provider].list(context(provider), {
 							limit,
-							cursor: params.provider ? params.cursor : undefined,
+							cursor: params.cursor,
 						}),
 					),
 				);

@@ -7,6 +7,7 @@
 import { asRecord } from "@oh-my-pi/pi-utils";
 import {
 	contentText,
+	listRecords,
 	type MonitorBackend,
 	MonitorApiError,
 	type MonitorEvent,
@@ -16,6 +17,7 @@ import {
 	monitorRequest,
 	records,
 	str,
+	unconfirmedDelete,
 } from "./types";
 
 const EXA_MONITORS_URL = "https://api.exa.ai/monitors";
@@ -87,6 +89,9 @@ export const exaMonitorBackend: MonitorBackend = {
 				"This tool only creates Exa search monitors; pass `query`, or use firecrawl to watch `urls`.",
 			);
 		}
+		if (spec.goal) {
+			throw new MonitorApiError("exa", "Exa search monitors have no `goal`; put it in `query` or use firecrawl.");
+		}
 		if (!spec.query) throw new MonitorApiError("exa", "Exa monitors need a `query`.");
 		if (!spec.webhookUrl) {
 			throw new MonitorApiError(
@@ -112,7 +117,7 @@ export const exaMonitorBackend: MonitorBackend = {
 		url.searchParams.set("type", "all");
 		if (page.cursor) url.searchParams.set("cursor", page.cursor);
 		const payload = asRecord(await monitorRequest("exa", ctx, "GET", url.toString(), headers(ctx)));
-		return { items: records(payload?.data).map(toSummary), nextCursor: str(payload?.nextCursor) };
+		return { items: listRecords("exa", payload, "data").map(toSummary), nextCursor: str(payload?.nextCursor) };
 	},
 
 	async events(id, ctx, page) {
@@ -121,7 +126,7 @@ export const exaMonitorBackend: MonitorBackend = {
 		if (page.cursor) url.searchParams.set("cursor", page.cursor);
 		const payload = asRecord(await monitorRequest("exa", ctx, "GET", url.toString(), headers(ctx)));
 		return {
-			items: records(payload?.data).map(run => {
+			items: listRecords("exa", payload, "data").map(run => {
 				const output = asRecord(run.output);
 				const findings = output && (run.type === "url" ? urlRunFindings(output) : searchRunFindings(output));
 				return {
@@ -137,6 +142,9 @@ export const exaMonitorBackend: MonitorBackend = {
 	},
 
 	async delete(id, ctx) {
-		await monitorRequest("exa", ctx, "DELETE", `${EXA_MONITORS_URL}/${encodeURIComponent(id)}`, headers(ctx));
+		const url = `${EXA_MONITORS_URL}/${encodeURIComponent(id)}`;
+		const payload = await monitorRequest("exa", ctx, "DELETE", url, headers(ctx));
+		// Exa answers with the deleted monitor.
+		if (asRecord(payload)?.id !== id) throw unconfirmedDelete("exa", id, payload);
 	},
 };

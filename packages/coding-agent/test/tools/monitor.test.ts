@@ -22,6 +22,12 @@ afterEach(() => {
 	}
 });
 
+function configureAll() {
+	process.env.PARALLEL_API_KEY = "par-key";
+	process.env.FIRECRAWL_API_KEY = "fc-key";
+	process.env.EXA_API_KEY = "exa-key";
+}
+
 type Reply = (url: URL, init: RequestInit | undefined) => Response;
 
 function setup(reply: Reply) {
@@ -44,6 +50,10 @@ function setup(reply: Reply) {
 		},
 	};
 }
+
+const firecrawlId = "01a24dc2-d0d8-74ed-9a2a-3950f19c2b8f";
+const exaId = "01m96w5mmvbcvehv4s61evtzsj";
+const exaUrlId = "monitor_201m6j8kq3001bgntz49ekrx27cha";
 
 const parallelMonitor = {
 	type: "event_stream",
@@ -119,6 +129,60 @@ describe("monitor create", () => {
 			goal: "AI coding assistant launches",
 			targets: [{ type: "search", queries: ["AI coding assistant launches"], searchWindow: "7d" }],
 		});
+	});
+
+	it("subscribes a Parallel webhook to detected events", async () => {
+		process.env.PARALLEL_API_KEY = "par-key";
+		const harness = setup(() => Response.json(parallelMonitor));
+		await harness.run({ op: "create", query: "Bun releases", webhook_url: "https://hooks.example.org/m" });
+		expect(harness.calls()[0]?.body.webhook).toEqual({
+			url: "https://hooks.example.org/m",
+			event_types: ["monitor.event.detected"],
+		});
+	});
+
+	it("picks Firecrawl for a goal even when Parallel is configured", async () => {
+		process.env.PARALLEL_API_KEY = "par-key";
+		process.env.FIRECRAWL_API_KEY = "fc-key";
+		const harness = setup(() => Response.json({ success: true, data: { id: firecrawlId } }));
+		const { details } = await harness.run({ op: "create", query: "Bun releases", goal: "only security fixes" });
+		expect(details.provider).toBe("firecrawl");
+		expect(harness.calls()[0]?.body.goal).toBe("only security fixes");
+	});
+
+	it.each(["parallel", "exa"])("rejects a goal on %s instead of dropping it", async provider => {
+		process.env.PARALLEL_API_KEY = "par-key";
+		process.env.EXA_API_KEY = "exa-key";
+		const harness = setup(() => Response.json({ ...parallelMonitor, id: exaId }));
+		await expect(
+			harness.run({
+				op: "create",
+				provider,
+				query: "Bun releases",
+				goal: "only security fixes",
+				webhook_url: "https://hooks.example.org/m",
+			}),
+		).rejects.toThrow(/goal/);
+		expect(harness.fetch).not.toHaveBeenCalled();
+	});
+
+	it("says Firecrawl is not configured when a goal needs it", async () => {
+		process.env.PARALLEL_API_KEY = "par-key";
+		process.env.EXA_API_KEY = "exa-key";
+		const harness = setup(() => Response.json(parallelMonitor));
+		await expect(harness.run({ op: "create", query: "Bun releases", goal: "only security fixes" })).rejects.toThrow(
+			/goal.*Firecrawl/,
+		);
+		expect(harness.fetch).not.toHaveBeenCalled();
+	});
+
+	it("rejects a query that Firecrawl would drop next to urls and a goal", async () => {
+		process.env.FIRECRAWL_API_KEY = "fc-key";
+		const harness = setup(() => Response.json({ success: true, data: { id: firecrawlId } }));
+		await expect(
+			harness.run({ op: "create", urls: ["https://example.com"], query: "Bun releases", goal: "price changes" }),
+		).rejects.toThrow(/query/);
+		expect(harness.fetch).not.toHaveBeenCalled();
 	});
 
 	it("names the missing webhook when only an Exa key is configured", async () => {
@@ -477,25 +541,55 @@ describe("monitor events", () => {
 
 describe("monitor delete and list", () => {
 	it.each([
-		["monitor_abc", "POST", "https://api.parallel.ai/v1/monitors/monitor_abc/cancel"],
 		[
-			"01a24dc2-d0d8-74ed-9a2a-3950f19c2b8f",
-			"DELETE",
-			"https://api.firecrawl.dev/v2/monitor/01a24dc2-d0d8-74ed-9a2a-3950f19c2b8f",
+			"monitor_abc",
+			"POST",
+			"https://api.parallel.ai/v1/monitors/monitor_abc/cancel",
+			{ ...parallelMonitor, status: "cancelled" },
 		],
-		["01m96w5mmvbcvehv4s61evtzsj", "DELETE", "https://api.exa.ai/monitors/01m96w5mmvbcvehv4s61evtzsj"],
-		[
-			"monitor_201m6j8kq3001bgntz49ekrx27cha",
-			"DELETE",
-			"https://api.exa.ai/monitors/monitor_201m6j8kq3001bgntz49ekrx27cha",
-		],
-	])("routes delete of %s to its provider", async (id, method, url) => {
-		process.env.PARALLEL_API_KEY = "par-key";
-		process.env.FIRECRAWL_API_KEY = "fc-key";
-		process.env.EXA_API_KEY = "exa-key";
-		const harness = setup(() => Response.json({ success: true }));
+		[firecrawlId, "DELETE", `https://api.firecrawl.dev/v2/monitor/${firecrawlId}`, { success: true }],
+		[exaId, "DELETE", `https://api.exa.ai/monitors/${exaId}`, { id: exaId, type: "search", status: "active" }],
+		[exaUrlId, "DELETE", `https://api.exa.ai/monitors/${exaUrlId}`, { id: exaUrlId, type: "url", status: "active" }],
+	])("routes delete of %s to its provider", async (id, method, url, reply) => {
+		configureAll();
+		const harness = setup(() => Response.json(reply));
 		await harness.run({ op: "delete", id });
 		expect(harness.calls()).toMatchObject([{ method, url }]);
+	});
+
+	describe.each([
+		["parallel", "monitor_abc", parallelMonitor],
+		["firecrawl", firecrawlId, { success: false, error: "delete failed" }],
+		["exa", exaId, { success: true }],
+	])("when %s answers 200 without the documented body", (provider, id, unconfirmed) => {
+		it.each([
+			["HTML", () => new Response("<!doctype html><title>Welcome</title>")],
+			["an empty body", () => new Response("")],
+			["JSON that does not confirm it", () => Response.json(unconfirmed)],
+		])("does not report a delete as done on %s", async (_label, reply) => {
+			configureAll();
+			const harness = setup(reply);
+			await expect(harness.run({ op: "delete", id })).rejects.toThrow(provider);
+		});
+
+		it.each([
+			["HTML", () => new Response("<!doctype html><title>Welcome</title>")],
+			["JSON without a result list", () => Response.json({ status: "ok" })],
+		])("does not report an empty list or no events on %s", async (_label, reply) => {
+			configureAll();
+			const harness = setup(reply);
+			await expect(harness.run({ op: "list", provider })).rejects.toThrow(provider);
+			await expect(harness.run({ op: "events", id })).rejects.toThrow(provider);
+		});
+	});
+
+	it("rejects cursors it cannot apply instead of returning the first page again", async () => {
+		configureAll();
+		const harness = setup(() => Response.json({ success: true, data: [] }));
+		await expect(harness.run({ op: "list", cursor: "20" })).rejects.toThrow(/provider/);
+		await expect(harness.run({ op: "list", provider: "firecrawl", cursor: "par-2" })).rejects.toThrow("par-2");
+		await expect(harness.run({ op: "events", id: firecrawlId, cursor: "par-2" })).rejects.toThrow("par-2");
+		expect(harness.fetch).not.toHaveBeenCalled();
 	});
 
 	it("surfaces a provider error instead of reporting the delete as done", async () => {
