@@ -373,6 +373,28 @@ describe("persisted subagent revival", () => {
 		expect(extensionRunner.emit).toHaveBeenCalledWith({ type: "session_start" });
 	});
 
+	it("replays the persisted named grant as toolNames with the extension limit kept", async () => {
+		const created = stubCreate();
+		await revivePersisted({
+			tools: ["read", "yield"],
+			namedTools: ["read", "late_x"],
+			limitExtensionToolsToNamed: true,
+		});
+
+		expect(created.options?.toolNames).toContain("late_x");
+		expect(created.options?.limitExtensionToolsToNamed).toBe(true);
+		// The post-creation clamp replays the same union, not only the snapshot.
+		expect(created.activeToolNames.at(-1)).toContain("late_x");
+	});
+
+	it("does not replay an unnamed late tool when no named grant was persisted", async () => {
+		const created = stubCreate();
+		await revivePersisted({ tools: ["read", "yield"] });
+
+		expect(created.options?.toolNames).toEqual(["read", "yield"]);
+		expect(created.options?.limitExtensionToolsToNamed).toBe(false);
+	});
+
 	it("loads only extensions allowed by the live owner's root policy", async () => {
 		const cwd = makeTempDir();
 		const ownerExtension = path.join(cwd, "owner-extension.ts");
