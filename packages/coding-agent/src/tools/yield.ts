@@ -23,7 +23,7 @@ import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { YieldItem } from "../task/task-details";
 import { endsRunOnYield, isYieldType, yieldItem } from "../task/yield-sections";
-import { isWorkerResultSchema } from "../worker-result";
+import { isWorkerResultSchema, withoutWorkerResultMarker } from "../worker-result";
 import type { ToolSession } from ".";
 import { earlierCalls, everyCall } from "./earlier-calls";
 import { buildOutputValidator, formatAllValidationIssues } from "./output-schema-validator";
@@ -400,12 +400,13 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		let parameters: TSchema;
 
 		try {
+			const outputSchema = withoutWorkerResultMarker(session.outputSchema);
 			const {
 				validator,
 				jsonSchema: normalizedSchema,
 				normalized,
 				error: schemaError,
-			} = buildOutputValidator(session.outputSchema);
+			} = buildOutputValidator(outputSchema);
 			if (validator) {
 				validate = value => validator.validate(value);
 				validateSection = validator.validateSection;
@@ -414,7 +415,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 				isKnownSection = label => validator.isKnownSection(label);
 			}
 
-			const schemaHint = formatSchema(normalizedSchema ?? session.outputSchema);
+			const schemaHint = formatSchema(normalizedSchema ?? outputSchema);
 			const schemaDescription = schemaError
 				? `Structured JSON output (output schema invalid; accepting unconstrained object): ${schemaError}`
 				: `Structured output matching the schema:\n${schemaHint}`;

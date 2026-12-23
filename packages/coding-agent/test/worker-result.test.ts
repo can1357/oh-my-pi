@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { convertTools } from "@oh-my-pi/pi-ai/providers/google-shared";
+import { Settings } from "../src/config/settings";
 import { buildOutputValidator } from "../src/tools/output-schema-validator";
+import { YieldTool } from "../src/tools/yield";
 import { validateWorkerResult, workerResultSchema } from "../src/worker-result";
 
 const report = {
@@ -24,6 +27,23 @@ describe("explicit worker results", () => {
 			);
 			expect(validator?.validate(payload).success).toBe(accepted);
 		}
+	});
+
+	test("the yield tool sends providers the report shape without omp's internal marker", () => {
+		const tool = new YieldTool({
+			cwd: "/tmp",
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated(),
+			outputSchema: workerResultSchema("status"),
+			outputSchemaMode: "strict",
+		});
+		// Google rejects the whole request for a field name it does not know.
+		const google = JSON.stringify(convertTools([tool]));
+		expect(google).toContain("requestedActions");
+		expect(google).not.toContain("x-omp-worker-result");
+		expect(JSON.stringify(tool.parameters)).not.toContain("x-omp-worker-result");
 	});
 
 	test.each([

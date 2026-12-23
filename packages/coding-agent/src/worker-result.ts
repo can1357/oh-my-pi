@@ -35,6 +35,13 @@ export function isWorkerResultSchema(schema: unknown): boolean {
 	return isRecord(schema) && schema["x-omp-worker-result"] !== undefined;
 }
 
+/** The schema as a provider may see it: the built-in report schema without omp's marker, any other unchanged. */
+export function withoutWorkerResultMarker(schema: unknown): unknown {
+	if (!isRecord(schema) || !isWorkerResultSchema(schema)) return schema;
+	const { "x-omp-worker-result": _marker, ...wire } = schema;
+	return wire;
+}
+
 export function workerResultInstructions(mode: WorkerResultMode): string {
 	return prompt.render(workerResultTemplate, { mode }).trim();
 }
