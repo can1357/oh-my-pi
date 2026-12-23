@@ -18,6 +18,7 @@ interface Capture {
 	levels: RpcLevelsThrottle<number>;
 	error?: string;
 	stopping: boolean;
+	stopStarted: boolean;
 	ended: boolean;
 	startDone: Promise<void>;
 	stopPromise?: Promise<{ text: string }>;
@@ -54,7 +55,7 @@ export class RpcDictationBridge {
 		return this.#capture !== undefined;
 	}
 
-	/** Resolves only when the microphone is recording; stopping a pending start cancels it. */
+	/** Resolves only when the microphone is recording; a stop or cancel that arrives first cancels the start. */
 	async start(id: string): Promise<void> {
 		if (typeof id !== "string" || id.length > 128 || !id.trim()) {
 			throw new Error("captureId must be a non-blank string of at most 128 characters");
@@ -72,6 +73,7 @@ export class RpcDictationBridge {
 				this.#output({ type: "dictation_levels", captureId: id, level }),
 			),
 			stopping: false,
+			stopStarted: false,
 			ended: false,
 			startDone,
 		};
@@ -158,6 +160,7 @@ export class RpcDictationBridge {
 		if (!capture) return Promise.resolve({ text: "" });
 		if (capture.stopPromise) return capture.stopPromise;
 		capture.stopping = true;
+		capture.stopStarted = true;
 		capture.stopPromise = (async () => {
 			try {
 				// STTController.stop() cancels a pending preflight but returns before
@@ -169,11 +172,33 @@ export class RpcDictationBridge {
 				capture.error ??= cause instanceof Error ? cause.message : String(cause);
 			}
 			const text = capture.committed + capture.volatile;
-			this.#finish(capture);
+			try {
+				this.#finish(capture);
+			} catch (cause) {
+				// Cleanup failed: keep the capture reserved and let a later stop retry it.
+				capture.stopPromise = undefined;
+				throw cause;
+			}
 			if (capture.error) throw new Error(capture.error);
 			return { text };
 		})();
 		return capture.stopPromise;
+	}
+
+	/**
+	 * Ends the capture without transcribing it: the microphone closes, the audio and the text so far are dropped,
+	 * and the terminal frame is empty. Cancels a pending start, which then fails; with no capture it does nothing.
+	 * Once a stop has started, that stop owns the capture: cancel throws instead of discarding its transcript.
+	 */
+	cancel(): void {
+		const capture = this.#capture;
+		if (!capture) return;
+		if (capture.stopStarted) throw new Error("A dictation stop has already started");
+		capture.stopping = true;
+		capture.committed = "";
+		capture.volatile = "";
+		capture.error = undefined;
+		this.#finish(capture);
 	}
 
 	/** Cancel pending work and close the microphone immediately when the RPC process is going away. */
@@ -187,9 +212,11 @@ export class RpcDictationBridge {
 
 	#finish(capture: Capture): void {
 		if (capture.ended) return;
+		// Dispose before marking the capture ended: a throwing cleanup leaves the slot
+		// reserved so a retry cleans up instead of reporting success with no end frame.
+		capture.controller.dispose();
 		capture.ended = true;
 		capture.levels.cancel();
-		capture.controller.dispose();
 		if (this.#capture === capture) this.#capture = undefined;
 		const frame: RpcDictationFrame = {
 			type: "dictation_end",

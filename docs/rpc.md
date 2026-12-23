@@ -1721,11 +1721,13 @@ or stops.
 
 - `{ id?, type: "dictation_start", captureId: string }` starts a capture and responds when recording. `captureId` must be a non-blank string of at most 128 UTF-16 code units; the host must choose a unique ID for each capture.
 - `{ id?, type: "dictation_stop" }` stops the microphone and flushes transcription, then responds with `data: { text: string }`. With no capture it succeeds with empty text. A failure returns an error response.
+- `{ id?, type: "dictation_cancel" }` ends the capture without transcribing it and responds without data: the microphone closes, the audio and the text so far are dropped, and the capture's `dictation_end` frame has empty text and no error. It also cancels a pending `dictation_start`, which then fails, and it is a no-op that succeeds when no capture is active. Like `dictation_stop` it runs in command order, so it applies to every `dictation_start` sent before it. Once a stop has already started on the capture (for example, a session change flushing dictation before switching), `dictation_cancel` fails with an error response instead of claiming to drop a transcript that may already be uploading; that stop finishes normally and its transcript arrives in `dictation_end`.
 
-Bundled clients allow 600 seconds for both dictation commands: start may need to download and load a cold speech model, and stop may need to finish a slow local or cloud transcription flush. The TypeScript `RpcClient.dictationStart(captureId, timeoutMs)` and `RpcClient.dictationStop(timeoutMs)` accept caller-selected deadlines in milliseconds. A client timeout only stops waiting; it does not cancel the server operation. Send `dictation_stop` (or call `dictationStop()`) to cancel a pending start or stop an active capture, and keep the `dictation_end` subscription active to receive a flush result that arrives after a request deadline.
+Bundled clients allow 600 seconds for both dictation commands: start may need to download and load a cold speech model, and stop may need to finish a slow local or cloud transcription flush. The TypeScript `RpcClient.dictationStart(captureId, timeoutMs)` and `RpcClient.dictationStop(timeoutMs)` accept caller-selected deadlines in milliseconds; `RpcClient.dictationCancel()` sends `dictation_cancel`. A client timeout only stops waiting; it does not cancel the server operation. Send `dictation_stop` (or call `dictationStop()`) to cancel a pending start or stop an active capture and keep its text, `dictation_cancel` (or `dictationCancel()`) to drop it instead, and keep the `dictation_end` subscription active to receive a flush result that arrives after a request deadline.
 
-Stop can be sent while start is pending: it cancels the start, waits for the
-microphone to close, and causes the pending start to fail. The terminal frame
+A stop or cancel can be sent while start is pending: it cancels the start and
+causes the pending start to fail; stop also waits for the microphone to close,
+while cancel answers at once. The terminal frame
 may arrive before either response, so subscribe before starting and correlate
 by `captureId` rather than response order.
 
@@ -1967,7 +1969,7 @@ Current helper characteristics:
 - Exposes `onPromptResult()`, `onSessionSettled()`, command-availability and subagent listeners, plus extension UI requests
 - Supports host-owned custom tools via `setCustomTools()` and automatic handling of `host_tool_call` / `host_tool_cancel`
 - Drives live voice sessions with `liveStart()`, `liveStop()`, `liveMute()`, and delivers live frames through `onLive()`
-- Drives draft-only speech input with `dictationStart(captureId)`, `dictationStop()`, and `onDictation()`
+- Drives draft-only speech input with `dictationStart(captureId)`, `dictationStop()`, `dictationCancel()`, and `onDictation()`
 - `promptAndWait()` waits for that prompt's result (or synchronous local completion); `waitForSettled()` also waits for session quiescence. `waitForIdle()` and `collectEvents()` stop at the next `agent_end`, including a non-terminal one, and are not settle barriers.
 - Wraps common protocol commands including OAuth `getLoginProviders()` / `login(...)` and `getLogoutAccounts(...)` / `logout(...)`; use raw protocol frames for unwrapped surfaces such as host-URI registration or delta-only message updates.
 

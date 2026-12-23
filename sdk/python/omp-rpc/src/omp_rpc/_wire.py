@@ -4099,6 +4099,11 @@ class WireClient:
         params: dict[str, object] = {}
         return required(expect_object(self._command("dictation_stop", params, timeout=600), "dictation_stop"), "text", decode_str, "dictation_stop")
 
+    def dictation_cancel(self) -> None:
+        """Stop draft-only dictation without transcribing it, dropping the audio and the text so far; succeeds as a no-op when no capture is active, and fails when a stop has already started for the capture."""
+        params: dict[str, object] = {}
+        self._command("dictation_cancel", params)
+
     def set_model(self, provider: str, model_id: str, *, thinking_level: ConfiguredThinkingLevel | None = None, role: str | None = None) -> ModelInfo:
         """Select a model by provider and id."""
         params: dict[str, object] = {}

@@ -108,6 +108,7 @@ export type RpcCommand =
 	// Draft-only speech-to-text
 	| { id?: string; type: "dictation_start"; captureId: string }
 	| { id?: string; type: "dictation_stop" }
+	| { id?: string; type: "dictation_cancel" }
 
 	// Model
 	| {
@@ -707,6 +708,7 @@ export type RpcResponse =
 	// Draft-only speech-to-text
 	| { id?: string; type: "response"; command: "dictation_start"; success: true }
 	| { id?: string; type: "response"; command: "dictation_stop"; success: true; data: { text: string } }
+	| { id?: string; type: "response"; command: "dictation_cancel"; success: true }
 	| { id?: string; type: "response"; command: "handoff"; success: true; data: RpcHandoffResult | null }
 
 	// Messages
