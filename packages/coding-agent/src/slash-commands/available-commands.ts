@@ -28,10 +28,23 @@ export interface AvailableCommandsSession {
 	readonly skills: ReadonlyArray<Skill>;
 	readonly skillsSettings?: SkillsSettings;
 	readonly effectiveExtensionRoots?: EffectiveExtensionRoots;
+	/** File-based commands the session expands; `readOnly` lists these instead of discovering them. */
+	readonly slashCommands?: ReadonlyArray<FileSlashCommand>;
 	setSlashCommands(slashCommands: FileSlashCommand[]): void;
 	sessionManager: { getCwd(): string };
 	/** Whether Spotlight may serve the session; `/compact` advertises its `spotlight` mode only then. */
 	isSpotlightCompactionAvailable(): boolean;
+}
+
+export interface BuildAvailableSlashCommandsOptions {
+	/**
+	 * List the slash commands the session already holds (`session.slashCommands`) without loading
+	 * file commands from disk or replacing the session's table. Defaults to false: the builder
+	 * discovers file commands and stores them on the session, as RPC and ACP command lists expect.
+	 */
+	readonly readOnly?: boolean;
+	/** Override file-command discovery; used by tests. */
+	readonly loadFileCommands?: (cwd: string) => Promise<FileSlashCommand[]>;
 }
 
 /**
@@ -40,8 +53,7 @@ export interface AvailableCommandsSession {
 export async function buildAvailableSlashCommands(
 	session: AvailableCommandsSession,
 	hostFeatures: Readonly<Record<SlashCommandHostFeature, boolean>>,
-	loadFileCommands: (cwd: string) => Promise<FileSlashCommand[]> = cwd =>
-		loadSlashCommands({ cwd, extensionRoots: session.effectiveExtensionRoots }),
+	options: BuildAvailableSlashCommandsOptions = {},
 ): Promise<InternalAvailableSlashCommand[]> {
 	const commands: InternalAvailableSlashCommand[] = [];
 	const seenNames = new Set<string>();
@@ -114,8 +126,17 @@ export async function buildAvailableSlashCommands(
 		});
 	}
 
-	const fileCommands = await loadFileCommands(session.sessionManager.getCwd());
-	session.setSlashCommands(fileCommands);
+	let fileCommands: ReadonlyArray<FileSlashCommand>;
+	if (options.readOnly) {
+		fileCommands = session.slashCommands ?? [];
+	} else {
+		const loadFileCommands =
+			options.loadFileCommands ??
+			((cwd: string) => loadSlashCommands({ cwd, extensionRoots: session.effectiveExtensionRoots }));
+		const discovered = await loadFileCommands(session.sessionManager.getCwd());
+		session.setSlashCommands(discovered);
+		fileCommands = discovered;
+	}
 	for (const command of fileCommands) {
 		appendCommand({
 			name: command.name,

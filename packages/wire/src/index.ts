@@ -397,6 +397,49 @@ export interface TranscriptFileIdentity {
 	birthtimeNs?: string;
 }
 
+/**
+ * Optional guest capabilities of a collab host. A guest asks for them in
+ * `hello.capabilities`; the host grants the subset it serves for that guest in
+ * `welcome.capabilities`, so guests and hosts that predate a capability never
+ * need to know its frames.
+ *
+ * - `control`: `control` requests list the models, thinking levels and commands,
+ *   through the same session methods RPC mode's commands call. Needs the write token.
+ */
+export type CollabCapability = "control";
+
+/** A `control` request; each kind calls the session method RPC mode's command of the same purpose calls. */
+export type CollabControlOp = { kind: "list-models" } | { kind: "list-thinking-levels" } | { kind: "list-commands" };
+
+/** One model a host can run, as `list-models` reports it; `reasoning` and `contextWindow` are left out when the host does not know them. */
+export interface CollabModelInfo {
+	provider: string;
+	id: string;
+	name: string;
+	reasoning?: boolean;
+	contextWindow?: number;
+}
+
+/** One slash command the host offers, as `list-commands` reports it. `source` names where the host found it (for example `builtin`, `file`). */
+export interface CollabCommandInfo {
+	name: string;
+	aliases?: string[];
+	description?: string;
+	input?: { hint?: string };
+	subcommands?: Array<{ name: string; description?: string; usage?: string }>;
+	source: string;
+}
+
+/**
+ * The `ok` payload of a `control-reply`. `result.kind` is the `kind` of the op the request asked for, so a client
+ * can match a reply to its request by `reqId` and then narrow on `kind`. Absent `current` means the host has none
+ * selected: no active model for `list-models`, no configured level for `list-thinking-levels`.
+ */
+export type CollabControlResult =
+	| { kind: "list-models"; models: CollabModelInfo[]; current?: { provider: string; id: string } }
+	| { kind: "list-thinking-levels"; levels: string[]; current?: string }
+	| { kind: "list-commands"; commands: CollabCommandInfo[] };
+
 export type GuestFrame =
 	| {
 			t: "hello";
@@ -408,9 +451,17 @@ export type GuestFrame =
 			 * read-only and rejects their mutating frames.
 			 */
 			writeToken?: string;
+			/**
+			 * Optional features the guest asks for; the host answers the granted
+			 * subset in `welcome.capabilities`. Unknown entries are ignored, so
+			 * hosts that predate a capability keep welcoming new guests.
+			 */
+			capabilities?: string[];
 	  }
 	/** `followUp`: wait for the running turn to finish instead of steering it (the TUI's Ctrl+Enter). */
 	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true }
+	/** `control` capability; answered by a targeted `control-reply` with the same `reqId`. */
+	| { t: "control"; reqId: number; op: CollabControlOp }
 	| { t: "ui-response"; reqId: number; value?: CollabUiResponseValue }
 	| { t: "abort" }
 	/** The `.`/`c` continue shortcut: resume the agent, interrupting a running turn first. */
@@ -452,6 +503,11 @@ export type HostFrame =
 			entryCount: number;
 			/** True when this peer joined through a read-only (view) link. */
 			readOnly?: boolean;
+			/**
+			 * The capabilities the guest asked for in `hello.capabilities` that this
+			 * host grants it. Absent when it grants none.
+			 */
+			capabilities?: CollabCapability[];
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Hosts split the
@@ -468,6 +524,9 @@ export type HostFrame =
 	| { t: "agents"; agents: AgentSnapshot[] }
 	| { t: "ui-request"; request: CollabUiRequest }
 	| { t: "ui-request-end"; reqId: number }
+	/** Targeted answer to `control`. */
+	| { t: "control-reply"; reqId: number; ok: true; result: CollabControlResult }
+	| { t: "control-reply"; reqId: number; ok: false; error: string }
 	/**
 	 * Targeted reply to fetch-transcript; `text` is decoded JSONL from `fromByte`, `newSize` the next offset base.
 	 * `file`: the identity of the file read, absent on an error or a start-over.

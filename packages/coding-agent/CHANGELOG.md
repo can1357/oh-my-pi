@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the collab `control` guest capability: a full-link guest that asks for it in `hello.capabilities` and is granted it in `welcome.capabilities` sends `control` requests answered by a targeted `control-reply`, to list the models, thinking levels and commands through the same session methods RPC mode's commands call ([#23178](https://github.com/can1357/oh-my-pi/pull/23178) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
