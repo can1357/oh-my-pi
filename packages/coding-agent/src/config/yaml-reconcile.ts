@@ -84,6 +84,12 @@ function reconcile(source: string, target: Record<string, unknown>): string {
 }
 
 /**
+ * Passes {@link reconcileYamlConfig} makes over a document. Editing an anchored value also changes its aliases,
+ * which the next pass writes out with the values they had; only anchors nested in one another need more.
+ */
+const MAX_PASSES = 10;
+
+/**
  * The text of the config file at `filePath` once its content `source` becomes `target`: only the
  * keys that changed are rewritten, and the rest of the file keeps its comments, quoting, blank
  * lines, key order, indentation and list style (an inline comment keeps one space before its `#`).
@@ -98,9 +104,14 @@ export function reconcileYamlConfig(filePath: string, source: string, target: Re
 	if (source.trim() === "") return stringifyYamlConfig(target);
 	let reason: string;
 	try {
-		const text = reconcile(source, target);
-		const reparsed: unknown = YAML.parse(text);
-		if (Bun.deepEquals(isRecord(reparsed) ? reparsed : {}, target)) return text;
+		let text = source;
+		for (let pass = 0; pass < MAX_PASSES; pass++) {
+			const edited = reconcile(text, target);
+			const reparsed: unknown = YAML.parse(edited);
+			if (Bun.deepEquals(isRecord(reparsed) ? reparsed : {}, target)) return edited;
+			if (edited === text) break;
+			text = edited;
+		}
 		reason = "edited document does not parse back to the settings";
 	} catch (error) {
 		reason = String(error);

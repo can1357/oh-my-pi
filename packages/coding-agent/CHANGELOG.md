@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Saving a setting no longer changes other `config.yml` blocks that share its values through a YAML alias or merge key.
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

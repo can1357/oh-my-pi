@@ -232,14 +232,16 @@ function getByPath(obj: RawSettings, segments: readonly string[]): unknown {
 /**
  * Set a nested value in an object by path segments.
  * Creates intermediate objects as needed, replacing whatever non-record (a malformed `[]` included) is in the way.
+ * Like {@link deleteByPath}, it replaces the records on the path by copies: a merged view may share them, and so
+ * may another block of the file, through a YAML alias or merge key.
  */
-function setByPath(obj: RawSettings, segments: readonly string[], value: unknown, { copyParents = false } = {}): void {
+function setByPath(obj: RawSettings, segments: readonly string[], value: unknown): void {
 	let current = obj;
 	for (let i = 0; i < segments.length - 1; i++) {
 		const segment = segments[i];
 		const previous = current[segment];
-		const child = isRecord(previous) ? (copyParents ? { ...previous } : previous) : {};
-		if (child !== previous) current[segment] = child;
+		const child = isRecord(previous) ? { ...previous } : {};
+		current[segment] = child;
 		current = child;
 	}
 	current[segments[segments.length - 1]] = value;
@@ -277,6 +279,21 @@ function deleteByPath(obj: RawSettings, segments: readonly string[]): void {
 		else delete container[segments[i]];
 		replacement = Object.keys(container).length > 0 ? container : undefined;
 	}
+}
+
+/**
+ * `value` with its records copied down to `depth` levels, so editing those leaves whatever shares them alone.
+ * A record nested inside itself stays so: `ancestors` maps the records around `value` to their copies.
+ */
+function copyRecords<T>(value: T, depth: number, ancestors: ReadonlyMap<unknown, RawSettings> = new Map()): T {
+	if (!isRecord(value)) return value;
+	const outer = ancestors.get(value);
+	if (outer) return outer as T;
+	if (depth === 0) return value;
+	const copy: RawSettings = {};
+	const path = new Map(ancestors).set(value, copy);
+	for (const key of Object.keys(value)) setOwn(copy, key, copyRecords(value[key], depth - 1, path));
+	return copy as T;
 }
 
 /** Whether `prefix` is `segments` or the path of one of its ancestors. */
@@ -1473,8 +1490,6 @@ export class Settings {
 		const presetPrev = this.#sessionPresetValuesBefore(setting);
 		this.#releaseSoftPin(setting);
 		if (staged) {
-			// Replace rather than mutate the record: the merged view and cached reads may share it.
-			if (isRecord(record)) setByPath(this.#global, setting.segments, { ...record });
 			this.#stageGlobal([...setting.segments, key], value);
 		}
 		this.#rebuildMerged();
@@ -1979,7 +1994,7 @@ export class Settings {
 			if (next === undefined || next === null || setting.accepts(next)) continue;
 			const kept = getByPath(live, setting.segments);
 			if (kept === undefined || kept === null || !setting.accepts(kept)) continue;
-			setByPath(fresh, setting.segments, structuredClone(kept), { copyParents: true });
+			setByPath(fresh, setting.segments, structuredClone(kept));
 			if (source !== undefined) {
 				logger.warn("Settings: keeping last good value; on-disk value is invalid", {
 					path: source,
@@ -3390,7 +3405,9 @@ export class Settings {
 	}
 
 	/** Apply schema migrations to raw settings */
-	#migrateRawSettings(raw: RawSettings, captureLegacyChangelogVersion = true): RawSettings {
+	#migrateRawSettings(source: RawSettings, captureLegacyChangelogVersion = true): RawSettings {
+		// The migrations edit records up to three levels deep in place; YAML aliases and merge keys share those.
+		const raw = copyRecords(source, 3);
 		// queueMode -> steeringMode
 		if ("queueMode" in raw && !("steeringMode" in raw)) {
 			raw.steeringMode = raw.queueMode;
