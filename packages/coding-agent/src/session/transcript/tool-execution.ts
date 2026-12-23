@@ -134,10 +134,7 @@ export function trackEarlyJobFrame(frames: ToolExecutionUpdateEvent[], event: To
 		const ids = backgroundJobIds(details);
 		for (let i = frames.length - 1; i >= 0; i--) {
 			const frame = frames[i];
-			if (
-				frame.toolName === event.toolName &&
-				backgroundJobIds(frame.partialResult.details).some(id => ids.includes(id))
-			)
+			if (frame.toolName === event.toolName && sharesBackgroundJob(ids, frame.partialResult.details))
 				frames.splice(i, 1);
 		}
 	}

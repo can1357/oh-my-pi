@@ -44,6 +44,7 @@ import {
 	newerTaskFrame,
 	backgroundJobIds,
 	matchesJobFrame,
+	sharesBackgroundJob,
 	followsViewportOnly,
 	isSettledJobFrame,
 	parksAsBackground,
@@ -3019,7 +3020,7 @@ export class EventController {
 		event: Extract<AgentSessionEvent, { type: "tool_execution_update" }>,
 	): Promise<void> {
 		const displaced = this.#displacedJobIds.get(event.toolCallId);
-		if (displaced && backgroundJobIds(event.partialResult.details).some(id => displaced.includes(id))) return;
+		if (displaced && sharesBackgroundJob(displaced, event.partialResult.details)) return;
 		const component = this.ctx.pendingTools.get(event.toolCallId);
 		if (!matchesJobFrame(component?.backgroundJobIds, event.partialResult.details)) return;
 		this.#ensureWorkingLoaderWhileStreaming();

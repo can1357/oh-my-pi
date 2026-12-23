@@ -316,12 +316,13 @@ import { DEFAULT_FIGURE_CELL, type FigureCell, figureMaxRows } from "../ui/trans
 import { setImageBlobWriter } from "../ui/transcript/image-links";
 import { followInlineImageLimits } from "../ui/transcript/messages/image";
 import type { SentPrompt } from "../ui/transcript/messages/user-message";
-import { cfgInlineHistoryLimit, imageLinksForMessage, UiHelpers } from "./utils/ui-helpers";
+import { imageLinksForMessage, UiHelpers } from "./utils/ui-helpers";
 
 import {
 	askTimeoutMs,
 	cfgAutocompleteMaxVisible,
 	cfgComposerPredictionAlternatives,
+	cfgInlineHistoryLimit,
 	cfgComposerPredictions,
 	cfgComposerShape,
 	cfgComposerTokenRate,

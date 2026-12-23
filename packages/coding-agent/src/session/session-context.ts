@@ -559,6 +559,17 @@ function activeBackgroundResults(
 	return active;
 }
 
+/** First entry of the visible suffix, excluding individual pins from earlier turns. */
+export function transcriptWindowStart(path: readonly SessionEntry[], limit: number): number {
+	if (!Number.isSafeInteger(limit) || limit <= 0) return 0;
+	for (let i = path.length - 1; i >= 0; i--) {
+		const entry = path[i];
+		if (entry.type === "reset_boundary") return i + 1;
+		if (entry.type === "compaction" && !replacedSnapcompact(path, i, true) && --limit === 0) return i;
+	}
+	return 0;
+}
+
 /** Only the live view is bounded. An interrupted turn may span many compactions:
  * carry individual requests and calls across the cut, never the entire intervening span. */
 function transcriptWindow(
@@ -566,19 +577,11 @@ function transcriptWindow(
 	options: BuildSessionContextOptions,
 	reset: number,
 ): { start: number; pinned: Map<number, SessionEntry>; terminal?: boolean } | undefined {
-	let remaining = options.compactionHistoryLimit ?? 0;
-	if (!Number.isSafeInteger(remaining) || remaining <= 0) return undefined;
+	const limit = options.compactionHistoryLimit ?? 0;
+	if (!Number.isSafeInteger(limit) || limit <= 0) return undefined;
 	const pinned = new Map<number, SessionEntry>();
 	const floor = reset + 1;
-	let start = floor;
-	for (let i = path.length - 1; i >= floor; i--) {
-		const entry = path[i];
-		if (entry.type !== "compaction" || replacedSnapcompact(path, i, true)) continue;
-		if (--remaining === 0) {
-			start = i;
-			break;
-		}
-	}
+	const start = transcriptWindowStart(path, limit);
 	if (start === floor) return { start, pinned };
 
 	// Visible results need their calls even when the calls precede the cut.

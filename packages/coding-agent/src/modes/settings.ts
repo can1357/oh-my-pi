@@ -1207,6 +1207,12 @@ export const cfgDisplayCompactionHistoryLimit = register({
 	},
 });
 
+/** Undefined is the collapsed view. A saved inline limit is dormant until that view is turned off. */
+export const cfgInlineHistoryLimit = combine(
+	{ collapsed: cfgDisplayCollapseCompacted, limit: cfgDisplayCompactionHistoryLimit },
+	({ collapsed, limit }) => (collapsed ? undefined : limit),
+);
+
 export const cfgShowHardwareCursor = register({
 	id: "showHardwareCursor",
 	type: "boolean",

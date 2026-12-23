@@ -8,7 +8,6 @@ import { batch, jsx } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
-import { combine } from "../../config/registry";
 import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
@@ -87,8 +86,7 @@ import { extractVisibleAssistantText } from "../rpc/rpc-live";
 import {
 	cfgComposerRecallClearedDrafts,
 	cfgDisplayCacheMissMarker,
-	cfgDisplayCollapseCompacted,
-	cfgDisplayCompactionHistoryLimit,
+	cfgInlineHistoryLimit,
 	cfgDisplayStepSummaries,
 	cfgTerminalShowImages,
 	usageItems,
@@ -265,12 +263,6 @@ const kActiveModelNotice = Symbol("omp.activeModelNotice");
 interface NoticeSession extends AgentViewSession {
 	[kActiveModelNotice]?: { sessionId: string; provider: string; id: string };
 }
-
-/** Undefined is the collapsed view. A saved inline limit is dormant until that view is turned off. */
-export const cfgInlineHistoryLimit = combine(
-	{ collapsed: cfgDisplayCollapseCompacted, limit: cfgDisplayCompactionHistoryLimit },
-	({ collapsed, limit }) => (collapsed ? undefined : limit),
-);
 
 /** What a replay of a session draws from: a parked view of it still shows the same while this is unchanged. */
 interface ViewKey {
