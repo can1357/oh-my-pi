@@ -74,6 +74,10 @@
 - `grep` now tells you when an invalid regex was searched as literal text ([#24096](https://github.com/can1357/oh-my-pi/pull/24096) by [@alphastorm](https://github.com/alphastorm)).
 - Printing a commit draft in eval now shows only its summary. `d.commit(subject, amend=True)` can reword HEAD with nothing selected; pass `allow_empty=True` if changes are awaiting review ([#24097](https://github.com/can1357/oh-my-pi/pull/24097) by [@alphastorm](https://github.com/alphastorm), [#24098](https://github.com/can1357/oh-my-pi/pull/24098) by [@alphastorm](https://github.com/alphastorm)).
 
+### Fixed
+
+- `github` `run_watch` no longer reports that everything passed while GitHub still lists an unfinished job: it waits for the job, and says so if the job never finishes ([#23565](https://github.com/can1357/oh-my-pi/issues/23565)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes
