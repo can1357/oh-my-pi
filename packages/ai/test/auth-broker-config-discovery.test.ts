@@ -90,13 +90,38 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 
 	test("loads account policy config with the configured or default global reserve", async () => {
 		const accountPolicies = [
-			{ provider: "anthropic", account: { email: "policy@example.com" }, reservePct: 25, reclaimAbovePct: 60 },
+			{
+				provider: "anthropic",
+				account: { email: "policy@example.com" },
+				reservePct: 25,
+				reclaimAbovePct: 60,
+				maxUsedPct: { "5h": 90, "7d": 60 },
+			},
 		] satisfies AuthAccountPolicies;
 		await writeConfig(policiesYaml(accountPolicies, { retry: { usageReservePct: 17 } }));
 		expect(await loadAuthAccountPolicyConfig({ agentDir })).toEqual({ accountPolicies, defaultReservePct: 17 });
 
 		await writeConfig("auth: {}\n");
 		expect(await loadAuthAccountPolicyConfig({ agentDir })).toEqual(EMPTY_POLICY_CONFIG);
+	});
+
+	test("accepts null-prototype maxUsedPct records and rejects containers that are not plain records", async () => {
+		const policy = (maxUsedPct: unknown) => [
+			{ provider: "anthropic", account: { email: "policy@example.com" }, maxUsedPct },
+		];
+		const nullPrototype = Object.assign(Object.create(null) as Record<string, number>, { "7d": 60 });
+		const loaded = await loadAuthAccountPolicyConfig({ accountPolicies: policy(nullPrototype), usageReservePct: 10 });
+		expect(loaded.accountPolicies[0]?.maxUsedPct).toEqual({ "7d": 60 });
+
+		class Caps {
+			"7d" = 60;
+		}
+		const containers = [new Map([["7d", 60]]), new Set(["7d"]), [["7d", 60]], new Caps(), new Date(0)];
+		for (const container of containers) {
+			await expect(
+				loadAuthAccountPolicyConfig({ accountPolicies: policy(container), usageReservePct: 10 }),
+			).rejects.toThrow(`${P0}.maxUsedPct must be an object mapping usage windows to percentages`);
+		}
 	});
 
 	test.each(["", "# nothing configured yet\n"])("treats config.yml %j as no configuration", async content => {
@@ -158,6 +183,18 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 		],
 		[policyYaml({ reservePct: 101 }), `${P0}.reservePct must be between 0 and 100`],
 		[policyYaml({ reclaimAbovePct: "high" }), `${P0}.reclaimAbovePct must be a finite number`],
+		[policyYaml({ maxUsedPct: 60 }), `${P0}.maxUsedPct must be an object mapping usage windows to percentages`],
+		[policyYaml({ maxUsedPct: [60] }), `${P0}.maxUsedPct must be an object mapping usage windows to percentages`],
+		[policyYaml({ maxUsedPct: { "": 60 } }), `${P0}.maxUsedPct keys must be non-empty usage window ids`],
+		[policyYaml({ maxUsedPct: { "7d": 0 } }), `${P0}.maxUsedPct.7d must be a finite number above 0 and at most 100`],
+		[
+			policyYaml({ maxUsedPct: { "7d": 100.5 } }),
+			`${P0}.maxUsedPct.7d must be a finite number above 0 and at most 100`,
+		],
+		[
+			policyYaml({ maxUsedPct: { "7d": "60" } }),
+			`${P0}.maxUsedPct.7d must be a finite number above 0 and at most 100`,
+		],
 		[policyYaml({ provider: " openai-codex" }), `${P0}.provider must not contain surrounding whitespace`],
 		["retry:\n  usageReservePct: .inf\n", "retry.usageReservePct must be a finite number"],
 	])("rejects malformed account policy config %#: %s", async (yaml, error) => {

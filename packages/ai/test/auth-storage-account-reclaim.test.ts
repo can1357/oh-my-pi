@@ -366,3 +366,53 @@ describe("accountPolicies on Anthropic Extra Usage", () => {
 		expect(blocks(auth, "seat")).toEqual([expect.objectContaining({ blockedUntilMs: expect.any(Number) })]);
 	});
 });
+
+describe("accountPolicies maxUsedPct configuration", () => {
+	const A = "anthropic" as const;
+
+	test("rejects invalid maxUsedPct caps on construction and live updates, keeping the active policy", async () => {
+		const build = (maxUsedPct: Record<string, number>) =>
+			new AuthStorage(store, {
+				accountPolicies: [{ provider: A, account: { accountId: "a" }, maxUsedPct }],
+			});
+		expect(() => build({ "": 50 })).toThrow("maxUsedPct keys must be non-empty usage window ids");
+		expect(() => build({ "7d": -5 })).toThrow("maxUsedPct.7d must be a finite number above 0 and at most 100");
+		expect(() => build({ "7d": 0 })).toThrow("maxUsedPct.7d must be a finite number above 0 and at most 100");
+		expect(() => build({ "7d": 101 })).toThrow("maxUsedPct.7d must be a finite number above 0 and at most 100");
+		expect(() => build({ "7d": Number.POSITIVE_INFINITY })).toThrow("maxUsedPct.7d must be a finite number");
+
+		const auth = new AuthStorage(store, {
+			accountPolicies: [{ provider: A, account: { accountId: "a" }, maxUsedPct: { "7d": 60 } }],
+		});
+		expect(() =>
+			auth.setAccountPolicies({
+				accountPolicies: [{ provider: A, account: { accountId: "a" }, maxUsedPct: { "7d": -5 } }],
+				defaultReservePct: 10,
+			}),
+		).toThrow("maxUsedPct.7d must be a finite number above 0 and at most 100");
+		expect(auth.oauth.policy(A, { accountId: "a" })?.maxUsedPct).toEqual({ "7d": 60 });
+	});
+
+	test("a cap-only policy does not stop credential selection when the provider has no usage source", async () => {
+		const auth = new AuthStorage(store, {
+			usageProviderResolver: () => undefined,
+			accountPolicies: [
+				{ provider: A, account: { accountId: "a" }, maxUsedPct: { "7d": 60 } },
+				{ provider: A, account: { accountId: "unmatched" }, maxUsedPct: {} },
+			],
+		});
+		await auth.credentials.set(A, [
+			{ type: "oauth", access: "x", refresh: "y", expires: Date.now() + WEEK, accountId: "a" },
+		]);
+		expect(await auth.keys.get(A, "S1")).toBe("api-a");
+
+		// The check still guards the fields that do need a usage report.
+		auth.setAccountPolicies({
+			accountPolicies: [{ provider: A, account: { accountId: "a" }, reservePct: 20, maxUsedPct: { "7d": 60 } }],
+			defaultReservePct: 10,
+		});
+		await expect(auth.keys.get(A, "S2")).rejects.toThrow(
+			"auth.accountPolicies[0].reservePct requires a usage provider for anthropic",
+		);
+	});
+});

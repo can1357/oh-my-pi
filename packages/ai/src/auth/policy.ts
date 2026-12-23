@@ -9,6 +9,7 @@ import type {
 	OAuthCredential,
 } from "./types";
 import { DEFAULT_USAGE_RESERVE_PCT } from "./types";
+import { parseMaxUsedPct } from "./usage-caps";
 
 /** Whether every identity field set on `selector` matches `identity`. */
 export function matchesAuthAccountSelector(selector: AuthAccountSelector, identity: OAuthAccountIdentity): boolean {
@@ -108,6 +109,7 @@ export class AccountPolicies {
 					);
 				}
 			}
+			if (policy.maxUsedPct !== undefined) parseMaxUsedPct(policy.maxUsedPct, `${path}.maxUsedPct`);
 		}
 	}
 

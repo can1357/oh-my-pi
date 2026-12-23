@@ -12,16 +12,19 @@ import {
 	type AuthAccountPolicy,
 	type AuthStorage,
 	type DisabledCredentialSummary,
+	evaluateUsageCaps,
 	type OAuthAccountIdentity,
 	type OAuthAccountSummary,
 	type ResetCreditRedeemOutcome,
 	isWithinUsageReserve,
 	resolveCredentialIdentityKey,
 	resolveUsedFraction,
+	type UsageCapBreach,
 	type UsageHistoryEntry,
 	type UsageLimit,
 	type UsageReport,
 	type UsageUnit,
+	usageCapReportedResetAt,
 	usageSubscriptionPlan,
 } from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
@@ -31,8 +34,16 @@ import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { errorMessage, formatDuration, formatNumber, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	formatDuration,
+	formatNumber,
+	formatPercent,
+	getProjectDir,
+	sanitizeText,
+} from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { format } from "@oh-my-pi/pi-utils/dates";
 import { ModelRegistry } from "../config/model-registry";
 import { isManagedMCPOAuthCredentialId } from "../mcp/oauth-flow";
 import { Settings } from "../config/settings";
@@ -344,6 +355,11 @@ function reportAccountLabel(report: UsageReport, index: number): string {
 	return `account ${index + 1}`;
 }
 
+/** Untrusted text as one terminal-safe display line: line breaks and tabs become a space, control sequences go. */
+function singleLine(text: string): string {
+	return sanitizeText(text.replace(/[\r\n\t]+/g, " "));
+}
+
 /** Bold identity plus the dim same-email qualifier and plan the main view shows. */
 function formatQualifiedIdentity(
 	report: UsageReport,
@@ -351,7 +367,7 @@ function formatQualifiedIdentity(
 	label: string,
 	redaction?: Map<string, string>,
 ): string {
-	const identity = sanitizeText((redaction?.get(label) ?? label).replace(/[\r\n\t]+/g, " "));
+	const identity = singleLine(redaction?.get(label) ?? label);
 	const rendered = formatCodexUsageReportLabel(report, peers, label, redaction, true, "inline");
 	return `${chalk.bold(identity)}${chalk.dim(rendered.slice(identity.length))}`;
 }
@@ -375,15 +391,33 @@ function formatReportIdentity(
 	return identity;
 }
 
+/**
+ * `at/above cap 7d 61.0% >= 60% (reported reset 2026-11-09 12:00, in 2d4h; routing unaffected)`. A threshold
+ * observation: credential selection does not read caps. The time is the latest reset the provider reports for the
+ * windows listed, and is left out while any of them reports none.
+ */
+function describeCaps(breaches: readonly UsageCapBreach[], nowMs: number): string {
+	const parts = breaches.map(
+		breach => `${singleLine(breach.window)} ${formatPercent(breach.usedFraction)} >= ${breach.capPct}%`,
+	);
+	const resetAt = usageCapReportedResetAt(breaches);
+	let reset = "";
+	if (resetAt !== undefined) {
+		reset = `reported reset ${format(resetAt, "yyyy-MM-dd HH:mm")}, ${resetAt > nowMs ? `in ${formatDuration(resetAt - nowMs)}` : "now"}; `;
+	}
+	return `at/above cap ${parts.join(", ")} (${reset}routing unaffected)`;
+}
+
 function formatAccountHeader(
 	report: UsageReport,
 	peers: readonly UsageReport[],
 	index: number,
 	nowMs: number,
 	redaction?: Map<string, string>,
+	badges = "",
 ): string {
 	const color = report.limits.some(isCriticalAllowance) ? chalk.red : STATUS_COLOR[aggregateStatus(report.limits)];
-	let header = `${color("●")} ${formatReportIdentity(report, peers, index, redaction)}`;
+	let header = `${color("●")} ${formatReportIdentity(report, peers, index, redaction)}${badges}`;
 	if (report.metadata?.daybreak === true) header += chalk.cyan(" · daybreak");
 	const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
 	if (resets && resets.bankedCount > 0) {
@@ -409,7 +443,7 @@ function formatAccountHeader(
 			}
 		}
 		if (resets.redeemableCount === 0 && resets.unavailableReason) {
-			const reason = sanitizeText(resets.unavailableReason.replace(/[\r\n\t]+/g, " "));
+			const reason = singleLine(resets.unavailableReason);
 			header += chalk.dim(` · unavailable: ${reason}`);
 		}
 	}
@@ -730,6 +764,12 @@ export type UsagePolicyDiagnostics = {
 	reservePct: number;
 	reserveSource: "global" | "override";
 	reclaimAbovePct?: number;
+	/** Per-window thresholds in percent used (`auth.accountPolicies[].maxUsedPct`). Report-only. */
+	maxUsedPct?: Readonly<Record<string, number>>;
+	/** Credential selection does not read `maxUsedPct`; present with it so consumers need not guess. */
+	capsEnforced?: false;
+	/** Thresholds the latest report is at or above, with the reset time the report gives each window; absent when none. */
+	capsReached?: UsageCapBreach[];
 	/** Ids of exhausted limits outside the shared pool (a model-scoped weekly row); they gate only their own requests. */
 	scopedExhausted?: string[];
 } & (
@@ -741,9 +781,12 @@ export type UsagePolicyDiagnostics = {
 function computePolicyDiagnostics(
 	provider: string,
 	identity: OAuthAccountIdentity,
-	limits: UsageLimit[] | undefined,
+	report: UsageReport | undefined,
 	options: UsagePolicyDiagnosticsOptions,
+	nowMs: number,
+	capReport = report,
 ): UsagePolicyDiagnostics {
+	const limits = report?.limits;
 	const policy = options.getAccountPolicy(provider, identity);
 	const configuredReservePct = policy?.reservePct;
 	const reservePct = Math.max(0, Math.min(100, configuredReservePct ?? options.globalReservePct));
@@ -769,11 +812,17 @@ function computePolicyDiagnostics(
 	const usedFractions = pool
 		.map(resolveUsedFraction)
 		.filter((fraction): fraction is number => fraction !== undefined && Number.isFinite(fraction));
+	// Caps the account's latest report has reached right now, evaluated on the uncollapsed report
+	// when shared quota copies were collapsed for display.
+	const capsReached =
+		capReport && policy?.maxUsedPct ? evaluateUsageCaps(provider, policy.maxUsedPct, capReport, nowMs) : [];
 	const base = {
 		priority: policy?.priority ?? 0,
 		reservePct,
 		reserveSource: configuredReservePct === undefined ? "global" : "override",
 		...(policy?.reclaimAbovePct === undefined ? {} : { reclaimAbovePct: policy.reclaimAbovePct }),
+		...(policy?.maxUsedPct === undefined ? {} : { maxUsedPct: policy.maxUsedPct, capsEnforced: false as const }),
+		...(capsReached.length === 0 ? {} : { capsReached }),
 		...(scopedExhausted.length === 0 ? {} : { scopedExhausted }),
 	} as const;
 	if (usedFractions.length === 0) return { ...base, state: exhausted ? "exhausted" : "unknown" };
@@ -794,7 +843,11 @@ function computePolicyDiagnostics(
 
 function formatPolicyLine(policy: UsagePolicyDiagnostics, limits?: UsageLimit[]): string {
 	const reclaimLabel = policy.reclaimAbovePct === undefined ? "" : ` · reclaim above ${policy.reclaimAbovePct}%`;
-	const prefix = `policy: priority ${policy.priority} · reserve ${policy.reservePct}% (${policy.reserveSource})${reclaimLabel}`;
+	const caps = Object.entries(policy.maxUsedPct ?? {})
+		.map(([window, pct]) => `${singleLine(window)} ${pct}%`)
+		.join(", ");
+	const capsLabel = caps ? ` · usage thresholds ${caps} (report-only, routing unaffected)` : "";
+	const prefix = `policy: priority ${policy.priority} · reserve ${policy.reservePct}% (${policy.reserveSource})${reclaimLabel}${capsLabel}`;
 	const scopedLabel = (limits ?? [])
 		.filter(limit => policy.scopedExhausted?.includes(limit.id))
 		.map(limit => ` · ${limitTitle(limit)} exhausted`)
@@ -812,6 +865,7 @@ export function annotateUsagePolicy(
 	unreported: UsageAccountIdentity[],
 	accounts: UsageAccountIdentity[],
 	options: UsagePolicyDiagnosticsOptions,
+	nowMs = Date.now(),
 ): {
 	reports: (UsageReport & { policy?: UsagePolicyDiagnostics })[];
 	accountsWithoutUsage: (UsageAccountIdentity & {
@@ -827,8 +881,9 @@ export function annotateUsagePolicy(
 						policy: computePolicyDiagnostics(
 							report.provider,
 							usageReportIdentity(report),
-							report.limits,
+							report,
 							options,
+							nowMs,
 						),
 					}
 				: report,
@@ -837,7 +892,13 @@ export function annotateUsagePolicy(
 			enabled.has(account.provider) && account.type === "oauth"
 				? {
 						...account,
-						policy: computePolicyDiagnostics(account.provider, accountOAuthIdentity(account), undefined, options),
+						policy: computePolicyDiagnostics(
+							account.provider,
+							accountOAuthIdentity(account),
+							undefined,
+							options,
+							nowMs,
+						),
 					}
 				: account,
 		),
@@ -922,6 +983,16 @@ export function formatUsageBreakdown(
 	resetOptions?: UsageResetExpiryOptions,
 ): string {
 	const displayReports = collapseSharedUsageReports(reports);
+	// Collapsing keeps one display report per input report in order; caps are evaluated on the
+	// uncollapsed report so a cap naming a dropped shared-quota copy still matches.
+	let capReports: Map<UsageReport, UsageReport> | undefined;
+	if (displayReports !== reports) {
+		capReports = new Map();
+		for (const [index, report] of displayReports.entries()) {
+			const source = reports[index];
+			if (source) capReports.set(report, source);
+		}
+	}
 	const reportsByProvider = new Map<string, UsageReport[]>();
 	for (const report of displayReports) {
 		const list = reportsByProvider.get(report.provider) ?? [];
@@ -982,12 +1053,22 @@ export function formatUsageBreakdown(
 		);
 
 		providerReports.forEach((report, index) => {
-			lines.push(`  ${formatAccountHeader(report, providerReports, index, nowMs, redaction)}`);
-			if (policyOptions && policyProviders.has(provider)) {
-				lines.push(
-					`      ${chalk.dim(formatPolicyLine(computePolicyDiagnostics(provider, usageReportIdentity(report), report.limits, policyOptions), report.limits))}`,
-				);
-			}
+			const diagnostics =
+				policyOptions && policyProviders.has(provider)
+					? computePolicyDiagnostics(
+							provider,
+							usageReportIdentity(report),
+							report,
+							policyOptions,
+							nowMs,
+							capReports?.get(report) ?? report,
+						)
+					: undefined;
+			const badges = diagnostics?.capsReached?.length
+				? chalk.yellow(` · ${describeCaps(diagnostics.capsReached, nowMs)}`)
+				: "";
+			lines.push(`  ${formatAccountHeader(report, providerReports, index, nowMs, redaction, badges)}`);
+			if (diagnostics) lines.push(`      ${chalk.dim(formatPolicyLine(diagnostics, report.limits))}`);
 			if (report.limits.length === 0) {
 				lines.push(`      ${chalk.dim("no limits reported")}`);
 				return;
@@ -1013,7 +1094,7 @@ export function formatUsageBreakdown(
 			);
 			if (policyOptions && account.type === "oauth" && policyProviders.has(provider)) {
 				lines.push(
-					`      ${chalk.dim(formatPolicyLine(computePolicyDiagnostics(provider, accountOAuthIdentity(account), undefined, policyOptions)))}`,
+					`      ${chalk.dim(formatPolicyLine(computePolicyDiagnostics(provider, accountOAuthIdentity(account), undefined, policyOptions, nowMs)))}`,
 				);
 			}
 		}
@@ -1459,7 +1540,7 @@ function formatOAuthIdentityKeys(rows: readonly OAuthIdentityKeyRow[]): string {
 			lines.push(chalk.dim("  (no identity key: no pool can name this account)"));
 			continue;
 		}
-		const orgName = row.orgName ? sanitizeText(row.orgName.replace(/[\r\n\t]+/g, " ")) : undefined;
+		const orgName = row.orgName ? singleLine(row.orgName) : undefined;
 		lines.push(orgName ? `  ${row.identityKey.padEnd(width)}  ${chalk.dim(orgName)}` : `  ${row.identityKey}`);
 	}
 	return lines.join("\n");
@@ -1901,6 +1982,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				collectUnreportedAccounts(filteredReports, accounts),
 				accounts,
 				policyOptions,
+				nowMs,
 			);
 			let trimmed = annotated.reports.map(({ raw: _raw, ...rest }) => rest);
 			let unreportedAccounts = annotated.accountsWithoutUsage;
