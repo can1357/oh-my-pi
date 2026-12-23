@@ -19,10 +19,6 @@
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
 
-### Removed
-
-- Removed the never-registered Exa Websets MCP helpers (`fetchWebsetsTools`, `callWebsetsTool`, `callExaTool`, `MCPWrappedTool`, `MCPToolWrapperConfig`, `createMCPToolFromServer`, `fetchMCPToolSchema`, `findApiKey`, `formatSearchResults`, `formatGenericResponse`, `isSearchResponse`) from the `@oh-my-pi/pi-coding-agent/exa` exports ([#22071](https://github.com/can1357/oh-my-pi/pull/22071) by [@Xytronix](https://github.com/Xytronix))
-
 ## [19.8.10] - 2026-12-22
 
 ### Added
