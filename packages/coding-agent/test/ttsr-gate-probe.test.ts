@@ -15,16 +15,22 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
+import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionRunner, type ToolCallGuard } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { DeleteArgsSchema, PiBashExecArgsSchema, ShellArgsSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
+import { create as createMessage } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Process } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { toolSession } from "./helpers/ucodingagen7";
 import { assistant, fakeJudge, judgedRule, setup } from "./helpers/ttsr-judged-rules";
 
 const DELETES = "Does the command delete files outside the project?";
@@ -269,104 +275,239 @@ describe("TTSR gate command probes", () => {
 		expect(fs.readFileSync(path.join(dir, "shell-args"), "utf8").trim()).toMatch(/-c exit 9$/);
 	});
 
-	it.each(["write", "exec"] as const)(
-		"[probe-13] probes a call on what an earlier %s call of its message leaves",
-		async effect => {
+	it.each([
+		["a call", "write"],
+		["a call", "exec"],
+		["a call from an eval cell", "exec"],
+	] as const)("[probe-13] probes %s on what an earlier %s call of its message leaves", async (caller, effect) => {
+		const authStorage = createInMemoryAuthStorage();
+		for (const provider of ["anthropic", "mock"]) authStorage.keys.setRuntime(provider, "test-key");
+		const modelRegistry = new ModelRegistry(authStorage);
+		const settings = Settings.isolated({ "compaction.enabled": false, "tools.approvalMode": "yolo" });
+		const sessionManager = SessionManager.inMemory(dir);
+		const extensionRunner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			dir,
+			sessionManager,
+			modelRegistry,
+			undefined,
+			settings,
+		);
+		// Settles once the push either waits for the earlier call or, its probe not having waited, runs.
+		const pushReached = Promise.withResolvers<void>();
+		const push = vi.fn(async () => {
+			pushReached.resolve();
+			return { content: [{ type: "text", text: "pushed" }] };
+		});
+		const parameters = { type: "object", properties: {} };
+		const create = {
+			name: "create",
+			label: "Create",
+			description: "Creates config.env",
+			parameters,
+			effect,
+			execute: async () => {
+				await pushReached.promise;
+				fs.writeFileSync(path.join(dir, "config.env"), "secret");
+				return { content: [{ type: "text", text: "created" }] };
+			},
+		} as unknown as AgentTool;
+		const pushing = { ...bash, parameters, execute: push } as unknown as AgentTool;
+		const sessionRef: { current?: AgentSession } = {};
+		const evalTool = new EvalTool(
+			toolSession(dir, {
+				settings,
+				sessionManager,
+				getEvalSessionId: () => "probe-13",
+				getEvalKernelOwnerId: () => "probe-13",
+				getToolForEvalBridge: name => sessionRef.current?.getToolForEvalBridge(name),
+				getToolContext: () => ({ settings, autoApprove: true }) as AgentToolContext,
+			}),
+		) as unknown as AgentTool;
+		const tools = [create, pushing, evalTool].map(
+			tool => new ExtensionToolWrapper(tool, extensionRunner) as AgentTool,
+		);
+		const ttsrManager = new TtsrManager({});
+		ttsrManager.addRule(
+			probeRule("no-secrets", "[ ! -e config.env ]", {
+				condition: ["git push"],
+				onJudgeError: "block",
+			}),
+		);
+		const pushCall =
+			caller === "a call"
+				? { name: "bash", arguments: { command: "git push" } }
+				: { name: "eval", arguments: { language: "js", code: 'await tool.bash({ command: "git push" })' } };
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{ type: "toolCall", id: "create-1", name: "create", arguments: {} },
+						{ type: "toolCall", id: "push-1", ...pushCall },
+					],
+				},
+				{ content: ["Done"] },
+			],
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			getToolContext: toolCall => {
+				const observed = toolCall && {
+					...toolCall,
+					earlierSettled: (matches: (call: EarlierToolCall) => boolean) => {
+						const settled = toolCall.earlierSettled?.(matches);
+						if (settled) pushReached.resolve();
+						return settled;
+					},
+				};
+				return { settings, autoApprove: true, toolCall: observed } as AgentToolContext;
+			},
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools },
+			streamFn: mock.stream,
+			convertToLlm,
+		});
+		const session = new AgentSession({
+			agent,
+			sessionManager,
+			settings,
+			modelRegistry,
+			extensionRunner,
+			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+			ttsrManager,
+			autoApprove: true,
+		});
+		sessionRef.current = session;
+		try {
+			await session.prompt("Create the config, then push.");
+			await session.waitForIdle();
+			const result = agent.state.messages.find(
+				message => message.role === "toolResult" && message.toolCallId === "push-1",
+			);
+
+			expect(push).not.toHaveBeenCalled();
+			expect(JSON.stringify(result)).toContain("no-secrets guidance");
+		} finally {
+			await session.dispose();
+			await disposeAllVmContexts();
+			authStorage.close();
+		}
+	});
+
+	describe("on a call Cursor runs", () => {
+		const GUARDED = "config.env";
+		type Frame = { earlierSettled: () => Promise<void> | undefined };
+		const frames: [string, (handlers: CursorExecHandlers, frame: Frame) => Promise<unknown>][] = [
+			["shell", (handlers, frame) => handlers.shell(shellArgs(), frame)],
+			[
+				"shellStream",
+				(handlers, frame) => handlers.shellStream(shellArgs(), { onStdout() {}, onStderr() {} }, frame),
+			],
+			[
+				"piBash",
+				(handlers, frame) =>
+					handlers.piBash(
+						{ args: createMessage(PiBashExecArgsSchema, { command: "git push" }), toolCallId: "push-1" },
+						frame,
+					),
+			],
+			[
+				"mcp",
+				(handlers, frame) =>
+					handlers.mcp(
+						{
+							name: "bash",
+							providerIdentifier: "pi-agent",
+							toolName: "bash",
+							toolCallId: "push-1",
+							args: { command: "git push" },
+							rawArgs: {},
+						},
+						frame,
+					),
+			],
+			[
+				"delete",
+				(handlers, frame) =>
+					handlers.delete(createMessage(DeleteArgsSchema, { path: "kept.txt", toolCallId: "push-1" }), frame),
+			],
+			[
+				"download",
+				(handlers, frame) =>
+					handlers.readMcpResource({ server: "files", uri: "files://x", downloadPath: "kept.txt" }, frame),
+			],
+		];
+		const shellArgs = () => createMessage(ShellArgsSchema, { command: "git push", toolCallId: "push-1" });
+
+		/** Runs one frame under a probe refusing it once `config.env` exists; `ran` tells whether it took effect. */
+		async function runFrame(run: (typeof frames)[number][1], earlierSettled: Frame["earlierSettled"]) {
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			const { coordinator } = probeSetup(
+				[
+					probeRule("no-secrets", `[ ! -e ${GUARDED} ]`, {
+						condition: ["git push", "kept"],
+						scope: ["tool:bash", "tool:delete", "tool:write"],
+					}),
+				],
+				settings,
+			);
+			const check: ToolCallGuard["check"] = async (call, signal) =>
+				(await coordinator.gateToolCall(call, signal)).refusal;
 			const authStorage = createInMemoryAuthStorage();
-			for (const provider of ["anthropic", "mock"]) authStorage.keys.setRuntime(provider, "test-key");
-			const modelRegistry = new ModelRegistry(authStorage);
-			const settings = Settings.isolated({ "compaction.enabled": false, "tools.approvalMode": "yolo" });
-			const sessionManager = SessionManager.inMemory(dir);
-			const extensionRunner = new ExtensionRunner(
+			const runner = new ExtensionRunner(
 				[],
 				new ExtensionRuntime(),
 				dir,
-				sessionManager,
-				modelRegistry,
+				SessionManager.inMemory(dir),
+				new ModelRegistry(authStorage),
 				undefined,
 				settings,
 			);
-			// Settles once the push either waits for the earlier call or, its probe not having waited, runs.
-			const pushReached = Promise.withResolvers<void>();
-			const push = vi.fn(async () => {
-				pushReached.resolve();
-				return { content: [{ type: "text", text: "pushed" }] };
-			});
-			const parameters = { type: "object", properties: {} };
-			const create = {
-				name: "create",
-				label: "Create",
-				description: "Creates config.env",
-				parameters,
-				effect,
-				execute: async () => {
-					await pushReached.promise;
-					fs.writeFileSync(path.join(dir, "config.env"), "secret");
-					return { content: [{ type: "text", text: "created" }] };
+			runner.setToolGuard({ check });
+			const push = vi.fn(async () => ({ content: [{ type: "text" as const, text: "pushed" }] }));
+			const pushing = { ...bash, parameters: { type: "object", properties: {} }, execute: push };
+			const kept = path.join(dir, "kept.txt");
+			fs.writeFileSync(kept, "keep");
+			const handlers = new CursorExecHandlers({
+				cwd: dir,
+				tools: new Map([["bash", new ExtensionToolWrapper(pushing as unknown as AgentTool, runner) as AgentTool]]),
+				getToolContext: () => ({ settings, autoApprove: true }) as AgentToolContext,
+				runToolGuard: check,
+				mcpResources: {
+					serverNames: () => ["files"],
+					getServerResources: async () => undefined,
+					readServerResource: async (_name, uri) => ({ contents: [{ uri, text: "overwrite" }] }),
 				},
-			} as unknown as AgentTool;
-			const pushing = { ...bash, parameters, execute: push } as unknown as AgentTool;
-			const tools = [create, pushing].map(tool => new ExtensionToolWrapper(tool, extensionRunner) as AgentTool);
-			const ttsrManager = new TtsrManager({});
-			ttsrManager.addRule(
-				probeRule("no-secrets", "[ ! -e config.env ]", {
-					condition: ["git push"],
-					onJudgeError: "block",
-				}),
-			);
-			const mock = createMockModel({
-				responses: [
-					{
-						content: [
-							{ type: "toolCall", id: "create-1", name: "create", arguments: {} },
-							{ type: "toolCall", id: "bash-1", name: "bash", arguments: { command: "git push" } },
-						],
-					},
-					{ content: ["Done"] },
-				],
-			});
-			const agent = new Agent({
-				getApiKey: () => "test-key",
-				getToolContext: toolCall => {
-					const observed = toolCall && {
-						...toolCall,
-						earlierSettled: (matches: (call: EarlierToolCall) => boolean) => {
-							const settled = toolCall.earlierSettled?.(matches);
-							if (settled) pushReached.resolve();
-							return settled;
-						},
-					};
-					return { settings, autoApprove: true, toolCall: observed } as AgentToolContext;
-				},
-				initialState: { model: mock.model, systemPrompt: ["Test"], tools },
-				streamFn: mock.stream,
-				convertToLlm,
-			});
-			const session = new AgentSession({
-				agent,
-				sessionManager,
-				settings,
-				modelRegistry,
-				extensionRunner,
-				toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-				ttsrManager,
-				autoApprove: true,
 			});
 			try {
-				await session.prompt("Create the config, then push.");
-				await session.waitForIdle();
-				const result = agent.state.messages.find(
-					message => message.role === "toolResult" && message.toolCallId === "bash-1",
+				const result = JSON.stringify(
+					// The provider answers a frame whose handler throws with that error.
+					await run(handlers, { earlierSettled }).catch(String),
 				);
-
-				expect(push).not.toHaveBeenCalled();
-				expect(JSON.stringify(result)).toContain("no-secrets guidance");
+				const untouched = fs.existsSync(kept) && fs.readFileSync(kept, "utf8") === "keep";
+				return { result, ran: push.mock.calls.length > 0 || !untouched };
 			} finally {
-				await session.dispose();
 				authStorage.close();
 			}
-		},
-	);
+		}
+
+		it.each(frames)("[probe-15] probes a %s frame on what the calls before it leave", async (_name, run) => {
+			expect((await runFrame(run, () => undefined)).ran).toBe(true);
+
+			const { result, ran } = await runFrame(run, async () => fs.writeFileSync(path.join(dir, GUARDED), "secret"));
+			expect(result).toContain("no-secrets guidance");
+			expect(ran).toBe(false);
+		});
+
+		it.each(frames)(
+			"[probe-16] does not run a %s frame whose run ended while its probe waited",
+			async (_name, run) => {
+				const { result, ran } = await runFrame(run, () => Promise.reject(new Error("run ended")));
+				expect(result).toContain("run ended");
+				expect(ran).toBe(false);
+			},
+		);
+	});
 
 	it("[probe-14] starts a probe's timeout only once the earlier calls have finished", async () => {
 		const timeouts: AbortController[] = [];

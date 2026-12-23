@@ -54,6 +54,30 @@ export class CursorExecOrder {
 		return Promise.race([Promise.all(blockers).then(() => true), this.#closed.promise]);
 	}
 
+	/**
+	 * A wait for the calls issued before `callId`, those it may run beside included, for a check of it that must see
+	 * everything the model did before it. `callId` must hold its place now; the wait stays usable once it gave that
+	 * up (a job it left running) and never covers later calls.
+	 *
+	 * Each use settles once those still unfinished are done; `undefined` when none is. It rejects when the run
+	 * closes first: whatever waited must then not run.
+	 */
+	earlierCalls(callId: string): () => Promise<void> | undefined {
+		const earlier: [string, OrderedCall][] = [];
+		for (const entry of this.#calls) {
+			if (entry[0] === callId) break;
+			if (entry[1].effect !== undefined) earlier.push(entry);
+		}
+		return () => {
+			const unfinished = earlier.filter(([id, call]) => this.#calls.get(id) === call);
+			if (unfinished.length === 0) return undefined;
+			const closed = this.#closed.promise.then(() => {
+				throw new Error("The Cursor run ended while this call waited for the calls before it; it did not run.");
+			});
+			return Promise.race([Promise.all(unfinished.map(([, call]) => call.done)).then(() => undefined), closed]);
+		};
+	}
+
 	/** Gives up the call's place; calls waiting on it proceed. */
 	leave(callId: string): void {
 		const call = this.#calls.get(callId);

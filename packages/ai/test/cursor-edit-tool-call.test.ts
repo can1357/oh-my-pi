@@ -161,11 +161,11 @@ describe("cursor native editToolCall (StrReplace)", () => {
 		const run = harness({
 			async read(args, frame) {
 				readPaths.push(args.path);
-				frames.push(frame);
+				frames.push(frame?.editMaterialization);
 				return toolResult(args.toolCallId, "read", "The fruit is apple.\n");
 			},
 			async write(args, frame) {
-				frames.push(frame);
+				frames.push(frame?.editMaterialization);
 				return toolResult(args.toolCallId, "write", "wrote");
 			},
 		});
@@ -182,7 +182,7 @@ describe("cursor native editToolCall (StrReplace)", () => {
 		expect(calls[0]?.[kCursorExecResolved]).toBe(true);
 		expect(calls[0]?.arguments).toEqual({ path: TARGET, stream_content: "orange" });
 		expect(readPaths).toEqual([`${TARGET}:raw`]);
-		expect(frames).toEqual([{ editMaterialization: true }, { editMaterialization: true }]);
+		expect(frames).toEqual([true, true]);
 		expect(errorSummary(run.results)).toEqual([[EDIT_ID, "edit", false]]);
 		// The write landed, so the completion leaves the live card to the write's result.
 		expect(run.settled).toEqual([]);
@@ -397,5 +397,65 @@ describe("cursor exec frames keep tool-batch order", () => {
 		await shell;
 		expect(run.log).toEqual(expectedLog);
 		expect(run.toolCalls().map(call => call.name)).toEqual(expectedCalls);
+	});
+});
+
+describe("Cursor frame context", () => {
+	/** Two commands of one run, which start together: the second reports how its wait for the first ends. */
+	function besideARunningCommand() {
+		const first = Promise.withResolvers<void>();
+		const waited = Promise.withResolvers<string>();
+		const run = harness({
+			async shell(args, frame) {
+				if (args.toolCallId === "first") await first.promise;
+				else {
+					const earlier = frame?.earlierSettled?.();
+					waited.resolve(earlier ? earlier.then(() => "settled", String) : "nothing to wait for");
+				}
+				return toolResult(args.toolCallId, "bash");
+			},
+		});
+		const frames = [run.dispatch(execShell("one", "first")), run.dispatch(execShell("two", "second"))];
+		return { run, first, waited: waited.promise, frames };
+	}
+
+	it("lets a command wait for one before it that it runs beside", async () => {
+		const { first, waited, frames } = besideARunningCommand();
+		let done = false;
+		void waited.then(() => {
+			done = true;
+		});
+		await frames[1];
+		expect(done).toBe(false);
+
+		first.resolve();
+		expect(await waited).toBe("settled");
+		await Promise.all(frames);
+	});
+
+	it("never waits for a later command, also once the call that waits has returned", async () => {
+		const later = Promise.withResolvers<void>();
+		let jobWait: (() => Promise<void> | undefined) | undefined;
+		const run = harness({
+			async shell(args, frame) {
+				if (args.toolCallId === "job") jobWait = frame?.earlierSettled;
+				else await later.promise;
+				return toolResult(args.toolCallId, "bash");
+			},
+		});
+		await run.dispatch(execShell("start a job", "job"));
+		const waiting = run.dispatch(execShell("wait for the job", "later"));
+		expect(jobWait).toBeDefined();
+		expect(jobWait?.()).toBeUndefined();
+		later.resolve();
+		await waiting;
+	});
+
+	it("rejects that wait when the run ends first", async () => {
+		const { run, first, waited, frames } = besideARunningCommand();
+		run.state.execOrder?.close();
+		expect(await waited).toContain("it did not run");
+		first.resolve();
+		await Promise.all(frames);
 	});
 });

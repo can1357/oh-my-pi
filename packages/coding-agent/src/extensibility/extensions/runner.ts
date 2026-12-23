@@ -48,7 +48,7 @@ import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker } from "../../tools/approval";
 import { nestedCallOrigin } from "../../tools/context";
-import { earlierCalls, findsTargets } from "../../tools/earlier-calls";
+import { earlierCallsOfMessage, findsTargets } from "../../tools/earlier-calls";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -1030,7 +1030,7 @@ export class ExtensionRunner {
 					tier: "write",
 					// Approval and the harm guard decided on the caller's call; only rule gates judge again.
 					prompted: true,
-					earlier: matches => earlierCalls(context, options?.signal, matches),
+					earlier: matches => earlierCallsOfMessage(context, options?.signal, matches),
 					onTargets: judgedTargets => {
 						context = { ...context, judgedTargets };
 					},

@@ -17,6 +17,7 @@ import { effectWaitsFor, type ToolEffect } from "@oh-my-pi/pi-ai";
 import type { EditTarget } from "@oh-my-pi/pi-natives";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import { getLspBatchRequest, LSP_BATCH_TOOLS } from "../lsp/batch";
+import { messageEarlierSettled } from "./context";
 import { writeDestination } from "./path-utils";
 import { ToolError } from "./tool-errors";
 
@@ -160,6 +161,21 @@ export function earlierCalls(
 	signal: AbortSignal | undefined,
 	matches: (call: EarlierToolCall) => boolean,
 ): Promise<void> | undefined {
-	const settled = context?.toolCall?.earlierSettled?.(matches);
+	return abortable(context?.toolCall?.earlierSettled?.(matches), signal);
+}
+
+/**
+ * {@link earlierCalls} for a guard that judges the call: a call bridged from an eval cell or a Cursor run also waits,
+ * for the calls before the model's own call. The tools themselves do not: the cell or run ordered that call already.
+ */
+export function earlierCallsOfMessage(
+	context: AgentToolContext | undefined,
+	signal: AbortSignal | undefined,
+	matches: (call: EarlierToolCall) => boolean,
+): Promise<void> | undefined {
+	return abortable(messageEarlierSettled(context)?.(matches), signal);
+}
+
+function abortable(settled: Promise<void> | undefined, signal: AbortSignal | undefined): Promise<void> | undefined {
 	return settled && signal ? untilAborted(signal, settled) : settled;
 }

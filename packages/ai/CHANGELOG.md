@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Every `CursorExecHandlers` method that runs a tool now receives the frame context, whose `earlierSettled()` waits for the calls the run issued before that one ([#20216](https://github.com/can1357/oh-my-pi/pull/20216) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes

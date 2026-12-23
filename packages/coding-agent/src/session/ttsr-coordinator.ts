@@ -878,9 +878,10 @@ export class TtsrCoordinator {
 			if (earlier) {
 				try {
 					await earlier;
-				} catch {
-					// The call was aborted, which rejects the gate below.
-					return "failed";
+				} catch (error) {
+					// The call was aborted, or its Cursor run ended: it must not run.
+					signal?.throwIfAborted();
+					throw error;
 				}
 				// Another rule refused the call meanwhile: nothing reads this verdict.
 				if (decided) return "failed";
@@ -894,6 +895,8 @@ export class TtsrCoordinator {
 			let verdict = probes.get(rule);
 			if (!verdict) {
 				verdict = runProbe(rule, command);
+				// Awaited in rule order, unless a rule before it refuses the call.
+				verdict.catch(() => {});
 				probes.set(rule, verdict);
 			}
 			return verdict;

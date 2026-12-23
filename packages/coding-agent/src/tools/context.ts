@@ -26,17 +26,32 @@ export interface ToolCallOrigin {
 	batchId: string;
 	/** The enclosing calls, outermost first. */
 	callers: readonly string[];
+	/** Waits for the calls of that message before the model's call, for a check of this one that must see what they did. */
+	earlierSettled?: ToolCallContext["earlierSettled"];
+}
+
+/**
+ * How a call running under `context` waits for the earlier calls of the model's message: by its own place in the
+ * batch, its place among a Cursor run's calls, or that of the model's call it runs for.
+ */
+export function messageEarlierSettled(
+	context: Pick<AgentToolContext, "origin" | "toolCall" | "cursorToolCall"> | undefined,
+): ToolCallContext["earlierSettled"] {
+	return (
+		context?.toolCall?.earlierSettled ?? context?.cursorToolCall?.earlierSettled ?? context?.origin?.earlierSettled
+	);
 }
 
 /** The origin of the calls that `toolCallId`, itself running under `context`, makes. */
 export function nestedCallOrigin(
-	context: Pick<AgentToolContext, "origin" | "toolCall"> | undefined,
+	context: Pick<AgentToolContext, "origin" | "toolCall" | "cursorToolCall"> | undefined,
 	toolCallId: string,
 ): ToolCallOrigin {
 	const origin = context?.origin;
 	return {
 		batchId: origin?.batchId ?? context?.toolCall?.batchId ?? toolCallId,
 		callers: origin ? [...origin.callers, toolCallId] : [toolCallId],
+		earlierSettled: origin ? origin.earlierSettled : messageEarlierSettled(context),
 	};
 }
 
@@ -49,7 +64,13 @@ declare module "@oh-my-pi/pi-agent-core" {
 		/** The tool call belongs to this session's primary agent loop. */
 		primarySessionToolCall?: boolean;
 		/** Cursor bridge identity of the selected call, including its emitted spelling. */
-		cursorToolCall?: { id: string; name: string; resolvedName: string };
+		cursorToolCall?: {
+			id: string;
+			name: string;
+			resolvedName: string;
+			/** Waits for every call the model issued before this one; the run already started it after those it depends on. */
+			earlierSettled?(): Promise<void> | undefined;
+		};
 		/** Called right before a tool asks the user for approval. */
 		onApprovalPrompt?(): void;
 		/**
