@@ -1,13 +1,18 @@
-import { describe, expect, it } from "bun:test";
-import { type SessionEntry, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Context, ToolResultMessage, Usage, UserMessage } from "@oh-my-pi/pi-ai";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { Agent, type AgentMessage, type SessionEntry, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
+import * as ai from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Message, Model, ToolResultMessage, Usage, UserMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	parseSmolscanMarks,
 	runSmolscanCompaction,
 	type SmolscanCompactionDetails,
 	type SmolscanCompleteFn,
 } from "@oh-my-pi/pi-coding-agent/session/compaction";
+import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 const tokenizer = new Tokenizer();
 const SMOL_MODEL = getBundledModel("anthropic", "claude-haiku-4-5")!;
@@ -193,6 +198,189 @@ describe("smolscan compaction", () => {
 		expect(details.smolscan.keptCells).toEqual([1]);
 		expect(result!.summary).toContain("ERROR: assertion failed");
 		expect(result!.summary).toContain("Turn #1: `bun test` → ERROR: assertion failed");
+	});
+
+	it("propagates @smol call failures instead of committing a fallback compaction", async () => {
+		const entries: SessionEntry[] = [
+			userMsg("First turn to compact"),
+			assistantText("First answer."),
+			userMsg("Second turn kept live"),
+			assistantText("Ready."),
+		];
+		const run = (completeImpl: SmolscanCompleteFn) =>
+			runSmolscanCompaction({ entries, tokenizer, smolModel: SMOL_MODEL, completeImpl });
+
+		await expect(
+			run(async () => {
+				throw new Error("ECONNRESET: socket closed");
+			}),
+		).rejects.toThrow("ECONNRESET");
+		await expect(
+			run(async () => ({ ...fakeReply(""), stopReason: "error", errorMessage: "socket closed" })),
+		).rejects.toThrow("socket closed");
+		await expect(run(async () => ({ ...fakeReply(""), stopReason: "error", errorMessage: "   " }))).rejects.toThrow(
+			"smolscan model call failed",
+		);
+	});
+
+	describe("manual /compact fallback", () => {
+		afterEach(() => vi.restoreAllMocks());
+
+		function createMaintenance(
+			seedMessages: Message[] = [
+				{ role: "user", content: "First turn to compact", timestamp: Date.now() },
+				fakeReply("First answer."),
+				{ role: "user", content: "Second turn kept live", timestamp: Date.now() },
+			],
+			opts?: { autoContinue?: boolean; keepRecentTokens?: number; isStreaming?: boolean },
+		) {
+			const sessionManager = SessionManager.inMemory();
+			for (const message of seedMessages) sessionManager.appendMessage(message);
+			const agent = new Agent({
+				initialState: {
+					model: SMOL_MODEL,
+					systemPrompt: [],
+					tools: [],
+					messages: seedMessages,
+					isStreaming: opts?.isStreaming ?? false,
+				},
+			});
+			const notices: string[] = [];
+			const resumes: unknown[] = [];
+			const fields: Record<string, unknown> = {
+				agent,
+				sessionManager,
+				settings: Settings.isolated({
+					modelRoles: { smol: `${SMOL_MODEL.provider}/${SMOL_MODEL.id}` },
+					"compaction.methodOrder": ["smolscan", "soft"],
+					"compaction.keepRecentTokens": opts?.keepRecentTokens ?? 1,
+					"compaction.autoContinue": opts?.autoContinue ?? false,
+					"compaction.asyncEnabled": false,
+				}),
+				modelRegistry: {
+					getAvailable: () => [SMOL_MODEL],
+					getApiKey: async () => "test-key",
+					fitContextWindow: (model: Model) => model,
+					resolver: () => async () => "test-key",
+				},
+				extensionRunner: undefined,
+				providerSessionState: new Map(),
+				model: () => SMOL_MODEL,
+				promptGeneration: () => 0,
+				sessionId: () => sessionManager.getSessionId(),
+				messages: () => agent.state.messages,
+				nonMessageTokenSource: () => ({}),
+				emitNotice: (_level: string, message: string) => notices.push(message),
+				scheduleCompactionContinuation: (payload: unknown) => resumes.push(payload),
+				buildDisplaySessionContext: () => sessionManager.buildSessionContext(),
+				replaceMessagesFromSessionContext: (messages: AgentMessage[]) => agent.replaceMessages(messages),
+				obfuscateTextForProvider: (text: string | undefined) => text,
+				obfuscatePreparationForProvider: <T>(preparation: T) => preparation,
+			};
+			const host = new Proxy(fields, {
+				get: (target, key) => (typeof key !== "string" || key in target ? target[key as string] : () => undefined),
+			}) as unknown as SessionMaintenanceHost;
+			return { maintenance: new SessionMaintenance(host), sessionManager, notices, resumes };
+		}
+
+		it("falls back to the next configured method when @smol fails during plain /compact", async () => {
+			const { maintenance, sessionManager, notices } = createMaintenance();
+			vi.spyOn(ai, "completeSimple").mockResolvedValue({
+				...fakeReply(""),
+				stopReason: "error",
+				errorMessage: "socket closed",
+			});
+			const softSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "soft fallback summary",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+
+			const result = await maintenance.compact();
+
+			expect(result.summary).toBe("soft fallback summary");
+			expect(softSpy).toHaveBeenCalledTimes(1);
+			expect(notices.some(n => n.includes("smolscan compaction failed (socket closed)"))).toBe(true);
+			expect(sessionManager.getBranch().find(e => e.type === "compaction")).toMatchObject({
+				type: "compaction",
+				summary: "soft fallback summary",
+			});
+		});
+
+		it("surfaces the @smol error directly for explicit /compact smolscan without falling back", async () => {
+			const { maintenance, sessionManager } = createMaintenance();
+			vi.spyOn(ai, "completeSimple").mockResolvedValue({
+				...fakeReply(""),
+				stopReason: "error",
+				errorMessage: "socket closed",
+			});
+			const softSpy = vi.spyOn(compactionModule, "compact");
+
+			await expect(maintenance.compact(undefined, { mode: "smolscan" })).rejects.toThrow("socket closed");
+
+			expect(softSpy).not.toHaveBeenCalled();
+			expect(sessionManager.getBranch().find(e => e.type === "compaction")).toBeUndefined();
+		});
+
+		it("stops as no-op without falling back when smolscan has fewer than 2 turns", async () => {
+			const { maintenance, notices } = createMaintenance([
+				{ role: "user", content: "Only one turn", timestamp: Date.now() },
+				fakeReply("Answer."),
+			]);
+			const softSpy = vi.spyOn(compactionModule, "compact");
+
+			await expect(maintenance.compact()).rejects.toThrow("fewer than 2 turns");
+
+			expect(softSpy).not.toHaveBeenCalled();
+			expect(notices).toEqual([]);
+		});
+
+		it("resumes an interrupted turn when fallback ends in ManualCompactionNoOpError", async () => {
+			const { maintenance, notices, resumes } = createMaintenance(undefined, {
+				autoContinue: true,
+				keepRecentTokens: 100_000,
+				isStreaming: true,
+			});
+			vi.spyOn(ai, "completeSimple").mockResolvedValue({
+				...fakeReply(""),
+				stopReason: "error",
+				errorMessage: "socket closed",
+			});
+
+			await expect(maintenance.compact()).rejects.toBeInstanceOf(compactionModule.ManualCompactionNoOpError);
+
+			expect(notices.some(n => n.includes("smolscan compaction failed (socket closed)"))).toBe(true);
+			expect(resumes).toHaveLength(1);
+		});
+
+		it("throws CompactionCancelledError without committing or resuming when aborted mid-call", async () => {
+			const { maintenance, sessionManager, resumes } = createMaintenance(undefined, {
+				autoContinue: true,
+				isStreaming: true,
+			});
+			const started = Promise.withResolvers<void>();
+			const finished = Promise.withResolvers<AssistantMessage>();
+			vi.spyOn(ai, "completeSimple").mockImplementation((_model, _context, options) => {
+				started.resolve();
+				options?.signal?.addEventListener(
+					"abort",
+					() => finished.resolve({ ...fakeReply(""), stopReason: "aborted" }),
+					{ once: true },
+				);
+				return finished.promise;
+			});
+			const softSpy = vi.spyOn(compactionModule, "compact");
+
+			const pending = maintenance.compact();
+			await started.promise;
+			maintenance.abortCompaction("user-cancel");
+
+			await expect(pending).rejects.toBeInstanceOf(compactionModule.CompactionCancelledError);
+			expect(softSpy).not.toHaveBeenCalled();
+			expect(resumes).toEqual([]);
+			expect(sessionManager.getBranch().find(e => e.type === "compaction")).toBeUndefined();
+		});
 	});
 
 	it("splits a large turn into dialogue and collapsed tools cells and keeps query matches when trimming", async () => {
