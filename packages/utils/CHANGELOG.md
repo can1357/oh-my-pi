@@ -2,9 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `materializeString` now keeps ASCII and Latin-1 text 8-bit instead of copying it to UTF-16, halving memory for retained truncated tool output and raw SSE debug lines ([#23526](https://github.com/can1357/oh-my-pi/pull/23526) by [@Samyazz](https://github.com/Samyazz)).
+
+## [19.8.7] - 2026-12-21
+
 ### Added
 
-- `prompt.blocks(source)` lists the `{% block %}` and `{% slot %}` anchor names a template declares
+- Added `prompt.blocks(source)` to list the names of all `{% block %}` and `{% slot %}` anchors declared in a template.
 
 ## [19.8.3] - 2026-12-19
 

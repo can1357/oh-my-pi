@@ -8,6 +8,7 @@ import {
 	configureAgyConversationSweep,
 	conversationStorePath,
 	forkConversation,
+	isConversationAtCheckpoint,
 	readConversationCheckpoint,
 	readLedger,
 	sweepConversations,
@@ -100,6 +101,36 @@ describe("agy conversation ledger", () => {
 			entries: [entry("a"), entry("b"), entry("c")],
 			pendingToolCallId: "call",
 		});
+	});
+
+	it("round-trips ownerSessionId across incremental appends and resets on an ownerless at=0 rewrite", () => {
+		const state = liveStore();
+		exitAgy(state);
+		appendLedger(state.dir, state.id, { entries: [entry("a")], ownerSessionId: "sess-1" }, 0);
+		appendLedger(state.dir, state.id, { entries: [entry("a"), entry("b")], ownerSessionId: "sess-1" }, 1);
+
+		expect(readLedger(state.dir, state.id)).toEqual({
+			entries: [entry("a"), entry("b")],
+			pendingToolCallId: undefined,
+			ownerSessionId: "sess-1",
+		});
+
+		appendLedger(state.dir, state.id, { entries: [entry("c")] }, 0);
+		expect(readLedger(state.dir, state.id)).toEqual({
+			entries: [entry("c")],
+			pendingToolCallId: undefined,
+		});
+	});
+
+	it("detects whether a store still sits cleanly at a recorded checkpoint", () => {
+		const state = liveStore();
+		const checkpoint = readConversationCheckpoint(state.dir, state.id, digest);
+		expect(isConversationAtCheckpoint(state.dir, state.id, { checkpoint, digest })).toBe(true);
+
+		// A trailing row written by a later or failed prompt invalidates in-place reuse.
+		state.db.run("INSERT INTO steps VALUES (2, 'dirty failed input')");
+		exitAgy(state);
+		expect(isConversationAtCheckpoint(state.dir, state.id, { checkpoint, digest })).toBe(false);
 	});
 });
 

@@ -1,0 +1,8 @@
+auth "neuralwatt" {
+	name "Neuralwatt"
+	login "api-key" {
+		prompt "Paste your Neuralwatt API key"
+		// `/models` is public, so only `/quota` can prove a key.
+		validate "models-endpoint" label="Neuralwatt" url="https://api.neuralwatt.com/v1/quota"
+	}
+}

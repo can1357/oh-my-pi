@@ -2846,14 +2846,14 @@ export async function sendRequest(
 	try {
 		return await sendRequestOnce(client, method, params, signal, timeoutMs);
 	} catch (err) {
-		// A server indexing a checkout added with didChangeWorkspaceFolders cancels
-		// requests with ContentModified (-32801); LSP asks clients to retry them. A
-		// command is never re-run: the server may have acted on it before cancelling.
+		// A server cancels a request with ContentModified (-32801) when its state changed
+		// under it: another document was synced, a watched file changed, or a checkout
+		// added with didChangeWorkspaceFolders is being indexed. LSP asks clients to retry
+		// them. A command is never re-run: the server may have acted on it before cancelling.
 		const contentModified = err instanceof Error && err.message.startsWith("LSP error -32801");
-		if (!contentModified || method === "workspace/executeCommand" || !workspaceFolderStates.get(client)?.added.size) {
-			throw err;
-		}
-		// The retry spends what is left of the first attempt's budget, the default included.
+		if (!contentModified || method === "workspace/executeCommand") throw err;
+		// The retry waits out a project load in progress and spends what is left of the
+		// first attempt's budget, the default included.
 		const budget = timeoutMs ?? (signal ? undefined : DEFAULT_REQUEST_TIMEOUT_MS);
 		const deadline = budget === undefined ? undefined : started + budget;
 		const deadlineReached = Promise.withResolvers<void>();

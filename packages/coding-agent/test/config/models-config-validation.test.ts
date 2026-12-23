@@ -50,6 +50,7 @@ describe("ModelsConfigSchema compat overrides", () => {
 		["supportsConfigurationUpdate", "openai-responses", "provider"],
 		["stripImageInput", "openai-completions", "model"],
 		["neutralizeDeepseekSpecialTokens", "openai-completions", "model"],
+		["encryptedReasoningTrace", "openai-completions", "model"],
 	])("rejects a non-boolean %s instead of passing the typo through", (key, api, at) => {
 		const where = at === "provider" ? "providers.p.compat" : "providers.p.models.0.compat";
 		expect(schemaErrors(compatConfig(api, at, { [key]: "no" }))).toEqual([

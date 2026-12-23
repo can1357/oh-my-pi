@@ -264,6 +264,51 @@ describe("planProgressiveShake", () => {
 		expect(plan.tokensAfter).toBeLessThanOrEqual(targetTokens);
 	});
 
+	test.each([
+		[
+			"drops zero-savings thinking only from the turns it rewrites",
+			0,
+			[["text"], ["toolCall"], ["thinking", "text"]],
+		],
+		[
+			"keeps natively replayed thinking on the turns it rewrites",
+			undefined,
+			[
+				["thinking", "text"],
+				["thinking", "toolCall"],
+				["thinking", "text"],
+			],
+		],
+	])("%s", (_case, savings, expected) => {
+		const signedEmpty = { type: "thinking" as const, thinking: "", thinkingSignature: "sig" };
+		const entries = [
+			createAssistantMessage([
+				signedEmpty,
+				{ type: "text", text: "Long explanation about legacy parser internals. ".repeat(100) },
+			]),
+			createAssistantMessage([
+				signedEmpty,
+				{ type: "toolCall", id: "w1", name: "write", arguments: { path: "a.ts", content: "x = 1;\n".repeat(400) } },
+			]),
+			toolResult("write", "ok", { toolCallId: "w1" }),
+			createAssistantMessage([signedEmpty, { type: "text", text: "short reply" }]),
+			{ role: "user" as const, content: "next", timestamp: Date.now() },
+			assistantText("latest"),
+		].map(messageEntry);
+
+		const plan = planProgressiveShake(
+			entries,
+			tokenizer,
+			cfg({ targetTokens: 1, proseMinTokens: 200, thinkingSavings: () => savings }),
+		);
+		applyShakeRegions(plan.items);
+
+		expect(plan.proseCompacted + plan.proseDropped).toBe(1);
+		expect(plan.toolResultsDropped).toBe(1);
+		const turns = [entries[0], entries[1], entries[3]].map(entry => entry.message as AssistantMessage);
+		expect(turns.map(turn => turn.content.map((block): string => block.type))).toEqual(expected);
+	});
+
 	test("uses Stage 2 structural compaction before Stage 3 elision and preserves high-ranked regions verbatim", () => {
 		const r1 = toolResult("bash", multilineOutput("turn1", 90, "ERROR: connection refused on port 5432"));
 		const r2 = toolResult("bash", multilineOutput("turn2", 90, "export function keepMeRelevant(): void"));
@@ -290,12 +335,13 @@ describe("planProgressiveShake", () => {
 		expect(compactedItem.replacement).toContain("compacted (~");
 		expect(compactedItem.replacement).toContain("local://art-2.log");
 
-		// Compacted tool result does NOT stamp prunedAt, so a tighter second pass can still elide it.
+		// Compacted tool result stamps compactedAt without prunedAt, so a tighter second pass can still elide it.
 		applyShakeRegions(plan.items);
 		expect(compactedItem.region.kind).toBe("toolResult");
 		if (compactedItem.region.kind !== "toolResult") throw new Error("expected toolResult");
 		const mutated = compactedItem.region.entry.message;
 		expect(mutated.role === "toolResult" ? mutated.prunedAt : "not-tool").toBeUndefined();
+		expect(mutated.role === "toolResult" ? mutated.compactedAt : 0).toBeGreaterThan(0);
 	});
 
 	test("escalates to Stage 4 prose trim on tight budgets without colliding with inner fenced blocks", () => {

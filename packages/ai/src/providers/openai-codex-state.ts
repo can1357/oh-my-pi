@@ -45,6 +45,7 @@ export function createCodexProviderSessionState(): CodexProviderSessionState {
 		webSocketPublicToPrivate: new Map(),
 		metadataSessions: new Map(),
 		effortControls: new Map(),
+		livePrefixes: new Map(),
 		releaseSession: sessionId => {
 			const normalizedSessionId = normalizeOpenAIPromptCacheKey(sessionId);
 			if (!normalizedSessionId) return;
@@ -55,6 +56,9 @@ export function createCodexProviderSessionState(): CodexProviderSessionState {
 				for (const [publicKey, privateKey] of state.webSocketPublicToPrivate) {
 					if (privateKey === key) state.webSocketPublicToPrivate.delete(publicKey);
 				}
+			}
+			for (const [key, entry] of state.livePrefixes) {
+				if (entry.sessionId === normalizedSessionId) state.livePrefixes.delete(key);
 			}
 			state.metadataSessions.delete(normalizedSessionId);
 			releaseOpenAIEffortControlSession(state.effortControls, normalizedSessionId);
@@ -67,6 +71,7 @@ export function createCodexProviderSessionState(): CodexProviderSessionState {
 			state.webSocketPublicToPrivate.clear();
 			state.metadataSessions.clear();
 			state.effortControls.clear();
+			state.livePrefixes.clear();
 		},
 	};
 	return state;

@@ -13,6 +13,7 @@
  * tolerates non-standard shapes (`nullable`) that LLM-emitted schemas carry.
  */
 import { parseLocalRefPointer } from "@oh-my-pi/omptype";
+import { compilePattern } from "@oh-my-pi/omptype/jsonschema/runtime";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { areJsonValuesEqual } from "./equality";
 import { stamp } from "./stamps";
@@ -273,7 +274,7 @@ function computeSchemaDefinesProperty(schema: unknown, key: string): boolean {
 		if (isRecord(patternProperties)) {
 			for (const [pattern, patternSchema] of Object.entries(patternProperties)) {
 				try {
-					if (new RegExp(pattern).test(key)) {
+					if (compilePattern(pattern).test(key)) {
 						if (patternSchema !== false) return true;
 					}
 				} catch {
@@ -552,7 +553,7 @@ function validateObjectKeywords(
 			const patternSchema = patternProperties[pattern];
 			let re: RegExp;
 			try {
-				re = new RegExp(pattern);
+				re = compilePattern(pattern);
 			} catch {
 				pushIssue(issues, path, `invalid patternProperties regex ${pattern}`, { keyword: "patternProperties" });
 				valid = false;
@@ -713,7 +714,7 @@ function validateStringKeywords(
 	}
 	if (typeof schema.pattern === "string") {
 		try {
-			if (!new RegExp(schema.pattern).test(value)) {
+			if (!compilePattern(schema.pattern).test(value)) {
 				pushIssue(issues, path, "must match pattern", { keyword: "pattern" });
 				valid = false;
 			}

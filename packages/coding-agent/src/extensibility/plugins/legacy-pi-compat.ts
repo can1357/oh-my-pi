@@ -2995,6 +2995,13 @@ function resolveLegacyPiSpecifier(args: { path: string; importer: string }): Leg
 	if (isResolvingLegacyPiSpecifier) {
 		return undefined;
 	}
+	// The host's own imports never need the shim. In an npm bundle the bundled-module
+	// loaders live in this file and import external packages (`@oh-my-pi/pi-natives`) by
+	// their canonical name; answering with the virtual module would make that loader wait
+	// on itself, and the loop drains with the extension import still pending.
+	if (args.importer === import.meta.path) {
+		return undefined;
+	}
 	const remappedSpecifier = remapLegacyPiSpecifier(args.path);
 	if (!remappedSpecifier) {
 		return undefined;

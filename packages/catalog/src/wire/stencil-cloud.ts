@@ -40,7 +40,9 @@ export function stencilCloudOrigin(): string {
 /** OpenAI clients append their route to `/v1`; Messages and System One append it to the deployment root. */
 export function stencilModelBaseUrl(api: Api, baseUrl: string): string {
 	const origin = toOrigin(baseUrl);
-	return api === "openai-responses" || api === "openai-completions" ? `${origin}/v1` : origin;
+	return api === "openai-responses" || api === "openai-completions" || api === "openai-images"
+		? `${origin}/v1`
+		: origin;
 }
 
 /**

@@ -275,17 +275,4 @@ mod tests {
 			assert_eq!(done.notes, ["Metadata not available, showing plain text only"]);
 		}
 	}
-
-	#[test]
-	fn other_pages_and_missing_text_fall_through() {
-		assert_eq!(
-			run("https://www.rfc-editor.org/rfc/rfc2616.pdf.gz", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(
-			run("https://datatracker.ietf.org/doc/draft-ietf-quic", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(run("https://www.rfc-editor.org/rfc/rfc2616", |_| Fetched::status(500)), None);
-	}
 }

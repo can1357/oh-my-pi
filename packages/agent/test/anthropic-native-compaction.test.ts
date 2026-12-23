@@ -743,25 +743,26 @@ describe("compact() Anthropic native lane", () => {
 				{ topLevel: "high", tail: "high" },
 				Effort.Low,
 				"high",
-				ai.ANTHROPIC_THINKING.high,
+				13_107 + ai.ANTHROPIC_THINKING.high,
 			],
 			// The request runs at the API's per-model default, unknown here, so it gets the
-			// largest effort's allowance: never less than the wire uses.
+			// largest effort's allowance: never less than the wire uses. Claude 5.6 needs
+			// at least 64,000 tokens there, or it can cut the summary off.
 			[
 				"API default in force, low selected",
 				{ topLevel: null, tail: null },
 				Effort.Low,
 				undefined,
-				ai.ANTHROPIC_THINKING.max,
+				32_000 + ai.ANTHROPIC_THINKING.max,
 			],
 			[
 				"high in force, thinking turned off",
 				{ topLevel: "high", tail: "high" },
 				undefined,
 				"high",
-				ai.ANTHROPIC_THINKING.high,
+				13_107 + ai.ANTHROPIC_THINKING.high,
 			],
-		])("%s", async (_name, recorded, requested, effort, allowance) => {
+		])("%s", async (_name, recorded, requested, effort, maxTokens) => {
 			const bodies: Array<{ max_tokens?: number; output_config?: { effort?: string } }> = [];
 			const fetch = async (_input: string | URL | Request, init?: RequestInit) => {
 				bodies.push(JSON.parse(String(init?.body)));
@@ -797,7 +798,7 @@ describe("compact() Anthropic native lane", () => {
 			).rejects.toThrow("captured");
 			expect(bodies).toHaveLength(1);
 			expect(bodies[0]?.output_config?.effort).toBe(effort);
-			expect(bodies[0]?.max_tokens).toBe(13_107 + allowance);
+			expect(bodies[0]?.max_tokens).toBe(maxTokens);
 		});
 	});
 });

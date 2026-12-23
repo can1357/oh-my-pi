@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
@@ -18,23 +17,18 @@ import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { setTerminalHeadless, TempDir } from "@oh-my-pi/pi-utils";
+import { resultText, toolSession as baseToolSession } from "./ucodingagen7";
+
+export { resultText };
 
 export function toolSession(cwd: string, overrides: Partial<ToolSession> = {}): ToolSession {
-	return {
-		cwd,
-		hasUI: false,
+	return baseToolSession(cwd, {
 		enableLsp: false,
-		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => null,
 		getSessionId: () => null,
-		settings: Settings.isolated(),
 		...overrides,
-	};
-}
-
-export function resultText(result: AgentToolResult<unknown>): string {
-	return result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+	});
 }
 
 export function profileSession(cwd: string): ToolSession {
