@@ -259,6 +259,50 @@ describe("Settings saves to a config.yml whose blocks share values", () => {
 		expect(editVariantForModel(reloaded, "openai/gpt-5.2")).toBe("replace");
 	});
 
+	for (const [place, copy] of [
+		["below", "  o: *b # three\n  n:\n    <<: *a # four\n"],
+		["beside", "  o: *b # three\n  <<: *a # four\n"],
+		["inside", "  o: *b # three\n  <<: *c # four\n"],
+	] as const) {
+		it(`keeps the comments when a removed block that merged a part of itself is merged again ${place} that part`, async () => {
+			const settings = await load(
+				`# top\n\ninspect_image: &a\n  o: &b\n    m: *a # one\n    i: 1\n    e: 4\n  <<: *b # two\n  e: 2\n  i: 5\n  c: &c\n    <<: *b # five\n    e: 3\ncopy:\n${copy}retry:\n  enabled: true # why\n`,
+			);
+			cfgRetryEnabled.set(settings, false);
+			await settings.flush();
+			expect(await readYaml(box.configPath)).toMatchObject({
+				copy: { o: { i: 1, e: 4 } },
+				retry: { enabled: false },
+			});
+			const text = await readText();
+			for (const comment of ["# top", "# one", "# two", "# three", "# four", "# five", "# why"]) {
+				expect(text).toContain(comment);
+			}
+		});
+	}
+
+	it("keeps the comments of a shared value when a save moves its alias above it", async () => {
+		const settings = await load(
+			"edit:\n  modelVariants:\n    gpt: &p patch # one\n    kimi: *p # two\n    zzz: replace # three\n",
+		);
+		cfgEditModelVariants.set(settings, { kimi: "patch", gpt: "patch", zzz: "patch" });
+		await settings.flush();
+		expect(await readText()).toBe(
+			"edit:\n  modelVariants:\n    kimi: &p patch # two\n    gpt: patch # one\n    zzz: patch # three\n",
+		);
+	});
+
+	it("keeps the comments of a shared value when writing out a merge key moves its alias above it", async () => {
+		const settings = await load(
+			"# top\ntools: &d\n  discoveryMode: all\n  b: 1\nmcp:\n  <<: *d # note\n  a: &p { x: 1 } # one\n  b: *p # two\n  discoveryMode: auto\nretry:\n  enabled: true # r\n",
+		);
+		cfgRetryEnabled.set(settings, false);
+		await settings.flush();
+		expect(await readText()).toBe(
+			"# top\ntools:\n  b: 1\nmcp:\n  # note\n  b: &p { x: 1 } # two\n  a: *p # one\nretry:\n  enabled: false # r\n",
+		);
+	});
+
 	for (const [shared, rest] of [
 		["an alias", " *base # note\n"],
 		["a merge key", "\n    <<: *base # note\n"],

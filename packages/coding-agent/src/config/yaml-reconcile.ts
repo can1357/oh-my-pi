@@ -123,7 +123,7 @@ class AnchorScope {
 /**
  * Edits a document without changing any node of it: an edited mapping is a copy, and what it does not change is
  * shared with the original. An alias therefore still stands for the original node, and `#finish` writes that
- * node out at the first alias left to it when it is no longer in the document.
+ * node out at the first place that needs it, be it the node's own or that of an alias.
  */
 class DocumentEditor {
 	readonly #doc: Document;
@@ -131,8 +131,15 @@ class DocumentEditor {
 	readonly #targets = new Map<Alias, ValueNode>();
 	/** The nodes some alias stands for. */
 	readonly #aliased = new Set<ValueNode>();
-	/** Every anchor name in use. */
+	/**
+	 * The mappings whose merges have to be written out. A merge of such a mapping has to be written out too, as it
+	 * would supply the entries in another order, so finding one means another pass of `#finish`.
+	 */
+	readonly #inlined = new Set<Node>();
+	/** Every anchor name in the file. */
 	readonly #names = new Set<string>();
+	/** The entries each merged mapping supplies. A mapping is merged as it was in the file, so they do not change. */
+	readonly #supplied = new Map<YAMLMap, [key: string, pair: Pair][]>();
 	/** Whether the document has an alias or a merge key. Only then does an edit also follow the key order of its target. */
 	readonly shares: boolean;
 
@@ -153,7 +160,12 @@ class DocumentEditor {
 	apply(base: Record<string, unknown>, target: Record<string, unknown>): void {
 		const root = this.#doc.contents ?? new YAMLMap(this.#doc.schema);
 		if (!isMap(root)) throw new Error("the document is not a mapping");
-		this.#doc.contents = this.#finish(this.#editMap(root, base, target));
+		const edited = this.#editMap(root, base, target);
+		let inlined: number;
+		do {
+			inlined = this.#inlined.size;
+			this.#doc.contents = this.#finish(edited);
+		} while (this.#inlined.size > inlined);
 	}
 
 	/** Find what the aliases under `node` stand for. */
@@ -222,7 +234,9 @@ class DocumentEditor {
 	#mergedEntries(maps: readonly YAMLMap[]): Map<string, Pair> {
 		const entries = new Map<string, Pair>();
 		for (const map of maps) {
-			for (const [key, pair] of this.#entriesOf(map).reverse()) if (!entries.has(key)) entries.set(key, pair);
+			let supplied = this.#supplied.get(map);
+			if (!supplied) this.#supplied.set(map, (supplied = this.#entriesOf(map).reverse()));
+			for (const [key, pair] of supplied) if (!entries.has(key)) entries.set(key, pair);
 		}
 		return entries;
 	}
@@ -354,58 +368,73 @@ class DocumentEditor {
 		else map.comment = joinComments(comments, map.comment);
 	}
 
-	/** Turn the edited tree `root`, whose nodes may be shared or gone, into one that can be written out. */
+	/**
+	 * The document to write out for the edited tree `root`, whose nodes may be shared or gone. Every place gets a copy
+	 * of its node, so that what one place needs (the comments of an alias, an anchor) does not show in another.
+	 */
 	#finish(root: YAMLMap): Node {
-		const placed = new Set<Node>();
+		/** The copy that has the anchor of each node, which is the first one. */
+		const written = new Map<Node, ValueNode>();
+		const aliases: [Alias, ValueNode][] = [];
+		const names = new Set(this.#names);
 		const scope = new AnchorScope();
 
+		/** An alias of `target` with the comments of `source`. */
+		const refer = (source: Node, target: ValueNode): Alias => {
+			const name = target.anchor ?? "";
+			if (scope.get(name) !== target) {
+				// Another block took the name in between.
+				let suffix = 2;
+				while (names.has(`${name}-${suffix}`)) suffix++;
+				target.anchor = `${name}-${suffix}`;
+				names.add(target.anchor);
+				scope.rename(target);
+			}
+			const alias = new Alias(name);
+			alias.commentBefore = source.commentBefore;
+			alias.comment = source.comment;
+			alias.spaceBefore = source.spaceBefore;
+			aliases.push([alias, target]);
+			return alias;
+		};
+
+		/** Bun rejects a merge of an enclosing mapping. */
+		const mergesInlined = (map: YAMLMap): boolean =>
+			map.items.some(pair =>
+				this.#mergedMaps(pair)?.some(merged => {
+					const around = written.get(merged);
+					return (around && scope.isOpen(around)) || this.#inlined.has(merged);
+				}),
+			);
+
 		const place = (node: Node): Node => {
-			if (isAlias(node)) {
-				const target = this.#targets.get(node);
-				if (!target) return node;
-				if (!placed.has(target)) {
-					moveComments(node, target);
-					return place(target);
+			const source = isAlias(node) ? this.#targets.get(node) : (node as ValueNode);
+			if (!source) return node;
+			const first = written.get(source);
+			if (first && (isAlias(node) || (this.#aliased.has(source) && !isScalar(source)))) return refer(node, first);
+			const copy = this.#copy(source);
+			copy.anchor = first ? undefined : source.anchor;
+			if (!first) written.set(source, copy);
+			if (isAlias(node)) moveComments(node, copy);
+			scope.open(copy);
+			if (isMap(copy)) {
+				if (this.#inlined.has(source) || mergesInlined(copy)) {
+					this.#inlined.add(source);
+					this.#inlineMerges(copy);
 				}
-				const name = target.anchor;
-				if (name && scope.get(name) !== target) {
-					// Another block took the name in between.
-					let suffix = 2;
-					while (this.#names.has(`${name}-${suffix}`)) suffix++;
-					target.anchor = `${name}-${suffix}`;
-					this.#names.add(target.anchor);
-					scope.rename(target);
-				}
-				return node;
-			}
-			let current = node as ValueNode;
-			if (placed.has(current)) {
-				if (current.anchor && !isScalar(current)) {
-					const alias = new Alias(current.anchor);
-					this.#targets.set(alias, current);
-					return place(alias);
-				}
-				current = this.#copy(current);
-			}
-			placed.add(current);
-			scope.open(current);
-			if (isMap(current)) {
-				// Bun rejects a merge of an enclosing mapping.
-				if (current.items.some(pair => this.#mergedMaps(pair)?.some(map => scope.isOpen(map))))
-					this.#inlineMerges(current);
-				for (const pair of current.items) {
+				for (const pair of copy.items) {
 					if (isNode(pair.key)) pair.key = place(pair.key);
 					if (isNode(pair.value)) pair.value = place(pair.value);
 				}
-			} else if (isSeq(current)) {
-				current.items = current.items.map(item => (isNode(item) ? place(item) : item));
+			} else if (isSeq(copy)) {
+				copy.items = copy.items.map(item => (isNode(item) ? place(item) : item));
 			}
-			scope.close(current);
-			return current;
+			scope.close(copy);
+			return copy;
 		};
 
 		const contents = place(root);
-		for (const [alias, { anchor }] of this.#targets) if (anchor) alias.source = anchor;
+		for (const [alias, { anchor }] of aliases) if (anchor) alias.source = anchor;
 		return contents;
 	}
 }
