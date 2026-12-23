@@ -259,7 +259,8 @@ export class TtsrToolInspector {
 				...output,
 				context: {
 					...output.context,
-					filePaths: [...filePaths, ...files.flatMap(file => this.#normalizePathCandidates(file))],
+					// First, so an `astCondition` reads the content in the language of the file written.
+					filePaths: [...files.flatMap(file => this.#normalizePathCandidates(file)), ...filePaths],
 				},
 			},
 			judged: { ...judged, subject: `${judged.subject} (writes ${names})` },

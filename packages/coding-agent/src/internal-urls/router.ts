@@ -425,6 +425,13 @@ export class InternalUrlRouter {
 		return rewrites(parseInternalUrl(registered.url), session);
 	}
 
+	/** The local files a handler write of `content` to `input` would change now; none when its scheme declares none. */
+	async changedFiles(input: string, content: string, session: ToolSession): Promise<readonly string[]> {
+		const registered = this.#registered(input);
+		const changes = registered?.handler.spec.write?.changes;
+		return registered && changes ? changes(parseInternalUrl(registered.url), content, session) : [];
+	}
+
 	/**
 	 * Whether file-editing tools (`edit`, `ast_edit`) may write the file `input` locates: its
 	 * scheme is mutable and tools own its writes (`spec.write.via === "file"`).

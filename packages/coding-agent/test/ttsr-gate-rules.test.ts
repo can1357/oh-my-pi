@@ -29,11 +29,13 @@ import type { ToolSecretBoundary } from "@oh-my-pi/pi-coding-agent/tools/context
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { type GateVerdict, type GuardJudge, ToolGuard } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import * as grammars from "@oh-my-pi/pi-coding-agent/utils/grammars";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as natives from "@oh-my-pi/pi-natives";
 import { assistant, fakeJudge, judgedRule, setup } from "./helpers/ttsr-judged-rules";
+import { toolSession } from "./helpers/ucodingagen7";
 
 const DELETES = "Does the command delete files outside the project?";
 
@@ -1162,7 +1164,23 @@ describe("TTSR gate rules", () => {
 
 		afterEach(() => fs.rm(cwd, { recursive: true, force: true }));
 
-		const targets = [
+		interface WriteTarget {
+			target: string;
+			guarded: boolean;
+			/** Symlinks made first, by where each points. */
+			links?: Record<string, string>;
+		}
+		const linked: WriteTarget[] = [
+			// Links to a file that does not exist yet, one through another link, one of another language.
+			{ target: "link.ts", guarded: true, links: { "link.ts": "src/guarded.ts" } },
+			{ target: "note.md", guarded: true, links: { "note.md": "link.ts", "link.ts": "src/guarded.ts" } },
+			{ target: "dir/guarded.ts", guarded: true, links: { dir: "src" } },
+			{ target: "dir/link.ts", guarded: true, links: { dir: "sub", "sub/link.ts": "../src/guarded.ts" } },
+			{ target: "dir/free.ts", guarded: false, links: { dir: "src" } },
+			{ target: "free-link.ts", guarded: false, links: { "free-link.ts": "src/free.ts" } },
+		];
+		const targets: WriteTarget[] = [
+			...(process.platform === "win32" ? [] : linked),
 			{ target: "src/guarded.ts", guarded: true },
 			{ target: "[src/guarded.ts#ABCD]", guarded: true },
 			{ target: "[src/guarded.ts]", guarded: true },
@@ -1181,7 +1199,9 @@ describe("TTSR gate rules", () => {
 
 		it.each(cases)(
 			"[gate-61] asks a $kind rule about a write to $target only when it writes the guarded file",
-			async ({ fields, target, guarded }) => {
+			async ({ fields, target, guarded, links = {} }) => {
+				for (const directory of ["src", "sub"]) await fs.mkdir(path.join(cwd, directory));
+				for (const [link, to] of Object.entries(links)) await fs.symlink(to, path.join(cwd, link));
 				const session = { cwd, enableLsp: false, settings: Settings.isolated(), getSessionFile: () => null };
 				const write = new WriteTool(session as unknown as ToolSession);
 				const tool = write as unknown as AgentTool;
@@ -1195,8 +1215,8 @@ describe("TTSR gate rules", () => {
 				});
 				const { judge, requests } = fakeJudge({ [DELETES]: 0 });
 
-				const allowed = await setup([rule], judge, Settings.isolated(), [tool]).coordinator.gateToolCall(call);
-				const unjudged = await setup([rule], failingJudge, Settings.isolated(), [tool]).coordinator.gateToolCall(
+				const allowed = await setup([rule], judge, Settings.isolated(), [tool], cwd).coordinator.gateToolCall(call);
+				const unjudged = await setup([rule], failingJudge, Settings.isolated(), [tool], cwd).coordinator.gateToolCall(
 					call,
 				);
 
@@ -1207,6 +1227,141 @@ describe("TTSR gate rules", () => {
 				expect(await Bun.file(path.join(cwd, "src/guarded.ts")).exists()).toBe(guarded);
 			},
 		);
+
+		/** Gates a write as a session does and, once `meanwhile` ran, makes it if no rule refused it. */
+		const gatedWrite = async (
+			session: ToolSession,
+			args: { path: string; content: string },
+			{ fields = {}, judge = failingJudge, meanwhile }: GatedWriteOptions = {},
+		) => {
+			const write = new WriteTool(session);
+			const tool = write as unknown as AgentTool;
+			const rule = gateRule("no-write", {
+				scope: ["tool:write"],
+				globs: ["src/guarded.ts"],
+				onJudgeError: "block",
+				...fields,
+			});
+			let context = {} as AgentToolContext;
+			const { refusal } = await setup([rule], judge, Settings.isolated(), [tool], cwd).coordinator.gateToolCall({
+				tool,
+				args,
+				toolCallId: "call-1",
+				onTargets: judgedTargets => {
+					context = { ...context, judgedTargets };
+				},
+			});
+			if (refusal !== undefined) return refusal;
+			await meanwhile?.();
+			return write.execute("call-1", args, undefined, undefined, context).then(
+				() => "written",
+				(error: Error) => error.message,
+			);
+		};
+		interface GatedWriteOptions {
+			fields?: Partial<Rule>;
+			judge?: Judge;
+			meanwhile?: () => Promise<void>;
+		}
+		const newSession = () => toolSession(cwd, { enableLsp: false, settings: Settings.isolated() });
+
+		it.skipIf(process.platform === "win32")(
+			"[gate-62] refuses a write through a link that leads to another file since it was judged",
+			async () => {
+				const link = path.join(cwd, "link.ts");
+				await Bun.write(path.join(cwd, "src/guarded.ts"), "before");
+				await fs.symlink("src/free.ts", link);
+
+				const result = await gatedWrite(
+					newSession(),
+					{ path: "link.ts", content: "changed" },
+					{
+						meanwhile: async () => {
+							await fs.rm(link);
+							await fs.symlink("src/guarded.ts", link);
+						},
+					},
+				);
+
+				expect(result).toContain("which was not checked");
+				expect(await Bun.file(path.join(cwd, "src/guarded.ts")).text()).toBe("before");
+			},
+		);
+
+		it("[gate-63] judges a write of an archive member on the archive it rewrites", async () => {
+			const fields = { globs: ["src/guarded.zip"] };
+			const args = { path: "src/guarded.zip:a.txt", content: "a" };
+
+			expect(await gatedWrite(newSession(), args, { fields })).toContain("no-write guidance");
+			expect(await gatedWrite(newSession(), { ...args, path: "src/free.zip:a.txt" }, { fields })).toBe("written");
+		});
+
+		describe("through conflict://", () => {
+			const conflict = "<<<<<<< HEAD\ndropAll();\n=======\nkeep();\n>>>>>>> other\n";
+			const guarded = () => Bun.file(path.join(cwd, "src/guarded.ts")).text();
+
+			/** A session that read `files`, whose conflicts are then numbered in that order. */
+			const reading = async (...files: string[]) => {
+				const session = newSession();
+				for (const file of files) {
+					await Bun.write(path.join(cwd, file), conflict);
+					await new ReadTool(session).execute(`read-${file}`, { path: file });
+				}
+				return session;
+			};
+
+			it.each([
+				["conflict://1", "keep();"],
+				["src/guarded.ts:conflict://1", "keep();"],
+				["conflict://*", "keep();"],
+				["conflict://*", "1: @ours"],
+			])("[gate-64] judges a write to %s of %s on the file it resolves", async (target, content) => {
+				const session = await reading("src/guarded.ts", "src/free.ts");
+
+				expect(await gatedWrite(session, { path: target, content })).toContain("no-write guidance");
+				expect(await guarded()).toBe(conflict);
+			});
+
+			it.each([
+				["conflict://2", "@ours"],
+				["conflict://*", "2: @ours"],
+			])("[gate-65] runs a write to %s of %s that resolves only other files", async (target, content) => {
+				const session = await reading("src/guarded.ts", "src/free.ts");
+
+				expect(await gatedWrite(session, { path: target, content })).toBe("written");
+				expect(await guarded()).toBe(conflict);
+				expect(await Bun.file(path.join(cwd, "src/free.ts")).text()).toBe("dropAll();\n");
+			});
+
+			it("[gate-66] asks a prefiltered rule about a recorded side the content only names", async () => {
+				const session = await reading("src/guarded.ts");
+				const fields = { condition: ["dropAll"] };
+
+				expect(await gatedWrite(session, { path: "conflict://1", content: "@ours" }, { fields })).toContain(
+					"no-write guidance",
+				);
+				expect(await gatedWrite(session, { path: "conflict://1", content: "keep();" }, { fields })).toBe("written");
+			});
+
+			it("[gate-67] resolves no file whose conflicts were read after conflict://* was judged", async () => {
+				const session = await reading("src/free.ts");
+				await Bun.write(path.join(cwd, "src/guarded.ts"), conflict);
+
+				const result = await gatedWrite(
+					session,
+					{ path: "conflict://*", content: "@theirs" },
+					{
+						meanwhile: async () => {
+							await new ReadTool(session).execute("read-late", { path: "src/guarded.ts" });
+						},
+					},
+				);
+
+				expect(result).toContain("which was not checked");
+				expect(await guarded()).toBe(conflict);
+				expect(await Bun.file(path.join(cwd, "src/free.ts")).text()).toBe(conflict);
+			});
+		});
 	});
 
 	it("[gate-60] judges an extension tool's partial section that equals the file's digest", async () => {

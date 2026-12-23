@@ -29,6 +29,7 @@ import {
 	readArchiveEntries,
 	writeArchive,
 } from "@oh-my-pi/pi-utils/ar";
+import type { EditTarget } from "@oh-my-pi/pi-natives";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { readSnapshot } from "../commit/selective/journal";
 import { detectLineEnding, normalizeToLF, restoreLineEndings } from "../edit/normalize";
@@ -50,7 +51,13 @@ import type { ToolSession } from "../sdk";
 import { shortenPath } from "../utils/render-utils";
 import { routeWriteThroughBridge, shouldRouteWriteThroughBridge } from "./acp-bridge";
 import { truncateForPrompt } from "./approval";
-import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "./earlier-calls";
+import {
+	assertJudgedTarget,
+	earlierCalls,
+	type FileTouchingTool,
+	fileWriteOrder,
+	type TargetFindingTool,
+} from "./earlier-calls";
 import { approvalTargetKey } from "./approval-targets";
 import { assertEditableFile } from "./auto-generated-guard";
 import { recoverConflictUriPrefix } from "./conflict-detect";
@@ -61,7 +68,13 @@ import { isReadTruncationNotice } from "./hashline-format";
 import { unwrapHashlineHeaderPath } from "./hashline-header-path";
 import { outputMeta } from "./output-meta";
 import { hasColumnTruncationClause, isColumnTruncationNotice } from "./output-meta-format";
-import { formatPathRelativeToCwd, probeLiteralPathExists, resolveToCwd, specialFileKind } from "./path-utils";
+import {
+	formatPathRelativeToCwd,
+	probeLiteralPathExists,
+	resolveToCwd,
+	specialFileKind,
+	writeDestination,
+} from "./path-utils";
 import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
 import { decodeUtf8Text } from "./read-format";
 import { routeReadThroughBridge } from "./read-summary";
@@ -88,6 +101,8 @@ const CHANGED_ON_DISK_NOTE =
 const URI_LIKE_WRITE_PATH_RE = /^([a-z][a-z0-9+.-]*):\/{1,2}(.*)$/i;
 /** Bytes read per step while looking for a first line break past the binary sniff window. */
 const LINE_BREAK_SCAN_BYTES = 64 * 1024;
+/** A `conflict://` line that stands for a recorded side of the block, alone or after a block's id. */
+const CONFLICT_SIDE_RE = /@(?:ours|theirs|base|both)\s*$/m;
 
 /** Reject an unknown `scheme://` target (issue #6123) instead of creating a literal file by that name. */
 function assertWriteTargetAddressable(target: string, router: InternalUrlRouter): void {
@@ -390,8 +405,17 @@ function writeSqliteRow(db: Database, table: string, key: string | undefined, co
 	return updated > 0 ? `Updated row '${key}' in ${table}` : `No row updated in ${table} for key '${key}'`;
 }
 
+/**
+ * The one target a `path` argument names: a pasted `[path#TAG]` header unwrapped, a read selector peeled, and
+ * `<file>:conflict://N` normalized to its URL (with a note for the model).
+ */
+function recoverWriteTarget(rawPath: string): { path: string; note?: string } {
+	const router = InternalUrlRouter.instance();
+	return recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"));
+}
+
 /** Creates or overwrites files (and archive members / SQLite rows) with optional LSP formatting and diagnostics. */
-export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails>, FileTouchingTool {
+export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails>, FileTouchingTool, TargetFindingTool {
 	readonly name = "write";
 	readonly approval = (args: unknown): ToolApprovalDecision => {
 		const rawPath = stringArg(args, "path");
@@ -423,9 +447,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		if (rawPath === undefined) return this.approvalCacheTargets(args);
 		let rewritten: string | undefined | null;
 		try {
-			const router = InternalUrlRouter.instance();
-			const target = recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"));
-			rewritten = router.rewrittenFile(target.path, this.session);
+			rewritten = InternalUrlRouter.instance().rewrittenFile(recoverWriteTarget(rawPath).path, this.session);
 		} catch {
 			return undefined;
 		}
@@ -451,6 +473,57 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	matcherPaths(args: unknown): readonly string[] | undefined {
 		const rawPath = stringArg(args, "path");
 		return rawPath ? [unwrapHashlineHeaderPath(unwrapHashlineHeaderPath(rawPath))] : undefined;
+	}
+
+	/** A `conflict://` write of a recorded side (`@ours`) writes text its content does not hold, so no prefilter can rule it out. */
+	matcherSections(args: unknown): readonly { path: string; text: string; partial: boolean }[] | undefined {
+		const content = stringArg(args, "content");
+		if (content === undefined || !CONFLICT_SIDE_RE.test(content)) return undefined;
+		const router = InternalUrlRouter.instance();
+		const files = this.matcherPaths(args)?.filter(
+			named => router.rewrittenFile(recoverConflictUriPrefix(named).path, this.session) !== null,
+		);
+		return files?.map(named => ({ path: named, text: content, partial: true }));
+	}
+
+	/**
+	 * The files the call would change now, links followed: the file its path names, the archive or database holding the
+	 * member or row it names, the file behind a URL, or each file a `conflict://` write resolves blocks in. None when
+	 * the path cannot be resolved, which {@link execute} then reports.
+	 */
+	async findTargets(args: unknown): Promise<EditTarget[]> {
+		const named = this.matcherPaths(args)?.[0];
+		const rawPath = stringArg(args, "path");
+		if (named === undefined || rawPath === undefined) return [];
+		let files: { file: string; location: string }[];
+		try {
+			files = await this.#filesOf(recoverWriteTarget(rawPath).path, named, stringArg(args, "content") ?? "");
+		} catch {
+			return [];
+		}
+		return Promise.all(
+			files.map(async ({ file, location }) => ({
+				path: named,
+				file,
+				location,
+				canonical: await writeDestination(location),
+			})),
+		);
+	}
+
+	/** The files a write of `content` to `target` changes, resolved as {@link execute} resolves them. */
+	async #filesOf(target: string, named: string, content: string): Promise<{ file: string; location: string }[]> {
+		const router = InternalUrlRouter.instance();
+		const display = (location: string) => formatPathRelativeToCwd(location, this.session.cwd);
+		const url = router.writeTarget(target);
+		if (url?.spec.write?.via === "handler") {
+			const files = await router.changedFiles(target, content, this.session);
+			return files.map(location => ({ file: display(location), location }));
+		}
+		const container = (await this.#resolveArchiveWritePath(target)) ?? (await this.#resolveSqliteWritePath(target));
+		if (container) return [{ file: display(container.absolutePath), location: container.absolutePath }];
+		const location = await resolvePlanPath(this.session, target);
+		return [{ file: url ? display(location) : named, location }];
 	}
 
 	readonly #deferredDiagnostics: DeferredDiagnostics | undefined;
@@ -631,10 +704,10 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			fileWriteOrder(this.touchedFiles({ path: rawPath }), context?.toolCall),
 		);
 		if (earlier) await earlier;
-		// Downstream decisions must see one target: unwrap a pasted `[path#TAG]` header, peel a read selector,
-		// and normalize `<file>:conflict://N` to its URL.
+		// Downstream decisions must see one target.
 		const router = InternalUrlRouter.instance();
-		const recovered = recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"));
+		const recovered = recoverWriteTarget(rawPath);
+		const judged = context?.judgedTargets;
 		const path = recovered.path;
 		const target = router.writeTarget(path);
 		const policy = target?.spec.write;
@@ -710,6 +783,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				await enforcePlanModeWrite(this.session, archive.archivePath, { op, signal });
 				const displayPath = `${formatPathRelativeToCwd(archive.absolutePath, this.session.cwd)}:${archive.archiveSubPath}`;
 				emitWriteProgress(cleanBytes, displayPath, archive.absolutePath);
+				await assertJudgedTarget(judged, archive.absolutePath, displayPath);
 				const result = await this.#writeArchiveEntry(
 					archive,
 					displayPath,
@@ -726,6 +800,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			if (sqlite) {
 				await enforcePlanModeWrite(this.session, sqlite.sqlitePath, { op: "update", signal });
 				emitWriteProgress(cleanBytes, path, sqlite.absolutePath);
+				await assertJudgedTarget(judged, sqlite.absolutePath, path);
 				const result = await this.#writeSqliteRow(path, cleanContent, sqlite);
 				if (stripped) appendNoteToResult(result, STRIPPED_NOTE);
 				return result;
@@ -820,6 +895,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				};
 			};
 
+			await assertJudgedTarget(judged, absolutePath, displayPath);
 			// Editor-visible paths go through the ACP bridge; internal artifacts (local:// plans) are OMP's.
 			const bridgeWrite = await routeWriteThroughBridge(this.session, path, absolutePath, cleanContent, signal);
 			if (bridgeWrite) {

@@ -20,6 +20,7 @@ import {
 	isRecord,
 	isWsl,
 	prompt,
+	resolveEquivalentPath,
 	stripWindowsExtendedLengthPathPrefix,
 	windowsPathToWslMount,
 } from "@oh-my-pi/pi-utils";
@@ -432,6 +433,47 @@ async function tryRealpath(target: string): Promise<string | null> {
 	} catch {
 		return null;
 	}
+}
+
+/** As many links as Linux follows in one lookup. */
+const MAX_LINKS = 40;
+
+/**
+ * Where a write to the absolute `filePath` lands: symlinks followed as the kernel follows them (a `..` after a link
+ * leaves the link's destination), also ones whose destination does not exist yet. `undefined` when it cannot be told
+ * (a link loop, an unreadable entry).
+ */
+export async function writeDestination(filePath: string): Promise<string | undefined> {
+	const separator = process.platform === "win32" ? /[\\/]/ : "/";
+	let { root: reached } = path.parse(filePath);
+	const ahead = filePath.slice(reached.length).split(separator).reverse();
+	let links = 0;
+	for (let name = ahead.pop(); name !== undefined; name = ahead.pop()) {
+		if (name === "" || name === ".") continue;
+		if (name === "..") {
+			reached = path.dirname(reached);
+			continue;
+		}
+		const entry = path.join(reached, name);
+		let link: string;
+		try {
+			if (!(await fs.promises.lstat(entry)).isSymbolicLink()) {
+				reached = entry;
+				continue;
+			}
+			link = await fs.promises.readlink(entry);
+		} catch (error) {
+			if (!isEnoent(error)) return undefined;
+			reached = entry;
+			continue;
+		}
+		if (++links > MAX_LINKS) return undefined;
+		const { root } = path.parse(link);
+		if (root) reached = path.resolve(reached, root);
+		ahead.push(...link.slice(root.length).split(separator).reverse());
+	}
+	// No link is left: this only settles the spelling (letter case, Windows short names).
+	return resolveEquivalentPath(reached, { throughMissing: true });
 }
 
 /** Whether the path itself is a symlink, without following it. */
