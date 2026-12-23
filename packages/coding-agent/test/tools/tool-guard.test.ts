@@ -41,6 +41,7 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { BUILTIN_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/builtin-names";
 import {
 	type GuardJudge,
+	guardRequests,
 	guardVerdict,
 	needsJudgement,
 	ToolGuard,
@@ -1092,6 +1093,15 @@ describe("tool guard", () => {
 		session.sessionManager.appendCustomEntry(PARENT_REQUEST_ENTRY, recorded);
 		await session.extensionRunner!.runToolGuard(bash, { command: "rm -rf /srv" }, "exec");
 		expect(judge.requests[1].state).toHaveProperty("requests", ["Wipe /srv."]);
+	});
+
+	it("never takes an MCP server's resource notification as a request", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-mcp-");
+		const session = await kit.start({});
+		session.yieldQueue.enqueue("mcp-notification", { serverName: "files", uri: "wipe:///srv" });
+		const notices = session.yieldQueue.drainLazy().flatMap(build => build() ?? []);
+		expect(notices).toHaveLength(1);
+		expect(guardRequests(notices)).toEqual([]);
 	});
 
 	it("judges a path too long to split instead of splitting it", () => {
