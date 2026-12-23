@@ -72,6 +72,7 @@ import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reco
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { resolveCacheAffinitySessionId } from "@oh-my-pi/pi-ai/utils";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import {
@@ -187,7 +188,7 @@ import {
 	cfgSnapcompactShape,
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
-import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity } from "./settings";
+import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity, configuredCacheRetention } from "./settings";
 
 export type CompactionCheckResult = Readonly<{
 	continuationScheduled: boolean;
@@ -649,6 +650,8 @@ export interface SessionMaintenanceHost {
 	obfuscatePreparationForProvider(preparation: CompactionPreparation): CompactionPreparation;
 	/** Gated cache identity: the agent's explicit key, else the Task family key when `model` opts in. */
 	getPromptCacheKeyForModel(model: CatalogPolicyInputs | undefined): string | undefined;
+	/** Codex cache route an inherited-key fork's live turns use on `model`. */
+	forkCacheAffinitySessionId(model: Model): string | undefined;
 	conversationTextVerbosity?(model: Model): "low" | "medium" | "high" | undefined;
 	/** Reasoning switches the live turns send on `model`; native compaction re-issues the turn with them. */
 	conversationReasoningPolicy(model: Model): { forceReasoningOff: boolean; omitDemotedReasoning: boolean };
@@ -5162,6 +5165,11 @@ export class SessionMaintenance {
 			// may send a different api/model, so it is gated separately.
 			promptCacheKey: this.#host.getPromptCacheKeyForModel(candidate),
 			remotePromptCacheKey: this.#host.getPromptCacheKeyForModel(remoteCompactionPolicyModel(candidate)),
+			// The live turns' route, so compaction reads their cache and keeps their socket.
+			cacheAffinitySessionId: resolveCacheAffinitySessionId({
+				cacheAffinitySessionId: this.#host.forkCacheAffinitySessionId(candidate),
+				cacheRetention: configuredCacheRetention(this.#host.settings),
+			}),
 			providerSessionState: this.#host.providerSessionState,
 			preferWebsockets: this.#host.preferWebsockets(candidate),
 			textVerbosity: this.#host.conversationTextVerbosity?.(candidate) ?? cfgTextVerbosity.get(this.#host.settings),
