@@ -387,12 +387,14 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	const offEarly = driver.onInput(event => {
 		if (event.type === "key" || event.type === "paste") early.push(event);
 	});
+	// Until the host is returned, no caller holds anything that could stop the watchdog: a throw stops it here.
+	using startup = new DisposableStack();
+	startup.defer(() => watchdog.stop());
 	watchdog.start();
 	try {
 		await driver.start();
 	} catch (error) {
 		offEarly();
-		watchdog.stop();
 		assumed?.close();
 		throw error;
 	}
@@ -684,5 +686,6 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		cancelConfirmation = settle;
 		arm(HELLO_CONFIRM_MS);
 	}
+	startup.move();
 	return host;
 }

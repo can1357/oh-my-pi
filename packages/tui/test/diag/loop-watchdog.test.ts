@@ -586,6 +586,45 @@ describe("LoopWatchdog with the JSC sampler", () => {
 		},
 		30_000,
 	);
+
+	test.skipIf(createJscLoopSampler() === null)(
+		"pauses the profiler when startHost throws after starting its watchdog",
+		async () => {
+			const resolve = (id: string) => JSON.stringify(Bun.resolveSync(id, import.meta.dir));
+			const script = [
+				'import { samplingProfilerStackTraces } from "bun:jsc";',
+				`import { createSurface, startHost } from ${resolve("@oh-my-pi/pi-tui")};`,
+				`import { memoryTerminal } from ${resolve("@oh-my-pi/pi-tui/testing/memory-terminal")};`,
+				`import { loadThemeSync } from ${resolve("@oh-my-pi/pi-tui/theme/loader")};`,
+				blockLoopInSamplerProbe.toString(),
+				recordsWhileBlocking.toString(),
+				"const terminal = memoryTerminal({ columns: 40, rows: 10 });",
+				"const failure = await startHost({",
+				"	surface: createSurface(() => ({})),",
+				'	theme: () => loadThemeSync("dark"),',
+				"	native: false,",
+				"	driver: terminal.options,",
+				'	beforeTerminalRenderer: () => { throw new Error("painters failed to load"); },',
+				'}).then(() => "started", error => error.message);',
+				"process.stdout.write(JSON.stringify({ failure, records: recordsWhileBlocking() }));",
+			].join("\n");
+			const proc = Bun.spawn([process.execPath, "--no-env-file", "--no-install", "--eval", script], {
+				stdout: "pipe",
+				stderr: "pipe",
+				timeout: 10_000,
+				killSignal: "SIGKILL",
+			});
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+				proc.exited,
+			]);
+
+			expect(exitCode, stderr).toBe(0);
+			expect(JSON.parse(stdout)).toEqual({ failure: "painters failed to load", records: false });
+		},
+		20_000,
+	);
 });
 
 describe("summarizeBlock", () => {

@@ -6,6 +6,10 @@
 
 - Added `resetSamplingProfilerForTest()` to `@oh-my-pi/pi-tui/diag/loop-sampler`: call it from your `bun test` preload so that, on Linux under `--isolate`, a test file that ends with a TUI host still started no longer keeps every later test file in memory. Elsewhere it leaves the profiler alone, so a profile you asked for with `--cpu-prof` is kept.
 
+### Fixed
+
+- Fixed `startHost` leaving the event-loop watchdog and JSC's sampling profiler running for the rest of the process when it throws after the driver starts.
+
 ## [19.8.7] - 2026-12-21
 
 ### Added
