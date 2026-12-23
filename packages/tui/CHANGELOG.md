@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- Terminal Markdown no longer reads punctuation inside `marks` labels as formatting. Marks with a `from`/`to` range draw over that range only, not over the same letters elsewhere. Pass labels you style yourself through `shieldLiteral` to protect them too. ([#23975](https://github.com/can1357/oh-my-pi/pull/23975) by [@Xytronix](https://github.com/Xytronix))
+- Tern no longer shows a caret in the text field of an extension's `ctx.ui.custom` view while the view itself owns the keys. Clicking the field takes keyboard focus ([#23804](https://github.com/can1357/oh-my-pi/issues/23804)).
+- Code previews now syntax-highlight GLSL shader files, including `.comp`, `.vert`, and `.frag` ([#23853](https://github.com/can1357/oh-my-pi/issues/23853)).
+
+### Fixed
+
 - Fixed agent views opening empty in Tern when the main chat was very long. ([#24032](https://github.com/can1357/oh-my-pi/pull/24032) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.7] - 2026-12-21

@@ -495,10 +495,12 @@ export async function runMagicEdit(options: {
 
 	const content: AgentToolResult<EditToolDetails>["content"] = [];
 	const perFileResults: EditToolPerFileResult[] = [];
+	const editedPaths: string[] = [];
 	for (const { section, result, failure } of settled) {
 		if (result) {
 			content.push(...result.content);
 			const details = result.details;
+			if (details?.editedPaths) editedPaths.push(...details.editedPaths);
 			perFileResults.push({
 				path: details?.path ?? section.path,
 				checkoutNotice: details?.checkoutNotice,
@@ -520,6 +522,7 @@ export async function runMagicEdit(options: {
 			diff: applied.map(file => file.diff).join("\n"),
 			firstChangedLine: applied[0]?.firstChangedLine,
 			perFileResults,
+			editedPaths,
 		},
 		isError: applied.length === 0 ? true : undefined,
 	};

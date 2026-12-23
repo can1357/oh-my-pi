@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed bash tool commands taking longer to start, and the UI stalling at each start, the more memory a session holds on Linux ([#24014](https://github.com/can1357/oh-my-pi/pull/24014) by [@revofusion](https://github.com/revofusion)).
+- Fixed Computer Use screenshots failing to negotiate a video format on Wayland compositors that require a linear DMA-BUF modifier, including Niri ([#23976](https://github.com/can1357/oh-my-pi/pull/23976) by [@dbydd](https://github.com/dbydd)).
+
 ### Added
 
 - `editInspect()` results now include `sections`, each touched file's part of the payload, and `unseen`, the files that also get text the payload does not hold; an optional `roots` argument resolves paths as an edit session does ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
