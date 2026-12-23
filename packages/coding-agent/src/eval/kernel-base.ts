@@ -37,6 +37,12 @@ export interface KernelExecuteResult {
 	 * kernel died unexpectedly). When false, the kernel remains reusable.
 	 */
 	kernelKilled?: boolean;
+	/**
+	 * Whether the request was written to the runner before settling. False when a
+	 * request settled while held in the host-side turn gate (or pre-aborted), so
+	 * none of its code could have executed.
+	 */
+	requestWritten?: boolean;
 }
 
 export interface KernelShutdownResult {
@@ -74,6 +80,12 @@ export interface BaseKernelOptions<TExecuteOptions extends KernelExecuteOptions 
 	buildPayload: (code: string, msgId: string, options?: TExecuteOptions) => string;
 	/** Wire payload naming the execution a following SIGINT is meant for. */
 	interruptPayload?: (msgId: string) => string;
+	/**
+	 * When returning true, holds concurrent {@link BaseKernel.execute} writes on the host until
+	 * the in-flight execution settles, so cancelling or timing out a queued cell settles it
+	 * before `#writeLine` without signalling the active cell.
+	 */
+	serializeExecutions?: () => boolean;
 }
 
 export type FrameType = "started" | "stdout" | "stderr" | "view" | "image" | "status" | "reply" | "error" | "done";
@@ -110,8 +122,10 @@ interface PendingExecution {
 	reply?: unknown;
 	stdinRequested: boolean;
 	kernelKilled: boolean;
+	requestWritten: boolean;
 	settled: boolean;
 	escalationTimer?: NodeJS.Timeout;
+	cleanup?: () => void;
 	finalize?: () => void;
 }
 
@@ -215,6 +229,8 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 	/** Settles once {@link #exitReason} is set, so a stop description can wait for the exit itself. */
 	#exitObserved: Promise<void> = Promise.resolve();
 	#pending = new Map<string, PendingExecution>();
+	#executionInFlight = false;
+	#executionQueue: Array<() => void> = [];
 	readonly #options: BaseKernelOptions<TExecuteOptions>;
 
 	constructor(id: string, options: BaseKernelOptions<TExecuteOptions>) {
@@ -295,8 +311,24 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 			stdinRequested: false,
 			settled: false,
 			kernelKilled: false,
+			requestWritten: false,
 		};
 		this.#pending.set(msgId, pending);
+
+		let ownsTurn = false;
+		let cancelTurnWait: (() => void) | undefined;
+		const releaseTurn = () => {
+			if (cancelTurnWait) {
+				const cancelWait = cancelTurnWait;
+				cancelTurnWait = undefined;
+				cancelWait();
+			}
+			if (!ownsTurn) return;
+			ownsTurn = false;
+			const next = this.#executionQueue.shift();
+			if (next) next();
+			else this.#executionInFlight = false;
+		};
 
 		const finalize = () => {
 			if (pending.settled) return;
@@ -312,18 +344,20 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 				stdinRequested: pending.stdinRequested,
 				reply: pending.reply,
 				kernelKilled: pending.kernelKilled,
+				requestWritten: pending.requestWritten,
 			});
 		};
 
-		let requestWritten = false;
 		const requestCancel = () => {
 			if (pending.settled || pending.escalationTimer) return;
 			if (cancel !== "interrupt") {
-				if (requestWritten && cancel.cancelPayload) void this.#writeLine(cancel.cancelPayload).catch(() => {});
+				if (pending.requestWritten && cancel.cancelPayload) {
+					void this.#writeLine(cancel.cancelPayload).catch(() => {});
+				}
 				finalize();
 				return;
 			}
-			if (!requestWritten) {
+			if (!pending.requestWritten) {
 				finalize();
 				return;
 			}
@@ -361,7 +395,9 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 			clearTimeout(pending.escalationTimer);
 			pending.escalationTimer = undefined;
 			options?.signal?.removeEventListener("abort", onAbort);
+			releaseTurn();
 		};
+		pending.cleanup = cleanup;
 
 		if (options?.signal) {
 			if (options.signal.aborted) {
@@ -381,7 +417,31 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 			return promise;
 		}
 
-		requestWritten = true;
+		if (cancel === "interrupt" && this.#options.serializeExecutions?.()) {
+			if (this.#executionInFlight) {
+				const turn = Promise.withResolvers<void>();
+				const grant = () => {
+					cancelTurnWait = undefined;
+					ownsTurn = true;
+					turn.resolve();
+				};
+				cancelTurnWait = () => {
+					const idx = this.#executionQueue.indexOf(grant);
+					if (idx >= 0) this.#executionQueue.splice(idx, 1);
+					turn.resolve();
+				};
+				this.#executionQueue.push(grant);
+				await turn.promise;
+				if (pending.settled) {
+					return promise;
+				}
+			} else {
+				this.#executionInFlight = true;
+				ownsTurn = true;
+			}
+		}
+
+		pending.requestWritten = true;
 		const transportFailed = (err: unknown) => {
 			if (!pending.settled) {
 				pending.status = "error";
@@ -501,6 +561,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		for (const entry of pending) {
 			if (entry.settled) continue;
 			entry.settled = true;
+			entry.cleanup?.();
 			void entry.options?.onChunk?.(`[kernel] ${reason}\n`);
 			entry.resolve({
 				status: "error",
@@ -510,6 +571,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 				executionCount: entry.executionCount,
 				error: entry.error,
 				kernelKilled: entry.kernelKilled || kernelKilledDefault,
+				requestWritten: entry.requestWritten,
 			});
 		}
 	}

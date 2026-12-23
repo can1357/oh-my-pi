@@ -1009,6 +1009,7 @@ function streamSimpleRequest<TApi extends Api>(
 					if (
 						!emittedReplayUnsafeEvent &&
 						event.type === "error" &&
+						event.error.errorRequiresCompaction !== true &&
 						isRetryableUpstreamError(
 							model,
 							event.error,
@@ -1651,6 +1652,7 @@ function mapOptionsForApi<TApi extends Api>(
 	// Exhaustive over `StreamOptions`: adding a field to `StreamOptions` is a compile error until forwarded here.
 	const streamBase = {
 		textToolCalls: options?.textToolCalls,
+		textCallLacksIntent: options?.textCallLacksIntent,
 		temperature: options?.temperature,
 		topP: options?.topP,
 		topK: options?.topK,
@@ -1718,6 +1720,7 @@ function mapOptionsForApi<TApi extends Api>(
 		acceptEmptyResponse: options?.acceptEmptyResponse,
 		fetch: options?.fetch,
 		cwd: options?.cwd,
+		oneOff: options?.oneOff,
 		execHandlers: options?.execHandlers,
 		fallbackCreditRedemption: options?.fallbackCreditRedemption,
 		anthropicSlowMode: options?.anthropicSlowMode,
@@ -2096,7 +2099,7 @@ function mapOptionsForApi<TApi extends Api>(
 				options?.reasoning && !options.disableReasoning && !options.forceReasoningOff && agyModel.reasoning
 					? standardEffort(requireSupportedEffort(agyModel, options.reasoning))
 					: undefined;
-			return castApi<"antigravity-acp">({ ...base, cwd: options?.cwd, reasoning });
+			return castApi<"antigravity-acp">({ ...base, cwd: options?.cwd, reasoning, oneOff: options?.oneOff });
 		}
 		default:
 			throw new AIError.ConfigurationError(`Unhandled API in mapOptionsForApi: ${model.api}`);
