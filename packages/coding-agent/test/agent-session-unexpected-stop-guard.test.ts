@@ -49,18 +49,27 @@ const thinkingStop = (thinking: string): MockResponse => ({
 	content: [{ type: "thinking", thinking, thinkingSignature: "reasoning_content" }],
 	stopReason: "stop",
 });
+const reasoningLengthStop: MockResponse = {
+	content: [{ type: "thinking", thinking: "planning", thinkingSignature: "reasoning_content" }],
+	stopReason: "length",
+};
 const PREMATURE = "Looks like that command syntax didn't work right — let me verify differently.";
 const OPTIONS_ANSWER = "Option 1 is simpler. If you want it, I will start by finding where the flag is set.";
 const COMPARE_REQUEST = "Compare the two options. Do not change anything yet.";
 
-function createHarness(responses: MockResponse[], mode?: Mode, unexpectedStopJudgeTimeoutMs?: number) {
+function createHarness(
+	responses: MockResponse[],
+	mode?: Mode,
+	unexpectedStopJudgeTimeoutMs?: number,
+	lengthRecovery = false,
+) {
 	const tempDir = TempDir.createSync("pi-unexpected-stop-guard-");
 	const mock = createMockModel({ responses });
 	const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => (kind === "all" ? [mock] : getAvailable(kind)));
 	const modelSelector = `${mock.provider}/${mock.id}`;
 	const settings = Settings.isolated({
-		"compaction.enabled": false,
+		"compaction.enabled": lengthRecovery,
 		"retry.enabled": false,
 		"todo.enabled": false,
 		"todo.eager": "default",
@@ -73,7 +82,8 @@ function createHarness(responses: MockResponse[], mode?: Mode, unexpectedStopJud
 	const agent = new Agent({
 		getApiKey: () => "test-key",
 		initialState: {
-			model: getBundledModel("anthropic", "claude-sonnet-4-5") ?? mock,
+			// Length-stop recovery only acts on turns from the session's own model.
+			model: lengthRecovery ? mock : (getBundledModel("anthropic", "claude-sonnet-4-5") ?? mock),
 			systemPrompt: ["Test"],
 			tools,
 			messages: [],
@@ -204,6 +214,50 @@ describe("AgentSession unexpected stop guard", () => {
 		expect(session.agent.state.messages.find(message => message.role === "assistant")?.content).toMatchObject([
 			{ type: "thinking", thinking: thoughts[0], thinkingSignature: "reasoning_content" },
 		]);
+	});
+
+	async function runLengthRecovery(responses: MockResponse[]) {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const harness = createHarness(responses, undefined, undefined, true);
+		const errorNotices: string[] = [];
+		harness.session.subscribe(event => {
+			if (event.type === "notice" && event.level === "error") errorNotices.push(event.message);
+		});
+		await harness.session.prompt("do the thing");
+		await harness.session.waitForIdle();
+		return { ...harness, errorNotices };
+	}
+
+	it("keeps recovering when tool-call turns separate reasoning-only length stops", async () => {
+		const { session, mock, errorNotices } = await runLengthRecovery([
+			reasoningLengthStop,
+			recordCall("one", "call-one"),
+			reasoningLengthStop,
+			recordCall("two", "call-two"),
+			reasoningLengthStop,
+			recordCall("three", "call-three"),
+			reasoningLengthStop,
+			textStop("final answer"),
+		]);
+
+		expect(errorNotices).toEqual([]);
+		expect(mock.calls).toHaveLength(8);
+		expect(assistantText(session)).toContain("final answer");
+	});
+
+	it("still gives up on consecutive reasoning-only length stops after a tool-call turn", async () => {
+		const { mock, errorNotices } = await runLengthRecovery([
+			reasoningLengthStop,
+			recordCall("one", "call-one"),
+			reasoningLengthStop,
+			reasoningLengthStop,
+			reasoningLengthStop,
+			reasoningLengthStop,
+			textStop("never requested"),
+		]);
+
+		expect(mock.calls).toHaveLength(6);
+		expect(errorNotices).toEqual([expect.stringContaining("Length-stop recovery gave up after 3 consecutive")]);
 	});
 
 	it("caps unexpected stop retries at three attempts", async () => {
