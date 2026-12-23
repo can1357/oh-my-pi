@@ -86,10 +86,13 @@ function reportedText(value: unknown, last: string | undefined): string | undefi
 	return (typeof value === "string" && extensionJobText(value)) || last;
 }
 
-/** A reported epoch: `null` clears it, and anything but a finite number (from an untyped extension) keeps `last`. */
+/** The largest distance from the epoch a `Date` holds, in milliseconds. */
+const MAX_DATE_MS = 8.64e15;
+
+/** A reported epoch: `null` clears it, and anything but a number a `Date` holds (from an untyped extension) keeps `last`. */
 function reportedTime(value: unknown, last: number | undefined): number | undefined {
 	if (value === null) return undefined;
-	return typeof value === "number" && Number.isFinite(value) ? value : last;
+	return typeof value === "number" && Math.abs(value) <= MAX_DATE_MS ? value : last;
 }
 
 /**

@@ -398,6 +398,22 @@ describe("ExtensionContext.startAgent", () => {
 		agent.open("done");
 	});
 
+	it("ignores a reported time outside the Date range, such as an epoch in nanoseconds", async () => {
+		await start();
+		const agent = gated();
+		let runCtx: ExtensionAgentRunContext | undefined;
+		await ctx.startAgent!({ name: "Nanoseconds", execution: { startedAt: 1_000 } }, async run => {
+			runCtx = run;
+			return agent.run(run);
+		});
+
+		runCtx!.setExecution({ host: "gpu-box", startedAt: 1.8e18, finishedAt: -1.8e18 });
+		expect(lastProgress().execution).toEqual({ host: "gpu-box", startedAt: 1_000 });
+		runCtx!.setExecution({ finishedAt: 8.64e15 });
+		expect(lastProgress().execution).toEqual({ host: "gpu-box", startedAt: 1_000, finishedAt: 8.64e15 });
+		agent.open("done");
+	});
+
 	it("delivers its result once, writes its output, and parks it when the run resolves", async () => {
 		await start();
 		const settled = deliveries(1);

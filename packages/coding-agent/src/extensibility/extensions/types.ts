@@ -737,7 +737,7 @@ export type ExtensionAgentMessage = UserMessage | AssistantMessage | ToolResultM
  * Where and on what an agent started by {@link ExtensionContext.startAgent} runs, as its host reports it. The Agent
  * Hub inspector shows the host, ids and timings, and RPC subagent progress carries them as `execution`; the model and
  * effort show wherever a subagent's model does. `null` clears a host, id or time reported before; a time that is not a
- * finite number is ignored.
+ * number within the `Date` range is ignored.
  */
 export type ExtensionAgentExecution = { [K in keyof AgentExecution]?: AgentExecution[K] | null } & {
 	/** Model it resolved to; replaces {@link ExtensionAgentSpec.model}. */
