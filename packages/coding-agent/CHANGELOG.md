@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Read a video time range like `clip.mp4:10s-15s` to see the frames and hear the matching soundtrack on models with image and audio input ([#23695](https://github.com/can1357/oh-my-pi/pull/23695) by [@Frexxis](https://github.com/Frexxis)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

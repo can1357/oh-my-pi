@@ -38,6 +38,14 @@ const astraModel: Model<"openai-responses"> = buildModel({
 	maxTokens: 128_000,
 } as ModelSpec<"openai-responses">);
 
+const codexModel = buildModel({
+	...astraModel,
+	api: "openai-codex-responses",
+	provider: "openai-codex",
+	baseUrl: "https://chatgpt.com/backend-api",
+	compat: undefined,
+});
+
 const nonMediaModel: Model<"openai-responses"> = buildModel({
 	id: "gpt-6.2-astra",
 	name: "GPT-6.2 Astra",
@@ -68,7 +76,7 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		wavAudioPath = path.join(tmpDir, "tone.wav");
 		flacAudioPath = path.join(tmpDir, "tone.flac");
 
-		// 4s color-switch video (320x240, 10 fps) + 440Hz sine audio track.
+		// Two seconds of silent red, then two seconds of blue with a 440 Hz tone.
 		await runFfmpeg([
 			"-y",
 			"-f",
@@ -82,7 +90,7 @@ describeMedia("client-side video_read and native audio understanding", () => {
 			"-f",
 			"lavfi",
 			"-i",
-			"sine=frequency=440:duration=4",
+			"sine=frequency=440:duration=2,adelay=2000",
 			"-filter_complex",
 			"[0:v][1:v]concat=n=2:v=1:a=0",
 			"-c:v",
@@ -325,6 +333,52 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		const videoFallback = await makeTool(nonMediaModel).execute("r4", { path: avVideoPath });
 		expect(videoFallback.content.some(b => b.type === "video")).toBe(false);
 		expect(videoFallback.content.some(b => b.type === "image")).toBe(true);
+	});
+
+	test("reads the same video interval as a grid and audible samples on Codex", async () => {
+		const tool = new ReadTool(toolSession(tmpDir, { getActiveModel: () => codexModel }));
+		// The last second is entirely blue. A whole-file grid would start with red tiles.
+		const clip = await tool.execute("clip", { path: `${avVideoPath}:3s-6s` });
+		const grid = clip.content.find(b => b.type === "image");
+		const sound = clip.content.find(b => b.type === "audio");
+		if (!grid || !sound) throw new Error("expected both a preview and audio");
+		expect(resultText(clip)).toContain("+ audio");
+		const gridPath = path.join(tmpDir, "interval.png");
+		await Bun.write(gridPath, Buffer.from(grid.data, "base64"));
+		const pixelPath = path.join(tmpDir, "pixel.rgb");
+		await runFfmpeg(["-i", gridPath, "-vf", "crop=2:2:10:10", "-pix_fmt", "rgb24", "-f", "rawvideo", pixelPath]);
+		const pixel = await Bun.file(pixelPath).bytes();
+		expect(pixel[2]).toBeGreaterThan(200);
+		expect(sound.mimeType).toBe("audio/wav");
+		expect(sound.durationSeconds).toBeCloseTo(1);
+		const wav = Buffer.from(sound.data, "base64");
+		expect(wav.toString("ascii", 0, 4)).toBe("RIFF");
+		const pcm = wav.subarray(wav.indexOf("data") + 8);
+		expect(pcm.length / (24_000 * 2)).toBeCloseTo(1, 1);
+		expect(new Int16Array(pcm.buffer, pcm.byteOffset, pcm.length / 2).some(sample => sample > 1000)).toBe(true);
+
+		await expect(tool.execute("past", { path: `${avVideoPath}:5s-7s` })).rejects.toThrow(/duration|outside/);
+	});
+
+	test("keeps bare previews, individual frames and silent video ranges free of audio blocks", async () => {
+		const tool = new ReadTool(toolSession(tmpDir, { getActiveModel: () => codexModel }));
+		const preview = await tool.execute("preview", { path: avVideoPath });
+		expect(preview.content.some(b => b.type === "audio")).toBe(false);
+		const vision = new ReadTool(toolSession(tmpDir, { getActiveModel: () => nonMediaModel }));
+		expect(resultText(preview)).toBe(resultText(await vision.execute("preview", { path: avVideoPath })));
+
+		for (const target of [`${avVideoPath}:1s`, `${silentVideoPath}:0s-1s`]) {
+			const result = await tool.execute("visual", { path: target });
+			expect(result.content.some(b => b.type === "image")).toBe(true);
+			expect(result.content.some(b => b.type === "audio")).toBe(false);
+		}
+	});
+
+	test("samples a video range without sending sound to an image-only model", async () => {
+		const tool = new ReadTool(toolSession(tmpDir, { getActiveModel: () => nonMediaModel }));
+		const result = await tool.execute("visual", { path: `${avVideoPath}:0:01-0:03` });
+		expect(result.content.some(b => b.type === "image")).toBe(true);
+		expect(result.content.some(b => b.type === "audio")).toBe(false);
 	});
 
 	test("convertToLlm projects attached video contact sheets to VideoContent on gpt-6.3-astra and preserves AudioContent", () => {
