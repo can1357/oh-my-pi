@@ -314,8 +314,13 @@ class FakeAgentSession {
 		if (changing) this.emit({ type: "model_changed" });
 	}
 
-	async setModelTemporary(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void> {
+	async setModelTemporary(
+		model: Model,
+		thinkingLevel?: ConfiguredThinkingLevel,
+		options?: { role?: string },
+	): Promise<void> {
 		await this.setModel(model);
+		this.sessionManager.appendModelChange(`${model.provider}/${model.id}`, options?.role ?? "temporary");
 		if (thinkingLevel !== undefined) this.setThinkingLevel(thinkingLevel);
 	}
 
@@ -1063,11 +1068,34 @@ describe("ACP agent", () => {
 		const entered = session.sessionManager.buildSessionContext();
 		expect([entered.mode, entered.modeData]).toEqual([
 			"plan",
-			{ planFilePath: "local://PLAN.md", prePlanModelIdentity: MODEL_A, prePlanThinkingLevel: "low" },
+			{
+				planFilePath: "local://PLAN.md",
+				prePlanModelIdentity: MODEL_A,
+				prePlanThinkingLevel: "low",
+				prePlanModelRole: "default",
+			},
 		]);
 
 		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
 		expect(session.sessionManager.buildSessionContext().mode).toBe("none");
+	});
+
+	// `/session delete` and extension `newSession` seed the next transcript's fast tier from this recorded role.
+	it.each([
+		["the role its model was assigned for", "smol", "smol"],
+		["a temporary pick", undefined, "temporary"],
+	] as const)("leaving plan mode returns to %s", async (_name, role, expected) => {
+		const { harness, sessionId, session } = await openSession({}, () => {
+			cfgPlanEnabled.set(Settings.instance, true);
+			Settings.instance.setModelRole("plan", MODEL_B);
+		});
+		await session.setModelTemporary(TEST_MODELS[0]!, undefined, { role });
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		expect(session.model?.id).toBe(TEST_MODELS[1]!.id);
+
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		expect(session.model?.id).toBe(TEST_MODELS[0]!.id);
+		expect(session.sessionManager.getLastModelChangeRole()).toBe(expected);
 	});
 
 	it("reopens a session closed in plan mode on its pre-plan model and effort", async () => {

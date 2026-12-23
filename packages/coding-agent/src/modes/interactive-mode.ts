@@ -154,11 +154,7 @@ import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
 import { type SessionContext } from "../session/session-context";
-import {
-	EPHEMERAL_MODEL_CHANGE_ROLE,
-	PREWALK_MODEL_CHANGE_ROLE,
-	TEMPORARY_MODEL_CHANGE_ROLE,
-} from "../session/session-entries";
+import { modelRoleOf } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import {
@@ -803,12 +799,6 @@ function recoveredPrompt(
 	}
 	return { richText: formatQueuedRichText(messages), images, links };
 }
-/** Model-change roles of a switch that assigned none, so leaving plan mode has no role to return to. */
-const TRANSIENT_MODEL_CHANGE_ROLES: ReadonlySet<string> = new Set([
-	TEMPORARY_MODEL_CHANGE_ROLE,
-	EPHEMERAL_MODEL_CHANGE_ROLE,
-	PREWALK_MODEL_CHANGE_ROLE,
-]);
 
 type PlanPreModelState = {
 	model?: Model;
@@ -4686,7 +4676,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#planModePreviousModelState = {
 			...(currentModel ? { model: currentModel, identity: formatModelStringWithRouting(currentModel) } : {}),
 			thinkingLevel: this.session.configuredThinkingLevel(),
-			...(TRANSIENT_MODEL_CHANGE_ROLES.has(role) ? {} : { role }),
+			role: modelRoleOf(role),
 		};
 
 		await this.#applyPlanModelTransition(currentModel, resolved);

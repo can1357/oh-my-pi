@@ -89,7 +89,7 @@ import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
-import type { UsageStatistics } from "../../session/session-entries";
+import { modelRoleOf, type UsageStatistics } from "../../session/session-entries";
 import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
@@ -432,7 +432,10 @@ type ManagedSessionRecord = {
 	// clients (Zed) cannot drop them as notifications for an unknown session.
 	// `oauthCapable` marks http/sse servers, the only ones `/mcp reauth` can repair.
 	pendingMcpStartupChunks: Array<{ name: string; message: string; oauthCapable: boolean }>;
-	prePlanModel: { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined } | undefined;
+	/** The selection plan mode replaced; `role` is the one its model was assigned for, none for a temporary pick. */
+	prePlanModel:
+		| { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined; role: string | undefined }
+		| undefined;
 	planModelSync: Promise<void> | undefined;
 	promptTurn: PromptTurnState | undefined;
 	promptQueue: PromptQueueState;
@@ -2869,7 +2872,11 @@ export class AcpAgent implements Agent {
 	#prePlanJournalData(record: ManagedSessionRecord): Record<string, unknown> {
 		const prePlan = record.prePlanModel;
 		return prePlanJournalData(
-			prePlan && { identity: formatModelStringWithRouting(prePlan.model), thinkingLevel: prePlan.thinkingLevel },
+			prePlan && {
+				identity: formatModelStringWithRouting(prePlan.model),
+				thinkingLevel: prePlan.thinkingLevel,
+				role: prePlan.role,
+			},
 		);
 	}
 
@@ -2937,7 +2944,11 @@ export class AcpAgent implements Agent {
 			const resolved = session.resolveRoleModelWithThinking("plan");
 			if (!resolved.model) return;
 			if (current && !record.prePlanModel) {
-				record.prePlanModel = { model: current, thinkingLevel: session.configuredThinkingLevel() };
+				record.prePlanModel = {
+					model: current,
+					thinkingLevel: session.configuredThinkingLevel(),
+					role: modelRoleOf(session.sessionManager.getLastModelChangeRole() ?? "default"),
+				};
 				// Journal the selection only once captured: a switch that never ran has nothing to restore.
 				session.sessionManager.appendModeChange("plan", this.#planJournalData(record, state.planFilePath));
 			}
@@ -2948,11 +2959,11 @@ export class AcpAgent implements Agent {
 				await session.setModelTemporary(transition.model, transition.thinkingLevel);
 			}
 		} else if (record.prePlanModel) {
-			const { model, thinkingLevel } = record.prePlanModel;
+			const { model, thinkingLevel, role } = record.prePlanModel;
 			if (routedModelsAreEqual(session.model, model)) {
 				session.setThinkingLevel(thinkingLevel);
 			} else {
-				await session.setModelTemporary(model, thinkingLevel);
+				await session.setModelTemporary(model, thinkingLevel, { role });
 			}
 			record.prePlanModel = undefined;
 			// Restored: a later load must not restore this selection over the user's next choice.
