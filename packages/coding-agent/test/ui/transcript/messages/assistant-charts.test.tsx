@@ -402,6 +402,11 @@ test("a text chart's byte figures match the sizes the table wrote", () => {
 	// A `+` between the figure and its unit marks a lower bound.
 	expect(topTick(["1+ GiB", "2+ GiB", "4+ GiB", "8+ GiB"])).toBe("8.0GB");
 	expect(topTick(["1+ GB", "2+ GB", "4+ GB", "8+ GB"])).toBe("8.0GB");
+	// The figure's own unit counts, not the one of its error.
+	expect(topTick(["1 GB ± 1 MiB", "2 GB ± 1 MiB", "4 GB ± 2 MiB", "8 GB ± 3 MiB"])).toBe("8.0GB");
+	expect(topTick(["1 GB ± 1M", "2 GB ± 1M", "4 GB ± 2M", "8 GB ± 3M"])).toBe("8.0GB");
+	expect(topTick(["1 GiB ± 1 MB", "2 GiB ± 1 MB", "4 GiB ± 2 MB", "8 GiB ± 3 MB"])).toBe("8.0GB");
+	expect(topTick(["~1,024 KiB", "~2,048 KiB", "~4,096 KiB", "~8,192 KiB"])).toBe("8.0MB");
 	const stack = painted(
 		["Service", "Heap", "Disk"],
 		[
