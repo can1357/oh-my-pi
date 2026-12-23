@@ -68,6 +68,7 @@ use crate::{
 		Platform, ProcEvent, ProcUsage, Rlimit, SigSet, Signal, SpawnSpec, StdioSpec,
 	},
 	sys::{
+		led_sessions,
 		lifecycle::{Abandon, Tracker},
 		proc::{self, ProcInfo, ProcState},
 		pump::{Feed, Pump, Pumps},
@@ -764,6 +765,9 @@ pub(super) fn spawn(
 		}
 	}
 	let scope = Scope::of(place, pid);
+	if place == Place::Session {
+		led_sessions::record(pid);
+	}
 	// A detached external is meant to outlive the shell: not a leak.
 	if !lineage.detached {
 		shared.state.record(scope);

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `startedSession(sid)`, which tells whether this process's shells or pseudoterminals started a Unix session ([#24018](https://github.com/can1357/oh-my-pi/issues/24018)).
+
 ## [19.8.10] - 2026-12-22
 
 ### Fixed

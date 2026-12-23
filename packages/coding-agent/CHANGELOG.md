@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed background daemons that a bash command starts as a side effect, such as git's built-in fsmonitor, being reported as unregistered background processes and killed at session end ([#24018](https://github.com/can1357/oh-my-pi/issues/24018)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

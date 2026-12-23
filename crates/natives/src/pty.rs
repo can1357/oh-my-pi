@@ -1129,6 +1129,8 @@ fn run_pty_sync(
 	};
 	#[cfg(unix)]
 	let child_process_id = child.id();
+	#[cfg(unix)]
+	omp_shell::sys::led_sessions::record(child_process_id.cast_signed());
 
 	#[cfg(windows)]
 	let (pty, process) = {

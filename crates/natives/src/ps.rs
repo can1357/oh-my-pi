@@ -356,6 +356,28 @@ pub fn process_info(pids: Vec<i32>) -> Result<Vec<TaggedProcess>> {
 	scan::info(&pids).map_err(|err| napi::Error::from_reason(err.to_string()))
 }
 
+/// Whether this process started session `sid` for a shell external or a
+/// pseudoterminal program, its leader still running or not.
+///
+/// A process in any other session called `setsid` itself, or descends from
+/// one that did. False on Windows, which has no sessions.
+#[napi]
+#[cfg_attr(
+	not(unix),
+	allow(clippy::missing_const_for_fn, reason = "the unix body reads the session table")
+)]
+pub fn started_session(sid: i32) -> bool {
+	#[cfg(unix)]
+	{
+		omp_shell::sys::led_sessions::contains(sid)
+	}
+	#[cfg(not(unix))]
+	{
+		let _ = sid;
+		false
+	}
+}
+
 /// Regular files a process's stdout/stderr (fd 1/2) point at; a field is
 /// undefined when that descriptor is not a regular file (pipe, terminal,
 /// socket, deleted file) or unreadable.

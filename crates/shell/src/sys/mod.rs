@@ -32,6 +32,8 @@ mod fs_ops;
 #[cfg(any(windows, test))]
 mod job;
 pub mod langinfo;
+#[cfg(unix)]
+pub mod led_sessions;
 mod lifecycle;
 mod park;
 pub mod pathext;

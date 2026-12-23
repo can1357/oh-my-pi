@@ -10,8 +10,8 @@
  * second resume) never sees, reminds about, or reaps the processes of the one running it,
  * while the orphans of an omp that is gone (crashed or killed before its session-end reap)
  * pass to the process resuming the session. Only roots are reported: a member whose parent is
- * not a member. Their descendants belong to them. A process that detached itself into a session
- * of its own ({@link detachedItself}) only inherited the tag: it and the root above it are left
+ * not a member. Their descendants belong to them. A process that detached itself into another
+ * session ({@link detachedItself}) only inherited the tag: it and the root above it are left
  * alone.
  */
 import {
@@ -19,6 +19,7 @@ import {
 	killProcessFamily,
 	listProcessesWithEnvPrefix,
 	processInfo,
+	startedSession,
 	type TaggedProcess,
 } from "@oh-my-pi/pi-natives";
 
@@ -93,13 +94,14 @@ export function listLeftoverProcesses(
 
 /**
  * Whether `proc`, tagged `ownTag` by this omp process, detached itself from the bash call that
- * started it (`setsid`: a daemon such as `ovnfs serve`, `setsid cmd`). The shell makes each
- * external it spawns a session leader that stays this process's child until it exits, so a
- * session leader with another parent started its session itself. Undecidable for the orphans of
- * a gone omp: the shell's own externals lost their parent too, so those stay leftovers.
+ * started it: a daemon that called `setsid` (`ovnfs serve`), or forked again after it so that
+ * it does not lead its session (`git fsmonitor--daemon`). This process starts a session for each
+ * external it spawns and remembers it ({@link startedSession}), so an orphan of
+ * `/bin/sh -c 'cmd &'` is in a session started here and a daemon is not. Undecidable for the
+ * orphans of a gone omp, whose sessions nobody remembers: those stay leftovers.
  */
 function detachedItself(proc: TaggedProcess, ownTag: string): boolean {
-	return proc.envValue === ownTag && proc.sid === proc.pid && proc.ppid !== process.pid;
+	return proc.envValue === ownTag && proc.sid > 0 && !startedSession(proc.sid);
 }
 
 /**

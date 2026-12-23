@@ -179,6 +179,7 @@ export const sliceWithWidth = nativeBindings.sliceWithWidth ?? missingNativeExpo
 export const spawnBreakaway = nativeBindings.spawnBreakaway ?? missingNativeExport("spawnBreakaway");
 export const spawnRaw = nativeBindings.spawnRaw ?? missingNativeExport("spawnRaw");
 export const startConsoleInputReader = nativeBindings.startConsoleInputReader ?? missingNativeExport("startConsoleInputReader");
+export const startedSession = nativeBindings.startedSession ?? missingNativeExport("startedSession");
 export const structuredPatchHunks = nativeBindings.structuredPatchHunks ?? missingNativeExport("structuredPatchHunks");
 export const summarizeCode = nativeBindings.summarizeCode ?? missingNativeExport("summarizeCode");
 export const summarizeCodeAsync = nativeBindings.summarizeCodeAsync ?? missingNativeExport("summarizeCodeAsync");

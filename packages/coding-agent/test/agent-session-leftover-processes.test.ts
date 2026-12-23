@@ -47,6 +47,10 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			// As `ovnfs start` does: setsid the daemon and exit. The daemon keeps the inherited tag.
 			"daemonize.ts":
 				'Bun.spawn([process.execPath, import.meta.dir + "/sleeper.ts", "daemon"], { detached: true, stdio: ["ignore", "ignore", "ignore"] }).unref();\n',
+			// As `git fsmonitor--daemon run --detach` does: setsid, fork again and let the session leader
+			// exit. The daemon sits in a session it does not lead.
+			"double-fork.ts":
+				'Bun.spawn(["/bin/sh", "-c", "\'" + process.execPath + "\' " + import.meta.dir + "/sleeper.ts double-forked &"], { detached: true, stdio: ["ignore", "ignore", "ignore"] }).unref();\n',
 			// service (tagged) -> untagged wrapper (its env stripped, as macOS hides Apple-signed
 			// binaries) -> tagged leaf the env scan sees but the tagged chain misses.
 			"service-tree.ts":
@@ -264,14 +268,29 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect(alive(leaf)).toBe(true);
 	});
 
-	it("leaves a daemon that detached itself out of the reminder and the session-end kill", async () => {
+	it.each([
+		["daemonize.ts", "sleeper.ts daemon"],
+		["double-fork.ts", "sleeper.ts double-forked"],
+	])("leaves the daemon %s detached out of the reminder and the session-end kill", async (script, command) => {
 		const session = createSession();
-		await runTagged(`'${process.execPath}' daemonize.ts`);
-		const daemon = await pidOf("sleeper.ts daemon");
+		await runTagged(`'${process.execPath}' ${script}`);
+		const daemon = await pidOf(command);
 
 		expect(await stopTurn(session)).toEqual([]);
 		await session.dispose();
 		expect(alive(daemon)).toBe(true);
+	});
+
+	it("reports and reaps the orphan of an external shell, which has the double-forked daemon's shape", async () => {
+		const session = createSession();
+		await runTagged(`/bin/sh -c "'${process.execPath}' sleeper.ts orphan >/dev/null 2>&1 &"`);
+		const orphan = await pidOf("sleeper.ts orphan");
+		// Neither leads its session: only who started the session tells the two apart.
+		expect(natives.processInfo([orphan])[0]?.sid).not.toBe(orphan);
+
+		expect((await stopTurn(session))[0]).toContain(`pid ${orphan} (&,`);
+		await session.dispose();
+		await waitFor(() => !alive(orphan), "the orphan to die");
 	});
 
 	/** A process of this session's tag for a stubbed scan; pids above 2^31 - 1, which no process can have. */
