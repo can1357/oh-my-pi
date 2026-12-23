@@ -197,24 +197,32 @@ function corruptStoreError(detail: string): Error {
 }
 
 /**
- * Whether every row outside the full-text index, which is derived from `history`, can be read from disk.
- * The connection is a new one because an open one can answer from pages it cached before the damage.
+ * Whether every row of `history` can be read from disk. The connection is a new one because an open one
+ * can answer from pages it cached before the damage.
  */
-function rowsReadable(dbPath: string): boolean {
+function promptsReadable(dbPath: string): boolean {
 	try {
 		using db = new Database(dbPath, { readonly: true });
-		const tables = db
-			.query<{ name: string }, []>(
-				"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'history_fts%'",
-			)
-			.all();
-		for (const { name } of tables) {
-			const rows = db.query(`SELECT * FROM "${name}" NOT INDEXED`).iterate();
-			while (!rows.next().done);
-		}
+		const rows = db.query("SELECT * FROM history NOT INDEXED").iterate();
+		while (!rows.next().done);
 		return true;
 	} catch {
 		return false;
+	}
+}
+
+/**
+ * Whether the unique index of the damaged store `db` lists `prompt`. The index holds the prompts themselves,
+ * so this reads no page of the table. Where the index is damaged too, the answer is no.
+ */
+function indexListsPrompt(db: Database, prompt: string): boolean {
+	try {
+		return (
+			db.query("SELECT 1 FROM history INDEXED BY sqlite_autoindex_history_1 WHERE prompt = ?").get(prompt) !== null
+		);
+	} catch (error) {
+		if (isSqliteCorruptionError(error)) return false;
+		throw error;
 	}
 }
 
@@ -448,7 +456,8 @@ ON CONFLICT(prompt) DO UPDATE SET
 			if (identity !== undefined && this.#identity !== undefined && identity !== this.#identity) {
 				this.#closeConnection();
 				this.#reopenUnrepaired();
-				if (this.#connected) this.#finishRepair();
+				this.#damaged = false;
+				this.#snapshot = undefined;
 			}
 		}
 		// A store left without a connection by a failed repair is repaired again, like a damaged one.
@@ -491,8 +500,8 @@ ON CONFLICT(prompt) DO UPDATE SET
 		if (this.#connected) {
 			// Only the open connections can read the log past a damaged frame: a new one stops there. So the
 			// whole log goes into history.db before they close. That can put a damaged page over a good one,
-			// so when rows are unreadable the store is copied first.
-			if (!this.#snapshot && !rowsReadable(this.#dbPath)) {
+			// so when prompts are unreadable the store is copied first.
+			if (!this.#snapshot && !promptsReadable(this.#dbPath)) {
 				try {
 					this.#snapshot = snapshotSqliteStore(this.#dbPath).backupPath;
 				} catch (error) {
@@ -522,16 +531,13 @@ ON CONFLICT(prompt) DO UPDATE SET
 			this.#reopenUnrepaired();
 			return error;
 		}
-		if (backupPath) this.#salvage(backupPath);
-		this.#finishRepair();
-		return undefined;
-	}
-
-	/** Adds the prompts only the copy made before the checkpoint has, now that the store is sound again. */
-	#finishRepair(): void {
+		if (backupPath) {
+			this.#salvage(backupPath);
+			if (this.#snapshot) this.#salvage(this.#snapshot, backupPath);
+		}
 		this.#damaged = false;
-		if (this.#snapshot) this.#salvage(this.#snapshot, true);
 		this.#snapshot = undefined;
+		return undefined;
 	}
 
 	/** Reattaches to the store left in place by a failed repair, as {@link open} would. */
@@ -610,20 +616,49 @@ ON CONFLICT(prompt) DO UPDATE SET
 			return;
 		}
 		try {
-			if (id >= 0) {
-				this.#db.query("DELETE FROM history WHERE id = ?").run(id);
-				return;
-			}
-			for (const [prompt, provisional] of this.#provisionalIds) {
-				if (provisional !== id) continue;
-				this.#db.query("DELETE FROM history WHERE prompt = ?").run(prompt);
-				return;
-			}
+			this.#deleteRow(id);
 		} catch (error) {
 			if (!isSqliteCorruptionError(error)) throw error;
-			// The next write repairs the store, or quitting does.
-			this.#damaged = true;
-			logger.warn("HistoryStorage delete skipped: the store is damaged", { id, error: String(error) });
+			// The repaired store can hold another prompt under this id, so delete by prompt.
+			const prompt = id >= 0 ? this.#indexedPrompt(id) : undefined;
+			const unrepaired = this.#reopenRepaired();
+			if (unrepaired === undefined && prompt !== undefined) this.#deletePrompt(prompt);
+			else if (unrepaired === undefined && id < 0) this.#deleteRow(id);
+			else
+				logger.warn("HistoryStorage delete skipped: the store is damaged", {
+					id,
+					error: String(unrepaired ?? error),
+				});
+		}
+	}
+
+	#deleteRow(id: number): void {
+		if (id >= 0) {
+			this.#db.query("DELETE FROM history WHERE id = ?").run(id);
+			return;
+		}
+		for (const [prompt, provisional] of this.#provisionalIds) {
+			if (provisional !== id) continue;
+			this.#deletePrompt(prompt);
+			return;
+		}
+	}
+
+	#deletePrompt(prompt: string): void {
+		this.#db.query("DELETE FROM history WHERE prompt = ?").run(prompt);
+	}
+
+	/** The prompt of row `id`, read from the unique index alone, as the row itself can be damaged. */
+	#indexedPrompt(id: number): string | undefined {
+		try {
+			return this.#db
+				.query<{ prompt: string }, [number]>(
+					"SELECT prompt FROM history INDEXED BY sqlite_autoindex_history_1 WHERE +id = ?",
+				)
+				.get(id)?.prompt;
+		} catch (error) {
+			if (isSqliteCorruptionError(error)) return undefined;
+			throw error;
 		}
 	}
 
@@ -986,14 +1021,19 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * Copies every prompt, session title, recap, and prediction the quarantined store at
 	 * `backupPath` can still decode into this replacement. Runs once per
 	 * quarantine; a peer that wrote to the replacement first keeps its rows, and
-	 * a prompt both hold merges like a resubmission. With `missingOnly`, for an
-	 * older copy of rows already salvaged, a prompt this store holds is left as it
-	 * is. Best-effort: the backup stays on disk whatever happens here.
+	 * a prompt both hold merges like a resubmission. Best-effort: the backup
+	 * stays on disk whatever happens here.
+	 *
+	 * With `damagedPath`, `backupPath` is an older copy of the store salvaged from there. It only
+	 * supplies prompts that store lost: they are missing here but still in its unique index. A prompt
+	 * missing from the index was deleted. Session rows have no such check here, so none are copied.
 	 */
-	#salvage(backupPath: string, missingOnly = false): void {
+	#salvage(backupPath: string, damagedPath?: string): void {
 		let source: Database | undefined;
+		let damaged: Database | undefined;
 		try {
 			source = new Database(backupPath, { readonly: true });
+			if (damagedPath) damaged = new Database(damagedPath, { readonly: true });
 			const prompts = readSalvageableRows<Record<keyof HistoryRow, unknown>>(
 				source,
 				"history",
@@ -1004,7 +1044,8 @@ ON CONFLICT(prompt) DO UPDATE SET
 					typeof row.prompt === "string" &&
 					row.prompt.trim() !== "" &&
 					Number.isSafeInteger(row.created_at) &&
-					Number.isSafeInteger(row.use_count),
+					Number.isSafeInteger(row.use_count) &&
+					(!damaged || indexListsPrompt(damaged, row.prompt)),
 			);
 			let sequence: number | undefined;
 			try {
@@ -1018,7 +1059,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 INSERT INTO history (id, prompt, created_at, cwd, session_id, use_count)
 VALUES (CASE WHEN EXISTS (SELECT 1 FROM history WHERE id = ?1) THEN NULL ELSE ?1 END, ?2, ?3, ?4, ?5, ?6)
 ON CONFLICT(prompt) DO ${
-					missingOnly
+					damaged
 						? "NOTHING"
 						: `UPDATE SET
 	use_count = history.use_count + excluded.use_count,
@@ -1042,7 +1083,7 @@ ON CONFLICT(prompt) DO ${
 				if (Number.isSafeInteger(sequence)) {
 					target.run("UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'history'", [sequence as number]);
 				}
-				return { prompts: prompts.length, ...salvageSessionIndex(source as Database, target) };
+				return { prompts: prompts.length, ...(damaged ? {} : salvageSessionIndex(source as Database, target)) };
 			})();
 			logger.warn("Salvaged readable rows from a damaged history database", { backupPath, ...counts });
 		} catch (error) {
@@ -1052,6 +1093,7 @@ ON CONFLICT(prompt) DO ${
 			});
 		} finally {
 			source?.close();
+			damaged?.close();
 		}
 	}
 
