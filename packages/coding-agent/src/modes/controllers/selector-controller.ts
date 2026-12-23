@@ -72,7 +72,6 @@ import { jobResults } from "../../session/transcript/tool-execution";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
-	allProjectsRootFor,
 	findSessionContinuation,
 	readFamilyTree,
 	readSessionInfo,
@@ -2313,10 +2312,7 @@ export class SelectorController {
 				projectName: path.basename(getProjectDir()),
 				completeSessions: listing.complete,
 				loadAllSessions: () =>
-					SessionManager.listAllForPicker(
-						undefined,
-						allProjectsRootFor(this.ctx.sessionManager.getLaunchSessionDir()),
-					),
+					SessionManager.listAllForPicker(undefined, this.ctx.sessionManager.getLaunchSessionDir()),
 				loadFamilyTree: paths => readFamilyTree(paths),
 				pinnedIds,
 				// Tolerant of partial contexts and in-memory sessions (undefined file means no marker).

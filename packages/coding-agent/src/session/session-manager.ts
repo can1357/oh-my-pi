@@ -119,6 +119,7 @@ import { readSessionHeaderIdSync } from "./session-header-id";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
+	allProjectsRootFor,
 	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
 	findSessionContinuation,
@@ -1327,7 +1328,7 @@ export class SessionManager {
 	#additionalDirectories: string[] = [];
 	#fallbackRuntimeOnly = false;
 	#sessionDir: string;
-	/** The session dir this manager was constructed with (`--session-dir`, `""` for in-memory); resume and move reassign `#sessionDir` but not this. */
+	/** See {@link getLaunchSessionDir}. */
 	#launchSessionDir: string;
 	// A picked session file may sit beside project source. Its inferred parent
 	// is not a storage directory; only directories designated for sessions are.
@@ -4342,7 +4343,11 @@ export class SessionManager {
 		return this.#sessionDir;
 	}
 
-	/** The session dir the launch configured (`--session-dir`, `""` for in-memory); unlike {@link getSessionDir}, resume and move never reassign it. */
+	/**
+	 * The session dir this manager was launched with (`--session-dir`, else the project's default one); `""` when
+	 * there is none: in memory, or a session file opened without one, whose folder says nothing about the store.
+	 * Unlike {@link getSessionDir}, resume and move never reassign it.
+	 */
 	getLaunchSessionDir(): string {
 		return this.#launchSessionDir;
 	}
@@ -5833,6 +5838,7 @@ export class SessionManager {
 	 * @param options.initialCwd Cwd to use when the file is empty or missing.
 	 * @param options.throwIfMissing Propagate ENOENT instead of creating a new session at a missing path.
 	 * @param options.parentSession Parent session file recorded when the file is empty or missing.
+	 * @param options.launchSessionDir {@link getLaunchSessionDir} for a caller that leaves `sessionDir` to the file.
 	 */
 	static async open(
 		filePath: string,
@@ -5845,6 +5851,7 @@ export class SessionManager {
 			forkTrigger?: SessionForkTrigger;
 			suppressBreadcrumb?: boolean;
 			throwIfMissing?: boolean;
+			launchSessionDir?: string;
 		},
 	): Promise<SessionManager> {
 		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
@@ -5864,6 +5871,9 @@ export class SessionManager {
 				? await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage)
 				: path.dirname(path.resolve(filePath)));
 		const manager = new SessionManager(cwd, dir, true, storage, sessionDir === undefined ? [] : undefined);
+		if (sessionDir === undefined) {
+			manager.#launchSessionDir = options?.launchSessionDir ? path.resolve(options.launchSessionDir) : "";
+		}
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		// Freshness gate for fail-closed callers (revive): the cwd probe above
 		// yields, so re-read after it and adopt only the fresh snapshot. A
@@ -6068,7 +6078,7 @@ export class SessionManager {
 						continuation?.session.path ?? breadcrumb.sessionFile,
 						undefined,
 						storage,
-						{ initialCwd: breadcrumbCwd },
+						{ initialCwd: breadcrumbCwd, launchSessionDir: sessionDir },
 					);
 					try {
 						await manager.moveTo(cwd, sessionDir);
@@ -6187,12 +6197,15 @@ export class SessionManager {
 		return listSessionsForPicker(dir, storage, pinned, siblingDirs);
 	}
 
-	/** Picker-facing cross-project listing, same rules and passes as {@link listForPicker}. */
+	/**
+	 * Picker-facing cross-project listing, same rules and passes as {@link listForPicker}.
+	 * @param sessionDir The launch's session dir; one outside the default store is listed in its place.
+	 */
 	static async listAllForPicker(
 		storage: SessionStorage = new FileSessionStorage(),
-		sessionsRoot?: string,
+		sessionDir?: string,
 	): Promise<PickerListing> {
-		return listAllSessionsForPicker(storage, await loadPinnedSessionIds(), sessionsRoot);
+		return listAllSessionsForPicker(storage, await loadPinnedSessionIds(), allProjectsRootFor(sessionDir));
 	}
 }
 

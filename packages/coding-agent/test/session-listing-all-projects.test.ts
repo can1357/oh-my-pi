@@ -103,6 +103,19 @@ describe("all-projects listing", () => {
 		expect(SessionManager.inMemory(dirs.cwd).getLaunchSessionDir()).toBe("");
 	});
 
+	it("lists the default store after a session file from another folder is opened, unless the launch named a dir", async () => {
+		const id = "0198aaaa-0000-7000-8000-000000000008";
+		const file = await writeJsonl(path.join(dirs.dir, "elsewhere", NAME(id)), session(id, dirs.cwd, "opened prompt"));
+		const opened = await SessionManager.open(file);
+		expect(allProjectsRootFor(opened.getLaunchSessionDir())).toBeUndefined();
+		await opened.close();
+
+		const custom = path.join(dirs.dir, "custom-sessions");
+		const picked = await SessionManager.open(file, undefined, undefined, { launchSessionDir: custom });
+		expect(allProjectsRootFor(picked.getLaunchSessionDir())).toBe(custom);
+		await picked.close();
+	});
+
 	it("keeps the launch root as the in-session all-projects scope after a cross-project resume", async () => {
 		const launchRoot = path.join(dirs.dir, "custom-sessions");
 		const idResumed = "0198aaaa-0000-7000-8000-000000000007";

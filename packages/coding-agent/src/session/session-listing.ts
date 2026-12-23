@@ -1060,14 +1060,13 @@ export async function listAllSessionsForPicker(
 	// A custom `--session-dir` acts as its own sessions root: its project buckets
 	// sit beside loose top-level transcripts, and both belong to the listing. The
 	// default store has no loose transcripts, so only the buckets are scanned.
-	const customRoot = sessionsRoot !== undefined;
-	const root = sessionsRoot ?? getSessionsDir();
 	let files: string[];
 	try {
-		const loose = customRoot
-			? await Array.fromAsync(new Bun.Glob("*.jsonl").scan({ cwd: root, absolute: true, followSymlinks: true }))
-			: [];
-		files = [...(await scanBucketFiles(root, "*.jsonl")), ...loose];
+		files = await scanBucketFiles(sessionsRoot ?? getSessionsDir(), "*.jsonl");
+		if (sessionsRoot !== undefined) {
+			const loose = new Bun.Glob("*.jsonl").scan({ cwd: sessionsRoot, absolute: true, followSymlinks: true });
+			for await (const file of loose) files.push(file);
+		}
 	} catch {
 		return settledListing([]);
 	}
@@ -1075,15 +1074,15 @@ export async function listAllSessionsForPicker(
 }
 
 /**
- * The sessions root an all-projects listing of `sessionDir` should scan. A
- * terminal session inside the default store stays scoped to that whole store
- * (`undefined`); anything else is a custom `--session-dir` acting as its own root.
+ * The sessions root an all-projects listing for a launch with `sessionDir` scans: `undefined`, the
+ * whole default store, without one (in memory, too) or for one inside that store; anything else is a
+ * custom `--session-dir` acting as its own root.
  */
-export function allProjectsRootFor(sessionDir: string): string | undefined {
-	if (sessionDir === getSessionsDir()) return undefined;
-	// An in-memory session (`--no-session`) has no session dir: fall back to the default store.
-	if (sessionDir === "") return undefined;
-	return path.dirname(sessionDir) === getSessionsDir() ? undefined : sessionDir;
+export function allProjectsRootFor(sessionDir: string | undefined): string | undefined {
+	if (!sessionDir) return undefined;
+	const dir = path.resolve(sessionDir);
+	const store = path.resolve(getSessionsDir());
+	return dir === store || path.dirname(dir) === store ? undefined : dir;
 }
 
 function settledListing(sessions: SessionInfo[]): PickerListing {
@@ -1795,13 +1794,13 @@ async function scanBucketFiles(root: string, pattern: string): Promise<string[]>
 	const glob = new Bun.Glob(pattern);
 	// readdir already enumerated the siblings: artifact dirs are found by name,
 	// without one stat per directory.
-	const fileSiblings = new Set(entries.filter(entry => entry.isFile()).map(entry => entry.name));
+	const siblings = new Set(entries.map(entry => entry.name));
 	// Buckets scan concurrently: thousands of project directories listed one
 	// after another dominate every cross-project listing.
 	const buckets = await Promise.all(
 		entries.map(async entry => {
 			if (entry.isSymbolicLink() || !entry.isDirectory()) return [];
-			if (fileSiblings.has(`${entry.name}.jsonl`)) return [];
+			if (siblings.has(`${entry.name}.jsonl`)) return [];
 			const dir = path.join(root, entry.name);
 			try {
 				return await Array.fromAsync(glob.scan({ cwd: dir, followSymlinks: true }), name => path.join(dir, name));

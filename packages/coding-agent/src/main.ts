@@ -226,7 +226,7 @@ type SessionPicker = (
 ) => Promise<SessionInfo | null>;
 
 /** Resume/import-only graph boundary; ordinary launches never construct a picker. */
-async function loadSessionPicker(init?: { foreign?: boolean; sessionsRoot?: string }): Promise<SessionPicker> {
+async function loadSessionPicker(init?: { foreign?: boolean; sessionDir?: string }): Promise<SessionPicker> {
 	const [{ selectSession }, { HistoryStorage }, { loadPinnedSessionIds, setSessionPinned }, { FileSessionStorage }] =
 		await Promise.all([
 			import("./cli/session-picker"),
@@ -256,7 +256,7 @@ async function loadSessionPicker(init?: { foreign?: boolean; sessionsRoot?: stri
 							SessionManager.renameSessionTitle(session.path, title, { cwd: session.cwd }),
 						setSessionPinned: (session: SessionInfo, pinned: boolean) => setSessionPinned(session.id, pinned),
 						loadFamilyTree: paths => readFamilyTree(paths, storage),
-						loadAllSessions: () => SessionManager.listAllForPicker(storage, init?.sessionsRoot),
+						loadAllSessions: () => SessionManager.listAllForPicker(storage, init?.sessionDir),
 					}),
 		});
 	};
@@ -2155,7 +2155,7 @@ export async function runRootCommand(
 			if (outputSchema !== undefined) throw schemaLaunchPickerError("--resume");
 			pauseStartupWatchdog();
 			const selectSessionImpl =
-				deps.selectSession ?? (await loadSessionPicker({ sessionsRoot: parsedArgs.sessionDir }));
+				deps.selectSession ?? (await loadSessionPicker({ sessionDir: parsedArgs.sessionDir }));
 			const picked = await logger.time("selectSession", selectSessionImpl, folder.sessions, {
 				completeSessions: folder.complete,
 				allSessions: preloadedAllSessions,
@@ -2171,7 +2171,9 @@ export async function runRootCommand(
 				forkIfMovedAway(
 					(await SessionManager.isStrandedIn(chosen, cwd, parsedArgs.sessionDir))
 						? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
-						: await SessionManager.open(chosen.path),
+						: await SessionManager.open(chosen.path, undefined, undefined, {
+								launchSessionDir: parsedArgs.sessionDir,
+							}),
 					parsedArgs.sessionDir,
 				),
 			);
