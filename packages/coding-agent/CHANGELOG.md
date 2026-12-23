@@ -4,6 +4,7 @@
 
 ### Added
 
+- ACP clients can delete a session with `session/delete`, which closes it and removes its transcript; the agent advertises this as `sessionCapabilities.delete` ([#19864](https://github.com/can1357/oh-my-pi/issues/19864) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Threshold handoffs between turns can reuse the conversation's warm cache on providers that opt in with `"handoff-session": "live"` ([#23948](https://github.com/can1357/oh-my-pi/issues/23948)).
 - Extensions can use new rule directives without failing on omp versions that lack them, through `optionalRules` in `registerProvider` or a `pi.supportsCatalogRule(name)` check ([#23949](https://github.com/can1357/oh-my-pi/issues/23949)).
 - `sideTurnCache` can be set per model in `models.yml` and by extensions ([#23950](https://github.com/can1357/oh-my-pi/issues/23950)).
