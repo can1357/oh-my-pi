@@ -65,6 +65,8 @@ async function startCall(
 		connect?: () => Promise<void>;
 		/** `host` runs the call on this machine's audio (which reports levels) instead of a caller-owned peer. */
 		route?: "host";
+		/** Custom live instructions template replacing the bundled one. */
+		instructions?: string;
 	},
 ) {
 	let onEvent: ((event: LiveServerEvent) => void) | undefined;
@@ -148,6 +150,7 @@ async function startCall(
 	const controller = new LiveSessionController({
 		session,
 		extractAssistantText: message => textOf(message),
+		instructions: options?.instructions,
 		sdpOffer: options?.route === "host" ? undefined : "v=0 offer",
 		route: options?.route === "host" ? { kind: "host" } : undefined,
 		hostDevices: () => ({ inputs: [], outputs: [] }),
@@ -705,6 +708,35 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
 		vi.advanceTimersByTime(60 * MINUTE);
 		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		await call.controller.stop();
+	});
+});
+
+describe("live context", () => {
+	test("live.context is trimmed and appended to the bundled instructions", async () => {
+		const call = await startCall([], {
+			settings: { "live.context": "  Project glossary: kvd = key-value document  \n" },
+		});
+		const instructions = call.transportOptions()?.instructions ?? "";
+		expect(instructions).toContain("You are omp Live");
+		expect(instructions.endsWith("Project glossary: kvd = key-value document")).toBe(true);
+		await call.controller.stop();
+	});
+
+	test("blank live.context adds nothing", async () => {
+		const plain = await startCall([]);
+		const blank = await startCall([], { settings: { "live.context": "   \n  " } });
+		expect(blank.transportOptions()?.instructions).toBe(plain.transportOptions()?.instructions);
+		await plain.controller.stop();
+		await blank.controller.stop();
+	});
+
+	test("explicit instructions replace the bundled prompt and live.context", async () => {
+		const call = await startCall([], {
+			instructions: "Be brief.",
+			settings: { "live.context": "Project glossary: kvd = key-value document" },
+		});
+		expect(call.transportOptions()?.instructions).toBe("Be brief.");
 		await call.controller.stop();
 	});
 });

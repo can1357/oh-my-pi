@@ -34,6 +34,7 @@ import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio"
 import { defaultLiveRoute, describeLiveRoute, type HostAudioDevices, type LiveRoute } from "./routes";
 import { LIVE_VOICE_MODELS, type LiveVoiceModel } from "./models";
 import {
+	cfgLiveContext,
 	cfgLiveIdleStopMinutes,
 	cfgLiveModel,
 	cfgLiveProvider,
@@ -230,6 +231,8 @@ export class LiveSessionController {
 	readonly #extractAssistantText: (message: AssistantMessage) => string;
 	readonly #voice: string | undefined;
 	readonly #instructionsTemplate: string;
+	/** Whether a caller replaced the bundled live instructions template. */
+	readonly #instructionsOverridden: boolean;
 	readonly #sdpOffer: string | undefined;
 
 	#transport: LiveCall | undefined;
@@ -331,6 +334,7 @@ export class LiveSessionController {
 		this.#extractAssistantText = options.extractAssistantText;
 		this.#voice = options.voice?.trim() || undefined;
 		this.#instructionsTemplate = options.instructions ?? liveInstructionsTemplate;
+		this.#instructionsOverridden = options.instructions !== undefined;
 		this.#sdpOffer = options.sdpOffer;
 		this.#requestedRoute = options.route;
 		this.#remoteAudio = options.remoteAudio ?? remoteAudioEndpoints;
@@ -399,7 +403,9 @@ export class LiveSessionController {
 			this.#unsubscribeSession = this.#session.subscribe(event =>
 				this.#guardEvent(() => this.#handleSessionEvent(event)),
 			);
-			this.#instructions = prompt.render(this.#instructionsTemplate, currentUser());
+			const context = this.#instructionsOverridden ? "" : cfgLiveContext.get(this.#session.settings).trim();
+			const rendered = prompt.render(this.#instructionsTemplate, currentUser());
+			this.#instructions = context ? `${rendered}\n\n${context}` : rendered;
 			this.#priorHistory = this.#sessionHistory();
 			const route =
 				this.#sdpOffer === undefined
