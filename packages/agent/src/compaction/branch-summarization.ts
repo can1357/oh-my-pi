@@ -25,6 +25,7 @@ import branchSummaryPrompt from "./prompts/branch-summary.md" with { type: "text
 import branchSummaryPreamble from "./prompts/branch-summary-preamble.md" with { type: "text" };
 import {
 	addSummaryFileOps,
+	collectToolResultsFromEntries,
 	extractFileOpsFromMessage,
 	incompleteOutputError,
 	SUMMARIZATION_SYSTEM_PROMPT,
@@ -236,13 +237,14 @@ export function prepareBranchEntries(
 		}
 	}
 
+	const toolResults = collectToolResultsFromEntries(entries);
 	// Second pass: walk from newest to oldest, adding messages until token budget
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
 		const message = getBranchMessageFromEntry(entry);
 		if (!message) continue;
 
-		extractFileOpsFromMessage(message, fileOps);
+		extractFileOpsFromMessage(message, fileOps, toolResults);
 
 		const tokens = estimateBranchSummaryTokens(message, tokenizer);
 
