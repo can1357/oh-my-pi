@@ -15,6 +15,7 @@ import { type CloudProfileStore, fileProfileStore } from "@oh-my-pi/pi-coding-ag
 import { BROWSER_LIVE_VIEW_EVENT_CHANNEL } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/live-view";
 import {
 	acquireBrowser,
+	getBrowsersMapForTest,
 	type BrowserHandle,
 	type PuppeteerBrowserHandle,
 	releaseBrowser,
@@ -911,20 +912,25 @@ describe("browser tool on a cloud browser", () => {
 	}
 
 	/**
-	 * A cloud CDP gateway that relays its first websocket (omp's browser connection) to `target` and refuses every later
-	 * one: a tab worker's own connection fails after the browser attached.
+	 * A cloud CDP gateway relaying websockets to `target`, except the ones `refuse` picks by their number (1 is omp's own
+	 * browser connection, 2 the first tab worker's). `drop` closes one connection from the vendor's side.
 	 */
-	function startRefusingGateway(target: string) {
+	function startGateway(target: string, refuse: (connection: number) => boolean = () => false) {
 		let upgrades = 0;
-		return Bun.serve<{ upstream?: WebSocket; queued: (string | Buffer)[] }>({
+		const links = new Map<number, { close(): void }>();
+		const server = Bun.serve<{ connection: number; upstream?: WebSocket; queued: (string | Buffer)[] }>({
 			port: 0,
 			hostname: "127.0.0.1",
 			fetch(req, server) {
-				if (++upgrades > 1) return new Response("tab connections refused", { status: 403 });
-				return server.upgrade(req, { data: { queued: [] } }) ? undefined : new Response("no", { status: 400 });
+				const connection = ++upgrades;
+				if (refuse(connection)) return new Response("connection refused", { status: 403 });
+				return server.upgrade(req, { data: { connection, queued: [] } })
+					? undefined
+					: new Response("no", { status: 400 });
 			},
 			websocket: {
 				open(ws) {
+					links.set(ws.data.connection, ws);
 					const upstream = new WebSocket(target);
 					ws.data.upstream = upstream;
 					upstream.onopen = () => {
@@ -943,6 +949,21 @@ describe("browser tool on a cloud browser", () => {
 				},
 			},
 		});
+		return {
+			url: `ws://127.0.0.1:${server.port}/session?token=tok-secret`,
+			drop: (connection: number) => links.get(connection)?.close(),
+			[Symbol.dispose]: () => void server.stop(true),
+		};
+	}
+
+	/** Drops omp's own connection to the cloud browser, leaving the tab workers' alone, and waits until omp noticed. */
+	async function dropOwnConnection(gateway: { drop(connection: number): void }): Promise<void> {
+		const handle = [...getBrowsersMapForTest().values()].find(entry => entry.kind.kind === "cloud");
+		if (!handle || !("browser" in handle)) throw new Error("Expected an open cloud browser");
+		const dropped = Promise.withResolvers<void>();
+		handle.browser.once("disconnected", () => dropped.resolve());
+		gateway.drop(1);
+		await dropped.promise;
 	}
 
 	function session(eventBus?: EventBus, overrides: Partial<ToolSession> = {}): ToolSession {
@@ -1196,8 +1217,8 @@ describe("browser tool on a cloud browser", () => {
 	itWithChromium(
 		"keeps the session's CDP URL out of a tab worker's failed connection",
 		async () => {
-			using gateway = startRefusingGateway(headless().wsEndpoint);
-			const steel = startSteel(`ws://127.0.0.1:${gateway.port}/session?token=tok-secret`);
+			using gateway = startGateway(headless().wsEndpoint, connection => connection > 1);
+			const steel = startSteel(gateway.url);
 			try {
 				const tool = session();
 				const failure = await createBrowserPrelude(tool)
@@ -1208,6 +1229,93 @@ describe("browser tool on a cloud browser", () => {
 				expect(message).not.toContain("tok-secret");
 				expect(message).toContain("Steel session sess-1");
 			} finally {
+				steel.server.stop(true);
+			}
+		},
+		30_000,
+	);
+
+	itWithChromium(
+		"keeps the session's CDP URL out of what tab code can read",
+		async () => {
+			using gateway = startGateway(headless().wsEndpoint);
+			const steel = startSteel(gateway.url);
+			const tool = session();
+			const prelude = createBrowserPrelude(tool);
+			const invoke = (parameters: { action: string; [key: string]: unknown }) =>
+				prelude.invoke(parameters, { session: tool, toolCallId: "cloud-endpoint" });
+			try {
+				await invoke({ action: "open", name: "endpoint", url: "about:blank", timeout: 20 });
+				const result = await invoke({
+					action: "run",
+					name: "endpoint",
+					code: "return [browser.wsEndpoint(), page.browser().wsEndpoint(), browser._connection.url()]",
+				});
+				expect(JSON.stringify(result)).not.toContain("tok-secret");
+				expect(result.details).toMatchObject({ value: Array(3).fill("Steel session sess-1") });
+			} finally {
+				await invoke({ action: "close", name: "endpoint" });
+				steel.server.stop(true);
+			}
+		},
+		30_000,
+	);
+
+	itWithChromium(
+		"reconnects to a session its tabs still use when only omp's own connection dropped",
+		async () => {
+			using gateway = startGateway(headless().wsEndpoint);
+			const steel = startSteel(gateway.url);
+			const tool = session();
+			const prelude = createBrowserPrelude(tool);
+			const invoke = (parameters: { action: string; [key: string]: unknown }) =>
+				prelude.invoke(parameters, { session: tool, toolCallId: "cloud-reconnect" });
+			try {
+				await invoke({ action: "open", name: "held", url: "data:text/html,<title>held</title>", timeout: 20 });
+				await dropOwnConnection(gateway);
+				await Promise.all(
+					["next", "other"].map(name => invoke({ action: "open", name, url: "about:blank", timeout: 20 })),
+				);
+				expect(steel.createdBy).toHaveLength(1);
+				expect(steel.released).toEqual([]);
+				const held = await invoke({ action: "run", name: "held", code: "return await page.title()" });
+				expect(held.details).toMatchObject({ value: "held" });
+
+				await invoke({ action: "close", name: "held" });
+				await invoke({ action: "close", name: "next" });
+				expect(steel.released).toEqual([]);
+				await invoke({ action: "close", name: "other" });
+				expect(steel.released).toEqual(["sess-1"]);
+			} finally {
+				await invoke({ action: "close", all: true });
+				steel.server.stop(true);
+			}
+		},
+		30_000,
+	);
+
+	itWithChromium(
+		"keeps a session it cannot reconnect to until its last tab closes, opening new tabs in another",
+		async () => {
+			// Connections 1 and 2 are omp's and the held tab's; 3 is the reconnect.
+			using gateway = startGateway(headless().wsEndpoint, connection => connection === 3);
+			const steel = startSteel(gateway.url);
+			const tool = session();
+			const prelude = createBrowserPrelude(tool);
+			const invoke = (parameters: { action: string; [key: string]: unknown }) =>
+				prelude.invoke(parameters, { session: tool, toolCallId: "cloud-replaced" });
+			try {
+				await invoke({ action: "open", name: "held", url: "about:blank", timeout: 20 });
+				await dropOwnConnection(gateway);
+				await invoke({ action: "open", name: "next", url: "about:blank", timeout: 20 });
+				expect(steel.createdBy).toHaveLength(2);
+				expect(steel.released).toEqual([]);
+				await invoke({ action: "close", name: "held" });
+				expect(steel.released).toEqual(["sess-1"]);
+				await invoke({ action: "close", name: "next" });
+				expect(steel.released).toEqual(["sess-1", "sess-2"]);
+			} finally {
+				await invoke({ action: "close", all: true });
 				steel.server.stop(true);
 			}
 		},

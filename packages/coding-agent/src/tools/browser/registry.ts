@@ -94,6 +94,8 @@ export interface PuppeteerBrowserHandle extends BrowserHandleCommon {
 	subprocess?: Subprocess;
 	/** The cloud vendor session behind a `cloud` handle; dispose releases it, so its billing stops. */
 	cloud?: CloudBrowserSession;
+	/** The redial in flight after omp's connection to the `cloud` session dropped; concurrent opens share it. */
+	reconnecting?: Promise<void>;
 	stealth: StealthState;
 }
 
@@ -290,6 +292,16 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 		const existing = browsers.get(key);
 		if (existing) {
 			if (isConnected(existing)) return existing;
+			if ("browser" in existing && existing.cloud) {
+				// Tabs drive the session over their own connections, so losing omp's does not mean it ended.
+				const { cloud } = existing;
+				existing.reconnecting ??= reconnectCloudHandle(existing, cloud).finally(() => {
+					existing.reconnecting = undefined;
+				});
+				const { reconnecting } = existing;
+				await untilAborted(opts.signal, () => reconnecting);
+				continue;
+			}
 			browsers.delete(key);
 			await disposeBrowserHandle(existing, { kill: false });
 			continue;
@@ -398,6 +410,47 @@ async function openCloudHandle(
 			cloud,
 		});
 		throw new ToolError(`Cannot attach to the ${cloud.label} cloud browser: ${redact(errorMessage(err))}`);
+	}
+}
+
+/** How long a dropped cloud session is redialed; the rest of an open's timeout (30 s by default) can still create one. */
+const CLOUD_RECONNECT_TIMEOUT_MS = 10_000;
+
+/**
+ * Reattach `handle` to its still-running vendor session. One that cannot be reached leaves the registry, so the next
+ * open creates another; tabs still holding it keep it until the last one closes, which releases it. The attempt has a
+ * deadline of its own and no caller's signal, since concurrent opens share it. Never throws.
+ */
+async function reconnectCloudHandle(handle: PuppeteerBrowserHandle, cloud: CloudBrowserSession): Promise<void> {
+	const deadline = AbortSignal.timeout(CLOUD_RECONNECT_TIMEOUT_MS);
+	const connecting = connectCdpEndpoint(cloud.cdpUrl, deadline);
+	try {
+		const browser = await untilAborted(deadline, () => connecting);
+		// The last tab closed meanwhile, which released the session.
+		if (browsers.get(handle.key) !== handle) {
+			void browser.disconnect();
+			return;
+		}
+		handle.browser = browser;
+		handle.wsEndpoint = browser.wsEndpoint();
+		// The old stealth session died with its connection.
+		handle.stealth = { browserSession: null, override: null };
+	} catch (err) {
+		// A connection that completes past the deadline is dropped.
+		void connecting.then(
+			browser => browser.disconnect(),
+			() => {},
+		);
+		const redact = endpointRedactor([cloud.cdpUrl, err instanceof CdpHandshakeError ? err.endpoint : undefined], {
+			cloud,
+		});
+		logger.debug(`Cannot reconnect to the ${cloud.label} cloud browser`, {
+			session: cloud.id,
+			error: redact(errorMessage(err)),
+		});
+		if (browsers.get(handle.key) !== handle) return;
+		browsers.delete(handle.key);
+		if (handle.refCount === 0) await disposeBrowserHandle(handle, { kill: false });
 	}
 }
 
