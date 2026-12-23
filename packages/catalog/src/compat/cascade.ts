@@ -253,7 +253,11 @@ function getRuleIndex(): RuleIndex {
 	if (runtimeRules.size === 0) {
 		ruleIndex = bundledRuleIndex;
 	} else {
-		ruleIndex = cloneRuleIndexWithRuntime(bundledRuleIndex, rules.cascade.rules.length, [...runtimeRules.values()]);
+		ruleIndex = cloneRuleIndexWithRuntime(
+			bundledRuleIndex,
+			rules.cascade.rules.length,
+			[...runtimeRules.values()].flat(),
+		);
 	}
 	return ruleIndex;
 }
@@ -444,8 +448,8 @@ function collect(winners: WinnerTable, pick: (rule: CompiledRule) => Record<stri
  */
 const resolveCache = new LRUCache<string, ResolvedAxes>({ max: 16384 });
 
-/** Runtime rule per provider id, in registration order ({@link setRuntimeProviderRule}). */
-const runtimeRules = new Map<string, CompiledRule>();
+/** Runtime rules per provider id, in registration order ({@link setRuntimeProviderRule}). */
+const runtimeRules = new Map<string, readonly CompiledRule[]>();
 const rulesChangeListeners: Array<() => void> = [];
 let rulesRevision = 0;
 const catalogAxisScopes = new Map<string, ReadonlySet<string> | null>();
@@ -460,7 +464,7 @@ export function catalogAxisProviders(axis: string): ReadonlySet<string> | null {
 	const cached = catalogAxisScopes.get(axis);
 	if (cached !== undefined) return cached;
 	const providers = new Set<string>();
-	for (const source of [rules.cascade.rules, runtimeRules.values()]) {
+	for (const source of [rules.cascade.rules, ...runtimeRules.values()]) {
 		for (const rule of source) {
 			if (rule.catalog?.[axis] === undefined) continue;
 			if (!rule.providers) {
@@ -479,12 +483,21 @@ export function hasRuntimeProviderRules(): boolean {
 	return runtimeRules.size !== 0;
 }
 
+/** Directives for some of a provider's models ({@link setRuntimeProviderRule}). */
+export interface RuntimeModelRule {
+	/** Exact model id, or a case-insensitive glob when it contains `*`. */
+	models: string;
+	directives: Readonly<Record<string, unknown>>;
+}
+
 /**
- * Adds, replaces, or (with `undefined`) removes the runtime rule assigning
- * `directives` to every model of `provider`: what a KDL `provider "<id>" { … }`
- * block's axis lines would set, keyed by directive (`{ "requires-native-tools": true }`).
- * The rule ranks as a provider-scoped rule in the runtime layer, so it
- * overrides bundled provider-wide assignments but not model-scoped ones.
+ * Adds, replaces, or (with `undefined` and no `modelRules`) removes the runtime
+ * rules of `provider`. `directives` apply to every model: what a KDL
+ * `provider "<id>" { … }` block's axis lines would set, keyed by directive
+ * (`{ "requires-native-tools": true }`). They rank as a provider-scoped rule in
+ * the runtime layer, so they override bundled provider-wide assignments but not
+ * model-scoped ones. `modelRules` rank as model-scoped rules: an exact id beats
+ * a glob, and a later glob beats an earlier one.
  * Clears every memo derived from rule resolution.
  *
  * @throws Error from {@link compileRuleDirectives} when a directive is unknown or its value invalid.
@@ -492,16 +505,28 @@ export function hasRuntimeProviderRules(): boolean {
 export function setRuntimeProviderRule(
 	provider: string,
 	directives: Readonly<Record<string, unknown>> | undefined,
+	modelRules: readonly RuntimeModelRule[] = [],
 ): void {
-	if (directives === undefined) {
-		if (!runtimeRules.delete(provider)) return;
-	} else {
-		runtimeRules.set(provider, {
+	const compiled: CompiledRule[] = modelRules.map((rule, priority) => ({
+		source: `runtime:${provider}/${rule.models}`,
+		providers: [provider],
+		models: [
+			rule.models.includes("*")
+				? { kind: "glob", value: rule.models.toLowerCase() }
+				: { kind: "exact", value: rule.models },
+		],
+		priority,
+		...compileRuleDirectives(rule.directives),
+	}));
+	if (directives !== undefined) {
+		compiled.push({
 			source: `runtime:${provider}`,
 			providers: [provider],
 			...compileRuleDirectives(directives),
 		});
 	}
+	if (compiled.length > 0) runtimeRules.set(provider, compiled);
+	else if (!runtimeRules.delete(provider)) return;
 	if (bundledRuleIndex !== undefined && ruleIndex === bundledRuleIndex) {
 		bundledRuleIndex.plans = undefined;
 	}

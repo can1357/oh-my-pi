@@ -176,13 +176,13 @@ export class Presence {
 		else this.#failStop();
 	}
 
-	/** Whether the tag, at the user's edge, would cover an arrow at `point` or its chip. */
+	/** Whether the tag, at the user's edge, would cover an arrow at `point` or its input symbol. */
 	#covers(point: Point): boolean {
 		if (this.#role !== "main" || this.#activity.state !== "working") return false;
 		const { width, height } = this.#tag.getBoundingClientRect();
 		const left = (window.innerWidth - width) / 2;
-		// The chip hangs right of and below the tip, so the zone reaches further left and, at the bottom, further up.
-		if (point.x < left - 96 || point.x > left + width + 32) return false;
+		// Allow for symbols on either side of the tip and the click ring.
+		if (point.x < left - 44 || point.x > left + width + 32) return false;
 		return this.#preferred === "top" ? point.y < height + 12 : point.y > window.innerHeight - height - 44;
 	}
 

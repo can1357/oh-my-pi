@@ -81,6 +81,7 @@ import {
 	selectReportableAccounts,
 	type UsageAccountIdentity,
 } from "../slash-commands/helpers/usage-accounts";
+import { formatRemaining } from "../slash-commands/helpers/usage-amounts";
 
 import { cfgRetryUsageReservePct } from "../session/settings";
 
@@ -277,6 +278,7 @@ const UNIT_SUFFIX: Record<UsageUnit, string> = {
 	bytes: " bytes",
 	percent: "",
 	usd: "",
+	kwh: " kWh",
 	unknown: "",
 };
 
@@ -291,6 +293,8 @@ function describeAmount(limit: UsageLimit): string {
 		parts.push(
 			`${formatUnitValue(amount.used, amount.unit)} / ${formatUnitValue(amount.limit, amount.unit)}${UNIT_SUFFIX[amount.unit]}`,
 		);
+	} else if (amount.unit === "usd" && amount.remaining !== undefined) {
+		parts.push(formatRemaining(amount.remaining, amount.unit));
 	} else if (absoluteUnit && amount.remaining !== undefined) {
 		parts.push(`${formatUnitValue(amount.remaining, amount.unit)}${UNIT_SUFFIX[amount.unit]} left`);
 	} else if (
@@ -891,8 +895,10 @@ function formatResetExpiryBanner(
 		const stored = options
 			.accounts(warning.provider)
 			.filter(account => reportMatchesStatus(report, { ...account, provider: warning.provider }));
+		// Claude accounts can bank resets that clear different limits; name the warned one.
+		const credit = warning.provider === "anthropic" && warning.creditId ? `:${warning.creditId}` : "";
 		const command =
-			stored.length === 1 ? `/usage reset ${warning.provider}/${stored[0]!.credentialId}` : "/usage reset";
+			stored.length === 1 ? `/usage reset ${warning.provider}/${stored[0]!.credentialId}${credit}` : "/usage reset";
 		lines.push(
 			`    ${verdicts[index]!.kind === "off" ? "spend it" : "or now"}:  ${chalk.cyan(command)} ${chalk.dim("in omp")}`,
 		);
@@ -1554,6 +1560,7 @@ async function runUsageResetCommand(
 			label: maskText(account.label),
 			error: maskOptionalText(account.error),
 			unavailableReason: maskOptionalText(account.unavailableReason),
+			credits: account.credits?.map(credit => ({ ...credit, title: maskOptionalText(credit.title) })),
 		};
 	});
 
@@ -1601,7 +1608,10 @@ async function runUsageResetCommand(
 			return;
 		}
 		const lines = ["Saved rate-limit resets:", ...accounts.map(formatResetUsageAccountLine)];
-		lines.push("", `Spend one with \`${RESET_COMMAND} <provider>/<credential id>\`.`);
+		lines.push(
+			"",
+			`Spend one with \`${RESET_COMMAND} <provider>/<credential id>\`, or name the reset with \`${RESET_COMMAND} <provider>/<credential id>:<credit id>\`.`,
+		);
 		process.stdout.write(`${lines.join("\n")}\n`);
 		return;
 	}
@@ -1836,10 +1846,22 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			getAccountPolicy: (provider, identity) => authStorage.oauth.policy(provider, identity),
 		};
 		const modelRegistry = await loadUsageSources(cmd, settings, authStorage);
+		let brokerFailed = false;
 		const reports =
 			(await authStorage.usage.reports({
 				baseUrlResolver: provider => modelRegistry.getProviderBaseUrl(provider),
+				onStoreFetchFailed: () => {
+					brokerFailed = true;
+				},
 			})) ?? [];
+		if (brokerFailed) {
+			// The store's aggregate fetch (the auth broker) failed. A report without
+			// its accounts would say they have no usage; a poller keeps its last good
+			// report on a failure instead.
+			process.stderr.write(`${chalk.red("Error: usage fetch failed: the auth broker did not answer.")}\n`);
+			process.exitCode = 1;
+			return;
+		}
 		const storedAccounts = collectStoredAccounts(authStorage);
 		let accounts = selectReportableAccounts(
 			storedAccounts,

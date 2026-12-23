@@ -142,7 +142,7 @@ import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
 import { syncTextPrediction, textPredictionBackend } from "../predict/client";
-import { USER_INTERRUPT_LABEL } from "../session/messages";
+import { isUserAuthoredMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
@@ -158,7 +158,6 @@ import {
 import type { SessionWorktree } from "../worktree/backend";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
-import { formatCoarseDuration } from "./view-model/chrome/format";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 
@@ -429,6 +428,14 @@ import {
 import { renderGuidedGoalInterview } from "../goals/guided-interview";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../goals/state";
+import {
+	formatGoalDetails,
+	GOAL_ALREADY_ACTIVE,
+	GOAL_RESUME_FIRST,
+	type GoalSubcommand,
+	parseGoalBudget,
+	parseGoalSubcommand,
+} from "../slash-commands/helpers/goal";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import { cfgStreamRedactPatterns } from "../stream/settings";
 import { cfgSttEnabled } from "../stt/settings";
@@ -670,11 +677,6 @@ export function computeFigureMaxRows(terminalRows: number): number {
 	return figureMaxRows(terminalRows - EDITOR_MIN_RENDERED_ROWS);
 }
 
-type GoalSubcommand = "set" | "show" | "pause" | "resume" | "drop" | "budget";
-
-const GOAL_SUBCOMMANDS = new Set<GoalSubcommand>(["set", "show", "pause", "resume", "drop", "budget"]);
-const GOAL_ALREADY_ACTIVE = "Goal mode is already active. Use /goal to manage it, or /goal drop to start over.";
-const GOAL_RESUME_FIRST = "Resume the current goal first, or drop it before setting a new objective.";
 const PLAN_KEEP_CONTEXT_DISABLE_THRESHOLD_PERCENT = 95;
 const PLAN_SAVE_TITLE_LINE_LIMIT = 6;
 
@@ -703,21 +705,6 @@ function planSaveTitleExcerpt(planContent: string): string {
 		.filter(Boolean)
 		.slice(0, PLAN_SAVE_TITLE_LINE_LIMIT)
 		.join("\n");
-}
-
-function parseGoalSubcommand(args: string): {
-	sub: GoalSubcommand | undefined;
-	rest: string;
-} {
-	const trimmed = args.trim();
-	if (!trimmed) return { sub: undefined, rest: "" };
-	const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed);
-	if (!match) return { sub: undefined, rest: trimmed };
-	const first = match[1].toLowerCase();
-	if (GOAL_SUBCOMMANDS.has(first as GoalSubcommand)) {
-		return { sub: first as GoalSubcommand, rest: match[2]?.trim() ?? "" };
-	}
-	return { sub: undefined, rest: trimmed };
 }
 
 function formatContextTokenCount(value: number): string {
@@ -3740,21 +3727,28 @@ export class InteractiveMode implements InteractiveModeContext {
 	/**
 	 * Esc on a turn whose model has not answered yet — no text, reasoning, or tool call:
 	 * withdraw it like a cancelled submission so its prompt returns to the editor. False once
-	 * any output exists, leaving the press to stop the turn the ordinary way.
+	 * any output exists, or when no user prompt started the turn (plan approval, a continue
+	 * shortcut), leaving the press to stop the turn the ordinary way.
 	 */
 	restoreUnstartedTurn(beforeAbort?: () => void): boolean {
 		if (this.focusedAgentId || this.collabGuest) return false;
-		if (!this.session.isStreaming || this.#turnProducedOutput()) return false;
+		if (!this.session.isStreaming || !this.#awaitingFirstOutput()) return false;
 		beforeAbort?.();
 		void this.#selectorController.restoreUnstartedTurn();
 		return true;
 	}
 
-	/** Whether the running turn emitted any assistant content yet: text, reasoning, a tool call, an image. */
-	#turnProducedOutput(): boolean {
-		const hasOutput = (message: AgentMessage | null): boolean =>
-			message?.role === "assistant" &&
-			message.content.some(block => {
+	/**
+	 * Whether the running turn answers a user prompt and has emitted no assistant content yet: text,
+	 * reasoning, a tool call, an image. Any assistant message after the last user prompt, even an empty
+	 * one (a plan proposal's silent abort), closed that prompt's turn: withdrawing it would drop
+	 * finished work.
+	 */
+	#awaitingFirstOutput(): boolean {
+		const { streamMessage, messages } = this.session.state;
+		if (
+			streamMessage?.role === "assistant" &&
+			streamMessage.content.some(block => {
 				switch (block.type) {
 					case "text":
 						return block.text.trim().length > 0;
@@ -3765,14 +3759,14 @@ export class InteractiveMode implements InteractiveModeContext {
 					default:
 						return true;
 				}
-			});
-		const state = this.session.state;
-		if (hasOutput(state.streamMessage)) return true;
-		for (let i = state.messages.length - 1; i >= 0; i--) {
-			const message = state.messages[i]!;
-			if (message.role === "assistant") return hasOutput(message);
-			if (message.role === "toolResult") return true;
-			if (message.role === "user") return false;
+			})
+		) {
+			return false;
+		}
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const message = messages[i]!;
+			if (message.role === "assistant" || message.role === "toolResult") return false;
+			if (isUserAuthoredMessage(message)) return true;
 		}
 		return false;
 	}
@@ -5984,15 +5978,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showStatus("Goal is already complete.");
 			return;
 		}
-		const trimmed = rawBudget.trim().toLowerCase();
-		let nextBudget: number | undefined;
-		if (trimmed !== "off") {
-			const parsed = Number.parseInt(trimmed, 10);
-			if (!Number.isInteger(parsed) || parsed <= 0) {
-				this.showError("Goal budget must be a positive integer or `off`.");
-				return;
-			}
-			nextBudget = parsed;
+		const nextBudget = parseGoalBudget(rawBudget);
+		if (typeof nextBudget === "object") {
+			this.showError(nextBudget.error);
+			return;
 		}
 		await this.session.goalRuntime.onBudgetMutated(nextBudget);
 		this.#resetGoalContinuationSuppression();
@@ -6139,23 +6128,11 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#showGoalDetails(): void {
 		const state = this.session.getGoalModeState();
-		const goal = state?.goal;
-		if (!goal) {
+		if (!state?.goal) {
 			this.showStatus("No goal set.");
 			return;
 		}
-		const used = goal.tokensUsed.toLocaleString();
-		const budgetLine =
-			goal.tokenBudget !== undefined
-				? `${used} / ${goal.tokenBudget.toLocaleString()} (${Math.max(0, goal.tokenBudget - goal.tokensUsed).toLocaleString()} left)`
-				: `${used} (no budget)`;
-		const lines = [
-			`Objective: ${goal.objective}`,
-			`Status: ${goal.status}${state?.enabled ? "" : " (paused)"}`,
-			`Tokens: ${budgetLine}`,
-			`Time spent: ${formatCoarseDuration(goal.timeUsedSeconds * 1000)}`,
-		];
-		this.showStatus(lines.join("\n"));
+		this.showStatus(formatGoalDetails(state));
 	}
 
 	async #promptGoalBudgetEdit(): Promise<void> {
@@ -8281,6 +8258,14 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	handleBtwInjectKey(): boolean {
 		return this.#btwController.handleInject();
+	}
+
+	handleBtwTabKey(): boolean {
+		return this.#btwController.handleTabKey();
+	}
+
+	handleBtwFoldKey(): boolean {
+		return this.#btwController.handleFoldKey();
 	}
 
 	async handleBtwBranch(
