@@ -80,29 +80,13 @@ function held() {
 	return { pending, turn: vi.fn((_args: TurnArgs) => pending.promise) as Turn };
 }
 
-type FakeSession = Session & {
-	queuedMessages: unknown[];
-	emitMessageEnd(message: unknown): void;
-};
-
-function fakeSession(runEphemeralTurn: Turn, extra: object = {}): FakeSession {
-	const listeners = new Set<(event: { type: string; message?: unknown }) => void>();
-	const queuedMessages: unknown[] = [];
-	const session = Object.assign(
+function fakeSession(runEphemeralTurn: Turn, extra: object = {}): Session {
+	return Object.assign(
 		{
 			model: { provider: "anthropic", id: "claude-sonnet-4-5" },
 			isStreaming: false,
-			messages: [] as Message[],
+			messages: [],
 			runEphemeralTurn,
-			subscribe(listener: (event: { type: string; message?: unknown }) => void) {
-				listeners.add(listener);
-				return () => listeners.delete(listener);
-			},
-			emitMessageEnd(message: unknown) {
-				if (!(session.messages as unknown[]).includes(message)) session.messages.push(message as Message);
-				for (const listener of Array.from(listeners)) listener({ type: "message_end", message });
-			},
-			queuedMessages,
 			/** A `btw → main` message reaches the same `prompt` mock, its type in the options. */
 			promptCustomMessage(
 				this: { prompt?: (text: unknown, options?: object) => Promise<boolean>; isStreaming?: boolean },
@@ -112,10 +96,7 @@ function fakeSession(runEphemeralTurn: Turn, extra: object = {}): FakeSession {
 				// As the session does: while main runs, the message object lands on its queue right before admission.
 				const streaming = this.isStreaming === true;
 				const onPromptAdmitted = () => {
-					if (streaming) {
-						queuedMessages.push(message);
-						options?.onPromptQueued?.([message]);
-					}
+					if (streaming) options?.onPromptQueued?.([message]);
 					options?.onPromptAdmitted?.();
 				};
 				return (
@@ -129,15 +110,7 @@ function fakeSession(runEphemeralTurn: Turn, extra: object = {}): FakeSession {
 			},
 		},
 		extra,
-	);
-	return session as unknown as FakeSession;
-}
-
-/** Main takes its next queued message into its transcript. */
-function consumeQueued(session: FakeSession): void {
-	const message = session.queuedMessages.shift();
-	if (message === undefined) throw new Error("No queued message to consume");
-	session.emitMessageEnd(message);
+	) as unknown as Session;
 }
 
 /** A focused subagent's session; subagents adopt the parent's artifacts directory. */
@@ -1228,8 +1201,6 @@ describe("BtwController while working", () => {
 		expect(await controller.askWhileWorking(said("also add new arrivals"))).toBe(true);
 		await until(() => turn.mock.calls.length === 1);
 		turn.mock.calls[0]![0].onTextDelta?.("<inject>Also add the new arrivals.</inject>");
-		await until(() => prompt.mock.calls.length === 1);
-		consumeQueued(session);
 		await drain();
 		pending.resolve(reply("<inject>Also add the new arrivals.</inject> Passing it on."));
 		await controller.flush();
@@ -1301,15 +1272,12 @@ describe("BtwController while working", () => {
 		expect(isSettled(firstCard()!.node)).toBe(false);
 		admit?.();
 		await drain();
-		// Admission only queued the steer: main can still withdraw it until its transcript records it.
-		expect(isSettled(firstCard()!.node)).toBe(false);
-		consumeQueued(session);
-		await drain();
+		expect(nodeText(firstCard()!.node)).toContain("Passed to the agent");
 		expect(isSettled(firstCard()!.node)).toBe(true);
 		second.resolve(reply("Second done."));
 	});
 
-	it("keeps a placed card live after admission until main stops before consuming it", async () => {
+	it("draws a settled card again as back in the editor when a stop withdraws its admitted request, replaying history for one in scrollback", async () => {
 		const first = Promise.withResolvers<TurnResult>();
 		const second = Promise.withResolvers<TurnResult>();
 		let turns = 0;
@@ -1318,6 +1286,7 @@ describe("BtwController while working", () => {
 		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
 		const ctx = makeCtx(session);
 		Object.assign(ctx, { composer: fakeComposer() });
+		const { inHistory, replayHistory } = terminalHistory(ctx);
 		const controller = track(new BtwController(ctx));
 
 		expect(await controller.askWhileWorking(said("first question"))).toBe(true);
@@ -1331,16 +1300,18 @@ describe("BtwController while working", () => {
 		await until(() => prompt.mock.calls.length === 1);
 		first.resolve(reply("<inject>First request.</inject> Done."));
 		await drain();
-		// Admission only queued the steer; stopping before consumption still rewrites this placed card.
-		expect(isSettled(firstCard()!.node)).toBe(false);
-		expect(nodeText(firstCard()!.node)).not.toContain("Passed to the agent");
+		// Main admitted the steer onto its queue: the card reads as passed on and may leave for scrollback.
+		expect(nodeText(firstCard()!.node)).toContain("Passed to the agent");
+		expect(isSettled(firstCard()!.node)).toBe(true);
+		inHistory.add(firstCard()!.node);
 
+		// The stop takes the queued steer back before main read it: scrollback must not keep saying it went.
 		controller.endWorkingSpan("stopped");
 		await drain();
 		const card = nodeText(firstCard()!.node);
 		expect(card).toContain("Back in the editor");
 		expect(card).not.toContain("Passed to the agent");
-		expect(isSettled(firstCard()!.node)).toBe(true);
+		expect(replayHistory).toHaveBeenCalledTimes(1);
 		second.resolve(reply("Second done."));
 	});
 
@@ -1409,9 +1380,7 @@ describe("BtwController while working", () => {
 
 		admit?.();
 		await drain();
-		expect(isSettled(firstCard()!.node)).toBe(false);
-		consumeQueued(session);
-		await drain();
+		expect(nodeText(firstCard()!.node)).toContain("Passed to the agent");
 		expect(isSettled(firstCard()!.node)).toBe(true);
 		send.resolve(true);
 		second.resolve(reply("Second done."));
@@ -1796,23 +1765,17 @@ describe("BtwController while working", () => {
 	it("marks a request main never took in back in the editor when main is stopped", async () => {
 		const pending = Promise.withResolvers<TurnResult>();
 		const turn = vi.fn((_args: SpanTurnArgs) => pending.promise);
-		const prompt = mainPrompt();
-		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
 		const ctx = makeCtx(session);
 		const controller = track(new BtwController(ctx));
 
 		expect(await controller.askWhileWorking(said("also update the changelog"))).toBe(true);
 		await until(() => turn.mock.calls.length === 1);
 		turn.mock.calls[0]![0].onTextDelta?.("<inject>Also update the changelog.</inject>");
-		await until(() => prompt.mock.calls.length === 1);
-		await drain();
-		// Admission only queued the steer; the held card is not marked passed while it can still be withdrawn.
-		expect(heldTone(ctx)).not.toBe("success");
-		expect(heldCard(ctx)).toContain("Passing to the agent");
+		await until(() => heldTone(ctx) === "success");
 		pending.resolve(reply("<inject>Also update the changelog.</inject> Will do."));
 		await controller.flush();
 		await drain();
-		expect(heldTone(ctx)).not.toBe("success");
 
 		// Esc withdrew it from main's queue before the next step: it never reached main's transcript.
 		controller.endWorkingSpan("stopped");
@@ -1905,6 +1868,74 @@ describe("BtwController while working", () => {
 		expect(prompt.mock.calls.map(([text]) => text)).toEqual(["m1", "m2"]);
 	});
 
+	it("keeps the card of a turn still starting live until its message is handed back, when main finishes meanwhile", async () => {
+		// The turn's first history write hangs: its request is already active when main finishes.
+		const written = Promise.withResolvers<void>();
+		const upsert = BtwHistoryStore.prototype.upsert;
+		const write = vi.spyOn(BtwHistoryStore.prototype, "upsert").mockImplementationOnce(async function (
+			this: BtwHistoryStore,
+			record,
+		) {
+			await written.promise;
+			return upsert.call(this, record);
+		});
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
+		const send = Promise.withResolvers<boolean>();
+		let admit: (() => void) | undefined;
+		const prompt = vi.fn((_text: string, options?: { onPromptAdmitted?: () => void }) => {
+			admit = () => options?.onPromptAdmitted?.();
+			return send.promise;
+		});
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session);
+		const controller = track(new BtwController(ctx));
+
+		const asked = controller.askWhileWorking(said("first question"));
+		await until(() => write.mock.calls.length === 1);
+		controller.endWorkingSpan("finished");
+		const card = () => ctx.shell.transcript.blocks().find(block => nodeText(block.node).includes("first question"));
+		// Placed with the run's end, but its message has not gone anywhere yet: it must not leave as it reads now.
+		expect(card()).toBeDefined();
+		expect(isSettled(card()!.node)).toBe(false);
+
+		written.resolve();
+		expect(await asked).toBe(true);
+		await until(() => prompt.mock.calls.length === 1);
+		expect(prompt.mock.calls[0]![0]).toBe("first question");
+		expect(isSettled(card()!.node)).toBe(false);
+		admit?.();
+		await drain();
+		expect(nodeText(card()!.node)).toContain("Sent to the agent as you wrote it");
+		expect(isSettled(card()!.node)).toBe(true);
+		send.resolve(true);
+	});
+
+	it("stops the cards of messages no turn took from waiting, and settles them once main has them", async () => {
+		// A /btw question of its own is answering: a message sent while main works gets no side turn.
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
+		const prompt = mainPrompt();
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session);
+		const controller = track(new BtwController(ctx));
+		expect(await controller.start("a question of its own")).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+
+		const first = controller.askWhileWorking(said("m1"));
+		const second = controller.askWhileWorking(said("m2"));
+		expect(await first).toBe(true);
+		expect(await second).toBe(true);
+		await until(() => prompt.mock.calls.length === 2);
+		await drain();
+		expect(prompt.mock.calls.map(([text]) => text)).toEqual(["m1", "m2"]);
+		expect(turn).toHaveBeenCalledTimes(1);
+
+		// The newer message placed the first card; neither waits on a turn that never comes.
+		const placed = ctx.shell.transcript.blocks().find(block => nodeText(block.node).includes("m1"))!;
+		expect(nodeText(placed.node)).toContain("Sent to the agent as you wrote it");
+		expect(isSettled(placed.node)).toBe(true);
+		expect(heldCard(ctx)).toContain("Sent to the agent as you wrote it");
+	});
+
 	it("drops a span left by a run that ended without agent_end: the next run's message opens a new topic", async () => {
 		const turn = vi.fn(async (_args: SpanTurnArgs) => reply("Fine."));
 		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
@@ -1979,7 +2010,7 @@ describe("BtwController inject", () => {
 	};
 	const steeringTurn = () => answering(steeringReply);
 	const injectSession = (turn: Turn, prompt = vi.fn(admitted), extra: object = {}) =>
-		fakeSession(turn, { prompt, ...extra }) as unknown as Session & { prompt: Mock<InjectPrompt> };
+		fakeSession(turn, { prompt, ...extra }) as Session & { prompt: Mock<InjectPrompt> };
 	const shown = (ctx: InteractiveModeContext) => inlineText(ctx.shell, 100);
 
 	/** Asks for a steering answer; omits the setting by default so the default-on behavior is exercised. */

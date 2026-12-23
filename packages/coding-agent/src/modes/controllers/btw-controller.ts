@@ -118,8 +118,6 @@ interface BtwAsideView extends FoldableSideEntry {
 	readonly anchor: TranscriptBlock | undefined;
 	/** The `btw → main` message its request went to main as, once queued. */
 	injected?: AgentMessage;
-	/** Stops watching for main to take that queued message into its transcript. */
-	stopWatchingDelivery?: () => void;
 }
 
 /**
@@ -514,8 +512,16 @@ export class BtwController {
 			message.aside = undefined;
 			return false;
 		}
-		// Messages queued while this one tried to start follow it to main, in order.
-		void this.#sendAllToMain([message, ...span.queue.splice(0)]);
+		// Messages queued while this one tried to start follow it to main, in order: none of them got a turn, so
+		// their cards stop waiting and stay live until their own send settles.
+		const unanswered = [message, ...span.queue.splice(0)];
+		for (const { aside } of unanswered) {
+			if (!aside) continue;
+			aside.handBack.set("agent");
+			aside.delivery.set("sending");
+			aside.turn.set({ ...aside.turn.peek(), status: "cancelled" });
+		}
+		void this.#sendAllToMain(unanswered);
 		return true;
 	}
 
@@ -578,15 +584,25 @@ export class BtwController {
 		span.ended = outcome;
 		this.#handBack(span);
 		const request = this.#activeRequest;
-		if (request?.span === span && isRunning(request.record)) this.handleCancel();
+		if (request?.span === span && isRunning(request.record)) {
+			// A turn still starting is handed back by `#askInSpan` once its start settles: its card says where the
+			// message goes now, and one going to main stays live until that send settles.
+			const starting = span.starting ? request.spanMessage?.aside : undefined;
+			if (starting) {
+				starting.handBack.set(outcome === "stopped" ? "editor" : "agent");
+				if (outcome === "finished") starting.delivery.set("sending");
+			}
+			this.handleCancel();
+		}
 		if (outcome === "stopped") {
 			const taken = this.ctx.session.messages;
 			for (const view of span.asides) {
 				if (!view.injected || taken.includes(view.injected)) continue;
-				this.#stopWatchingAside(view);
-				view.delivery.set("failed");
-				view.handBack.set("editor");
-				this.#settleAsideOnceFinal(view);
+				// Admitted, then withdrawn by the stop: a card that settled as passed on is drawn again.
+				this.#reviseAside(view, () => {
+					view.delivery.set("failed");
+					view.handBack.set("editor");
+				});
 			}
 		}
 		for (const view of span.asides) this.#autoFoldAside(view);
@@ -627,7 +643,6 @@ export class BtwController {
 			// A queued message never got a turn: its card stops waiting.
 			if (aside && aside.turn.peek().status === "running")
 				aside.turn.set({ ...aside.turn.peek(), status: "cancelled" });
-			if (span.ended === "stopped") this.#stopWatchingAside(aside);
 			// A card sent to main settles from its delivery result, never before that send.
 			if (span.ended === "stopped") this.#settleAsideOnceFinal(aside);
 		}
@@ -780,25 +795,25 @@ export class BtwController {
 		this.#settleAsideOnceFinal(view);
 	}
 
-	/** Watches main's transcript for `aside`'s queued request, which can still be withdrawn until then. */
-	#watchAsideDelivery(aside: BtwAsideView): void {
-		this.#stopWatchingAside(aside);
-		const stop = this.ctx.session.subscribe(event => {
-			if (event.type !== "message_end" || event.message !== aside.injected) return;
-			this.#stopWatchingAside(aside);
-			aside.delivery.set("sent");
-			this.#settleAsideOnceFinal(aside);
-		});
-		aside.stopWatchingDelivery = stop;
+	/**
+	 * Changes what a card shows after it may have settled. One still on screen repaints; one whose rows already
+	 * reached terminal scrollback cannot, so the transcript replays history for it.
+	 */
+	#reviseAside(view: BtwAsideView, change: () => void): void {
+		const block = view.block;
+		if (block && !block.node.disposed) {
+			this.ctx.shell.transcript.redraw([block], () => {
+				change();
+				return true;
+			});
+		} else change();
+		this.#settleAsideOnceFinal(view);
 	}
 
-	#stopWatchingAside(aside: BtwAsideView | undefined): void {
-		if (!aside) return;
-		aside.stopWatchingDelivery?.();
-		aside.stopWatchingDelivery = undefined;
-	}
-
-	/** Settles a placed card once its answer and delivery are final, so the terminal may retire it to scrollback. */
+	/**
+	 * Settles a placed card once its answer is final and main admitted or refused its request, so the terminal may
+	 * retire it to scrollback. A stop can still withdraw an admitted request: {@link #reviseAside} redraws it then.
+	 */
 	#settleAsideOnceFinal(view: BtwAsideView | undefined): void {
 		const block = view?.block;
 		if (!block || block.node.disposed) return;
@@ -815,7 +830,6 @@ export class BtwController {
 
 	/** Takes a card away, held or placed. */
 	#dropAside(view: BtwAsideView): void {
-		this.#stopWatchingAside(view);
 		if (view === this.#heldAside) {
 			this.#heldAside = undefined;
 			this.ctx.shell.dock.slot("btwAside").clear();
@@ -935,19 +949,14 @@ export class BtwController {
 		const aside = options?.aside;
 		this.#injects.set(key, "sending");
 		aside?.delivery.set("sending");
-		if (aside) this.#watchAsideDelivery(aside);
 		this.#injectsChanged(record);
 		await this.#sendToMain(
 			text,
 			options?.waitKey ?? key,
 			(sent, reason) => {
 				this.#injects.set(key, sent ? "sent" : "ready");
-				// Admission only queued the steer: main can still withdraw it before its transcript records it.
-				if (!sent || aside?.injected === undefined) {
-					this.#stopWatchingAside(aside);
-					aside?.delivery.set(sent ? "sent" : "failed");
-					this.#settleAsideOnceFinal(aside);
-				}
+				aside?.delivery.set(sent ? "sent" : "failed");
+				this.#settleAsideOnceFinal(aside);
 				this.#injectsChanged(record);
 				if (sent) return;
 				if (aside) {
@@ -963,7 +972,6 @@ export class BtwController {
 			},
 			() => {
 				this.#injects.set(key, "ready");
-				this.#stopWatchingAside(aside);
 				aside?.delivery.set("failed");
 				this.#settleAsideOnceFinal(aside);
 			},
@@ -1167,7 +1175,6 @@ export class BtwController {
 
 	async dispose(): Promise<void> {
 		this.#generation++;
-		for (const view of this.#span?.asides ?? []) this.#stopWatchingAside(view);
 		for (const cancel of this.#awaitingExtensions.values()) cancel();
 		this.#awaitingExtensions.clear();
 		this.#transitionCount++;
