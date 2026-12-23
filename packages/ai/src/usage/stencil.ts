@@ -225,7 +225,9 @@ async function fetchStencilUsage(params: UsageFetchParams, ctx: UsageFetchContex
 			signal: params.signal,
 		});
 		if (response.status === 304 && previous && etag) {
-			return withCredentialIdentity({ ...previous, fetchedAt: Date.now() }, credential);
+			// The server just confirmed every row, including ones a header merge had kept from an older sample.
+			const limits = previous.limits.map(({ sampledAt: _sampledAt, ...limit }) => limit);
+			return withCredentialIdentity({ ...previous, fetchedAt: Date.now(), limits }, credential);
 		}
 		if (!response.ok) {
 			throwOnUsageAuthFailure(response, "Stencil Cloud");
