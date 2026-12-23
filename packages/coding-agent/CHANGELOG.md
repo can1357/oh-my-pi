@@ -21,6 +21,7 @@
 - `omp browser-relay install` no longer aborts when one browser's native host folder cannot be written (e.g. Brave's on macOS when Brave is not installed); it warns, registers the other browsers and prints the manual steps ([#23815](https://github.com/can1357/oh-my-pi/issues/23815))
 - Failed Hindsight retains now show a warning when extraction fails after the server accepts the write ([#23957](https://github.com/can1357/oh-my-pi/pull/23957) by [@rgeraskin](https://github.com/rgeraskin)).
 - Edits an `lsp` rename or applied code action writes are now recorded as the agent's own changes, so `commit.draft()` selects them instead of treating them as someone else's edits ([#23670](https://github.com/can1357/oh-my-pi/issues/23670)).
+- A helper session that omp starts for the current session (a `/security` scan, the agents hub's agent generator) no longer replaces the skills and rules that `skill://` and `rule://` serve to lookups that name no session, such as `skill://` completion: not when it starts, rebuilds its prompt or reloads its skills ([#23595](https://github.com/can1357/oh-my-pi/pull/23595) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Added
 
