@@ -297,12 +297,6 @@ export class LiveSessionController {
 	readonly #recentTools: string[] = [];
 	/** Last live-state text sent to a custom endpoint, to skip redundant updates. */
 	#lastSentLiveState = "";
-	/** A transport's `connect()` is in flight; sends cannot run on it until it resolves. */
-	#connecting = false;
-	/** A live-state push was requested while connecting and should flush once connected. */
-	#liveStatePending = false;
-	/** Client messages queued while the initial transport is connecting, drained once connected. */
-	readonly #pendingSends: LiveClientMessage[] = [];
 	#userTranscript = "";
 	#assistantTranscript = "";
 	#userTranscriptFinal = false;
@@ -416,7 +410,10 @@ export class LiveSessionController {
 							liveHostDeviceChoice(this.#session.settings),
 						))
 					: undefined;
-			await this.#connectMedia(route, buildLiveInitialItems(this.#priorHistory));
+			const connecting = this.#connectMedia(route, buildLiveInitialItems(this.#priorHistory));
+			// Sends queued while the media connects wait for it, as they do during a switch.
+			this.#sendChain = connecting.catch(() => {});
+			await connecting;
 			this.#voiceInUse = this.#transport?.voice ?? "default";
 			logger.info("Live call started", {
 				voice: this.#voiceInUse,
@@ -625,12 +622,7 @@ export class LiveSessionController {
 		this.#transport = transport;
 		this.#mediaIndex += 1;
 		this.#route = route;
-		this.#connecting = true;
-		try {
-			await transport.connect();
-		} finally {
-			this.#connecting = false;
-		}
+		await transport.connect();
 		if (this.#stopped) throw this.#failure ?? new Error("The live session stopped while connecting.");
 		this.#assertProviderAllowed();
 		if (remoteCall) {
@@ -642,15 +634,6 @@ export class LiveSessionController {
 			await transport.setMuted(true);
 		}
 		if (this.#stopped) throw this.#failure ?? new Error("The live session stopped before its audio started.");
-		if (this.#liveStatePending) {
-			this.#liveStatePending = false;
-			this.#pushLiveState();
-		}
-		if (this.#pendingSends.length > 0) {
-			for (const message of this.#pendingSends.splice(0)) {
-				this.#queueSend(message);
-			}
-		}
 	}
 
 	/**
@@ -664,8 +647,8 @@ export class LiveSessionController {
 		const mediaIndex = this.#mediaIndex;
 		this.#remoteCall = undefined;
 		this.#transport = undefined;
-		this.#liveStatePending = false;
-		this.#pendingSends.length = 0;
+		// The next call's server has seen no state yet.
+		this.#lastSentLiveState = "";
 		if (transport) {
 			try {
 				await transport.close(graceful);
@@ -764,7 +747,8 @@ export class LiveSessionController {
 		this.#unlistenIdleStop = undefined;
 		this.#unsubscribeSession?.();
 		this.#unsubscribeSession = undefined;
-		await this.#sendChain;
+		// Until the call is up its own connect holds the chain, and only closing the media ends that.
+		if (this.#callRecorded) await this.#sendChain;
 		const sendClose = !this.#transportAbort.signal.aborted && this.#providerAllowed();
 		let cleanupError = await this.#closeMedia(sendClose);
 		this.#transportAbort.abort();
@@ -942,13 +926,9 @@ export class LiveSessionController {
 		return parts.join("\n");
 	}
 
-	/** Sends the replaceable live-state snapshot when connected to a custom endpoint and state changed. */
+	/** Sends the replaceable live-state snapshot to a custom endpoint when the state changed. */
 	#pushLiveState(): void {
-		if (!this.#endpoint || !this.#transport || this.#stopped) return;
-		if (this.#connecting) {
-			this.#liveStatePending = true;
-			return;
-		}
+		if (!this.#endpoint || this.#stopped) return;
 		const state = this.#formatLiveState();
 		if (state === this.#lastSentLiveState) return;
 		this.#lastSentLiveState = state;
@@ -1298,13 +1278,9 @@ export class LiveSessionController {
 		this.#emitTranscript({ role, turn, text: normalized, final });
 	}
 
-	/** Sends `message` on the current call; during a switch or initial connect it waits for the transport. */
+	/** Sends `message` on the current call; while its media connects, at the start or for a switch, it waits. */
 	#queueSend(message: LiveClientMessage): void {
-		if (this.#stopped || (!this.#transport && !this.#reconnecting)) return;
-		if (this.#connecting && !this.#reconnecting) {
-			this.#pendingSends.push(message);
-			return;
-		}
+		if (this.#stopped) return;
 		this.#sendChain = this.#sendChain
 			.then(async () => {
 				const transport = this.#transport;

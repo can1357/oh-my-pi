@@ -410,12 +410,14 @@ describe("live transport on a custom endpoint", () => {
 		try {
 			await controller.start();
 			await allReceived.promise;
-			expect(received.map(m => m.type)).toEqual([
-				"session.update",
-				"session.state.update",
-				"session.context.append",
-				"control.result",
-			]);
+			// The session config goes first; each queued message follows once.
+			expect(received[0]?.type).toBe("session.update");
+			expect(
+				received
+					.slice(1)
+					.map(m => m.type)
+					.sort(),
+			).toEqual(["control.result", "session.context.append", "session.state.update"]);
 			expect(received.find(m => m.type === "control.result")?.call_id).toBe("c_status");
 			expect(received.find(m => m.type === "session.context.append")?.content?.[0]?.text).toContain(
 				"Background check finished.",

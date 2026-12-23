@@ -424,6 +424,18 @@ describe("custom-endpoint Thinker controls, live state, direct TTS, and barge-in
 		expect(promptText).not.toContain("in auth and billing");
 	});
 
+	test("tells the server of a call moved to another route the current state, changed or not", async () => {
+		const call = await startCall([], { endpoint: "http://127.0.0.1:8765/v1", route: "host" });
+		const state = { type: "session.state.update", state: "agent: idle" };
+		call.server({ type: "session.started", session: { id: "rtc_first" } });
+		await call.sends(1);
+		await call.controller.switchRoute({ kind: "host", inputDevice: "usb-mic" });
+		call.server({ type: "session.started", session: { id: "rtc_second" } });
+		await call.sends(2);
+		expect(call.sent).toEqual([state, state]);
+		await call.controller.stop();
+	});
+
 	test("defers live-state pushes while the initial transport is still connecting", async () => {
 		const gate = Promise.withResolvers<void>();
 		const call = await startCall([], {
