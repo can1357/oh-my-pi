@@ -3,8 +3,8 @@
  * so per-line scores and the kept/hidden split can be reported over the original's own lines.
  */
 
-/** A line the line cap shortened (`<first 280 chars> …[+N chars: line K]`): it stands for the original line it starts. */
-const CAPPED = / …\[\+[\d,]+ chars: line \d+\]$/;
+/** A capped Git path can show the changed directory and filename on either side of a second gap. */
+const CAPPED = / …\[\+([\d,]+) chars: line \d+\]/;
 /** How far past the last match a capped line's original is looked for. */
 const CAP_SCAN = 4_096;
 
@@ -39,11 +39,23 @@ export function matchLine(base: readonly string[], index: Map<string, number[]>,
 	const hits = index.get(line);
 	const at = hits ? firstFrom(hits, from) : -1;
 	if (at >= 0) return at;
-	const capped = CAPPED.exec(line);
-	if (!capped) return -1;
-	const head = line.slice(0, capped.index);
+	if (!line.includes(" …[+")) return -1;
+	const parts = line.split(CAPPED);
+	if (parts.length === 1) return -1;
+	const head = parts[0];
 	const end = Math.min(base.length, from + CAP_SCAN);
-	for (let j = from; j < end; j++) if (base[j].length > head.length && base[j].startsWith(head)) return j;
+	candidate: for (let j = from; j < end; j++) {
+		if (base[j].length <= head.length || !base[j].startsWith(head)) continue;
+		// An ordinary cap's hidden text may have been normalized (e.g. NumPy scalars) before capping.
+		if (parts.length === 3 && !parts[2]) return j;
+		let offset = head.length;
+		for (let k = 1; k < parts.length; k += 2) {
+			offset += Number(parts[k].replaceAll(",", ""));
+			if (!base[j].startsWith(parts[k + 1], offset)) continue candidate;
+			offset += parts[k + 1].length;
+		}
+		if (base[j].length === offset) return j;
+	}
 	return -1;
 }
 
