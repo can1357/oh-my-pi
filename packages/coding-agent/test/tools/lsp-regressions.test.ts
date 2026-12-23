@@ -51,7 +51,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { clampTimeout } from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
 import * as piUtils from "@oh-my-pi/pi-utils";
-import { getPluginsDir, sanitizeText, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getPluginsDir, sanitizeText, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
 import DEFAULTS from "../../src/lsp/defaults.json" with { type: "json" };
 import { ToolCall } from "../../src/ui/transcript/tool-block";
@@ -443,29 +443,40 @@ function codeActionContexts(server: FakeLspServer): Diagnostic[][] {
 
 /**
  * `loadConfig` walks the user config directories (~/.omp/agent, ~/.pi/agent,
- * ~/.claude), which resolve from os.homedir(). A developer with a real
- * lsp.json there flips loadConfig off its auto-detect path onto the override
- * path, where their rootMarkers replace the packaged ones — so these tests
- * would assert against that machine's config instead of the defaults. Point
- * HOME at an empty directory so every case sees a pristine environment.
+ * ~/.claude), which resolve from os.homedir() and getAgentDir() — the latter fixed
+ * once at module load. A developer with a real lsp.json there flips loadConfig off
+ * its auto-detect path onto the override path, where their rootMarkers replace the
+ * packaged ones — so these tests would assert against that machine's config instead
+ * of the defaults. Point HOME and the agent dir at empty directories so every case
+ * sees a pristine environment.
  */
 let lspHomeOverride: string | undefined;
 let lspOriginalHome: string | undefined;
+let restoreLspDirs: (() => void) | undefined;
 
 beforeEach(() => {
+	restoreLspDirs = __saveDirsForTests();
 	lspOriginalHome = process.env.HOME;
 	lspHomeOverride = fs.mkdtempSync(path.join(os.tmpdir(), "omp-lsp-test-home-"));
 	process.env.HOME = lspHomeOverride;
 	// Bun's os.homedir() reads the passwd entry rather than $HOME, so the env
 	// var alone does not redirect the config walk.
 	vi.spyOn(os, "homedir").mockReturnValue(lspHomeOverride);
+	// getAgentDir() was resolved at module load from the original home, so the
+	// HOME override alone misses the agent-dir half of the config walk.
+	setAgentDir(path.join(lspHomeOverride, ".omp", "agent"));
 });
 
 afterEach(() => {
-	if (lspOriginalHome === undefined) delete process.env.HOME;
-	else process.env.HOME = lspOriginalHome;
-	if (lspHomeOverride) fs.rmSync(lspHomeOverride, { recursive: true, force: true });
-	lspHomeOverride = undefined;
+	try {
+		if (lspOriginalHome === undefined) delete process.env.HOME;
+		else process.env.HOME = lspOriginalHome;
+		if (lspHomeOverride) fs.rmSync(lspHomeOverride, { recursive: true, force: true });
+	} finally {
+		lspHomeOverride = undefined;
+		restoreLspDirs?.();
+		restoreLspDirs = undefined;
+	}
 });
 
 /** Per-test scratch directory; clients, config cache, mocks, and the directory are torn down after each test. */

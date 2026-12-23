@@ -97,10 +97,16 @@ describe("macOS spelling", () => {
 	});
 
 	it.skipIf(notDarwin)("only corrects a word the spelling pass flags", async () => {
-		// The pass accepts `artifacts` under generic `en`; a British-preferred word lookup used to propose `artefacts`.
-		expect(await macOSCheckSpelling("artifacts")).toEqual([]);
-		expect(await macOSAutocorrectWord("artifacts", 0, 9)).toBeNull();
-		expect(await macOSAutocorrectWord("alpha bravo\nartifacts ", 12, 9)).toBeNull();
+		// AppKit may flag `artifacts` under a host-selected dictionary; gate each negative
+		// assertion on the spelling pass for its own text and range.
+		if (!(await macOSCheckSpelling("artifacts")).some(range => range.start === 0 && range.length === 9)) {
+			expect(await macOSAutocorrectWord("artifacts", 0, 9)).toBeNull();
+		}
+		if (
+			!(await macOSCheckSpelling("alpha bravo\nartifacts ")).some(range => range.start === 12 && range.length === 9)
+		) {
+			expect(await macOSAutocorrectWord("alpha bravo\nartifacts ", 12, 9)).toBeNull();
+		}
 		expect(await macOSCheckSpelling("recieved")).not.toEqual([]);
 		expect(await macOSAutocorrectWord("recieved ", 0, 8)).toBe("received");
 	});

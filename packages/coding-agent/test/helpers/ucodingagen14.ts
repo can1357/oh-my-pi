@@ -1,6 +1,8 @@
 import { afterEach, beforeAll, beforeEach, vi } from "bun:test";
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
@@ -163,24 +165,58 @@ export function usePlatformEnv(envKeys: readonly string[] = []): (platform: Node
 const GIT_ENV = {
 	GIT_AUTHOR_NAME: "t",
 	GIT_AUTHOR_EMAIL: "t@example.com",
+	GIT_AUTHOR_DATE: "2001-02-03T04:05:06Z",
 	GIT_COMMITTER_NAME: "t",
 	GIT_COMMITTER_EMAIL: "t@example.com",
+	GIT_COMMITTER_DATE: "2001-02-03T04:05:06Z",
+	GIT_DEFAULT_HASH: "sha1",
+	GIT_DEFAULT_REF_FORMAT: "files",
 	GIT_CONFIG_GLOBAL: "/dev/null",
 	GIT_CONFIG_SYSTEM: "/dev/null",
+	LC_ALL: "C",
+	LC_MESSAGES: "C",
 };
-const GIT_LOCATION_VARS = [
-	"GIT_DIR",
-	"GIT_WORK_TREE",
-	"GIT_INDEX_FILE",
-	"GIT_OBJECT_DIRECTORY",
-	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
-];
+const GIT_PLUMBING_ENV = [
+	"PATH",
+	"Path",
+	"SYSTEMROOT",
+	"SystemRoot",
+	"COMSPEC",
+	"ComSpec",
+	"PATHEXT",
+	"Pathext",
+	"TEMP",
+	"TMP",
+	"TMPDIR",
+] as const;
 
-/** Runs `git` in `cwd` with a fixed identity, no user/system config and no inherited repo location; returns trimmed stdout. */
+/** Child environment for Git fixtures: only executable plumbing plus fixed identity, dates, hash/ref format, neutral or supplied home/config paths and C diagnostics. */
+export function gitEnv(cwd: string, home?: string): Record<string, string> {
+	const env: Record<string, string> = {};
+	for (const name of GIT_PLUMBING_ENV) {
+		const value = process.env[name];
+		if (value !== undefined) env[name] = value;
+	}
+	const neutralHome = home ?? path.join(cwd, ".git", "omp-empty-home");
+	const neutralXdg = home ? path.join(home, ".config") : path.join(cwd, ".git", "omp-empty-xdg");
+	Object.assign(env, GIT_ENV, {
+		HOME: neutralHome,
+		USERPROFILE: neutralHome,
+		XDG_CONFIG_HOME: neutralXdg,
+	});
+	stripGitRepoLocationEnv(env);
+	return env;
+}
+
+/** Runs `git` in `cwd` with a fixed identity, SHA-1/files fixtures, no inherited Git settings and no host ignore/config files; returns trimmed stdout. */
 export function git(cwd: string, ...args: string[]): string {
-	const env: Record<string, string | undefined> = { ...process.env, ...GIT_ENV };
-	for (const name of GIT_LOCATION_VARS) delete env[name];
-	const result = Bun.spawnSync({ cmd: ["git", ...args], cwd, env, stdout: "pipe", stderr: "pipe" });
+	const result = Bun.spawnSync({
+		cmd: ["git", ...args],
+		cwd,
+		env: gitEnv(cwd),
+		stdout: "pipe",
+		stderr: "pipe",
+	});
 	if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
 	return result.stdout.toString().trim();
 }

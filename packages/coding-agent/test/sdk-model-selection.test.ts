@@ -1125,8 +1125,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	] as const)(
 		"names a configured default %s that does not resolve instead of switching silently",
 		async (configured, reason) => {
+			const env = authed(["anthropic"]);
+			hideEnvAuth(env.authStorage);
 			const { session, modelFallbackMessage } = await start({
-				...authed(["anthropic"]),
+				...env,
 				settings: withRoles({ default: configured }),
 			});
 			expect(session.model).toBeDefined();

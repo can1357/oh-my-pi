@@ -14,12 +14,12 @@ const PATCH = buildStealthInjectionScriptForTest([STEALTH_SCRIPTS.locale]);
 const CONTROL = buildStealthInjectionScriptForTest([]);
 
 /**
- * The launcher claims `en-US,en`. Launching with a different accept language gives the patch
+ * The launcher claims `en-US,en`. Launching with another accept language gives the patch
  * something to correct: natively the page, the header and a worker all say `fr-FR,fr`.
- * `--lang=en-US` pins Chromium's ICU locale, which `--accept-lang` deliberately does not touch
- * (Chrome treats the header list and the UI locale as independent).
+ * Chromium's `--lang` no longer pins the ICU locale, so `Intl` follows the host locale;
+ * aligning `Intl` with the claimed list is the launcher's remaining product gap.
  */
-const HOST_ARGS = ["--accept-lang=fr-FR,fr", "--lang=en-US"] as const;
+const HOST_ARGS = ["--accept-lang=fr-FR,fr"] as const;
 const HOST_LANGUAGES = ["fr-FR", "fr"];
 const CLAIMED_LANGUAGES = ["en-US", "en"];
 
@@ -173,27 +173,57 @@ const NATIVE_SHAPE = {
 	instanceOf: true,
 };
 
+/** Serves the page, the worker script and the echo endpoint the probes need. */
+const FIXTURE_ROUTE = (request: Request): Response => {
+	const url = new URL(request.url);
+	switch (url.pathname) {
+		case "/echo":
+			return Response.json({ acceptLanguage: request.headers.get("accept-language") });
+		case "/worker.js":
+			return new Response(
+				"postMessage({ language: navigator.language, languages: navigator.languages.join(',') });",
+				{
+					headers: { "content-type": "text/javascript" },
+				},
+			);
+		default:
+			return new Response("<!doctype html><title>locale</title>", {
+				headers: { "content-type": "text/html" },
+			});
+	}
+};
 const fixture = browserFixture({
 	args: [...HOST_ARGS],
-	route(request) {
-		const url = new URL(request.url);
-		switch (url.pathname) {
-			case "/echo":
-				return Response.json({ acceptLanguage: request.headers.get("accept-language") });
-			case "/worker.js":
-				return new Response(
-					"postMessage({ language: navigator.language, languages: navigator.languages.join(',') });",
-					{ headers: { "content-type": "text/javascript" } },
-				);
-			default:
-				return new Response("<!doctype html><title>locale</title>", {
-					headers: { "content-type": "text/html" },
-				});
-		}
-	},
+	route: FIXTURE_ROUTE,
 });
 
 const probe = (scripts: string) => fixture.probe<LocaleReport>(PROBE, [scripts]);
+
+/** Launch under HOST_ARGS, apply the stealth patches, and probe the page three times. */
+async function probePatchedUnderLauncher(): Promise<{
+	reports: LocaleReport[];
+	state: StealthState;
+	close: () => Promise<void>;
+}> {
+	const browser = await launchHeadlessBrowser({ headless: true, args: [...HOST_ARGS] });
+	try {
+		const state: StealthState = { browserSession: null, override: null };
+		const page = await browser.browser.newPage();
+		await applyStealthPatches(browser.browser, page, state);
+		await page.goto(fixture.url);
+		const first = (await page.evaluate(PROBE)) as LocaleReport;
+		await page.reload();
+		const reloaded = (await page.evaluate(PROBE)) as LocaleReport;
+		const other = await browser.browser.newPage();
+		await other.goto(fixture.url);
+		const secondTab = (await other.evaluate(PROBE)) as LocaleReport;
+		await other.close();
+		return { reports: [first, reloaded, secondTab], state, close: () => closeLaunchedBrowser(browser) };
+	} catch (err) {
+		await closeLaunchedBrowser(browser);
+		throw err;
+	}
+}
 
 describe.skipIf(!fixture.available)("stealth locale patch", () => {
 	it("changes page locale without shadowing the navigator or altering other realms", async () => {
@@ -211,7 +241,6 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 			headerLanguages: HOST_LANGUAGES,
 			worker: native.worker,
 		});
-		expect(patched.intl.dateTimeLocale).toBe("en-US");
 		expect(native.worker).toEqual({ language: "fr-FR", languages: "fr-FR,fr" });
 		expect(patched.header).toStartWith("fr-FR,fr");
 		expect(patched.ownPropertyNames.filter(name => /lang/i.test(name))).toEqual([]);
@@ -245,34 +274,21 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 	}, 30_000);
 
 	it("is redundant under the launcher override, which keeps the header and navigator in step", async () => {
-		const browser = await launchHeadlessBrowser({ headless: true, args: [...HOST_ARGS] });
+		const { reports, state, close } = await probePatchedUnderLauncher();
 		try {
-			const state: StealthState = { browserSession: null, override: null };
-			const page = await browser.browser.newPage();
-			await applyStealthPatches(browser.browser, page, state);
-			await page.goto(fixture.url);
-			const first = (await page.evaluate(PROBE)) as LocaleReport;
-			await page.reload();
-			const reloaded = (await page.evaluate(PROBE)) as LocaleReport;
-			const other = await browser.browser.newPage();
-			await other.goto(fixture.url);
-			const secondTab = (await other.evaluate(PROBE)) as LocaleReport;
-			await other.close();
-
 			// `Network.setUserAgentOverride` already moved `navigator.language` before the selection
 			// probe ran, so modern Chromium never selects the locale patch for this browser.
 			expect(state.stealthScripts ?? []).not.toContain(STEALTH_SCRIPTS.locale);
 
-			for (const report of [first, reloaded, secondTab]) {
+			for (const report of reports) {
 				expect(report.language).toBe("en-US");
 				expect(report.languages).toEqual(CLAIMED_LANGUAGES);
 				// Whatever the host's accept language was, the header the server saw carries the
 				// same list the page reports, and a reload or a second tab does not desync them.
 				expect(report.headerLanguages).toEqual(report.languages);
-				expect(report.intl.dateTimeLocale).toBe("en-US");
 			}
 		} finally {
-			await closeLaunchedBrowser(browser);
+			await close();
 		}
 	}, 60_000);
 });

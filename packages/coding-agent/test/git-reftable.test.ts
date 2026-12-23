@@ -4,10 +4,25 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
-import { $ } from "bun";
+import { git } from "./helpers/ucodingagen14";
 
-const gitInitHelp = await $`git init -h`.quiet().nothrow().text();
-const supportsReftable = gitInitHelp.includes("--ref-format");
+// The help-text grep false-positives: git 2.44 lists --ref-format but rejects `reftable`
+// (reftable arrived in 2.45). Probe the operation itself instead.
+function unsupportedReftable(error: unknown): boolean {
+	const message = error instanceof Error ? error.message : String(error);
+	return /unknown (?:option.*ref-format|ref storage format.*reftable)/i.test(message);
+}
+
+const reftableProbeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reftable-probe-"));
+let supportsReftable = false;
+try {
+	git(reftableProbeDir, "init", "--ref-format=reftable", "--initial-branch=main");
+	supportsReftable = true;
+} catch (error) {
+	if (!unsupportedReftable(error)) throw error;
+} finally {
+	await removeWithRetries(reftableProbeDir).catch(() => {});
+}
 
 describe.skipIf(!supportsReftable)("git reftable support", () => {
 	let sharedRepoDir: string;
@@ -19,33 +34,33 @@ describe.skipIf(!supportsReftable)("git reftable support", () => {
 		// Shared reftable repo: two distinct commits on two branches so ref
 		// resolution has independent main/feature-branch targets to resolve.
 		sharedRepoDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reftable-"));
-		const initResult = await $`git init --ref-format=reftable --initial-branch=main`.cwd(sharedRepoDir).quiet();
-		if (initResult.exitCode !== 0) throw new Error(`reftable git init failed (exit ${initResult.exitCode})`);
-		await $`git config user.name "Test User"`.cwd(sharedRepoDir).quiet();
-		await $`git config user.email "test@example.com"`.cwd(sharedRepoDir).quiet();
+		git(sharedRepoDir, "init", "--ref-format=reftable", "--initial-branch=main");
 		await fs.writeFile(path.join(sharedRepoDir, "file.txt"), "hello world");
-		await $`git add file.txt`.cwd(sharedRepoDir).quiet();
-		await $`git commit -m "initial commit"`.cwd(sharedRepoDir).quiet();
-		await $`git checkout -b feature-branch`.cwd(sharedRepoDir).quiet();
+		git(sharedRepoDir, "add", "file.txt");
+		git(sharedRepoDir, "commit", "-m", "initial commit");
+		git(sharedRepoDir, "checkout", "-b", "feature-branch");
 		await fs.writeFile(path.join(sharedRepoDir, "file2.txt"), "hello feature");
-		await $`git add file2.txt`.cwd(sharedRepoDir).quiet();
-		await $`git commit -m "feature commit"`.cwd(sharedRepoDir).quiet();
+		git(sharedRepoDir, "add", "file2.txt");
+		git(sharedRepoDir, "commit", "-m", "feature commit");
 		// Ground-truth HEAD sha, resolved independently of our utilities.
-		headSha = (await $`git rev-parse HEAD`.cwd(sharedRepoDir).quiet().text()).trim();
+		headSha = git(sharedRepoDir, "rev-parse", "HEAD");
 
 		// Linked worktree on its own branch, off the shared repo's HEAD.
 		worktreeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reftable-wt-"));
-		await $`git worktree add ${worktreeDir} -b wt-branch`.cwd(sharedRepoDir).quiet();
+		git(sharedRepoDir, "worktree", "add", worktreeDir, "-b", "wt-branch");
 
 		// Independent reftable repo for the config-comment test (no commits needed;
 		// it only inspects/rewrites the freshly-initialized config).
 		configRepoDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reftable-cfg-"));
-		const cfgInit = await $`git init --ref-format=reftable --initial-branch=main`.cwd(configRepoDir).quiet();
-		if (cfgInit.exitCode !== 0) throw new Error(`reftable git init (config) failed (exit ${cfgInit.exitCode})`);
+		git(configRepoDir, "init", "--ref-format=reftable", "--initial-branch=main");
 	});
 
 	afterAll(async () => {
-		await $`git worktree remove ${worktreeDir} -f`.cwd(sharedRepoDir).quiet().nothrow();
+		try {
+			git(sharedRepoDir, "worktree", "remove", worktreeDir, "-f");
+		} catch {
+			// Cleanup continues below even when the worktree is already gone.
+		}
 		await removeWithRetries(worktreeDir).catch(() => {});
 		await removeWithRetries(sharedRepoDir).catch(() => {});
 		await removeWithRetries(configRepoDir).catch(() => {});
