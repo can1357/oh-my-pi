@@ -373,6 +373,41 @@ describe("planProgressiveShake", () => {
 		);
 	});
 
+	test.each([
+		["a token budget", cfg({ targetTokens: 100 })],
+		["no token budget", cfg()],
+	])("keeps the newest user message whole with %s, even far behind a long tool run", (_case, config) => {
+		const pasted = (intro: string) => ({
+			role: "user" as const,
+			content: `${intro}\n${fencedBlock(700)}`,
+			timestamp: Date.now(),
+		});
+		const entries = [
+			pasted("An older spec:"),
+			assistantText("Done."),
+			pasted("Follow this spec exactly:"),
+			toolResult("read", multilineOutput("first", 80)),
+			toolResult("read", multilineOutput("second", 80)),
+			assistantText("Half done. Shall I go on?"),
+		].map(messageEntry);
+
+		const plan = planProgressiveShake(entries, tokenizer, config);
+
+		const changed = new Set(plan.items.map(item => item.region.entry));
+		expect(changed.has(entries[2])).toBe(false);
+		// The older paste and the tool output still make room.
+		expect(changed.has(entries[0])).toBe(true);
+		expect(changed.has(entries[3])).toBe(true);
+	});
+
+	test("drops a paste in the newest user message when the rescue preset has to unblock the session", () => {
+		const entries = [
+			messageEntry({ role: "user", content: `Read this:\n${fencedBlock(700)}`, timestamp: Date.now() }),
+		];
+		const plan = planProgressiveShake(entries, tokenizer, RESCUE_SHAKE_CONFIG);
+		expect(plan.blocksDropped).toBe(1);
+	});
+
 	test("matchesShakenText accepts Stage 2 compacted fenced blocks and rejects surrounding edits", () => {
 		const original = `intro line\n\`\`\`text\n${multilineOutput("fence-body", 70)}\n\`\`\`\noutro line`;
 		const entries = [assistantText(original)].map(messageEntry);
