@@ -1,6 +1,6 @@
 # lookup
 
-> Run one structured vertical search (places, shopping, flights, hotels, images, entities) and return normalized items with prices, ratings, addresses, times and links.
+> Run one structured vertical search (places, shopping, flights, hotels, images, entities, jobs, events, news, trends) and return normalized items with prices, ratings, addresses, times and links.
 
 ## Source
 
