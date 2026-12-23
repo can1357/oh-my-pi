@@ -1,5 +1,6 @@
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { authPolicyFor, providerAccessOff, providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { formatManuallyDisabledOAuthAccount, listParkedLogins } from "../../session/auth-account-toggle";
 import type { AgentSession } from "../../session/agent-session";
 import type { AuthStorage, OAuthAccountIdentity, StoredAuthCredential } from "../../session/auth-storage";
 
@@ -83,23 +84,27 @@ function oauthMatchesActiveIdentity(
 	);
 }
 
+/** The local-only/disconnect choice for a linked OAuth login, when the provider can revoke it upstream. */
+function logoutConnection(loginProvider: string): LogoutAccount["connection"] {
+	const policy = authPolicyFor(loginProvider);
+	const disconnectLabel = policy?.signOut?.label;
+	return disconnectLabel === undefined
+		? undefined
+		: {
+				disconnectLabel,
+				...(policy?.manageUrl
+					? { manage: { label: policy.manageLabel ?? "Manage access", url: policy.manageUrl } }
+					: {}),
+			};
+}
+
 export function toLogoutAccounts(
 	provider: string,
 	credentials: StoredAuthCredential[],
 	options: LogoutAccountOptions = {},
 ): LogoutAccount[] {
 	const loginProvider = options.loginProvider ?? provider;
-	const policy = authPolicyFor(loginProvider);
-	const disconnectLabel = policy?.signOut?.label;
-	const connection: LogoutAccount["connection"] =
-		disconnectLabel === undefined
-			? undefined
-			: {
-					disconnectLabel,
-					...(policy?.manageUrl
-						? { manage: { label: policy.manageLabel ?? "Manage access", url: policy.manageUrl } }
-						: {}),
-				};
+	const connection = logoutConnection(loginProvider);
 	return credentials
 		.map(row => {
 			const credential = row.credential;
@@ -138,11 +143,25 @@ export async function listLogoutAccounts(
 ): Promise<LogoutAccount[]> {
 	const provider = getOAuthCredentialProvider(loginProvider);
 	await authStorage.credentials.reload();
-	return toLogoutAccounts(provider, authStorage.credentials.list(provider), {
+	const accounts = toLogoutAccounts(provider, authStorage.credentials.list(provider), {
 		activeIdentity: authStorage.oauth.identity(provider, sessionId),
 		activeApiKey: authStorage.keys.source(provider)?.kind === "api_key",
 		loginProvider,
 	});
+	// A parked login keeps the same local-only/disconnect choice as an active one.
+	const connection = logoutConnection(loginProvider);
+	for (const row of await listParkedLogins(authStorage, provider)) {
+		accounts.push({
+			credentialId: row.id,
+			provider,
+			label: formatManuallyDisabledOAuthAccount(row),
+			detail: `OAuth credential #${row.id}`,
+			type: "oauth",
+			active: false,
+			...(connection ? { connection } : {}),
+		});
+	}
+	return accounts;
 }
 
 /**

@@ -455,6 +455,7 @@ export interface UsageDashboardData {
 	readonly reports: UsageReport[];
 	readonly sessionAiu?: AiuTotals;
 	readonly unavailableAccounts?: readonly UnavailableUsageAccount[];
+	readonly manualDisables?: readonly string[];
 }
 
 export interface UsageDashboardOptions extends UsageDashboardData {
@@ -503,6 +504,7 @@ export class UsageDashboardModel {
 		this.data = {
 			reports: options.reports,
 			unavailableAccounts: options.unavailableAccounts,
+			manualDisables: options.manualDisables,
 		};
 		this.#setData(this.data);
 		this.loaded = this.#load();

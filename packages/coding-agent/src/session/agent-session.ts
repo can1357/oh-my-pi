@@ -767,6 +767,7 @@ import {
 import { type AnthropicSlowModeLane, anthropicSlowModeLanes, formatUsageLimitLabel } from "./anthropic-slow-mode";
 import type { UsageLimitState } from "./usage-limit";
 import { limitMatchesActiveAccount, sessionActiveAccount } from "../slash-commands/helpers/active-oauth-account";
+import { formatManuallyDisabledOAuthAccount, listParkedLogins } from "./auth-account-toggle";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
 import { isSubagentCommand, SUBAGENT_COMMAND_OUTPUT_TYPE } from "../slash-commands/subagent-commands";
 import {
@@ -6620,7 +6621,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					!isConcurrencyCap &&
 					!AIError.isGitHubCopilotPolicyDenial(msg.provider, msg.errorStatus, msg.errorMessage)
 				) {
-					await this.#modelRegistry.authStorage.credentials.remove("github-copilot");
+					await this.#modelRegistry.authStorage.credentials.remove("github-copilot", "authentication failed");
 				}
 			}
 
@@ -12390,7 +12391,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Validate API key; a provider without one walks the retry fallback chain first.
 			const apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
 			if (!apiKey && !(await this.#recovery.applyMissingCredentialFallback(setupAbort.signal))) {
+				const storedProvider = getOAuthCredentialProvider(model.provider);
+				const parked = await listParkedLogins(this.#modelRegistry.authStorage, storedProvider);
 				if (setupAbort.signal.aborted) return false;
+				if (parked.length > 0) {
+					throw new PromptPreflightError(
+						`No API key found for ${model.provider}, but these stored logins are disabled:\n\n` +
+							`${parked.map(formatManuallyDisabledOAuthAccount).join("\n")}\n\n` +
+							`Run \`omp auth enable ${storedProvider}\` to use one again, or /login to add another.`,
+					);
+				}
 				throw new PromptPreflightError(
 					`No API key found for ${model.provider}.\n\n` +
 						`Use /login, set an API key environment variable, or create ${getAgentDbPath()}`,

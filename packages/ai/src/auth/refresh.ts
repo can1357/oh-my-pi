@@ -14,6 +14,9 @@ import {
 	type CredentialRefreshLeaseHolder,
 	type CredentialRefreshLeaseStore,
 	hasRefreshLeases,
+	OAUTH_REFRESH_EXCHANGE_BACKSTOP_MS,
+	OAUTH_REFRESH_PERSIST_TIMEOUT_MS,
+	OAUTH_REFRESH_STALLED_OWNER_MS,
 } from "./store";
 import {
 	type AuthCredentialSnapshotEntry,
@@ -68,27 +71,7 @@ const OAUTH_REFRESH_LEASE_RENEW_MS = 5_000;
 /** How long a caller waits for an OAuth token exchange before giving up. */
 const OAUTH_REFRESH_OPERATION_TIMEOUT_MS = 10_000;
 const DEFAULT_OAUTH_REFRESH_TIMEOUT_MS = 10_000;
-/**
- * Hard ceiling on one leased token exchange. Callers stop waiting after the
- * refresh budget, but the exchange itself runs on so a refresh token the
- * provider already rotated server-side is still persisted; this bounds how
- * long a hung exchange can hold the row lease. One minute covers a slow grant
- * plus post-exchange hooks (whoami/org lookups) several times over, while
- * peers waiting on the lease still recover within a minute.
- */
-const OAUTH_REFRESH_EXCHANGE_BACKSTOP_MS = 60_000;
-/**
- * How long a refresher keeps retrying a busy store to save a token it already
- * exchanged. The provider has consumed the old refresh token by then, so
- * giving up loses the login for every process sharing the store.
- */
-const OAUTH_REFRESH_PERSIST_TIMEOUT_MS = 60_000;
 const OAUTH_REFRESH_PERSIST_RETRY_MAX_MS = 1_000;
-/**
- * How long after another refresher's lease lapsed that refresher may still be
- * saving a token it exchanged: its exchange backstop plus its save window.
- */
-const OAUTH_REFRESH_STALLED_OWNER_MS = OAUTH_REFRESH_EXCHANGE_BACKSTOP_MS + OAUTH_REFRESH_PERSIST_TIMEOUT_MS;
 /**
  * How long process exit waits for refreshes still in flight: an exchange up to
  * its backstop, then the save window, plus slack for the last save attempt. A

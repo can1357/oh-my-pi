@@ -29,13 +29,20 @@ import {
 	readCredentialMasterKey,
 	storeCredentialMasterKey,
 } from "./credential-cipher";
-import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
-import type {
-	AuthCredential,
-	DisabledCredentialSummary,
-	OAuthCredential,
-	StoredAuthCredential,
-	StoredCredentialBlock,
+import {
+	type AuthCredentialStore,
+	type CredentialRefreshLeaseFence,
+	type CredentialRefreshLeaseHolder,
+	OAUTH_REFRESH_STALLED_OWNER_MS,
+} from "./store";
+import {
+	type AuthCredential,
+	type DisabledCredentialSummary,
+	LOGOUT_CAUSE,
+	MANUAL_DISABLED_CAUSE,
+	type OAuthCredential,
+	type StoredAuthCredential,
+	type StoredCredentialBlock,
 } from "./types";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
@@ -528,6 +535,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#insertStmt: Statement;
 	#updateStmt: Statement;
 	#deleteStmt: Statement;
+	#enableStmt: Statement;
 	#deleteByProviderStmt: Statement;
 	#hardDeleteStmt: Statement;
 	#getCacheStmt: Statement;
@@ -600,8 +608,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#deleteStmt = prepare(
 				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND disabled_cause IS NULL`,
 			);
+			this.#enableStmt = prepare(
+				`UPDATE auth_credentials SET disabled_cause = NULL, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND disabled_cause = ?`,
+			);
 			this.#deleteByProviderStmt = prepare(
-				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND disabled_cause IS NULL`,
+				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND (disabled_cause IS NULL OR disabled_cause = ?)`,
 			);
 			this.#hardDeleteStmt = prepare("DELETE FROM auth_credentials WHERE id = ?");
 			this.#getCacheStmt = prepare(`SELECT value FROM cache WHERE key = ? AND expires_at > ${SQLITE_NOW_EPOCH}`);
@@ -1836,6 +1847,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			if (credential?.type === "oauth") {
 				if (credential.email) summary.email = credential.email;
 				if (credential.accountId) summary.accountId = credential.accountId;
+				if (credential.projectId) summary.projectId = credential.projectId;
+				if (credential.enterpriseUrl) summary.enterpriseUrl = credential.enterpriseUrl;
 				if (credential.orgId) summary.orgId = credential.orgId;
 				if (credential.orgName) summary.orgName = credential.orgName;
 			}
@@ -1888,7 +1901,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		});
 
 		const result = replace(provider, credentials);
-		this.#purgeSupersededDisabledRows(provider, result);
+		this.#purgeSupersededDisabledRows(provider);
 		this.#purgeAnonymousOAuthTombstones(provider, result);
 		return result;
 	}
@@ -1927,7 +1940,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		});
 
 		const result = upsert(provider, credential);
-		this.#purgeSupersededDisabledRows(provider, result);
+		this.#purgeSupersededDisabledRows(provider);
 		return result;
 	}
 
@@ -1935,50 +1948,59 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * Hard-deletes disabled rows for a provider when an active replacement exists.
 	 * OAuth credentials match by identity key; API keys match by provider and type.
 	 * Disabled rows without an active same-type replacement remain recoverable.
+	 *
+	 * The active rows are read again inside an immediate transaction, not taken from
+	 * the caller. A caller's snapshot can predate a concurrent disable of the same
+	 * row, and the purge would then hard-delete the login that was just parked.
 	 */
-	#purgeSupersededDisabledRows(provider: string, activeRows: StoredAuthCredential[]): void {
+	#purgeSupersededDisabledRows(provider: string): void {
 		try {
-			let hasActiveApiKey = false;
-			const activeIdentityKeys = new Set<string>();
-			const activeOAuthCredentials: AuthCredential[] = [];
-			for (const row of activeRows) {
-				if (row.credential.type === "api_key") {
-					hasActiveApiKey = true;
-					continue;
-				}
-				activeOAuthCredentials.push(row.credential);
-				const identityKey = resolveCredentialIdentityKey(provider, row.credential);
-				if (identityKey) activeIdentityKeys.add(identityKey);
-			}
-			if (!hasActiveApiKey && activeIdentityKeys.size === 0) return;
-
-			for (const row of this.#disabledRows(provider)) {
-				if (hasActiveApiKey && row.credential_type === "api_key") {
-					this.#hardDeleteStmt.run(row.id);
-					continue;
-				}
-				const identityKey = resolveRowCredentialIdentityKey(provider, row);
-				if (identityKey && activeIdentityKeys.has(identityKey)) {
-					this.#hardDeleteStmt.run(row.id);
-					continue;
-				}
-				// Exact key equality misses a tombstone whose key predates a format
-				// the active row now uses (pre-org `<b>` vs `<b>|org:<o>`). An active
-				// credential that WOULD have replaced this row had it still been
-				// active supersedes its tombstone too, so mirror the replacement
-				// matcher rather than restating a weaker rule. The one-way upgrade
-				// and shared-workspace guards in matchesReplacementCredential carry
-				// over, so this never over-deletes another member's or subscription's
-				// row.
-				const disabledCredential = deserializeCredential(row);
-				if (disabledCredential === null) continue;
-				const superseded = activeOAuthCredentials.some(active =>
-					matchesReplacementCredential(provider, disabledCredential, identityKey, active),
-				);
-				if (superseded) this.#hardDeleteStmt.run(row.id);
-			}
+			this.#db.transaction(() => this.#purgeSupersededDisabledRowsNow(provider)).immediate();
 		} catch {
 			// Best-effort cleanup; don't let it break the main operation
+		}
+	}
+
+	#purgeSupersededDisabledRowsNow(provider: string): void {
+		const activeRows = this.listAuthCredentials(provider);
+		let hasActiveApiKey = false;
+		const activeIdentityKeys = new Set<string>();
+		const activeOAuthCredentials: AuthCredential[] = [];
+		for (const row of activeRows) {
+			if (row.credential.type === "api_key") {
+				hasActiveApiKey = true;
+				continue;
+			}
+			activeOAuthCredentials.push(row.credential);
+			const identityKey = resolveCredentialIdentityKey(provider, row.credential);
+			if (identityKey) activeIdentityKeys.add(identityKey);
+		}
+		if (!hasActiveApiKey && activeIdentityKeys.size === 0) return;
+
+		for (const row of this.#disabledRows(provider)) {
+			if (hasActiveApiKey && row.credential_type === "api_key") {
+				this.#hardDeleteStmt.run(row.id);
+				continue;
+			}
+			const identityKey = resolveRowCredentialIdentityKey(provider, row);
+			if (identityKey && activeIdentityKeys.has(identityKey)) {
+				this.#hardDeleteStmt.run(row.id);
+				continue;
+			}
+			// Exact key equality misses a tombstone whose key predates a format
+			// the active row now uses (pre-org `<b>` vs `<b>|org:<o>`). An active
+			// credential that WOULD have replaced this row had it still been
+			// active supersedes its tombstone too, so mirror the replacement
+			// matcher rather than restating a weaker rule. The one-way upgrade
+			// and shared-workspace guards in matchesReplacementCredential carry
+			// over, so this never over-deletes another member's or subscription's
+			// row.
+			const disabledCredential = deserializeCredential(row);
+			if (disabledCredential === null) continue;
+			const superseded = activeOAuthCredentials.some(active =>
+				matchesReplacementCredential(provider, disabledCredential, identityKey, active),
+			);
+			if (superseded) this.#hardDeleteStmt.run(row.id);
 		}
 	}
 
@@ -1998,6 +2020,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		try {
 			for (const row of this.#listDisabledByProviderStmt.all(provider) as AuthRow[]) {
 				if (row.credential_type === "api_key") continue;
+				// A manually parked login is not a tombstone: only logout removes it.
+				if (row.disabled_cause === MANUAL_DISABLED_CAUSE) continue;
 				if (resolveRowCredentialIdentityKey(provider, row) === null) this.#hardDeleteStmt.run(row.id);
 			}
 		} catch {
@@ -2019,7 +2043,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			if (row && storesSerializedCredential(row, serialized)) return;
 			this.#updateRow(id, serialized);
 			if (provider) {
-				this.#purgeSupersededDisabledRows(provider, this.listAuthCredentials(provider));
+				this.#purgeSupersededDisabledRows(provider);
 			}
 		} catch {
 			// Ignore update failures
@@ -2061,7 +2085,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			})
 			.immediate();
 		if (rewrittenProvider) {
-			this.#purgeSupersededDisabledRows(rewrittenProvider, this.listAuthCredentials(rewrittenProvider));
+			this.#purgeSupersededDisabledRows(rewrittenProvider);
 		}
 		return matched;
 	}
@@ -2074,6 +2098,62 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			// Ignore delete failures
 			return false;
 		}
+	}
+
+	async signOutParkedLogin(
+		provider: string,
+		id: number,
+		revoke: (credential: OAuthCredential) => Promise<string | undefined>,
+	) {
+		// Fence the row before revocation: once it leaves the manual state, a peer cannot
+		// re-enable it while the provider call is pending.
+		const credential = this.#db
+			.transaction((): OAuthCredential | undefined => {
+				const row = this.#credentialState(id);
+				if (row?.provider !== provider || row.disabled_cause !== MANUAL_DISABLED_CAUSE) return undefined;
+				const parked = deserializeCredential({ id, ...row });
+				if (parked?.type !== "oauth") return undefined;
+				return this.#markParkedLoginSignedOut(provider, id) ? parked : undefined;
+			})
+			.immediate();
+		if (!credential) return { removed: false };
+		const signOutError = await revoke(credential);
+		return signOutError === undefined ? { removed: true } : { removed: true, signOutError };
+	}
+
+	/** Remove only the selected parked login, even if a peer has since enabled it. */
+	async removeParkedLogin(provider: string, id: number): Promise<boolean> {
+		return this.#markParkedLoginSignedOut(provider, id);
+	}
+
+	#markParkedLoginSignedOut(provider: string, id: number): boolean {
+		return (
+			this.#db
+				.query(`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH}
+			WHERE provider = ? AND id = ? AND disabled_cause = ?`)
+				.run(LOGOUT_CAUSE, provider, id, MANUAL_DISABLED_CAUSE).changes > 0
+		);
+	}
+
+	/** Park an OAuth login only when no exchange could still rotate its refresh token. */
+	disableAuthCredentialManually(id: number): "disabled" | "refreshing" | "missing" {
+		return this.#db
+			.transaction((): "disabled" | "refreshing" | "missing" => {
+				const holder = this.getCredentialRefreshLeaseHolder(id);
+				if (holder && Date.now() - holder.expiresAtMs < OAUTH_REFRESH_STALLED_OWNER_MS) return "refreshing";
+				const row = this.#credentialState(id);
+				if (row?.credential_type !== "oauth") return "missing";
+				return this.#deleteStmt.run(MANUAL_DISABLED_CAUSE, id).changes > 0 ? "disabled" : "missing";
+			})
+			.immediate();
+	}
+
+	/**
+	 * Restore a manually disabled row with its stored login.
+	 * Returns false when no manually disabled row has this id.
+	 */
+	enableAuthCredential(id: number): boolean {
+		return this.#enableStmt.run(id, MANUAL_DISABLED_CAUSE).changes > 0;
 	}
 
 	/**
@@ -2099,7 +2179,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 	async deleteAuthCredentials(provider: string, disabledCause: string): Promise<void> {
 		try {
-			this.#deleteByProviderStmt.run(normalizeDisabledCause(disabledCause), provider);
+			this.#deleteByProviderStmt.run(
+				normalizeDisabledCause(disabledCause),
+				provider,
+				disabledCause === LOGOUT_CAUSE ? MANUAL_DISABLED_CAUSE : null,
+			);
 		} catch {
 			// Ignore delete failures
 		}
@@ -2585,7 +2669,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * Delete all credentials for a provider.
 	 */
 	async deleteProvider(provider: string): Promise<void> {
-		await this.deleteAuthCredentials(provider, "deleted by user");
+		await this.deleteAuthCredentials(provider, LOGOUT_CAUSE);
 	}
 
 	/**
@@ -2636,9 +2720,14 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			.run(provider);
 	}
 
-	/** Drop `provider` from {@link listBrokerLocalProviders}, so its next login tries the broker again. */
-	unmarkBrokerLocalProvider(provider: string): void {
-		this.#db.query("DELETE FROM auth_broker_local_providers WHERE provider = ?").run(provider);
+	/** Release the local route only when no active or parked login remains. */
+	unmarkBrokerLocalProviderIfEmpty(provider: string): boolean {
+		return (
+			this.#db
+				.query(`DELETE FROM auth_broker_local_providers WHERE provider = ?
+			AND NOT EXISTS (SELECT 1 FROM auth_credentials WHERE provider = ? AND (disabled_cause IS NULL OR disabled_cause = ?))`)
+				.run(provider, provider, MANUAL_DISABLED_CAUSE).changes > 0
+		);
 	}
 
 	/**

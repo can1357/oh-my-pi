@@ -2,8 +2,13 @@ import { afterAll, describe, expect, it, spyOn } from "bun:test";
 import * as registry from "@oh-my-pi/pi-ai/registry";
 import * as authRules from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/logout-account-selector";
+import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { AuthStorage, type StoredAuthCredential } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { logoutCredential, toLogoutAccounts } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/logout";
+import {
+	listLogoutAccounts,
+	logoutCredential,
+	toLogoutAccounts,
+} from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/logout";
 import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
@@ -121,6 +126,52 @@ describe("logout account selector", () => {
 
 		expect(actions).toEqual(["77:sign-out-local", "77:disconnect", "77:sign-out-local", "77:disconnect"]);
 		expect(links).toEqual([CONNECTIONS, CONNECTIONS]);
+	});
+
+	it("keeps the local-only and disconnect choice for a parked login, and local sign-out does not revoke it", async () => {
+		const store = await SqliteAuthCredentialStore.open(":memory:");
+		const authStorage = new AuthStorage(store);
+		const revoked: string[] = [];
+		const original = registry.getProviderDefinition;
+		const provider = spyOn(registry, "getProviderDefinition").mockImplementation(id => {
+			const definition = original(id);
+			if (id !== PROVIDER || !definition) return definition;
+			return {
+				...definition,
+				signOut: async credential => {
+					revoked.push(credential.refresh);
+				},
+			};
+		});
+		const policy = spyOn(authRules, "authPolicyFor").mockReturnValue({
+			id: PROVIDER,
+			name: "Example subscription",
+			apiKeyFormat: "bearer",
+			signOut: { hook: "example", label: DISCONNECT_LABEL },
+			manageUrl: CONNECTIONS,
+			manageLabel: MANAGE_LABEL,
+		});
+		try {
+			const [row] = await store.upsertAuthCredential(PROVIDER, storedAccount(5, "parked@example.com").credential);
+			expect(store.disableAuthCredentialManually(row!.id)).toBe("disabled");
+			const [parked] = await listLogoutAccounts(authStorage, PROVIDER, "logout-test");
+			expect(parked).toMatchObject({
+				credentialId: row!.id,
+				connection: { disconnectLabel: DISCONNECT_LABEL, manage: { label: MANAGE_LABEL, url: CONNECTIONS } },
+			});
+			const session = {
+				modelRegistry: { authStorage, refreshProvider: async () => {} },
+				sessionId: "logout-test",
+				refreshScopedModels: async () => {},
+			};
+			expect(await logoutCredential(session, PROVIDER, row!.id, "sign-out-local")).toEqual({ removed: true });
+			expect(revoked).toEqual([]);
+			expect(await listLogoutAccounts(authStorage, PROVIDER, "logout-test")).toEqual([]);
+		} finally {
+			policy.mockRestore();
+			provider.mockRestore();
+			authStorage.close();
+		}
 	});
 
 	it("signs out locally without revoking, but disconnect attempts revocation before removing the account", async () => {

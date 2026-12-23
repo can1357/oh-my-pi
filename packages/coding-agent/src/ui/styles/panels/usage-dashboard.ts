@@ -270,9 +270,13 @@ defineRolePainter("col", "omp.usage.dashboard", (node, cx): Block => {
 	const height = Math.max(14, model.options.terminalRows());
 	const inner = Math.max(20, cx.width - 4);
 	const detail = model.view === "detail";
-	const body = detail
-		? model.detailLines(inner)
-		: [...cardsGrid(theme, model, inner), "", ...calendarLines(theme, model, inner)];
+	const manualDisables = model.data.manualDisables?.map(line => theme.fg("warning", line)) ?? [];
+	const body = [
+		...manualDisables,
+		...(detail
+			? model.detailLines(inner)
+			: [...cardsGrid(theme, model, inner), "", ...calendarLines(theme, model, inner)]),
+	];
 	const bodyRows = Math.max(5, height - 5);
 	model.viewportRows = bodyRows;
 	const maxScroll = Math.max(0, body.length - bodyRows);

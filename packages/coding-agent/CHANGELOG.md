@@ -5,6 +5,7 @@
 ### Added
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
+- Disable and re-enable one stored OAuth account without logging in again using `omp auth disable|enable <provider> [account]` or `/auth disable|enable <provider> [account]`. Usage views show manually disabled accounts ([#22659](https://github.com/can1357/oh-my-pi/issues/22659), [#22776](https://github.com/can1357/oh-my-pi/pull/22776) by [@ykakade](https://github.com/ykakade))
 
 ## [19.8.12] - 2026-12-23
 

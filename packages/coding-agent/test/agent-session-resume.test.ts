@@ -104,6 +104,24 @@ describe("AgentSession.resume", () => {
 		expect(transcript(session)).toEqual(["user: do the thing", "assistant: answer"]);
 	});
 
+	it("names the parked logins and how to restore them when no usable login is left", async () => {
+		spyOn(harness.modelRegistry, "getApiKey").mockResolvedValue(undefined);
+		spyOn(harness.modelRegistry.authStorage.credentials, "listDisabled").mockResolvedValue([
+			{ id: 3, provider: "anthropic", type: "oauth", cause: "manual", email: "parked@example.test" },
+			{ id: 4, provider: "anthropic", type: "oauth", cause: "invalid_grant", email: "revoked@example.test" },
+		]);
+		const { session } = createSession();
+
+		const error = await session.prompt("finish this request").then(
+			() => undefined,
+			(reason: unknown) => String(reason),
+		);
+		expect(error).toContain("parked@example.test");
+		expect(error).toContain("omp auth enable anthropic");
+		// `enable` cannot restore a revoked login, so the message must not offer it.
+		expect(error).not.toContain("revoked@example.test");
+	});
+
 	it("returns an uncredentialed prompt for retry and refuses context-free resume", async () => {
 		const getApiKey = spyOn(harness.modelRegistry, "getApiKey").mockResolvedValue(undefined);
 		const { session, mock } = createSession();

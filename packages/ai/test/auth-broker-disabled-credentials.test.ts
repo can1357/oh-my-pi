@@ -74,6 +74,15 @@ describe("disabled credential tombstones", () => {
 		await temp.remove();
 	});
 
+	test("provider logout removes only the requested broker's parked logins", async () => {
+		const parked = await saveDisabled("anthropic", mintOAuth("parked@example.test"), "manual");
+		const other = await saveDisabled("openai-codex", mintOAuth("other@example.test"), "manual");
+		const client = await connectClient();
+		await client.credentials.remove("anthropic");
+		expect(store.enableAuthCredential(parked)).toBe(false);
+		expect(store.enableAuthCredential(other)).toBe(true);
+	});
+
 	test("tombstones list identity + cause + disabledAtMs, never token material, locally and via the broker", async () => {
 		const id = await saveDisabled("anthropic", mintOAuth("dead@example.test"));
 		await store.saveOAuth("openai-codex", mintOAuth("alive@example.test"));
