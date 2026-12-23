@@ -26,6 +26,8 @@ import {
 	type CloseSessionRequest,
 	type CloseSessionResponse,
 	type CreateElicitationResponse,
+	type DeleteSessionRequest,
+	type DeleteSessionResponse,
 	type ElicitationContentValue,
 	type ElicitationPropertySchema,
 	type ForkSessionRequest,
@@ -180,8 +182,6 @@ const SPEECH_MODELS_LIST_METHOD = "speech.models.list";
  * itself and keeps owning the turn.
  */
 const SESSION_STEERING_METHOD = "_session/steering";
-/** ACP `session/delete`: closes the session and removes its transcript from the session store. */
-const SESSION_DELETE_METHOD = "session/delete";
 /**
  * Delay between `session/new` (or `session/load` / `session/resume` /
  * `unstable_session/fork`) returning and the agent firing the first
@@ -1247,6 +1247,12 @@ export class AcpAgent implements Agent {
 		return {};
 	}
 
+	/** ACP `session/delete`: closes the session and removes its transcript from the session store. */
+	async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+		if (typeof params.sessionId !== "string") throw RequestError.invalidParams(undefined, "sessionId required");
+		return this.#deleteSession(params.sessionId);
+	}
+
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
 		await this.#applyModeChange(record, params.modeId);
@@ -1870,9 +1876,6 @@ export class AcpAgent implements Agent {
 				enableProvider(providerId);
 				return { enabled: true };
 			}
-			case SESSION_DELETE_METHOD:
-				if (typeof params.sessionId !== "string") throw RequestError.invalidParams(undefined, "sessionId required");
-				return await this.#deleteSession(params.sessionId);
 			case SESSION_STEERING_METHOD:
 				return await this.#handleSessionSteering(params);
 			default:
