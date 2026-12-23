@@ -10,6 +10,10 @@
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
+### Fixed
+
+- Magic keywords (`ultrathink` and friends) typed in a message that a mid-run aside passes on to the agent now apply, matching `steeringTarget: steer` ([#24107](https://github.com/can1357/oh-my-pi/pull/24107) by [@koeria](https://github.com/koeria)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes
