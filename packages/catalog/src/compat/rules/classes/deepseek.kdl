@@ -122,7 +122,7 @@ class "deepseek" {
 	// leaks it into content — hosted gateways, local backends, and custom
 	// providers alike, DeepSeek's own API included. On hosts that parse it the
 	// healer sees no markup. Whether a healed call runs is the request's
-	// (`StreamOptions.textToolCalls`): healing cannot tell a call the model
+	// (`StreamOptions.textToolCalls`, off by default): healing cannot tell a call the model
 	// meant from one it repeats out of a file.
 	stream-markup-healing-pattern "dsml"
 	thinking-loop-guard "semantic"

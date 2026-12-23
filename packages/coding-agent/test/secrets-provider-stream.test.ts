@@ -1,6 +1,12 @@
 import { setImmediate } from "node:timers/promises";
-import { describe, expect, it } from "bun:test";
-import { type AssistantMessage, type AssistantMessageEvent, type TextContent, type ToolCall } from "@oh-my-pi/pi-ai";
+import { describe, expect, it, spyOn } from "bun:test";
+import {
+	type AssistantMessage,
+	type AssistantMessageEvent,
+	type TextContent,
+	type ThinkingContent,
+	type ToolCall,
+} from "@oh-my-pi/pi-ai";
 import { parseStreamingJson } from "@oh-my-pi/pi-utils";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
@@ -11,19 +17,32 @@ import {
 	kCursorExecResolved,
 	setStreamingPartialJson,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import * as reasoningSource from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { builtinCredentialSecretEntries } from "@oh-my-pi/pi-coding-agent/secrets";
 import { deobfuscateToolArguments } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
-import { obfuscateProviderError, obfuscateProviderStream } from "@oh-my-pi/pi-coding-agent/secrets/provider-stream";
+import {
+	maskAssistantMessage,
+	obfuscateProviderError,
+	obfuscateProviderStream,
+} from "@oh-my-pi/pi-coding-agent/secrets/provider-stream";
 import { CostCapError } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 
 const LITERAL = 'synthetic-stream-"credential"';
 const REGEX_VALUE = "FGHJKLMN";
 
+/** Resolve the request alias `$$SEC1$$` to a keyed placeholder, as `SecretWireRequest.canonicalize` does. */
+const canonicalizeAlias = (text: string) => text.replaceAll("$$SEC1$$", () => "$$APIKEY_RT0Z93TAQ025:L$$");
+
 function fixture({
 	stopReason = "stop",
 	healThinking = false,
-}: { stopReason?: AssistantMessage["stopReason"]; healThinking?: boolean } = {}) {
+	canonicalize,
+}: {
+	stopReason?: AssistantMessage["stopReason"];
+	healThinking?: boolean;
+	canonicalize?: (text: string) => string;
+} = {}) {
 	const raw: AssistantMessage = {
 		role: "assistant",
 		content: [],
@@ -49,7 +68,11 @@ function fixture({
 		"Q".repeat(43),
 	);
 	const inner = new AssistantMessageEventStream();
-	const stream = obfuscateProviderStream(obfuscator, healThinking ? wrapLeakedThinkingStream(inner) : inner);
+	const stream = obfuscateProviderStream(
+		obfuscator,
+		healThinking ? wrapLeakedThinkingStream(inner) : inner,
+		canonicalize,
+	);
 	return { raw, obfuscator, inner, stream };
 }
 
@@ -443,6 +466,105 @@ describe("provider secret stream", () => {
 		expect(result.content.slice(0, 2)).toEqual([thinking, encrypted]);
 		expect(result.providerPayload).toEqual(raw.providerPayload);
 		expect(result).toMatchObject({ ttft: 17, usage: { output: 13 } });
+	});
+
+	it("does not reparse settled reasoning signatures for every subsequent text delta", async () => {
+		const { raw, obfuscator, inner, stream } = fixture();
+		const signatures = Array.from({ length: 4 }, (_, i) =>
+			JSON.stringify({ type: "reasoning", id: `rs_${i}`, summary: [], encrypted_content: `cipher-${i}` }),
+		);
+		const readable = JSON.stringify({
+			reasoningDetails: [{ type: "reasoning.text", text: LITERAL }],
+			field: "reasoning",
+		});
+		const spy = spyOn(reasoningSource, "parseReasoningDetailsSignature");
+		try {
+			inner.push({ type: "start", partial: raw });
+			for (const signature of [...signatures, readable]) {
+				const index = raw.content.push({ type: "thinking", thinking: "", thinkingSignature: signature }) - 1;
+				inner.push({ type: "thinking_start", contentIndex: index, partial: snapshot(raw) });
+				inner.push({ type: "thinking_end", contentIndex: index, content: "", partial: snapshot(raw) });
+			}
+			const text = `${"visible output ".repeat(20)}${LITERAL}`;
+			pushBlockDeltas(inner, raw, "text", text, 16);
+			inner.push({ type: "done", reason: "stop", message: raw });
+
+			const events = await collect(stream);
+			const result = await stream.result();
+			expect(JSON.stringify(events)).not.toContain(JSON.stringify(LITERAL).slice(1, -1));
+			expect(result.content.at(-1)).toMatchObject({ type: "text", text: obfuscator.obfuscate(text) });
+			expect(
+				result.content.filter(block => block.type === "thinking").map(block => block.thinkingSignature),
+			).toEqual([...signatures, "reasoning"]);
+			// Prove the spy observes the projector even if opaque signatures need no parsing.
+			expect(spy).toHaveBeenCalledWith(readable);
+			// Allow a parse for each streamed block and another for its distinct final copy.
+			const parses = spy.mock.calls.filter(([value]) => value !== undefined && signatures.includes(value));
+			expect(parses.length).toBeLessThanOrEqual(signatures.length * 2);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("rechecks a replaced signature and redacts its details when a secret is registered later", () => {
+		const { raw, obfuscator } = fixture();
+		const block: ThinkingContent = { type: "thinking", thinking: "", thinkingSignature: '{"encrypted_content":"x"}' };
+		raw.content.push(block);
+		maskAssistantMessage(obfuscator, raw);
+
+		const late = "synthetic-late-credential";
+		// Escape the key so a raw substring check would miss the reasoningDetails that JSON parsing reveals.
+		const signature = JSON.stringify({
+			reasoningDetails: [{ type: "reasoning.text", text: late }],
+			field: "reasoning",
+		}).replace("reasoningDetails", "reasoning\\u0044etails");
+		block.thinkingSignature = signature;
+		expect(maskAssistantMessage(obfuscator, raw).content[0]).toMatchObject({ thinkingSignature: signature });
+		obfuscator.registerNamedSecret("late", late);
+		expect(maskAssistantMessage(obfuscator, raw).content[0]).toMatchObject({ thinkingSignature: "reasoning" });
+		expect(block.thinkingSignature).toBe(signature);
+	});
+
+	it.each([
+		["an opaque signature", "signed-reasoning"],
+		[
+			"a reasoning_details envelope",
+			JSON.stringify({
+				reasoningDetails: [{ type: "reasoning.text", text: "Check $$SEC1$$", signature: "signed-reasoning" }],
+			}),
+		],
+	])("keeps aliased thinking under %s and still streams its whole text", async (_kind, thinkingSignature) => {
+		const { raw, inner, stream } = fixture({ canonicalize: canonicalizeAlias });
+		const thinking = "Check $$SEC1$$ against the server before running the final command.";
+		const block: Extract<AssistantMessage["content"][number], { type: "thinking" }> = {
+			type: "thinking",
+			thinking: "",
+		};
+		inner.push({ type: "start", partial: raw });
+		raw.content.push(block);
+		inner.push({ type: "thinking_start", contentIndex: 0, partial: raw });
+		for (const delta of [thinking.slice(0, 40), thinking.slice(40)]) {
+			block.thinking += delta;
+			inner.push({ type: "thinking_delta", contentIndex: 0, delta, partial: snapshot(raw) });
+		}
+		block.thinkingSignature = thinkingSignature;
+		inner.push({ type: "thinking_end", contentIndex: 0, content: thinking, partial: raw });
+		inner.push({ type: "done", reason: "stop", message: raw });
+
+		const deltas = deltasOf(await collect(stream), "thinking_delta");
+		expect(deltas.length).toBeGreaterThan(1);
+		expect(deltas.map(event => event.delta).join("")).toBe(canonicalizeAlias(thinking));
+		expect((await stream.result()).content).toMatchObject([{ type: "thinking", thinking, thinkingSignature }]);
+	});
+
+	it("drops the signature when aliased thinking also holds a plaintext secret", async () => {
+		const { raw, inner, stream } = fixture({ canonicalize: canonicalizeAlias });
+		raw.content.push({ type: "thinking", thinking: `$$SEC1$$ is ${LITERAL}`, thinkingSignature: "signed" });
+		inner.push({ type: "done", reason: "stop", message: raw });
+
+		const [block] = (await stream.result()).content;
+		expect(JSON.stringify(block)).not.toContain(JSON.stringify(LITERAL).slice(1, -1));
+		expect(block).toMatchObject({ type: "thinking", thinkingSignature: undefined });
 	});
 
 	it("projects result-only completion and rejected transports without leaking the failure cause", async () => {
