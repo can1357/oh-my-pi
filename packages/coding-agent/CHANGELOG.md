@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Prompts already saved in `history.db` are kept when saving a prompt finds only its write-ahead log (`history.db-wal`) damaged while omp is running. ([#24012](https://github.com/can1357/oh-my-pi/pull/24012) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
