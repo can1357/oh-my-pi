@@ -9,7 +9,7 @@ omp separates **which model runs a request** from **how a task behaves**:
 
 - A **model** is a concrete `provider/model-id`, such as `anthropic/claude-opus-5-5` or `openai-codex/gpt-5.5`.
 - A **role** is a named routing slot—such as `default`, `smol`, or `slow`—that resolves to a model. Features and subagents point at roles, so changing a role updates everything that uses it.
-- A **preset** is a named snapshot of your role assignments and default thinking level that you can switch between with one command.
+- A **preset** is a named snapshot of your role assignments, per-role fast preferences, and default thinking level that you can switch between with one command.
 
 Subagents layer behavior, instructions, and tool limits on top of roles; see [Subagents](/docs/subagents) for configuring specialists.
 
@@ -142,7 +142,7 @@ Extensions and custom subagents can also introduce custom role names. A custom r
 
 ## Save and switch model presets
 
-A **model preset** saves your entire `modelRoles` map and `defaultThinkingLevel` under one name—handy for switching between a high-reasoning setup, a fast budget setup, or a work/personal provider split.
+A **model preset** saves your entire `modelRoles` map, your per-role fast preferences (`modelRoleFast`), and `defaultThinkingLevel` under one name—handy for switching between a high-reasoning setup, a fast budget setup, or a work/personal provider split.
 
 Save the current configuration:
 
@@ -205,7 +205,8 @@ By default, omp switches on any provider error (`retry.fallbackOn: any`) and ret
 | `modelRoleStorage` | `global` | `global` saves hub edits to the active profile; `project` prompts between global and `.omp/config.yml`; `session` keeps role edits and preset switches local to the session. |
 | `defaultThinkingLevel` | `high` | Default reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `persistent`, `auto`). |
 | `cycleOrder` | `[smol, default, slow]` | Role order for `Ctrl+P` / `Shift+Ctrl+P`. |
-| `modelPresets` | `{}` | Named snapshots of `modelRoles` and `defaultThinkingLevel`, managed by `/modelpreset`. |
+| `modelRoleFast` | `{}` | Map of role names to fast mode: switching to a `true` role turns fast mode on for its model, `false` turns it off. Press `F` on a role row in `/models` to set it. |
+| `modelPresets` | `{}` | Named snapshots of `modelRoles`, `modelRoleFast`, and `defaultThinkingLevel`, managed by `/modelpreset`. |
 | `modelTags` | `{}` | Display metadata (`name`, `color`, `hidden`) for built-in or custom roles. |
 | `modelProviderOrder` | `[]` | Preferred provider tie-breaking order when a bare model ID exists on multiple providers. |
 | `enabledModels` | `[]` | Allow-list of models (supports path-scoped entries). |
