@@ -39,7 +39,7 @@ async function hasMagic(absolutePath: string, format: ArchiveFormat, length: num
  * Whether the non-directory at `absolutePath` is the archive its extension names; stat errors throw. `.lib` also
  * names text (SPICE models), so `ar` needs the `!<arch>` header; other extensions are trusted until opened.
  */
-async function isClaimedArchive(archivePath: string, absolutePath: string): Promise<boolean> {
+export async function isClaimedArchive(archivePath: string, absolutePath: string): Promise<boolean> {
 	if ((await Bun.file(absolutePath).stat()).isDirectory()) return false;
 	return archiveFormatFromPath(archivePath) !== "ar" || hasMagic(absolutePath, "ar", 8);
 }

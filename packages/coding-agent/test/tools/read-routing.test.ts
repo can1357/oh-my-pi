@@ -113,12 +113,40 @@ describe("archive routing", () => {
 			["open.txt", "open member"],
 			["nested/deep file.txt", "one\ntwo\nthree\nfour\nfive\n"],
 		]);
+		await ar.writeArchive(path.join(root, "docs.zip"), "zip", [["README.md", "# member title"]]);
+		const markdown = await tool.execute("read", { path: "local://docs.zip:README.md" });
+		expect(textOf(markdown)).toContain("member title");
 		const open = await tool.execute("read", { path: "local://plain.zip:open.txt" });
 		expect(textOf(open)).toContain("open member");
 		const nested = textOf(await tool.execute("read", { path: "local://plain.zip:nested/deep%20file.txt:4-5" }));
 		expect(nested).toContain("five");
 		expect(nested).not.toContain("one");
 	});
+
+	// Windows forbids `:` and `?` in filenames.
+	it.skipIf(process.platform === "win32").each(["#", "?"])(
+		"refuses to leave the local root through a `a.zip:x%s` directory",
+		async mark => {
+			const { root, tool } = localSession();
+			fs.mkdirSync(path.join(root, `a.zip:x${mark}`), { recursive: true });
+			await ar.writeArchive(path.join(root, "a.zip"), "zip", [["open.txt", "open"]]);
+			await ar.writeArchive(path.join(path.dirname(root), "outside.zip"), "zip", [["secret.txt", "secret"]]);
+			await expect(
+				tool.execute("read", { path: `local://a.zip:x${mark}/../../outside.zip:secret.txt` }),
+			).rejects.toThrow();
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"refuses to leave the local root through a text `.lib` container",
+		async () => {
+			const { root, tool } = localSession();
+			fs.mkdirSync(path.join(root, "spice.lib:x#"), { recursive: true });
+			fs.writeFileSync(path.join(root, "spice.lib"), ".model diode D(Is=1e-14)\n");
+			fs.writeFileSync(path.join(path.dirname(root), "secret.txt"), "secret");
+			await expect(tool.execute("read", { path: "local://spice.lib:x#/../../secret.txt" })).rejects.toThrow();
+		},
+	);
 
 	it.skipIf(process.platform === "win32")(
 		"refuses an archive member behind an escaping local:// symlink",

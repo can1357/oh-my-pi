@@ -115,7 +115,7 @@ import {
 } from "./path-utils";
 import { type LineRange } from "./line-ranges";
 import { splitPathAndSel } from "./details/read";
-import { resolveArchiveReadPath } from "./read-archive-path";
+import { isClaimedArchive, type ResolvedArchiveReadPath, resolveArchiveReadPath } from "./read-archive-path";
 import {
 	appendReadBoundsNotice,
 	appendReadNotice,
@@ -925,6 +925,8 @@ interface LocatedRead {
 	sel?: string;
 	spec: SchemeSpec;
 	jsonSelector?: JsonSelector;
+	/** A member of the archive at `path`: read as is, never re-parsed from a joined path. */
+	archive?: ResolvedArchiveReadPath;
 }
 
 const JSON_SELECTOR_QUERY_KEYS = new Set(["q", "query", "raw", "compact", "offset", "limit"]);
@@ -2611,12 +2613,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const target = await internalRouter.target(normalizedPath, sessionResolveContext(this.session, { signal }));
 			if (target) {
 				const url = target.url.rawHref ?? target.url.href;
-				const memberPath =
+				const archive =
 					target.kind === "resource" && target.spec.backing === "file"
 						? await this.#locateArchiveMember(url, signal)
 						: undefined;
-				if (memberPath) {
-					located = { url, path: memberPath, sel: target.sel, spec: target.spec };
+				if (archive) {
+					located = { url, path: archive.absolutePath, sel: target.sel, spec: target.spec, archive };
 				} else if (target.kind === "resource") {
 					try {
 						return await this.#handleInternalUrl(
@@ -2667,7 +2669,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const details: ReadToolDetails = result.details ?? {};
 		details.resolvedPath ??= located.path;
 		// Protocol reads render Markdown regardless of `read.renderMarkdown`, as their resources always did.
-		if (!details.contentType && isMarkdownPath(located.path)) details.contentType = "text/markdown";
+		if (!details.contentType && isMarkdownPath(located.archive?.archiveSubPath ?? located.path)) {
+			details.contentType = "text/markdown";
+		}
 		details.meta = { ...details.meta, source: { type: "internal", value: located.url } };
 		// Nested skill reads need their own provenance: the outer invocation may belong to another plugin.
 		if (extractUriScheme(located.url) === "skill" && !isRawSelector(parseSel(located.sel))) {
@@ -2736,7 +2740,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		let pdfImageRead: PdfImageReadTarget | null = null;
 
 		if (!rawPathIsLiteral) {
-			const archivePath = await resolveArchiveReadPath(this.session, readPath, suffixCache, signal);
+			const archivePath =
+				located?.archive ?? (await resolveArchiveReadPath(this.session, readPath, suffixCache, signal));
 			if (archivePath?.suffixResolution) {
 				markRawSuffixResolution(archivePath.suffixResolution, isRawSelector(parseSel(literalSplit.sel)));
 			}
@@ -3870,17 +3875,24 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	}
 
 	/**
-	 * The `container:member` filesystem path of a URL addressing inside an archive (`local://a.zip:b.txt`),
-	 * else undefined. Only the router locates the container, so its containment checks apply.
+	 * The archive and member of a URL addressing inside an archive (`local://a.zip:b.txt`), else
+	 * undefined. Only the router locates the container, so its containment checks apply.
 	 */
-	async #locateArchiveMember(url: string, signal?: AbortSignal): Promise<string | undefined> {
+	async #locateArchiveMember(url: string, signal?: AbortSignal): Promise<ResolvedArchiveReadPath | undefined> {
 		const context = sessionResolveContext(this.session, { signal });
 		for (const { archivePath, subPath } of parseArchivePathCandidates(url)) {
 			if (!subPath) continue;
 			const container = await InternalUrlRouter.instance().target(archivePath, context);
 			if (container?.kind !== "file" || !(await fs.stat(container.path)).isFile()) continue;
+			if (!(await isClaimedArchive(container.path, container.path))) continue;
 			// File-backed handlers percent-decode the container path, so the member decodes the same way.
-			return `${container.path}:${decodeURIComponent(subPath)}`;
+			// A `?q=` JSON query stays raw: its parser decodes the filter.
+			const query = splitJsonQueryTarget(subPath);
+			const member = decodeURIComponent(query?.jsonPath ?? subPath);
+			return {
+				absolutePath: container.path,
+				archiveSubPath: query ? `${member}?${query.queryString}` : member,
+			};
 		}
 		return undefined;
 	}
