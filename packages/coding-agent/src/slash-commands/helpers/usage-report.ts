@@ -176,7 +176,8 @@ function renderUsageReports(
  */
 export async function buildUsageReportText(runtime: SlashCommandRuntime): Promise<string> {
 	const sessionAiuLines = formatSessionAiuLines(runtime.session.getSessionStats().aiu);
-	const manualDisables = await listManualUsageDisables(runtime.session.modelRegistry?.authStorage);
+	// Fetched beside the reports: a slow auth broker must not delay them.
+	const manualDisablesPending = listManualUsageDisables(runtime.session.modelRegistry?.authStorage);
 	const provider = runtime.session as SlashCommandRuntime["session"] & {
 		fetchUsageReports?: () => Promise<UsageReport[] | null>;
 		getUsageReportingModelSelectors?: (reports: readonly UsageReport[]) => string[];
@@ -187,6 +188,7 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 			modelRegistry: runtime.session.modelRegistry,
 			fetchUsageReports: provider.fetchUsageReports.bind(provider),
 		});
+		const manualDisables = await manualDisablesPending;
 		const currentProvider = runtime.session.model?.provider;
 		const unavailable =
 			currentProvider === "google-ai-ultra" && !reports?.some(report => report.provider === currentProvider)
@@ -228,7 +230,7 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 		`Premium requests: ${stats.premiumRequests}`,
 		...sessionAiuLines,
 		`Cost: $${stats.cost.toFixed(6)}`,
-		...manualDisables,
+		...(await manualDisablesPending),
 	].join("\n");
 }
 
