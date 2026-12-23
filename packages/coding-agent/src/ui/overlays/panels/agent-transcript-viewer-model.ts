@@ -10,6 +10,7 @@
  * read-only.
  */
 import type * as fs from "node:fs";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { getPreservedArchive } from "@oh-my-pi/snapcompact";
 import type { CustomMessageContent } from "../../../session/messages";
@@ -20,7 +21,7 @@ import {
 } from "../../../session/compaction/labels";
 import { pairedIdleCompaction } from "../../../session/transcript/idle-compaction-marker";
 import type { CompactionSummary } from "../../transcript/messages/summaries";
-import { type Accessor, signal, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, type Reactive, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
 import { formatDuration, logger } from "@oh-my-pi/pi-utils";
 import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../../atoms";
@@ -34,6 +35,7 @@ import type {
 	AgentTranscriptSource,
 } from "../../../modes/view-model/overlays/agent-transcript-viewer";
 import { type TurnUsageSummary, TurnUsageTally } from "../../../modes/view-model/overlays/usage-row";
+import { TTSR_REWIND_CANCELLED_MESSAGE_TYPE, ttsrRewindEvidence } from "../../../session/transcript/messages";
 import { imageContent, textContent } from "../../../session/transcript/transcript-entry";
 import { resolveEditToolMode } from "../../../utils/edit-mode";
 import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
@@ -151,13 +153,25 @@ export type ViewerBlock =
 			readonly kind: "assistant";
 			readonly id: string;
 			readonly message: AssistantMessage;
-			readonly usage: TurnUsageSummary | undefined;
+			/** The turn's totals under its last reply; a TTSR-rewound reply's move to its rerun. */
+			readonly usage: Reactive<TurnUsageSummary | undefined>;
 	  }
 	| { readonly kind: "tool"; readonly id: string; readonly call: ToolCall }
 	| (CompactionSummary & { readonly kind: "compaction"; readonly id: string; readonly frameCount: number })
 	| { readonly kind: "handoff"; readonly id: string; readonly content: CustomMessageContent }
 	| { readonly kind: "compactionMarker"; readonly id: string; readonly info: IdleCompactionMarkerInfo }
 	| { readonly kind: "branch"; readonly id: string; readonly summary: string };
+
+/**
+ * A turn that closed on an aborted reply. The file does not say whether a stream rule's (TTSR) rerun is coming, so
+ * the reply shows the turn's totals until the rewind's reminder (`rewound`) and then the rerun's reply are read,
+ * maybe in later polls.
+ */
+interface AbortedTurn {
+	readonly usage: Signal<TurnUsageSummary | undefined>;
+	readonly summary: TurnUsageSummary;
+	rewound: boolean;
+}
 
 /** Keep the divider metadata, not the archive frames and provider payloads of each pass. */
 function compactionBlock(id: string, message: CompactionSummary, frameCount: number): ViewerBlock {
@@ -258,6 +272,8 @@ export class AgentTranscriptViewerModel {
 	#idlePolls = 0;
 	#tools = new Map<string, ToolCall>();
 	#tally = new TurnUsageTally();
+	/** The last reply, when it closed its turn as aborted, until a later record shows the turn did end there. */
+	#aborted: AbortedTurn | undefined;
 	#poll: NodeJS.Timeout | undefined;
 	#disposed = false;
 	/** The registry entry and progress last shown. */
@@ -553,7 +569,22 @@ export class AgentTranscriptViewerModel {
 	#rebuild(entries: readonly ViewerEntry[]): void {
 		this.#retireCalls();
 		this.#tally.reset();
+		this.#aborted = undefined;
 		this.#append(entries);
+	}
+
+	/** Learn from `message`, saved after an aborted reply, whether that reply's turn ended there or goes on in a rerun. */
+	#noteRewind(message: AgentMessage, turnStarted: boolean): void {
+		const aborted = this.#aborted;
+		if (!aborted || message.role === "assistant") return;
+		const cancelled = message.role === "custom" && message.customType === TTSR_REWIND_CANCELLED_MESSAGE_TYPE;
+		if (turnStarted || cancelled) {
+			this.#aborted = undefined;
+		} else if (!aborted.rewound) {
+			const evidence = ttsrRewindEvidence(message);
+			if (evidence) aborted.rewound = true;
+			else if (evidence === false) this.#aborted = undefined;
+		}
 	}
 
 	#append(entries: readonly ViewerEntry[]): void {
@@ -575,7 +606,7 @@ export class AgentTranscriptViewerModel {
 			}
 			const message = entry.message;
 			// A turn's prompt starts its clock, as in the main transcript (`/skill:` and collab prompts included).
-			this.#tally.observe(message);
+			this.#noteRewind(message, this.#tally.observe(message));
 			switch (message.role) {
 				case "user":
 				case "developer": {
@@ -605,8 +636,18 @@ export class AgentTranscriptViewerModel {
 					break;
 				}
 				case "assistant": {
-					const usage = this.#tally.add(message);
-					added.push({ kind: "assistant", id: entry.id, message, usage });
+					const rewound = this.#aborted?.rewound ? this.#aborted : undefined;
+					if (rewound) {
+						// The rerun came: the turn went on, so its totals move off the rewound reply.
+						rewound.usage.set(undefined);
+						this.#tally.reopen(rewound.summary);
+					}
+					const summary = this.#tally.add(message);
+					this.#aborted =
+						summary && message.stopReason === "aborted"
+							? { usage: signal<TurnUsageSummary | undefined>(summary), summary, rewound: false }
+							: undefined;
+					added.push({ kind: "assistant", id: entry.id, message, usage: this.#aborted?.usage ?? summary });
 					for (const part of message.content) {
 						if (part.type !== "toolCall") continue;
 						const call = new ToolCall({

@@ -202,6 +202,16 @@ export class TurnUsageTally {
 		if (summary) rewound.target?.turnUsage.set(summary);
 	}
 
+	/**
+	 * Go on with the turn that closed with `summary`, before anything else is counted: its last reply turned
+	 * out to be TTSR-rewound, for a reader that learns of the rewind only from records saved after the reply.
+	 */
+	reopen(summary: TurnUsageSummary): void {
+		this.#input = summary.input;
+		this.#output = summary.output;
+		this.#cost = summary.cost;
+	}
+
 	#close(message: AssistantMessage): TurnUsageSummary | undefined {
 		const summary =
 			this.#input + this.#output > 0 || this.#cost > 0

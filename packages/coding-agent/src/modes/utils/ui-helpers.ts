@@ -5,7 +5,7 @@ import type { AssistantMessage, ImageContent, ToolResultMessage, Usage } from "@
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { batch, jsx } from "@oh-my-pi/pi-tui";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { logger } from "@oh-my-pi/pi-utils";
 import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
 import { settings } from "../../config/settings";
@@ -27,8 +27,8 @@ import {
 } from "../../session/transcript/link-targets";
 import {
 	isLiveTranscriptMessage,
-	isUserTurnInitiator,
 	TTSR_REWIND_CANCELLED_MESSAGE_TYPE,
+	ttsrRewindEvidence,
 } from "../../session/transcript/messages";
 import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../session/transcript/read-tool-group";
 import { TranscriptReplayPrefix } from "../../session/transcript/replay-prefix";
@@ -345,14 +345,10 @@ export function imageLinksForMessage(
 }
 
 /**
- * Whether a stream rule (TTSR) rewound the reply at `index`: it stopped as aborted and the rewind's own
- * reminder follows it. Only the rewind's reminder carries `matched` without a `deliveryId`: a judged rule
- * warning (`rules` only) or a deferred notice (`deliveryId`) can follow a reply the user aborted, and that
- * turn did end. A row outside the model's context or a hidden record saved while the rerun waits (a voice
- * turn, a background dispatch breadcrumb, a background job's result) is looked past; a saved rewind
- * cancellation is not. The reminder is
- * saved only when the rerun starts, so a trailing aborted reply is rewound while the session's pending rewind
- * interrupted it (`pendingTarget`, its timestamp): an older aborted reply a resume or retry left behind is not.
+ * Whether a stream rule (TTSR) rewound the reply at `index`: it stopped as aborted and the first record after it
+ * that decides ({@link ttsrRewindEvidence}) is the rewind's own reminder. The reminder is saved only when the rerun
+ * starts, so a trailing aborted reply is rewound while the session's pending rewind interrupted it
+ * (`pendingTarget`, its timestamp): an older aborted reply a resume or retry left behind is not.
  * The empty aborted tail the loop appends after a tool-use response the rewind interrupted counts as that response.
  */
 function rewoundByStreamRule(
@@ -363,27 +359,8 @@ function rewoundByStreamRule(
 	const reply = messages[index];
 	if (reply?.role !== "assistant" || reply.stopReason !== "aborted") return false;
 	for (let next = index + 1; next < messages.length; next++) {
-		const message = messages[next];
-		if (message.role === "toolResult" || message.role === "developer") continue;
-		// Records saved while the rerun waits that start no turn are looked past: rows outside the model's
-		// context and hidden records (a finished background job's result). The rewind's reminder and a saved
-		// cancellation decide here.
-		if (
-			message.role === "custom" &&
-			(message.excludeFromContext === true || !message.display) &&
-			message.customType !== TTSR_REWIND_CANCELLED_MESSAGE_TYPE &&
-			message.customType !== "ttsr-injection" &&
-			!isUserTurnInitiator(message)
-		) {
-			continue;
-		}
-		return (
-			message.role === "custom" &&
-			message.customType === "ttsr-injection" &&
-			isRecord(message.details) &&
-			"matched" in message.details &&
-			!("deliveryId" in message.details)
-		);
+		const rewound = ttsrRewindEvidence(messages[next]);
+		if (rewound !== undefined) return rewound;
 	}
 	if (pendingTarget === undefined) return false;
 	if (reply.timestamp === pendingTarget) return true;
@@ -398,6 +375,7 @@ function rewoundByStreamRule(
 	}
 	return false;
 }
+
 export class UiHelpers {
 	/**
 	 * Tail of the transcript-replay chain. A replay stages the transcript and swaps the live block

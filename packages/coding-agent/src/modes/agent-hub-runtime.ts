@@ -17,6 +17,7 @@ import { normalizeAssistantUsage, parseSessionEntries } from "../session/session
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../session/compaction/labels";
 import { SHAKE_DELTA_TYPE } from "../session/compaction/types";
 import { createCompactionMarker } from "../session/transcript/idle-compaction-marker";
+import { TTSR_REWIND_CANCELLED_MESSAGE_TYPE } from "../session/transcript/messages";
 import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
 import { jobResultOf } from "../session/transcript/tool-execution";
 import type { AgentHubProps } from "../ui/overlays/pickers/agent-hub";
@@ -38,8 +39,11 @@ export const agentTranscriptSource: AgentTranscriptSource = {
 				entries.push(entry);
 			} else if (
 				entry.type === "custom_message" &&
-				entry.display !== false &&
-				(entry.customType === "handoff" || entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE)
+				(entry.customType === "ttsr-injection" ||
+					// Hidden, but they decide which reply a stream rule's rewound turn ends on.
+					entry.customType === TTSR_REWIND_CANCELLED_MESSAGE_TYPE ||
+					(entry.display !== false &&
+						(entry.customType === "handoff" || entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE)))
 			) {
 				const message = customMessageEntryMessage(entry);
 				if (message) {
