@@ -54,7 +54,7 @@ import {
 	startupSessionModelPreset,
 	unsavedModelPresetWarning,
 } from "./config/model-presets";
-import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "./config/model-selector";
+import { formatModelSelectorValue } from "./config/model-selector";
 import { registerDebugSignal } from "./debug/debug-request";
 import { sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
@@ -1526,15 +1526,6 @@ async function promptFileArg(value: string | undefined): Promise<string | undefi
 }
 
 /**
- * A missed `--model` defers to post-extension resolution unless it ends in a
- * thinking suffix (`id:high`). A colon that is part of the id (`auto:eea`,
- * `org/model:tag`) does not block it: an extension may register that id.
- */
-function thinkingSuffixBlocksDeferral(selector: string): boolean {
-	return selector.includes(":") && splitThinkingSuffix(selector, -1, MAX_THINKING_SUFFIX_OPTIONS).level !== undefined;
-}
-
-/**
  * Builds startup session options from parsed CLI flags, scoped models, and resolved session lineage.
  * Non-fatal warnings go to `warn`, which an interactive launch points at its UI's startup notices.
  */
@@ -1650,7 +1641,6 @@ export async function buildSessionOptions(
 		} else if (resolved.error) {
 			if (
 				parsed.provider &&
-				!thinkingSuffixBlocksDeferral(selector) &&
 				// Provider-level knowledge: a discovery provider may hold no rows until refresh.
 				(modelRegistry.hasProvider(parsed.provider) || modelRegistry.hasProvider(parsed.provider.toLowerCase()))
 			) {
@@ -1658,10 +1648,7 @@ export async function buildSessionOptions(
 				options.modelPattern = selector.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
 					? selector
 					: `${parsed.provider}/${selector}`;
-			} else if (
-				!parsed.provider &&
-				((resolved.configuredPatterns?.length ?? 0) > 0 || !thinkingSuffixBlocksDeferral(selector))
-			) {
+			} else if (!parsed.provider) {
 				// Extensions may still register the model: defer resolution until they load.
 				options.modelPattern = selector;
 			} else {
