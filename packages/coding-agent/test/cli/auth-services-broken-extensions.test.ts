@@ -192,6 +192,19 @@ test.each([
 	}
 });
 
+test("the gateway keeps a provider's models when its extension then sets a rule they cannot be priced under", async () => {
+	const file = dir.join("twice.ts");
+	const calls = [`{ ${ACME}, models: [{ id: "chat" }] }`, `{ ${BAD_PRICES} }`];
+	const body = calls.map(config => `pi.registerProvider("acme-twice", ${config});`).join(" ");
+	await Bun.write(file, `export default pi => { ${body} };\n`);
+	const valid = await writeExtension(dir.join("valid.ts"), PROVIDER, VALID_CONFIG);
+	try {
+		expect(await gatewayModels([file, valid])).toEqual(expect.arrayContaining(["acme-twice/chat", MODEL]));
+	} finally {
+		setRuntimeProviderRule("acme-twice", undefined);
+	}
+});
+
 test("the gateway serves a declared model whose optional fields are null", async () => {
 	const nulls = `{ ${ACME}, models: [{ id: "chat", name: null, baseUrl: null, input: null, cost: null }], fetchDynamicModels: async () => [] }`;
 	const extension = await writeExtension(dir.join("nulls.ts"), "acme-nulls", nulls);
