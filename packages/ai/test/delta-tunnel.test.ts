@@ -1439,63 +1439,66 @@ describe("delta tunnel client", () => {
 		});
 	});
 
-	it("keeps custom headers off direct provider upgrades while forwarding them on pi-native upgrades", async () => {
-		const requests: TunnelRequestHeader[] = [];
-		const endpoint = startEndpoint(undefined, requests);
-		const client = tunneled();
-		await (
-			await client.fetch(`${endpoint.url}/v1/messages`, {
-				method: "POST",
-				headers: {
-					"x-session-id": "direct",
-					"x-api-key": "provider-key",
-					"x-tenant": "engineering",
-					"x-account": "primary",
-				},
-				body: "{}",
-			})
-		).text();
-		expect(endpoint.upgradeHeaders[0].get("x-api-key")).toBe("provider-key");
-		expect(endpoint.upgradeHeaders[0].has("x-tenant")).toBe(false);
-		expect(endpoint.upgradeHeaders[0].has("x-account")).toBe(false);
+	itTunnel(
+		"keeps custom headers off direct provider upgrades while forwarding them on pi-native upgrades",
+		async () => {
+			const requests: TunnelRequestHeader[] = [];
+			const endpoint = startEndpoint(undefined, requests);
+			const client = tunneled();
+			await (
+				await client.fetch(`${endpoint.url}/v1/messages`, {
+					method: "POST",
+					headers: {
+						"x-session-id": "direct",
+						"x-api-key": "provider-key",
+						"x-tenant": "engineering",
+						"x-account": "primary",
+					},
+					body: "{}",
+				})
+			).text();
+			expect(endpoint.upgradeHeaders[0].get("x-api-key")).toBe("provider-key");
+			expect(endpoint.upgradeHeaders[0].has("x-tenant")).toBe(false);
+			expect(endpoint.upgradeHeaders[0].has("x-account")).toBe(false);
 
-		await (
-			await client.fetch(`${endpoint.url}/v1/pi/stream`, {
-				method: "POST",
-				headers: {
-					"x-session-id": "native",
-					authorization: "Bearer gateway-key",
-					"x-tenant": "engineering",
-					"x-account": "primary",
-					"x-hop": "drop-me",
-					"anthropic-beta": "nominated-hop",
-					"content-type": "application/json",
-					accept: "text/event-stream",
-					connection: "close, X-Hop, Anthropic-Beta",
-					"content-length": "999",
-					"sec-websocket-protocol": "evil",
-					"sec-websocket-extensions": "permessage-deflate",
-				},
-				body: "{}",
-			})
-		).text();
-		const upgrade = endpoint.upgradeHeaders[1];
-		expect(upgrade.get("authorization")).toBe("Bearer gateway-key");
-		expect(upgrade.get("x-tenant")).toBe("engineering");
-		expect(upgrade.get("x-account")).toBe("primary");
-		expect(upgrade.has("x-hop")).toBe(false);
-		expect(upgrade.has("anthropic-beta")).toBe(false);
-		expect(upgrade.has("content-type")).toBe(false);
-		expect(upgrade.has("accept")).toBe(false);
-		expect(upgrade.has("content-length")).toBe(false);
-		expect(upgrade.get("sec-websocket-protocol")).toBe(TUNNEL_SUBPROTOCOL);
-		expect(requests[1].h["anthropic-beta"]).toBeUndefined();
-		expect(requests[1].h["x-hop"]).toBeUndefined();
-		expect(requests[1].h["content-type"]).toBe("application/json");
-	});
+			await (
+				await client.fetch(`${endpoint.url}/v1/pi/stream`, {
+					method: "POST",
+					headers: {
+						"x-session-id": "native",
+						authorization: "Bearer gateway-key",
+						"x-tenant": "engineering",
+						"x-account": "primary",
+						"x-hop": "drop-me",
+						"anthropic-beta": "nominated-hop",
+						"content-type": "application/json",
+						accept: "text/event-stream",
+						connection: "close, X-Hop, Anthropic-Beta",
+						"content-length": "999",
+						"sec-websocket-protocol": "evil",
+						"sec-websocket-extensions": "permessage-deflate",
+					},
+					body: "{}",
+				})
+			).text();
+			const upgrade = endpoint.upgradeHeaders[1];
+			expect(upgrade.get("authorization")).toBe("Bearer gateway-key");
+			expect(upgrade.get("x-tenant")).toBe("engineering");
+			expect(upgrade.get("x-account")).toBe("primary");
+			expect(upgrade.has("x-hop")).toBe(false);
+			expect(upgrade.has("anthropic-beta")).toBe(false);
+			expect(upgrade.has("content-type")).toBe(false);
+			expect(upgrade.has("accept")).toBe(false);
+			expect(upgrade.has("content-length")).toBe(false);
+			expect(upgrade.get("sec-websocket-protocol")).toBe(TUNNEL_SUBPROTOCOL);
+			expect(requests[1].h["anthropic-beta"]).toBeUndefined();
+			expect(requests[1].h["x-hop"]).toBeUndefined();
+			expect(requests[1].h["content-type"]).toBe("application/json");
+		},
+	);
 });
 
-describe("pi-native provider delta tunnel", () => {
+describeTunnel("pi-native provider delta tunnel", () => {
 	const piNativeReply = (api: Api, provider: string, id: string, text: string) => {
 		const message = createInitialAssistantMessage(api, provider, id);
 		message.content.push({ type: "text", text });
