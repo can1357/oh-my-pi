@@ -5,9 +5,11 @@
 ### Added
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
+
 ### Fixed
 
 - An aside card ("Passed to the agent") settles once its answer and request are final, so the next long reply no longer keeps its earlier rows out of the terminal's scrollback ([#23338](https://github.com/can1357/oh-my-pi/issues/23338), [#23371](https://github.com/can1357/oh-my-pi/pull/23371) by [@azharpratama](https://github.com/azharpratama)).
+- Long replies after an aside card ("Passed to the agent") are complete in the terminal's scrollback again; a placed card no longer keeps later output out of it ([#24028](https://github.com/can1357/oh-my-pi/pull/24028) by [@BAKocska](https://github.com/BAKocska), building on [#23371](https://github.com/can1357/oh-my-pi/pull/23371) by [@azharpratama](https://github.com/azharpratama)).
 
 ## [19.8.12] - 2026-12-23
 
