@@ -2,7 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, mock as bunMock, spyOn } f
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import {
+	Agent,
+	ASIDE_MESSAGE_COMMIT,
+	ASIDE_MESSAGE_DISCARD,
+	type AgentMessage,
+	type AgentTool,
+	type CommittableAsideMessage,
+} from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager, type AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async";
 import type { Context, ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -227,6 +234,91 @@ describe("AgentSession aside delivery", () => {
 		},
 	);
 
+	/**
+	 * Prompts "go" and, during its only model call, sends an aside through `send` and queues a follow-up.
+	 * The call ends without tool calls, so the stop boundary drains the aside before it prepares the
+	 * follow-up, and the first follow-up preparation runs `prepareFollowUp` first.
+	 */
+	async function runToStopBoundary(
+		send: (session: AgentSession) => Promise<unknown>,
+		prepareFollowUp: (signal: AbortSignal) => Promise<void>,
+		config?: Partial<AgentSessionConfig>,
+	) {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { session, mock } = createSession({
+			responses: [
+				async () => {
+					started.resolve();
+					await release.promise;
+					return { content: ["first done"] };
+				},
+			],
+			config,
+		});
+		const prepare = session.agent.prepareQueuedMessages!;
+		let prepared = false;
+		session.agent.prepareQueuedMessages = async (messages, signal, queue) => {
+			if (queue === "followUp" && !prepared) {
+				prepared = true;
+				await prepareFollowUp(signal);
+			}
+			return prepare(messages, signal, queue);
+		};
+		const run = session.prompt("go");
+		await started.promise;
+		await send(session);
+		await session.followUp("QUEUED_FOLLOW_UP");
+		release.resolve();
+		return { session, mock, run };
+	}
+
+	/** The first follow-up preparation waits until the run is aborted. */
+	function holdFollowUpUntilAbort() {
+		const reached = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<void>();
+		const prepareFollowUp = (signal: AbortSignal) => {
+			reached.resolve();
+			return untilAborted(signal, held.promise);
+		};
+		return { reached, prepareFollowUp };
+	}
+
+	const asideAtStop: Record<string, { body: string; send: (session: AgentSession) => Promise<unknown> }> = {
+		"a peer IRC message": {
+			body: "PEER_AT_STOP",
+			send: s => s.deliverIrcMessage(ircMessage("stop-1", "Peer", "Main", "PEER_AT_STOP")),
+		},
+		"an extension aside": {
+			body: "EXT_AT_STOP",
+			send: s => s.sendCustomMessage(extAside("EXT_AT_STOP"), { deliverAs: "aside" }),
+		},
+		"a user aside": {
+			body: "USER_AT_STOP",
+			send: s => s.sendUserMessage("USER_AT_STOP", { deliverAs: "aside" }),
+		},
+	};
+	it.each(Object.keys(asideAtStop))(
+		"%s drained at the stop boundary reaches a later request once when the follow-up's preparation throws",
+		async kind => {
+			const { body, send } = asideAtStop[kind]!;
+			let threw = false;
+			const { session, mock, run } = await runToStopBoundary(send, async () => {
+				threw = true;
+				throw new Error("FOLLOW_UP_PREPARATION_FAILED");
+			});
+			await run.catch(() => {});
+			await session.waitForIdle();
+			expect(threw).toBe(true);
+
+			await session.prompt("next");
+			await session.waitForIdle();
+			expect(transcriptCount(session, "QUEUED_FOLLOW_UP")).toBe(1);
+			expect(mock.calls.slice(1).some(call => JSON.stringify(call.context.messages).includes(body))).toBe(true);
+			expect(transcriptCount(session, body)).toBe(1);
+		},
+	);
+
 	it.each([false, true])(
 		"a user aside ends an owned-job wait without consuming the later job result (agent registry: %s)",
 		async withRegistry => {
@@ -424,6 +516,62 @@ describe("AgentSession aside delivery", () => {
 		expect(sent(mock, 1)).not.toContain("LEAK_CANDIDATE_ASIDE");
 	});
 
+	const queueClearingTransition: Record<string, (session: AgentSession, target: string) => Promise<boolean>> = {
+		newSession: s => s.newSession(),
+		switchSession: (s, target) => s.switchSession(target),
+		abortForRewind: async s => {
+			await s.abortForRewind();
+			return true;
+		},
+	};
+	it.each(Object.keys(queueClearingTransition))(
+		"an aside its run drained is back in the queue before %s clears it, and stays dropped",
+		async name => {
+			const sessionDir = path.join(tempDir.path(), "sessions");
+			const targetFile = await createTargetSessionFile(sessionDir);
+			const cleared: AgentMessage[] = [];
+			const clearPending = IrcBridge.prototype.clearPending;
+			spyOn(IrcBridge.prototype, "clearPending").mockImplementation(function (this: IrcBridge) {
+				const snapshot = clearPending.call(this);
+				cleared.push(...snapshot.interrupts, ...snapshot.asides);
+				return snapshot;
+			});
+			const hold = holdFollowUpUntilAbort();
+			const { session, mock, run } = await runToStopBoundary(
+				s => s.deliverIrcMessage(ircMessage("transition-1", "Peer", "Main", "TRANSITION_ASIDE")),
+				hold.prepareFollowUp,
+				{ sessionManager: SessionManager.create(tempDir.path(), sessionDir) },
+			);
+			await hold.reached.promise;
+
+			// The transition's own abort ends the run that holds the aside, and waits for it before clearing.
+			expect(await queueClearingTransition[name]!(session, targetFile)).toBe(true);
+			await run.catch(() => {});
+			await session.waitForIdle();
+			expect(cleared.some(record => JSON.stringify(record).includes("TRANSITION_ASIDE"))).toBe(true);
+			expect(session.hasQueuedIrcFrom("Peer")).toBe(false);
+
+			await session.prompt("ping");
+			await session.waitForIdle();
+			expect(sent(mock, -1)).not.toContain("TRANSITION_ASIDE");
+			expect(transcriptCount(session, "TRANSITION_ASIDE")).toBe(0);
+		},
+	);
+
+	it("a session disposed while its run holds a drained aside does not queue the aside again", async () => {
+		const hold = holdFollowUpUntilAbort();
+		const { session, run } = await runToStopBoundary(
+			s => s.deliverIrcMessage(ircMessage("dispose-1", "Peer", "Main", "DISPOSE_ASIDE")),
+			hold.prepareFollowUp,
+		);
+		await hold.reached.promise;
+
+		// Dispose flushes the queues before it aborts the run: nothing would drain a record queued after that.
+		await session.dispose();
+		await run.catch(() => {});
+		expect(session.hasQueuedIrcFrom("Peer")).toBe(false);
+	});
+
 	it("#queueCustomMessage resumes a stranded aside instead of leaving it queued with no loop to drain it", async () => {
 		// The run can settle while #queueCustomMessage awaits normalization; promptCustomMessage's
 		// queueOnly path on an idle session hits the same code and must wake the aside itself.
@@ -571,6 +719,39 @@ describe("AgentSession aside delivery", () => {
 		expect(irc.drainPending()).toEqual([]);
 		expect(irc.drainDeferredWakes()).toEqual([peerWake]);
 		expect(irc.hasPending()).toBe(false);
+	});
+
+	it("IrcBridge puts a dropped drain back at the head of each record's own queue, in drain order", async () => {
+		// Back among the asides, an interrupt would no longer end a `wait`.
+		const irc = new IrcBridge(bridgeHost({ isStreaming: () => true }));
+		await irc.deliver(ircMessage("interrupt-1", "Peer", "Main", "INTERRUPT"));
+		const first = userAside("FIRST");
+		const second = userAside("SECOND");
+		irc.queueAside([first, second]);
+		const drained = irc.drainForInjection() as CommittableAsideMessage[];
+		const late = userAside("LATE");
+		irc.queueAside([late]);
+		expect(irc.hasInterrupts()).toBe(false);
+
+		for (const record of drained) record[ASIDE_MESSAGE_DISCARD]?.(new Error("loop ended"));
+		expect(irc.hasInterrupts()).toBe(true);
+		expect(irc.drainPending()).toEqual([drained[0], first, second, late]);
+	});
+
+	it("IrcBridge requeues a drained record once, and never after the loop inserted it", () => {
+		const irc = new IrcBridge(bridgeHost());
+		const inserted = userAside("INSERTED");
+		const dropped = userAside("DROPPED");
+		irc.queueAside([inserted, dropped]);
+		const [committed, discarded] = irc.drainForInjection() as CommittableAsideMessage[];
+		const discardAfterCommit = committed![ASIDE_MESSAGE_DISCARD]!;
+		committed![ASIDE_MESSAGE_COMMIT]!();
+		discardAfterCommit(new Error("discard after commit"));
+		const discard = discarded![ASIDE_MESSAGE_DISCARD]!;
+		discard(new Error("loop ended"));
+		discard(new Error("loop ended again"));
+
+		expect(irc.drainPending()).toEqual([dropped]);
 	});
 
 	it("drops a queued aside before a committed newSession() hook finishes", async () => {
