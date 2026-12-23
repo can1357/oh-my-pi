@@ -978,6 +978,20 @@ export class Draft {
 		return suffix;
 	}
 
+	/** Paths holding unselected review ops that rewrite in-scope lines; committing now would silently drop those lines. */
+	unreviewedRewrites(): string[] {
+		const paths: string[] = [];
+		for (const file of this.#files) {
+			if (file.whole || !file.classification) continue;
+			const { status, reasons } = file.classification;
+			const pending = [...reasons].some(
+				([id, reason]) => reason.kind === "rewritten" && status[id] === "review" && !file.selected.has(id),
+			);
+			if (pending) paths.push(file.path);
+		}
+		return paths;
+	}
+
 	/** Summary of the selection, review items, and what stays out; shown on draft creation and in `/commit`. */
 	summary(): string {
 		const running = this.agents.filter(agent => agent.inScope && agent.running).map(agent => agent.id);

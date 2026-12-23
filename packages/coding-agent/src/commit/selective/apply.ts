@@ -35,6 +35,8 @@ export interface CommitRequest {
 	amend?: boolean;
 	/** Skip the `pre-commit` and `commit-msg` hooks, like `git commit --no-verify`. */
 	noVerify?: boolean;
+	/** Commit even when rewrites of in-scope lines are still held for review, leaving them out of the commit. */
+	allowReview?: boolean;
 	/** Commit even when nothing is selected, like `git commit --allow-empty`: the new commit has HEAD's tree. */
 	allowEmpty?: boolean;
 }
@@ -116,6 +118,17 @@ export async function commitSelection(
 		signal?: AbortSignal;
 	},
 ): Promise<CommitOutcome> {
+	if (!request.allowReview) {
+		const unreviewed = draft.unreviewedRewrites();
+		if (unreviewed.length > 0) {
+			const guides = unreviewed
+				.map(path => `show(${JSON.stringify(path)}), then take(${JSON.stringify(path)}, units)`)
+				.join("; ");
+			throw new Error(
+				`Refusing to commit: ${unreviewed.join(", ")} hold rewrites of in-scope lines that are not selected, so committing now would silently drop them. ${guides} — or pass allowReview: true to commit without them.`,
+			);
+		}
+	}
 	const changes = draft.selection();
 	if (changes.length === 0 && !request.allowEmpty) {
 		if (draft.paths.length > 0) throw new Error("Nothing selected; use take() first.");

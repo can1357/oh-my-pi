@@ -43,6 +43,7 @@ const paramsSchema = type({ action: "'draft'", "agents?": "string | string[]", "
 		"amend?": "boolean",
 		"noVerify?": "boolean",
 		"allowEmpty?": "boolean",
+		"allowReview?": "boolean",
 		"+": "reject",
 	});
 
@@ -161,6 +162,7 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 						amend: params.amend,
 						noVerify: params.noVerify,
 						allowEmpty: params.allowEmpty,
+						allowReview: params.allowReview,
 					},
 					{
 						hookSession: {
