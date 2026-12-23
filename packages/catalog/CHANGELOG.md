@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added OpenUncensored (`openuncensored`) with uncensored and abliterated open-weight models, live model discovery, and billed cost from the API. Sign in with `/login openuncensored` or set `OPENUNCENSORED_API_KEY`.
+
 ### Fixed
 
 - Fixed HTTP 400 errors in side requests to the bundled `mistral-5-nano` and `mistral-5-flash` models when reasoning effort is set ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).

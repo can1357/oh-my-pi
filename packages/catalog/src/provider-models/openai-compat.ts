@@ -3740,6 +3740,36 @@ export function refuselessModelManagerOptions(
 	});
 }
 
+const OPENUNCENSORED_SEED_BY_ID = new Map(
+	seedModels<"openai-completions">("openuncensored").map(model => [model.id, model] as const),
+);
+
+/** OpenUncensored: public `/v1/models` lists every routed text model with per-token `pricing` and `input_modalities`. */
+export function openUncensoredModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "openuncensored",
+		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl("openuncensored")!,
+		config,
+		dynamicModelsAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		mapModel: (entry, defaults, reference) => {
+			const model = mapWithBundledReference(
+				entry,
+				defaults,
+				reference ?? OPENUNCENSORED_SEED_BY_ID.get(defaults.id),
+			);
+			return {
+				...model,
+				input: toInputCapabilities(entry.input_modalities),
+				// The list omits cache-read rates, so keep the reviewed one.
+				cost: { ...perTokenPricingCost(entry.pricing), cacheRead: model.cost.cacheRead },
+			};
+		},
+		staticModels: seedModels<"openai-completions">("openuncensored"),
+	});
+}
+
 /**
  * Map onto the reference, then re-apply Yolo-Auto's provider-wide flat-rate, no-store
  * surface: a reference from another provider's bundle would otherwise leak its pricing.

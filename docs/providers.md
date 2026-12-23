@@ -172,6 +172,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `qianfan`                        | `QIANFAN_API_KEY`                                                                   |
 | `qwen-portal`                    | `QWEN_OAUTH_TOKEN`, then `QWEN_PORTAL_API_KEY`                                      |
 | `refuseless`                     | `REFUSELESS_API_KEY`                                                                |
+| `openuncensored`                 | `OPENUNCENSORED_API_KEY`, then `OU_API_KEY`                                         |
 | `synthetic`                      | `SYNTHETIC_API_KEY`                                                                 |
 | `minimax-code`                   | `MINIMAX_CODE_API_KEY`                                                              |
 | `minimax-code-cn`                | `MINIMAX_CODE_CN_API_KEY`                                                           |
