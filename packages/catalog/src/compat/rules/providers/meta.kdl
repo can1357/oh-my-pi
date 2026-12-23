@@ -111,6 +111,10 @@ provider "meta" {
 	include-encrypted-reasoning #true
 	supports-reasoning-effort #true
 	clamp-output-to-model-max #true
+	// The host answers 400 when input plus max_output_tokens passes the window by even one
+	// token. Muse Ember 1.1 refusals from 2026-12-18 to 2026-12-22 were 1-79 tokens over
+	// after fitting with the default headway.
+	output-fit-headway 4096
 	// api.meta.ai/v1 accepts only tool_choice "auto"; "none", "required" and named
 	// choices are rejected with 400 (verified 2026-09-10), so omit the field.
 	supports-tool-choice #false

@@ -2,6 +2,7 @@
  * Host-side handler for the eval `agent()` helper.
  */
 import { type } from "@oh-my-pi/omptype";
+import type { AsyncJob, AsyncJobManagerApi } from "../async";
 import type { ModelSelectionTier } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
@@ -22,10 +23,95 @@ import type { NestedRepoPatch } from "../task/task-details";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import { assertEvalSpawnBudget } from "./budget-bridge";
+import { agentSnapshot, type EvalHandleSnapshot } from "./handle-bridge";
 import type { JsStatusEvent } from "./js/shared/types";
 
 /** Synthetic bridge name reserved for the `agent()` helper across both runtimes. */
 export const EVAL_AGENT_BRIDGE_NAME = "__agent__";
+
+interface AgentHandleEntry {
+	ownerId: string;
+	job?: AsyncJob;
+	snapshot?: EvalHandleSnapshot;
+	evictionTimer?: NodeJS.Timeout;
+}
+
+const AGENT_HANDLE_RETENTION_MS = 30 * 60 * 1000;
+const agentHandles = new WeakMap<AsyncJobManagerApi, Map<string, AgentHandleEntry>>();
+
+function deleteAgentHandleEntry(entries: Map<string, AgentHandleEntry>, id: string, entry: AgentHandleEntry): void {
+	if (entries.get(id) !== entry) return;
+	clearTimeout(entry.evictionTimer);
+	entries.delete(id);
+}
+
+function armAgentHandleEviction(entries: Map<string, AgentHandleEntry>, id: string, entry: AgentHandleEntry): void {
+	clearTimeout(entry.evictionTimer);
+	const timer = setTimeout(() => {
+		deleteAgentHandleEntry(entries, id, entry);
+	}, AGENT_HANDLE_RETENTION_MS);
+	timer.unref?.();
+	entry.evictionTimer = timer;
+}
+
+function createAgentHandleEntry(
+	ownerId: string,
+	id: string,
+	manager: AsyncJobManagerApi,
+	job: AsyncJob,
+): { entries: Map<string, AgentHandleEntry>; entry: AgentHandleEntry } {
+	let entries = agentHandles.get(manager);
+	if (!entries) {
+		entries = new Map();
+		agentHandles.set(manager, entries);
+	}
+	const existing = entries.get(id);
+	if (existing) clearTimeout(existing.evictionTimer);
+	const entry: AgentHandleEntry = { ownerId, job };
+	entries.set(id, entry);
+	return { entries, entry };
+}
+
+function captureAgentHandleSnapshot(
+	entries: Map<string, AgentHandleEntry>,
+	id: string,
+	entry: AgentHandleEntry,
+	job: AsyncJob | undefined,
+): EvalHandleSnapshot | undefined {
+	if (entries.get(id) !== entry) return undefined;
+	if (entry.snapshot) return entry.snapshot;
+	if (!job || job.status === "running") return undefined;
+	const snapshot = agentSnapshot({ kind: "agent", id }, job);
+	entry.snapshot = snapshot;
+	entry.job = undefined;
+	armAgentHandleEviction(entries, id, entry);
+	return snapshot;
+}
+
+/** Resolve a retained settled agent handle snapshot for an owner and job manager. */
+export function getAgentHandleSnapshot(
+	ownerId: string,
+	id: string,
+	manager: AsyncJobManagerApi,
+): EvalHandleSnapshot | undefined {
+	const entries = agentHandles.get(manager);
+	const entry = entries?.get(id);
+	if (!entries || !entry || entry.ownerId !== ownerId) return undefined;
+	if (entry.snapshot) return entry.snapshot;
+	return captureAgentHandleSnapshot(entries, id, entry, entry.job);
+}
+
+/** Remove every retained agent handle owned by an agent session on a job manager. */
+export function releaseAgentHandles(ownerId: string, manager: AsyncJobManagerApi): void {
+	const entries = agentHandles.get(manager);
+	if (!entries) return;
+	for (const [id, entry] of entries) {
+		if (entry.ownerId !== ownerId) continue;
+		clearTimeout(entry.evictionTimer);
+		entries.delete(id);
+	}
+	if (entries.size === 0) agentHandles.delete(manager);
+}
 
 const agentArgsSchema = type({
 	prompt: "string>0",
@@ -255,6 +341,15 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 			},
 			{ id, agentId: id, ownerId },
 		);
+		const registeredJob = manager.getJob(id);
+		if (registeredJob) {
+			const { entries, entry } = createAgentHandleEntry(ownerId, id, manager, registeredJob);
+			void registeredJob.promise.finally(() => {
+				if (!captureAgentHandleSnapshot(entries, id, entry, manager.getJob(id) ?? registeredJob)) {
+					deleteAgentHandleEntry(entries, id, entry);
+				}
+			});
+		}
 		return { id, agent: policy.agentName };
 	} catch (error) {
 		if (error instanceof StructuredSubagentError) throw new ToolError(error.message);
