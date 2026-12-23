@@ -10,6 +10,10 @@
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
+### Fixed
+
+- `omp plugin install --force` now repairs a marketplace plugin whose cached directory is missing, instead of reporting that the plugin conflicts with itself ([#23973](https://github.com/can1357/oh-my-pi/issues/23973), [#24108](https://github.com/can1357/oh-my-pi/pull/24108) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes
