@@ -227,8 +227,20 @@ describe("RPC plan mode", () => {
 		expect(planning()).toBe(false);
 		expect(reference()).toBe("local://login-plan.md");
 		expect(referenceSent()).toBe(true);
-		expect(recordedPlans).toEqual(["edited step"]);
+		// The file changed after the approval showed it: the agent runs the plan, but nothing says the user approved it.
+		expect(recordedPlans).toEqual([]);
 		expect(lastJournal()).toMatchObject({ mode: "none", data: { approvedPlanFilePath: "local://login-plan.md" } });
+	});
+
+	test("approve records the lines of the plan the approval showed", async () => {
+		const { controller, propose, recordedPlans } = await setup();
+		await controller.setEnabled(true);
+		const { result, approval } = await propose();
+		approval.answer(RPC_PLAN_APPROVE_OPTION);
+		expect(text(await result)).toContain("step 20");
+		expect(recordedPlans).toHaveLength(1);
+		expect(recordedPlans[0]).toEndWith("step 12\n…");
+		expect(approval.request.title).toEndWith(recordedPlans[0]!);
 	});
 
 	test.each([

@@ -81,6 +81,7 @@ import { loadAllExtensions } from "../../modes/components/extensions/state-manag
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
 import { prePlanJournalData, readPrePlanJournalData } from "../../plan-mode/journal";
 import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
+import { planPreview } from "../../plan-mode/plan-approval";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
@@ -2989,7 +2990,8 @@ export class AcpAgent implements Agent {
 			readPlan: url => readPlanFile(url, planFileOptions),
 			listPlanFiles: () => listPlanFiles(planFileOptions),
 		});
-		const approved = await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, planContent);
+		const preview = planPreview(planContent);
+		const approved = await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, preview);
 		const details: PlanApprovalDetails = {
 			planFilePath,
 			title: resolvedTitle,
@@ -3019,7 +3021,8 @@ export class AcpAgent implements Agent {
 		// Approved. Set the plan reference so the next turn injects the plan
 		// content as context (the file keeps its agent-chosen name — no rename),
 		session.setPlanReferencePath(planFilePath);
-		session.recordPlanApproval(planContent);
+		// Only what the dialog showed counts as approved, not the lines past its preview.
+		session.recordPlanApproval(preview);
 		await this.#applyModeChange(record, ACP_DEFAULT_MODE_ID, planFilePath);
 		let autosaveFailed = false;
 		try {
@@ -3070,15 +3073,10 @@ export class AcpAgent implements Agent {
 	 * confirmation surface exists and silence must never read as approval (#11686);
 	 * the caller tells the agent how to proceed.
 	 */
-	async #requestAcpPlanApprovalChoice(sessionId: string, title: string, planContent: string): Promise<boolean> {
+	async #requestAcpPlanApprovalChoice(sessionId: string, title: string, preview: string): Promise<boolean> {
 		const supportsForm = this.#clientCapabilities?.elicitation?.form != null;
 		if (!supportsForm) return false;
-		// Include a short preview of the plan so the user has context in the
-		// dialog. Keep the body bounded — Zed renders elicitation messages
-		// inline and a multi-thousand-line plan blows out the dialog.
-		const previewLines = planContent.split("\n").slice(0, 12).join("\n");
-		const ellipsis = planContent.split("\n").length > 12 ? "\n…" : "";
-		const message = `Approve plan "${title}" and start implementation?\n\n${previewLines}${ellipsis}`;
+		const message = `Approve plan "${title}" and start implementation?\n\n${preview}`;
 		const value = await elicitFromAcpClient(
 			this.#connection,
 			sessionId,

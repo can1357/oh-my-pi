@@ -1633,6 +1633,7 @@ describe("InteractiveMode plan review rendering", () => {
 		{ choice: "execute", by: "the user", shown: true },
 		{ choice: "keep", by: "the user", shown: true },
 		{ choice: "execute", by: "an extension", shown: false },
+		{ choice: "keep", by: "the user, in an older version than the file,", shown: false },
 	] as const)(
 		"shows the tool guard's judge a plan $by approved with $choice: $shown",
 		async ({ choice, by, shown }) => {
@@ -1653,6 +1654,11 @@ describe("InteractiveMode plan review rendering", () => {
 			} as unknown as judgment.ChainJudge);
 			if (by === "the user") {
 				pick(choice);
+			} else if (by !== "an extension") {
+				vi.spyOn(mode, "showPlanReview").mockImplementation(async () => {
+					await writePlan("# Plan\n\nDrop the database.");
+					return choice;
+				});
 			} else {
 				const recorder = planReviewRecorder("remote", (event, ctx) =>
 					ctx.resolvePlanReview(event.reviewId, choice),

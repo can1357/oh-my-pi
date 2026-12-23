@@ -5563,7 +5563,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			compactBeforeExecute?: boolean;
 			executionModel?: ResolvedRoleModel;
 			reviewOwner: object;
-			/** The user picked the approval, rather than an extension through `ctx.resolvePlanReview`. */
+			/** The user picked the approval of the plan they were shown, rather than an extension through `ctx.resolvePlanReview`. */
 			approvedByUser: boolean;
 		},
 	): Promise<boolean> {
@@ -6541,6 +6541,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			{ slider },
 		);
+		const review = this.#planReview;
 		refreshGuestReview();
 		options?.onOpened?.();
 		// Handlers get their own copy so mutating the event cannot re-enable a refused choice.
@@ -6590,7 +6591,10 @@ export class InteractiveMode implements InteractiveModeContext {
 					compactBeforeExecute: choice === "compact",
 					executionModel,
 					reviewOwner: pending,
-					approvedByUser: remote === undefined,
+					// A plan file changed behind the review is not what the user approved.
+					approvedByUser:
+						remote === undefined &&
+						(review ? [review.source(), review.content()] : [planContent]).includes(latestPlanContent),
 				});
 				if (executionDispatched) this.#planReviewAnnotationState.delete(annotationStateKey);
 			} catch (error) {
