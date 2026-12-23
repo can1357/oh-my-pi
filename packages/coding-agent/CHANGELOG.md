@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- With `retry.waitForUsageReset` on and several quota windows exhausted, the session now retries at the earliest reported reset instead of waiting for the latest one ([#23762](https://github.com/can1357/oh-my-pi/issues/23762), [#24116](https://github.com/can1357/oh-my-pi/pull/24116) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ### Changed
 
 - A mid-turn aside now folds when you click its first line, which also shows whether its request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron after the question instead of a minimize button.
