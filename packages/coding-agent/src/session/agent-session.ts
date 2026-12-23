@@ -643,6 +643,7 @@ import {
 	isAutomaticForkTrigger,
 	type NewSessionOptions,
 	type PersistedSessionInit,
+	type ReplacedDraftEntry,
 	type SamplingOverrides,
 	type SamplingParameter,
 	type SessionEntry,
@@ -701,6 +702,7 @@ import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import { type SyncEndPhase, type SyncEndUpdate, SyncEndGate } from "./sync-end-gate";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -1719,6 +1721,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#fallbackExtensionTimers: ManagedTimers | undefined = undefined;
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
+	readonly #syncEnd = new SyncEndGate({
+		armed: () => this.#advisors.syncEndArmed(),
+		generation: () => this.#sessionGeneration,
+		deliver: event => {
+			this.#noteTitleEvent(event);
+			this.#emit(event);
+			this.#queueExtensionEvent(event);
+		},
+		queuePersist: (message, commit) => this.#queueMessageEndPersistence(message, this.#promptGeneration, commit),
+		persist: message => this.#persistMessageEnd(message, this.#promptGeneration),
+		persistDraft: message => this.sessionManager.appendReplacedDraft(message),
+	});
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
 	/** {@link #branchMessagesByKey}'s index of `branch` up to `scanned`, valid for one body revision. */
 	#branchMessageIndex:
@@ -1726,7 +1740,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				branch: readonly SessionEntry[];
 				revision: number;
 				scanned: number;
-				byKey: Map<string, SessionMessageEntry[]>;
+				byKey: Map<string, Array<SessionMessageEntry | ReplacedDraftEntry>>;
 		  }
 		| undefined;
 	readonly #promptPreludes = new WeakMap<AgentMessage, boolean>();
@@ -3587,6 +3601,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onSseEvent: this.#onSseEvent,
 			obfuscator: () => this.#obfuscator,
 			runToolCallIds: () => this.#runToolCallIds,
+			revisingDraftTimestamp: () => this.revisingDraftTimestamp,
 		};
 		this.#providerBoundary = new SessionProviderBoundary(providerBoundaryHost);
 		const streamGuardsHost: StreamGuardsHost = {
@@ -3774,6 +3789,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: () => this.sessionId,
 			restrictOAuthAccounts: providerSessionId => this.#accountPoolScope?.restrict(providerSessionId),
 			agentKind: () => this.#agentKind,
+			hasQueuedUserInput: () =>
+				this.agent.peekSteeringQueue().some(isUserAuthoredQueuedMessage) ||
+				this.agent.peekFollowUpQueue().some(isUserAuthoredQueuedMessage),
+			syncEnd: this.#syncEnd,
 			getJudge: (purpose, settingsOverride) => this.#extensionRunner?.getJudge(purpose, settingsOverride),
 		};
 		const sharedTransformProviderContext = config.transformProviderContext;
@@ -5708,15 +5727,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	};
 
 	/** Commit messages in emission order without waiting for notification listeners. */
-	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
+	#queueMessageEndPersistence(
+		message: AgentMessage,
+		promptGeneration: number,
+		commit: () => void = () => this.#persistMessageEnd(message, promptGeneration),
+	): Promise<void> {
 		const key = sessionMessagePersistenceKey(message);
-		const pending = this.#messageEndPersistenceTail
-			.then(() => this.#persistMessageEnd(message, promptGeneration))
-			.finally(() => {
-				if (key !== undefined && this.#pendingMessageEndPersistence.get(key) === pending) {
-					this.#pendingMessageEndPersistence.delete(key);
-				}
-			});
+		const pending = this.#messageEndPersistenceTail.then(commit).finally(() => {
+			if (key !== undefined && this.#pendingMessageEndPersistence.get(key) === pending) {
+				this.#pendingMessageEndPersistence.delete(key);
+			}
+		});
 		if (key !== undefined) this.#pendingMessageEndPersistence.set(key, pending);
 		this.#messageEndPersistenceTail = pending.catch(() => {});
 		return pending;
@@ -5734,9 +5755,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * view indexes just its new entries; a rewind, switch or reload hands out a
 	 * new view and an in-place rewrite bumps `bodyRevision`, and either reindexes.
 	 * Entries hold live messages, so a persisted message's key fields must not
-	 * change without `rewriteEntries()`.
+	 * change without `rewriteEntries()`. A `replaced_draft` entry's draft counts:
+	 * it is saved, only folded.
 	 */
-	#branchMessagesByKey(): ReadonlyMap<string, readonly SessionMessageEntry[]> {
+	#branchMessagesByKey(): ReadonlyMap<string, readonly (SessionMessageEntry | ReplacedDraftEntry)[]> {
 		const branch = this.sessionManager.getBranchView();
 		const revision = this.sessionManager.bodyRevision;
 		let index = this.#branchMessageIndex;
@@ -5745,7 +5767,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		for (; index.scanned < branch.length; index.scanned++) {
 			const entry = branch[index.scanned]!;
-			if (entry.type !== "message") continue;
+			if (entry.type !== "message" && entry.type !== "replaced_draft") continue;
 			const key = sessionMessagePersistenceKey(entry.message);
 			if (key === undefined) continue;
 			const entries = index.byKey.get(key);
@@ -6012,6 +6034,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #persistTurnMessagesForMidRunCompaction(context: AgentTurnEndContext | undefined): Promise<boolean> {
 		if (!context) return true;
+		// A reply `advisor.syncEnd` still holds is saved by its review's decision, as a message or a draft.
+		if (this.#syncEnd.holds(context.message)) return false;
 		const turnMessages = [context.message, ...context.toolResults, ...(context.additionalMessages ?? [])];
 		for (const message of turnMessages) {
 			await this.#waitForSessionMessagePersistence(message);
@@ -6112,10 +6136,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Synchronous bookkeeping for an agent event, run by {@link #processAgentEvent} before its first await.
 	 * Returns the hidden thinking a user interrupt demoted off an assistant `message_end`, to persist.
+	 * `heldBySyncEnd`: `advisor.syncEnd` holds the event for review; listener-facing bookkeeping waits for its replay.
 	 */
 	#trackAgentEvent(
 		event: AgentEvent,
 		eventPromptGeneration: number,
+		heldBySyncEnd: boolean,
 	): CustomMessage<InterruptedThinkingDetails> | undefined {
 		if (event.type === "agent_end" && this.#activeAgentContinue) {
 			this.#activeAgentContinue.turnEnded = true;
@@ -6166,11 +6192,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (block.type === "toolCall") this.#runToolCallIds.add(block.id);
 			}
 			this.#cacheWarmer?.onResponse(event.message);
-			const deferred = this.#deferredTitle;
-			if (deferred && !deferred.replied) {
-				deferred.words += titleContextWordCount(event.message);
-				if (deferred.words >= DEFERRED_TITLE_MIN_WORDS) this.#advanceDeferredTitle("replied");
-			}
 		}
 		// Spawning tool calls are streaming: boot a subagent worker they will need while their arguments stream.
 		const expectedSpawns =
@@ -6179,16 +6200,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Title the session once the reply to the operator's latest message starts
 		// a non-thinking block, synchronously: a title fork snapshots the streaming
 		// reply before its first await.
-		if (event.type === "message_end") {
-			this.#noteTitleInput(event.message);
-			this.#noteTitleDrift(event.message);
-		} else if (event.type === "message_update" && this.#titleInput) {
-			const kind = event.assistantMessageEvent.type;
-			if (kind === "text_start" || kind === "toolcall_start") {
-				this.#titleInput.replied = true;
-				this.#maybeStartTitle();
-			}
-		}
+		if (!heldBySyncEnd) this.#noteTitleEvent(event);
 		// Stamp suppression before emitting or persisting so live and replayed aborts agree.
 		// The one-shot plan flag applies only to this aborted message_end; TTSR's
 		// abortPending remains set until its deferred retry.
@@ -6313,9 +6325,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const eventPromptGeneration = this.#promptGeneration;
 		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
 		const loopEpoch = this.#runEpoch;
+		const heldBySyncEnd = this.#syncEnd.interceptEvent(event);
 		let interruptedThinkingMessage: CustomMessage<InterruptedThinkingDetails> | undefined;
 		try {
-			interruptedThinkingMessage = this.#trackAgentEvent(event, eventPromptGeneration);
+			interruptedThinkingMessage = this.#trackAgentEvent(event, eventPromptGeneration, heldBySyncEnd);
 		} catch (error) {
 			// A message_end is the transcript: a bookkeeping bug must not cost it its save and delivery.
 			if (event.type !== "message_end") throw error;
@@ -6324,11 +6337,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Turn-boundary maintenance awaits this commit before draining steering;
 		// extension notifications must not own or delay the persistence work.
 		const messageEndPersistence =
-			event.type === "message_end"
+			event.type === "message_end" && !heldBySyncEnd
 				? this.#queueMessageEndPersistence(event.message, eventPromptGeneration)
 				: undefined;
 
-		if (event.type !== "agent_end") {
+		if (event.type !== "agent_end" && !heldBySyncEnd) {
 			try {
 				await this.#emitSessionEvent(event);
 			} catch (error) {
@@ -7513,7 +7526,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		end.paused = true;
 		void this.#emitSessionEvent({
 			type: "agent_pause",
-			messages: end.event.messages,
+			// The loop's messages as listeners saw them: a draft `advisor.syncEnd` replaced stays out.
+			messages: this.#syncEnd.shown(end.event.messages),
 			yielded: end.yielded,
 			awaiting,
 		}).catch(error => logger.warn("agent_pause session event emission failed", { error: String(error) }));
@@ -7591,8 +7605,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const end = this.#loopEnd;
+		const endEvent = this.#syncEnd.finishRunEvent(end.event);
 		this.#closeRun();
-		void this.#emitSessionEvent(end.event).catch(error =>
+		void this.#emitSessionEvent(endEvent).catch(error =>
 			logger.warn("agent_end session event emission failed", { error: String(error) }),
 		);
 		// A subscriber may queue input from `agent_end` itself (a collab guest's steer racing
@@ -8503,6 +8518,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#unsubscribeQueueChange();
 			this.#unsubscribeQueueChange = undefined;
 		}
+		// No end of the loop reaches the `advisor.syncEnd` gate any more: drop what only an end could release.
+		this.#syncEnd.detach();
 		return generation;
 	}
 
@@ -9598,7 +9615,55 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the refusal error rather than the previous turn — or nothing.
 	 */
 	getLastAssistantMessage(): AssistantMessage | undefined {
-		return this.#prunedTerminalFailure ?? this.#findLastAssistantMessage();
+		return this.#syncEnd.visibleLastAssistant(
+			this.#prunedTerminalFailure ?? this.#findLastAssistantMessage(),
+			this.agent.state.messages,
+		);
+	}
+
+	get revisingDraftTimestamp(): number | undefined {
+		return this.#syncEnd.revisingDraft?.timestamp;
+	}
+
+	get syncEndPhase(): SyncEndPhase | undefined {
+		return this.#syncEnd.phase;
+	}
+
+	onSyncEnd(listener: (update: SyncEndUpdate) => void): () => void {
+		return this.#syncEnd.subscribe(listener);
+	}
+
+	get shownMessages(): AgentMessage[] {
+		return this.#syncEnd.visibleMessages(this.agent.state.messages);
+	}
+
+	get shownStreamMessage(): AgentMessage | null {
+		return this.#syncEnd.holding ? null : this.agent.state.streamMessage;
+	}
+
+	/**
+	 * Title bookkeeping for an event listeners see: a deferred title counts reply words, and the
+	 * title starts once the reply to the latest prompt opens a non-thinking block. Held events
+	 * count when replayed; a replaced draft never does.
+	 */
+	#noteTitleEvent(event: AgentEvent): void {
+		if (event.type === "message_end") {
+			if (event.message.role === "assistant") {
+				const deferred = this.#deferredTitle;
+				if (deferred && !deferred.replied) {
+					deferred.words += titleContextWordCount(event.message);
+					if (deferred.words >= DEFERRED_TITLE_MIN_WORDS) this.#advanceDeferredTitle("replied");
+				}
+			}
+			this.#noteTitleInput(event.message);
+			this.#noteTitleDrift(event.message);
+		} else if (event.type === "message_update" && this.#titleInput) {
+			const kind = event.assistantMessageEvent.type;
+			if (kind === "text_start" || kind === "toolcall_start") {
+				this.#titleInput.replied = true;
+				this.#maybeStartTitle();
+			}
+		}
 	}
 	/** Current effective system prompt blocks (includes any per-turn extension modifications) */
 	get systemPrompt(): string[] {
@@ -14252,6 +14317,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#emitQueueUpdateIfChanged(): void {
 		this.#pruneSteeringArrivals();
+		this.#advisors.onPrimaryQueueChange();
 		const snapshot = this.getQueuedMessages();
 		const last = this.#lastEmittedQueueSnapshot;
 		const unchanged =
@@ -15317,6 +15383,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.abort(options?.reason, { detachTools: options?.detachTools });
 			await Promise.all([postPromptDrain, computerControlRevocation]);
 			await this.agent.waitForIdle();
+			this.#syncEnd.end();
 			this.#persistToolResultsEndedWhileDisconnected();
 			// agent_end maintenance can enqueue a retry after the first cancellation.
 			// Keep the abort barrier up until those handlers settle, then cancel
@@ -17782,8 +17849,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		conversationKey?: string,
 		reminderText = sideChannelNoToolsReminder,
 	): AgentMessage[] {
-		const messages = [...this.messages];
-		const streaming = this.agent.state.streamMessage;
+		const messages = [...this.shownMessages];
+		const streaming = this.shownStreamMessage;
 		if (streaming && streaming.role === "assistant" && Array.isArray(streaming.content)) {
 			const preservedBlocks: AssistantMessage["content"] = [];
 			// Preserve thinking blocks: DeepSeek-class encoders replay them as

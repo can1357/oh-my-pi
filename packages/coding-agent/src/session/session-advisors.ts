@@ -43,7 +43,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
-import type { AdvisorConfig } from "../advisor/advisor-config-types";
+import type { AdvisorConfig, AdvisorSyncEnd } from "../advisor/advisor-config-types";
 import type { ExtensionAgentIdentity } from "../extensibility/extensions/types";
 import {
 	ADVISOR_SYNC_BACKLOG_MODES,
@@ -137,6 +137,14 @@ import { formatSessionHistoryMarkdown } from "./session-history-format";
 import type { SessionManager } from "./session-manager";
 import { buildSessionMetadata } from "./session-metadata";
 import type { YieldQueue } from "./yield-queue";
+import type { SyncEndGate } from "./sync-end-gate";
+import {
+	parseAdvisorSyncEnd,
+	parseAdvisorSyncTimeoutMs,
+	resolveAdvisorSyncWaitTimeoutMs,
+	SyncEndReviewCoordinator,
+	type SyncEndReview,
+} from "./sync-end-review";
 
 import {
 	cfgAdvisorContinueSeverity,
@@ -370,6 +378,10 @@ interface ActiveAdvisor {
 	/** Per-advisor catch-up policy override; `undefined` inherits the global
 	 *  `advisor.syncBacklog` setting dynamically at each boundary. */
 	syncBacklog: AdvisorSyncBacklog | undefined;
+	/** Per-advisor `syncEnd` override; `undefined` inherits `advisor.syncEnd` at each boundary. */
+	syncEnd: AdvisorSyncEnd | undefined;
+	/** Per-advisor sync wait cap in ms; `undefined` inherits `advisor.syncTimeoutMs` at each boundary. */
+	syncTimeoutMs: number | undefined;
 	/** Eligible updates since the last reset; a review is scheduled at each multiple of the interval. */
 	eligibleUpdates: number;
 	/** An advisor continuation cancelled this advisor's review of the work it
@@ -441,6 +453,8 @@ interface AdvisorRuntimeDescriptor {
 	reviewMode: AdvisorReviewMode | undefined;
 	reviewInterval: number | undefined;
 	syncBacklog: AdvisorSyncBacklog | undefined;
+	syncEnd: AdvisorSyncEnd | undefined;
+	syncTimeoutMs: number | undefined;
 	autoThinking: boolean;
 	signature: string;
 }
@@ -617,6 +631,10 @@ export interface SessionAdvisorsHost {
 	restrictOAuthAccounts(providerSessionId: string): void;
 	/** Whether the owning session is the top-level main session or a spawned subagent (`"main"` when omitted). */
 	agentKind?(): "main" | "sub";
+	/** Whether user-authored input waits in the steering or follow-up queue. */
+	hasQueuedUserInput(): boolean;
+	/** Session `advisor.syncEnd` hold gate. */
+	readonly syncEnd: Pick<SyncEndGate, "heldReply" | "reveal" | "replace" | "setPhase">;
 }
 
 /**
@@ -712,9 +730,39 @@ export class SessionAdvisors {
 	#advisorInterruptImmuneTurnStart: number | undefined;
 	#pendingAdvisorCardEvents = new Set<Promise<void>>();
 	#advisorYieldQueueUnsubscribe: (() => void) | undefined;
+	readonly #syncEnd: SyncEndReviewCoordinator<ActiveAdvisor>;
 
 	constructor(host: SessionAdvisorsHost, options: SessionAdvisorsOptions) {
 		this.#host = host;
+		this.#syncEnd = new SyncEndReviewCoordinator({
+			settings: host.settings,
+			gate: host.syncEnd,
+			advisors: () => this.#advisors,
+			canArm: () =>
+				this.#advisorContinuation === undefined &&
+				!this.#preserveAdvisorAdvice &&
+				!this.#advisorAutoResumeSuppressed &&
+				this.#host.planModeState()?.enabled !== true &&
+				this.#host.clientBridge()?.deferAgentInitiatedTurns !== true,
+			hasQueuedUserInput: () => this.#host.hasQueuedUserInput(),
+			planModeEnabled: () => this.#host.planModeState()?.enabled === true,
+			primaryTurnsCompleted: () => this.#advisorPrimaryTurnsCompleted,
+			continuesFinishedRun: (severity, ignoreImmuneTurns) => this.#continuesFinishedRun(severity, ignoreImmuneTurns),
+			addBoundaryNotes: notes => this.#advisorBoundaryNotes.push(...notes),
+			drainBoundaryNotes: () => this.#advisorBoundaryNotes.splice(0),
+			flushBoundaryNotes: notes => {
+				// Flush only the review's notes; any buffered meanwhile wait for the next flush.
+				const pending = this.#advisorBoundaryNotes;
+				this.#advisorBoundaryNotes = notes;
+				this.#flushAdvisorBoundaryNotes();
+				this.#advisorBoundaryNotes.push(...pending);
+			},
+			onRewriteRequested: () => {
+				this.#recordAdvisorInterruptDelivered();
+				this.#advisorContinuation = { userMessage: lastPrimaryUserMessage(this.#host.agent.state.messages) };
+			},
+			sendCustomMessage: (message, options) => this.#host.sendCustomMessage(message, options),
+		});
 		this.#advisorEnabled = options.enabled;
 		this.#advisorTools = options.tools;
 		this.#advisorGetToolContext = options.getToolContext;
@@ -748,6 +796,8 @@ export class SessionAdvisors {
 		// final, so non-blocker notes must preserve instead of steering a fresh
 		// turn against completed work.
 		this.#advisorTerminalBoundaryOpen = !this.#advisorPrimaryWillContinue;
+		this.#syncEnd.beginBoundary();
+		let syncEnd: SyncEndReview<ActiveAdvisor> | undefined;
 		try {
 			this.#retuneAutoThinkingAdvisors();
 			if (this.#advisors.some(advisor => advisor.runtime.quotaExhausted)) {
@@ -772,6 +822,7 @@ export class SessionAdvisors {
 			const advisorContinuation =
 				continuation !== undefined && lastPrimaryUserMessage(messages) === continuation.userMessage;
 			if (!advisorContinuation || !this.#advisorPrimaryWillContinue) this.#advisorContinuation = undefined;
+			syncEnd = this.#syncEnd.openReview(terminalBoundary, advisorContinuation);
 			// The roster-less default advisor follows the cadence settings live.
 			const defaultReviewMode = cfgAdvisorReviewMode.get(this.#host.settings);
 			const configuredInterval = cfgAdvisorReviewInterval.get(this.#host.settings);
@@ -791,7 +842,9 @@ export class SessionAdvisors {
 				const owed = advisorContinuation && terminalBoundary && advisor.reviewOwed;
 				if (terminalBoundary) advisor.reviewOwed = false;
 				const scheduled =
-					owed || (eligible && advisor.eligibleUpdates % (advisor.reviewInterval ?? defaultReviewInterval) === 0);
+					this.#syncEnd.supersedeParticipant(syncEnd, advisor) ||
+					owed ||
+					(eligible && advisor.eligibleUpdates % (advisor.reviewInterval ?? defaultReviewInterval) === 0);
 				if (scheduled) {
 					scheduledAdvisors ??= [];
 					scheduledAdvisors.push(advisor);
@@ -813,9 +866,10 @@ export class SessionAdvisors {
 			// transition, and disposal still release it) while an asynchronous
 			// turn reviewer never parks the primary.
 			const globalSyncBacklog = cfgAdvisorSyncBacklog.get(this.#host.settings);
+			const { decided, remaining } = this.#syncEnd.startReviewWaits(syncEnd, scheduledAdvisors, signal);
 			const waits: Promise<boolean>[] = [];
 			const waitedOn: string[] = [];
-			for (const scheduled of scheduledAdvisors) {
+			for (const scheduled of remaining) {
 				const syncBacklog = scheduled.syncBacklog ?? globalSyncBacklog;
 				if (syncBacklog === "off") continue;
 				const strict = syncBacklog === "strict";
@@ -823,13 +877,22 @@ export class SessionAdvisors {
 				if (!scheduled.runtime.parksCatchup(threshold, signal)) continue;
 				// The roster-less default advisor has no name of its own to show.
 				if (scheduled.slug) waitedOn.push(scheduled.name);
-				waits.push(scheduled.runtime.waitForCatchup(strict ? undefined : 30_000, threshold, signal));
+				waits.push(
+					scheduled.runtime.waitForCatchup(
+						strict ? undefined : resolveAdvisorSyncWaitTimeoutMs(scheduled, this.#host.settings),
+						threshold,
+						signal,
+					),
+				);
 			}
-			if (waits.length === 0) return;
+			if (waits.length === 0) {
+				await decided;
+				return;
+			}
 			// The primary is parked on its reviewers: surfaces name that wait instead of the last work.
 			this.#catchupAdvisors = waitedOn;
 			await this.#host.emitSessionEvent({ type: "advisor_catchup_start", advisors: waitedOn });
-			await Promise.all(waits);
+			await Promise.all([decided, ...waits]);
 		} finally {
 			this.#advisorTerminalBoundaryOpen = false;
 			if (this.#catchupAdvisors) {
@@ -838,6 +901,7 @@ export class SessionAdvisors {
 					.emitSessionEvent({ type: "advisor_catchup_end" })
 					.catch(err => logger.debug("advisor catch-up end notification failed", { err: String(err) }));
 			}
+			if (syncEnd) this.#syncEnd.settle(syncEnd, signal);
 			// Window closed: deliver everything buffered during flush + catch-up
 			// wait as one merged message (one steer at most, else one card).
 			this.#flushAdvisorBoundaryNotes();
@@ -849,6 +913,14 @@ export class SessionAdvisors {
 			// `advisor.continueSeverity` may still request a continuation.
 			if (!terminalBoundary) this.#terminalUnwindActive = false;
 		}
+	}
+
+	syncEndArmed(): boolean {
+		return this.#syncEnd.armed();
+	}
+
+	onPrimaryQueueChange(): void {
+		this.#syncEnd.onPrimaryQueueChange();
 	}
 
 	/** Rebuilds live advisors when role assignments alter their resolved runtime inputs. */
@@ -1204,6 +1276,7 @@ export class SessionAdvisors {
 		this.#advisorPrimaryTurnsCompleted = 0;
 		this.#advisorPrimaryWillContinue = false;
 		this.#advisorContinuation = undefined;
+		this.#syncEnd.reset();
 		this.#advisorInterruptImmuneTurnStart = undefined;
 		this.#advisorAutoResumeSuppressed = false;
 		this.#advisorBoundaryNotes = [];
@@ -1264,6 +1337,7 @@ export class SessionAdvisors {
 				(ADVISOR_SYNC_BACKLOG_MODES as readonly string[]).includes(config.syncBacklog)
 					? config.syncBacklog
 					: undefined;
+			const syncEnd = parseAdvisorSyncEnd(config.syncEnd);
 
 			// Resolve the advisor's model: an explicit `model` override wins; else the
 			// `advisor` role chain. A model that fails to resolve skips just this advisor.
@@ -1337,6 +1411,8 @@ export class SessionAdvisors {
 				reviewMode,
 				reviewInterval,
 				syncBacklog,
+				syncEnd,
+				syncTimeoutMs: parseAdvisorSyncTimeoutMs(config.syncTimeoutMs),
 				autoThinking,
 				// An `auto` advisor's concrete level changes every turn; signing the
 				// resolved level would make each change look like a config edit and
@@ -1898,6 +1974,8 @@ export class SessionAdvisors {
 				reviewMode: descriptor.reviewMode,
 				reviewInterval: descriptor.reviewInterval,
 				syncBacklog: descriptor.syncBacklog,
+				syncEnd: descriptor.syncEnd,
+				syncTimeoutMs: descriptor.syncTimeoutMs,
 				eligibleUpdates: carried?.get(slug)?.eligibleUpdates ?? 0,
 				reviewOwed: carried?.get(slug)?.reviewOwed ?? false,
 				pendingCoveredTurn: 0,
@@ -1975,6 +2053,7 @@ export class SessionAdvisors {
 		// one merged continuation, otherwise one preserved card re-enters context on
 		// the next user turn.
 		if (this.#advisorTerminalBoundaryOpen) {
+			if (this.#syncEnd.captureBoundaryNote(advisor, note, severity, source, turn)) return;
 			this.#advisorBoundaryNotes.push({
 				note,
 				severity,
@@ -2064,7 +2143,7 @@ export class SessionAdvisors {
 	 * steering into the completed one; it also keeps user-stop suppression
 	 * independent of the exact unwind state.
 	 */
-	#continuesFinishedRun(severity: AdvisorSeverity | undefined): boolean {
+	#continuesFinishedRun(severity: AdvisorSeverity | undefined, ignoreImmuneTurns = false): boolean {
 		const continueSeverity = cfgAdvisorContinueSeverity.get(this.#host.settings);
 		if (!meetsAdvisorSeverity(severity, continueSeverity)) return false;
 		const channel = resolveAdvisorDeliveryChannel({
@@ -2075,7 +2154,7 @@ export class SessionAdvisors {
 			streaming: false,
 			aborting: this.#host.abortInProgress(),
 			terminalAnswerNoQueuedWork: this.#hasTerminalTextAnswerWithoutQueuedWork(),
-			interruptImmuneTurnActive: this.#isAdvisorInterruptImmuneTurnActive(),
+			interruptImmuneTurnActive: !ignoreImmuneTurns && this.#isAdvisorInterruptImmuneTurnActive(),
 		});
 		return channel === "steer";
 	}
@@ -3101,7 +3180,7 @@ export class SessionAdvisors {
 	 */
 	prepareForHeadlessAdvisorDrain(): void {
 		this.#preserveAdvisorAdvice = true;
-		for (const advisor of this.#advisors) advisor.runtime.flushHeld();
+		this.#syncEnd.flushHeldForHeadlessDrain(this.#advisors);
 	}
 
 	/** Preserve advisor output for a terminal yield whose loop is unwinding. */

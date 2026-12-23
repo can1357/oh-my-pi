@@ -216,6 +216,7 @@ function emptyViewState(): SessionViewState {
 		builtInTools: [],
 		pendingToolResults: [],
 		runToolCallIds: [],
+		revisingDraftTimestamp: undefined,
 		systemPrompt: [],
 		skills: [],
 		rules: null,
@@ -607,6 +608,11 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#notify("emitIrcRelayObservation", record);
 	}
 
+	/** The mirror's stream follows forwarded session events and the home session's shown stream: already gated. */
+	get shownStreamMessage(): AgentMessage | null {
+		return this.#state.streamMessage;
+	}
+
 	activeToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[] {
 		return [...this.#activeUpdates.values()];
 	}
@@ -624,6 +630,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			collapseCompactedHistory: options?.collapseCompactedHistory,
 			includeLiveTranscript: options?.includeLiveTranscript,
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
+			revisingDraftTimestamp: this.#view.revisingDraftTimestamp,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
 		});
 	}

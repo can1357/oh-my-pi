@@ -634,7 +634,8 @@ export async function getRequestDetails(id: number): Promise<RequestDetails | nu
 	// Off-transcript model calls (judge, auto-thinking, title, …) journal only a
 	// `model_usage` record: usage, outcome, and for some the reply or answers.
 	if (entry?.type === "model_usage") return { ...msg, messages: [entry], output: modelUsageOutput(entry) };
-	if (entry?.type !== "message" || !("message" in entry)) return null;
+	// A draft `advisor.syncEnd` replaced is a request row of its own, like any reply.
+	if ((entry?.type !== "message" && entry?.type !== "replaced_draft") || !("message" in entry)) return null;
 
 	return {
 		...msg,

@@ -290,6 +290,11 @@ export interface AssistantView {
 	readonly errorPinned: Signal<boolean>;
 	/** Show the whole turn-ending error. */
 	readonly errorExpanded: Signal<boolean>;
+	/**
+	 * Drawn as a draft `advisor.syncEnd` replaced (folded); false shows it as the reply it was, when
+	 * its rewrite never completed. Only a view presented with `replacedDraft` reads it.
+	 */
+	readonly replacedDraft: Signal<boolean>;
 	/** The provider request the reply streams from, while the connection line follows it. */
 	readonly request: Signal<RequestTrace | undefined>;
 }
@@ -315,6 +320,11 @@ export interface PresentAssistantOptions {
 	readonly before?: TranscriptBlock;
 	/** The voice model's spoken words, rather than a written reply. */
 	readonly spoken?: boolean;
+	/**
+	 * A draft `advisor.syncEnd` replaced: drawn folded until the transcript's expansion opens it (see
+	 * `AssistantMessageModel.replacedDraft`); it never reacts on the prompt, which the rewrite does.
+	 */
+	readonly replacedDraft?: boolean;
 }
 
 /** A tool call about to get its transcript block. */

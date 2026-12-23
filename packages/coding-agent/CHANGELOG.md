@@ -29,6 +29,8 @@
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 - Added a hidden `--resume-prefix '<json argv array>'` flag so launchers that wrap omp are kept when a terminal restores the session ([#21064](https://github.com/can1357/oh-my-pi/pull/21064) by [@Dangerboi](https://github.com/Dangerboi))
 - `omp usage reset` and `/usage reset` list each saved reset's id and title, and for Claude the limits it clears; the `/usage reset` picker shows the selected account's resets too ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix)).
+- `advisor.syncEnd` (and per-advisor `syncEnd` in `WATCHDOG.yml`) holds the final reply until advisors review it; a note at or above `advisor.continueSeverity` gets one rewrite before you see the reply, and the draft folds to "Draft replaced after review" ([#21814](https://github.com/can1357/oh-my-pi/pull/21814) by [@codyw912](https://github.com/codyw912))
+- `advisor.syncTimeoutMs` (and per-advisor `syncTimeoutMs`) sets how long capped advisor syncs wait, previously a fixed 30 seconds ([#21814](https://github.com/can1357/oh-my-pi/pull/21814) by [@codyw912](https://github.com/codyw912))
 
 ### Changed
 
