@@ -28,6 +28,7 @@ import { Effort, STANDARD_EFFORTS, type StandardEffort } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
 import { bareModelId } from "../identity/id";
+import { SNAPSHOT_SUFFIX_PATTERN } from "../identity/metrics";
 import { costReference, resolveModelReference } from "../identity/reference";
 import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
@@ -1871,8 +1872,11 @@ async function fetchFireworksNexusModels(
 
 			const suffix = id.slice(id.lastIndexOf("-") + 1);
 			const lane = Object.hasOwn(FIREWORKS_NEXUS_LANES, suffix) ? FIREWORKS_NEXUS_LANES[suffix] : undefined;
-			const reference = referenceFor(id) ?? (lane ? referenceFor(id.slice(0, -suffix.length - 1)) : undefined);
-			const name = toModelName(entry.display_name, reference?.name ?? id);
+			const baseId = lane ? id.slice(0, -suffix.length - 1) : id;
+			const ownReference = referenceFor(id) ?? referenceFor(baseId);
+			// A dated snapshot has its undated model's capabilities, but must not take its name.
+			const reference = ownReference ?? referenceFor(baseId.replace(SNAPSHOT_SUFFIX_PATTERN, ""));
+			const name = toModelName(entry.display_name, ownReference?.name ?? id);
 			const cost = fireworksSkuCost(entry.pricing);
 			const model: ModelSpec<"openai-completions"> = {
 				...defaults,
