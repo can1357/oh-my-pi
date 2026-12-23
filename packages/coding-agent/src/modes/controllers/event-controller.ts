@@ -765,9 +765,9 @@ export class EventController {
 		if (tool?.group) this.#settleClosedReadGroup(tool);
 	}
 
-	/** A rebuild may replace settled read groups while preserving groups with in-flight reads. */
-	reconcileReadGroupAfterRebuild(): void {
-		if (this.#lastReadGroup && !this.ctx.shell.transcript.blocks().includes(this.#lastReadGroup.block)) {
+	/** A rebuild replays settled read groups closed; only a group among its `live` blocks takes further reads. */
+	reconcileReadGroupAfterRebuild(live: ReadonlySet<TranscriptBlock>): void {
+		if (this.#lastReadGroup && !live.has(this.#lastReadGroup.block)) {
 			this.#resetReadGroup();
 		}
 	}
@@ -2206,6 +2206,16 @@ export class EventController {
 		return settleOpenWait(previous, nextToolName, this.ctx.shell.transcript);
 	}
 
+	/**
+	 * Track `tool`, a `wait` card its result left open, as the one the next block settles. The card
+	 * tracked before it (a parallel `wait` of the same message) seals in place: an untracked open
+	 * card would stay live and hold every later block out of terminal scrollback.
+	 */
+	#adoptOpenWait(tool: PendingTool): void {
+		this.#resolveDisplaceablePoll();
+		this.#displaceablePollComponent = tool;
+	}
+
 	/** Something visible landed below the open wait block: it closes unless it is a bare waiting poll. */
 	#closeOpenWait(): void {
 		const open = this.#displaceablePollComponent;
@@ -3028,8 +3038,12 @@ export class EventController {
 		this.#forgetToolIntent(event.toolCallId);
 		if (read) this.clearReadToolCall(event.toolCallId);
 		// Mirrors the displacement bookkeeping in `#handleToolExecutionEnd`:
-		// a successful snapshot supersedes the previous live panel.
-		if (event.toolName === "todo" && displaceableBy(component) === "todo") {
+		// an open wait is tracked until the next block settles it, and a
+		// successful snapshot supersedes the previous live panel.
+		const displaceable = displaceableBy(component);
+		if (displaceable === "wait" && event.toolName === "wait") {
+			this.#adoptOpenWait(component);
+		} else if (displaceable === "todo" && event.toolName === "todo") {
 			this.#adoptTodoSnapshot(component, event.toolCallId);
 		}
 	}
@@ -3147,8 +3161,7 @@ export class EventController {
 				this.#applyToolCompletion(component, event);
 				const displaceable = displaceableBy(component);
 				if (displaceable === "wait" && event.toolName === "wait") {
-					// Remember the waiting poll so the next `wait` call can displace it.
-					this.#displaceablePollComponent = component;
+					this.#adoptOpenWait(component);
 				} else if (displaceable === "todo" && event.toolName === "todo") {
 					// Successful todo update supersedes the prior live snapshot. A failed
 					// follow-up never reaches this branch (errored results are not
@@ -3588,7 +3601,7 @@ export class EventController {
 				this.ctx.showStatus(label("done"), feedback.state);
 			}
 		} else if (event.result) {
-			this.ctx.rebuildChatFromMessages();
+			this.ctx.rebuildChatFromMessages({ reuseRows: true });
 			this.ctx.statusLine.refresh();
 			if (event.errorMessage) this.ctx.showWarning(event.errorMessage);
 			else if (!event.skipped) this.ctx.showStatus(label("done"), feedback.state);

@@ -68,6 +68,7 @@ import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox
 import { createCheckoutNotice } from "./checkout-notice";
 import hashlineCompactPrompt from "./hashline-compact.md" with { type: "text" };
 import { MAGIC_EDIT_GRAMMAR, magicEditPaths, runMagicEdit } from "./magic";
+import { requireOnePlace } from "./payload-scope";
 import magicEditDescription from "../prompts/tools/magic-edit.md" with { type: "text" };
 import { getLspBatchRequest } from "../lsp/batch";
 import {
@@ -807,6 +808,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		const earlier = earlierCalls(context, signal, fileWriteOrder(this.touchedFiles(params), context?.toolCall));
 		if (earlier) await earlier;
 		if (this.#magic && "input" in params) {
+			requireOnePlace(magicEditPaths(params.input), this.session.cwd, "`# path` line", "put it in a code fence");
 			return runMagicEdit({
 				session: this.session,
 				input: params.input,
@@ -814,6 +816,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				apply: (path, edits, rawSnapshot) =>
 					this.#execute(toolCallId, { path, edits }, signal, context, rawSnapshot),
 			});
+		}
+		if (this.editPayload) {
+			requireOnePlace(this.#writtenTargets(params), this.session.cwd, "`@@:open` row", "prefix that row with `\\`");
 		}
 		return this.#execute(toolCallId, params, signal, context);
 	}
