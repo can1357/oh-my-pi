@@ -1011,7 +1011,8 @@ describe("AgentSession shake", () => {
 			const projected = branchAssistants()[0]!;
 			expect(projected.content).toEqual([{ type: "text", text: "answer" }]);
 			expect(rebuilt.content[0]?.type).toBe("thinking");
-			expect(result.tokensFreed).toBeGreaterThan(0);
+			// Cold Responses rebuilds already drop plaintext thinking on the wire (#23771), so stripping it frees 0 wire tokens.
+			expect(result.tokensFreed).toBe(0);
 			expect(result.tokensFreed).toBe(before - session.agent.tokenizer.countMessage(projected, PRUNE));
 		});
 
