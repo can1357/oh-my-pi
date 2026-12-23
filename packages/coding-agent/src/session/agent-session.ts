@@ -16230,9 +16230,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.isFastModeSupported();
 	}
 
-	/** Returns the fast tier a fresh session on `model` realizes from configured `tier.*` settings. */
-	configuredFastTier(model: Model): FastServiceTier | undefined {
-		return this.#models.configuredFastTier(model);
+	/**
+	 * Returns the fast tier a fresh session on `model` realizes from configured `tier.*` settings and its
+	 * role's fast preference `roleFast`.
+	 */
+	configuredFastTier(model: Model, roleFast: boolean | undefined): FastServiceTier | undefined {
+		return this.#models.configuredFastTier(model, roleFast);
 	}
 
 	/** The fast tier a request to `model` realizes now, as the statusline marks it. */

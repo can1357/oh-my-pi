@@ -366,6 +366,17 @@ function projectLayerForMerge(project: RawSettings): RawSettings {
 	return result;
 }
 
+/** {@link Settings.getRoleSwitchFast} over the merged `modelRoleFast` map `fast`. */
+function roleSwitchFast(fast: unknown, role: string): boolean | undefined {
+	if (!isRecord(fast)) return undefined;
+	const own = Object.hasOwn(fast, role) ? fast[role] : undefined;
+	if (typeof own === "boolean") return own;
+	for (const other in fast) {
+		if (Object.hasOwn(fast, other) && typeof fast[other] === "boolean") return false;
+	}
+	return undefined;
+}
+
 /**
  * Writes process-wide runtime values captured before project edits back into `runtime`, an
  * override-layer record: `undefined` deletes the key; `null` is an explicit tombstone and is
@@ -2992,14 +3003,26 @@ export class Settings {
 	 * tier is left alone.
 	 */
 	getRoleSwitchFast(role: string): boolean | undefined {
-		const own = this.getModelRoleFast(role);
-		if (own !== undefined) return own;
-		const fast: unknown = cfgModelRoleFast.get(this);
-		if (!isRecord(fast)) return undefined;
-		for (const other in fast) {
-			if (Object.hasOwn(fast, other) && typeof fast[other] === "boolean") return false;
-		}
-		return undefined;
+		return roleSwitchFast(cfgModelRoleFast.get(this), role);
+	}
+
+	/**
+	 * {@link getRoleSwitchFast} from the persisted layers alone, as a later launch reads them: no runtime
+	 * override, `--config` overlay or session preset. `scope: "global"` leaves the project layer out too.
+	 */
+	getPersistedRoleSwitchFast(role: string, scope: "project" | "global" = "project"): boolean | undefined {
+		return roleSwitchFast(this.#persistedModelRoleFast(scope), role);
+	}
+
+	#persistedModelRoleFast(scope: "project" | "global"): Record<string, unknown> {
+		const global = getByPath(this.#global, ["modelRoleFast"]);
+		const project =
+			scope === "project" ? getByPath(projectLayerForMerge(this.#project), ["modelRoleFast"]) : undefined;
+		return {
+			...(this.#parent ? this.#parent.#persistedModelRoleFast(scope) : undefined),
+			...(isRecord(global) ? global : undefined),
+			...(isRecord(project) ? project : undefined),
+		};
 	}
 
 	/** `role`'s fast-mode preference from only the global layer (an {@link overlay}'s own, else its parent's). */

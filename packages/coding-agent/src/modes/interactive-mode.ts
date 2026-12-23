@@ -2210,7 +2210,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings)),
 		);
 		const thinkingLevel = resolveConfiguredThinkingLevel(model, thinking);
-		const fastTier = this.session.configuredFastTier(model);
+		// A new session starts on the default role's fast preference (`seedRoleFast`).
+		const fastTier = this.session.configuredFastTier(model, this.settings.getPersistedRoleSwitchFast("default"));
+		const globalFastTier = this.session.configuredFastTier(
+			model,
+			this.settings.getPersistedRoleSwitchFast("default", "global"),
+		);
 		const autoCompact = this.session.autoCompactionEnabled;
 		const compaction = autoCompact
 			? statusLineHost.computeCompactionBoundaries(this.session, contextWindow, model)
@@ -2236,8 +2241,8 @@ export class InteractiveMode implements InteractiveModeContext {
 					},
 				},
 			},
-			// A project-scoped default must not become every other folder's first frame.
-			{ local: this.settings.getProjectModelRole("default") !== undefined },
+			// A project-scoped default model or fast preference must not become every other folder's first frame.
+			{ local: this.settings.getProjectModelRole("default") !== undefined || fastTier !== globalFastTier },
 		);
 	}
 

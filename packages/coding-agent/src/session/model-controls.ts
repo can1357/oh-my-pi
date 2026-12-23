@@ -939,11 +939,13 @@ export class ModelControls {
 	}
 
 	/**
-	 * The fast tier a fresh session on `model` would realize from `tier.*` settings,
-	 * ignoring live session toggles. Feeds the next launch's startup status prepaint.
+	 * The fast tier a fresh session on `model` would realize from `tier.*` settings and its role's
+	 * fast preference `roleFast` (undefined leaves the tiers alone), ignoring live session toggles.
+	 * Feeds the next launch's startup status prepaint.
 	 */
-	configuredFastTier(model: Model): FastServiceTier | undefined {
-		return this.#realizedFastTier(model, cfgTiers.get(this.#host.settings));
+	configuredFastTier(model: Model, roleFast: boolean | undefined): FastServiceTier | undefined {
+		const tiers = cfgTiers.get(this.#host.settings);
+		return this.#realizedFastTier(model, roleFast === undefined ? tiers : withRoleFastTier(tiers, model, roleFast));
 	}
 
 	/**
