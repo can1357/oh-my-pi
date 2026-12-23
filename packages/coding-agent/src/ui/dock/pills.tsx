@@ -15,7 +15,7 @@
  * and jobs; the subagents HUD lists agents).
  */
 import { computed, createRoot, type JSXNode, resolveChildren, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
-import { pluralize } from "@oh-my-pi/pi-utils";
+import { formatCount, pluralize } from "@oh-my-pi/pi-utils";
 import type { TspPropNode } from "@oh-my-pi/pi-wire";
 import {
 	type JobWidgetEntry,
@@ -26,7 +26,6 @@ import {
 import "../styles/dock";
 import { type JobTile, JobTiles, jobWidgetGlance, plainLine, toneColor } from "../tools/jobs/widget";
 import { formatTooltipDoubleTap } from "../keys/hints";
-import { countOf } from "../../modes/view-model/overlays/running-subagent-badge";
 
 /** What the counter shows; the controller feeds it from the agent registry and the job manager. */
 export class HudPillsModel {
@@ -52,7 +51,7 @@ const HOVERCARD_JOBS = 4;
 
 /** `1 job running`, `2 agents running`. */
 function running(count: number, noun: "agent" | "job"): string {
-	return `${countOf(count, noun)} running`;
+	return `${formatCount(noun, count)} running`;
 }
 
 /** The first spark block, cut to its newest values. */
@@ -188,7 +187,7 @@ function AgentsSegment(props: { readonly running: number; readonly inSession: nu
 			actions={{ click: "agents.open" }}
 		>
 			<icon key="icon" name="users" tone="accent" />
-			<text key="count" spans={[{ t: countOf(props.running, "agent"), s: "num" }]} wrap="none" />
+			<text key="count" spans={[{ t: formatCount("agent", props.running), s: "num" }]} wrap="none" />
 		</row>
 	);
 }
@@ -215,7 +214,7 @@ function JobsSegment(props: { readonly running: number; readonly entries: readon
 			hovercard={hovercard}
 		>
 			<icon key="icon" name="job" tone="warning" />
-			<text key="count" spans={[{ t: countOf(props.running, "job"), s: "num" }]} wrap="none" />
+			<text key="count" spans={[{ t: formatCount("job", props.running), s: "num" }]} wrap="none" />
 			{spark && <MiniSpark spark={spark} />}
 		</row>
 	);

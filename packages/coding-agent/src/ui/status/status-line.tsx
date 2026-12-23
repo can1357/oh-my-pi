@@ -26,9 +26,9 @@ import {
 import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { formatCount } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { sanitizeHookStatusText, sanitizeStatusText } from "../../modes/view-model/chrome/shared";
-import { countOf } from "../../modes/view-model/overlays/running-subagent-badge";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
 import type { ContextLineMode, StatusLineSegmentId, StatusLineSeparatorStyle } from "../../config/status-line-schema";
 import type { JobWidgetSparkBlock, JobWidgetView } from "../../tools/details/job-widget";
@@ -83,7 +83,7 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 	const right = collect(effective.rightSegments);
 	const badges: StatusSeg[] = [];
 	if (badge) {
-		const count = countOf(facts.subagents, "agent");
+		const count = formatCount("agent", facts.subagents);
 		badges.push({
 			key: "subagent-badge",
 			side: "right",
@@ -99,7 +99,7 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 		});
 	}
 	if (facts.jobs > 0) {
-		const count = countOf(facts.jobs, "job");
+		const count = formatCount("job", facts.jobs);
 		badges.push({
 			key: "jobs",
 			side: "right",

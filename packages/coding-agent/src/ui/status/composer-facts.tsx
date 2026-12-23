@@ -14,7 +14,7 @@
  * changes (git).
  */
 import { type Accessor, computed, For, type JSXNode, Show } from "@oh-my-pi/pi-tui";
-import { formatNumber } from "@oh-my-pi/pi-utils";
+import { formatCount, formatNumber } from "@oh-my-pi/pi-utils";
 import type {
 	TspHostChip,
 	TspMeterMark,
@@ -26,7 +26,6 @@ import type {
 } from "@oh-my-pi/pi-wire";
 import { type ComposerBarItem, DEFAULT_COMPOSER_BAR, type StatusLineSegmentId } from "../../config/status-line-schema";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
-import { countOf } from "../../modes/view-model/overlays/running-subagent-badge";
 import type { PromptCacheStatus } from "../../modes/view-model/status-line/host";
 import { promptCacheBrief } from "../../modes/view-model/status-line/prompt-cache";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
@@ -425,12 +424,12 @@ export function StatusBarPreview(props: {
 		// Live-work badges lead the right group: on its inner edge, they drop before any configured segment.
 		if (badge)
 			push("subagent-badge", "right", 0, {
-				spans: [{ t: countOf(state.subagents, "agent"), s: "statusLineSubagents" }],
+				spans: [{ t: formatCount("agent", state.subagents), s: "statusLineSubagents" }],
 				icon: "agents",
 			});
 		if (state.jobs > 0)
 			push("jobs", "right", 0, {
-				spans: [{ t: countOf(state.jobs, "job"), s: "statusLineSubagents" }],
+				spans: [{ t: formatCount("job", state.jobs), s: "statusLineSubagents" }],
 				icon: "job",
 			});
 		collect("right", settings.rightSegments);

@@ -1,4 +1,4 @@
-import { pluralize } from "@oh-my-pi/pi-utils";
+import { formatCount } from "@oh-my-pi/pi-utils";
 import { type AgentHubRegistry, MAIN_AGENT_ID } from "../../../registry/agent-hub-types";
 
 export interface RunningSubagentRegistrySource<T extends AgentHubRegistry = AgentHubRegistry> {
@@ -50,13 +50,8 @@ export function countRunningWork(
 	return { agents: agents.size, jobs: plain };
 }
 
-/** `1 agent`, `6 jobs`. */
-export function countOf(count: number, noun: "agent" | "job"): string {
-	return `${count} ${pluralize(noun, count)}`;
-}
-
 /** `3 agents and 6 jobs`, `1 job`; undefined when nothing runs. */
 export function describeRunningWork({ agents, jobs }: RunningWork): string | undefined {
-	if (agents === 0) return jobs === 0 ? undefined : countOf(jobs, "job");
-	return jobs === 0 ? countOf(agents, "agent") : `${countOf(agents, "agent")} and ${countOf(jobs, "job")}`;
+	if (agents === 0) return jobs === 0 ? undefined : formatCount("job", jobs);
+	return jobs === 0 ? formatCount("agent", agents) : `${formatCount("agent", agents)} and ${formatCount("job", jobs)}`;
 }
