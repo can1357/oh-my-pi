@@ -1,8 +1,11 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
+import * as os from "node:os";
+import * as path from "node:path";
 import { createRoot, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent, bubbleKey, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import {
 	JobsPanel,
@@ -158,6 +161,28 @@ test("asks which job to stop and keeps it running on Escape, a tab switch or onc
 	});
 });
 
+test("names no home path in the stop question, the tab or its tooltip", () => {
+	createRoot(dispose => {
+		try {
+			const label = `bun ${path.join(os.homedir(), "maple", "build.ts")}`;
+			const source: JobsPanelSource = {
+				load: () => ({ running: [{ ...OWN_JOBS.running[0]!, label }], recent: [], rootId: "root" }),
+				inspect: () => ({ command: "bun build.ts", pids: [] }),
+				cancel() {},
+				close() {},
+			};
+			const [root] = resolveChildren(<JobsPanel source={source} now={() => NOW} />)();
+			if (!root) throw new Error("missing jobs panel");
+			bubbleKey([root], keyFromRaw("x"));
+			const env = staticEnvironment(currentTheme());
+			expect(paintNode(env, root, 80).rows[0]).toContain("~/maple/build.ts");
+			expect(JSON.stringify(describeTree(root, env, 80))).not.toContain(os.homedir());
+		} finally {
+			dispose();
+		}
+	});
+});
+
 test("shows the stop question for a job that started after the sheet opened empty", () => {
 	createRoot(dispose => {
 		try {
@@ -194,10 +219,9 @@ test("shows the stop question for a job that started after the sheet opened empt
 test("offers no stop for a subagent's job, which the sheet cannot cancel", () => {
 	withGroupedJobs((root, tabs, cancelled) => {
 		const env = staticEnvironment(currentTheme());
-		const closable = (tabs().props() as { items: { id: string; close?: string }[] }).items
-			.filter(item => item.close !== undefined)
-			.map(item => item.id);
-		expect(closable).toEqual(["main"]);
+		const strip = JSON.stringify(describeTree(tabs(), env, 80));
+		// Of the four jobs only the root's own, "run suite", has a stop control.
+		expect([...strip.matchAll(/"close":"([^"]*)"/g)].map(match => match[1])).toEqual(["Stop job: run suite"]);
 
 		// "audit-2", a subagent's job, is selected.
 		bubbleKey([root], keyFromRaw("x"));

@@ -122,6 +122,46 @@ describe("/jobs in the native terminal", () => {
 		expect(term.screen().join("\n")).not.toContain("Stop “");
 	});
 
+	it.each([
+		["asked while too narrow", 20, 24, 20, 24],
+		["narrowed while the question is open", 120, 24, 20, 24],
+		["narrowed and flattened together", 120, 24, 5, 2],
+	])(
+		"Enter stops nothing where the question does not fit: %s",
+		async (_name, columns, rows, nextColumns, nextRows) => {
+			native = false;
+			const target = job("build the search index");
+			term.resize(columns, rows);
+			await term.settle();
+			mode.showJobsSheet(target);
+			await term.settle();
+			term.press("x");
+			await term.settle();
+			term.resize(nextColumns, nextRows);
+			await term.settle();
+			expect(term.screen().join("\n")).not.toContain("Stop");
+
+			term.press("enter");
+			await term.settle();
+			expect(manager.getJob(target)?.status).toBe("running");
+		},
+	);
+
+	it("names the job and the stop key on the narrowest and lowest terminal that lets Enter stop it", async () => {
+		native = false;
+		const target = job("build the search index");
+		term.resize(29, 1);
+		await term.settle();
+		mode.showJobsSheet(target);
+		await term.settle();
+		term.press("x");
+		await term.settle();
+		expect(term.screen()[0]).toMatch(/Stop “build the s…”\?.* stop$/);
+		term.press("enter");
+		await term.settle();
+		expect(manager.getJob(target)?.status).toBe("cancelled");
+	});
+
 	it("`/jobs kill <id>` cancels the running job through the TUI dispatcher", async () => {
 		const id = job("sleep 999");
 		const showStatus = vi.spyOn(mode, "showStatus");

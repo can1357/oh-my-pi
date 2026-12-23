@@ -7,7 +7,6 @@
  */
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
-import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { jobTreeGuide, type JobTreePlace } from "../../../modes/view-model/overlays/job-tree";
 import { describeRunningWork, type RunningWork } from "../../../modes/view-model/overlays/running-subagent-badge";
 import type { JobWidgetView } from "../../../tools/details/job-widget";
@@ -42,8 +41,8 @@ export type JobsSheetTerm = {
 	readonly rows: readonly JobsTermRow[];
 	/** Index of the selected job, not counting headings (-1: none). */
 	readonly selected: number;
-	/** The job whose stop waits for an answer. */
-	readonly confirm?: string;
+	/** The question before a job is stopped, while it is asked. */
+	readonly confirm?: StopQuestion;
 	readonly detail?: JobsTermDetail;
 };
 
@@ -56,16 +55,29 @@ const DETAIL_INDENT = "   ";
 /** The widget never draws wider. */
 const WIDGET_MAX_WIDTH = 80;
 
+/** Cells of a longer job title the stop question must show: fewer do not tell which job it asks about. */
+const STOP_TITLE_MIN = 12;
+
+/** The question before a job is stopped, cut to its row. */
+export interface StopQuestion {
+	readonly text: string;
+	/** The key that stops the job and, where it fits, the one that keeps it. */
+	readonly keys: string;
+}
+
 /**
- * The question on one row, a long `title` cut before its keys are. It takes the sheet's first row, the
- * one a terminal too short for the sheet still draws: the enter key stops the job while it is asked.
+ * The question for the job named `title` on a `columns` wide row; undefined when the name and the stop key
+ * do not both fit, so nothing may be asked. It takes the sheet's first row, the one every terminal draws.
  */
-function stopQuestion(theme: Theme, title: string, width: number): string {
-	const stop = bindingGlyph("tui.select.confirm", "enter");
-	const keep = bindingGlyph("tui.select.cancel", "escape");
-	const keys = `  ${stop} stop · ${keep} keep running`;
-	const name = truncate(title, Math.max(1, width - visibleWidth(` Stop “”?${keys}`)));
-	return truncate(`${theme.fg("warning", ` Stop “${name}”?`)}${theme.fg("dim", keys)}`, width);
+export function stopQuestion(title: string, columns: number): StopQuestion | undefined {
+	const stop = `  ${bindingGlyph("tui.select.confirm", "enter")} stop`;
+	const keep = ` · ${bindingGlyph("tui.select.cancel", "escape")} keep running`;
+	const least = Math.min(visibleWidth(title), STOP_TITLE_MIN);
+	for (const keys of [stop + keep, stop]) {
+		const room = columns - visibleWidth(` Stop “”?${keys}`);
+		if (room >= least) return { text: ` Stop “${truncate(title, room)}”?`, keys };
+	}
+	return undefined;
 }
 
 defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
@@ -76,7 +88,7 @@ defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
 	const rows = [
 		term.confirm === undefined
 			? truncate(` Background jobs · ${running ?? "none"} running`, width)
-			: stopQuestion(theme, term.confirm, width),
+			: `${theme.fg("warning", term.confirm.text)}${theme.fg("dim", term.confirm.keys)}`,
 	];
 	const entries = term.rows ?? [];
 	if (entries.length === 0) {

@@ -40,8 +40,14 @@ import {
 import { defaultShellVizPreferences, readShellPresentation } from "../../../tools/shell-viz";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import { buildJobTree, type JobTreeAgent, type JobTreeRow } from "../../../modes/view-model/overlays/job-tree";
-import "../../styles/pickers/jobs";
-import type { JobsSheetTerm, JobsTermDetail, JobsTermRow } from "../../styles/pickers/jobs";
+import {
+	type JobsSheetTerm,
+	type JobsTermDetail,
+	type JobsTermRow,
+	type StopQuestion,
+	stopQuestion,
+} from "../../styles/pickers/jobs";
+import { shortenEmbeddedPaths } from "../../../utils/render-utils";
 import { JobWidget } from "../../tools/jobs/widget";
 import { stableKey } from "./format";
 import type { SheetAttributes } from "../sheet";
@@ -114,6 +120,8 @@ export interface JobsPanelProps {
 	readonly refresh?: Accessor<unknown>;
 	/** Wall clock (ms); default `Date.now`. */
 	readonly now?: () => number;
+	/** Width of the terminal rows the sheet draws; undefined in a native window, which draws its own question. */
+	readonly columns?: Accessor<number | undefined>;
 }
 
 const STATUS_LABEL: Record<JobsPanelJob["status"], string> = {
@@ -143,6 +151,11 @@ function jobAge(job: JobsPanelJob, now: number): number {
 
 function jobTitle(job: JobsPanelJob): string {
 	return job.intent ?? job.label;
+}
+
+/** The job's title on one line, its home paths shortened. */
+function displayTitle(job: JobsPanelJob): string {
+	return shortenEmbeddedPaths(sanitizeDisplaySingleLine(jobTitle(job)));
 }
 
 /** What the output pane shows: the source the user pinned, else the one the command writes now. */
@@ -266,10 +279,13 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		return source.cancel !== undefined && running.some(job => job.id === id && (!rootId || job.ownerId === rootId));
 	};
 
-	/** {@link asked} while that job can still be stopped. */
+	const question = (id: string): StopQuestion | undefined =>
+		stopQuestion(askedTitle(id), props.columns?.() ?? Number.POSITIVE_INFINITY);
+
+	/** {@link asked} while that job can still be stopped and the question shows which one it is. */
 	const asking = computed(() => {
 		const id = asked();
-		return stoppable(id) ? id : undefined;
+		return id !== undefined && stoppable(id) && question(id) ? id : undefined;
 	});
 
 	const askStop = (id: string | undefined): void => {
@@ -284,7 +300,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 
 	const askedTitle = (id: string): string => {
 		const job = view().jobs.find(entry => entry.id === id);
-		return job ? sanitizeDisplaySingleLine(jobTitle(job)) : id;
+		return (job && displayTitle(job)) || id;
 	};
 
 	const onAction = (act: string, event: { readonly key: string; readonly value?: unknown }): void => {
@@ -340,7 +356,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 				status: job.status,
 				type: job.type,
 				age: formatDuration(jobAge(job, at)),
-				label: job.agentId !== undefined && job.intent ? `${job.agentId}: ${job.intent}` : jobTitle(job),
+				label: job.agentId !== undefined && job.intent ? `${job.agentId}: ${displayTitle(job)}` : displayTitle(job),
 			};
 		});
 		return {
@@ -348,7 +364,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 			running,
 			rows: termRows,
 			selected: selected ? jobs.indexOf(selected) : -1,
-			confirm: stopping === undefined ? undefined : askedTitle(stopping),
+			confirm: stopping === undefined ? undefined : question(stopping),
 			detail: selected ? termDetail(selected, detail(), shown()) : undefined,
 		};
 	});
@@ -432,7 +448,7 @@ function jobTab(
 	cancellable: boolean,
 ): TspTabsProps["items"][number] {
 	const age = formatDuration(jobAge(job, now));
-	const title = sanitizeDisplaySingleLine(jobTitle(job));
+	const title = displayTitle(job);
 	const label = job.ownerId && job.ownerId !== rootId ? `${sanitizeDisplaySingleLine(job.ownerId)}: ${title}` : title;
 	const state = STATUS_LABEL[job.status];
 	return {
@@ -442,7 +458,9 @@ function jobTab(
 		badge: age,
 		tone: STATUS_TONE[job.status],
 		aria: `${label}, ${state}, ${age}`,
-		title: [label, job.caption, `${state} · ${job.type} · ${job.id}`].filter(Boolean).join("\n"),
+		title: [label, job.caption && shortenEmbeddedPaths(job.caption), `${state} · ${job.type} · ${job.id}`]
+			.filter(Boolean)
+			.join("\n"),
 		close: cancellable ? `Stop job: ${title}` : undefined,
 	};
 }

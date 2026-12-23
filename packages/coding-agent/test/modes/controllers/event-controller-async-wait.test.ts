@@ -38,8 +38,8 @@ beforeEach(() => {
 
 const yieldedPause = () => agentPause(true, [assistantMessage()]);
 
-/** Stub session paused on outside work; `cancel(id)` drops one job without a wake, `end()` closes the run. */
-function makeAwaitingContext(jobIds: string[], agentIds: string[] = []) {
+/** Stub session paused on outside work, `detached` jobs running without holding it; `cancel(id)` drops one job without a wake, `end()` closes the run. */
+function makeAwaitingContext(jobIds: string[], agentIds: string[] = [], detached: string[] = []) {
 	const jobs = [...jobIds];
 	let runActive = true;
 	let streaming = false;
@@ -61,7 +61,7 @@ function makeAwaitingContext(jobIds: string[], agentIds: string[] = []) {
 			},
 			getAsyncJobSnapshot: () =>
 				({
-					running: jobs.map(id => ({
+					running: [...jobs, ...detached].map(id => ({
 						id,
 						type: "bash",
 						status: "running",
@@ -127,6 +127,18 @@ describe("EventController — run paused on outside work", () => {
 		await emit(AGENT_START);
 		expect(setWorkingMessage).toHaveBeenLastCalledWith();
 		expect(controller.isAwaitingAsyncWork()).toBe(false);
+	});
+
+	it("waits only for what holds the run and counts apart what else runs", async () => {
+		const { ctx, controller, end, emit, rowLabel } = makeAwaitingContext(["bg_1"], [], ["server"]);
+		controller.subscribeToAgent();
+		await emit(yieldedPause());
+		expect(rowLabel()).toBe("Waiting for 1 job · 1 more running");
+
+		await controller.stopAwaitingAsyncWork();
+		end();
+		await emit(agentEnd([assistantMessage()]));
+		expect(ctx.showStatus).toHaveBeenCalledWith("Stopped waiting · 2 jobs still running (/jobs)");
 	});
 
 	it("drops a job cancelled without a wake from the row on the next tick", async () => {

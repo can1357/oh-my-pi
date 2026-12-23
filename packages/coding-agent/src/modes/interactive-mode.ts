@@ -7407,6 +7407,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					},
 					...(selected ? { selected } : {}),
 					refresh: tick,
+					columns: () => (this.shell.native() ? undefined : this.shell.size().columns),
 				}),
 			{ mouse: "off", onClose: () => this.#onSheetClosed("jobs") },
 		);
