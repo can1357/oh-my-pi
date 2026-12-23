@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
+import * as natives from "@oh-my-pi/pi-natives";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
-import { buildLiveSessionUpdate } from "@oh-my-pi/pi-coding-agent/live/protocol";
+import { buildLiveSessionUpdate, buildSessionStateUpdate } from "@oh-my-pi/pi-coding-agent/live/protocol";
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import {
 	buildLiveSidebandUrl,
@@ -31,7 +32,10 @@ const noCodexLogin = {
 const callbacks = { onEvent: () => {}, onLevels: () => {} };
 
 /** A local OpenAI Realtime WebRTC-shaped server recording what it receives. */
-function realtimeServer(onMessage?: (type: string, send: (event: object) => void, close: () => void) => void) {
+function realtimeServer(
+	onMessage?: (type: string, send: (event: object) => void, close: () => void) => void,
+	onUpgrade?: () => void,
+) {
 	const calls: Request[] = [];
 	const offers: string[] = [];
 	const upgrades: Request[] = [];
@@ -46,9 +50,12 @@ function realtimeServer(onMessage?: (type: string, send: (event: object) => void
 				offers.push(await request.text());
 				return new Response("v=0 answer", { status: 201, headers: { Location: "/v1/realtime/calls/rtc_local" } });
 			}
-			if (url.pathname === "/v1/realtime" && srv.upgrade(request)) {
-				upgrades.push(request);
-				return undefined;
+			if (url.pathname === "/v1/realtime") {
+				onUpgrade?.();
+				if (srv.upgrade(request)) {
+					upgrades.push(request);
+					return undefined;
+				}
 			}
 			return new Response("not found", { status: 404 });
 		},
@@ -251,6 +258,60 @@ describe("live transport on a custom endpoint", () => {
 			await transport.close();
 			redirecting.stop(true);
 			elsewhere.server.stop(true);
+		}
+	});
+
+	test("buffers early data-channel events until the sideband connects so listeners can send", async () => {
+		let onDataChannelEvent: ((error: Error | null, payload: string) => void) | undefined;
+		const peerSpy = vi.spyOn(natives, "LiveWebRtcPeer") as unknown as {
+			mockImplementation(implementation: (onEvent: (error: Error | null, payload: string) => void) => object): void;
+		};
+		peerSpy.mockImplementation(function (onEvent: (error: Error | null, payload: string) => void) {
+			onDataChannelEvent = onEvent;
+			return {
+				createOffer: async () => "v=0 offer",
+				acceptAnswer: async () => {},
+				waitForOpen: async () => {},
+				setMuted: () => {},
+				close: async () => {},
+				stats: () => ({}),
+			};
+		});
+		const receivedTypes: string[] = [];
+		const stateReceived = Promise.withResolvers<void>();
+		const local = realtimeServer(
+			type => {
+				receivedTypes.push(type);
+				if (type === "session.state.update") stateReceived.resolve();
+			},
+			// Simulate oai-events delivering `session.started` while the sideband upgrade is still in flight.
+			() => onDataChannelEvent?.(null, JSON.stringify({ type: "session.started", session: { id: "rtc_early" } })),
+		);
+		let sendError: Error | undefined;
+		const transport = new LiveTransport({
+			authStorage: noCodexLogin,
+			endpoint: { baseUrl: `http://127.0.0.1:${local.server.port}/v1` },
+			sessionId: "s1",
+			instructions: "Be brief.",
+			callbacks: {
+				onLevels: () => {},
+				onEvent: event => {
+					if (event.type === "session.started") {
+						void transport.send(buildSessionStateUpdate("agent: idle")).catch(err => {
+							sendError = err as Error;
+						});
+					}
+				},
+			},
+		});
+		try {
+			await transport.connect();
+			await stateReceived.promise;
+			expect(sendError).toBeUndefined();
+			expect(receivedTypes).toEqual(["session.update", "session.state.update"]);
+		} finally {
+			await transport.close();
+			local.server.stop(true);
 		}
 	});
 });
