@@ -1830,14 +1830,19 @@ describe("openai-codex streaming", () => {
 	/** Opens a websocket compaction stream and resolves the error its first read rejects with. */
 	async function compactionError(
 		model: Model<"openai-codex-responses">,
-		options: OpenAICodexCompactionStreamOptions,
+		options: Omit<OpenAICodexCompactionStreamOptions, "isolateCompactionTransport" | "responsesLite"> &
+			Partial<Pick<OpenAICodexCompactionStreamOptions, "isolateCompactionTransport" | "responsesLite">>,
 		beforeRead?: () => void,
 	): Promise<unknown> {
 		try {
 			const events = await openCodexCompactionEventStream(
 				model,
 				{ model: model.id, input: [{ type: "compaction_trigger" }] },
-				options,
+				{
+					...options,
+					isolateCompactionTransport: options.isolateCompactionTransport ?? false,
+					responsesLite: options.responsesLite ?? false,
+				},
 			);
 			beforeRead?.();
 			await events.next();

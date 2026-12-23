@@ -147,7 +147,8 @@ import {
 	cfgAdvisorReviewMode,
 	cfgAdvisorSyncBacklog,
 } from "../advisor/settings";
-import { cfgCompaction, cfgContextPromotionEnabled, cfgToolsTextToolCalls } from "./context-settings";
+import { cfgCompaction, cfgContextPromotionEnabled } from "./context-settings";
+import { textToolCallsAllowed } from "./text-tool-call-consent";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity, cfgTierAdvisor } from "./settings";
 
@@ -1584,6 +1585,7 @@ export class SessionAdvisors {
 				const options = {
 					...this.#host.observeProviderLatches(streamOptions ?? {}),
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
+					cursorRole: streamOptions?.cursorRole ?? ("main" as const),
 				};
 				// The advisor bills its own lane, whose ledger counts delivered replies only: an attempt
 				// a retry discards stays out of it rather than landing in the primary session's journal.
@@ -1614,7 +1616,7 @@ export class SessionAdvisors {
 				getToolContext: getAdvisorScopedToolContext,
 				getApiKey: requestModel => this.#host.modelRegistry.resolver(requestModel, advisorProviderSessionId),
 				streamFn: advisorStreamFn,
-				textToolCalls: cfgToolsTextToolCalls.get(this.#host.settings),
+				textToolCalls: requestModel => textToolCallsAllowed(this.#host.settings, requestModel),
 				// Maintenance installs compactionSummary messages; the core Agent's
 				// default converter drops custom roles and would discard their replay.
 				convertToLlm: (messages, reader) => this.#host.convertToLlmForSideRequest(messages, reader),
@@ -2336,6 +2338,7 @@ export class SessionAdvisors {
 					errorId: assistantFailure.errorId,
 					errorMessage: message,
 					errorStatus: assistantFailure.errorStatus,
+					errorRequiresCompaction: assistantFailure.errorRequiresCompaction,
 				})
 			: AIError.classify(error, currentModel.api);
 		if (AIError.is(errorId, AIError.Flag.Abort) || AIError.is(errorId, AIError.Flag.UserInterrupt)) return false;

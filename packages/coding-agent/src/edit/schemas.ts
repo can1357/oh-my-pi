@@ -17,8 +17,12 @@ export interface ReplaceBatchParams {
 
 export const patchEditEntrySchema = type({
 	"op?": "'create' | 'delete' | 'update'",
-	"rename?": "string",
-	"diff?": "string",
+	"rename?": type("string").describe(
+		"Move destination, only together with op=update and diff in the same entry (move+edit). Never standalone, and never a placeholder, same-path, or .tmp value; omit it for an in-place edit.",
+	),
+	"diff?": type("string").describe(
+		"Required for create (full file content) and update (@@ hunks) in the same entry; omit only for delete. An update entry with rename but no diff is rejected.",
+	),
 });
 
 export type PatchEditEntry = typeof patchEditEntrySchema.infer;
