@@ -202,6 +202,8 @@ describe("parser and secret projections", () => {
 			"$$SEC123456789$$",
 			"$$SEC123456789:U$$",
 			"$$X_SEC123456789$$",
+			"$$2026$$INTRODUCTION$$2027$$",
+			"$$2026$$$INTRODUCTION$$$2027$$",
 		]) {
 			const text = `In ${math} now`;
 			expect(obfuscateRichText(text, obfuscator)).toEqual([text]);
@@ -216,8 +218,8 @@ describe("parser and secret projections", () => {
 			"$$NASA$$",
 			secret,
 		]);
-		// The value's token starts at the closing delimiter of what looks like math.
-		for (const letters of ["$$2026", "$$ABCDEFGHIJKL"]) {
+		// The value's token starts at, or one `$` into, the closing delimiter of what looks like math.
+		for (const letters of ["$$2026", "$$ABCDEFGHIJKL", "$$ABCDEFGHIJKL$"]) {
 			const rich = obfuscateRichText(letters + value, obfuscator);
 			expect(rich).toMatchObject([letters, secret]);
 			const { text, marks } = richTextToMarkdownView(rich);
@@ -229,6 +231,10 @@ describe("parser and secret projections", () => {
 		const foreign = obfuscateRichText(`$$FORMER_BADC0DE7KQ4M:U${value}`, obfuscator);
 		expect(foreign).toMatchObject([{ type: "secret", id: "", ref: "FORMER_BADC0DE7KQ4M:U" }, secret]);
 		expect(richTextToLlmText(foreign, { obfuscator })).toBe(known);
+		expect(obfuscateRichText("$$2026$$FORMER_BADC0DE7KQ4M:U$$", obfuscator)).toMatchObject([
+			"$$2026",
+			{ type: "secret", id: "", ref: "FORMER_BADC0DE7KQ4M:U" },
+		]);
 	});
 
 	it("obfuscates nested paste text and mention URL metadata without retaining the value", () => {
