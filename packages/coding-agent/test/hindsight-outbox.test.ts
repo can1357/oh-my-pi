@@ -928,7 +928,9 @@ describe("Hindsight retain outbox", () => {
 			vi.advanceTimersByTime(1_000);
 			await notified;
 			expect(operationChecks).toEqual([operationId]);
-			expect(notices).toEqual(["Hindsight memory retention failed: extraction failed"]);
+			expect(notices).toEqual([
+				"Hindsight memory retention failed for operation 11111111-1111-4111-8111-111111111111: extraction failed",
+			]);
 			state.dispose();
 		} finally {
 			vi.useRealTimers();

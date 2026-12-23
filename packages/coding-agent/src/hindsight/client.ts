@@ -74,7 +74,7 @@ export interface RetainResponse {
 	[key: string]: unknown;
 }
 
-export type OperationStatus = "pending" | "processing" | "completed" | "failed" | "cancelled" | "not_found" | string;
+export type OperationStatus = "pending" | "processing" | "completed" | "failed" | "cancelled" | "not_found";
 
 export interface OperationStatusResponse {
 	operation_id: string;

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -32,7 +32,7 @@ class GatedHindsightApi extends HindsightApi {
 	blocking = false;
 	operationId: string | undefined;
 	operationIds: string[] | undefined;
-	operationStatus: Record<string, { status: string; error_message?: string }> = {};
+	operationStatus: Record<string, { status: OperationStatusResponse["status"]; error_message?: string }> = {};
 	operationChecks: string[] = [];
 	operationGate: Promise<void> | undefined;
 	onOperationCheck: ((operationId: string) => void) | undefined;
@@ -627,7 +627,9 @@ describe("Hindsight async retain failures", () => {
 			vi.advanceTimersByTime(1_000);
 			await second.notified;
 			expect(second.client.operationChecks).toEqual([operationId]);
-			expect(second.notices).toEqual(["Hindsight memory retention failed: extraction failed"]);
+			expect(second.notices).toEqual([
+				"Hindsight memory retention failed for operation 33333333-3333-4333-8333-333333333333: extraction failed",
+			]);
 			second.state.dispose();
 		} finally {
 			vi.useRealTimers();
@@ -658,14 +660,19 @@ describe("Hindsight async retain failures", () => {
 			await Promise.resolve();
 			expect(h.client.operationChecks).toEqual([operationId]);
 
-			vi.advanceTimersByTime(1_999);
+			h.state.retainQueue.resumeOperationTracking();
+			vi.advanceTimersByTime(1_000);
+			expect(polls).toHaveLength(1);
+			vi.advanceTimersByTime(999);
 			expect(polls).toHaveLength(1);
 			vi.advanceTimersByTime(1);
 			expect(polls).toHaveLength(2);
 			await polls[1];
 			await h.notified;
 			expect(h.client.operationChecks).toEqual([operationId, operationId]);
-			expect(h.notices).toEqual(["Hindsight memory retention failed: late failure"]);
+			expect(h.notices).toEqual([
+				"Hindsight memory retention failed for operation 44444444-4444-4444-8444-444444444444: late failure",
+			]);
 			h.state.dispose();
 		} finally {
 			vi.useRealTimers();
@@ -685,7 +692,9 @@ describe("Hindsight async retain failures", () => {
 
 			vi.advanceTimersByTime(1_000);
 			await h.notified;
-			expect(h.notices).toEqual(["Hindsight memory retention failed for 2 operations: first failed"]);
+			expect(h.notices).toEqual([
+				"Hindsight memory retention failed for 2 operations (first 77777777-7777-4777-8777-777777777777): first failed",
+			]);
 			h.state.dispose();
 		} finally {
 			vi.useRealTimers();
@@ -709,7 +718,9 @@ describe("Hindsight async retain failures", () => {
 			vi.advanceTimersByTime(1_000);
 			await parent.notified;
 			expect(parent.client.operationChecks).toEqual([operationId]);
-			expect(parent.notices).toEqual(["Hindsight memory retention failed: extraction failed"]);
+			expect(parent.notices).toEqual([
+				"Hindsight memory retention failed for operation 55555555-5555-4555-8555-555555555555: extraction failed",
+			]);
 			expect(child.notices).toEqual([]);
 			parent.state.dispose();
 			child.state.dispose();
@@ -744,10 +755,62 @@ describe("Hindsight async retain failures", () => {
 			second.client.operationStatus[operationId] = { status: "failed", error_message: "extraction failed" };
 			vi.advanceTimersByTime(1_000);
 			await second.notified;
-			expect(second.notices).toEqual(["Hindsight memory retention failed: extraction failed"]);
+			expect(second.notices).toEqual([
+				"Hindsight memory retention failed for operation 66666666-6666-4666-8666-666666666666: extraction failed",
+			]);
 			expect(first.notices).toEqual([]);
 			second.state.dispose();
 		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("shows a real failure first and mentions expired operations in a mixed warning", async () => {
+		vi.useFakeTimers();
+		try {
+			setSystemTime(new Date("2026-01-01T00:00:00Z"));
+			const h = makeHarness({ retainEveryNTurns: 1 });
+			const expiredId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+			const failedId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+			h.client.operationIds = [expiredId, failedId];
+			h.client.operationStatus[expiredId] = { status: "processing" };
+			h.client.operationStatus[failedId] = { status: "failed", error_message: "first failed" };
+			h.addTurn();
+			await h.state.retainRemainingTurns();
+			setSystemTime(Date.now() + 8 * 24 * 60 * 60 * 1000);
+
+			vi.advanceTimersByTime(1_000);
+			await h.notified;
+			expect(h.notices).toEqual([
+				`Hindsight memory retention failed for operation ${failedId}: first failed (1 more could not be confirmed)`,
+			]);
+			h.state.dispose();
+		} finally {
+			setSystemTime();
+			vi.useRealTimers();
+		}
+	});
+
+	it("shows an expired operation as unconfirmed with its id", async () => {
+		vi.useFakeTimers();
+		try {
+			setSystemTime(new Date("2026-01-01T00:00:00Z"));
+			const h = makeHarness({ retainEveryNTurns: 1 });
+			const operationId = "99999999-9999-4999-8999-999999999999";
+			h.client.operationId = operationId;
+			h.client.operationStatus[operationId] = { status: "processing" };
+			h.addTurn();
+			await h.state.retainRemainingTurns();
+			setSystemTime(Date.now() + 8 * 24 * 60 * 60 * 1000);
+
+			vi.advanceTimersByTime(1_000);
+			await h.notified;
+			expect(h.notices).toEqual([
+				`Hindsight memory retention status could not be confirmed for operation ${operationId}: operation was still processing after 7 days`,
+			]);
+			h.state.dispose();
+		} finally {
+			setSystemTime();
 			vi.useRealTimers();
 		}
 	});
@@ -765,7 +828,9 @@ describe("Hindsight async retain failures", () => {
 			vi.advanceTimersByTime(1_000);
 			await h.notified;
 			expect(h.client.operationChecks).toEqual([operationId]);
-			expect(h.notices).toEqual(["Hindsight memory retention failed: extraction failed"]);
+			expect(h.notices).toEqual([
+				"Hindsight memory retention failed for operation 22222222-2222-4222-8222-222222222222: extraction failed",
+			]);
 			h.state.dispose();
 		} finally {
 			vi.useRealTimers();

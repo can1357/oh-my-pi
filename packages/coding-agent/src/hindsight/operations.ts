@@ -2,15 +2,17 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger, withFileLock } from "@oh-my-pi/pi-utils";
 import { writeFileAtomically } from "../utils/atomic-file";
-import type { HindsightClientApi, OperationStatusResponse, RetainResponse } from "./client";
+import { HindsightError, type HindsightClientApi, type OperationStatusResponse, type RetainResponse } from "./client";
 
 const OPERATIONS_FILE = "operations.json";
 const OPERATIONS_LOCK = "operations";
 const MAX_TRACKED_OPERATIONS = 500;
 const OPERATION_CHECK_CONCURRENCY = 8;
+const OPERATION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 interface TrackedOperation {
 	id: string;
+	recordedAt: number;
 }
 
 interface OperationsRecord {
@@ -19,7 +21,7 @@ interface OperationsRecord {
 }
 
 interface OperationOutcome {
-	status: "completed" | "failed" | "cancelled" | "pending";
+	status: "completed" | "failed" | "cancelled" | "expired" | "pending";
 	failureMessage?: string;
 }
 
@@ -32,12 +34,14 @@ interface CheckedOperation {
 interface FailedOperationCheck {
 	entry: TrackedOperation;
 	error: string;
+	permanent: boolean;
 	status?: undefined;
 }
 
 export interface FailedRetainOperation {
 	operationId: string;
 	errorMessage: string;
+	expired?: true;
 }
 
 export interface OperationPollResult {
@@ -56,6 +60,12 @@ export interface OperationPollOptions {
 	reportFailures?: () => boolean;
 }
 
+function isPermanentStatusError(error: unknown): boolean {
+	if (!(error instanceof HindsightError)) return false;
+	const status = error.statusCode;
+	return status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
 function retainOperationIds(response: RetainResponse): string[] {
 	const ids: string[] = [];
 	const add = (id: unknown) => {
@@ -71,7 +81,9 @@ function retainOperationIds(response: RetainResponse): string[] {
 /**
  * Durable handles for accepted asynchronous retains. The outbox deletes an event once Hindsight
  * accepts it, long before extraction finishes; these ids let the current or a later session poll
- * the operation and surface a failure the old delivery path could not see.
+ * the operation and surface a failure the old delivery path could not see. Past seven days, stuck
+ * or permanently rejected operations expire. Transient errors keep the handle, because an
+ * unreachable server says nothing about the operation.
  */
 export class HindsightOperationTracker {
 	readonly #dir: string;
@@ -96,16 +108,25 @@ export class HindsightOperationTracker {
 		await withFileLock(this.#lock, async () => {
 			const current = await this.#read();
 			const known = new Set(current.map(entry => entry.id));
+			const recordedAt = Date.now();
 			let added = false;
 			for (const id of ids) {
 				if (known.has(id)) continue;
 				known.add(id);
-				current.push({ id });
+				current.push({ id, recordedAt });
 				added = true;
 			}
 			if (!added) return;
-			const operations =
-				current.length > MAX_TRACKED_OPERATIONS ? current.slice(current.length - MAX_TRACKED_OPERATIONS) : current;
+			let operations = current;
+			if (current.length > MAX_TRACKED_OPERATIONS) {
+				const dropped = current.length - MAX_TRACKED_OPERATIONS;
+				operations = current.slice(dropped);
+				logger.warn("Hindsight: dropped oldest tracked retain operations", {
+					bankId: this.#bankId,
+					count: dropped,
+					capacity: MAX_TRACKED_OPERATIONS,
+				});
+			}
 			await writeFileAtomically(this.#file, JSON.stringify({ version: 1, operations } satisfies OperationsRecord));
 		});
 		return true;
@@ -137,22 +158,36 @@ export class HindsightOperationTracker {
 					try {
 						return { entry, status: await this.#client.getOperation(this.#bankId, entry.id) };
 					} catch (error) {
-						return { entry, error: error instanceof Error ? error.message : String(error) };
+						return {
+							entry,
+							error: error instanceof Error ? error.message : String(error),
+							permanent: isPermanentStatusError(error),
+						};
 					}
 				}),
 			);
 			checked.push(...results);
 		}
 
+		const now = Date.now();
 		const outcomes = new Map<string, OperationOutcome>();
 		for (const result of checked) {
 			const entry = result.entry;
+			const expired = now - entry.recordedAt > OPERATION_TTL_MS;
 			if (result.error !== undefined) {
 				logger.debug("Hindsight: could not check tracked operation", {
 					operationId: entry.id,
 					error: result.error,
 				});
-				outcomes.set(entry.id, { status: "pending" });
+				outcomes.set(
+					entry.id,
+					expired && result.permanent
+						? {
+								status: "expired",
+								failureMessage: `operation status could not be confirmed within 7 days: ${result.error}`,
+							}
+						: { status: "pending" },
+				);
 				continue;
 			}
 			const status = result.status;
@@ -165,7 +200,12 @@ export class HindsightOperationTracker {
 					failureMessage: status.error_message?.trim() || fallback,
 				});
 			} else {
-				outcomes.set(entry.id, { status: "pending" });
+				outcomes.set(
+					entry.id,
+					expired
+						? { status: "expired", failureMessage: `operation was still ${status.status} after 7 days` }
+						: { status: "pending" },
+				);
 			}
 		}
 
@@ -178,7 +218,8 @@ export class HindsightOperationTracker {
 			for (const entry of current) {
 				const outcome = outcomes.get(entry.id);
 				const terminalFailure =
-					outcome !== undefined && (outcome.status === "failed" || outcome.status === "cancelled");
+					outcome !== undefined &&
+					(outcome.status === "failed" || outcome.status === "cancelled" || outcome.status === "expired");
 				if (outcome?.status === "completed" || (terminalFailure && reportFailures)) {
 					removed.add(entry.id);
 				} else {
@@ -195,13 +236,16 @@ export class HindsightOperationTracker {
 				const entry = result.entry;
 				const outcome = outcomes.get(entry.id);
 				const terminalFailure =
-					outcome !== undefined && (outcome.status === "failed" || outcome.status === "cancelled");
+					outcome !== undefined &&
+					(outcome.status === "failed" || outcome.status === "cancelled" || outcome.status === "expired");
 				if (!terminalFailure || !removed.has(entry.id)) continue;
 				failures.push({
 					operationId: entry.id,
 					errorMessage: outcome.failureMessage ?? "operation failed",
+					...(outcome.status === "expired" ? { expired: true } : {}),
 				});
 			}
+			failures.sort((a, b) => Number(a.expired ?? false) - Number(b.expired ?? false));
 			return remaining.length;
 		});
 		return { failures, pending };
@@ -229,7 +273,11 @@ export class HindsightOperationTracker {
 			if (!entry || typeof entry !== "object") continue;
 			const id = (entry as Partial<TrackedOperation>).id;
 			if (typeof id !== "string" || id.length === 0) continue;
-			operations.push({ id });
+			const recordedAt = (entry as Partial<TrackedOperation>).recordedAt;
+			operations.push({
+				id,
+				recordedAt: typeof recordedAt === "number" && Number.isFinite(recordedAt) ? recordedAt : 0,
+			});
 		}
 		return operations;
 	}

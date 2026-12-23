@@ -1,14 +1,18 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import type { OperationStatusResponse } from "@oh-my-pi/pi-coding-agent/hindsight/client";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { HindsightError, type OperationStatusResponse } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { HindsightOperationTracker } from "@oh-my-pi/pi-coding-agent/hindsight/operations";
 
 let temp: TempDir;
 
 const destinationDir = () => path.join(temp.path(), "hindsight-outbox", "destination");
 
-function operation(operationId: string, status: string, errorMessage?: string): OperationStatusResponse {
+function operation(
+	operationId: string,
+	status: OperationStatusResponse["status"],
+	errorMessage?: string,
+): OperationStatusResponse {
 	return {
 		operation_id: operationId,
 		status,
@@ -94,17 +98,17 @@ describe("Hindsight operation tracking", () => {
 		});
 	});
 
-	it("keeps an old operation after an unconfirmed check and accepts its later completion", async () => {
+	it("keeps a young operation after an unconfirmed check and accepts its later completion", async () => {
 		vi.useFakeTimers();
 		try {
-			vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+			setSystemTime(new Date("2026-01-01T00:00:00Z"));
 			let mode: "error" | "processing" | "completed" = "error";
 			const tracked = tracker(async (_bankId, operationId) => {
 				if (mode === "error") throw new Error("network down");
 				return operation(operationId, mode);
 			});
 			await tracked.record({ operation_id: "op-1" });
-			vi.setSystemTime(Date.now() + 8 * 24 * 60 * 60 * 1000);
+			setSystemTime(Date.now() + 24 * 60 * 60 * 1000);
 
 			expect(await tracked.poll()).toEqual({ failures: [], pending: 1 });
 			mode = "processing";
@@ -113,7 +117,62 @@ describe("Hindsight operation tracking", () => {
 			expect(await tracked.poll()).toEqual({ failures: [], pending: 0 });
 			expect(await tracked.hasPending()).toBe(false);
 		} finally {
+			setSystemTime();
 			vi.useRealTimers();
+		}
+	});
+
+	it("expires stuck or permanently rejected operations after the TTL and keeps transient errors", async () => {
+		vi.useFakeTimers();
+		try {
+			setSystemTime(new Date("2026-01-01T00:00:00Z"));
+			const statuses: Record<string, OperationStatusResponse> = {
+				opStuck: operation("opStuck", "processing"),
+				opFailed: operation("opFailed", "failed", "extraction failed"),
+			};
+			const tracked = tracker(async (_bankId, operationId) => {
+				if (operationId === "opNetwork") throw new Error("network down");
+				if (operationId === "opAuth") throw new HindsightError("unauthorized", 401);
+				if (operationId === "opRate") throw new HindsightError("rate limited", 429);
+				return statuses[operationId] ?? null;
+			});
+			await tracked.record({ operation_ids: ["opStuck", "opNetwork", "opAuth", "opFailed", "opRate"] });
+			setSystemTime(Date.now() + 8 * 24 * 60 * 60 * 1000);
+
+			const result = await tracked.poll();
+			expect(result.failures).toEqual([
+				{ operationId: "opFailed", errorMessage: "extraction failed" },
+				{ operationId: "opStuck", errorMessage: "operation was still processing after 7 days", expired: true },
+				{
+					operationId: "opAuth",
+					errorMessage: "operation status could not be confirmed within 7 days: unauthorized",
+					expired: true,
+				},
+			]);
+			expect(result.pending).toBe(2);
+			expect(await tracked.hasPending()).toBe(true);
+			expect((await tracked.poll()).failures).toEqual([]);
+		} finally {
+			setSystemTime();
+			vi.useRealTimers();
+		}
+	});
+
+	it("warns when dropping the oldest tracked operations past capacity", async () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			const tracked = tracker(async (_bankId, operationId) => operation(operationId, "pending"));
+			const ids = Array.from({ length: 501 }, (_, index) => `op-${index}`);
+			await tracked.record({ operation_ids: ids });
+
+			expect(warn).toHaveBeenCalledWith("Hindsight: dropped oldest tracked retain operations", {
+				bankId: "bank",
+				count: 1,
+				capacity: 500,
+			});
+			expect(await tracked.poll()).toMatchObject({ pending: 500 });
+		} finally {
+			warn.mockRestore();
 		}
 	});
 

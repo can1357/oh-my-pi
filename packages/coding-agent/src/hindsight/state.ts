@@ -40,7 +40,7 @@ const RETAIN_FLUSH_BATCH_SIZE = 16;
 const RETAIN_FLUSH_INTERVAL_MS = 5_000;
 const RETAIN_RETRY_MAX_MS = 30 * 60 * 1000;
 const OPERATION_POLL_INITIAL_MS = 1_000;
-const OPERATION_POLL_MAX_MS = 30_000;
+const OPERATION_POLL_MAX_MS = 30 * 60 * 1000;
 const MENTAL_MODEL_LOAD_TIMED_OUT = Symbol("mental-model-load-timed-out");
 
 /**
@@ -211,7 +211,7 @@ export class HindsightRetainQueue {
 
 	/** Schedules checks for async retains persisted by an earlier session or a subagent alias. */
 	resumeOperationTracking(): void {
-		if (this.#closed || this.#state.aliasOf) return;
+		if (this.#closed || this.#state.aliasOf || this.#operationTimer || this.#operationPolling) return;
 		this.#scheduleOperationPoll(OPERATION_POLL_INITIAL_MS);
 	}
 
@@ -254,17 +254,28 @@ export class HindsightRetainQueue {
 		let pending = false;
 		try {
 			const result = await this.#getOperationTracker().poll({ reportFailures: () => !this.#closed });
-			const [first, ...rest] = result.failures;
-			if (first) {
-				const prefix =
-					rest.length === 0
-						? "Hindsight memory retention failed"
-						: `Hindsight memory retention failed for ${result.failures.length} operations`;
-				this.#state.session.emitNotice(
-					"warning",
-					`${prefix}: ${memoryNoticeErrorText(first.errorMessage)}`,
-					HINDSIGHT_NOTICE_SOURCE,
-				);
+			const failed = result.failures.filter(failure => !failure.expired);
+			const expired = result.failures.filter(failure => failure.expired);
+			const shown = failed[0] ?? expired[0];
+			if (shown) {
+				const operationId = memoryNoticeErrorText(shown.operationId);
+				const errorText = memoryNoticeErrorText(shown.errorMessage);
+				let message: string;
+				if (failed.length > 0) {
+					const prefix =
+						failed.length === 1
+							? `Hindsight memory retention failed for operation ${operationId}`
+							: `Hindsight memory retention failed for ${failed.length} operations (first ${operationId})`;
+					const more = expired.length > 0 ? ` (${expired.length} more could not be confirmed)` : "";
+					message = `${prefix}: ${errorText}${more}`;
+				} else {
+					const prefix =
+						expired.length === 1
+							? `Hindsight memory retention status could not be confirmed for operation ${operationId}`
+							: `Hindsight memory retention status could not be confirmed for ${expired.length} operations (first ${operationId})`;
+					message = `${prefix}: ${errorText}`;
+				}
+				this.#state.session.emitNotice("warning", message, HINDSIGHT_NOTICE_SOURCE);
 				logger.warn("Hindsight: memory retention operations failed", {
 					bankId: this.#state.bankId,
 					operations: result.failures.map(failure => ({
