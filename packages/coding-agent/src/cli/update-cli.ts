@@ -279,7 +279,7 @@ async function getMiseBinDirs(tool: string): Promise<string[]> {
  * `undefined` when mise does not own it. omp can be configured under any tool
  * name (the `oh-my-pi` registry shorthand, `github:`, `npm:`, an alias), so the
  * name comes from mise rather than a fixed list. A shim for an omp that no mise
- * tool provides is not owned either: it runs the next `omp` on PATH.
+ * install provides is not owned either: it runs the next `omp` on PATH.
  */
 async function getMiseTool(ompPath: string): Promise<string | undefined> {
 	if (!$which("mise")) return undefined;
@@ -289,8 +289,7 @@ async function getMiseTool(ompPath: string): Promise<string | undefined> {
 	const active = which.exitCode === 0 ? which.text().trim() : "";
 	if (isShim) {
 		if (active) return active;
-		// A managed but inactive tool, or any other mise failure, stays on mise.
-		return which.stderr.toString().includes("is not a mise bin") ? undefined : MISE_TOOL;
+		return (await isOmpInstalledByMise()) ? MISE_TOOL : undefined;
 	}
 	// With several tools providing omp, PATH can select a different install than `mise which`.
 	for (const tool of new Set([active, MISE_SHORTHAND, MISE_TOOL])) {
@@ -299,6 +298,31 @@ async function getMiseTool(ompPath: string): Promise<string | undefined> {
 		if (dirs.some(dir => isPathInDirectory(ompPath, dir))) return tool;
 	}
 	return undefined;
+}
+
+/**
+ * Whether any mise install holds an `omp`. `mise which` cannot tell: it calls omp
+ * a mise bin that is not active whenever the shim file exists, even a leftover one.
+ */
+async function isOmpInstalledByMise(): Promise<boolean> {
+	const installs = getMiseInstallsDir(getMiseDataDir());
+	for (const tool of await listDir(installs)) {
+		for (const version of await listDir(path.join(installs, tool))) {
+			const dir = path.join(installs, tool, version);
+			const searchPath = [dir, path.join(dir, "bin")].join(path.delimiter);
+			if ($which(APP_NAME, { PATH: searchPath, cache: WhichCachePolicy.Bypass })) return true;
+		}
+	}
+	return false;
+}
+
+/** Entry names in `dir`; none when it is missing or not a directory. */
+async function listDir(dir: string): Promise<string[]> {
+	try {
+		return await fs.promises.readdir(dir);
+	} catch {
+		return [];
+	}
 }
 
 function isMiseShim(filePath: string): boolean {

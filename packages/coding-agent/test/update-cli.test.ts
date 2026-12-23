@@ -1197,11 +1197,14 @@ describe("update-cli mise shim on PATH", () => {
 
 	/**
 	 * A mise shim for `omp` first on PATH, a Homebrew `omp` after it. The fake mise
-	 * answers `which omp --plugin` with `whichError`; run through the shim it execs
-	 * the Homebrew omp, or mise's own once `mise upgrade` has installed one.
+	 * answers `which omp --plugin` as real mise does whenever the shim file exists,
+	 * whether or not a tool provides omp; run through the shim it execs the Homebrew
+	 * omp, or mise's own once `mise upgrade` has installed one. `installed` is the
+	 * one file mise has installed, relative to its installs directory.
 	 */
-	async function updateThroughShim(whichError: string) {
+	async function updateThroughShim(installed: string) {
 		const root = await makeTempDir();
+		await writeScript(path.join(root, "mise-data", "installs", installed), "echo installed");
 		const shims = path.join(root, "mise-data", "shims");
 		const brewBin = path.join(root, "brew", "bin");
 		const keg = path.join(root, "brew", "Cellar", "omp", "1.0.0");
@@ -1218,7 +1221,9 @@ describe("update-cli mise shim on PATH", () => {
 fi
 echo "$*" >> "${miseCalls}"
 case "$*" in
-	"which omp --plugin") echo '${whichError}' >&2; exit 1 ;;
+	"which omp --plugin")
+		echo 'mise ERROR omp is a mise bin however it is not currently active. Use \`mise use\` to activate it in this directory.' >&2
+		exit 1 ;;
 	"upgrade --help") echo --before ;;
 	"upgrade github:can1357/oh-my-pi --bump --before 0s")
 		printf '#!/bin/sh\\necho omp/999.0.0\\n' > "${miseOmp}"
@@ -1266,7 +1271,7 @@ esac`,
 	it.skipIf(process.platform === "win32")(
 		"updates through Homebrew when mise has no omp and its leftover shim forwards there (#23828)",
 		async () => {
-			const run = await updateThroughShim("mise ERROR omp is not a mise bin. Perhaps you need to install it first.");
+			const run = await updateThroughShim("node/1.0.0/bin/node");
 
 			expect(run.outcome).toEqual({ kind: "installed", version: "999.0.0" });
 			expect(run.brew).toContain("upgrade can1357/tap/omp");
@@ -1276,9 +1281,7 @@ esac`,
 	);
 
 	it.skipIf(process.platform === "win32")("stays on mise for a managed omp that is inactive here", async () => {
-		const run = await updateThroughShim(
-			"mise ERROR omp is a mise bin however it is not currently active. Use `mise use` to activate it in this directory.",
-		);
+		const run = await updateThroughShim("oh-my-pi/1.0.0/bin/omp");
 
 		expect(run.outcome).toEqual({ kind: "installed", version: "999.0.0" });
 		expect(run.mise).toContain("upgrade github:can1357/oh-my-pi --bump --before 0s");
