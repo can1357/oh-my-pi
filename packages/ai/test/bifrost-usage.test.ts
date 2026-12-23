@@ -148,6 +148,29 @@ describe("bifrostUsageProvider", () => {
 		expect((await probe({ [QUOTA]: quota({}) })).report?.limits).toEqual([]);
 		await expect(probe({ [QUOTA]: new Response(null, { status: 401 }) })).rejects.toBeInstanceOf(ProviderHttpError);
 	});
+
+	it("resets a monthly budget opened mid-month after 30 days, not a calendar month", async () => {
+		const budgets = [budget("monthly", 5, 5, { last_reset: "2030-01-15T10:00:00Z" })];
+		const { report } = await probe({ [QUOTA]: quota({ budgets }) });
+		expect(report?.limits[0]?.window?.resetsAt).toBe(Date.UTC(2030, 1, 14, 10));
+	});
+
+	it("keeps a spent monthly budget until its rolling 30-day window ends, and no longer", async () => {
+		const now = vi.spyOn(Date, "now");
+		const spentAt = async (nowMs: number) => {
+			now.mockReturnValue(nowMs);
+			const budgets = [budget("monthly", 5, 5, { last_reset: "2027-02-01T00:00:00Z" })];
+			const { report } = await probe({ [QUOTA]: quota({ budgets }) });
+			return report?.limits.map(limit => [limit.status, limit.window?.resetsAt]);
+		};
+		try {
+			// The calendar month is over; a key that is not calendar-aligned still enforces the budget.
+			expect(await spentAt(Date.UTC(2027, 2, 1, 12))).toEqual([["exhausted", Date.UTC(2027, 2, 3)]]);
+			expect(await spentAt(Date.UTC(2027, 2, 3, 1))).toEqual([]);
+		} finally {
+			now.mockRestore();
+		}
+	});
 });
 
 function memoryStore(): AuthCredentialStore {

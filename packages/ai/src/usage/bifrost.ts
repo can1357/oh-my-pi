@@ -22,13 +22,23 @@ const QUOTA_PATH = "/api/governance/virtual-keys/quota";
 /** Bifrost reset durations: `30s`, `5m`, `1h`, `1d`, `1w`, `1M`, `1Q`, `1Y`. */
 const DURATION = /^(\d+)(s|m|h|d|w|M|Q|Y)$/;
 const FIXED_UNIT_MS: Record<string, number> = { s: 1000, m: 60_000, h: HOUR_MS, d: DAY_MS, w: 7 * DAY_MS };
-const CALENDAR_UNIT_MONTHS: Record<string, number> = { M: 1, Q: 3, Y: 12 };
+/** Units a calendar-aligned owner resets on calendar boundaries; every other owner counts them as fixed days. */
+const CALENDAR_UNITS: Record<string, { months: number; days: number }> = {
+	M: { months: 1, days: 30 },
+	Q: { months: 3, days: 90 },
+	Y: { months: 12, days: 365 },
+};
 
 function finite(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-/** The window a budget or rate-limit dimension resets on, anchored at its last reset. */
+/**
+ * The window a budget or rate-limit dimension resets on, anchored at its last
+ * reset. Quota rows do not say whether their owner is calendar-aligned, so a
+ * single-unit window, the only kind that can be, is held until both the
+ * calendar and the fixed-day window have ended.
+ */
 function resetWindow(duration: unknown, lastReset: unknown): UsageWindow | undefined {
 	if (typeof duration !== "string") return undefined;
 	const match = DURATION.exec(duration);
@@ -42,9 +52,12 @@ function resetWindow(duration: unknown, lastReset: unknown): UsageWindow | undef
 		if (fixedMs !== undefined) {
 			resetsAt = anchor + count * fixedMs;
 		} else {
-			const next = new Date(anchor);
-			next.setUTCMonth(next.getUTCMonth() + count * CALENDAR_UNIT_MONTHS[unit]);
-			resetsAt = next.getTime();
+			const { months, days } = CALENDAR_UNITS[unit];
+			resetsAt = anchor + count * days * DAY_MS;
+			if (count === 1) {
+				const opened = new Date(anchor);
+				resetsAt = Math.max(resetsAt, Date.UTC(opened.getUTCFullYear(), opened.getUTCMonth() + months, 1));
+			}
 		}
 	}
 	return {
