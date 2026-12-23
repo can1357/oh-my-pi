@@ -1114,23 +1114,25 @@ export function transformMessages<TApi extends Api>(
 	const latestSurvivingAssistantIndex = getLatestSurvivingAssistantIndex(messages, model, declaredToolNames);
 	const invalidBoundThinkingAssistantIndexes = new Set<number>();
 	if (model.thinking?.prefixBinding) {
-		let latestRewriteAt: number | undefined;
+		let latestRewriteAt = Number.NEGATIVE_INFINITY;
 		for (let index = 0; index < messages.length; index++) {
 			const message = messages[index]!;
-			if (message.role === "user" && message.historyRewriteAt !== undefined) {
-				latestRewriteAt =
-					latestRewriteAt === undefined
-						? message.historyRewriteAt
-						: Math.max(latestRewriteAt, message.historyRewriteAt);
-			} else if (message.role === "toolResult" && message.prunedAt !== undefined) {
-				latestRewriteAt =
-					latestRewriteAt === undefined ? message.prunedAt : Math.max(latestRewriteAt, message.prunedAt);
-			} else if (
-				message.role === "assistant" &&
-				latestRewriteAt !== undefined &&
-				message.timestamp <= latestRewriteAt
-			) {
+			// A shake can rewrite an assistant's text or tool calls without changing
+			// the prefix of the thinking that leads that same turn.
+			if (message.role === "assistant" && message.timestamp <= latestRewriteAt) {
 				invalidBoundThinkingAssistantIndexes.add(index);
+			}
+			if (message.role === "user" && message.historyRewriteAt !== undefined) {
+				latestRewriteAt = Math.max(latestRewriteAt, message.historyRewriteAt);
+			} else if (message.role === "toolResult") {
+				latestRewriteAt = Math.max(
+					latestRewriteAt,
+					message.prunedAt ?? -Infinity,
+					message.compactedAt ?? -Infinity,
+				);
+			}
+			if (message.shakeRewriteAt !== undefined) {
+				latestRewriteAt = Math.max(latestRewriteAt, message.shakeRewriteAt);
 			}
 		}
 	}
@@ -1363,9 +1365,12 @@ export function transformMessages<TApi extends Api>(
 						if (staleSignature && signingAnthropicInvolved && sanitized.thinkingSignature) {
 							sanitized = { ...sanitized, thinkingSignature: undefined };
 						}
-						// Drop blocks with neither a signature anchor nor any text —
-						// nothing for the next turn to replay.
-						if (!sanitized.thinkingSignature && (!sanitized.thinking || sanitized.thinking.trim() === "")) {
+						// Drop blocks with neither a signature anchor nor any reasoning
+						// text (titles only describe it) — nothing for the next turn to replay.
+						if (
+							!sanitized.thinkingSignature &&
+							(sanitized.titles || !sanitized.thinking || sanitized.thinking.trim() === "")
+						) {
 							return [];
 						}
 						// Same-model Anthropic replay to a signature-enforcing endpoint
@@ -1397,9 +1402,9 @@ export function transformMessages<TApi extends Api>(
 					// (the encoder needs them for native replay; an OpenAI encrypted
 					// reasoning blob has empty text but a load-bearing signature).
 					if (isSameModel && sanitized.thinkingSignature) return sanitized;
-					// Nothing left for the next turn to replay: drop empty/no-anchor
-					// thinking blocks before the cross-model paths.
-					if (!sanitized.thinking || sanitized.thinking.trim() === "") return [];
+					// Nothing left for the next turn to replay: drop empty, title-only
+					// and no-anchor thinking blocks before the cross-model paths.
+					if (sanitized.titles || !sanitized.thinking || sanitized.thinking.trim() === "") return [];
 					if (isSameModel) return sanitized;
 					// Claude's reasoning from a non-Anthropic wire (e.g. `cursor-agent` or
 					// Bedrock Converse) carries no signature an Anthropic-messages or

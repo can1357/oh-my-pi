@@ -1155,6 +1155,7 @@ describe("native pacing and transport", () => {
 					<col key="reply" onSelect={href => picked.push(href)} onAction={act => acts.push(act)}>
 						<md key="text" text="[grow this](cc-stretch:open/1/0/2)" />
 						<md key="thought" text="[aside](cc-stretch:open/1/0/3)" links={[]} />
+						<md key="narrow" text="[aside](cc-stretch:open/1/0/4)" links={["cc-stretch", "unrouted"]} />
 						<button key="b" text="Link" />
 					</col>
 				),
@@ -1164,6 +1165,8 @@ describe("native pacing and transport", () => {
 			h.run(() => setLinkSchemes(["cc-stretch"]));
 			expect(h.doc().nodes.get("main/reply/text")?.p.links).toEqual(["cc-stretch"]);
 			expect(h.doc().nodes.get("main/reply/thought")?.p.links).toEqual([]);
+			// A node's own `links` narrow the routed set: a scheme nobody routes is never claimed.
+			expect(h.doc().nodes.get("main/reply/narrow")?.p.links).toEqual(["cc-stretch"]);
 			h.fire({ ev: "action", sf: "s:t", id: "main/reply/text", act: "link", value: "cc-stretch:open/1/0/2" });
 			expect(picked).toEqual(["cc-stretch:open/1/0/2"]);
 			// Another node's own `link` action stays an action.

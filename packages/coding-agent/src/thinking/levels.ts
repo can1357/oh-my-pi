@@ -143,8 +143,15 @@ export function takesPerMessageEffort(model: Model): boolean {
 	);
 }
 
+/** Whether `model` can run with thinking off; the others think at their lowest effort instead. */
+export function canTurnThinkingOff(model: Model | undefined): boolean {
+	const thinking = model?.thinking;
+	return !thinking?.requiresEffort || thinking.suppressWhenOff === true;
+}
+
 /**
- * Resolves a selector against the current model while preserving explicit "off".
+ * Resolves a selector against the current model while preserving explicit "off",
+ * which becomes the lowest effort on a model that cannot turn thinking off.
  */
 export function resolveThinkingLevelForModel(
 	model: Model | undefined,
@@ -154,7 +161,8 @@ export function resolveThinkingLevelForModel(
 		return undefined;
 	}
 	if (level === ThinkingLevel.Off) {
-		return ThinkingLevel.Off;
+		if (!model || canTurnThinkingOff(model)) return ThinkingLevel.Off;
+		return getSupportedEfforts(model)[0] ?? ThinkingLevel.Off;
 	}
 	return clampThinkingLevelForModel(model, level);
 }

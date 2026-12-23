@@ -344,6 +344,54 @@ describe("sheets Tern draws", () => {
 		closed();
 	});
 
+	it("updates the native pause sheet when outstanding work changes, settles, and resumes waiting", async () => {
+		await using ui = await nativeShell(mode.shell);
+		const work = signal({ unsettledTurns: 2, unfinishedJobs: 1 });
+		const resumed = Promise.withResolvers<void>();
+		let done: Promise<void> | undefined;
+		const closed = await overDraft(ui, () => {
+			done = presentFullscreen(mode.shell, () => ({
+				view: () =>
+					PauseScreen({
+						since: () => 0,
+						work,
+						onResume: () => resumed.resolve(),
+					}),
+				sheet: PAUSE_SHEET,
+				done: resumed.promise,
+			}));
+		});
+
+		expect(ui.node("text", "settlement").p.spans).toEqual([
+			{ s: "warning", t: "Pausing — waiting for work to settle" },
+		]);
+		expect(ui.node("text", "unsettled-turns").p.spans).toEqual([{ s: "muted", t: "Unsettled turns: 2" }]);
+		expect(ui.node("text", "unfinished-jobs").p.spans).toEqual([{ s: "muted", t: "Unfinished jobs: 1" }]);
+
+		work.set({ unsettledTurns: 1, unfinishedJobs: 0 });
+		expect(ui.node("text", "settlement").p.spans).toEqual([
+			{ s: "warning", t: "Pausing — waiting for work to settle" },
+		]);
+		expect(ui.node("text", "unsettled-turns").p.spans).toEqual([{ s: "muted", t: "Unsettled turns: 1" }]);
+		expect(ui.node("text", "unfinished-jobs").p.spans).toEqual([{ s: "muted", t: "Unfinished jobs: 0" }]);
+
+		work.set({ unsettledTurns: 0, unfinishedJobs: 0 });
+		expect(ui.node("text", "settlement").p.spans).toEqual([{ s: "success", t: "Paused — ready to suspend" }]);
+		expect(() => ui.node("text", "unsettled-turns")).toThrow();
+		expect(() => ui.node("text", "unfinished-jobs")).toThrow();
+
+		work.set({ unsettledTurns: 1, unfinishedJobs: 0 });
+		expect(ui.node("text", "settlement").p.spans).toEqual([
+			{ s: "warning", t: "Pausing — waiting for work to settle" },
+		]);
+		expect(ui.node("text", "unsettled-turns").p.spans).toEqual([{ s: "muted", t: "Unsettled turns: 1" }]);
+		expect(ui.node("text", "unfinished-jobs").p.spans).toEqual([{ s: "muted", t: "Unfinished jobs: 0" }]);
+
+		ui.type(ENTER);
+		await done;
+		closed();
+	});
+
 	it("gives an extension overlay a modal bottom sheet and its view the keys", async () => {
 		await using ui = await nativeShell(mode.shell);
 		const keys: string[] = [];
@@ -382,7 +430,7 @@ describe("sheets Tern draws", () => {
 		expect(mode.shell.overlays.open()).toBe(false);
 	});
 
-	it("mounts the interactive console as the full Console sheet and forwards keys to the program", async () => {
+	it("floats the interactive console at the pane's top and forwards keys to the program", async () => {
 		await using ui = await nativeShell(mode.shell);
 		const input: string[] = [];
 		const kill = vi.fn();
@@ -401,9 +449,11 @@ describe("sheets Tern draws", () => {
 			}));
 		});
 
-		expectLayout(ui, "console", "full", "bottom", "Console");
-		// The screen is fixed to the PTY grid, which leaves the sheet's padding free.
-		expect(ui.node("ansi").p.cols).toBe(mode.shell.size().columns - 8);
+		// Modal: nothing under the card may take the program's keys.
+		expect(sheetOf(ui).props).toMatchObject({ role: "omp.overlay.console", anchor: "top", modal: true });
+		// The card is as wide as the PTY grid, which leaves its margins free.
+		const cols = Math.min(100, mode.shell.size().columns - 8);
+		expect(ui.node("ansi").p).toMatchObject({ cols, min: { w: `${cols}ch` } });
 		expect(ui.node("button", "kill").p).toMatchObject({ title: "Force kill  esc", actions: { click: "kill" } });
 
 		ui.type("y");

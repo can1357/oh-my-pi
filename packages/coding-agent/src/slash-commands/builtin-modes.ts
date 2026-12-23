@@ -4,6 +4,7 @@ import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
+import { hasKnownNativeToolCalls } from "@oh-my-pi/pi-catalog/compat/native-tool-calls";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import {
@@ -45,7 +46,13 @@ import { parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
 import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./builtin-completions";
-import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
+import type {
+	GoalCommandResult,
+	SlashCommandResult,
+	SlashCommandRuntime,
+	SlashCommandSpec,
+	TuiSlashCommandRuntime,
+} from "./types";
 import { cfgComputerEnabled, cfgRatchetEnabled } from "../tools/settings";
 import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
 import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings";
@@ -82,7 +89,7 @@ type ModelSwitch = ResolveCliModelResult & { speed?: ModelSpeed };
 
 /** Resolve a `/model` / `/switch` selector, splitting a `:<speed>` suffix off it as `--model` does (`opus:high:fast`). */
 function resolveModelSwitch(selector: string, session: AgentSession, settings: Settings): ModelSwitch {
-	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), session.modelRegistry.getAll());
+	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), () => session.modelRegistry.getAll());
 	return { ...resolveSessionModelSelector(base, session, settings), speed };
 }
 
@@ -353,6 +360,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Toggle plan mode (agent plans before executing)",
 		inlineHint: "[prompt]",
 		acpInputHint: "[on|off|prompt]",
+		hostFeature: "plan",
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgPlanEnabled.get(runtime.ctx.settings)) return "Plan: disabled in settings";
@@ -446,6 +454,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 		inlineHint: "[objective]",
 		allowArgs: true,
+		hostFeature: "goal",
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
 			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
@@ -453,6 +462,18 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (runtime.ctx.preciseModeEnabled) return "Goal: blocked by precise mode";
 			const state = runtime.ctx.session.getGoalModeState();
 			return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
+		},
+		// Hosts with a goal controller (RPC) own the goal; the handler reports and forwards the first turn's prompt.
+		handle: async (command, runtime) => {
+			if (!runtime.runGoalCommand) return usage("Goal mode is not available in this mode.", runtime);
+			let result: GoalCommandResult;
+			try {
+				result = await runtime.runGoalCommand(command.args);
+			} catch (error) {
+				return usage(errorMessage(error), runtime);
+			}
+			if (result.message) await runtime.output(result.message);
+			if (result.prompt) return { prompt: result.prompt };
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGoalModeCommand(prompt, input)),
 	},
@@ -462,6 +483,16 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Have the agent interview you in chat, then set up goal mode",
 		inlineHint: "[rough objective]",
 		allowArgs: true,
+		hostFeature: "goal",
+		// The host exposes the goal tool; the kickoff then runs as the prompt, as `/ratchet` does.
+		handle: async (command, runtime) => {
+			if (!runtime.startGuidedGoal) return usage("Goal mode is not available in this mode.", runtime);
+			try {
+				return { prompt: await runtime.startGuidedGoal(command.args) };
+			} catch (error) {
+				return usage(errorMessage(error), runtime);
+			}
+		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGuidedGoalCommand(prompt, input)),
 	},
 	{
@@ -470,7 +501,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		get description() {
 			return `Toggle loop mode. While enabled, the next prompt you send re-submits after every yield. Bound it with a count/duration, or gate it with \`--until '<cmd>'\` / \`--while '<cmd>'\` — the command's exit status decides whether the next iteration runs. ${formatKeyHint("escape")} suspends the ongoing loop. While a loop runs, typed messages steer it once; /loop <prompt> replaces its prompt and a bare /loop disables it.`;
 		},
+		acpDescription:
+			"Toggle loop mode: re-send the next prompt after every yield, bounded by a count or duration or gated by a --while/--until command. Abort pauses the loop; /loop off ends it.",
 		inlineHint: "[count|duration] [--while|--until '<cmd>'] [prompt]",
+		acpInputHint: "[off] [count|duration] [--while|--until '<cmd>'] [prompt]",
+		hostFeature: "loop",
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!runtime.ctx.loopModeEnabled) return "Loop: off";
@@ -482,6 +517,14 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (bounds.length > 0) return `Loop: on (${bounds.join(", ")})`;
 			if (runtime.ctx.loopPrompt) return "Loop: on (repeating prompt)";
 			return "Loop: on (waiting for next prompt)";
+		},
+		// Hosts that run loops (RPC) own their state; the handler only reports and forwards the first prompt.
+		handle: async (command, runtime) => {
+			if (!runtime.runLoopCommand) return usage("Loop mode is not available in this mode.", runtime);
+			const result = runtime.runLoopCommand(command.args);
+			if ("error" in result) return usage(result.error, runtime);
+			if (result.message) await runtime.output(result.message);
+			if (result.prompt) return { prompt: result.prompt };
 		},
 		handleTui: async (command, runtime) => {
 			const prompt = await runtime.ctx.handleLoopCommand(command.args);
@@ -621,6 +664,34 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 	},
 	{
+		name: "text-tools",
+		inline: true,
+		icon: "compass",
+		description: "Dangerously allow the current model to call tools by writing them as text (saved per model)",
+		acpDescription: "Allow tool calls written as text (dangerous)",
+		acpInputHint: "[on|off|reset|status]",
+		subcommands: subcommands({
+			on: inlineChoice("Dangerous: run calls this model writes as text, injected ones included"),
+			off: inlineChoice("Refuse them without notices"),
+			reset: inlineChoice("Forget what is saved for this model"),
+			status: inlineChoice("Show whether they run"),
+		}),
+		allowArgs: true,
+		...replyHandlers("Usage: /text-tools [on|off|reset|status]", async (args, session) => {
+			const arg = args.trim().toLowerCase();
+			const model = session.model;
+			if (!model) return { error: "No model selected." };
+			const consent = session.textToolCallConsent;
+			if (arg === "on" && hasKnownNativeToolCalls(model)) return { error: consent.status(model) };
+			if (arg === "on" || arg === "off" || arg === "reset") {
+				consent.set(model, arg === "reset" ? undefined : arg === "on");
+				// An in-band dialect carries the tools in the prompt.
+				if (session.agent.configuredDialect(model) !== undefined) await session.forceHeadFold();
+			} else if (arg && arg !== "status") return undefined;
+			return { result: consent.status(model) };
+		}),
+	},
+	{
 		name: "extended-context",
 		inline: true,
 		icon: "expand",
@@ -700,6 +771,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "prewalk",
 		description: "Arm, restart, or cancel a one-shot model handoff",
 		allowArgs: true,
+		allowFileArgs: false,
 		acpDescription: "Arm, restart, or cancel prewalk",
 		acpInputHint: "[into] | restart [from] [into] | off",
 		subcommands: subcommands({

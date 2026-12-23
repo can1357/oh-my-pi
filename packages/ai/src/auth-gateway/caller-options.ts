@@ -31,6 +31,7 @@ const OPTION_TIERS = {
 	hideThinkingSummary: "client",
 	reasoningSummary: "client",
 	thinkingProgressUpdates: "client",
+	thinkingTitles: "client",
 	thinkingBudgets: "client",
 	toolChoice: "client",
 	taskBudget: "client",
@@ -39,6 +40,8 @@ const OPTION_TIERS = {
 	anthropicCompaction: "client",
 	anthropicPrefixMismatchBehavior: "client",
 	sessionId: "client",
+	// Local host-lifecycle hint: never accepted from the wire.
+	oneOff: "server",
 	promptCacheKey: "client",
 	promptCache: "client",
 	statefulResponses: "client",
@@ -90,6 +93,7 @@ const OPTION_TIERS = {
 	providerRetryWait: "server",
 	onDiscardedAttempt: "server",
 	parentSessionId: "server",
+	cursorRole: "server",
 	parentProviderSessionState: "server",
 	forkEffortControls: "server",
 	minimizeEffort: "server",
@@ -117,6 +121,7 @@ const OPTION_TIERS = {
 	dumpRefusals: "server",
 	// Lets text the model writes run as a tool call: the host's decision, never a caller's.
 	textToolCalls: "server",
+	textCallLacksIntent: "server",
 } as const satisfies Record<keyof SimpleStreamOptions, OptionTier>;
 
 const TIERED_KEYS = Object.entries(OPTION_TIERS) as [keyof SimpleStreamOptions, OptionTier][];
