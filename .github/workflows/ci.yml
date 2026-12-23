@@ -585,6 +585,19 @@ jobs:
                  !bazel-bin/natives-linux-x64/*.node
               if-no-files-found: error
               retention-days: 1
+         - name: Build Windows desktop helper
+           run: |
+              set -eo pipefail
+              if [ "$(ulimit -Sn)" != unlimited ] && [ "$(ulimit -Sn)" -lt 65536 ]; then ulimit -Sn 65536 || true; fi
+              bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build //:omp-desktop-helper-win32-x64 2>&1 | tee -a "$RUNNER_TEMP/bazel-build.log"
+              cp -L bazel-bin/omp-desktop-helper-win32-x64/omp-desktop-helper-win32-x64.exe "$RUNNER_TEMP/omp-desktop-helper-win32-x64.exe"
+         - name: Upload Windows desktop helper
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: omp-desktop-helper-win32-x64
+              path: ${{ runner.temp }}/omp-desktop-helper-win32-x64.exe
+              if-no-files-found: error
+              retention-days: 1
 
    test_coding_agent_native:
       name: "Test coding-agent native/unit (TS) ${{ matrix.shard }}"
@@ -920,11 +933,25 @@ jobs:
               APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
               APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
            run: bash scripts/ci-macos-sign.sh "${{ matrix.binary_path }}"
+         - name: Stage Windows desktop helper
+           if: matrix.target_id == 'win32-x64'
+           uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+           with:
+              name: omp-desktop-helper-win32-x64
+              path: packages/coding-agent/binaries
          - name: Upload release binary artifact
            uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
            with:
               name: omp-binary-${{ matrix.target_id }}
               path: ${{ matrix.binary_path }}
+         - name: Upload Windows desktop helper artifact
+           if: matrix.target_id == 'win32-x64'
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: omp-desktop-helper-release
+              path: packages/coding-agent/binaries/omp-desktop-helper-win32-x64.exe
+              if-no-files-found: error
+              retention-days: 1
          # Every leg generates the viewer from the same commit and pins it into
          # its binary; bundling is deterministic, so all legs pin identical bytes.
          # Publish this leg's exact bytes and manifest rather than rebuilding them.
@@ -1290,6 +1317,11 @@ jobs:
               pattern: omp-binary-*
               path: packages/coding-agent/binaries
               merge-multiple: true
+         - name: Download Windows desktop helper
+           uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+           with:
+              name: omp-desktop-helper-release
+              path: packages/coding-agent/binaries
          - run: bun install --frozen-lockfile
          - name: Build browser relay artifacts
            run: bun run --cwd packages/browser-relay build
@@ -1367,7 +1399,19 @@ jobs:
          # Dependency-free script (bun APIs + curl), so no `bun install`. It signs
          # the manifest updaters trust, whatever the signing mode, before uploading.
          - name: Publish to build.stencil.so
-           run: bun scripts/ci-build-upload.ts "${{ needs.release_metadata.outputs.release-tag }}" packages/coding-agent/binaries/omp-*
+           run: |
+              # Only the eight omp-* CLI binaries go to the build service; the
+              # desktop helper beside them is a GitHub release asset only (it has
+              # no build-service target in scripts/ci-build-upload.ts ASSETS).
+              bun scripts/ci-build-upload.ts "${{ needs.release_metadata.outputs.release-tag }}" \
+                packages/coding-agent/binaries/omp-darwin-arm64 \
+                packages/coding-agent/binaries/omp-darwin-x64 \
+                packages/coding-agent/binaries/omp-linux-arm64 \
+                packages/coding-agent/binaries/omp-linux-musl-arm64 \
+                packages/coding-agent/binaries/omp-linux-musl-x64 \
+                packages/coding-agent/binaries/omp-linux-x64 \
+                packages/coding-agent/binaries/omp-windows-arm64.exe \
+                packages/coding-agent/binaries/omp-windows-x64.exe
 
    release_npm:
       name: Publish to npm

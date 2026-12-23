@@ -5,6 +5,8 @@ use napi_derive::napi;
 /// screenshot pixels.
 #[napi(object)]
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct DesktopDisplay {
 	pub id:           String,
 	pub name:         String,
@@ -23,6 +25,8 @@ pub struct DesktopDisplay {
 /// One capturable top-level window in global logical desktop coordinates.
 #[napi(object)]
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct DesktopWindow {
 	/// Backend-defined opaque window id, valid as a capture target while the
 	/// window lives. Numeric on X11/Win32/macOS; a composite AT-SPI string on
@@ -44,6 +48,8 @@ pub struct DesktopWindow {
 }
 
 #[napi(object)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct DesktopCapture {
 	/// Opaque session-local ID of a usable, target-bound full observation. Zooms
 	/// inherit the full frame's ID.
@@ -60,6 +66,7 @@ pub struct DesktopCapture {
 	/// Whether a window capture isolated its source rather than cropping a
 	/// shared display.
 	pub window_isolated:   Option<bool>,
+	#[cfg_attr(feature = "desktop-helper", serde(skip))]
 	pub data:              Uint8Array,
 	pub width:             u32,
 	pub height:            u32,
@@ -90,6 +97,8 @@ pub struct DesktopCapture {
 
 #[napi(object)]
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct DesktopCapabilities {
 	pub backend: String,
 	pub display_server: Option<String>,
@@ -161,8 +170,11 @@ impl DesktopCapabilities {
 /// macOS detects both; Windows detects lock state; Linux reports both false.
 #[napi(object, js_name = "DesktopScreenState")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct ScreenState {
 	#[napi(js_name = "screenLocked")]
+	#[cfg_attr(feature = "desktop-helper", serde(rename = "screenLocked"))]
 	pub locked:         bool,
 	pub display_asleep: bool,
 }
@@ -182,6 +194,8 @@ impl ScreenState {
 
 #[napi(object)]
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Deserialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct DesktopSessionOptions {
 	pub display:         Option<String>,
 	/// Sessions created with the same key share one physical-Escape stop
@@ -197,6 +211,8 @@ pub struct DesktopSessionOptions {
 
 #[napi(object)]
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Deserialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct CaptureCaps {
 	pub max_width:  Option<u32>,
 	pub max_height: Option<u32>,
@@ -205,6 +221,8 @@ pub struct CaptureCaps {
 /// Rectangle in pixels of the most recent full screenshot of the same target.
 #[napi(object)]
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct CaptureRegion {
 	pub x:      f64,
 	pub y:      f64,
@@ -214,6 +232,8 @@ pub struct CaptureRegion {
 
 #[napi(object)]
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Deserialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct PointerOptions {
 	pub button:       Option<String>,
 	pub count:        Option<u32>,
@@ -241,6 +261,8 @@ pub struct PointerOptions {
 
 #[napi(object)]
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Deserialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct HoldOptions {
 	/// Duration in seconds, from zero through 100.
 	pub duration:     f64,
@@ -263,6 +285,8 @@ pub struct HoldOptions {
 /// background delivery resolve to `null`.
 #[napi(object)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct DesktopFocusReturn {
 	/// Whether the takeover handed the front back to the app front before it.
 	pub handed_back:  bool,
@@ -280,6 +304,8 @@ pub struct DesktopFocusReturn {
 /// sent, not a key state that was observed.
 #[napi(string_enum)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub enum DesktopKeyboardReturn {
 	/// The window that was key when the takeover began was made key again.
 	#[napi(value = "handedBack")]
@@ -304,6 +330,8 @@ pub enum DesktopKeyboardReturn {
 /// What a drag call did: made a text selection, or posted input.
 #[napi(object)]
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct DesktopDragResult {
 	/// The selection a macOS background left drag across the text of one
 	/// native text element made through accessibility, read back; absent when
@@ -322,6 +350,8 @@ pub struct DesktopDragResult {
 /// What a typing call did.
 #[napi(object)]
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct DesktopTypeResult {
 	/// Why the text was sent but the target was not seen reading it before
 	/// focus went back; absent when it was, or the backend does not wait for
@@ -334,11 +364,15 @@ pub struct DesktopTypeResult {
 
 #[napi(object)]
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct DesktopControlState {
 	pub active: bool,
 }
 
 #[napi(object)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct DesktopObservation {
 	pub capture:       DesktopCapture,
 	pub accessibility: AxSnapshot,
@@ -346,6 +380,8 @@ pub struct DesktopObservation {
 
 #[napi(object)]
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Deserialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct DesktopPoint {
 	pub x: f64,
 	pub y: f64,
@@ -353,8 +389,11 @@ pub struct DesktopPoint {
 
 #[napi(object)]
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct AxNode {
 	#[napi(js_name = "ref")]
+	#[cfg_attr(feature = "desktop-helper", serde(rename = "ref"))]
 	pub ref_:        String,
 	pub role:        String,
 	pub native_role: String,
@@ -373,6 +412,8 @@ pub struct AxNode {
 
 #[napi(object)]
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct AxSnapshot {
 	pub text:       String,
 	pub node_count: u32,
@@ -385,6 +426,8 @@ pub struct AxSnapshot {
 
 #[napi(object)]
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Deserialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct AxSnapshotOptions {
 	pub max_depth: Option<u32>,
 	pub max_nodes: Option<u32>,
@@ -393,6 +436,8 @@ pub struct AxSnapshotOptions {
 
 #[napi(object)]
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Deserialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct AxQuery {
 	pub role:  Option<String>,
 	pub title: Option<String>,
@@ -404,6 +449,8 @@ pub struct AxQuery {
 /// empty or short `nodes` proves absence only when `complete`.
 #[napi(object)]
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct AxFindResult {
 	/// Matching elements in tree order, at most the query's `limit`.
 	pub nodes:     Vec<AxNode>,
@@ -426,6 +473,8 @@ pub struct AxFindResult {
 /// Where `axSelectText` looks for its text and what it selects there.
 #[napi(object)]
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Deserialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct AxSelectTextOptions {
 	/// Text that must directly precede the match.
 	pub prefix: Option<String>,
@@ -438,6 +487,8 @@ pub struct AxSelectTextOptions {
 /// The selection read back after `axSelectText`, in UTF-16 code units.
 #[napi(object)]
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct AxTextSelection {
 	pub start:   u32,
 	pub length:  u32,

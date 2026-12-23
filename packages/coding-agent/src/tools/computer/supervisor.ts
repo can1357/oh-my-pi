@@ -219,6 +219,8 @@ export class ComputerSupervisor implements ComputerController {
 	#nextId = 0;
 	#controlEpoch = 0;
 	readonly #escapeStops: ComputerEscapeStops;
+	/** Escape stops relayed from a WSL helper, keyed like the native counts. */
+	readonly #relayedEscapeStops = new Map<string, number>();
 	/** Key the worker's native sessions count the user's Escape stops under. */
 	readonly #escapeKey = `computer-${Snowflake.next()}`;
 	/** Stops the user's latest message acknowledged; any more refuse every call. */
@@ -242,7 +244,13 @@ export class ComputerSupervisor implements ComputerController {
 		this.#createWorker = createWorker;
 		this.#timeouts = timeouts;
 		this.#callSessionTool = callSessionTool;
-		this.#escapeStops = escapeStops;
+		this.#escapeStops = {
+			read: key => Math.max(escapeStops.read(key), this.#relayedEscapeStops.get(key) ?? 0),
+			forget: key => {
+				this.#relayedEscapeStops.delete(key);
+				escapeStops.forget(key);
+			},
+		};
 	}
 
 	/** Whether the user pressed Escape since their latest message; read live, so a stop no run reported still counts. */
@@ -403,6 +411,12 @@ export class ComputerSupervisor implements ComputerController {
 			case "control-revoked":
 				this.#revocations.get(message.id)?.();
 				this.#revocations.delete(message.id);
+				return;
+			case "escape-stop":
+				this.#relayedEscapeStops.set(
+					message.key,
+					Math.max(message.count, this.#relayedEscapeStops.get(message.key) ?? 0),
+				);
 				return;
 			case "result": {
 				const pending = this.#pending.get(message.id);

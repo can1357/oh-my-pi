@@ -6,6 +6,8 @@ use super::error::{CoreResult, DesktopError};
 /// native labels, including ellipses; selection accepts normalized labels.
 #[napi(object)]
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct DesktopMenuItem {
 	pub title:       String,
 	pub path:        Vec<String>,

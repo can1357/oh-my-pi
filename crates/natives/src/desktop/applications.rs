@@ -24,6 +24,8 @@ mod platform;
 /// information.
 #[napi(object)]
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct Application {
 	pub id:      String,
 	pub name:    String,
@@ -35,6 +37,8 @@ pub struct Application {
 /// Filters the native application inventory without requiring screen access.
 #[napi(object)]
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Deserialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct ApplicationQuery {
 	pub query:        Option<String>,
 	pub running_only: Option<bool>,
@@ -48,6 +52,8 @@ pub struct ApplicationQuery {
 /// selected in Finder, which comes to the front.
 #[napi(object)]
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Deserialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct ApplicationOpenOptions {
 	pub activate: Option<bool>,
 	pub reveal:   Option<bool>,
@@ -59,6 +65,8 @@ pub struct ApplicationOpenOptions {
 /// other platforms report none.
 #[napi(object)]
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct OpenedApplication {
 	pub id:          String,
 	pub name:        String,

@@ -39,6 +39,8 @@ import type {
 } from "@oh-my-pi/pi-natives";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { expandTilde } from "@oh-my-pi/pi-utils/path";
+import { isWsl } from "@oh-my-pi/pi-utils/env";
+import * as logger from "@oh-my-pi/pi-utils/logger";
 import { truncate } from "@oh-my-pi/pi-utils/format";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
@@ -72,11 +74,14 @@ import {
 	ESCAPE_STOPPED_MESSAGE,
 	modelChoosesTakeover,
 	type RunErrorPayload,
+	effectiveDesktopPlatform,
 	screenLockedCaptureNotice,
 	screenStateNotice,
 	type ToolReply,
 } from "./protocol";
 import { describeWindowMiss, matchesRunningApp, matchesWindowApp } from "./window-miss";
+import { createWslDesktopSession } from "./wsl-session";
+import { WindowsUnavailable } from "./wsl-helper";
 
 /** A native input call; resolves to its takeover focus report when it took over. */
 type InputCall = Promise<DesktopFocusReturn | null | void>;
@@ -172,6 +177,14 @@ export interface NativeDesktopSession
 export type NativeDesktopSessionFactory = (
 	options: DesktopSessionOptions,
 ) => NativeDesktopSession | Promise<NativeDesktopSession>;
+
+type WslComputerTarget = "auto" | "windows" | "linux";
+
+/** `OMP_COMPUTER_WSL_TARGET`: the Windows helper, the native Linux session, or auto fallback. */
+function wslComputerTarget(env: NodeJS.ProcessEnv = process.env): WslComputerTarget {
+	const value = env.OMP_COMPUTER_WSL_TARGET?.trim().toLowerCase();
+	return value === "linux" || value === "windows" ? value : "auto";
+}
 
 /** Window selector; `title` is a case-insensitive substring or a RegExp tested against the live title. */
 type WindowFilter = { id?: string | number; app?: string; title?: string | RegExp; wait?: number };
@@ -1020,7 +1033,7 @@ async function captureScreenshot(
 	const frame = await nativeCall(context.signal, () =>
 		region === undefined ? session.capture(target, caps) : session.captureRegion(target, region, caps),
 	);
-	return await emitScreenshot(context, frame, options);
+	return await emitScreenshot(context, frame, effectiveDesktopPlatform(session), options);
 }
 
 /** A tree read's text, closed by the covered note when its window appeared fully covered around the read. */
@@ -1032,6 +1045,7 @@ function treeText(snapshot: { text: string; covered?: boolean }): string {
 async function emitScreenshot(
 	context: ComputerRunContext,
 	frame: DesktopCapture,
+	platform: NodeJS.Platform,
 	options?: ScreenshotOptions,
 ): Promise<ScreenshotResult> {
 	const destination = path.join(os.tmpdir(), `omp-computer-${Snowflake.next()}.png`);
@@ -1071,7 +1085,7 @@ async function emitScreenshot(
 			? `zoom ${frame.target} ${dimensions}; region=${JSON.stringify(frame.region)}; ${coordinates}; use the base full screenshot coordinates for input, not zoom pixels → ${destination}`
 			: `screenshot ${frame.target} ${dimensions}; ${coordinates} → ${destination}`;
 		const notes = [
-			...(frame.screenLocked ? [screenLockedCaptureNotice()] : []),
+			...(frame.screenLocked ? [screenLockedCaptureNotice(platform)] : []),
 			...(frame.covered ? [COVERED_CAPTURE_NOTICE] : []),
 		];
 		context.output.push({ type: "text", text: [captured, ...notes].join("\n") });
@@ -2122,7 +2136,12 @@ class Win extends WindowAccess {
 				options && { all: options.all, maxDepth: options.maxDepth },
 			),
 		);
-		const screenshot = await emitScreenshot(context, result.capture, options);
+		const screenshot = await emitScreenshot(
+			context,
+			result.capture,
+			effectiveDesktopPlatform(this.#session),
+			options,
+		);
 		const ax = treeText(result.accessibility);
 		if (!options?.silent) context.output.push({ type: "text", text: ax });
 		const { nodeCount, truncated } = result.accessibility;
@@ -2244,6 +2263,37 @@ export class ComputerWorkerCore {
 		);
 	}
 
+	/**
+	 * Opens the session for this platform. Under WSL the Windows helper serves it,
+	 * unless the user asked for the native Linux session; `auto` falls back to
+	 * native only when the Windows side is unavailable.
+	 */
+	async #openSession(options: DesktopSessionOptions): Promise<NativeDesktopSession> {
+		const target = wslComputerTarget();
+		if (!this.#createSession && isWsl(process.platform, process.env) && target !== "linux") {
+			try {
+				return await createWslDesktopSession({
+					...options,
+					onEscapeStop: stop => {
+						try {
+							this.#transport.send({ type: "escape-stop", key: stop.key, count: stop.count, epoch: stop.epoch });
+						} catch {
+							// The supervisor may already have closed the worker.
+						}
+					},
+				});
+			} catch (error) {
+				if (target !== "auto" || !(error instanceof WindowsUnavailable)) throw error;
+				logger.warn("Windows desktop helper unavailable; using the native desktop session", {
+					error: error.message,
+				});
+			}
+		}
+		// Keep the native addon off the readiness import graph: selector pings never execute desktop code.
+		const createSession = this.#createSession ?? (await import("@oh-my-pi/pi-natives/desktop")).createDesktopSession;
+		return await createSession(options);
+	}
+
 	/** Returns the raw session; the desktop scope gets `#guarded`, which checks for the user's Escape on every access. */
 	async #ensureSession(snapshot: ComputerSessionSnapshot, escape: ComputerEscapeScope): Promise<NativeDesktopSession> {
 		if (this.#session) return this.#session;
@@ -2251,11 +2301,7 @@ export class ComputerWorkerCore {
 		// request racing on a cold worker cannot each build (and leak) a session.
 		this.#sessionInit ??= (async () => {
 			try {
-				// The worker must answer its readiness handshake without loading the native
-				// addon; normal CLI startup and selector pings never execute desktop code.
-				const createSession =
-					this.#createSession ?? (await import("@oh-my-pi/pi-natives/desktop")).createDesktopSession;
-				const session = await createSession({
+				const session = await this.#openSession({
 					display: snapshot.display,
 					escapeStopKey: escape.key,
 					agentId: snapshot.agentId,
@@ -2266,6 +2312,7 @@ export class ComputerWorkerCore {
 				this.#transport.send({ type: "session-opened", agentCursor: snapshot.agentCursor });
 				return session;
 			} catch (error) {
+				if (error instanceof WindowsUnavailable) throw error;
 				throw nativeError(error);
 			}
 		})();
@@ -2528,7 +2575,7 @@ export class ComputerWorkerCore {
 	 */
 	#withScreenState(payload: RunErrorPayload): RunErrorPayload {
 		if (payload.isAbort || !this.#session) return payload;
-		const notice = screenStateNotice(this.#session.screenState);
+		const notice = screenStateNotice(this.#session.screenState, effectiveDesktopPlatform(this.#session));
 		if (!notice) return payload;
 		const message = payload.message ? `${payload.message}\n${notice}` : notice;
 		const stack =

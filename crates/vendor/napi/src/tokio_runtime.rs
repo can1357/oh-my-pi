@@ -1753,6 +1753,25 @@ pub fn block_on<F: Future>(_: F) -> F::Output {
   unreachable!("noop feature is enabled, block_on is not available")
 }
 
+#[cfg(all(feature = "tokio_rt", feature = "noop"))]
+/// Spawns a future onto the Tokio runtime.
+pub fn spawn<F>(_: F) -> tokio::task::JoinHandle<F::Output>
+where
+  F: 'static + Send + Future<Output = ()>,
+{
+  unreachable!("noop feature is enabled, spawn is not available")
+}
+
+#[cfg(all(feature = "tokio_rt", feature = "noop"))]
+/// spawn_blocking on the current Tokio runtime.
+pub fn spawn_blocking<F, R>(_: F) -> tokio::task::JoinHandle<R>
+where
+  F: FnOnce() -> R + Send + 'static,
+  R: Send + 'static,
+{
+  unreachable!("noop feature is enabled, spawn_blocking is not available")
+}
+
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
 /// spawn_blocking on the current Tokio runtime.
 ///

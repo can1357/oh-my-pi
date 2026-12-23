@@ -157,6 +157,22 @@ export function screenStateNotice(
 	});
 }
 
+/**
+ * The platform whose desktop semantics describe a session: a Windows helper
+ * reports itself as such even though the worker process runs in WSL.
+ */
+export function effectiveDesktopPlatform(value: object | undefined): NodeJS.Platform {
+	if (
+		value &&
+		(("desktopPlatform" in value && value.desktopPlatform === "win32") ||
+			("displayServer" in value && value.displayServer === "windows") ||
+			("backend" in value && value.backend === "win32"))
+	) {
+		return "win32";
+	}
+	return process.platform;
+}
+
 /** Screenshot or zoom emitted during one computer run, with its full input coordinate frame. */
 export interface ComputerScreenshot {
 	path: string;
@@ -208,6 +224,7 @@ export type ComputerWorkerOutbound =
 			reason: string;
 			timeoutMs: number;
 	  }
+	| { type: "escape-stop"; key: string; count: number; epoch: number }
 	| { type: "closed" };
 
 /** Transport used by the worker core in Bun workers and tests. */

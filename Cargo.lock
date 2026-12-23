@@ -6049,6 +6049,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "omp-desktop-helper"
+version = "19.8.11"
+dependencies = [
+ "flume",
+ "log",
+ "omp-natives",
+ "serde_json",
+]
+
+[[package]]
 name = "omp-diff"
 version = "19.8.11"
 dependencies = [

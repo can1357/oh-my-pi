@@ -4,7 +4,7 @@
 # Note: musl addons intentionally reuse the plain linux-<arch> filenames — the
 # loader never sees gnu and musl side by side; release jobs keep them apart.
 
-load("//bazel:defs.bzl", "native_addon")
+load("//bazel:defs.bzl", "native_addon", "release_executable")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -33,6 +33,16 @@ _ADDONS = {
     )
     for target, (platform, out) in _ADDONS.items()
 ]
+
+# The Windows desktop helper the WSL computer tool downloads. It is not a
+# pi_natives addon (no .node), so it stays out of _ADDONS/natives-all and is
+# built for win32-x64 under its own release transition.
+release_executable(
+    name = "omp-desktop-helper-win32-x64",
+    binary = "//crates/desktop-helper:omp-desktop-helper",
+    platform = "//bazel/platforms:win32-x64",
+    out = "omp-desktop-helper-win32-x64.exe",
+)
 
 # Every shipped addon. Linux hosts (the vmon CI runners) build all of them: the
 # zig, msvc and darwin cross toolchains all run there.

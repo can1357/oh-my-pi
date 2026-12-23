@@ -1,0 +1,22 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+# The Windows-side desktop helper: a plain executable around the natives
+# desktop-helper feature, not a NAPI addon. The release transition in
+# //bazel:defs.bzl turns on that feature (and napi's `noop`) for this subgraph.
+rust_binary(
+    name = "omp-desktop-helper",
+    lint_config = "//bazel/lints:workspace_lints",
+    srcs = ["src/main.rs"],
+    aliases = aliases(),
+    crate_root = "src/main.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = all_crate_deps(normal = True) + [
+        "//crates/natives:pi_natives",
+    ],
+)
