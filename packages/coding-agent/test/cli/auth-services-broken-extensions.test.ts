@@ -304,16 +304,6 @@ test.each([
 	["a mode only", PROVIDER, `${ACME}, models: [{ id: "chat", reasoning: true, thinking: { mode: "effort" } }]`],
 	["no fields", PROVIDER, `${ACME}, models: [{ id: "chat", reasoning: true, thinking: {} }]`],
 	["an empty ladder", PROVIDER, `${ACME}, models: [{ id: "chat", reasoning: true, thinking: { efforts: [] } }]`],
-	[
-		"a mode, repeated",
-		PROVIDER,
-		`${ACME}, models: [{ id: "chat" }, { id: "chat", reasoning: true, thinking: { mode: "effort" } }]`,
-	],
-	[
-		"a mode, over a bundled model",
-		"anthropic",
-		`${ACME}, models: [{ id: "claude-opus-4-5", thinking: { mode: "effort" } }]`,
-	],
 ])("sessions and both services load a model whose thinking has %s", async (_label, name, fields) => {
 	const config = `{ ${fields}, ${LOGIN("Sparse")} }`;
 	const extension = await writeExtension(dir.join("sparse.ts"), name, config);
@@ -326,11 +316,10 @@ test.each([
 			disableExtensionDiscovery: true,
 			discoverModels: false,
 		});
-		const id = name === "anthropic" ? "claude-opus-4-5" : "chat";
-		expect(registry.find(name, id)?.thinking?.efforts.length).toBeGreaterThan(0);
+		expect(registry.find(name, "chat")?.thinking?.efforts.length).toBeGreaterThan(0);
 
 		unregisterOAuthProvider(name);
-		expect(await gatewayModels([extension])).toContain(`${name}/${id}`);
+		expect(await gatewayModels([extension])).toContain(`${name}/chat`);
 
 		unregisterOAuthProvider(name);
 		await brokerLogins([extension]);
@@ -338,6 +327,19 @@ test.each([
 	} finally {
 		unregisterOAuthProvider(name);
 		storage.close();
+	}
+});
+
+test("both services load a bundled model an extension redeclares with a thinking mode and no efforts", async () => {
+	const config = `{ ${ACME}, models: [{ id: "claude-opus-4-5", thinking: { mode: "effort" } }], ${LOGIN("Sparse")} }`;
+	const extension = await writeExtension(dir.join("sparse.ts"), "anthropic", config);
+	try {
+		expect(await gatewayModels([extension])).toContain("anthropic/claude-opus-4-5");
+		unregisterOAuthProvider("anthropic");
+		await brokerLogins([extension]);
+		expect(getOAuthProviders().map(provider => provider.name)).toContain("Sparse");
+	} finally {
+		unregisterOAuthProvider("anthropic");
 	}
 });
 

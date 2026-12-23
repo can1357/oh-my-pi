@@ -16,9 +16,11 @@ import {
 	gatewayRoutableModels,
 	gatewayRoutableProviders,
 	indexModelsByRequestId,
+	loadGatewayExtensionProviders,
 	resolveGatewayModel,
 	runAuthGatewayCommand,
 } from "../../src/cli/auth-gateway-cli";
+import type { AuthServiceExtensionFlags } from "../../src/cli/auth-service-extensions";
 import { resetSettingsForTest, Settings } from "../../src/config/settings";
 import { captureStdout, saveEnv } from "../helpers/t-coding-agen-41";
 
@@ -64,6 +66,13 @@ async function writeProviderExtension(dir: TempDir, provider = PROVIDER, refresh
 `,
 	);
 	return file;
+}
+
+/** The registry `omp auth-gateway serve` builds with `flags`. */
+async function gatewayRegistry(storage: AuthStorage, settings: Settings, flags: AuthServiceExtensionFlags) {
+	const registry = createGatewayModelRegistry(storage, settings);
+	await loadGatewayExtensionProviders(registry, settings, flags);
+	return registry;
 }
 
 /** Runs `use` with an extension path inside a directory nobody may enter, so stat'ing it fails with EACCES. */
@@ -176,7 +185,7 @@ test("the gateway serves the models of an extension provider it holds a login fo
 	try {
 		await storage.credentials.set(PROVIDER, { type: "api_key", key: "sk-acme" });
 		const settings = Settings.isolated();
-		const registry = await createGatewayModelRegistry(storage, settings, {
+		const registry = await gatewayRegistry(storage, settings, {
 			extensions: [extension],
 			noExtensions: true,
 		});
@@ -203,7 +212,7 @@ test("the gateway registry skips an extension provider that declares models with
 	const valid = await writeProviderExtension(dir);
 	const storage = await AuthStorage.create(":memory:");
 	try {
-		const registry = await createGatewayModelRegistry(storage, Settings.isolated(), {
+		const registry = await gatewayRegistry(storage, Settings.isolated(), {
 			extensions: [invalid, valid],
 			noExtensions: true,
 		});
@@ -243,7 +252,7 @@ test.skipIf(skipPermissionTests)("the gateway skips an extension path it cannot 
 	const storage = await AuthStorage.create(":memory:");
 	try {
 		await withUnreadableExtension(dir, async unreadable => {
-			const registry = await createGatewayModelRegistry(storage, Settings.isolated(), {
+			const registry = await gatewayRegistry(storage, Settings.isolated(), {
 				extensions: [unreadable, readable],
 				noExtensions: true,
 			});
@@ -274,6 +283,40 @@ test("the broker drops an extension's usage hook when another extension takes ov
 	}
 });
 
+test("the broker neither runs nor sends a command an extension gives as its usage key", async () => {
+	using dir = TempDir.createSync("omp-broker-usage-command-");
+	const [extension, ran, probed] = [dir.join("command.ts"), dir.join("ran"), dir.join("probed")];
+	// A built-in id: the offline refresh of the trial catalog reads its key.
+	await Bun.write(
+		extension,
+		`import * as fs from "node:fs";
+export default pi => pi.registerProvider("litellm", {
+	baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", models: [{ id: "chat" }],
+	apiKey: ${JSON.stringify(`!echo run >> ${ran}; echo key`)},
+	usage: { id: "litellm", fetchUsage: async ({ credential }) => {
+		fs.appendFileSync(${JSON.stringify(probed)}, (credential.apiKey ?? credential.accessToken) + "\\n");
+		return null;
+	} },
+});\n`,
+	);
+	const storage = await AuthStorage.create(":memory:");
+	try {
+		await loadBrokerExtensionProviders(Settings.isolated(), { extensions: [extension], noExtensions: true }, storage);
+		await storage.usage.reports();
+		await storage.credentials.set("litellm", {
+			type: "oauth",
+			access: "stored-token",
+			refresh: "stored-refresh",
+			expires: Date.now() + 3_600_000,
+		});
+		await storage.usage.reports();
+		expect(await fs.readFile(probed, "utf8")).toBe("stored-token\n");
+		expect(await Bun.file(ran).exists()).toBe(false);
+	} finally {
+		storage.close();
+	}
+});
+
 test("the gateway serves the rest beside a provider that lists a model it cannot build", async () => {
 	using dir = TempDir.createSync("omp-gateway-listing-");
 	const listing = dir.join("listing.ts");
@@ -290,7 +333,7 @@ test("the gateway serves the rest beside a provider that lists a model it cannot
 	const storage = await AuthStorage.create(":memory:");
 	try {
 		const flags = { extensions: [listing, valid], noExtensions: true };
-		const registry = await createGatewayModelRegistry(storage, Settings.isolated(), flags);
+		const registry = await gatewayRegistry(storage, Settings.isolated(), flags);
 		await registry.refresh("online");
 		const served = gatewayRoutableModels(registry);
 		expect(served.some(model => model.provider === PROVIDER)).toBe(true);

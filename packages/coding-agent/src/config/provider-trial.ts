@@ -11,6 +11,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { logger } from "@oh-my-pi/pi-utils";
 import { ModelRegistry, type ProviderConfigInput } from "./model-registry";
+import { isCommandConfigValue, resolveConfigValue } from "./resolve-config-value";
 import type { Settings } from "./settings";
 
 interface ProviderRegistration {
@@ -32,14 +33,16 @@ export async function usableProviderRegistrations(
 	const usable: ProviderRegistration[] = [];
 	try {
 		try {
-			await tryRegistrations(registrations, storage, settings);
-			usable.push(...registrations);
+			const all = registrations.map(withoutSparseFields);
+			await tryRegistrations(all, storage, settings);
+			usable.push(...all);
 		} catch {
 			// One of them is broken: add them one by one to find which.
 			for (const registration of registrations) {
 				try {
-					await tryRegistrations([...usable, registration], storage, settings);
-					usable.push(registration);
+					const candidate = withoutSparseFields(registration);
+					await tryRegistrations([...usable, candidate], storage, settings);
+					usable.push(candidate);
 				} catch (error) {
 					const { name, sourceId } = registration;
 					logger.warn("Skipping invalid extension provider", {
@@ -68,6 +71,8 @@ async function tryRegistrations(
 			settings,
 			fetch: () => Promise.reject(new Error("no requests in a trial")),
 		});
+		// The offline refresh reads the providers' keys, and a trial runs no `!command`.
+		storage.keys.setResolver(async key => (isCommandConfigValue(key) ? "trial" : resolveConfigValue(key)));
 		for (const { name, config, sourceId } of registrations) {
 			// A credential source starts listing logins once registered.
 			registry.registerProvider(
@@ -99,6 +104,28 @@ export function dropRegistrations(
 		storage.usage.removeProvider(name);
 		storage.credentials.removeSource(name);
 	}
+}
+
+/**
+ * Omits a declared model's null name and its thinking without efforts (`{ mode: "effort" }`). Both mean "not set", but
+ * the registry cannot merge them over a row of the same id. Only the services do this: sessions register them as given.
+ */
+function withoutSparseFields(registration: ProviderRegistration): ProviderRegistration {
+	const models = registration.config?.models;
+	if (!Array.isArray(models)) return registration;
+	const isSparse = (model: (typeof models)[number]) =>
+		model?.name === null || (model?.thinking && model.thinking.efforts == null);
+	if (!models.some(isSparse)) return registration;
+	const filled = models.map(model =>
+		isSparse(model)
+			? {
+					...model,
+					name: model.name ?? undefined,
+					thinking: model.thinking && model.thinking.efforts == null ? undefined : model.thinking,
+				}
+			: model,
+	);
+	return { ...registration, config: { ...registration.config, models: filled } };
 }
 
 /** Discovery may list a declared model too, so each is also built over a row of its own id. */

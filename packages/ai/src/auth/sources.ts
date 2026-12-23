@@ -383,28 +383,29 @@ export class CredentialSources {
 
 	/** Adopt a listing into `lender`'s rows; true when anything the pool sees changed. */
 	#merge(lender: Lender, listed: readonly SourcedCredential[]): boolean {
+		// Read every entry before changing a row: a malformed one throws, and a failed listing must change nothing.
+		const entries = [...listed].map(({ key, credential }) => ({ key, credential: lend(credential) }));
 		const seen = new Set<string>();
 		let changed = false;
-		for (const entry of listed) {
-			const credential = lend(entry.credential);
-			if (!credential || !entry.key) {
+		for (const { key, credential } of entries) {
+			if (!credential || !key) {
 				logger.warn("Credential source lent a login without a key or token; skipping it", {
 					provider: lender.provider,
 				});
 				continue;
 			}
-			seen.add(entry.key);
-			const row = lender.rows.get(entry.key);
+			seen.add(key);
+			const row = lender.rows.get(key);
 			if (!row) {
-				const id = lentId(lender.provider, entry.key);
+				const id = lentId(lender.provider, key);
 				if (this.#rows.has(id)) {
 					logger.error("Lent login id collides with another lent login; skipping it", {
 						provider: lender.provider,
 					});
 					continue;
 				}
-				const added: LentRow = { id, provider: lender.provider, key: entry.key, credential, retired: undefined };
-				lender.rows.set(entry.key, added);
+				const added: LentRow = { id, provider: lender.provider, key, credential, retired: undefined };
+				lender.rows.set(key, added);
 				this.#rows.set(id, added);
 				changed = true;
 				continue;

@@ -55,6 +55,7 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import { setTransports as setLoggerTransports } from "@oh-my-pi/pi-utils/logger";
 import { $ } from "bun";
 import { usableProviderRegistrations } from "../config/provider-trial";
+import { isCommandConfigValue } from "../config/resolve-config-value";
 import type { Settings } from "../config/settings";
 import { loadSessionExtensions } from "../extensibility/extensions/session-discovery";
 import { refreshManagedMcpOAuthCredential } from "../mcp/oauth-credentials";
@@ -155,7 +156,8 @@ export function createBrokerAuthStorage(store: SqliteAuthCredentialStore): AuthS
  * to and refresh those logins and report their usage. Without them the broker fails every refresh of an extension
  * provider's login ("Unknown OAuth provider"), and its clients lose the provider once the access tokens expire.
  * No model registry: one on the vault would discover catalogs and write the model cache as its credentials change.
- * A broken provider is skipped with a warning and leaves the login and usage hook that were there.
+ * A broken provider is skipped with a warning and leaves the login and usage hook that were there. A usage key given as a
+ * `!command` is neither run nor sent: the broker runs no command for a key.
  */
 export async function loadBrokerExtensionProviders(
 	settings: Settings,
@@ -179,7 +181,15 @@ export async function loadBrokerExtensionProviders(
 			storage?.usage.removeProvider(name);
 		}
 		if (config.oauth) registerOAuthProvider({ ...config.oauth, id: name, sourceId });
-		if (config.usage) storage?.usage.setProvider(name, config.usage, config.apiKey);
+		if (!config.usage || !storage) continue;
+		const isCommand = isCommandConfigValue(config.apiKey);
+		if (isCommand) {
+			logger.warn("auth-broker does not run a command for a usage key; reporting stored accounts only", {
+				provider: name,
+				path: sourceId,
+			});
+		}
+		storage.usage.setProvider(name, config.usage, isCommand ? undefined : config.apiKey);
 	}
 }
 
