@@ -107,8 +107,6 @@ describe("RPC plan mode", () => {
 			setPlanModeState: state => {
 				planState = state;
 			},
-			prePlanServiceTiers: undefined,
-			restorePrePlanServiceTiers: () => {},
 			setPlanProposalHandler: next => {
 				handler = next ?? undefined;
 			},

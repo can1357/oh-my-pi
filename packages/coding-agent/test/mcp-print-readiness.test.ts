@@ -106,7 +106,6 @@ function printSession(manager: MCPManager, refreshGate?: Promise<void>, onRefres
 		},
 		getLastAssistantMessage: () => undefined,
 		disableStopTimeTodoReminders: () => {},
-		restorePrePlanServiceTiers: () => {},
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForIdle: async () => {},

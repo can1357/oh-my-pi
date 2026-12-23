@@ -9,7 +9,6 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
-import { prePlanServiceTierJournalData } from "../../plan-mode/journal";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../../plan-mode/plan-files";
 import { enterPlanTools, leavePlanTools, type PlanToolSnapshot, snapshotPlanTools } from "../../plan-mode/plan-tools";
@@ -47,8 +46,6 @@ export type RpcPlanSession = Pick<
 	| "isStreaming"
 	| "getPlanModeState"
 	| "setPlanModeState"
-	| "prePlanServiceTiers"
-	| "restorePrePlanServiceTiers"
 	| "setPlanProposalHandler"
 	| "setPlanReferencePath"
 	| "markPlanReferenceSent"
@@ -155,7 +152,6 @@ export class RpcPlanController {
 					reentry: previous !== undefined,
 				},
 				presentation,
-				{ keepsModel: true },
 			);
 		} catch (error) {
 			if (epoch === this.#epoch) this.#previousTools = undefined;
@@ -168,15 +164,7 @@ export class RpcPlanController {
 			await session.sendPlanModeContext({ deliverAs: "steer" });
 			if (superseded()) return;
 		}
-		this.#journalPlan(planFilePath);
-	}
-
-	/** Records plan mode on `planFilePath`, with the service tiers a reopened transcript returns to. */
-	#journalPlan(planFilePath: string): void {
-		this.#session.sessionManager.appendModeChange("plan", {
-			planFilePath,
-			...prePlanServiceTierJournalData(this.#session.prePlanServiceTiers),
-		});
+		session.sessionManager.appendModeChange("plan", { planFilePath });
 	}
 
 	/**
@@ -232,7 +220,7 @@ export class RpcPlanController {
 					workflow: state?.workflow ?? "parallel",
 					reentry: false,
 				});
-				this.#journalPlan(DEFAULT_PLAN_FILE_URL);
+				session.sessionManager.appendModeChange("plan", { planFilePath: DEFAULT_PLAN_FILE_URL });
 			}
 			this.#previousTools = { ...previous, sessionId };
 			session.setPlanProposalHandler(this.#onProposal);
@@ -242,16 +230,11 @@ export class RpcPlanController {
 		}
 	}
 
-	/**
-	 * Leaves a transcript whose journal ends in plan mode, which this controller does not restore: returns the
-	 * service tiers planning replaced and records the exit.
-	 */
+	/** Records the exit of a transcript whose journal ends in plan mode, which this controller does not restore. */
 	#leaveJournaledPlanMode(): void {
 		const sessionManager = this.#session.sessionManager;
 		const last = sessionManager.getBranch().findLast(entry => entry.type === "mode_change");
-		if (last?.type !== "mode_change" || last.mode !== "plan") return;
-		this.#session.restorePrePlanServiceTiers();
-		sessionManager.appendModeChange("none");
+		if (last?.type === "mode_change" && last.mode === "plan") sessionManager.appendModeChange("none");
 	}
 
 	/**
@@ -356,7 +339,7 @@ export class RpcPlanController {
 		// Anything else keeps planning on the plan just reviewed, and the agent waits for the user's feedback.
 		if (state.planFilePath !== planFilePath) {
 			session.setPlanModeState({ ...state, planFilePath });
-			this.#journalPlan(planFilePath);
+			session.sessionManager.appendModeChange("plan", { planFilePath });
 		}
 		session.awaitUserBeforePlanDecision();
 		return notApproved(true);

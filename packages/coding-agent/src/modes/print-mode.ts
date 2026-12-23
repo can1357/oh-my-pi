@@ -241,9 +241,6 @@ async function runPrintModeCore(
 		planYolo = false,
 	} = options;
 	session.disableStopTimeTodoReminders();
-	// Print mode does not restore plan mode, so a transcript saved while planning must not keep PLAN's tiers. The
-	// transcript stays in plan mode for the TUI to resume.
-	session.restorePrePlanServiceTiers({ staysInPlanMode: true });
 
 	// Emit session header for JSON mode
 	if (mode === "json") {

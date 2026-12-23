@@ -1595,6 +1595,23 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(session.model?.id).toBe(SONNET_ID);
 	});
 
+	it.each([
+		["the pre-plan tier with the pre-plan model", undefined, SONNET_ID, {}],
+		["the execution role's tier with its model", "slow", OPUS_ID, { anthropic: "priority" }],
+	] as const)("approve-and-compact returns to %s", async (_name, tier, model, tiers) => {
+		session.settings.setModelRoleFast("plan", true);
+		session.settings.setModelRoleFast("slow", true);
+		await enterPlanMode({ default: SONNET, slow: OPUS, plan: OPUS });
+		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
+		session.sessionManager.appendMessage({ role: "user", content: "seed one", timestamp: Date.now() - 2 });
+		session.sessionManager.appendMessage({ role: "user", content: "seed two", timestamp: Date.now() - 1 });
+		pickOnTier("compact", tier);
+		vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
+		await approve();
+		expect(session.model?.id).toBe(model);
+		expect(session.serviceTierByFamily).toEqual(tiers);
+	});
+
 	it("surfaces a compaction throw and still clears the internal-abort flag", async () => {
 		await planReady();
 		pick("compact");

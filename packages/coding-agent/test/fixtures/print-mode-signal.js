@@ -18,7 +18,6 @@ const session = {
 		onPersistenceNotice: () => () => {},
 	},
 	disableStopTimeTodoReminders() {},
-	restorePrePlanServiceTiers() {},
 	setTextOutput() {},
 	async waitForIdle() {},
 	async prompt() {

@@ -79,7 +79,7 @@ import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { MCPServerConfig } from "../../mcp/types";
 import { loadAllExtensions } from "../../modes/components/extensions/state-manager";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
-import { prePlanJournalData, prePlanServiceTierJournalData, readPrePlanJournalData } from "../../plan-mode/journal";
+import { prePlanJournalData, type PrePlanServiceTiers, readPrePlanJournalData } from "../../plan-mode/journal";
 import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
@@ -434,7 +434,12 @@ type ManagedSessionRecord = {
 	pendingMcpStartupChunks: Array<{ name: string; message: string; oauthCapable: boolean }>;
 	/** The selection plan mode replaced; `role` is the one its model was assigned for, none for a temporary pick. */
 	prePlanModel:
-		| { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined; role: string | undefined }
+		| {
+				model: Model;
+				thinkingLevel: ConfiguredThinkingLevel | undefined;
+				role: string | undefined;
+				serviceTiers: PrePlanServiceTiers;
+		  }
 		| undefined;
 	planModelSync: Promise<void> | undefined;
 	promptTurn: PromptTurnState | undefined;
@@ -2862,11 +2867,7 @@ export class AcpAgent implements Agent {
 
 	/** The plan journal entry: the plan path plus the pre-plan selection once the plan switch has captured it. */
 	#planJournalData(record: ManagedSessionRecord, planFilePath: string): Record<string, unknown> {
-		return {
-			planFilePath,
-			...this.#prePlanJournalData(record),
-			...prePlanServiceTierJournalData(record.session.prePlanServiceTiers),
-		};
+		return { planFilePath, ...this.#prePlanJournalData(record) };
 	}
 
 	#prePlanJournalData(record: ManagedSessionRecord): Record<string, unknown> {
@@ -2876,6 +2877,7 @@ export class AcpAgent implements Agent {
 				identity: formatModelStringWithRouting(prePlan.model),
 				thinkingLevel: prePlan.thinkingLevel,
 				role: prePlan.role,
+				serviceTiers: prePlan.serviceTiers,
 			},
 		);
 	}
@@ -2897,15 +2899,16 @@ export class AcpAgent implements Agent {
 			const model = resolveExactModelIdentity(identity, session.modelRegistry);
 			try {
 				if (!model) logger.warn("ACP could not find the pre-plan model of a reopened session", { identity });
-				else if (routedModelsAreEqual(session.model, model)) session.setThinkingLevel(thinkingLevel);
-				else await session.setModelTemporary(model, thinkingLevel, { role });
+				else {
+					if (routedModelsAreEqual(session.model, model)) session.setThinkingLevel(thinkingLevel);
+					else await session.setModelTemporary(model, thinkingLevel, { role });
+					session.restorePrePlanServiceTiers(session.journaledPrePlanServiceTiers());
+				}
 			} catch (error) {
 				// Keep the session loadable when the pre-plan model lost its credentials.
 				logger.warn("ACP could not restore the pre-plan model of a reopened session", { identity, error });
 			}
 		}
-		// The reopen restored the tiers PLAN's fast preference set: return the ones planning replaced.
-		session.restorePrePlanServiceTiers();
 		session.sessionManager.appendModeChange("none");
 	}
 
@@ -2948,6 +2951,7 @@ export class AcpAgent implements Agent {
 					model: current,
 					thinkingLevel: session.configuredThinkingLevel(),
 					role: modelRoleOf(session.sessionManager.getLastModelChangeRole() ?? "default"),
+					serviceTiers: session.prePlanServiceTiers(),
 				};
 				// Journal the selection only once captured: a switch that never ran has nothing to restore.
 				session.sessionManager.appendModeChange("plan", this.#planJournalData(record, state.planFilePath));
@@ -2958,13 +2962,15 @@ export class AcpAgent implements Agent {
 			} else if (transition.kind === "apply") {
 				await session.setModelTemporary(transition.model, transition.thinkingLevel);
 			}
+			if (routedModelsAreEqual(session.model, resolved.model)) session.applyRoleFastMode("plan");
 		} else if (record.prePlanModel) {
-			const { model, thinkingLevel, role } = record.prePlanModel;
+			const { model, thinkingLevel, role, serviceTiers } = record.prePlanModel;
 			if (routedModelsAreEqual(session.model, model)) {
 				session.setThinkingLevel(thinkingLevel);
 			} else {
 				await session.setModelTemporary(model, thinkingLevel, { role });
 			}
+			session.restorePrePlanServiceTiers(serviceTiers);
 			record.prePlanModel = undefined;
 			// Restored: a later load must not restore this selection over the user's next choice.
 			session.sessionManager.appendModeChange("none");

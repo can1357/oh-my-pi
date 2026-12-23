@@ -6,15 +6,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
-import type {
-	AssistantMessage,
-	AudioContent,
-	ImageContent,
-	Model,
-	ServiceTierByFamily,
-	Usage,
-	UsageReport,
-} from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { execReplace } from "@oh-my-pi/pi-natives";
 import type { AutocompleteProvider, SlashCommand } from "../autocomplete/autocomplete";
@@ -113,7 +105,7 @@ import {
 } from "../eval/judgment-batch-events";
 import { onDownloadActivity } from "../downloads/activity";
 import { autosaveApprovedPlan, planSaveFileName } from "../plan-mode/plan-autosave";
-import { prePlanJournalData, prePlanServiceTierJournalData, readPrePlanJournalData } from "../plan-mode/journal";
+import { prePlanJournalData, type PrePlanServiceTiers, readPrePlanJournalData } from "../plan-mode/journal";
 import { resolvePlanModelTransition } from "../plan-mode/model-transition";
 import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
@@ -806,6 +798,8 @@ type PlanPreModelState = {
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** The role `model` was assigned for; none for a temporary selection. */
 	role?: string;
+	/** Returned with `model`; a model that stays keeps its tier. */
+	serviceTiers?: PrePlanServiceTiers;
 };
 
 export class InteractiveMode implements InteractiveModeContext {
@@ -1485,7 +1479,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#previousGoalContinuationActivity: string | undefined;
 	#goalSuppressNextContinuation = false;
 	#planModePreviousModelState: PlanPreModelState | undefined;
-	#pendingModelSwitch: { model: Model; thinkingLevel?: ConfiguredThinkingLevel; role?: string } | undefined;
+	#pendingModelSwitch: (PlanPreModelState & { model: Model }) | undefined;
 	#pendingPlanModelSwitch = false;
 	#planModeHasEntered = false;
 	#planReview: PlanReviewModel | undefined;
@@ -2711,6 +2705,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.session.setSessionBeforeSwitchReconciler?.(async () => {
 			await this.#liveCommandController.stop();
 			await this.#quiesceVibeForSessionSwitch();
+			// The target transcript brings its own tiers; a rolled-back switch reads these from the journal again.
+			if (this.#planModePreviousModelState) this.#planModePreviousModelState.serviceTiers = undefined;
 		});
 		this.session.setSessionSwitchReconciler?.(() => this.#reconcileModeFromSession({ preserveActiveGoal: true }));
 		{
@@ -4687,9 +4683,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			...(currentModel ? { model: currentModel, identity: formatModelStringWithRouting(currentModel) } : {}),
 			thinkingLevel: this.session.configuredThinkingLevel(),
 			role: modelRoleOf(role),
+			serviceTiers: this.session.prePlanServiceTiers(),
 		};
 
 		await this.#applyPlanModelTransition(currentModel, resolved);
+		// PLAN can be the current model: no switch lands then, and its preference still applies.
+		if (routedModelsAreEqual(currentModel, resolved.model)) this.session.applyRoleFastMode("plan");
 	}
 
 	/** A plan-role reassignment during plan mode moves the active model onto it (#5657). */
@@ -4745,6 +4744,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		try {
 			await this.session.setModelTemporary(pending.model, pending.thinkingLevel, { role: pending.role });
 			if (planSwitch) this.#applyLandedPlanFastMode(pending.model);
+			else this.session.restorePrePlanServiceTiers(pending.serviceTiers);
 		} catch (error) {
 			this.showWarning(`Failed to switch model after streaming: ${errorMessage(error)}`);
 		}
@@ -4877,8 +4877,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!cfgPlanEnabled.get(this.session.settings)) {
 			// Clear stale plan mode so re-enabling the setting later does not restore an old plan session.
 			if (sessionContext.mode === "plan") {
-				// The resume restored PLAN's tiers: return the ones planning replaced.
-				this.session.restorePrePlanServiceTiers();
 				this.sessionManager.appendModeChange("none");
 			}
 			return;
@@ -4892,13 +4890,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.#enterPlanMode({
 				planFilePath,
 				preserveRestoredModel: true,
-				prePlanServiceTiers: this.session.journaledPrePlanServiceTiers(),
 				previousModelState: prePlan
 					? {
 							...(previousModel ? { model: previousModel } : {}),
 							identity: prePlan.identity,
 							thinkingLevel: prePlan.thinkingLevel,
 							role: prePlan.role,
+							serviceTiers: this.session.journaledPrePlanServiceTiers(),
 						}
 					: undefined,
 			});
@@ -4917,8 +4915,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		workflow?: "parallel" | "iterative";
 		preserveRestoredModel?: boolean;
 		previousModelState?: PlanPreModelState;
-		/** The pre-plan service tiers a resumed plan session journaled (the resume restored PLAN's). */
-		prePlanServiceTiers?: ServiceTierByFamily;
 	}): Promise<void> {
 		if (this.planModeEnabled) return;
 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
@@ -4953,11 +4949,6 @@ export class InteractiveMode implements InteractiveModeContext {
 					reentry: this.#planModeHasEntered,
 				},
 				snapshot,
-				{
-					prePlanServiceTiers: options?.prePlanServiceTiers,
-					// A plan session RPC saved journals no pre-plan model to return to.
-					keepsModel: options?.preserveRestoredModel === true && !options.previousModelState?.model,
-				},
 			);
 		} catch (error) {
 			this.#planModePreviousToolPresentation = undefined;
@@ -4982,9 +4973,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		return {
 			planFilePath,
 			...prePlanJournalData(
-				identity ? { identity, thinkingLevel: previous?.thinkingLevel, role: previous?.role } : undefined,
+				identity
+					? {
+							identity,
+							thinkingLevel: previous?.thinkingLevel,
+							role: previous?.role,
+							serviceTiers: previous?.serviceTiers,
+						}
+					: undefined,
 			),
-			...prePlanServiceTierJournalData(this.session.prePlanServiceTiers),
 		};
 	}
 
@@ -4997,11 +4994,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			// Same model: setModelTemporary() would reset provider-side sessions.
 			this.session.setThinkingLevel(prev.thinkingLevel);
 		} else if (this.session.isStreaming) {
-			this.#pendingModelSwitch = { model: prev.model, thinkingLevel: prev.thinkingLevel, role: prev.role };
+			this.#pendingModelSwitch = { ...prev, model: prev.model };
 			this.#pendingPlanModelSwitch = false;
+			return;
 		} else {
 			await this.session.setModelTemporary(prev.model, prev.thinkingLevel, { role: prev.role });
 		}
+		this.session.restorePrePlanServiceTiers(prev.serviceTiers);
 	}
 
 	/** Restores the tools plan mode replaced and clears plan state; a failed restore keeps both. */
@@ -5616,8 +5615,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			modelTransitioned = true;
 			const deferredPrev = this.#planModePreviousModelState;
 			this.#planModePreviousModelState = undefined;
-			if (options.executionModel) await this.#applyPlanExecutionModel(options.executionModel);
-			else if (deferredPrev) await this.#restorePlanPreviousModel(deferredPrev);
+			if (options.executionModel) {
+				// The execution role sets only its own family's tier.
+				this.session.restorePrePlanServiceTiers(deferredPrev?.serviceTiers);
+				await this.#applyPlanExecutionModel(options.executionModel);
+			} else if (deferredPrev) await this.#restorePlanPreviousModel(deferredPrev);
 		};
 		try {
 			await this.#tearDownPlanMode({ deferModelRestore: options.compactBeforeExecute === true });

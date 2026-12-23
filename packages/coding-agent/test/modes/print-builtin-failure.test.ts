@@ -13,7 +13,6 @@ function printSession(cwd: string, overrides: Partial<AgentSession> = {}) {
 		settings: Settings.isolated(),
 		sessionManager: SessionManager.inMemory(cwd),
 		disableStopTimeTodoReminders: () => {},
-		restorePrePlanServiceTiers: () => {},
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForIdle: async () => {},

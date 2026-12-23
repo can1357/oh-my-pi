@@ -18,9 +18,8 @@ import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { resolvePlanFilePath } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
-import { RPC_PLAN_REFINE_OPTION, RpcPlanController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-plan";
-import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
+import { prePlanJournalData } from "@oh-my-pi/pi-coding-agent/plan-mode/journal";
+import { RpcPlanController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-plan";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { withOfficialAnthropicEndpoint } from "./helpers/anthropic-endpoint";
 
@@ -100,69 +99,6 @@ describe("role model fast mode", () => {
 		expect(current.serviceTierByFamily.openai).toBe("priority");
 		await current.applyRoleModel({ role: "default", model: gpt(), explicitThinkingLevel: false });
 		expect(current.serviceTierByFamily.openai).toBeUndefined();
-	});
-
-	it("applies the PLAN fast preference while plan mode is on and returns the pre-plan tiers when it ends", async () => {
-		const current = createSession({
-			modelRoles: { default: "openai/gpt-5.5", plan: "openai/gpt-5.5" },
-			modelRoleFast: { default: true, plan: false },
-		});
-		await current.applyRoleModel({ role: "default", model: gpt(), explicitThinkingLevel: false });
-		expect(current.serviceTierByFamily.openai).toBe("priority");
-		current.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
-		expect(current.serviceTierByFamily.openai).toBeUndefined();
-		current.setPlanModeState(undefined);
-		expect(current.serviceTierByFamily.openai).toBe("priority");
-	});
-
-	it("restores standard after the first role-fast preference is enabled on PLAN while planning", () => {
-		const current = createSession({ modelRoles: { default: "openai/gpt-5.5", plan: "openai/gpt-5.5" } });
-		current.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
-		current.settings.setModelRoleFast("plan", true);
-		current.applyRoleFastMode("plan");
-		expect(current.serviceTierByFamily.openai).toBe("priority");
-		current.setPlanModeState(undefined);
-		expect(current.serviceTierByFamily.openai).toBeUndefined();
-	});
-
-	it("keeps a tier change made during plan mode when no role-fast preference is configured", async () => {
-		const current = createSession({ modelRoles: { default: "openai/gpt-5.5", plan: "openai/gpt-5.5" } });
-		current.setFastMode(true);
-		current.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
-		current.setFastMode(false);
-		current.setPlanModeState(undefined);
-		expect(current.serviceTierByFamily.openai).toBeUndefined();
-	});
-
-	it("does not write a planning session's pre-plan tiers into the session it switches to", async () => {
-		const dir = TempDir.createSync("@pi-plan-tier-switch-");
-		try {
-			const agent = new Agent({ initialState: { model: gpt(), systemPrompt: ["Test"], tools: [], messages: [] } });
-			const current = new AgentSession({
-				agent,
-				sessionManager: SessionManager.create(dir.path(), dir.path()),
-				settings: Settings.isolated({
-					modelRoles: { default: "openai/gpt-5.5", plan: "openai/gpt-5.5" },
-					modelRoleFast: { plan: false },
-				}),
-				modelRegistry,
-			});
-			session = current;
-			current.setFastMode(true);
-			current.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
-			const target = SessionManager.create(dir.path(), dir.path());
-			await target.ensureOnDisk();
-			const targetFile = target.getSessionFile()!;
-			await target.close();
-			expect(await current.switchSession(targetFile)).toBe(true);
-			current.setPlanModeState(undefined);
-			expect(current.serviceTierByFamily).toEqual({});
-			expect(current.sessionManager.getEntries().some(entry => entry.type === "service_tier_change")).toBe(false);
-		} finally {
-			await session?.dispose();
-			session = undefined;
-			dir.removeSync();
-		}
 	});
 
 	it("keeps a manual /fast across a model switch that is not role-driven", async () => {
@@ -558,9 +494,6 @@ describe("role model fast mode", () => {
 					await controller.setEnabled(true);
 					// What `set_model` with a role runs.
 					await started.setModel(bundled("openai", "gpt-5.4"), "smol", { applyRoleFast: true });
-					// A transcript closed here reopens on the picked role's tier too.
-					expect(started.journaledPrePlanServiceTiers()).toEqual(tiers);
-
 					await controller.setEnabled(false);
 					expect(started.model?.id).toBe("gpt-5.4");
 					expect(started.serviceTierByFamily).toEqual(tiers);
@@ -570,145 +503,43 @@ describe("role model fast mode", () => {
 		},
 	);
 
-	describe("reopening a transcript saved in plan mode outside plan mode", () => {
-		/** Plans over RPC with DEFAULT and PLAN on one model, only PLAN fast, then opens the saved transcript again. */
-		async function reopenPlan(
-			extra: Partial<CreateAgentSessionOptions>,
-			check: (reopened: AgentSession) => void | Promise<void>,
-			defaultFast = false,
-			whilePlanning?: (planning: AgentSession) => Promise<void>,
-		): Promise<void> {
-			const dir = TempDir.createSync("@pi-reopen-plan-");
-			try {
-				const settings = Settings.isolated({
-					modelRoles: { default: "openai/gpt-5.5", plan: "openai/gpt-5.5" },
-					modelRoleFast: { default: defaultFast, plan: true },
-				});
-				let file = "";
-				await startSession(
-					{ settings, seedRoleFast: true, sessionManager: SessionManager.create(dir.path(), dir.path()) },
-					async planning => {
-						await new RpcPlanController(planning, async () => RPC_PLAN_REFINE_OPTION).setEnabled(true);
-						expect(planning.serviceTierByFamily.openai).toBe("priority");
-						await whilePlanning?.(planning);
-						await planning.sessionManager.ensureOnDisk();
-						await planning.sessionManager.flush();
-						file = planning.sessionFile!;
-					},
-					gpt(),
-				);
-				const sessionManager = await SessionManager.open(file, dir.path());
-				await startSession({ settings, seedRoleFast: true, sessionManager, ...extra }, check, gpt());
-			} finally {
-				dir.removeSync();
-			}
-		}
-
-		it("returns the standard tier over RPC", async () => {
-			await reopenPlan({}, reopened => {
-				new RpcPlanController(reopened, async () => undefined);
-				expect(reopened.serviceTierByFamily).toEqual({});
-				expect(reopened.sessionManager.buildSessionContext()).toMatchObject({
-					mode: "none",
-					serviceTier: undefined,
-				});
-			});
+	it("leaves the session's own tier alone in RPC plan mode, which stays on the session's model", async () => {
+		const settings = Settings.isolated({
+			modelRoles: { default: "openai/gpt-5.5", plan: "openai/gpt-5.5" },
+			modelRoleFast: { default: false, plan: true },
 		});
+		await startSession(
+			{ settings, seedRoleFast: true },
+			async started => {
+				const controller = new RpcPlanController(started, async () => undefined);
+				await controller.setEnabled(true);
+				expect(started.serviceTierByFamily).toEqual({});
+				started.setFastMode(true);
+				await controller.setEnabled(false);
+				expect(started.serviceTierByFamily).toEqual({ openai: "priority" });
+			},
+			gpt(),
+		);
+	});
 
-		it("returns the standard tier in print mode", async () => {
-			await reopenPlan({}, async reopened => {
-				await runPrintMode(reopened, { mode: "text" });
-				expect(reopened.serviceTierByFamily).toEqual({});
-			});
+	// `/session delete` over ACP: no host reconciles plan mode there.
+	it("carries the pre-plan selection into the new transcript when plan mode stays on across newSession", async () => {
+		const current = createSession({
+			modelRoles: { default: "openai/gpt-5.5", plan: "openai/gpt-5.5" },
+			modelRoleFast: { default: false, plan: true },
 		});
-
-		it.each([
-			["standard", null, true],
-			["Priority", "priority", false],
-		] as const)("keeps the %s tier an earlier print run was given", async (_name, tier, defaultFast) => {
-			await reopenPlan(
-				{ openAIServiceTier: tier },
-				async first => {
-					const chosen = tier ? { openai: tier } : {};
-					await runPrintMode(first, { mode: "text" });
-					expect(first.serviceTierByFamily).toEqual(chosen);
-					await first.sessionManager.flush();
-
-					const sessionManager = await SessionManager.open(first.sessionFile!, path.dirname(first.sessionFile!));
-					await startSession(
-						{ settings: first.settings, seedRoleFast: true, sessionManager },
-						async second => {
-							await runPrintMode(second, { mode: "text" });
-							expect(second.serviceTierByFamily).toEqual(chosen);
-						},
-						gpt(),
-					);
-					// The TUI can still resume planning from the saved transcript.
-					const saved = await SessionManager.open(first.sessionFile!, path.dirname(first.sessionFile!));
-					expect(saved.buildSessionContext()).toMatchObject({
-						mode: "plan",
-						modeData: { planFilePath: "local://PLAN.md" },
-					});
-					await saved.close();
-				},
-				defaultFast,
-			);
+		const planFilePath = "local://PLAN.md";
+		const serviceTiers = current.prePlanServiceTiers();
+		current.setPlanModeState({ enabled: true, planFilePath });
+		current.sessionManager.appendModeChange("plan", {
+			planFilePath,
+			...prePlanJournalData({ identity: "openai/gpt-5.5", role: "default", serviceTiers }),
 		});
-
-		it("returns the standard tier after a refined plan moved to a new file", async () => {
-			await reopenPlan(
-				{},
-				reopened => {
-					new RpcPlanController(reopened, async () => undefined);
-					expect(reopened.serviceTierByFamily).toEqual({});
-				},
-				false,
-				async planning => {
-					const { sessionManager } = planning;
-					const plan = resolvePlanFilePath("local://foo-plan.md", {
-						localProtocolOptions: {
-							getArtifactsDir: () => sessionManager.getArtifactsDir(),
-							getSessionId: () => sessionManager.getSessionId(),
-						},
-						cwd: sessionManager.getCwd(),
-					});
-					await Bun.write(plan, "# Foo\n");
-					await planning.peekPlanProposalHandler()!("foo");
-					expect(planning.getPlanModeState()).toMatchObject({
-						enabled: true,
-						planFilePath: "local://foo-plan.md",
-					});
-				},
-			);
-		});
-
-		// No host reconciles plan mode here, as over ACP and with --plan-yolo.
-		it("returns the standard tier when plan mode stayed on across newSession", async () => {
-			await reopenPlan(
-				{},
-				reopened => {
-					new RpcPlanController(reopened, async () => undefined);
-					expect(reopened.serviceTierByFamily).toEqual({});
-				},
-				false,
-				async planning => {
-					expect(await planning.newSession()).toBe(true);
-					expect(planning.getPlanModeState()?.enabled).toBe(true);
-					expect(planning.serviceTierByFamily.openai).toBe("priority");
-				},
-			);
-		});
-
-		it("keeps an explicit `--service-tier none` over journaled Priority", async () => {
-			await reopenPlan(
-				{ openAIServiceTier: null },
-				reopened => {
-					new RpcPlanController(reopened, async () => undefined);
-					expect(reopened.serviceTierByFamily).toEqual({});
-				},
-				true,
-			);
-		});
+		current.applyRoleFastMode("plan");
+		expect(await current.newSession()).toBe(true);
+		expect(current.serviceTierByFamily).toEqual({ openai: "priority" });
+		current.restorePrePlanServiceTiers(current.journaledPrePlanServiceTiers());
+		expect(current.serviceTierByFamily).toEqual({});
 	});
 
 	it("shows no fast tier on any model of a family whose tier is withheld", async () => {

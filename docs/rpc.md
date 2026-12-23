@@ -514,8 +514,7 @@ is re-armed.
 Entering is refused while `plan.enabled` is off, in a `--no-tools` or
 `--plan-yolo` session, for a `--no-ui` host (which cannot show the plan
 approval), or while a goal is set. Plan mode belongs to one transcript: a new,
-switched, forked or reopened session starts outside it, on the service tiers it
-had before planning.
+switched, forked or reopened session starts outside it.
 
 Prompting `/goal <objective>` creates a goal and runs the objective as the
 goal's first turn; `/goal set <objective>` replaces the active goal the same

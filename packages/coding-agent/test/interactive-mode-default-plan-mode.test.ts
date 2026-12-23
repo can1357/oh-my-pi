@@ -4,6 +4,8 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
+import { RpcPlanController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-plan";
 import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -109,6 +111,34 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 
 	const findModel = (id: string) => session.modelRegistry.find("anthropic", id)!;
 
+	/** Saves the live session, then opens its transcript in another session and TUI, as a second process would. */
+	async function resumeSaved(
+		check: (resumed: InteractiveMode, resumedSession: AgentSession) => void | Promise<void>,
+	): Promise<void> {
+		await session.sessionManager.ensureOnDisk();
+		await session.sessionManager.flush();
+		const file = session.sessionFile!;
+		const resumedSession = new AgentSession({
+			agent: new Agent({
+				initialState: { model: harness!.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
+			sessionManager: SessionManager.create(harness!.dir, harness!.dir),
+			settings: session.settings,
+			modelRegistry: harness!.modelRegistry,
+		});
+		const frame = createModeTerminal().frame;
+		const resumed = new InteractiveMode(resumedSession, "test", undefined, undefined, undefined, undefined, frame);
+		try {
+			await resumed.init({ suppressWelcomeIntro: true });
+			expect(await resumedSession.switchSession(file)).toBe(true);
+			await check(resumed, resumedSession);
+		} finally {
+			resumed.stop();
+			await resumed.shell.stop();
+			await resumedSession.dispose();
+		}
+	}
+
 	async function approvePlan(): Promise<void> {
 		const planFilePath = "local://PLAN.md";
 		const resolved = resolveLocalUrlToPath(planFilePath, {
@@ -182,54 +212,188 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		expect(session.configuredThinkingLevel()).toBe(Effort.High);
 	});
 
-	it("returns the journaled pre-plan service tiers when a resumed plan session leaves plan mode", async () => {
+	it.each([
+		["the resume follows directly", false],
+		["a print run went over the transcript first", true],
+	] as const)("returns the journaled pre-plan model and tier on resume when %s", async (_name, print) => {
 		await createHarness({
 			settings: {
 				"compaction.enabled": false,
-				modelRoles: { default: "anthropic/claude-sonnet-4-5", plan: "anthropic/claude-sonnet-4-5" },
+				modelRoles: { default: "anthropic/claude-sonnet-4-5", plan: "anthropic/claude-opus-4-5" },
 				modelRoleFast: { default: false, plan: true },
 			},
 		});
 		await init();
 		await mode.handlePlanModeCommand();
 		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
+		if (print) {
+			await session.sessionManager.ensureOnDisk();
+			await session.sessionManager.flush();
+			const printSession = new AgentSession({
+				agent: new Agent({
+					initialState: { model: findModel("claude-opus-4-5"), systemPrompt: ["Test"], tools: [], messages: [] },
+				}),
+				sessionManager: await SessionManager.open(session.sessionFile!, harness!.dir),
+				settings: session.settings,
+				modelRegistry: harness!.modelRegistry,
+				serviceTierByFamily: { anthropic: "priority" },
+			});
+			await runPrintMode(printSession, { mode: "text" });
+			expect(printSession.serviceTierByFamily).toEqual({ anthropic: "priority" });
+		}
 
-		await session.sessionManager.ensureOnDisk();
-		await session.sessionManager.flush();
-		const planFile = session.sessionFile!;
-
-		// Another process resumes the transcript: the resume restores PLAN's tiers, its last recorded change.
-		const resumedSession = new AgentSession({
-			agent: new Agent({
-				initialState: { model: harness!.model, systemPrompt: ["Test"], tools: [], messages: [] },
-			}),
-			sessionManager: SessionManager.create(harness!.dir, harness!.dir),
-			settings: session.settings,
-			modelRegistry: harness!.modelRegistry,
-		});
-		const resumed = new InteractiveMode(
-			resumedSession,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
-		);
-		try {
-			await resumed.init({ suppressWelcomeIntro: true });
-			expect(await resumedSession.switchSession(planFile)).toBe(true);
+		await resumeSaved(async (resumed, resumedSession) => {
 			expect(resumed.planModeEnabled).toBe(true);
+			expect(resumedSession.model?.id).toBe("claude-opus-4-5");
 			expect(resumedSession.serviceTierByFamily).toEqual({ anthropic: "priority" });
 
 			await resumed.handlePlanModeCommand();
 			expect(resumed.planModeEnabled).toBe(false);
+			expect(resumedSession.model?.id).toBe("claude-sonnet-4-5");
 			expect(resumedSession.serviceTierByFamily).toEqual({});
-		} finally {
-			resumed.stop();
-			await resumed.shell.stop();
-			await resumedSession.dispose();
-		}
+		});
+	});
+
+	it("keeps the PLAN model and its tier when the transcript was opened over RPC, which left plan mode", async () => {
+		await createHarness({
+			settings: {
+				"compaction.enabled": false,
+				modelRoles: { default: "anthropic/claude-sonnet-4-5", plan: "anthropic/claude-opus-4-5" },
+				modelRoleFast: { default: false, plan: true },
+			},
+		});
+		await init();
+		await mode.handlePlanModeCommand();
+		// What opening the transcript over RPC runs.
+		new RpcPlanController(session, async () => undefined);
+
+		await resumeSaved((resumed, resumedSession) => {
+			expect(resumed.planModeEnabled).toBe(false);
+			expect(resumedSession.model?.id).toBe("claude-opus-4-5");
+			expect(resumedSession.serviceTierByFamily).toEqual({ anthropic: "priority" });
+		});
+	});
+
+	it.each([
+		["standard", { default: true, smol: false }, {}],
+		["Priority", { default: false, smol: true }, { anthropic: "priority" }],
+	] as const)(
+		"keeps a role picked while planning on its %s tier when PLAN was assigned after entry",
+		async (_name, modelRoleFast, tiers) => {
+			await createHarness({
+				settings: {
+					"compaction.enabled": false,
+					modelRoles: { default: "anthropic/claude-sonnet-4-5", smol: "anthropic/claude-opus-4-5" },
+					modelRoleFast,
+				},
+			});
+			await init();
+			session.setFastMode(modelRoleFast.default);
+			expect(session.resolveRoleModelWithThinking("plan").model).toBeUndefined();
+			await mode.handlePlanModeCommand();
+			const switchModel = vi.spyOn(session, "setModelTemporary");
+			session.settings.setModelRole("plan", "anthropic/claude-opus-4-5");
+			await Promise.resolve();
+			await switchModel.mock.results[0]!.value;
+			await Promise.resolve();
+
+			await session.setModel(findModel("claude-opus-4-5"), "smol", { applyRoleFast: true });
+			await mode.handlePlanModeCommand();
+			expect(mode.planModeEnabled).toBe(false);
+			expect(session.model?.id).toBe("claude-opus-4-5");
+			expect(session.serviceTierByFamily).toEqual(tiers);
+		},
+	);
+
+	it("returns the pre-plan model and tier after a role switch while planning", async () => {
+		await createHarness({
+			settings: {
+				"compaction.enabled": false,
+				modelRoles: { smol: "anthropic/claude-opus-4-5", plan: "anthropic/claude-opus-4-5" },
+				modelRoleFast: { smol: true, plan: true },
+			},
+		});
+		await init();
+		await mode.handlePlanModeCommand();
+		await session.setModel(findModel("claude-opus-4-5"), "smol", { applyRoleFast: true });
+		await mode.handlePlanModeCommand();
+		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(session.serviceTierByFamily).toEqual({});
+	});
+
+	it.each([
+		["keeps a manual tier change made while planning when no role has a preference", {}, { anthropic: "priority" }],
+		["returns the pre-plan tier over a manual change when a role has a preference", { plan: false }, {}],
+	] as const)("%s", async (_name, modelRoleFast, tiers) => {
+		await createHarness({
+			settings: {
+				"compaction.enabled": false,
+				modelRoles: { plan: "anthropic/claude-opus-4-5" },
+				modelRoleFast,
+			},
+		});
+		await init();
+		await mode.handlePlanModeCommand();
+		session.setFastMode(true);
+		await mode.handlePlanModeCommand();
+		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(session.serviceTierByFamily).toEqual(tiers);
+	});
+
+	it("returns the pre-plan model and tier when PLAN is cleared while planning", async () => {
+		await createHarness({
+			settings: {
+				"compaction.enabled": false,
+				modelRoles: { default: "anthropic/claude-sonnet-4-5", plan: "anthropic/claude-opus-4-5" },
+				modelRoleFast: { plan: true },
+			},
+		});
+		await init();
+		await mode.handlePlanModeCommand();
+		session.settings.setModelRole("plan", undefined);
+		session.settings.setModelRoleFast("plan", undefined);
+		await Promise.resolve();
+		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
+		await mode.handlePlanModeCommand();
+		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(session.serviceTierByFamily).toEqual({});
+	});
+
+	it("returns the pre-plan tier when the first preference is set on PLAN while planning on its model", async () => {
+		await createHarness({
+			settings: {
+				"compaction.enabled": false,
+				modelRoles: { default: "anthropic/claude-sonnet-4-5", plan: "anthropic/claude-sonnet-4-5" },
+			},
+		});
+		await init();
+		await mode.handlePlanModeCommand();
+		session.settings.setModelRoleFast("plan", true);
+		session.applyRoleFastMode("plan");
+		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
+		await mode.handlePlanModeCommand();
+		expect(session.serviceTierByFamily).toEqual({});
+	});
+
+	it("does not write a planning session's pre-plan tier into the session it switches to", async () => {
+		await createHarness({
+			settings: {
+				"compaction.enabled": false,
+				modelRoles: { plan: "anthropic/claude-opus-4-5" },
+				modelRoleFast: { plan: false },
+			},
+		});
+		await init();
+		session.setFastMode(true);
+		await mode.handlePlanModeCommand();
+		const target = SessionManager.create(harness!.dir, harness!.dir);
+		await target.ensureOnDisk();
+		const targetFile = target.getSessionFile()!;
+		await target.close();
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(mode.planModeEnabled).toBe(false);
+		expect(session.serviceTierByFamily).toEqual({});
+		expect(session.sessionManager.getEntries().some(entry => entry.type === "service_tier_change")).toBe(false);
 	});
 
 	it("keeps the tier of a role picked while planning when the resumed plan session journaled no pre-plan model", async () => {
@@ -247,7 +411,6 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		// What RPC plan mode saves.
 		session.sessionManager.appendModeChange("plan", {
 			planFilePath: "local://PLAN.md",
-			prePlanServiceTier: { anthropic: "priority" },
 		});
 		await init();
 		expect(mode.planModeEnabled).toBe(true);
@@ -259,49 +422,22 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		expect(session.serviceTierByFamily).toEqual({});
 	});
 
-	it("returns the journaled pre-plan service tiers when a plan session resumes with plan.enabled off", async () => {
+	it("keeps the PLAN model and its tier when a plan session resumes with plan.enabled off", async () => {
 		await createHarness({
 			settings: {
 				"compaction.enabled": false,
-				modelRoles: { default: "anthropic/claude-sonnet-4-5", plan: "anthropic/claude-sonnet-4-5" },
+				modelRoles: { default: "anthropic/claude-sonnet-4-5", plan: "anthropic/claude-opus-4-5" },
 				modelRoleFast: { default: false, plan: true },
 			},
 		});
 		await init();
 		await mode.handlePlanModeCommand();
-		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
-		await session.sessionManager.ensureOnDisk();
-		await session.sessionManager.flush();
-		const planFile = session.sessionFile!;
 		cfgPlanEnabled.set(session.settings, false);
-
-		const resumedSession = new AgentSession({
-			agent: new Agent({
-				initialState: { model: harness!.model, systemPrompt: ["Test"], tools: [], messages: [] },
-			}),
-			sessionManager: SessionManager.create(harness!.dir, harness!.dir),
-			settings: session.settings,
-			modelRegistry: harness!.modelRegistry,
-		});
-		const resumed = new InteractiveMode(
-			resumedSession,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
-		);
-		try {
-			await resumed.init({ suppressWelcomeIntro: true });
-			expect(await resumedSession.switchSession(planFile)).toBe(true);
+		await resumeSaved((resumed, resumedSession) => {
 			expect(resumed.planModeEnabled).toBe(false);
-			expect(resumedSession.serviceTierByFamily).toEqual({});
-		} finally {
-			resumed.stop();
-			await resumed.shell.stop();
-			await resumedSession.dispose();
-		}
+			expect(resumedSession.model?.id).toBe("claude-opus-4-5");
+			expect(resumedSession.serviceTierByFamily).toEqual({ anthropic: "priority" });
+		});
 	});
 
 	it.each([true, false])(

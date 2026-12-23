@@ -7,7 +7,7 @@ import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
-import type { Message, Model } from "@oh-my-pi/pi-ai";
+import type { Message, Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -29,6 +29,7 @@ import {
 	createAcpExtensionUiContext,
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
+import { type PrePlanServiceTiers, readPrePlanJournalData } from "@oh-my-pi/pi-coding-agent/plan-mode/journal";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import type { AgentTreeSpend } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub-projection";
@@ -408,7 +409,16 @@ class FakeAgentSession {
 	isUltrafastModeEnabled = (): boolean => false;
 	isSlowModeEnabled = (): boolean => false;
 	getPlanModeState = (): PlanModeState | undefined => this.planModeState;
-	restorePrePlanServiceTiers = (): void => {};
+	serviceTiers: ServiceTierByFamily = {};
+	applyRoleFastMode = (_role: string): void => {
+		this.serviceTiers = { anthropic: "priority" };
+	};
+	prePlanServiceTiers = () => ({ tiers: this.serviceTiers, roleFast: true });
+	journaledPrePlanServiceTiers = () =>
+		readPrePlanJournalData(this.sessionManager.buildSessionContext().modeData)?.serviceTiers;
+	restorePrePlanServiceTiers = (prePlan: PrePlanServiceTiers | undefined): void => {
+		if (prePlan) this.serviceTiers = prePlan.tiers;
+	};
 	getGoalModeState = (): undefined => undefined;
 	branch = async (_entryId: string) => ({ cancelled: false });
 	navigateTree = async (_targetId: string) => ({ cancelled: false });
@@ -1073,6 +1083,7 @@ describe("ACP agent", () => {
 				prePlanModelIdentity: MODEL_A,
 				prePlanThinkingLevel: "low",
 				prePlanModelRole: "default",
+				prePlanServiceTiers: { tiers: {}, roleFast: true },
 			},
 		]);
 
@@ -1093,8 +1104,11 @@ describe("ACP agent", () => {
 		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
 		expect(session.model?.id).toBe(TEST_MODELS[1]!.id);
 
+		expect(session.serviceTiers).toEqual({ anthropic: "priority" });
+
 		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
 		expect(session.model?.id).toBe(TEST_MODELS[0]!.id);
+		expect(session.serviceTiers).toEqual({});
 		expect(session.sessionManager.getLastModelChangeRole()).toBe(expected);
 	});
 
@@ -1106,6 +1120,7 @@ describe("ACP agent", () => {
 			planFilePath: "local://PLAN.md",
 			prePlanModelIdentity: MODEL_B,
 			prePlanThinkingLevel: "low",
+			prePlanServiceTiers: { tiers: { anthropic: "flex" }, roleFast: true },
 		});
 		await stored.sessionManager.flush();
 
@@ -1113,6 +1128,7 @@ describe("ACP agent", () => {
 		const reopened = harness.sessions.at(-1)!;
 		expect(configValue(loaded, "mode")).toBe("default");
 		expect([configValue(loaded, "model"), configValue(loaded, "thinking")]).toEqual([MODEL_B, "low"]);
+		expect(reopened.serviceTiers).toEqual({ anthropic: "flex" });
 		expect(reopened.sessionManager.buildSessionContext().mode).toBe("none");
 	});
 
