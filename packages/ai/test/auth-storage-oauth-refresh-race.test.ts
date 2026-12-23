@@ -235,25 +235,27 @@ describe("AuthStorage OAuth refresh race", () => {
 
 	test("a refresh stopped by a locked store is retryable and does not block the account", async () => {
 		const provider = registerSingleUseProvider();
-		const [id] = await seed(expired("access-0", "refresh-0"));
+		await seed(expired("access-0", "refresh-0"));
+		const blocked = vi.spyOn(store, "upsertCredentialBlock");
 
 		const error = await whileLocked(() =>
 			authStorage.keys.getWithCredential(PROVIDER, "locked").catch((caught: unknown) => caught),
 		);
 		expect(error).toBeInstanceOf(AIError.OAuthRefreshUnavailableError);
 		expect(provider.exchanges()).toBe(0);
-		expect(store.listCredentialBlocks([id!])).toEqual([]);
+		expect(blocked).not.toHaveBeenCalled();
 		expect(await authStorage.keys.get(PROVIDER, "unlocked")).toBe("access-1");
 	});
 
-	test("retries a save stopped by a locked store without blocking the account", async () => {
+	test("serves the token in hand when a locked store stops the save", async () => {
 		registerProvider(rejectGrant);
 		const [id] = await seed(fresh("access-0", "refresh-0"));
-		vi.spyOn(store, "tryUpdateAuthCredentialIfMatches").mockImplementationOnce(() => {
+		const save = vi.spyOn(store, "tryUpdateAuthCredentialIfMatches").mockImplementation(() => {
 			throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
 		});
 
 		expect(await authStorage.keys.get(PROVIDER, "locked")).toBe("access-0");
+		expect(save).toHaveBeenCalledTimes(1);
 		expect(store.listCredentialBlocks([id!])).toEqual([]);
 	});
 

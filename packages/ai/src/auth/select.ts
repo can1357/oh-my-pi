@@ -1425,12 +1425,19 @@ export class CredentialSelector {
 				: await getOAuthApiKey(provider, { [provider]: refreshed });
 			if (!result) return undefined;
 			const updated = mergeRefreshedCredential(selection.credential, result.newCredentials);
-			if (credentialId !== undefined) {
-				const idx = this.#deps.pool.replaceById(provider, credentialId, updated);
-				if (idx !== -1) selection.index = idx;
-			} else {
-				const rowId = this.#deps.pool.entries(provider)[selection.index]?.id;
-				if (rowId !== undefined) this.#deps.pool.replaceById(provider, rowId, updated);
+			try {
+				if (credentialId !== undefined) {
+					const idx = this.#deps.pool.replaceById(provider, credentialId, updated);
+					if (idx !== -1) selection.index = idx;
+				} else {
+					const rowId = this.#deps.pool.entries(provider)[selection.index]?.id;
+					if (rowId !== undefined) this.#deps.pool.replaceById(provider, rowId, updated);
+				}
+			} catch (error) {
+				// The refresher already stored any token it exchanged, so a locked store
+				// must not hold back the one in hand. The next request saves again.
+				if (!isSqliteBusyError(error)) throw error;
+				logger.debug("OAuth credential not saved: store is busy", { provider, credentialId });
 			}
 			if ((checkUsage && !allowBlocked) || hasPlanRequirement) {
 				const sameAccount = selection.credential.accountId === updated.accountId;
