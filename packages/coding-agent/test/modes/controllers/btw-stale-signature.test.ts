@@ -17,7 +17,12 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { createAssistantMessage } from "../../helpers/agent-session-setup";
 
 const TRANSPORTS: Array<{ label: string; api: Api; provider: string; baseUrl: string }> = [
-	{ label: "anthropic-messages", api: "anthropic-messages", provider: "anthropic", baseUrl: "https://api.anthropic.com" },
+	{
+		label: "anthropic-messages",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		baseUrl: "https://api.anthropic.com",
+	},
 	{
 		label: "openai-completions gateway",
 		api: "openai-completions",
