@@ -1,0 +1,10 @@
+auth "aesoteric" {
+	name "Aesoteric"
+	login "api-key" {
+		auth-url "https://app.aesoteric.ai/keys"
+		instructions "Sign in at app.aesoteric.ai and create an API key"
+		prompt "Paste your Aesoteric API key" placeholder="sk-..."
+		// `/v1/models` rejects an invalid key with 401, so validation spends no tokens.
+		validate "models-endpoint" label="Aesoteric" url="https://api.aesoteric.ai/v1/models"
+	}
+}
