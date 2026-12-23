@@ -145,7 +145,10 @@ export function windowsPathToWslPath(
 
 /** A path usable both by the Windows helper and by this Linux process (for file access). */
 function joinHostPath(base: string, ...segments: string[]): string {
-	return base.startsWith("%") || /^[A-Za-z]:[\\/]/.test(base) || /^\\\\/.test(base) || /^\/\/[A-Za-z]\//.test(base)
+	return base.startsWith("%") ||
+		/^[A-Za-z]:[\\/]/.test(base) ||
+		base.startsWith("\\\\") ||
+		/^\/\/[A-Za-z]\//.test(base)
 		? path.win32.join(base, ...segments)
 		: path.posix.join(base, ...segments);
 }
