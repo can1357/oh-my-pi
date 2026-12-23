@@ -20,7 +20,7 @@ import { assertModelFitsTaskEffortCeiling } from "@oh-my-pi/pi-coding-agent/thin
 import { resolveBuiltinToolPlan, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ListModelsTool, type ListModelsToolDetails } from "@oh-my-pi/pi-coding-agent/tools/list-models";
 import { getAgentDbPath } from "@oh-my-pi/pi-utils";
-import { toolSession } from "../helpers/tcodingagen12";
+import { headlessToolSession as toolSession } from "../helpers/ucodingagen7";
 
 const fast = createMockModel({ id: "fast" });
 const strong = createMockModel({ id: "strong" });

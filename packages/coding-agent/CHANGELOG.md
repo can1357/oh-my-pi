@@ -4,12 +4,12 @@
 
 ### Added
 
-- In Tern, Switch model on an agent card accepts suffixes such as `:high:fast`. Select several running or queued agents to steer, stop, kill, or switch their models together.
-- Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
-- Set `modelRoleStorage: session` to keep `/models` role edits and preset switches local to the current session (resuming it brings them back) without changing config or what new sessions start on ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
-- Extension link schemes (`pi.registerLinkScheme`) now work in Tern's native view: when Tern lists its `links` feature, clicking a claimed link raises `link_activate` as in a plain terminal ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
-- The `list_models` tool shows the model each subagent and model role runs on, the exact models a per-call `model` may name, and each listed model's catalog intelligence, speed, price and context window. It is offered only when `task.perCallModel` is `on` or `eval`. ([#23302](https://github.com/can1357/oh-my-pi/pull/23302) by [@jorgoose](https://github.com/jorgoose))
+- The `list_models` tool shows the model each subagent and model role runs on, the exact models a per-call `model` may name, and each listed model's catalog intelligence, speed, price and context window. It is offered only when `task.perCallModel` is `on` or `eval` ([#23302](https://github.com/can1357/oh-my-pi/pull/23302) by [@jorgoose](https://github.com/jorgoose)).
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
+
+### Fixed
+
+- A subagent spawned with a per-call `model` now runs only on that model: if a mid-session switch or a resume would move it to another one, it fails with an error instead. Errors for a per-call `model` that cannot be used now name the model and the reason ([#23302](https://github.com/can1357/oh-my-pi/pull/23302) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.8.12] - 2026-12-23
 
@@ -29,16 +29,6 @@
 
 ### Fixed
 
-- A snapcompact archive redrawn for another model now sends every frame that model's request budget allows, instead of dropping frames past 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
-- A subagent spawned with an explicit `model` that is unknown or unavailable fails with an error naming that model instead of running on the parent's model.
-- A per-call subagent `model` that cannot be used fails with an error naming the model, the reason and `list_models`, and a `before_subagent_spawn` extension can no longer silently move a per-call subagent to another model.
-- A per-call subagent `model` that cannot be used fails with an error naming the model, the reason and `list_models`.
-- A per-call subagent `model` that cannot be used fails with an error naming the model, the reason and `list_models`. ([#23302](https://github.com/can1357/oh-my-pi/pull/23302) by [@jorgoose](https://github.com/jorgoose))
-- A per-call subagent `model` that cannot be used fails with an error naming the model, the reason and, while per-call model is enabled, `list_models`. ([#23302](https://github.com/can1357/oh-my-pi/pull/23302) by [@jorgoose](https://github.com/jorgoose))
-- Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
-- In Tern, a chat woken from hibernation keeps showing its conversation until it is back, instead of switching to an empty chat with only the welcome card while omp loads.
-- A command that writes into a file or pipe instead of printing (`cmd > build.log`, `cmd | tail`) now shows that output live, under the file's name, on its bash card and in a wait card's job console, instead of "No output yet". This also covers a finished background job that printed nothing itself, where the "(no output)" notice used to show, in the jobs sheet too.
-- Local HTML files that declare no charset no longer show garbled text such as `Â·` for `·` in browser tabs driven through Chromium (omp's own Chromium, an attached Chrome, or the relay). A page that is valid UTF-8 now loads as UTF-8, while pages that name their own encoding or aren't UTF-8 load as before.
 - Sessions with server-managed context no longer compact or switch models just because the local transcript is large when the server reports enough headroom ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
 - When a provider rejects a history rebuild, omp tries compaction up to twice in a row, then stops without switching models or silently continuing if the request still fails or compaction cannot help ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
 - In Tern, a minimized aside or `/btw` note with long text now ends in an ellipsis instead of running past the edge of the transcript, and code in the request it passed on shows as code instead of with raw backticks.
