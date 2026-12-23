@@ -344,6 +344,54 @@ describe("sheets Tern draws", () => {
 		closed();
 	});
 
+	it("updates the native pause sheet when outstanding work changes, settles, and resumes waiting", async () => {
+		await using ui = await nativeShell(mode.shell);
+		const work = signal({ unsettledTurns: 2, unfinishedJobs: 1 });
+		const resumed = Promise.withResolvers<void>();
+		let done: Promise<void> | undefined;
+		const closed = await overDraft(ui, () => {
+			done = presentFullscreen(mode.shell, () => ({
+				view: () =>
+					PauseScreen({
+						since: () => 0,
+						work,
+						onResume: () => resumed.resolve(),
+					}),
+				sheet: PAUSE_SHEET,
+				done: resumed.promise,
+			}));
+		});
+
+		expect(ui.node("text", "settlement").p.spans).toEqual([
+			{ s: "warning", t: "Pausing — waiting for work to settle" },
+		]);
+		expect(ui.node("text", "unsettled-turns").p.spans).toEqual([{ s: "muted", t: "Unsettled turns: 2" }]);
+		expect(ui.node("text", "unfinished-jobs").p.spans).toEqual([{ s: "muted", t: "Unfinished jobs: 1" }]);
+
+		work.set({ unsettledTurns: 1, unfinishedJobs: 0 });
+		expect(ui.node("text", "settlement").p.spans).toEqual([
+			{ s: "warning", t: "Pausing — waiting for work to settle" },
+		]);
+		expect(ui.node("text", "unsettled-turns").p.spans).toEqual([{ s: "muted", t: "Unsettled turns: 1" }]);
+		expect(ui.node("text", "unfinished-jobs").p.spans).toEqual([{ s: "muted", t: "Unfinished jobs: 0" }]);
+
+		work.set({ unsettledTurns: 0, unfinishedJobs: 0 });
+		expect(ui.node("text", "settlement").p.spans).toEqual([{ s: "success", t: "Paused — ready to suspend" }]);
+		expect(() => ui.node("text", "unsettled-turns")).toThrow();
+		expect(() => ui.node("text", "unfinished-jobs")).toThrow();
+
+		work.set({ unsettledTurns: 1, unfinishedJobs: 0 });
+		expect(ui.node("text", "settlement").p.spans).toEqual([
+			{ s: "warning", t: "Pausing — waiting for work to settle" },
+		]);
+		expect(ui.node("text", "unsettled-turns").p.spans).toEqual([{ s: "muted", t: "Unsettled turns: 1" }]);
+		expect(ui.node("text", "unfinished-jobs").p.spans).toEqual([{ s: "muted", t: "Unfinished jobs: 0" }]);
+
+		ui.type(ENTER);
+		await done;
+		closed();
+	});
+
 	it("gives an extension overlay a modal bottom sheet and its view the keys", async () => {
 		await using ui = await nativeShell(mode.shell);
 		const keys: string[] = [];
