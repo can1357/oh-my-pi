@@ -32,7 +32,7 @@ import {
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { readSnapshot } from "../commit/selective/journal";
 import { detectLineEnding, normalizeToLF, restoreLineEndings } from "../edit/normalize";
-import { InternalUrlRouter, sessionResolveContext, sessionWriteContext } from "../internal-urls";
+import { InternalUrlRouter, sessionResolveContext, sessionWriteContext, type WriteUrlTarget } from "../internal-urls";
 import { createLspWritethrough, type WritethroughCallback, writethroughNoop } from "../lsp";
 import { getLspBatchRequest } from "../lsp/batch";
 import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
@@ -467,9 +467,42 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	readonly strict = true;
 	readonly loadMode = "essential";
 
-	/** Stream matchers should see the real file content, not its JSON-escaped argument encoding. */
+	/**
+	 * Matchers see the text the call puts in the file: not its JSON-escaped argument encoding, and without the copied
+	 * display prefixes {@link execute} strips.
+	 */
 	matcherDigest(args: unknown): string | undefined {
-		return stringArg(args, "content");
+		const content = stringArg(args, "content");
+		const rawPath = stringArg(args, "path");
+		if (content === undefined || rawPath === undefined) return content;
+		let target: string;
+		let url: WriteUrlTarget | undefined;
+		try {
+			target = recoverWriteTarget(rawPath).path;
+			url = InternalUrlRouter.instance().writeTarget(target);
+		} catch {
+			// Nothing is written: `execute` refuses the path.
+			return content;
+		}
+		// A conflict:// handler takes its content verbatim and strips every copied prefix itself.
+		if (url?.url.protocol === "conflict:") return stripWriteContent(this.session, content).text;
+		return this.#cleanContent(target, url, content).text;
+	}
+
+	/**
+	 * `content` as a write to `target` (at `url`, when it is one) hands it on: text payloads lose hashline display
+	 * prefixes copied from read output; verbatim payloads (messages, stdin, setting values, conflict directives) reach
+	 * their handler as written.
+	 */
+	#cleanContent(
+		target: string,
+		url: WriteUrlTarget | undefined,
+		content: string,
+	): { text: string; stripped: boolean } {
+		if (url?.spec.write?.payload === "verbatim") return { text: content, stripped: false };
+		return stripWriteContent(this.session, content, {
+			targetPath: url ? undefined : resolveToCwd(target, this.session.cwd),
+		});
 	}
 
 	/** The file the call writes, unwrapped as {@link execute} and then `resolvePlanPath` unwrap a `[path#TAG]` header. */
@@ -730,14 +763,8 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				details: resolvedPath ? { resolvedPath } : {},
 			});
 		return untilAborted(signal, async () => {
-			// Text payloads lose hashline display prefixes copied from read output; verbatim payloads
-			// (messages, stdin, setting values, conflict directives) reach their handler as written.
 			const verbatim = policy?.payload === "verbatim";
-			const { text: cleanContent, stripped } = verbatim
-				? { text: content, stripped: false }
-				: stripWriteContent(this.session, content, {
-						targetPath: target ? undefined : resolveToCwd(path, this.session.cwd),
-					});
+			const { text: cleanContent, stripped } = this.#cleanContent(path, target, content);
 			const cleanBytes = Buffer.byteLength(cleanContent, "utf8");
 			assertWriteTargetAddressable(path, router);
 			if (target) {

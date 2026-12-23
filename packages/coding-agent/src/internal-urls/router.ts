@@ -91,6 +91,12 @@ const QUERY_START_RE = /\?[\w.-]*=/;
 // Selectors a mutating tool accepts: whole-file display modes that do not change which bytes are addressed.
 const WHOLE_FILE_SELECTOR_RE = /^(?:raw|conflicts)$/i;
 
+/** A registered URL a write names, with its scheme. */
+export interface WriteUrlTarget {
+	url: InternalUrl;
+	spec: SchemeSpec;
+}
+
 /** Process-global scheme registry; tools route internal URLs through its spec-driven API. */
 export class InternalUrlRouter {
 	static #instance: InternalUrlRouter | undefined;
@@ -402,7 +408,7 @@ export class InternalUrlRouter {
 	}
 
 	/** Parsed URL and scheme spec of a registered `input`, for the `write` tool's routing and gates; undefined for non-URLs. */
-	writeTarget(input: string): { url: InternalUrl; spec: SchemeSpec } | undefined {
+	writeTarget(input: string): WriteUrlTarget | undefined {
 		const registered = this.#registered(input);
 		return registered && { url: parseInternalUrl(registered.url), spec: registered.handler.spec };
 	}

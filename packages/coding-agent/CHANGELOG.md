@@ -15,6 +15,7 @@
 ### Fixed
 
 - TTSR rules now match the full text of files the edit tool creates, including `*** Add File:` in `apply_patch` mode ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+- TTSR rules now match the text a `write` puts in the file, without the `[path#TAG]` headers and `N:` prefixes hashline mode strips from it ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.12] - 2026-12-23
 

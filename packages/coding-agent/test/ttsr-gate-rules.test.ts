@@ -10,6 +10,7 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { cfgEditMode } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { createToolCommandHandler } from "@oh-my-pi/pi-coding-agent/exec/tool-command-host";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
@@ -1495,6 +1496,39 @@ describe("TTSR gate rules", () => {
 				expect(await Bun.file(path.join(cwd, "src/guarded.ts")).text()).toBe("before");
 			},
 		);
+
+		it.each([
+			["a [path#TAG] header", "src/guarded.ts", "[src/guarded.ts#ABCD]\n1:dropAll();\n2:keep();\n"],
+			["rows of the file as it was read", "src/guarded.ts", "1:dropAll();\n2:keep();\n3:added();\n"],
+			["rows in a conflict:// block", "conflict://1", "1:dropAll();\n2:keep();\n"],
+		])("[gate-83] matches a condition on what a hashline write strips to: %s", async (_kind, target, content) => {
+			const session = newSession();
+			cfgEditMode.set(session.settings, "hashline");
+			const before = target.startsWith("conflict:")
+				? "<<<<<<< HEAD\nours();\n=======\ntheirs();\n>>>>>>> other\n"
+				: "dropAll();\nkeep();\n";
+			await Bun.write(path.join(cwd, "src/guarded.ts"), before);
+			await new ReadTool(session).execute("read-1", { path: "src/guarded.ts" });
+			const args = { path: target, content };
+
+			const refused = await gatedWrite(session, args, { fields: { condition: ["^dropAll"] } });
+			expect(refused).toContain("no-write guidance");
+			expect(await Bun.file(path.join(cwd, "src/guarded.ts")).text()).toBe(before);
+
+			// The prefixes are not written, so a pattern only they match covers nothing.
+			expect(await gatedWrite(session, args, { fields: { condition: ["ABCD", "1:"] } })).toBe("written");
+			expect(await Bun.file(path.join(cwd, "src/guarded.ts")).text()).toStartWith("dropAll();\nkeep();");
+		});
+
+		it("[gate-84] matches a condition on numbered rows a hashline write keeps", async () => {
+			const session = newSession();
+			cfgEditMode.set(session.settings, "hashline");
+			const args = { path: "src/guarded.ts", content: "1:one\n2:two\n" };
+
+			expect(await gatedWrite(session, args, { fields: { condition: ["^1:one"] } })).toContain("no-write guidance");
+			expect(await gatedWrite(session, args, { fields: { condition: ["^one"] } })).toBe("written");
+			expect(await Bun.file(path.join(cwd, "src/guarded.ts")).text()).toBe("1:one\n2:two\n");
+		});
 
 		it("[gate-63] judges a write of an archive member on the archive it rewrites", async () => {
 			const fields = { globs: ["src/guarded.zip"] };
