@@ -7,7 +7,7 @@
  * attention window, so the live endpoint is the whole catalog: nothing is
  * bundled, and a successful discovery is authoritative.
  */
-import { type EffortVariantFamily, reviewedCollapseTable } from "../compat/collapse";
+import { resolveVariantSelector } from "../compat/collapse";
 import { classifyModel } from "../compat/taxonomy";
 import { fetchOpenAICompatibleModels, type OpenAICompatibleModelRecord } from "../discovery/openai-compatible";
 import { hasLocalLoopbackBaseUrl } from "../hosts";
@@ -35,13 +35,6 @@ export interface OpenzooModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
-}
-
-function openzooVariantFamily(id: string): EffortVariantFamily | undefined {
-	const normalized = id.trim().toLowerCase();
-	return reviewedCollapseTable("openzoo")?.families.find(
-		family => family.id === normalized || family.members.includes(normalized),
-	);
 }
 
 /**
@@ -256,7 +249,7 @@ export function mapOpenzooModel(
 	defaults: ModelSpec<"openai-completions">,
 	references: ModelReferenceIndex,
 ): ModelSpec<"openai-completions"> | null {
-	const family = openzooVariantFamily(defaults.id);
+	const id = resolveVariantSelector("openzoo", defaults.id) ?? defaults.id.trim().toLowerCase();
 	const supportsTools = liveOpenzooSupportsTools(entry);
 	const toolSupport = supportsTools !== undefined ? { supportsTools } : {};
 	const sampling = liveOpenzooSamplingCompat(entry);
@@ -264,18 +257,15 @@ export function mapOpenzooModel(
 	const liveInput = liveOpenzooInput(entry);
 	const reportedInput = liveInput !== undefined ? { inputModalitiesReported: true } : {};
 	const liveReasoning = liveOpenzooReasoning(entry);
-	if (family) {
-		// Same live capability fields as an ordinary row. The family return
-		// used to keep the generic reasoning:false / input:["text"] defaults,
-		// so openzoo/auto hid a roster that advertised them. Omitted reasoning
-		// stays off: router ids are not thinking-variant names.
+	if (id === OPENZOO_AUTO_MODEL_ID) {
+		// Keep capabilities advertised by any router spelling, including image input.
 		return {
 			...defaults,
 			...toolSupport,
 			...samplingCompat,
 			...reportedInput,
-			id: family.id,
-			name: family.name,
+			id: OPENZOO_AUTO_MODEL_ID,
+			name: "Auto",
 			reasoning: liveReasoning ?? false,
 			input: liveInput ?? defaults.input,
 			cost: mapOpenzooCost(entry.pricing),
@@ -377,7 +367,7 @@ export function createOpenzooModelMapper(
 	const variants = new Map<string, ModelSpec<"openai-completions">>();
 	return (entry, defaults) => {
 		const row = mapOpenzooModel(entry, defaults, references);
-		if (row === null || !openzooVariantFamily(defaults.id)) {
+		if (row === null || row.id !== OPENZOO_AUTO_MODEL_ID) {
 			return row;
 		}
 		const previous = variants.get(row.id);

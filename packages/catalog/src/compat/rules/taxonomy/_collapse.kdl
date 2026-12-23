@@ -1,8 +1,4 @@
 collapse {
-	// OpenZoo publishes the same router under three selector spellings.
-	variant-family "openzoo" "auto" name="Auto" {
-		members "auto" "openzoo/auto" "openzoo-auto"
-	}
 	thinking-suffix "-thinking"
 	// Thinking-pair tokens: bounded (possibly infix) markers that name the
 	// thinking sibling of a live bare twin (`sonar-reasoning-pro` beside
@@ -450,6 +446,10 @@ collapse {
 	// Retired id: the Codex image model was relabeled to what the backend runs
 	// (gpt-image-2-codex); keep saved `openai-codex/gpt-image-1` roles resolving.
 	provider-alias "openai-codex" "gpt-image-1" "gpt-image-2"
+	// Keep router spellings local to OpenZoo. A bare alias could select another
+	// provider's "auto" before the live OpenZoo catalog has loaded.
+	provider-alias "openzoo" "openzoo/auto" "auto"
+	provider-alias "openzoo" "openzoo-auto" "auto"
 	// Retired rich-lane ids: AvailableModels discovery named Grok 4.5/4.6 lanes
 	// after the unprefixed model name before they adopted these family ids
 	// (#14164). Family `aliases` (not `provider-alias`) so saved selectors and
