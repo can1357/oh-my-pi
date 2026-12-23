@@ -675,6 +675,14 @@ export function isCdpWebSocketUrl(cdpUrl: string): boolean {
 	return /^wss?:\/\//i.test(cdpUrl);
 }
 
+/**
+ * The CDP endpoint omp connects to for a configured URL. An HTTP discovery endpoint loses its trailing slashes; a browser
+ * websocket ({@link isCdpWebSocketUrl}) is dialed as given, since a `/` can end its path or a token.
+ */
+export function normalizeConnectedCdpUrl(rawCdpUrl: string): string {
+	return isCdpWebSocketUrl(rawCdpUrl) ? rawCdpUrl : rawCdpUrl.replace(/\/+$/, "");
+}
+
 /** The pages of the CDP browser at `cdpUrl` (its HTTP discovery endpoint, the relay's included) `target` can adopt. */
 export async function listCdpTargets(cdpUrl: string, signal?: AbortSignal): Promise<CdpTarget[]> {
 	return (await listCdpTargetEntries(cdpUrl, signal)).map(entry => entry.target);

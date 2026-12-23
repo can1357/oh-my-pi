@@ -11,6 +11,7 @@ import {
 	gracefulKillTreeOnce,
 	isCdpWebSocketUrl,
 	normalizeAppArgs,
+	normalizeConnectedCdpUrl,
 	ownedChromiumProfile,
 	waitForCdp,
 } from "./attach";
@@ -19,6 +20,7 @@ import { type CmuxKind, CmuxUnavailableError } from "./cmux/rpc";
 import { CmuxSocketClient } from "./cmux/socket-client";
 import {
 	BROWSER_PROTOCOL_TIMEOUT_MS,
+	CdpHandshakeError,
 	closeLaunchedBrowser,
 	connectPuppeteer,
 	DEFAULT_VIEWPORT,
@@ -309,11 +311,6 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 	}
 }
 
-/** `rawCdpUrl` without trailing slashes: an HTTP CDP discovery endpoint, or a browser websocket ({@link isCdpWebSocketUrl}). */
-export function normalizeConnectedCdpUrl(rawCdpUrl: string): string {
-	return rawCdpUrl.replace(/\/+$/, "");
-}
-
 /**
  * Attach to a browser websocket directly: it may serve no HTTP discovery (`/json/version`) to poll or resolve it through,
  * as with Chrome's and Edge's built-in remote debugging, whose handshake waits until the user allows the connection.
@@ -518,8 +515,9 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 				// Everything omp throws itself already shows the endpoint without its credentials; puppeteer's errors quote it,
 				// and the websocket URL an HTTP endpoint advertises, in full.
 				if (err instanceof ToolError || err instanceof ToolAbortError) throw err;
+				const redact = endpointRedactor([cdpUrl, err instanceof CdpHandshakeError ? err.endpoint : undefined]);
 				throw new ToolError(
-					`Cannot attach to the CDP endpoint ${displayCdpUrl(cdpUrl)}: ${endpointRedactor([cdpUrl])(errorMessage(err))}`,
+					`Cannot attach to the CDP endpoint ${displayCdpUrl(cdpUrl)}: ${redact(errorMessage(err))}`,
 				);
 			}
 		}

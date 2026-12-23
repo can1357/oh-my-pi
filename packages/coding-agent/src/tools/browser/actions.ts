@@ -17,6 +17,7 @@ import {
 	isCdpWebSocketUrl,
 	listCdpTargetEntries,
 	listCdpTargets,
+	normalizeConnectedCdpUrl,
 } from "./attach";
 import { displayCdpUrl } from "./cdp-url";
 import {
@@ -25,7 +26,6 @@ import {
 	type BrowserKind,
 	type BrowserKindTag,
 	holdBrowser,
-	normalizeConnectedCdpUrl,
 	releaseBrowser,
 } from "./registry";
 import { browserConnection, chromiumAvailability, ensureChromiumExecutable } from "./launch";
