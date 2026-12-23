@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [19.8.12] - 2026-12-23
+
+### Added
+
+- Usage reports can distinguish server-measured context occupancy from local estimates ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
+
+### Fixed
+
+- Fixed dated DeepSeek V4.1 Flash snapshots on Fireworks Nexus (`deepseek-v4.1-flash-1214`, `-1017` and their `-flex`, `-ultrafast` and `-us` lanes) offering no thinking effort selector ([#23955](https://github.com/can1357/oh-my-pi/issues/23955)).
+- Preserved Devin priority-lane availability through the auth gateway's `/v1/pi/models`, so gateway-served Devin models can use `/fast` again ([#23846](https://github.com/can1357/oh-my-pi/pull/23846) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.8.11] - 2026-12-23
+
+### Added
+
+- Added the `side-turn-cache` compatibility axis (`"always"`, `"turn-end"`, or `"never"`) to declare whether forked side turns share the live conversation's prompt cache, defaulting `antigravity-acp` to `"turn-end"` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932)).
+- Added the `handoff-session` compatibility axis (`"fork"` or `"live"`, default `"fork"`) for stateful providers that rebuild from each request's `context` ([#23945](https://github.com/can1357/oh-my-pi/issues/23945)).
+- `pi-native` gateways now report each model's `side-turn-cache` and `handoff-session` policy and whether it rejects output caps, so clients configured only through `models.yml` follow them ([#23945](https://github.com/can1357/oh-my-pi/issues/23945)).
+
 ## [19.8.10] - 2026-12-22
 
 ### Added
