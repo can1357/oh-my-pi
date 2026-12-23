@@ -84,7 +84,7 @@ import { FileSessionStorage } from "../../session/session-storage";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
-import { describeRedeemOutcome, toResetUsageAccounts } from "../../slash-commands/helpers/reset-usage";
+import { describeRedeemOutcome, toResetSelectorAccounts } from "../../slash-commands/helpers/reset-usage";
 import { toSessionPinAccounts } from "../../slash-commands/helpers/session-pin";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import {
@@ -1740,7 +1740,7 @@ export class SelectorController {
 			await this.#rewindTo(prompt.id, { turn: "edit", silent: true, mergeDraft: true });
 			return;
 		}
-		// No user request on the branch (a continue shortcut): still stop the unstarted turn.
+		// The prompt has not reached the branch yet: still stop the unstarted turn.
 		await this.ctx.session.abortForRewind();
 		await this.#rebuildEditedTranscript();
 	}
@@ -2876,7 +2876,7 @@ export class SelectorController {
 			);
 			return;
 		}
-		const accounts = toResetUsageAccounts(statuses);
+		const accounts = toResetSelectorAccounts(statuses);
 		if (accounts.length === 0) {
 			this.ctx.showStatus("No provider accounts found. Use /login to add one.");
 			return;

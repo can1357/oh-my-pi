@@ -25,7 +25,7 @@ it("cancels an ACP permission request on abort and preserves the pending tool-ca
 			};
 		},
 	} as unknown as AgentSideConnection;
-	const bridge = createAcpClientBridge(connection, "session-1", {});
+	const bridge = createAcpClientBridge(connection, "session-1", {}, () => process.cwd());
 	const { requestPermission } = bridge;
 	if (!requestPermission) throw new Error("Missing ACP permission bridge");
 	const toolCall = {
