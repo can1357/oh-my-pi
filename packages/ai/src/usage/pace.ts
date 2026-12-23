@@ -20,7 +20,11 @@ export interface UsagePace {
 	expectedUsedPercent: number;
 	/** Used share of the allowance, clamped to 0..100. */
 	actualUsedPercent: number;
-	/** Time until the allowance runs out at the current rate; 0 when exhausted (by amount or by provider status), absent when it lasts to the reset. */
+	/**
+	 * Time until the allowance runs out at the current rate, counted from when the row was measured
+	 * (`limit.sampledAt`, else the report's `fetchedAt`), not from now. 0 when exhausted (by amount or
+	 * by provider status), absent when it lasts to the reset.
+	 */
 	etaMs?: number;
 	willLastToReset: boolean;
 }
