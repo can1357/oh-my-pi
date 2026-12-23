@@ -4,7 +4,19 @@
  * icons from memory and misremember them, so a name resolves to the catalog
  * glyph it most plausibly means ({@link closest}) and counts only then.
  */
-import catalog from "./nerd-font-glyphs.txt" with { type: "text" };
+import * as fs from "node:fs";
+import * as path from "node:path";
+import catalogPath from "./nerd-font-glyphs.txt" with { type: "file" };
+
+let cachedCatalog: string | undefined;
+function getCatalog(): string {
+	if (cachedCatalog !== undefined) return cachedCatalog;
+	const resolved =
+		path.isAbsolute(catalogPath) || path.win32.isAbsolute(catalogPath)
+			? catalogPath
+			: new URL(catalogPath, import.meta.url);
+	return (cachedCatalog = fs.readFileSync(resolved, "utf8"));
+}
 
 /** Classes searched for a name the model put in the wrong class, after the class it named. */
 const CLASS_ORDER = ["md", "cod", "oct", "dev", "fa", "seti"];
@@ -28,6 +40,7 @@ function find(name: string): [key: string, hex: string] | undefined {
 
 /** The catalog entry keyed `key`: entries are `<key> <hex>` lines, so one search for "\n<key> ". */
 function exact(key: string): [key: string, hex: string] | undefined {
+	const catalog = getCatalog();
 	const at = catalog.indexOf(`\n${key} `);
 	if (at === -1) return undefined;
 	const hex = at + key.length + 2;
@@ -54,7 +67,7 @@ function closest(named: string, glyph: string): [key: string, hex: string] | und
 		return at === -1 ? CLASS_ORDER.length + 1 : at + 1;
 	};
 	let best: { line: string; space: number; shared: number; added: number; rank: number } | undefined;
-	for (const line of catalog.split("\n")) {
+	for (const line of getCatalog().split("\n")) {
 		const dash = line.indexOf("-");
 		const space = line.indexOf(" ", dash);
 		if (line.startsWith("#") || dash === -1 || space === -1) continue;

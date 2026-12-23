@@ -5744,10 +5744,10 @@ export class ModelRegistry {
 	 * provider-qualified selectors uses this: `getAll()` composes ~5k models
 	 * through the compat classifier, which costs ~80ms on the first paint path.
 	 */
-	getProviderModels(provider: string): Model<Api>[] {
+	getProviderModels(provider: string, kind: ModelKind | "all" = "all"): Model<Api>[] {
 		const normalizedProvider = provider.trim().toLowerCase();
 		return this.#modelsForProviderLookup(provider).filter(
-			model => model.provider.toLowerCase() === normalizedProvider,
+			model => model.provider.toLowerCase() === normalizedProvider && (kind === "all" || modelKind(model) === kind),
 		);
 	}
 

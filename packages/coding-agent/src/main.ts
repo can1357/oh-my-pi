@@ -1623,7 +1623,7 @@ export async function buildSessionOptions(
 	if (parsed.model) {
 		const provider = parsed.provider?.trim().toLowerCase() || modelSelectorProviderHint(parsed.model);
 		if (provider) await hydrateModelCaches(new Set([provider]));
-		const { base: selector, speed } = splitCliModelSpeed(parsed.model, modelRegistry.getAll());
+		const { base: selector, speed } = splitCliModelSpeed(parsed.model, () => modelRegistry.getAll());
 		if (speed) options.modelSpeed = speed;
 		const exact = provider
 			? tryResolveExplicitProviderCliModel(parsed.provider, selector, modelRegistry, disabledProviders)
