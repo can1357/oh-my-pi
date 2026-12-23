@@ -89,7 +89,7 @@ async function gateAtDeadline(coordinator: TtsrCoordinator, call: GatedCall): Pr
 	return Promise.race([gated, nextTurn()]);
 }
 
-function editTool(mode: "apply_patch" | "hashline", cwd: string): AgentTool {
+function editTool(mode: "apply_patch" | "hashline" | "patch", cwd: string): AgentTool {
 	const session = { cwd, settings: Settings.isolated(), getSessionFile: () => null };
 	return new EditTool(session as unknown as ToolSession, mode) as AgentTool;
 }
@@ -698,8 +698,108 @@ describe("TTSR gate rules", () => {
 		);
 
 		it("[gate-38] keeps the edits of another existing file out of a move's destination", async () => {
-			expect(await gateMove("apply_patch", patchMoving("src/a.ts", "a.ts"))).toEqual({ covered: false });
+			expect(await gateMove("apply_patch", patchMoving("src/a.ts", "a.ts"))).toEqual({ covered: true });
 		});
+
+		const update = (rename: string, diff: string) => ({ path: "a.ts", edits: [{ op: "update", rename, diff }] });
+		const envelope = (...rows: string[]) => ({
+			input: ["*** Begin Patch", "*** Update File: a.ts", ...rows, "*** End Patch"].join("\n"),
+		});
+		const writes = [
+			{
+				name: "a patch move with added lines",
+				mode: "patch",
+				args: update("src/guarded.ts", "@@\n-clean\n+dropAll()"),
+			},
+			{ name: "a patch move of unseen text", mode: "patch", args: update("src/guarded.ts", "@@\n-clean\n+ok()") },
+			{
+				name: "an apply_patch move of unseen text",
+				mode: "apply_patch",
+				args: envelope("*** Move to: src/guarded.ts"),
+			},
+			{
+				name: "a hashline move of unseen text",
+				mode: "hashline",
+				args: { input: "[a.ts#ABCD]\nMV src/guarded.ts" },
+			},
+			{
+				name: "a hashline paste of a register",
+				mode: "hashline",
+				args: { input: "[a.ts#ABCD]\nCUT 1.=1 @r\n[src/guarded.ts#ABCD]\nPUT >1 @r" },
+			},
+			{
+				name: "a described change",
+				mode: "magic",
+				args: { input: "# a.ts\n- Tidy up.\n# src/guarded.ts\n- Drop all." },
+			},
+		] as const;
+		const guardedRule = (fields: Partial<Rule>) =>
+			judgedRule("no-drop", {
+				gate: "before",
+				question: DELETES,
+				scope: ["tool:edit"],
+				globs: ["src/guarded.ts"],
+				onJudgeError: "block",
+				...fields,
+			});
+		const toolFor = (mode: (typeof writes)[number]["mode"]) => {
+			if (mode !== "magic") return editTool(mode, cwd);
+			const session = { cwd, settings: Settings.isolated({ "edit.mode": "magic" }), getSessionFile: () => null };
+			return new EditTool(session as unknown as ToolSession) as AgentTool;
+		};
+
+		it.each(writes)("[gate-57] judges $name into a guarded file", async ({ mode, args }) => {
+			const edit = toolFor(mode);
+			for (const prefilter of [{ astCondition: ["dropAll()"] }, { condition: ['"dropAll"'] }]) {
+				const rule = guardedRule(prefilter);
+				const { judge, requests } = fakeJudge({ [DELETES]: 0 });
+				const call = { tool: edit, args, toolCallId: "call-1" };
+
+				expect(await setup([rule], judge, Settings.isolated(), [edit]).coordinator.gateToolCall(call)).toEqual({
+					covered: true,
+				});
+				expect(requests.length).toBeGreaterThan(0);
+				expect(
+					(await setup([rule], failingJudge, Settings.isolated(), [edit]).coordinator.gateToolCall(call)).refusal,
+				).toContain("no-drop guidance");
+			}
+		});
+
+		it("[gate-58] shows the judge the lines a patch move adds, under the destination", async () => {
+			const edit = editTool("patch", cwd);
+			const { judge, requests } = fakeJudge({ [DELETES]: 0 });
+			const rule = guardedRule({ astCondition: ["dropAll()"] });
+			const { coordinator } = setup([rule], judge, Settings.isolated(), [edit]);
+
+			await coordinator.gateToolCall({ tool: edit, args: writes[0].args, toolCallId: "call-1" });
+
+			expect(requests.map(request => request.state)).toContainEqual(
+				expect.objectContaining({ content: "dropAll()" }),
+			);
+		});
+
+		it.each(["patch", "apply_patch", "hashline"] as const)(
+			"[gate-59] passes a %s move to a file no rule names without the judge",
+			async mode => {
+				const edit = editTool(mode, cwd);
+				const args = {
+					patch: update("src/free.ts", "@@\n-clean\n+dropAll()"),
+					apply_patch: envelope("*** Move to: src/free.ts", "@@", "-clean", "+dropAll()"),
+					hashline: { input: "[a.ts#ABCD]\nPUT 1.=1:\n+dropAll()\nMV src/free.ts" },
+				}[mode];
+				const { judge, requests } = fakeJudge({ [DELETES]: 1 });
+				const rules = [
+					guardedRule({ astCondition: ["dropAll()"] }),
+					guardedRule({ name: "source", globs: ["a.ts"], astCondition: ["neverThere()"] }),
+				];
+				const { coordinator } = setup(rules, judge, Settings.isolated(), [edit]);
+
+				expect(await coordinator.gateToolCall({ tool: edit, args, toolCallId: "call-1" })).toEqual({
+					covered: false,
+				});
+				expect(requests).toEqual([]);
+			},
+		);
 
 		it("[gate-39] judges a move on the files the batch's earlier calls leave", async () => {
 			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });

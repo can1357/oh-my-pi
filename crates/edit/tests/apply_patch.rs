@@ -450,3 +450,13 @@ async fn crlf_streaming_preview_shows_the_rows_the_applied_file_gets() {
 	assert!(preview.streaming);
 	assert_eq!(preview.files[0].diff.as_deref(), Some("@@\n-old\n+moved"));
 }
+
+#[test]
+fn a_move_destination_gets_text_the_payload_does_not_hold() {
+	let inspection = inspect_operations(&[
+		"*** Update File: a.txt\n*** Move to: b.txt",
+		"*** Update File: c.txt\n@@\n-old\n+new",
+	]);
+	assert_eq!(inspection.unseen, ["b.txt"]);
+	assert!(inspection.sections.iter().any(|(path, _)| path == "b.txt"));
+}

@@ -5,7 +5,7 @@
 ### Added
 
 - `AgentTool.processDirectory(args)` reports the host directory a call's process would start in, so a host can read its disk and pressure there ([#19903](https://github.com/can1357/oh-my-pi/pull/19903) by [@Xytronix](https://github.com/Xytronix))
-- `AgentTool.matcherSections(args)` returns each touched file's section of a multi-file payload, so pre-execution TTSR gates judge each file on its own ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+- `AgentTool.matcherSections(args)` returns each touched file's section of a multi-file payload, so pre-execution TTSR gates judge each file on its own; `partial` marks a file that also gets text the arguments do not hold ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.11] - 2026-12-23
 

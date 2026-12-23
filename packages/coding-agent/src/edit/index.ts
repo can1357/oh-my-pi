@@ -68,7 +68,8 @@ import { attemptEditAutoRepair, type EditAutoRepairOutcome } from "./auto-repair
 import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox";
 import { createCheckoutNotice } from "./checkout-notice";
 import hashlineCompactPrompt from "./hashline-compact.md" with { type: "text" };
-import { MAGIC_EDIT_GRAMMAR, magicEditPaths, runMagicEdit } from "./magic";
+import { MAGIC_EDIT_GRAMMAR, runMagicEdit } from "./magic";
+import { splitMagicSections } from "./magic-sections";
 import magicEditDescription from "../prompts/tools/magic-edit.md" with { type: "text" };
 import { getLspBatchRequest } from "../lsp/batch";
 import {
@@ -726,10 +727,16 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFind
 		return entries.length > 0 ? entries : undefined;
 	}
 
-	/** Each file's section of the payload, for per-file gating. */
-	matcherSections(args: unknown): readonly { path: string; text: string }[] | undefined {
-		const sections = this.#inspect(args).sections;
-		return sections.length > 0 ? sections : undefined;
+	/**
+	 * Each file's section of the payload, for per-file gating. A mode without sections gives the whole
+	 * payload to each file once it writes text the payload does not hold.
+	 */
+	matcherSections(args: unknown): readonly { path: string; text: string; partial: boolean }[] | undefined {
+		const { paths, sections, unseen } = this.#inspect(args);
+		if (sections.length > 0) return sections.map(section => ({ ...section, partial: unseen.includes(section.path) }));
+		if (unseen.length === 0) return undefined;
+		const text = JSON.stringify(args ?? {});
+		return [...new Set([...paths, ...unseen])].map(path => ({ path, text, partial: unseen.includes(path) }));
 	}
 
 	async findTargets(args: unknown): Promise<EditTarget[]> {
@@ -999,12 +1006,14 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFind
 		if (this.#magic) {
 			// The payload names its files itself; the native inspectors do not know its syntax.
 			const input = (args as { input?: unknown } | null | undefined)?.input;
-			return {
-				paths: typeof input === "string" ? magicEditPaths(input) : [],
-				entries: [],
-				fileOps: [],
-				sections: [],
-			};
+			const texts = new Map<string, string>();
+			for (const { path, text } of typeof input === "string" ? splitMagicSections(input).runs : []) {
+				texts.set(path, (texts.get(path) ?? "") + text);
+			}
+			const paths = [...texts.keys()];
+			const sections = Array.from(texts, ([path, text]) => ({ path, text }));
+			// The payload describes the changes; another model writes the text.
+			return { paths, entries: [], fileOps: [], sections, unseen: paths };
 		}
 		const tagged = typeof args === "object" && args !== null ? (args as InspectedArgs) : undefined;
 		const cached = tagged?.[kInspection];
@@ -1016,7 +1025,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFind
 				homeDir: os.homedir(),
 			});
 		} catch {
-			inspection = { paths: [], entries: [], fileOps: [], sections: [] };
+			inspection = { paths: [], entries: [], fileOps: [], sections: [], unseen: [] };
 		}
 		// Non-enumerable: the memo must not change what equality checks and spreads see of the arguments.
 		if (tagged) {
@@ -1150,7 +1159,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFind
 		try {
 			inspection = editInspect(this.mode, argsJson);
 		} catch {
-			inspection = { paths: [], entries: [], fileOps: [], sections: [] };
+			inspection = { paths: [], entries: [], fileOps: [], sections: [], unseen: [] };
 		}
 		call.argsView = { version: call.argsVersion, inspection, args: parsePartialArgs(argsJson) };
 		return call.argsView;

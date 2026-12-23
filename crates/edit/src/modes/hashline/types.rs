@@ -102,6 +102,16 @@ impl Edit {
 		}
 	}
 
+	/// Whether the edit writes a register, whose text the payload does not hold.
+	pub const fn pastes(&self) -> bool {
+		matches!(
+			self,
+			Self::Paste { .. }
+				| Self::Block { mode: Some(BlockMode::PasteAfter), .. }
+				| Self::Block { mode: None, register: Some(_), .. }
+		)
+	}
+
 	/// Position in the section's op list.
 	pub const fn index(&self) -> u32 {
 		match self {

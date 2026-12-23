@@ -38,6 +38,8 @@ export interface TtsrMatchContext {
 	filePaths?: string[];
 	/** Stable key to isolate buffering (for example a tool call ID). */
 	streamKey?: string;
+	/** The call also writes text to these files that the matched content does not hold. */
+	partial?: boolean;
 }
 
 /** Options for {@link TtsrManager.checkDelta} and {@link TtsrManager.checkSnapshot}. */
@@ -1015,13 +1017,15 @@ export class TtsrManager {
 
 	/**
 	 * Whether any of `patterns` matches `source`. `withoutGrammar` is the answer when the on-demand
-	 * grammar of `lang` cannot be installed or loaded; an unsupported language never matches.
+	 * grammar of `lang` cannot be installed or loaded; an unsupported language never matches. A
+	 * `partial` source always matches otherwise, since the rest of the text may.
 	 */
 	async #astConditionsMatch(
 		patterns: string[],
 		source: string,
 		lang: string,
 		withoutGrammar = false,
+		partial = false,
 	): Promise<boolean> {
 		try {
 			await ensureGrammar({ lang });
@@ -1032,7 +1036,7 @@ export class TtsrManager {
 				strictness: AstMatchStrictness.Smart,
 				limit: 1,
 			});
-			return result.totalMatches > 0;
+			return partial || result.totalMatches > 0;
 		} catch (error) {
 			const matched = withoutGrammar && wasmGrammarFor({ lang }) !== null;
 			logger.warn(`TTSR ast match failed, treating as ${matched ? "a possible" : "no"} match`, {
@@ -1137,10 +1141,11 @@ export class TtsrManager {
 
 	/**
 	 * Whether `content` passes the entry's prefilter; a promise when only its `astCondition` can tell.
-	 * A gate rule also passes when the grammar its `astCondition` needs is unavailable.
+	 * A gate rule also passes when the grammar its `astCondition` needs is unavailable, or when the call
+	 * writes text there that `content` does not hold.
 	 */
 	#passesPrefilter(entry: TtsrEntry, content: string, context: TtsrMatchContext): boolean | Promise<boolean> {
-		if (entry.conditions.length === 0 && entry.astConditions.length === 0) {
+		if (entry.conditions.length === 0 ? entry.astConditions.length === 0 : context.partial) {
 			return true;
 		}
 		if (
@@ -1153,7 +1158,7 @@ export class TtsrManager {
 		}
 		const lang = context.source === "tool" ? this.#deriveLang(context.filePaths) : undefined;
 		if (lang === undefined || entry.astConditions.length === 0) return false;
-		return this.#astConditionsMatch(entry.astConditions, content, lang, entry.gate);
+		return this.#astConditionsMatch(entry.astConditions, content, lang, entry.gate, context.partial);
 	}
 
 	/**

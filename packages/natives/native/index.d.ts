@@ -3072,6 +3072,8 @@ export interface EditInspection {
   entries: Array<EditMatcherEntry>
   fileOps: Array<EditFileOpIntent>
   sections: Array<EditMatcherSection>
+  /** Paths the call also writes text to that its payload does not hold. */
+  unseen: Array<string>
 }
 
 /** The directories an inspected payload's paths resolve against. */

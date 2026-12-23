@@ -2005,12 +2005,18 @@ impl ModeEngine for PatchEngine {
 				file_ops.push(FileOpIntent::Move { from: path.clone(), to: rename.clone() });
 			}
 		}
-		Inspection {
-			paths: vec![path.clone()],
-			entries: digest.map_or_default(|value| vec![(path.clone(), value)]),
-			file_ops,
-			sections: Vec::new(),
+		let mut entries = digest.map_or_default(|value| vec![(path.clone(), value)]);
+		let unseen = FileOpIntent::destinations(&file_ops);
+		// `stage` applies every entry to the one file, then writes it to the
+		// destination.
+		if let Some((_, digest)) = entries.first().cloned() {
+			for to in &unseen {
+				if !entries.iter().any(|(known, _)| known == to) {
+					entries.push((to.clone(), digest.clone()));
+				}
+			}
 		}
+		Inspection { paths: vec![path.clone()], entries, file_ops, sections: Vec::new(), unseen }
 	}
 }
 

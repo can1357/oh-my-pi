@@ -107,3 +107,29 @@ fn matcher_digest_strips_carriage_returns_from_crlf_diffs() {
 	let inspection = engine.inspect(&args);
 	assert_eq!(inspection.entries, [("digest.txt".into(), "new\nalpha\nbeta\n".into())]);
 }
+
+#[test]
+fn a_move_files_the_added_lines_under_its_destination() {
+	let engine =
+		PatchEngine { allow_fuzzy: true, fuzzy_threshold: 0.95, first_match: false };
+	let update = |diff: &str, rename: Option<&str>| omp_edit::stream_json::EditEntry {
+		op: Some("update".into()),
+		diff: Some(diff.into()),
+		rename: rename.map(Into::into),
+		closed: true,
+		..Default::default()
+	};
+	let args = ArgSnapshot {
+		path: Some("a.txt".into()),
+		edits: vec![update("@@\n-old\n+new", Some("b.txt")), update("@@\n-two\n+later", None)],
+		has_edits: true,
+		complete: true,
+		..Default::default()
+	};
+	let inspection = engine.inspect(&args);
+	assert_eq!(inspection.entries, [
+		("a.txt".into(), "new\nlater".into()),
+		("b.txt".into(), "new\nlater".into())
+	]);
+	assert_eq!(inspection.unseen, ["b.txt"]);
+}

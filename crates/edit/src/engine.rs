@@ -251,9 +251,13 @@ pub struct Inspection {
 	/// so a check scoped to one file also sees what the payload removes from it,
 	/// deletes or moves, and nothing about its other files. A move destination
 	/// gets the sections whose content the move carries; same-path sections
-	/// merge. Empty for the single-file modes (`replace`, `patch`), whose whole
-	/// payload is about one file.
+	/// merge. Empty for the modes whose payload names one file to edit
+	/// (`replace`, `patch`).
 	pub sections: Vec<(String, String)>,
+	/// Paths the payload also writes text to that it does not hold: move
+	/// destinations (the rest of the moved file) and files it pastes a register
+	/// into. `entries` and `sections` cannot rule out a match there.
+	pub unseen:   Vec<String>,
 }
 
 /// A destructive file operation a payload declares.
@@ -261,6 +265,18 @@ pub struct Inspection {
 pub enum FileOpIntent {
 	Delete { path: String },
 	Move { from: String, to: String },
+}
+
+impl FileOpIntent {
+	/// Where the moves among `ops` put their files.
+	pub(crate) fn destinations(ops: &[Self]) -> Vec<String> {
+		ops.iter()
+			.filter_map(|op| match op {
+				Self::Move { to, .. } => Some(to.clone()),
+				Self::Delete { .. } => None,
+			})
+			.collect()
+	}
 }
 
 /// A mode engine: pure functions over an argument snapshot.

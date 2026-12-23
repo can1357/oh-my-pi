@@ -303,6 +303,7 @@ impl ModeEngine for SloppyEngine {
 				.collect(),
 			file_ops: Vec::new(),
 			sections,
+			unseen: Vec::new(),
 		}
 	}
 }

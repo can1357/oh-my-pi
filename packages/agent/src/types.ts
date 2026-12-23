@@ -1258,10 +1258,12 @@ export interface AgentTool<
 	 * grammar kept: what the call removes from that file, whether it deletes or
 	 * moves it (a move destination gets the sections whose content the move
 	 * carries), and nothing about the payload's other files. Pre-execution
-	 * TTSR gates judge each one under that file alone. Returns `undefined` (or
-	 * empty) when the whole payload is about one file.
+	 * TTSR gates judge each one under that file alone. `partial` marks a file
+	 * the call also writes text to that its arguments do not hold (the rest of a
+	 * moved file, say), so no prefilter can rule it out. Returns `undefined` (or
+	 * empty) when the whole payload is about one file and holds all it writes.
 	 */
-	matcherSections?: (args: unknown) => readonly { path: string; text: string }[] | undefined;
+	matcherSections?: (args: unknown) => readonly { path: string; text: string; partial?: boolean }[] | undefined;
 
 	/** Capability tier declaration used by approval gates. Omitted means "exec". */
 	approval?: ToolApproval;

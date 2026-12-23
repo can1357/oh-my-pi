@@ -38,7 +38,7 @@ interface MatcherHookResults {
 	matcherPaths: readonly string[] | undefined;
 	matcherDigest: string | undefined;
 	matcherEntries: MatcherEntries | undefined;
-	matcherSections: readonly { path: string; text: string }[] | undefined;
+	matcherSections: readonly { path: string; text: string; partial?: boolean }[] | undefined;
 }
 type MatcherHookResult<H extends TtsrMatcherHook> = MatcherHookResults[H];
 
@@ -277,7 +277,7 @@ export class TtsrToolInspector {
 				if (entries?.some(entry => entry.path === section.path && entry.digest === section.text)) continue;
 				outputs.push({
 					content: section.text,
-					context: this.perFileContext(context, section.path),
+					context: { ...this.perFileContext(context, section.path), partial: section.partial },
 					subject: `\`${toolCall.name}\` call on \`${section.path}\``,
 				});
 			}

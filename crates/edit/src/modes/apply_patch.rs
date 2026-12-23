@@ -780,7 +780,8 @@ fn inspect_entries(input: &str, roots: Option<PathRoots<'_>>) -> Inspection {
 			file_ops.push(FileOpIntent::Move { from: entry.path, to: rename });
 		}
 	}
-	Inspection { paths, entries: digests, file_ops, sections }
+	let unseen = FileOpIntent::destinations(&file_ops);
+	Inspection { paths, entries: digests, file_ops, sections, unseen }
 }
 
 /// Codex envelope mode engine.

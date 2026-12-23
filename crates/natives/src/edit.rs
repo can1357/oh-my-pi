@@ -1016,6 +1016,8 @@ pub struct EditInspection {
 	pub entries:  Vec<EditMatcherEntry>,
 	pub file_ops: Vec<EditFileOpIntent>,
 	pub sections: Vec<EditMatcherSection>,
+	/// Paths the call also writes text to that its payload does not hold.
+	pub unseen:   Vec<String>,
 }
 
 /// The directories an inspected payload's paths resolve against.
@@ -1047,9 +1049,10 @@ pub fn edit_inspect(
 		}),
 		None => engine.inspect(&snapshot),
 	};
+	let unseen = inspection.unseen;
 	Ok(EditInspection {
-		paths:    inspection.paths,
-		entries:  inspection
+		paths: inspection.paths,
+		entries: inspection
 			.entries
 			.into_iter()
 			.map(|(path, digest)| EditMatcherEntry { path, digest })
@@ -1071,6 +1074,7 @@ pub fn edit_inspect(
 			.into_iter()
 			.map(|(path, text)| EditMatcherSection { path, text })
 			.collect(),
+		unseen,
 	})
 }
 
