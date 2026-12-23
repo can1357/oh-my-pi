@@ -11,6 +11,7 @@ use std::{
 
 use super::patch::{Operation, PatchEngine, PatchInput, stage_patch};
 use crate::{
+	diff_string::normalize_create_content,
 	engine::{
 		EditMode, FileOp, FileOpIntent, Inspection, Location, ModeEngine, NamedTarget, PreviewFile,
 		Resolved, StagedFile,
@@ -760,11 +761,12 @@ fn inspect_entries(input: &str, roots: Option<PathRoots<'_>>) -> Inspection {
 			file_ops.push(FileOpIntent::Delete { path: entry.path });
 			continue;
 		}
-		let added = entry
-			.diff
-			.as_ref()
-			.and_then(|diff| super::added_lines(diff.split('\n')))
-			.unwrap_or_default();
+		// The parser took the `+` off a created file's rows already.
+		let added = match entry.diff.as_deref() {
+			Some(diff) if entry.op == Operation::Create => normalize_create_content(diff),
+			Some(diff) => super::added_lines(diff.split('\n')).unwrap_or_default(),
+			None => String::new(),
+		};
 		if !added.is_empty() {
 			super::push_section(&mut digests, &entry.path, &added);
 		}

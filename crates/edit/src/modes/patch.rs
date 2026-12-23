@@ -1991,18 +1991,13 @@ impl ModeEngine for PatchEngine {
 		let mut file_ops = Vec::new();
 		for entry in &args.edits {
 			if let Some(diff) = &entry.diff {
-				// Create bodies may omit `+` prefixes; their digest is then the
-				// whole text. The digest describes the lines the file will hold,
-				// so it reads the same LF-normalized text the engines apply.
-				let normalized = normalize_to_lf(diff);
-				let diff = normalized.as_ref();
-				let added = super::added_lines(diff.split('\n')).unwrap_or_else(|| {
-					if entry.op.as_deref() == Some("create") {
-						diff.to_owned()
-					} else {
-						String::new()
-					}
-				});
+				// The digest describes the lines the file will hold, so it reads
+				// the same normalized text the engines apply.
+				let added = if entry.op.as_deref() == Some("create") {
+					normalize_create_content(diff)
+				} else {
+					super::added_lines(normalize_to_lf(diff).split('\n')).unwrap_or_default()
+				};
 				match &mut digest {
 					Some(current) => {
 						current.push('\n');
@@ -2057,6 +2052,8 @@ mod tests {
 		};
 		assert_eq!(inspect("+one\n+two"), vec![("a.txt".to_owned(), "one\ntwo".to_owned())]);
 		assert_eq!(inspect("one\ntwo"), vec![("a.txt".to_owned(), "one\ntwo".to_owned())]);
+		// Only a `+` on every row is a prefix; otherwise it is the file's text.
+		assert_eq!(inspect("one\n+two"), vec![("a.txt".to_owned(), "one\n+two".to_owned())]);
 	}
 
 	#[test]

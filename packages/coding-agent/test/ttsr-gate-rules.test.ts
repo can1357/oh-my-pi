@@ -787,6 +787,24 @@ describe("TTSR gate rules", () => {
 			);
 		});
 
+		it.each([
+			{ kind: "condition", prefilter: { condition: ["(?m)^import fs"] } },
+			{ kind: "astCondition", prefilter: { astCondition: ['import $X from "node:fs"'] } },
+		])("[gate-75] judges a file apply_patch creates on its $kind", async ({ prefilter }) => {
+			const edit = editTool("apply_patch", cwd);
+			const rows = ['+import fs from "node:fs";', "+export function f() {", '+\tfs.rmSync("x");', "+}"];
+			const args = {
+				input: ["*** Begin Patch", "*** Add File: src/guarded.ts", ...rows, "*** End Patch"].join("\n"),
+			};
+			const { judge, requests } = fakeJudge({ [DELETES]: 1 });
+			const { coordinator } = setup([guardedRule(prefilter)], judge, Settings.isolated(), [edit]);
+
+			const verdict = await coordinator.gateToolCall({ tool: edit, args, toolCallId: "call-1" });
+
+			expect(verdict.refusal).toContain("no-drop guidance");
+			expect(requests.length).toBeGreaterThan(0);
+		});
+
 		it.each(["patch", "apply_patch", "hashline"] as const)(
 			"[gate-59] passes a %s move to a file no rule names without the judge",
 			async mode => {
