@@ -129,6 +129,14 @@ describe("local guess", () => {
 		expect(lines(["Region", ...growing], retention)).toBe(false);
 		const monthly = ["Jan", "Feb", "Mar", "Apr"].map(month => `${month} 7-day retention`);
 		expect(lines(["Region", ...monthly], retention)).toBe(true);
+		const spaced = ["Jan 7 day", "Feb 14 day", "Mar 21 day", "Apr 28 day"].map(window => `${window} retention`);
+		expect(lines(["Region", ...spaced], retention)).toBe(false);
+		const spacedMonthly = ["Jan", "Feb", "Mar", "Apr"].map(month => `${month} 7 day retention`);
+		expect(lines(["Region", ...spacedMonthly], retention)).toBe(true);
+		const daily = ["Jan 5", "Jan 12", "Jan 19", "Jan 26"].map(day => `${day} Revenue`);
+		expect(lines(["Region", ...daily], retention)).toBe(true);
+		const toDate = ["Jan 5", "Jan 12", "Jan 19", "Jan 26"].map(day => `${day} month to date`);
+		expect(lines(["Region", ...toDate], retention)).toBe(true);
 		const arrows = [
 			["North", "10", "12 → 18", "15", "17"],
 			["South", "8", "9", "11", "12"],

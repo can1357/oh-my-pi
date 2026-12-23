@@ -541,8 +541,12 @@ function stepKind(header: string): string | undefined {
 	return undefined;
 }
 
-/** A month step's name and the day after it, when it writes one (`Jan 3` in `Jan 3 2026`, not the `7` of `Jan 7-day`). */
-const MONTH_DAY = /^[a-z]+\.?(?:\s+(\d{1,2})\b(?!\p{Pd}\p{L}))?/iu;
+/**
+ * A month step's name and the day after it, when it writes one (`Jan 3` in `Jan 3 2026`, `Jan 5` in `Jan 5 month to
+ * date`), not a number that sizes a window (the `7` of `Jan 7-day` or `Jan 7 day`).
+ */
+const MONTH_DAY =
+	/^[a-z]+\.?(?:\s+(\d{1,2})\b(?!\p{Pd}\p{L}|[\s\p{Pd}]*(?:second|minute|hour|day|week|month|year)s?\b(?![\s\p{Pd}]+(?:to|over)\b)))?/iu;
 
 /** A year a step header writes (`2026` in `Q1 2026`, `FY2026`, `FY26`), placing its month, quarter or half. */
 const STEP_YEAR = /\b(?:fy\s?)?((?:19|20)\d\d)\b|\bfy\s?(\d\d)\b/i;
