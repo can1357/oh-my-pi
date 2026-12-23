@@ -100,8 +100,6 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	fetchDynamicModels?: (signal?: AbortSignal) => Promise<readonly ModelSpec<TApi>[] | null>;
 	/** Optional stencil.so fallback hook. */
 	modelsDev?: ModelsDevFallback<TApi, TModelsDevPayload>;
-	/** Read when a refresh stores its cache row; once false, the refresh leaves the stored row alone. */
-	ownsCache?: () => boolean;
 	/** Clock override for deterministic tests. */
 	now?: () => number;
 }
@@ -464,7 +462,6 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				staticModels,
 				restorableHeaderFallback,
 				signal,
-				options.ownsCache,
 			);
 		} else {
 			// Remote fetch failed. Re-persist any prior catalog as a
@@ -530,7 +527,6 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 					staticModels,
 					restorableHeaderFallback,
 					signal,
-					options.ownsCache,
 				);
 			}
 		}

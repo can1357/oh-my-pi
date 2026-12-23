@@ -1311,7 +1311,7 @@ function pruneOtherPolicies(db: Database, providerId: string, policy: string): v
  * found the payload unchanged and advanced only its freshness or authority;
  * `skipped` found the stored row already equal and wrote nothing;
  * `superseded` lost to a later write for the same provider before landing;
- * `aborted` was cancelled by the caller's signal, or lost its row's ownership, before landing and wrote nothing;
+ * `aborted` was cancelled by the caller's signal before landing and wrote nothing;
  * `failed` hit a storage error (cache writes are best-effort).
  */
 export type ModelCacheWriteOutcome = "written" | "refreshed" | "skipped" | "superseded" | "aborted" | "failed";
@@ -1592,8 +1592,7 @@ export function writeModelCache<TApi extends Api>(
  * aborted or fails leaves this one to land. Once `signal` aborts,
  * the row is never stored: a write still serializing resolves `aborted` when
  * serialization ends, and one queued behind another connection's write lock
- * resolves `aborted` at once. `ownsRow` is read again as the row is about to
- * land: once it returns false, the write resolves `aborted` too.
+ * resolves `aborted` at once.
  */
 export async function writeModelCacheAsync<TApi extends Api>(
 	providerId: string,
@@ -1605,9 +1604,8 @@ export async function writeModelCacheAsync<TApi extends Api>(
 	staticHeaderSources: readonly Model<TApi>[] = [],
 	restorableHeaderFallback?: Record<string, string>,
 	signal?: AbortSignal,
-	ownsRow?: () => boolean,
 ): Promise<ModelCacheWriteOutcome> {
-	if (signal?.aborted || ownsRow?.() === false) return "aborted";
+	if (signal?.aborted) return "aborted";
 	let target: { resolvedPath: string; shared: boolean };
 	try {
 		target = resolveCacheDb(dbPath);
@@ -1631,7 +1629,7 @@ export async function writeModelCacheAsync<TApi extends Api>(
 			return "skipped";
 		}
 		const { promise, resolve } = Promise.withResolvers<ModelCacheWriteOutcome>();
-		enqueueCacheWrite({ resolvedPath, shared, key, claim, write, signal, ownsRow, settle: resolve });
+		enqueueCacheWrite({ resolvedPath, shared, key, claim, write, signal, settle: resolve });
 		return await promise;
 	} catch {
 		return "failed";
@@ -1647,8 +1645,6 @@ interface QueuedCacheWrite {
 	write: CacheRowWrite;
 	/** Cancels the row while it waits; it settles `aborted` and is never stored. */
 	signal?: AbortSignal;
-	/** Read as the row lands; false settles it `aborted`. */
-	ownsRow?: () => boolean;
 	/** Removes the abort listener `enqueueCacheWrite` attached to `signal`. */
 	detachAbort?: () => void;
 	settle: (outcome: ModelCacheWriteOutcome) => void;
@@ -1748,14 +1744,9 @@ function landQueuedWrites(db: Database, resolvedPath: string): boolean {
 		for (const job of writeQueue) {
 			if (job.resolvedPath !== resolvedPath) continue;
 			failing = job;
-			const outcome =
-				job.ownsRow?.() === false
-					? "aborted"
-					: isSuperseded(job.key, job.claim, landedNow)
-						? "superseded"
-						: applyCacheRowWrite(db, job.write);
+			const outcome = isSuperseded(job.key, job.claim, landedNow) ? "superseded" : applyCacheRowWrite(db, job.write);
 			failing = undefined;
-			if (outcome !== "superseded" && outcome !== "aborted") recordLandedClaim(job.key, job.claim, landedNow);
+			if (outcome !== "superseded") recordLandedClaim(job.key, job.claim, landedNow);
 			landed.push({ job, outcome });
 			if (sliceSpent()) break;
 		}

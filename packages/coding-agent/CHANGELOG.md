@@ -5,7 +5,6 @@
 ### Fixed
 
 - Fixed extension-provided models briefly missing from model lookups and RPC `get_available_models` while a subagent starts ([#19918](https://github.com/can1357/oh-my-pi/pull/19918) by [@Xytronix](https://github.com/Xytronix))
-- Fixed models of a removed or replaced extension reappearing when its model discovery finished afterwards ([#19918](https://github.com/can1357/oh-my-pi/pull/19918) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.11] - 2026-12-23
 

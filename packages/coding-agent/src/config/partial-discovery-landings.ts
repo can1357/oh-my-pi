@@ -86,7 +86,6 @@ export class PartialDiscoveryLandings {
 			models: this.#builtIn.flatMap(result => result.models),
 			authoritativeProviders: new Set(this.#builtIn.flatMap(result => [...result.authoritativeProviders])),
 			replaceRuntimeProviders: new Set(this.#builtIn.flatMap(result => [...result.replaceRuntimeProviders])),
-			hooks: this.#builtIn.flatMap(result => result.hooks),
 		};
 		this.#waiting = [];
 		this.#configured = [];
