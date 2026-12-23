@@ -18,6 +18,8 @@
 ### Added
 
 - Added `LiveSocketAudio` for live voice calls. It captures microphone audio with echo cancellation, noise suppression, and automatic gain control, and plays incoming audio. The host app sends and receives Opus packets over its own socket.
+- `msysTmpAlias(path)` in `@oh-my-pi/pi-natives/path` returns the temp-dir path a POSIX `/tmp/x` names on Windows, the same one the embedded shell uses ([#23611](https://github.com/can1357/oh-my-pi/pull/23611) by [@c-w-z](https://github.com/c-w-z)).
+- Added `LiveSocketAudio`: the microphone (echo cancellation, noise suppression, auto gain) and speaker of a live voice call whose Opus packets the host sends and receives over its own socket.
 
 ## [19.8.7] - 2026-12-21
 
