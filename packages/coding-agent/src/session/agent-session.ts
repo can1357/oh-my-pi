@@ -11842,6 +11842,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
+			/** User-authored text to scan for magic keywords (the original question behind a rewritten block). */
+			magicKeywordSource?: string;
 		},
 	): Promise<boolean> {
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
@@ -11856,6 +11858,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
+			/** User-authored text to scan for magic keywords (the original question behind a rewritten block). */
+			magicKeywordSource?: string;
 		},
 	): Promise<boolean> {
 		const followUps = this.#createPromptFollowUps(options?.followUps);
@@ -11914,6 +11918,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					queueChipText?: string;
 					queueOnly?: boolean;
 					onPromptQueued?: PromptOptions["onPromptQueued"];
+					/** User-authored text to scan for magic keywords (the original question behind a rewritten block). */
+					magicKeywordSource?: string;
 			  })
 			| undefined,
 		outcome: PromptDispatchOutcome,
@@ -11943,6 +11949,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					? this.#takeQueuedSessionAgentNotice(textContent, options?.streamingBehavior)
 					: this.#tools.takeSessionAgentNotice();
 			queuedNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
+		} else if (message.attribution === "user" && options?.magicKeywordSource) {
+			// A `btw → main` inject block may be a side-model rewrite that dropped the user's magic
+			// keyword; scan the user's original text instead so the notices still ride with it (#24073).
+			keywordNotices = this.#createMagicKeywordNotices(options.magicKeywordSource);
+			queuedNotices = keywordNotices;
 		}
 
 		if (options?.queueOnly || this.isStreaming) {

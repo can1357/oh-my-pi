@@ -6,7 +6,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgMagicKeyword, cfgMagicKeywordsEnabled } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, BTW_INJECT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { useSessionHarness } from "./helpers/agent-session-8";
@@ -90,6 +90,22 @@ describe("AgentSession magic keyword settings", () => {
 		const noticeIdx = ultrathink.findIndex(m => m.role === "custom" && m.customType === "ultrathink-notice");
 		expect(noticeIdx).toBeGreaterThanOrEqual(0);
 		expect(noticeIdx).toBeLessThan(ultrathink.findIndex(m => m.role === "user"));
+	});
+
+	it("scans magicKeywordSource for a btw-inject block whose rewrite dropped the keyword", async () => {
+		const { session, promptSpy } = create();
+		await session.promptCustomMessage(
+			{
+				customType: BTW_INJECT_MESSAGE_TYPE,
+				content: "<inject>also handle the empty input case</inject>",
+				display: true,
+				attribution: "user",
+			},
+			{ magicKeywordSource: "ultrathink about the failure modes" },
+		);
+		const [messages] = promptSpy.mock.calls[0]!;
+		if (!Array.isArray(messages)) throw new Error("Expected the queued turn messages");
+		expect(noticeTypes(messages)).toContain("ultrathink-notice");
 	});
 
 	it.each([

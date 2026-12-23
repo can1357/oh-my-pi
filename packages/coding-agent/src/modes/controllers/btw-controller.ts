@@ -865,7 +865,12 @@ export class BtwController {
 		record: BtwHistoryRecord,
 		key: string,
 		text: string,
-		options?: { readonly images?: ImageContent[]; readonly aside?: BtwAsideView; readonly waitKey?: string },
+		options?: {
+			readonly images?: ImageContent[];
+			readonly aside?: BtwAsideView;
+			readonly waitKey?: string;
+			readonly keywordSource?: string;
+		},
 	): Promise<void> {
 		const aside = options?.aside;
 		this.#injects.set(key, "sending");
@@ -896,6 +901,7 @@ export class BtwController {
 			},
 			undefined,
 			aside ? { images: options?.images, aside } : undefined,
+			options?.keywordSource,
 		);
 	}
 
@@ -905,6 +911,7 @@ export class BtwController {
 			images: request.images,
 			aside: request.spanMessage?.aside,
 			waitKey: `held:${key}`,
+			keywordSource: request.spanMessage?.draft.text ?? request.question,
 		});
 	}
 
@@ -924,7 +931,9 @@ export class BtwController {
 	async #inject(record: BtwHistoryRecord): Promise<void> {
 		const text = getBtwRecordInject(record);
 		if (!text) return;
-		await this.#deliverInject(record, getBtwTurnKey(record), text);
+		await this.#deliverInject(record, getBtwTurnKey(record), text, {
+			keywordSource: getBtwLatestTurn(record).question,
+		});
 	}
 
 	/** Whether "Steer with this" may send the topic's conversation now: answered, settled, its latest turn not sent yet. */
@@ -992,6 +1001,8 @@ export class BtwController {
 		 * is on screen, main's transcript draws no `btw → main` block for it (one after a rebuild drops the card).
 		 */
 		inject?: { images?: ImageContent[]; aside?: BtwAsideView },
+		/** The user's original question behind `text`: scanned for magic keywords the rewrite may have dropped. */
+		keywordSource?: string,
 	): Promise<void> {
 		const session = this.ctx.session;
 		if (session.hasPendingDeferredExtensions) {
@@ -1065,7 +1076,7 @@ export class BtwController {
 						display: true,
 						attribution: "user",
 					},
-					{ ...delivery, queueChipText: text },
+					{ ...delivery, queueChipText: text, magicKeywordSource: keywordSource },
 				);
 			}
 			// A drop while queueing resolves without admission: nothing was sent.
