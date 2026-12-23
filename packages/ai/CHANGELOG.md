@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- QwenCloud Token Plan login rejects malformed quota Cookies and usage reporting explains how to replace truncated stored Cookies ([#24002](https://github.com/can1357/oh-my-pi/pull/24002) by [@sincerefly](https://github.com/sincerefly)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Fixed
