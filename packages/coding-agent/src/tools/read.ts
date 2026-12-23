@@ -931,6 +931,15 @@ interface LocatedRead {
 
 const JSON_SELECTOR_QUERY_KEYS = new Set(["q", "query", "raw", "compact", "offset", "limit"]);
 
+/** Percent-decoded URL text; a bare `%` (in a query or fragment the handler never decodes) stays verbatim. */
+function decodeUrlText(text: string): string {
+	try {
+		return decodeURIComponent(text);
+	} catch {
+		return text;
+	}
+}
+
 /** Do not take a selector from a URL with a protocol-owned query or fragment. */
 function parseUrlJsonSelector(url: InternalUrl, queryString: string): JsonSelector | null {
 	if (url.hash) return null;
@@ -2565,7 +2574,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const selectorFreeRaw =
 			programmatic && /:raw$/i.test(normalizedPath) && schemeSpec !== undefined && schemeSpec.selectors !== "lines";
 		if (selectorFreeRaw) normalizedPath = normalizedPath.slice(0, -":raw".length);
-		if (internalRouter.canResolve(normalizedPath)) {
+		// An archive member is located before any selector is peeled, so an existing member wins over a
+		// selector of the same spelling, as it does for a filesystem path.
+		if (schemeSpec?.backing === "file" && internalRouter.canResolve(normalizedPath)) {
+			located = await this.#locateArchiveMember(normalizedPath, schemeSpec, signal);
+		}
+		if (!located && internalRouter.canResolve(normalizedPath)) {
 			// Reject a malformed peeled selector before any handler resolves the URL.
 			const peeled = internalRouter.split(normalizedPath);
 			const parsed: ParsedSelector = selectorFreeRaw ? { kind: "raw" } : parseSel(peeled.sel);
@@ -2613,13 +2627,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const target = await internalRouter.target(normalizedPath, sessionResolveContext(this.session, { signal }));
 			if (target) {
 				const url = target.url.rawHref ?? target.url.href;
-				const archive =
-					target.kind === "resource" && target.spec.backing === "file"
-						? await this.#locateArchiveMember(url, signal)
-						: undefined;
-				if (archive) {
-					located = { url, path: archive.absolutePath, sel: target.sel, spec: target.spec, archive };
-				} else if (target.kind === "resource") {
+				if (target.kind === "resource") {
 					try {
 						return await this.#handleInternalUrl(
 							{ url, spec: target.spec, sel: selectorFreeRaw ? "raw" : target.sel },
@@ -2674,7 +2682,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 		details.meta = { ...details.meta, source: { type: "internal", value: located.url } };
 		// Nested skill reads need their own provenance: the outer invocation may belong to another plugin.
-		if (extractUriScheme(located.url) === "skill" && !isRawSelector(parseSel(located.sel))) {
+		// An archive-root selector (`a.zip:raw`) travels as the member path.
+		const shownSel = parseSelSafe(located.sel ?? located.archive?.archiveSubPath);
+		if (extractUriScheme(located.url) === "skill" && !isRawSelector(shownSel)) {
 			const provenance = `[Skill file: ${located.path}]`;
 			const firstText = result.content.find((block): block is TextContent => block.type === "text");
 			// The TUI falls back to this block when no structured display content exists.
@@ -3875,23 +3885,45 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	}
 
 	/**
-	 * The archive and member of a URL addressing inside an archive (`local://a.zip:b.txt`), else
-	 * undefined. Only the router locates the container, so its containment checks apply.
+	 * The located read of a URL addressing inside an archive (`local://a.zip:b.txt`), else undefined.
+	 * Only the router locates the container, so its containment checks apply. Member, line selector,
+	 * and JSON query split as they do for a filesystem path, on the still-encoded URL.
 	 */
-	async #locateArchiveMember(url: string, signal?: AbortSignal): Promise<ResolvedArchiveReadPath | undefined> {
+	async #locateArchiveMember(
+		url: string,
+		spec: LocatedRead["spec"],
+		signal?: AbortSignal,
+	): Promise<LocatedRead | undefined> {
+		// An escaped unreserved character is equivalent to the character (RFC 3986), so `%2Ezip` names a zip.
+		const normalized = url.replace(/%[0-9a-f]{2}/gi, escape => {
+			const char = String.fromCharCode(Number.parseInt(escape.slice(1), 16));
+			return /[\w.~-]/.test(char) ? char : escape;
+		});
+		const candidates = parseArchivePathCandidates(normalized).filter(candidate => candidate.subPath);
+		if (candidates.length === 0) return undefined;
+		const router = InternalUrlRouter.instance();
 		const context = sessionResolveContext(this.session, { signal });
-		for (const { archivePath, subPath } of parseArchivePathCandidates(url)) {
-			if (!subPath) continue;
-			const container = await InternalUrlRouter.instance().target(archivePath, context);
-			if (container?.kind !== "file" || !(await fs.stat(container.path)).isFile()) continue;
+		// A file the whole URL names literally keeps that reading; only the archive itself (`a.zip:5`) may split.
+		const whole = await router.target(url, context);
+		for (const { archivePath, subPath } of candidates) {
+			const container = await router.target(archivePath, context);
+			if (container?.kind !== "file" || (whole?.kind === "file" && whole.path !== container.path)) continue;
+			if (!(await fs.stat(container.path)).isFile()) continue;
 			if (!(await isClaimedArchive(container.path, container.path))) continue;
-			// File-backed handlers percent-decode the container path, so the member decodes the same way.
-			// A `?q=` JSON query stays raw: its parser decodes the filter.
-			const query = splitJsonQueryTarget(subPath);
-			const member = decodeURIComponent(query?.jsonPath ?? subPath);
+			const { path: member, sel } = splitPathAndSel(subPath);
+			const query = splitJsonQueryTarget(member);
+			const selector = query && parseJsonSelector(query.queryString);
 			return {
-				absolutePath: container.path,
-				archiveSubPath: query ? `${member}?${query.queryString}` : member,
+				url: normalized.slice(0, normalized.length - subPath.length) + member,
+				path: container.path,
+				sel,
+				spec,
+				archive: {
+					absolutePath: container.path,
+					// File-backed handlers percent-decode the container path, so the member decodes the same way.
+					archiveSubPath: decodeUrlText(member),
+					jsonQuery: query && selector ? { memberPath: decodeUrlText(query.jsonPath), selector } : null,
+				},
 			};
 		}
 		return undefined;

@@ -12,6 +12,7 @@ import {
 	isRemoteMountPath,
 	type SuffixMatchCache,
 } from "./read-path-resolution";
+import type { JsonSelector } from "./read-json";
 import { parseSel } from "./read-selector";
 
 /** Existing archive and the member or selector addressed by the read. */
@@ -21,6 +22,11 @@ export interface ResolvedArchiveReadPath {
 	suffixResolution?: { from: string; to: string };
 	/** Container format, when the file's extension does not name it (`report.docx:word/document.xml`). */
 	format?: ArchiveFormat;
+	/**
+	 * Set by URL reads, which split an encoded member from its query themselves: the JSON query to apply
+	 * when no member is named `archiveSubPath`, or null. Absent, `archiveSubPath` is split at its `?`.
+	 */
+	jsonQuery?: { memberPath: string; selector: JsonSelector } | null;
 }
 
 /** ZIP-container documents followed by a `:member` part (`doc.docx:word/document.xml`); bare reads convert to text. */
