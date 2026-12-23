@@ -1901,22 +1901,26 @@ export class SessionMaintenance {
 				if (!smolResult) {
 					throw new ManualCompactionNoOpError("Nothing to compact with smolscan (fewer than 2 turns)");
 				}
+				const measured = this.#measureSmolscan(smolResult, pathEntries);
+				if (!measured) {
+					throw new Error("smolscan compaction would not reduce context");
+				}
 				markCommitted();
 				await this.#commitCompactionEntry({
-					summary: smolResult.summary,
-					shortSummary: smolResult.shortSummary,
-					firstKeptEntryId: smolResult.firstKeptEntryId,
-					tokensBefore: smolResult.tokensBefore,
-					details: smolResult.details,
+					summary: measured.summary,
+					shortSummary: measured.shortSummary,
+					firstKeptEntryId: measured.firstKeptEntryId,
+					tokensBefore: measured.tokensBefore,
+					details: measured.details,
 					fromExtension: false,
 					preserveData: undefined,
 					method: "smolscan",
 					codexCompaction: undefined,
 					advisorResetReason: "manual_compaction",
 				});
-				setCompactionPresentation(smolResult, { method: "smolscan" });
-				options?.onComplete?.(smolResult);
-				return finish(smolResult);
+				setCompactionPresentation(measured, { method: "smolscan" });
+				options?.onComplete?.(measured);
+				return finish(measured);
 			}
 
 			const effectiveSettings = resolveMethodSettings(compactionSettings, selectedMethod);
@@ -5580,10 +5584,11 @@ export class SessionMaintenance {
 	 * the trigger/usage baseline (`effectiveTokensBefore`) and — whenever the
 	 * replaced branch region exceeds the fixed summary wrapper overhead or
 	 * already carries a previous summary — the local branch projection
-	 * (`#projectCurrentBranchContextTokens`).
+	 * (`#projectCurrentBranchContextTokens`). Without a cut preparation (smolscan)
+	 * the projection must be strictly below that local branch projection.
 	 */
 	#compactionReducesContext(
-		preparation: CompactionPreparation,
+		preparation: CompactionPreparation | undefined,
 		branch: SessionEntry[],
 		branchBefore: number,
 		firstKeptEntryId: string,
@@ -5591,6 +5596,7 @@ export class SessionMaintenance {
 		effectiveTokensBefore: number,
 		method?: CompactionMethod,
 	): boolean {
+		if (!preparation) return projectedAfter < branchBefore;
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
 			this.#tokenizer,
@@ -7007,6 +7013,9 @@ export class SessionMaintenance {
 				options.pendingContextTokens,
 				options.idleTrigger,
 				options.fallbackFromMethod,
+				options.triggerContextTokens !== undefined
+					? Math.max(0, options.triggerContextTokens - (options.pendingContextTokens ?? 0))
+					: undefined,
 			);
 			if (outcome !== "fallback") return outcome;
 			return await tryNextMethod();
@@ -8227,6 +8236,50 @@ export class SessionMaintenance {
 		});
 	}
 
+	/**
+	 * Restate a smolscan result's `tokensBefore` as whole projected context, the
+	 * domain of `tokensAfter`; `undefined` when committing it would not shrink the context.
+	 */
+	#measureSmolscan(
+		result: CompactionResult,
+		branchEntries: SessionEntry[],
+		liveTokensBefore?: number,
+	): CompactionResult | undefined {
+		const branchTokensBefore = this.#projectCurrentBranchContextTokens(branchEntries);
+		const tokensBefore = Math.max(branchTokensBefore, liveTokensBefore ?? 0);
+		const projectedAfter = this.#projectCompactedContextTokens({
+			summary: result.summary,
+			shortSummary: result.shortSummary,
+			firstKeptEntryId: result.firstKeptEntryId,
+			tokensBefore,
+			details: result.details,
+			preserveData: undefined,
+			method: "smolscan",
+			followingMessage: this.#host.evalStateContextMessage(),
+		});
+		if (
+			!this.#compactionReducesContext(
+				undefined,
+				branchEntries,
+				branchTokensBefore,
+				result.firstKeptEntryId,
+				projectedAfter,
+				tokensBefore,
+				"smolscan",
+			)
+		) {
+			logger.warn("Compaction projection would not reduce context", {
+				model: this.#model?.id,
+				method: "smolscan",
+				projected: projectedAfter,
+				branchTokensBefore,
+				effectiveTokensBefore: tokensBefore,
+			});
+			return undefined;
+		}
+		return { ...result, tokensBefore };
+	}
+
 	async #runAutoSmolscan(
 		reason: "overflow" | "threshold" | "idle" | "incomplete",
 		willRetry: boolean,
@@ -8239,6 +8292,7 @@ export class SessionMaintenance {
 		pendingContextTokens?: number,
 		idleTrigger?: IdleCompactionTrigger,
 		fallbackFromMethod?: CompactionMethod,
+		liveTokensBefore?: number,
 	): Promise<CompactionCheckResult | "fallback"> {
 		const action = "smolscan";
 		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
@@ -8272,12 +8326,31 @@ export class SessionMaintenance {
 				);
 				return "fallback";
 			}
+			const measured = this.#measureSmolscan(result, branchEntries, liveTokensBefore);
+			if (!measured) {
+				const noReductionMessage =
+					"smolscan compaction would not reduce context; trying the next preferred compaction method.";
+				this.#host.emitNotice("warning", noReductionMessage, "compaction");
+				await emitAuto(
+					{
+						type: "auto_compaction_end",
+						action,
+						result: undefined,
+						aborted: false,
+						willRetry: false,
+						skipped: true,
+						errorMessage: noReductionMessage,
+					},
+					detachPostCommit,
+				);
+				return "fallback";
+			}
 			return await this.#commitAutoCompactionResult({
-				summary: result.summary,
-				shortSummary: result.shortSummary,
-				firstKeptEntryId: result.firstKeptEntryId,
-				tokensBefore: result.tokensBefore,
-				details: result.details,
+				summary: measured.summary,
+				shortSummary: measured.shortSummary,
+				firstKeptEntryId: measured.firstKeptEntryId,
+				tokensBefore: measured.tokensBefore,
+				details: measured.details,
 				preserveData: undefined,
 				fromExtension: false,
 				codexCompaction: undefined,
