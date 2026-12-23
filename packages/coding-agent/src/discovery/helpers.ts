@@ -236,12 +236,12 @@ export function parseModelList(value: unknown): string[] | undefined {
 }
 
 /**
- * An agent's MCP server declaration, from frontmatter `mcp:` or `task.agentMcp`: absent, `*` or
- * `true` → every server (`undefined`); `none`, `false` or `[]` → none; else the named servers. Any
- * other value, YAML-null (an empty `mcp:` or a list commented out) and malformed values included,
- * grants no server rather than widening access.
+ * An agent's resource allowlist declaration, from frontmatter `mcp:`, `task.agentMcp`, or
+ * `task.agentSkills`: absent, `*` or `true` → unrestricted (`undefined`); `none`, `false` or `[]`
+ * → none; else the trimmed entries. Any other value, YAML-null (an empty field or a commented-out
+ * list) and malformed values included, grants nothing rather than widening access.
  */
-export function parseAgentMcp(raw: unknown): string[] | undefined {
+export function parseAgentAllowlist(raw: unknown): string[] | undefined {
 	const flag = parseBoolean(raw);
 	const keyword = typeof raw === "string" ? raw.trim() : undefined;
 	if (raw === undefined || flag === true || keyword === "*") return undefined;
@@ -357,7 +357,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		const trimmed = frontmatter.advisor.trim();
 		if (trimmed) advisor = trimmed;
 	}
-	const mcp = parseAgentMcp(frontmatter.mcp);
+	const mcp = parseAgentAllowlist(frontmatter.mcp);
 	const autoloadSkills = parseArrayOrCSV(frontmatter.autoloadSkills)
 		?.map(s => s.trim())
 		.filter(Boolean);

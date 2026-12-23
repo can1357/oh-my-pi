@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Narrow a task/eval subagent's inherited skills per exact agent name with `task.agentSkills`, including project-scope-only selections, without copying bundled or plugin agent definitions ([#22797](https://github.com/can1357/oh-my-pi/pull/22797) by [@wycocoyu](https://github.com/wycocoyu), refs [#22487](https://github.com/can1357/oh-my-pi/issues/22487)).
+
 ### Changed
 
 - A mid-turn aside now folds when you click its first line, which also shows whether its request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron after the question instead of a minimize button.
