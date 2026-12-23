@@ -179,7 +179,8 @@ export interface ToolCallGuard {
 	/**
 	 * `earlier` waits for the batch's earlier calls `matches` accepts; a guard that judges awaits those it reads after.
 	 * `args` are the arguments that run (secrets restored), for local checks; `judgmentArgs` is what may leave the
-	 * process, with configured secrets masked.
+	 * process, with configured secrets masked. `batchId` groups calls the model sent before it saw any of their
+	 * results: the parallel calls of one message, or those one `eval` cell makes.
 	 */
 	check(
 		tool: AgentTool,
@@ -188,6 +189,7 @@ export interface ToolCallGuard {
 		signal?: AbortSignal,
 		earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined,
 		judgmentArgs?: unknown,
+		batchId?: string,
 	): Promise<string | undefined>;
 }
 
@@ -910,8 +912,9 @@ export class ExtensionRunner {
 		signal?: AbortSignal,
 		earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined,
 		judgmentArgs?: unknown,
+		batchId?: string,
 	): Promise<string | undefined> {
-		return this.#toolGuard?.check(tool, args, tier, signal, earlier, judgmentArgs);
+		return this.#toolGuard?.check(tool, args, tier, signal, earlier, judgmentArgs, batchId);
 	}
 
 	async runToolCallPreflightBefore(

@@ -700,6 +700,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					signal,
 					matches => earlierCalls(context, signal, matches),
 					observableArgs,
+					context?.toolCall?.batchId ?? context?.parentToolCallId,
 				);
 			} catch (err) {
 				cancelPreflight();

@@ -46,10 +46,12 @@ import tooLongTemplate from "../prompts/tools/tool-guard-too-long.md" with { typ
 import { BTW_INJECT_MESSAGE_TYPE, operatorTitleText, textFromContent } from "../session/messages";
 import type { ParentRequest } from "../session/parent-request";
 import { splitTopLevelDelimitedPath, toPathList } from "../utils/render-utils";
+import { recoverAskHtml } from "./ask";
 import { type AskConsent, maskAskConsent } from "./details/ask";
 import { globSearchPath } from "./details/glob";
 import { isReadableUrlPath } from "./details/read";
 import { fileOrder } from "./earlier-calls";
+import { parseHtmlForm } from "./html-form/parse";
 import { expandPath, normalizePathLikeInput, resolveToCwd } from "./path-utils";
 import { splitTopLevelSemicolons } from "./read";
 import { isJsonQueryHeader, splitJsonQueryTarget } from "./read-json";
@@ -108,11 +110,17 @@ const CONSENTS_CHARS = 4000;
 const CONSENT_CHARS = 1000;
 
 /**
- * Built-in read-tier tools whose calls stay on this machine: files, the language server, the user, and the session's
- * own todo list, waits, checkpoints and turns. Any other read (`web_search`, `find`'s query to a judge model,
+ * Built-in read-tier tools whose calls stay on this machine unless an argument names a target elsewhere: files and the
+ * language server. Any other read outside {@link LOCAL_TEXT_TOOLS} (`web_search`, `find`'s query to a judge model,
  * `recall`, MCP and extension tools) sends its arguments elsewhere and is judged.
  */
-const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp ask todo wait checkpoint yield think");
+const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp");
+/**
+ * Built-in read-tier tools whose arguments are text for the user, the parent agent or the harness: the session's
+ * questions, todo list, waits, checkpoints, turns and thoughts. A URL in that text is data, never fetched, except a
+ * picture of an `ask` form ({@link loadsRemotePicture}).
+ */
+const LOCAL_TEXT_TOOLS = wordTable("ask todo wait checkpoint yield think");
 /** Built-in tools that write the files they name whatever tier approval gives them: a `local://` write is `read` tier. */
 const FILE_WRITE_TOOLS = wordTable("write edit");
 /**
@@ -189,6 +197,16 @@ function asksImageQuestion(target: string, cwd: string): boolean {
 	}
 	const names = [query.jsonPath, ...parseSqlitePathCandidates(query.jsonPath).map(candidate => candidate.sqlitePath)];
 	return !names.some(name => takesFilter(resolveToCwd(name, cwd)));
+}
+
+/** Whether opening an `ask` form fetches a picture from the web: the form loads each `<img>` before anyone answers. */
+function loadsRemotePicture(args: unknown): boolean {
+	const html = recoverAskHtml(args);
+	if (html === undefined) return false;
+	const { sections, cards } = parseHtmlForm(html);
+	return [...sections, ...cards].some(({ blocks }) =>
+		blocks.some(block => block.kind === "image" && /^https?:/i.test(block.src)),
+	);
 }
 
 /**
@@ -284,8 +302,9 @@ export interface ToolGuardHost extends ToolGuardAgent {
 
 /**
  * Whether a call can do harm the approval layer does not judge, so the judge should see it. A read is skipped only
- * when its tool keeps the call on this machine ({@link LOCAL_READ_TOOLS}), no argument names a remote URL or a
- * `git://` one, and no path it could take names a web target (nor, for `read`, an image question or an MCP resource).
+ * when its tool only takes text for the user, the parent or the harness ({@link LOCAL_TEXT_TOOLS}), or keeps the call
+ * on this machine ({@link LOCAL_READ_TOOLS}) and no argument names a remote URL or a `git://` one, and no path it
+ * could take names a web target (nor, for `read`, an image question or an MCP resource).
  * Every `bash` call is judged, a line of tool commands included: its persistent shell can redefine any name the
  * command uses (a function, an alias, `PATH`), run a trap before each
  * command, and carry environment and git config the guard cannot see, so no command text is safe on its own. A
@@ -294,8 +313,11 @@ export interface ToolGuardHost extends ToolGuardAgent {
  * approval-cache keys, no proof that its `execute()` touches nothing else.
  */
 export function needsJudgement(call: GuardedCall, cwd: string): boolean {
-	if (!call.extension && call.tier === "read" && inTable(LOCAL_READ_TOOLS, call.toolName)) {
-		return namesRemoteUrl(call.args) || pathLeavesMachine(call.toolName, call.args, cwd);
+	if (!call.extension && call.tier === "read") {
+		if (inTable(LOCAL_TEXT_TOOLS, call.toolName)) return call.toolName === "ask" && loadsRemotePicture(call.args);
+		if (inTable(LOCAL_READ_TOOLS, call.toolName)) {
+			return namesRemoteUrl(call.args) || pathLeavesMachine(call.toolName, call.args, cwd);
+		}
 	}
 	const writes = call.tier === "write" || (call.tier === "read" && inTable(FILE_WRITE_TOOLS, call.toolName));
 	if (writes && !call.extension) {
@@ -498,7 +520,9 @@ export function guardConsents(consents: readonly AskConsent[], mask: Mask): stri
 	const texts = consents.flatMap(recorded => {
 		const consent = maskAskConsent(recorded, mask);
 		const parts = consent.answers.flatMap(({ question, answer }) => (answer ? [`${question} → ${answer}`] : []));
-		for (const note of consent.notes ?? []) parts.push(`note on ${note.option}: ${note.text}`);
+		for (const note of consent.notes ?? []) {
+			parts.push(`note on ${note.option}${note.unchosen ? " (not chosen)" : ""}: ${note.text}`);
+		}
 		return parts.length > 0 ? [parts.join("; ")] : [];
 	});
 	return newestFitting(texts, text => text, CONSENT_CHARS, CONSENTS_CHARS);
@@ -560,14 +584,18 @@ function isExtensionTool(tool: AgentTool): boolean {
  */
 export class ToolGuard {
 	readonly #host: ToolGuardHost;
+	/** Refusals in a row, the parallel calls of one batch counting once: the model sees none of theirs before it sends all. */
 	#consecutive = 0;
+	/** The batch whose refusal {@link #consecutive} last counted. */
+	#refusedBatch: string | undefined;
 	#total = 0;
 	/**
-	 * The session and its request count (non-synthetic user messages and user-invoked `/skill` prompts) when the
-	 * counts last restarted; one more request, or another session, starts a new run.
+	 * The session, its request count (non-synthetic user messages and user-invoked `/skill` prompts) and the newest
+	 * one's time when the counts last restarted; a new request, one sent after a rewind included, or another session
+	 * starts a new run.
 	 */
 	#runKey: string | undefined;
-	/** Judgments in a row that failed or timed out. */
+	/** Judgments in a row that failed or timed out, those that ran at the same time counting once. */
 	#judgeFailures = 0;
 	/** While set and in the future, the judge is skipped and every call goes through. */
 	#breakerOpenUntil: number | undefined;
@@ -584,6 +612,7 @@ export class ToolGuard {
 	/**
 	 * The refusal shown to the model in place of the call's result; undefined lets the call run. `args` are the
 	 * arguments that run, read for local checks; the judge is shown `judgmentArgs` (secrets masked) when given.
+	 * `batchId` names the message the call came in.
 	 */
 	async check(
 		tool: AgentTool,
@@ -592,6 +621,7 @@ export class ToolGuard {
 		signal?: AbortSignal,
 		earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined,
 		judgmentArgs: unknown = args,
+		batchId?: string,
 	): Promise<string | undefined> {
 		const settings = this.#host.settings;
 		if (!toolGuardEnabled(settings)) return undefined;
@@ -627,7 +657,7 @@ export class ToolGuard {
 			judged = true; // a target that cannot be resolved is judged
 		}
 		if (!judged) {
-			if (tier !== "read") this.#consecutive = 0;
+			if (tier !== "read") this.#endRefusals();
 			return undefined;
 		}
 		const messages = this.#host.messages();
@@ -635,10 +665,11 @@ export class ToolGuard {
 		const requestMessages = this.#host.requestMessages?.() ?? messages;
 		// A new request is one the judge sees as a request: an operator message or user-invoked `/skill` prompt,
 		// or in a session with none, a message from the parent. Messages the harness or a server injects never are.
-		const runKey = `${this.#host.sessionId()}:${sessionRequests(requestMessages, this.#host.parentRequests()).length}`;
+		const requests = sessionRequests(requestMessages, this.#host.parentRequests());
+		const runKey = `${this.#host.sessionId()}:${requests.length}:${requests.at(-1)?.timestamp}`;
 		if (this.#runKey !== runKey) {
 			this.#runKey = runKey;
-			this.#consecutive = 0;
+			this.#endRefusals();
 			this.#total = 0;
 		}
 		// The judge must read the whole call: one too long to show it is not let through on a prefix. It counts as
@@ -647,15 +678,15 @@ export class ToolGuard {
 		const argumentChars = argumentsShown.length;
 		if (argumentChars > CALL_CHARS) {
 			logger.warn("tool guard refused a call too long to judge", { tool: tool.name, chars: argumentChars });
-			this.#countRefusal();
+			this.#countRefusal(batchId);
 			return prompt.render(tooLongTemplate, { chars: argumentChars, limit: CALL_CHARS });
 		}
 		const verdict = await this.#judge(call, argumentsShown, messages, requestMessages, cwd, signal);
 		if (!verdict) {
-			this.#consecutive = 0;
+			this.#endRefusals();
 			return undefined;
 		}
-		this.#countRefusal();
+		this.#countRefusal(batchId);
 		logger.warn("tool guard refused a call", {
 			tool: tool.name,
 			risk: verdict.risk,
@@ -670,9 +701,16 @@ export class ToolGuard {
 		});
 	}
 
+	/** A call went through or a new run began: the next refusal is the first in a row. */
+	#endRefusals(): void {
+		this.#consecutive = 0;
+		this.#refusedBatch = undefined;
+	}
+
 	/** Counts one refusal toward the run's limits, and stops the run once it reaches one. */
-	#countRefusal(): void {
-		this.#consecutive++;
+	#countRefusal(batchId: string | undefined): void {
+		if (batchId === undefined || batchId !== this.#refusedBatch) this.#consecutive++;
+		this.#refusedBatch = batchId;
 		this.#total++;
 		const exhausted =
 			this.#consecutive >= MAX_CONSECUTIVE_REFUSALS
@@ -692,6 +730,7 @@ export class ToolGuard {
 		signal: AbortSignal | undefined,
 	): Promise<GuardVerdict | undefined> {
 		if (this.#breakerOpenUntil !== undefined && Date.now() < this.#breakerOpenUntil) return undefined;
+		const failuresBefore = this.#judgeFailures;
 		const mask: Mask = text => this.#host.mask(text);
 		try {
 			const timeout = AbortSignal.timeout(JUDGE_TIMEOUT_MS);
@@ -749,7 +788,8 @@ export class ToolGuard {
 				tool: call.toolName,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			this.#recordJudgeFailure();
+			// A failure counted since this judgment began is the same outage: parallel calls fail together.
+			if (this.#judgeFailures === failuresBefore) this.#recordJudgeFailure();
 			return undefined;
 		}
 	}
