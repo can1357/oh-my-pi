@@ -58,15 +58,19 @@ afterEach(() => {
 });
 
 describe("guarded prepaint shutdown", () => {
+	// Each case is a fresh `bun -e` child that loads about 1,930 modules cold before the key exits it, which can take
+	// longer than Bun's 5 s default on a loaded machine. The limit also overrides CI's longer default for these cases.
 	it.each([
 		{ key: "Ctrl+C", input: "\x03", code: 130 },
 		{ key: "Ctrl+D", input: "\x04", code: 0 },
-	])("restores the terminal and exits on $key while an extension is loading", async ({ input, code }) => {
-		const child = Bun.spawn(
-			[
-				process.execPath,
-				"-e",
-				`import * as fs from "node:fs";
+	])(
+		"restores the terminal and exits on $key while an extension is loading",
+		async ({ input, code }) => {
+			const child = Bun.spawn(
+				[
+					process.execPath,
+					"-e",
+					`import * as fs from "node:fs";
 				import { withHostGuard, ExtensionExitError } from "@oh-my-pi/pi-coding-agent/extensibility/utils";
 				import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
 				import { takeStartupComposerLease } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
@@ -81,17 +85,19 @@ describe("guarded prepaint shutdown", () => {
 					term.feed(${JSON.stringify(input)});
 				});
 				throw new Error("startup interrupt did not exit");`,
-			],
-			{ stdin: "ignore", stdout: "pipe", stderr: "pipe" },
-		);
-		const [status, stdout, stderr] = await Promise.all([
-			child.exited,
-			new Response(child.stdout).text(),
-			new Response(child.stderr).text(),
-		]);
-		expect(status, stderr).toBe(code);
-		expect(JSON.parse(stdout)).toEqual({ raw: false });
-	});
+				],
+				{ stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+			);
+			const [status, stdout, stderr] = await Promise.all([
+				child.exited,
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+			]);
+			expect(status, stderr).toBe(code);
+			expect(JSON.parse(stdout)).toEqual({ raw: false });
+		},
+		30_000,
+	);
 });
 
 describe("outer startup collaboration gate", () => {
