@@ -28,6 +28,7 @@ import type { RequestMonitor } from "./request-trace";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
+import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "./agent-session";
 import type { RawSseSource } from "../debug/raw-sse-buffer";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
@@ -281,6 +282,11 @@ export type ToolExecutionUpdateEvent = Extract<AgentSessionEvent, { type: "tool_
 export function isLocalAgentSession(session: AgentSessionHandle): session is AgentSession {
 	const key: unknown = Reflect.get(session, "instanceKey");
 	return typeof key !== "string" || key.startsWith(`${currentThreadId()}:`);
+}
+
+/** The obfuscator naming the secrets `session` knows; undefined on another thread, where its secrets show unnamed. */
+export function localObfuscator(session: AgentSessionHandle): SecretObfuscator | undefined {
+	return isLocalAgentSession(session) ? session.obfuscator : undefined;
 }
 
 /**

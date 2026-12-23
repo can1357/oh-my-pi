@@ -12,7 +12,7 @@ import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
 import type { AgentSession } from "../../session/agent-session";
-import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, localObfuscator } from "../../session/agent-session-handle";
 import type { QueueSnapshot } from "../../session/agent-session-types";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
@@ -615,7 +615,7 @@ export class UiHelpers {
 		// Captions come from the `step-summary` usage entries of the selected branch's steps; one saved for a step
 		// a rewind left off the branch stays hidden.
 		const { viewSession } = ctx;
-		const obfuscator = isLocalAgentSession(viewSession) ? viewSession.obfuscator : undefined;
+		const obfuscator = localObfuscator(viewSession);
 		const stepSummaries = cfgDisplayStepSummaries.get(ctx.settings)
 			? stepSummariesFromUsage(
 					viewSession.sessionManager.getBranch(),

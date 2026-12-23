@@ -128,6 +128,7 @@ import {
 	type AgentViewSession,
 	isAgentViewSession,
 	isLocalAgentSession,
+	localObfuscator,
 } from "../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
@@ -1876,10 +1877,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 		this.hud.status.onInterrupt = () => this.interruptFromPointer();
 		const host = this;
-		const obfuscator = () => {
-			const view = this.viewSession;
-			return isLocalAgentSession(view) ? view.obfuscator : undefined;
-		};
+		const obfuscator = () => localObfuscator(this.viewSession);
 		this.#messageEnv = {
 			expanded: () => this.#display.toolOutputExpanded(),
 			activityVisible: () => this.#display.toolActivity() !== "hidden",

@@ -1,5 +1,4 @@
 import type { TspMenuEntry } from "@oh-my-pi/pi-wire";
-import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import { type BtwHistoryRecord } from "../../../session/btw-history-model";
 import { type BtwInjectState } from "./btw-inject";
 
@@ -32,6 +31,4 @@ export interface BtwNoteHost {
 	canSteer(record: BtwHistoryRecord): boolean;
 	/** A click on the note's head, its folded line or its tools, or a chosen menu entry. */
 	run(record: BtwHistoryRecord, action: BtwNoteAction): void;
-	/** Names the secrets the topic's text holds placeholders of; without it they show unnamed. */
-	readonly obfuscator?: () => SecretObfuscator | undefined;
 }

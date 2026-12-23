@@ -81,7 +81,8 @@ const note = (value: BtwHistoryRecord, folded: boolean, inject?: BtwInjectState)
 			record={() => value}
 			folded={() => folded}
 			foldKey={() => ""}
-			host={{ menu: () => [], injectState: () => inject, canSteer: () => false, run: () => {}, obfuscator }}
+			host={{ menu: () => [], injectState: () => inject, canSteer: () => false, run: () => {} }}
+			obfuscator={obfuscator}
 		/>
 	));
 

@@ -19,7 +19,7 @@ import {
 	getBtwTurns,
 } from "../../../session/btw-history-model";
 import { SideAnswerError, SideAnswerShell, sideQuestionSpans, steerSummarySpans } from "../../transcript/btw-aside";
-import { BtwAnswerBody } from "./btw-answer";
+import { BtwAnswerBody, type SideAnswerSecrets } from "./btw-answer";
 import { BtwImages, btwQuestionText } from "./btw-question";
 
 export interface BtwNoteProps {
@@ -33,6 +33,7 @@ export interface BtwNoteProps {
 	/** Bumped when the host's answers (menu, inject states) changed. */
 	readonly revision?: Accessor<number>;
 	readonly host: BtwNoteHost;
+	readonly obfuscator?: SideAnswerSecrets;
 }
 
 const FAILED: TspSpan = { s: "error", t: "Failed" };
@@ -50,7 +51,7 @@ function BtwTurnBody(props: {
 	readonly inject: BtwInjectState | undefined;
 	readonly sendAction?: string;
 	readonly sendKey?: string;
-	readonly obfuscator: BtwNoteHost["obfuscator"];
+	readonly obfuscator?: SideAnswerSecrets;
 }): JSXNode {
 	const { turn } = props;
 	const running = turn.status === "running";
@@ -134,7 +135,7 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 						foldKey,
 						menu,
 						toggle: folded ? "btw-expand" : "btw-fold",
-						obfuscator: props.host.obfuscator,
+						obfuscator: props.obfuscator,
 					};
 					const tool = (key: string, name: string, title: string) => (
 						<icon
@@ -148,8 +149,7 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 					return {
 						line,
 						folded,
-						foldedSummary:
-							sentSteer !== undefined ? steerSummarySpans(sentSteer, props.host.obfuscator) : undefined,
+						foldedSummary: sentSteer !== undefined ? steerSummarySpans(sentSteer, props.obfuscator) : undefined,
 						foldedStatus: sentSteer !== undefined ? undefined : foldedStatus,
 						headClick: "btw-focus",
 						headTools: [
@@ -176,7 +176,7 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 													<text
 														role="omp.btw.aside.question"
 														wrap="word"
-														spans={sideQuestionSpans(btwQuestionText(turn), props.host.obfuscator)}
+														spans={sideQuestionSpans(btwQuestionText(turn), props.obfuscator)}
 													/>
 												)}
 												<BtwImages images={turn.images} showImages={props.showImages} />
@@ -185,7 +185,7 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 													inject={props.host.injectState(record, index)}
 													sendAction={isLatest && canInject ? "btw-inject" : undefined}
 													sendKey={isLatest && canInject ? props.host.injectKey?.() : undefined}
-													obfuscator={props.host.obfuscator}
+													obfuscator={props.obfuscator}
 												/>
 											</col>
 										);
