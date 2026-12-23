@@ -9,7 +9,7 @@
  *
  * Terminal look: `omp.btw.aside` (`src/ui/styles/messages/btw-aside.ts`); Tern: `btw-aside.css`.
  */
-import { type Accessor, type JSXNode } from "@oh-my-pi/pi-tui";
+import { type Accessor, type JSXNode, untrack } from "@oh-my-pi/pi-tui";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspMenuEntry, TspSpan } from "@oh-my-pi/pi-wire";
@@ -40,7 +40,7 @@ export interface BtwAsideProps {
 }
 
 /** What the head and the folded line of a side answer (a mid-turn aside or a /btw note) share. */
-interface SideAnswerLineProps {
+export interface SideAnswerLineProps {
 	readonly name: "aside" | "btw";
 	readonly question: string;
 	readonly running: boolean;
@@ -56,6 +56,72 @@ interface SideAnswerLineProps {
 /** A side answer's question as muted spans, its code in `mono`. */
 export function sideQuestionSpans(question: string): TspSpan[] {
 	return topicSpans(sanitizeDisplayText(question)).map(span => ({ s: "muted", ...span }));
+}
+
+/** Inline trailing spans for a steer passed to main on a single collapsed line. */
+export function steerSummarySpans(request: string): TspSpan[] {
+	return [
+		{ s: "accent", t: "  → " },
+		{ s: "muted", t: sanitizeDisplayText(request).replace(/\s+/g, " ").trim() },
+	];
+}
+
+/** Error line shared by mid-turn asides and `/btw` notes. */
+export function SideAnswerError(props: { readonly text: string }): JSXNode {
+	return <text key="error" role="omp.btw.aside.error" wrap="word" spans={[{ s: "error", t: props.text }]} />;
+}
+
+/** What renders inside {@link SideAnswerShell}: the shared head/folded line and expanded body. */
+export interface SideAnswerContent {
+	readonly line: SideAnswerLineProps;
+	readonly folded: boolean;
+	readonly foldedSummary?: readonly TspSpan[];
+	readonly foldedStatus?: TspSpan;
+	readonly headClick?: string;
+	readonly headTools?: JSXNode;
+	readonly body?: JSXNode;
+}
+
+/**
+ * Shared frame for mid-turn asides and `/btw` notes: a stable accented/success rail `<col>` that swaps
+ * between a thin single-line folded row and an expanded head + body without remounting the outer node.
+ */
+export function SideAnswerShell(props: {
+	readonly folded: Accessor<boolean>;
+	readonly tone: Accessor<"success" | undefined>;
+	readonly outsideAction?: Accessor<string | undefined>;
+	readonly onAction: (action: string) => void;
+	readonly render: () => SideAnswerContent;
+}): JSXNode {
+	return (
+		<col
+			role="omp.btw.aside"
+			tone={props.tone}
+			gap={() => (props.folded() ? "none" : "sm")}
+			actions={
+				props.outsideAction
+					? () => {
+							const outside = props.outsideAction?.();
+							return outside ? { outside } : undefined;
+						}
+					: undefined
+			}
+			onAction={props.onAction}
+		>
+			{() => {
+				const content = props.render();
+				if (content.folded) {
+					return (
+						<SideAnswerFolded {...content.line} summary={content.foldedSummary} status={content.foldedStatus} />
+					);
+				}
+				return [
+					<SideAnswerHead {...content.line} click={content.headClick} tools={content.headTools} />,
+					content.body,
+				];
+			}}
+		</col>
+	);
 }
 
 function labelledQuestion(name: SideAnswerLineProps["name"], question: string): TspSpan[] {
@@ -110,9 +176,19 @@ export function SideAnswerHead(
 	);
 }
 
-/** A side answer minimized to one line: its label and question, a spinner while it runs, its status. */
-export function SideAnswerFolded(props: SideAnswerLineProps & { readonly status?: TspSpan }): JSXNode {
+/** A side answer minimized to a single thin line: its label, question, optional inline summary, spinner, and status. */
+export function SideAnswerFolded(
+	props: SideAnswerLineProps & {
+		readonly status?: TspSpan;
+		/** Inline trailing spans kept on the same single truncated line (e.g. a steer passed to main). */
+		readonly summary?: readonly TspSpan[];
+	},
+): JSXNode {
 	const { menu, foldKey } = props;
+	const spans = [
+		...labelledQuestion(props.name, props.question.replace(/\s+/g, " ").trim()),
+		...(props.summary ?? []),
+	];
 	return (
 		<row
 			key="folded"
@@ -123,13 +199,7 @@ export function SideAnswerFolded(props: SideAnswerLineProps & { readonly status?
 			actions={{ click: props.toggle, ...(menu ? { menu, hold: menu } : {}) }}
 		>
 			{props.native && <icon key="chev" name="chev-r" shrink={0} />}
-			<text
-				key="question"
-				role="omp.btw.aside.question"
-				lines={1}
-				truncate="end"
-				spans={labelledQuestion(props.name, props.question.replace(/\s+/g, " ").trim())}
-			/>
+			<text key="question" role="omp.btw.aside.question" lines={1} truncate="end" spans={spans} />
 			{props.running && <spinner key="spinner" />}
 			{props.status && <text key="note" role="omp.btw.aside.note" shrink={0} spans={[props.status]} />}
 			{keyHint(props, "expand")}
@@ -188,75 +258,77 @@ function answerParts(answer: string): { prose: string; request?: string } {
 
 export function BtwAside(props: BtwAsideProps): JSXNode {
 	// Its rail turns `success` once the request it passed reached main.
-	const passed = (): boolean => props.delivery() === "sent" && answerParts(props.turn().answer).request !== undefined;
+	const tone = (): "success" | undefined =>
+		props.delivery() === "sent" && answerParts(props.turn().answer).request !== undefined ? "success" : undefined;
 	return (
-		<col
-			role="omp.btw.aside"
-			tone={() => (passed() ? "success" : undefined)}
-			gap="sm"
+		<SideAnswerShell
+			folded={props.folded}
+			tone={tone}
 			onAction={action => {
 				if (action === "aside-toggle") props.toggle();
 			}}
-		>
-			{() => {
+			render={() => {
 				const turn = props.turn();
-				const { prose, request } = answerParts(turn.answer);
-				const running = turn.status === "running";
+				const folded = props.folded();
 				const handBack = props.handBack();
-				const delivery = request === undefined ? undefined : props.delivery();
-				const note: TspSpan | undefined = handBack
-					? { s: "dim", t: HAND_BACK_NOTE[handBack] }
-					: delivery
-						? DELIVERY_NOTE[delivery]
-						: undefined;
-				const requestLine = request !== undefined && (
-					<text
-						key="request"
-						role="omp.btw.aside.request"
-						wrap="word"
-						spans={[
-							{ s: "accent", t: "→ " },
-							{ s: "muted", t: sanitizeDisplayText(request) },
-						]}
-					/>
-				);
-				const line: SideAnswerLineProps = {
-					name: "aside",
-					question: turn.question,
-					running,
-					native: props.native(),
-					foldKey: props.foldKey(),
-					toggle: "aside-toggle",
-				};
-				if (props.folded()) {
+				const rawDelivery = props.delivery();
+				const native = props.native();
+				const foldKey = props.foldKey();
+				return untrack(() => {
+					const { prose, request } = answerParts(turn.answer);
+					const running = turn.status === "running";
+					const delivery = request === undefined ? undefined : rawDelivery;
 					const sent = delivery === "sent" && !handBack;
-					const status: TspSpan | undefined =
-						note ?? (turn.status === "error" ? { s: "error", t: "Failed" } : undefined);
-					return [<SideAnswerFolded {...line} status={sent ? undefined : status} />, sent && requestLine];
-				}
-				const out: JSXNode[] = [<SideAnswerHead {...line} />];
-				if (prose)
-					out.push(
-						<md
-							key="answer"
-							role="omp.btw.aside.answer"
-							text={sanitizeDisplayText(prose)}
-							stream={running ? true : undefined}
-						/>,
-					);
-				if (requestLine) out.push(requestLine);
-				if (turn.status === "error" && turn.error)
-					out.push(
-						<text
-							key="error"
-							role="omp.btw.aside.error"
-							wrap="word"
-							spans={[{ s: "error", t: sanitizeDisplayText(turn.error) }]}
-						/>,
-					);
-				if (note) out.push(<text key="note" role="omp.btw.aside.note" spans={[note]} />);
-				return out;
+					const note: TspSpan | undefined = handBack
+						? { s: "dim", t: HAND_BACK_NOTE[handBack] }
+						: delivery
+							? DELIVERY_NOTE[delivery]
+							: undefined;
+					const line: SideAnswerLineProps = {
+						name: "aside",
+						question: turn.question,
+						running,
+						native,
+						foldKey,
+						toggle: "aside-toggle",
+					};
+					return {
+						line,
+						folded,
+						foldedSummary: sent && request !== undefined ? steerSummarySpans(request) : undefined,
+						foldedStatus: sent
+							? undefined
+							: (note ?? (turn.status === "error" ? { s: "error", t: "Failed" } : undefined)),
+						body: folded
+							? undefined
+							: [
+									prose && (
+										<md
+											key="answer"
+											role="omp.btw.aside.answer"
+											text={sanitizeDisplayText(prose)}
+											stream={running ? true : undefined}
+										/>
+									),
+									request !== undefined && (
+										<text
+											key="request"
+											role="omp.btw.aside.request"
+											wrap="word"
+											spans={[
+												{ s: "accent", t: "→ " },
+												{ s: "muted", t: sanitizeDisplayText(request) },
+											]}
+										/>
+									),
+									turn.status === "error" && turn.error && (
+										<SideAnswerError text={sanitizeDisplayText(turn.error)} />
+									),
+									note && <text key="note" role="omp.btw.aside.note" spans={[note]} />,
+								],
+					};
+				});
 			}}
-		</col>
+		/>
 	);
 }
