@@ -363,6 +363,7 @@ function promptFace(
 	const richText =
 		message.richText ??
 		legacyTextToRichText(textContent(message.content), {
+			keepMath: true,
 			skillPath(name) {
 				const path = env.skillPath(name);
 				(skillPaths ??= new Map()).set(name, path);

@@ -6,7 +6,8 @@ import { createRoot, type JSXNode, resolveChildren, type UiNode } from "@oh-my-p
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { type MessageFaceEnv, messageFace } from "../../../../src/modes/interactive/messages";
 import { SecretObfuscator } from "../../../../src/secrets/obfuscator";
-import { TAN_RESULT_MESSAGE_TYPE } from "../../../../src/session/messages";
+import { SKILL_PROMPT_MESSAGE_TYPE, TAN_RESULT_MESSAGE_TYPE } from "../../../../src/session/messages";
+import { TurnViews } from "../../../../src/ui/overlays/pickers/transcript-turns";
 import { SharedContextBlock } from "../../../../src/ui/transcript/messages/summaries";
 import "../../../../src/ui/styles/figures/collab";
 import "../../../../src/ui/styles/messages/index";
@@ -162,6 +163,23 @@ describe("secret placeholders in the transcript", () => {
 		it(`leave math that only resembles a secret as math in ${name}`, () => {
 			const { markdown, marks } = render(secrets, `In $$2026$$, ${TOKEN}`);
 			expect(markdown).toContain("In $$2026$$, ");
+			expect(marks).toHaveLength(1);
+		});
+	}
+
+	// Prompts stored without their structured parts, as a subagent's task is.
+	const STORED_PROMPTS: Readonly<Record<string, (text: string) => Shown>> = {
+		"a prompt": text => face({ role: "user", content: text, attribution: "agent" }, secrets),
+		"a skill's draft": text =>
+			face(custom(SKILL_PROMPT_MESSAGE_TYPE, { content: "Body", details: { name: "plan", prompt: text } }), secrets),
+		"a history picker's prompt": text =>
+			show(() => new TurnViews().blocks("a", [{ role: "user", content: text, timestamp: 1 }])),
+	};
+	for (const [name, render] of Object.entries(STORED_PROMPTS)) {
+		it(`tell math from a secret in ${name} stored as text`, () => {
+			const { markdown, marks } = render(`In $$2026$$, ${TOKEN}`);
+			expect(markdown).toContain("In $$2026$$, ");
+			expect(markdown).not.toContain("STAGING");
 			expect(marks).toHaveLength(1);
 		});
 	}
