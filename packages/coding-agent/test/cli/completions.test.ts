@@ -190,6 +190,38 @@ for candidate in "\${COMPREPLY[@]}"; do printf '%s\\n' "$candidate"; done
 const hasZsh = process.platform !== "win32" && $which("zsh") !== null;
 
 describe.skipIf(!hasZsh)("zsh action helper under _arguments' calling convention", () => {
+	it.each([
+		["--model", "provider/mo", "provider/model:free"],
+		["--models", "provider/plain,provider/mo", "provider/plain,provider/model:free"],
+		["--models", "provider/model:free,provider/", "provider/model:free,provider/plain"],
+	])("passes the full argument after Tab on %s %s", async (flag, prefix, expected) => {
+		await using dir = await TempDir.create("omp-zsh-models-");
+		// Completion uses command omp, while the shell function captures the arguments after Enter.
+		const backend = `#!/bin/sh
+printf '%s\\t%s\\n' 'provider/model:free' 'Provider: label' 'provider/plain' 'Other'
+`;
+		await Bun.write(dir.join("omp"), backend);
+		await fs.promises.chmod(dir.join("omp"), 0o755);
+		const setup = `autoload -Uz compinit
+compinit -i -D
+${generateCompletion("zsh", spec)}
+omp() { print -rl -- "$@" >args; exit; }
+zle-line-init() { zle -U $'omp ${flag} ${prefix}\\t\\n'; }
+zle -N zle-line-init
+`;
+		await Bun.write(dir.join(".zshrc"), setup);
+		await using terminal = new Bun.Terminal({});
+		const shell = Bun.spawn(["zsh", "-di"], {
+			cwd: dir.path(),
+			env: { HOME: dir.path(), PATH: `${dir.path()}:${process.env.PATH}`, TERM: "xterm" },
+			terminal,
+			timeout: 3000,
+			killSignal: "SIGKILL",
+		});
+		expect(await shell.exited).toBe(0);
+		expect(await Bun.file(dir.join("args")).text()).toBe(`${flag}\n${expected}\n`);
+	});
+
 	it("reads the completion kind past the compadd options zsh prepends", async () => {
 		const script = generateCompletion("zsh", spec);
 		const start = script.indexOf("_omp_call() {");
