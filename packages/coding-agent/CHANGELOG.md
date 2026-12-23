@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed a message typed while a tool approval or a question waits opening an aside with Steering Target `aside`; it now goes to the agent and closes the prompt.
+- Fixed a message typed while a tool approval or a question waits opening an aside with Steering Target `aside`; it now goes to the agent and closes the prompt. ([#24021](https://github.com/can1357/oh-my-pi/pull/24021) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.11] - 2026-12-23
 
