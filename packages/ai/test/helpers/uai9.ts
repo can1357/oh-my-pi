@@ -7,6 +7,7 @@ import type { OAuthAuthInfo, OAuthController, OAuthPrompt } from "../../src/regi
 import { getProviderDefinition } from "../../src/registry/registry";
 import type { AssistantMessageEventStream, Context, FetchImpl, StreamOptions } from "../../src/types";
 import { requestBodyText } from "../../src/utils/request-body";
+import { sseResponse as makeSseResponse } from "./uai5";
 
 export function modelFixture<TApi extends Api>(
 	spec: Pick<ModelSpec<TApi>, "id" | "api" | "provider" | "baseUrl"> & Partial<ModelSpec<TApi>>,
@@ -38,10 +39,7 @@ export async function inspectPayload<T>(run: (observer: PayloadObserver) => Assi
 }
 
 export function sseResponse(events: Array<object | string>, headers?: Record<string, string>): Response {
-	const responseHeaders = new Headers(headers);
-	responseHeaders.set("content-type", "text/event-stream");
-	const body = events.map(event => `data: ${typeof event === "string" ? event : JSON.stringify(event)}\n\n`).join("");
-	return new Response(body, { headers: responseHeaders });
+	return makeSseResponse(events, { headers });
 }
 
 export function ndjson(...frames: object[]): Response {
