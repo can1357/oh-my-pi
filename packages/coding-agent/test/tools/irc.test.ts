@@ -1486,6 +1486,53 @@ describe("IRC", () => {
 			});
 		});
 
+		// Failure mode: a peer's wake parked under a driven run's wake hold before a switch, whose hold ends while the
+		// switch has the agent disconnected, stays parked once the switch fails: the release resumes nothing while
+		// disconnected, the rollback puts the parked wake back, and nothing resumes it before the next prompt or settle.
+		it("starts a peer's wake parked before a switch once after the switch fails, when the wake hold ends during it", async () => {
+			const { session, histories, targetFile, cleanup } = await sessionAboutToSwitch();
+			try {
+				registry.register({ id: "0-Me", displayName: "task", kind: "sub", parentId: "Main", session });
+				const releaseHold = session.holdIrcWakes();
+				const outcome = await session.deliverIrcMessage(inbound("msg-parked-before-switch", "status?"));
+				await settleWake(session);
+				const startedBefore = histories.length;
+				const gate = gateSecretsLoad();
+				const switching = session.switchSession(targetFile).then(
+					switched => switched,
+					(error: Error) => error.message,
+				);
+				await gate.parked;
+				const releasedDuring = session.isSessionTransitioning;
+				releaseHold();
+				await settleWake(session);
+				const startedDuring = histories.length;
+				gate.fail(new Error("target secrets unavailable"));
+				const switched = await switching;
+				await settleAfterTransition(session);
+
+				expect({
+					outcome,
+					startedBefore,
+					releasedDuring,
+					startedDuring,
+					switched,
+					histories,
+					pending: session.ircWakesPending,
+				}).toEqual({
+					outcome: "woken",
+					startedBefore: 0,
+					releasedDuring: true,
+					startedDuring: 0,
+					switched: "target secrets unavailable",
+					histories: [[SOURCE, SOURCE_REPLY]],
+					pending: false,
+				});
+			} finally {
+				await cleanup();
+			}
+		});
+
 		it("queues peer IRC as an interrupt while a turn is streaming", async () => {
 			const { session, promptSpy } = realSession(true);
 
