@@ -15,9 +15,9 @@ use crate::{
 	error::{EditError, Rejection},
 	files::{FileRead, FileSource, persist_new},
 	fuzzy::{
-		ContextLineResult, ContextMatchStrategy, FindMatchOptions, SequenceMatchStrategy,
-		SequenceSearchResult, find_closest_sequence_match, find_context_line, find_match,
-		seek_sequence,
+		ContextLineResult, ContextMatchStrategy, FALLBACK_THRESHOLD, FindMatchOptions,
+		SequenceMatchStrategy, SequenceSearchResult, find_closest_sequence_match, find_context_line,
+		find_match, seek_sequence,
 	},
 	store::EditStore,
 	stream_json::{ArgSnapshot, EditEntry},
@@ -1330,6 +1330,89 @@ fn seek_apply_patch_sequence(
 	None
 }
 
+/// `line`, or the [`MATCH_PREVIEW_MAX_LEN`] characters around `column` when it
+/// is longer.
+fn mismatch_window(line: &str, column: usize) -> String {
+	let start = if line.chars().nth(MATCH_PREVIEW_MAX_LEN).is_some() {
+		column.saturating_sub(MATCH_PREVIEW_MAX_LEN / 2)
+	} else {
+		0
+	};
+	let mut chars = line.chars().skip(start);
+	let mut preview = String::new();
+	if start > 0 {
+		preview.push('…');
+	}
+	preview.extend(chars.by_ref().take(MATCH_PREVIEW_MAX_LEN));
+	if chars.next().is_some() {
+		preview.push('…');
+	}
+	preview
+}
+
+/// Explains why exact placement missed `hunk`. The closest block only feeds
+/// this message; it never decides placement.
+fn apply_patch_mismatch(lines: &[&str], path: &str, hunk: &DiffHunk, cursor: usize) -> EditError {
+	const MAX_ROWS: usize = 3;
+	/// The scorer compares characters pairwise; this many take about 0.2 s.
+	const MAX_COMPARISONS: usize = 1 << 28;
+
+	let mut message = format!("Failed to find expected lines in {path}:");
+	if let Some(found) = seek_apply_patch_sequence(lines, &hunk.old_lines, 0, false) {
+		let _ = write!(
+			message,
+			"\nThey match at line {}, before this hunk's search starts (line {}). Hunks must follow \
+			 file order without overlapping, each below its @@ line.",
+			found + 1,
+			cursor + 1
+		);
+		return EditError::apply(message);
+	}
+
+	let expected = hunk
+		.old_lines
+		.iter()
+		.map(String::as_str)
+		.collect::<Vec<_>>();
+	let bytes = |rows: &[&str]| rows.iter().map(|row| row.len() + 1).sum::<usize>();
+	let closest = if bytes(&expected).saturating_mul(bytes(&lines[cursor..])) <= MAX_COMPARISONS {
+		let (closest, score, _) =
+			find_closest_sequence_match(lines, &expected, Some(cursor), hunk.is_end_of_file);
+		closest.filter(|_| score >= FALLBACK_THRESHOLD)
+	} else {
+		None
+	};
+	let Some(closest) = closest else {
+		let _ = write!(message, "\n{}", hunk.old_lines.join("\n"));
+		return EditError::apply(message);
+	};
+
+	let _ = write!(message, "\nClosest match near line {}:", closest + 1);
+	let mut differing = expected
+		.iter()
+		.zip(&lines[closest..])
+		.enumerate()
+		.filter(|(_, (want, have))| js_trim(want) != js_trim(have));
+	for (row, (want, have)) in differing.by_ref().take(MAX_ROWS) {
+		let column = want
+			.chars()
+			.zip(have.chars())
+			.take_while(|(a, b)| a == b)
+			.count();
+		let _ = write!(
+			message,
+			"\n  line {}:\n    expected: {}\n    actual:   {}",
+			closest + row + 1,
+			mismatch_window(want, column),
+			mismatch_window(have, column)
+		);
+	}
+	if differing.next().is_some() {
+		message.push_str("\n  …");
+	}
+	EditError::apply(message)
+}
+
 fn compute_apply_patch_replacements(
 	lines: &[&str],
 	path: &str,
@@ -1361,14 +1444,8 @@ fn compute_apply_patch_replacements(
 				lines.len()
 			}
 		} else {
-			seek_apply_patch_sequence(lines, &hunk.old_lines, cursor, hunk.is_end_of_file).ok_or_else(
-				|| {
-					EditError::apply(format!(
-						"Failed to find expected lines in {path}:\n{}",
-						hunk.old_lines.join("\n")
-					))
-				},
-			)?
+			seek_apply_patch_sequence(lines, &hunk.old_lines, cursor, hunk.is_end_of_file)
+				.ok_or_else(|| apply_patch_mismatch(lines, path, hunk, cursor))?
 		};
 		let matched = &lines[found..found + hunk.old_lines.len()];
 		replacements.push(Replacement {
