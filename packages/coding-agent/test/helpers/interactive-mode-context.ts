@@ -191,7 +191,6 @@ export function createSessionStub(
 		subscribe: vi.fn(() => () => {}),
 		subscribeRunState: vi.fn(() => () => {}),
 		onBeforeSessionSwitchHooks: vi.fn(() => () => {}),
-		setCollabGuestTenure: () => {},
 	} satisfies SessionOverrides;
 	if (overrides) layer(stub, overrides);
 	return stub as unknown as AgentSession;

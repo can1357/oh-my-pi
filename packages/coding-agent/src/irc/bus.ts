@@ -388,7 +388,7 @@ export class IrcBus implements IrcBusApi {
 
 		const session = this.#registry.get(message.to)?.session;
 		// A collab guest replica would run the turn with guest credentials, so refuse before any waiter take, hand-off or enqueue.
-		if (session?.isCollabReplica?.()) {
+		if (session?.refusesIrcDelivery) {
 			return {
 				to: message.to,
 				outcome: "failed",

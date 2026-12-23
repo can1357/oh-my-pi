@@ -1648,8 +1648,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #stallGuard = new StallGuard();
 	/** Set while an `awaitingAssignment` session has not started its first prompt; see {@link #startIrcWake}. */
 	#ircAwaitingAssignment = false;
-	/** Held by the collab guest link from claim until its local session is restored; see {@link isCollabReplica}. */
-	#collabGuestTenure = false;
 	/** The observation whose monitor is attached; at most one at a time. */
 	#openTurnObservation: TurnObservation | undefined;
 	/** Active {@link ownContinuations} holds: an executor monitor is driving this session's run. */
@@ -2423,7 +2421,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#startIrcWake(wakeRecords: AgentMessage[]): boolean {
 		// Every IRC wake reaches a prompt through here. Once the replica header is installed a guest
 		// never runs an IRC turn locally, so the records are dropped. Before that, a join still pending
-		// (tenure only) leaves them to the local transcript, which the switch clears if the join succeeds.
+		// ({@link isCollabReplica} only) leaves them to the local transcript, which the switch clears if the join succeeds.
 		if (this.sessionManager.getHeader()?.forkTrigger === "collab") return false;
 		if (this.#queueDrainPauseDepth > 0) {
 			this.#irc.queueAside(wakeRecords);
@@ -17285,20 +17283,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#irc.hasInterrupts();
 	}
 
-	/** Marks this session as held by the collab guest link (true from claim until local restoration). */
-	setCollabGuestTenure(held: boolean): void {
-		this.#collabGuestTenure = held;
-	}
-
-	/** Whether this session is a collab guest replica: the guest link holds it, or its header is a "collab" fork. */
-	isCollabReplica(): boolean {
-		return this.#collabGuestTenure || this.sessionManager.getHeader()?.forkTrigger === "collab";
+	/** Whether IRC delivery is refused: a guest holds this session, or its header is a "collab" fork. */
+	get refusesIrcDelivery(): boolean {
+		return this.#collabReplica || this.sessionManager.getHeader()?.forkTrigger === "collab";
 	}
 
 	/** Delivers an IRC message into this recipient session. */
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
 		// A guest replica would run the turn with guest credentials; the IRC bus refuses it before enqueueing.
-		if (this.isCollabReplica()) {
+		if (this.refusesIrcDelivery) {
 			return Promise.reject(
 				new Error(
 					"Collab guest replica cannot receive IRC messages: a local turn would run with guest credentials.",

@@ -45,7 +45,9 @@ function makeFakeSession(options: { collabReplica?: boolean } = {}): FakeSession
 	const relayed: CustomMessage[] = [];
 	const session = {
 		isStreaming: true,
-		isCollabReplica: () => collabReplica,
+		get refusesIrcDelivery() {
+			return collabReplica;
+		},
 		deliverIrcMessage: async (msg: IrcMessage) => {
 			if (nextError) {
 				const err = nextError;
@@ -447,7 +449,7 @@ describe("IRC", () => {
 			expect(text).not.toContain("is not running");
 			expect(text).toContain("collab guest replica");
 			expect(result.details).toMatchObject({ op: "send", from: "0-Main", to: remoteTo });
-			expect(result.details.receipts).toEqual([{ to: remoteTo, outcome: "failed", error: collabError }]);
+			expect(result.details?.receipts).toEqual([{ to: remoteTo, outcome: "failed", error: collabError }]);
 		});
 
 		it("does not hand a collab guest replica's message to a pending waiter", async () => {
