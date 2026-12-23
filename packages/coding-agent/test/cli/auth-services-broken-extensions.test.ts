@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { AuthStorage, getOAuthProviders } from "@oh-my-pi/pi-ai";
 import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { getProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { getAgentDir, getPluginsDir, getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { __resetDirsFromEnvForTests } from "@oh-my-pi/pi-utils/dirs";
 import { runAuthBrokerCommand } from "../../src/cli/auth-broker-cli";
@@ -127,6 +128,67 @@ test.each([
 	} finally {
 		setProviderHooks("anthropic", undefined);
 		unregisterOAuthProvider("anthropic");
+	}
+});
+
+const ACME = `baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "sk-acme"`;
+const BAD_PRICES = `rules: { "cost-patch": { "effective-rates": "2026-01-01" } }`;
+
+test.each([
+	[
+		"a rule its declared model cannot be priced under",
+		"acme-invalid",
+		`${ACME}, models: [{ id: "chat" }], ${BAD_PRICES}`,
+	],
+	["a rule no bundled model can be priced under", "anthropic", `baseUrl: "https://relay.example", ${BAD_PRICES}`],
+	["a model name that is no string", "acme-invalid", `${ACME}, models: [{ id: "chat", name: 5 }]`],
+	["a model id that is no string", "acme-invalid", `${ACME}, models: [{ id: 5 }]`],
+	["a model baseUrl that is no string", "acme-invalid", `${ACME}, models: [{ id: "chat", baseUrl: 5 }]`],
+	["a compaction model that is no string", "acme-invalid", `${ACME}, models: [{ id: "chat", compactionModel: 5 }]`],
+	[
+		"a promotion target that is no string",
+		"acme-invalid",
+		`${ACME}, models: [{ id: "chat", contextPromotionTarget: 5 }]`,
+	],
+	["thinking that is null", "acme-invalid", `${ACME}, models: [{ id: "chat", thinking: null }]`],
+	[
+		"a bundled model redefined with invalid thinking",
+		"anthropic",
+		`${ACME}, models: [{ id: "claude-opus-4-5", thinking: 5 }]`,
+	],
+	[
+		"thinking a discovered row of the same id cannot take",
+		"acme-invalid",
+		`${ACME}, models: [{ id: "chat", thinking: {} }], fetchDynamicModels: async () => []`,
+	],
+	["a provider baseUrl that is no string", "anthropic", `baseUrl: 5`],
+])("the gateway serves the rest beside a provider with %s, and a session rejects it", async (_label, name, fields) => {
+	const config = `{ ${fields}, stream: () => { throw new Error("the skipped provider served a request"); } }`;
+	const invalid = await writeExtension(dir.join("invalid.ts"), name, config);
+	const valid = await writeExtension(dir.join("valid.ts"), PROVIDER, VALID_CONFIG);
+	const storage = await AuthStorage.create(":memory:");
+	const providerModels = (registry: ModelRegistry) => registry.getAll().filter(model => model.provider === name);
+	try {
+		const models = await gatewayModels([invalid, valid]);
+		expect(models).toContain(MODEL);
+		expect(models.filter(model => model.startsWith("acme-invalid/"))).toEqual([]);
+		expect(getProviderHooks(name)).toBeUndefined();
+
+		const settings = Settings.isolated();
+		const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+		const before = providerModels(registry).map(model => model.id);
+		await expect(
+			loadCliExtensionProviders(registry, settings, getProjectDir(), {
+				additionalExtensionPaths: [invalid],
+				disableExtensionDiscovery: true,
+				discoverModels: false,
+			}),
+		).rejects.toThrow();
+		expect(providerModels(registry).map(model => model.id)).toEqual(before);
+	} finally {
+		setProviderHooks(name, undefined);
+		setRuntimeProviderRule(name, undefined);
+		storage.close();
 	}
 });
 

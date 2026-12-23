@@ -27,6 +27,10 @@ export type ProviderValidationMode = "models-config" | "runtime-register";
 
 export interface ProviderValidationModel {
 	id: string;
+	name?: string;
+	baseUrl?: string;
+	contextPromotionTarget?: string;
+	compactionModel?: string;
 	api?: Api;
 	kind?: ModelKind;
 	contextWindow?: number;
@@ -182,6 +186,7 @@ export function validateProviderConfiguration(
 ): void {
 	// The order main has always used, so a caller with several errors sees the same first one.
 	validateEndpointType(providerName, config);
+	if (mode === "runtime-register") validateOptionalString(`Provider ${providerName}`, "baseUrl", config.baseUrl);
 	if (config.models.length === 0) validateProviderHasSettings(providerName, config, mode);
 	else validateDeclaredModelsRoute(providerName, config, mode);
 	validateDiscoveryApi(providerName, config, mode);
@@ -274,6 +279,13 @@ function checkKind(providerName: string, subject: string, kind: ModelKind, api: 
 	);
 }
 
+/** Extensions may be untyped, unlike models.yml, whose schema already checked these fields. */
+function validateOptionalString(owner: string, field: string, value: unknown): void {
+	if (value !== undefined && typeof value !== "string") throw new Error(`${owner}: "${field}" must be a string`);
+}
+
+const RUNTIME_MODEL_STRING_FIELDS = ["id", "name", "baseUrl", "contextPromotionTarget", "compactionModel"] as const;
+
 function validateDeclaredModel(
 	providerName: string,
 	config: ProviderValidationConfig,
@@ -290,6 +302,11 @@ function validateDeclaredModel(
 	}
 	if (!modelDef.id) {
 		throw new Error(`Provider ${providerName}: model missing "id"`);
+	}
+	if (mode === "runtime-register") {
+		for (const field of RUNTIME_MODEL_STRING_FIELDS) {
+			validateOptionalString(`Provider ${providerName}, model ${modelDef.id}`, field, modelDef[field]);
+		}
 	}
 	const api = modelDef.api ?? providerApi;
 	if (modelDef.kind !== undefined && api !== undefined) {
