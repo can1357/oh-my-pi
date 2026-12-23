@@ -400,6 +400,29 @@ describe("planProgressiveShake", () => {
 		expect(changed.has(entries[3])).toBe(true);
 	});
 
+	test("keeps older typed messages whole while trimming long assistant text and pasted blocks", () => {
+		const typed = "Never water the garden after six, and ask me before changing the pump driver. ".repeat(60);
+		const user = (content: string) => ({ role: "user" as const, content, timestamp: Date.now() });
+		const entries = [
+			user(typed),
+			assistantText("Earlier long explanation sentence about legacy parser internals. ".repeat(80)),
+			user(`${typed}\n${fencedBlock(700)}`),
+			assistantText("Done."),
+			user("Go on."),
+			assistantText("Which part next?"),
+		].map(messageEntry);
+
+		const plan = planProgressiveShake(entries, tokenizer, cfg({ targetTokens: 100 }));
+
+		applyShakeRegions(plan.items);
+		const sent = entries.map(entry => (entry.message.role === "user" ? entry.message.content : undefined));
+		expect(sent[0]).toBe(typed);
+		expect(sent[2]).toBe(
+			`${typed}\n[shaken ~${plan.items.find(item => item.region.kind === "block")?.region.tokens} tokens]`,
+		);
+		expect(plan.proseCompacted + plan.proseDropped).toBe(1);
+	});
+
 	test("drops a paste in the newest user message when the rescue preset has to unblock the session", () => {
 		const entries = [
 			messageEntry({ role: "user", content: `Read this:\n${fencedBlock(700)}`, timestamp: Date.now() }),
