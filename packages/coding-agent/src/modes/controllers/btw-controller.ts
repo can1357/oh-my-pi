@@ -41,7 +41,11 @@ import "../../ui/styles/apps/screen/look";
 import { BTW_INJECT_LABEL, type BtwInjectState } from "../view-model/overlays/btw-inject";
 import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw-note";
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
-import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
+import {
+	type AgentViewSession,
+	type AgentViewSessionManager,
+	localObfuscator,
+} from "../../session/agent-session-handle";
 import type { DroppedPrompt } from "../../session/agent-session-types";
 import { cfgBtwInject, cfgSteeringTarget } from "../settings";
 import type { InteractiveModeContext } from "../types";
@@ -195,6 +199,8 @@ export class BtwController {
 	#storePromise: Promise<BtwHistoryStore> | undefined;
 	/** {@link #viewStoreKey} of the view whose store is open (or opening). */
 	#storeKey: string | undefined;
+	/** The session whose side questions the open store holds: the names of the secrets its topics mention. */
+	#storeSession: AgentViewSession | undefined;
 	#historyPanel: BtwHistoryModel | undefined;
 	#historyOverlay: OverlayHandle | undefined;
 	/** Tern's transcript notes of the store's topics on the shown branch, by topic id. */
@@ -244,6 +250,10 @@ export class BtwController {
 	readonly #showImages = () => this.ctx.assistantImagesVisible;
 
 	/** /btw asks about the transcript on screen: the focused agent's session, else main. */
+	get #viewSession(): AgentViewSession {
+		return this.ctx.focusedAgentId ? this.ctx.viewSession : this.ctx.session;
+	}
+
 	get #sessionManager(): AgentViewSessionManager {
 		return this.ctx.focusedAgentId ? this.ctx.viewSession.sessionManager : this.ctx.sessionManager;
 	}
@@ -641,6 +651,8 @@ export class BtwController {
 
 	#asideCard(view: BtwAsideView): JSXNode {
 		return BtwAside({
+			// Asides answer main only, whichever view is on screen.
+			obfuscator: () => localObfuscator(this.ctx.session),
 			turn: view.turn,
 			delivery: view.delivery,
 			handBack: view.handBack,
@@ -1106,6 +1118,7 @@ export class BtwController {
 			this.#store = undefined;
 			this.#storePromise = undefined;
 			this.#storeKey = undefined;
+			this.#storeSession = undefined;
 		} finally {
 			this.#transitionCount--;
 		}
@@ -1161,6 +1174,7 @@ export class BtwController {
 			if (this.#viewStoreKey() !== key) throw new Error("The session changed while opening BTW history.");
 			this.#storeKey = key;
 		}
+		this.#storeSession = this.#viewSession;
 		this.#storePromise ??= BtwHistoryStore.open(artifactsDir, scope);
 		const pending = this.#storePromise;
 		try {
@@ -1205,7 +1219,7 @@ export class BtwController {
 		const fail = (message: string): false => (spanTurn ? false : this.#error(message));
 		const trimmedQuestion = question.trim();
 		if (this.#busy()) return refuse("A /btw action is in progress. Please wait.");
-		const viewSession = this.ctx.focusedAgentId ? this.ctx.viewSession : this.ctx.session;
+		const viewSession = this.#viewSession;
 		const sessionId = this.#sessionManager.getSessionId();
 		const active = this.#activeRequest;
 		if (active && isRunning(active.record)) {
@@ -1326,6 +1340,8 @@ export class BtwController {
 			return this.#historyPanel;
 		}
 		this.#hideInline();
+		// Fixed here: the sheet keeps its names when the view behind it changes.
+		const session = this.#storeSession;
 		const historySessionId = this.#sessionManager.getSessionId();
 		const [injectKey] = this.ctx.keybindings.keysFor("app.btw.inject");
 		const isActive = (record: BtwHistoryRecord): boolean => record.id === this.#activeRequest?.record.id;
@@ -1333,6 +1349,7 @@ export class BtwController {
 			records: this.#historyRecords(store),
 			// The terminal history reader scrolls two columns side by side; graphics need whole rows.
 			showImages: this.ctx.shell.native() ? this.#showImages : undefined,
+			obfuscator: () => session && localObfuscator(session),
 			onClose: () => this.#historyOverlay?.close(),
 			onCopy: record => {
 				const answer = getBtwCopyText(record);
@@ -1435,6 +1452,7 @@ export class BtwController {
 				question: btwQuestionText(request),
 				images: request.images,
 				showImages: this.#showImages,
+				obfuscator: () => localObfuscator(request.session),
 				state: request.panel,
 				canFollowUp: () => this.canFollowUp(),
 				canBranch: () => this.canBranch(),
@@ -1603,6 +1621,8 @@ export class BtwController {
 	/** Mounts `note` live (it changes as its topic does) before `before`, else at the transcript's end. */
 	#mountNote(note: BtwNoteView, before?: TranscriptBlock): void {
 		const id = note.record.peek().id;
+		// Fixed here: a note still answering keeps its names when the view changes.
+		const session = this.#storeSession;
 		// The note swaps its face (folded line, open column) inside the block's own stable node.
 		note.block = this.ctx.present(
 			() =>
@@ -1614,6 +1634,7 @@ export class BtwController {
 					active: () => this.#focus() === id,
 					revision: note.revision,
 					host: this.#noteHost,
+					obfuscator: () => session && localObfuscator(session),
 				}),
 			{ live: true, ...(before ? { before } : {}) },
 		);
@@ -1710,6 +1731,7 @@ export class BtwController {
 	async placeNotes(): Promise<void> {
 		if (!this.ctx.shell.native()) return;
 		if (this.#store && this.#storeKey === this.#viewStoreKey()) {
+			this.#storeSession = this.#viewSession;
 			this.#placeNotes(this.#store);
 			return;
 		}
