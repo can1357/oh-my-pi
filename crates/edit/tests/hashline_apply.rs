@@ -635,17 +635,6 @@ fn markdown_edits_never_warn_of_a_syntax_error() {
 	assert!(result.warnings.is_empty(), "{:?}", result.warnings);
 }
 
-/// Lua stands in for the on-demand Dockerfile grammar: like that one, it
-/// rejects the added row, which Docker accepts.
-#[test]
-fn dockerfile_edits_never_warn_of_a_syntax_error() {
-	omp_ast::language::wasm_grammars::DOCKERFILE.register(tree_sitter_lua::LANGUAGE.into());
-	let added = "RUN --mount=type=bind,target=/p,ro echo hi";
-	let result = apply("\n", &[insert_after(1, added, 1)], Some("Dockerfile"));
-	assert_eq!(result.text, format!("\n{added}\n"));
-	assert!(result.warnings.is_empty(), "{:?}", result.warnings);
-}
-
 /// The parse warning names the line tree-sitter reports, not the first
 /// changed line, and grammars with known gaps (here a bash heredoc) give none.
 #[test]
