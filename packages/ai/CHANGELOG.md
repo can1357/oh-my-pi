@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- OpenAI-compatible requests to Qianfan Personal Token Plan and QwenCloud Token Plan require their own credentials and never fall back to `OPENAI_API_KEY` ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
+- `omp usage invalidate` and other usage refreshes no longer drop a provider's saved usage while its usage endpoint is rate limited: nothing could be fetched to replace it, so its accounts showed no usage until the limit lifted, up to an hour for Claude. The refresh is applied to all of its accounts once the limit lifts. ([#23727](https://github.com/can1357/oh-my-pi/pull/23727) by [@baekjosh](https://github.com/baekjosh))
+- Fixed Antigravity CLI sign-in on macOS, which failed after a successful Google sign-in and replaced your existing agy sign-in ([#23996](https://github.com/can1357/oh-my-pi/pull/23996) by [@shryu1994](https://github.com/shryu1994)).
+- Fixed Kiro Builder ID logins failing model discovery and usage with `HTTP 400` ("Invalid profileArn"); run `/login kiro` again to store the Builder ID profile ([#23637](https://github.com/can1357/oh-my-pi/issues/23637)).
+- Fixed large delta tunnel uploads stalling other turns during compression or decompression, and gateway sockets staying open when a request fails to decode during shutdown ([#23819](https://github.com/can1357/oh-my-pi/pull/23819) by [@joshrzemien](https://github.com/joshrzemien)).
+- QwenCloud Token Plan login rejects malformed quota Cookies and usage reporting logs re-login guidance for malformed stored Cookies ([#24002](https://github.com/can1357/oh-my-pi/pull/24002) by [@sincerefly](https://github.com/sincerefly)).
+- Fixed `textVerbosity` not reaching the model through the auth gateway for both ordinary and scoped pi-native callers ([#23818](https://github.com/can1357/oh-my-pi/pull/23818) by [@joshrzemien](https://github.com/joshrzemien)).
+- Fixed tool calls the output limit cut running through the auth gateway's Responses endpoint: a cut function call or custom call such as `apply_patch` now ends the turn with `length` ([#23460](https://github.com/can1357/oh-my-pi/pull/23460) by [@sjawhar](https://github.com/sjawhar)).
+- `transport: pi-native` delta tunnel upgrades now forward configured provider `headers` (matching HTTP `POST /v1/pi/stream`), and multiple `pi-native` providers sharing one gateway URL within a session keep separate tunnel sockets so switching providers does not discard each other's delta anchors ([#23391](https://github.com/can1357/oh-my-pi/pull/23391) by [@joshrzemien](https://github.com/joshrzemien)).
+- Fixed Codex WebSocket connections reusing a prewarmed socket on the wrong prompt-cache route ([#23836](https://github.com/can1357/oh-my-pi/pull/23836) by [@shoucandanghehe](https://github.com/shoucandanghehe)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes
@@ -14,7 +27,6 @@
 
 ### Fixed
 
-- OpenAI-compatible requests to Qianfan Personal Token Plan and QwenCloud Token Plan require their own credentials and never fall back to `OPENAI_API_KEY` ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
 - The `omp auth-gateway` Responses endpoint now accepts `null` for `stream`, `store`, `parallel_tool_calls`, `previous_response_id` and `service_tier` instead of returning a 400 ([#23951](https://github.com/can1357/oh-my-pi/pull/23951) by [@Xytronix](https://github.com/Xytronix)).
 - Fixed sessions getting stuck on HTTP 500 behind Anthropic-compatible proxies that check signed turns, after a reply quoted a reasoning tag or an edit header ([#23978](https://github.com/can1357/oh-my-pi/issues/23978)).
 - Fixed repeat HTTP 400s on prefix-bound Claude sessions after shake or Spotlight rewrote earlier context ([#23906](https://github.com/can1357/oh-my-pi/issues/23906)).
