@@ -172,6 +172,17 @@ describe("web search directive pipeline", () => {
 		expect((await runSearchQuery(params, context)).details.response.provider).toBe(expected);
 	});
 
+	it.each<[string, SearchQueryParams]>([
+		["routed", { query: '"going concern" site:efts.sec.gov' }],
+		["pinned", { query: '"going concern" site:efts.sec.gov', model: "web/sec" }],
+	])("keeps the filings EDGAR finds for a %s query scoped only to its search host", async (_name, params) => {
+		const filing = { title: "Filing", url: "https://www.sec.gov/Archives/edgar/data/1/000000000126000001/a.htm" };
+		const context = await roleChain(answering("brave"), [answering("sec", [filing])]);
+		const { response } = (await runSearchQuery(params, context)).details;
+		expect(response.provider).toBe("sec");
+		expect(response.sources.map(source => source.url)).toEqual([filing.url]);
+	});
+
 	it("skips an engine that answered 429 on later calls instead of paying the rate limit again", async () => {
 		let parallelCalls = 0;
 		const parallel = fake("parallel", async () => {

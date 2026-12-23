@@ -358,6 +358,10 @@ async function executeSearch(
 		}
 	}
 	const parsedQuery = parseSearchQuery(params.query);
+	// efts.sec.gov serves only EDGAR's search API, never a result page: the filings it finds are in the archives.
+	parsedQuery.sites = parsedQuery.sites.map(site =>
+		site.split("/", 1)[0] === "efts.sec.gov" ? "sec.gov/archives" : site,
+	);
 	let expanded = rankXAIProviders(
 		candidates.flatMap(candidate => expandHostedCandidate(candidate, options.sessionModel, pool)),
 		candidate => candidate.model,
@@ -367,19 +371,14 @@ async function executeSearch(
 	if (!pinned && targetsX(parsedQuery)) expanded = preferXAI(expanded, modelRegistry, activeSettings);
 	// Vertical engines: general engines index HN threads sparsely and late and
 	// do not search filing text. A query whose every `site:` is Hacker News
-	// (with or without a path), or EDGAR filings (`sec.gov/Archives`,
-	// `efts.sec.gov`), tries that engine's API first. Other sec.gov pages
-	// (rules, releases, bulletins) stay with the configured engines.
+	// (with or without a path), or EDGAR filings (`sec.gov/Archives`),
+	// tries that engine's API first. Other sec.gov pages (rules, releases,
+	// bulletins) stay with the configured engines.
 	if (!pinned && parsedQuery.sites.length > 0) {
 		const sites = parsedQuery.sites.map(site => site.toLowerCase().split("/"));
 		if (sites.every(([host]) => host === "news.ycombinator.com")) {
 			expanded = preferWebEngine(expanded, pool, "hackernews");
-		} else if (
-			sites.every(
-				([host, path]) =>
-					host === "efts.sec.gov" || ((host === "sec.gov" || host === "www.sec.gov") && path === "archives"),
-			)
-		) {
+		} else if (sites.every(([host, path]) => (host === "sec.gov" || host === "www.sec.gov") && path === "archives")) {
 			expanded = preferWebEngine(expanded, pool, "sec");
 		}
 	}
