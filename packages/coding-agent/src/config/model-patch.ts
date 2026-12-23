@@ -364,10 +364,14 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	const built = buildModel({ ...toModelSpec(result), compat } as ModelSpec<Api>);
 	// A patch offering persistent must keep the catalog's result: it supplies
 	// the Codex wire mapping and removes the mode on unsupported transports.
+	// Sparse metadata without a ladder (`{ mode: "effort" }`) owns nothing: the build inferred one, as for a new model.
+	const efforts: unknown = patch.thinking?.efforts;
 	if (
 		patch.thinking !== undefined &&
+		Array.isArray(efforts) &&
+		efforts.length > 0 &&
 		built.thinking !== undefined &&
-		!patch.thinking.efforts.includes(Effort.Persistent)
+		!efforts.includes(Effort.Persistent)
 	) {
 		// Config-authored capability metadata owns the explicit surface; build
 		// first so non-reasoning and wire-disabled models still suppress it.

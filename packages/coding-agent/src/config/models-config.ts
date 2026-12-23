@@ -186,8 +186,9 @@ export function validateProviderConfiguration(
 ): void {
 	// The order main has always used, so a caller with several errors sees the same first one.
 	validateEndpointType(providerName, config);
+	// An empty baseUrl of any type counts as none; any other non-string breaks each read of the catalog.
 	if (mode === "runtime-register")
-		validateOptionalString(`Provider ${providerName}`, "baseUrl", config.baseUrl ?? undefined);
+		validateOptionalString(`Provider ${providerName}`, "baseUrl", config.baseUrl || undefined);
 	if (config.models.length === 0) validateProviderHasSettings(providerName, config, mode);
 	else validateDeclaredModelsRoute(providerName, config, mode);
 	validateDiscoveryApi(providerName, config, mode);
@@ -305,9 +306,9 @@ function validateDeclaredModel(
 	if (mode === "runtime-register") {
 		const owner = `Provider ${providerName}, model ${modelDef.id}`;
 		validateOptionalString(owner, "id", modelDef.id);
-		// A null name or baseUrl falls back like an omitted one; the selectors below have no fallback.
+		// A null name falls back like an omitted one; the selectors below have no fallback.
 		validateOptionalString(owner, "name", modelDef.name ?? undefined);
-		validateOptionalString(owner, "baseUrl", modelDef.baseUrl ?? undefined);
+		validateOptionalString(owner, "baseUrl", modelDef.baseUrl || undefined);
 		validateOptionalString(owner, "contextPromotionTarget", modelDef.contextPromotionTarget);
 		validateOptionalString(owner, "compactionModel", modelDef.compactionModel);
 	}

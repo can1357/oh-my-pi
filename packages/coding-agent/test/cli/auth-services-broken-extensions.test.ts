@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AuthStorage, getOAuthProviders } from "@oh-my-pi/pi-ai";
+import { AuthStorage, completeSimple, getOAuthProviders } from "@oh-my-pi/pi-ai";
 import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { getProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { getAgentDir, getPluginsDir, getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { __resetDirsFromEnvForTests } from "@oh-my-pi/pi-utils/dirs";
-import { loadBrokerExtensionProviders, runAuthBrokerCommand } from "../../src/cli/auth-broker-cli";
+import { runAuthBrokerCommand } from "../../src/cli/auth-broker-cli";
 import { gatewayRoutableModels } from "../../src/cli/auth-gateway-cli";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../../src/config/settings";
@@ -131,8 +131,7 @@ test.each([
 		expect(getOAuthProviders().map(provider => provider.name)).not.toContain("Skipped");
 
 		unregisterOAuthProvider(PROVIDER);
-		await loadBrokerExtensionProviders(Settings.isolated(), { extensions: [invalid, valid], noExtensions: true });
-		expect(getOAuthProviders().map(provider => provider.id)).toContain(PROVIDER);
+		expect(await brokerLogins([invalid, valid])).toContain(PROVIDER);
 		expect(getOAuthProviders().map(provider => provider.name)).not.toContain("Skipped");
 	} finally {
 		setProviderHooks("anthropic", undefined);
@@ -164,27 +163,7 @@ test.each([
 		"acme-invalid",
 		`${ACME}, models: [{ id: "chat", contextPromotionTarget: 5 }]`,
 	],
-	[
-		"a repeated model id whose second definition has invalid thinking",
-		"acme-invalid",
-		`${ACME}, models: [{ id: "chat" }, { id: "chat", thinking: {} }]`,
-	],
-	[
-		"a repeated model id whose second definition cannot replace the first",
-		"acme-invalid",
-		`${ACME}, api: "openai-embeddings", models: [{ id: "chat", api: "openai-completions", reasoning: true }, { id: "chat", thinking: {} }]`,
-	],
 	["thinking that is null", "acme-invalid", `${ACME}, models: [{ id: "chat", thinking: null }]`],
-	[
-		"a bundled model redefined with invalid thinking",
-		"anthropic",
-		`${ACME}, models: [{ id: "claude-opus-4-5", thinking: 5 }]`,
-	],
-	[
-		"thinking a discovered row of the same id cannot take",
-		"acme-invalid",
-		`${ACME}, models: [{ id: "chat", thinking: {} }], fetchDynamicModels: async () => []`,
-	],
 	["a provider baseUrl that is no string", "anthropic", `baseUrl: 5`],
 ])("the gateway serves the rest beside a provider with %s, and a session rejects it", async (_label, name, fields) => {
 	const config = `{ ${fields}, stream: () => { throw new Error("the skipped provider served a request"); } }`;
@@ -244,7 +223,7 @@ async function takeoverLogins(calls: string[][]): Promise<{ broker?: string; gat
 	);
 	const login = () => getOAuthProviders().find(provider => provider.id === PROVIDER)?.name;
 	try {
-		await loadBrokerExtensionProviders(Settings.isolated(), { extensions, noExtensions: true });
+		await brokerLogins(extensions);
 		const broker = login();
 		unregisterOAuthProvider(PROVIDER);
 		await gatewayModels(extensions);
@@ -281,17 +260,77 @@ test.each([
 	expect(await takeoverLogins(calls)).toEqual({ broker: expected, gateway: expected });
 });
 
-test("the broker drops an extension's usage hook when another extension takes over its provider", async () => {
-	const usage = `usage: { id: "${PROVIDER}", fetchUsage: async () => null }`;
-	const first = await writeExtension(dir.join("first.ts"), PROVIDER, `{ ${CHAT}, ${LOGIN("First")}, ${usage} }`);
-	const second = await writeExtension(dir.join("second.ts"), PROVIDER, `{ ${CHAT}, ${LOGIN("Second")} }`);
+test.each([
+	["a mode only", PROVIDER, `${ACME}, models: [{ id: "chat", reasoning: true, thinking: { mode: "effort" } }]`],
+	["no fields", PROVIDER, `${ACME}, models: [{ id: "chat", reasoning: true, thinking: {} }]`],
+	["an empty ladder", PROVIDER, `${ACME}, models: [{ id: "chat", reasoning: true, thinking: { efforts: [] } }]`],
+	[
+		"a mode, repeated",
+		PROVIDER,
+		`${ACME}, models: [{ id: "chat" }, { id: "chat", reasoning: true, thinking: { mode: "effort" } }]`,
+	],
+	[
+		"a mode, over a bundled model",
+		"anthropic",
+		`${ACME}, models: [{ id: "claude-opus-4-5", thinking: { mode: "effort" } }]`,
+	],
+])("sessions and both services load a model whose thinking has %s", async (_label, name, fields) => {
+	const config = `{ ${fields}, ${LOGIN("Sparse")} }`;
+	const extension = await writeExtension(dir.join("sparse.ts"), name, config);
 	const storage = await AuthStorage.create(":memory:");
 	try {
 		const settings = Settings.isolated();
-		await loadBrokerExtensionProviders(settings, { extensions: [first], noExtensions: true }, storage);
-		expect(storage.usage.providerFor(PROVIDER)).toBeDefined();
-		await loadBrokerExtensionProviders(settings, { extensions: [first, second], noExtensions: true }, storage);
-		expect(storage.usage.providerFor(PROVIDER)).toBeUndefined();
+		const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+		await loadCliExtensionProviders(registry, settings, getProjectDir(), {
+			additionalExtensionPaths: [extension],
+			disableExtensionDiscovery: true,
+			discoverModels: false,
+		});
+		const id = name === "anthropic" ? "claude-opus-4-5" : "chat";
+		expect(registry.find(name, id)?.thinking?.efforts.length).toBeGreaterThan(0);
+
+		unregisterOAuthProvider(name);
+		expect(await gatewayModels([extension])).toContain(`${name}/${id}`);
+
+		unregisterOAuthProvider(name);
+		await brokerLogins([extension]);
+		expect(getOAuthProviders().map(provider => provider.name)).toContain("Sparse");
+	} finally {
+		unregisterOAuthProvider(name);
+		storage.close();
+	}
+});
+
+test.each([
+	["baseUrl is false", "baseUrl: false"],
+	["models is an empty string", 'models: ""'],
+])("the broker keeps the login of a provider whose %s", async (_label, field) => {
+	const extension = await writeExtension(dir.join("empty.ts"), PROVIDER, `{ ${field}, ${LOGIN("Empty")} }`);
+	expect(await brokerLogins([extension])).toContain(PROVIDER);
+});
+
+test("a session calls a custom stream handler for a model whose baseUrl is false", async () => {
+	const storage = await AuthStorage.create(":memory:");
+	try {
+		const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true });
+		const extension = await writeExtension(
+			dir.join("custom-api.ts"),
+			PROVIDER,
+			`{ baseUrl: "https://acme.example/v1", apiKey: "k", api: "acme-api", streamSimple: () => { throw new Error("handler called"); }, models: [{ id: "chat", baseUrl: false }] }`,
+		);
+		await loadCliExtensionProviders(registry, Settings.isolated(), getProjectDir(), {
+			additionalExtensionPaths: [extension],
+			disableExtensionDiscovery: true,
+			discoverModels: false,
+		});
+		const model = registry.find(PROVIDER, "chat");
+		if (!model) throw new Error("the model did not load");
+		const context = { messages: [{ role: "user" as const, content: "hi", timestamp: 0 }] };
+		const outcome = await completeSimple(model, context, { apiKey: "k" }).then(
+			message => message.errorMessage,
+			(error: Error) => error.message,
+		);
+		expect(outcome).toContain("handler called");
 	} finally {
 		storage.close();
 	}

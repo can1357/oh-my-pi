@@ -255,3 +255,21 @@ test.skipIf(skipPermissionTests)("the gateway skips an extension path it cannot 
 		storage.close();
 	}
 });
+
+test("the broker drops an extension's usage hook when another extension takes over its provider", async () => {
+	using dir = TempDir.createSync("omp-broker-usage-takeover-");
+	const first = dir.join("first.ts");
+	const usage = `{ usage: { id: "${PROVIDER}", fetchUsage: async () => null } }`;
+	await Bun.write(first, `export default pi => pi.registerProvider("${PROVIDER}", ${usage});\n`);
+	const second = await writeProviderExtension(dir);
+	const storage = await AuthStorage.create(":memory:");
+	try {
+		const settings = Settings.isolated();
+		await loadBrokerExtensionProviders(settings, { extensions: [first], noExtensions: true }, storage);
+		expect(storage.usage.providerFor(PROVIDER)).toBeDefined();
+		await loadBrokerExtensionProviders(settings, { extensions: [first, second], noExtensions: true }, storage);
+		expect(storage.usage.providerFor(PROVIDER)).toBeUndefined();
+	} finally {
+		storage.close();
+	}
+});
