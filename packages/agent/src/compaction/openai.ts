@@ -159,12 +159,7 @@ function collectRemoteCompactionEstimate(value: unknown, tokenizer: Tokenizer, p
 		if (item === undefined || (key === "encrypted_content" && typeof item === "string")) continue;
 		parts.framing.push(key);
 		// Inline audio is billed as audio, not as its base64 text.
-		if (
-			record.type === "input_audio" &&
-			key === "audio_url" &&
-			typeof item === "string" &&
-			item.startsWith("data:")
-		) {
+		if (key === "audio_url" && typeof item === "string" && item.startsWith("data:")) {
 			const payloadLength = item.length - item.indexOf(",") - 1;
 			const padding = item.endsWith("==") ? 2 : item.endsWith("=") ? 1 : 0;
 			const decodedBytes = Math.floor((payloadLength * 3) / 4) - padding;
@@ -192,9 +187,9 @@ function remoteCompactionEstimateParts(
 
 /**
  * Tokens of stored Responses replacement history. Retained `input_image` and
- * inline `input_audio` parts count at their media estimate, not their base64
- * size. Opaque encrypted state
- * stays excluded, matching ordinary message estimates and remote fit checks.
+ * inline audio (`input_audio` parts, `video_read` soundtracks) count at their
+ * media estimate, not their base64 size. Opaque encrypted state stays excluded,
+ * matching ordinary message estimates and remote fit checks.
  */
 export function countResponsesHistoryTokens(items: unknown[], tokenizer: Tokenizer): number {
 	const { fragments, mediaTokens } = remoteCompactionEstimateParts(items, tokenizer);
