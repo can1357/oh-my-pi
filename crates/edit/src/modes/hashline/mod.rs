@@ -36,6 +36,8 @@ pub struct HashlineEngine {
 	pub enforce_seen_lines: bool,
 	/// See [`crate::session::SessionConfig::max_columns`].
 	pub max_columns:        usize,
+	/// See [`crate::session::SessionConfig::max_raw_line_bytes`].
+	pub max_raw_line_bytes: usize,
 }
 
 impl ModeEngine for HashlineEngine {
@@ -84,7 +86,15 @@ impl ModeEngine for HashlineEngine {
 				None => EditError::parse("No hashline sections found in input."),
 			});
 		}
-		patcher::stage_patch(&patch, input, self.enforce_seen_lines, self.max_columns, files, store)
+		patcher::stage_patch(
+			&patch,
+			input,
+			self.enforce_seen_lines,
+			self.max_columns,
+			self.max_raw_line_bytes,
+			files,
+			store,
+		)
 	}
 
 	fn inspect(&self, args: &ArgSnapshot) -> Inspection {

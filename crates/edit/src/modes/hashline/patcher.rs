@@ -15,7 +15,7 @@ use super::{
 	messages::{
 		HEADTAIL_DRIFT_WARNING, anchored_context_lines, format_context_rows,
 		path_recovered_from_tag_message, stale_unseen_lines_message, unseen_lines_message,
-		unverified_wide_lines_message, wide_unseen_lines_message,
+		unshowable_line_message, unverified_wide_lines_message, wide_unseen_lines_message,
 	},
 	mismatch::{
 		MismatchDetails, format_header_only_message, mismatch_context_lines, mismatch_error,
@@ -531,6 +531,7 @@ fn assert_seen_lines(
 	text: &str,
 	current: Option<&str>,
 	max_columns: usize,
+	max_raw_line_bytes: usize,
 ) -> Result<(), EditError> {
 	let Some(snapshot) = store.by_content(canonical, text) else {
 		// No retained read (restart, store eviction): the tag still matches the
@@ -598,10 +599,18 @@ fn assert_seen_lines(
 					section, &unseen, &guarded, expected, canonical, store, text, current, true,
 				));
 			}
-			return Err(EditError::rejected(
-				Rejection::UnseenLines,
-				wide_unseen_lines_message(section.path.as_str(), &unseen),
-			));
+			// Asking for a `:raw` read of a line longer than one can show
+			// would loop.
+			let unshowable = unseen.iter().find_map(|&line| {
+				let len = line_text(line)?.len();
+				(max_raw_line_bytes != 0 && len > max_raw_line_bytes).then_some((line, len))
+			});
+			return Err(EditError::rejected(Rejection::UnseenLines, match unshowable {
+				Some((line, len)) => {
+					unshowable_line_message(section.path.as_str(), line, len, max_raw_line_bytes)
+				},
+				None => wide_unseen_lines_message(section.path.as_str(), &unseen),
+			}));
 		}
 	}
 	if truncated && let Some(current) = current {
@@ -711,8 +720,9 @@ fn record_reply_provenance(
 	store.record(canonical, text, Some(&lines))
 }
 
-/// `seen_line_guard` enables the displayed-line guard with its column cap
-/// (see [`crate::session::SessionConfig::max_columns`]); `None` disables it.
+/// `seen_line_guard` enables the displayed-line guard with its column cap and
+/// raw-read line budget (see [`crate::session::SessionConfig::max_columns`] and
+/// [`crate::session::SessionConfig::max_raw_line_bytes`]); `None` disables it.
 pub(crate) fn apply_with_recovery(
 	section: &PatchSection,
 	canonical: &Location,
@@ -720,7 +730,7 @@ pub(crate) fn apply_with_recovery(
 	edits: &[Edit],
 	clipboard: &mut Clipboard,
 	store: &EditStore,
-	seen_line_guard: Option<usize>,
+	seen_line_guard: Option<(usize, usize)>,
 ) -> Result<ApplyResult, EditError> {
 	let expected = section.file_hash.as_deref().unwrap_or_default();
 	let live_matches = file_hash(normalized).eq_ignore_ascii_case(expected);
@@ -763,7 +773,7 @@ pub(crate) fn apply_with_recovery(
 	};
 	validate_clipboard_sequence(&resolved, clipboard)?;
 	if live_matches {
-		if let Some(max_columns) = seen_line_guard {
+		if let Some((max_columns, max_raw_line_bytes)) = seen_line_guard {
 			assert_seen_lines(
 				section,
 				&block_resolutions,
@@ -773,6 +783,7 @@ pub(crate) fn apply_with_recovery(
 				normalized,
 				None,
 				max_columns,
+				max_raw_line_bytes,
 			)?;
 		}
 		let mut result = apply_edits(normalized, &resolved, ApplyOptions {
@@ -818,7 +829,8 @@ pub(crate) fn apply_with_recovery(
 		// that version's seen lines gets the reveal a live tag would get. The
 		// check waits for recovery to succeed, so a tag that cannot be
 		// recovered keeps its mismatch reply instead of a reveal of old content.
-		if let (Some(max_columns), Some(snapshot)) = (seen_line_guard, &stored) {
+		if let (Some((max_columns, max_raw_line_bytes)), Some(snapshot)) = (seen_line_guard, &stored)
+		{
 			assert_seen_lines(
 				section,
 				&block_resolutions,
@@ -828,6 +840,7 @@ pub(crate) fn apply_with_recovery(
 				&snapshot.text,
 				Some(normalized),
 				max_columns,
+				max_raw_line_bytes,
 			)?;
 		}
 		resolve_warnings.extend(recovered.warnings);
@@ -949,10 +962,11 @@ pub fn stage_patch(
 	raw_input: &str,
 	enforce_seen_lines: bool,
 	max_columns: usize,
+	max_raw_line_bytes: usize,
 	files: &mut dyn FileSource,
 	store: &EditStore,
 ) -> Result<Vec<StagedFile>, EditError> {
-	let seen_line_guard = enforce_seen_lines.then_some(max_columns);
+	let seen_line_guard = enforce_seen_lines.then_some((max_columns, max_raw_line_bytes));
 	let mut clipboard = store.start_clipboard_batch();
 	let mut staged = Vec::with_capacity(patch.sections.len());
 	let mut canonical_paths = HashMap::<Location, String>::new();
@@ -1009,7 +1023,7 @@ pub fn stage_patch(
 /// Stage one section of [`stage_patch`].
 fn stage_section(
 	original: &PatchSection,
-	seen_line_guard: Option<usize>,
+	seen_line_guard: Option<(usize, usize)>,
 	files: &mut dyn FileSource,
 	store: &EditStore,
 	clipboard: &mut Clipboard,
@@ -1287,6 +1301,7 @@ mod lifecycle {
 					fuzzy_threshold:    0.0,
 					enforce_seen_lines: true,
 					max_columns:        MAX_COLUMNS,
+					max_raw_line_bytes: 51200,
 					raw_input:          true,
 				},
 				self.store.clone(),

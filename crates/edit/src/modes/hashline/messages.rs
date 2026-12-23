@@ -948,6 +948,24 @@ pub fn wide_unseen_lines_message(section_path: &str, unseen_lines: &[u32]) -> St
 	)
 }
 
+/// An unseen anchor line longer than the `max_bytes` a `:raw` read of one line
+/// can show: no read reveals it, so the reply names a shell edit instead.
+pub fn unshowable_line_message(
+	section_path: &str,
+	line: u32,
+	len: usize,
+	max_bytes: usize,
+) -> String {
+	let quoted = section_path.replace('\'', r"'\''");
+	format!(
+		"Line {line} of {section_path} is {len} bytes, longer than the {max_bytes} bytes a `:raw` \
+		 read of one line can show, so it cannot be displayed in full and this edit cannot anchor \
+		 to it. Change that line with a shell command instead (escape `\\`, `/` and `&` in NEW \
+		 TEXT): `sed -i '{line}s/.*/NEW TEXT/' '{quoted}'`. Then re-read the file before editing it \
+		 again."
+	)
+}
+
 /// No retained read records whether these over-cap anchor lines were shown
 /// whole (process restart or store eviction), so their display may have been
 /// cut.

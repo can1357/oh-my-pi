@@ -100,7 +100,12 @@ import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls"
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
-import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
+import {
+	resolveArtifactSpillThreshold,
+	resolveInlineByteCapBudget,
+	resolveOutputMaxColumns,
+	resolveRawLineByteBudget,
+} from "./output-meta";
 import {
 	expandPath,
 	formatPathRelativeToCwd,
@@ -3810,7 +3815,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			// A `:raw:N-N` read gets the budget of a one-line raw page; a cut line past it comes back byte-capped.
 			const rawLineBudget = located?.spec.unspilledPages
 				? DEFAULT_MAX_BYTES
-				: Math.min(DEFAULT_MAX_BYTES, resolveArtifactSpillThreshold(this.session.settings));
+				: resolveRawLineByteBudget(this.session.settings);
 			resultBuilder.limits({
 				columnMax: columnCut.maxColumn,
 				columnLines: { first: columnCut.first, last: columnCut.last },

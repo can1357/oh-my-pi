@@ -464,6 +464,7 @@ async fn hashline_rem_streaming_preview_does_not_error_on_invalid_utf8() {
 		fuzzy_threshold:    0.95,
 		enforce_seen_lines: false,
 		max_columns:        512,
+		max_raw_line_bytes: 51200,
 		raw_input:          false,
 	};
 	let mut session = Session::new(config, EditStore::new());

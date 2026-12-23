@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed edits on a very long line looping on "read it with `:raw`": the refusal now states the line's size and the limit, with a shell command to change it ([#23569](https://github.com/can1357/oh-my-pi/issues/23569)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
