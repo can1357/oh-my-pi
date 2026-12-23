@@ -4324,6 +4324,8 @@ export class TurnRecovery {
 			// a failed write leaves nothing to undo, and a replay that is interrupted before it appends
 			// anything reopens with the executed calls and results.
 			const discards = replayStart === undefined || turnEnd - 1 >= replayStart;
+			// Taken before the write: a prompt that arrives while it is pending must survive the strip.
+			const end = conversationEnd(messages);
 			if (discards && message.stopReason === "aborted" && isUserInterruptAbort(message)) {
 				await this.#recordRetryDiscard(message);
 			}
@@ -4334,10 +4336,7 @@ export class TurnRecovery {
 				// results (same as auto-retry does before re-attempting), keeping the
 				// trailing context deliveries the continuation is sent with.
 				const current = this.#host.agent.state.messages;
-				this.#host.agent.replaceMessages([
-					...current.slice(0, turnEnd - 1),
-					...current.slice(conversationEnd(current)),
-				]);
+				this.#host.agent.replaceMessages([...current.slice(0, turnEnd - 1), ...current.slice(end)]);
 			}
 		} else if (!prunedTerminalFailure) {
 			// A restored session already dropped the failed assistant turn (and its
@@ -4358,7 +4357,7 @@ export class TurnRecovery {
 
 		return true;
 	}
-	/** Append the branch-local marker that drops `message` from context, and roll it off the path if the write fails. */
+	/** Append the branch-local marker that drops `message` from context; a failed write leaves no marker behind. */
 	async #recordRetryDiscard(message: AssistantMessage): Promise<void> {
 		let entry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), message);
 		if (!entry) {
@@ -4366,20 +4365,9 @@ export class TurnRecovery {
 			entry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), message);
 		}
 		if (!entry) return;
-		const previousLeafId = this.#host.sessionManager.getLeafId();
-		try {
-			this.#host.sessionManager.appendCustomEntry(RETRY_DISCARD_CUSTOM_TYPE, { entryId: entry.id });
-			await this.#host.sessionManager.rewriteEntries();
-		} catch (error) {
-			this.#host.withBranchTransition(() => {
-				if (previousLeafId === null) {
-					this.#host.sessionManager.resetLeaf();
-				} else {
-					this.#host.sessionManager.branch(previousLeafId);
-				}
-			});
-			throw error;
-		}
+		await this.#host.sessionManager.appendEntriesAtomically(() =>
+			this.#host.sessionManager.appendCustomEntry(RETRY_DISCARD_CUSTOM_TYPE, { entryId: entry.id }),
+		);
 	}
 	/**
 	 * Ready a bare resume of the prompt the model still owes a reply — an Esc or

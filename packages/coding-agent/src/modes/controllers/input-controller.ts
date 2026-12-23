@@ -2665,7 +2665,13 @@ export class InputController {
 			this.restartRequest();
 			return;
 		}
-		const didRetry = await this.ctx.viewSession.retry();
+		let didRetry: boolean;
+		try {
+			didRetry = await this.ctx.viewSession.retry();
+		} catch (error) {
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			return;
+		}
 		// Composer text is an unsent draft, not the request retry() resends.
 		if (!didRetry) {
 			this.ctx.showStatus("Nothing to retry");
