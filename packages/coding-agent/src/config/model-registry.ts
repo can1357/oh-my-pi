@@ -646,12 +646,7 @@ function checkModelsBuild(
 	{ rules, fetchDynamicModels }: Pick<ProviderConfigInput, "rules" | "fetchDynamicModels">,
 ): void {
 	const build = (): void => {
-		const bundled = new Map(
-			getBundledModelSlice(providerName as Parameters<typeof getBundledModelSlice>[0]).map(model => [
-				model.id,
-				model,
-			]),
-		);
+		const bundled = new Map(getBundledModelSlice(providerName).map(model => [model.id, model]));
 		for (const overlay of overlays) {
 			let existing = bundled.get(overlay.id);
 			if (!existing) {
