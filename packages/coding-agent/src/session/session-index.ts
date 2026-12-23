@@ -37,6 +37,7 @@ import {
 import { getHistoryDbPath, isTestOnRealAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { getDbBusyTimeoutMs } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import type { RowSelection } from "./history-snapshot";
 import type { TimeWindow } from "./time-window";
 
 const SESSION_INDEX_DDL = `
@@ -69,6 +70,11 @@ CREATE TABLE IF NOT EXISTS composer_prediction_accepts (
 
 const UPSERT_PREDICTION_OFFER = `
 ON CONFLICT(session_id, turn_id, text) DO UPDATE SET session_path = excluded.session_path
+RETURNING id
+`;
+/** Leaves a stored offer as it is; the no-op update makes RETURNING give its id. */
+const KEEP_PREDICTION_OFFER = `
+ON CONFLICT(session_id, turn_id, text) DO UPDATE SET session_path = session_path
 RETURNING id
 `;
 const ACCEPT_PREDICTION = `
@@ -384,9 +390,14 @@ interface SalvagedRecap {
 	created_at: unknown;
 }
 
-function readSalvageable<T extends object>(source: Database, table: string, columns: string): T[] {
+function readSalvageable<T extends object>(source: Database, table: string, columns: string, only?: RowSelection): T[] {
 	try {
-		return readSalvageableRows<T>(source, table, columns);
+		if (!only) return readSalvageableRows<T>(source, table, columns);
+		const ids = only.get(table);
+		if (!ids?.size) return [];
+		return readSalvageableRows<T & { row_id: number }>(source, table, `rowid AS row_id, ${columns}`).filter(row =>
+			ids.has(row.row_id),
+		);
 	} catch (error) {
 		logger.warn("Session index salvage could not read table", { table, error: String(error) });
 		return [];
@@ -397,17 +408,29 @@ function readSalvageable<T extends object>(source: Database, table: string, colu
  * Copies readable titles, recaps, and predictions from a quarantined history.db
  * into the replacement `target`, preserving predictions' acceptance links.
  * Recaps append as-is; a title already rewritten in the replacement keeps the newer value.
+ * With `only`, just those rows are copied, and not the recaps `target` already holds.
  */
 export function salvageSessionIndex(
 	source: Database,
 	target: Database,
+	only?: RowSelection,
 ): { titles: number; recaps: number; predictionOffers: number; predictionAccepts: number } {
 	target.run(SESSION_INDEX_DDL);
-	const titles = readSalvageable<SalvagedTitle>(source, "session_titles", "session_id, title, updated_at").filter(
+	const titles = readSalvageable<SalvagedTitle>(
+		source,
+		"session_titles",
+		"session_id, title, updated_at",
+		only,
+	).filter(
 		row =>
 			typeof row.session_id === "string" && typeof row.title === "string" && Number.isSafeInteger(row.updated_at),
 	);
-	const recaps = readSalvageable<SalvagedRecap>(source, "session_recaps", "session_id, cwd, recap, created_at").filter(
+	const recaps = readSalvageable<SalvagedRecap>(
+		source,
+		"session_recaps",
+		"session_id, cwd, recap, created_at",
+		only,
+	).filter(
 		row =>
 			typeof row.session_id === "string" &&
 			typeof row.cwd === "string" &&
@@ -420,18 +443,23 @@ ON CONFLICT(session_id) DO UPDATE SET title = excluded.title, updated_at = exclu
 WHERE excluded.updated_at > session_titles.updated_at
 	`);
 	for (const row of titles) upsertTitle.run(row.session_id as string, row.title as string, row.updated_at as number);
-	using insertRecap = target.prepare(
-		"INSERT INTO session_recaps (session_id, cwd, recap, created_at) VALUES (?, ?, ?, ?)",
-	);
+	using insertRecap = target.prepare(`
+INSERT INTO session_recaps (session_id, cwd, recap, created_at) SELECT ?1, ?2, ?3, ?4${
+		only
+			? " WHERE NOT EXISTS (SELECT 1 FROM session_recaps WHERE session_id = ?1 AND cwd = ?2 AND recap = ?3 AND created_at = ?4)"
+			: ""
+	}
+	`);
 	for (const row of recaps) {
 		insertRecap.run(row.session_id as string, row.cwd as string, row.recap as string, row.created_at as number);
 	}
-	return { titles: titles.length, recaps: recaps.length, ...salvagePredictions(source, target) };
+	return { titles: titles.length, recaps: recaps.length, ...salvagePredictions(source, target, only) };
 }
 
 function salvagePredictions(
 	source: Database,
 	target: Database,
+	only?: RowSelection,
 ): { predictionOffers: number; predictionAccepts: number } {
 	using exists = source.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
 	if (!exists.get("composer_prediction_offers")) return { predictionOffers: 0, predictionAccepts: 0 };
@@ -442,7 +470,7 @@ function salvagePredictions(
 		session_id: unknown;
 		turn_id: unknown;
 		text: unknown;
-	}>(source, "composer_prediction_offers", "id, session_path, session_id, turn_id, text");
+	}>(source, "composer_prediction_offers", "id, session_path, session_id, turn_id, text", only);
 	const accepts = new Set(
 		exists.get("composer_prediction_accepts")
 			? readSalvageable<{ offer_id: unknown }>(source, "composer_prediction_accepts", "offer_id").map(
@@ -453,7 +481,7 @@ function salvagePredictions(
 	using insert = target.prepare<{ id: number }, [number, string, string, string, string]>(`
 INSERT INTO composer_prediction_offers (id, session_path, session_id, turn_id, text)
 VALUES (CASE WHEN EXISTS (SELECT 1 FROM composer_prediction_offers WHERE id = ?1) THEN NULL ELSE ?1 END, ?2, ?3, ?4, ?5)
-${UPSERT_PREDICTION_OFFER}
+${only ? KEEP_PREDICTION_OFFER : UPSERT_PREDICTION_OFFER}
 	`);
 	using accept = target.prepare(ACCEPT_PREDICTION);
 	let predictionOffers = 0;

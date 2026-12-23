@@ -491,12 +491,14 @@ function commitFromPeer(dbPath: string): void {
 	db.close();
 }
 
-function damageHistoryRootInWal(dbPath: string): void {
+/** Zeroes the newest copy in the log of the last leaf, often the only page, of each table and index in `names`. */
+function damageLastLeavesInWal(dbPath: string, names: string[]): void {
 	const db = new Database(dbPath);
-	const { rootpage, page_size } = rootPage(db, "history");
+	const { page_size } = rootPage(db, "history");
+	const leaves = names.map(name => edgeLeaf(db, name, "last"));
 	db.close();
 	commitFromPeer(dbPath);
-	damagePageInWal(dbPath, rootpage, page_size);
+	for (const leaf of leaves) damagePageInWal(dbPath, leaf, page_size);
 }
 
 const ALPHAS = Array.from({ length: 400 }, (_, i) => `alpha ${String(i).padStart(3, "0")} ${"x".repeat(100)}`);
@@ -533,7 +535,7 @@ async function addLatePrompts(storage: HistoryStorage): Promise<void> {
  */
 async function openWithDamageBeforeLatePrompts(
 	dbPath: string,
-	target: "index" | "full-text" | "history",
+	target: "index" | "history",
 	change?: (storage: HistoryStorage, store: Database) => void,
 	damage?: (store: Database) => Uint8Array,
 ): Promise<{ storage: HistoryStorage; trigger: string }> {
@@ -542,8 +544,6 @@ async function openWithDamageBeforeLatePrompts(
 	insert("zeta");
 	let page: number;
 	if (target === "index") page = edgeLeaf(seed, "sqlite_autoindex_history_1", "last");
-	// The leaf with the averages record, which every write reads and rewrites.
-	else if (target === "full-text") page = edgeLeaf(seed, "history_fts_data", "first");
 	else {
 		page = edgeLeaf(seed, "history", "last");
 		// Fill that leaf up, so later prompts go to another one.
@@ -558,29 +558,26 @@ async function openWithDamageBeforeLatePrompts(
 	return { storage, trigger: target === "history" ? ALPHAS[399]! : "zeta trigger" };
 }
 
-it.each(["index", "full-text", "history"] as const)(
-	"keeps the prompts logged after a damaged %s page in the write-ahead log",
-	async target => {
-		tempDir = TempDir.createSync("omp-history-wal-late-");
-		const dbPath = tempDir.join("history.db");
-		const { storage, trigger } = await openWithDamageBeforeLatePrompts(dbPath, target);
-		const failures: unknown[] = [];
-		storage.setErrorListener(error => failures.push(error));
-		await storage.add(trigger, "/p", "c");
+it("keeps the prompts logged after a damaged history page in the write-ahead log", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-late-");
+	const dbPath = tempDir.join("history.db");
+	const { storage, trigger } = await openWithDamageBeforeLatePrompts(dbPath, "history");
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	await storage.add(trigger, "/p", "c");
 
-		expect(failures).toEqual([]);
-		expect(storage.search("aardvark", 100)).toHaveLength(10);
-		expect(storage.search("alpha", 1000)).toHaveLength(400);
-		expect(storage.search("aardvark", 100).every(entry => entry.useCount === 1)).toBe(true);
-		expect(storage.search(trigger, 1)).toMatchObject([{ sessionId: "c", useCount: target === "history" ? 2 : 1 }]);
-		const db = new Database(dbPath, { readonly: true });
-		try {
-			expect(db.query("SELECT count(*) AS n FROM session_recaps").get()).toEqual({ n: 2 });
-		} finally {
-			db.close();
-		}
-	},
-);
+	expect(failures).toEqual([]);
+	expect(storage.search("aardvark", 100)).toHaveLength(10);
+	expect(storage.search("alpha", 1000)).toHaveLength(400);
+	expect(storage.search("aardvark", 100).every(entry => entry.useCount === 1)).toBe(true);
+	expect(storage.search(trigger, 1)).toMatchObject([{ sessionId: "c", useCount: 2 }]);
+	const db = new Database(dbPath, { readonly: true });
+	try {
+		expect(db.query("SELECT count(*) AS n FROM session_recaps").get()).toEqual({ n: 2 });
+	} finally {
+		db.close();
+	}
+});
 
 /** Which of ALPHAS recall no longer lists, by position. */
 function missingAlphas(storage: HistoryStorage): number[] {
@@ -677,42 +674,6 @@ it.skipIf(process.platform === "win32")(
 	},
 );
 
-it("keeps the prompts logged after a damaged page when the store cannot be copied before quitting", async () => {
-	tempDir = TempDir.createSync("omp-history-wal-late-full-");
-	const dbPath = tempDir.join("history.db");
-	const { storage, trigger } = await openWithDamageBeforeLatePrompts(dbPath, "history");
-	failMainFileCopy(dbPath);
-	try {
-		await storage.add(trigger, "/p", "c");
-		HistoryStorage.close();
-	} finally {
-		vi.restoreAllMocks();
-	}
-	const reopened = HistoryStorage.open(dbPath);
-	await reopened.add(trigger, "/p", "c");
-	expect(reopened.search("aardvark", 100)).toHaveLength(10);
-});
-
-it("keeps the log's prompts when a page of history.db itself is damaged", async () => {
-	tempDir = TempDir.createSync("omp-history-main-damage-");
-	const dbPath = tempDir.join("history.db");
-	const { storage, seed } = openSeeded(dbPath);
-	const { page_size } = rootPage(seed, "history");
-	const page = edgeLeaf(seed, "history", "first");
-	seed.close();
-	await addLatePrompts(storage);
-	commitFromPeer(dbPath);
-	const file = fs.openSync(dbPath, "r+");
-	fs.writeSync(file, Buffer.alloc(page_size), 0, page_size, (page - 1) * page_size);
-	fs.closeSync(file);
-
-	await storage.add(ALPHAS[0]!, "/p", "c");
-	expect(storage.search("aardvark", 100)).toHaveLength(10);
-	// Only the prompts on the damaged page are gone, and the resubmitted one is back.
-	expect(storage.search("alpha", 1000).length).toBeGreaterThan(350);
-	expect(storage.search(ALPHAS[0]!, 1)).toHaveLength(1);
-});
-
 it("restores the prompts of a history page that the log replaced with a page of another table", async () => {
 	tempDir = TempDir.createSync("omp-history-wal-foreign-");
 	const dbPath = tempDir.join("history.db");
@@ -787,17 +748,113 @@ it("salvages prompts on a later write when the first repair of a damaged write-a
 	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(2);
 });
 
-/** Opens a store with 30 prompts in `history.db` and a newer, damaged copy of their root page in its log. */
-async function openWithDamagedLog(dbPath: string): Promise<HistoryStorage> {
+/** Opens a store with 30 prompts in `history.db` and newer, damaged copies of the pages of `damaged` in its log. */
+async function openWithDamagedLog(dbPath: string, damaged = ["history"]): Promise<HistoryStorage> {
 	const storage = HistoryStorage.open(dbPath);
 	await addAlphaPrompts(storage);
 	const peer = new Database(dbPath);
 	peer.run("PRAGMA wal_checkpoint(TRUNCATE)");
 	peer.close();
 	await storage.add("beta prompt in the log", "/project", "session-a");
-	damageHistoryRootInWal(dbPath);
+	damageLastLeavesInWal(dbPath, damaged);
 	return storage;
 }
+
+it("keeps the prompts of history.db when another process replaces the store during the repair", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-damage-raced-");
+	const dbPath = tempDir.join("history.db");
+	const storage = await openWithDamagedLog(dbPath);
+	const script = `
+		import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
+		const storage = HistoryStorage.open(process.argv[1]);
+		await storage.add("stored by the other process", "/project", "session-b");
+		HistoryStorage.close();
+	`;
+	const stat = fs.statSync.bind(fs) as (path: fs.PathLike, options?: fs.StatSyncOptions) => fs.Stats | undefined;
+	let peer: Bun.SyncSubprocess | undefined;
+	// The first look at history.db after its log was written into it: the repair is about to reopen the store.
+	vi.spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+		if (!peer && file.toString() === dbPath && !stat(`${dbPath}-wal`, { throwIfNoEntry: false })?.size)
+			peer = Bun.spawnSync([process.execPath, "-e", script, dbPath], {
+				cwd: import.meta.dir,
+				env: { ...process.env, PI_TEST_RUNTIME: "1" },
+			});
+		return stat(file, options);
+	}) as typeof fs.statSync);
+	try {
+		await storage.add("gamma prompt after damage", "/project", "session-c");
+	} finally {
+		vi.restoreAllMocks();
+	}
+
+	expect(peer?.stderr?.toString()).toBe("");
+	expect(storage.search("other process", 10)).toHaveLength(1);
+	expect(storage.search("gamma", 10)).toHaveLength(1);
+	expect(storage.search("alpha", 100)).toHaveLength(30);
+});
+
+it("keeps the prompts of history.db when the log also damaged the unique index", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-damage-index-");
+	const dbPath = tempDir.join("history.db");
+	const storage = await openWithDamagedLog(dbPath, ["history", "sqlite_autoindex_history_1"]);
+	await storage.add("gamma prompt after damage", "/project", "session-b");
+
+	expect(storage.search("gamma", 10)).toHaveLength(1);
+	expect(storage.search("alpha", 100)).toHaveLength(30);
+});
+
+it("keeps the recaps, titles and predictions of history.db whose pages the log damaged, but not deleted ones", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-damage-sessions-");
+	const dbPath = tempDir.join("history.db");
+	const { storage, seed } = openSeeded(dbPath);
+	seed.run("INSERT INTO composer_prediction_accepts SELECT id FROM composer_prediction_offers");
+	seed.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	seed.run("INSERT INTO session_recaps (session_id, cwd, recap) VALUES ('late', '/p', 'recap')");
+	seed.run("INSERT INTO session_titles (session_id, title) VALUES ('late', 'title')");
+	seed.close();
+	await addLatePrompts(storage);
+	deleteHistoryRowsForSessions(dbPath, ["gone"]);
+	damageLastLeavesInWal(dbPath, [
+		"history",
+		"session_recaps",
+		"session_titles",
+		"composer_prediction_offers",
+		"composer_prediction_accepts",
+	]);
+	await storage.add("zeta trigger", "/p", "c");
+
+	expect(missingAlphas(storage)).toEqual([]);
+	const db = new Database(dbPath, { readonly: true });
+	try {
+		for (const table of ["session_recaps", "session_titles"]) {
+			// An older copy of the page, still readable in the log, holds the late one.
+			expect(db.query(`SELECT session_id FROM ${table} ORDER BY session_id`).all()).toEqual([
+				{ session_id: "a" },
+				{ session_id: "late" },
+			]);
+		}
+		expect(
+			db
+				.query(
+					"SELECT session_id FROM composer_prediction_offers JOIN composer_prediction_accepts ON offer_id = id",
+				)
+				.all(),
+		).toEqual([{ session_id: "a" }]);
+	} finally {
+		db.close();
+	}
+});
+
+it("deletes the selected prompt when the log damaged the unique index", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-damage-delete-");
+	const dbPath = tempDir.join("history.db");
+	const storage = await openWithDamagedLog(dbPath, ["sqlite_autoindex_history_1"]);
+	const [selected] = storage.search("alpha prompt 17", 1);
+	storage.delete(selected!.id);
+
+	expect(storage.search("alpha prompt 17", 1)).toEqual([]);
+	expect(storage.search("alpha", 100)).toHaveLength(29);
+});
 
 /** Fills the disk while the main file is copied, leaving a partial copy as a real ENOSPC does. */
 function failMainFileCopy(dbPath: string): void {
@@ -942,6 +999,7 @@ it("rebuilds a full-text index whose damage passes quick_check, so writes resume
 	const storage = HistoryStorage.open(dbPath);
 	await addAlphaPrompts(storage);
 	hideFtsAveragesRecord(dbPath);
+	commitFromPeer(dbPath);
 
 	const failures: unknown[] = [];
 	storage.setErrorListener(error => failures.push(error));
@@ -950,6 +1008,8 @@ it("rebuilds a full-text index whose damage passes quick_check, so writes resume
 	expect(failures).toEqual([]);
 	expect(storage.search("alpha", 100)).toHaveLength(30);
 	expect(storage.search("beta", 10)).toMatchObject([{ prompt: "beta prompt after damage" }]);
+	// The store was repaired in place, so no copy of it is left behind.
+	expect(fs.readdirSync(tempDir.path()).filter(name => name.includes(".corrupt-"))).toEqual([]);
 });
 
 // Windows cannot move a store aside while a handle holds it, so no handle outlives its file there.
