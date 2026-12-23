@@ -7317,16 +7317,28 @@ export class InteractiveMode implements InteractiveModeContext {
 	 */
 	async #showSpotlightSheet(spotlight: SpotlightDetails, reduced: string, onDone?: () => void): Promise<void> {
 		if (this.#spotlightSheetHandle || !hasSpotlightOriginal(spotlight)) return;
-		const sessionManager = this.viewSession.sessionManager;
-		const original = await readArtifactText(sessionManager, spotlight.original.url);
-		if (original === null) {
-			this.showWarning(`The original of this result is gone (${spotlight.original.url}).`);
+		const session = this.viewSession;
+		const { url, shapedUrl } = spotlight.original;
+		const heldOut = spotlight.holdout || spotlight.gated;
+		let original: string | null;
+		let shaped: string | null = null;
+		try {
+			original = await readArtifactText(session.sessionManager, url);
+			if (original !== null && heldOut && shapedUrl)
+				shaped = await readArtifactText(session.sessionManager, shapedUrl);
+		} catch (error) {
+			// The connection to a session on a worker dropped.
+			if (this.viewSession !== session) return;
+			this.showWarning(`The original of this result cannot be read: ${errorMessage(error)}`);
 			onDone?.();
 			return;
 		}
-		if (spotlight.holdout || spotlight.gated) {
-			const shapedUrl = spotlight.original.shapedUrl;
-			const shaped = shapedUrl ? await readArtifactText(sessionManager, shapedUrl) : null;
+		if (original === null) {
+			this.showWarning(`The original of this result is gone (${url}).`);
+			onDone?.();
+			return;
+		}
+		if (heldOut) {
 			if (shaped === null) {
 				this.showWarning(`The would-be text of this held-out result is gone (${shapedUrl ?? "never saved"}).`);
 				onDone?.();
@@ -7370,9 +7382,15 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Open the shaped results of a whole work run: the only one with an original left, or a choice among several. */
 	async #showSpotlightRun(items: readonly SpotlightGroupItem[]): Promise<void> {
 		const session = this.viewSession;
-		const available = await Promise.all(
-			items.map(item => spotlightAvailable(session.sessionManager, item.spotlight)),
-		);
+		let available: boolean[];
+		try {
+			available = await Promise.all(items.map(item => spotlightAvailable(session.sessionManager, item.spotlight)));
+		} catch (error) {
+			// The connection to a session on a worker dropped.
+			if (this.viewSession === session)
+				this.showWarning(`The originals of this run's results cannot be read: ${errorMessage(error)}`);
+			return;
+		}
 		if (this.viewSession !== session) return;
 		const listed = items.filter((_, i) => available[i]);
 		const only = listed[0];
