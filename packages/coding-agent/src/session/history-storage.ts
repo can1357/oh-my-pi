@@ -204,21 +204,18 @@ function readablePrompts(db: Database): HistoryRow[] {
 		"id, prompt, created_at, cwd, session_id, use_count",
 	)
 		.filter(
-			row =>
+			(row): row is typeof row & Pick<HistoryRow, "id" | "prompt" | "created_at" | "use_count"> =>
 				Number.isSafeInteger(row.id) &&
 				typeof row.prompt === "string" &&
 				row.prompt.trim() !== "" &&
 				Number.isSafeInteger(row.created_at) &&
 				Number.isSafeInteger(row.use_count),
 		)
-		.map(
-			row =>
-				({
-					...row,
-					cwd: typeof row.cwd === "string" ? row.cwd : null,
-					session_id: typeof row.session_id === "string" ? row.session_id : null,
-				}) as HistoryRow,
-		);
+		.map(row => ({
+			...row,
+			cwd: typeof row.cwd === "string" ? row.cwd : null,
+			session_id: typeof row.session_id === "string" ? row.session_id : null,
+		}));
 }
 
 /** The prompts in the main file of a damaged store, without its write-ahead log; none when it cannot be read. */
