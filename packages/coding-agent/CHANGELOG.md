@@ -4,7 +4,7 @@
 
 ### Added
 
-- Extension models (`registerProvider` `models` and `fetchDynamicModels` rows) can declare `planRate`; the model picker shows the rate beside the price or pricing state, the next dated change in the detail line, updates an open list when a dated price change takes effect, and no longer calls a model `free` while a plan meters it ([#23411](https://github.com/can1357/oh-my-pi/pull/23411) by [@Xytronix](https://github.com/Xytronix)).
+- Extensions can declare a model's `planRate`, and the model picker shows it as a multiplier beside the price with its next dated change ([#23411](https://github.com/can1357/oh-my-pi/pull/23411) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.11] - 2026-12-23
 
