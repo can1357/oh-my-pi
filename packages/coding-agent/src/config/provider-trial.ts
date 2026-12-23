@@ -32,14 +32,16 @@ export async function usableProviderRegistrations(
 	const usable: ProviderRegistration[] = [];
 	try {
 		try {
-			await tryRegistrations(registrations, storage, settings);
-			usable.push(...registrations);
+			const all = registrations.map(withoutSparseFields);
+			await tryRegistrations(all, storage, settings);
+			usable.push(...all);
 		} catch {
 			// One of them is broken: add them one by one to find which.
 			for (const registration of registrations) {
 				try {
-					await tryRegistrations([...usable, registration], storage, settings);
-					usable.push(registration);
+					const candidate = withoutSparseFields(registration);
+					await tryRegistrations([...usable, candidate], storage, settings);
+					usable.push(candidate);
 				} catch (error) {
 					const { name, sourceId } = registration;
 					logger.warn("Skipping invalid extension provider", {
@@ -99,6 +101,28 @@ export function dropRegistrations(
 		storage.usage.removeProvider(name);
 		storage.credentials.removeSource(name);
 	}
+}
+
+/**
+ * Omits a declared model's null name and its thinking without efforts (`{ mode: "effort" }`). Both mean "not set", but
+ * the registry cannot merge them over a row of the same id. Only the services do this: sessions register them as given.
+ */
+function withoutSparseFields(registration: ProviderRegistration): ProviderRegistration {
+	const models = registration.config?.models;
+	if (!Array.isArray(models)) return registration;
+	const isSparse = (model: (typeof models)[number]) =>
+		model?.name === null || (model?.thinking && model.thinking.efforts == null);
+	if (!models.some(isSparse)) return registration;
+	const filled = models.map(model =>
+		isSparse(model)
+			? {
+					...model,
+					name: model.name ?? undefined,
+					thinking: model.thinking && model.thinking.efforts == null ? undefined : model.thinking,
+				}
+			: model,
+	);
+	return { ...registration, config: { ...registration.config, models: filled } };
 }
 
 /** Discovery may list a declared model too, so each is also built over a row of its own id. */

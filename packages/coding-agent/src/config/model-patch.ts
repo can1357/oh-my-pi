@@ -286,8 +286,7 @@ export interface ModelPatch {
 type ModelTransportPolicy = "merge" | "replace";
 export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: ModelTransportPolicy): Model<Api> {
 	const result = { ...base };
-	// Untyped extensions may pass a null name, which counts as omitted.
-	if (patch.name != null) result.name = patch.name;
+	if (patch.name !== undefined) result.name = patch.name;
 	if (patch.api !== undefined) result.api = patch.api;
 	if (patch.kind !== undefined) {
 		result.kind = patch.kind;
@@ -366,8 +365,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	// A patch offering persistent must keep the catalog's result: it supplies
 	// the Codex wire mapping and removes the mode on unsupported transports.
 	if (
-		// Without efforts (`{ mode: "effort" }`) it owns nothing: the build inferred them.
-		patch.thinking?.efforts &&
+		patch.thinking !== undefined &&
 		built.thinking !== undefined &&
 		!patch.thinking.efforts.includes(Effort.Persistent)
 	) {
