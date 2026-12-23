@@ -682,6 +682,7 @@ interface Session {
 	rawBytes: number;
 	exit: number | null;
 	exitError: unknown;
+	stopping: boolean;
 	closed: boolean;
 }
 
@@ -735,8 +736,18 @@ function connectSocket(
 					waiter.reject(new Error(`bad response line: ${error}`));
 				}
 			},
-			() => {
-				if (session.sock === conn) session.sock = null;
+			(reason) => {
+				if (session.sock !== conn) return;
+				session.sock = null;
+				// A stop in flight leaves its waiters to disposeSession.
+				if (session.stopping) return;
+				const error = new Error(
+					`debug socket closed${reason === null ? "" : `: ${reason}`}`,
+				);
+				for (const waiter of session.waiters.splice(0)) {
+					clearTimeout(waiter.timer);
+					waiter.reject(error);
+				}
 			},
 		);
 		session.sock = conn;
@@ -798,6 +809,7 @@ function disposeSession(session: Session) {
 }
 
 async function stopSession(session: Session): Promise<number | null> {
+	session.stopping = true;
 	try {
 		if (session.sock) {
 			await request(session, { op: "quit" }, 2_000);
@@ -819,6 +831,16 @@ async function stopSession(session: Session): Promise<number | null> {
 	} finally {
 		disposeSession(session);
 	}
+}
+
+/** The failure `start` reports for a child that exited before it was usable. */
+function startExitError(session: Session): unknown {
+	if (session.exitError) return session.exitError;
+	const tail = visible(Buffer.concat(session.raw)).slice(-3000);
+	return new Error(
+		`"${session.target}" exited immediately (code ${session.exit}).\n` +
+			`terminal tail: ${tail || "(empty)"}`,
+	);
 }
 
 // ─── Response narrowing ──────────────────────────────────────────────────────
@@ -1201,6 +1223,7 @@ const factory = (omp: ToolHost) => {
 				rawBytes: 0,
 				exit: null,
 				exitError: null,
+				stopping: false,
 				closed: false,
 			};
 			const active = session;
@@ -1223,28 +1246,35 @@ const factory = (omp: ToolHost) => {
 				sockPath,
 				(params.timeout ?? 15) * 1000,
 			);
-			if (session.exit !== null) {
-				const tail = visible(Buffer.concat(session.raw)).slice(-3000);
-				if (session.exitError) throw session.exitError;
-				throw new Error(
-					`"${target}" exited immediately (code ${session.exit}).\n` +
-						`terminal tail: ${tail || "(empty)"}`,
-				);
-			}
+			if (session.exit !== null) throw startExitError(session);
 			let text = `session "${name}": ${target} pid=${proc.pid} pty=${cols}x${rows}`;
 			if (connected) {
 				// The socket binds at terminal entry, before the first frame
 				// paints; retry until the snapshot exists so `start` reliably
 				// returns the opening screenshot.
-				let shot = await request(session, { op: "text" });
-				while (
-					shot.ok === false &&
-					String(shot.error ?? "").includes("no frame painted yet") &&
-					session.exit === null &&
-					Date.now() < deadline
-				) {
-					await sleep(50);
+				let shot: Record<string, unknown>;
+				try {
 					shot = await request(session, { op: "text" });
+					while (
+						shot.ok === false &&
+						String(shot.error ?? "").includes("no frame painted yet") &&
+						session.exit === null &&
+						Date.now() < deadline
+					) {
+						await sleep(50);
+						shot = await request(session, { op: "text" });
+					}
+				} catch (error) {
+					// The socket can close before `proc.exited` resolves. A
+					// disposed session was stopped, which is not a startup exit.
+					if (!session.sock && !session.closed) {
+						await Promise.race([proc.exited.catch(() => {}), sleep(2_000)]);
+						if (session.exit !== null) throw startExitError(session);
+					}
+					throw error;
+				}
+				if (shot.ok === false && session.exit !== null) {
+					throw startExitError(session);
 				}
 				text += `\n${screenshotText(shot)}`;
 			} else {

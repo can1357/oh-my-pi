@@ -207,6 +207,23 @@ setTerminalHeadless(false);
 		15_000,
 	);
 
+	it("reports a child that exits while the first screenshot request is pending", async () => {
+		using dir = TempDir.createSync("@omp-tui-startup-exit-fixture-");
+		const file = dir.join("startup-exit.ts");
+		await Bun.write(
+			file,
+			`
+import * as net from "node:net";
+net.createServer(s => s.once("data", () => { process.stderr.write("STARTUP_FAILED\\n"); setTimeout(() => process.exit(23), 200); })).listen(process.env.OMP_TUI_DEBUG);
+`,
+		);
+		// Short: a long socket path is relocated to a directory node:net does not create.
+		const name = `exit-${crypto.randomUUID().slice(0, 8)}`;
+		await expect(execute({ op: "start", name, file })).rejects.toThrow(/code 23[\s\S]*STARTUP_FAILED/);
+		expect(await execute({ op: "list" })).not.toContain(name);
+		expect(await sessionDirs(name)).toEqual([]);
+	}, 15_000);
+
 	it("cleans up a failed executable launch and permits reusing its session name", async () => {
 		const name = `missing-${crypto.randomUUID()}`;
 		await expect(
