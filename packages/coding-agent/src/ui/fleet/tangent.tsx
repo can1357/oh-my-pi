@@ -159,7 +159,12 @@ function TanNoteBody(props: {
 			return [
 				body.text !== "" &&
 					(failed ? (
-						<text key="report" role="omp.tan.note.error" wrap="word" spans={[{ s: "error", t: body.text }]} />
+						<text
+							key="report"
+							role="omp.tan.note.error"
+							wrap="word"
+							spans={[{ s: "error", t: providerDisplayText(body.text, props.obfuscator?.()) }]}
+						/>
 					) : (
 						<md key="report" role="omp.tan.note.report" {...providerMarkdown(body.text, props.obfuscator?.())} />
 					)),

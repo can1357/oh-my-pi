@@ -140,6 +140,8 @@ describe("secret placeholders in the transcript", () => {
 	const TEXT_ROWS: Readonly<Record<string, () => Shown>> = {
 		"an advisor note": () => face(custom("advisor", { details: { notes: [{ note: line }] } }), secrets),
 		"a live delegation": () => face(custom("live-delegation", { content: line }), secrets),
+		"a failed tangent": () =>
+			face(custom(TAN_RESULT_MESSAGE_TYPE, { details: { agentId: "Tan", report: line, failed: true } }), secrets),
 		"a folded tangent": () =>
 			face(custom(TAN_RESULT_MESSAGE_TYPE, { details: { agentId: "Tan", report: line } }), secrets, "tan.fold=Tan"),
 	};
@@ -148,7 +150,8 @@ describe("secret placeholders in the transcript", () => {
 			const { rows, terminal } = render();
 			expect(rows).toContain(LABEL);
 			for (const text of [rows, terminal]) expect(text).not.toContain("STAGING");
-			if (name !== "a folded tangent") expect(terminal).toContain(LABEL);
+			// A terminal shows a tangent's outcome without its report.
+			if (!name.endsWith("tangent")) expect(terminal).toContain(LABEL);
 		});
 	}
 
