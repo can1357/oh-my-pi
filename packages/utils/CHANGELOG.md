@@ -5,8 +5,6 @@
 ### Added
 
 - Added `snapshotSqliteStore(dbPath)` to copy a damaged SQLite store and its write-ahead log aside while leaving the originals in place.
-- Added `moveSqliteStore(from, to)` to rename a SQLite store together with its write-ahead log.
-- Added `sqliteStoreVersions(dbPath)` to read a damaged SQLite store with its whole write-ahead log, without the damaged parts of it, and without the log.
 
 ### Fixed
 
