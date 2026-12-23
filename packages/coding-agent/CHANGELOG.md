@@ -6,6 +6,10 @@
 
 - RPC `prompt` accepts `streamingBehavior: "aside"`, which reaches a busy agent at its next step boundary without steering or queuing a follow-up, and `source: { kind: "agent", from }`, which delivers the message as that agent's message instead of the user's, so a supervising agent can inject into a running session ([#23423](https://github.com/can1357/oh-my-pi/pull/23423) by [@Xytronix](https://github.com/Xytronix)).
 
+### Fixed
+
+- Images in a collab guest's prompt or a `/btw` send are resized when the session is idle, as they already were during a running turn.
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
