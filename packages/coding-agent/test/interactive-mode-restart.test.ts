@@ -190,6 +190,34 @@ describe("InteractiveMode restart", () => {
 		expect(getProjectDir()).toBe(homeDir);
 	});
 
+	it("relaunches a session that fell back to --cwd while its recorded directory is enterable again", async () => {
+		const dirA = path.join(tempDir.path(), "dir-a");
+		const dirB = path.join(tempDir.path(), "dir-b");
+		await fs.mkdir(dirA, { recursive: true });
+		await fs.mkdir(dirB, { recursive: true });
+
+		setProjectDir(tempDir.path());
+		const launchArgv = ["--cwd", dirB, "--model", "anthropic/claude-sonnet-4-5"];
+		await applyStartupCwd(parseArgs(launchArgv));
+		await sessionManager.close();
+		sessionManager = SessionManager.create(dirA, path.join(tempDir.path(), "dir-a-sessions"));
+		sessionManager.appendMessage({ role: "user", content: "fell back", timestamp: 1 });
+		const { file } = await persist();
+		// Resumed while dirA could not be entered: the session runs in --cwd, its header still names dirA.
+		sessionManager.setCwdWithoutRelocation(dirB);
+
+		const parsed = await restart(launchArgv);
+		expect(relaunch[relaunch.indexOf("--cwd") + 1]).toBe(dirB);
+		await applyStartupCwd(parsed);
+		const resumed = await createSessionManager(parsed, getProjectDir(), Settings.isolated());
+		if (!resumed) throw new Error("expected resumed journal");
+		try {
+			expect(resumed.getSessionFile()).toBe(file);
+		} finally {
+			await resumed.close();
+		}
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"updates --cwd after /move so restart neither fails on a removed startup directory nor jumps back",
 		async () => {

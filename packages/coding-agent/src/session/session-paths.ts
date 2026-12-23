@@ -11,9 +11,10 @@ import {
 	relativePathWithinNormalizedRoot,
 	resolveEquivalentPath,
 	isTestOnRealAgentDir,
+	normalizePathForComparison,
 	stripWindowsExtendedLengthPrefix,
 } from "@oh-my-pi/pi-utils/dirs";
-import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { isEnoent, isFsError } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import type { Settings } from "../config/settings";
 import { worktreeFamily } from "../worktree/worktrees";
@@ -420,10 +421,35 @@ export function readCwdIdentity(cwd: string): CwdIdentity | undefined {
 	try {
 		const st = fs.statSync(path.resolve(cwd), { bigint: true });
 		if (!st.isDirectory()) return undefined;
-		return { dev: st.dev.toString(), ino: st.ino.toString() };
+		return identityOf(st);
 	} catch {
 		return undefined;
 	}
+}
+
+/** A directory's device and inode, or none on a volume without file IDs, which reports inode 0 for every directory. */
+function identityOf(st: fs.BigIntStats): CwdIdentity | undefined {
+	if (st.ino === 0n) return undefined;
+	return { dev: st.dev.toString(), ino: st.ino.toString() };
+}
+
+/**
+ * Whether two paths name one directory: the same spelling, or the same device and inode (a symlink,
+ * letter case on a case-insensitive volume). A path that cannot be read (gone, permission revoked) is not proven the
+ * same; on a volume without file IDs the canonical paths are compared.
+ */
+export async function isSameDirectory(a: string, b: string): Promise<boolean> {
+	if (path.resolve(a) === path.resolve(b)) return true;
+	let stats: [fs.BigIntStats, fs.BigIntStats];
+	try {
+		stats = await Promise.all([fs.promises.stat(a, { bigint: true }), fs.promises.stat(b, { bigint: true })]);
+	} catch (err) {
+		if (isFsError(err)) return false;
+		throw err;
+	}
+	const [idA, idB] = stats.map(identityOf);
+	if (!idA || !idB) return normalizePathForComparison(a) === normalizePathForComparison(b);
+	return idA.dev === idB.dev && idA.ino === idB.ino;
 }
 
 /**

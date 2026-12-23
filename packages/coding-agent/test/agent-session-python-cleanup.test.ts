@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as touchClient from "@oh-my-pi/pi-coding-agent/daemon/touch-client";
 import * as pythonExecutor from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { PythonResult } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { PythonKernel as PythonKernelInstance } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
@@ -149,6 +150,9 @@ describe("AgentSession python cleanup", () => {
 		tempDirs.push(tempDir);
 		cwd = tempDir.join("project");
 		fs.mkdirSync(cwd, { recursive: true });
+		// Each cell first opens an edit-recording route to the omp daemon, which takes a variable number of turns
+		// (a daemon launch, or the failure to reach one). The interleavings below are about kernel ownership.
+		vi.spyOn(touchClient, "openDaemonTouch").mockResolvedValue(undefined);
 	});
 
 	afterEach(async () => {
