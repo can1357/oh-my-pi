@@ -321,12 +321,13 @@ export type MainStreamSimple = (
 
 /**
  * `ProviderConfigInput` on the wire. `streamSimple` stays on main behind
- * {@link streamOnMain}; `usage` stays on main (main's `AuthStorage` already
- * serves it); OAuth `getApiKey`/`modifyModels` are `rpcSync`.
+ * {@link streamOnMain}; `usage`, its `ranking` strategy and `credentials` stay
+ * on main (main's `AuthStorage` already serves them); OAuth
+ * `getApiKey`/`modifyModels` are `rpcSync`.
  */
 export interface WireProviderConfig extends Omit<
 	ProviderConfigInput,
-	"streamSimple" | "stream" | "generateImage" | "webSearch" | "discoverModels" | "usage" | "credentials"
+	"streamSimple" | "stream" | "generateImage" | "webSearch" | "discoverModels" | "usage" | "ranking" | "credentials"
 > {
 	streamOnMain?: MainStreamSimple;
 	/** The provider `stream` hook, run on main like {@link streamOnMain}. */

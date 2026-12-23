@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `usage.setProvider` takes a `CredentialRankingStrategy` for the runtime usage provider it installs; account selection, usage blocks and health use it ahead of `rankingStrategyResolver` while the override stays ([#23410](https://github.com/can1357/oh-my-pi/pull/23410) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Fixed

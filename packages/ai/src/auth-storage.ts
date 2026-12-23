@@ -57,7 +57,7 @@ import type {
 import { UsageService } from "./auth/usage";
 import { DEFAULT_USAGE_REQUEST_TIMEOUT_MS, UsageCache } from "./auth/usage-cache";
 import type { UsageLogger } from "./usage";
-import { defaultRankingStrategy, defaultUsageProvider } from "./usage/registry";
+import { defaultRankingStrategy, defaultUsageProvider, type RankingStrategyResolver } from "./usage/registry";
 
 export { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "./auth/blocks";
 export {
@@ -324,7 +324,9 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 		const sources = this.#sources;
 		const store = new SourcedCredentialStore(base, sources);
 		const blockHealth = new BlockStoreHealth(sourceLabel);
-		const strategies = options.rankingStrategyResolver ?? defaultRankingStrategy;
+		const resolveStrategy = options.rankingStrategyResolver ?? defaultRankingStrategy;
+		// A runtime usage provider brings the strategy that reads its own reports.
+		const strategies: RankingStrategyResolver = provider => usage.rankingFor(provider) ?? resolveStrategy(provider);
 		const pool = new CredentialPool(store, {
 			policies,
 			blockHealth,

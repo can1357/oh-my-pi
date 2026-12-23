@@ -213,6 +213,10 @@ describe("auth thread service", () => {
 		expect(await storage.keys.get("unit-mirror")).toBe("mirror-config-key");
 	});
 
+	it("rejects a ranking strategy registered from a worker, which main would run synchronously", async () => {
+		expect(await probe.setRankedUsageProvider("unit-ranked")).toContain("must be registered on the main thread");
+	});
+
 	it("shares the main thread's slow-mode lane state", async () => {
 		const observed = await probe.observeWrapUp(LANE);
 		expect(observed).toEqual({ remoteLane: true, stage: "wrap_up" });

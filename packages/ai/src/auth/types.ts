@@ -342,6 +342,11 @@ export type OAuthRefreshReason = "auth-recovery" | "usage-probe";
 /** Configuration supplied when constructing credential storage. */
 export type AuthStorageOptions = {
 	usageProviderResolver?: (provider: Provider) => UsageProvider | undefined;
+	/**
+	 * Usage-based ranking strategy per provider. A runtime usage provider registered with a
+	 * `ranking` strategy ({@link UsageApi.setProvider}) wins over this resolver, including a
+	 * resolver that returns `undefined` to turn ranking off, for as long as that override stays.
+	 */
 	rankingStrategyResolver?: (provider: Provider) => CredentialRankingStrategy | undefined;
 	accountPolicies?: AuthAccountPolicies;
 	/** Global reserve fallback for accounts without a matching reservePct policy. */
@@ -1478,8 +1483,15 @@ export interface UsageApi {
 	 *
 	 * Runtime overrides are checked before the configured resolver, including its
 	 * built-in fallback. Removing the override restores that resolver unchanged.
+	 * `ranking` ranks the provider's accounts by the reports `usageProvider`
+	 * returns, ahead of `rankingStrategyResolver`, for as long as the override stays.
 	 */
-	setProvider(provider: Provider, usageProvider: UsageProvider, apiKey?: string): void;
+	setProvider(
+		provider: Provider,
+		usageProvider: UsageProvider,
+		apiKey?: string,
+		ranking?: CredentialRankingStrategy,
+	): void;
 	/**
 	 * How long a fetched usage report stays fresh before the next read refetches it
 	 * (default 5 minutes); a shorter interval also shortens reports cached under a

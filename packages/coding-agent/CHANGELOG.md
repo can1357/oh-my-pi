@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `registerProvider` accepts `ranking` beside `usage`, so an extension provider ranks its stored accounts by its own usage reports (which windows bound an account, which limits a model draws on) the way built-in subscription providers do ([#23410](https://github.com/can1357/oh-my-pi/pull/23410) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
