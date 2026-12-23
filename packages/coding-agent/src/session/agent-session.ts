@@ -3653,6 +3653,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#processWatch = new ProcessWatch({
 				settings: this.settings,
 				runningJobs: () => manager.getRunningJobs({ ownerId }),
+				onJobsChanged: (listener, ids) => manager.onJobsChanged(listener, ids),
 				judge: () => {
 					const judge = resolveJudge({
 						settings: this.settings,

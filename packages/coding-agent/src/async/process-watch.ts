@@ -9,8 +9,9 @@
  * then every `async.processWatch.everySeconds` (30 minutes): hangs show early,
  * and a job that has run fine for hours is not asked about every minute. When
  * any job is due, one judgment covers every job running, over the session's
- * recent conversation. Nothing running, no ask. A ten-hour job costs about 25
- * asks.
+ * recent conversation. Nothing running, no ask. A job still queued is left out,
+ * and its age counts from when it leaves the queue. A ten-hour job costs about
+ * 25 asks.
  *
  * What. One choice per job. Jobs whose P(stalled) + P(failing) + P(ready)
  * reach `async.processWatch.threshold` are handed to the host as one notice,
@@ -88,8 +89,10 @@ export interface ProcessWatchVerdictRecord {
 
 export interface ProcessWatchHost {
 	settings: Settings;
-	/** The session's running background jobs. */
+	/** The session's unsettled background jobs, queued ones included. */
 	runningJobs(): AsyncJob[];
+	/** Calls `listener` whenever one of the jobs `ids` changes; returns the unsubscribe. */
+	onJobsChanged(listener: () => void, ids: readonly string[]): () => void;
 	/** The judge for one look; resolved per look so role and credential changes apply. */
 	judge(): Judge;
 	/** The session's recent conversation, already masked, shown to the judge beside the jobs. */
@@ -127,6 +130,8 @@ export class ProcessWatch {
 	readonly #looks = new Map<string, number>();
 	#timer: NodeJS.Timeout | undefined;
 	#inFlight: AbortController | undefined;
+	/** The queued jobs whose start re-arms the timer. */
+	#queued: { ids: readonly string[]; unsubscribe: () => void } | undefined;
 	#disposed = false;
 
 	constructor(host: ProcessWatchHost) {
@@ -146,13 +151,18 @@ export class ProcessWatch {
 		this.#timer = undefined;
 		this.#inFlight?.abort();
 		this.#inFlight = undefined;
+		this.#followQueued([]);
 		this.#looks.clear();
 	}
 
 	#arm(): void {
 		clearTimeout(this.#timer);
 		this.#timer = undefined;
-		if (this.#disposed || !cfgAsyncProcessWatchEnabled.get(this.#host.settings)) return;
+		if (this.#disposed) return;
+		if (!cfgAsyncProcessWatchEnabled.get(this.#host.settings)) {
+			this.#followQueued([]);
+			return;
+		}
 		const jobs = this.#running();
 		if (jobs.length === 0) return;
 		// A delay past the timer limit would run at once: cut it short, and #look re-arms when nothing is due yet.
@@ -161,12 +171,27 @@ export class ProcessWatch {
 		this.#timer.unref?.();
 	}
 
-	/** Running jobs, forgetting the looks of jobs that are gone. */
+	/** Jobs that have started, following the queued ones and forgetting the looks of jobs that are gone. */
 	#running(): AsyncJob[] {
-		const jobs = this.#host.runningJobs().filter(job => job.status === "running");
+		const jobs: AsyncJob[] = [];
+		const queued: string[] = [];
+		for (const job of this.#host.runningJobs()) {
+			if (job.status !== "running") continue;
+			if (job.queued) queued.push(job.id);
+			else jobs.push(job);
+		}
+		this.#followQueued(queued);
 		const ids = new Set(jobs.map(job => job.id));
 		for (const id of this.#looks.keys()) if (!ids.has(id)) this.#looks.delete(id);
 		return jobs;
+	}
+
+	/** Poke the watch when one of these jobs starts: no tool call does, and with nothing running no timer is set. */
+	#followQueued(ids: readonly string[]): void {
+		if (ids.join("\n") === (this.#queued?.ids.join("\n") ?? "")) return;
+		this.#queued?.unsubscribe();
+		this.#queued =
+			ids.length > 0 ? { ids, unsubscribe: this.#host.onJobsChanged(() => this.poke(), ids) } : undefined;
 	}
 
 	/** Age, in ms, at which a job's look number `n` (from 0) is due; 0 before the first. */
@@ -184,7 +209,7 @@ export class ProcessWatch {
 		const now = Date.now();
 		let wait = Number.POSITIVE_INFINITY;
 		for (const job of jobs) {
-			wait = Math.min(wait, this.#dueMs(this.#looks.get(job.id) ?? 0) - (now - job.startTime));
+			wait = Math.min(wait, this.#dueMs(this.#looks.get(job.id) ?? 0) - (now - startedAt(job)));
 		}
 		return wait;
 	}
@@ -196,7 +221,7 @@ export class ProcessWatch {
 			let n = this.#looks.get(job.id) ?? 0;
 			let previous = this.#dueMs(n - 1);
 			let due = this.#dueMs(n);
-			while (due - (due - previous) * DUE_SLACK <= now - job.startTime) {
+			while (due - (due - previous) * DUE_SLACK <= now - startedAt(job)) {
 				previous = due;
 				due = this.#dueMs(++n);
 			}
@@ -314,6 +339,11 @@ export class ProcessWatch {
 	}
 }
 
+/** When a job began to run: a queued one when it left the queue, any other when it was registered. */
+function startedAt(job: AsyncJob): number {
+	return job.dequeuedAt ?? job.startTime;
+}
+
 function describe(job: AsyncJob, now: number, mask: (text: string) => string): ShownJob {
 	// A `/tan` label is a cut preview of its request, so the request is what can still be masked.
 	const source = job.process?.command ?? (job.request === undefined ? job.label : `/tan ${job.request}`);
@@ -329,7 +359,7 @@ function describe(job: AsyncJob, now: number, mask: (text: string) => string): S
 		id: mask(job.id),
 		command,
 		...(job.intent ? { intent: mask(job.intent) } : {}),
-		ageMs: Math.max(0, now - job.startTime),
+		ageMs: Math.max(0, now - startedAt(job)),
 		...(job.lastProgressAt === undefined ? {} : { quietMs: Math.max(0, now - job.lastProgressAt) }),
 		...(lastOutput ? { lastOutput } : {}),
 	};

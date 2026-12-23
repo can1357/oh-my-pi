@@ -253,6 +253,8 @@ export interface AsyncJob {
 	 * until the caller invokes `markRunning()` from the run context.
 	 */
 	queued?: boolean;
+	/** When a job registered as queued left the queue; unset for one that never queued, which ran from `startTime`. */
+	dequeuedAt?: number;
 	/**
 	 * Job backs a foreground tool call that may still auto-background. It is
 	 * hidden from job listings and its delivery is suppressed until
@@ -902,6 +904,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					markRunning: () => {
 						if (!job.queued) return;
 						job.queued = false;
+						job.dequeuedAt = Date.now();
 						this.#notifyJobsChanged(id);
 					},
 				});

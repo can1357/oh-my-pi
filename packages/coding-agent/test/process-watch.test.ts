@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { type Judge, type JudgmentRequest, type JudgmentResult, tokenUsage } from "@oh-my-pi/pi-ai";
-import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async";
+import { type AsyncJob, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { HostPressure } from "@oh-my-pi/pi-coding-agent/async/host-pressure";
 import { ProcessWatch, registerProcessWatchDelivery } from "@oh-my-pi/pi-coding-agent/async/process-watch";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -104,6 +104,7 @@ describe("ProcessWatch", () => {
 		watch = new ProcessWatch({
 			settings,
 			runningJobs: () => jobs,
+			onJobsChanged: () => () => {},
 			mask: text => text,
 			judge: () => judge,
 			recent: () => [{ role: "user", text: "run the integration suite" }],
@@ -382,6 +383,70 @@ describe("ProcessWatch", () => {
 		await advance(30);
 		expect(judge.requests).toHaveLength(2);
 		expect(drain(queue)).toHaveLength(0);
+	});
+
+	it("leaves a queued job out and gives it the first look at the first age after it starts", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const slot = Promise.withResolvers<void>();
+		const done = Promise.withResolvers<string>();
+		try {
+			manager.register(
+				"task",
+				"Helper",
+				async ({ markRunning }) => {
+					await slot.promise;
+					markRunning();
+					return await done.promise;
+				},
+				{ id: "Helper", ownerId: "Lead", queued: true },
+			);
+			queue = new YieldQueue({ isStreaming: () => true, injectIdle: async () => {}, scheduleIdleFlush: () => {} });
+			judge = new FakeJudge(() => manager.getRunningJobs({ ownerId: "Lead" }).filter(running => !running.queued));
+			watch = new ProcessWatch({
+				settings: Settings.isolated({
+					"async.processWatch.enabled": true,
+					"async.processWatch.schedule": [10, 20],
+					"async.processWatch.everySeconds": 100,
+				}),
+				runningJobs: () => manager.getRunningJobs({ ownerId: "Lead" }),
+				onJobsChanged: (listener, ids) => manager.onJobsChanged(listener, ids),
+				mask: text => text,
+				judge: () => judge,
+				recent: () => [],
+				notify: () => {},
+			});
+			watch.poke();
+
+			// Only the queued job: nothing to ask about, however long it waits.
+			await advance(500);
+			expect(judge.requests).toHaveLength(0);
+
+			// A job that runs beside it is judged alone.
+			manager.register("bash", "bun test", () => done.promise, { id: "bg1", ownerId: "Lead" });
+			watch.poke();
+			await advance(10);
+			expect(judge.requests.map(request => Object.keys(request.questions))).toEqual([["p0"]]);
+			expect(JSON.stringify(judge.requests[0]!.state)).not.toContain("Helper");
+
+			// Past the running job's second look, the next one is far off: the third ask is the started job's first.
+			await advance(15);
+			expect(judge.requests).toHaveLength(2);
+			slot.resolve();
+			await flush();
+			await advance(9);
+			expect(judge.requests).toHaveLength(2);
+			await advance(1);
+			expect(judge.requests).toHaveLength(3);
+			expect(judge.requests[2]!.state).toMatchObject({
+				processes: expect.arrayContaining([expect.objectContaining({ id: "Helper", running_for: "10.0s" })]),
+			});
+		} finally {
+			done.resolve("done");
+			await flush();
+			watch.dispose();
+			vi.useRealTimers();
+			await manager.dispose();
+		}
 	});
 
 	it("asks nothing while the setting is off", async () => {

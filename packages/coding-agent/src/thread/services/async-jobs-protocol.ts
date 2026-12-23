@@ -68,6 +68,7 @@ export interface AsyncJobWire {
 	readonly agentId?: string;
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
+	readonly dequeuedAt?: number;
 	readonly foreground?: boolean;
 	readonly deliveryGroup?: string;
 	readonly waveHeldUntil?: number;
