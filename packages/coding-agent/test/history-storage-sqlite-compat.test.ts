@@ -2,7 +2,6 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
-import { salvageSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { readTableSql } from "./helpers/sqlite-inspect";
 
@@ -497,59 +496,32 @@ function damageLastLeavesInWal(dbPath: string, names: string[]): void {
 
 const ALPHAS = Array.from({ length: 400 }, (_, i) => `alpha ${String(i).padStart(3, "0")} ${"x".repeat(100)}`);
 
-/** Opens a store with ALPHAS in `history.db`, enough that its b-trees have several leaves, and an empty log. */
-function openSeeded(dbPath: string): { storage: HistoryStorage; seed: Database; insert: (prompt: string) => void } {
-	const storage = HistoryStorage.open(dbPath);
-	const seed = new Database(dbPath);
-	const insert = (prompt: string) =>
-		void seed.query("INSERT INTO history (prompt, created_at, cwd, session_id) VALUES (?, 1, '/p', 'a')").run(prompt);
-	seed.transaction(() => ALPHAS.forEach(insert))();
-	// Creates the session index tables; there is nothing to salvage.
-	salvageSessionIndex(seed, seed);
-	for (const session of ["a", "gone"]) {
-		seed.run("INSERT INTO session_recaps (session_id, cwd, recap) VALUES (?, '/p', 'recap')", [session]);
-		seed.run("INSERT INTO session_titles (session_id, title) VALUES (?, 'title')", [session]);
-		seed.run(
-			"INSERT INTO composer_prediction_offers (session_path, session_id, turn_id, text) VALUES ('/s', ?, 't', 'x')",
-			[session],
-		);
-	}
-	seed.run("PRAGMA wal_checkpoint(TRUNCATE)");
-	return { storage, seed, insert };
-}
-
-/** Stores ten prompts that sort before every other one, so they leave the last index leaf alone. */
-async function addLatePrompts(storage: HistoryStorage): Promise<void> {
-	await Promise.all(Array.from({ length: 10 }, (_, i) => storage.add(`aardvark ${i}`, "/p", "b")));
-}
-
 /**
- * Opens a seeded store whose log has a damaged page of `target` and, in later frames, the late prompts.
- * `change` runs just before the damage, and `damage` gives the page to put there instead of zeroes. Returns a prompt whose write reads the damaged page.
+ * Opens a store with ALPHAS in `history.db`, enough that its b-trees have several leaves. Its log has a damaged copy of
+ * the last page of ALPHAS and, in later frames, ten late prompts. Storing the last of ALPHAS again reads the damaged page.
+ * `change` runs just before the damage, and `damage` gives the page to put there instead of zeroes.
  */
 async function openWithDamageBeforeLatePrompts(
 	dbPath: string,
-	target: "index" | "history",
 	change?: (storage: HistoryStorage, store: Database) => void,
 	damage?: (store: Database) => Uint8Array,
-): Promise<{ storage: HistoryStorage; trigger: string }> {
-	const { storage, seed, insert } = openSeeded(dbPath);
+): Promise<HistoryStorage> {
+	const storage = HistoryStorage.open(dbPath);
+	const seed = new Database(dbPath);
+	const insert = seed.query("INSERT INTO history (prompt, created_at, cwd, session_id) VALUES (?, 1, '/p', 'a')");
+	seed.transaction(() => ALPHAS.forEach(prompt => void insert.run(prompt)))();
+	seed.run("PRAGMA wal_checkpoint(TRUNCATE)");
 	const { page_size } = rootPage(seed, "history");
-	insert("zeta");
-	let page: number;
-	if (target === "index") page = edgeLeaf(seed, "sqlite_autoindex_history_1", "last");
-	else {
-		page = edgeLeaf(seed, "history", "last");
-		// Fill that leaf up, so later prompts go to another one.
-		for (let i = 0; edgeLeaf(seed, "history", "last") === page; i++) insert(`filler ${i} ${"y".repeat(500)}`);
-	}
-	await addLatePrompts(storage);
+	const page = edgeLeaf(seed, "history", "last");
+	// Fill that leaf up, so later prompts go to another one.
+	for (let i = 0; edgeLeaf(seed, "history", "last") === page; i++) insert.run(`filler ${i} ${"y".repeat(500)}`);
+	await Promise.all(Array.from({ length: 10 }, (_, i) => storage.add(`aardvark ${i}`, "/p", "b")));
 	change?.(storage, seed);
 	const content = damage?.(seed);
 	seed.close();
 	commitFromPeer(dbPath);
 	damagePageInWal(dbPath, page, page_size, content);
-	return { storage, trigger: target === "history" ? ALPHAS[399]! : "zeta trigger" };
+	return storage;
 }
 
 /** Which of ALPHAS recall no longer lists, by position. */
@@ -596,12 +568,12 @@ async function addAlphaPrompts(storage: HistoryStorage): Promise<void> {
 it("brings back lost prompts but not deleted ones when a history page in the log is damaged", async () => {
 	tempDir = TempDir.createSync("omp-history-wal-deleted-");
 	const dbPath = tempDir.join("history.db");
-	const { storage, trigger } = await openWithDamageBeforeLatePrompts(dbPath, "history", (store, db) => {
+	const storage = await openWithDamageBeforeLatePrompts(dbPath, (store, db) => {
 		// One on an intact page, one on the page damaged next, and one deleted and then stored again.
 		for (const index of [0, 395, 5]) store.delete(index + 1);
 		db.run("INSERT INTO history (prompt, created_at, cwd, session_id) VALUES (?, 2, '/p', 'again')", [ALPHAS[5]!]);
 	});
-	await storage.add(trigger, "/p", "c");
+	await storage.add(ALPHAS[399]!, "/p", "c");
 
 	expect(missingAlphas(storage)).toEqual([0, 395]);
 	expect(storage.search(ALPHAS[5]!, 1)).toMatchObject([{ sessionId: "again", useCount: 1 }]);
@@ -613,13 +585,13 @@ it("does not bring back a deleted prompt when its page of the unique index is da
 	const dbPath = tempDir.join("history.db");
 	let indexLeaf = 0;
 	let pageSize = 0;
-	const { storage, trigger } = await openWithDamageBeforeLatePrompts(dbPath, "history", (store, db) => {
+	const storage = await openWithDamageBeforeLatePrompts(dbPath, (store, db) => {
 		store.delete(1);
 		indexLeaf = edgeLeaf(db, "sqlite_autoindex_history_1", "first");
 		pageSize = rootPage(db, "history").page_size;
 	});
 	damagePageInWal(dbPath, indexLeaf, pageSize);
-	await storage.add(trigger, "/p", "c");
+	await storage.add(ALPHAS[399]!, "/p", "c");
 
 	expect(missingAlphas(storage)).toEqual([0]);
 	expect(storage.search("aardvark", 100)).toHaveLength(10);
@@ -628,12 +600,12 @@ it("does not bring back a deleted prompt when its page of the unique index is da
 it("restores the prompts of a history page that the log replaced with a page of another table", async () => {
 	tempDir = TempDir.createSync("omp-history-wal-foreign-");
 	const dbPath = tempDir.join("history.db");
-	const { storage, trigger } = await openWithDamageBeforeLatePrompts(dbPath, "history", undefined, store => {
+	const storage = await openWithDamageBeforeLatePrompts(dbPath, undefined, store => {
 		const { page_size } = rootPage(store, "history");
 		const page = edgeLeaf(store, "history_fts_data", "last");
 		return Buffer.from(store.serialize().subarray((page - 1) * page_size, page * page_size));
 	});
-	await storage.add(trigger, "/p", "c");
+	await storage.add(ALPHAS[399]!, "/p", "c");
 
 	expect(missingAlphas(storage)).toEqual([]);
 });
@@ -642,7 +614,7 @@ it("restores the prompts of a damaged log page when the disk has room for one co
 	tempDir = TempDir.createSync("omp-history-wal-one-copy-");
 	const dir = tempDir.path();
 	const dbPath = tempDir.join("history.db");
-	const { storage, trigger } = await openWithDamageBeforeLatePrompts(dbPath, "history", store => store.delete(1));
+	const storage = await openWithDamageBeforeLatePrompts(dbPath, store => store.delete(1));
 	const failures: unknown[] = [];
 	storage.setErrorListener(error => failures.push(error));
 	const copy = fs.copyFileSync.bind(fs);
@@ -654,7 +626,7 @@ it("restores the prompts of a damaged log page when the disk has room for one co
 		copy(source, target, mode);
 	});
 	try {
-		await storage.add(trigger, "/p", "c");
+		await storage.add(ALPHAS[399]!, "/p", "c");
 	} finally {
 		vi.restoreAllMocks();
 	}
@@ -711,10 +683,10 @@ it("does not bring back a deleted prompt that an outdated page of the unique ind
 it.each(["write", "quit"])("does not bring back prompts deleted after a failed repair on the next %s", async next => {
 	tempDir = TempDir.createSync("omp-history-wal-deleted-later-");
 	const dbPath = tempDir.join("history.db");
-	const { storage, trigger } = await openWithDamageBeforeLatePrompts(dbPath, "history");
+	const storage = await openWithDamageBeforeLatePrompts(dbPath);
 	failMainFileCopy(dbPath);
 	try {
-		await storage.add(trigger, "/p", "c");
+		await storage.add(ALPHAS[399]!, "/p", "c");
 	} finally {
 		vi.restoreAllMocks();
 	}
