@@ -330,13 +330,6 @@ const CD_TARGET_TERMINATORS: Record<string, true> = {
 
 const CD_TARGET_EXPANSION_CHARS = "$`()*?[]{}";
 
-/** A leading `cd PATH &&` / `cd PATH;`: its literal path, the command after it, and its separator. */
-export interface LeadingCd {
-	path: string;
-	rest: string;
-	separator: "&&" | ";";
-}
-
 /**
  * Parses a leading `cd <path> && ...` or `cd <path>; ...` prefix so the bash
  * tool can route the target through its structured `cwd` parameter when the
@@ -351,7 +344,7 @@ export interface LeadingCd {
  * leaving the whole command for the shell instead of absorbing shell syntax
  * into `cwd`.
  */
-export function extractLeadingCdTarget(command: string): LeadingCd | null {
+export function extractLeadingCdTarget(command: string): { path: string; rest: string; separator: "&&" | ";" } | null {
 	const prefix = /^cd[ \t]+/.exec(command);
 	if (!prefix) return null;
 	let i = prefix[0].length;

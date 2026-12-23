@@ -71,6 +71,7 @@ export default {
 			onStatus: opts.onStatus,
 			onFileChange: opts.onFileChange,
 			parentToolCallId: opts.parentToolCallId,
+			origin: opts.origin,
 			toolSession: opts.session,
 		};
 		const result = await executePython(code, executorOptions);

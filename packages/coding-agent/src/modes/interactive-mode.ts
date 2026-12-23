@@ -128,6 +128,7 @@ import {
 	type AgentViewSession,
 	isAgentViewSession,
 	isLocalAgentSession,
+	localObfuscator,
 } from "../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
@@ -1876,6 +1877,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 		this.hud.status.onInterrupt = () => this.interruptFromPointer();
 		const host = this;
+		const obfuscator = () => localObfuscator(this.viewSession);
 		this.#messageEnv = {
 			expanded: () => this.#display.toolOutputExpanded(),
 			activityVisible: () => this.#display.toolActivity() !== "hidden",
@@ -1886,6 +1888,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			imageLinks: (_message, images) => imageLinksForMessage(images, this.viewSession.sessionManager),
 			audioFile: source => resolveSessionMediaPath(source, this.viewSession.sessionManager),
 			showImages: this.#display.showImages,
+			obfuscator,
 			skillPath: name => this.skillCommands.get(`skill:${name}`)?.filePath,
 			actions: () => true,
 			hour12: this.shell.hour12,
@@ -1910,10 +1913,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			display: this.#display,
 			pendingShellRuns: this.#frame.pendingShellRuns,
 			linkTargets: () => getAssistantMessageLinkTargets(this),
-			obfuscator: () => {
-				const view = this.viewSession;
-				return isLocalAgentSession(view) ? view.obfuscator : undefined;
-			},
+			obfuscator,
 			openSpotlight: (spotlight, reduced) => void this.#showSpotlightSheet(spotlight, reduced),
 			onAssistantAction: (act, message, copyText) => this.#onTranscriptAction(act, message, copyText),
 			messages: this.#messageEnv,
@@ -4332,7 +4332,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return title ? [{ t: title, s: "em" }] : undefined;
 	}
 
-	rebuildChatFromMessages(): void {
+	rebuildChatFromMessages(options?: { readonly reuseRows?: boolean }): void {
 		this.#uiHelpers.discardParkedView();
 		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep
 		// their live blocks in place, the replay lands above them (#3656).
@@ -4350,8 +4350,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		for (const tool of this.#eventController.takeDisplaceableComponents()) {
 			tool.seal();
 		}
+		const collapseCompactedHistory = cfgDisplayCollapseCompacted.get(settings);
 		const context = this.viewSession.buildTranscriptSessionContext({
-			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+			collapseCompactedHistory,
 			includeLiveTranscript: true,
 		});
 		const preservedLiveToolCallIds = new Set<string>();
@@ -4376,27 +4377,49 @@ export class InteractiveMode implements InteractiveModeContext {
 			live.delete(resolved.block);
 		}
 		this.transcriptBlocks = new WeakMap();
+		const replayHistory = () => {
+			try {
+				this.renderSessionContext(context, { preservedLiveToolCallIds });
+			} finally {
+				transcript.setInsertionPoint(undefined);
+			}
+			// `renderSessionContext` clears `pendingTools`: restore the in-flight entries so deltas route into them.
+			for (const [id, tool] of livePendingTools) this.pendingTools.set(id, tool);
+		};
+		const placeUnsaved = () => {
+			void this.#btwController.placeNotes();
+			// Before its `message_start`, the just-submitted message lives only in the optimistic row (#2372).
+			this.#replayOptimisticUserMessage();
+		};
+		if (options?.reuseRows && native && !transcript.staged) {
+			// Sending every row again would show the old and new transcript together while Tern takes the
+			// frames of a large one.
+			transcript.repairInPlace(live, () => {
+				transcript.setInsertionPoint(transcript.blocks().find(block => live.has(block)));
+				replayHistory();
+				placeUnsaved();
+			});
+			// A collapsed chat fits Tern's budget again; the full one would only have its oldest rows evicted anew.
+			if (collapseCompactedHistory) this.shell.host?.restoreEvicted();
+			this.#eventController.reconcileReadGroupAfterRebuild(live);
+			return;
+		}
 		this.#frame.welcomeBlock = undefined;
 		// One update for the whole replay: in Tern each update walks the whole transcript.
 		batch(() => {
 			transcript.retain(live);
 			this.#headerBlocks = [];
-			const anchor = transcript.blocks()[0];
-			transcript.setInsertionPoint(anchor);
+			transcript.setInsertionPoint(transcript.blocks()[0]);
 			try {
 				if (!cfgStartupQuiet.get(settings)) this.#frame.showWelcome();
 				this.#syncHeaderExtras();
-				this.renderSessionContext(context, { preservedLiveToolCallIds });
+				replayHistory();
 			} finally {
 				transcript.setInsertionPoint(undefined);
 			}
 		});
-		// `renderSessionContext` clears `pendingTools`: restore the in-flight entries so deltas route into them.
-		for (const [id, tool] of livePendingTools) this.pendingTools.set(id, tool);
-		this.#eventController.reconcileReadGroupAfterRebuild();
-		void this.#btwController.placeNotes();
-		// Before its `message_start`, the just-submitted message lives only in the optimistic row (#2372).
-		this.#replayOptimisticUserMessage();
+		this.#eventController.reconcileReadGroupAfterRebuild(live);
+		placeUnsaved();
 	}
 
 	#replayOptimisticUserMessage(preview?: readonly RichTextPart[], display?: string): void {
@@ -5563,6 +5586,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			compactBeforeExecute?: boolean;
 			executionModel?: ResolvedRoleModel;
 			reviewOwner: object;
+			/** The user picked the approval of the plan they were shown, rather than an extension through `ctx.resolvePlanReview`. */
+			approvedByUser: boolean;
 		},
 	): Promise<boolean> {
 		const previousPresentation = this.#planModePreviousToolPresentation ?? snapshotPlanTools(this.session);
@@ -5593,7 +5618,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				const newLocalPath = this.#resolvePlanFilePath(options.planFilePath);
 				await fs.mkdir(path.dirname(newLocalPath), { recursive: true });
 				await fs.writeFile(newLocalPath, planContent);
-			} else if (options.compactBeforeExecute) {
+			}
+			// In the session that executes the plan, and before a compaction a queued message may run a turn in.
+			if (options.approvedByUser) this.session.recordPlanApproval(planContent);
+			if (options.compactBeforeExecute) {
 				// Distill the plan-mode transcript so the plan-approved prompt lands as a fresh cache anchor.
 				const compactionPrompt = prompt.render(planModeCompactInstructionsPrompt, {
 					planFilePath: options.planFilePath,
@@ -6536,6 +6564,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			{ slider },
 		);
+		const review = this.#planReview;
 		refreshGuestReview();
 		options?.onOpened?.();
 		// Handlers get their own copy so mutating the event cannot re-enable a refused choice.
@@ -6585,6 +6614,10 @@ export class InteractiveMode implements InteractiveModeContext {
 					compactBeforeExecute: choice === "compact",
 					executionModel,
 					reviewOwner: pending,
+					// A plan file changed behind the review is not what the user approved.
+					approvedByUser:
+						remote === undefined &&
+						(review ? [review.source(), review.content()] : [planContent]).includes(latestPlanContent),
 				});
 				if (executionDispatched) this.#planReviewAnnotationState.delete(annotationStateKey);
 			} catch (error) {

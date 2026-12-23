@@ -254,6 +254,7 @@ impl ModeEngine for ReplaceEngine {
 			},
 			file_ops: Vec::new(),
 			sections: Vec::new(),
+			unseen:   Vec::new(),
 		}
 	}
 }

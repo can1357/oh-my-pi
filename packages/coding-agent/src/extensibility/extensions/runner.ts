@@ -47,6 +47,7 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker } from "../../tools/approval";
+import { nestedCallOrigin } from "../../tools/context";
 import { earlierCalls, findsTargets } from "../../tools/earlier-calls";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
@@ -173,12 +174,6 @@ export interface ToolCallPreflight {
 	judge?: (purpose: string, settings?: Settings) => Judge | undefined;
 }
 
-/** The agent run whose refusals count together, when it is not the session's own (an advisor's review). */
-export interface RefusalRun {
-	/** Stops that run after too many refusals; `reason` names them. */
-	stop(reason: string): void;
-}
-
 /** A call the approval gate allowed, with the arguments that will run. */
 export interface ToolGuardCall {
 	toolCallId: string;
@@ -189,8 +184,13 @@ export interface ToolGuardCall {
 	judgmentArgs?: unknown;
 	/** Masks configured secrets in other text a judge is shown about the call; unset when there are none. */
 	sanitizeText?: (text: string) => string;
-	/** The run the call belongs to; the session's own when unset. */
-	refusalRun?: RefusalRun;
+	/**
+	 * Groups calls the model sent before it saw any of their results: the parallel calls of one message, with every
+	 * call they make in turn (an `eval` cell's, the tool commands of a `bash` call).
+	 */
+	batchId?: string;
+	/** The calls this one runs for, outermost first; unset for a call the model sent itself. */
+	callers?: readonly string[];
 	tier: ToolTier;
 	/** The user approved this call in a prompt. */
 	prompted?: boolean;
@@ -763,6 +763,8 @@ export class ExtensionRunner {
 	 * unchanged across requests, so that message is not per-call.
 	 */
 	#contextProjections = new WeakMap<AgentMessage, number | bigint | null>();
+	/** History messages the `context` hooks left out of the previous {@link emitContext} pass. */
+	#contextWithheld = new WeakSet<AgentMessage>();
 	/** Latest `session_start` broadcast, replayed to extensions added afterwards. */
 	#sessionStartEvent: RunnerEmitEvent | undefined;
 	/** The newest todo list not yet handed to its backend; see {@link syncTodoBackend}. */
@@ -908,6 +910,8 @@ export class ExtensionRunner {
 	#nativeToolResolver?: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined;
 	#toolCallPreflight?: ToolCallPreflight;
 	#toolGuard?: ToolCallGuard;
+	/** Native calls tools delegated to so far. */
+	#delegations = 0;
 
 	/** Wires the native-tool resolver used by {@link invokeNativeTool}. */
 	setNativeToolResolver(
@@ -988,6 +992,8 @@ export class ExtensionRunner {
 			signal?: AbortSignal;
 			onUpdate?: AgentToolUpdateCallback<TDetails>;
 			depth?: number;
+			/** The caller's tool call id; the native call runs under it with an `:invoke:<depth>` suffix. */
+			callerId?: string;
 			/**
 			 * The caller tool's own context. Reused for the native call so metadata the native tool
 			 * reads — `toolCall` (write/edit LSP batch flushing) and provider metadata /
@@ -1003,19 +1009,24 @@ export class ExtensionRunner {
 		if (depth >= 8) {
 			throw new Error(`invokeTool: delegation depth exceeded 8 (recursive invokeTool for "${name}"?)`);
 		}
-		const toolCallId = `invoke-${name}-${Date.now().toString(36)}-${depth}`;
+		// Numbered, since one caller can delegate more than once.
+		const toolCallId = `${options?.callerId ?? `invoke-${name}`}:invoke:${depth}:${++this.#delegations}`;
 		let context = options?.callerContext ?? resolved.makeContext();
+		if (options?.callerId !== undefined) {
+			context = { ...context, origin: nestedCallOrigin(context, options.callerId) };
+		}
 		if (findsTargets(resolved.tool)) {
-			const { toolCall, toolSecrets: secrets, refusalRun } = context;
-			const refusal = await this.runToolGuard(
+			const { origin, toolCall, toolSecrets: secrets, toolGuard } = context;
+			const refusal = await (toolGuard ?? { check: this.runToolGuard.bind(this) }).check(
 				{
-					// The caller's id: its own call passing the gates does not end a run of refusals.
-					toolCallId: toolCall?.toolCalls[toolCall.index]?.id ?? toolCallId,
+					toolCallId,
 					tool: resolved.tool,
 					args: params,
 					judgmentArgs: secrets?.sanitizeArguments(params, name),
 					sanitizeText: secrets?.sanitizeText,
-					refusalRun,
+					batchId: origin?.batchId ?? toolCall?.batchId,
+					// When this call is refused, the caller passing the gates ended no row of refusals.
+					callers: origin?.callers,
 					tier: "write",
 					// Approval and the harm guard decided on the caller's call; only rule gates judge again.
 					prompted: true,
@@ -2243,6 +2254,8 @@ export class ExtensionRunner {
 			toolName: string;
 			extensionPath?: string;
 			depth?: number;
+			/** The tool call id `ctx.invokeTool` delegates for. */
+			toolCallId?: string;
 			context?: AgentToolContext;
 			signal?: AbortSignal;
 			onUpdate?: AgentToolUpdateCallback;
@@ -2369,6 +2382,7 @@ export class ExtensionRunner {
 				ui: delegation.context.ui,
 				hasUI: delegation.context.hasUI,
 				toolCall: delegation.context.toolCall,
+				origin: delegation.context.origin,
 			},
 			invokeTool:
 				delegation !== undefined && this.hasNativeTool(delegation.toolName)
@@ -2379,6 +2393,7 @@ export class ExtensionRunner {
 								signal: options?.signal ?? delegation.signal,
 								onUpdate: options?.onUpdate ?? delegation.onUpdate,
 								depth: (delegation.depth ?? 0) + 1,
+								callerId: delegation.toolCallId,
 								callerContext: delegation.context,
 							})
 					: undefined,
@@ -3036,8 +3051,9 @@ export class ExtensionRunner {
 
 	/**
 	 * Runs the `context` hooks over the request's messages. `onRewrite` hears, with the paths of the
-	 * extensions whose handlers returned messages, when a history message now carries different
-	 * bytes than it did on the previous pass: an extension rewrote what an earlier request sent.
+	 * extensions whose handlers returned messages, when a history message ahead of a stable one now
+	 * carries different bytes than it did on the previous pass, is left out, or is back after being
+	 * left out: an extension rewrote what an earlier request sent.
 	 */
 	async emitContext(
 		messages: AgentMessage[],
@@ -3112,9 +3128,36 @@ export class ExtensionRunner {
 			}
 		}
 
+		// An aborted handler is skipped and its input kept unchanged. Never hand that
+		// untransformed (possibly unredacted) context back to a caller as if every hook ran,
+		// nor compare the next pass with it: it is never sent.
+		if (signal?.aborted) {
+			for (const message of messages) clearContextHistoryIndex(message);
+			signal.throwIfAborted();
+		}
+
+		const carried = new Set<number>();
+		for (const message of currentMessages) {
+			const historyIndex = getContextHistoryIndex(message);
+			if (historyIndex !== undefined) carried.add(historyIndex);
+		}
+		// History index of the first message the previous pass sent and this one leaves out.
+		let firstDropped = Number.POSITIVE_INFINITY;
+		for (let index = 0; index < messages.length; index++) {
+			if (carried.has(index)) continue;
+			const message = messages[index]!;
+			if (this.#contextProjections.has(message) && !this.#contextWithheld.has(message)) {
+				firstDropped = Math.min(firstDropped, index);
+			}
+			this.#contextWithheld.add(message);
+		}
+
 		// A changed projection rewrites the cached prefix only when a stable message follows it; a
 		// changed tail (a hook decorating the newest message each call) is per-call, not a rewrite.
 		let changedBefore = false;
+		// A message that is back after being left out moves only what the previous pass sent behind it;
+		// ahead of messages that were not sent either, it is an append.
+		let restoredBefore = false;
 		let rewrote = false;
 		for (let index = 0; index < currentMessages.length; index++) {
 			const message = currentMessages[index]!;
@@ -3124,6 +3167,11 @@ export class ExtensionRunner {
 			const unchanged = historyMessage !== undefined && Bun.deepEquals(message, historyMessage);
 			clearContextHistoryIndex(message);
 			if (historyMessage) clearContextHistoryIndex(historyMessage);
+			const restored = historyMessage !== undefined && this.#contextWithheld.delete(historyMessage);
+			const sentBefore = historyMessage !== undefined && !restored && this.#contextProjections.has(historyMessage);
+			if (historyIndex !== undefined && historyIndex > firstDropped) changedBefore = true;
+			const moved = changedBefore || (restoredBefore && sentBefore);
+			if (restored) restoredBefore = true;
 			if (unchanged) {
 				// A hook that stops rewriting a message it rewrote before moves the sent bytes back:
 				// a change like any other.
@@ -3132,20 +3180,17 @@ export class ExtensionRunner {
 				// Hand back the original: `structuredClone` drops symbol-keyed provenance (per-call
 				// context, side-turn boundaries), and conversion caches key on message identity.
 				currentMessages[index] = historyMessage;
-				if (changedBefore) rewrote = true;
-				if (reverted) changedBefore = true;
+				if (moved) rewrote = true;
+				if (reverted && !restored) changedBefore = true;
 				continue;
 			}
 			const projection = historyMessage ? this.#projectionChange(historyMessage, message) : "new";
 			if (projection !== "same") markPerCallContextMessage(message);
-			if (projection === "same" && changedBefore) rewrote = true;
-			if (projection === "changed") changedBefore = true;
+			if (projection === "same" && moved) rewrote = true;
+			if (projection === "changed" && !restored) changedBefore = true;
 		}
 		for (const message of messages) clearContextHistoryIndex(message);
 		if (rewrote) onRewrite?.(rewriters);
-		// An aborted handler is skipped and its input kept unchanged. Never hand that
-		// untransformed (possibly unredacted) context back to a caller as if every hook ran.
-		signal?.throwIfAborted();
 		return currentMessages;
 	}
 

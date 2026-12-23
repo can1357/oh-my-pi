@@ -37,7 +37,13 @@ export function fakeJudge(verdicts: Record<string, number>, gate?: Promise<void>
 }
 
 /** A coordinator over `rules` whose host judges with `judge` (undefined: judged rules off) and holds `tools`. */
-export function setup(rules: Rule[], judge: Judge | undefined, settings = {} as Settings, tools: AgentTool[] = []) {
+export function setup(
+	rules: Rule[],
+	judge: Judge | undefined,
+	settings = {} as Settings,
+	tools: AgentTool[] = [],
+	cwd = "/work",
+) {
 	const manager = new TtsrManager({
 		enabled: true,
 		contextMode: "discard",
@@ -52,7 +58,7 @@ export function setup(rules: Rule[], judge: Judge | undefined, settings = {} as 
 	const events: AgentSessionEvent[] = [];
 	const host = {
 		agent: { state: { messages: [], tools }, abort } as unknown as Agent,
-		sessionManager: { getCwd: () => "/work", appendTtsrInjection: vi.fn() } as unknown as SessionManager,
+		sessionManager: { getCwd: () => cwd, appendTtsrInjection: vi.fn() } as unknown as SessionManager,
 		settings,
 		emitSessionEvent: async (event: AgentSessionEvent) => {
 			events.push(event);

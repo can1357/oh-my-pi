@@ -17,6 +17,8 @@ import { effectWaitsFor, type ToolEffect } from "@oh-my-pi/pi-ai";
 import type { EditTarget } from "@oh-my-pi/pi-natives";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import { getLspBatchRequest, LSP_BATCH_TOOLS } from "../lsp/batch";
+import { writeDestination } from "./path-utils";
+import { ToolError } from "./tool-errors";
 
 /** The earlier calls a call doing each effect waits for. */
 export const OBSERVED_BY: Record<ToolEffect, (call: EarlierToolCall) => boolean> = {
@@ -46,17 +48,46 @@ function isFileTouching(tool: unknown): tool is FileTouchingTool {
 	return typeof (tool as Partial<FileTouchingTool> | undefined)?.touchedFiles === "function";
 }
 
+/** A file a call would write now. */
+export interface FoundTarget extends EditTarget {
+	/** The member or row the call writes, when the file is the archive or database holding it. */
+	member?: string;
+}
+
 /** A {@link FileTouchingTool} whose calls can write another file than the one they name, found by looking at the disk. */
 export interface TargetFindingTool extends FileTouchingTool {
 	/**
 	 * The file the call would write now for each path it names. A guard that judged these files hands them back as the
 	 * call's `judgedTargets`, and the call then writes no other file.
 	 */
-	findTargets(args: unknown): Promise<EditTarget[]>;
+	findTargets(args: unknown): Promise<FoundTarget[]>;
 }
 
 export function findsTargets(tool: unknown): tool is TargetFindingTool {
 	return typeof (tool as Partial<TargetFindingTool> | undefined)?.findTargets === "function";
+}
+
+/**
+ * Refuses a write of `absolutePath` unless a guard judged the call on the file that path leads to now, as
+ * `destination` finds it. Without `judged` no guard did, and the call may write any file.
+ */
+export async function assertJudgedTarget(
+	judged: readonly EditTarget[] | undefined,
+	absolutePath: string,
+	displayPath: string,
+	destination: (filePath: string) => Promise<string | undefined> = writeDestination,
+): Promise<void> {
+	if (!judged) return;
+	const canonical = await destination(absolutePath);
+	if (
+		canonical !== undefined &&
+		judged.some(target => target.location === absolutePath && target.canonical === canonical)
+	) {
+		return;
+	}
+	throw new ToolError(
+		`This write would change ${displayPath}, which was not checked: ${canonical === undefined ? "where its path leads cannot be told" : "the files on disk changed after the check"}. Nothing was written.`,
+	);
 }
 
 /**

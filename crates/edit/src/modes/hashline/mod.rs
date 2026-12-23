@@ -22,10 +22,10 @@ use std::path::Path;
 
 use self::{
 	input::{Patch, SplitOptions, normalize_hashline_path},
-	types::FileOp,
+	types::{Edit, FileOp},
 };
 use crate::{
-	engine::{EditMode, FileOpIntent, Inspection, ModeEngine, PreviewFile, Resolved, StagedFile},
+	engine::{EditMode, FileOpIntent, Inspection, ModeEngine, NamedTarget, PreviewFile, StagedFile},
 	error::EditError,
 	files::FileSource,
 	path_policy::PathRoots,
@@ -101,7 +101,7 @@ impl ModeEngine for HashlineEngine {
 		args: &ArgSnapshot,
 		files: &mut dyn FileSource,
 		store: &EditStore,
-	) -> Vec<(String, Resolved)> {
+	) -> Vec<NamedTarget> {
 		let input = args.input.as_deref().unwrap_or_default();
 		let Ok(patch) =
 			Patch::parse(input, &SplitOptions { cwd: Some(&files.policy().cwd), path: None })
@@ -118,11 +118,16 @@ impl ModeEngine for HashlineEngine {
 						let recovered = patcher::recover_target(section, &initial, files, store)?;
 						Ok(recovered.map_or(initial, |(_, resolved)| resolved))
 					})
-					.map(|resolved| (section.path.clone(), resolved));
+					.map(|resolved| NamedTarget {
+						authored: section.path.clone(),
+						resolved,
+						removed: matches!(section.file_op(), Ok(Some(FileOp::Rem | FileOp::Move { .. }))),
+					});
 				let destination = match section.file_op() {
-					Ok(Some(FileOp::Move { dest })) => {
-						files.resolve(dest, false).ok().map(|to| (dest.clone(), to))
-					},
+					Ok(Some(FileOp::Move { dest })) => files
+						.resolve(dest, false)
+						.ok()
+						.map(|resolved| NamedTarget { authored: dest.clone(), resolved, removed: false }),
 					_ => None,
 				};
 				source.ok().into_iter().chain(destination)
@@ -171,8 +176,20 @@ fn inspect_input(input: &str, cwd: Option<&Path>) -> Inspection {
 		}
 	}
 	let mut file_ops = Vec::new();
+	let mut unseen = Vec::new();
 	if let Ok(patch) = Patch::parse(input, &SplitOptions { cwd, path: None }) {
 		for section in patch.sections {
+			if section
+				.edits()
+				.is_ok_and(|edits| edits.iter().any(Edit::pastes))
+			{
+				let spellings = headers.iter().map(|(path, ..)| path);
+				unseen.extend(
+					spellings
+						.filter(|path| normalize_hashline_path(path, cwd) == section.path)
+						.cloned(),
+				);
+			}
 			if let Ok(Some(op)) = section.file_op() {
 				match op {
 					FileOp::Rem => file_ops.push(FileOpIntent::Delete { path: section.path.clone() }),
@@ -184,11 +201,14 @@ fn inspect_input(input: &str, cwd: Option<&Path>) -> Inspection {
 	}
 	pair_move_destinations(&mut sections, &file_ops, cwd);
 	pair_move_destinations(&mut entries, &file_ops, cwd);
-	Inspection { paths, entries, file_ops, sections }
+	unseen.extend(FileOpIntent::destinations(&file_ops));
+	Inspection { paths, entries, file_ops, sections, unseen }
 }
 
 #[cfg(test)]
 mod tests {
+	use std::path::Path;
+
 	use super::inspect_input;
 
 	#[test]
@@ -236,7 +256,7 @@ mod tests {
 
 	#[test]
 	fn a_move_carries_sections_that_spell_its_source_differently() {
-		let cwd = std::path::Path::new("/work");
+		let cwd = Path::new("/work");
 		for (edited, moved) in [("/work/a.txt", "a.txt"), ("a.txt", "/work/a.txt")] {
 			let edit = format!("[{edited}#ABCD]\nPUT 1.=1:\n+new");
 			let mv = format!("[{moved}#ABCD]\nMV b.txt");
@@ -261,5 +281,18 @@ mod tests {
 			("notes.md".into(), "[notes.md#ABCD]\nPUT 2.=2:\n+line  ".into()),
 			("b.md".into(), "[b.md]\nCUT 1.=1".into()),
 		]);
+	}
+
+	#[test]
+	fn pasted_and_moved_files_get_text_the_payload_does_not_hold() {
+		let cwd = Path::new("/work");
+		for paste in ["PUT >1 @r", "PUT 1.=2 @r", "PUT >1* @r", "PUT 1* @r", "PUT >1"] {
+			let input = format!("[a.txt#ABCD]\nCUT 1.=1 @r\n[/work/b.txt#ABCD]\n{paste}");
+			let inspected = inspect_input(&input, Some(cwd));
+			assert_eq!(inspected.unseen, ["/work/b.txt"], "{paste}");
+		}
+		let inspected = inspect_input("[a.txt#ABCD]\nMV b.txt\n[c.txt#ABCD]\nPUT 1.=1:\n+new", None);
+		assert_eq!(inspected.unseen, ["b.txt"]);
+		assert!(inspected.sections.iter().any(|(path, _)| path == "b.txt"));
 	}
 }

@@ -115,6 +115,12 @@ export interface SchemeWritePolicy {
 	 * waits for every earlier conflicting call of the batch.
 	 */
 	rewrites?(url: InternalUrl, session: ToolSession | undefined): string | undefined;
+	/**
+	 * The local files a handler write of `content` to this URL would change now, `conflict://*` included. A rule gate
+	 * judges the write on them and hands them over as `toolCall.context.judgedTargets`; the handler then changes no
+	 * other file.
+	 */
+	changes?(url: InternalUrl, content: string, session: ToolSession): Promise<readonly string[]>;
 }
 
 /**

@@ -7,7 +7,7 @@
  */
 import type { ToolSession } from "../tools";
 import { parseConflictUri } from "../tools/conflict-detect";
-import { readConflictUri, writeConflictUri } from "../tools/conflict-uri";
+import { conflictWriteFiles, readConflictUri, writeConflictUri } from "../tools/conflict-uri";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -51,6 +51,7 @@ export class ConflictProtocolHandler implements ProtocolHandler {
 			scope: "workspace",
 			tier: () => "write",
 			rewrites: (url, session) => conflictFile(url, session),
+			changes: (url, content, session) => conflictWriteFiles(session, url.rawHref ?? url.href, content),
 		},
 	};
 
@@ -67,6 +68,6 @@ export class ConflictProtocolHandler implements ProtocolHandler {
 	}
 
 	async write(url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult> {
-		return writeConflictUri(callerSession(context), url.rawHref ?? url.href, content, context?.signal);
+		return writeConflictUri(callerSession(context), url.rawHref ?? url.href, content, context);
 	}
 }

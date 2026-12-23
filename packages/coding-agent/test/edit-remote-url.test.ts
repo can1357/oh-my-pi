@@ -243,6 +243,25 @@ describe("edit on a remote handler-written URL", () => {
 		},
 	);
 
+	it.each([true, false])(
+		"applies a judged edit of a remote file, which is no local target (read before: %p)",
+		async readFirst => {
+			const { remote, read, edit, unique } = setup();
+			const file = `/tmp/${unique}.txt`;
+			remote.files.set(file, "one\n");
+			if (readFirst) await read(`remotetest://host${file}`);
+			const tool = edit("replace");
+			const args = { path: `remotetest://host${file}`, old_string: "one", new_string: "two" };
+
+			const judgedTargets = await tool.findTargets(args);
+			expect(judgedTargets).toEqual([]);
+			const result = await tool.execute("judged", args, undefined, undefined, { judgedTargets } as never);
+
+			expect(result.isError).not.toBe(true);
+			expect(remote.files.get(file)).toBe("two\n");
+		},
+	);
+
 	it("defers only the preview of a remote file it has no mirror for, then applies the whole batch", async () => {
 		const { remote, read, edit, unique, local } = setup();
 		await Bun.write(local, "one\n");

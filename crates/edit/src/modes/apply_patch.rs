@@ -11,9 +11,10 @@ use std::{
 
 use super::patch::{Operation, PatchEngine, PatchInput, stage_patch};
 use crate::{
+	diff_string::normalize_create_content,
 	engine::{
-		EditMode, FileOp, FileOpIntent, Inspection, Location, ModeEngine, PreviewFile, Resolved,
-		StagedFile,
+		EditMode, FileOp, FileOpIntent, Inspection, Location, ModeEngine, NamedTarget, PreviewFile,
+		Resolved, StagedFile,
 	},
 	error::{EditError, Rejection},
 	files::{FileRead, FileSource},
@@ -760,11 +761,12 @@ fn inspect_entries(input: &str, roots: Option<PathRoots<'_>>) -> Inspection {
 			file_ops.push(FileOpIntent::Delete { path: entry.path });
 			continue;
 		}
-		let added = entry
-			.diff
-			.as_ref()
-			.and_then(|diff| super::added_lines(diff.split('\n')))
-			.unwrap_or_default();
+		// The parser took the `+` off a created file's rows already.
+		let added = match entry.diff.as_deref() {
+			Some(diff) if entry.op == Operation::Create => normalize_create_content(diff),
+			Some(diff) => super::added_lines(diff.split('\n')).unwrap_or_default(),
+			None => String::new(),
+		};
 		if !added.is_empty() {
 			super::push_section(&mut digests, &entry.path, &added);
 		}
@@ -780,7 +782,8 @@ fn inspect_entries(input: &str, roots: Option<PathRoots<'_>>) -> Inspection {
 			file_ops.push(FileOpIntent::Move { from: entry.path, to: rename });
 		}
 	}
-	Inspection { paths, entries: digests, file_ops, sections }
+	let unseen = FileOpIntent::destinations(&file_ops);
+	Inspection { paths, entries: digests, file_ops, sections, unseen }
 }
 
 /// Codex envelope mode engine.
@@ -871,7 +874,7 @@ impl ModeEngine for ApplyPatchEngine {
 		args: &ArgSnapshot,
 		files: &mut dyn FileSource,
 		_store: &EditStore,
-	) -> Vec<(String, Resolved)> {
+	) -> Vec<NamedTarget> {
 		let Ok(entries) = parse_apply_patch(args.input.as_deref().unwrap_or_default()) else {
 			return Vec::new();
 		};
@@ -880,7 +883,7 @@ impl ModeEngine for ApplyPatchEngine {
 		let mut files = VirtualFiles { source: files, state: HashMap::new() };
 		let mut targets = Vec::with_capacity(entries.len());
 		for entry in entries {
-			// An internal URL has no answer here, but a move from one still
+			// An internal URL may have no answer yet, but a move from one still
 			// creates its destination.
 			if let Ok(resolved) = files.resolve(&entry.path, entry.op != Operation::Create) {
 				let leaves = entry.op == Operation::Delete || entry.rename.is_some();
@@ -888,7 +891,7 @@ impl ModeEngine for ApplyPatchEngine {
 					resolved.location.canonical_key(),
 					(!leaves).then(|| VirtualFile::Raw(String::new())),
 				);
-				targets.push((entry.path, resolved));
+				targets.push(NamedTarget { authored: entry.path, resolved, removed: leaves });
 			}
 			if let Some(rename) = entry.rename
 				&& let Ok(destination) = files.resolve(&rename, false)
@@ -896,7 +899,7 @@ impl ModeEngine for ApplyPatchEngine {
 				files
 					.state
 					.insert(destination.location.canonical_key(), Some(VirtualFile::Raw(String::new())));
-				targets.push((rename, destination));
+				targets.push(NamedTarget { authored: rename, resolved: destination, removed: false });
 			}
 		}
 		targets

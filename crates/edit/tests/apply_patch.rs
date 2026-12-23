@@ -240,7 +240,28 @@ fn a_move_destination_gets_the_added_lines_of_its_own_hunk() {
 		..Default::default()
 	};
 	let inspection = engine.inspect(&args);
-	assert_eq!(inspection.entries, [("a.txt".into(), "new".into()), ("b.txt".into(), "new".into())]);
+	assert_eq!(inspection.entries, [
+		("a.txt".into(), "new\nfresh\n".into()),
+		("b.txt".into(), "new".into())
+	]);
+}
+
+#[test]
+fn a_created_file_is_digested_as_the_text_it_will_hold() {
+	for (rows, held) in [
+		(
+			"+import fs from \"node:fs\";\n+\n+fs.rmSync(\"x\");",
+			"import fs from \"node:fs\";\n\nfs.rmSync(\"x\");\n",
+		),
+		// Rows of the file that start with `+` themselves are not all of it.
+		("+one\n++two", "one\n+two\n"),
+		// A `+` left on every row is dropped when the file is written.
+		("++one\n++two", "one\ntwo\n"),
+	] {
+		let create = format!("*** Add File: new.ts\n{rows}");
+		let inspection = inspect_operations(&[&create]);
+		assert_eq!(inspection.entries, [("new.ts".into(), held.into())], "{rows}");
+	}
 }
 
 /// Inspects `operations` as one complete envelope whose paths resolve against
@@ -275,10 +296,9 @@ fn value_of<'a>(values: &'a [(String, String)], path: &str) -> Option<&'a str> {
 fn a_move_destination_carries_what_earlier_operations_put_in_its_source() {
 	let moved = "*** Update File: a.txt\n*** Move to: b.txt";
 	let later = "*** Add File: a.txt\n+later";
-	// The digest is that of the earlier operation: a created file has none.
 	for (earlier, digest) in [
 		("*** Update File: a.txt\n@@\n-old\n+carried", Some("carried")),
-		("*** Add File: a.txt\n+carried", None),
+		("*** Add File: a.txt\n+carried", Some("carried\n")),
 		// Other spellings of the same source file.
 		("*** Update File: ./a.txt\n@@\n-old\n+carried", Some("carried")),
 		("*** Update File: src/../a.txt\n@@\n-old\n+carried", Some("carried")),
@@ -449,4 +469,14 @@ async fn crlf_streaming_preview_shows_the_rows_the_applied_file_gets() {
 	let preview = session.preview();
 	assert!(preview.streaming);
 	assert_eq!(preview.files[0].diff.as_deref(), Some("@@\n-old\n+moved"));
+}
+
+#[test]
+fn a_move_destination_gets_text_the_payload_does_not_hold() {
+	let inspection = inspect_operations(&[
+		"*** Update File: a.txt\n*** Move to: b.txt",
+		"*** Update File: c.txt\n@@\n-old\n+new",
+	]);
+	assert_eq!(inspection.unseen, ["b.txt"]);
+	assert!(inspection.sections.iter().any(|(path, _)| path == "b.txt"));
 }

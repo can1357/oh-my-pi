@@ -37,7 +37,7 @@ import { checkToolInterception, formatInterceptionDenyReason } from "../../tools
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
-import type { ExtensionRunner } from "./runner";
+import type { ExtensionRunner, ToolGuardCall } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, SourceInfo, ToolCallEventResult } from "./types";
 
 /**
@@ -145,6 +145,7 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 			return await this.runner.invokeNativeTool(this.registeredTool.definition.name, params, {
 				signal,
 				onUpdate,
+				callerId: toolCallId,
 				callerContext: context,
 			});
 		}
@@ -162,6 +163,7 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 			this.runner.createContext(undefined, {
 				toolName: this.registeredTool.definition.name,
 				extensionPath: this.registeredTool.extensionPath,
+				toolCallId,
 				context,
 				signal,
 				onUpdate,
@@ -697,26 +699,28 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		let refusal: string | undefined;
 		let runContext = context;
 		try {
-			refusal = await this.runner.runToolGuard?.(
-				{
-					toolCallId,
-					tool: this.tool,
-					args: resolvedArgs,
-					judgmentArgs: observableArgs,
-					sanitizeText: secrets?.sanitizeText,
-					refusalRun: context?.refusalRun,
-					tier: resolved.tier,
-					prompted,
-					name: calledName,
-					// The calls of one message start together: the guard judges this one only once the earlier calls
-					// that can change what it reads for it have run.
-					earlier: matches => earlierCalls(context, signal, matches),
-					onTargets: judgedTargets => {
-						runContext = { ...context, judgedTargets } as AgentToolContext;
-					},
+			const guarded: ToolGuardCall = {
+				toolCallId,
+				tool: this.tool,
+				args: resolvedArgs,
+				judgmentArgs: observableArgs,
+				sanitizeText: secrets?.sanitizeText,
+				batchId: context?.origin?.batchId ?? context?.toolCall?.batchId,
+				callers: context?.origin?.callers,
+				tier: resolved.tier,
+				prompted,
+				name: calledName,
+				// The calls of one message start together: the guard judges this one only once the earlier calls
+				// that can change what it reads for it have run.
+				earlier: matches => earlierCalls(context, signal, matches),
+				onTargets: judgedTargets => {
+					runContext = { ...context, judgedTargets } as AgentToolContext;
 				},
-				signal,
-			);
+			};
+			// An advisor or side loop brings its own guard: its refusals neither count for nor stop this session's agent.
+			refusal = context?.toolGuard
+				? await context.toolGuard.check(guarded, signal)
+				: await this.runner.runToolGuard?.(guarded, signal);
 		} catch (err) {
 			cancelPreflight();
 			throw err;

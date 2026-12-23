@@ -1087,6 +1087,7 @@ async function runBrowser(
 	context: EvalPreludeContext,
 ): Promise<AgentToolResult<unknown>> {
 	const { signal, print } = context;
+	const origin = context.context?.origin;
 	const callChain = params.action === "call" ? (params.chain ?? []) : undefined;
 	let code: string | undefined;
 	if (callChain !== undefined) {
@@ -1109,6 +1110,7 @@ async function runBrowser(
 					timeoutMs,
 					signal,
 					session,
+					origin,
 					waitsForDownload: callChain[0]?.method === "waitForDownload",
 					onNotice,
 				}
@@ -1117,6 +1119,7 @@ async function runBrowser(
 					timeoutMs,
 					signal,
 					session,
+					origin,
 					onNotice,
 				},
 	);

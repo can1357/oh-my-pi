@@ -19,7 +19,7 @@ use self::{
 use crate::{
 	diff_string::{BlockContextSource, DiffOutput, generate_diff_string},
 	engine::{
-		EditMode, FileOp, Inspection, ModeEngine, PreviewFile, Resolved, StagedFile, resolve_each,
+		EditMode, FileOp, Inspection, ModeEngine, NamedTarget, PreviewFile, StagedFile, resolve_each,
 	},
 	error::EditError,
 	files::{FileRead, FileSource},
@@ -273,7 +273,7 @@ impl ModeEngine for SloppyEngine {
 		args: &ArgSnapshot,
 		files: &mut dyn FileSource,
 		_store: &EditStore,
-	) -> Vec<(String, Resolved)> {
+	) -> Vec<NamedTarget> {
 		// `*** Begin Patch` payloads take their paths literally.
 		let literal = args
 			.input
@@ -303,6 +303,7 @@ impl ModeEngine for SloppyEngine {
 				.collect(),
 			file_ops: Vec::new(),
 			sections,
+			unseen: Vec::new(),
 		}
 	}
 }

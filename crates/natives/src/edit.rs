@@ -135,6 +135,8 @@ pub struct EditUrlResolution {
 	pub error:         Option<String>,
 	/// Writable while plan mode is active (sandbox-scoped scheme).
 	pub plan_writable: bool,
+	/// `path` is a local copy of a remote file, which the host writes instead.
+	pub mirror:        Option<bool>,
 }
 
 /// One file's streamed diff preview.
@@ -555,6 +557,9 @@ async fn resolve_one(resolver: &ResolverCallback, url: &str) -> UrlAnswer {
 		Err(err) => Err(err),
 	};
 	match answer {
+		Ok(EditUrlResolution { path: Some(path), error: None, mirror: Some(true), .. }) => {
+			UrlAnswer::Mirror(PathBuf::from(path))
+		},
 		Ok(answer) => UrlAnswer::from_host(
 			url,
 			answer.path.map(PathBuf::from),
@@ -652,23 +657,34 @@ pub struct EditTarget {
 	/// The path as the arguments spell it.
 	pub path:      String,
 	/// The file, relative to the working directory when it is recovered below
-	/// it. Undefined for a missing path with no single file to recover it to.
+	/// it or backs an internal URL from there. Undefined for a missing path with
+	/// no single file to recover it to.
 	pub file:      Option<String>,
 	/// Absolute path of `file`.
 	pub location:  Option<String>,
-	/// Where `location` led, symlinks followed, when it was looked up.
+	/// The entry the edit changes, when it was looked up: where `location` led,
+	/// symlinks followed, or for a deleted or moved file the entry removed,
+	/// which may be a link itself.
 	pub canonical: Option<String>,
+	/// Where `location` led then, every symlink followed.
+	pub followed:  Option<String>,
 }
 
 impl From<session::EditTarget> for EditTarget {
 	fn from(target: session::EditTarget) -> Self {
 		let text = |Location::Disk(path): Location| path.to_string_lossy().into_owned();
-		let mut result =
-			Self { path: target.authored, file: None, location: None, canonical: None };
-		if let Some(TargetFile { resolved, canonical }) = target.file {
+		let mut result = Self {
+			path:      target.authored,
+			file:      None,
+			location:  None,
+			canonical: None,
+			followed:  None,
+		};
+		if let Some(TargetFile { resolved, canonical, followed }) = target.file {
 			result.file = Some(resolved.display);
 			result.location = Some(text(resolved.location));
 			result.canonical = Some(text(canonical));
+			result.followed = Some(text(followed));
 		}
 		result
 	}
@@ -676,10 +692,12 @@ impl From<session::EditTarget> for EditTarget {
 
 impl From<EditTarget> for session::EditTarget {
 	fn from(target: EditTarget) -> Self {
-		let file = target.file.zip(target.location).zip(target.canonical).map(
-			|((display, location), canonical)| TargetFile {
+		let destinations = target.canonical.zip(target.followed);
+		let file = target.file.zip(target.location).zip(destinations).map(
+			|((display, location), (canonical, followed))| TargetFile {
 				resolved:  Resolved { display, location: PathBuf::from(location).into() },
 				canonical: PathBuf::from(canonical).into(),
+				followed:  PathBuf::from(followed).into(),
 			},
 		);
 		Self { authored: target.path, file }
@@ -847,17 +865,25 @@ impl EditSession {
 	/// The file the edit would write for each path its arguments name, move
 	/// destinations included, found the way `apply` finds it. Searches the
 	/// working directory only for paths that are missing, and changes nothing.
-	/// Internal URLs are left out. Pass the answer to `apply` to keep the edit
-	/// to these files.
+	/// An internal URL is resolved to the local file behind it, and left out
+	/// when it is refused or edits a remote file. Pass the answer to `apply` to
+	/// keep the edit to these files.
 	#[napi]
 	pub async fn targets(&self) -> Vec<EditTarget> {
 		let shared = Arc::clone(&self.shared);
 		let mut session = shared.session.lock().await;
 		shared.drain_into(&mut session);
-		// Every pass follows newly answered paths, and an answered path never
-		// misses again.
+		let resolver = shared.resolver();
+		let mut resolved = HashSet::new();
+		// Every pass follows newly answered URLs or paths, and an answered one
+		// never misses again.
 		loop {
 			let targets = session.targets();
+			if let Some(resolver) = &resolver
+				&& resolve_misses(&mut session, resolver, &mut resolved).await
+			{
+				continue;
+			}
 			let missing = session.take_recovery_misses();
 			if missing.is_empty() {
 				return targets.into_iter().map(Into::into).collect();
@@ -1016,6 +1042,8 @@ pub struct EditInspection {
 	pub entries:  Vec<EditMatcherEntry>,
 	pub file_ops: Vec<EditFileOpIntent>,
 	pub sections: Vec<EditMatcherSection>,
+	/// Paths the call also writes text to that its payload does not hold.
+	pub unseen:   Vec<String>,
 }
 
 /// The directories an inspected payload's paths resolve against.
@@ -1047,9 +1075,10 @@ pub fn edit_inspect(
 		}),
 		None => engine.inspect(&snapshot),
 	};
+	let unseen = inspection.unseen;
 	Ok(EditInspection {
-		paths:    inspection.paths,
-		entries:  inspection
+		paths: inspection.paths,
+		entries: inspection
 			.entries
 			.into_iter()
 			.map(|(path, digest)| EditMatcherEntry { path, digest })
@@ -1071,6 +1100,7 @@ pub fn edit_inspect(
 			.into_iter()
 			.map(|(path, text)| EditMatcherSection { path, text })
 			.collect(),
+		unseen,
 	})
 }
 

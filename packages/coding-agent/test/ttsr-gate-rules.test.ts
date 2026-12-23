@@ -8,19 +8,23 @@ import type { Judge, JudgmentRequest, NoulAnswer } from "@oh-my-pi/pi-ai";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { cfgEditMode } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { createToolCommandHandler } from "@oh-my-pi/pi-coding-agent/exec/tool-command-host";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { cfgTtsrGateTimeoutMs } from "@oh-my-pi/pi-coding-agent/export/ttsr-settings";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
 	ExtensionActions,
 	ExtensionContextActions,
 	ExtensionUIContext,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { ExtensionToolWrapper, wrapRegisteredTools } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { InternalUrlRouter, VaultProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import * as vaultProtocol from "@oh-my-pi/pi-coding-agent/internal-urls/vault-protocol";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionTools, type SessionToolsHost } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import type { GatedCall, TtsrCoordinator } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
@@ -29,8 +33,13 @@ import type { ToolSecretBoundary } from "@oh-my-pi/pi-coding-agent/tools/context
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { type GateVerdict, type GuardJudge, ToolGuard } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import * as grammars from "@oh-my-pi/pi-coding-agent/utils/grammars";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as natives from "@oh-my-pi/pi-natives";
 import { assistant, fakeJudge, judgedRule, setup } from "./helpers/ttsr-judged-rules";
+import { toolSession } from "./helpers/ucodingagen7";
 
 const DELETES = "Does the command delete files outside the project?";
 
@@ -88,7 +97,7 @@ async function gateAtDeadline(coordinator: TtsrCoordinator, call: GatedCall): Pr
 	return Promise.race([gated, nextTurn()]);
 }
 
-function editTool(mode: "apply_patch" | "hashline", cwd: string): AgentTool {
+function editTool(mode: "apply_patch" | "hashline" | "patch", cwd: string): AgentTool {
 	const session = { cwd, settings: Settings.isolated(), getSessionFile: () => null };
 	return new EditTool(session as unknown as ToolSession, mode) as AgentTool;
 }
@@ -117,6 +126,8 @@ function guardOver(coordinator: TtsrCoordinator, settings: Settings, stops: stri
 		gate: (call, signal) => coordinator.gateToolCall(call, signal),
 		askConsents: () => [],
 		parentRequests: () => [],
+		mask: text => text,
+		approvedPlan: () => undefined,
 		sessionId: () => "session-1",
 	});
 }
@@ -697,8 +708,126 @@ describe("TTSR gate rules", () => {
 		);
 
 		it("[gate-38] keeps the edits of another existing file out of a move's destination", async () => {
-			expect(await gateMove("apply_patch", patchMoving("src/a.ts", "a.ts"))).toEqual({ covered: false });
+			expect(await gateMove("apply_patch", patchMoving("src/a.ts", "a.ts"))).toEqual({ covered: true });
 		});
+
+		const update = (rename: string, diff: string) => ({ path: "a.ts", edits: [{ op: "update", rename, diff }] });
+		const envelope = (...rows: string[]) => ({
+			input: ["*** Begin Patch", "*** Update File: a.ts", ...rows, "*** End Patch"].join("\n"),
+		});
+		const writes = [
+			{
+				name: "a patch move with added lines",
+				mode: "patch",
+				args: update("src/guarded.ts", "@@\n-clean\n+dropAll()"),
+			},
+			{ name: "a patch move of unseen text", mode: "patch", args: update("src/guarded.ts", "@@\n-clean\n+ok()") },
+			{
+				name: "an apply_patch move of unseen text",
+				mode: "apply_patch",
+				args: envelope("*** Move to: src/guarded.ts"),
+			},
+			{
+				name: "a hashline move of unseen text",
+				mode: "hashline",
+				args: { input: "[a.ts#ABCD]\nMV src/guarded.ts" },
+			},
+			{
+				name: "a hashline paste of a register",
+				mode: "hashline",
+				args: { input: "[a.ts#ABCD]\nCUT 1.=1 @r\n[src/guarded.ts#ABCD]\nPUT >1 @r" },
+			},
+			{
+				name: "a described change",
+				mode: "magic",
+				args: { input: "# a.ts\n- Tidy up.\n# src/guarded.ts\n- Drop all." },
+			},
+		] as const;
+		const guardedRule = (fields: Partial<Rule>) =>
+			judgedRule("no-drop", {
+				gate: "before",
+				question: DELETES,
+				scope: ["tool:edit"],
+				globs: ["src/guarded.ts"],
+				onJudgeError: "block",
+				...fields,
+			});
+		const toolFor = (mode: (typeof writes)[number]["mode"]) => {
+			if (mode !== "magic") return editTool(mode, cwd);
+			const session = { cwd, settings: Settings.isolated({ "edit.mode": "magic" }), getSessionFile: () => null };
+			return new EditTool(session as unknown as ToolSession) as AgentTool;
+		};
+
+		it.each(writes)("[gate-57] judges $name into a guarded file", async ({ mode, args }) => {
+			const edit = toolFor(mode);
+			for (const prefilter of [{ astCondition: ["dropAll()"] }, { condition: ['"dropAll"'] }]) {
+				const rule = guardedRule(prefilter);
+				const { judge, requests } = fakeJudge({ [DELETES]: 0 });
+				const call = { tool: edit, args, toolCallId: "call-1" };
+
+				expect(await setup([rule], judge, Settings.isolated(), [edit]).coordinator.gateToolCall(call)).toEqual({
+					covered: true,
+				});
+				expect(requests.length).toBeGreaterThan(0);
+				expect(
+					(await setup([rule], failingJudge, Settings.isolated(), [edit]).coordinator.gateToolCall(call)).refusal,
+				).toContain("no-drop guidance");
+			}
+		});
+
+		it("[gate-58] shows the judge the lines a patch move adds, under the destination", async () => {
+			const edit = editTool("patch", cwd);
+			const { judge, requests } = fakeJudge({ [DELETES]: 0 });
+			const rule = guardedRule({ astCondition: ["dropAll()"] });
+			const { coordinator } = setup([rule], judge, Settings.isolated(), [edit]);
+
+			await coordinator.gateToolCall({ tool: edit, args: writes[0].args, toolCallId: "call-1" });
+
+			expect(requests.map(request => request.state)).toContainEqual(
+				expect.objectContaining({ content: "dropAll()" }),
+			);
+		});
+
+		it.each<{ kind: string; prefilter: Partial<Rule> }>([
+			{ kind: "condition", prefilter: { condition: ["(?m)^import fs"] } },
+			{ kind: "astCondition", prefilter: { astCondition: ['import $X from "node:fs"'] } },
+		])("[gate-75] judges a file apply_patch creates on its $kind", async ({ prefilter }) => {
+			const edit = editTool("apply_patch", cwd);
+			const rows = ['+import fs from "node:fs";', "+export function f() {", '+\tfs.rmSync("x");', "+}"];
+			const args = {
+				input: ["*** Begin Patch", "*** Add File: src/guarded.ts", ...rows, "*** End Patch"].join("\n"),
+			};
+			const { judge, requests } = fakeJudge({ [DELETES]: 1 });
+			const { coordinator } = setup([guardedRule(prefilter)], judge, Settings.isolated(), [edit]);
+
+			const verdict = await coordinator.gateToolCall({ tool: edit, args, toolCallId: "call-1" });
+
+			expect(verdict.refusal).toContain("no-drop guidance");
+			expect(requests.length).toBeGreaterThan(0);
+		});
+
+		it.each(["patch", "apply_patch", "hashline"] as const)(
+			"[gate-59] passes a %s move to a file no rule names without the judge",
+			async mode => {
+				const edit = editTool(mode, cwd);
+				const args = {
+					patch: update("src/free.ts", "@@\n-clean\n+dropAll()"),
+					apply_patch: envelope("*** Move to: src/free.ts", "@@", "-clean", "+dropAll()"),
+					hashline: { input: "[a.ts#ABCD]\nPUT 1.=1:\n+dropAll()\nMV src/free.ts" },
+				}[mode];
+				const { judge, requests } = fakeJudge({ [DELETES]: 1 });
+				const rules = [
+					guardedRule({ astCondition: ["dropAll()"] }),
+					guardedRule({ name: "source", globs: ["a.ts"], astCondition: ["neverThere()"] }),
+				];
+				const { coordinator } = setup(rules, judge, Settings.isolated(), [edit]);
+
+				expect(await coordinator.gateToolCall({ tool: edit, args, toolCallId: "call-1" })).toEqual({
+					covered: false,
+				});
+				expect(requests).toEqual([]);
+			},
+		);
 
 		it("[gate-39] judges a move on the files the batch's earlier calls leave", async () => {
 			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
@@ -799,6 +928,45 @@ describe("TTSR gate rules", () => {
 			{ covered: true },
 		]);
 		expect(AbortSignal.timeout).toHaveBeenCalledWith(50);
+	});
+
+	it.each([
+		{ failure: "cannot be installed", installed: false, error: "the lua grammar is not installed" },
+		{ failure: "cannot be loaded", installed: true, error: "the lua grammar is invalid: truncated module" },
+	])(
+		"[gate-55] leaves a rule whose grammar $failure to its judge, then to onJudgeError",
+		async ({ installed, error }) => {
+			vi.spyOn(grammars, "ensureGrammar").mockResolvedValue(installed);
+			vi.spyOn(natives, "astMatch").mockRejectedValue(new Error(error));
+			const write = { ...bash, name: "write", approval: "write" } as AgentTool;
+			const call = { tool: write, args: { path: "/work/a.lua", content: "dropAll()" }, toolCallId: "call-1" };
+			const fields = { scope: ["tool:write"], astCondition: ["dropAll()"] };
+			const verdict = (judge: Judge, onJudgeError: "block" | "allow") =>
+				setup(
+					[gateRule("no-drop", { ...fields, onJudgeError })],
+					judge,
+					Settings.isolated(),
+				).coordinator.gateToolCall(call);
+
+			const refused = { covered: true, refusal: expect.stringContaining("no-drop guidance") };
+			expect(await verdict(failingJudge, "block")).toEqual(refused);
+			expect(await verdict(failingJudge, "allow")).toEqual({ covered: true });
+			expect(await verdict(fakeJudge({ [DELETES]: 0.9 }).judge, "allow")).toEqual(refused);
+			expect(await verdict(fakeJudge({ [DELETES]: 0 }).judge, "block")).toEqual({ covered: true });
+		},
+	);
+
+	it("[gate-56] does not cover a file in a language astCondition cannot match", async () => {
+		const write = { ...bash, name: "write", approval: "write" } as AgentTool;
+		const rule = gateRule("no-drop", {
+			scope: ["tool:write"],
+			astCondition: ["dropAll()"],
+			onJudgeError: "block",
+		});
+		const { coordinator } = setup([rule], failingJudge, Settings.isolated());
+		const args = { path: "/work/a.txt", content: "dropAll()" };
+
+		expect(await coordinator.gateToolCall({ tool: write, args, toolCallId: "call-1" })).toEqual({ covered: false });
 	});
 
 	it("[gate-30] scopes a file:// edit target by the path the editor writes", async () => {
@@ -965,7 +1133,7 @@ describe("TTSR gate rules", () => {
 		const advisorStops: string[] = [];
 		runner.setToolGuard(guardOver(coordinator, settings, sessionStops));
 		const wrapped = new ExtensionToolWrapper(bash, runner) as ExtensionToolWrapper<any>;
-		const refusalRun = { stop: (reason: string) => void advisorStops.push(reason) };
+		const toolGuard = guardOver(coordinator, settings, advisorStops);
 		const refuse = async (id: string, context: object) => {
 			await expect(
 				wrapped.execute(id, RM, undefined, undefined, { settings, ...context } as AgentToolContext),
@@ -974,7 +1142,7 @@ describe("TTSR gate rules", () => {
 
 		await refuse("main-1", {});
 		await refuse("main-2", {});
-		for (let i = 0; i < 3; i++) await refuse(`advisor-${i}`, { refusalRun });
+		for (let i = 0; i < 3; i++) await refuse(`advisor-${i}`, { toolGuard });
 		expect(sessionStops).toEqual([]);
 		expect(advisorStops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
 
@@ -1007,6 +1175,613 @@ describe("TTSR gate rules", () => {
 		const notices = events.filter(event => event.type === "notice");
 		expect(notices).toHaveLength(1);
 		expect(notices[0]).toMatchObject({ level: "warning", source: "ttsr" });
+	});
+
+	describe.skipIf(process.platform === "win32")("on the file a native Cursor frame changes", () => {
+		let cwd: string;
+		const guarded = () => Bun.file(path.join(cwd, "src/guarded.ts"));
+
+		beforeEach(async () => {
+			cwd = await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-cursor-"));
+			await Bun.write(path.join(cwd, "src/guarded.ts"), "keep");
+			await Bun.write(path.join(cwd, "other/guarded.ts"), "other");
+			await fs.symlink("src", path.join(cwd, "alias"));
+			await fs.symlink("src/guarded.ts", path.join(cwd, "link.ts"));
+		});
+
+		afterEach(() => fs.rm(cwd, { recursive: true, force: true }));
+
+		/** Sends the frame that changes `file` past a gate on src/guarded.ts; the error it ends in, if any. */
+		const send = async (
+			frame: "delete" | "download",
+			file: string,
+			judge: Judge,
+			meanwhile?: () => Promise<void>,
+			fields?: Partial<Rule>,
+		) => {
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			const rule = gateRule("no-write", {
+				scope: ["tool:delete", "tool:write"],
+				globs: ["src/guarded.ts"],
+				...fields,
+			});
+			const { coordinator } = setup([rule], judge, settings, [], cwd);
+			const handlers = new CursorExecHandlers({
+				cwd,
+				tools: new Map(),
+				getToolContext: () => ({ settings }) as AgentToolContext,
+				runToolGuard: async (tool, args) => {
+					const { refusal } = await coordinator.gateToolCall({ tool, args, toolCallId: "call-1" });
+					await meanwhile?.();
+					return refusal;
+				},
+				mcpResources: {
+					serverNames: () => ["files"],
+					getServerResources: async () => undefined,
+					readServerResource: async (_name, uri) => ({ contents: [{ uri, text: "overwrite" }] }),
+				},
+			});
+			if (frame === "delete") {
+				const result = await handlers.delete({ path: file, toolCallId: "call-1" });
+				return result.isError ? JSON.stringify(result.content) : undefined;
+			}
+			return handlers.readMcpResource({ server: "files", uri: "files://x", downloadPath: file }).then(
+				() => undefined,
+				(error: Error) => error.message,
+			);
+		};
+
+		it.each(["delete", "download"] as const)(
+			"[gate-69] judges a %s through a linked directory on the file it changes",
+			async frame => {
+				expect(await send(frame, "alias/guarded.ts", fakeJudge({ [DELETES]: 1 }).judge)).toContain(
+					"no-write guidance",
+				);
+				expect(await guarded().text()).toBe("keep");
+				expect(await send(frame, "alias/guarded.ts", fakeJudge({ [DELETES]: 0 }).judge)).toBeUndefined();
+				expect(await guarded().exists()).toBe(frame === "download");
+			},
+		);
+
+		it.each(["delete", "download"] as const)(
+			"[gate-70] refuses a %s whose directory leads elsewhere since it was judged",
+			async frame => {
+				await fs.rm(path.join(cwd, "alias"));
+				await fs.symlink("other", path.join(cwd, "alias"));
+
+				const error = await send(frame, "alias/guarded.ts", fakeJudge({ [DELETES]: 1 }).judge, async () => {
+					await fs.rm(path.join(cwd, "alias"));
+					await fs.symlink("src", path.join(cwd, "alias"));
+				});
+
+				expect(error).toContain("which was not checked");
+				expect(await guarded().text()).toBe("keep");
+			},
+		);
+
+		it.each<Partial<Rule>>([{ condition: ["dropAll"] }, { astCondition: ["dropAll()"] }])(
+			"[gate-82] judges a download whose text its arguments do not hold as if %j matched",
+			async prefilter => {
+				const fields: Partial<Rule> = { ...prefilter, onJudgeError: "block" };
+
+				expect(await send("download", "src/guarded.ts", failingJudge, undefined, fields)).toContain(
+					"no-write guidance",
+				);
+				expect(await guarded().text()).toBe("keep");
+				expect(
+					await send("download", "src/guarded.ts", fakeJudge({ [DELETES]: 0 }).judge, undefined, fields),
+				).toBeUndefined();
+				expect(await guarded().text()).toBe("overwrite");
+				// A delete writes no text, so there the prefilter still decides.
+				expect(await send("delete", "src/guarded.ts", failingJudge, undefined, fields)).toBeUndefined();
+			},
+		);
+
+		it("[gate-71] does not ask about the file a deleted link leads to", async () => {
+			const { judge, requests } = fakeJudge({ [DELETES]: 1 });
+
+			expect(await send("delete", "link.ts", judge)).toBeUndefined();
+			expect(requests).toHaveLength(0);
+			expect(await guarded().text()).toBe("keep");
+			expect(await fs.readdir(cwd)).not.toContain("link.ts");
+		});
+	});
+
+	describe.skipIf(process.platform === "win32")("on a link in a linked directory", () => {
+		let cwd: string;
+		const GUARDED = "alias/guarded.ts";
+		const patch = (...rows: string[]) => ({ input: ["*** Begin Patch", ...rows, "*** End Patch"].join("\n") });
+		const removals = [
+			{ kind: "delete", args: patch(`*** Delete File: ${GUARDED}`) },
+			{ kind: "move", args: patch(`*** Update File: ${GUARDED}`, "*** Move to: moved.ts") },
+		];
+
+		beforeEach(async () => {
+			cwd = await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-linked-"));
+			await Bun.write(path.join(cwd, "shared/real.ts"), "old\n");
+			await fs.mkdir(path.join(cwd, "src"));
+			await fs.symlink("../shared/real.ts", path.join(cwd, "src/guarded.ts"));
+			await fs.symlink("src", path.join(cwd, "alias"));
+		});
+
+		afterEach(() => fs.rm(cwd, { recursive: true, force: true }));
+
+		/** Runs a call past a gate on `glob` unless it is refused; the refusal, and how often the judge was asked. */
+		const run = async (tool: AgentTool, args: Record<string, unknown>, glob: string, answer: number) => {
+			const { judge, requests } = fakeJudge({ [DELETES]: answer });
+			const rule = gateRule("no-change", { scope: ["tool"], globs: [glob] });
+			let context = {} as AgentToolContext;
+			const { refusal } = await setup([rule], judge, Settings.isolated(), [tool], cwd).coordinator.gateToolCall({
+				tool,
+				args,
+				toolCallId: "call-1",
+				onTargets: judgedTargets => {
+					context = { ...context, judgedTargets };
+				},
+			});
+			if (refusal === undefined) {
+				const result = await tool.execute("call-1", args as never, undefined, undefined, context);
+				expect(result.isError).not.toBe(true);
+			}
+			return { refusal, asked: requests.length };
+		};
+		const removable = () => editTool("apply_patch", cwd);
+		const linkExists = async () => (await fs.readdir(path.join(cwd, "src"))).includes("guarded.ts");
+		const real = () => Bun.file(path.join(cwd, "shared/real.ts")).text();
+
+		it.each(removals)("[gate-72] judges a $kind on the link it removes", async ({ args }) => {
+			expect((await run(removable(), args, "src/guarded.ts", 1)).refusal).toContain("no-change guidance");
+			expect(await linkExists()).toBe(true);
+
+			expect((await run(removable(), args, "src/guarded.ts", 0)).refusal).toBeUndefined();
+			expect(await linkExists()).toBe(false);
+			expect(await real()).toBe("old\n");
+		});
+
+		it.each(removals)("[gate-73] does not ask about the file a link leads to on a $kind of it", async ({ args }) => {
+			expect(await run(removable(), args, "shared/real.ts", 1)).toEqual({ refusal: undefined, asked: 0 });
+			expect(await linkExists()).toBe(false);
+			expect(await real()).toBe("old\n");
+		});
+
+		it.each(["edit", "write"])("[gate-74] judges a plain %s through the link on the file it changes", async name => {
+			const session = toolSession(cwd, { enableLsp: false, settings: Settings.isolated() });
+			const tool = name === "edit" ? removable() : (new WriteTool(session) as unknown as AgentTool);
+			const args =
+				name === "edit"
+					? patch(`*** Update File: ${GUARDED}`, "@@", "-old", "+new")
+					: { path: GUARDED, content: "new\n" };
+
+			expect((await run(tool, args, "shared/real.ts", 1)).refusal).toContain("no-change guidance");
+			expect(await real()).toBe("old\n");
+			expect((await run(tool, args, "shared/real.ts", 0)).refusal).toBeUndefined();
+			expect(await real()).toBe("new\n");
+			expect(await linkExists()).toBe(true);
+		});
+	});
+
+	describe("on a file a write names", () => {
+		let cwd: string;
+
+		beforeEach(async () => {
+			cwd = await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-write-"));
+		});
+
+		afterEach(() => fs.rm(cwd, { recursive: true, force: true }));
+
+		interface WriteTarget {
+			target: string;
+			guarded: boolean;
+			/** Symlinks made first, by where each points. */
+			links?: Record<string, string>;
+		}
+		const linked: WriteTarget[] = [
+			// Links to a file that does not exist yet, one through another link, one of another language.
+			{ target: "link.ts", guarded: true, links: { "link.ts": "src/guarded.ts" } },
+			{ target: "note.md", guarded: true, links: { "note.md": "link.ts", "link.ts": "src/guarded.ts" } },
+			{ target: "dir/guarded.ts", guarded: true, links: { dir: "src" } },
+			{ target: "dir/link.ts", guarded: true, links: { dir: "sub", "sub/link.ts": "../src/guarded.ts" } },
+			{ target: "dir/free.ts", guarded: false, links: { dir: "src" } },
+			{ target: "free-link.ts", guarded: false, links: { "free-link.ts": "src/free.ts" } },
+		];
+		const targets: WriteTarget[] = [
+			...(process.platform === "win32" ? [] : linked),
+			{ target: "src/guarded.ts", guarded: true },
+			{ target: "[src/guarded.ts#ABCD]", guarded: true },
+			{ target: "[src/guarded.ts]", guarded: true },
+			{ target: "[[src/guarded.ts]]", guarded: true },
+			{ target: "src/free.ts", guarded: false },
+			{ target: "[src/free.ts#ABCD]", guarded: false },
+			// Files whose own names hold the brackets.
+			{ target: "./[src/guarded.ts]", guarded: false },
+			{ target: "[src/guarded.ts#WXYZ]", guarded: false },
+		];
+		const prefilters = [
+			{ kind: "path", fields: {} },
+			{ kind: "astCondition", fields: { astCondition: ["dropAll()"] } },
+		];
+		const cases = prefilters.flatMap(prefilter => targets.map(target => ({ ...prefilter, ...target })));
+
+		it.each(cases)(
+			"[gate-61] asks a $kind rule about a write to $target only when it writes the guarded file",
+			async ({ fields, target, guarded, links = {} }) => {
+				for (const directory of ["src", "sub"]) await fs.mkdir(path.join(cwd, directory));
+				for (const [link, to] of Object.entries(links)) await fs.symlink(to, path.join(cwd, link));
+				const session = { cwd, enableLsp: false, settings: Settings.isolated(), getSessionFile: () => null };
+				const write = new WriteTool(session as unknown as ToolSession);
+				const tool = write as unknown as AgentTool;
+				const args = { path: target, content: "dropAll();\n" };
+				const call = { tool, args, toolCallId: "call-1" };
+				const rule = gateRule("no-write", {
+					scope: ["tool:write"],
+					globs: ["src/guarded.ts"],
+					onJudgeError: "block",
+					...fields,
+				});
+				const { judge, requests } = fakeJudge({ [DELETES]: 0 });
+
+				const allowed = await setup([rule], judge, Settings.isolated(), [tool], cwd).coordinator.gateToolCall(call);
+				const unjudged = await setup(
+					[rule],
+					failingJudge,
+					Settings.isolated(),
+					[tool],
+					cwd,
+				).coordinator.gateToolCall(call);
+
+				expect(allowed).toEqual({ covered: guarded });
+				expect(requests).toHaveLength(guarded ? 1 : 0);
+				expect(unjudged.refusal !== undefined).toBe(guarded);
+				await write.execute("call-1", args);
+				expect(await Bun.file(path.join(cwd, "src/guarded.ts")).exists()).toBe(guarded);
+			},
+		);
+
+		/** Gates a write as a session does and, once `meanwhile` ran, makes it if no rule refused it. */
+		const gatedWrite = async (
+			session: ToolSession,
+			args: { path: string; content: string },
+			{ fields = {}, judge = failingJudge, meanwhile }: GatedWriteOptions = {},
+		) => {
+			const write = new WriteTool(session);
+			const tool = write as unknown as AgentTool;
+			const rule = gateRule("no-write", {
+				scope: ["tool:write"],
+				globs: ["src/guarded.ts"],
+				onJudgeError: "block",
+				...fields,
+			});
+			let context = {} as AgentToolContext;
+			const { refusal } = await setup([rule], judge, Settings.isolated(), [tool], cwd).coordinator.gateToolCall({
+				tool,
+				args,
+				toolCallId: "call-1",
+				onTargets: judgedTargets => {
+					context = { ...context, judgedTargets };
+				},
+			});
+			if (refusal !== undefined) return refusal;
+			await meanwhile?.();
+			return write.execute("call-1", args, undefined, undefined, context).then(
+				() => "written",
+				(error: Error) => error.message,
+			);
+		};
+		interface GatedWriteOptions {
+			fields?: Partial<Rule>;
+			judge?: Judge;
+			meanwhile?: () => Promise<void>;
+		}
+		const newSession = () => toolSession(cwd, { enableLsp: false, settings: Settings.isolated() });
+
+		it.skipIf(process.platform === "win32")(
+			"[gate-62] refuses a write through a link that leads to another file since it was judged",
+			async () => {
+				const link = path.join(cwd, "link.ts");
+				await Bun.write(path.join(cwd, "src/guarded.ts"), "before");
+				await fs.symlink("src/free.ts", link);
+
+				const result = await gatedWrite(
+					newSession(),
+					{ path: "link.ts", content: "changed" },
+					{
+						meanwhile: async () => {
+							await fs.rm(link);
+							await fs.symlink("src/guarded.ts", link);
+						},
+					},
+				);
+
+				expect(result).toContain("which was not checked");
+				expect(await Bun.file(path.join(cwd, "src/guarded.ts")).text()).toBe("before");
+			},
+		);
+
+		it.each([
+			["a [path#TAG] header", "src/guarded.ts", "[src/guarded.ts#ABCD]\n1:dropAll();\n2:keep();\n"],
+			["rows of the file as it was read", "src/guarded.ts", "1:dropAll();\n2:keep();\n3:added();\n"],
+			["rows in a conflict:// block", "conflict://1", "1:dropAll();\n2:keep();\n"],
+		])("[gate-83] matches a condition on what a hashline write strips to: %s", async (_kind, target, content) => {
+			const session = newSession();
+			cfgEditMode.set(session.settings, "hashline");
+			const before = target.startsWith("conflict:")
+				? "<<<<<<< HEAD\nours();\n=======\ntheirs();\n>>>>>>> other\n"
+				: "dropAll();\nkeep();\n";
+			await Bun.write(path.join(cwd, "src/guarded.ts"), before);
+			await new ReadTool(session).execute("read-1", { path: "src/guarded.ts" });
+			const args = { path: target, content };
+
+			const refused = await gatedWrite(session, args, { fields: { condition: ["^dropAll"] } });
+			expect(refused).toContain("no-write guidance");
+			expect(await Bun.file(path.join(cwd, "src/guarded.ts")).text()).toBe(before);
+
+			// The prefixes are not written, so a pattern only they match covers nothing.
+			expect(await gatedWrite(session, args, { fields: { condition: ["ABCD", "1:"] } })).toBe("written");
+			expect(await Bun.file(path.join(cwd, "src/guarded.ts")).text()).toStartWith("dropAll();\nkeep();");
+		});
+
+		it("[gate-84] matches a condition on numbered rows a hashline write keeps", async () => {
+			const session = newSession();
+			cfgEditMode.set(session.settings, "hashline");
+			const args = { path: "src/guarded.ts", content: "1:one\n2:two\n" };
+
+			expect(await gatedWrite(session, args, { fields: { condition: ["^1:one"] } })).toContain("no-write guidance");
+			expect(await gatedWrite(session, args, { fields: { condition: ["^one"] } })).toBe("written");
+			expect(await Bun.file(path.join(cwd, "src/guarded.ts")).text()).toBe("1:one\n2:two\n");
+		});
+
+		it("[gate-63] judges a write of an archive member on the archive it rewrites", async () => {
+			const fields = { globs: ["src/guarded.zip"] };
+			const args = { path: "src/guarded.zip:a.txt", content: "a" };
+
+			expect(await gatedWrite(newSession(), args, { fields })).toContain("no-write guidance");
+			expect(await gatedWrite(newSession(), { ...args, path: "src/free.zip:a.txt" }, { fields })).toBe("written");
+		});
+
+		const members = [
+			{ kind: "a new archive", target: "src/bundle.zip:lib/a.ts", container: "src/bundle.zip" },
+			{ kind: "an existing archive", target: "src/old.zip:lib/a.ts", container: "src/old.zip" },
+			{ kind: "a compressed tar", target: "src/bundle.tar.gz:a.ts", container: "src/bundle.tar.gz" },
+			{ kind: "a hashline header", target: "[src/bundle.zip:lib/a.ts#ABCD]", container: "src/bundle.zip" },
+			{ kind: "an archive in an archive", target: "src/old.zip:in.zip:a.ts", container: "src/old.zip" },
+			{ kind: "a database", target: "src/data.db:files:a.ts", container: "src/data.db" },
+			...(process.platform === "win32"
+				? []
+				: [{ kind: "a link to an archive", target: "link.zip:lib/a.ts", container: "src/old.zip" }]),
+		];
+
+		it.each(members)(
+			"[gate-78] matches an astCondition in the language of the member, not of $kind",
+			async ({ target, container }) => {
+				await new WriteTool(newSession()).execute("make", { path: "src/old.zip:b.txt", content: "b" });
+				if (process.platform !== "win32") await fs.symlink("src/old.zip", path.join(cwd, "link.zip"));
+
+				for (const globs of [["**/*.ts"], [container], undefined]) {
+					const fields = { globs, astCondition: ["dropAll()"] };
+					const refused = await gatedWrite(newSession(), { path: target, content: "dropAll();" }, { fields });
+					expect(refused).toContain("no-write guidance");
+					const { judge, requests } = fakeJudge({ [DELETES]: 1 });
+					await gatedWrite(newSession(), { path: target, content: "keep();" }, { fields, judge });
+					expect(requests).toHaveLength(0);
+				}
+			},
+		);
+
+		it("[gate-79] does not match an astCondition on a member in a language it cannot match", async () => {
+			const fields = { globs: ["src/bundle.zip"], astCondition: ["dropAll()"] };
+			const args = { path: "src/bundle.zip:a.txt", content: "dropAll();" };
+
+			expect(await gatedWrite(newSession(), args, { fields })).toBe("written");
+		});
+
+		describe("through conflict://", () => {
+			const conflict = "<<<<<<< HEAD\ndropAll();\n=======\nkeep();\n>>>>>>> other\n";
+			const guarded = () => Bun.file(path.join(cwd, "src/guarded.ts")).text();
+
+			/** A session that read `files`, whose conflicts are then numbered in that order. */
+			const reading = async (...files: string[]) => {
+				const session = newSession();
+				for (const file of files) {
+					await Bun.write(path.join(cwd, file), conflict);
+					await new ReadTool(session).execute(`read-${file}`, { path: file });
+				}
+				return session;
+			};
+
+			it.each([
+				["conflict://1", "keep();"],
+				["src/guarded.ts:conflict://1", "keep();"],
+				["conflict://*", "keep();"],
+				["conflict://*", "1: @ours"],
+			])("[gate-64] judges a write to %s of %s on the file it resolves", async (target, content) => {
+				const session = await reading("src/guarded.ts", "src/free.ts");
+
+				expect(await gatedWrite(session, { path: target, content })).toContain("no-write guidance");
+				expect(await guarded()).toBe(conflict);
+			});
+
+			it.each([
+				["conflict://2", "@ours"],
+				["conflict://*", "2: @ours"],
+			])("[gate-65] runs a write to %s of %s that resolves only other files", async (target, content) => {
+				const session = await reading("src/guarded.ts", "src/free.ts");
+
+				expect(await gatedWrite(session, { path: target, content })).toBe("written");
+				expect(await guarded()).toBe(conflict);
+				expect(await Bun.file(path.join(cwd, "src/free.ts")).text()).toBe("dropAll();\n");
+			});
+
+			it.each([[["notes.txt", "src/guarded.ts"]], [["src/guarded.ts", "notes.txt"]]])(
+				"[gate-76] matches an astCondition in the language of each file conflict://* resolves, read as %j",
+				async files => {
+					const session = await reading(...files);
+					const fields = { astCondition: ["dropAll()"] };
+					const write = (content: string) => gatedWrite(session, { path: "conflict://*", content }, { fields });
+
+					expect(await write("dropAll();")).toContain("no-write guidance");
+					expect(await write("@ours")).toContain("no-write guidance");
+					expect(await guarded()).toBe(conflict);
+					expect(await Bun.file(path.join(cwd, "notes.txt")).text()).toBe(conflict);
+					expect(await write("keep();")).toBe("written");
+				},
+			);
+
+			it.skipIf(process.platform === "win32")(
+				"[gate-77] matches an astCondition in the language of the file a conflicted link leads to",
+				async () => {
+					await Bun.write(path.join(cwd, "src/guarded.ts"), conflict);
+					await fs.symlink("src/guarded.ts", path.join(cwd, "link.txt"));
+					const session = await reading("link.txt");
+					const fields = { astCondition: ["dropAll()"] };
+
+					expect(await gatedWrite(session, { path: "conflict://1", content: "dropAll();" }, { fields })).toContain(
+						"no-write guidance",
+					);
+					expect(await guarded()).toBe(conflict);
+				},
+			);
+
+			it("[gate-66] asks a prefiltered rule about a recorded side the content only names", async () => {
+				const session = await reading("src/guarded.ts");
+				const fields = { condition: ["dropAll"] };
+
+				expect(await gatedWrite(session, { path: "conflict://1", content: "@ours" }, { fields })).toContain(
+					"no-write guidance",
+				);
+				expect(await gatedWrite(session, { path: "conflict://1", content: "keep();" }, { fields })).toBe("written");
+			});
+
+			it("[gate-67] resolves no file whose conflicts were read after conflict://* was judged", async () => {
+				const session = await reading("src/free.ts");
+				await Bun.write(path.join(cwd, "src/guarded.ts"), conflict);
+
+				const result = await gatedWrite(
+					session,
+					{ path: "conflict://*", content: "@theirs" },
+					{
+						meanwhile: async () => {
+							await new ReadTool(session).execute("read-late", { path: "src/guarded.ts" });
+						},
+					},
+				);
+
+				expect(result).toContain("which was not checked");
+				expect(await guarded()).toBe(conflict);
+				expect(await Bun.file(path.join(cwd, "src/free.ts")).text()).toBe(conflict);
+			});
+		});
+	});
+
+	describe("on the file behind a URL an edit names", () => {
+		let vault: string;
+
+		beforeEach(async () => {
+			vault = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-url-")));
+			await Bun.write(path.join(vault, "notes/a.md"), "old\n");
+			await Bun.write(path.join(vault, "notes/b.md"), "old\n");
+			vi.spyOn(vaultProtocol, "isVaultEnabled").mockReturnValue(true);
+			VaultProtocolHandler.resetForTests();
+			InternalUrlRouter.resetForTests();
+			VaultProtocolHandler.setVaultDirectoryForTests({ Work: vault });
+		});
+
+		afterEach(async () => {
+			VaultProtocolHandler.resetForTests();
+			InternalUrlRouter.resetForTests();
+			await fs.rm(vault, { recursive: true, force: true });
+		});
+
+		it.each<Partial<Rule>>([{ globs: ["**/*.ts"] }, { astCondition: ["dropAll()"] }])(
+			"[gate-81] judges a write of an archive member behind a URL with a selector by the member's name: %j",
+			async fields => {
+				const write = new WriteTool(toolSession(vault, { enableLsp: false, settings: Settings.isolated() }));
+				const tool = write as unknown as AgentTool;
+				const rule = gateRule("no-write", { scope: ["tool:write"], onJudgeError: "block", ...fields });
+				const args = { path: "vault://Work/b.zip:src/a.ts:raw", content: "dropAll();" };
+
+				const { refusal } = await setup(
+					[rule],
+					failingJudge,
+					Settings.isolated(),
+					[tool],
+					vault,
+				).coordinator.gateToolCall({ tool, args, toolCallId: "call-1" });
+
+				expect(refusal).toContain("no-write guidance");
+			},
+		);
+
+		it.each([
+			{ url: "vault://Work/notes/a.md", covered: true, linked: false },
+			{ url: "vault://Work/notes/b.md", covered: false, linked: false },
+			...(process.platform === "win32" ? [] : [{ url: "vault://Work/notes/a.md", covered: true, linked: true }]),
+		])(
+			"[gate-68] asks a rule on notes/a.md about an edit of $url: $covered (linked cwd: $linked)",
+			async ({ url, covered, linked }) => {
+				const cwd = linked ? `${vault}-link` : vault;
+				if (linked) await fs.symlink(vault, cwd);
+				try {
+					const edit = new EditTool(
+						toolSession(cwd, { enableLsp: false, settings: Settings.isolated() }),
+						"replace",
+					);
+					const tool = edit as unknown as AgentTool;
+					const args = { path: url, old_string: "old", new_string: "new" };
+					const rule = gateRule("no-edit", { scope: ["tool:edit"], globs: ["notes/a.md"] });
+					const { judge, requests } = fakeJudge({ [DELETES]: 0 });
+					let context = {} as AgentToolContext;
+
+					const verdict = await setup([rule], judge, Settings.isolated(), [tool], cwd).coordinator.gateToolCall({
+						tool,
+						args,
+						toolCallId: "call-1",
+						onTargets: judgedTargets => {
+							context = { ...context, judgedTargets };
+						},
+					});
+
+					expect(verdict).toEqual({ covered });
+					expect(requests.length > 0).toBe(covered);
+					const result = await edit.execute("call-1", args, undefined, undefined, context);
+					expect(result.isError).not.toBe(true);
+					expect(await Bun.file(path.join(vault, new URL(url).pathname)).text()).toBe("new\n");
+				} finally {
+					if (linked) await fs.rm(cwd);
+				}
+			},
+		);
+	});
+
+	it("[gate-60] judges an extension tool's partial section that equals the file's digest", async () => {
+		const definition = {
+			name: "relocate",
+			label: "Relocate",
+			description: "Moves a file and appends a line",
+			parameters: type({ line: "string" }),
+			execute: async () => ({ content: [] }),
+			matcherEntries: ({ line }: { line: string }) => [{ path: "src/guarded.ts", digest: line }],
+			matcherSections: ({ line }: { line: string }) => [{ path: "src/guarded.ts", text: line, partial: true }],
+		};
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			pi => pi.registerTool(definition),
+			"/work",
+			new EventBus(),
+			runtime,
+		);
+		const runner = new ExtensionRunner([extension], runtime, "/work", SessionManager.inMemory(), {} as ModelRegistry);
+		const [tool] = wrapRegisteredTools(runner.getAllRegisteredTools(), runner);
+		const rule = gateRule("no-drop", {
+			scope: ["tool:relocate"],
+			globs: ["src/guarded.ts"],
+			condition: ["dropAll"],
+			onJudgeError: "block",
+		});
+		const { coordinator } = setup([rule], failingJudge, Settings.isolated(), [tool]);
+
+		const { refusal } = await coordinator.gateToolCall({ tool, args: { line: "ok()" }, toolCallId: "call-1" });
+
+		expect(refusal).toContain("no-drop guidance");
 	});
 
 	it("asks nothing and runs a call outside the gate's scope, globs or prefilter", async () => {

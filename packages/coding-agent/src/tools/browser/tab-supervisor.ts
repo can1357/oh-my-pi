@@ -17,6 +17,7 @@ import { listenWorkerErrors, logWorkerMessage } from "../../subprocess/worker-cl
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
 import { webpExclusionForModel } from "../../utils/image-input";
 import hiddenFramesNotice from "../../prompts/tools/browser-hidden-frames.md" with { type: "text" };
+import type { ToolCallOrigin } from "../context";
 import type { ToolSession } from "../index";
 import { expandPath } from "../path-utils";
 import { cursorAppearance, cursorSlot } from "../cursor-appearance";
@@ -98,6 +99,8 @@ export interface PendingRun {
 	resolve(result: RunResultOk): void;
 	reject(error: unknown): void;
 	session: ToolSession;
+	/** Where the run's tool calls come from. */
+	origin?: ToolCallOrigin;
 	signal?: AbortSignal;
 	toolCalls: Map<string, AbortController>;
 	/**
@@ -293,6 +296,8 @@ export type RunInTabOptions = {
 	timeoutMs: number;
 	signal?: AbortSignal;
 	session: ToolSession;
+	/** Where the run's tool calls come from. */
+	origin?: ToolCallOrigin;
 	/** The call is a direct `tab.waitForDownload()`. */
 	waitsForDownload?: boolean;
 	/**
@@ -1392,6 +1397,7 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 				timeoutMs: opts.timeoutMs,
 				signal: opts.signal,
 				session: opts.session,
+				origin: opts.origin,
 				waitsForDownload: opts.waitsForDownload,
 				onNotice: opts.onNotice,
 			}
@@ -1400,6 +1406,7 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 				timeoutMs: opts.timeoutMs,
 				signal: opts.signal,
 				session: opts.session,
+				origin: opts.origin,
 				waitsForDownload: opts.waitsForDownload,
 				onNotice: opts.onNotice,
 			};
@@ -1438,6 +1445,7 @@ type RunTabOptions = {
 	timeoutMs: number;
 	signal?: AbortSignal;
 	session?: ToolSession;
+	origin?: ToolCallOrigin;
 	/** This run follows a re-adoption that a detach before the previous attempt caused; it is not retried again. */
 	readopted?: boolean;
 	waitsForDownload?: boolean;
@@ -1546,6 +1554,7 @@ async function runInTabWithSnapshot(
 		resolve,
 		reject,
 		session: opts.session ?? ({} as ToolSession),
+		origin: opts.origin,
 		signal: opts.signal,
 		toolCalls: new Map(),
 		closeAc,
@@ -1632,6 +1641,7 @@ async function dispatchRun(
 						timeoutMs: opts.timeoutMs,
 						signal: runSignal,
 						session: pending.session,
+						origin: opts.origin,
 						snapshot,
 						tabName: name,
 					});
@@ -2802,6 +2812,7 @@ async function dispatchToolCall(
 		const { callSessionTool } = await import("../../eval/js/tool-bridge");
 		const value = await callSessionTool(msg.name, msg.args, {
 			session: pending.session,
+			origin: pending.origin,
 			signal: ctrl.signal,
 			emitStatus: () => {
 				// Status events from tool calls aren't piped back to user code yet; the worker

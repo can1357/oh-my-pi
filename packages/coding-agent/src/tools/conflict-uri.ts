@@ -8,7 +8,7 @@ import { type ConflictEntry, renderConflictRegion } from "./conflict-region";
 import { PREVIEW_LIMITS } from "../utils/render-utils";
 import { ToolError } from "./tool-errors";
 import { stripBom } from "../edit/normalize";
-import type { InternalWriteResult } from "../internal-urls/types";
+import type { InternalWriteResult, WriteContext } from "../internal-urls/types";
 import { writethroughNoop } from "../lsp/writethrough";
 import {
 	expandContentTokens,
@@ -19,6 +19,7 @@ import {
 	scanConflictLines,
 	spliceConflict,
 } from "./conflict-detect";
+import { assertJudgedTarget } from "./earlier-calls";
 import type { ToolSession } from "./index";
 import { formatPathRelativeToCwd } from "./path-utils";
 import { maybeWriteSnapshotHeader, stripWriteContent } from "./write-content";
@@ -109,7 +110,7 @@ export async function writeConflictUri(
 	session: ToolSession,
 	raw: string,
 	content: string,
-	signal: AbortSignal | undefined,
+	context: WriteContext | undefined,
 ): Promise<InternalWriteResult> {
 	const target = parseTarget(raw);
 	if (target.scope) {
@@ -118,8 +119,25 @@ export async function writeConflictUri(
 		);
 	}
 	const { text: cleanContent, stripped } = stripWriteContent(session, content);
-	if (target.id === "*") return resolveAllConflicts(session, cleanContent, stripped, signal, content);
-	return resolveConflict(session, await requireEntry(session, target.id), cleanContent, stripped, signal);
+	if (target.id === "*") return resolveAllConflicts(session, cleanContent, stripped, context, content);
+	return resolveConflict(session, await requireEntry(session, target.id), cleanContent, stripped, context);
+}
+
+/** The files {@link writeConflictUri} would change now; throws where it would refuse the URI or the content. */
+export async function conflictWriteFiles(session: ToolSession, raw: string, content: string): Promise<string[]> {
+	const { id, scope } = parseTarget(raw);
+	if (scope) return [];
+	if (id !== "*") return [(await requireEntry(session, id)).absolutePath];
+	const history = getConflictHistory(session);
+	await reconcileRegisteredConflicts(history);
+	const entries = history.entries();
+	const directives = resolveBulkDirectives(
+		content,
+		stripWriteContent(session, content).text,
+		new Set(entries.map(entry => entry.id)),
+	);
+	const selected = directives ? entries.filter(entry => directives.has(entry.id)) : entries;
+	return [...new Set(selected.map(entry => entry.absolutePath))];
 }
 
 /**
@@ -139,7 +157,7 @@ async function resolveConflict(
 	entry: ConflictEntry,
 	replacementContent: string,
 	stripped: boolean,
-	signal: AbortSignal | undefined,
+	context: WriteContext | undefined,
 ): Promise<InternalWriteResult> {
 	const absolutePath = entry.absolutePath;
 	if (!(await fs.exists(absolutePath))) {
@@ -152,7 +170,8 @@ async function resolveConflict(
 	const splice = spliceConflict(originalText, entry, expanded);
 	const newContent = splice.text;
 
-	const failure = await commitResolution(absolutePath, bom + originalText, bom + newContent, signal);
+	await assertJudgedTarget(context?.toolCall?.context?.judgedTargets, absolutePath, entry.displayPath);
+	const failure = await commitResolution(absolutePath, bom + originalText, bom + newContent, context?.signal);
 	if (failure) throw new ToolError(`Conflict #${entry.id} was not resolved: ${failure}`);
 	session.bumpFileMutationVersion?.(absolutePath);
 	session.recordFileChange?.({
@@ -341,7 +360,7 @@ async function resolveAllConflicts(
 	session: ToolSession,
 	replacementContent: string,
 	stripped: boolean,
-	signal: AbortSignal | undefined,
+	context: WriteContext | undefined,
 	rawContent: string,
 ): Promise<InternalWriteResult> {
 	const history = getConflictHistory(session);
@@ -378,6 +397,8 @@ async function resolveAllConflicts(
 		bucket.push(entry);
 		byFile.set(entry.absolutePath, bucket);
 	}
+	const judged = context?.toolCall?.context?.judgedTargets;
+	for (const [absolutePath, [entry]] of byFile) await assertJudgedTarget(judged, absolutePath, entry!.displayPath);
 
 	const succeededFiles: { displayPath: string; count: number; header?: string }[] = [];
 	const failedFiles: { displayPath: string; count: number; error: string }[] = [];
@@ -439,7 +460,7 @@ async function resolveAllConflicts(
 			continue;
 		}
 
-		const commitFailure = await commitResolution(absolutePath, bom + original, bom + text, signal);
+		const commitFailure = await commitResolution(absolutePath, bom + original, bom + text, context?.signal);
 		if (commitFailure) {
 			failedFiles.push({ displayPath: sample.displayPath, count: fileEntries.length, error: commitFailure });
 			continue;

@@ -78,10 +78,11 @@ import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
 import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
-import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
+import type { BashInteractiveResult } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
 import { bashInterception } from "./bash-interceptor";
+import { nestedCallOrigin } from "./context";
 import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
 import { invalidateGithubCacheForBashCommand, invalidateGithubCacheForBashResult } from "./gh-cache-invalidation";
@@ -102,7 +103,6 @@ import {
 } from "./bash-approval-policy";
 import {
 	extractLeadingCdTarget,
-	type LeadingCd,
 	isShellEnvironmentAssignment,
 	lexShellCommand,
 	tokenizeShellSegments,
@@ -513,11 +513,11 @@ const SERVICE_NAME = type(/^(?:\s*|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$/).describe(
 );
 
 const SERVICE_READY = type({
-	"log?": type("string").describe("regex an output line matches once the service is ready"),
-	"port?": type("number").describe("TCP port the service accepts connections on once ready"),
+	"log?": "string",
+	"port?": "number",
 	"host?": type("string").describe("host for the port probe; default localhost (127.0.0.1 and ::1)"),
-	"timeout?": type("number").describe("seconds to wait for readiness; default 30"),
-}).describe("service readiness; needs log or port");
+	"timeout?": "number",
+});
 
 const bashSchemaBase = type({
 	command: "string",
@@ -1179,6 +1179,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		},
 	): ShellCommands | undefined {
 		const { recorder, onChange, lifetime, context, toolCallId } = options;
+		const origin = nestedCallOrigin(context, toolCallId);
 		const live = shellCommandsWithO2ctl(
 			this.session,
 			names,
@@ -1186,7 +1187,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				session: this.session,
 				toolCallId,
 				signal: lifetime.signal,
-				context: context && { ...context, parentToolCallId: toolCallId },
+				context: context && { ...context, parentToolCallId: toolCallId, origin },
 				onDispatch: (dispatch, index) => {
 					recorder.finish(dispatch, index);
 					onChange?.();
@@ -1205,7 +1206,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				session: this.session,
 				toolCallId: `${toolCallId}:job`,
 				signal: lifetime.jobSignal,
-				context: backgroundJobToolContext(this.session, context, toolCallId),
+				context: backgroundJobToolContext(this.session, context, toolCallId, origin),
 			}),
 			lifetime.jobSignal,
 		);
@@ -1313,6 +1314,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const board: { entry?: BoardEntry } = {};
 		try {
 			if (source !== undefined) await fs.promises.writeFile(source, script, { mode: 0o600 });
+			// Intentional latency boundary: keeps the PTY console UI overlay graph out of bash.ts & sdk.ts.
+			const { runInteractiveBashPty } = await import("./bash-interactive");
 			return await runInteractiveBashPty(ui, {
 				command: run.sanitizeOutput?.(run.command) ?? run.command,
 				...shellProcessCommand({ command: run.command, source, cwd: run.urlCwd }),
@@ -1970,33 +1973,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return { ...result, details: stamp(result.details) };
 	}
 
-	/**
-	 * A leading `cd <path> && ...` / `cd <path>; ...` this tool moves into the call's working directory instead of
-	 * running it. The scanner captures only a single path token and defers to the shell for anything else
-	 * (redirects, extra args, shell expansion), so it never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`.
-	 * `&&` always hoists: a missing directory fails early, as the shell would short-circuit. `;` runs the rest even
-	 * when `cd` fails, so it hoists only onto an existing host directory; anything else (URL targets included) stays
-	 * with the shell. The target is a shell path: `/` is the filesystem root.
-	 */
-	async #hoistedCd(command: string): Promise<LeadingCd | undefined> {
-		const cd = extractLeadingCdTarget(command);
-		if (!cd) return undefined;
-		if (cd.separator === "&&") return cd;
-		if (InternalUrlRouter.instance().canHandle(cd.path)) return undefined;
-		const stat = await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null);
-		return stat?.isDirectory() ? cd : undefined;
-	}
-
-	/** The host directory this call's process starts in: a leading `cd` it hoists, else the session's; a URL has none. */
-	async processDirectory(args: unknown): Promise<string | undefined> {
-		if (!args || typeof args !== "object" || !("command" in args) || typeof args.command !== "string")
-			return undefined;
-		const command = args.command;
-		const cd = await this.#hoistedCd(command);
-		if (!cd || InternalUrlRouter.instance().canHandle(cd.path)) return undefined;
-		return resolveShellDirectory(cd.path, this.session.cwd);
-	}
-
 	async #execute(
 		toolCallId: string,
 		{
@@ -2024,9 +2000,22 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const earlier = earlierCalls(ctx, signal, pty === true ? everyCall : OBSERVED_BY.exec);
 		if (earlier) await earlier;
 
+		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working
+		// directory. The scanner captures only a single path token and defers to the
+		// shell for anything else (redirects, extra args, shell expansion), so it
+		// never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`. `&&` always
+		// hoists: a missing directory fails early, as the shell would short-circuit.
+		// `;` runs the rest even when `cd` fails, so it hoists only onto an existing
+		// host directory; anything else (URL targets included) stays with the shell.
+		// The target is a shell path: `/` is the filesystem root.
 		let cwd: string | undefined;
-		const cd = await this.#hoistedCd(command);
-		if (cd) {
+		const cd = extractLeadingCdTarget(command);
+		const virtualTarget = cd !== null && InternalUrlRouter.instance().canHandle(cd.path);
+		const semicolonDirectory =
+			cd?.separator === ";" &&
+			!virtualTarget &&
+			(await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null))?.isDirectory();
+		if (cd && (cd.separator === "&&" || semicolonDirectory === true)) {
 			cwd = cd.path;
 			command = cd.rest;
 			if (cd.separator === ";") ran.cdSeparator = ";";
@@ -2102,7 +2091,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (shellPatch === null) {
 					throw new ToolError("apply_patch is a tool, not a shell command: call it with the patch text.");
 				}
-				const patched = await applyPatch.execute(toolCallId, { input: shellPatch }, signal, undefined, ctx);
+				const patched = await applyPatch.execute(
+					toolCallId,
+					{ input: shellPatch },
+					signal,
+					undefined,
+					ctx && { ...ctx, origin: nestedCallOrigin(ctx, toolCallId) },
+				);
 				return { content: patched.content, isError: patched.isError, details: {} };
 			}
 		}

@@ -623,6 +623,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 */
 	getReasoning?: () => Effort | undefined;
 	/**
+	 * Dynamic `textToolCalls`, read per LLM call for the model it goes to: allowing it mid-run reaches the
+	 * next request, and a model switched to mid-run does not inherit what another was allowed.
+	 */
+	getTextToolCalls?: (model: Model) => boolean;
+	/**
 	 * Dynamic model override, resolved once per LLM call. When set, each
 	 * provider call re-reads the model (like {@link getReasoning}) so mid-run
 	 * model switches — context promotion, retry fallback — apply on the next
@@ -1005,7 +1010,7 @@ export interface CustomAgentMessages {
  * This abstraction allows apps to add custom message types while maintaining
  * type safety and compatibility with the base LLM messages.
  */
-export type AgentMessage = Message | CustomAgentMessages[keyof CustomAgentMessages];
+export type AgentMessage = Message | (CustomAgentMessages[keyof CustomAgentMessages] & Pick<Message, "shakeRewriteAt">);
 
 /**
  * Agent state containing all configuration and conversation data.
@@ -1258,10 +1263,12 @@ export interface AgentTool<
 	 * grammar kept: what the call removes from that file, whether it deletes or
 	 * moves it (a move destination gets the sections whose content the move
 	 * carries), and nothing about the payload's other files. Pre-execution
-	 * TTSR gates judge each one under that file alone. Returns `undefined` (or
-	 * empty) when the whole payload is about one file.
+	 * TTSR gates judge each one under that file alone. `partial` marks a file
+	 * the call also writes text to that its arguments do not hold (the rest of a
+	 * moved file, say), so no prefilter can rule it out. Returns `undefined` (or
+	 * empty) when the whole payload is about one file and holds all it writes.
 	 */
-	matcherSections?: (args: unknown) => readonly { path: string; text: string }[] | undefined;
+	matcherSections?: (args: unknown) => readonly { path: string; text: string; partial?: boolean }[] | undefined;
 
 	/** Capability tier declaration used by approval gates. Omitted means "exec". */
 	approval?: ToolApproval;
@@ -1278,12 +1285,6 @@ export interface AgentTool<
 
 	/** Paths the call names (including move destinations), shown as locations on an approval card. */
 	approvalTargets?: (args: unknown) => readonly string[];
-
-	/**
-	 * The host directory a call's process would start in, as the tool itself resolves it (e.g. a leading `cd` bash
-	 * hoists into its working directory). Omit it (or return `undefined`) when the call starts in the session's.
-	 */
-	processDirectory?(args: unknown): Promise<string | undefined>;
 
 	/**
 	 * Capture per-invocation targets after extension preflight, before final approval and execution.

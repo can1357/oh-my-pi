@@ -15,6 +15,7 @@ import { assertBunCanImport } from "../module-path";
 import { resolvePath, withHostGuard } from "../utils";
 import { execCommand } from "./runner";
 import type { ExecOptions, HookAPI, HookFactory, HookMessageRenderer, RegisteredCommand } from "./types";
+import { PLAN_APPROVAL_ENTRY } from "../../plan-mode/plan-approval";
 import { PARENT_REQUEST_ENTRY } from "../../session/parent-request";
 import { ASK_CONSENT_ENTRY } from "../../tools/details/ask";
 
@@ -112,8 +113,13 @@ async function createHookAPI(
 				throw new Error("appendEntry handler not initialized");
 			}
 			// The tool guard reads these as what the user or the parent agent asked for; only the harness records them.
-			if (customType === ASK_CONSENT_ENTRY || customType === PARENT_REQUEST_ENTRY)
+			if (
+				customType === ASK_CONSENT_ENTRY ||
+				customType === PARENT_REQUEST_ENTRY ||
+				customType === PLAN_APPROVAL_ENTRY
+			) {
 				throw new Error(`Custom entry type "${customType}" is reserved`);
+			}
 			appendEntryHandler(customType, data);
 		},
 		registerMessageRenderer<T = unknown>(customType: string, renderer: HookMessageRenderer<T>): void {

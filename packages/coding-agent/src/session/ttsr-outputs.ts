@@ -8,9 +8,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
-import type { EditTarget } from "@oh-my-pi/pi-natives";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { TtsrMatchContext, TtsrOutput } from "../export/ttsr";
+import type { FoundTarget } from "../tools/earlier-calls";
 import { resolveToCwd } from "../tools/path-utils";
 
 /** Tool surface TTSR reads: identity plus the optional matcher hooks. */
@@ -40,7 +40,7 @@ interface MatcherHookResults {
 	matcherPaths: readonly string[] | undefined;
 	matcherDigest: string | undefined;
 	matcherEntries: MatcherEntries | undefined;
-	matcherSections: readonly { path: string; text: string }[] | undefined;
+	matcherSections: readonly { path: string; text: string; partial?: boolean }[] | undefined;
 }
 type MatcherHookResult<H extends TtsrMatcherHook> = MatcherHookResults[H];
 
@@ -233,40 +233,57 @@ export class TtsrToolInspector {
 	}
 
 	/**
-	 * `output` once the call's `targets` are known: one about a path that is recovered to another file, or that is a
-	 * link to one, also matches as that file, which its subject then names, masked by `sanitizeText`.
+	 * `output` once the call's `targets` are known, once per file it changes: a path that is recovered to another file,
+	 * or that is a link to one, also matches as that file, which the subject then names, masked by `sanitizeText`. Files
+	 * are kept apart so each is matched in its own language.
 	 */
 	withTargets(
-		{ output, judged }: GateOutput,
-		targets: EditTarget[],
+		gateOutput: GateOutput,
+		targets: FoundTarget[],
 		sanitizeText: ((text: string) => string) | undefined,
-	): GateOutput {
+	): GateOutput[] {
+		const { output, judged } = gateOutput;
 		const filePaths = output.context.filePaths ?? [];
-		const written = new Set<string>();
-		for (const { path: named, file, location, canonical } of targets) {
+		/** By location, the names each changed file has besides `filePaths`, and the paths that tell its language. */
+		const changed = new Map<string, { names: Set<string>; languagePaths: string[] }>();
+		for (const { path: named, file, location, canonical, member } of targets) {
 			if (file === undefined || location === undefined || canonical === undefined) continue;
 			if (!this.#normalizePathCandidates(named).some(candidate => filePaths.includes(candidate))) continue;
-			if (file !== named) written.add(file);
-			if (canonical === location) continue;
-			// The working directory's own path may go through a link, which leads to no other file.
+			let entry = changed.get(location);
+			if (!entry) {
+				// The content is in the language of the file written, not a link's; a member's or row's own name tells
+				// its language, never the archive or database holding it.
+				const paths = member === undefined ? [canonical, location, named] : [member];
+				entry = { names: new Set(), languagePaths: paths.flatMap(name => this.#normalizePathCandidates(name)) };
+				changed.set(location, entry);
+			}
+			const { names } = entry;
+			if (file !== named) names.add(file);
+			const inner = `${file}:${member}`;
+			if (member !== undefined && inner !== named) names.add(inner);
+			if (canonical === location && !path.isAbsolute(file)) continue;
+			// The working directory's own path may go through a link, which leads to no other file; an absolute path
+			// may name a file below it by where that link leads.
 			const cwd = this.#cwd();
 			const inside = path.relative(fs.realpathSync(cwd), canonical);
-			if (path.resolve(cwd, inside) !== location) written.add(inside.startsWith("..") ? canonical : inside);
+			if (path.resolve(cwd, inside) === location) continue;
+			if (!inside.startsWith("..")) names.add(inside);
+			else if (canonical !== location) names.add(canonical);
 		}
-		if (written.size === 0) return { output, judged };
-		const files = [...written];
-		const names = files.map(file => `\`${sanitizeText?.(file) ?? file}\``).join(", ");
-		return {
-			output: {
-				...output,
-				context: {
-					...output.context,
-					filePaths: [...filePaths, ...files.flatMap(file => this.#normalizePathCandidates(file))],
-				},
-			},
-			judged: { ...judged, subject: `${judged.subject} (writes ${names})` },
-			written: files,
-		};
+		const renamed = [...changed.values()].filter(({ names }) => names.size > 0);
+		// The files that only have the names the call gives them share the output as it is.
+		const plain = renamed.length === 0 || renamed.length < changed.size ? [gateOutput] : [];
+		const resolved = renamed.map(({ names, languagePaths }) => {
+			const files = [...names];
+			const shown = files.map(file => `\`${sanitizeText?.(file) ?? file}\``).join(", ");
+			const written = files.flatMap(file => this.#normalizePathCandidates(file));
+			return {
+				output: { ...output, context: { ...output.context, filePaths: [...written, ...filePaths], languagePaths } },
+				judged: { ...judged, subject: `${judged.subject} (writes ${shown})` },
+				written: files,
+			};
+		});
+		return [...plain, ...resolved];
 	}
 
 	#gateOutputs(toolCall: ToolCall, tool: TtsrTool): TtsrOutput[] {
@@ -276,11 +293,16 @@ export class TtsrToolInspector {
 		if (sections && sections.length > 0) {
 			const outputs = entries ? this.#toolCallOutputs(toolCall, 0, tool) : [];
 			for (const section of sections) {
-				// A section that is only added lines was judged as its digest.
-				if (entries?.some(entry => entry.path === section.path && entry.digest === section.text)) continue;
+				// A section that is only added lines was judged as its digest, unless the file gets more text.
+				if (
+					!section.partial &&
+					entries?.some(entry => entry.path === section.path && entry.digest === section.text)
+				) {
+					continue;
+				}
 				outputs.push({
 					content: section.text,
-					context: this.perFileContext(context, section.path),
+					context: { ...this.perFileContext(context, section.path), partial: section.partial },
 					subject: `\`${toolCall.name}\` call on \`${section.path}\``,
 				});
 			}

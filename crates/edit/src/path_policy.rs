@@ -33,6 +33,9 @@ pub enum UrlAnswer {
 	/// A local backing file; normal filesystem canonicalization and stamps
 	/// apply.
 	Backed { path: PathBuf, plan_writable: bool },
+	/// A local copy of a remote file: edits read and stage it, and the host
+	/// writes them back to the remote file, so no local file is edited.
+	Mirror(PathBuf),
 	/// A model-facing host refusal, propagated verbatim.
 	Refused(String),
 }
@@ -111,7 +114,9 @@ impl PathPolicy {
 					.get(url.as_ref())
 					.ok_or_else(|| EditError::UnresolvedUrl(url.as_ref().to_owned()))?;
 				match resolution {
-					UrlAnswer::Backed { path, .. } => Location::Disk(path.clone()),
+					UrlAnswer::Backed { path, .. } | UrlAnswer::Mirror(path) => {
+						Location::Disk(path.clone())
+					},
 					UrlAnswer::Refused(error) => return Err(EditError::apply(error.clone())),
 				}
 			},
@@ -122,7 +127,7 @@ impl PathPolicy {
 	}
 
 	/// [`Self::url_target`] for an already-unwrapped display path.
-	fn url_key<'a>(&self, display: &'a str) -> Option<Cow<'a, str>> {
+	pub(crate) fn url_key<'a>(&self, display: &'a str) -> Option<Cow<'a, str>> {
 		match self.address(display) {
 			Address::Url(url) => Some(url),
 			Address::Path | Address::Refused(_) => None,
@@ -345,26 +350,66 @@ fn physical_path(path: &Path) -> Option<PathBuf> {
 	}
 }
 
-/// Where a write to `path` lands, symlinks followed, also ones whose
+/// Where a write to `path` lands, symlinks followed as the kernel follows them
+/// (a `..` after a link leaves the link's destination), also ones whose
 /// destination does not exist yet. `None` when it cannot be told (a link loop,
 /// an unreadable entry).
 pub(crate) fn write_destination(path: &Path) -> Option<PathBuf> {
 	// As many links as Linux follows in one lookup.
 	const MAX_LINKS: usize = 40;
-	let mut path = Cow::Borrowed(path);
-	for _ in 0..MAX_LINKS {
-		if let Some(real) = physical_path(&path) {
-			return Some(real);
-		}
-		let link = path
-			.ancestors()
-			.find(|entry| std::fs::symlink_metadata(entry).is_ok())?;
-		let parent = std::fs::canonicalize(link.parent()?).ok()?;
-		let target = parent.join(std::fs::read_link(link).ok()?);
-		let tail = path.strip_prefix(link).ok()?;
-		path = Cow::Owned(lexical_normalize(&target.join(tail)));
+	if let Some(real) = physical_path(path) {
+		return Some(real);
 	}
-	None
+	// A link on the way dangles: follow the path one component at a time.
+	let names = |path: &Path| -> Vec<OsString> {
+		path
+			.components()
+			.rev()
+			.map(|component| component.as_os_str().to_owned())
+			.collect()
+	};
+	let mut ahead = names(path);
+	let mut reached = PathBuf::new();
+	let mut links = 0;
+	while let Some(name) = ahead.pop() {
+		if name == "." {
+			continue;
+		}
+		if name == ".." {
+			reached.pop();
+			continue;
+		}
+		let entry = reached.join(name);
+		// A root or prefix, first in an absolute path, replaces what was reached.
+		if entry.file_name().is_none() {
+			reached = entry;
+			continue;
+		}
+		match std::fs::symlink_metadata(&entry) {
+			Ok(metadata) if metadata.is_symlink() => {
+				links += 1;
+				if links > MAX_LINKS {
+					return None;
+				}
+				ahead.extend(names(&std::fs::read_link(&entry).ok()?));
+			},
+			Ok(_) => reached = entry,
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => reached = entry,
+			Err(_) => return None,
+		}
+	}
+	// No link is left: this only settles the spelling (letter case, Windows
+	// short names).
+	physical_path(&reached)
+}
+
+/// The entry a removal of `path` removes: the links of its directory followed,
+/// a link it names itself not. `None` as for [`write_destination`].
+pub(crate) fn removal_destination(path: &Path) -> Option<PathBuf> {
+	if !path.is_symlink() {
+		return write_destination(path);
+	}
+	Some(write_destination(path.parent()?)?.join(path.file_name()?))
 }
 
 /// The directories authored paths resolve against.
@@ -381,6 +426,11 @@ impl PathRoots<'_> {
 		let expanded = expand_path(display, self.home_dir);
 		if expanded.chars().all(|c| c == '/') {
 			return self.cwd.to_path_buf();
+		}
+		// `/tmp` names the directory the shell and the other file tools use.
+		#[cfg(windows)]
+		if let Some(temp) = omp_vfs::msys::tmp_alias(expanded.as_bytes()) {
+			return temp;
 		}
 		lexical_absolute(Path::new(&expanded), self.cwd)
 	}
@@ -426,7 +476,7 @@ impl NamedFile {
 fn expand_path(value: &str, home: &Path) -> String {
 	// Native Windows paths are preserved, but the TypeScript-only WSL and
 	// `normalizeWindowsDriveAliasPath` environment probes are intentionally
-	// omitted.
+	// omitted; only its `/tmp` alias applies, in `PathRoots::resolve`.
 	let mut value = value.to_owned();
 	if value.starts_with(':') {
 		let rest = &value[1..];
@@ -1301,6 +1351,17 @@ mod tests {
 		assert_eq!(
 			strip_windows_verbatim_path(PathBuf::from(r"C:\proj\a.ts")),
 			PathBuf::from(r"C:\proj\a.ts")
+		);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn resolves_tmp_under_the_temp_dir() {
+		let tmp = tempfile::tempdir().unwrap();
+		let p = policy(tmp.path());
+		let resolved = p.resolve("/tmp/a.txt", &HashMap::new()).unwrap();
+		assert!(
+			matches!(&resolved.location, Location::Disk(path) if *path == std::env::temp_dir().join("a.txt"))
 		);
 	}
 

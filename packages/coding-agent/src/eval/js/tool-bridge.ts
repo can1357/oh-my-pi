@@ -8,6 +8,7 @@ import { type ImageContent, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
+import type { ToolCallOrigin } from "../../tools/context";
 import { committedTodoPhases } from "../../tools/todo";
 import { parseMCPProgress } from "../../tools/mcp-progress";
 import { ToolError } from "../../tools/tool-errors";
@@ -52,6 +53,8 @@ export type { JsStatusEvent } from "./shared/types";
 export interface ToolBridgeOptions {
 	session: ToolSession;
 	parentToolCallId?: string;
+	/** Where the calls the cell makes come from. */
+	origin?: ToolCallOrigin;
 	signal?: AbortSignal;
 	/** The cell's `timeout` in ms, the budget of a prelude call that sets none (`EvalPreludeContext.cellTimeoutMs`). */
 	cellTimeoutMs?: number;
@@ -283,6 +286,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 		const request = parsePreludeRequest(args);
 		const toolCallId = `prelude-${request.name}-${crypto.randomUUID()}`;
 		const info = describePreludeCall(options.session, request.name, request.parameters, options.cellTimeoutMs);
+		const context = options.session.getToolContext?.();
 		try {
 			// Browser/computer operations own their deadlines. Charging their host
 			// wait to Eval as well can kill its kernel during a first-use browser
@@ -296,7 +300,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 						parentToolCallId: options.parentToolCallId,
 						signal,
 						cellTimeoutMs: options.cellTimeoutMs,
-						context: options.session.getToolContext?.(),
+						context: context && { ...context, origin: options.origin },
 						syncFileChanges: options.touchLog?.sync,
 						print: options.onText,
 					}),
@@ -437,7 +441,12 @@ async function runSessionTool(
 					validatedArgs,
 					options.signal,
 					onUpdate,
-					context && { ...context, programmatic: true, parentToolCallId: options.parentToolCallId },
+					context && {
+						...context,
+						programmatic: true,
+						parentToolCallId: options.parentToolCallId,
+						origin: options.origin,
+					},
 				);
 			} finally {
 				settled = true;

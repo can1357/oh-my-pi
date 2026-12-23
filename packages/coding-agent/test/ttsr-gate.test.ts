@@ -239,6 +239,13 @@ describe("a gate rule on the file an edit's missing path is recovered to", () =>
 		expect(result).toContain("`src/guarded.ts`");
 	});
 
+	it.each(recovering)("[gate-80] matches an astCondition on it in %s mode in its language", async mode => {
+		const rule = { astCondition: ["2"] };
+
+		expect(await runEdit(mode, contentJudge("a = 2").judge, { rule })).toContain("frozen guidance");
+		expect(await guarded()).toBe(BEFORE);
+	});
+
 	it.each(recovering)(
 		"[gate-41] judges it in %s mode when an earlier call of the batch removes the named file",
 		async mode => {

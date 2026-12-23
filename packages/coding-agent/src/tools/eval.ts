@@ -1,8 +1,9 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, ToolExample } from "@oh-my-pi/pi-ai";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { formatBackgroundNotice, formatExitCodeNotice, formatTimeoutClampNotice } from "./details/bash";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { nestedCallOrigin, type ToolCallOrigin } from "./context";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
@@ -96,7 +97,7 @@ function describeLanguageField(langs: readonly EvalLanguageToken[]): string {
 
 const evalCellCommonFields = {
 	code: type("string").describe("Code or standalone % command."),
-	"title?": type("string").describe("Short transcript label."),
+	"title?": type("string"),
 	"timeout?": evalTimeoutSchema(),
 	"reset?": type("boolean").describe("Wipe only this kernel."),
 };
@@ -164,6 +165,8 @@ export function getEvalToolDescription(options: EvalToolDescriptionOptions = {})
 /** The single cell an eval call runs, resolved against its backend. */
 interface ResolvedEvalCell extends PreparedEvalSource {
 	toolCallId: string;
+	/** Where the calls the cell makes come from. */
+	origin: ToolCallOrigin;
 	title?: string;
 	displayCode: string;
 	/** The cell selects an environment (`%environment` etc.), committed only after success. */
@@ -301,18 +304,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		};
 	}
 
-	/** Only syntax not obvious from the field schema; filtered by enabled language. */
-	static readonly #examples: readonly ToolExample<typeof evalSchema.infer>[] = [
-		{
-			caption: "Load a script with spaces without echoing its source",
-			call: { language: "py", code: '%load "scripts/my setup.py"' },
-		},
-	];
-	get examples(): readonly ToolExample<typeof evalSchema.infer>[] {
-		const langs = new Set(this.#enabledLanguages());
-		return EvalTool.#examples.filter(ex => "call" in ex && langs.has(ex.call.language));
-	}
-
 	/** Session-scoped schema advertising only the enabled runtimes and the configured timeout ceiling. */
 	get parameters(): typeof evalSchema {
 		const langs = this.#enabledLanguages();
@@ -424,6 +415,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const sessionAbortController = new AbortController();
 		const cell: ResolvedEvalCell = {
 			toolCallId,
+			origin: nestedCallOrigin(ctx, toolCallId),
 			title: params.title,
 			...source,
 			displayCode: params.code,
@@ -663,6 +655,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					cwd: session.cwd,
 					sessionId: session.getEvalSessionId?.() ?? defaultEvalSessionId(session),
 					parentToolCallId: cell.toolCallId,
+					origin: cell.origin,
 					sessionFile: session.getSessionFile?.() ?? undefined,
 					kernelOwnerId: session.getEvalKernelOwnerId?.() ?? undefined,
 					signal: AbortSignal.any(signals),

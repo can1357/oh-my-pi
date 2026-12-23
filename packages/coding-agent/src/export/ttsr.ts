@@ -13,7 +13,7 @@
  */
 import * as path from "node:path";
 import type { Judge, JudgeOptions, NoulQuestion } from "@oh-my-pi/pi-ai";
-import { AstMatchStrictness, astMatch, truncateToTokens } from "@oh-my-pi/pi-natives";
+import { AstMatchStrictness, astMatch, truncateToTokens, wasmGrammarFor } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { countCapturingGroups, type LinearRegExp, type RegexStream } from "@oh-my-pi/pi-utils/regex";
 import { compileRuleCondition, type Rule } from "../capability/rule";
@@ -36,8 +36,12 @@ export interface TtsrMatchContext {
 	toolName?: string;
 	/** Candidate file paths associated with the current stream chunk. */
 	filePaths?: string[];
+	/** Paths whose first extension names the content's language, when they are not `filePaths`. */
+	languagePaths?: string[];
 	/** Stable key to isolate buffering (for example a tool call ID). */
 	streamKey?: string;
+	/** The call also writes text to these files that the matched content does not hold. */
+	partial?: boolean;
 }
 
 /** Options for {@link TtsrManager.checkDelta} and {@link TtsrManager.checkSnapshot}. */
@@ -76,7 +80,8 @@ export interface JudgedCandidate {
 export type GateCandidate = (JudgedCandidate | { rule: Rule; command: string }) & {
 	/**
 	 * Set while only the rule's `astCondition` can tell whether it covers the call. Never rejects, but
-	 * can take minutes to settle when the language's grammar is downloaded first.
+	 * can take minutes to settle when the language's grammar is downloaded first. True as well when that
+	 * grammar cannot be installed or loaded: the rule may cover the call, so it is not dropped.
 	 */
 	astMatch?: Promise<boolean>;
 };
@@ -973,9 +978,9 @@ export class TtsrManager {
 		return buffer;
 	}
 
-	/** Derive an ast-grep language alias from candidate paths (bare extension, e.g. "ts"), if any. */
-	#deriveLang(filePaths: string[] | undefined): string | undefined {
-		for (const filePath of filePaths ?? []) {
+	/** Derive an ast-grep language alias from the context's paths (bare extension, e.g. "ts"), if any. */
+	#deriveLang({ filePaths, languagePaths = filePaths }: TtsrMatchContext): string | undefined {
+		for (const filePath of languagePaths ?? []) {
 			const ext = path.extname(normalizeRulePath(filePath));
 			if (ext.length > 1) {
 				return ext.slice(1).toLowerCase();
@@ -998,7 +1003,7 @@ export class TtsrManager {
 			return [];
 		}
 
-		const lang = this.#deriveLang(context.filePaths);
+		const lang = this.#deriveLang(context);
 		if (!lang) {
 			return [];
 		}
@@ -1043,7 +1048,18 @@ export class TtsrManager {
 		return matches;
 	}
 
-	async #astConditionsMatch(patterns: string[], source: string, lang: string): Promise<boolean> {
+	/**
+	 * Whether any of `patterns` matches `source`. `withoutGrammar` is the answer when the on-demand
+	 * grammar of `lang` cannot be installed or loaded; an unsupported language never matches. A
+	 * `partial` source always matches otherwise, since the rest of the text may.
+	 */
+	async #astConditionsMatch(
+		patterns: string[],
+		source: string,
+		lang: string,
+		withoutGrammar = false,
+		partial = false,
+	): Promise<boolean> {
 		try {
 			await ensureGrammar({ lang });
 			const result = await astMatch({
@@ -1053,14 +1069,15 @@ export class TtsrManager {
 				strictness: AstMatchStrictness.Smart,
 				limit: 1,
 			});
-			return result.totalMatches > 0;
+			return partial || result.totalMatches > 0;
 		} catch (error) {
-			logger.warn("TTSR ast match failed, treating as no match", {
+			const matched = withoutGrammar && wasmGrammarFor({ lang }) !== null;
+			logger.warn(`TTSR ast match failed, treating as ${matched ? "a possible" : "no"} match`, {
 				patterns,
 				lang,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			return false;
+			return matched;
 		}
 	}
 
@@ -1157,9 +1174,13 @@ export class TtsrManager {
 		return candidates;
 	}
 
-	/** Whether `content` passes the entry's prefilter; a promise when only its `astCondition` can tell. */
+	/**
+	 * Whether `content` passes the entry's prefilter; a promise when only its `astCondition` can tell.
+	 * A gate rule also passes when the grammar its `astCondition` needs is unavailable, or when the call
+	 * writes text there that `content` does not hold.
+	 */
 	#passesPrefilter(entry: TtsrEntry, content: string, context: TtsrMatchContext): boolean | Promise<boolean> {
-		if (entry.conditions.length === 0 && entry.astConditions.length === 0) {
+		if (entry.conditions.length === 0 ? entry.astConditions.length === 0 : context.partial) {
 			return true;
 		}
 		if (
@@ -1170,9 +1191,9 @@ export class TtsrManager {
 		) {
 			return true;
 		}
-		const lang = context.source === "tool" ? this.#deriveLang(context.filePaths) : undefined;
+		const lang = context.source === "tool" ? this.#deriveLang(context) : undefined;
 		if (lang === undefined || entry.astConditions.length === 0) return false;
-		return this.#astConditionsMatch(entry.astConditions, content, lang);
+		return this.#astConditionsMatch(entry.astConditions, content, lang, entry.gate, context.partial);
 	}
 
 	/**

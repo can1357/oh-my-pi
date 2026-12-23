@@ -1626,6 +1626,8 @@ export class SessionTools {
 					const approvedCtx: AgentToolContext | undefined = ctx && {
 						...ctx,
 						acpApprovedArgs: structuredCloneJSON(args),
+						// The call making this one may have been prompted for; this one was not yet.
+						acpPrompted: false,
 					};
 					const command =
 						target.name === "bash" && args && typeof args === "object" && !Array.isArray(args)

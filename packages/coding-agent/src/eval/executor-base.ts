@@ -8,6 +8,7 @@ import {
 } from "../tools/streaming-output";
 import { statusEventKey } from "../tools/details/eval";
 import type { ToolSession } from "../tools";
+import type { ToolCallOrigin } from "../tools/context";
 import { ToolAbortError } from "../tools/tool-errors";
 import {
 	resolveOutputMaxColumns,
@@ -92,6 +93,8 @@ export interface KernelExecutorBaseOptions {
 	touchLog?: CellTouchLog;
 	toolSession?: ToolSession;
 	parentToolCallId?: string;
+	/** Where the calls the cell makes come from. */
+	origin?: ToolCallOrigin;
 	bridgeSessionId?: string;
 	allocateArtifact?: ArtifactAllocator;
 	/** Set by the kernel session registry; true when this cell is the first on a replacement for a dead kernel. */
@@ -196,6 +199,7 @@ export interface GenericKernel<TEnv> {
 		cancelled: boolean;
 		timedOut: boolean;
 		kernelKilled?: boolean;
+		requestWritten?: boolean;
 		stdinRequested?: boolean;
 	}>;
 }
@@ -621,6 +625,7 @@ export async function executeWithKernelBase<
 			? registerPyToolBridge(options.bridgeSessionId, runId, {
 					toolSession: options.toolSession,
 					parentToolCallId: options.parentToolCallId,
+					origin: options.origin,
 					signal: options.signal,
 					cellTimeoutMs: executionTimeoutMs ?? options.idleTimeoutMs ?? 0,
 					shieldedSignal: abortShield.signal,
@@ -661,7 +666,9 @@ export async function executeWithKernelBase<
 					? undefined
 					: abortShield.abortRequested
 						? "interrupted; kernel killed, state gone"
-						: "kernel died mid-cell; completion uncertain, not replayed";
+						: result.requestWritten === false
+							? "kernel died before cell ran; state gone"
+							: "kernel died mid-cell; completion uncertain, not replayed";
 			return kernelResultFromDump(await sink.dump(annotation), displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,

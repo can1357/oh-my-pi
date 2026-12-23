@@ -21,6 +21,7 @@ import {
 } from "../../subprocess/worker-client";
 import { registerOnBoard } from "../../daemon/client";
 import type { ToolSession } from "../../tools";
+import type { ToolCallOrigin } from "../../tools/context";
 import { ToolAbortError } from "../../tools/tool-errors";
 import { ToolError } from "../../tools/tool-errors";
 import { safeSend as safeSendIpc } from "../../utils/ipc";
@@ -67,6 +68,8 @@ export { rewriteImports, wrapCode } from "./shared/rewrite-imports";
 export interface VmRunState {
 	signal?: AbortSignal;
 	parentToolCallId?: string;
+	/** Where the calls the cell makes come from. */
+	origin?: ToolCallOrigin;
 	onText?: (chunk: string) => void;
 	onDisplay?: (output: EvalDisplayOutput) => void;
 	/** Each file the run's `sh()` and `write()` calls change. */
@@ -273,6 +276,7 @@ export async function invokeJsTool(
 		sessionKey: string;
 		session: ToolSession;
 		parentToolCallId?: string;
+		origin?: ToolCallOrigin;
 		signal?: AbortSignal;
 	},
 ): Promise<EvalToolInvokeResult | { ok: true; tools: EvalToolDescriptor[]; missing: string[] }> {
@@ -284,7 +288,11 @@ export async function invokeJsTool(
 	let envelope: unknown;
 	const pending: PendingRun = {
 		runId,
-		runState: { signal: options.signal, parentToolCallId: options.parentToolCallId },
+		runState: {
+			signal: options.signal,
+			parentToolCallId: options.parentToolCallId,
+			origin: options.origin,
+		},
 		toolSession: options.session,
 		resolve,
 		reject,
@@ -817,6 +825,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 		const value = await callSessionTool(msg.name, msg.args, {
 			session: pending.toolSession,
 			parentToolCallId: pending.runState.parentToolCallId,
+			origin: pending.runState.origin,
 			signal: ctrl.signal,
 			cellTimeoutMs: pending.cellTimeoutMs,
 			onText: pending.runState.onText,

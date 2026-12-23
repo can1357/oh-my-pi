@@ -1499,6 +1499,39 @@ it("ordinary edit calls still bypass ACP permission after rejecting edit moves f
 	expect(editTool.executeCalls).toBe(1);
 });
 
+it("guards an edit a remembered answer allows, though the user just approved the bash call that makes it", async () => {
+	const requests: Array<string | undefined> = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission({ toolName }) {
+			requests.push(toolName);
+			return selected(toolName === "edit" ? "allow_always" : "allow_once");
+		},
+	};
+	const toolSession = evalToolSession(bridge);
+	const { runner, settings } = await gate(
+		[new EditTool(toolSession) as AgentTool, new BashTool(toolSession) as AgentTool],
+		bridge,
+		{ "edit.mode": "apply_patch" },
+		{ extensionRunner: true },
+	);
+	// The harm guard judges only the calls the user did not just approve; this one refuses all of those.
+	runner.setToolGuard({ check: async call => (call.prompted ? undefined : `unprompted ${call.tool.name}`) });
+	await Bun.write(tempDir.join("first.txt"), "first\n");
+	await Bun.write(tempDir.join("second.txt"), "second\n");
+	const deletion = (file: string) => `*** Begin Patch\n*** Delete File: ${file}\n*** End Patch`;
+	const ctx = testToolContext(settings);
+
+	await run("edit", { input: deletion("first.txt") }, { ctx });
+	expect(await Bun.file(tempDir.join("first.txt")).exists()).toBe(false);
+	await expect(
+		run("bash", { command: `apply_patch <<'EOF'\n${deletion("second.txt")}\nEOF` }, { ctx }),
+	).rejects.toThrow("unprompted edit");
+
+	expect(requests).toEqual(["edit", "bash"]);
+	expect(await Bun.file(tempDir.join("second.txt")).exists()).toBe(true);
+});
+
 it("apply_patch custom-wire delete requests ACP permission through agent dispatch", async () => {
 	const bridge = makeBridge();
 	const input = `*** Begin Patch\n*** Delete File: ${GONE}\n*** End Patch`;
