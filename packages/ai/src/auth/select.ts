@@ -1,4 +1,4 @@
-import { logger } from "@oh-my-pi/pi-utils";
+import { isSqliteBusyError, logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getOAuthApiKey, getOAuthProvider } from "../registry/oauth";
 import type { Provider } from "../types";
@@ -932,7 +932,7 @@ export class CredentialSelector {
 		// classified auth failures and keep resolving to undefined.
 		let transientRefreshFailure: unknown;
 		const recordTransientRefreshFailure = (error: unknown): void => {
-			if (AIError.retriable(AIError.classify(error))) transientRefreshFailure = error;
+			if (isSqliteBusyError(error) || AIError.retriable(AIError.classify(error))) transientRefreshFailure = error;
 		};
 
 		// Ranking awaits usage reads before preflight rebinds `selection.index`.
@@ -1135,7 +1135,7 @@ export class CredentialSelector {
 						}
 					} else if (!isAbandonedRefresh(error)) {
 						recordTransientRefreshFailure(error);
-						this.#blockFailedRefresh(provider, providerKey, credentialId);
+						this.#blockFailedRefresh(provider, providerKey, credentialId, error);
 					}
 					preflightFailures.add(candidate);
 				}
@@ -1277,8 +1277,14 @@ export class CredentialSelector {
 	}
 
 	/** Back off the row that failed, even if the pool changed while refresh was in flight. */
-	#blockFailedRefresh(provider: Provider, providerKey: string, credentialId: number | undefined): void {
-		if (credentialId === undefined) return;
+	#blockFailedRefresh(
+		provider: Provider,
+		providerKey: string,
+		credentialId: number | undefined,
+		error: unknown,
+	): void {
+		// A locked local store says nothing about the account, and every process shares the block.
+		if (credentialId === undefined || isSqliteBusyError(error)) return;
 		const index = this.#deps.pool.entries(provider).findIndex(entry => entry.id === credentialId);
 		if (index === -1) return;
 		this.#deps.blocks.mark(
@@ -1476,7 +1482,7 @@ export class CredentialSelector {
 				}
 			} else if (!isAbandonedRefresh(error)) {
 				usageOptions.onTransientRefreshFailure?.(error);
-				this.#blockFailedRefresh(provider, providerKey, credentialId);
+				this.#blockFailedRefresh(provider, providerKey, credentialId, error);
 			}
 		}
 
