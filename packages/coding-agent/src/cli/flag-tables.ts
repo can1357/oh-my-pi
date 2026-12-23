@@ -62,6 +62,8 @@ const STRING_FIELDS = {
 	/** Open the session carrying this id (a lowercase UUID), or start one under it instead of a minted id. */
 	"--session-id": "sessionId",
 	"--export": "export",
+	/** Hidden: JSON argv array of the launcher wrapping omp, placed before omp in the OSC 7577 resume report. */
+	"--resume-prefix": "resumePrefix",
 	"--output-schema": "outputSchema",
 } as const;
 

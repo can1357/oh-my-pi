@@ -357,11 +357,19 @@ export function wrap(text: string, width: number): string[] {
  */
 export function wrapChars(text: string, width: number): string[] {
 	if (width <= 0) return [];
+	if (text === "") return [""];
 	const rows: string[] = [];
+	const cells = width >>> 0; // Match the native slicer's unsigned column count.
 	for (const line of text.split("\n")) {
-		const lineWidth = visibleWidth(line);
+		const narrow = narrowWidth(line);
+		const lineWidth = narrow ?? nativeVisibleWidth(line, TAB_WIDTH);
 		if (lineWidth === 0) {
 			rows.push(line);
+			continue;
+		}
+		// Only unstyled narrow text has one cell per code unit. Slice it without rescanning the line for each row.
+		if (narrow === line.length && cells > 0) {
+			for (let column = 0; column < line.length; column += cells) rows.push(line.slice(column, column + cells));
 			continue;
 		}
 		for (let column = 0; column < lineWidth;) {

@@ -102,6 +102,7 @@ import type { LspIdentitySplit } from "./mux/protocol";
 import { type LspParams, type LspToolDetails } from "../tools/details/lsp";
 import {
 	applyCodeAction,
+	codeActionDiagnostics,
 	dedupeWorkspaceSymbols,
 	extractHoverText,
 	filterWorkspaceSymbols,
@@ -1797,8 +1798,12 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							diagnostics = client.diagnostics.get(uri)?.diagnostics ?? [];
 						}
 					}
+					const contextDiagnostics = codeActionDiagnostics(
+						diagnostics,
+						line === undefined && !symbol ? undefined : symbol ? position : { line: position.line },
+					);
 					const requestActions = async (only: string[] | undefined) => {
-						const context: CodeActionContext = { diagnostics, only, triggerKind: 1 };
+						const context: CodeActionContext = { diagnostics: contextDiagnostics, only, triggerKind: 1 };
 						return (await sendRequest(
 							client,
 							"textDocument/codeAction",
