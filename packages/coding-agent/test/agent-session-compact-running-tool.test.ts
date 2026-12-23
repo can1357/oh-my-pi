@@ -1,4 +1,8 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+import * as maintenanceModule from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { assistantMessage, type SessionOptions, sonnet, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
@@ -97,32 +101,105 @@ it("keeps the interrupted tool's result in the old session on /new and on a sess
 	expect(switched.sessionManager.getSessionFile()).toBe(target.getSessionFile());
 });
 
-// Failure mode: saves still queued when /compact commits land after the compaction entry: the live context lacks those
-// messages, and a resumed session replays them after the summary.
-it("lands the saves still queued at /compact before the compaction entry", async () => {
+/**
+ * An idle on-disk session after one turn; a `session_before_compact` hook supplies every compaction summary and first
+ * runs `hooks.beforeSummary`. `experimental` turns on experimental context management with the tools it requires.
+ */
+async function compactableSession({ experimental = false } = {}) {
 	const sessionManager = SessionManager.create(h.dir.path(), h.dir.join("sessions"));
+	const hooks: { beforeSummary?: () => void } = {};
+	let summaries = 0;
 	const extensionRunner = await h.extensions(pi => {
-		pi.on("session_before_compact", async event => ({
-			compaction: {
-				summary: "compacted",
-				shortSummary: undefined,
-				firstKeptEntryId: event.preparation.firstKeptEntryId,
-				tokensBefore: event.preparation.tokensBefore,
-				details: {},
-			},
-		}));
+		pi.on("session_before_compact", async event => {
+			hooks.beforeSummary?.();
+			summaries++;
+			return {
+				compaction: {
+					summary: "compacted",
+					shortSummary: undefined,
+					firstKeptEntryId: event.preparation.firstKeptEntryId,
+					tokensBefore: event.preparation.tokensBefore,
+					details: {},
+				},
+			};
+		});
 	}, sessionManager);
+	const tools = experimental ? ["context_notes", "new_context", "read", "grep"].map(name => stubTool(name)) : [];
 	const { session } = h.create({
-		settings: { "compaction.keepRecentTokens": 1, "compaction.autoContinue": false },
+		settings: {
+			"compaction.keepRecentTokens": 1,
+			"compaction.autoContinue": false,
+			"compaction.experimentalContextManagement": experimental,
+		},
+		tools,
+		toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 		sessionManager,
 		extensionRunner,
 	});
 	await session.prompt("first request");
-	// Saves run one after another, so most of a burst is still queued when compaction starts in the same job.
+	return { session, sessionManager, hooks, summaries: () => summaries };
+}
+
+/** Emits 50 replies in one job: saves run one after another, so most are still queued when the next step starts. */
+function emitBurst(session: AgentSession): void {
 	for (let row = 1; row <= 50; row++) {
 		const message = assistantMessage(sonnet(), [{ type: "text", text: `burst row ${row}` }]);
 		session.agent.emitExternalEvent({ type: "message_end", message });
 	}
+}
+
+/** Runs `cancel` inside the save of the burst's last row, after that row is in the session. */
+function cancelOnLastRowSave(sessionManager: SessionManager, cancel: () => void): void {
+	const appendMessage = sessionManager.appendMessage.bind(sessionManager);
+	vi.spyOn(sessionManager, "appendMessage").mockImplementation(message => {
+		const id = appendMessage(message);
+		if ("content" in message && JSON.stringify(message.content).includes("burst row 50")) cancel();
+		return id;
+	});
+}
+
+/**
+ * Counts the queued-save landings that sessions created after this call start and finish. The session keeps its
+ * landing private, so this wraps the one in the host it hands to `SessionMaintenance`.
+ */
+function watchLandings(): { started: number; finished: number } {
+	const landings = { started: 0, finished: 0 };
+	const RealMaintenance = maintenanceModule.SessionMaintenance;
+	// bun:test types the implementation of a spied class as `never`, hence the cast below.
+	vi.spyOn(maintenanceModule, "SessionMaintenance").mockImplementation(function (
+		host: maintenanceModule.SessionMaintenanceHost,
+	) {
+		return new RealMaintenance({
+			...host,
+			landQueuedMessageSaves: async () => {
+				landings.started++;
+				await host.landQueuedMessageSaves();
+				landings.finished++;
+			},
+		});
+	} as never);
+	return landings;
+}
+
+/** The branch positions of the burst's last row and of the compaction entry, -1 when absent. */
+function lastRowAndCompaction(sessionManager: SessionManager): { lastRow: number; compaction: number } {
+	const branch = sessionManager.getBranch();
+	return {
+		lastRow: branch.findIndex(
+			entry =>
+				entry.type === "message" &&
+				"content" in entry.message &&
+				JSON.stringify(entry.message.content).includes("burst row 50"),
+		),
+		compaction: branch.findIndex(entry => entry.type === "compaction"),
+	};
+}
+
+// Failure mode: saves still queued when /compact commits land after the compaction entry: the live context lacks those
+// messages, and a resumed session replays them after the summary.
+it("lands the saves still queued at /compact before the compaction entry", async () => {
+	const { session, sessionManager } = await compactableSession();
+	emitBurst(session);
 	await session.compact();
 	await session.settleInFlightMessagePersistence();
 	await sessionManager.flush();
@@ -146,6 +223,108 @@ it("lands the saves still queued at /compact before the compaction entry", async
 	} finally {
 		await resumed.close();
 	}
+});
+
+// Failure mode: a cancel that lands while /compact waits for the queued saves still appended the compaction entry,
+// rebuilt the live context and reported success.
+it("leaves no compaction when /compact is cancelled while it lands the queued saves", async () => {
+	const landings = watchLandings();
+	const { session, sessionManager, summaries } = await compactableSession();
+	const liveBefore = [...session.agent.state.messages];
+	const controller = new AbortController();
+	let summariesAtCancel = 0;
+	let landingsAtCancel: typeof landings | undefined;
+	cancelOnLastRowSave(sessionManager, () => {
+		summariesAtCancel = summaries();
+		landingsAtCancel = { ...landings };
+		controller.abort();
+	});
+	const completed = vi.fn();
+	emitBurst(session);
+	const outcome = await session.compact(undefined, { signal: controller.signal, onComplete: completed }).then(
+		() => "completed",
+		(error: unknown) => error,
+	);
+
+	// The cancel came after the hook had produced the summary, while the compaction's only landing still waited for the
+	// saves. A cancel before that landing is caught by the checks whichever side of them the landing sits on.
+	expect(summariesAtCancel).toBe(1);
+	expect(landingsAtCancel).toEqual({ started: 1, finished: 0 });
+	expect(landings).toEqual({ started: 1, finished: 1 });
+	expect(outcome).toBeInstanceOf(CompactionCancelledError);
+	expect(completed).not.toHaveBeenCalled();
+	expect(sessionManager.getEntries().filter(entry => entry.type === "compaction")).toEqual([]);
+	// Not rebuilt: the live context still starts with the turn it had and holds no compaction summary.
+	expect(session.agent.state.messages.slice(0, liveBefore.length)).toEqual(liveBefore);
+	expect(session.agent.state.messages.filter(message => message.role === "compactionSummary")).toEqual([]);
+});
+
+// Failure mode: a cancel that lands while automatic compaction waits for the queued saves still appended the
+// compaction entry, rebuilt the live context and reported a result.
+it("leaves no compaction when automatic compaction is cancelled while it lands the queued saves", async () => {
+	const landings = watchLandings();
+	const { session, sessionManager, hooks } = await compactableSession();
+	const liveBefore = [...session.agent.state.messages];
+	const ends: AgentSessionEvent[] = [];
+	session.subscribe(event => {
+		if (event.type === "auto_compaction_end") ends.push(event);
+	});
+	let landingsAtCancel: typeof landings | undefined;
+	cancelOnLastRowSave(sessionManager, () => {
+		landingsAtCancel = { ...landings };
+		session.abortCompaction();
+	});
+	// Automatic compaction stays connected; a burst drawn while its hook answers is still queued when it commits.
+	hooks.beforeSummary = () => emitBurst(session);
+	await session.runIdleCompaction({ methods: ["soft"] });
+
+	expect(landingsAtCancel).toEqual({ started: 1, finished: 0 });
+	expect(landings).toEqual({ started: 1, finished: 1 });
+	expect(ends).toEqual([expect.objectContaining({ aborted: true, result: undefined })]);
+	expect(sessionManager.getEntries().filter(entry => entry.type === "compaction")).toEqual([]);
+	expect(session.agent.state.messages.slice(0, liveBefore.length)).toEqual(liveBefore);
+	expect(session.agent.state.messages.filter(message => message.role === "compactionSummary")).toEqual([]);
+});
+
+// Failure mode: in experimental context mode, a save still queued when /compact started landed after the leaf the
+// rollover was prepared from and read as a branch rewrite, so /compact reported a cancel nobody had asked for.
+it("rolls the context over when /compact starts with saves still queued in experimental context mode", async () => {
+	const { session, sessionManager } = await compactableSession({ experimental: true });
+	emitBurst(session);
+	const outcome = await session.compact().then(
+		result => result,
+		(error: unknown) => error,
+	);
+
+	expect(outcome).not.toBeInstanceOf(CompactionCancelledError);
+	expect(outcome).toMatchObject({ details: { kind: "experimental-context-rollover" } });
+
+	const { lastRow, compaction } = lastRowAndCompaction(sessionManager);
+	expect(lastRow).toBeGreaterThanOrEqual(0);
+	expect(compaction).toBeGreaterThan(lastRow);
+});
+
+// Failure mode: the same queued saves made the automatic experimental rollover skip itself.
+it("rolls the context over when automatic compaction starts with saves still queued in experimental context mode", async () => {
+	const { session, sessionManager } = await compactableSession({ experimental: true });
+	const ends: AgentSessionEvent[] = [];
+	session.subscribe(event => {
+		if (event.type === "auto_compaction_end") ends.push(event);
+	});
+	emitBurst(session);
+	await session.runIdleCompaction();
+
+	expect(ends).toEqual([
+		expect.objectContaining({
+			aborted: false,
+			result: expect.objectContaining({
+				details: expect.objectContaining({ kind: "experimental-context-rollover" }),
+			}),
+		}),
+	]);
+	const { lastRow, compaction } = lastRowAndCompaction(sessionManager);
+	expect(lastRow).toBeGreaterThanOrEqual(0);
+	expect(compaction).toBeGreaterThan(lastRow);
 });
 
 /**

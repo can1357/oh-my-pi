@@ -1864,6 +1864,10 @@ export class SessionMaintenance {
 				if (!smolResult) {
 					throw new ManualCompactionNoOpError("Nothing to compact with smolscan (fewer than 2 turns)");
 				}
+				await this.#host.landQueuedMessageSaves();
+				if (compactionSignal.aborted) {
+					throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
+				}
 				markCommitted();
 				await this.#commitCompactionEntry({
 					summary: smolResult.summary,
@@ -2145,6 +2149,7 @@ export class SessionMaintenance {
 			}
 
 			const commit = async (activeMessages?: AgentMessage[]): Promise<void> => {
+				await this.#host.landQueuedMessageSaves();
 				if (compactionSignal.aborted) {
 					throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
 				}
@@ -2335,6 +2340,8 @@ export class SessionMaintenance {
 		signal: AbortSignal,
 		onCommitted: () => void,
 	): Promise<CompactionResult> {
+		// A save still queued would land after the source leaf captured below and read as a branch rewrite.
+		await this.#host.landQueuedMessageSaves();
 		const entries = this.#host.sessionManager.getModelBranch();
 		const settings = this.#compactionSettings;
 		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
@@ -2375,6 +2382,7 @@ export class SessionMaintenance {
 		}
 		throwIfSuperseded();
 		const prepared = await this.#prepareCompactionFromHooks(preparation, hookCompaction, signal);
+		await this.#host.landQueuedMessageSaves();
 		throwIfSuperseded();
 		const result =
 			prepared.kind === "fromHook"
@@ -2435,6 +2443,8 @@ export class SessionMaintenance {
 			idleTrigger?: IdleCompactionTrigger;
 		},
 	): Promise<CompactionCheckResult> {
+		// A save still queued would land after the source leaf captured below and read as a branch rewrite.
+		await this.#host.landQueuedMessageSaves();
 		const model = this.#model;
 		if (!model || this.isCompacting) return COMPACTION_CHECK_NONE;
 		const settings = this.#compactionSettings;
@@ -2517,6 +2527,7 @@ export class SessionMaintenance {
 			}
 
 			const prepared = await this.#prepareCompactionFromHooks(preparation, hookCompaction, controller.signal);
+			await this.#host.landQueuedMessageSaves();
 			const branchRewritten = this.#branchRewrittenSince(sourceLeafId);
 			if (
 				controller.signal.aborted ||
@@ -3330,6 +3341,10 @@ export class SessionMaintenance {
 	 * rebuild the display context, swap live agent messages, re-anchor stats,
 	 * reset plan/advisor/todo runtime state derived from the replaced history,
 	 * reset provider sessions, and emit the `session_compact` extension hook.
+	 *
+	 * Callers land the queued message saves first and run their cancellation and validity checks after that, then
+	 * call this without awaiting anything in between: the append runs before this method's first await, so a cancel
+	 * can never land between the last check and the entry.
 	 */
 	async #commitCompactionEntry(args: {
 		summary: string;
@@ -3346,7 +3361,6 @@ export class SessionMaintenance {
 		advisorResetReason: string;
 		detachExtensionEmit?: boolean;
 	}): Promise<CompactionEntry | undefined> {
-		await this.#host.landQueuedMessageSaves();
 		// Built before the append so `tokensAfter` counts the snapshot appended after the entry: a later
 		// correction of the entry would rewrite the whole session file.
 		const evalStateContext = this.#host.evalStateContextMessage();
@@ -6045,6 +6059,7 @@ export class SessionMaintenance {
 		if ((rebuilt.frames.length === 0 || readsText) && (band === undefined || tokensAfter > band)) return undefined;
 
 		await this.#host.landQueuedMessageSaves();
+		if (signal.aborted) return undefined;
 		const rebuiltEntryId = this.#host.sessionManager.appendCompaction(
 			result.summary,
 			result.shortSummary,
@@ -6912,7 +6927,7 @@ export class SessionMaintenance {
 					fromExtension: false,
 					codexCompaction: armedSpec.codexCompaction,
 					method: armedSpec.method,
-					providerReplayThroughEntryId:
+					providerReplayThroughEntryId: () =>
 						armedSpec.result.providerReplayThroughEntryId ??
 						(armedSpec.result.preserveData?.openaiRemoteCompaction ||
 						(armedSpec.result.preserveData?.anthropicCompaction &&
@@ -7820,7 +7835,8 @@ export class SessionMaintenance {
 		fromExtension: boolean;
 		codexCompaction: CodexCompactionContext | undefined;
 		method: CompactionMethod | undefined;
-		providerReplayThroughEntryId?: string;
+		/** A function is resolved after the queued saves land, for a boundary that reads the branch tail. */
+		providerReplayThroughEntryId?: string | (() => string | undefined);
 		action: "context-full" | "handoff" | "snapcompact" | "remote" | "smolscan";
 		reason: "overflow" | "threshold" | "idle" | "incomplete";
 		willRetry: boolean;
@@ -7839,6 +7855,7 @@ export class SessionMaintenance {
 	}): Promise<CompactionCheckResult> {
 		const { action, reason, willRetry, detachPostCommit, autoCompactionSignal } = args;
 		const emitAuto = this.#autoCompactionEmitter(args.method, args.idleTrigger);
+		await this.#host.landQueuedMessageSaves();
 		if (autoCompactionSignal.aborted) {
 			await emitAuto(
 				{
@@ -7853,6 +7870,10 @@ export class SessionMaintenance {
 			return COMPACTION_CHECK_NONE;
 		}
 
+		const providerReplayThroughEntryId =
+			typeof args.providerReplayThroughEntryId === "function"
+				? args.providerReplayThroughEntryId()
+				: args.providerReplayThroughEntryId;
 		args.onCommitted();
 		const savedCompactionEntry = await this.#commitCompactionEntry({
 			summary: args.summary,
@@ -7868,7 +7889,7 @@ export class SessionMaintenance {
 				reason === "idle"
 					? { trigger: args.idleTrigger ?? "idle-timer", fallbackFrom: args.fallbackFromMethod }
 					: undefined,
-			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
+			providerReplayThroughEntryId,
 			advisorResetReason: "auto-compaction",
 			detachExtensionEmit: detachPostCommit,
 		});
@@ -7880,9 +7901,7 @@ export class SessionMaintenance {
 			tokensBefore: args.tokensBefore,
 			details: args.details,
 			preserveData: stripSnapcompactState(args.preserveData),
-			...(args.providerReplayThroughEntryId
-				? { providerReplayThroughEntryId: args.providerReplayThroughEntryId }
-				: {}),
+			...(providerReplayThroughEntryId ? { providerReplayThroughEntryId } : {}),
 		};
 		// Post-maintenance progress guard — evaluated BEFORE emitting
 		// auto_compaction_end so the TUI rebuild triggered by that event

@@ -97,6 +97,7 @@ describe("async speculative compaction", () => {
 			| "persistTurnMessagesForMidRunCompaction"
 			| "generateHandoffDocument"
 			| "extensionRunner"
+			| "landQueuedMessageSaves"
 		>
 	>;
 
@@ -336,6 +337,32 @@ describe("async speculative compaction", () => {
 			expect(messages.map(message => message.role)).toEqual(["compactionSummary", "assistant", "user", "assistant"]);
 			expect(messages[0]).toMatchObject({ providerPayload: { signature: "snapshot-signature" } });
 			expect(messages.slice(-2)).toEqual(added);
+		}
+	});
+
+	it("keeps the messages still being saved when an Anthropic snapshot with no kept tail applies", async () => {
+		useModel("anthropic", "claude-sonnet-4-6");
+		// Every message since the snapshot is still queued when the apply starts; the commit lands them.
+		const queued = [userMessage("request still being saved"), assistantMessage("reply still being saved", model)];
+		const saved = [...queued];
+		maintenance = createMaintenance({
+			methodOrder: ["remote"],
+			landQueuedMessageSaves: async () => {
+				for (const message of queued.splice(0)) sessionManager.appendMessage(message);
+			},
+		});
+		stubCompact(() => ({
+			firstKeptEntryId: "",
+			preserveData: {
+				anthropicCompaction: { provider: "anthropic", content: "summary 1", signature: "snapshot-signature" },
+			},
+		}));
+		await arm();
+
+		await runThreshold();
+		for (const messages of [agent.state.messages, sessionManager.buildSessionContext().messages]) {
+			expect(messages.map(message => message.role)).toEqual(["compactionSummary", "user", "assistant"]);
+			expect(messages.slice(1)).toEqual(saved);
 		}
 	});
 
