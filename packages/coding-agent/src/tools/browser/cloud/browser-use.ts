@@ -84,6 +84,7 @@ export const browserUseProvider: CloudBrowserProvider = {
 				headers,
 				body: { action: "stop" },
 				timeoutMs: 10_000,
+				session: id,
 			});
 		});
 		return await releaseOnFailure(release, async () => {

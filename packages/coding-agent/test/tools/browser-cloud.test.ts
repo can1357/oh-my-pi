@@ -18,6 +18,7 @@ import {
 	type CloudProfileStore,
 	fileProfileStore,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/common";
+import { displayEndpoint, endpointRedactor } from "@oh-my-pi/pi-coding-agent/tools/browser/cdp-url";
 import { BROWSER_LIVE_VIEW_EVENT_CHANNEL } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/live-view";
 import {
 	acquireBrowser,
@@ -30,11 +31,13 @@ import { selectBrowserKind } from "@oh-my-pi/pi-coding-agent/tools/browser/selec
 import { releaseIdleTabsForOwner, releaseTabsForOwner } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createTestSession, disposeTestSessions } from "../helpers/t-agent-session-7";
 import { chromiumAvailable } from "./chromium-probe";
 
 const API_KEY = "sk-cloud-secret-value";
+/** A Browser Use session id: its CDP URL is `https://<id>.cdp.browser-use.com`, so the id alone drives the browser. */
+const BROWSER_USE_ID = "3f2b8c1e-7a4d-4e9b-9c60-5d1f0a2b7e84";
 const NO_RECORDING = { recordSession: false, logSession: false };
 /** What every Browserbase session is created with. */
 const BROWSERBASE_SESSION = { keepAlive: true, timeout: 3600 };
@@ -516,7 +519,7 @@ describe("cloud browser vendors", () => {
 		expect(result.opened).toBe(false);
 		// Well inside the default 30 s open timeout, whose generic message would hide this one.
 		expect(result.elapsedMs).toBeLessThan(10_000);
-		expect(result.message).toContain("creator");
+		expect(result.message).toContain("still creating the profile");
 		expect(result.message).toContain('"work"');
 	});
 
@@ -600,6 +603,42 @@ describe("cloud browser vendors", () => {
 		expect(message).toContain("HTTP 401");
 		expect(message).toContain("Invalid key");
 		expect(message).not.toContain(API_KEY);
+	});
+
+	it("keeps a Browser Use session's id, which addresses its browser, out of errors and logs", async () => {
+		const host = `${BROWSER_USE_ID}.cdp.browser-use.com`;
+		const release = `PATCH /api/v4/browsers/${BROWSER_USE_ID}`;
+		let refused = false;
+		const vendor = fakeVendor({
+			"POST /api/v4/browsers": { status: 201, body: { id: BROWSER_USE_ID, cdpUrl: `https://${host}` } },
+			[release]: () => {
+				if (refused) return { status: 204 };
+				refused = true;
+				return { status: 503, body: { message: `browser ${BROWSER_USE_ID} is busy` } };
+			},
+		});
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			const session = await open("browser-use", vendor);
+			expect(session.cdpUrl).toBe(`wss://${host}`);
+			const redact = endpointRedactor([session.cdpUrl], { cloud: session });
+			const shown = [
+				displayEndpoint(session.cdpUrl, session),
+				redact(`WebSocket connection to 'wss://${host}/' failed`),
+				redact(`getaddrinfo ENOTFOUND ${host}`),
+			];
+			for (const text of shown) expect(text).not.toContain(BROWSER_USE_ID);
+
+			await session.release();
+			expect(warn).toHaveBeenCalledTimes(1);
+			const logged = JSON.stringify(warn.mock.calls);
+			expect(logged).toContain("HTTP 503");
+			expect(logged).not.toContain(BROWSER_USE_ID);
+			await session.release();
+			expect(vendor.routes()).toEqual(["POST /api/v4/browsers", release, release]);
+		} finally {
+			warn.mockRestore();
+		}
 	});
 
 	it("redacts a key the vendor echoes across the error's display cut, leaving no prefix of it", async () => {
@@ -992,7 +1031,14 @@ const itWithChromium = it.skipIf(!CHROMIUM_AVAILABLE);
 
 describe("browser tool on a cloud browser", () => {
 	let chromium: BrowserHandle | undefined;
-	const VENDOR_ENV = ["STEEL_API_KEY", "STEEL_BASE_URL", "BROWSERBASE_API_KEY", "BROWSERBASE_BASE_URL"];
+	const VENDOR_ENV = [
+		"STEEL_API_KEY",
+		"STEEL_BASE_URL",
+		"BROWSERBASE_API_KEY",
+		"BROWSERBASE_BASE_URL",
+		"BROWSER_USE_API_KEY",
+		"BROWSER_USE_BASE_URL",
+	];
 	const saved = VENDOR_ENV.map(name => [name, process.env[name]] as const);
 	const OTHER_KEY = "sk-cloud-other-account";
 
@@ -1257,7 +1303,8 @@ describe("browser tool on a cloud browser", () => {
 					{ session: tool, toolCallId: "cloud-open" },
 				);
 				const text = opened.content.map(part => ("text" in part ? part.text : "")).join("\n");
-				expect(text).toContain("Steel cloud browser (session sess-1)");
+				expect(text).toMatch(/Steel cloud browser \(session [0-9a-f]{8}\)/);
+				expect(text).not.toContain("sess-1");
 				expect(text).toContain("The user has the Steel live view");
 				expect(text).not.toContain("https://app.steel.dev/sessions/sess-1/live");
 				expect(text).not.toContain(API_KEY);
@@ -1380,7 +1427,7 @@ describe("browser tool on a cloud browser", () => {
 				await parent.invoke({ action: "open", name: "handed", url: "about:blank", timeout: 20 });
 				const reused = await child.invoke({ action: "open", name: "handed", timeout: 20 });
 				const text = reused.content.map(part => ("text" in part ? part.text : "")).join("\n");
-				expect(text).toContain('Reused tab "handed" on Steel cloud browser (session sess-1)');
+				expect(text).toContain('Reused tab "handed" on Steel cloud browser');
 				expect(steel.createdBy).toEqual([parentKey]);
 				expect(steel.released).toEqual([]);
 				await parent.invoke({ action: "close", name: "handed" });
@@ -1417,7 +1464,7 @@ describe("browser tool on a cloud browser", () => {
 				.catch((error: unknown) => error);
 			expect(failure).toBeInstanceOf(ToolError);
 			const message = (failure as Error).message;
-			expect(message).toContain("Steel session sess-1");
+			expect(message).toMatch(/Steel session [0-9a-f]{8}/);
 			expect(message).not.toContain("secret");
 			expect(dialed).toEqual([expect.stringMatching(/secret\/$/)]);
 			expect(steel.released).toEqual(["sess-1"]);
@@ -1449,7 +1496,7 @@ describe("browser tool on a cloud browser", () => {
 					.catch((error: unknown) => error);
 				expect(failure).toBeInstanceOf(ToolError);
 				const message = (failure as Error).message;
-				expect(message).toContain("Steel session sess-1");
+				expect(message).toMatch(/Steel session [0-9a-f]{8}/);
 				expect(message).not.toContain("tok-path");
 				expect(message).not.toContain("tok-query");
 				expect(steel.released).toEqual(["sess-1"]);
@@ -1535,9 +1582,49 @@ describe("browser tool on a cloud browser", () => {
 				expect(failure).toBeInstanceOf(Error);
 				const message = (failure as Error).message;
 				expect(message).not.toContain("tok-secret");
-				expect(message).toContain("Steel session sess-1");
+				expect(message).toMatch(/Steel session [0-9a-f]{8}/);
 			} finally {
 				steel.server.stop(true);
+			}
+		},
+		30_000,
+	);
+
+	itWithChromium(
+		"keeps a Browser Use session's id out of the open result and what tab code can read",
+		async () => {
+			using gateway = startGateway(headless().wsEndpoint);
+			using vendor = Bun.serve({
+				port: 0,
+				hostname: "127.0.0.1",
+				fetch: req =>
+					Response.json(
+						req.method === "POST" ? { id: BROWSER_USE_ID, cdpUrl: gateway.url } : { status: "stopped" },
+					),
+			});
+			process.env.BROWSER_USE_API_KEY = API_KEY;
+			process.env.BROWSER_USE_BASE_URL = `http://127.0.0.1:${vendor.port}`;
+			const tool = session(undefined, {
+				settings: Settings.isolated({
+					"browser.enabled": true,
+					"browser.relay": false,
+					"browser.cmux": false,
+					"browser.provider": "browser-use",
+					"tools.maxTimeout": 0,
+				}),
+			});
+			const prelude = createBrowserPrelude(tool);
+			const invoke = (parameters: { action: string; [key: string]: unknown }) =>
+				prelude.invoke(parameters, { session: tool, toolCallId: "browser-use-id" });
+			try {
+				const opened = await invoke({ action: "open", name: "bu", url: "about:blank", timeout: 20 });
+				expect(JSON.stringify(opened)).toContain("Browser Use cloud browser");
+				expect(JSON.stringify(opened)).not.toContain(BROWSER_USE_ID);
+				const result = await invoke({ action: "run", name: "bu", code: "return browser.wsEndpoint()" });
+				expect(JSON.stringify(result)).toContain("Browser Use session");
+				expect(JSON.stringify(result)).not.toContain(BROWSER_USE_ID);
+			} finally {
+				await invoke({ action: "close", name: "bu" });
 			}
 		},
 		30_000,
@@ -1560,7 +1647,9 @@ describe("browser tool on a cloud browser", () => {
 					code: "return [browser.wsEndpoint(), page.browser().wsEndpoint(), browser._connection.url()]",
 				});
 				expect(JSON.stringify(result)).not.toContain("tok-secret");
-				expect(result.details).toMatchObject({ value: Array(3).fill("Steel session sess-1") });
+				expect(result.details).toMatchObject({
+					value: Array(3).fill(expect.stringMatching(/^Steel session [0-9a-f]{8}$/)),
+				});
 			} finally {
 				await invoke({ action: "close", name: "endpoint" });
 				steel.server.stop(true);

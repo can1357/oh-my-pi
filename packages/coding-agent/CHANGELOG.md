@@ -9,7 +9,7 @@
 
 ### Changed
 
-- Browser results and errors no longer show credentials from a CDP endpoint's URL: user info, query and unknown path segments are left out ([#22065](https://github.com/can1357/oh-my-pi/pull/22065) by [@Xytronix](https://github.com/Xytronix))
+- Browser results and errors no longer show credentials from a CDP endpoint's URL: user info, query, unknown path segments and ids in the host name are left out ([#22065](https://github.com/can1357/oh-my-pi/pull/22065) by [@Xytronix](https://github.com/Xytronix))
 - `browser.wsEndpoint()` in tab code shows a connected browser's endpoint without its credentials, and a cloud browser as its session's name ([#22096](https://github.com/can1357/oh-my-pi/pull/22096) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.11] - 2026-12-23

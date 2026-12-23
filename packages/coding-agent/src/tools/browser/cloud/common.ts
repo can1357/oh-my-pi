@@ -76,6 +76,14 @@ export interface CloudBrowserProvider {
 	create(request: CloudSessionRequest): Promise<CreatedCloudSession>;
 }
 
+/**
+ * What tool output, errors and logs call the vendor session `id`. The id itself can be all it takes to drive the
+ * browser (Browser Use serves CDP at `<id>.cdp.browser-use.com`), so text carries a short hash of it instead.
+ */
+export function cloudSessionName(id: string): string {
+	return new Bun.CryptoHasher("sha256").update(id).digest("hex").slice(0, 8);
+}
+
 /** A vendor API call that answered with an error status. */
 export class CloudApiError extends ToolError {
 	constructor(
@@ -117,18 +125,24 @@ function parseJson(text: string): unknown {
 
 /**
  * Call a vendor REST endpoint and return its JSON body (undefined when it has none). The API key never appears in an
- * error: a vendor that echoes it back has it replaced.
+ * error: a vendor that echoes it back has it replaced. Neither does the id of the `session` the call is about, which
+ * reads as its {@link cloudSessionName}.
  */
 export async function cloudRequest(
 	request: CloudSessionRequest,
 	label: string,
 	method: string,
 	route: string,
-	opts: { headers: Record<string, string>; body?: unknown; timeoutMs?: number },
+	opts: { headers: Record<string, string>; body?: unknown; timeoutMs?: number; session?: string },
 ): Promise<unknown> {
 	const headers: Record<string, string> = { accept: "application/json", ...opts.headers };
 	if (opts.body !== undefined) headers["content-type"] = "application/json";
-	const scrub = (text: string) => text.replaceAll(request.apiKey, "[redacted]");
+	const { session } = opts;
+	const scrub = (text: string) => {
+		const keyless = text.replaceAll(request.apiKey, "[redacted]");
+		return session ? keyless.replaceAll(session, cloudSessionName(session)) : keyless;
+	};
+	const call = `${label} API ${method} ${session ? scrub(route) : route}`;
 	let response: Response;
 	try {
 		response = await request.fetch(`${request.baseUrl}${route}`, {
@@ -138,22 +152,21 @@ export async function cloudRequest(
 			signal: AbortSignal.timeout(opts.timeoutMs ?? REQUEST_TIMEOUT_MS),
 		});
 	} catch (err) {
-		throw new ToolError(`${label} API ${method} ${route} failed: ${scrub(errorMessage(err))}`);
+		throw new ToolError(`${call} failed: ${scrub(errorMessage(err))}`);
 	}
 	const text = await response.text();
 	if (!response.ok) {
 		const body = parseJson(text);
 		const detail = errorDetail(body, text, scrub) || response.statusText;
 		throw new CloudApiError(
-			`${label} API ${method} ${route} failed with HTTP ${response.status}: ${detail}`,
+			`${call} failed with HTTP ${response.status}: ${detail}`,
 			response.status,
 			optionalString(body, "code"),
 		);
 	}
 	if (!text.trim()) return undefined;
 	const body = parseJson(text);
-	if (body === undefined)
-		throw new ToolError(`${label} API ${method} ${route} answered with something other than JSON`);
+	if (body === undefined) throw new ToolError(`${call} answered with something other than JSON`);
 	return body;
 }
 
@@ -232,7 +245,7 @@ export async function liveStoredId(
 				const profile = `browser.cloud.profile ${JSON.stringify(key.slice(key.indexOf(":") + 1))}`;
 				throw new ToolError(
 					creator
-						? `${label} session ${creator} is still creating the profile for ${profile}, which ${label} saves only when that session ends: close the browser using it (possibly in another omp process or subagent), then open again.`
+						? `${label} session ${cloudSessionName(creator)} is still creating the profile for ${profile}, which ${label} saves only when that session ends: close the browser using it (possibly in another omp process or subagent), then open again.`
 						: `${label} is still saving the profile for ${profile}; open again once it is saved.`,
 				);
 			}

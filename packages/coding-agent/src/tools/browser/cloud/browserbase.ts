@@ -111,6 +111,7 @@ export const browserbaseProvider: CloudBrowserProvider = {
 				headers,
 				body: projectId ? { status: "REQUEST_RELEASE", projectId } : { status: "REQUEST_RELEASE" },
 				timeoutMs: 10_000,
+				session: id,
 			});
 		});
 		return await releaseOnFailure(release, async () => ({
@@ -119,7 +120,10 @@ export const browserbaseProvider: CloudBrowserProvider = {
 			// One link per page, listed once the page exists: the session-wide link shows whichever page is in front.
 			async liveView(targetId) {
 				if (!targetId) return undefined;
-				const debug = await cloudRequest(request, "Browserbase", "GET", `${route}/debug`, { headers });
+				const debug = await cloudRequest(request, "Browserbase", "GET", `${route}/debug`, {
+					headers,
+					session: id,
+				});
 				const pages = isRecord(debug) && Array.isArray(debug.pages) ? debug.pages : [];
 				return optionalString(
 					pages.find(page => isRecord(page) && page.id === targetId),

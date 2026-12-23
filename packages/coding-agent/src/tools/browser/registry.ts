@@ -454,7 +454,7 @@ async function reconnectCloudHandle(handle: PuppeteerBrowserHandle, cloud: Cloud
 			cloud,
 		});
 		logger.debug(`Cannot reconnect to the ${cloud.label} cloud browser`, {
-			session: cloud.id,
+			session: cloud.name,
 			error: redact(errorMessage(err)),
 		});
 		if (browsers.get(handle.key) !== handle) return;

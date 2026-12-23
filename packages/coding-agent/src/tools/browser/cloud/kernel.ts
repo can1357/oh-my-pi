@@ -60,6 +60,7 @@ export const kernelProvider: CloudBrowserProvider = {
 			await cloudRequest(request, "Kernel", "DELETE", `/browsers/${encodeURIComponent(id)}`, {
 				headers,
 				timeoutMs: 10_000,
+				session: id,
 			});
 		});
 		return await releaseOnFailure(release, async () => {

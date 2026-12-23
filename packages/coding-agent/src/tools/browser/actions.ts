@@ -1217,7 +1217,7 @@ function describeBrowser(tab: TabSession): string {
 		case "connected":
 			return `connected ${displayCdpUrl(handle.cdpUrl ?? handle.kind.cdpUrl)}`;
 		case "cloud":
-			return `${cloudProviderLabel(handle.kind.provider)} cloud browser (session ${handle.cloud?.id ?? "?"})`;
+			return `${cloudProviderLabel(handle.kind.provider)} cloud browser (session ${handle.cloud?.name ?? "?"})`;
 		case "relay":
 			return `relay ${handle.cdpUrl ?? handle.kind.cdpUrl}`;
 	}

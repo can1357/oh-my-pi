@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { createBrowserPrelude, resolveBrowserKind } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import { displayCdpUrl, endpointRedactor } from "@oh-my-pi/pi-coding-agent/tools/browser/cdp-url";
 import {
 	acquireBrowser,
 	type BrowserHandle,
@@ -211,6 +212,26 @@ describe("a failed attach names the endpoint without its credentials", () => {
 		const message = await attachFailure(`ws://127.0.0.1:${server.port}${suffix}`);
 		expect(message).toContain(`ws://127.0.0.1:${server.port}`);
 		expect(message).not.toContain("s3cret");
+	});
+
+	it.each([
+		["wss://3f2b8c1e-7a4d-4e9b-9c60-5d1f0a2b7e84.cdp.browser-use.com", "wss://[redacted].cdp.browser-use.com"],
+		[
+			"wss://3f2b8c1e-7a4d-4e9b-9c60-5d1f0a2b7e84.eu1.cdp.browser-use.com:8443/",
+			"wss://[redacted].eu1.cdp.browser-use.com:8443",
+		],
+		["wss://browser-9f8e7d6c5b4a39281706.example.com/cdp", "wss://[redacted].example.com/cdp"],
+		["wss://production-sfo3.browserless.io", "wss://production-sfo3.browserless.io"],
+		["ws://192.168.100.200:9222/devtools/browser", "ws://192.168.100.200:9222/devtools/browser"],
+	])("an id in the host: %s", (endpoint, shown) => {
+		expect(displayCdpUrl(endpoint)).toBe(shown);
+	});
+
+	it("an id in a host quoted without its URL, as a failed lookup does", () => {
+		const host = "3f2b8c1e-7a4d-4e9b-9c60-5d1f0a2b7e84.cdp.browser-use.com";
+		expect(endpointRedactor([`wss://${host}`])(`getaddrinfo ENOTFOUND ${host}`)).toBe(
+			"getaddrinfo ENOTFOUND [redacted].cdp.browser-use.com",
+		);
 	});
 
 	it("userinfo", async () => {

@@ -15,6 +15,7 @@ import {
 	type CloudBrowserProviderId,
 	type CloudFetch,
 	type CloudProfileStore,
+	cloudSessionName,
 	fileProfileStore,
 } from "./common";
 import { kernelProvider } from "./kernel";
@@ -46,7 +47,10 @@ export interface CloudCredential {
 export interface CloudBrowserSession {
 	provider: CloudBrowserProviderId;
 	label: string;
+	/** The vendor's id, which can be enough to drive the browser: for the user's UI only. Text shows `name`. */
 	id: string;
+	/** Names the session in tool output, errors and logs without giving access to it. */
+	name: string;
 	cdpUrl: string;
 	/**
 	 * The vendor's live view of the page `targetId`, where a person can watch and take over. The link grants control
@@ -146,7 +150,7 @@ function trackSession(label: string, id: string, requestRelease: () => Promise<v
 				if (err instanceof CloudApiError && (err.status === 404 || err.status === 410)) ended = true;
 				else {
 					logger.warn(`Failed to release the ${label} browser session; it bills until released or timed out`, {
-						session: id,
+						session: cloudSessionName(id),
 						error: errorMessage(err),
 					});
 				}
@@ -210,6 +214,7 @@ export async function openCloudBrowserSession(
 			provider,
 			label: vendor.label,
 			id: created.id,
+			name: cloudSessionName(created.id),
 			cdpUrl: created.cdpUrl,
 			async liveView(targetId) {
 				try {

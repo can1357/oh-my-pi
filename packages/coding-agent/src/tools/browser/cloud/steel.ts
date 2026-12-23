@@ -70,6 +70,7 @@ export const steelProvider: CloudBrowserProvider = {
 			await cloudRequest(request, "Steel", "POST", `/v1/sessions/${encodeURIComponent(id)}/release`, {
 				headers,
 				timeoutMs: 10_000,
+				session: id,
 			});
 		});
 		return await releaseOnFailure(release, async () => {
