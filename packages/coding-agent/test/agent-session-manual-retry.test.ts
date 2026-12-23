@@ -635,13 +635,8 @@ describe("AgentSession manual retry", () => {
 			expect(requests()).toBe(1);
 		});
 
-		it("keeps a prompt that arrives while /retry is being recorded", async () => {
-			const { session, sessionManager, escape, requests, reopenedRequest } = await startScripted([
-				"text",
-				{ content: ["next answer"], stopReason: "stop" },
-			]);
-			await escape(0, session.prompt("explain"));
-			await sessionManager.flush();
+		/** Hold the next atomic replace of a session file until the returned release runs. */
+		function holdNextPublish() {
 			const held = Promise.withResolvers<void>();
 			const writing = Promise.withResolvers<void>();
 			const publish = FileSessionStorage.prototype.writeLinesAtomic;
@@ -653,11 +648,51 @@ describe("AgentSession manual retry", () => {
 				await held.promise;
 				return publish.apply(this, args);
 			});
+			return { writing: writing.promise, release: () => held.resolve() };
+		}
+
+		it("leaves a branch navigated to while /retry is being recorded intact", async () => {
+			const { session, sessionManager, escape, requests } = await startScripted([
+				"text",
+				{ content: ["follow-up answer"], stopReason: "stop" },
+			]);
+			await escape(0, session.prompt("explain"));
+			const reply = sessionManager
+				.getBranch()
+				.find(entry => entry.type === "message" && entry.message.role === "assistant");
+			if (!reply) throw new Error("Expected the interrupted reply to be persisted");
+			await prompt(session, "follow-up");
+			const siblingLeaf = sessionManager.getLeafId();
+			if (!siblingLeaf) throw new Error("Expected the follow-up branch to be persisted");
+			await session.navigateTree(reply.id, { summarize: false });
+			await sessionManager.flush();
+			const { writing, release } = holdNextPublish();
 
 			const retried = session.retry();
-			await writing.promise;
+			await writing;
+			await session.navigateTree(siblingLeaf, { summarize: false });
+			release();
+			await expect(retried).resolves.toBe(true);
+			await session.waitForIdle();
+
+			expect(JSON.stringify(wire(session.agent.state.messages))).toContain("DISCARDED");
+			expect(wire(session.agent.state.messages)).toEqual(wire(sessionManager.buildSessionContext().messages));
+			expect(requests()).toBe(2);
+		});
+
+		it("keeps a prompt that arrives while /retry is being recorded", async () => {
+			const { session, sessionManager, escape, requests, reopenedRequest } = await startScripted([
+				"text",
+				{ content: ["next answer"], stopReason: "stop" },
+			]);
+			await escape(0, session.prompt("explain"));
+			await sessionManager.flush();
+			const { writing, release } = holdNextPublish();
+
+			const retried = session.retry();
+			await writing;
 			await prompt(session, "next prompt");
-			held.resolve();
+			release();
 			await expect(retried).resolves.toBe(true);
 			await Bun.sleep(50);
 			await session.waitForIdle();

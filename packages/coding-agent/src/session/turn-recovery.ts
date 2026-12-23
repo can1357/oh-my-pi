@@ -4327,7 +4327,9 @@ export class TurnRecovery {
 			// Taken before the write: a prompt that arrives while it is pending must survive the strip.
 			const end = conversationEnd(messages);
 			if (discards && message.stopReason === "aborted" && isUserInterruptAbort(message)) {
-				await this.#recordRetryDiscard(message);
+				const marker = await this.#recordRetryDiscard(message);
+				// Tree navigation during the write moved to a branch this retry must not strip.
+				if (marker && !this.#host.sessionManager.getBranchView().some(entry => entry.id === marker)) return true;
 			}
 			if (replayStart !== undefined) {
 				await this.#stripForToolReplay(this.#host.agent.state.messages, replayStart);
@@ -4358,14 +4360,14 @@ export class TurnRecovery {
 		return true;
 	}
 	/** Append the branch-local marker that drops `message` from context; a failed write leaves no marker behind. */
-	async #recordRetryDiscard(message: AssistantMessage): Promise<void> {
+	async #recordRetryDiscard(message: AssistantMessage): Promise<string | undefined> {
 		let entry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), message);
 		if (!entry) {
 			await this.#host.waitForSessionMessagePersistence(message);
 			entry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), message);
 		}
 		if (!entry) return;
-		await this.#host.sessionManager.appendEntriesAtomically(() =>
+		return this.#host.sessionManager.appendEntriesAtomically(() =>
 			this.#host.sessionManager.appendCustomEntry(RETRY_DISCARD_CUSTOM_TYPE, { entryId: entry.id }),
 		);
 	}
