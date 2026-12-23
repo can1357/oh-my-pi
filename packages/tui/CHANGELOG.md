@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Programs using the native Tern connection can receive remote microphone audio through the `mic-stream` feature
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added types for the `mic-stream` queries, replies and events, plus `mic` and `remote` on `audio-endpoints`
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

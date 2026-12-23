@@ -109,6 +109,8 @@ type ReplyListener = (reply: TspReply) => void;
 export interface TspAudioEndpoints {
 	readonly endpoints: readonly TspAudioEndpoint[];
 	readonly active?: string;
+	/** The last typist was remote, even if that viewer has no audio endpoint. */
+	readonly remote?: boolean;
 }
 
 /**
@@ -146,7 +148,7 @@ export class TspConnection {
 	/** The window reads and shows this pane's checkout itself (the `checkout` event): no git or pull-request read here. */
 	readonly checkout: Signal<boolean>;
 	/**
-	 * The latest `audio-endpoints` event (sent once the program lists `live-audio`), kept so a reader
+	 * The latest `audio-endpoints` event (for `live-audio` or `mic-stream`), kept so a reader
 	 * that starts after it arrived still sees it; undefined before any.
 	 */
 	readonly audioEndpoints: Signal<TspAudioEndpoints | undefined>;
@@ -154,6 +156,7 @@ export class TspConnection {
 	readonly #reader = new TspChunkReader();
 	readonly #listeners = new Set<EventListener>();
 	readonly #replyListeners = new Set<ReplyListener>();
+	readonly #closing = new Set<() => void>();
 	readonly #helloListeners = new Set<(confirmed: boolean) => void>();
 	#hello: TspHelloReply;
 	#apcLimit: number;
@@ -341,8 +344,16 @@ export class TspConnection {
 		return this.#held.has(id);
 	}
 
+	/** Release resources while the terminal link can still send a last query. */
+	onClosing(listener: () => void): () => void {
+		this.#closing.add(listener);
+		return () => this.#closing.delete(listener);
+	}
+
 	/** Stop reading the terminal's messages. */
 	close(): void {
+		for (const listener of this.#closing) listener();
+		this.#closing.clear();
 		this.#unfollow?.();
 		this.#unfollow = undefined;
 		this.#helloListeners.clear();
@@ -449,6 +460,7 @@ export class TspConnection {
 				this.audioEndpoints.set({
 					endpoints: event.endpoints,
 					...(event.active === undefined ? {} : { active: event.active }),
+					...(event.remote === undefined ? {} : { remote: event.remote }),
 				});
 				break;
 			case "gone":

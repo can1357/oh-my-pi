@@ -130,6 +130,39 @@ describe("STTController cloud transcription", () => {
 		expect(options.showStatus).not.toHaveBeenCalledWith("");
 	});
 
+	it("keeps the word ending that arrives after releasing the remote microphone", async () => {
+		const transcribe = vi
+			.spyOn(transcription, "transcribeAudio")
+			.mockResolvedValue({ text: "spoken", usage: ZERO_USAGE });
+		const { stt, editor, options, stop, samples } = capture();
+		const drain = Promise.withResolvers<void>();
+		stop.mockReturnValue(drain.promise);
+		await stt.start(editor, options);
+		samples(new Float32Array([0.25]));
+		const stopping = stt.stop();
+		expect(stt.state).toBe("transcribing");
+		expect(transcribe).not.toHaveBeenCalled();
+		samples(new Float32Array([-0.5]));
+		drain.resolve();
+		await stopping;
+		const wav = transcribe.mock.calls[0]![1].audio;
+		if (!(wav instanceof Uint8Array)) throw new Error("expected encoded WAV bytes");
+		expect(Array.from(new Int16Array(wav.buffer, wav.byteOffset + 44, 2))).toEqual([8191, -16384]);
+		expect(editor.commitVolatileText).toHaveBeenCalledWith("spoken");
+	});
+
+	it("transcribes what arrived and warns when the remote microphone loses the end of a recording", async () => {
+		vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({ text: "spoken", usage: ZERO_USAGE });
+		const { stt, editor, options, stop, samples } = capture();
+		stop.mockReturnValue(Promise.reject(new Error("device disconnected")));
+		await stt.start(editor, options);
+		samples(new Float32Array([0.25]));
+		await stt.stop();
+		expect(options.showWarning).toHaveBeenCalledWith("device disconnected");
+		expect(editor.commitVolatileText).toHaveBeenCalledWith("spoken");
+		expect(stt.state).toBe("idle");
+	});
+
 	it.each([
 		{ manualSubmit: true, submissions: 0, deletions: 0 },
 		{ manualSubmit: undefined, submissions: 1, deletions: 1 },

@@ -100,6 +100,7 @@ describe("STTController preflight", () => {
 			start: () => target.start(editor, notifications),
 			toggle: () => target.toggle(editor, notifications),
 			audioError: (error: Error) => onAudio?.(error, new Float32Array()),
+			samples: (audio: Float32Array) => onAudio?.(null, audio),
 		};
 	}
 
@@ -216,6 +217,30 @@ describe("STTController preflight", () => {
 		expect(notifications.showWarning).toHaveBeenCalledWith(
 			"Dictation model missing/model not found; using the built-in local model",
 		);
+	});
+
+	it("delivers audio still in flight when the key comes up before stopping streaming recognition", async () => {
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
+		warmup();
+		const { target, stop, start, samples } = setup();
+		const seen: number[] = [];
+		const finish = vi.fn(async () => seen.join(","));
+		vi.spyOn(asrClient.sttClient, "startStream").mockReturnValue({
+			pushAudio: data => seen.push(...data),
+			stop: finish,
+			cancel: vi.fn(),
+		});
+		const drain = Promise.withResolvers<void>();
+		stop.mockReturnValue(drain.promise);
+		await start();
+		samples(new Float32Array([0.5]));
+		const stopping = target.stop();
+		samples(new Float32Array([-0.25]));
+		expect(finish).not.toHaveBeenCalled();
+		drain.resolve();
+		await stopping;
+		expect(seen).toEqual([0.5, -0.25]);
+		expect(finish).toHaveBeenCalledTimes(1);
 	});
 
 	it("stops recording and surfaces asynchronous microphone failures", async () => {
