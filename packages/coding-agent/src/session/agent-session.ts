@@ -5583,7 +5583,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * can still be awaiting extension/subscriber/maintenance work — and thus its
 	 * `sessionManager`/`agent.state` append — after `agent.waitForIdle()`
 	 * resolves. Dispose drains this set so the late append lands *before* the
-	 * memory release, never after it.
+	 * memory release, never after it. It also holds the refusal report writes
+	 * that message saves start.
 	 */
 	#inFlightEventHandlers = new Set<Promise<void>>();
 
@@ -5603,10 +5604,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#handleAgentEvent = (event: AgentEvent): Promise<void> => {
 		const processing = this.#dispatchAgentEvent(event);
-		this.#inFlightEventHandlers.add(processing);
-		void processing.finally(() => this.#inFlightEventHandlers.delete(processing)).catch(() => {});
+		this.#trackEventWork(processing);
 		return processing;
 	};
+
+	/** Make `waitForIdle()` and dispose's bounded drain wait for `work`. */
+	#trackEventWork(work: Promise<void>): void {
+		this.#inFlightEventHandlers.add(work);
+		void work.finally(() => this.#inFlightEventHandlers.delete(work)).catch(() => {});
+	}
 
 	/**
 	 * Await every message save queued at call time. Custom and hook records have
@@ -5894,7 +5900,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	async #persistMessageEnd(message: AgentMessage, promptGeneration: number): Promise<void> {
+	#persistMessageEnd(message: AgentMessage, promptGeneration: number): void {
 		// Session transitions may replace the transcript before a queued commit
 		// runs. Never append the previous conversation to the replacement session.
 		if (this.#promptGeneration !== promptGeneration) {
@@ -5938,7 +5944,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// compaction re-offers unpersisted turn messages.
 		if (message.role === "assistant" && this.#recovery.isClassifierRefusal(message)) {
 			this.sessionManager.appendCustomEntry(PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData(message));
-			await this.#saveRefusalReport(message);
+			// Saves queued behind this one must not wait on a diagnostic disk write: one that outlives
+			// dispose's drain deadline would keep them from the session file for good.
+			this.#trackEventWork(this.#saveRefusalReport(message));
 			return;
 		}
 		this.#persistSessionMessageIfMissing(message);
