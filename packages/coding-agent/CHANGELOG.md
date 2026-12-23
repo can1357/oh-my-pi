@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Auto thinking keeps the same effort across follow-up prompts on Qwen chat templates so effort changes don't force a full prompt reread ([#23944](https://github.com/can1357/oh-my-pi/issues/23944)).
+- Auto thinking keeps the same effort across follow-up prompts on Qwen chat templates so effort changes don't force a full prompt reread ([#23944](https://github.com/can1357/oh-my-pi/issues/23944), [#23991](https://github.com/can1357/oh-my-pi/pull/23991) by [@BFladderbeanawa](https://github.com/BFladderbeanawa)).
 
 ## [19.8.11] - 2026-12-23
 
