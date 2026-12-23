@@ -81,6 +81,8 @@ export interface RewindSelectorProps extends RewindOpen {
 	readonly entries: readonly TranscriptEntryLike[];
 	/** The last frames of jobs that settled after their calls returned, by call id (`jobResults`). */
 	readonly jobResults?: ReadonlyMap<string, JobResultData>;
+	/** The session's `context_notes` is an extension's, not the built-in notebook. */
+	readonly extensionNotes?: boolean;
 	/** Alternate branches diverging at a turn (by the id of the entry that opened it). */
 	siblingPaths?(turnId: string): readonly BranchVariantPath[];
 	/** How many branches end under entry `entryId` (its subtree's leaves): fork column heads count them. */
@@ -428,7 +430,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	onCleanup(() => {
 		for (const replica of replicas) replica.dispose();
 	});
-	const views = new TurnViews(props.jobResults);
+	const views = new TurnViews(props.jobResults, props.extensionNotes);
 	const laneOf = (entries: readonly TranscriptEntryLike[], clipped: boolean): TurnLane => {
 		if (!replay) return termLane(rewindTargets(entries), views);
 		const replica = keep(() => replay(entries, clipped));

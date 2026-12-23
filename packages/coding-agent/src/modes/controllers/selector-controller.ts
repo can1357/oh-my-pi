@@ -113,7 +113,7 @@ import { createAgentsHubDeps } from "../agents-hub-deps";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { collapseSharedUsageReports } from "../../session/usage-display";
 import { limitMatchesActiveAccount } from "../../slash-commands/helpers/active-oauth-account";
-import { createAgentHubRuntime } from "../agent-hub-runtime";
+import { createAgentHubRuntime, runsExtensionTool } from "../agent-hub-runtime";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import { type AgentRef, MAIN_AGENT_ID } from "../../registry/agent-registry";
 import { listLiveToolRecords, liveToolRecordFromSession } from "../../extensibility/inventory/live-tool-session";
@@ -1700,6 +1700,7 @@ export class SelectorController {
 						RewindSelector({
 							entries,
 							jobResults: jobResults(sessionManager.getEntries()),
+							extensionNotes: runsExtensionTool(this.ctx.session, "context_notes"),
 							siblingPaths: entryId => siblingBranchPaths(branchIndex(), entryId),
 							branchesAt: entryId => forkSiblings(branchIndex(), entryId).length + 1,
 							branchCount: entryId =>
@@ -2056,6 +2057,7 @@ export class SelectorController {
 						CopySelector({
 							entries,
 							jobResults: jobResults(session.sessionManager.getEntries()),
+							extensionNotes: runsExtensionTool(session, "context_notes"),
 							onPick: (content, label) => {
 								done();
 								if (!content.trim()) {
@@ -3023,6 +3025,7 @@ export class SelectorController {
 					actions: transcriptActions,
 					hour12: this.ctx.shell.hour12,
 					inspectShell: source => presentShellInspector(this.ctx.shell, source),
+					extensionNotes: () => runsExtensionTool(runtime.registry.get(agentId)?.session, "context_notes"),
 					obfuscator: remote
 						? undefined
 						: () => {

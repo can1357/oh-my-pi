@@ -12,7 +12,7 @@ import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
-import { isAgentViewSession } from "../session/agent-session-handle";
+import { type AgentSessionHandle, isAgentViewSession } from "../session/agent-session-handle";
 import type { UsageStatistics } from "../session/session-entries";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../session/compaction/labels";
@@ -66,6 +66,16 @@ export const agentTranscriptSource: AgentTranscriptSource = {
 	},
 };
 
+/** Whether live `session` registers `toolName` as a non-built-in tool: its calls run an extension's tool. */
+export function runsExtensionTool(session: AgentSessionHandle | null | undefined, toolName: string): boolean {
+	return (
+		!!session &&
+		isAgentViewSession(session) &&
+		session.getToolByName(toolName) !== undefined &&
+		!session.hasBuiltInTool(toolName)
+	);
+}
+
 /** Host services the Agent Hub reads (registry, lifecycle, IRC, activity), plus the transcript source its viewer reads. */
 export function createAgentHubRuntime(
 	options: {
@@ -109,16 +119,7 @@ export function createAgentHubRuntime(
 			options.activity ??
 			new AgentActivityIndex({
 				remote: options.remote,
-				// A live session that registers the name as a non-built-in tool runs an extension's tool.
-				extensionTool: (agentId, toolName) => {
-					const session = registry.get(agentId)?.session;
-					return (
-						!!session &&
-						isAgentViewSession(session) &&
-						session.getToolByName(toolName) !== undefined &&
-						!session.hasBuiltInTool(toolName)
-					);
-				},
+				extensionTool: (agentId, toolName) => runsExtensionTool(registry.get(agentId)?.session, toolName),
 			}),
 		manageActivityLive: !options.activity,
 		transcript: agentTranscriptSource,

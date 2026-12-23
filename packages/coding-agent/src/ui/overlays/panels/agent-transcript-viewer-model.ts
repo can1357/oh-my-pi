@@ -39,6 +39,7 @@ import { resolveEditToolMode } from "../../../utils/edit-mode";
 import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
 import { jobFrameResult, type JobResultData, jobResultOf } from "../../../session/transcript/tool-execution";
 import { fileChangeToolCall, ToolCall, type ToolCallOptions, type ToolCallResult } from "../../transcript/tool-block";
+import { defaultPresenter } from "../../tools/default";
 import type { LineValue } from "./common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { sendOperatorMessage } from "../../../registry/agent-chat";
@@ -125,6 +126,8 @@ export interface AgentTranscriptViewerDeps {
 	readonly hour12?: Accessor<boolean | undefined>;
 	/** Opens the inspector of a bash card's command. */
 	readonly inspectShell?: ToolCallOptions["inspectShell"];
+	/** Whether the agent's `context_notes` is an extension's: its calls draw the generic card, not the notebook's. */
+	readonly extensionNotes?: () => boolean;
 	/**
 	 * Settings the agent ran under (a subagent reads `edit.*` through to its parent's). Each
 	 * reply's `edit` calls parse in the mode they select for the model that wrote it; without
@@ -615,6 +618,9 @@ export class AgentTranscriptViewerModel {
 							name: part.name,
 							args: part.arguments,
 							...(this.deps.inspectShell ? { inspectShell: this.deps.inspectShell } : {}),
+							...(part.name === "context_notes" && this.deps.extensionNotes?.()
+								? { presenter: defaultPresenter }
+								: {}),
 						});
 						const settings = this.deps.settings;
 						if (settings && part.name === "edit") {

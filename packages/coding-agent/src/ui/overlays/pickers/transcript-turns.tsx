@@ -19,6 +19,7 @@ import { legacyTextToRichText } from "../../../atoms";
 import { readArgsCollapseIntoGroup } from "../../../session/transcript/read-tool-group";
 import { imageContent, textContent } from "../../../session/transcript/transcript-entry";
 import "../../tools";
+import { defaultPresenter } from "../../tools/default";
 import { AssistantMessageBlock } from "../../transcript/messages/assistant-message";
 import { UserMessage } from "../../transcript/messages/user-message";
 import { ReadGroup, ReadGroupBlock } from "../../transcript/read-group";
@@ -36,6 +37,8 @@ function TurnBlocks(props: {
 	readonly messages: readonly AgentMessage[];
 	/** The last frames of jobs that settled after their calls returned, by call id: they supersede those results. */
 	readonly jobResults: ReadonlyMap<string, JobResultData> | undefined;
+	/** The session's `context_notes` is an extension's: its calls draw the generic card, not the notebook's. */
+	readonly extensionNotes: boolean;
 	readonly expanded: Accessor<boolean>;
 	/** Takes each tool card and read group created. */
 	readonly onExpandable: (item: Expandable) => void;
@@ -71,7 +74,12 @@ function TurnBlocks(props: {
 		}
 		reads?.seal();
 		reads = undefined;
-		const call = new ToolCall({ id: part.id, name: part.name, args: part.arguments });
+		const call = new ToolCall({
+			id: part.id,
+			name: part.name,
+			args: part.arguments,
+			...(props.extensionNotes && part.name === "context_notes" ? { presenter: defaultPresenter } : {}),
+		});
 		call.setArgsComplete();
 		call.setExpanded(expanded);
 		const frame = props.jobResults?.get(part.id)?.result;
@@ -105,9 +113,15 @@ export class TurnViews {
 	readonly #expandables: Expandable[] = [];
 	readonly #jobResults: ReadonlyMap<string, JobResultData> | undefined;
 
-	/** `jobResults`: the last frames of jobs that settled after their calls returned (`jobResults` of the session's entries). */
-	constructor(jobResults?: ReadonlyMap<string, JobResultData>) {
+	readonly #extensionNotes: boolean;
+
+	/**
+	 * `jobResults`: the last frames of jobs that settled after their calls returned (`jobResults` of the session's
+	 * entries). `extensionNotes`: the session's `context_notes` is an extension's.
+	 */
+	constructor(jobResults?: ReadonlyMap<string, JobResultData>, extensionNotes = false) {
 		this.#jobResults = jobResults;
+		this.#extensionNotes = extensionNotes;
 	}
 
 	/** The blocks of the turn keyed `key` drawing `messages`. */
@@ -116,6 +130,7 @@ export class TurnViews {
 			<TurnBlocks
 				messages={messages}
 				jobResults={this.#jobResults}
+				extensionNotes={this.#extensionNotes}
 				expanded={this.#expanded}
 				onExpandable={item => this.#expandables.push(item)}
 			/>

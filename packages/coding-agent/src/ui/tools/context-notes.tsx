@@ -13,7 +13,7 @@ import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import { formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { ToolActivity, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
-import { resultText } from "./default";
+import { defaultPresenter, resultText } from "./default";
 import { registerToolPresenter } from "./registry";
 
 /** Context notes args: no `text` (or `null`) reads, `""` clears, anything else saves. */
@@ -132,6 +132,13 @@ function errorView(op: Op, result: ToolResult): ToolView {
 	};
 }
 
+/** What a read returned: the notebook, or that it is empty. */
+function readView(note: string): ToolView {
+	if (!note) return notesView("no notes", undefined);
+	const lines = note.split("\n").length;
+	return notesView(`read · ${lines} ${lines === 1 ? "line" : "lines"}`, note);
+}
+
 /** The note text a save call carries. */
 function savedText(args: unknown): string | undefined {
 	const text = args !== null && typeof args === "object" ? (args as ContextNotesArgs).text : undefined;
@@ -149,31 +156,19 @@ export const contextNotesPresenter: ToolPresenter<ContextNotesArgs, ContextNotes
 		if (result.isError) return errorView(opOf(args, state), result);
 		const details = result.details !== null && typeof result.details === "object" ? result.details : undefined;
 		const stored = typeof details?.text === "string" ? details.text : undefined;
-		// A result says what ran (only a write reports `bytes`), whatever the replayed args claim.
-		const op =
-			stored === undefined
-				? opOf(args, state)
-				: typeof details?.bytes !== "number"
-					? "read"
-					: stored === ""
-						? "clear"
-						: "save";
-		if (op === "read") {
+		if (stored === undefined) {
 			// Replays without details fall back to the result text, which is the notebook itself.
-			const note = details ? (stored ?? "") : resultText(result);
-			if (!note) return notesView("no notes", undefined);
-			const lines = note.split("\n").length;
-			return notesView(`read · ${lines} ${lines === 1 ? "line" : "lines"}`, note);
+			if (!details && opOf(args, state) === "read") return readView(resultText(result));
+			// The built-in records the text it read or wrote. Without it a same-named extension tool answered, and
+			// a replay cannot ask the session that ran it: show that answer, the submitted text undisclosed.
+			const view = defaultPresenter.result?.(result, state, undefined);
+			return view && { ...view, term: { look: "default", args: undefined } };
 		}
-		if (op === "clear") return notesView("cleared", undefined);
-		const note = stored ?? savedText(args);
-		const bytes =
-			typeof details?.bytes === "number"
-				? details.bytes
-				: note !== undefined
-					? Buffer.byteLength(note, "utf8")
-					: undefined;
-		return notesView(bytes === undefined ? "saved" : `saved · ${formatBytes(bytes)}`, note);
+		// A result says what ran (only a write reports `bytes`), whatever the replayed args claim.
+		if (typeof details?.bytes !== "number") return readView(stored);
+		return stored === ""
+			? notesView("cleared", undefined)
+			: notesView(`saved · ${formatBytes(details.bytes)}`, stored);
 	},
 	activity(args, state): ToolActivity {
 		return { label: TITLE, detail: opOf(args, state) };
