@@ -31,7 +31,10 @@ async function loadRelayGroupTitle(): Promise<string | null> {
 	return relayGroupTitle;
 }
 
-/** Unpinned tabs among `tabIds`, by window; grouping silently unpins, so pinned tabs are never touched. */
+/**
+ * Unpinned tabs of normal windows among `tabIds`, by window. Grouping silently unpins, so pinned tabs are never
+ * touched. Popups close themselves: Chrome either refuses to group them or keeps the group saved after they close.
+ */
 async function groupableByWindow(tabIds: number[]): Promise<Map<number, [number, ...number[]]>> {
 	const byWindow = new Map<number, [number, ...number[]]>();
 	for (const tabId of tabIds) {
@@ -40,9 +43,9 @@ async function groupableByWindow(tabIds: number[]): Promise<Map<number, [number,
 			if (tab.pinned || tab.id === undefined) continue;
 			const bucket = byWindow.get(tab.windowId);
 			if (bucket) bucket.push(tab.id);
-			else byWindow.set(tab.windowId, [tab.id]);
+			else if ((await chrome.windows.get(tab.windowId)).type === "normal") byWindow.set(tab.windowId, [tab.id]);
 		} catch {
-			// Tab already closed.
+			// Tab or window already closed.
 		}
 	}
 	return byWindow;
@@ -55,7 +58,7 @@ function isGroupColor(color: string): color is GroupColor {
 	return GROUP_COLORS.some(known => known === color);
 }
 
-/** Move tabs in normal windows into the per-window relay group, creating or reusing it by title (relay `group` RPC). */
+/** Move tabs into the per-window relay group, creating or reusing it by title (relay `group` RPC). */
 export async function groupRelayTabs(
 	tabIds: number[],
 	title: string,
@@ -66,9 +69,6 @@ export async function groupRelayTabs(
 	void chrome.storage.session.set({ ompGroupTitle: title });
 	const grouped: Record<string, number> = {};
 	for (const [windowId, ids] of await groupableByWindow(tabIds)) {
-		// Popups (sign-in, checkout) usually close themselves while still grouped, which leaves the group saved.
-		const win = await chrome.windows.get(windowId).catch(() => null);
-		if (win?.type !== "normal") continue;
 		const existing = await chrome.tabGroups.query({ title, windowId });
 		let groupId: number;
 		if (existing[0]) {

@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed sign-in and checkout popups leaving an extra "omp" tab group in Chrome's bookmarks bar after they close ([#24065](https://github.com/can1357/oh-my-pi/pull/24065) by [@jorgoose](https://github.com/jorgoose)).
+- Fixed sign-in and checkout popups leaving a saved "omp" tab group behind after they close ([#24065](https://github.com/can1357/oh-my-pi/pull/24065) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.8.7] - 2026-12-21
 
