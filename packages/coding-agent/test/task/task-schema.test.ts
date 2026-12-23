@@ -2,11 +2,14 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { TaskTool, taskSchema } from "@oh-my-pi/pi-coding-agent/task";
 import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
+import { getPerCallModelAdvertisement } from "@oh-my-pi/pi-coding-agent/task/model-approval";
 import { cfgTaskPerCallModel, cfgTaskPerCallModelAllow } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { getTaskSchema } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { getEvalDocTopics } from "@oh-my-pi/pi-coding-agent/tools/eval-doc-topics";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { mockDiscovery, taskSession } from "../helpers/Ucodingagen10";
 
@@ -245,6 +248,35 @@ describe("task spawn validation", () => {
 		expect(text).toContain("`mock/second:high`, `mock/first` (review)");
 		expect(text).not.toContain("mock/*");
 		expect(catalogLookup).not.toHaveBeenCalled();
+	});
+
+	it("says an operator entry approves only its literal model and a project-only entry approves nothing", async () => {
+		mockDiscovery([]);
+		const operator = Settings.isolated({
+			"task.perCallModel": "on",
+			"task.perCallModelAllow": ["mock/*", "mock/target"],
+		});
+		const projectOnly = Settings.isolated({ "task.perCallModel": "on" }).overlay(
+			{ "task.perCallModelAllow": ["mock/target"] },
+			{ derived: true },
+		);
+		for (const [settings, approves] of [
+			[operator, true],
+			[projectOnly, false],
+		] as const) {
+			const session = createSession({});
+			Object.assign(session, { settings });
+			const evalAgents = getEvalDocTopics({
+				perCallModel: true,
+				perCallModelAdvertisement: getPerCallModelAdvertisement(settings),
+			}).agents;
+			for (const text of [(await TaskTool.create(session)).description, evalAgents]) {
+				const allowlist = text?.split("\n").find(line => line.includes("Allowlist:"));
+				expect(allowlist).toContain("`mock/target`");
+				expect(allowlist?.includes("approves exactly the model")).toBe(approves);
+				expect(text).not.toMatch(/glob approves/i);
+			}
+		}
 	});
 
 	it("advertises a bare role's resolved exact model selector", async () => {
