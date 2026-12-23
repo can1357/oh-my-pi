@@ -191,6 +191,12 @@ export interface AsyncJob {
 	 */
 	intent?: string;
 	/**
+	 * The tool call whose run this job is (an `eval` cell, a `bash` command). A session tool
+	 * called from inside that run (eval's tool bridge, a shell tool command) carries it as
+	 * `parentToolCallId`, so it can tell the job it runs in from the jobs it may wait on.
+	 */
+	toolCallId?: string;
+	/**
 	 * The user's request a `/tan` job carries out, verbatim. The owner never ran
 	 * that work, so its completion reaches the owner as a breadcrumb and a hidden
 	 * record linking the output, never as an `async-result` turn, and the job
@@ -436,6 +442,8 @@ export interface AsyncJobRegisterOptions {
 	process?: AsyncJobProcess;
 	/** See {@link AsyncJob.intent}. */
 	intent?: string;
+	/** See {@link AsyncJob.toolCallId}. */
+	toolCallId?: string;
 	/** See {@link AsyncJob.request}. */
 	request?: string;
 	/** See {@link AsyncJob.widgetInputs}. */
@@ -850,6 +858,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			outputs: options?.outputs,
 			label,
 			...(options?.intent ? { intent: options.intent } : {}),
+			...(options?.toolCallId ? { toolCallId: options.toolCallId } : {}),
 			...(options?.request ? { request: options.request } : {}),
 			abortController,
 			promise: Promise.resolve(),
@@ -1486,12 +1495,23 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return jobsSettled && drained;
 	}
 
+	/** Whether a consumed result's row can take the short grace: no tail, or a tail spilled out of `proc://`. */
+	#consumedResultMayShorten(job: AsyncJob): boolean {
+		if (job.origin !== "shellChild" || !job.resultTail) return true;
+		return job.resultTail.spilled === true;
+	}
+
 	#consumeJobResult(jobId: string): boolean {
 		const job = this.#jobs.get(jobId);
 		if (!job || job.status === "running" || this.#consumedJobResults.has(jobId)) return false;
 		if (job.resultText === undefined && job.errorText === undefined) return false;
 		this.#consumedJobResults.add(jobId);
 		this.#notifyJobsChanged(jobId);
+		// A shell child's unspilled `proc://` tail is only readable while the
+		// row (and its native stream buffer) survives; the short grace would
+		// free it before the model's next turn can follow the advertised
+		// handle. Keep such rows on the full retention window instead.
+		if (!this.#consumedResultMayShorten(job)) return true;
 		// The result reached its consumer (sink delivery or foreground snapshot):
 		// the row no longer needs to outlive the full retention window. Re-arm the
 		// eviction timer with the short consumed grace — but only when no delivery
@@ -1927,7 +1947,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			}
 			// A job whose settle path is still running arms its own eviction.
 			if ((settledRunning && member === settled) || member.endTime === undefined) continue;
-			this.#scheduleEviction(member.id, consumed ? this.#consumedResultEvictionMs : undefined);
+			// An unspilled shell-child tail keeps full retention once consumed.
+			const memberJob = this.#jobs.get(member.id);
+			this.#scheduleEviction(
+				member.id,
+				consumed && (memberJob === undefined || this.#consumedResultMayShorten(memberJob))
+					? this.#consumedResultEvictionMs
+					: undefined,
+			);
 		}
 	}
 
@@ -2056,7 +2083,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				// A foreground snapshot may have consumed this result while the
 				// sink receipt was parked. The receipt has now settled, so the
 				// suppression tombstone no longer needs the full retention window.
-				if (this.#consumedJobResults.has(delivery.jobId) && this.#jobs.has(delivery.jobId)) {
+				// An unspilled shell-child tail keeps full retention instead (see
+				// #consumeJobResult); a spilled or tailless one takes the short grace.
+				const consumedJob = this.#jobs.get(delivery.jobId);
+				if (
+					this.#consumedJobResults.has(delivery.jobId) &&
+					consumedJob &&
+					this.#consumedResultMayShorten(consumedJob)
+				) {
 					this.#scheduleEviction(delivery.jobId, this.#consumedResultEvictionMs);
 				}
 			} catch (error) {
@@ -2130,7 +2164,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#armWaveEviction(jobId: string): void {
 		const row = this.#jobs.get(jobId);
 		if (row?.deliveryGroup === undefined || row.endTime === undefined || this.#evictionTimers.has(jobId)) return;
-		this.#scheduleEviction(jobId, this.#consumedJobResults.has(jobId) ? this.#consumedResultEvictionMs : undefined);
+		this.#scheduleEviction(
+			jobId,
+			this.#consumedJobResults.has(jobId) && this.#consumedResultMayShorten(row)
+				? this.#consumedResultEvictionMs
+				: undefined,
+		);
 	}
 
 	/**
