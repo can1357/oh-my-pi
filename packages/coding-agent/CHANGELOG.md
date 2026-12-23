@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Saving a setting no longer changes other `config.yml` blocks that share its values through a YAML alias or merge key.
+- Saving a setting no longer changes other `config.yml` blocks that share its values through a YAML alias or merge key. ([#23986](https://github.com/can1357/oh-my-pi/pull/23986) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.11] - 2026-12-23
 
