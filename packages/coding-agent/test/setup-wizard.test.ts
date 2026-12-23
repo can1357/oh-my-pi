@@ -294,12 +294,16 @@ describe("changed default questions", () => {
 		expect(pending(fresh)).toEqual([]);
 		expect(hasPendingDefaultChanges(fresh, changes)).toBe(false);
 
-		// A user with setupVersion 0 who already has a configured global value still gets prompted.
+		// A user with setupVersion 0 who already has a configured global value still gets prompted,
+		// including when resuming a session (-c/-r/--fork/autoResume).
 		const settings = withSteer();
 		expect(cfgSetupVersion.get(settings)).toBe(0);
 		expect(pending(settings)).toHaveLength(1);
-		expect(pending(settings, { resuming: true })).toEqual([]);
+		expect(pending(settings, { resuming: true })).toHaveLength(1);
+		expect(pending(settings, { isTTY: false })).toEqual([]);
+		expect(pending(settings, { skipEnv: "1" })).toEqual([]);
 		expect(pending(settings, { setupWizardEnabled: false })).toEqual([]);
+		expect(pending(settings, { setupWizardEnabled: false, skipEnv: "1", force: true })).toHaveLength(1);
 
 		// Once the current default is recorded in seenDefaults, the prompt does not repeat.
 		cfgSeenDefaults.setEntry(settings, cfgSteeringTarget.id, cfgSteeringTarget.default);

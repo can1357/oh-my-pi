@@ -105,7 +105,7 @@ import { claimRpcInput } from "./modes/rpc/rpc-input";
 import type { NoticeEvent } from "./modes/rpc/wire/rpc-wire.generated";
 import { CURRENT_SETUP_VERSION } from "./config/setup-version";
 import { hasPendingDefaultChanges } from "./modes/default-changes";
-import { setupWizardAllowed } from "./modes/view-model/setup/wizard";
+import { defaultChangePromptsAllowed, setupWizardAllowed } from "./modes/view-model/setup/wizard";
 import type * as SetupWizardModule from "./modes/setup";
 import { invokeSkillCommandFromText, isKnownSkillCommand, submitCliPrompt } from "./modes/skill-command";
 import {
@@ -767,13 +767,14 @@ async function runInteractiveMode(
 		const storedSetupVersion = cfgSetupVersion.get(settings);
 		const setupOptions = {
 			resuming,
-			isTTY: process.stdin.isTTY && process.stdout.isTTY,
+			isTTY: (process.stdin.isTTY && process.stdout.isTTY) || mode.shell.native(),
 			setupWizardEnabled: cfgStartupSetupWizard.get(settings),
 			force: forceSetupWizard,
 		};
 		const setupAllowed = setupWizardAllowed(setupOptions);
+		const defaultChangesAllowed = defaultChangePromptsAllowed(setupOptions);
 		const needsOnboarding = forceSetupWizard || (storedSetupVersion < CURRENT_SETUP_VERSION && setupAllowed);
-		const needsDefaultChanges = setupAllowed && hasPendingDefaultChanges(settings);
+		const needsDefaultChanges = defaultChangesAllowed && hasPendingDefaultChanges(settings);
 		const setupWizard: typeof SetupWizardModule | undefined =
 			needsOnboarding || needsDefaultChanges || showStartupSplash ? await import("./modes/setup") : undefined;
 		const onboardingScenes =

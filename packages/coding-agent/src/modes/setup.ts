@@ -44,6 +44,7 @@ import {
 } from "./settings";
 import type { InteractiveModeContext } from "./types";
 import {
+	defaultChangePromptsAllowed,
 	type RunSetupWizardOptions,
 	type SetupSceneSelectionOptions,
 	setupWizardAllowed,
@@ -51,7 +52,7 @@ import {
 
 export type { SetupScene } from "../ui/setup/types";
 export * from "./default-changes";
-export { ALL_SCENES, CURRENT_SETUP_VERSION, setupWizardAllowed };
+export { ALL_SCENES, CURRENT_SETUP_VERSION, defaultChangePromptsAllowed, setupWizardAllowed };
 
 /** The setup page (wizard and startup splash) as Tern draws it: a screen of its own role, all `main`. */
 const SETUP_PAGE: PageProps = { role: "omp.app.setup" };
@@ -193,7 +194,7 @@ export function selectDefaultChangeScenes(
 	options: SetupSceneSelectionOptions = {},
 	changes: readonly DefaultChange[] = DEFAULT_CHANGES,
 ): SetupScene[] {
-	if (!setupWizardAllowed(options)) return [];
+	if (!defaultChangePromptsAllowed(options)) return [];
 	return pendingDefaultChanges(settings, changes).map(({ setting, current, previous, copy }) =>
 		changedDefaultScene({
 			setting,
