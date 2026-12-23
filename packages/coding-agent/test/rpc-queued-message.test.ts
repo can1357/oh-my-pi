@@ -594,6 +594,16 @@ describe("RPC queued-message editing", () => {
 			expect(envelope).not.toContain("`x`");
 		}, 30_000);
 
+		test("cuts an overlong sender label without splitting an emoji", async () => {
+			await client.start();
+			const from = `${"a".repeat(126)}😀bb`;
+			await promptResultOf(() => client.prompt("hello", undefined, undefined, { kind: "agent", from }));
+			const [message] = await client.getMessages();
+			expect(message).toMatchObject({ details: { from } });
+			const envelope = JSON.stringify("content" in message ? message.content : undefined);
+			expect(envelope).toContain(`${"a".repeat(126)}…`);
+		}, 30_000);
+
 		test("rejects an unknown streamingBehavior or source and delivers nothing", async () => {
 			await client.start();
 			for (const [streamingBehavior, source] of [

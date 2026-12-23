@@ -19,7 +19,7 @@ import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { $env, isRecord, logger, prompt, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, prompt, Snowflake, stringifyJsonLine, toError, truncate } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
 import {
@@ -455,7 +455,7 @@ function rpcSenderLabel(from: string): string {
 			.replaceAll("`", "'")
 			.trim(),
 	);
-	return label.length > RPC_SENDER_LABEL_MAX ? `${label.slice(0, RPC_SENDER_LABEL_MAX - 1)}…` : label;
+	return truncate(label, RPC_SENDER_LABEL_MAX);
 }
 
 /**
