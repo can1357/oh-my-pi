@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the date/cwd reminder keeping the first message, images included, of compacted-away conversations in memory ([#23896](https://github.com/can1357/oh-my-pi/issues/23896), [#24110](https://github.com/can1357/oh-my-pi/pull/24110) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ### Changed
 
 - A mid-turn aside now folds when you click its first line, which also shows whether its request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron after the question instead of a minimize button.
