@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage, getOAuthProviders } from "@oh-my-pi/pi-ai";
@@ -255,6 +256,15 @@ test.each([
 		setRuntimeProviderRule("vllm", undefined);
 		unregisterOAuthProvider("vllm");
 	}
+});
+
+// Creating a symlink needs a privilege on Windows.
+test.skipIf(process.platform === "win32")("both services skip an extension path that is a symlink loop", async () => {
+	const loop = dir.join("loop.ts");
+	await fs.symlink("loop.ts", loop);
+	const valid = await writeExtension(dir.join("valid.ts"), PROVIDER, VALID_CONFIG);
+	expect(await brokerLogins([loop, valid])).toContain(PROVIDER);
+	expect(await gatewayModels([loop, valid])).toContain(MODEL);
 });
 
 const CHAT = `${ACME}, models: [{ id: "chat" }]`;
