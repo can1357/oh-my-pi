@@ -37,8 +37,8 @@ function setup(reply: Reply) {
 				headers: init?.headers as Record<string, string>,
 				body: init?.body ? JSON.parse(String(init.body)) : undefined,
 			})),
-		async run(params: Record<string, unknown>) {
-			const result = await tool.execute("call", params as never);
+		async run(params: Record<string, unknown>, signal?: AbortSignal) {
+			const result = await tool.execute("call", params as never, signal);
 			const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
 			return { text, details: result.details as MonitorToolDetails };
 		},
@@ -230,6 +230,96 @@ describe("monitor events", () => {
 			links: [{ url: "https://example.com/pricing", title: "Pricing", note: "changed: Starter price rose" }],
 		});
 		expect(details.events?.[1]).toMatchObject({ id: "chk-same", links: [] });
+	});
+
+	it("marks Firecrawl changes the judge rejected for the goal", async () => {
+		process.env.FIRECRAWL_API_KEY = "fc-key";
+		const harness = setup(url =>
+			url.pathname.endsWith("/checks")
+				? Response.json({ data: [{ id: "chk-1", status: "completed", summary: { changed: 2 } }] })
+				: Response.json({
+						data: {
+							pages: [
+								{
+									url: "https://example.com/pricing",
+									status: "changed",
+									judgment: { meaningful: true, reason: "Starter price rose" },
+								},
+								{
+									url: "https://example.com/about",
+									status: "changed",
+									judgment: { meaningful: false, reason: "Footer text was updated" },
+								},
+							],
+						},
+					}),
+		);
+		const { details } = await harness.run({ op: "events", id: "01a24dc2-d0d8-74ed-9a2a-3950f19c2b8f" });
+		const [relevant, rejected] = details.events?.[0]?.links ?? [];
+		expect(relevant?.note).not.toContain("not meaningful");
+		expect(rejected?.note).toContain("not meaningful");
+		expect(rejected?.note).toContain("Footer text was updated");
+	});
+
+	describe("when the pages of one Firecrawl check cannot be loaded", () => {
+		const monitorId = "01a24dc2-d0d8-74ed-9a2a-3950f19c2b8f";
+		const checkIds = ["chk-1", "chk-2", "chk-3"];
+		/** Three changed checks; loading the pages of `chk-2` answers with `failure`. */
+		function setupChecks(failure: () => Response) {
+			process.env.FIRECRAWL_API_KEY = "fc-key";
+			return setup(url => {
+				const checkId = url.pathname.split("/").at(-1)!;
+				if (checkId === "checks") {
+					return Response.json({
+						data: checkIds.map(id => ({
+							id,
+							status: "completed",
+							finishedAt: "2026-12-06",
+							summary: { changed: 1 },
+						})),
+					});
+				}
+				if (checkId === "chk-2") return failure();
+				return Response.json({ data: { pages: [{ url: `https://example.com/${checkId}`, status: "changed" }] } });
+			});
+		}
+
+		it("keeps the other checks and reports the failure on that check", async () => {
+			const harness = setupChecks(() => Response.json({ error: "scrape store offline" }, { status: 500 }));
+			const { details } = await harness.run({ op: "events", id: monitorId });
+			expect(details.events?.map(event => event.links.map(link => link.url))).toEqual([
+				["https://example.com/chk-1"],
+				[],
+				["https://example.com/chk-3"],
+			]);
+			expect(details.events?.[1]).toMatchObject({ id: "chk-2", date: "2026-12-06", status: "completed" });
+			expect(details.events?.[1]?.text).toContain("1 changed");
+			expect(details.events?.[1]?.text).toContain("scrape store offline");
+		});
+
+		it("requests no further pages after a rate limit but still returns every check", async () => {
+			const harness = setupChecks(() => Response.json({ error: "slow down" }, { status: 429 }));
+			const { details } = await harness.run({ op: "events", id: monitorId });
+			expect(harness.calls().map(call => new URL(call.url).pathname.split("/").at(-1))).toEqual([
+				"checks",
+				"chk-1",
+				"chk-2",
+			]);
+			expect(details.events?.map(event => event.id)).toEqual(checkIds);
+			expect(details.events?.[0]?.links).toHaveLength(1);
+			expect(details.events?.[1]?.text).toContain("slow down");
+			expect(details.events?.[2]?.text).toContain("1 changed");
+		});
+
+		it("rejects when the call was aborted instead of returning partial checks", async () => {
+			const controller = new AbortController();
+			const reason = new Error("cancelled by the user");
+			const harness = setupChecks(() => {
+				controller.abort(reason);
+				throw reason;
+			});
+			await expect(harness.run({ op: "events", id: monitorId }, controller.signal)).rejects.toBe(reason);
+		});
 	});
 
 	it("reports a check's changed Firecrawl pages up to the per-check cap and counts the rest", async () => {

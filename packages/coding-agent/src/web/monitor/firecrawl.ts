@@ -93,38 +93,44 @@ function changeCounts(summary: Record<string, unknown> | null): { status: string
 	return counts;
 }
 
-/** Page results of a check with `status`, following `next` until `budget` pages or a repeated cursor. */
-async function checkPages(
+/**
+ * Yields page results of a check with `status`, following `next` until `budget` pages or a repeated cursor.
+ * Pages of earlier batches are already delivered when a later request fails.
+ */
+async function* checkPages(
 	checkUrl: string,
 	status: string,
 	budget: number,
 	ctx: MonitorRequestContext,
-): Promise<Record<string, unknown>[]> {
+): AsyncGenerator<Record<string, unknown>> {
 	const first = new URL(checkUrl);
 	first.searchParams.set("status", status);
 	first.searchParams.set("limit", String(Math.min(PAGE_RESULTS_LIMIT, budget)));
-	const pages: Record<string, unknown>[] = [];
+	let left = budget;
 	// A running check's cursor can point back at an earlier page until more pages land.
 	const seen = new Set<string>();
 	let next: string | undefined = first.toString();
-	while (next && !seen.has(next) && pages.length < budget) {
+	while (next && !seen.has(next) && left > 0) {
 		seen.add(next);
 		const payload = asRecord(await monitorRequest("firecrawl", ctx, "GET", next, headers(ctx)));
 		const data = asRecord(payload?.data);
-		pages.push(...records(data?.pages));
+		const batch = records(data?.pages).slice(0, left);
+		left -= batch.length;
+		yield* batch;
 		next = str(payload?.next) ?? str(data?.next);
 	}
-	return pages.slice(0, budget);
 }
 
 function pageEvent(page: Record<string, unknown>): { link: MonitorLink; diff?: string } | undefined {
 	const url = str(page.url);
 	const status = str(page.status);
 	if (!url || status === "same") return undefined;
-	const reason = str(asRecord(page.judgment)?.reason) ?? str(page.error);
+	const judgment = asRecord(page.judgment);
+	const verdict = judgment?.meaningful === false ? `${status}, not meaningful` : status;
+	const reason = str(judgment?.reason) ?? str(page.error);
 	const diff = str(asRecord(page.diff)?.text);
 	return {
-		link: { url, title: str(asRecord(page.metadata)?.title), note: reason ? `${status}: ${reason}` : status },
+		link: { url, title: str(asRecord(page.metadata)?.title), note: reason ? `${verdict}: ${reason}` : verdict },
 		diff: diff && diff.length > DIFF_CHARS_PER_PAGE ? `${diff.slice(0, DIFF_CHARS_PER_PAGE)}…` : diff,
 	};
 }
@@ -174,6 +180,7 @@ export const firecrawlMonitorBackend: MonitorBackend = {
 		const checks = records(payload?.data);
 		const items: MonitorEvent[] = [];
 		let diffBudget = MAX_DIFF_CHARS_TOTAL;
+		let stopLoading = false;
 		// Sequential on purpose: one tool call must not fan out into hundreds of concurrent requests.
 		for (const check of checks) {
 			const checkId = str(check.id) ?? "";
@@ -194,20 +201,31 @@ export const firecrawlMonitorBackend: MonitorBackend = {
 			const checkUrl = `${base}/${encodeURIComponent(checkId)}`;
 			const diffs: string[] = [];
 			let omittedDiffs = 0;
-			for (const { status } of counts) {
-				const budget = MAX_PAGES_PER_CHECK - event.links.length;
-				if (budget <= 0) break;
-				for (const page of await checkPages(checkUrl, status, budget, ctx)) {
-					const changed = pageEvent(page);
-					if (!changed) continue;
-					event.links.push(changed.link);
-					if (!changed.diff) continue;
-					if (changed.diff.length > diffBudget) {
-						omittedDiffs++;
-						continue;
+			if (stopLoading) {
+				diffs.push("Pages not loaded: stopped after the failure on an earlier check.");
+			} else {
+				try {
+					for (const { status } of counts) {
+						const budget = MAX_PAGES_PER_CHECK - event.links.length;
+						if (budget <= 0) break;
+						for await (const page of checkPages(checkUrl, status, budget, ctx)) {
+							const changed = pageEvent(page);
+							if (!changed) continue;
+							event.links.push(changed.link);
+							if (!changed.diff) continue;
+							if (changed.diff.length > diffBudget) {
+								omittedDiffs++;
+								continue;
+							}
+							diffBudget -= changed.diff.length;
+							diffs.push(`${changed.link.url}\n${changed.diff}`);
+						}
 					}
-					diffBudget -= changed.diff.length;
-					diffs.push(`${changed.link.url}\n${changed.diff}`);
+				} catch (err) {
+					if (ctx.signal?.aborted) throw err;
+					diffs.push(`Pages not loaded: ${err instanceof Error ? err.message : String(err)}`);
+					// A rate limit, timeout or network failure would hit the remaining checks too.
+					stopLoading = !(err instanceof MonitorApiError) || err.statusCode === 429;
 				}
 			}
 			if (omittedDiffs) diffs.push(`${omittedDiffs} more diffs not shown.`);
