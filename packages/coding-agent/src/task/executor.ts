@@ -222,7 +222,7 @@ import {
 } from "../session/settings";
 import { type AutoPrewalkDecision, classifyAutoPrewalk } from "../auto-prewalk/classifier";
 import { type JudgmentUsage, journalJudgmentUsage, type NativeJudgmentDeps } from "../judgment";
-import { cfgDisabledProviders } from "../config/model-settings";
+import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { getRetryFallbackRole, installRetryFallbackRole } from "../session/retry-fallback-chains";
 import {
@@ -5853,7 +5853,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// Retry selectors resolve inside the enabledModels pool, so an unpinned selector lands on the
 			// route the scope allows (as the initial selection does) and is written to the chain as that route.
 			// The child's retry recovery checks the scope again before every switch.
-			const enabledPool = enabledModelPool(settings, modelRegistry.getAvailable());
+			const enabledPool =
+				cfgEnabledModels.get(settings).length > 0
+					? enabledModelPool(settings, modelRegistry.getAvailable())
+					: undefined;
 			const retryLookup: ModelLookupRegistry = enabledPool ? { getAvailable: () => enabledPool } : modelRegistry;
 			const retryFallbackRole = installSubagentRetryFallbackChain({
 				settings: subagentSettings,
