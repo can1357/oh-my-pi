@@ -1,9 +1,9 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * A mid-turn side answer in the transcript (`steeringTarget: aside`): one per message sent while the agent works,
- * drawn like the agent's own output behind an accent rail. A muted head line carries the message; the answer
- * follows as Markdown (never the `<inject>` markup), then the request it passed to the agent and where that
- * stands. Main's transcript does not show that request again. Its rail is the accent color, the success color
+ * drawn like the agent's own output behind an accent rail. A muted head line carries the message and where its
+ * request to the agent stands, and folds the card on click; the answer follows as Markdown (never the `<inject>`
+ * markup), then that request. Main's transcript does not show it again. Its rail is the accent color, the success color
  * once a request it passed reached main. Folded, it is one line, plus the request when main got one: that line is
  * then the only place the transcript shows it.
  *
@@ -80,6 +80,8 @@ export interface SideAnswerContent {
 	readonly foldedSummary?: readonly TspSpan[];
 	readonly foldedStatus?: TspSpan;
 	readonly headClick?: string;
+	/** Where the answer stands, at the end of the open head. */
+	readonly headStatus?: TspSpan;
 	readonly headTools?: JSXNode;
 	readonly body?: JSXNode;
 }
@@ -118,7 +120,12 @@ export function SideAnswerShell(props: {
 					);
 				}
 				return [
-					<SideAnswerHead {...content.line} click={content.headClick} tools={content.headTools} />,
+					<SideAnswerHead
+						{...content.line}
+						click={content.headClick}
+						status={content.headStatus}
+						tools={content.headTools}
+					/>,
 					content.body,
 				];
 			}}
@@ -141,12 +148,13 @@ function keyHint(props: SideAnswerLineProps, verb: string): JSXNode {
 	);
 }
 
-/** The head of an open side answer: its label and question, a spinner while it runs, its tools. */
+/** The head of an open side answer: its label and question, fold chevron, a spinner while it runs, its status and tools. */
 export function SideAnswerHead(
 	props: SideAnswerLineProps & {
 		/** The action of a click on the head itself. */
 		readonly click?: string;
-		/** Tools before the minimize button. */
+		readonly status?: TspSpan;
+		/** Tools at the end of the head, shown while the pointer is on the answer. */
 		readonly tools?: JSXNode;
 	},
 ): JSXNode {
@@ -160,25 +168,28 @@ export function SideAnswerHead(
 			actions={click || menu ? { ...(click ? { click } : {}), ...(menu ? { menu, hold: menu } : {}) } : undefined}
 		>
 			<text role="omp.btw.aside.question" wrap="word" spans={labelledQuestion(props, props.question)} />
-			{props.running && <spinner key="spinner" />}
 			{props.native && (
+				<icon
+					key="chev"
+					name="chev"
+					shrink={0}
+					title={`Fold${foldKey && `  ${foldKey}`}`}
+					actions={{ click: props.toggle }}
+				/>
+			)}
+			{props.running && <spinner key="spinner" />}
+			{props.status && <text key="note" role="omp.btw.aside.note" shrink={0} spans={[props.status]} />}
+			{props.native && props.tools && (
 				<row key="tools" role="omp.btw.aside.tools" align="center" gap="xs">
 					{props.tools}
-					<icon
-						key="fold"
-						role="omp.btw.aside.tool"
-						name="minus"
-						title={`Minimize${foldKey && `  ${foldKey}`}`}
-						actions={{ click: props.toggle }}
-					/>
 				</row>
 			)}
-			{keyHint(props, "minimize")}
+			{keyHint(props, "fold")}
 		</row>
 	);
 }
 
-/** A side answer minimized to a single thin line: its label, question, optional inline summary, spinner, and status. */
+/** A side answer folded to a single thin line: its label, question, optional inline summary, spinner, and status. */
 export function SideAnswerFolded(
 	props: SideAnswerLineProps & {
 		readonly status?: TspSpan;
@@ -197,8 +208,8 @@ export function SideAnswerFolded(
 			title={props.native ? `Show this ${props.name}${foldKey && `  ${foldKey}`}` : undefined}
 			actions={{ click: props.toggle, ...(menu ? { menu, hold: menu } : {}) }}
 		>
-			{props.native && <icon key="chev" name="chev-r" shrink={0} />}
 			<text key="question" role="omp.btw.aside.question" lines={1} truncate="end" spans={spans} />
+			{props.native && <icon key="chev" name="chev-r" shrink={0} />}
 			{props.running && <spinner key="spinner" />}
 			{props.status && <text key="note" role="omp.btw.aside.note" shrink={0} spans={[props.status]} />}
 			{keyHint(props, "expand")}
@@ -308,6 +319,8 @@ export function BtwAside(props: BtwAsideProps): JSXNode {
 						foldedStatus: sent
 							? undefined
 							: (note ?? (turn.status === "error" ? { s: "error", t: "Failed" } : undefined)),
+						headClick: "aside-toggle",
+						headStatus: note,
 						body: folded
 							? undefined
 							: [
@@ -340,7 +353,6 @@ export function BtwAside(props: BtwAsideProps): JSXNode {
 									turn.status === "error" && turn.error && (
 										<SideAnswerError text={sanitizeDisplayText(turn.error)} />
 									),
-									note && <text key="note" role="omp.btw.aside.note" spans={[note]} />,
 								],
 					};
 				});

@@ -97,7 +97,7 @@ type BtwAsideTurn = Pick<BtwHistoryTurn, "question" | "answer" | "status" | "err
 
 /** Shared fold state of a side-answer transcript entry (mid-turn aside or Tern `/btw` note). */
 interface FoldableSideEntry {
-	/** Minimized to a single line. */
+	/** Folded to a single line. */
 	readonly folded: Signal<boolean>;
 	/** The user explicitly reopened this entry: auto-collapse leaves it open. */
 	userExpanded?: boolean;
@@ -497,7 +497,7 @@ export class BtwController {
 			};
 		}
 		const span = this.#span;
-		// A newer message minimizes the answers before it; one still streaming stays open to be read.
+		// A newer message folds the answers before it; one still streaming stays open to be read.
 		for (const view of span.asides) if (view.turn.peek().status !== "running") this.#autoFoldAside(view);
 		message.aside = this.#presentAside(message);
 		span.asides.push(message.aside);
@@ -660,7 +660,7 @@ export class BtwController {
 			handBack: view.handBack,
 			folded: view.folded,
 			foldKey: () => {
-				if (this.#tabMinimizes(view)) {
+				if (this.#tabFolds(view)) {
 					const tab = actionKey("tui.input.tab", this.ctx.keybindings);
 					if (tab) return tab;
 				}
@@ -684,7 +684,7 @@ export class BtwController {
 	}
 
 	/**
-	 * Minimizes a side entry unless the user explicitly reopened it, or its rows are in terminal scrollback:
+	 * Folds a side entry unless the user explicitly reopened it, or its rows are in terminal scrollback:
 	 * folding those would redraw the whole history.
 	 */
 	#autoFoldAside(entry: BtwAsideView | BtwNoteView): void {
@@ -692,7 +692,7 @@ export class BtwController {
 		this.#setEntryFolded(entry, true, false);
 	}
 
-	/** Minimizes settled, unfocused `/btw` notes unless the user explicitly reopened them. */
+	/** Folds settled, unfocused `/btw` notes unless the user explicitly reopened them. */
 	#autoFoldNotes(): void {
 		const focused = this.#focus.peek();
 		for (const [id, note] of this.#notes) {
@@ -702,10 +702,10 @@ export class BtwController {
 	}
 
 	/**
-	 * Whether Tab minimizes `view`: only the open card held above the composer, only while `steeringTarget` is
+	 * Whether Tab folds `view`: only the open card held above the composer, only while `steeringTarget` is
 	 * `aside`, and only when the composer has no use for Tab but listing files.
 	 */
-	#tabMinimizes(view: BtwAsideView): boolean {
+	#tabFolds(view: BtwAsideView): boolean {
 		return (
 			view === this.#heldAside &&
 			!view.folded() &&
@@ -714,15 +714,15 @@ export class BtwController {
 		);
 	}
 
-	/** Tab in the composer: minimizes the held aside, never opens it; false leaves Tab to the composer. */
+	/** Tab in the composer: folds the held aside, never opens it; false leaves Tab to the composer. */
 	handleTabKey(): boolean {
 		const view = this.#heldAside;
-		if (!view || !untrack(() => this.#tabMinimizes(view))) return false;
+		if (!view || !untrack(() => this.#tabFolds(view))) return false;
 		this.#setEntryFolded(view, true, true);
 		return true;
 	}
 
-	/** The fold key: minimizes the newest aside or /btw note on screen, or opens it again. */
+	/** The fold key: folds the newest aside or /btw note on screen, or opens it again. */
 	handleFoldKey(): boolean {
 		const view = this.#latestEntry.peek();
 		if (view && "record" in view) {
@@ -734,7 +734,7 @@ export class BtwController {
 			this.#setEntryFolded(view, !view.folded.peek(), true);
 			return true;
 		}
-		return this.#hint("No aside or /btw answer to minimize");
+		return this.#hint("No aside or /btw answer to fold");
 	}
 
 	/**
@@ -1728,7 +1728,7 @@ export class BtwController {
 		entries.push(
 			{ id: "btw-history", label: "Open in BTW history", icon: "history" },
 			"-",
-			folded ? { id: "btw-expand", label: "Expand" } : { id: "btw-fold", label: "Minimize" },
+			folded ? { id: "btw-expand", label: "Expand" } : { id: "btw-fold", label: "Fold" },
 		);
 		return entries;
 	}
