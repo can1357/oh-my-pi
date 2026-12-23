@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Codex usage reports carry the purchased credit balance, whether credits can still pay, and the plan's own included-usage verdict (`UsageReport.credits`), through the usage cache, auth broker/gateway `/v1/usage` and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.8.11] - 2026-12-23
 
 ### Fixed

@@ -53,6 +53,7 @@ import {
 	formatModelShares,
 	isCriticalAllowance,
 	shownWindowLabel,
+	summarizeUsageCredits,
 	summarizeUsageResetCredits,
 	usageUnavailable,
 } from "../session/usage-display";
@@ -375,6 +376,8 @@ function formatReportIdentity(
 	return identity;
 }
 
+const CREDIT_TONE_COLOR = { warning: chalk.yellow, error: chalk.red } as const;
+
 function formatAccountHeader(
 	report: UsageReport,
 	peers: readonly UsageReport[],
@@ -385,6 +388,8 @@ function formatAccountHeader(
 	const color = report.limits.some(isCriticalAllowance) ? chalk.red : STATUS_COLOR[aggregateStatus(report.limits)];
 	let header = `${color("●")} ${formatReportIdentity(report, peers, index, redaction)}`;
 	if (report.metadata?.daybreak === true) header += chalk.cyan(" · daybreak");
+	const credits = summarizeUsageCredits(report);
+	if (credits) header += (credits.tone ? CREDIT_TONE_COLOR[credits.tone] : chalk.dim)(` · ${credits.text}`);
 	const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
 	if (resets && resets.bankedCount > 0) {
 		header += chalk.cyan(` · ✦ ${resets.bankedCount} saved reset${resets.bankedCount === 1 ? "" : "s"}`);

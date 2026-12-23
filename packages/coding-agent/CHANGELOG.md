@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp usage`, `/usage` and the status line show a Codex account's purchased credit balance, apart from saved resets, and when credits are paying for requests or a cap stops them ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

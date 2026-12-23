@@ -5,8 +5,9 @@
  */
 import { describe, expect, it } from "bun:test";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { usageResponseSchema } from "@oh-my-pi/pi-ai/auth-broker/wire-schemas";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
-import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
+import { type UsageReport, usageReportSchema } from "@oh-my-pi/pi-ai/usage";
 import { codexRankingStrategy, openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
 
 const CREDENTIAL = { type: "oauth", accessToken: "tok", accountId: "acct-1" } as const;
@@ -211,6 +212,54 @@ describe("openai-codex usage parser", () => {
 			chat: { allowed: true, limitReached: false },
 			spark: { allowed: false, limitReached: true },
 		});
+		// The account verdict above reads as allowed; the plan's own refusal stays visible beside the balance.
+		expect(r.credits).toEqual({
+			balance: "489.25",
+			unit: "credits",
+			hasCredits: true,
+			unlimited: false,
+			overageLimitReached: false,
+			spendCapReached: false,
+			includedUsageAllowed: false,
+			funding: "credits",
+		});
+	});
+
+	it("distinguishes a spent plan missing allowed from a credit-billed seat", async () => {
+		const { allowed: _omitted, ...rate_limit } = EXHAUSTED_PLAN;
+		const r = await report({ ...makePayload(), rate_limit, ...FUNDED });
+		expect(r.credits).toMatchObject({ includedUsageAllowed: false, funding: "credits" });
+	});
+
+	// `raw` never leaves the process (cache, broker, `omp usage --json`), so the report field is the only copy.
+	it("keeps the exact balance, unreported values and the saved-reset count apart in a valid report", async () => {
+		const exact = await report({
+			...makePayload(),
+			credits: { has_credits: true, balance: "62170.7214510000" },
+			rate_limit_reset_credits: { available_count: 0 },
+		});
+		expect(exact.credits).toEqual({
+			balance: "62170.7214510000",
+			unit: "credits",
+			hasCredits: true,
+			includedUsageAllowed: true,
+			funding: "included",
+		});
+		expect(exact.resetCredits).toEqual({ availableCount: 0 });
+
+		// A non-decimal balance is as unknown as a missing one.
+		const unreported = await report({
+			plan_type: "enterprise",
+			rate_limit: null,
+			credits: { unlimited: true, balance: "N/A" },
+		});
+		expect(unreported.credits).toEqual({ balance: null, unit: "credits", unlimited: true, funding: "unknown" });
+
+		for (const r of [exact, unreported]) {
+			const { raw: _raw, ...wire } = r;
+			expect(usageReportSchema(wire)).toEqual(wire);
+			expect(usageResponseSchema({ generatedAt: 1, reports: [wire] })).toEqual({ generatedAt: 1, reports: [wire] });
+		}
 	});
 
 	it.each([
@@ -221,6 +270,7 @@ describe("openai-codex usage parser", () => {
 		const r = await report({ ...makePayload(), rate_limit: EXHAUSTED_PLAN, credits, spend_control });
 		expect(limit(r, "primary")?.status).toBe("exhausted");
 		expect(r.metadata).toMatchObject({ allowed: false, limitReached: true });
+		expect(r.credits?.funding).toBe("blocked");
 	});
 
 	// Credits pay for plan overage only; any other refusal must survive untouched.
@@ -228,12 +278,15 @@ describe("openai-codex usage parser", () => {
 		const rate_limit = { ...EXHAUSTED_PLAN, limit_reached: false, primary_window: window(12, 604800, 2_000_500_000) };
 		const r = await report({ ...makePayload(), rate_limit, ...FUNDED });
 		expect(r.metadata).toMatchObject({ allowed: false, limitReached: false });
+		expect(r.credits?.funding).toBe("blocked");
 		expect(r.metadata?.meterStates).toMatchObject({ chat: { allowed: false, limitReached: false } });
 	});
 
 	it.each([
 		["under the cap", false, "663.0780472755432", "ok", true],
 		["at the cap", true, "500000", "exhausted", false],
+		// The explicit flag wins over counters that show no headroom.
+		["unreached at 100%", false, "500000", "warning", true],
 		// The backend can deny before the reported amount reaches the limit.
 		["reached below 100%", true, "450000", "exhausted", false],
 	] as const)(
@@ -247,6 +300,8 @@ describe("openai-codex usage parser", () => {
 			expect(cap.window?.resetsAt).toBe(1_793_491_200_000);
 			expect(cap.status).toBe(status);
 			expect(r.metadata).toMatchObject({ planType: "business", allowed, limitReached: !allowed });
+			// No included allowance: credits pay for every request the cap allows.
+			expect(r.credits).toMatchObject({ spendCapReached: reached, funding: allowed ? "credits" : "blocked" });
 			// The cap gates chat requests (and heals the chat block) but not Spark.
 			expect(scopeIds(r, CHAT)).toEqual(["openai-codex:spend-cap"]);
 			expect(scopeIds(r, SPARK)).toEqual([]);
@@ -295,6 +350,8 @@ describe("openai-codex usage parser", () => {
 			});
 			expect(healable(r, "chat")?.healthy).toBe(false);
 			expect(healable(r, "shared")?.healthy).toBe(false);
+			// The counters' stop is the reason credits cannot pay.
+			expect(r.credits).toMatchObject({ spendCapReached: true, funding: "blocked" });
 		},
 	);
 
