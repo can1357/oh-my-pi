@@ -148,6 +148,7 @@ class LazyFakeSession {
 	setActiveToolsByName = noop;
 	setClientBridge = noop;
 	setMcpServerInstructionsSource = noop;
+	setHostMcpManager = noop;
 	setPlanModeState = noop;
 	sendCustomMessage = noop;
 	sendUserMessage = noop;
