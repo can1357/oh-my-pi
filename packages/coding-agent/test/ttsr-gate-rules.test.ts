@@ -787,7 +787,7 @@ describe("TTSR gate rules", () => {
 			);
 		});
 
-		it.each([
+		it.each<{ kind: string; prefilter: Partial<Rule> }>([
 			{ kind: "condition", prefilter: { condition: ["(?m)^import fs"] } },
 			{ kind: "astCondition", prefilter: { astCondition: ['import $X from "node:fs"'] } },
 		])("[gate-75] judges a file apply_patch creates on its $kind", async ({ prefilter }) => {
