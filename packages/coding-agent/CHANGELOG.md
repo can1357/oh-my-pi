@@ -9,6 +9,7 @@
 ### Fixed
 
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- `omp config get`, `omp config list` and `cfg://bash/patterns` show the `bash.patterns` rules the bash tool enforces, each tagged `session` or `operator` so a reader takes the same verdict per list; operator `deny` and `prompt` rules still show when a project's `bash.patterns: []` hides ([#19196](https://github.com/can1357/oh-my-pi/issues/19196), [#20428](https://github.com/can1357/oh-my-pi/pull/20428) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.8.10] - 2026-12-22
 
