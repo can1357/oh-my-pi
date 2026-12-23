@@ -655,6 +655,7 @@ function buildMcpNotificationBatchMessage(entries: McpNotificationEntry[]): Agen
 		role: "user",
 		content: [{ type: "text", text: lines.join("\n") }],
 		attribution: "agent",
+		synthetic: true,
 		timestamp: Date.now(),
 	};
 }
