@@ -43,6 +43,10 @@
 
 - Fixed OpenTelemetry span status messages exposing returned tool errors or pre-execution cancellation reasons when message capture was disabled or set to `summary` ([#23427](https://github.com/can1357/oh-my-pi/pull/23427) by [@will-bogusz](https://github.com/will-bogusz))
 
+### Fixed
+
+- Fixed token counting for owned OpenAI Responses turns so plaintext thinking text is no longer double-counted on top of replayed reasoning tokens or signatures, while keeping synthesized thinking on cold reasoning-required rebuilds ([#23771](https://github.com/can1357/oh-my-pi/pull/23771) by [@SlimeSB](https://github.com/SlimeSB)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Added
