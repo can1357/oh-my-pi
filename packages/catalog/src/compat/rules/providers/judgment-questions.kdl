@@ -16,9 +16,9 @@
 // Not isolatable: openjev-sglang (github.com/ekzhang/openjev-sglang) caps at
 // 64 but answers as `jev-latest` or its upstream model name, the same ids as
 // hosted jev; the hosted cap of 32 below stays under it.
-on-api "typesafe" "openrouter-decisions" {
+on-api "typesafe" "openrouter-decisions" "stencil-systemone" {
 	// Hosted jev (TypeSafe, and the same backend behind OpenRouter Decisions,
-	// Command Code and OpenCode Zen) answers HTTP 400 `questions must map 1
+	// Stencil Cloud, Command Code and OpenCode Zen) answers HTTP 400 `questions must map 1
 	// through 32 ids to typed questions` above 32 questions, observed since
 	// 2026-10-01 despite docs.typesafe.ai/models citing only a 64k-token budget.
 	models "jev*" "*/jev*" {
@@ -64,10 +64,36 @@ on-api "nace-systemone" {
 		judgment-questions-max 512
 	}
 }
+// Ollama refuses more than 64 questions with `questions must contain 1–64
+// fields`, and Ollama Cloud has the same limit
+// (docs.ollama.com/api/systemone).
+on-api "ollama-systemone" {
+	models "*" {
+		judgment-questions-max 64
+	}
+}
+// SubQ Snap 1.3 and its alias take 1-256 questions; the retired ids it routes
+// keep the earlier 128-question limit
+// (docs.subq.ai/endpoints/decisions-api#request).
+on-api "subq-systemone" {
+	models "subq-snap-1.1" "subq-snap-1.2" "subq-snap-preview" {
+		judgment-questions-max 128
+	}
+	models "*" {
+		judgment-questions-max 256
+	}
+}
 // Gemini Decisions takes 1 to 1,000 questions per request
 // (aistudio.google.com/docs/decisions-api#limits).
 on-api "google-decisions" {
 	models "*" {
+		judgment-questions-max 1000
+	}
+}
+// The same models behind OpenRouter Decisions and Stencil Cloud: 1,000
+// questions answer, 1,001 are refused with HTTP 422.
+on-api "openrouter-decisions" "stencil-systemone" {
+	models "gemini-decision-*" "google/gemini-decision-*" {
 		judgment-questions-max 1000
 	}
 }

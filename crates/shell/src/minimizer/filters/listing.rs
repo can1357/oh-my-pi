@@ -423,28 +423,28 @@ fn compact_find_output(input: &str) -> String {
 }
 
 fn compact_find_output_inner(input: &str, paths: &[&str]) -> String {
-	let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+	let mut grouped: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
 	let mut skipped_noise = 0usize;
 	for raw in paths {
 		let normalized = normalize_listing_path(raw);
 		if normalized.is_empty() {
 			continue;
 		}
-		if path_has_noise_dir(&normalized) {
+		if path_has_noise_dir(normalized) {
 			skipped_noise += 1;
 			continue;
 		}
-		let path = Path::new(&normalized);
+		let path = Path::new(normalized);
 		let name = path
 			.file_name()
 			.and_then(|value| value.to_str())
-			.map_or_else(|| normalized.clone(), ToString::to_string);
+			.unwrap_or(normalized);
 		let dir = path
 			.parent()
 			.and_then(|value| value.to_str())
 			.filter(|value| !value.is_empty())
 			.map_or(".", |value| value);
-		grouped.entry(dir.to_string()).or_default().push(name);
+		grouped.entry(dir).or_default().push(name);
 	}
 
 	if grouped.is_empty() {
@@ -471,11 +471,8 @@ fn compact_find_output_inner(input: &str, paths: &[&str]) -> String {
 	out
 }
 
-fn normalize_listing_path(raw: &str) -> String {
-	raw.trim()
-		.trim_start_matches("./")
-		.trim_end_matches('/')
-		.to_string()
+fn normalize_listing_path(raw: &str) -> &str {
+	raw.trim().trim_start_matches("./").trim_end_matches('/')
 }
 
 fn path_has_noise_dir(path: &str) -> bool {
@@ -487,7 +484,7 @@ fn path_has_noise_dir(path: &str) -> bool {
 	})
 }
 
-fn push_wrapped_names(out: &mut String, names: &[String], per_line: usize, max_names: usize) {
+fn push_wrapped_names(out: &mut String, names: &[&str], per_line: usize, max_names: usize) {
 	let shown = names.len().min(max_names);
 	for (idx, name) in names.iter().take(shown).enumerate() {
 		if idx > 0 {
@@ -1084,7 +1081,7 @@ fn render_source_declaration(trimmed: &str) -> String {
 		out.push_str(" { ... }");
 		return out;
 	}
-	line
+	line.into_owned()
 }
 
 /// Aggressive source-outline body stripping for brace-based and indent-based
@@ -1375,25 +1372,14 @@ fn compact_summary_output(input: &str, program: &str) -> String {
 }
 
 fn is_summary_line(line: &str) -> bool {
-	let trimmed = line.trim().as_bytes();
-	let contains = |needle: &[u8]| {
-		trimmed
-			.windows(needle.len())
-			.any(|window| window.eq_ignore_ascii_case(needle))
-	};
-	trimmed == b"total"
-		|| trimmed
-			.get(..6)
-			.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"total "))
-		|| trimmed
-			.len()
-			.checked_sub(6)
-			.is_some_and(|start| trimmed[start..].eq_ignore_ascii_case(b" total"))
-		|| trimmed
-			.get(..10)
-			.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"filesystem"))
-		|| contains(b" mounted on")
-		|| contains(b" files ")
+	use crate::ascii::{contains_ignore_case, ends_with_ignore_case, starts_with_ignore_case};
+	let trimmed = line.trim();
+	trimmed == "total"
+		|| starts_with_ignore_case(trimmed, "total ")
+		|| ends_with_ignore_case(trimmed, " total")
+		|| starts_with_ignore_case(trimmed, "filesystem")
+		|| contains_ignore_case(trimmed, " mounted on")
+		|| contains_ignore_case(trimmed, " files ")
 }
 
 #[cfg(test)]

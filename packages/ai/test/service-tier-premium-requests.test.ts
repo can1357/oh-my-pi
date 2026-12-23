@@ -1,8 +1,9 @@
 import { describe, expect, it } from "bun:test";
-import type { Api } from "@oh-my-pi/pi-ai/types";
+import type { Api, Model } from "@oh-my-pi/pi-ai/types";
 import {
 	coerceServiceTierByFamily,
 	getPremiumServiceTierRequests,
+	parseServiceTier,
 	realizesPriorityServiceTier,
 	resolveModelServiceTier,
 	serviceTierFamily,
@@ -92,6 +93,22 @@ it("chooses the configured tier by family and never invents one", () => {
 	expect(resolveModelServiceTier({ google: "priority" }, openai)).toBeUndefined();
 });
 
+it("resolves only the exact speed offered by the pass, even with inherited family preferences", () => {
+	const sol = m("stencil", "openai-responses", "openai/gpt-6.2-sol");
+	const opus = m("stencil", "anthropic-messages", "anthropic/claude-opus-5-5");
+	for (const serviceTiers of [undefined, [], ["priority"], ["ultrafast"], ["priority", "ultrafast"]]) {
+		const model = { ...sol, serviceTiers };
+		for (const tier of ["priority", "ultrafast"] as const) {
+			expect(resolveModelServiceTier({ openai: tier }, model)).toBe(serviceTiers?.includes(tier) ? tier : undefined);
+		}
+		expect(resolveModelServiceTier({ openai: "flex" }, model)).toBeUndefined();
+		expect(resolveModelServiceTier({}, model)).toBeUndefined();
+	}
+	expect(realizesPriorityServiceTier("priority", opus)).toBe(false);
+	expect(realizesPriorityServiceTier("priority", { ...opus, serviceTiers: ["priority"] })).toBe(true);
+	expect(parseServiceTier("fast")).toBe("priority");
+});
+
 it("degrades an Ultrafast selection to Fast only where the model realizes Fast", () => {
 	const ultrafast = { openai: "ultrafast" } as const;
 	// First-party OpenAI takes it, and a model whose discovery lists it sends it.
@@ -114,6 +131,13 @@ it.each([
 	["Google", "google", ["flex", "priority"], ["scale", "ultrafast"]],
 	["Vertex", "google-vertex", ["priority"], ["flex"]],
 	["Fireworks", { ...fireworksOpenAI, serviceTiers: ["ultrafast"] }, ["priority"], ["flex", "ultrafast"]],
+	["Nexus: no lane", { ...fireworksOpenAI, provider: "fireworks-nexus" }, [], ["priority"]],
+	[
+		"Nexus: priority lane",
+		{ ...fireworksOpenAI, provider: "fireworks-nexus", serviceTiers: ["priority"] },
+		["priority"],
+		["flex", "ultrafast"],
+	],
 	["Anthropic", "anthropic", [], ["priority"]],
 	["Codex: discovery absent", codex, ["priority"], ["ultrafast", "auto"]],
 	["Codex: empty list", unreported, ["priority"], ["ultrafast"]],
@@ -146,7 +170,41 @@ it.each([
 	expect(getPremiumServiceTierRequests("priority", model)).toBe(billed);
 });
 
+it("classifies a Devin model advertising priority via serviceTiers without a priorityLane", () => {
+	const gatewayDevin = { ...m("devin", "devin-agent", "claude-opus-5"), serviceTiers: ["priority"] };
+	expect(serviceTierFamily(gatewayDevin)).toBe("devin");
+	expect(realizesPriorityServiceTier("priority", gatewayDevin)).toBe(true);
+	expect(realizesPriorityServiceTier("priority", m("devin", "devin-agent", "claude-opus-5"))).toBe(false);
+});
+
+const proxy = m("claude-proxy", "anthropic-messages", "claude-opus-4-6");
+
 it.each([
+	["an explicit first-party opt-out", anthropic, { firstPartyProvider: false }, false],
+	["a first-party alias", proxy, { firstPartyProvider: true }, true],
+	["a third-party host", proxy, { firstPartyProvider: false }, false],
+	["a model that always sends Fast", proxy, { firstPartyProvider: false, fastMode: true }, false],
+	["a first-party model that always sends Fast", anthropic, { firstPartyProvider: true, fastMode: true }, false],
+] as const)("realizes priority by resolved Anthropic compat on %s", (_case, model, compat, realized) => {
+	expect(realizesPriorityServiceTier("priority", { ...model, compat: compat as Model["compat"] })).toBe(realized);
+});
+
+it.each([
+	[anthropic, true],
+	[proxy, false],
+])("falls back to the provider for Fast on $provider without compat", (model, realized) => {
+	expect(realizesPriorityServiceTier("priority", model)).toBe(realized);
+});
+
+it.each([
+	[
+		"priority",
+		{ ...m("stencil", "anthropic-messages", "anthropic/claude-opus-5-5"), serviceTiers: ["priority"] },
+		0,
+		1,
+	],
+	["ultrafast", { ...m("stencil", "openai-responses", "openai/gpt-6.2-sol"), serviceTiers: ["ultrafast"] }, 0, 1],
+	["default", m("stencil", "openai-responses", "openai/gpt-6.2-sol"), 0, 0],
 	["ultrafast", openai, 1, 1],
 	["ultrafast", codex, 0, 1],
 	["ultrafast", offered, 1, 1],

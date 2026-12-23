@@ -8,6 +8,7 @@ import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import type { SourceMeta } from "../../capability/types";
 import {
 	analyzeAuthError,
+	applyExaApiKeyEnv,
 	discoverOAuthEndpoints,
 	fetchResourceMetadataScopes,
 	loadAllMCPConfigs,
@@ -31,15 +32,13 @@ import {
 	type OAuthFlowResult,
 } from "../../mcp/oauth-reauth";
 import { connectToServer, disconnectServer, listTools } from "../../mcp/client";
+import { isMcpServerEnabled, mcpServerOverrideLists } from "../../mcp/config";
 import type { McpUpstreamStatus } from "../../mcp/host/contract";
 import {
 	addMCPServer,
-	readDisabledServers,
-	readEnabledServers,
 	readMCPConfigFile,
 	removeMCPServer,
-	setServerDisabled,
-	setServerForceEnabled,
+	setMcpServerEnabled,
 	updateMCPServer,
 	validateServerName,
 } from "../../mcp/config-writer";
@@ -905,39 +904,34 @@ export class MCPCommandController {
 	}
 
 	async #handleSetEnabled(name: string, enabled: boolean): Promise<void> {
-		const showAlready = () => this.#note("muted", `Server "${name}" is already ${enabled ? "enabled" : "disabled"}.`);
 		// A server a built-in transform dropped counts as disabled: enabling it records an explicit enable,
 		// which outranks the transform.
 		const dropped = this.#ctx.mcpManager?.getBuiltinDrops().get(name);
 		const found = await this.#findServer(name);
-		let scopeSuffix = "";
-		// The entry's own `enabled: true` does not outrank its `platforms`; only the user allowlist does.
-		if (found && !(enabled && dropped?.kind === "platform")) {
-			// An earlier `/mcp enable` past `platforms` left an allowlist entry that outranks `enabled: false`;
-			// drop it first so the disable sticks, including for a config already stuck in that state.
-			let forced = false;
-			if (!enabled) {
-				const userConfigPath = getMCPConfigPath("user", getProjectDir());
-				forced = (await readEnabledServers(userConfigPath)).includes(name);
-				if (forced) await setServerForceEnabled(userConfigPath, name, false);
-			}
-			if ((found.config.enabled ?? true) === enabled && !(enabled && dropped) && !forced) return showAlready();
-			await updateMCPServer(found.filePath, name, { ...found.config, enabled });
-			scopeSuffix = ` (${found.scope} config)`;
-		} else {
-			// A discovered server from a third-party config toggles via the user config's disabled list.
-			const userConfigPath = getMCPConfigPath("user", getProjectDir());
-			const disabledServers = new Set(await readDisabledServers(userConfigPath));
-			const isDiscovered = this.#ctx.mcpManager?.getSource(name) ?? dropped?.source;
-			const isCurrentlyDisabled = disabledServers.has(name) || dropped !== undefined;
-			if (!isDiscovered && !isCurrentlyDisabled) {
-				this.#ctx.showError(`Server "${name}" not found.`);
-				return;
-			}
-			if (isCurrentlyDisabled === !enabled) return showAlready();
-			await setServerDisabled(userConfigPath, name, !enabled);
-			if (dropped) await setServerForceEnabled(userConfigPath, name, true);
+		const cwd = getProjectDir();
+		const userPath = getMCPConfigPath("user", cwd);
+		const lists = mcpServerOverrideLists(await readMCPConfigFile(userPath));
+		if (!found && !dropped && !lists.disabledServers.has(name) && !lists.enabledServers.has(name)) {
+			this.#ctx.showError(`Server "${name}" not found.`);
+			return;
 		}
+		const isEnabled = !dropped && found !== null && isMcpServerEnabled(name, found.config, lists);
+		// A leftover allowlist entry would revive a disabled server once its denylist entry goes, so clear it.
+		if (isEnabled === enabled && (enabled || !lists.enabledServers.has(name))) {
+			this.#note("muted", `Server "${name}" is already ${enabled ? "enabled" : "disabled"}.`);
+			return;
+		}
+		// Only native mcp.json files are writable; a discovered server toggles via the user override lists
+		// instead of having its definition copied into the user config.
+		const sourcePath = found && !found.discovered ? found.filePath : undefined;
+		await setMcpServerEnabled({
+			userPath,
+			projectPath: cfgMcpEnableProjectConfig.get(this.#ctx.settings) ? getMCPConfigPath("project", cwd) : undefined,
+			sourcePath,
+			name,
+			enabled,
+		});
+		const scopeSuffix = sourcePath && found ? ` (${found.scope} config)` : "";
 
 		if (enabled) {
 			await this.#connectEnabledMCPServer(name);
@@ -1085,10 +1079,14 @@ export class MCPCommandController {
 	async #connectEnabledMCPServer(name: string): Promise<void> {
 		const manager = this.#ctx.mcpManager;
 		if (!manager) return;
-		const { configs, sources } = await loadAllMCPConfigs(getProjectDir(), {
+		const { configs, sources, exaApiKeys } = await loadAllMCPConfigs(getProjectDir(), {
+			enableProjectConfig: cfgMcpEnableProjectConfig.get(this.#ctx.settings),
 			extensionRoots: this.#ctx.session.effectiveExtensionRoots,
 			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
+			settings: this.#ctx.settings,
+			authStorage: this.#ctx.session.modelRegistry.authStorage,
 		});
+		applyExaApiKeyEnv(exaApiKeys);
 		const config = configs[name];
 		if (!config) {
 			await this.#ctx.session.refreshMCPTools(manager.getTools());
@@ -1112,7 +1110,7 @@ export class MCPCommandController {
 	}
 
 	/**
-	 * Reconnect every configured MCP server and rebind the session's MCP tools (also used by `/reload-plugins`).
+	 * Reconnect every configured MCP server and rebind the session's MCP tools (also used by `/reload keep`).
 	 * Discovery options come from settings so reload honors startup's opt-outs, notably `mcp.enableProjectConfig`.
 	 */
 	async reloadServers(): Promise<void> {
@@ -1127,6 +1125,7 @@ export class MCPCommandController {
 			}),
 			extensionRoots: session.effectiveExtensionRoots,
 			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
+			settings: this.#ctx.settings,
 		});
 		this.#showMCPConnectionErrors(result.errors);
 	}

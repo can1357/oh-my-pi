@@ -85,6 +85,11 @@ describe("openPath", () => {
 		expect(decodedCommand(spawn.calls[0]!.cmd)).toBe(
 			"$ErrorActionPreference='Stop';Start-Process 'C:\\Users\\o''brien\\report.html'",
 		);
+		// PowerShell closes a single-quoted literal on U+2018–U+201B as well.
+		openPath("https://example.com/\u2019;calc;\u2018\u201A\u201B");
+		expect(decodedCommand(spawn.calls[1]!.cmd)).toBe(
+			"$ErrorActionPreference='Stop';Start-Process 'https://example.com/\u2019\u2019;calc;\u2018\u2018\u201A\u201A\u201B\u201B'",
+		);
 	});
 
 	it("falls back to C:\\Windows for PowerShell when SystemRoot is unset, and to the bare name when absent", () => {

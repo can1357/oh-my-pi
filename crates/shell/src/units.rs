@@ -249,10 +249,12 @@ impl Units {
 			.collect()
 	}
 
-	pub(crate) fn ended(&self, token: JobToken, status: i32) {
+	/// Returns whether this unit settled publicly and its live children
+	/// now report their output independently.
+	pub(crate) fn ended(&self, token: JobToken, status: i32) -> bool {
 		let mut records = self.records.lock();
 		let Some(r) = records.get_mut(&token) else {
-			return;
+			return false;
 		};
 		let signal = (status > 128)
 			.then(|| death_signal(status, Platform::current()))
@@ -294,6 +296,7 @@ impl Units {
 				.family
 				.emit(UnitEvent::Settled { token, exit, children });
 		}
+		published
 	}
 
 	pub(crate) fn lost(&self) {

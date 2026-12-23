@@ -562,6 +562,28 @@ describe("Mnemopi retain and learn", () => {
 		expect(await workingRows(state.memory)).toEqual([]);
 		expect(await skillMinted()).toBe(false);
 	});
+
+	// Strict tool schemas make `skill` required-nullable; models fill it with blank strings instead of null.
+	it("treats an all-blank skill placeholder as a lesson-only call", async () => {
+		const state = registerMnemopiState();
+		const learn = LearnTool.createIf(mnemopiSession({ "autolearn.enabled": true }))!;
+		const input = {
+			memory: "Use isolated temp dirs.",
+			skill: { action: "update", name: "", description: " ", body: "" },
+		} as const;
+
+		expect(learn.approval(input)).toBe("read");
+		const result = await learn.execute("learn", input);
+
+		expect(result.isError).toBeUndefined();
+		expect(result.details).toEqual({ skill: null });
+		expect(await workingRows(state.memory)).toEqual([{ content: "Use isolated temp dirs." }]);
+		// A payload carrying any content still goes through skill validation.
+		const err = await learn
+			.execute("learn-named", { memory: "Another lesson.", skill: { ...input.skill, body: "# Steps" } })
+			.catch((caught: unknown) => caught);
+		expect((err as Error).message).toMatch(/Invalid skill name ""/);
+	});
 });
 
 describe("global memory scope exposure", () => {

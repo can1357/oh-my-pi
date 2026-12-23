@@ -217,8 +217,44 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 			expect(wait).not.toHaveBeenCalled();
 		} else {
 			expect(result.errorMessage).toBeUndefined();
-			expect(wait).toHaveBeenCalledWith(waited, expect.anything());
+			const waitedMs = wait.mock.calls.reduce((total, [delayMs]) => total + delayMs, 0);
+			expect(Math.abs(waitedMs - waited)).toBeLessThan(1_000);
 		}
+	});
+
+	it("resumes a compaction waiting out a usage limit when a new account is signed in", async () => {
+		const harness = createHarness({
+			provider: "anthropic",
+			id: "claude-sonnet-4-6",
+			methodOrder: ["remote"],
+			settings: { "retry.waitForUsageReset": true },
+		});
+		const auth = harness.registry.authStorage;
+		const login = (key: string) => ({ type: "api_key" as const, key, source: "login" as const });
+		auth.keys.removeRuntime("anthropic");
+		await auth.credentials.set("anthropic", [login("spent-key")]);
+		const wait = mockSchedulerWaitWithClock();
+		const advanceClock = wait.getMockImplementation()!;
+		let waitedMs = 0;
+		wait.mockImplementation(async (delayMs, options) => {
+			await advanceClock(delayMs, options);
+			if (waitedMs < 60_000 && waitedMs + delayMs >= 60_000) {
+				await auth.credentials.set("anthropic", [login("spent-key"), login("fresh-key")]);
+			}
+			waitedMs += delayMs;
+		});
+		harness.compact.mockRejectedValueOnce(
+			new compactionModule.NativeCompactionError(
+				new Error("429 usage limit reached; quota exceeded retry-after-ms=7200000"),
+			),
+		);
+		harness.triggerThreshold();
+
+		expect((await harness.ended()).errorMessage).toBeUndefined();
+		await harness.session.waitForIdle();
+		expect(harness.compact).toHaveBeenCalledTimes(2);
+		expect(waitedMs).toBeGreaterThanOrEqual(60_000);
+		expect(waitedMs).toBeLessThan(120_000);
 	});
 
 	const TRANSPORT_LOST =
@@ -353,7 +389,8 @@ describe("automatic soft-compaction summary retry ownership", () => {
 		expect(soft.requests).toHaveLength(2);
 		expect(harness.compact).toHaveBeenCalledTimes(2);
 		expect(soft.retries).toHaveLength(0);
-		expect(wait).toHaveBeenCalledWith(120_000, expect.anything());
+		const waitedMs = wait.mock.calls.reduce((total, [delayMs]) => total + delayMs, 0);
+		expect(Math.abs(waitedMs - 120_000)).toBeLessThan(1_000);
 	});
 
 	it("recovers a final soft summary through a 12-second outage with the configured retry budget", async () => {

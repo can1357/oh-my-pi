@@ -22,6 +22,14 @@ import type {
 	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
+
+/** The request an assistant message answers, for a hook that turns something the model wrote into an action. */
+export interface AssistantMessageRequest {
+	/** The model that wrote the message. */
+	readonly model: Model;
+	/** The in-band dialect the request was rewritten into, if any. */
+	readonly dialect?: Dialect;
+}
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
 import type { SentToolDefinitions } from "./sent-tool-definitions";
@@ -615,6 +623,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 */
 	getReasoning?: () => Effort | undefined;
 	/**
+	 * Dynamic `textToolCalls`, read per LLM call for the model it goes to: allowing it mid-run reaches the
+	 * next request, and a model switched to mid-run does not inherit what another was allowed.
+	 */
+	getTextToolCalls?: (model: Model) => boolean;
+	/**
 	 * Dynamic model override, resolved once per LLM call. When set, each
 	 * provider call re-reads the model (like {@link getReasoning}) so mid-run
 	 * model switches — context promotion, retry fallback — apply on the next
@@ -705,9 +718,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * Used for inline macro expansion: rewriting `@[[runtime.name(args)]]` tokens
 	 * to host-computed values before anything downstream consumes the message.
 	 * Runs at most once per assistant message; must not throw (a throw would abort
-	 * the turn).
+	 * the turn). `request` is the request the message answers.
 	 */
-	transformAssistantMessage?: (message: AssistantMessage, signal?: AbortSignal) => Promise<void> | void;
+	transformAssistantMessage?: (
+		message: AssistantMessage,
+		signal: AbortSignal | undefined,
+		request: AssistantMessageRequest,
+	) => Promise<void> | void;
 
 	/**
 	 * Declares that {@link transformAssistantMessage} never rewrites or removes a
@@ -993,14 +1010,14 @@ export interface CustomAgentMessages {
  * This abstraction allows apps to add custom message types while maintaining
  * type safety and compatibility with the base LLM messages.
  */
-export type AgentMessage = Message | CustomAgentMessages[keyof CustomAgentMessages];
+export type AgentMessage = Message | (CustomAgentMessages[keyof CustomAgentMessages] & Pick<Message, "shakeRewriteAt">);
 
 /**
  * Agent state containing all configuration and conversation data.
  */
 export interface AgentState {
 	systemPrompt: string[];
-	model: Model;
+	model: Model | undefined;
 	thinkingLevel?: Effort;
 	disableReasoning?: boolean;
 	tools: AgentTool<any>[];

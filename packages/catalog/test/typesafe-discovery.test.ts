@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { fetchTypeSafeModels } from "../src/discovery/typesafe";
+import { resolveProviderModels } from "../src/model-manager";
 import { typesafeModelManagerOptions } from "../src/provider-models/special";
 import type { FetchImpl, ModelSpec } from "../src/types";
 import { jsonFetch } from "./helpers/ucatalog2";
@@ -51,14 +52,17 @@ describe("TypeSafe model discovery", () => {
 		const options = typesafeModelManagerOptions({ apiKey: "ts-key", baseUrl: "https://typesafe.internal/", fetch });
 		expect(options.providerId).toBe("typesafe");
 		expect(options.dynamicModelsAuthoritative).toBe(true);
-		expect(options.staticModels?.map(model => [model.id, model.baseUrl])).toEqual([
+		const offline = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "offline");
+		expect(offline.models.map(model => [model.id, model.baseUrl])).toEqual([
 			["jev-1.14.0", "https://typesafe.internal"],
+			["jev-1.16.0", "https://typesafe.internal"],
 			["jev-latest", "https://typesafe.internal"],
 		]);
 		// The listing names aliases only; versioned seeds stay routable beside it.
 		expect((await options.fetchDynamicModels?.())?.map(model => model.id)).toEqual([
 			"jev-enterprise",
 			"jev-1.14.0",
+			"jev-1.16.0",
 			"jev-latest",
 		]);
 	});

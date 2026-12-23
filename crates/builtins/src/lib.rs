@@ -21,6 +21,8 @@ mod host;
 #[cfg(unix)]
 pub use host::read_process_umask;
 mod openfile;
+/// The out-of-memory killer's choice between an agent host and its children.
+pub mod oom;
 /// The embedding application's speech synthesizer, as `say` reaches it.
 mod speech;
 #[cfg(feature = "util.perl")]

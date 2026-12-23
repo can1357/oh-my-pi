@@ -812,12 +812,35 @@ impl<'a> Writer<'a> {
 			close:    close_at,
 			end:      self.inline.len(),
 		};
+		self.settle(markers);
+	}
+
+	/// Apply CommonMark flanking to a closed emphasis pair: remove it now if
+	/// its opener cannot open, or leave it pending if a following letter
+	/// would keep its closer from closing.
+	fn settle(&mut self, markers: Markers) {
 		let before = self.inline[..markers.open].chars().next_back();
-		let first = self.inline[open_at + open.len()..].chars().next();
-		let last = self.inline[..close_at].chars().next_back();
+		let first = self.inline[markers.open + markers.open_len..]
+			.chars()
+			.next();
+		let last = self.inline[..markers.close].chars().next_back();
 		let punctuation = |ch: Option<char>| ch.is_some_and(|ch| !ch.is_alphanumeric() && !is_ws(ch));
 		if before.is_some_and(char::is_alphanumeric) && punctuation(first) {
+			// A pending inner pair shifts left with the removed opener, and its
+			// own opener now follows `before`: settle it again.
+			let inner = self
+				.pending_close
+				.take()
+				.filter(|inner| inner.open > markers.open);
 			self.unwrap_markers(markers);
+			if let Some(inner) = inner {
+				self.settle(Markers {
+					open: inner.open - markers.open_len,
+					close: inner.close - markers.open_len,
+					end: inner.end - markers.open_len,
+					..inner
+				});
+			}
 		} else if punctuation(last) {
 			self.pending_close = Some(markers);
 		}
@@ -3484,6 +3507,19 @@ mod tests {
 		assert_eq!(
 			md("<p>with <b><tt>SF.</tt></b>Multiple and foo<b>(x)</b> and <b>ok.</b> end</p>"),
 			"with <tt>SF.</tt>Multiple and foo(x) and **ok.** end\n",
+		);
+	}
+
+	#[test]
+	fn nested_emphasis_unwrap_keeps_inner_offsets() {
+		// Telegram wraps symbols as `<i class="emoji"><b>™</b></i>`.
+		assert_eq!(
+			md("<p>Core<i><b>™</b></i> i9 Core<i><b>™</b></i>i9 e<b><i>™</i></b> <i>9</i></p>"),
+			"Core™ i9 Core™i9 e™ *9*\n",
+		);
+		assert_eq!(
+			md("<p>See<i><b>Note:</b></i> 3 items, e<i><b>.</b></i> 9</p>"),
+			"See**Note:** 3 items, e. 9\n",
 		);
 	}
 

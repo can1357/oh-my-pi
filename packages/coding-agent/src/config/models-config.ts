@@ -305,8 +305,26 @@ function validateDeclaredModel(
 	}
 }
 
+/** Matches `id` against a `modelOverrides` key whose `*` stands for any run of characters, `/` included. */
+export function matchesModelOverrideKey(key: string, id: string): boolean {
+	const parts = key.split("*");
+	const head = parts[0];
+	const tail = parts[parts.length - 1];
+	if (id.length < head.length + tail.length || !id.startsWith(head) || !id.endsWith(tail)) return false;
+	const end = id.length - tail.length;
+	let pos = head.length;
+	for (let i = 1; i < parts.length - 1; i++) {
+		const at = id.indexOf(parts[i], pos);
+		if (at < 0 || at + parts[i].length > end) return false;
+		pos = at + parts[i].length;
+	}
+	return true;
+}
+
 // Only an api this file names is known here. Built-in, discovered, and `kind-apis`
 // rows get their api later, so `applyModelOverride` checks their kind against it.
+// An exact key layers over its matching wildcard keys, so the last of those to
+// set `api` supplies it when the key itself does not.
 function validateModelOverride(
 	providerName: string,
 	config: ProviderValidationConfig,
@@ -314,8 +332,16 @@ function validateModelOverride(
 	override: { api?: Api; kind?: ModelKind },
 ) {
 	if (override.kind === undefined) return;
-	const declared = config.models.find(model => model.id === modelId);
-	const api = override.api ?? (declared ? (declared.api ?? resolveProviderApi(config)) : undefined);
+	let api = override.api;
+	if (api === undefined && !modelId.includes("*")) {
+		for (const [key, layer] of Object.entries(config.modelOverrides ?? {})) {
+			if (layer.api !== undefined && key.includes("*") && matchesModelOverrideKey(key, modelId)) api = layer.api;
+		}
+	}
+	if (api === undefined) {
+		const declared = config.models.find(model => model.id === modelId);
+		if (declared) api = declared.api ?? resolveProviderApi(config);
+	}
 	if (api !== undefined) checkKind(providerName, `modelOverrides.${modelId}`, override.kind, api);
 }
 

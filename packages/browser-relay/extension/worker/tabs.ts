@@ -121,7 +121,15 @@ export async function navigateTab(
 	return snap;
 }
 
-/** Bring `tabId` to the front: focus its window and select it. */
+/**
+ * Select `tabId` in its window without focusing the window: focusing it would make the browser the active app,
+ * taking the front from whatever the user works in.
+ */
+export async function selectTab(tabId: number): Promise<void> {
+	await chrome.tabs.update(tabId, { active: true });
+}
+
+/** Bring `tabId` to the front for the user: focus its window and select it. */
 export async function focusTab(tabId: number): Promise<void> {
 	const tab = await chrome.tabs.get(tabId);
 	await chrome.windows.update(tab.windowId, { focused: true });

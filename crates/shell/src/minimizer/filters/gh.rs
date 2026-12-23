@@ -174,11 +174,12 @@ fn filter_run(input: &str, exit_code: i32) -> String {
 
 fn contains_failure_signal(input: &str) -> bool {
 	input.lines().any(|line| {
-		let lower = line.to_ascii_lowercase();
-		lower.contains("error")
-			|| lower.contains("failed")
-			|| lower.contains("failure")
-			|| lower.contains("cancelled")
+		primitives::with_ascii_lowercase(line, |lower| {
+			lower.contains("error")
+				|| lower.contains("failed")
+				|| lower.contains("failure")
+				|| lower.contains("cancelled")
+		})
 	})
 }
 

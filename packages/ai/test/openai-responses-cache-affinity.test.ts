@@ -127,9 +127,9 @@ describe("OpenAI Responses explicit prompt cache policy", () => {
 	it.each([
 		["unset policy keeps the legacy shape", {}, undefined, false],
 		["implicit mode leaves boundaries automatic", { promptCache: { mode: "implicit" } }, "30m", false],
-		["long retention maps to the 12h lifetime", { cacheRetention: "long" }, "12h", false],
+		["long retention leaves the request lifetime alone", { cacheRetention: "long" }, undefined, false],
 		[
-			"an explicit ttl overrides long retention",
+			"an explicit policy sets the request lifetime under long retention",
 			{ cacheRetention: "long", promptCache: { mode: "explicit", ttl: "30m" } },
 			"30m",
 			true,
@@ -143,7 +143,7 @@ describe("OpenAI Responses explicit prompt cache policy", () => {
 			undefined,
 		).params;
 
-		expect(params.prompt_cache_key).toBe("cache-key");
+		expect(params.prompt_cache_key).toBeUndefined();
 		const mode = options.promptCache?.mode ?? "implicit";
 		expect(params.prompt_cache_options).toEqual(ttl && { mode, ttl });
 		expect(params.prompt_cache_retention).toBeUndefined();
@@ -241,7 +241,7 @@ describe("OpenAI Responses explicit prompt cache policy", () => {
 			{ model: gpt56Model, via: "simple", context: historicalContext },
 		);
 
-		expect(body.prompt_cache_key).toBe("cache-key");
+		expect(body).not.toHaveProperty("prompt_cache_key");
 		expect(body.prompt_cache_options).toEqual({ mode: "explicit", ttl: "30m" });
 		expect((body.input as unknown[])[0]).toMatchObject({
 			content: [{ type: "input_text", text: "stable history", prompt_cache_breakpoint: { mode: "explicit" } }],
@@ -309,6 +309,62 @@ describe("OpenAI Responses explicit prompt cache policy", () => {
 		await withEnv({ PI_CACHE_RETENTION: retention }, () => {
 			expect(() => streamSimple(gpt55Model, promptOnly, { apiKey: "test-key", ...explicit })).toThrow(UNSUPPORTED);
 		});
+	});
+});
+
+describe("GPT-5.6+ prompt cache head", () => {
+	const spawnContext: Context = {
+		systemPrompt: ["static prompt", "<project-context>\nrepo</project-context>", "per-spawn assignment"],
+		messages: [{ role: "user", content: "go", timestamp: 0 }],
+	};
+	/** Each marked text with its breakpoint, in request order. */
+	const breakpoints = (input: unknown) =>
+		[...JSON.stringify(input).matchAll(/"text":"([^"]*)","prompt_cache_breakpoint":(\{[^}]*\})/g)].map(match => [
+			match[1],
+			JSON.parse(match[2]!),
+		]);
+
+	it("closes the head on the last static segment, before per-directory and per-spawn text", () => {
+		const { params } = buildParams(gpt56Model, spawnContext, { sessionId: "session-1" }, undefined);
+
+		expect(breakpoints(params.input)).toEqual([["static prompt", { mode: "explicit" }]]);
+		expect(params).not.toHaveProperty("prompt_cache_options");
+	});
+
+	it("gives only the head a 12h lifetime under long retention", () => {
+		const { params } = buildParams(gpt56Model, spawnContext, { cacheRetention: "long" }, undefined);
+
+		expect(breakpoints(params.input)).toEqual([["static prompt", { mode: "explicit", ttl: "12h" }]]);
+		expect(params.prompt_cache_options).toBeUndefined();
+	});
+
+	it("keeps the head's lifetime where an explicit boundary closes on the same item", () => {
+		const { params } = buildParams(
+			gpt56Model,
+			{ systemPrompt: ["static prompt"], messages: [{ role: "user", content: "go", timestamp: 0 }] },
+			{ cacheRetention: "long", promptCache: { mode: "explicit" } },
+			undefined,
+		);
+
+		expect(breakpoints(params.input)).toEqual([
+			["static prompt", { mode: "explicit", ttl: "12h" }],
+			["go", { mode: "explicit" }],
+		]);
+		expect(params.prompt_cache_options).toEqual({ mode: "explicit", ttl: "30m" });
+	});
+
+	it("marks nothing without caching or on models without breakpoints", () => {
+		expect(
+			breakpoints(buildParams(gpt56Model, spawnContext, { cacheRetention: "none" }, undefined).params.input),
+		).toEqual([]);
+		expect(breakpoints(buildParams(gpt55Model, spawnContext, {}, undefined).params.input)).toEqual([]);
+	});
+
+	it("sends a session or explicit key only to models that route by it", () => {
+		const options = { sessionId: "session-1", promptCacheKey: "parent-key" };
+
+		expect(buildParams(gpt56Model, spawnContext, options, undefined).params.prompt_cache_key).toBeUndefined();
+		expect(buildParams(gpt55Model, spawnContext, options, undefined).params.prompt_cache_key).toBe("parent-key");
 	});
 });
 

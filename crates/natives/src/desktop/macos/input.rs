@@ -22,7 +22,7 @@ use super::{
 			DeliveryMode, ElementDelivery, ElementInput, KeyboardFocus, Modifiers, MouseButton,
 			PointerEvent,
 		},
-		control,
+		control, cursor,
 		error::{CoreResult, DesktopError, ErrorCode},
 		keys::KeyName,
 		types::{AxTextSelection, DesktopWindow, Target},
@@ -3301,8 +3301,10 @@ fn stroke_path(
 ) -> CoreResult<bool> {
 	let mut last = path[0];
 	let mut session = false;
+	let mut held = cursor::Pressed::default();
 	let result = (|| {
 		post(Stroke::Down, last)?;
+		held = cursor::begin_drag((last.x, last.y));
 		for &at in &path[1..] {
 			control::wait(DRAG_STEP_GAP)?;
 			if picked_up() {
@@ -3311,6 +3313,7 @@ fn stroke_path(
 			}
 			last = at;
 			post(Stroke::Dragged, at)?;
+			held.dragged((at.x, at.y));
 		}
 		// Every point is out and the release always goes.
 		control::settle(DRAG_RELEASE_GAP);
@@ -3320,6 +3323,7 @@ fn stroke_path(
 		if session && (last.x, last.y) != (path[0].x, path[0].y) {
 			last = path[0];
 			post(Stroke::Dragged, last)?;
+			held.dragged((last.x, last.y));
 		}
 		post(Stroke::Up, last)
 	});
@@ -5808,11 +5812,13 @@ fn global_drag(
 		post(CGEventType::MouseMoved, start, false, flags)?;
 		control::wait(Duration::from_millis(30))?;
 		post(down, start, true, flags)?;
+		let held = cursor::begin_drag((start.x, start.y));
 		let mut last = start;
 		let result = (|| {
 			for &location in &points[1..] {
 				control::wait(Duration::from_millis(16))?;
 				post(dragged, location, true, flags)?;
+				held.dragged((location.x, location.y));
 				last = location;
 			}
 			// Every point is out and the release always goes.

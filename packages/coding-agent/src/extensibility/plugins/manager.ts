@@ -478,31 +478,38 @@ export class PluginManager {
 		}
 	}
 
-	async #validateInstalledExtensions(plugin: InstalledPlugin): Promise<void> {
-		const declaredEntries = resolvePluginManifestEntries(plugin, "extensions");
-		if (declaredEntries.length === 0) {
-			return;
-		}
-
-		const errors: string[] = [];
-		const loadable: string[] = [];
-		for (const { entry, resolvedPath } of declaredEntries) {
+	/**
+	 * Declared extension entries that are missing on disk or, with `load`, fail to import or
+	 * initialize the way session startup loads them. `load` runs the plugin's code.
+	 */
+	async #collectExtensionFailures(
+		plugin: InstalledPlugin,
+		options: { load: boolean },
+	): Promise<Array<{ entry: string; message: string }>> {
+		const failures: Array<{ entry: string; message: string }> = [];
+		const entryByPath = new Map<string, string>();
+		for (const { entry, resolvedPath } of resolvePluginManifestEntries(plugin, "extensions")) {
 			if (resolvedPath === null) {
-				errors.push(`${entry}: declared extension entry not found on disk`);
+				failures.push({ entry, message: `Extension entry "${entry}" not found` });
 			} else {
-				loadable.push(resolvedPath);
+				entryByPath.set(resolvedPath, entry);
 			}
 		}
 
-		if (loadable.length > 0) {
-			const result = await loadExtensions(loadable, this.#cwd);
-			for (const failure of result.errors) {
-				errors.push(`${failure.path}: ${failure.error}`);
+		if (options.load && entryByPath.size > 0) {
+			const { errors } = await loadExtensions([...entryByPath.keys()], this.#cwd);
+			for (const { path: failedPath, error } of errors) {
+				failures.push({ entry: entryByPath.get(failedPath) ?? failedPath, message: `${failedPath}: ${error}` });
 			}
 		}
+		return failures;
+	}
 
-		if (errors.length > 0) {
-			throw new Error(`Plugin ${plugin.name} extension validation failed:\n${errors.join("\n")}`);
+	async #validateInstalledExtensions(plugin: InstalledPlugin): Promise<void> {
+		const failures = await this.#collectExtensionFailures(plugin, { load: true });
+		if (failures.length > 0) {
+			const messages = failures.map(failure => failure.message);
+			throw new Error(`Plugin ${plugin.name} extension validation failed:\n${messages.join("\n")}`);
 		}
 	}
 
@@ -1118,7 +1125,9 @@ export class PluginManager {
 	}
 
 	/**
-	 * Run health checks on the plugin system.
+	 * Run health checks on the plugin system. Extension entries are checked for file existence by
+	 * default; pass `loadExtensions: true` to import and initialize enabled npm, git, and linked
+	 * plugins' extensions.
 	 */
 	async doctor(options: DoctorOptions = {}): Promise<DoctorCheck[]> {
 		const checks: DoctorCheck[] = [];
@@ -1163,7 +1172,11 @@ export class PluginManager {
 		checks.push(modulesCheck);
 
 		const deps = pkg.dependencies || {};
-		const [config, marketplace] = await Promise.all([this.#ensureConfigLoaded(), this.#collectMarketplaceTargets()]);
+		const [config, projectOverrides, marketplace] = await Promise.all([
+			this.#ensureConfigLoaded(),
+			this.#loadProjectOverrides(),
+			this.#collectMarketplaceTargets(),
+		]);
 		let restoredLink = false;
 		const installedNames = this.#collectInstalledNames(deps, config);
 
@@ -1316,17 +1329,13 @@ export class PluginManager {
 				}
 			}
 
-			// Check extension entry paths exist if specified
-			if (manifest?.extensions) {
-				for (const extensionPath of manifest.extensions) {
-					const resolvedExtensionPath = path.join(pluginPath, extensionPath);
-					if (!fs.existsSync(resolvedExtensionPath)) {
-						checks.push({
-							name: `plugin:${name}:extension:${extensionPath}`,
-							status: "error",
-							message: `Extension entry "${extensionPath}" not found`,
-						});
-					}
+			// Check extension entries exist and, when opted in for an enabled plugin, load them: an
+			// omp upgrade can break an extension that passed install validation.
+			const plugin = await this.#resolvePlugin(name, pluginPath, config, projectOverrides);
+			if (plugin) {
+				const load = options.loadExtensions === true && plugin.enabled;
+				for (const { entry, message } of await this.#collectExtensionFailures(plugin, { load })) {
+					checks.push({ name: `plugin:${name}:extension:${entry}`, status: "error", message });
 				}
 			}
 

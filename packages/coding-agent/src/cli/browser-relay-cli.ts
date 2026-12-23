@@ -80,8 +80,8 @@ function missingBrowserMessage(preference: RelayBrowserPreference): string {
 }
 
 /**
- * Restarts the relay browser with {@link SILENT_DEBUGGER_SWITCH}, restoring its tabs. Quits gracefully and gives up
- * rather than kill a browser held open by a "Leave site?" dialog.
+ * Restarts the relay browser with {@link SILENT_DEBUGGER_SWITCH}, restoring its tabs. A browser that does not quit
+ * gracefully is killed; its tabs are restored all the same.
  */
 async function runChill(): Promise<void> {
 	const preference = cfgBrowserRelayBrowser.get(await Settings.init());
@@ -91,14 +91,7 @@ async function runChill(): Promise<void> {
 		process.exitCode = 1;
 		return;
 	}
-	let restarted: boolean;
-	try {
-		restarted = await stopBrowser(browser, { timeoutMs: 20_000, force: false });
-	} catch (error) {
-		console.error(error instanceof Error ? error.message : String(error));
-		process.exitCode = 1;
-		return;
-	}
+	const restarted = await stopBrowser(browser);
 	await startBrowser(browser, [SILENT_DEBUGGER_SWITCH, "--restore-last-session"]);
 	const deadline = Date.now() + 10_000;
 	while (!browserRunsWith(browser, SILENT_DEBUGGER_SWITCH)) {

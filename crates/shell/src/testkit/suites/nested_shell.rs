@@ -4,6 +4,7 @@
 //! Goldens from bash 5.3.20 (`bash -c SRC` with `$0` = `bash`, the nested
 //! `bash`/`sh` being 5.3.20 too).
 
+use super::run;
 use crate::{
 	bash::SpawnSpec,
 	testkit::{FakeHost, Fault, MemFs, run_script},
@@ -11,15 +12,6 @@ use crate::{
 
 /// The OS's "exec format error".
 const ENOEXEC: i32 = if cfg!(windows) { 193 } else { 8 };
-
-fn run(src: &str) -> (String, String, i32) {
-	let out = run_script(FakeHost::new(), src.as_bytes(), &[], Fault::None);
-	(
-		String::from_utf8_lossy(&out.stdout).into_owned(),
-		String::from_utf8_lossy(&out.stderr).into_owned(),
-		out.status,
-	)
-}
 
 /// Only exported variables and functions reach the new shell; aliases,
 /// other functions and shell variables do not, `SHLVL` grows and

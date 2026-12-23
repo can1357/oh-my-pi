@@ -11,6 +11,7 @@ import {
 	MCPEvalNamespaceCatalog,
 	mcpNamespaceValue,
 } from "@oh-my-pi/pi-coding-agent/mcp/eval-namespaces";
+import { getEvalDocTopics } from "@oh-my-pi/pi-coding-agent/tools/eval-doc-topics";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -43,7 +44,7 @@ describe("groupMCPNamespaces", () => {
 				mcpTool("foo.bar", "a"),
 				mcpTool("foo_bar", "b"),
 			],
-			new Set(["linear"]),
+			{ taken: new Set(["linear"]), groupAbove: 0 },
 		);
 		expect(
 			namespaces.map(namespace => ({
@@ -77,17 +78,21 @@ describe("MCPEvalNamespaceCatalog", () => {
 			};
 			const tools = [mcpTool("github", "search_issues", "Search issues by query.")];
 			const first = new MCPEvalNamespaceCatalog({ store, compress });
-			expect(first.preludes(tools, new Set()).map(prelude => prelude.summary)).toEqual([""]);
+			expect(first.preludes(tools, { taken: new Set(), groupAbove: 0 }).map(prelude => prelude.summary)).toEqual([
+				"",
+			]);
 			await first.waitForPending();
 			expect(requests).toHaveLength(1);
 			expect(requests[0]).toContain("search_issues: Search issues by query.");
 			// The session that asked keeps its rendered (empty) hint; the next one gets the answer.
-			expect(first.preludes(tools, new Set())[0].summary).toBe("");
+			expect(first.preludes(tools, { taken: new Set(), groupAbove: 0 })[0].summary).toBe("");
 			const second = new MCPEvalNamespaceCatalog({ store, compress });
-			expect(second.preludes(tools, new Set())[0].summary).toBe("GitHub issues and pull requests");
+			expect(second.preludes(tools, { taken: new Set(), groupAbove: 0 })[0].summary).toBe(
+				"GitHub issues and pull requests",
+			);
 			// A changed function listing is a new request.
 			const changed = [...tools, mcpTool("github", "create_issue", "Open an issue.")];
-			expect(second.preludes(changed, new Set())[0].summary).toBe("");
+			expect(second.preludes(changed, { taken: new Set(), groupAbove: 0 })[0].summary).toBe("");
 		} finally {
 			await store.close();
 		}
@@ -103,7 +108,9 @@ describe("MCPEvalNamespaceCatalog", () => {
 				store,
 				compress: { modelKey: () => "test/fast", compress: async () => "Fetch web pages by URL" },
 			});
-			expect(catalog.preludes([mcpTool("fetch", "get")], new Set())[0].name).toBe("fetch_mcp");
+			expect(catalog.preludes([mcpTool("fetch", "get")], { taken: new Set(), groupAbove: 0 })[0].name).toBe(
+				"fetch_mcp",
+			);
 			await catalog.waitForPending();
 
 			expect(seen.map(activity => [activity.label, activity.state])).toEqual([
@@ -117,7 +124,10 @@ describe("MCPEvalNamespaceCatalog", () => {
 	});
 
 	it("installs methods that send their tool and arguments to the __mcp__ bridge op", async () => {
-		const [prelude] = new MCPEvalNamespaceCatalog().preludes([mcpTool("github", "search_issues")], new Set());
+		const [prelude] = new MCPEvalNamespaceCatalog().preludes([mcpTool("github", "search_issues")], {
+			taken: new Set(),
+			groupAbove: 0,
+		});
 		const calls: Array<[string, unknown]> = [];
 		const context = vm.createContext({
 			__omp_call_tool__: async (name: string, args: unknown) => {
@@ -133,6 +143,64 @@ describe("MCPEvalNamespaceCatalog", () => {
 				{ tool: "mcp__github_search_issues", label: "github.search_issues", args: { query: "x" } },
 			],
 		]);
+	});
+});
+
+describe("grouped MCP namespaces", () => {
+	const grouped = [
+		...["get_user", "list_users", "import"].map(tool => mcpTool("admin", `auth_${tool}`)),
+		...["start", "status", "logs"].map(tool => mcpTool("admin", `build_${tool}`)),
+		mcpTool("admin", "ping"),
+	];
+
+	it("splits a server above the threshold into prefix groups with escaped member names", () => {
+		const [namespace] = groupMCPNamespaces(grouped, { taken: new Set(), groupAbove: 3 });
+		expect({
+			methods: namespace.methods.map(method => method.name),
+			groups: namespace.groups.map(group => [group.name, group.methods.map(method => method.name)]),
+		}).toEqual({
+			methods: ["ping"],
+			groups: [
+				["auth", ["get_user", "import_", "list_users"]],
+				["build", ["logs", "start", "status"]],
+			],
+		});
+	});
+
+	it("installs group methods that send qualified labels to the __mcp__ bridge op", async () => {
+		const [prelude] = new MCPEvalNamespaceCatalog().preludes(grouped, { taken: new Set(), groupAbove: 3 });
+		const calls: Array<[string, unknown]> = [];
+		const context = vm.createContext({
+			__omp_call_tool__: async (name: string, args: unknown) => {
+				calls.push([name, args]);
+				return "ok";
+			},
+		});
+		vm.runInContext(prelude.javascript, context);
+		expect(await vm.runInContext("admin.auth.get_user({ query: 'x' })", context)).toBe("ok");
+		expect(calls).toEqual([
+			[
+				EVAL_MCP_BRIDGE_NAME,
+				{ tool: "mcp__admin_auth_get_user", label: "admin.auth.get_user", args: { query: "x" } },
+			],
+		]);
+	});
+
+	it("serves an index topic and one topic per group", () => {
+		const preludes = new MCPEvalNamespaceCatalog().preludes(grouped, { taken: new Set(), groupAbove: 3 });
+		const topics = getEvalDocTopics({ preludes });
+		expect(topics.admin).toContain("help://eval/admin.auth");
+		expect(topics.admin).toContain("## admin.ping");
+		expect(topics.admin).not.toContain("## admin.auth.get_user");
+		expect(topics["admin.auth"]).toContain("## admin.auth.get_user (`mcp__admin_auth_get_user`)");
+		expect(topics["admin.auth"]).not.toContain("admin.build.start");
+		expect(topics["admin.build"]).toContain("## admin.build.start");
+	});
+
+	it("serves no extra topics for a flat namespace", () => {
+		const preludes = new MCPEvalNamespaceCatalog().preludes(grouped, { taken: new Set(), groupAbove: 0 });
+		const topics = getEvalDocTopics({ preludes });
+		expect(Object.keys(topics).filter(topic => topic.startsWith("admin"))).toEqual(["admin"]);
 	});
 });
 

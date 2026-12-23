@@ -614,11 +614,7 @@ impl JobTable {
 		let mut found = JobLookup::None;
 		for job in self.list.iter().rev() {
 			let hit = if substring {
-				name.is_empty()
-					|| job
-						.text
-						.windows(name.len())
-						.any(|w| w.eq_ignore_ascii_case(name))
+				crate::ascii::contains_ignore_case(&job.text, name)
 			} else {
 				job.text.starts_with(name)
 			};

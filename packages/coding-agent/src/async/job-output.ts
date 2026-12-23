@@ -49,6 +49,8 @@ export interface JobResultTail {
 	readonly from: number;
 	readonly lines: readonly string[];
 	readonly fragment?: string;
+	/** True when `uri` points at a saved artifact that outlives the job row. */
+	readonly spilled?: boolean;
 }
 export const RESULT_TAIL_LINES = 20;
 const RETAINED_BYTES = 1024 * 1024;
