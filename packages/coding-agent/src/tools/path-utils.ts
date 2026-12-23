@@ -1,7 +1,7 @@
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import { extractUriScheme } from "../internal-urls/parse";
 import { type LineRange } from "./line-ranges";
-import { splitPathAndSel, isReadableUrlPath } from "./details/read";
+import { isReadableUrlPath } from "./details/read";
 import {
 	type DelimitedPathSplitMode,
 	nextPathSeparator,
@@ -22,6 +22,7 @@ import {
 	isWsl,
 	prompt,
 	resolveEquivalentPath,
+	splitPathAndSel,
 	stripWindowsExtendedLengthPathPrefix,
 	windowsPathToWslMount,
 } from "@oh-my-pi/pi-utils";
