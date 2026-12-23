@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { type Judge, type JudgmentRequest, type JudgmentResult, tokenUsage } from "@oh-my-pi/pi-ai";
 import { type AsyncJob, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import type { PipeStreamInfo, PipeStreams } from "@oh-my-pi/pi-natives";
 import type { HostPressure } from "@oh-my-pi/pi-coding-agent/async/host-pressure";
 import { LineJournal, runJobOutputs } from "@oh-my-pi/pi-coding-agent/async/job-output";
 import { ProcessWatch, registerProcessWatchDelivery } from "@oh-my-pi/pi-coding-agent/async/process-watch";
@@ -400,6 +401,51 @@ describe("ProcessWatch", () => {
 			processes: [{ quiet_for: "10.0s", last_output: "error: port in use\nrestarting\nerror: port in use" }],
 		});
 		expect(drain(queue)[0]!.content).toContain("port in use");
+	});
+
+	it("shows an unfinished last line, such as a prompt a job started with `cmd &` waits at", async () => {
+		const journal = new LineJournal();
+		jobs = [{ ...job("bg1", "./install.sh &"), outputs: runJobOutputs(journal, undefined) }];
+		start();
+
+		await advance(20);
+		journal.push("Overwrite? [y/N] ");
+		await advance(10);
+		expect(judge.requests[0]!.state).toMatchObject({
+			processes: [{ quiet_for: "10.0s", last_output: "Overwrite? [y/N]" }],
+		});
+	});
+
+	it("counts quiet time from the newest write to a redirected file of a job with progress text", async () => {
+		const log: PipeStreamInfo = {
+			id: 1,
+			kind: "file",
+			producer: "make",
+			consumer: "/repo/build.log",
+			lines: 1,
+			partial: false,
+			firstKeptLine: 1,
+			total: 20,
+			binary: false,
+			open: true,
+			modified: Date.now(),
+		};
+		const native: PipeStreams = {
+			list: () => [log],
+			scan: async () => [log],
+			read: () => null,
+			readLines: async () => null,
+		};
+		const command = "echo building; make > build.log";
+		jobs = [{ ...job("bg1", command, "building"), outputs: runJobOutputs(undefined, native) }];
+		judge.answer = () => ({ stalled: 1 });
+		start();
+
+		await advance(28);
+		log.modified = Date.now();
+		await advance(2);
+		expect(judge.requests[0]!.state).toMatchObject({ processes: [{ quiet_for: "2.0s", last_output: "building" }] });
+		expect(drain(queue)[0]!.details?.jobs[0]?.quietMs).toBe(2000);
 	});
 
 	it.each<[string, (manager: AsyncJobManager, run: () => Promise<string>) => void]>([

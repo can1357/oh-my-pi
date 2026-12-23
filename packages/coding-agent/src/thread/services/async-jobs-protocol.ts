@@ -29,7 +29,13 @@ import {
 	type EvictedJob,
 	type JobNotify,
 } from "../../async/job-manager";
-import type { JobOutputLines, JobOutputReadRequest, JobOutputStreamInfo, JobResultTail } from "../../async/job-output";
+import type {
+	JobOutputLines,
+	JobOutputReadRequest,
+	JobOutputStreamInfo,
+	JobOutputTail,
+	JobResultTail,
+} from "../../async/job-output";
 import type { JobWidgetBrief } from "../../job-widgets/types";
 import type { AgentRegistryApi } from "../../registry/agent-registry";
 import type { HandedOffJob } from "../../session/agent-session-types";
@@ -113,6 +119,7 @@ export interface WireJobFeed {
 export interface WireOutputSet {
 	readonly list: () => Promise<readonly JobOutputStreamInfo[]>;
 	readonly readLines: (streamId: number, request: JobOutputReadRequest) => Promise<JobOutputLines | undefined>;
+	readonly readTail: (streamId: number, maxBytes: number) => Promise<JobOutputTail | undefined>;
 }
 
 /** Registration options as they cross: live inputs replaced by {@link WireJobFeed}. */
@@ -171,6 +178,10 @@ export type AsyncJobManagerProtocol = {
 	readOutputLines: RpcMethod<
 		[id: string, stream: number, request: JobOutputReadRequest, generation: number],
 		JobOutputLines | undefined
+	>;
+	readOutputTail: RpcMethod<
+		[id: string, stream: number, maxBytes: number, generation: number],
+		JobOutputTail | undefined
 	>;
 	setResultTail: RpcMethod<[id: string, generation: number, tail: JobResultTail | undefined], void>;
 	setEndTime: RpcMethod<[id: string, generation: number, time: number | undefined], void>;

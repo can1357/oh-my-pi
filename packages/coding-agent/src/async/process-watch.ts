@@ -44,7 +44,7 @@ import {
 } from "../tools/settings";
 import { type HostPressure, hostStrain, summarizeHostPressure } from "./host-pressure";
 import type { AsyncJob } from "./job-manager";
-import { jobOutputSources, primaryOutputSource } from "./job-output";
+import { jobOutputSources, type JobOutputTail, normalizeOutputLine, tailOutputSource } from "./job-output";
 
 const QUESTIONS = judgeQuestions(questionFile);
 
@@ -73,8 +73,8 @@ const LOOK_TIMEOUT_MS = 30_000;
 const LAST_OUTPUT_LINES = 3;
 /** Characters kept of each of those lines. */
 const LAST_OUTPUT_LINE_CHARS = 200;
-/** Newest output lines read from a job's streams, enough that a secret above the shown lines is still masked whole. */
-const OUTPUT_READ_LINES = 200;
+/** Newest bytes read from a job's streams, enough that a secret above the shown lines is still masked whole. */
+const OUTPUT_READ_BYTES = 64 * 1024;
 /** Characters of a command shown to the judge and in the notice. */
 const COMMAND_CHARS = 400;
 
@@ -330,22 +330,21 @@ function startedAt(job: AsyncJob): number {
 	return job.dequeuedAt ?? job.startTime;
 }
 
-/** What a job's output streams hold: the newest lines, and when any stream was last written. */
+/** What a job's output streams hold: the newest text, and when any stream was last written. */
 interface StreamOutput {
-	text?: string;
+	tail?: JobOutputTail;
 	modified?: number;
 }
 
-/** Reads the streams of a job that reported no progress text, as one started with `cmd &` never does. */
-async function readStreams(job: AsyncJob): Promise<StreamOutput | undefined> {
-	if (job.progressText || !job.outputs) return undefined;
+/** Reads a job's streams: when each was last written, and the text only when the job reported no progress text. */
+async function readStreams(job: AsyncJob): Promise<StreamOutput> {
 	const sources = await jobOutputSources(job);
 	let modified: number | undefined;
 	for (const source of sources) {
 		if (source.modified !== undefined) modified = Math.max(modified ?? source.modified, source.modified);
 	}
-	const page = await primaryOutputSource(sources, () => 0)?.readLines(1, OUTPUT_READ_LINES, { newest: true });
-	return { text: page?.lines.join("\n"), modified };
+	const tail = job.progressText ? undefined : await tailOutputSource(sources)?.readTail(OUTPUT_READ_BYTES);
+	return { tail, modified };
 }
 
 function describe(
@@ -362,9 +361,11 @@ function describe(
 			.replace(/\s*\r?\n\s*/g, " "),
 		COMMAND_CHARS,
 	);
-	const output = job.progressText || streams?.text;
-	const lastOutput = output ? lastLines(mask(output)) : undefined;
-	const lastOutputAt = streams?.modified ?? job.lastProgressAt;
+	const output = job.progressText ? { text: job.progressText, cut: false } : streams?.tail;
+	const lastOutput = output && lastLines(output, mask);
+	// A job can write to a file or pipe long after its last progress, and the other way round.
+	const lastOutputAt =
+		streams?.modified === undefined ? job.lastProgressAt : Math.max(streams.modified, job.lastProgressAt ?? 0);
 	return {
 		job,
 		id: mask(job.id),
@@ -376,12 +377,24 @@ function describe(
 	};
 }
 
-/** The last non-blank lines of a job's output tail, each clipped. */
-function lastLines(text: string): string | undefined {
-	const lines = text
-		.split(/\r?\n/)
+/**
+ * The last non-blank lines of a job's output, an unfinished one included, each clipped. Masked as
+ * written, since tidying changes tabs and line ends inside a secret, and once more after it, since
+ * escapes within a secret hid it until then.
+ */
+function lastLines({ text, cut }: JobOutputTail, mask: (text: string) => string): string | undefined {
+	let written = mask(text);
+	// The rest of a line that began before the text may be the rest of a secret.
+	if (cut) written = written.slice(written.search(/[\r\n]|$/));
+	const lines = mask(
+		written
+			.split("\n")
+			.map(line => normalizeOutputLine(line))
+			.join("\n"),
+	)
+		.split("\n")
 		.map(line => line.trimEnd())
-		.filter(line => line.trim().length > 0);
+		.filter(line => line.length > 0);
 	if (lines.length === 0) return undefined;
 	return lines
 		.slice(-LAST_OUTPUT_LINES)

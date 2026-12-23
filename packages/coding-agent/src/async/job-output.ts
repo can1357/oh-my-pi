@@ -33,15 +33,24 @@ export interface JobOutputLines {
 	readonly open: boolean;
 	readonly binary: boolean;
 }
+/** The newest output of a stream as the job wrote it, its unfinished last line included. */
+export interface JobOutputTail {
+	/** Masked by the job's sanitizer as one text: a secret can span lines, tabs and line ends. */
+	readonly text: string;
+	/** Older output precedes `text`, so its first line may be the rest of a longer one. */
+	readonly cut: boolean;
+}
 export interface JobOutputSet {
 	list(): Promise<readonly JobOutputStreamInfo[]>;
 	readLines(streamId: number, request: JobOutputReadRequest): Promise<JobOutputLines | undefined>;
+	readTail(streamId: number, maxBytes: number): Promise<JobOutputTail | undefined>;
 }
 export interface JobOutputSource extends JobOutputStreamInfo {
 	readonly jobId: string;
 	readonly generation: number;
 	readonly uri: string;
 	readLines(from: number, max: number, options?: { newest?: boolean }): Promise<JobOutputLines | undefined>;
+	readTail(maxBytes: number): Promise<JobOutputTail | undefined>;
 }
 export interface JobResultTail {
 	readonly streamId: number;
@@ -57,7 +66,8 @@ const RETAINED_BYTES = 1024 * 1024;
 
 type Sanitizer = (text: string) => string;
 
-function normalize(text: string, sanitize?: Sanitizer): string {
+/** One raw output line as it is shown: no escapes, overwritten text or control characters, and tabs as spaces. */
+export function normalizeOutputLine(text: string, sanitize?: Sanitizer): string {
 	let line = sanitize ? sanitize(text) : text;
 	if (line.includes("\x1b")) line = Bun.stripANSI(line);
 	if (line.endsWith("\r")) line = line.slice(0, -1);
@@ -79,16 +89,31 @@ export async function jobOutputSources(
 		generation,
 		uri: jobStreamUri(jobId, info.id),
 		readLines: (from, max, options) => outputs.readLines(info.id, { from, max, ...options }),
+		readTail: maxBytes => outputs.readTail(info.id, maxBytes),
 	}));
 }
 
+/** The source with complete lines past `after` that shows the job best. */
 export function primaryOutputSource(
 	sources: readonly JobOutputSource[],
 	after: (streamId: number) => number,
 ): JobOutputSource | undefined {
+	return bestSource(sources, source => source.lines > after(source.id) && source.firstKeptLine <= source.lines);
+}
+
+/** The source whose {@link JobOutputSource.readTail} shows the job best; an unfinished line is enough. */
+export function tailOutputSource(sources: readonly JobOutputSource[]): JobOutputSource | undefined {
+	return bestSource(sources, source => source.bytes > 0 && source.replacedBy === undefined);
+}
+
+/** The job's own output first, then files, then pipes, the oldest first. */
+function bestSource(
+	sources: readonly JobOutputSource[],
+	readable: (source: JobOutputSource) => boolean,
+): JobOutputSource | undefined {
 	let best: JobOutputSource | undefined;
 	for (const source of sources) {
-		if (source.binary || source.lines <= after(source.id) || source.firstKeptLine > source.lines) continue;
+		if (source.binary || !readable(source)) continue;
 		if (source.id === 0) return source;
 		if (
 			!best ||
@@ -233,13 +258,26 @@ export class LineJournal {
 					first.length === len
 						? first.toString()
 						: Buffer.concat([first, this.#ring.subarray(0, len - first.length)]).toString();
-				lines.push(normalize(text, sanitize));
+				lines.push(normalizeOutputLine(text, sanitize));
 			}
 			if (++number > total || lines.length === request.max) break;
 			start = end + 1;
 		}
 		return page;
 	}
+
+	readTail(maxBytes: number, sanitize?: Sanitizer): JobOutputTail {
+		const size = Math.min(maxBytes, this.#length);
+		const at = (this.#head + this.#length - size) % (this.#ring.length || 1);
+		const first = this.#ring.subarray(at, at + size);
+		const data = first.length === size ? first : Buffer.concat([first, this.#ring.subarray(0, size - first.length)]);
+		return outputTail(data, this.#bytes > size, sanitize);
+	}
+}
+
+function outputTail(data: Buffer, cut: boolean, sanitize: Sanitizer | undefined): JobOutputTail {
+	const text = data.toString();
+	return { text: sanitize ? sanitize(text) : text, cut };
 }
 
 function streamInfo(info: PipeStreamInfo, sanitize?: Sanitizer): JobOutputStreamInfo {
@@ -248,14 +286,15 @@ function streamInfo(info: PipeStreamInfo, sanitize?: Sanitizer): JobOutputStream
 	return {
 		id: info.id,
 		kind: info.kind,
-		label: normalize(label, sanitize),
+		label: normalizeOutputLine(label, sanitize),
 		bytes: info.total,
 		open: info.open,
 		lines: info.lines,
 		partial: info.partial,
 		binary: info.binary,
 		firstKeptLine: info.firstKeptLine,
-		modified: info.total > 0 ? info.modified : undefined,
+		// 0 for a file that cannot be read any more.
+		modified: info.total > 0 && info.modified > 0 ? info.modified : undefined,
 		replacedBy: info.replacedBy,
 	};
 }
@@ -275,8 +314,16 @@ function outputSet(
 			if (primary && id === 0) return primary.readLines(request, sanitize);
 			const result = await native()?.readLines(id, { ...request, maxLineBytes: RETAINED_BYTES });
 			return result
-				? { ...result, lines: result.binary ? [] : result.lines.map(line => normalize(line, sanitize)) }
+				? { ...result, lines: result.binary ? [] : result.lines.map(line => normalizeOutputLine(line, sanitize)) }
 				: undefined;
+		},
+		async readTail(id, maxBytes) {
+			if (primary && id === 0) return primary.readTail(maxBytes, sanitize);
+			const streams = native();
+			const total = streams?.list().find(info => info.id === id)?.total;
+			if (total === undefined) return undefined;
+			const chunk = streams?.read(id, Math.max(0, total - maxBytes));
+			return chunk ? outputTail(chunk.data, chunk.start > 0, sanitize) : undefined;
 		},
 	};
 }

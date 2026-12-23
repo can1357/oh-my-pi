@@ -849,6 +849,7 @@ describe("wait", () => {
 		const reading = Promise.withResolvers<void>();
 		row.outputs = {
 			list: () => output.list(),
+			readTail: (id, maxBytes) => output.readTail(id, maxBytes),
 			readLines: async (id, request) => {
 				reading.resolve();
 				await gate.promise;

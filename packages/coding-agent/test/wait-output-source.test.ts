@@ -1,7 +1,15 @@
 import { describe, expect, it } from "bun:test";
-import type { PipeStreamInfo, PipeStreams } from "@oh-my-pi/pi-natives";
+import { type PipeStreamInfo, type PipeStreams, Shell } from "@oh-my-pi/pi-natives";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import type { AsyncJob } from "../src/async/job-manager";
-import { jobOutputSources, LineJournal, runJobOutputs, type JobOutputSet } from "../src/async/job-output";
+import {
+	jobOutputSources,
+	LineJournal,
+	runJobOutputs,
+	shellJobOutputs,
+	tailOutputSource,
+	type JobOutputSet,
+} from "../src/async/job-output";
 import { collectElapsedTails, TailCursorStore, TAIL_LIMITS } from "../src/async/wait-output";
 import { replaceTabs } from "../src/utils/text-width";
 
@@ -58,6 +66,46 @@ describe("absolute job output", () => {
 			open: false,
 			partial: false,
 		});
+	});
+
+	it("reads the newest output as written, with its unfinished line, after the kept bytes wrap", async () => {
+		const journal = new LineJournal();
+		const outputs = runJobOutputs(journal, undefined, text => text.replaceAll("a\tb\r\nc", "masked"));
+		expect(await outputs.readTail(0, 100)).toEqual({ text: "", cut: false });
+		journal.push("a\tb\r\nc");
+		expect(await outputs.readTail(0, 100)).toEqual({ text: "masked", cut: false });
+		for (let i = 0; i < 40; i++) journal.push(`${"x".repeat(32 * 1024 - 1)}\n`);
+		journal.push("a\tb\r\nc [y/N] ");
+		expect(await outputs.readTail(0, 15)).toEqual({ text: "x\nmasked [y/N] ", cut: true });
+	});
+
+	it("reads what a shell job wrote to its output and to a file, line ends and unfinished line included", async () => {
+		await using dir = await TempDir.create("job-output-tail-");
+		const shell = new Shell();
+		const { jobs } = await shell.run({
+			cwd: dir.path(),
+			observeJobs: true,
+			jobLimit: 1,
+			command: "{ printf 'a\\tb\\r\\nOverwrite? [y/N] '; printf 'log\\r\\nmore' > build.log; sleep 30; } &",
+		});
+		const { token } = jobs[0]!;
+		try {
+			const outputs = shellJobOutputs(shell, token);
+			let sources = await jobOutputSources(row(outputs));
+			for (let i = 0; i < 500 && sources.filter(source => source.bytes > 0).length < 2; i++) {
+				await Bun.sleep(10);
+				sources = await jobOutputSources(row(outputs));
+			}
+			const file = sources.find(source => source.kind === "file");
+			expect(await tailOutputSource(sources)?.readTail(1000)).toEqual({
+				text: "a\tb\r\nOverwrite? [y/N] ",
+				cut: false,
+			});
+			expect(await file?.readTail(1000)).toEqual({ text: "log\r\nmore", cut: false });
+			expect(await file?.readTail(4)).toEqual({ text: "more", cut: true });
+		} finally {
+			shell.cancelJob(token);
+		}
 	});
 
 	it("prefers redirected output to an interior pipe, names both, and reads only the prefix not yet committed by this reader", async () => {

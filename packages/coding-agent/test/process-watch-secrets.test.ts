@@ -28,6 +28,9 @@ import { finishedVibeRun, vibeParent } from "./helpers/Ucodingagen20";
 const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const TOKEN = "hunterfront-hunterback-pw";
 const KEY = "BEGINKEY-front\nmiddlekeypart\nENDKEY-back";
+const TABBED_KEY = '{\n\t"private_key": "hunter-tabbed-value"\n}';
+const CRLF_KEY = "BEGINKEY-crlf\r\nmiddlekeypart\r\nENDKEY-crlf";
+const SECRETS = [TOKEN, KEY, TABBED_KEY, CRLF_KEY].map(content => ({ type: "plain" as const, content }));
 /** Any part of a secret a cut could leave behind. */
 const LEAK = /hunter|BEGINKEY|middlekeypart|ENDKEY/;
 
@@ -122,10 +125,7 @@ async function look({ stored, label = "job", output = "working", options, late }
 		modelRegistry: new ModelRegistry(auth, undefined, { settings }),
 		agentId: "Lead",
 		asyncJobManager: manager,
-		obfuscator: new SecretObfuscator([
-			{ type: "plain", content: TOKEN },
-			{ type: "plain", content: KEY },
-		]),
+		obfuscator: new SecretObfuscator(SECRETS),
 	});
 	const enqueue = vi.spyOn(session.yieldQueue, "enqueue");
 	await session.prompt("start it and wait");
@@ -137,11 +137,12 @@ async function look({ stored, label = "job", output = "working", options, late }
 }
 
 const typed = (content: string): AgentMessage => ({ role: "user", content, attribution: "user", timestamp: 1 });
-/** Output streams holding `text`, as a job started with `cmd &` has instead of progress text. */
+/** Output streams holding `text`, masked as production does, as a job started with `cmd &` has instead of progress text. */
 function streams(text: string) {
 	const journal = new LineJournal();
 	journal.push(text);
-	return runJobOutputs(journal, undefined);
+	const obfuscator = new SecretObfuscator(SECRETS);
+	return runJobOutputs(journal, undefined, output => obfuscator.obfuscate(output));
 }
 const process = (command: string) => ({ command, cwd: "/repo", pids: () => [] });
 
@@ -173,6 +174,26 @@ describe("process watch secrets", () => {
 			"on two output lines read from a stream",
 			{ output: "", options: { outputs: streams(`key\n${KEY}\ntail one\n`) } },
 			"tail one",
+		],
+		[
+			"with a tab, read from a stream",
+			{ output: "", options: { outputs: streams(`${TABBED_KEY}\ntail one\n`) } },
+			"tail one",
+		],
+		[
+			"with CRLF line ends, read from a stream",
+			{ output: "", options: { outputs: streams(`${CRLF_KEY}\r\ntail one\r\n`) } },
+			"tail one",
+		],
+		[
+			"split across the last newline of a stream",
+			{ output: "", options: { outputs: streams(`key\n${KEY}`) } },
+			"key",
+		],
+		[
+			"in an unfinished line of a stream",
+			{ output: "", options: { outputs: streams(`ok\nUse ${TOKEN}? [y/N] `) } },
+			"[y/N]",
 		],
 	])("never sends a secret %s", async (_where, watched, kept) => {
 		const seen = await look(watched);

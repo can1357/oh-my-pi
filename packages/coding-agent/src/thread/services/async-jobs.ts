@@ -247,6 +247,10 @@ function serveManager(
 			const job = manager.getJob(id);
 			if (job?.generation === generation) return job.outputs?.readLines(stream, request);
 		},
+		readOutputTail: (manager, id, stream, maxBytes, generation) => {
+			const job = manager.getJob(id);
+			if (job?.generation === generation) return job.outputs?.readTail(stream, maxBytes);
+		},
 		setEndTime: (manager, id, generation, time) => {
 			const job = manager.getJob(id);
 			if (job?.generation === generation) job.endTime = time;

@@ -390,6 +390,7 @@ export class RemoteAsyncJobManager
 			outputs: options?.outputs && {
 				list: () => options.outputs!.list(),
 				readLines: (stream, request) => options.outputs!.readLines(stream, request),
+				readTail: (stream, maxBytes) => options.outputs!.readTail(stream, maxBytes),
 			},
 		};
 		const row = this.#remote.callSync("register", type, label, wired, wireOptions);
@@ -441,6 +442,7 @@ export class RemoteAsyncJobManager
 		return {
 			list: async () => (await this.#remote.call("listOutputs", id, generation)) ?? [],
 			readLines: (stream, request) => this.#remote.call("readOutputLines", id, stream, request, generation),
+			readTail: (stream, maxBytes) => this.#remote.call("readOutputTail", id, stream, maxBytes, generation),
 		};
 	}
 
