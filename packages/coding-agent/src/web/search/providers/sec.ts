@@ -6,7 +6,14 @@
  * routes queries scoped to `site:sec.gov/Archives` or `site:efts.sec.gov` here first.
  */
 import { $env, tryParseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
-import { formatQuery, parseSearchQuery, type QuerySyntax, scopeConstraints, type StructuredQuery } from "../query";
+import {
+	formatQuery,
+	parseSearchQuery,
+	type QuerySyntax,
+	type QueryTerm,
+	scopeConstraints,
+	type StructuredQuery,
+} from "../query";
 import { SearchProviderError, type SearchResponse, type SearchSource } from "../types";
 import { clampNumResults, dateToAgeSeconds, recencyAfterDate } from "../utils";
 import type { SearchParams } from "./base";
@@ -69,12 +76,15 @@ interface EdgarResponse {
 
 /**
  * Keyword query: terms plus `intitle:`/`intext:`/`inurl:` values, since the
- * index matches document text. `site:` is never query text (see {@link archiveScope}).
+ * index matches document text, and `-intext:` values as exclusions. `site:` is
+ * never query text (see {@link archiveScope}). Empty without a term to find.
  */
 function edgarQuery(parsed: StructuredQuery): string {
 	const scoped = [...parsed.inTitle, ...parsed.inText, ...parsed.inUrl].map(text => ({ text }));
-	const terms = [...parsed.terms, ...scoped];
-	return terms.length > 0 ? formatQuery({ ...parsed, terms }, EDGAR_QUERY_SYNTAX) : "";
+	// EDGAR negates only the first word of an unquoted value and requires the others.
+	const excluded = parsed.excludedInText.map(text => ({ text, negated: true, phrase: /\s/.test(text) }));
+	const terms: QueryTerm[] = [...parsed.terms, ...scoped, ...excluded];
+	return terms.some(term => !term.negated) ? formatQuery({ ...parsed, terms }, EDGAR_QUERY_SYNTAX) : "";
 }
 
 /**

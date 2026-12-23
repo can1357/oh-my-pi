@@ -80,6 +80,19 @@ describe("SEC EDGAR full-text search provider", () => {
 		expect(capture.requests[0]!.url.searchParams.get("q")).toBe('"going concern" OR "substantial doubt"');
 	});
 
+	it("excludes filings whose text matches -intext:, a multi-word value as one phrase", async () => {
+		const capture = captureFetch();
+
+		await searchSecEdgar(
+			makeParams(
+				'merger -intext:bitcoin -intext:"digital assets" intext:tender site:sec.gov/Archives',
+				capture.fetchMock,
+			),
+		);
+
+		expect(capture.requests[0]!.url.searchParams.get("q")).toBe('merger tender -bitcoin -"digital assets"');
+	});
+
 	it("bounds filing dates by recency when the query has no date directive", async () => {
 		setSystemTime(new Date("2026-12-07T15:00:00Z"));
 		const capture = captureFetch();
@@ -117,17 +130,18 @@ describe("SEC EDGAR full-text search provider", () => {
 		]);
 	});
 
-	it("rejects a query without keywords before calling EDGAR", async () => {
-		const capture = captureFetch();
+	it.each(["site:sec.gov after:2026-01-01", "-bitcoin -intext:lithium site:sec.gov/Archives"])(
+		"rejects a query without keywords before calling EDGAR: %s",
+		async query => {
+			const capture = captureFetch();
 
-		await expect(
-			searchSecEdgar(makeParams("site:sec.gov after:2026-01-01", capture.fetchMock)),
-		).rejects.toMatchObject({
-			provider: "sec",
-			status: 400,
-		});
-		expect(capture.requests).toHaveLength(0);
-	});
+			await expect(searchSecEdgar(makeParams(query, capture.fetchMock))).rejects.toMatchObject({
+				provider: "sec",
+				status: 400,
+			});
+			expect(capture.requests).toHaveLength(0);
+		},
+	);
 
 	it("links each hit's archive document and describes the filer, form, and filing", async () => {
 		const capture = captureFetch({
