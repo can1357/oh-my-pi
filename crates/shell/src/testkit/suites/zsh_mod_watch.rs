@@ -5,22 +5,11 @@
 //! .` for a local console session); the fake host's clock reads
 //! 1700000000 (Tue Nov 14 22:13:20 UTC 2023).
 
+use super::zsh_on;
 use crate::{
-	bash::{Login, Logins, ModeId, Script, ShellInit},
-	testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
+	bash::{Login, Logins},
+	testkit::FakeHost,
 };
-
-/// Run `src` as `zsh -c src` on `host`: stdout, stderr, status.
-fn zsh_on(host: FakeHost, src: &str) -> (String, String, i32) {
-	let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
-	let mut rig = Rig::new(host, init);
-	let status = rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
-	(
-		String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned(),
-		String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned(),
-		status,
-	)
-}
 
 fn login(user: &str, line: &str, host: &str, time: i64) -> Login {
 	Login { user: user.into(), line: line.into(), host: host.into(), time }

@@ -1,12 +1,15 @@
 //! Snapcraft (`snapcraft.io/<snap>`, `/install/<snap>`). One request to the
 //! Snap Store API carries the snap, its publisher and its channel map.
 
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _};
 
 use serde_json::Value;
 use url::Url;
 
-use super::{Action, Context, Done, Fetch, Site, arr_of, fetch, format_number, segment, str_of};
+use super::{
+	Action, Context, Done, Fetch, Site, arr_of, decode_segment, fetch, format_number, segment,
+	str_of,
+};
 
 /// Registry entry.
 pub const SITE: Site = Site { name: "snapcraft", open };
@@ -29,7 +32,7 @@ fn open(url: &Url, _: &Context) -> Option<Action> {
 	if encoded.is_empty() {
 		return None;
 	}
-	let name = percent_decode(encoded)?;
+	let name = decode_segment(encoded).map(Cow::into_owned)?;
 	let api = format!("https://api.snapcraft.io/v2/snaps/info/{}", segment(&name));
 	fetch(
 		Fetch::get(api)
@@ -209,25 +212,6 @@ fn channel_summaries(entries: &[Value]) -> Vec<(String, ChannelSummary)> {
 	}
 	channels.sort_by(|(left, _), (right, _)| left.cmp(right));
 	channels
-}
-
-/// Percent-decode a path segment (`decodeURIComponent`); `None` on a malformed
-/// escape.
-fn percent_decode(text: &str) -> Option<String> {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut index = 0;
-	while index < bytes.len() {
-		if bytes[index] == b'%' {
-			let hex = bytes.get(index + 1..index + 3)?;
-			out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
-			index += 3;
-		} else {
-			out.push(bytes[index]);
-			index += 1;
-		}
-	}
-	Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 #[cfg(test)]
