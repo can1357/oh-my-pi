@@ -63,12 +63,16 @@ const PREMATURE = "Looks like that command syntax didn't work right — let me v
 const OPTIONS_ANSWER = "Option 1 is simpler. If you want it, I will start by finding where the flag is set.";
 const COMPARE_REQUEST = "Compare the two options. Do not change anything yet.";
 
+interface HarnessOptions {
+	mode?: Mode;
+	unexpectedStopJudgeTimeoutMs?: number;
+	lengthRecovery?: boolean;
+	autoRetry?: boolean;
+}
+
 function createHarness(
 	responses: MockResponse[],
-	mode?: Mode,
-	unexpectedStopJudgeTimeoutMs?: number,
-	lengthRecovery = false,
-	autoRetry = false,
+	{ mode, unexpectedStopJudgeTimeoutMs, lengthRecovery = false, autoRetry = false }: HarnessOptions = {},
 ) {
 	const tempDir = TempDir.createSync("pi-unexpected-stop-guard-");
 	const mock = createMockModel({ responses });
@@ -118,7 +122,7 @@ function createHarness(
 }
 
 async function run(responses: MockResponse[], mode?: Mode, prompt = "do the thing") {
-	const harness = createHarness(responses, mode);
+	const harness = createHarness(responses, { mode });
 	await harness.session.prompt(prompt);
 	await harness.session.waitForIdle();
 	return harness;
@@ -226,9 +230,9 @@ describe("AgentSession unexpected stop guard", () => {
 		]);
 	});
 
-	async function runLengthRecovery(responses: MockResponse[], autoRetry = false) {
+	async function runLengthRecovery(responses: MockResponse[], { autoRetry }: Pick<HarnessOptions, "autoRetry"> = {}) {
 		vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const harness = createHarness(responses, undefined, undefined, true, autoRetry);
+		const harness = createHarness(responses, { lengthRecovery: true, autoRetry });
 		const errorNotices: string[] = [];
 		harness.session.subscribe(event => {
 			if (event.type === "notice" && event.level === "error") errorNotices.push(event.message);
@@ -282,7 +286,7 @@ describe("AgentSession unexpected stop guard", () => {
 				reasoningLengthStop,
 				textStop("never requested"),
 			],
-			true,
+			{ autoRetry: true },
 		);
 
 		expect(mock.calls).toHaveLength(7);
@@ -397,8 +401,7 @@ describe("AgentSession unexpected stop guard", () => {
 		const { spy, judge, release } = slowJudge();
 		const { session, mock } = createHarness(
 			[textStop(PREMATURE), { content: ["verified, all green"], stopReason: "stop" }],
-			"smart",
-			budget,
+			{ mode: "smart", unexpectedStopJudgeTimeoutMs: budget },
 		);
 
 		const pending = session.prompt("do the thing");
@@ -423,7 +426,7 @@ describe("AgentSession unexpected stop guard", () => {
 	it("drops the nudge when the session aborts during a slow judge wait", async () => {
 		// Esc must settle promptly (not hold the abort drain for the full budget) and must not schedule a retry.
 		const { spy, release } = slowJudge();
-		const { session, mock } = createHarness([textStop(PREMATURE)], "smart");
+		const { session, mock } = createHarness([textStop(PREMATURE)], { mode: "smart" });
 
 		const pending = session.prompt("do the thing");
 		try {
