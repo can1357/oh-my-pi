@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- ACP `session/delete` refuses a stored session another omp process is writing instead of removing its transcript ([#19864](https://github.com/can1357/oh-my-pi/issues/19864))
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
 
