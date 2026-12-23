@@ -72,6 +72,11 @@ import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/o
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
+import {
+	canCacheMidTurnSideTurn,
+	canCacheTurnEndHandoff,
+	canCacheTurnEndSideTurn,
+} from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
@@ -6733,6 +6738,8 @@ export class SessionMaintenance {
 		const suppressContinuation = options.suppressContinuation === true;
 		const shouldAutoContinue =
 			!suppressContinuation && options.autoContinue !== false && compactionSettings.autoContinue !== false;
+		// An incomplete reply was dropped from the transcript, so the provider's live conversation is already past it.
+		const betweenTurns = options.phase !== "mid_turn" && reason !== "incomplete";
 		const bridgeSpec = options.bridgeSpeculation;
 		const startIndex = options.methodIndex ?? 0;
 		// Past the last method: a bridge commit that fails leaves the uncompacted history in place.
@@ -6772,6 +6779,23 @@ export class SessionMaintenance {
 					logger.debug("Skipping native remote compaction of history over the model's window", {
 						model: `${liveModel.provider}/${liveModel.id}`,
 						contextWindow: liveModel.contextWindow,
+					});
+					continue;
+				}
+			}
+			// A handoff that misses the prompt cache replays the whole transcript at full price, so it only
+			// runs when nothing after it can.
+			if (candidate === "handoff" && liveModel && laterMethodUsable(index)) {
+				const readsWarmPrefix = betweenTurns
+					? canCacheTurnEndHandoff
+					: options.phase === "mid_turn"
+						? canCacheMidTurnSideTurn
+						: canCacheTurnEndSideTurn;
+				if (!readsWarmPrefix(liveModel)) {
+					logger.debug("Skipping handoff that misses the prompt cache", {
+						model: `${liveModel.provider}/${liveModel.id}`,
+						reason,
+						phase: options.phase,
 					});
 					continue;
 				}
@@ -7165,6 +7189,7 @@ export class SessionMaintenance {
 				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 					model,
 					autoTriggered: true,
+					betweenTurns,
 					signal: autoCompactionSignal,
 				});
 				if (autoCompactionSignal.aborted) {

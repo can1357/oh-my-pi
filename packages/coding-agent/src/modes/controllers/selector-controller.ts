@@ -1740,7 +1740,7 @@ export class SelectorController {
 			await this.#rewindTo(prompt.id, { turn: "edit", silent: true, mergeDraft: true });
 			return;
 		}
-		// No user request on the branch (a continue shortcut): still stop the unstarted turn.
+		// The prompt has not reached the branch yet: still stop the unstarted turn.
 		await this.ctx.session.abortForRewind();
 		await this.#rebuildEditedTranscript();
 	}

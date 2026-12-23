@@ -1979,6 +1979,13 @@ export interface Model<TApi extends Api = Api> {
 	 * from the upstream provider.
 	 */
 	omitMaxOutputTokens?: boolean;
+	/**
+	 * `side-turn-cache` as the gateway serving this row reports it, ahead of the
+	 * local rules. Read through `compat/side-turn-cache.ts`.
+	 */
+	sideTurnCache?: "always" | "turn-end" | "never";
+	/** `handoff-session` as the gateway serving this row reports it, ahead of the local rules. */
+	handoffSession?: "fork" | "live";
 	headers?: Record<string, string>;
 	/**
 	 * Materialize config-backed headers immediately before a request. Catalog

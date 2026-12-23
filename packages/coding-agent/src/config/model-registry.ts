@@ -42,6 +42,7 @@ import {
 	collapsedVariantAliasRevision,
 	reviewedCollapseTable,
 } from "@oh-my-pi/pi-catalog/compat/collapse";
+import { isRuleDirective } from "@oh-my-pi/pi-catalog/compat/axes";
 import { readEndpointTypeDetection, writeEndpointTypeDetection } from "@oh-my-pi/pi-catalog/compat/endpoint-detection";
 import {
 	clampCodexContextWindow,
@@ -6123,7 +6124,18 @@ export class ModelRegistry {
 		if (config.webSearch) this.#runtimeWebSearches.set(providerName, config.webSearch);
 		if (config.discoverModels) this.#runtimeDiscoveries.set(providerName, config.discoverModels);
 		// Rules change how every model of the provider builds; the rebuild below re-resolves them.
-		if (config.rules) setRuntimeProviderRule(providerName, config.rules);
+		const rules = ruleDirectives(providerName, config);
+		const hasRules = rules !== undefined || config.modelRules !== undefined;
+		if (hasRules) {
+			setRuntimeProviderRule(
+				providerName,
+				rules,
+				Object.entries(config.modelRules ?? {}).map(([models, set]) => ({
+					models,
+					directives: ruleDirectives(providerName, set) ?? {},
+				})),
+			);
+		}
 
 		let sourceHandoff = false;
 		if (sourceId) {
@@ -6143,7 +6155,7 @@ export class ModelRegistry {
 			this.#runtimeProvidersBySource.set(sourceId, sourceProviders);
 			this.#runtimeProviderSourceByName.set(providerName, sourceId);
 		}
-		if (sourceHandoff || config.rules) {
+		if (sourceHandoff || hasRules) {
 			this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
 		}
 
@@ -6683,10 +6695,34 @@ export interface ProviderDiscoveryContext {
 	fetch: FetchImpl;
 }
 
+/** Rule directives an extension sets, keyed by directive name (`{ "requires-native-tools": true }`). */
+export interface ProviderRuleSet {
+	/** Directives this omp must know: an unknown one fails the registration. */
+	rules?: Readonly<Record<string, unknown>>;
+	/**
+	 * Directives an older omp may not know: unknown ones are skipped, invalid values of known ones
+	 * still fail. `rules` wins where both name a directive.
+	 */
+	optionalRules?: Readonly<Record<string, unknown>>;
+}
+
+/** `set` as one directive record without the optional directives this build does not know. */
+function ruleDirectives(provider: string, set: ProviderRuleSet): Readonly<Record<string, unknown>> | undefined {
+	if (!set.optionalRules) return set.rules;
+	const directives: Record<string, unknown> = {};
+	for (const name in set.optionalRules) {
+		if (isRuleDirective(name)) directives[name] = set.optionalRules[name];
+		else logger.debug("Skipping optional provider rule this omp does not know", { provider, directive: name });
+	}
+	return Object.assign(directives, set.rules);
+}
+
 /**
  * Input type for registerProvider API (from extensions).
+ *
+ * The inherited rule directives apply to every model of the provider, as a KDL `provider` block sets them.
  */
-export interface ProviderConfigInput {
+export interface ProviderConfigInput extends ProviderRuleSet {
 	baseUrl?: string;
 	apiKey?: string;
 	api?: Api;
@@ -6719,8 +6755,11 @@ export interface ProviderConfigInput {
 	discoverModels?(context: ProviderDiscoveryContext): Promise<readonly ModelSpec<Api>[] | null>;
 	/** Runs grounded web searches for this provider's models in place of their grounding backend's request. */
 	webSearch?(params: SearchParams): Promise<SearchResponse>;
-	/** Rule directives for every model of this provider, as a KDL `provider` block sets them (`{ "requires-native-tools": true }`). */
-	rules?: Readonly<Record<string, unknown>>;
+	/**
+	 * Rule directives for some of this provider's models, keyed by exact model id or `*` glob. They
+	 * override the provider-wide ones; an exact id beats a glob, a later glob an earlier one.
+	 */
+	modelRules?: Readonly<Record<string, ProviderRuleSet>>;
 	oauth?: {
 		name: string;
 		login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials | string>;
