@@ -236,6 +236,19 @@ export function gatewayRoutableProviders(storage: AuthStorage, settings: Setting
 }
 
 /**
+ * Row ids of the logins behind {@link gatewayRoutableProviders}. A lent login keeps its id when its token rotates, so
+ * the set changes only when an account comes or goes.
+ */
+function gatewayCredentialIds(storage: AuthStorage, settings: Settings): Set<number> {
+	const disabled = new Set(cfgDisabledProviders.get(settings));
+	const ids = new Set<number>();
+	for (const entry of storage.credentials.snapshot().credentials) {
+		if (!disabled.has(entry.provider)) ids.add(entry.id);
+	}
+	return ids;
+}
+
+/**
  * One catalog rebuild's served models, indexed by the ids clients send. Built by
  * {@link indexModelsByRequestId}, read by {@link resolveGatewayModel} and `/v1/models`.
  */
@@ -411,7 +424,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// discovery skips disabled providers too.
 	let registry = createGatewayModelRegistry(storage, settings);
 	let index = indexModelsByRequestId([], new Set());
-	let routedProviders = new Set<string>();
+	let discoveredCredentials: Set<number> | undefined;
 	// Rebuild the served catalog (a `registry.refresh()` pass, then re-index
 	// against the current credential set). Credential-triggered rebuilds force
 	// `online` discovery: an account added to or removed from an
@@ -420,8 +433,9 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// default `online-if-uncached` pass would skip the fetch and miss the change
 	// for up to a cache TTL. Periodic rebuilds stay cached.
 	const rebuildCatalog = createSerializedRebuilder(async force => {
-		// Before the refresh, so a failed one waits for the next change or periodic pass.
-		routedProviders = gatewayRoutableProviders(storage, settings);
+		// Before the refresh, so a failed one waits for the next change or periodic pass. A periodic pass records nothing:
+		// it may reuse cached models, so a login that came or went before it still needs the forced one.
+		if (force || !discoveredCredentials) discoveredCredentials = gatewayCredentialIds(storage, settings);
 		await registry.refresh(force ? "online" : "online-if-uncached");
 		index = indexModelsByRequestId(
 			gatewayRoutableModels(registry),
@@ -497,7 +511,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 			try {
 				const changed = await storage.credentials.poll();
 				// The poll does not see a login that an extension's credential source lends or withdraws.
-				if (changed || !Bun.deepEquals(gatewayRoutableProviders(storage, settings), routedProviders)) {
+				if (changed || !Bun.deepEquals(gatewayCredentialIds(storage, settings), discoveredCredentials)) {
 					await rebuildCatalog(true);
 				}
 			} catch (error) {
