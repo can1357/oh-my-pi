@@ -2690,11 +2690,34 @@ export class ModelRegistry {
 		});
 	}
 
+	/**
+	 * Endpoint a provider's login credential saved beside its key (vLLM's
+	 * `{token, baseUrl}` envelope), read without resolving the credential the
+	 * cascade would win with: an env key can outrank the saved login key, and
+	 * that must not strand discovery on the canonical host. Passed through the
+	 * provider's `prepareModelDiscovery` so the envelope decoding stays in the
+	 * provider's transport; a plain key yields no endpoint.
+	 */
+	#savedCredentialBaseUrl(providerId: string): string | undefined {
+		const prepare = getProviderDefinition(providerId)?.prepareModelDiscovery;
+		if (!prepare) return undefined;
+		const entry = this.authStorage.credentials.all()[providerId];
+		const credentials = Array.isArray(entry) ? entry : entry ? [entry] : [];
+		for (const credential of credentials) {
+			if (credential.type !== "api_key") continue;
+			const prepared = prepare({ apiKey: credential.key });
+			if (prepared.apiKey === credential.key) continue;
+			if (prepared.baseUrl) return prepared.baseUrl;
+		}
+		return undefined;
+	}
+
 	#descriptorBaseUrl(providerId: string): string | undefined {
 		return (
 			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
 			this.#providerOverrides.get(providerId)?.baseUrl ??
-			(this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined)
+			(this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined) ??
+			this.#savedCredentialBaseUrl(providerId)
 		);
 	}
 
@@ -2709,7 +2732,8 @@ export class ModelRegistry {
 		const baseUrl =
 			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
 			this.#providerOverrides.get(providerId)?.baseUrl ??
-			(this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined);
+			(this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined) ??
+			this.#savedCredentialBaseUrl(providerId);
 		return resolveModelCacheProviderId(providerId, { baseUrl });
 	}
 
@@ -3993,10 +4017,18 @@ export class ModelRegistry {
 		const fetchDynamicModels = async (): Promise<readonly ModelSpec<Api>[] | null> => {
 			try {
 				const resolvedHeaders = await resolveConfigHeaders(providerConfig.headers);
-				const requestConfig = { ...providerConfig, headers: resolvedHeaders };
+				// A login credential may encode its endpoint and bearer together
+				// (vLLM's JSON envelope). Decode through the provider's own
+				// discovery preparer before the bearer or the endpoint is read,
+				// as the descriptor path does; a plain key passes through.
+				const discovered = await this.#prepareConfiguredDiscovery(providerConfig);
+				const requestConfig = { ...discovered, headers: resolvedHeaders };
 				const models = this.#applyProviderModelOverrides(
 					providerId,
-					await discoverModelsByProviderType(requestConfig, this.#discoveryContext(providerId)),
+					await discoverModelsByProviderType(
+						requestConfig,
+						discovered.discoveryContext ?? this.#discoveryContext(providerId),
+					),
 				);
 				this.#lastDiscoveryWarnings.delete(providerId);
 				return models.map(toModelSpec);
@@ -4069,6 +4101,79 @@ export class ModelRegistry {
 				),
 			),
 			replaceRuntimeModels: result.source === "provider",
+		};
+	}
+
+	/**
+	 * The provider's resolved discovery key decoded through its
+	 * `prepareModelDiscovery` (vLLM's `{token, baseUrl}` envelope: the token
+	 * is the bearer, and `vllm-local` decodes to no bearer at all, never sent
+	 * as one). When the winning key carries no endpoint, the saved login
+	 * credential's endpoint stands in, so an env key outranking it in the
+	 * cascade does not lose the endpoint the user saved. Plain keys return
+	 * the config untouched.
+	 */
+	async #prepareConfiguredDiscovery(
+		providerConfig: DiscoveryProviderConfig,
+	): Promise<DiscoveryProviderConfig & { discoveryContext?: DiscoveryContext }> {
+		const providerId = providerConfig.provider;
+		const prepare = getProviderDefinition(providerId)?.prepareModelDiscovery;
+		if (!prepare) return providerConfig;
+		const apiKey = await this.getApiKeyForProvider(providerId);
+		let prepared = prepare({
+			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
+			baseUrl: providerConfig.baseUrl,
+		});
+		if (prepared.baseUrl === undefined) {
+			// The winning key is plain (or absent), but a saved login credential
+			// may still carry the endpoint beside its own key; decoding it must
+			// not change the bearer env/config chose.
+			const savedBaseUrl = this.#savedCredentialBaseUrl(providerId);
+			if (savedBaseUrl) prepared = { ...prepared, baseUrl: savedBaseUrl };
+		}
+		const baseUrl = prepared.baseUrl ?? providerConfig.baseUrl;
+		if (prepared.apiKey === apiKey || !isDiscoveryBearerApiKey(apiKey)) {
+			return baseUrl === providerConfig.baseUrl ? providerConfig : { ...providerConfig, baseUrl };
+		}
+		// The preparer rewrote the bearer or decoded it to a no-auth marker:
+		// the cascade resolver would hand the raw envelope back, so seed it
+		// with the decoded bearer (undefined stays bearerless, never the raw
+		// envelope and never `vllm-local` as a Bearer).
+		// Every resolution (including auth-retry re-resolutions after a 401) must
+		// decode through the preparer: delegating to the cascade resolver would
+		// hand the raw envelope back as the bearer on retry.
+		const decode = async (raw: string | undefined) => {
+			if (!isDiscoveryBearerApiKey(raw)) return undefined;
+			const decoded = prepare({ apiKey: raw, baseUrl });
+			return decoded.apiKey === undefined ? undefined : { apiKey: decoded.apiKey };
+		};
+		// No-auth marker decoded away: no resolver at all (bearerless), exactly
+		// as before; a resolver returning undefined is treated as auth failure.
+		const seeded =
+			prepared.apiKey === undefined
+				? undefined
+				: async (ctx: Parameters<ApiKeyResolver>[0]) => {
+						// Initial resolution reuses the decoded winning key; auth-retry
+						// resolutions (401/ctx.error) delegate so cascade refresh/rotate
+						// stays reachable — and still decode, never raw envelope.
+						if (ctx.error === undefined) return decode(apiKey);
+						// Rotation matches previousKey against the raw stored key; the
+						// caller filled it with our decoded token, so hand the raw
+						// winning key back for matching (result is decoded below).
+						const retryCtx =
+							ctx.previousKey !== undefined && prepared.apiKey === ctx.previousKey
+								? { ...ctx, previousKey: apiKey }
+								: ctx;
+						const next = await this.resolver(providerId)(retryCtx);
+						return decode(typeof next === "string" ? next : next?.apiKey);
+					};
+		return {
+			...providerConfig,
+			baseUrl,
+			discoveryContext: {
+				fetch: this.#discoveryFetch(providerId),
+				getBearerApiKeyResolver: async () => seeded,
+			},
 		};
 	}
 

@@ -6,6 +6,10 @@
 
 - Added the `side-turn-cache` compatibility axis (`"always"`, `"turn-end"`, or `"never"`) to declare whether forked side turns share the live conversation's prompt cache, defaulting `antigravity-acp` to `"turn-end"` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932)).
 
+### Fixed
+
+- vLLM login asks for the endpoint URL and stores it with the key, so requests and model discovery use the configured server. An empty key stores the no-auth marker, which is never sent as a bearer token.
+
 ## [19.8.10] - 2026-12-22
 
 ### Added
