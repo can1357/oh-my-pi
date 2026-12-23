@@ -580,6 +580,7 @@
 		"gen:bundle": "bun scripts/bundle-dist.ts",
 		"gen:tool-views": "bun --cwd=../collab-web run gen:tool-views",
 		"gen:rpc": "bun scripts/gen-rpc/index.ts",
+		"gen:marketplace-schema": "bun scripts/gen-marketplace-schema.ts",
 		"prepack": "bun run gen:export-viewer && bun run gen:bundle && bun run gen:tool-views",
 		"bench:guard": "bun scripts/bench-guard.ts"
 	},
