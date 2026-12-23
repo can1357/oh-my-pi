@@ -147,6 +147,7 @@
 - In Tern, interactive (`pty`) commands open in a compact terminal floating at the top of the pane instead of a sheet covering the chat.
 - In Tern, `/btw` answers now look like mid-turn asides, open and minimized, and their text and code blocks select and copy like the agent's own replies. Right-click the question for the side chat's own actions.
 - In Tern, the minimize button on a mid-turn aside now shows only while the pointer is on the aside, like the buttons on a `/btw` answer.
+- Automatic compaction now prefers a handoff over snapcompact when server compaction is unavailable. The handoff reuses the warm prompt cache and is prepared in the background, so the session keeps running. To keep the old order, put `snapcompact` before `handoff` in `compaction.methodOrder`.
 
 ### Fixed
 
@@ -155,6 +156,7 @@
 - Starting omp from a source checkout no longer repoints Chrome's browser relay at that checkout
 - Zed and other ACP editors now show one line when a background job finishes, instead of the full notice written for the model
 - In Tern, mid-turn asides no longer show a "/btw answer ready" message when they finish.
+- A background handoff that times out or returns no usable document is no longer requested again at every tool step; compaction moves on to the next method.
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
 - Opening a folder that came with its own `.git` (an unpacked archive, a shared drive) no longer runs commands set in that repository's git config ([#23864](https://github.com/can1357/oh-my-pi/issues/23864)).
 - Ollama and Ollama Cloud decision models such as Clef now work as the `judge` role without a `models.yml` entry, instead of failing with HTTP 400 and falling back to the next judge ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
