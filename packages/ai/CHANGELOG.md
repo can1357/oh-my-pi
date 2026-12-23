@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The `omp auth-gateway` Responses endpoint now accepts `null` for `stream`, `store`, `parallel_tool_calls`, `previous_response_id` and `service_tier` instead of returning a 400 ([#23951](https://github.com/can1357/oh-my-pi/pull/23951) by [@Xytronix](https://github.com/Xytronix)).
+- Fixed sessions getting stuck on HTTP 500 behind Anthropic-compatible proxies that check signed turns, after a reply quoted a reasoning tag or an edit header ([#23978](https://github.com/can1357/oh-my-pi/issues/23978)).
+- Fixed repeat HTTP 400s on prefix-bound Claude sessions after shake or Spotlight rewrote earlier context ([#23906](https://github.com/can1357/oh-my-pi/issues/23906)).
+- Preserved Devin priority-lane availability through the auth gateway's `/v1/pi/models`, so gateway-served Devin models can use `/fast` again ([#23846](https://github.com/can1357/oh-my-pi/pull/23846) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed one-off requests on the Antigravity CLI keeping a finished process and its conversation files, even when a session id is set, without dropping the saved conversation of an ordinary chat ([#23786](https://github.com/can1357/oh-my-pi/pull/23786) by [@eggpeat](https://github.com/eggpeat)).
+- Cursor usage for Grok Build / weekly-plan accounts now shows the live weekly pool percentage instead of a stale 0% monthly meter ([#23680](https://github.com/can1357/oh-my-pi/pull/23680) by [@bowe0145](https://github.com/bowe0145)).
+- Fixed Ollama structured tool calls reusing IDs across turns, preventing unrelated calls from sharing an identity in session history and compaction ([#23520](https://github.com/can1357/oh-my-pi/pull/23520) by [@robbietherobot64](https://github.com/robbietherobot64)).
+- A malformed login from an extension's credential source no longer stops the process or blocks login changes of other providers ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
+- An extension usage provider that throws while checking support no longer hides the usage of all other providers ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Fixed
