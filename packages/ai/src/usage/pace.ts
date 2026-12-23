@@ -31,21 +31,21 @@ const ON_TRACK_TOLERANCE = 5;
 const TOLERANCE_EPSILON = 1e-9;
 /** Float slack (ms) so an exactly linear burn projects to the reset, not just before it. */
 const RESET_EPSILON_MS = 1e-3;
+const NOMINAL_MONTH_MS = 30 * 86_400_000;
 
 /**
  * Linear pace for a limit at `atMs`, or undefined unless it has a known used fraction and
- * a full-reset window: an exact `durationMs` plus a future `resetsAt` inside that duration.
- * A nominal month (`durationApproximate`) hides when the window opened, and windows whose
- * `resetLabel` names an incremental step (regen ticks, rolling expiry) never reset the whole
- * allowance at `resetsAt`, so neither gets a pace.
+ * a full-reset window: a `durationMs` plus a future `resetsAt` inside that duration.
+ * A length in whole multiples of 30 days is usually a nominal month whose real start is unknown,
+ * and windows whose `resetLabel` names an incremental step (regen ticks, rolling expiry) never
+ * reset the whole allowance at `resetsAt`, so neither gets a pace.
  */
 export function computeUsagePace(limit: UsageLimit, atMs: number): UsagePace | undefined {
 	const window = limit.window;
 	if (!window || (window.resetLabel !== undefined && window.resetLabel !== "resets")) return undefined;
 	const { durationMs, resetsAt } = window;
-	if (durationMs === undefined || window.durationApproximate || resetsAt === undefined || !(durationMs > 0)) {
-		return undefined;
-	}
+	if (durationMs === undefined || resetsAt === undefined || !(durationMs > 0)) return undefined;
+	if (durationMs % NOMINAL_MONTH_MS === 0) return undefined;
 	const untilResetMs = resetsAt - atMs;
 	if (!(untilResetMs > 0) || untilResetMs > durationMs) return undefined;
 	const fraction = resolveUsedFraction(limit);

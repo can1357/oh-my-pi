@@ -227,7 +227,6 @@ const usageWindowSchema = type({
 	id: "string",
 	label: "string",
 	"durationMs?": "number",
-	"durationApproximate?": "boolean",
 	"resetsAt?": "number",
 });
 

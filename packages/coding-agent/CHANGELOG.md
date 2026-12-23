@@ -4,7 +4,7 @@
 
 ### Added
 
-- `omp usage` marks where linear pace expects each windowed limit to be with `┃` on its bar and prints a `pace:` line under it (ahead, behind or on track, and when the allowance runs out at the current rate); `omp usage --json` adds the same `pace` object to those limits ([#23154](https://github.com/can1357/oh-my-pi/pull/23154) by [@Xytronix](https://github.com/Xytronix))
+- `omp usage` marks where linear pace expects each windowed limit to be with `┃` on its bar and prints a `pace:` line under it (ahead, behind or on track, and when the allowance runs out at the current rate); `omp usage --json` adds the same `pace` object to those limits; 30-day windows get no pace ([#23154](https://github.com/can1357/oh-my-pi/pull/23154) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.11] - 2026-12-23
 

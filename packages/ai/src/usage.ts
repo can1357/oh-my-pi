@@ -20,8 +20,6 @@ export interface UsageWindow {
 	label: string;
 	/** Window duration in milliseconds, when known. */
 	durationMs?: number;
-	/** `durationMs` is a nominal length (a 30-day month), so the window's start cannot be derived from `resetsAt`. */
-	durationApproximate?: boolean;
 	/** Absolute reset timestamp in milliseconds since epoch. */
 	resetsAt?: number;
 	/**
@@ -365,7 +363,6 @@ export const usageWindowSchema = type({
 	id: "string",
 	label: "string",
 	"durationMs?": "number",
-	"durationApproximate?": "boolean",
 	"resetsAt?": "number",
 	"resetLabel?": "string",
 });

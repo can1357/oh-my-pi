@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { computeUsagePace, enrichReportWithPace, type UsageLimit, type UsageWindow } from "@oh-my-pi/pi-ai";
 
 const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
 const WINDOW = 10 * HOUR;
 const NOW = Date.parse("2026-01-01T00:00:00.000Z");
 
@@ -90,6 +91,21 @@ describe("computeUsagePace", () => {
 		["a rolling-window tick", limit(0.5, HOUR, { resetLabel: "tick" })],
 	] as const)("returns undefined for %s", (_name, input) => {
 		expect(computeUsagePace(input, NOW)).toBeUndefined();
+	});
+
+	it("gives no pace for a calendar month reported as 30 days", () => {
+		// 4% spent 1.5 days into a 31-day December lasts to the reset; a 30-day month would project a false run-out.
+		const month = limit(0.04, 0, { durationMs: 30 * DAY, resetsAt: Date.parse("2027-01-01T00:00:00Z") });
+		expect(computeUsagePace(month, Date.parse("2026-12-02T12:00:00Z"))).toBeUndefined();
+	});
+
+	it.each([
+		["5-hour", 5 * HOUR, true],
+		["7-day", 7 * DAY, true],
+		["60-day", 60 * DAY, false],
+	] as const)("decides pace for a %s window by its length", (_name, durationMs, paced) => {
+		const input = limit(0.5, 0, { durationMs, resetsAt: NOW + durationMs / 2 });
+		expect(computeUsagePace(input, NOW) !== undefined).toBe(paced);
 	});
 });
 

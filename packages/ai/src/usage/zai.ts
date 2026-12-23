@@ -144,7 +144,6 @@ function buildZaiWindow(parsed: ZaiUsageLimitItem): UsageWindow {
 		id,
 		label,
 		...(durationMs !== undefined ? { durationMs } : {}),
-		...(parsed.unit === 5 ? { durationApproximate: true } : {}),
 		...(parsed.nextResetTime !== undefined ? { resetsAt: parsed.nextResetTime } : {}),
 	};
 }
@@ -377,7 +376,7 @@ async function fetchZaiUsage(params: UsageFetchParams, ctx: UsageFetchContext): 
 /** Fetches the account-wide quota windows for ZAI credentials. */
 export const zaiUsageProvider: UsageProvider = {
 	id: "zai",
-	cacheVersion: 3,
+	cacheVersion: 2,
 	fetchUsage: fetchZaiUsage,
 	supports: params =>
 		params.provider === "zai" &&
