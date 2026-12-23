@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed bash tool commands taking longer to start, and the UI stalling at each start, the more memory a session holds on Linux.
+- Fixed bash tool commands taking longer to start, and the UI stalling at each start, the more memory a session holds on Linux ([#24014](https://github.com/can1357/oh-my-pi/pull/24014) by [@revofusion](https://github.com/revofusion)).
 
 ## [19.8.10] - 2026-12-22
 
