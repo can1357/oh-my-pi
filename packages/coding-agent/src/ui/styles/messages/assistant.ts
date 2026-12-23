@@ -160,6 +160,7 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 			return last.frame;
 	}
 	let frame: ReplyFrame = renderMarkdownFrame(source, width, {
+		literals: term.chips?.map(chip => chip.t),
 		theme,
 		paddingX,
 		codeIndent: thinking ? undefined : 0,
