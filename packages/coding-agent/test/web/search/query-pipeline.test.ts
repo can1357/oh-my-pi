@@ -193,6 +193,21 @@ describe("web search directive pipeline", () => {
 		expect(response.sources.map(source => source.url)).toEqual([filing.url]);
 	});
 
+	it("drops an excluded filer's filings when the query pads the CIK in the archive path with zeros", async () => {
+		const filing = (cik: number) => ({
+			title: "Filing",
+			url: `https://www.sec.gov/Archives/edgar/data/${cik}/000000000126000001/a.htm`,
+		});
+		const context = await roleChain(answering("brave"), [answering("sec", [filing(1), filing(2)])]);
+		const { response } = (
+			await runSearchQuery(
+				{ query: "merger site:sec.gov/Archives -site:sec.gov/Archives/edgar/data/0000000001" },
+				context,
+			)
+		).details;
+		expect(response.sources.map(source => source.url)).toEqual([filing(2).url]);
+	});
+
 	it("skips an engine that answered 429 on later calls instead of paying the rate limit again", async () => {
 		let parallelCalls = 0;
 		const parallel = fake("parallel", async () => {
