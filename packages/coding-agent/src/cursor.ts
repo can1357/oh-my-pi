@@ -47,6 +47,8 @@ import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./curso
 import { createCheckoutNotice } from "./edit/checkout-notice";
 import { normalizeToLF, stripBom } from "./edit/normalize";
 import type { MCPResourceReadResult } from "./mcp/types";
+import nativeDeleteDescription from "./prompts/tools/cursor-native-delete.md" with { type: "text" };
+import nativeWriteDescription from "./prompts/tools/cursor-native-write.md" with { type: "text" };
 import {
 	approvalRestrictions,
 	resolveApproval,
@@ -560,8 +562,8 @@ async function refuseByWritePolicy(
 
 /** What the native frames that mutate the filesystem directly do, as the tool guard's judge reads them. */
 const NATIVE_WRITE_DESCRIPTIONS: Readonly<Record<string, string>> = {
-	delete: "Deletes the file at `path` (Cursor's native delete).",
-	write: "Writes an MCP resource's contents to the file at `path` (Cursor's resource download).",
+	delete: nativeDeleteDescription,
+	write: nativeWriteDescription,
 };
 
 async function executeDelete(
