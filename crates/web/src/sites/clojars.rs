@@ -6,7 +6,10 @@ use std::fmt::Write as _;
 use serde_json::Value;
 use url::Url;
 
-use super::{Action, Context, Done, Fetch, Site, f64_of, fetch, format_number, segment, str_of};
+use super::{
+	Action, Context, Done, Fetch, Site, f64_of, fetch, format_number, percent_decode, segment,
+	str_of,
+};
 
 /// Registry entry.
 pub const SITE: Site = Site { name: "clojars", open };
@@ -192,36 +195,6 @@ fn format_dependencies(value: Option<&Value>) -> Vec<String> {
 		}
 	}
 	out
-}
-
-/// `decodeURIComponent` of a percent-encoded path; invalid escapes pass
-/// through.
-fn percent_decode(text: &str) -> String {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut index = 0;
-	while index < bytes.len() {
-		if bytes[index] == b'%'
-			&& index + 2 < bytes.len()
-			&& let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
-		{
-			out.push(high * 16 + low);
-			index += 3;
-			continue;
-		}
-		out.push(bytes[index]);
-		index += 1;
-	}
-	String::from_utf8_lossy(&out).into_owned()
-}
-
-const fn hex(byte: u8) -> Option<u8> {
-	match byte {
-		b'0'..=b'9' => Some(byte - b'0'),
-		b'a'..=b'f' => Some(byte - b'a' + 10),
-		b'A'..=b'F' => Some(byte - b'A' + 10),
-		_ => None,
-	}
 }
 
 #[cfg(test)]

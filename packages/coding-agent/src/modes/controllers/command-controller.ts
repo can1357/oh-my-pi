@@ -191,6 +191,7 @@ interface ForkTerminalDependencies {
  * (`--profile`, `--model`, `--thinking`, `--prompt-cache-key`) or that would
  * re-point it at a stale scope (`--config`/`--cwd`/`--provider`; the child
  * gets the effective overlays via `PI_CONFIG_FILES` and the session cwd).
+ * `--resume-prefix` names the parent's launcher wrapper, which the child does not run under.
  */
 const FORK_LAUNCH_OVERRIDES: Readonly<Record<string, true>> = {
 	"--config": true,
@@ -199,6 +200,7 @@ const FORK_LAUNCH_OVERRIDES: Readonly<Record<string, true>> = {
 	"--profile": true,
 	"--prompt-cache-key": true,
 	"--provider": true,
+	"--resume-prefix": true,
 	"--thinking": true,
 };
 
@@ -2466,7 +2468,7 @@ export class CommandController {
 				const method = completedCompactionMethod(result, effectiveMode);
 				// Shakes edit only the model context and append their own divider; the transcript stays.
 				if (method !== "shake" && method !== "spotlight") {
-					this.ctx.rebuildChatFromMessages();
+					this.ctx.rebuildChatFromMessages({ reuseRows: true });
 					// Rebuilding resets the transcript's emission ledger (#12140).
 					this.ctx.shell.host?.replayHistory({ preserveDock: true });
 				}

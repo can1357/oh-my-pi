@@ -242,7 +242,11 @@ function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
  * share one `devin` knob whatever lineage they serve.
  */
 export function serviceTierFamily(model: ServiceTierModel): ServiceTierFamily | undefined {
-	if (model.api === "devin-agent") return model.priorityLane ? "devin" : undefined;
+	if (model.api === "devin-agent") {
+		return model.priorityLane !== undefined || model.serviceTiers?.includes("priority") === true
+			? "devin"
+			: undefined;
+	}
 	const provider = model.provider;
 	if (provider === "openrouter") {
 		if (model.identity.class === "anthropic") return "anthropic";
@@ -405,7 +409,7 @@ export function realizesPriorityServiceTier(
 		return anthropicSendsFastMode(model.provider, model.compat, serviceTier) && !anthropicForcesFastMode(model);
 	}
 	if (model.provider === "anthropic") return true;
-	if (model.api === "devin-agent") return model.priorityLane !== undefined;
+	if (model.api === "devin-agent") return serviceTierFamily(model) === "devin";
 	if (model.provider === "openrouter") {
 		const family = serviceTierFamily(model);
 		return family === "openai" || family === "google";
@@ -524,10 +528,22 @@ export function coerceServiceTierByFamily(value: unknown): ServiceTierByFamily |
 	}
 }
 
+export interface ServerManagedContextQuery {
+	readonly model: Pick<Model, "api" | "provider" | "id">;
+	/** Active provider routing session ID. */
+	readonly sessionId: string;
+}
+
 export interface ProviderSessionState {
 	close(): void;
 	/** Release one routing session after its final request, preserving shared provider fallbacks. */
 	releaseSession?(sessionId: string): void;
+	/**
+	 * Synchronous, side-effect-free probe for ownership of the active transcript.
+	 * Return true only for a live or cleanly resumable conversation on this
+	 * model whose server usage is authoritative across remote compaction.
+	 */
+	managesServerContext?(query: ServerManagedContextQuery): boolean;
 }
 
 /**
@@ -656,12 +672,19 @@ export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 export interface StreamOptions {
 	/**
 	 * Whether a tool call the model writes as text runs, for models the
-	 * catalog gives a text-call grammar. On unless `false`. Not sound: a call
-	 * the model meant cannot always be told from call syntax it repeats out of
-	 * a file, a page or an image. Off, such a call is reported as a failed
-	 * tool call and nothing runs.
+	 * catalog gives a text-call grammar. Off unless `true`, and dangerous on: a
+	 * call the model meant cannot be told from call syntax it repeats out of a
+	 * file, a page or an image, or was talked into spelling out. Off, such a
+	 * call is reported as a failed tool call and nothing runs.
 	 */
 	textToolCalls?: boolean;
+	/**
+	 * Whether a call the model wrote as text lacks the intent argument its tool
+	 * was sent with. Such a call is likely copied from content that never saw
+	 * the schema, so it is refused even with {@link textToolCalls} on. The
+	 * reverse proves nothing: a call with an intent is trusted no further.
+	 */
+	textCallLacksIntent?: (name: string, args: Readonly<Record<string, unknown>>) => boolean;
 	temperature?: number;
 	topP?: number;
 	topK?: number;
@@ -843,6 +866,12 @@ export interface StreamOptions {
 	 */
 	parentSessionId?: string;
 	/**
+	 * Explicit cursor role in the session radix tree. Only `"main"` turns record
+	 * the session's frozen live wire root for downstream forks (e.g. V2 compaction);
+	 * local summarizers and side requests without `"main"` never overwrite it.
+	 */
+	cursorRole?: "main" | "fork";
+	/**
 	 * Provider state of the {@link parentSessionId} session, for a side request that keeps its own
 	 * `providerSessionState` map. The parent's per-conversation request controls (OpenAI
 	 * `configuration_update` effort baselines) are read from here, never written.
@@ -1000,6 +1029,15 @@ export interface StreamOptions {
 	fetch?: FetchImpl;
 	/** Current session working directory for providers that need workspace-scoped discovery. */
 	cwd?: string;
+	/**
+	 * This request will not be continued. Antigravity CLI runs it on a
+	 * disposable host so the finished process is stopped and its conversation
+	 * files are deleted when the request ends, even when `sessionId` is set.
+	 * Other built-in providers ignore this flag. Providers registered by
+	 * extensions receive it too: a stateful one should answer on a throwaway
+	 * session, since `sessionId` can name the live conversation.
+	 */
+	oneOff?: boolean;
 
 	/** Cursor exec/MCP tool handlers (cursor-agent only). */
 	execHandlers?: CursorExecHandlers;
@@ -1208,6 +1246,21 @@ export interface TextContent {
 	type: "text";
 	text: string;
 	textSignature?: string; // e.g., for OpenAI responses, message metadata (legacy id string or TextSignatureV1 JSON)
+	/**
+	 * Where `text` of a signed Anthropic Messages turn differs from what the model
+	 * wrote: it copied defused markup, which is stored restored
+	 * (`utils/tool-markup-defuse.ts`). Replay puts the spaces back, so the turn's
+	 * signature still covers its text. Never sent to a provider.
+	 */
+	restoredMarkup?: RestoredMarkup;
+}
+
+/** The zero-width spaces taken out of a {@link TextContent.text}. */
+export interface RestoredMarkup {
+	/** Length of the text they were taken out of; any other length means the text was rewritten since. */
+	length: number;
+	/** Ascending offsets into that text, one per space. */
+	offsets: number[];
 }
 
 export interface ThinkingContent {
@@ -1910,6 +1963,12 @@ export interface AssistantMessage {
 	 */
 	errorInternal?: boolean;
 	/**
+	 * True when the provider rejected the request because it requires a shorter
+	 * history, even if the request fits the local context window. Routes directly
+	 * to history compaction without retry, fallback-model switch, or context promotion.
+	 */
+	errorRequiresCompaction?: boolean;
+	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection
 	 * triggered an in-provider fallback retry that succeeded without the
@@ -1994,7 +2053,10 @@ export interface ToolResultMessage<TDetails = unknown> {
 	timestamp: number; // Unix timestamp in milliseconds
 }
 
-export type Message = UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage;
+export type Message = (UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage) & {
+	/** When shake rewrote this part of the prefix for subsequent turns. */
+	shakeRewriteAt?: number;
+};
 
 /** Yield every image block of the messages that can carry images (user, developer, tool result), in order. */
 export function* messageImageBlocks(messages: readonly Message[]): Generator<ImageContent> {

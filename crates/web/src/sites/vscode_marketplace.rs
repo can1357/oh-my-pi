@@ -6,7 +6,10 @@ use std::{collections::HashMap, fmt::Write as _};
 use serde_json::{Value, json};
 use url::Url;
 
-use super::{Action, Context, Done, Fetch, Site, arr_of, fetch, format_number, str_of};
+use super::{
+	Action, Context, Done, Fetch, Site, arr_of, fetch, format_number, percent_decode as decode,
+	str_of,
+};
 
 /// Registry entry.
 pub const SITE: Site = Site { name: "vscode-marketplace", open };
@@ -187,32 +190,6 @@ fn repo_link(props: &[Value]) -> Option<&str> {
 		}
 	}
 	None
-}
-
-/// Percent-decode a URL component (UTF-8, `%XX`).
-fn decode(text: &str) -> String {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut i = 0;
-	while i < bytes.len() {
-		if bytes[i] == b'%'
-			&& i + 2 < bytes.len()
-			&& let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
-		{
-			out.push(high << 4 | low);
-			i += 3;
-			continue;
-		}
-		out.push(bytes[i]);
-		i += 1;
-	}
-	String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex(byte: u8) -> Option<u8> {
-	(byte as char)
-		.to_digit(16)
-		.and_then(|digit| u8::try_from(digit).ok())
 }
 
 #[cfg(test)]

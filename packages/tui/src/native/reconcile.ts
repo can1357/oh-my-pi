@@ -537,6 +537,13 @@ export class Reconciler {
 		this.#markDirty(this.#main);
 	}
 
+	/** Describe again the evicted nodes `main` still places. */
+	restoreEvicted(): void {
+		if (!this.#evicted) return;
+		this.#evicted = undefined;
+		this.#markDirty(this.#main);
+	}
+
 	/** Release every watcher. */
 	dispose(): void {
 		for (const region of [this.#main, this.#dock, this.#layer]) for (const rec of region.kids) this.#release(rec);
