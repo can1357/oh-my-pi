@@ -108,7 +108,7 @@ export class CredentialHealth implements HealthApi {
 			if (usageProvider?.usesRequestKey !== true) return { state: "unknown", accounts: [] };
 			return this.#requestKeyHealth(provider, strategy, reserveFraction, options);
 		}
-		if (strategy === undefined && (origin.kind !== "oauth" || !canFetchOAuthUsage)) {
+		if (options.requestKeyOnly || (strategy === undefined && (origin.kind !== "oauth" || !canFetchOAuthUsage))) {
 			return { state: "unknown", accounts: [] };
 		}
 

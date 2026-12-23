@@ -94,7 +94,6 @@ import {
 	formatRetryFallbackSelector,
 	getRetryFallbackChains,
 	getRetryFallbackRevertPolicy,
-	isOutsideProviderQuota,
 	parseRetryFallbackSelector,
 	type RetryFallbackChains,
 	type RetryFallbackResolutionContext,
@@ -2549,7 +2548,7 @@ export class TurnRecovery {
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
-		if (!currentModel || isOutsideProviderQuota(currentModel)) return false;
+		if (!currentModel) return false;
 		const sessionId = this.#host.sessionManager.getSessionId();
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
 		let health: ModelUsageHealth;
@@ -2699,12 +2698,7 @@ export class TurnRecovery {
 						},
 					);
 					if (stale()) return undefined;
-					if (
-						(candidateHealth.state === "depleted" || candidateHealth.state === "reserve") &&
-						!isOutsideProviderQuota(candidateModel)
-					) {
-						continue;
-					}
+					if (candidateHealth.state === "depleted" || candidateHealth.state === "reserve") continue;
 					if (candidateHealth.state === "healthy") {
 						const selected = candidateHealth.accounts.find(account => account.selected);
 						if (
@@ -3019,10 +3013,11 @@ export class TurnRecovery {
 					this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
 					continue;
 				}
-				// Under usage-aware fallback a fetched usage report can prove a candidate
-				// exhausted or inside its reserve before the switch sends it a request
-				// (e.g. a static gateway key out of quota).
-				if (cfgRetryUsageAwareFallback.get(this.#host.settings) && !isOutsideProviderQuota(candidate)) {
+				// Under usage-aware fallback the usage of a gateway key can prove a
+				// candidate exhausted or inside its reserve before the switch sends it a
+				// request. Only such a key is checked: a coding plan's report does not
+				// tell whether it bills this candidate, as its free models keep answering.
+				if (cfgRetryUsageAwareFallback.get(this.#host.settings)) {
 					try {
 						const candidateHealth = await this.#host.modelRegistry.authStorage.health.model(candidate.provider, {
 							modelId: candidate.id,
@@ -3030,6 +3025,7 @@ export class TurnRecovery {
 							baseUrl: candidate.baseUrl,
 							reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
 							signal: options?.signal,
+							requestKeyOnly: true,
 						});
 						if (candidateHealth.state === "depleted" || candidateHealth.state === "reserve") continue;
 					} catch {

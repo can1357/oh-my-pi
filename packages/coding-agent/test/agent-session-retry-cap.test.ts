@@ -987,40 +987,34 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered on free Go model" });
 	});
 
-	it.each([
-		{ name: "a wait past the delay cap", retryAfterMs: 197_039_000, policy: "confirm" },
-		{ name: "a wait within the delay cap", retryAfterMs: 240_000, policy: "confirm" },
-		{ name: "a fail-closed reserve policy", retryAfterMs: 197_039_000, policy: "fail-closed" },
-	])("asks that free entry under usage-aware fallback after $name", async ({ retryAfterMs, policy }) => {
-		// The report covers the subscription quota, which does not bill the free model.
-		const goFree = "opencode-go/subq-savant-1.4-free";
-		await authStorage.credentials.set("opencode-go", apiKeys(["opencode-go-key"]));
-		authStorage.keys.setRuntime("openai", "openai-test-key");
-		let quotaSpent = false;
-		vi.spyOn(authStorage.health, "model").mockImplementation(async provider => ({
-			state: quotaSpent && provider === "opencode-go" ? "depleted" : "healthy",
-			accounts: [],
-		}));
+	it("switches to a free model under usage-aware fallback while its provider's paid quota is spent", async () => {
+		const paid = "commandcode/claude-sonnet-5";
+		const free = "commandcode/recursive/flint-v1.1:free";
+		const storage = await isolatedStorage({ usageProviderResolver: () => undefined });
+		await storage.credentials.set("commandcode", [{ type: "api_key", key: "commandcode-key", source: "login" }]);
 		const { requested, waits } = await run({
-			model: GO_FLASH,
+			model: paid,
+			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
 			pool: true,
-			replies: ({ n }) => {
-				if (n > 1) return { content: ["recovered on free Go model"] };
-				quotaSpent = true;
-				return { throw: `429 Usage limit reached. type=GoUsageLimitError retry-after-ms=${retryAfterMs}` };
-			},
+			replies: [
+				{ throw: "429 You have reached your 5-hour usage limit. retry-after-ms=240000" },
+				{ content: ["recovered on the free model"] },
+			],
 			settings: {
 				"retry.maxDelayMs": 300_000,
 				"retry.maxRetries": 3,
 				"retry.modelFallback": true,
-				"retry.fallbackChains": { default: [GO_PRO, goFree, GPT55] },
+				"retry.fallbackChains": { default: [free] },
 				"retry.usageAwareFallback": true,
-				"retry.usageReservePolicy": policy,
 			},
 		});
 
-		expect(requested).toEqual([GO_FLASH, goFree]);
-		expect(Math.max(0, ...waits())).toBeLessThan(retryAfterMs);
+		expect(requested).toEqual([paid, free]);
+		expect(Math.max(0, ...waits())).toBeLessThan(240_000);
+		// The account is blocked by the paid window, which does not bill the free model.
+		expect((await storage.health.model("commandcode", { modelId: free, reserveFraction: 0.1 })).state).toBe(
+			"depleted",
+		);
 	});
 
 	it.each([

@@ -725,23 +725,44 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
-	it("walks past a chain entry whose usage reports it depleted under usage-aware fallback", async () => {
-		const checks = depleteUsageOf(h, "gpt-4o-mini");
-		const { session, requested, events } = h.fallback({
-			chains: [MINI, GPT4O],
-			settings: USAGE_AWARE,
-			respond: { [SONNET]: { throw: OVERLOADED_503 } },
-		});
+	it("walks past a gateway entry whose key is out of quota under usage-aware fallback", async () => {
+		const baseUrl = "https://litellm.example.net/v1";
+		const usageFetch = Object.assign(
+			async (input: string | URL | Request) =>
+				String(input) === "https://litellm.example.net/key/info"
+					? Response.json({ info: { spend: 50, max_budget: 50 } })
+					: new Response(null, { status: 404 }),
+			{ preconnect: fetch.preconnect },
+		);
+		using dir = TempDir.createSync("omp-fallback-gateway-");
+		const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"), { usageFetch });
+		try {
+			auth.keys.setRuntime("anthropic", "anthropic-test-key");
+			auth.keys.setRuntime("openai", "openai-test-key");
+			const config = await writeLitellmConfig(dir, "gateway-models.json", {
+				baseUrl,
+				apiKey: "sk-gateway",
+				models: [{ id: "gateway-model", contextWindow: 200_000, maxTokens: 32_000 }],
+			});
+			h.registry = new ModelRegistry(auth, config);
+			await auth.usage.reports({ provider: "litellm", baseUrlResolver: () => baseUrl });
+			const { session, requested, events } = h.fallback({
+				chains: ["litellm/gateway-model", GPT4O],
+				settings: USAGE_AWARE,
+				respond: { [SONNET]: { throw: OVERLOADED_503 } },
+			});
 
-		await turn(session, "Recover past the entry its usage reports exhausted");
+			await turn(session, "Recover past the gateway entry whose budget is spent");
 
-		expect(checks).toContain("gpt-4o-mini");
-		// The walk itself skips the depleted entry: its only hop lands on the next one.
-		expect(events("retry_fallback_applied").map(event => `${event.from} -> ${event.to}`)).toEqual([
-			`${SONNET} -> ${GPT4O}`,
-		]);
-		expect(requested).toEqual([SONNET, GPT4O]);
-		expect(sel(session.model!)).toBe(GPT4O);
+			// The walk itself skips the depleted entry: its only hop lands on the next one.
+			expect(events("retry_fallback_applied").map(event => `${event.from} -> ${event.to}`)).toEqual([
+				`${SONNET} -> ${GPT4O}`,
+			]);
+			expect(requested).toEqual([SONNET, GPT4O]);
+			await session.dispose();
+		} finally {
+			auth.close();
+		}
 	});
 
 	it("walks a fallback chain without probing usage when usage-aware fallback is off", async () => {
