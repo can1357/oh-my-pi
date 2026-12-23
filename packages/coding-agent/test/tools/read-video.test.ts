@@ -15,6 +15,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { $which, removeWithRetries } from "@oh-my-pi/pi-utils";
 import * as videoModule from "@oh-my-pi/pi-coding-agent/utils/video";
+import { asGlobalFetch } from "../helpers/fetch-mock";
 
 const hasFfmpeg = Boolean($which("ffmpeg") && $which("ffprobe"));
 
@@ -326,6 +327,60 @@ describe("read video target routing", () => {
 		expect(stub.calls[0]!.parts[0]).toEqual({
 			fileData: { fileUri: "https://www.youtube.com/watch?v=jNQXAC9IVRw", mimeType: "video/mp4" },
 		});
+	});
+
+	it("answers a YouTube question whose text has a semicolon and an h:mm:ss timestamp", async () => {
+		const stub = recordingCompletion("He compares the intro with the ending.");
+		const result = await new ReadTool(makeQuestionSession(testDir), stub.fn).execute("call", {
+			path: "https://youtu.be/jNQXAC9IVRw?q=Compare the intro; what happens at 1:23:45",
+		});
+		expect(textOf(result)).toBe("He compares the intro with the ending.");
+		expect(stub.calls[0]!.parts[0]).toEqual({
+			fileData: { fileUri: "https://www.youtube.com/watch?v=jNQXAC9IVRw", mimeType: "video/mp4" },
+		});
+		expect(JSON.stringify(stub.calls[0]!.context.messages[0]!.content)).toContain(
+			"Compare the intro; what happens at 1:23:45",
+		);
+	});
+
+	it("splits a ; list of video questions when a later question names an h:mm:ss timestamp", async () => {
+		const stub = recordingCompletion("A short answer.");
+		await new ReadTool(makeQuestionSession(testDir), stub.fn).execute("call", {
+			path: "https://youtu.be/jNQXAC9IVRw?q=Summarize;https://youtu.be/dQw4w9WgXcQ?q=What happens at 1:23:45",
+		});
+		expect(stub.calls.map(call => call.parts[0])).toEqual([
+			{ fileData: { fileUri: "https://www.youtube.com/watch?v=jNQXAC9IVRw", mimeType: "video/mp4" } },
+			{ fileData: { fileUri: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", mimeType: "video/mp4" } },
+		]);
+		expect(stub.calls.map(call => JSON.stringify(call.context.messages[0]!.content))).toEqual([
+			JSON.stringify("Summarize"),
+			JSON.stringify("What happens at 1:23:45"),
+		]);
+	});
+
+	it("splits a page-first ; list whose video question names an h:mm:ss timestamp", async () => {
+		const pageUrls: string[] = [];
+		const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(input => {
+				pageUrls.push(input instanceof Request ? input.url : String(input));
+				return new Response("<html><body><p>Example page</p></body></html>", {
+					headers: { "content-type": "text/html" },
+				});
+			}),
+		);
+		try {
+			const stub = recordingCompletion("A short answer.");
+			await new ReadTool(makeQuestionSession(testDir), stub.fn).execute("call", {
+				path: "https://example.com;https://youtu.be/jNQXAC9IVRw?q=What at 1:23:45",
+			});
+			expect(stub.calls.map(call => call.parts[0])).toEqual([
+				{ fileData: { fileUri: "https://www.youtube.com/watch?v=jNQXAC9IVRw", mimeType: "video/mp4" } },
+			]);
+			expect(JSON.stringify(stub.calls[0]!.context.messages[0]!.content)).toBe(JSON.stringify("What at 1:23:45"));
+			expect(pageUrls.some(url => url.startsWith("https://example.com"))).toBe(true);
+		} finally {
+			fetchSpy.mockRestore();
+		}
 	});
 
 	it("refuses a YouTube question when URL reads are disabled", async () => {

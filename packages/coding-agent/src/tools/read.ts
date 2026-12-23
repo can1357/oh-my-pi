@@ -96,7 +96,7 @@ import {
 	scanConflictLines,
 	scanFileForConflicts,
 } from "./conflict-detect";
-import { repairCollapsedScheme } from "./details/fetch";
+import { readUrlHref, repairCollapsedScheme } from "./details/fetch";
 import {
 	executeReadUrl,
 	fetchReadUrl,
@@ -2572,11 +2572,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		readPath = expandFileUrlTarget(readPath);
 		readPath = recoverConflictUriPrefix(readPath).path;
 		// A `;` list mixing URLs with local paths must split before URL detection
-		// claims the whole string as one fetch or one internal/MCP resource.
+		// claims the whole string as one fetch or one internal/MCP resource. URLs are
+		// told apart by their scheme alone: a `:` in a question (`1:23:45`) is no selector,
+		// and a malformed selector on a part is that part's read to report.
 		const mixedParts = await splitMixedUrlPathList(
 			readPath,
 			this.session.cwd,
-			part => parseReadUrlTarget(part) !== null || InternalUrlRouter.instance().canResolve(part),
+			part => readUrlHref(part) !== null || InternalUrlRouter.instance().canResolve(part),
 		);
 		if (mixedParts) return this.#readDelimitedParts(mixedParts, signal, toolContext);
 		const queryParts = await splitQueryPathList(readPath, this.session.cwd);
