@@ -506,17 +506,21 @@ export function setRuntimeProviderRule(
 }
 
 /**
- * Runs `check` with `directives` as `provider`'s runtime rule, then puts back the rule it replaced, so a caller can
- * resolve models under a rule before installing it.
+ * Runs `check` with `directives` as `provider`'s runtime rule (`undefined` for none), then puts back the rule it
+ * replaced, so a caller can resolve models under a rule before installing it.
  *
  * @throws Error from {@link compileRuleDirectives}, or whatever `check` throws.
  */
 export function withRuntimeProviderRule(
 	provider: string,
-	directives: Readonly<Record<string, unknown>>,
+	directives: Readonly<Record<string, unknown>> | undefined,
 	check: () => void,
 ): void {
 	const previous = runtimeRules.get(provider);
+	if (!directives && !previous) {
+		check();
+		return;
+	}
 	setRuntimeProviderRule(provider, directives);
 	try {
 		check();
