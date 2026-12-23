@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, it, vi } from "bun:test";
 import * as ai from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -362,5 +363,20 @@ describe("AgentSession auto-titling", () => {
 		expect(target.sessionName).toBe("Tokenizer TypeError");
 		expect(titleInputs).toHaveLength(replies.length);
 		expect(titleInputs.at(-1)).toContain("TypeError thrown by the tokenizer");
+	});
+
+	it("falls back to the title model without forking when side-turn-cache forbids mid-turn forks", async () => {
+		const { target, side } = createSession();
+		const provider = target.model!.provider;
+		const titleInputs = stubTitleModel("<title>Fix flaky park tests</title>", "<title>🧪 FLAKY</title>");
+		setRuntimeProviderRule(provider, { "side-turn-cache": "turn-end" });
+		try {
+			await promptTitled(target, FIRST_MESSAGE);
+			expect(side.calls).toHaveLength(0);
+			expect(titleInputs.length).toBeGreaterThanOrEqual(1);
+			expect(target.sessionName).toBe(CARD_TITLE);
+		} finally {
+			setRuntimeProviderRule(provider, undefined);
+		}
 	});
 });

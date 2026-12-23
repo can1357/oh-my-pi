@@ -35,7 +35,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "../native/index.js";
-import { evalScript, useTempDirs } from "./helpers/tnatives1";
+import { evalScript, spawnText, useTempDirs } from "./helpers/tnatives1";
 
 const addonUrl = new URL("../native/index.js", import.meta.url).href;
 const tempDir = useTempDirs();
@@ -104,6 +104,51 @@ describe("macOS spelling", () => {
 		expect(await macOSCheckSpelling("recieved")).not.toEqual([]);
 		expect(await macOSAutocorrectWord("recieved ", 0, 8)).toBe("received");
 	});
+
+	it.skipIf(notDarwin)(
+		"keeps regional spelling after completion starts first",
+		async () => {
+			// AppKit's shared checker snapshots its settings. Use the argument domain in fresh
+			// processes, not changes to the user's preferences or the test runner's singleton.
+			const script = `
+import { TextPredictor, macOSCheckSpelling, macOSAutocorrectWord } from ${JSON.stringify(addonUrl)};
+const predictor = new TextPredictor({ method: "apple", stateDir: process.cwd() });
+try {
+	await predictor.complete("The code was ", "opti");
+} finally {
+	await predictor.close();
+}
+const text = "optimised optimized qzxvplmokn";
+const marks = await macOSCheckSpelling(text);
+console.log(JSON.stringify({
+	words: marks.map(r => text.slice(r.start, r.start + r.length)),
+	regional: await macOSAutocorrectWord("qzxvplmokn optimised ", 11, 9),
+	typo: await macOSAutocorrectWord("optimised recieved ", 10, 8),
+}));`;
+			const probe = async (language: string, automatic: boolean) => {
+				const { stdout, stderr, exitCode } = await spawnText(
+					[
+						process.execPath,
+						"--eval",
+						script,
+						"--",
+						"-NSPreferredSpellServerLanguage",
+						language,
+						"-NSSpellCheckerAutomaticallyIdentifiesLanguages",
+						automatic ? "YES" : "NO",
+					],
+					{ cwd: tempDir("natives-spelling-"), killAfterMs: 5000 },
+				);
+				expect(exitCode, stderr).toBe(0);
+				return JSON.parse(stdout);
+			};
+			expect(await probe("en_AU", false)).toEqual({ words: ["qzxvplmokn"], regional: null, typo: "received" });
+			const automatic = await probe("en_AU", true);
+			expect(automatic.words).toEqual(["optimised", "qzxvplmokn"]);
+			expect((await probe("fr_CA", false)).words).toEqual(automatic.words);
+		},
+		20_000,
+	);
 });
 
 describe("countTokens", () => {
