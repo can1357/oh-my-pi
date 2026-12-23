@@ -79,6 +79,11 @@
 - A command that writes into a file or pipe instead of printing (`cmd > build.log`, `cmd | tail`) now shows that output live, under the file's name, on its bash card and in a wait card's job console, instead of "No output yet". This also covers a finished background job that printed nothing itself, where the "(no output)" notice used to show, in the jobs sheet too.
 - Local HTML files that declare no charset no longer show garbled text such as `Â·` for `·` in browser tabs driven through Chromium (omp's own Chromium, an attached Chrome, or the relay). A page that is valid UTF-8 now loads as UTF-8, while pages that name their own encoding or aren't UTF-8 load as before.
 - One-shot requests such as annotate summaries, session titles, commit messages, image questions, and memory extraction no longer leave an Antigravity CLI process and its conversation files running after finishing ([#23786](https://github.com/can1357/oh-my-pi/pull/23786) by [@eggpeat](https://github.com/eggpeat))
+### Fixed
+
+- `edit` patch mode: an update entry carrying `rename` but no `diff` — a common placeholder shape from weak callers — now fails with an error naming the entry, the rename value, and the remedy, checked before rename resolution so it is no longer masked by a destination-exists error; the message also tells callers to put `diff` first in the entry, before `op`. The `diff`/`rename` schema descriptions and the patch prompt likewise state that `rename` is only valid together with `diff` in the same entry. No file is changed.
+- `edit` preview and result errors shorten embedded home-directory paths to `~` in both native and terminal views, matching file headers while the model still receives the full path.
+
 ### Added
 
 - `omp auth-broker` and `omp auth-gateway` accept `-e` and `--no-extensions`, as `omp usage` does ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
